@@ -92,9 +92,12 @@ def append_jsonl(path: Path, data) -> None:
 
 # The gate a registered child starts behind: it waits for one byte on a pipe and only then execs the command, so the
 # child is registered (by pid and start time, which exec keeps) before it runs anything. If the parent dies first, the
-# pipe closes empty and the gate exits 125 without running the command.
-GATE = ('import os, sys\nfd = int(sys.argv[1])\ngo = os.read(fd, 1) == b"1"\nos.close(fd)\n'
-        'if not go:\n    sys.exit(125)\ntry:\n    os.execvp(sys.argv[2], sys.argv[2:])\n'
+# pipe closes empty and the gate exits 125 without running the command. Python ignores SIGPIPE and SIGXFSZ, and exec
+# keeps ignored signals: the gate restores their defaults first, as a plain spawn would leave them.
+GATE = ('import os, signal, sys\nfd = int(sys.argv[1])\ngo = os.read(fd, 1) == b"1"\nos.close(fd)\n'
+        'if not go:\n    sys.exit(125)\n'
+        'for s in (signal.SIGPIPE, signal.SIGXFSZ):\n    signal.signal(s, signal.SIG_DFL)\n'
+        'try:\n    os.execvp(sys.argv[2], sys.argv[2:])\n'
         'except OSError as exc:\n    print(f"m4measure: cannot run {sys.argv[2]}: {exc}", file=sys.stderr)\n    sys.exit(127)\n')
 
 
