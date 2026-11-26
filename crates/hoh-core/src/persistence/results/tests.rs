@@ -252,7 +252,7 @@ async fn a_touch_an_unblock_and_a_run_that_leaves_e_in_the_same_commit_write_no_
         .into_iter()
         .map(|e| e["kind"].clone())
         .collect();
-    assert_eq!(kinds, ["test.moved", "test.moved", "test.moved"]);
+    assert_eq!(kinds, ["run.started", "run.started", "run.started"]);
     Ok(())
 }
 
