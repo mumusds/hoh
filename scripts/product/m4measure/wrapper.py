@@ -4,9 +4,10 @@ Outside run_check: takes the development test slot exclusively, then the D4 meas
 (else MEASUREMENT_BUSY, exit 78, nothing started); checks the frozen phase limits and allow-set when formal (C5); starts
 the guardian as a transient service of the real user manager and hands it both lock descriptors (SCM_RIGHTS); runs the
 workload (normally `python3 tools/run_check.py --check-id integration ...`, unchanged and slot-free per BT-03) in a
-session of its own with HOH_M4_LOCKS/HOH_M4_GUARDIAN set, registered with the guardian (as a process and as a group)
-before it runs anything; forwards a cancel to the workload by pidfd; and asks the guardian for the one cleanup and its
-proof. From the handoff on it keeps its own copies of the descriptors and its own work (3000 s) and cleanup (3300 s)
+session of its own and in a transient scope of its own (hoh-m4-work-<exec>.scope, RuntimeMaxSec=3600) with
+HOH_M4_LOCKS/HOH_M4_GUARDIAN set, the scope (by cgroup and inode) and the process registered with the guardian before
+it runs anything (DC-M4T03B); forwards a cancel to the workload by pidfd; and asks the guardian for the one cleanup and
+its proof. From the handoff on it keeps its own copies of the descriptors and its own work (3000 s) and cleanup (3300 s)
 deadlines: should the guardian die or a deadline pass without a proof, it performs the same cleanup itself from the
 guardian's persisted manifest. It closes its copies only after a successful proof, never on an error. A NOISE verdict
 exits 78 (MEASUREMENT_NOISE) unless the run already failed. Every record goes to --out.
@@ -15,12 +16,13 @@ from __future__ import annotations
 import json, os, secrets, signal, subprocess, sys, time
 from pathlib import Path
 import admission, client, lifecycle, locks, phases
-from proc import Gated, identity, now, write_json
+from proc import identity, now, write_json
 
 PKG = Path(__file__).resolve().parent
 WORK_S = 3000.0
 CLEANUP_S = 3300.0
 PROOF_S = 30.0
+SCOPE_MAX_S = 3600
 CANCEL_GRACE = 10.0
 EXIT_SKIPPED = 78
 
@@ -87,8 +89,9 @@ def exclusive(a, argv: list[str], say) -> int:
         say(f'--out {out} is not empty: every execution writes a fresh directory')
         return 64
     ls = locks.LockSet.fixture(Path(a.fixture_locks)) if a.fixture_locks else locks.LockSet.machine()
-    if ls.gate and (a.barrier or a.work_s or a.cleanup_s):
-        say('--barrier, --work-s and --cleanup-s are fixture seams; the machine locks keep the production limits')
+    if ls.gate and (a.barrier or a.work_s or a.cleanup_s or a.scope_max_s):
+        say('--barrier, --work-s, --cleanup-s and --scope-max-s are fixture seams; the machine locks keep the '
+            'production limits')
         return 64
     if a.declared_cgroup and (a.formal or ls.gate):
         say('--declared-cgroup is a component seam: a formal measurement takes its allow-set from the frozen '
@@ -172,6 +175,7 @@ class Run:
         self.a, self.rec, self.held, self.ls, self.exec_id = a, rec, held, ls, exec_id
         self.out, self.sock, self.state, self.deadlines, self.real_env, self.say = out, sock, state, deadlines, real_env, say
         self.guardian = guardian
+        self.scope_max_s = int(a.scope_max_s or SCOPE_MAX_S)
         self.guardian_fd = lifecycle.pidfd_for(int(guardian['pid']), str(guardian['start']))
         self.stop = {'signal': None, 'at': None, 'killed': False}
         self.child = None
@@ -201,21 +205,30 @@ class Run:
                                                      guardian={'pid': g['pid'], 'start': g['start']}))
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(s, self.cancel)
-        gate = Gated(argv, env=env, start_new_session=True)
+        # The workload's own transient scope, registered with its cgroup before the workload runs (DC-M4T03B): every
+        # descendant, forked, setsid or daemonized, stays in that cgroup; its RuntimeMaxSec bounds it should this wrapper
+        # and the guardian both die.
+        unit = f'hoh-m4-work-{self.exec_id}.scope'
+        gate = lifecycle.Scoped(argv, unit, self.scope_max_s, env=env, start_new_session=True)
         self.child = gate.child
         self.child_fd = os.pidfd_open(self.child.pid)
-        rec['workload'] = identity(self.child.pid)
-        start = rec['workload']['start']
-        # Registered before it runs: the process and its session's group (whose members the guardian follows).
-        ok = self.register({'kind': 'process', 'pid': self.child.pid, 'start': start, 'role': 'workload'}) and \
-            self.register({'kind': 'group', 'pgid': self.child.pid, 'leader_pid': self.child.pid, 'leader_start': start,
-                           'role': 'workload'})
+        rec['work_scope'] = {'unit': unit, 'cgroup': gate.cgroup, 'runtime_max_s': self.scope_max_s,
+                             'ino': lifecycle.cgroup_ino(gate.cgroup) if gate.cgroup else None}
         trigger = None
-        if ok:
-            gate.release()
-        else:
+        if gate.cgroup is None:
+            self.say(f'FAIL: the workload did not reach its scope {unit}')
             gate.abort()
-            trigger = 'registration_failed'
+            trigger = 'scope_failed'
+        else:
+            rec['workload'] = identity(self.child.pid)
+            start = rec['workload']['start']
+            ok = self.register({'kind': 'scope', 'name': unit, 'cgroup': gate.cgroup, 'role': 'work'}) and \
+                self.register({'kind': 'process', 'pid': self.child.pid, 'start': start, 'role': 'workload'})
+            if ok:
+                gate.release()
+            else:
+                gate.abort()
+                trigger = 'registration_failed'
         rc = None
         while trigger is None:
             try:
@@ -231,7 +244,8 @@ class Run:
                 lifecycle.send(self.child_fd, signal.SIGKILL)
                 self.stop['killed'] = True
         reason = trigger or ('cancel' if self.stop['signal'] else ('normal' if rc == 0 else 'workload_failed'))
-        rec['workload'].update(exit=rc, cancelled_by=self.stop['signal'], ended=now() if rc is not None else None)
+        rec.setdefault('workload', {'pid': self.child.pid}).update(exit=rc, cancelled_by=self.stop['signal'],
+                                                                 ended=now() if rc is not None else None)
         done = self.guardian_cleanup(reason) if trigger != 'guardian_died' else None
         if done is None:
             proof = self.own_cleanup(reason)
@@ -292,11 +306,12 @@ class Run:
         except (OSError, ValueError):
             described = {}
         m = lifecycle.Manifest.restore(self.real_env, described)
-        if not any(p['pid'] == self.child.pid for p in m.processes):
+        work = self.rec.get('work_scope') or {}
+        if work.get('cgroup') and not any(sc['name'] == work['unit'] and sc.get('cgroup') for sc in m.scopes):
+            m.scopes.append({'name': work['unit'], 'cgroup': work['cgroup'], 'ino': work['ino'], 'role': 'work',
+                             'phase': None})
+        if self.rec['workload'].get('start') and not any(p['pid'] == self.child.pid for p in m.processes):
             m.register({'kind': 'process', 'pid': self.child.pid, 'start': self.rec['workload']['start'], 'role': 'workload'})
-        if not any(gr['pgid'] == self.child.pid for gr in m.groups):
-            m.register({'kind': 'group', 'pgid': self.child.pid, 'leader_pid': self.child.pid,
-                        'leader_start': self.rec['workload']['start'], 'role': 'workload'})
         trigger = {'reason': reason, 'by': 'wrapper', 'guardian_alive': self.guardian_alive(), **now()}
         barrier = self.a.barrier
         if barrier:  # fixture seam only, as in the guardian

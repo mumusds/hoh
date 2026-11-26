@@ -217,7 +217,8 @@ class Exclusive(unittest.TestCase):
             if alive(pid,start):os.kill(pid,signal.SIGKILL)
     def test_a_killed_guardian_leaves_the_cleanup_to_the_wrapper_which_then_releases(self):
         # M4T03A-100 / DC-M4T03A (1)(2): SIGKILL of the guardian only. The wrapper keeps both locks, ends the registered
-        # workload and its group member by pidfd from the guardian's manifest, proves it, and only then releases.
+        # workload and its child (through the work scope's cgroup) from the guardian's manifest, proves it, and only
+        # then releases.
         marker=self.dir/'member';exec_id=f't{os.getpid()}-{time.monotonic_ns()}'
         p=self.wrap('bash','-c',f'sleep 600 & echo $! > {marker}; wait',extra=['--exec-id',exec_id],wait=False)
         self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
@@ -243,10 +244,10 @@ class Exclusive(unittest.TestCase):
         self.assertLessEqual(own['finished']['mono'],rec['released']['closed_mono'])
         self.assertFalse(any(alive(*i) for i in ids),ids)
         self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
-    def test_a_killed_wrapper_alone_leaves_the_guardian_to_end_the_workload_group_and_a_setsid_descendant(self):
+    def test_a_killed_wrapper_alone_leaves_the_guardian_to_end_the_workload_scope_and_a_setsid_descendant(self):
         # M4T03A-101 / DC-M4T03A (3): SIGKILL of the wrapper only; nothing else is signalled by this test. The guardian
-        # signals the registered workload, the member of its session group and the registered setsid descendant by
-        # pidfd and releases the locks only after all of them ended.
+        # ends the registered workload, its child and the registered setsid descendant (pidfds, the work scope's
+        # cgroup) and releases the locks only after all of them ended.
         member,desc,ready=self.dir/'member',self.dir/'descendant',self.dir/'ready'
         reg=(f'{sys.executable} {PKG} register "{{\\"kind\\":\\"process\\",\\"pid\\":$d,\\"start\\":\\"$s\\",'
              f'\\"role\\":\\"setsid-descendant\\"}}" > /dev/null')
@@ -270,6 +271,61 @@ class Exclusive(unittest.TestCase):
         rows={r['role']:r for r in cleanup['steps']['processes']}
         self.assertIn('SIGTERM',rows['setsid-descendant']['signals']);self.assertEqual(rows['workload']['result'],'ended')
         self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
+    def ident_file(self,path):
+        pid,start=path.read_text().split();return int(pid),start
+    def test_a_child_forked_by_a_leader_that_exits_at_once_is_ended_before_the_release(self):
+        # M4T03A-300 / DC-M4T03B (1)(2): the leader forks a child and exits at once (no sampling can see the child in
+        # its group). The child stays in the workload's scope; the cleanup ends it before the locks go.
+        child=self.dir/'child'
+        code=(f'import os,sys\nr,w=os.pipe()\nif os.fork()==0:\n    os.close(r)\n    p=open("/proc/self/stat").read().rsplit(")",1)[1].split()[19]\n'
+              f'    open("{child}.part","w").write(f"{{os.getpid()}} {{p}}");os.rename("{child}.part","{child}")\n'
+              f'    n=os.open("/dev/null",os.O_RDWR)\n    for f in (0,1,2):os.dup2(n,f)\n'
+              f'    os.close(w);os.execvp("sleep",["sleep","600"])\nos.close(w);os.read(r,1);os._exit(0)\n')
+        r=self.wrap(sys.executable,'-c',code,timeout=90)
+        ident=self.ident_file(child);self.addCleanup(self.kill_ids,[ident])
+        rec=self.record()
+        self.assertEqual(r.returncode,self.expected_exit(rec),r.stderr);self.assertTrue(rec['proof_ok'],rec)
+        self.assertFalse(alive(*ident),'the forked child outlived the cleanup and the release')
+        cleanup=json.loads((self.out/'guardian/cleanup.json').read_text())
+        released=json.loads((self.out/'guardian/released.json').read_text())
+        work=[s for s in cleanup['steps']['scopes'] if s.get('role')=='work']
+        self.assertEqual(len(work),1,cleanup['steps']['scopes']);self.assertIn(work[0]['result'],('removed','empty'))
+        self.assertLessEqual(cleanup['finished']['mono'],released['released']['mono'])
+    def test_a_child_forked_during_the_kill_grace_by_a_leader_that_then_exits_is_ended(self):
+        # M4T03A-300: the leader ignores the cleanup's SIGTERM, forks a child that ignores it too, and exits inside the
+        # grace; only the wrapper is SIGKILLed. The guardian's proof covers the child before the locks go.
+        child,ready=self.dir/'child',self.dir/'ready'
+        code=(f'import os,signal,time\n'
+              f'def term(*_):\n    if os.fork()==0:\n        signal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+              f'        p=open("/proc/self/stat").read().rsplit(")",1)[1].split()[19]\n'
+              f'        open("{child}.part","w").write(f"{{os.getpid()}} {{p}}");os.rename("{child}.part","{child}")\n'
+              f'        time.sleep(600)\n    time.sleep(0.5);os._exit(0)\n'
+              f'signal.signal(signal.SIGTERM,term)\nopen("{ready}","w").write("ok")\ntime.sleep(600)\n')
+        p=self.wrap(sys.executable,'-c',code,extra=['--cleanup-s','40'],wait=False)
+        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
+        self.ready_files(ready,p=p);self.ready_files(self.out/'guardian/manifest.json',p=p)
+        os.kill(p.pid,signal.SIGKILL);p.wait()
+        wait_for(lambda:(self.out/'guardian/released.json').exists(),40,'the guardian released the locks')
+        self.assertTrue(child.exists(),'the leader never got the cleanup\'s SIGTERM')
+        ident=self.ident_file(child);self.addCleanup(self.kill_ids,[ident])
+        self.assertFalse(alive(*ident),'the child forked during the grace outlived the release')
+        cleanup=json.loads((self.out/'guardian/cleanup.json').read_text());self.assertTrue(cleanup['ok'],cleanup)
+        self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
+    def test_an_unregistered_setsid_child_of_a_live_leader_is_ended(self):
+        # M4T03A-301: a setsid child (its own session and group) that nobody registered; only the wrapper is SIGKILLed.
+        child=self.dir/'child'
+        script=(f'setsid bash -c \'echo "$$ $(cut -d" " -f22 /proc/$$/stat)" > {child}.part; mv {child}.part {child}; exec sleep 600\' & '
+                f'sleep 600')
+        p=self.wrap('bash','-c',script,wait=False)
+        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
+        self.ready_files(child,p=p);self.ready_files(self.out/'guardian/manifest.json',p=p)
+        ident=self.ident_file(child);self.addCleanup(self.kill_ids,[ident])
+        self.assertEqual(os.getsid(ident[0]),ident[0],'the child is in a session of its own')
+        time.sleep(1.5)  # past the guardian's sampling period: what it could have found, it has
+        os.kill(p.pid,signal.SIGKILL);p.wait()
+        wait_for(lambda:(self.out/'guardian/released.json').exists(),40,'the guardian released the locks')
+        self.assertFalse(alive(*ident),'the unregistered setsid child outlived the release')
+        self.assertTrue(json.loads((self.out/'guardian/cleanup.json').read_text())['ok'])
     def test_a_noise_verdict_is_skipped_78_not_passed(self):
         # M4T03A-003: a stranger spinning on the measured CPU makes the verdict NOISE; the wrapper exits 78.
         cpu=sorted(os.sched_getaffinity(0))[0]
@@ -366,7 +422,7 @@ class Exclusive(unittest.TestCase):
         self.assertIn('first=1',r.stdout);self.assertIn('second=1',r.stdout);self.assertIn('PHASE_TIMEOUT',r.stderr)
         rec=json.loads((self.out/'m4/phases/measure.json').read_text())
         self.assertEqual((rec['reason'],rec['phase'],rec['limit_seconds']),('PHASE_TIMEOUT','measure',1))
-        # The runner stops its own group through the leader's pidfd: SIGTERM reaches `sleep 30`, no KILL is needed.
+        # The runner stops its phase through the leader's pidfd: SIGTERM reaches `sleep 30`, no cgroup.kill is needed.
         self.assertEqual([(s['signal'],[x['result'] for x in s['sent'] if x['role']=='leader']) for s in rec['stop_signals']],
                          [('SIGTERM',['signalled'])],rec)
         self.assertGreaterEqual(rec['elapsed_seconds'],1);self.assertFalse(rec['formal'])
@@ -395,7 +451,7 @@ class Exclusive(unittest.TestCase):
         while not ready.exists():
             self.assertLess(time.monotonic(),end,'workload never got ready');self.assertIsNone(p.poll());time.sleep(0.1)
         man=json.loads((self.out/'guardian/manifest.json').read_text())['manifest']
-        scope=man['scopes'][0];self.assertTrue(scope['cgroup'].endswith('/'+scope['name']),scope)
+        scope=next(x for x in man['scopes'] if x['role']=='outer');self.assertTrue(scope['cgroup'].endswith('/'+scope['name']),scope)
         self.assertFalse(free(self.ls.slot))
         work=next(x for x in man['processes'] if x['role']=='workload');self.addCleanup(self.kill_ids,[(work['pid'],work['start'])])
         os.kill(p.pid,signal.SIGKILL);p.wait()  # the wrapper only: the guardian ends the rest (M4T03A-101)
@@ -405,7 +461,8 @@ class Exclusive(unittest.TestCase):
         cleanup=json.loads((self.out/'guardian/cleanup.json').read_text())
         self.assertTrue(cleanup['ok'],cleanup);self.assertEqual(cleanup['trigger']['reason'],'runner_died')
         self.assertLessEqual(cleanup['proof_s'],30)
-        self.assertIn(cleanup['steps']['scopes'][0]['result'],('removed','empty'))
+        rows={r['name']:r for r in cleanup['steps']['scopes']}
+        self.assertIn(rows[scope['name']]['result'],('removed','empty'))
         self.assertFalse(Path('/sys/fs/cgroup',scope['cgroup'].lstrip('/')).exists())
 
 def alive(pid,start):
@@ -419,9 +476,10 @@ def wait_for(cond,limit,what):
         time.sleep(0.05)
 
 class Cleanup(unittest.TestCase):
-    """DC-M4T03A (3)/(4): cleanup ends every registered process by pidfd (TERM, then KILL after a bounded grace), follows
-    a group's members by pidfd after its leader died, never signals another identity, never uses killpg, and proves a
-    registered scope empty only by its matching cgroup or by systemd confirming no such unit."""
+    """DC-M4T03A (3)/(4), DC-M4T03B: cleanup ends every registered process by pidfd (TERM, then KILL after a bounded
+    grace) and every registered cgroup through cgroup.kill, never signals another identity, never uses killpg, and proves
+    a registered scope empty only by its matching cgroup (gone, empty, or replaced by another inode) or by systemd
+    confirming no such unit."""
     def setUp(self):
         self.m=lifecycle.Manifest(dict(os.environ));self.addCleanup(self.m.close)
         orig=lifecycle.KILL_GRACE if hasattr(lifecycle,'KILL_GRACE') else None
@@ -445,21 +503,67 @@ class Cleanup(unittest.TestCase):
         self.m.register({'kind':'process','pid':p.pid,'start':str(int(locks.start_time(p.pid))+1),'role':'stale'})
         r=self.m.cleanup(time.monotonic()+3)
         self.assertIsNone(p.poll());self.assertEqual(r['steps']['processes'][0]['signals'],[])
-    def test_the_members_of_a_group_whose_leader_died_are_ended_by_pidfd(self):
+    def test_no_group_and_no_cgroup_without_an_object_or_around_the_guardian_is_registered(self):
+        # DC-M4T03B (3): membership is a cgroup, never a PGID; a cgroup is recorded by its inode, so one that does not
+        # exist records nothing; a cgroup containing the guardian or the runner would end them too.
+        with self.assertRaisesRegex(ValueError,'unknown registration kind'):
+            self.m.register({'kind':'group','pgid':os.getpid(),'leader_pid':os.getpid(),'leader_start':locks.start_time(os.getpid())})
+        with self.assertRaisesRegex(ValueError,'does not exist'):
+            self.m.register({'kind':'cgroup','path':f'/no-such-cgroup-m4t03-{os.getpid()}','role':'x'})
+        own=lifecycle.Manifest({},['/user.slice/u/app.slice/hoh-m4-guardian-x.service']);self.addCleanup(own.close)
+        for path in ('/','/user.slice/u','/user.slice/u/app.slice/hoh-m4-guardian-x.service'):
+            with self.subTest(path=path),self.assertRaisesRegex(ValueError,'contains'):
+                own.register({'kind':'cgroup','path':path,'role':'x'})
+            with self.subTest(scope=path),self.assertRaisesRegex(ValueError,'contains'):
+                own.register({'kind':'scope','name':'x.scope','cgroup':path,'role':'x'})
+    def scoped(self,argv,tag):
+        unit=f'hoh-m4-t{tag}-{os.getpid()}-{time.monotonic_ns()}.scope'
+        g=lifecycle.Scoped(argv,unit,120)
+        def stop():
+            if g.child.poll() is None:
+                try:g.release()
+                except OSError:pass
+            subprocess.run(['systemctl','--user','stop',unit],capture_output=True,timeout=30);g.child.wait(timeout=30)
+        self.addCleanup(stop)
+        self.assertIsNotNone(g.cgroup,f'{unit} never got its cgroup');return g,unit
+    @unittest.skipUnless(os.environ.get('XDG_RUNTIME_DIR') and Path(os.environ.get('XDG_RUNTIME_DIR',''),'systemd/private').exists() or os.environ.get('CI'),
+                         'needs a systemd user manager (CI provides one: then this never skips)')
+    def test_the_descendants_of_a_scope_whose_leader_died_end_through_its_cgroup(self):
+        # M4T03A-300/301 / DC-M4T03B (2): a forked child that ignores SIGTERM and a setsid one outlive their leader;
+        # the registered scope's cgroup ends both and is proven empty or removed.
         d=tmpdir(self);pids=d/'pids'
-        leader=subprocess.Popen(['bash','-c',f'sleep 600 & a=$!; sleep 600 & echo "$a $!" > {pids}.part; mv {pids}.part {pids}; wait'],
-                                start_new_session=True)
-        self.addCleanup(lambda:leader.poll() is None and (leader.kill(),leader.wait()))
-        wait_for(pids.exists,10,'members')
-        members=[int(x) for x in pids.read_text().split()];ids=[(m,locks.start_time(m)) for m in members]
-        self.addCleanup(lambda:[os.kill(m,signal.SIGKILL) for m,s in ids if alive(m,s)])
-        self.m.register({'kind':'group','pgid':leader.pid,'leader_pid':leader.pid,'leader_start':locks.start_time(leader.pid),'role':'workload'})
-        self.m.refresh_groups()
-        leader.kill();leader.wait()  # the leader is gone: its PGID alone identifies nothing any more
-        self.assertTrue(all(alive(*i) for i in ids))
-        r=self.m.cleanup(time.monotonic()+10)
-        self.assertTrue(r['ok'],r);self.assertFalse(any(alive(*i) for i in ids))
-        self.assertEqual(sorted(m['pid'] for m in r['steps']['groups'][0]['members']),sorted(members))
+        code=(f'import os,signal,subprocess,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+              f'a=subprocess.Popen(["sleep","600"]).pid\nb=subprocess.Popen(["setsid","sleep","600"]).pid\n'
+              f'open("{pids}.part","w").write(f"{{a}} {{b}}");os.rename("{pids}.part","{pids}")\ntime.sleep(600)\n')
+        g,unit=self.scoped([sys.executable,'-c',code],'cg')
+        self.m.register({'kind':'scope','name':unit,'cgroup':g.cgroup,'role':'work'})
+        g.release();wait_for(pids.exists,10,'members')
+        ids=[(int(x),locks.start_time(int(x))) for x in pids.read_text().split()]
+        self.addCleanup(self.kill_ids,ids)
+        send=lifecycle.send_child(g.child,signal.SIGKILL);g.child.wait(timeout=10)
+        self.assertEqual(send,'signalled');self.assertTrue(all(alive(*i) for i in ids))
+        t=time.monotonic();r=self.m.cleanup(time.monotonic()+10)
+        self.assertTrue(r['ok'],r);self.assertFalse(any(alive(*i) for i in ids),ids);self.assertLess(time.monotonic()-t,8)
+        row=r['steps']['scopes'][0];self.assertIn(row['result'],('removed','empty'),row)
+        self.assertEqual(row['actions'][0]['SIGTERM']['signalled'],2,row);self.assertEqual(row['actions'][1],{'cgroup.kill':'killed'},row)
+    @unittest.skipUnless(os.environ.get('XDG_RUNTIME_DIR') and Path(os.environ.get('XDG_RUNTIME_DIR',''),'systemd/private').exists() or os.environ.get('CI'),
+                         'needs a systemd user manager (CI provides one: then this never skips)')
+    def test_a_cgroup_of_another_inode_at_the_registered_path_is_proven_and_never_touched(self):
+        # DC-M4T03B (2), ADR-021: the registered object was deleted; the newcomer at its path is not ours.
+        g,unit=self.scoped(['true'],'re')
+        self.m.register({'kind':'scope','name':unit,'cgroup':g.cgroup,'role':'work'})
+        self.m.register({'kind':'cgroup','path':g.cgroup,'role':'attempt'})
+        g.release();g.child.wait(timeout=10)
+        wait_for(lambda:lifecycle.cgroup_ino(g.cgroup) is None,10,'the first scope gone')
+        newcomer=lifecycle.Scoped(['sleep','600'],unit,120);self.addCleanup(lambda:(subprocess.run(['systemctl','--user','stop',unit],capture_output=True,timeout=30),newcomer.child.wait(timeout=30)))
+        self.assertEqual(newcomer.cgroup,g.cgroup);newcomer.release()
+        r=self.m.cleanup(time.monotonic()+5)
+        self.assertTrue(r['ok'],r)
+        self.assertEqual([x['result'] for x in r['steps']['scopes']+r['steps']['cgroups']],['replaced','replaced'],r['steps'])
+        self.assertIsNone(newcomer.child.poll(),'the newcomer was touched')
+    def kill_ids(self,ids):
+        for pid,start in ids:
+            if alive(pid,start):os.kill(pid,signal.SIGKILL)
     @unittest.skipUnless(os.environ.get('XDG_RUNTIME_DIR') and Path(os.environ.get('XDG_RUNTIME_DIR',''),'systemd/private').exists() or os.environ.get('CI'),
                          'needs a systemd user manager (CI provides one: then this never skips)')
     def test_a_scope_registered_before_its_cgroup_proves_empty_only_when_systemd_confirms_no_such_unit(self):
@@ -507,19 +611,6 @@ class GuardianHello(unittest.TestCase):
         d=tmpdir(self);g=guardian.Guardian(d/'state',d/'sock');g.term=True
         old=signal.getsignal(signal.SIGTERM);self.addCleanup(signal.signal,signal.SIGTERM,old)
         self.assertEqual(g.serve(),1);self.assertFalse((d/'sock').exists())
-    def test_group_members_found_later_are_persisted_for_the_wrappers_own_cleanup(self):
-        import guardian
-        d=tmpdir(self);g=guardian.Guardian(d/'state',d/'sock');g.manifest=lifecycle.Manifest({});self.addCleanup(g.manifest.close)
-        go=d/'go';pids=d/'pids'
-        leader=subprocess.Popen(['bash','-c',f'while [ ! -e {go} ]; do sleep 0.05; done; sleep 600 & echo $! > {pids}.part; mv {pids}.part {pids}; wait'],start_new_session=True)
-        self.addCleanup(lambda:leader.poll() is None and (leader.kill(),leader.wait()))
-        g.manifest.register({'kind':'group','pgid':leader.pid,'leader_pid':leader.pid,'leader_start':locks.start_time(leader.pid),'role':'workload'})
-        g.persist();go.write_text('')
-        wait_for(pids.exists,10,'member');member=int(pids.read_text());ident=(member,locks.start_time(member))
-        self.addCleanup(lambda:alive(*ident) and os.kill(member,signal.SIGKILL))
-        g.refresh_members()
-        persisted=json.loads((d/'state/manifest.json').read_text())['manifest']['groups'][0]['members']
-        self.assertIn({'pid':member,'start':ident[1]},persisted)
 
 class Limits(unittest.TestCase):
     """C5: five positive integer limits, sum <= 3000, fixture_build/backfill <= 600; nothing prefilled."""

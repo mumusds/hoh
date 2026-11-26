@@ -102,11 +102,12 @@ GATE = ('import os, signal, sys\nfd = int(sys.argv[1])\ngo = os.read(fd, 1) == b
 
 
 class Gated:
-    """A child started behind GATE: `release()` lets it exec its command, `abort()` makes it exit 125 unrun."""
-    def __init__(self, argv: list[str], **popen):
+    """A child started behind GATE (after `prefix`, e.g. a systemd-run that execs it): `release()` lets it exec its
+    command, `abort()` makes it exit 125 unrun."""
+    def __init__(self, argv: list[str], prefix: list[str] | tuple = (), **popen):
         r, self.w = os.pipe()
         try:
-            self.child = subprocess.Popen([sys.executable, '-c', GATE, str(r), *argv], pass_fds=(r,), **popen)
+            self.child = subprocess.Popen([*prefix, sys.executable, '-c', GATE, str(r), *argv], pass_fds=(r,), **popen)
         finally:
             os.close(r)
 
