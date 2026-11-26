@@ -2004,6 +2004,7 @@ pub(super) enum OutboxJob {
     /// Now, roles, the delivery limit.
     Claim(std::time::SystemTime, Vec<String>, i64, bool),
     Input(super::outbox::OutboxRow, std::time::SystemTime),
+    DeferInputLowSpace(String, Option<u64>),
     InputSweep(String),
     ChangeInput(Box<super::ChangeInput>),
     RouteInput(super::InputRouting),
@@ -2028,6 +2029,7 @@ pub(super) enum OutboxJob {
 pub(super) struct OutboxDone {
     pub(super) rows: Vec<Claimed>,
     pub(super) input_reply: Option<String>,
+    pub(super) deferred: bool,
     pub(super) consult: Option<serde_json::Value>,
     pub(super) changed: super::ChangedInput,
     pub(super) routed: super::InputRouted,
@@ -2073,6 +2075,10 @@ fn run_outbox(
         }
         OutboxJob::Input(row, now) => OutboxDone {
             input_reply: super::inputs::consume(conn, &row, now, ctx)?,
+            ..Default::default()
+        },
+        OutboxJob::DeferInputLowSpace(input_id, write_bytes) => OutboxDone {
+            deferred: super::inputs::defer_low_space(conn, &input_id, write_bytes, ctx)?,
             ..Default::default()
         },
         OutboxJob::ChangeInput(job) => OutboxDone {
