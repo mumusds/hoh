@@ -193,7 +193,10 @@ class Guardian:
         failed = None
         while True:
             deadline = time.monotonic() + self.hello['deadlines'].get('proof_s', 30)
-            result = self.manifest.cleanup(deadline)
+            try:
+                result = self.manifest.cleanup(deadline)
+            except Exception as exc:  # noqa: BLE001 -- a pass that raises is a failed pass: recorded, retried
+                result = {'ok': False, 'problems': [f'the cleanup pass raised {type(exc).__name__}: {exc}'], 'steps': {}}
             if result['ok']:
                 break
             if failed is None:

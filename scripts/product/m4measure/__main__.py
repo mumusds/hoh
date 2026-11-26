@@ -253,6 +253,7 @@ def main(argv=None) -> int:
     s.add_argument('--work-s', type=float, help='fixture seam only: a lower work deadline than 3000 s')
     s.add_argument('--cleanup-s', type=float, help='fixture seam only: a lower cleanup deadline than 3300 s')
     s.add_argument('--barrier', help='fixture seam only: the guardian waits for this file before its cleanup')
+    s.add_argument('--proof-s', type=float, help='fixture seam only: a lower bound of one cleanup pass than 30 s')
     s.add_argument('--scope-max-s', type=int, help='fixture seam only: a lower RuntimeMaxSec of the work scope than 3600 s')
     s.add_argument('--formal', action='store_true', help='the formal measurement: frozen phase limits required (C5)')
     s.add_argument('--environment', default=str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json'))
