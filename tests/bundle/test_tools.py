@@ -1887,8 +1887,19 @@ class PrePr(unittest.TestCase):
         calls=self.recorded();self.assertIn('scripts/check.sh --bundle CI=1',calls)
         self.assertIn('scripts/product/deployment.sh  CI=unset',calls)
         self.assertTrue(all(c.endswith('CI=unset') for c in calls if 'check.sh --bundle' not in c),calls)
-        # Each step under the slot goes through the shared measurement lock wrapper, a recorded no-op here (C1, Q4).
-        self.assertEqual(p.stderr.count('not a measurement host'),4,p.stderr)
+        # Every cargo step (static, build, the four under the slot, deny) goes through the shared measurement lock
+        # wrapper, a recorded no-op here (C1, Q4; M4T03A-002).
+        self.assertEqual(p.stderr.count('not a measurement host'),7,p.stderr)
+    def test_the_fixture_lock_seam_needs_a_test_slot_of_its_own(self):
+        # M4T03A-010: HOH_M4_FIXTURE_LOCKS with the default (or no) HOH_TEST_SLOT is refused before any step.
+        subprocess.run(['git','init','-q',str(self.root)],check=True)
+        default=self.root.parent/'.hoh-test-slot.lock'
+        for slot in (None,str(default)):
+            with self.subTest(slot=slot):
+                env={k:v for k,v in self.env.items() if k!='HOH_TEST_SLOT'}|({'HOH_TEST_SLOT':slot} if slot else {})
+                p=subprocess.run(['bash',str(self.root/'scripts/dev/pre-pr.sh')],capture_output=True,text=True,env=env,timeout=60,cwd=self.root)
+                self.assertEqual(p.returncode,64,p.stdout+p.stderr);self.assertIn('HOH_M4_FIXTURE_LOCKS',p.stderr)
+                self.assertEqual(self.recorded(),[]);self.assertFalse(default.exists())
 
 class MachinePathScan(unittest.TestCase):
     """M4L1-100 / M4L1-101: scripts/product/machine_path_scan.py catches unquoted shell paths, /home/<user> without

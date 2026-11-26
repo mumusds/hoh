@@ -4,8 +4,8 @@
 # CI and let three changes reach a PR red (F7-51); this runs it too, and like CI it fails, never skips, without sudo.
 # Signals are reset to their defaults for the test runs (a backgrounded shell ignores SIGINT; M2QA-001).
 # Usage: bash scripts/dev/pre-pr.sh [--no-deployment]   (set CARGO_TARGET_DIR to your worktree's target first)
-# Test runs take one machine-wide slot (flock on HOH_TEST_SLOT, default /home/ai/dev/.hoh-test-slot.lock); builds run
-# outside it. Several sessions running the workspace suite at once drove the load to 50 and exhausted ephemeral ports,
+# Test runs take one machine-wide slot (flock on HOH_TEST_SLOT, default .hoh-test-slot.lock beside the main checkout, on
+# this VM /home/ai/dev/.hoh-test-slot.lock); builds run outside it. Several sessions running the workspace suite at once drove the load to 50 and exhausted ephemeral ports,
 # which failed unrelated timing and bind tests (FLK-05 evidence, 2026-11-23); queueing the runs keeps them comparable to CI.
 # The bundle steps are CI's bundle job: shellcheck, the bootstrap dry run, then the bundle self-test with CI=1 as in CI, so
 # tests/bundle/test_record.py fails rather than skips its scope tests without a systemd user manager (PREPR-01, PREPR-02).
@@ -40,13 +40,33 @@ os.execvp(sys.argv[1], sys.argv[1:])' "$@" 9>&-; then
 # pre-pr adds no signal handling: as before the slot, a pre-pr killed mid-step leaves that step's processes to their own
 # signals (Ctrl+C reaches the whole foreground group); they no longer hold the slot. A pre-pr killed while queued dies at
 # once; its waiting flock helper then takes and drops the slot without running anything.
-slot=${HOH_TEST_SLOT:-/home/ai/dev/.hoh-test-slot.lock}
+default_slot() {  # the directory the main checkout and its worktrees share: the parent of the main checkout
+  local common
+  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  printf '%s/.hoh-test-slot.lock\n' "$(dirname -- "$(dirname -- "$common")")"
+}
+# The fixture lock pair is a seam of pre-pr's own tests: it is honoured only with a test slot of their own, never beside
+# the machine's slot, so a stale variable cannot take everyday loads out of the measurement exclusion (M4T03A-010).
+if [ -n "${HOH_M4_FIXTURE_LOCKS:-}" ] && { [ -z "${HOH_TEST_SLOT:-}" ] || [ "$HOH_TEST_SLOT" = "$(default_slot || true)" ]; }; then
+  echo 'pre-pr: HOH_M4_FIXTURE_LOCKS is a test seam: it needs a non-default HOH_TEST_SLOT' >&2
+  exit 64
+fi
+if [ -z "${HOH_TEST_SLOT:-}" ]; then
+  slot=$(default_slot) || { echo 'pre-pr: no git checkout to place the test slot beside; set HOH_TEST_SLOT' >&2; exit 64; }
+else
+  slot=$HOH_TEST_SLOT
+fi
 exec 9>"$slot"
-# After the slot, each locked step takes the D4 measurement lock shared (CR-028 section 5.1, C1: slot first, then the
-# measurement lock), so no test run of pre-pr overlaps an M4 measurement; where the host registers no measurement lock
-# (GitHub CI) scripts/product/m4measure says so and runs the step without it (M4-T03 Q4).
+# Every cargo step takes the D4 measurement lock shared (CR-028 section 5.1, C1), so no build, lint or test run of pre-pr
+# overlaps an M4 measurement: the test runs after the slot (slot first, then the measurement lock), the static, build and
+# deny steps without the slot. Where the host registers no measurement lock (GitHub CI) scripts/product/m4measure says
+# so and runs the step without it (M4-T03 Q4).
 m4shared=(python3 scripts/product/m4measure shared)
 [ -z "${HOH_M4_FIXTURE_LOCKS:-}" ] || m4shared+=(--fixture-locks "$HOH_M4_FIXTURE_LOCKS")  # tests' lock pair
+shared() {  # name, command...: a cargo step outside the slot, under the shared measurement lock
+  local name=$1; shift
+  run "$name" "${m4shared[@]}" -- "$@"
+}
 locked() {  # name, command...: run under the machine-wide test slot and the shared measurement lock
   local name=$1; shift
   if ! flock -n 9; then
@@ -59,14 +79,14 @@ locked() {  # name, command...: run under the machine-wide test slot and the sha
 run shellcheck shellcheck -S warning scripts/*.sh scripts/product/*.sh scripts/dev/*.sh
 run bootstrap-dry-run bash scripts/bootstrap.sh --yolo --dry-run
 run bundle env CI=1 bash scripts/check.sh --bundle
-run static bash scripts/product/static.sh
-run build cargo test --workspace --locked --no-run
+shared static bash scripts/product/static.sh
+shared build cargo test --workspace --locked --no-run
 locked workspace cargo test --workspace --locked
 sudo -n true || { echo '== fault matrix: FAILED: sudo -n is not available (CI fails here too, it never skips)'; exit 1; }
 locked fault-matrix-db cargo test -p hoh-app --locked --test db_faults -- --ignored
 locked fault-matrix-selftest cargo test -p hoh-core --locked --lib -- --ignored --exact \
   persistence::selftest::tests::a_file_system_that_fills_before_the_probes_commit_is_db_full
-run deny cargo deny --locked check
+shared deny cargo deny --locked check
 if [ "$deployment" = 1 ]; then
   locked deployment bash scripts/product/deployment.sh
 fi
