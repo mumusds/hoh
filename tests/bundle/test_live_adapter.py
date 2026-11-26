@@ -5,7 +5,7 @@ native sessions of its bindings is ever a PASS; TEST-021-07 is v1 only: not run 
 under v1. No agent and no cargo is ever run: every program the script finds is this test's own."""
 import json,os,shlex,shutil,subprocess,sys,tempfile,unittest
 from pathlib import Path
-from helpers import ROOT,own_python
+from helpers import ROOT,install_m4_stand_in,own_python
 
 QA_TEST='crates/hoh-app/tests/verification_live.rs::verification_live_candidate_to_qa'
 QA_ARGV=['test','-p','hoh-app','--locked','--test','verification_live','--','--ignored','--exact',
@@ -50,9 +50,10 @@ class Harness(unittest.TestCase):
         t=tempfile.TemporaryDirectory(prefix='hoh-adapter-live-');self.addCleanup(t.cleanup);self.root=Path(t.name)
         (self.root/'scripts/product').mkdir(parents=True)
         shutil.copy(ROOT/'scripts/product/adapter-live.sh',self.root/'scripts/product/adapter-live.sh')
+        install_m4_stand_in(self.root/'scripts/product')  # the shared measurement lock's guard, held (M4T03A-210)
         self.bin=self.root/'bin';self.bin.mkdir();self.tools=self.root/'tools';self.tools.mkdir()
         # Only the tools the script uses, and none of the system's PATH: an agent installed there is never found.
-        for tool in ['dirname','mkdir','rm','id','mktemp']:
+        for tool in ['dirname','basename','mkdir','rm','id','mktemp']:
             found=shutil.which(tool,path='/usr/bin:/bin');self.assertIsNotNone(found,tool);os.symlink(found,self.tools/tool)
         (self.root/'cargo.py').write_text(FAKE_CARGO)
         self.script('cargo',f'exec {shlex.quote(sys.executable)} {shlex.quote(str(self.root/"cargo.py"))} "$@"')

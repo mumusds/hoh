@@ -1,7 +1,7 @@
 import contextlib,io,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
-from helpers import ROOT,init_repository,load_json,json_file
+from helpers import ROOT,init_repository,install_m4_stand_in,load_json,json_file
 from common import Terminated,execute,install_interrupt_handlers,ref_for,restore_handlers,safe_path,terminate_group
 from candidate import verify,freeze
 from agent_task import command_for,inspect_output
@@ -466,19 +466,6 @@ class TestResultsConverter(unittest.TestCase):
             schema=load_json(ROOT/'contracts/test-result.schema.json')
             from jsonschema import Draft202012Validator
             for line in out.read_text().splitlines():Draft202012Validator(schema).validate(json.loads(line))
-
-# A stand-in scripts/product/m4measure for copies of the cargo entry points: it records its arguments; `shared --held`
-# answers M4_HELD (default 0: the shared measurement lock is held, so the script runs on), `shared -- CMD` exits 0.
-STAND_IN_M4MEASURE=r"""import os, sys
-with open(os.environ['M4_CALLS'], 'a') as f: f.write(' '.join(sys.argv[1:]) + '\n')
-sys.exit(int(os.environ.get('M4_HELD', '0')) if '--held' in sys.argv else 0)
-"""
-
-def install_m4_stand_in(product):
-    """m4shared.sh (when the repository has it) and a stand-in m4measure beside a copied entry point."""
-    if (ROOT/'scripts/product/m4shared.sh').exists():shutil.copy(ROOT/'scripts/product/m4shared.sh',product/'m4shared.sh')
-    (product/'m4measure').mkdir();(product/'m4measure/__main__.py').write_text(STAND_IN_M4MEASURE)
-    return product.parent.parent/'m4calls'
 
 # A stand-in cargo for scripts/product/cargo-tests.sh: `cargo test` over two test binaries, the first with a failing test,
 # as cargo runs them (`cargo test --help`: "--no-fail-fast  Run all tests regardless of failure"): without the flag it

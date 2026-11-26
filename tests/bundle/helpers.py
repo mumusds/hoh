@@ -15,6 +15,20 @@ def own_python(bin_dir: Path, rest: str) -> str:
     shim=bin_dir/'python3';shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n');shim.chmod(0o755)
     return f'{bin_dir}:{rest}'
 
+# A stand-in scripts/product/m4measure for copies of the cargo entry points: it records its arguments; `shared --held`
+# answers M4_HELD (default 0: the shared measurement lock is held, so the script runs on), `shared -- CMD` exits 0.
+STAND_IN_M4MEASURE=r"""import os, sys
+if 'M4_CALLS' in os.environ:
+    with open(os.environ['M4_CALLS'], 'a') as f: f.write(' '.join(sys.argv[1:]) + '\n')
+sys.exit(int(os.environ.get('M4_HELD', '0')) if '--held' in sys.argv else 0)
+"""
+
+def install_m4_stand_in(product):
+    """m4shared.sh (when the repository has it) and a stand-in m4measure beside a copied entry point."""
+    if (ROOT/'scripts/product/m4shared.sh').exists():shutil.copy(ROOT/'scripts/product/m4shared.sh',product/'m4shared.sh')
+    (product/'m4measure').mkdir();(product/'m4measure/__main__.py').write_text(STAND_IN_M4MEASURE)
+    return product.parent.parent/'m4calls'
+
 def json_file(root,path,data):
     p=root/path;atomic_json(p,data);return ref_for(p,root)
 
