@@ -7,7 +7,7 @@
 use crate::cancel::{PassEnd, Signal};
 use crate::lifecycle::InputState;
 use crate::public_output::PublicKind;
-use crate::reconcile::EffectState;
+use crate::reconcile::{EffectState, SettleStep};
 use serde::Serialize;
 
 /// Timeline layer (CR-028 §2 / REQ-013): Project (`P`), Iteration (`I`), Agent (`A`).
@@ -441,47 +441,45 @@ impl ProducedEventKind {
         }
     }
 
-    /// Finite 30-entry settle step mapping (`lease.*` for `lease_expired`, `runner.*` otherwise).
-    pub fn from_settle_step(lease_expired: bool, step: &str) -> Option<Self> {
-        Some(if lease_expired {
+    /// Total 30-entry settle step mapping (`lease.*` for `lease_expired`, `runner.*` otherwise).
+    pub const fn from_settle_step(lease_expired: bool, step: SettleStep) -> Self {
+        if lease_expired {
             match step {
-                "inspected" => Self::LeaseInspected,
-                "native_cancel" => Self::LeaseNativeCancel,
-                "sigterm" => Self::LeaseSigterm,
-                "sigkill" => Self::LeaseSigkill,
-                "reaped" => Self::LeaseReaped,
-                "lost_track" => Self::LeaseLostTrack,
-                "cgroup_sigterm" => Self::LeaseCgroupSigterm,
-                "cgroup_sigterm_incomplete" => Self::LeaseCgroupSigtermIncomplete,
-                "cgroup_kill" => Self::LeaseCgroupKill,
-                "cgroup_reaped" => Self::LeaseCgroupReaped,
-                "cgroup_unreadable" => Self::LeaseCgroupUnreadable,
-                "outside_sigterm" => Self::LeaseOutsideSigterm,
-                "outside_sigkill" => Self::LeaseOutsideSigkill,
-                "outside_reaped" => Self::LeaseOutsideReaped,
-                "outside_unreadable" => Self::LeaseOutsideUnreadable,
-                _ => return None,
+                SettleStep::Inspected => Self::LeaseInspected,
+                SettleStep::NativeCancel => Self::LeaseNativeCancel,
+                SettleStep::Sigterm => Self::LeaseSigterm,
+                SettleStep::Sigkill => Self::LeaseSigkill,
+                SettleStep::Reaped => Self::LeaseReaped,
+                SettleStep::LostTrack => Self::LeaseLostTrack,
+                SettleStep::CgroupSigterm => Self::LeaseCgroupSigterm,
+                SettleStep::CgroupSigtermIncomplete => Self::LeaseCgroupSigtermIncomplete,
+                SettleStep::CgroupKill => Self::LeaseCgroupKill,
+                SettleStep::CgroupReaped => Self::LeaseCgroupReaped,
+                SettleStep::CgroupUnreadable => Self::LeaseCgroupUnreadable,
+                SettleStep::OutsideSigterm => Self::LeaseOutsideSigterm,
+                SettleStep::OutsideSigkill => Self::LeaseOutsideSigkill,
+                SettleStep::OutsideReaped => Self::LeaseOutsideReaped,
+                SettleStep::OutsideUnreadable => Self::LeaseOutsideUnreadable,
             }
         } else {
             match step {
-                "inspected" => Self::RunnerInspected,
-                "native_cancel" => Self::RunnerNativeCancel,
-                "sigterm" => Self::RunnerSigterm,
-                "sigkill" => Self::RunnerSigkill,
-                "reaped" => Self::RunnerReaped,
-                "lost_track" => Self::RunnerLostTrack,
-                "cgroup_sigterm" => Self::RunnerCgroupSigterm,
-                "cgroup_sigterm_incomplete" => Self::RunnerCgroupSigtermIncomplete,
-                "cgroup_kill" => Self::RunnerCgroupKill,
-                "cgroup_reaped" => Self::RunnerCgroupReaped,
-                "cgroup_unreadable" => Self::RunnerCgroupUnreadable,
-                "outside_sigterm" => Self::RunnerOutsideSigterm,
-                "outside_sigkill" => Self::RunnerOutsideSigkill,
-                "outside_reaped" => Self::RunnerOutsideReaped,
-                "outside_unreadable" => Self::RunnerOutsideUnreadable,
-                _ => return None,
+                SettleStep::Inspected => Self::RunnerInspected,
+                SettleStep::NativeCancel => Self::RunnerNativeCancel,
+                SettleStep::Sigterm => Self::RunnerSigterm,
+                SettleStep::Sigkill => Self::RunnerSigkill,
+                SettleStep::Reaped => Self::RunnerReaped,
+                SettleStep::LostTrack => Self::RunnerLostTrack,
+                SettleStep::CgroupSigterm => Self::RunnerCgroupSigterm,
+                SettleStep::CgroupSigtermIncomplete => Self::RunnerCgroupSigtermIncomplete,
+                SettleStep::CgroupKill => Self::RunnerCgroupKill,
+                SettleStep::CgroupReaped => Self::RunnerCgroupReaped,
+                SettleStep::CgroupUnreadable => Self::RunnerCgroupUnreadable,
+                SettleStep::OutsideSigterm => Self::RunnerOutsideSigterm,
+                SettleStep::OutsideSigkill => Self::RunnerOutsideSigkill,
+                SettleStep::OutsideReaped => Self::RunnerOutsideReaped,
+                SettleStep::OutsideUnreadable => Self::RunnerOutsideUnreadable,
             }
-        })
+        }
     }
 
     /// Map an adapter-recorded event kind string into the finite registered `adapter.*` subset.
