@@ -296,6 +296,8 @@ class Run:
         # descendant, forked, setsid or daemonized, stays in that cgroup; its RuntimeMaxSec bounds it should this wrapper
         # and the guardian both die.
         unit = f'hoh-m4-work-{self.exec_id}.scope'
+        # A scope the workload starts (each phase's, the outer one) ends no later than this one (lifecycle.bounded).
+        env[lifecycle.WORK_END_ENV] = f'{time.time() + self.scope_max_s:.3f}'
         gate = lifecycle.Scoped(argv, unit, self.scope_max_s, env=env, start_new_session=True)
         self.child = gate.child
         self.child_fd = os.pidfd_open(self.child.pid)

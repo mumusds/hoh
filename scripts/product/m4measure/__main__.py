@@ -12,8 +12,8 @@
   guardian             the guardian service's main (started by `exclusive` through the real user manager only).
   phase NAME  -- CMD   one of the five measured phases under its frozen limit (PHASE_TIMEOUT -> FAIL).
   limits               validate the frozen m4_reference.phase_limits of an environment file.
-  outer-scope -- CMD   CMD in the transient real-manager scope hoh-m4-manager-<exec>.scope (RuntimeMaxSec=3600),
-                       registered with the guardian before it starts.
+  outer-scope -- CMD   CMD in the transient real-manager scope hoh-m4-manager-<exec>.scope (RuntimeMaxSec=3600, and
+                       no later than the work scope's end), registered with the guardian before it starts.
   register JSON        register one owned object (process/cgroup/unit/scope/root) with the guardian.
   verdict              the guardian's noise verdict so far (exit 0 OK, 78 MEASUREMENT_NOISE), for the check's EXIT merge.
   admit                judge injected or recorded noise windows and merge the verdict into test-result rows.
@@ -178,8 +178,9 @@ def cmd_outer_scope(a) -> int:
         say(f'FAIL: outer scope not registered: {exc}')
         return 1
     env = wrapper.real_manager_env()
+    import lifecycle
     child = subprocess.Popen(['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', 'Delegate=yes',
-                              '-p', 'RuntimeMaxSec=3600', f'--unit={a.name}', '--', *argv], env=env)
+                              '-p', f'RuntimeMaxSec={lifecycle.bounded(3600)}', f'--unit={a.name}', '--', *argv], env=env)
     end, cg = time.monotonic() + 10, ''
     while not cg and time.monotonic() < end and child.poll() is None:
         cg = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'ControlGroup', '--value'], env=env,
