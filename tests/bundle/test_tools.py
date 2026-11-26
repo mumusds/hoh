@@ -797,6 +797,24 @@ class TestLogStreams(unittest.TestCase):
             results=[(x['test_id'],x['status']) for x in map(json.loads,(evidence/'test-results.jsonl').read_text().splitlines())]
             self.assertEqual(results,[('TEST-036-01','PASS'),('TEST-036-01','FAIL')])
 
+class TestInfraPaths(unittest.TestCase):
+    """M4T03A-206: scripts/dev/test-infra.sh places the machine-wide test files (slot, D4 registry, ENOSPC image and
+    mount) beside the main checkout; without a git checkout it fails clearly unless all three are given, absolute."""
+    VARS=('HOH_TEST_SLOT','HOH_ENOSPC_IMAGE','HOH_ENOSPC_MOUNT')
+    def dry_run(self,extra):
+        with tempfile.TemporaryDirectory(prefix='hoh-infra-') as d:
+            d=Path(d);dev=d/'repo/scripts/dev';dev.mkdir(parents=True);shutil.copy(ROOT/'scripts/dev/test-infra.sh',dev/'test-infra.sh')
+            env={k:v for k,v in os.environ.items() if k not in self.VARS and not k.startswith('GIT_')}|extra|{'GIT_CEILING_DIRECTORIES':str(d)}
+            return subprocess.run(['bash',str(dev/'test-infra.sh'),'--dry-run','--m4-only'],capture_output=True,text=True,env=env,timeout=60,cwd=d)
+    def test_without_a_git_checkout_it_fails_unless_all_three_are_set(self):
+        r=self.dry_run({});self.assertEqual(r.returncode,64,r.stdout+r.stderr)
+        for v in self.VARS:self.assertIn(v,r.stderr)
+        self.assertNotIn('DRY RUN',r.stdout)
+        r=self.dry_run({'HOH_TEST_SLOT':'/x/slot.lock','HOH_ENOSPC_IMAGE':'relative.img','HOH_ENOSPC_MOUNT':'/x/mnt'})
+        self.assertEqual(r.returncode,64,r.stdout+r.stderr);self.assertIn('absolute',r.stderr)
+        r=self.dry_run({'HOH_TEST_SLOT':'/x/slot.lock','HOH_ENOSPC_IMAGE':'/x/e.img','HOH_ENOSPC_MOUNT':'/x/mnt'})
+        self.assertEqual(r.returncode,0,r.stderr);self.assertIn('ext4 /x/e.img at /x/mnt',r.stdout)
+
 class M4SharedEntryPoints(unittest.TestCase):
     """M4T03A-210 (CR-028 §5.1 C1): every everyday cargo entry point runs itself under the shared D4 measurement lock,
     through `m4measure shared` (a recorded no-op on a host without the lock's registration, such as CI; no request
