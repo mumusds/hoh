@@ -311,6 +311,35 @@ class Exclusive(unittest.TestCase):
         self.assertFalse(alive(*ident),'the child forked during the grace outlived the release')
         cleanup=json.loads((self.out/'guardian/cleanup.json').read_text());self.assertTrue(cleanup['ok'],cleanup)
         self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
+    def test_after_the_wrapper_and_the_guardian_both_died_the_work_scope_bound_ends_the_workload(self):
+        # M4T03A-302 / DC-M4T03B (4): no holder is left to clean up; the lock files are free, and the work scope's own
+        # RuntimeMaxSec (a 4 s fixture bound here, 3600 s in production) and its user manager end the workload, a
+        # SIGTERM-ignoring child included. What was recorded before the deaths names that scope and its bound.
+        child,ready=self.dir/'child',self.dir/'ready';exec_id=f't{os.getpid()}-{time.monotonic_ns()}'
+        code=(f'import os,signal,subprocess,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+              f'c=subprocess.Popen(["setsid","sleep","600"]).pid\n'
+              f'p=open(f"/proc/{{c}}/stat").read().rsplit(")",1)[1].split()[19]\n'
+              f'open("{child}.part","w").write(f"{{c}} {{p}}");os.rename("{child}.part","{child}")\n'
+              f'open("{ready}","w").write("ok")\ntime.sleep(600)\n')
+        p=self.wrap(sys.executable,'-c',code,extra=['--exec-id',exec_id,'--scope-max-s','4'],wait=False)
+        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
+        self.ready_files(ready,child,p=p);self.ready_files(self.out/'guardian/manifest.json',p=p)
+        man=json.loads((self.out/'guardian/manifest.json').read_text())['manifest']
+        work=next(x for x in man['processes'] if x['role']=='workload');ids=[(work['pid'],work['start']),self.ident_file(child)]
+        self.addCleanup(self.kill_ids,ids)
+        scope=next(x for x in man['scopes'] if x['role']=='work')
+        self.assertEqual(scope['name'],f'hoh-m4-work-{exec_id}.scope')
+        sock=Path(os.environ.get('XDG_RUNTIME_DIR',f'/run/user/{os.getuid()}'),'hoh-m4',f'{exec_id}.sock')
+        self.addCleanup(lambda:sock.unlink(missing_ok=True))  # nobody is left to remove it
+        k=subprocess.run(['systemctl','--user','kill','-s','KILL',f'hoh-m4-guardian-{exec_id}.service'],capture_output=True,text=True,timeout=15)
+        os.kill(p.pid,signal.SIGKILL);p.wait();t=time.monotonic()
+        self.assertEqual(k.returncode,0,k.stderr)
+        wait_for(lambda:free(self.ls.slot) and free(self.ls.measure),10,'no holder is left: the lock files are free')
+        self.assertFalse((self.out/'guardian/released.json').exists());self.assertFalse((self.out/'guardian/cleanup.json').exists())
+        wait_for(lambda:not any(alive(*i) for i in ids),25,'the work scope bound ended the workload')
+        wait_for(lambda:lifecycle.cgroup_ino(scope['cgroup']) is None,10,'the work scope is gone')
+        self.assertLess(time.monotonic()-t,4+lifecycle.SCOPE_STOP_S+10)
+        self.assertEqual(unit_state(scope['name']),'inactive')
     def test_an_unregistered_setsid_child_of_a_live_leader_is_ended(self):
         # M4T03A-301: a setsid child (its own session and group) that nobody registered; only the wrapper is SIGKILLed.
         child=self.dir/'child'
