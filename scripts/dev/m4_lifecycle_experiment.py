@@ -9,8 +9,8 @@ measurement wrapper (`m4measure exclusive`, on a fixture lock pair: the experime
 machine locks) around `m4measure phase measure -- <m4measure test binary> m4_lifecycle_driver`, and then checks from
 outside: the cleanup proof (the guardian's; the wrapper's own after gkill) within 30 s of the ending, measured for every
 ending (normal/fail: the phase's end; timeout: the moment the limit was reached; the others: the signal), the outer
-scope's cgroup gone, every registered process and tracked group member ended, the test root removed and no unit of this
-execution left in the real manager. The experiment signals nothing but the runner or the guardian it is told to end.
+scope's, the phase scope's and the work scope's cgroups gone, every registered process ended, the test root removed and
+no unit of this execution left in the real manager. The experiment signals nothing but the runner or the guardian it is told to end.
 
 Usage (run under the development test slot): flock <the test slot> \
   python3 scripts/dev/m4_lifecycle_experiment.py --binary <target/debug/deps/m4measure-*> --out <fresh dir> \
@@ -71,7 +71,7 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
             p.send_signal(signal.SIGTERM)
         elif got_ready and mode == 'sigkill':
             ended_at = time.monotonic()
-            p.send_signal(signal.SIGKILL)  # the wrapper only: an unreaped child of this script, no group, no workload
+            p.send_signal(signal.SIGKILL)  # the wrapper only: an unreaped child of this script, nothing else
         elif got_ready and mode == 'gkill':
             ended_at = time.monotonic()
             k = subprocess.run(['systemctl', '--user', 'kill', '-s', 'KILL', f'hoh-m4-guardian-{exec_id}.service'],
@@ -94,10 +94,10 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
     wrapper_rec = json.loads((wrapper_out / 'wrapper.json').read_text()) if (wrapper_out / 'wrapper.json').exists() else {}
     manifest = json.loads((wrapper_out / 'guardian/manifest.json').read_text()) if (wrapper_out / 'guardian/manifest.json').exists() else {}
     man = cleanup.get('manifest') or manifest.get('manifest') or {}
-    scope = (man.get('scopes') or [{}])[0]
+    scope = next((x for x in man.get('scopes', []) if x.get('role') == 'outer'), {})
+    scopes_gone = [x['name'] for x in man.get('scopes', []) if x.get('cgroup')
+                   and Path('/sys/fs/cgroup', x['cgroup'].lstrip('/')).exists()]
     ids = [(pr['pid'], pr['start']) for pr in man.get('processes', [])]
-    for g in man.get('groups', []):
-        ids += [(g['leader_pid'], g['leader_start'])] + [(x['pid'], x['start']) for x in g.get('members', [])]
     still = [i for i in ids if alive(*i)]
     left = units(exec_id)
     roots_left = [r['path'] for r in man.get('roots', []) if Path(r['path']).exists()]
@@ -123,6 +123,8 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
         'proof_within_30s_of_ending': proof_mono is not None and ended_at is not None and proof_mono - ended_at <= 30,
         'proof_within_30s_of_trigger': cleanup.get('proof_s') is not None and cleanup['proof_s'] <= 30,
         'outer_scope_cgroup_gone': bool(scope.get('cgroup')) and not Path('/sys/fs/cgroup', scope['cgroup'].lstrip('/')).exists(),
+        'work_and_phase_scopes_registered': {x.get('role') for x in man.get('scopes', [])} >= {'work', 'phase', 'outer'},
+        'every_scope_cgroup_gone': not scopes_gone,
         'registered_processes_ended': bool(ids) and not still,
         'no_units_of_this_execution': not left,
         'test_root_removed': bool(man.get('roots')) and not roots_left,

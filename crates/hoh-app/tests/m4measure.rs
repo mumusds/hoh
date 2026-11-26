@@ -436,25 +436,14 @@ fn kill_identity(pid: i64, start: &str) {
     }
 }
 
-/// Every process identity a dummy run's manifest names: registered processes, group leaders and tracked members.
+/// Every process identity a dummy run's manifest names (its registered processes).
 fn manifest_identities(manifest: &Value) -> Vec<(i64, String)> {
-    let m = &manifest["manifest"];
-    let mut out = Vec::new();
-    let mut push = |pid: &Value, start: &Value| {
-        if let (Some(pid), Some(start)) = (pid.as_i64(), start.as_str()) {
-            out.push((pid, start.to_owned()));
-        }
-    };
-    for p in m["processes"].as_array().into_iter().flatten() {
-        push(&p["pid"], &p["start"]);
-    }
-    for g in m["groups"].as_array().into_iter().flatten() {
-        push(&g["leader_pid"], &g["leader_start"]);
-        for x in g["members"].as_array().into_iter().flatten() {
-            push(&x["pid"], &x["start"]);
-        }
-    }
-    out
+    manifest["manifest"]["processes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Some((p["pid"].as_i64()?, p["start"].as_str()?.to_owned())))
+        .collect()
 }
 
 /// What a failed dummy run must not leave behind: the barrier is opened (so its cleanup can finish) and every process
@@ -623,7 +612,11 @@ fn dummy_run(place: &Place, variant: &str, end: Ending) -> R<Value> {
         "cleanup_proved": cleanup["ok"] == true && proc_ended,
         "registered_processes_ended": alive_after.is_empty(),
         "scope_gone": !tree_dir.exists()
-            && cleanup["steps"]["scopes"][0]["result"].as_str().is_some_and(|r| r == "removed" || r == "empty"),
+            && cleanup["steps"]["scopes"].as_array().is_some_and(|rows| {
+                rows.iter().any(|r| r["role"] == "outer")
+                    && rows.iter().any(|r| r["role"] == "work")
+                    && rows.iter().all(|r| r["result"] == "removed" || r["result"] == "empty")
+            }),
         "release_after_proof": cleanup["finished"]["mono"].as_f64().zip(released_mono).is_some_and(|(f, r)| f <= r),
         // A NOISE verdict (another load on this shared machine's measured CPUs) makes the competitor 78, not 0.
         "competitor_after_release": (after.status.code() == Some(0) || (after.status.code() == Some(78) && competitor_noise))
@@ -689,7 +682,7 @@ fn test_064_01_cleanup() -> R {
     })?;
     let wrapper_killed = dummy_run(&place, "wrapper-sigkill", &|child, _| {
         // SIGKILL to the dummy runner only (the wrapper, an unreaped child of this test): the guardian must end the
-        // workload, its group and the setsid descendant itself (M4T03A-101). Nothing else is signalled here.
+        // workload, its scope and the setsid descendant itself (M4T03A-101). Nothing else is signalled here.
         let pid = rustix::process::Pid::from_raw(i32::try_from(child.id())?).ok_or("pid")?;
         rustix::process::kill_process(pid, rustix::process::Signal::KILL)?;
         Ok(())
