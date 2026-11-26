@@ -294,3 +294,49 @@ fn only_a_regular_file_is_hashed_and_nothing_else_blocks() -> R {
     assert!(hash_file(&dir.path().join("plain")).is_ok());
     Ok(())
 }
+
+#[test]
+fn put_file_checked_skips_preflight_and_staging_when_object_already_held() -> R {
+    // M4T03B-104: idempotent put_file_checked on an already-held object must hash first
+    // and skip preflight and staging under low space, while still repairing damaged objects.
+    let dir = tempfile::tempdir()?;
+    let bytes = vec![b'H'; 32 << 10];
+    let file = dir.path().join("held.bin");
+    std::fs::write(&file, &bytes)?;
+
+    let sha = put_checked(
+        dir.path(),
+        &bytes,
+        space::DEFAULT_MIN_FREE_BYTES,
+        Some(256 << 20),
+    )?;
+    let staging = dir.path().join(".hoh/objects/staging");
+    assert!(!staging.exists(), "put_checked should not create staging");
+
+    let (got_sha, got_size) =
+        put_file_checked(dir.path(), &file, space::DEFAULT_MIN_FREE_BYTES, Some(1024))?;
+    assert_eq!(got_sha, sha);
+    assert_eq!(got_size, bytes.len() as u64);
+    assert!(
+        !staging.exists(),
+        "already-held object must skip staging without creating staging dir"
+    );
+
+    // Damaged object fails holds(), so low-space preflight must reject it until room recovers.
+    let obj_path = object_path(dir.path(), &sha)?;
+    std::fs::write(&obj_path, b"corrupted")?;
+    let err = put_file_checked(dir.path(), &file, space::DEFAULT_MIN_FREE_BYTES, Some(1024))
+        .expect_err("damaged object must run preflight under low space");
+    assert!(matches!(err, PutError::LowSpace(_)), "{err:?}");
+
+    let (repaired_sha, repaired_size) = put_file_checked(
+        dir.path(),
+        &file,
+        space::DEFAULT_MIN_FREE_BYTES,
+        Some(256 << 20),
+    )?;
+    assert_eq!(repaired_sha, sha);
+    assert_eq!(repaired_size, bytes.len() as u64);
+    assert_eq!(get(dir.path(), &sha)?, bytes);
+    Ok(())
+}
