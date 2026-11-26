@@ -129,6 +129,26 @@ def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, 
     return admission.evaluate(windows, start, end, tree), 'wrapper: noise-samples.jsonl'
 
 
+def inherited_lock_fds(ls) -> list[dict]:
+    """Descriptors this process got from its parent that open the slot or the measurement lock (M4T03A-213)."""
+    want = {}
+    for name, path in (('slot', ls.slot), ('measure', ls.measure)):
+        try:
+            st = os.stat(path)
+            want[(st.st_dev, st.st_ino)] = name
+        except (OSError, TypeError):
+            pass
+    out = []
+    for fd in sorted((int(x) for x in os.listdir('/proc/self/fd')), key=int):
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) in want:
+            out.append({'fd': fd, 'lock': want[(st.st_dev, st.st_ino)], 'target': os.readlink(f'/proc/self/fd/{fd}')})
+    return out
+
+
 def open_fds() -> dict:
     """This process's open descriptors and what they name: no lock of an ancestor is inherited."""
     out = {}
@@ -184,6 +204,11 @@ def exclusive(a, argv: list[str], say) -> int:
     if not fac['registered']:
         say(f'FAIL: {fac["note"]}: no measurement can run here')
         return finish(1, result='FAIL', reason='MEASUREMENT_FACILITY_MISSING')
+    inherited = inherited_lock_fds(ls)
+    if inherited:
+        say(f'FAIL: this wrapper inherited a descriptor of the {", ".join(sorted({x["lock"] for x in inherited}))} lock '
+            f'(started under `flock`?): it takes both locks itself, so its request could only wait; run it outside')
+        return finish(64, result='FAIL', reason='INHERITED_LOCK_DESCRIPTOR', inherited=inherited)
     try:
         held = locks.acquire_exclusive(ls, cap, expect=fac['lock'])
     except locks.Busy as busy:

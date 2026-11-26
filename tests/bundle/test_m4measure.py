@@ -525,6 +525,17 @@ class Exclusive(unittest.TestCase):
         self.assertEqual(code,1,said);self.assertFalse(marker.exists())
         self.assertFalse(sock.exists(),f'the dead guardian\'s socket {sock} is left behind')
         self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
+    def test_an_inherited_slot_or_measurement_lock_descriptor_is_refused_at_once(self):
+        # M4T03A-213: `flock <slot> m4measure exclusive ...` hands the wrapper the descriptor that holds the slot, so its
+        # own exclusive request could only wait out the budget; it says why and exits 64 instead, starting nothing.
+        for lock in (self.ls.slot,self.ls.measure):
+            with self.subTest(lock=lock.name):
+                out=self.dir/f'o-{lock.name}';marker=self.dir/'started';t=time.monotonic()
+                r=subprocess.run(['flock',str(lock),*CLI,'exclusive','--fixture-locks',str(self.locks),'--wait-cap','2','--out',str(out),
+                                  '--','touch',str(marker)],capture_output=True,text=True,timeout=60)
+                self.assertEqual(r.returncode,64,r.stderr);self.assertLess(time.monotonic()-t,1.5)
+                self.assertIn('inherited',r.stderr);self.assertFalse(marker.exists())
+                self.assertEqual(json.loads((out/'wrapper.json').read_text())['reason'],'INHERITED_LOCK_DESCRIPTOR')
     def test_busy_locks_start_nothing_and_exit_78(self):
         fd=os.open(self.ls.slot,os.O_RDONLY);self.addCleanup(os.close,fd);fcntl.flock(fd,fcntl.LOCK_EX)
         marker=self.dir/'started';t=time.monotonic()
