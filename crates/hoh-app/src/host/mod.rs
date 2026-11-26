@@ -542,6 +542,7 @@ impl Host {
             stop: stopped.clone(),
             subscribers: std::sync::atomic::AtomicUsize::new(0),
             opened: std::sync::atomic::AtomicUsize::new(0),
+            commands_posted: std::sync::atomic::AtomicUsize::new(0),
             cgroups: delegated.as_ref().ok().cloned(),
             root: config.project.clone(),
         });
@@ -722,6 +723,13 @@ impl Host {
     /// How many event streams were opened since the host started.
     pub fn streams_opened(&self) -> usize {
         self.shared.opened.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many `POST /v1/commands` requests the host has received since it started.
+    pub fn commands_posted(&self) -> usize {
+        self.shared
+            .commands_posted
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether the database writer still runs (it ends only at the stop, or on a panic, M2T12R-150).
