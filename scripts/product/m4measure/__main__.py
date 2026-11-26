@@ -11,6 +11,9 @@
   outer-scope -- CMD   CMD in the transient real-manager scope hoh-m4-manager-<exec>.scope (RuntimeMaxSec=3600),
                        registered with the guardian before it starts.
   register JSON        register one owned object (process/cgroup/unit/scope/root) with the guardian.
+  admit                judge injected or recorded noise windows and merge the verdict into test-result rows.
+  subrecord            write one subcase record ($HOH_EVIDENCE_DIR/m4/<name>/record.json) with its raw files' digests.
+  collect              merge every subcase record into $HOH_EVIDENCE_DIR/m4-measurements.json, once.
 """
 from __future__ import annotations
 import argparse, fcntl, json, os, sys
@@ -158,6 +161,47 @@ def cmd_outer_scope(a) -> int:
     return child.wait()
 
 
+def cmd_admit(a) -> int:
+    import admission
+    from proc import write_json
+    windows = [json.loads(line) for line in Path(a.windows).read_text().splitlines() if line.strip()]
+    tree = json.loads(Path(a.tree).read_text())
+    rows = [json.loads(line) for line in Path(a.rows).read_text().splitlines() if line.strip()] if a.rows else []
+    verdict = admission.evaluate(windows, a.start, a.end, tree)
+    merged, code = admission.merge(rows, a.affected.split(','), verdict=verdict)
+    out = Path(a.out)
+    write_json(out / 'verdict.json', verdict)
+    out.joinpath('rows.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in merged))
+    write_json(out / 'exit.json', {'exit': code})
+    say(f'admission {verdict["status"]} {verdict["classes"]} -> exit {code}')
+    return code
+
+
+def cmd_subrecord(a) -> int:
+    import collect
+    ev = os.environ.get('HOH_EVIDENCE_DIR')
+    if not ev:
+        say('subrecord needs HOH_EVIDENCE_DIR')
+        return 64
+    try:
+        print(collect.subrecord(Path(ev), a.name, json.loads(Path(a.record).read_text()), [Path(f) for f in a.raw or []]))
+        return 0
+    except (collect.CollectError, OSError, ValueError) as exc:
+        say(f'FAIL: {exc}')
+        return 1
+
+
+def cmd_collect(a) -> int:
+    import collect
+    try:
+        merged = collect.collect(Path(a.evidence))
+        say(f'collected {sorted(merged["subcases"])}')
+        return 0
+    except (collect.CollectError, OSError, ValueError) as exc:
+        say(f'FAIL: {exc}')
+        return 1
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog='m4measure', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -198,6 +242,23 @@ def main(argv=None) -> int:
     s.add_argument('--name', required=True)
     s.add_argument('--ready')
     s.set_defaults(func=cmd_outer_scope)
+    s = sub.add_parser('admit')
+    s.add_argument('--windows', required=True)
+    s.add_argument('--start', type=float, required=True)
+    s.add_argument('--end', type=float, required=True)
+    s.add_argument('--tree', required=True)
+    s.add_argument('--rows')
+    s.add_argument('--affected', required=True)
+    s.add_argument('--out', required=True)
+    s.set_defaults(func=cmd_admit)
+    s = sub.add_parser('subrecord')
+    s.add_argument('--name', required=True)
+    s.add_argument('--record', required=True)
+    s.add_argument('--raw', action='append')
+    s.set_defaults(func=cmd_subrecord)
+    s = sub.add_parser('collect')
+    s.add_argument('--evidence', required=True)
+    s.set_defaults(func=cmd_collect)
     argv = list(sys.argv[1:] if argv is None else argv)
     head, tail = (argv[:argv.index('--')], argv[argv.index('--') + 1:]) if '--' in argv else (argv, [])
     a = p.parse_args(head)

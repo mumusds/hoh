@@ -8,7 +8,7 @@ from helpers import ROOT
 
 PKG=ROOT/'scripts/product/m4measure'
 sys.path.insert(0,str(PKG))
-import locks, phases  # noqa: E402
+import admission, locks, phases  # noqa: E402
 
 CLI=[sys.executable,str(PKG)]
 
@@ -246,5 +246,88 @@ class Limits(unittest.TestCase):
         self.assertEqual(r.returncode,78,r.stderr)
         rec=json.loads((d/'m4/phases/measure.json').read_text())
         self.assertEqual((rec['reason'],rec['classes']),('MEASUREMENT_NOISE',['lock_coverage_unverifiable']))
+
+def window(mono,tasks=(),cover=True):return {'mono':mono,'wall':mono,'lock_coverage':cover,'tasks':list(tasks)}
+TREE={'tree_cgroups':['/user.slice/m/hoh-m4-manager-x.scope'],'declared_cgroups':['/system.slice/systemd-journald.service']}
+KERNEL={'pid':2,'tid':2,'start':'0','comm':'kworker/0:1','cgroup':'/','kthread':True,'runner_descendant':False}
+OURS={'pid':10,'tid':10,'start':'5','comm':'hoh','cgroup':'/user.slice/m/hoh-m4-manager-x.scope/h/x','kthread':False,'runner_descendant':False}
+CHILD={'pid':11,'tid':11,'start':'6','comm':'cargo','cgroup':'/user.slice/session-1.scope','kthread':False,'runner_descendant':True}
+JOURNAL={'pid':12,'tid':12,'start':'1','comm':'systemd-journal','cgroup':'/system.slice/systemd-journald.service','kthread':False,'runner_descendant':False}
+STRANGER={'pid':99,'tid':99,'start':'7','comm':'rustc','cgroup':'/user.slice/other.scope','kthread':False,'runner_descendant':False}
+
+class Noise(unittest.TestCase):
+    """The admission component: three noise classes, never the product's own load (M4A-1502 NOISE)."""
+    def test_allowed_tasks_are_not_noise(self):
+        v=admission.evaluate([window(1.0,[KERNEL,OURS,CHILD,JOURNAL]),window(2.0),window(3.0)],0.5,3.5,TREE)
+        self.assertEqual((v['status'],v['classes']),('OK',[]))
+    def test_each_class_alone_is_noise(self):
+        cases={'unregistered_workload':([window(1.0,[STRANGER]),window(2.0)],0.5,2.5),
+               'observation_gap':([window(1.0),window(3.5)],0.5,4.0),
+               'lock_coverage_unverifiable':([window(1.0),window(2.0,cover=False)],0.5,2.5)}
+        for cls,(ws,a,b) in cases.items():
+            v=admission.evaluate(ws,a,b,TREE)
+            self.assertEqual((v['status'],v['reason'],v['classes']),('NOISE','MEASUREMENT_NOISE',[cls]),cls)
+    def test_no_window_at_all_is_a_gap(self):
+        self.assertEqual(admission.evaluate([],0.0,2.5,TREE)['classes'],['observation_gap'])
+    def test_merge_skips_affected_rows_keeps_fail_and_unaffected(self):
+        rows=[{'schema_version':'1.0','test_id':'TEST-064-01','name':'a','status':'PASS'},
+              {'schema_version':'1.0','test_id':'TEST-064-02','name':'b','status':'FAIL'},
+              {'schema_version':'1.0','test_id':'TEST-010-01','name':'c','status':'PASS'}]
+        noise={'status':'NOISE','classes':['observation_gap']}
+        out,code=admission.merge(rows,['TEST-064-01','TEST-064-02','TEST-064-05'],verdict=noise)
+        by={r['test_id']:r for r in out}
+        self.assertEqual(by['TEST-064-01']['status'],'SKIPPED');self.assertEqual(json.loads(by['TEST-064-01']['detail'])['reason'],'MEASUREMENT_NOISE')
+        self.assertEqual(by['TEST-064-02']['status'],'FAIL');self.assertEqual(by['TEST-010-01']['status'],'PASS')
+        self.assertEqual(by['TEST-064-05']['status'],'SKIPPED');self.assertEqual(code,1)
+        out,code=admission.merge(rows[:1],['TEST-064-01'],verdict=noise);self.assertEqual((out[0]['status'],code),('SKIPPED',78))
+    def test_a_product_overrun_in_a_quiet_window_stays_fail(self):
+        rows=[{'schema_version':'1.0','test_id':'TEST-064-02','name':'rss','status':'FAIL'}]
+        v=admission.evaluate([window(1.0,[OURS]),window(2.0,[OURS])],0.5,2.5,TREE)
+        out,code=admission.merge(rows,['TEST-064-02'],verdict=v);self.assertEqual((v['status'],out[0]['status'],code),('OK','FAIL',1))
+    def test_busy_writes_skipped_rows_for_tests_that_never_ran(self):
+        out,code=admission.merge([],['TEST-064-01'],busy={'waited_s':30.0})
+        self.assertEqual((out[0]['status'],json.loads(out[0]['detail'])['reason'],code),('SKIPPED','MEASUREMENT_BUSY',78))
+    def test_admit_cli_runs_the_same_component(self):
+        d=tmpdir(self);(d/'w.jsonl').write_text(json.dumps(window(1.0,[STRANGER]))+'\n'+json.dumps(window(2.0))+'\n')
+        (d/'tree.json').write_text(json.dumps(TREE));(d/'rows.jsonl').write_text(json.dumps({'schema_version':'1.0','test_id':'TEST-064-01','name':'a','status':'PASS'})+'\n')
+        r=subprocess.run(CLI+['admit','--windows',str(d/'w.jsonl'),'--start','0.5','--end','2.5','--tree',str(d/'tree.json'),
+                              '--rows',str(d/'rows.jsonl'),'--affected','TEST-064-01','--out',str(d/'o')],capture_output=True,text=True)
+        self.assertEqual(r.returncode,78,r.stderr)
+        self.assertEqual(json.loads((d/'o/verdict.json').read_text())['classes'],['unregistered_workload'])
+        self.assertEqual(json.loads((d/'o/rows.jsonl').read_text().splitlines()[0])['status'],'SKIPPED')
+    def test_the_sampler_sees_a_runnable_child_as_measurement_and_a_stranger_as_unregistered(self):
+        cpu=sorted(os.sched_getaffinity(0))[0]
+        spin=subprocess.Popen([sys.executable,'-c',f'import os;os.sched_setaffinity(0,{{{cpu}}})\nwhile True:pass'])
+        self.addCleanup(spin.wait);self.addCleanup(spin.kill)
+        me=(os.getpid(),locks.start_time(os.getpid()));seen=None;end=time.monotonic()+10
+        while seen is None and time.monotonic()<end:
+            w=admission.sample({cpu},me,True);seen=next((t for t in w['tasks'] if t['pid']==spin.pid),None)
+        self.assertIsNotNone(seen,'the spinner was never sampled runnable')
+        self.assertEqual(admission.classify(seen,{'tree_cgroups':[]}),'measurement')
+        self.assertEqual(admission.classify(dict(seen,runner_descendant=False),{'tree_cgroups':[]}),'unregistered')
+
+class Collect(unittest.TestCase):
+    """Each subcase writes its own record; the EXIT collector merges them with relative paths and sha256 (M4A-1502)."""
+    def test_subrecords_merge_with_verified_digests(self):
+        ev=tmpdir(self);raw=ev/'m4/busy';raw.mkdir(parents=True);(raw/'stdout.log').write_text('x\n')
+        inp=ev/'in.json';inp.write_text(json.dumps({'mode':'component','gate':False,'result':'PASS'}))
+        env=dict(os.environ,HOH_EVIDENCE_DIR=str(ev))
+        r=subprocess.run(CLI+['subrecord','--name','busy','--record',str(inp),'--raw',str(raw/'stdout.log')],env=env,capture_output=True,text=True)
+        self.assertEqual(r.returncode,0,r.stderr)
+        r=subprocess.run(CLI+['collect','--evidence',str(ev)],capture_output=True,text=True);self.assertEqual(r.returncode,0,r.stderr)
+        m=json.loads((ev/'m4-measurements.json').read_text())
+        f=m['subcases']['busy']['files'][0];self.assertEqual(f['path'],'m4/busy/stdout.log');self.assertEqual(len(f['sha256']),64)
+        self.assertEqual(m['subcases']['busy']['record']['gate'],False)
+        r=subprocess.run(CLI+['collect','--evidence',str(ev)],capture_output=True,text=True);self.assertEqual(r.returncode,1)
+    def test_a_file_outside_the_evidence_dir_or_a_changed_file_is_refused(self):
+        ev=tmpdir(self);other=tmpdir(self);(other/'x').write_text('x');inp=ev/'in.json';inp.write_text('{}')
+        env=dict(os.environ,HOH_EVIDENCE_DIR=str(ev))
+        r=subprocess.run(CLI+['subrecord','--name','busy','--record',str(inp),'--raw',str(other/'x')],env=env,capture_output=True,text=True)
+        self.assertEqual(r.returncode,1)
+        raw=ev/'m4/noise';raw.mkdir(parents=True);(raw/'a').write_text('a')
+        subprocess.run(CLI+['subrecord','--name','noise','--record',str(inp),'--raw',str(raw/'a')],env=env,check=True,capture_output=True)
+        (raw/'a').write_text('changed')
+        r=subprocess.run(CLI+['collect','--evidence',str(ev)],capture_output=True,text=True)
+        self.assertEqual(r.returncode,1);self.assertIn('sha256',r.stderr)
 
 if __name__=='__main__':unittest.main()
