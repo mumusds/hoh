@@ -265,3 +265,77 @@ fn kind_registry_read_side_unknown_and_identity_rules() {
         vec![Layer::Project, Layer::Iteration]
     );
 }
+
+#[test]
+fn kind_registry_layers_for_never_empty_and_falls_back_to_project() {
+    let shapes = [
+        EventIdentity::default(),
+        EventIdentity {
+            has_run: true,
+            has_iteration: false,
+            has_role_epoch: false,
+            has_attempt: false,
+        },
+        EventIdentity {
+            has_run: true,
+            has_iteration: true,
+            has_role_epoch: false,
+            has_attempt: false,
+        },
+        EventIdentity {
+            has_run: true,
+            has_iteration: true,
+            has_role_epoch: true,
+            has_attempt: true,
+        },
+        EventIdentity {
+            has_run: false,
+            has_iteration: false,
+            has_role_epoch: true,
+            has_attempt: false,
+        },
+        EventIdentity {
+            has_run: false,
+            has_iteration: false,
+            has_role_epoch: true,
+            has_attempt: true,
+        },
+    ];
+    for &kind in ProducedEventKind::ALL {
+        for id in shapes {
+            let layers = kind.layers_for(id);
+            assert!(
+                !layers.is_empty(),
+                "{kind:?} (`{}`) returned empty layers for {id:?}",
+                kind.as_str()
+            );
+        }
+    }
+
+    // I-only Record kinds written project-scoped (run_id NULL) after a run stops fall back to P,
+    // and stay I when scoped to a run.
+    for record_kind in [
+        ProducedEventKind::InputRejected,
+        ProducedEventKind::EvidenceRecorded,
+        ProducedEventKind::OutboxDeadLetter,
+        ProducedEventKind::OutboxRejected,
+        ProducedEventKind::OutboxDeliveredLate,
+        ProducedEventKind::MessageInvalid,
+        ProducedEventKind::SupervisorStepFailed,
+    ] {
+        assert_eq!(
+            record_kind.layers_for(EventIdentity::default()),
+            vec![Layer::Project],
+            "{record_kind:?} without run_id must fall back to Project"
+        );
+        assert_eq!(
+            record_kind.layers_for(EventIdentity {
+                has_run: true,
+                has_iteration: true,
+                ..Default::default()
+            }),
+            vec![Layer::Iteration],
+            "{record_kind:?} with run_id must stay Iteration"
+        );
+    }
+}
