@@ -362,13 +362,14 @@ impl hoh_core::persistence::FaultHooks for PublicCapacity {
 #[tokio::test]
 async fn test_011_05_http_input_original_objects_idempotency_and_single_low_space_error() -> R {
     let world = World::new()?;
-    let capacity = std::sync::Arc::new(PublicCapacity(std::sync::atomic::AtomicU64::new(0)));
+    let capacity = std::sync::Arc::new(PublicCapacity(std::sync::atomic::AtomicU64::new(u64::MAX)));
     let mut config = world.config();
     config.runner = None;
     config.store.faults = capacity.clone();
     let host = start_when_free(config).await?;
     let result=async {
         let project=world.project();let run=started(&host,&project,"input-public").await?;ready(&project,&run,&[])?;
+        capacity.0.store(0,std::sync::atomic::Ordering::SeqCst);
         let text="original\r\n用户\rtext\n".repeat(2000);let normalized=text.replace("\r\n","\n").replace('\r',"\n");
         let revision=query(&project,&format!("SELECT revision FROM runs WHERE run_id='{run}'"))?.parse::<i64>()?;
         let body=json!({"schema_version":"1.0","command_id":"public-input-one","idempotency_key":"public-input-one","expected_revision":revision,"kind":"SendInput","run_id":run,"payload":{"text":text,"target_role":"commander","input_kind":"ASK"}});
