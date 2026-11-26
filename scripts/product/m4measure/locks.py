@@ -1,11 +1,13 @@
 """The two machine-wide locks of the M4 measurement (CR-028 §5.1, C1; CTO decisions Q1, Q3, Q4).
 
-1. The development test slot (`MACHINE_SLOT`, the flock pre-pr and run_check callers take, docs/19 BT-03).
+1. The development test slot (the flock pre-pr and run_check callers take, docs/19 BT-03).
 2. The D4 measurement lock (`MACHINE_MEASURE`): one inode on /run/lock, created at boot by the tmpfiles.d policy
    `MACHINE_CONF` that scripts/dev/test-infra.sh installs. The policy is this host's registration: without it the host
    is not a measurement host (GitHub CI) and the shared wrapper is a recorded no-op (Q4); with it a missing file, another
    owner/mode or another inode than the first one registered under this boot_id is a facility FAILURE (Q3). Nothing
-   here creates, unlinks or replaces the machine lock.
+   here creates, unlinks or replaces the machine lock. The policy also names this host's slot and per-boot inode
+   registry (`# hoh-m4-locks slot=<path> registry=<path>`, written by test-infra from HOH_TEST_SLOT): no source
+   carries a machine-specific path.
 
 The measurement wrapper takes both exclusively, slot first, within one wait budget of 30 s; ordinary loads take the D4
 lock shared. A descendant of the exclusive holder proves the inheritance from the kernel, never from the environment
@@ -21,10 +23,9 @@ import dataclasses, fcntl, grp, json, os, pwd, stat, time
 from pathlib import Path
 from proc import alive_as, ancestors, boot_id, start_time  # noqa: F401  (start_time re-exported for tests)
 
-MACHINE_SLOT = '/home/ai/dev/.hoh-test-slot.lock'
 MACHINE_MEASURE = '/run/lock/hoh-m4-measure.lock'
 MACHINE_CONF = '/etc/tmpfiles.d/hoh-m4-measure.conf'
-MACHINE_REGISTRY = '/home/ai/dev/.hoh-m4-measure-registry.jsonl'
+TOPOLOGY = '# hoh-m4-locks '
 WAIT_CAP = 30.0
 POLL = 0.05
 
@@ -43,22 +44,38 @@ class Busy(Exception):
         self.records = records
 
 
+def topology(conf: Path) -> dict:
+    """slot= and registry= of the policy's topology line, or {} (no policy, or a policy that does not name them)."""
+    try:
+        text = Path(conf).read_text()
+    except FileNotFoundError:
+        return {}
+    for line in text.splitlines():
+        if line.startswith(TOPOLOGY):
+            return dict(part.split('=', 1) for part in line[len(TOPOLOGY):].split() if '=' in part)
+    return {}
+
+
 @dataclasses.dataclass(frozen=True)
 class LockSet:
-    slot: Path
+    slot: Path | None
     measure: Path
     conf: Path
-    registry: Path
+    registry: Path | None
     gate: bool
 
     @staticmethod
     def machine() -> 'LockSet':
-        return LockSet(Path(MACHINE_SLOT), Path(MACHINE_MEASURE), Path(MACHINE_CONF), Path(MACHINE_REGISTRY), True)
+        """The machine's pair as its policy registers it; slot and registry are None where no policy names them."""
+        top = topology(Path(MACHINE_CONF))
+        as_path = lambda key: Path(top[key]) if top.get(key) else None  # noqa: E731
+        return LockSet(as_path('slot'), Path(MACHINE_MEASURE), Path(MACHINE_CONF), as_path('registry'), True)
 
     @staticmethod
     def fixture(directory: Path) -> 'LockSet':
         d = Path(directory).resolve()
-        reserved = {Path(p).parent.resolve() for p in (MACHINE_SLOT, MACHINE_MEASURE, MACHINE_CONF, MACHINE_REGISTRY)}
+        m = LockSet.machine()
+        reserved = {Path(p).parent.resolve() for p in (m.slot, m.measure, m.conf, m.registry) if p}
         if d in reserved:
             raise ValueError(f'a fixture lock directory cannot be a machine lock directory: {d}')
         return LockSet(d / 'slot.lock', d / 'measure.lock', d / 'tmpfiles.conf', d / 'registry.jsonl', False)
@@ -78,7 +95,8 @@ def fixture_init(ls: LockSet) -> None:
             path.write_text('')
         os.chmod(path, mode)
     user, group = pwd.getpwuid(os.getuid()).pw_name, grp.getgrgid(os.getgid()).gr_name
-    ls.conf.write_text(f'# fixture policy\nf {ls.measure} 0664 {user} {group} -\n')
+    ls.conf.write_text(f'# fixture policy\n{TOPOLOGY}slot={ls.slot} registry={ls.registry}\n'
+                       f'f {ls.measure} 0664 {user} {group} -\n')
 
 
 def policy(ls: LockSet) -> dict | None:
@@ -101,6 +119,8 @@ def check_facility(ls: LockSet) -> dict:
     if rule is None:
         return {'registered': False, 'locks': ls.describe(),
                 'note': f'not a measurement host: no lock policy {ls.conf} (Q4)'}
+    if ls.slot is None or ls.registry is None:
+        raise FacilityError(f'{ls.conf} does not name the slot and the registry ("{TOPOLOGY}slot=... registry=...")')
     try:
         st = os.lstat(ls.measure)
     except FileNotFoundError:
@@ -271,5 +291,6 @@ def verify_inherited(env) -> dict:
         for name, e in entries.items():
             if not holds_lock(g[0], e['path'], write=True, dev_ino=(e['dev'], e['ino'])):
                 raise InheritError(f'guardian {g[0]} does not hold the {name} lock {e["path"]}')
-    machine = (entries['slot']['path'], entries['measure']['path']) == (MACHINE_SLOT, MACHINE_MEASURE)
+    m = LockSet.machine()
+    machine = (entries['slot']['path'], entries['measure']['path']) == (str(m.slot), str(m.measure))
     return {'exec_id': exec_id, 'gate': machine, 'owner': {'pid': pid, 'start': start}, **entries, 'guardian': guardian}
