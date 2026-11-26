@@ -86,6 +86,8 @@ class Guardian:
             return {'ok': True}
         if op == 'phase_timeout':
             self.record_timeout(msg['phase'], msg['limit_seconds'], msg['elapsed_seconds'], by='phase_runner')
+            if msg['phase'] in self.phases:  # the phase runner stops its own group; no second stop by the timer
+                self.phases[msg['phase']]['ended'] = now()
             return {'ok': True}
         if op == 'verdict':
             return {'ok': True, 'verdict': self.verdict(time.monotonic()), 'timeouts': self.timeouts}
