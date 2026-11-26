@@ -28,7 +28,24 @@ pub(crate) fn inputs() -> Inputs {
 /// What a successful writer attempt's bridge decides (decision 3's table), its refused lines added to `ending`'s events
 /// as `bridge.rejected` (decision 2). A COMPLETED result has the project's workspace prepared for its freeze: the
 /// environment description first (decision 5). Blocking (git, files): run it off the async threads.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn outcome(project: &Path, identity: &Identity, ending: &mut Ending) -> WriterOutcome {
+    outcome_with(
+        project,
+        identity,
+        ending,
+        hoh_core::space::DEFAULT_MIN_FREE_BYTES,
+        None,
+    )
+}
+
+pub(super) fn outcome_with(
+    project: &Path,
+    identity: &Identity,
+    ending: &mut Ending,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
+) -> WriterOutcome {
     let result = match result_of(identity, ending) {
         Ok(result) => result,
         Err(reason) => {
@@ -49,11 +66,25 @@ pub(super) fn outcome(project: &Path, identity: &Identity, ending: &mut Ending) 
         TaskStatus::Incomplete => return decide(WorkReason::AgentIncomplete),
         TaskStatus::Completed => {}
     }
-    let self_tests = self_tests(project, &identity.attempt_id, &result.evidence, ending);
+    let self_tests = self_tests(
+        project,
+        &identity.attempt_id,
+        &result.evidence,
+        ending,
+        min_free_bytes,
+        available_override,
+    );
     let prepared = crate::verify::environment::ensure(project)
         .map_err(FreezeError::Io)
         .and_then(|_| {
-            freeze::prepare_job(project, &project.join(".hoh"), &identity.run_id, &inputs())
+            freeze::prepare_job_with(
+                project,
+                &project.join(".hoh"),
+                &identity.run_id,
+                &inputs(),
+                min_free_bytes,
+                available_override,
+            )
         });
     match prepared {
         Ok(job) => WriterOutcome::Freeze {
@@ -93,6 +124,8 @@ fn self_tests(
     attempt_id: &str,
     evidence: &[hoh_core::protocol::ArtifactRef],
     ending: &mut Ending,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
 ) -> SelfTests {
     let dir = self_tests_dir(attempt_id);
     let mut kept = SelfTests::default();
@@ -125,7 +158,7 @@ fn self_tests(
             )));
             continue;
         }
-        match hoh_core::objects::put(project, &bytes) {
+        match hoh_core::objects::put_checked(project, &bytes, min_free_bytes, available_override) {
             Ok(sha256) => kept.items.push(ArtifactRow {
                 path: hoh_core::objects::relative_path(&sha256),
                 sha256,
@@ -139,7 +172,7 @@ fn self_tests(
                 kind: "self_test".to_owned(),
                 name: item.path.clone(),
             }),
-            Err(e) => kept.failed.push(only_referenced(e)),
+            Err(e) => kept.failed.push(only_referenced(e.to_string())),
         }
     }
     kept
@@ -227,6 +260,8 @@ pub(super) struct Reporting {
 fn report_of(
     r: &Reporting,
     ending: &Ending,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
 ) -> Result<hoh_core::persistence::VerifierReport, String> {
     use hoh_core::verification::report;
     let text = ending
@@ -253,7 +288,9 @@ fn report_of(
                 name: &str|
      -> Result<(hoh_core::persistence::ArtifactRow, Vec<u8>), String> {
         let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        let sha256 = hoh_core::objects::put(&r.project, &bytes)?;
+        let sha256 =
+            hoh_core::objects::put_checked(&r.project, &bytes, min_free_bytes, available_override)
+                .map_err(|e| e.to_string())?;
         Ok((
             hoh_core::persistence::ArtifactRow {
                 path: hoh_core::objects::relative_path(&sha256),
@@ -315,13 +352,37 @@ fn report_of(
 /// block; none without one) and kept as objects, for the store's one intake entry, which checks them; any other result,
 /// or none, fails the attempt (its task retried by a read task's rules) with nothing exported. Without its raw
 /// session log nothing can be reported either: failed too. Blocking (its objects).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn spec_review_end(
     project: &Path,
     identity: &Identity,
     session_id: &str,
     review: &hoh_core::persistence::ReviewWork,
     hooks: &dyn super::HostHooks,
+    ending: Ending,
+) -> (Ending, Option<hoh_core::persistence::SpecReviewIntake>) {
+    spec_review_end_with(
+        project,
+        identity,
+        session_id,
+        review,
+        hooks,
+        ending,
+        hoh_core::space::DEFAULT_MIN_FREE_BYTES,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spec_review_end_with(
+    project: &Path,
+    identity: &Identity,
+    session_id: &str,
+    review: &hoh_core::persistence::ReviewWork,
+    hooks: &dyn super::HostHooks,
     mut ending: Ending,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
 ) -> (Ending, Option<hoh_core::persistence::SpecReviewIntake>) {
     use hoh_core::verification::{report, spec_report};
     if !ending.success {
@@ -368,7 +429,9 @@ pub(super) fn spec_review_end(
                 name: &str|
      -> Result<hoh_core::persistence::KeptObject, String> {
         let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-        let sha256 = hoh_core::objects::put(project, &bytes)?;
+        let sha256 =
+            hoh_core::objects::put_checked(project, &bytes, min_free_bytes, available_override)
+                .map_err(|e| e.to_string())?;
         Ok(hoh_core::persistence::KeptObject {
             artifact: hoh_core::persistence::ArtifactRow {
                 path: hoh_core::objects::relative_path(&sha256),
@@ -429,16 +492,33 @@ pub(super) fn spec_review_end(
 /// What a successful verifier attempt's bridge decides (decision 11): COMPLETED with a valid report settles it; a
 /// legal FAILED, BLOCKED or INCOMPLETE verifies again within its round; anything else, a missing or invalid report
 /// included, is corrected (decision 15). Blocking (its report's objects).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn verifier_outcome(
     identity: &Identity,
     ending: &mut Ending,
     reporting: Option<&Reporting>,
 ) -> VerifierOutcome {
+    verifier_outcome_with(
+        identity,
+        ending,
+        reporting,
+        hoh_core::space::DEFAULT_MIN_FREE_BYTES,
+        None,
+    )
+}
+
+pub(super) fn verifier_outcome_with(
+    identity: &Identity,
+    ending: &mut Ending,
+    reporting: Option<&Reporting>,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
+) -> VerifierOutcome {
     match result_of(identity, ending) {
         Ok(result) if result.status == TaskStatus::Completed => {
             match reporting
                 .ok_or_else(|| "its report could not be made here".to_owned())
-                .and_then(|r| report_of(r, ending))
+                .and_then(|r| report_of(r, ending, min_free_bytes, available_override))
             {
                 // Its TaskResult issues go with its report: the store keeps the confirmations of what it was
                 // delivered (docs/adr/ADR-029.md decision 10).
@@ -480,9 +560,11 @@ pub(super) async fn complete_verifier(
     hooks: &dyn super::HostHooks,
 ) -> Result<hoh_core::persistence::VerifierCompleted, PersistError> {
     let held = identity.clone();
+    let (min_free, avail) = (store.min_free_bytes(), store.public_available_bytes());
     let (outcome, ending) = super::begun::spawn_blocking(move || {
         let mut ending = ending;
-        let outcome = verifier_outcome(&held, &mut ending, reporting.as_ref());
+        let outcome =
+            verifier_outcome_with(&held, &mut ending, reporting.as_ref(), min_free, avail);
         (outcome, ending)
     })
     .await
@@ -511,6 +593,7 @@ pub(super) async fn complete(
 ) -> Result<WriterCompleted, PersistError> {
     let held = project.to_path_buf();
     let attempt_id = identity.attempt_id.clone();
+    let (min_free, avail) = (store.min_free_bytes(), store.public_available_bytes());
     let draft = store
         .reader()
         .and_then(|reader| reader.draft_start(&attempt_id));
@@ -520,7 +603,7 @@ pub(super) async fn complete(
         let mut ending = ending;
         let outcome = match draft {
             Ok(Some(start)) => super::drafting::outcome(&held, &identity, &mut ending, &start),
-            Ok(None) => outcome(&held, &identity, &mut ending),
+            Ok(None) => outcome_with(&held, &identity, &mut ending, min_free, avail),
             // Hand the ending to its transaction even if the start could not be read (M3L-302).
             // The draft blocker rechecks task kind there; a read error cannot authorize a freeze.
             Err(error) => WriterOutcome::DraftBlocked {

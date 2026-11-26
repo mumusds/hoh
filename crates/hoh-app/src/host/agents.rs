@@ -1518,7 +1518,16 @@ pub(super) async fn staff(
             continue;
         }
         let judgment = hoh_core::staffing::judge(&staffed, &snapshot.facts, &staffed.excluded);
-        let Some(write) = write_of(&staffed, judgment, snapshot, root).await else {
+        let Some(write) = write_of(
+            &staffed,
+            judgment,
+            snapshot,
+            root,
+            store.min_free_bytes(),
+            store.public_available_bytes(),
+        )
+        .await
+        else {
             continue;
         };
         // One binding's write: a run that stopped since the tick's look is Held, its binding skipped and the run
@@ -1547,6 +1556,8 @@ async fn write_of(
     judgment: Judgment,
     snapshot: &Snapshot,
     root: &Path,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
 ) -> Option<StaffWrite> {
     let c = &staffed.agent;
     let verdict =
@@ -1580,7 +1591,8 @@ async fn write_of(
             if blocked_for(reason) && staffed.missing == missing && staffed.pending.is_none() {
                 return None;
             }
-            let evidence = evidence(root, snapshot, &missing).await?;
+            let evidence =
+                evidence(root, snapshot, &missing, min_free_bytes, available_override).await?;
             Some(StaffWrite::Block {
                 reason,
                 missing,
@@ -1601,7 +1613,8 @@ async fn write_of(
             if !lines.iter().any(|l| agent_of(l) == c.as_str()) {
                 lines.insert(0, line.clone());
             }
-            let evidence = evidence(root, snapshot, &lines).await?;
+            let evidence =
+                evidence(root, snapshot, &lines, min_free_bytes, available_override).await?;
             Some(StaffWrite::Switch {
                 to,
                 model,
@@ -1621,7 +1634,13 @@ fn agent_of(line: &str) -> &str {
 
 /// The evidence of a judgment (decision 5): `{agent, line, probe}` of each candidate `lines` evaluated, in order, as
 /// canonical JSON kept as an object of the project at `root`; `None` when it could not be written.
-async fn evidence(root: &Path, snapshot: &Snapshot, lines: &[String]) -> Option<Evidence> {
+async fn evidence(
+    root: &Path,
+    snapshot: &Snapshot,
+    lines: &[String],
+    min_free_bytes: u64,
+    available_override: Option<u64>,
+) -> Option<Evidence> {
     let items: Vec<serde_json::Value> = lines
         .iter()
         .map(|line| {
@@ -1635,10 +1654,12 @@ async fn evidence(root: &Path, snapshot: &Snapshot, lines: &[String]) -> Option<
     let bytes = compat::canonical(&serde_json::Value::Array(items));
     let root = root.to_path_buf();
     let size = bytes.len() as u64;
-    let sha256 = super::begun::spawn_blocking(move || hoh_core::objects::put(&root, &bytes))
-        .await
-        .ok()?
-        .ok()?;
+    let sha256 = super::begun::spawn_blocking(move || {
+        hoh_core::objects::put_checked(&root, &bytes, min_free_bytes, available_override)
+    })
+    .await
+    .ok()?
+    .ok()?;
     Some(Evidence {
         sha256,
         bytes: size,

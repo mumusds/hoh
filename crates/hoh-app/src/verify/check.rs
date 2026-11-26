@@ -129,6 +129,24 @@ pub fn pre_check(
     state: &Path,
     request: &Request,
 ) -> Result<Ready, CheckError> {
+    pre_check_with(
+        reader,
+        checkout,
+        state,
+        request,
+        hoh_core::space::DEFAULT_MIN_FREE_BYTES,
+        None,
+    )
+}
+
+fn pre_check_with(
+    reader: &Reader,
+    checkout: &Path,
+    state: &Path,
+    request: &Request,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
+) -> Result<Ready, CheckError> {
     let io = CheckError::Io;
     let refused = |why: String| CheckError::Refused(vec![why]);
     let id = &request.candidate_id;
@@ -187,10 +205,16 @@ pub fn pre_check(
             .find(|f| f.path == crate::verify::freeze::RELEASE_POLICY);
         for kept in std::iter::once(&m.spec).chain(policy) {
             if !hoh_core::objects::present(project, &kept.sha256)
-                && hoh_core::objects::put_file(project, &checkout.join(&kept.path))
-                    .map(|(sha, _)| sha)
-                    .as_deref()
-                    != Ok(kept.sha256.as_str())
+                && hoh_core::objects::put_file_checked(
+                    project,
+                    &checkout.join(&kept.path),
+                    min_free_bytes,
+                    available_override,
+                )
+                .ok()
+                .map(|(sha, _)| sha)
+                .as_deref()
+                    != Some(kept.sha256.as_str())
             {
                 reasons.push(format!(
                     "the frozen object of {} is lost and the checkout does not give it back",
@@ -558,6 +582,7 @@ pub async fn run_with(
     let blocking = |e: tokio::task::JoinError| CheckError::Io(format!("the check stopped: {e}"));
     let io = CheckError::Io;
     let handle = store.evidence_handle();
+    let (min_free, avail) = (handle.min_free_bytes(), handle.public_available_bytes());
     let project = state
         .parent()
         .ok_or_else(|| io(format!("{} has no parent", state.display())))?
@@ -572,7 +597,7 @@ pub async fn run_with(
             project.clone(),
         );
         crate::host::begun::spawn_blocking(move || -> Result<_, CheckError> {
-            let ready = pre_check(&reader, &checkout, &state, &request)?;
+            let ready = pre_check_with(&reader, &checkout, &state, &request, min_free, avail)?;
             let row = reader
                 .candidate(&request.candidate_id)
                 .map_err(CheckError::Store)?
@@ -899,6 +924,7 @@ async fn finish(
             export.clone(),
             state.clone(),
         );
+        let (min_free, avail) = (handle.min_free_bytes(), handle.public_available_bytes());
         crate::host::begun::spawn_blocking(move || -> Result<Facts, CheckError> {
             let io = |e: String| CheckError::Io(e);
             // A post-check that cannot run cannot show the source unchanged: that is recorded, never lost (M2T10R-02).
@@ -984,7 +1010,9 @@ async fn finish(
             let bytes = serde_json::to_vec_pretty(&record).map_err(|e| io(e.to_string()))?;
             // The record's files kept as objects (decision 8).
             let keep = |p: &Path, kind: &str, name: &str| -> Result<ArtifactRow, CheckError> {
-                let (sha256, bytes) = hoh_core::objects::put_file(&project, p).map_err(io)?;
+                let (sha256, bytes) =
+                    hoh_core::objects::put_file_checked(&project, p, min_free, avail)
+                        .map_err(|e| io(e.to_string()))?;
                 Ok(ArtifactRow {
                     path: hoh_core::objects::relative_path(&sha256),
                     sha256,
@@ -1001,7 +1029,8 @@ async fn finish(
             for a in &record.artifacts {
                 objects.push(keep(&project.join(&a.path), "artifact", &a.name)?);
             }
-            let record_sha = hoh_core::objects::put(&project, &bytes).map_err(io)?;
+            let record_sha = hoh_core::objects::put_checked(&project, &bytes, min_free, avail)
+                .map_err(|e| io(e.to_string()))?;
             let record_object = ArtifactRow {
                 path: hoh_core::objects::relative_path(&record_sha),
                 sha256: record_sha,
@@ -1099,6 +1128,7 @@ pub async fn record_attempt_change(
 ) -> Result<Ran, CheckError> {
     let blocking = |e: tokio::task::JoinError| CheckError::Io(format!("the record stopped: {e}"));
     let handle = store.evidence_handle();
+    let (min_free, avail) = (handle.min_free_bytes(), handle.public_available_bytes());
     // What a pending record of this candidate left is recorded first, as a check's run does (M2T10R-05).
     reconcile(&handle, state, &change.candidate_id).await?;
     let reader = handle.reader().map_err(CheckError::Store)?;
@@ -1139,7 +1169,9 @@ pub async fn record_attempt_change(
             })
         };
         let keep = |p: &Path, kind: &str, name: &str| -> Result<ArtifactRow, CheckError> {
-            let (sha256, bytes) = hoh_core::objects::put_file(&project, p).map_err(io)?;
+            let (sha256, bytes) =
+                hoh_core::objects::put_file_checked(&project, p, min_free, avail)
+                    .map_err(|e| io(e.to_string()))?;
             Ok(ArtifactRow {
                 path: hoh_core::objects::relative_path(&sha256),
                 sha256,
@@ -1189,7 +1221,8 @@ pub async fn record_attempt_change(
             },
         };
         let bytes = serde_json::to_vec_pretty(&record).map_err(|e| io(e.to_string()))?;
-        let record_sha = hoh_core::objects::put(&project, &bytes).map_err(io)?;
+        let record_sha = hoh_core::objects::put_checked(&project, &bytes, min_free, avail)
+            .map_err(|e| io(e.to_string()))?;
         let facts = Facts {
             record_object: ArtifactRow {
                 path: hoh_core::objects::relative_path(&record_sha),
@@ -1721,11 +1754,13 @@ async fn reconcile_with(
                 .map_err(|e| CheckError::Io(format!("the reconciliation stopped: {e}")))?;
         }
         let reader = h.reader().map_err(CheckError::Store)?;
+        let (min_free, avail) = (h.min_free_bytes(), h.public_available_bytes());
         let settled = state.clone();
-        let found =
-            crate::host::begun::spawn_blocking(move || pending(&reader, &state, &candidate_id))
-                .await
-                .map_err(|e| CheckError::Io(format!("the reconciliation stopped: {e}")))??;
+        let found = crate::host::begun::spawn_blocking(move || {
+            pending(&reader, &state, &candidate_id, min_free, avail)
+        })
+        .await
+        .map_err(|e| CheckError::Io(format!("the reconciliation stopped: {e}")))??;
         let recorded = found.len();
         for (lock, recording) in found {
             let record_id = recording.record.record_id.clone();
@@ -1745,6 +1780,8 @@ fn pending(
     reader: &Reader,
     state: &Path,
     candidate_id: &str,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
 ) -> Result<Vec<(RecordLock, Recording)>, CheckError> {
     let project = state
         .parent()
@@ -1818,7 +1855,13 @@ fn pending(
                     r.record_id, r.candidate_id, r.check_id
                 )));
             }
-            let lost = restore(project, &record_dir, &mut facts)?;
+            let lost = restore(
+                project,
+                &record_dir,
+                &mut facts,
+                min_free_bytes,
+                available_override,
+            )?;
             if candidate.is_none() {
                 let row = reader
                     .candidate(candidate_id)
@@ -1870,6 +1913,8 @@ fn restore(
     project: &Path,
     record_dir: &Path,
     facts: &mut Facts,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
 ) -> Result<Vec<String>, CheckError> {
     let io = CheckError::Io;
     let sha = &facts.record_object.sha256;
@@ -1877,7 +1922,10 @@ fn restore(
         Ok(bytes) => bytes,
         Err(_) => {
             let bytes = serde_json::to_vec_pretty(&facts.record).map_err(|e| io(e.to_string()))?;
-            if &hoh_core::objects::put(project, &bytes).map_err(io)? != sha {
+            if &hoh_core::objects::put_checked(project, &bytes, min_free_bytes, available_override)
+                .map_err(|e| io(e.to_string()))?
+                != sha
+            {
                 // Trying again cannot give its bytes back: permanent (decision 11, M2T16R-62).
                 return Err(CheckError::Damaged(format!(
                     "{}: the record object {sha} is lost and the record does not give its bytes",
@@ -1921,8 +1969,13 @@ fn restore(
         let back = hoh_core::objects::present(project, &o.sha256)
             || source(o).is_some_and(|f| {
                 hoh_core::objects::hash_file(&f).is_ok_and(|(sha, _)| sha == o.sha256)
-                    && hoh_core::objects::put_file(project, &f)
-                        .is_ok_and(|(sha, _)| sha == o.sha256)
+                    && hoh_core::objects::put_file_checked(
+                        project,
+                        &f,
+                        min_free_bytes,
+                        available_override,
+                    )
+                    .is_ok_and(|(sha, _)| sha == o.sha256)
             });
         if back {
             kept.push(o.clone());

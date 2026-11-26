@@ -1087,6 +1087,16 @@ impl EvidenceHandle {
     pub async fn record_evidence(&self, recording: Recording) -> Result<(), PersistError> {
         self.writer.record_evidence(recording).await
     }
+
+    /// Configured minimum free bytes reserve (`observability.min_free_bytes`).
+    pub fn min_free_bytes(&self) -> u64 {
+        self.options.min_free_bytes
+    }
+
+    /// Optional test-only capacity override from fault hooks (always `None` in product).
+    pub fn public_available_bytes(&self) -> Option<u64> {
+        self.options.faults.public_available_bytes()
+    }
 }
 
 /// How many busy timeouts after its first `DB_BUSY` a write that records work already done is still made again
@@ -2539,6 +2549,16 @@ impl Store {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Configured minimum free bytes reserve (`observability.min_free_bytes`).
+    pub fn min_free_bytes(&self) -> u64 {
+        self.options.min_free_bytes
+    }
+
+    /// Optional test-only capacity override from fault hooks (always `None` in product).
+    pub fn public_available_bytes(&self) -> Option<u64> {
+        self.options.faults.public_available_bytes()
     }
 }
 

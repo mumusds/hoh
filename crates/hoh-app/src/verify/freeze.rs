@@ -86,16 +86,19 @@ pub async fn freeze(
     run_id: &str,
     inputs: &Inputs,
 ) -> Result<Frozen, FreezeError> {
-    let (checkout, state, inputs, run) = (
+    let (checkout, state, inputs, run, min_free, avail) = (
         checkout.to_owned(),
         state.to_owned(),
         inputs.clone(),
         run_id.to_owned(),
+        store.min_free_bytes(),
+        store.public_available_bytes(),
     );
-    let job =
-        crate::host::begun::spawn_blocking(move || prepare_job(&checkout, &state, &run, &inputs))
-            .await
-            .map_err(|e| FreezeError::Io(format!("the freeze stopped: {e}")))??;
+    let job = crate::host::begun::spawn_blocking(move || {
+        prepare_job_with(&checkout, &state, &run, &inputs, min_free, avail)
+    })
+    .await
+    .map_err(|e| FreezeError::Io(format!("the freeze stopped: {e}")))??;
     store
         .freeze_candidate(job)
         .await
@@ -111,7 +114,26 @@ pub fn prepare_job(
     run_id: &str,
     inputs: &Inputs,
 ) -> Result<Freeze, FreezeError> {
-    let prepared = prepare(checkout, state, inputs)?;
+    prepare_job_with(
+        checkout,
+        state,
+        run_id,
+        inputs,
+        hoh_core::space::DEFAULT_MIN_FREE_BYTES,
+        None,
+    )
+}
+
+/// Like [`prepare_job`], preflighting object writes with the loaded `observability.min_free_bytes`.
+pub(crate) fn prepare_job_with(
+    checkout: &Path,
+    state: &Path,
+    run_id: &str,
+    inputs: &Inputs,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
+) -> Result<Freeze, FreezeError> {
+    let prepared = prepare(checkout, state, inputs, min_free_bytes, available_override)?;
     Ok(Freeze {
         run_id: run_id.to_owned(),
         sealed: prepared.sealed,
@@ -210,7 +232,13 @@ pub(crate) fn state_guard(
     Ok(reasons)
 }
 
-fn prepare(checkout: &Path, state: &Path, inputs: &Inputs) -> Result<Prepared, FreezeError> {
+fn prepare(
+    checkout: &Path,
+    state: &Path,
+    inputs: &Inputs,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
+) -> Result<Prepared, FreezeError> {
     let io = |e: String| FreezeError::Io(e);
     hoh_core::state_dir::ensure(state).map_err(|e| io(format!("{}: {e}", state.display())))?;
     let git = |args: &[&str]| git(checkout, args).map_err(io);
@@ -403,8 +431,13 @@ fn prepare(checkout: &Path, state: &Path, inputs: &Inputs) -> Result<Prepared, F
         &sealed.manifest.environment.sha256,
         &sealed.manifest.test_plan.sha256,
     ]) {
-        let (sha256, bytes) =
-            hoh_core::objects::put_file(project, &checkout.join(rel)).map_err(io)?;
+        let (sha256, bytes) = hoh_core::objects::put_file_checked(
+            project,
+            &checkout.join(rel),
+            min_free_bytes,
+            available_override,
+        )
+        .map_err(|e| io(e.to_string()))?;
         if &sha256 != expected {
             return Err(FreezeError::Refused(vec![format!(
                 "the {what} {rel} changed during the freeze"
@@ -427,8 +460,13 @@ fn prepare(checkout: &Path, state: &Path, inputs: &Inputs) -> Result<Prepared, F
         .iter()
         .find(|f| f.path == RELEASE_POLICY)
     {
-        let (sha256, bytes) =
-            hoh_core::objects::put_file(project, &checkout.join(RELEASE_POLICY)).map_err(io)?;
+        let (sha256, bytes) = hoh_core::objects::put_file_checked(
+            project,
+            &checkout.join(RELEASE_POLICY),
+            min_free_bytes,
+            available_override,
+        )
+        .map_err(|e| io(e.to_string()))?;
         if sha256 != policy.sha256 {
             return Err(FreezeError::Refused(vec![format!(
                 "the release policy {RELEASE_POLICY} changed during the freeze"
@@ -445,7 +483,9 @@ fn prepare(checkout: &Path, state: &Path, inputs: &Inputs) -> Result<Prepared, F
     }
     let bytes = serde_json::to_vec_pretty(&sealed.to_value())
         .map_err(|e| io(format!("the candidate export: {e}")))?;
-    let sha256 = hoh_core::objects::put(project, &bytes).map_err(io)?;
+    let sha256 =
+        hoh_core::objects::put_checked(project, &bytes, min_free_bytes, available_override)
+            .map_err(|e| io(e.to_string()))?;
     let export = ArtifactRow {
         path: hoh_core::objects::relative_path(&sha256),
         sha256,
