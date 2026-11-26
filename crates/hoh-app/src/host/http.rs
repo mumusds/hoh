@@ -43,6 +43,8 @@ pub(super) struct Shared {
     pub(super) subscribers: std::sync::atomic::AtomicUsize,
     /// Every event stream opened so far (M2T06R-57: a brief subscription shows here, not in the gauge).
     pub(super) opened: std::sync::atomic::AtomicUsize,
+    /// Total `POST /v1/commands` requests received by this host (used by recovery single-POST assertions).
+    pub(super) commands_posted: std::sync::atomic::AtomicUsize,
     /// The host's own cgroup if it is delegated: attempts are then tracked by cgroups of their own
     /// (docs/adr/ADR-021.md decision 8d v5 to v7).
     pub(super) cgroups: Option<super::cgroup::Delegated>,
@@ -772,6 +774,9 @@ async fn submit_command(
     axum::Extension(peer): axum::Extension<ConnectionPeer>,
     body: Result<axum::body::Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Response {
+    shared
+        .commands_posted
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let Ok(body) = body else {
         return error(
             StatusCode::BAD_REQUEST,

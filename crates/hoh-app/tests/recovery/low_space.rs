@@ -461,6 +461,8 @@ async fn test_064_04_cli_no_retry_exit_69() -> R {
     std::fs::create_dir_all(&home)?;
 
     for mode in ["text", "json", "stream-json"] {
+        let posts_before = host.commands_posted();
+        let started = std::time::Instant::now();
         let out = tokio::task::spawn_blocking({
             let project = project.clone();
             let home = home.clone();
@@ -477,6 +479,16 @@ async fn test_064_04_cli_no_retry_exit_69() -> R {
             }
         })
         .await??;
+        let elapsed = started.elapsed();
+        let posts_delta = host.commands_posted() - posts_before;
+        assert_eq!(
+            posts_delta, 1,
+            "mode={mode}: CLI must issue exactly one POST /v1/commands without auto-retry, got {posts_delta}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "mode={mode}: CLI took {elapsed:?}; expected immediate exit without retry backoff"
+        );
         assert_eq!(
             out.status.code(),
             Some(69),
