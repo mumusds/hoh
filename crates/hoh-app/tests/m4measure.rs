@@ -1,0 +1,946 @@
+//! TEST-064-01's in-check negative subcases of the M4 measurement (docs/cr/CR-028-m4-detailed-spec.md §5.1
+//! 测量负例的检查内证据, M4A-1502; M4-T03 CTO decision Q1 = inventory §2.2). Each drives the one measurement
+//! implementation, `scripts/product/m4measure` (wrapper, guardian, admission/merge, cleanup), as a subprocess:
+//!
+//! - `test_064_01_busy`: an independent wrapper, inherited lock descriptors closed and HOH_M4_LOCKS removed, contends
+//!   for the two locks; its workload is a start marker. Gate mode (a verified exclusive parent context on the machine
+//!   locks) contends for the parent check's real locks with the production 30 s budget; component mode (CI, pre-pr, a
+//!   developer's cargo: no context) contends for a fixture pair this test holds, with a 3 s fixture budget. A context
+//!   that is present but does not verify FAILS: never a fallback. No test here takes the machine locks itself.
+//! - `test_064_01_noise`: synthetic windows of the three noise classes, an existing FAIL and a product overrun go
+//!   through the same admission/merge component (`m4measure admit`); labelled synthetic.
+//! - `test_064_01_cleanup`: a dummy runner under the same wrapper/guardian lifecycle code on a fixture lock pair (its
+//!   own inodes, never the machine locks) is cancelled, then SIGKILLed with its group; a competing wrapper cannot start
+//!   until the guardian proved the registered tree empty and released both locks.
+//!
+//! With HOH_EVIDENCE_DIR set each writes its raw outputs under `$HOH_EVIDENCE_DIR/m4/<subcase>/` and a subrecord with
+//! relative paths and sha256 (`m4measure subrecord`); the check's EXIT collector merges them. The children's expected
+//! SKIPPED/78 results are values inside those records, never test-result rows of the parent check.
+
+#![forbid(clippy::disallowed_methods)]
+#![forbid(unsafe_code)]
+
+use serde_json::{Value, json};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn repository() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn package() -> PathBuf {
+    repository().join("scripts/product/m4measure")
+}
+
+/// `python3 scripts/product/m4measure <args>`, started through a python that closes every inherited descriptor above 2
+/// and then execs it (the same process, so a signal to the child reaches the wrapper itself): no lock descriptor of an
+/// ancestor reaches it, and it has no inherited measurement context.
+fn m4(args: &[&str]) -> Command {
+    let mut c = Command::new("python3");
+    c.args([
+        "-c",
+        "import os, sys; os.closerange(3, os.sysconf('SC_OPEN_MAX')); os.execvp(sys.argv[1], sys.argv[1:])",
+        "python3",
+    ])
+    .arg(package())
+    .args(args)
+    .env("PYTHONDONTWRITEBYTECODE", "1")
+    .env_remove("HOH_M4_LOCKS")
+    .env_remove("HOH_M4_GUARDIAN")
+    .env_remove("HOH_M4_EXEC_ID")
+    .env_remove("HOH_M4_OUT");
+    c
+}
+
+/// Where a subcase keeps its raw files: `$HOH_EVIDENCE_DIR/m4/<name>/`, else a temporary directory.
+struct Place {
+    dir: PathBuf,
+    evidence: Option<PathBuf>,
+    _temp: Option<tempfile::TempDir>,
+}
+
+fn place(name: &str) -> R<Place> {
+    if let Some(ev) = std::env::var_os("HOH_EVIDENCE_DIR") {
+        let ev = PathBuf::from(ev);
+        let dir = ev.join("m4").join(name);
+        std::fs::create_dir_all(&dir)?;
+        return Ok(Place {
+            dir,
+            evidence: Some(ev),
+            _temp: None,
+        });
+    }
+    let temp = tempfile::Builder::new()
+        .prefix(&format!("m4t03-{name}-"))
+        .tempdir()?;
+    Ok(Place {
+        dir: temp.path().to_path_buf(),
+        evidence: None,
+        _temp: Some(temp),
+    })
+}
+
+impl Place {
+    /// Keep a child's stdout/stderr as raw files; return their paths.
+    fn keep(&self, stem: &str, out: &Output) -> R<Vec<PathBuf>> {
+        let o = self.dir.join(format!("{stem}.stdout"));
+        let e = self.dir.join(format!("{stem}.stderr"));
+        std::fs::write(&o, &out.stdout)?;
+        std::fs::write(&e, &out.stderr)?;
+        Ok(vec![o, e])
+    }
+
+    /// Write the subrecord (input, assertions, sub-results, raw files by relative path and sha256) when in a check.
+    fn record(&self, name: &str, record: &Value, raw: &[PathBuf]) -> R {
+        let Some(ev) = &self.evidence else {
+            return Ok(());
+        };
+        let input = self.dir.join("record-input.json");
+        std::fs::write(&input, serde_json::to_vec_pretty(record)?)?;
+        let mut c = m4(&["subrecord", "--name", name, "--record"]);
+        c.arg(&input).env("HOH_EVIDENCE_DIR", ev);
+        for f in raw {
+            c.arg("--raw").arg(f);
+        }
+        let out = c.output()?;
+        assert!(
+            out.status.success(),
+            "subrecord: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+}
+
+fn read_json(path: &Path) -> R<Value> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+/// The test's own exclusive hold of a fixture lock pair, by a python holding both until its stdin closes.
+struct FixtureHold(std::process::Child);
+
+impl FixtureHold {
+    fn take(dir: &Path) -> R<FixtureHold> {
+        let code = "import sys; sys.path.insert(0, sys.argv[1]); import locks, pathlib\n\
+                    ls = locks.LockSet.fixture(pathlib.Path(sys.argv[2])); locks.fixture_init(ls)\n\
+                    h = locks.acquire_exclusive(ls, cap=5.0); print('held', flush=True); sys.stdin.read()";
+        let mut child = Command::new("python3")
+            .args(["-c", code])
+            .arg(package())
+            .arg(dir)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().ok_or("stdout")?),
+            &mut line,
+        )?;
+        if line.trim() != "held" {
+            let _ = child.kill();
+            return Err(format!("fixture locks not held: {line:?}").into());
+        }
+        Ok(FixtureHold(child))
+    }
+}
+
+impl Drop for FixtureHold {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+/// The inherited measurement context, verified by the kernel (`m4measure verify-inherited` in this process's
+/// environment): None without HOH_M4_LOCKS; a context that is present but does not verify is an error (fail closed).
+fn inherited() -> R<Option<Value>> {
+    if std::env::var_os("HOH_M4_LOCKS").is_none() {
+        return Ok(None);
+    }
+    let out = Command::new("python3")
+        .arg(package())
+        .arg("verify-inherited")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "HOH_M4_LOCKS is set but does not verify (fail closed): {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(Some(serde_json::from_slice(&out.stdout)?))
+}
+
+#[test]
+fn test_064_01_busy() -> R {
+    let context = inherited()?;
+    let gate = context.as_ref().is_some_and(|c| c["gate"] == true);
+    let place = place("busy")?;
+    let marker = place.dir.join("load-started");
+    let out_dir = place.dir.join("wrapper");
+    let fixture = place.dir.join("locks");
+    let _hold = if gate {
+        None
+    } else {
+        Some(FixtureHold::take(&fixture)?)
+    };
+    let mut args: Vec<String> = vec![
+        "exclusive".into(),
+        "--out".into(),
+        out_dir.display().to_string(),
+    ];
+    let cap = if gate {
+        30.0
+    } else {
+        args.extend([
+            "--fixture-locks".into(),
+            fixture.display().to_string(),
+            "--wait-cap".into(),
+            "3".into(),
+        ]);
+        3.0
+    };
+    args.extend(["--".into(), "touch".into(), marker.display().to_string()]);
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    let t0 = Instant::now();
+    let out = m4(&argv).output()?;
+    let elapsed = t0.elapsed();
+    let mut raw = place.keep("wrapper", &out)?;
+    let record = read_json(&out_dir.join("wrapper.json"))?;
+    raw.push(out_dir.join("wrapper.json"));
+    raw.push(out_dir.join("busy.json"));
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let checks = json!({
+        "exit_78": out.status.code() == Some(78),
+        "reason_busy": record["reason"] == "MEASUREMENT_BUSY" && stderr.contains("MEASUREMENT_BUSY"),
+        "load_started_0": record["load_started"] == 0 && !marker.exists(),
+        "waited_within_cap": record["waited_s"].as_f64().is_some_and(|w| w <= cap + 0.5),
+        "elapsed_within_cap": elapsed <= Duration::from_secs_f64(cap + 10.0),
+        "gate_flag": record["gate"] == gate,
+        "inherited_context_still_verifies": !gate || inherited()?.is_some(),
+    });
+    place.record(
+        "busy",
+        &json!({
+            "mode": if gate { "gate" } else { "component" }, "gate": gate, "label": if gate { "gate" } else { "component" },
+            "argv": args, "context": context, "wait_cap_s": cap, "elapsed_s": elapsed.as_secs_f64(),
+            "child": {"exit": out.status.code(), "result": record["result"], "reason": record["reason"],
+                      "admission": record["admission"], "waited_s": record["waited_s"],
+                      "fds_at_start": record["fds_at_start"]},
+            "assertions": checks,
+        }),
+        &raw,
+    )?;
+    for (name, ok) in checks.as_object().ok_or("checks")? {
+        assert_eq!(ok, &json!(true), "{name}: {record}\n{stderr}");
+    }
+    Ok(())
+}
+
+/// One synthetic noise case through `m4measure admit`: its verdict, merged rows and exit.
+fn admit(
+    place: &Place,
+    case: &str,
+    windows: &[Value],
+    tree: &Value,
+    rows: &[Value],
+) -> R<(Value, Vec<Value>, i32, Vec<PathBuf>)> {
+    let dir = place.dir.join(case);
+    std::fs::create_dir_all(&dir)?;
+    let w = dir.join("windows.jsonl");
+    std::fs::write(
+        &w,
+        windows.iter().map(|v| format!("{v}\n")).collect::<String>(),
+    )?;
+    let t = dir.join("tree.json");
+    std::fs::write(&t, tree.to_string())?;
+    let r = dir.join("rows.in.jsonl");
+    std::fs::write(
+        &r,
+        rows.iter().map(|v| format!("{v}\n")).collect::<String>(),
+    )?;
+    let o = dir.join("out");
+    let out = m4(&["admit", "--windows"])
+        .arg(&w)
+        .args(["--start", "0.5", "--end", "3.5", "--tree"])
+        .arg(&t)
+        .arg("--rows")
+        .arg(&r)
+        .args(["--affected", "TEST-064-01,TEST-064-02", "--out"])
+        .arg(&o)
+        .output()?;
+    let mut raw = place.keep(&format!("{case}/admit"), &out)?;
+    let verdict = read_json(&o.join("verdict.json"))?;
+    let merged = std::fs::read_to_string(o.join("rows.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<Value>, _>>()?;
+    raw.extend([w, t, r, o.join("verdict.json"), o.join("rows.jsonl")]);
+    Ok((verdict, merged, out.status.code().unwrap_or(-1), raw))
+}
+
+/// A synthetic noise case: name, windows, rows, the expected verdict status, noise class and exit.
+type NoiseCase<'a> = (
+    &'a str,
+    Vec<Value>,
+    Vec<Value>,
+    &'a str,
+    Option<&'a str>,
+    i32,
+);
+
+#[test]
+fn test_064_01_noise() -> R {
+    let place = place("noise")?;
+    let tree =
+        json!({"tree_cgroups": ["/user.slice/hoh-m4-manager-x.scope"], "declared_cgroups": []});
+    let ours = json!({"pid": 10, "tid": 10, "start": "5", "comm": "hoh", "cgroup": "/user.slice/hoh-m4-manager-x.scope/h",
+                      "kthread": false, "runner_descendant": false});
+    let stranger = json!({"pid": 99, "tid": 99, "start": "7", "comm": "rustc", "cgroup": "/user.slice/other.scope",
+                          "kthread": false, "runner_descendant": false});
+    let w = |mono: f64, tasks: Vec<Value>, cover: bool| json!({"mono": mono, "wall": mono, "lock_coverage": cover, "tasks": tasks});
+    let pass = |id: &str| json!({"schema_version": "1.0", "test_id": id, "name": format!("synthetic::{id}"), "status": "PASS"});
+    let fail = |id: &str| json!({"schema_version": "1.0", "test_id": id, "name": format!("synthetic::{id}"), "status": "FAIL"});
+    let quiet = vec![
+        w(1.0, vec![ours.clone()], true),
+        w(2.0, vec![], true),
+        w(3.0, vec![], true),
+    ];
+    let cases: Vec<NoiseCase> = vec![
+        (
+            "unregistered_workload",
+            vec![
+                w(1.0, vec![stranger], true),
+                w(2.0, vec![], true),
+                w(3.0, vec![], true),
+            ],
+            vec![pass("TEST-064-01")],
+            "NOISE",
+            Some("unregistered_workload"),
+            78,
+        ),
+        (
+            "observation_gap",
+            vec![w(1.0, vec![], true), w(3.2, vec![], true)],
+            vec![pass("TEST-064-01")],
+            "NOISE",
+            Some("observation_gap"),
+            78,
+        ),
+        (
+            "lock_coverage_unverifiable",
+            vec![
+                w(1.0, vec![], true),
+                w(2.0, vec![], false),
+                w(3.0, vec![], true),
+            ],
+            vec![pass("TEST-064-01")],
+            "NOISE",
+            Some("lock_coverage_unverifiable"),
+            78,
+        ),
+        (
+            "existing_fail_kept",
+            vec![w(1.0, vec![], true), w(3.2, vec![], true)],
+            vec![pass("TEST-064-01"), fail("TEST-064-02")],
+            "NOISE",
+            Some("observation_gap"),
+            1,
+        ),
+        (
+            "product_overrun_stays_fail",
+            quiet,
+            vec![fail("TEST-064-02")],
+            "OK",
+            None,
+            1,
+        ),
+    ];
+    let mut results = serde_json::Map::new();
+    let mut raw = Vec::new();
+    let mut failures = Vec::new();
+    for (case, windows, rows, status, class, code) in cases {
+        let (verdict, merged, exit, files) = admit(&place, case, &windows, &tree, &rows)?;
+        raw.extend(files);
+        let by = |id: &str| {
+            merged
+                .iter()
+                .find(|r| r["test_id"] == id)
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let mut ok = verdict["status"] == status && exit == code;
+        if let Some(class) = class {
+            ok &= verdict["classes"] == json!([class]);
+            let row = by("TEST-064-01");
+            ok &= row["status"] == "SKIPPED"
+                && serde_json::from_str::<Value>(row["detail"].as_str().unwrap_or("{}"))?["reason"]
+                    == "MEASUREMENT_NOISE";
+        }
+        if rows.iter().any(|r| r["status"] == "FAIL") {
+            ok &= by("TEST-064-02")["status"] == "FAIL";
+        }
+        if !ok {
+            failures.push(case);
+        }
+        results.insert(case.into(), json!({"input": {"windows": windows, "rows": rows}, "verdict": verdict,
+            "merged": merged, "exit": exit, "expected": {"status": status, "class": class, "exit": code}, "ok": ok}));
+    }
+    place.record(
+        "noise",
+        &json!({"label": "synthetic", "component": "scripts/product/m4measure/admission.py (evaluate, merge)",
+                "release_statistics": false, "cases": results, "failures": failures}),
+        &raw,
+    )?;
+    assert!(failures.is_empty(), "{failures:?}: {results:?}");
+    Ok(())
+}
+
+/// What a failed dummy run must not leave behind: the barrier is opened (so its guardian can finish its cleanup) and
+/// the wrapper's group and the registered workload's group get SIGKILL. Only the groups this test started.
+struct Leftovers {
+    wrapper: u32,
+    barrier: PathBuf,
+    manifest: PathBuf,
+}
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.barrier, b"");
+        let workload = read_json(&self.manifest).ok().and_then(|m| {
+            m["manifest"]["processes"]
+                .as_array()
+                .and_then(|ps| ps.iter().find(|p| p["role"] == "workload"))
+                .and_then(|p| p["pid"].as_i64())
+        });
+        for leader in [Some(i64::from(self.wrapper)), workload]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(pid) = i32::try_from(leader)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+}
+
+/// One dummy-runner lifecycle under the fixture locks, ended by `end` once its tree is up.
+fn dummy_run(place: &Place, variant: &str, end: &dyn Fn(&std::process::Child) -> R) -> R<Value> {
+    let dir = place.dir.join(variant);
+    std::fs::create_dir_all(&dir)?;
+    let locks = dir.join("locks");
+    std::fs::create_dir_all(&locks)?;
+    let init = Command::new("python3")
+        .args(["-c", "import sys; sys.path.insert(0, sys.argv[1]); import locks, pathlib; locks.fixture_init(locks.LockSet.fixture(pathlib.Path(sys.argv[2])))"])
+        .arg(package())
+        .arg(&locks)
+        .status()?;
+    assert!(init.success());
+    let barrier = dir.join("barrier");
+    let ready = dir.join("ready");
+    let tree = dir.join("tree.json");
+    let pkg = package();
+    // The dummy runner: an outer scope with a setsid descendant, every process in it registered by pid and start time.
+    let script = format!(
+        "set -e; py() {{ python3 {pkg} \"$@\"; }}\n\
+         py outer-scope --name hoh-m4-manager-$HOH_M4_EXEC_ID --ready {tree} -- bash -c 'setsid sleep 600 & exec sleep 600' &\n\
+         while [ ! -s {tree} ]; do sleep 0.05; done\n\
+         cg=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[\"cgroup\"])' {tree})\n\
+         while [ $(wc -l < /sys/fs/cgroup$cg/cgroup.procs) -lt 2 ]; do sleep 0.05; done\n\
+         for p in $(cat /sys/fs/cgroup$cg/cgroup.procs); do\n\
+           s=$(python3 -c 'import sys; print(open(f\"/proc/{{sys.argv[1]}}/stat\").read().rsplit(\")\",1)[1].split()[19])' $p)\n\
+           py register \"{{\\\"kind\\\":\\\"process\\\",\\\"pid\\\":$p,\\\"start\\\":\\\"$s\\\",\\\"role\\\":\\\"descendant\\\"}}\" >/dev/null\n\
+         done\n\
+         touch {ready}; wait\n",
+        pkg = pkg.display(),
+        tree = tree.display(),
+        ready = ready.display()
+    );
+    let out_dir = dir.join("wrapper");
+    let mut wrapper = m4(&["exclusive", "--fixture-locks"]);
+    wrapper
+        .arg(&locks)
+        .args(["--wait-cap", "3", "--cleanup-s", "120", "--barrier"])
+        .arg(&barrier)
+        .arg("--out")
+        .arg(&out_dir)
+        .args(["--", "bash", "-c", &script])
+        .stdout(std::fs::File::create(dir.join("wrapper.stdout"))?)
+        .stderr(std::fs::File::create(dir.join("wrapper.stderr"))?)
+        .process_group(0);
+    let mut child = wrapper.spawn()?;
+    let _guard = Leftovers {
+        wrapper: child.id(),
+        barrier: barrier.clone(),
+        manifest: out_dir.join("guardian/manifest.json"),
+    };
+    let limit = Instant::now() + Duration::from_secs(60);
+    while !ready.exists() {
+        if Instant::now() > limit || child.try_wait()?.is_some() {
+            let _ = child.kill();
+            return Err(format!(
+                "{variant}: the dummy runner never got ready: {}",
+                std::fs::read_to_string(dir.join("wrapper.stderr")).unwrap_or_default()
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let manifest = read_json(&out_dir.join("guardian/manifest.json"))?;
+    let scope_cgroup = read_json(&tree)?["cgroup"]
+        .as_str()
+        .ok_or("cgroup")?
+        .to_owned();
+    let tree_dir = PathBuf::from(format!("/sys/fs/cgroup{scope_cgroup}"));
+    end(&child)?;
+    let ended_at = Instant::now();
+    // Cleanup is held at the barrier: the tree is still there and a competing load cannot start.
+    let blocked_marker = dir.join("competitor-blocked-started");
+    let blocked = m4(&["exclusive", "--fixture-locks"])
+        .arg(&locks)
+        .args(["--wait-cap", "2", "--out"])
+        .arg(dir.join("competitor-blocked"))
+        .args(["--", "touch"])
+        .arg(&blocked_marker)
+        .output()?;
+    let tree_alive_at_barrier = tree_dir.exists();
+    std::fs::write(&barrier, b"")?;
+    let released_by_barrier = Instant::now();
+    // The wrapper ends only with its guardian's cleanup reply, which the barrier held back until now.
+    let _ = child.wait();
+    let after_marker = dir.join("competitor-after-started");
+    let after = m4(&["exclusive", "--fixture-locks"])
+        .arg(&locks)
+        .args(["--wait-cap", "30", "--out"])
+        .arg(dir.join("competitor-after"))
+        .args(["--", "touch"])
+        .arg(&after_marker)
+        .output()?;
+    let cleanup = read_json(&out_dir.join("guardian/cleanup.json"))?;
+    let released = read_json(&out_dir.join("guardian/released.json"))?;
+    let competitor = read_json(&dir.join("competitor-after/wrapper.json"))?;
+    let acquired = competitor["admission"][1]["acquired_mono"]
+        .as_f64()
+        .unwrap_or(f64::NAN);
+    let workload_start = competitor["workload"]["start"].clone();
+    let proc_ended = cleanup["steps"]["processes"]
+        .as_array()
+        .is_some_and(|ps| ps.len() >= 3 && ps.iter().all(|p| p["result"] == "ended"));
+    let checks = json!({
+        "competitor_blocked_78": blocked.status.code() == Some(78) && !blocked_marker.exists(),
+        "tree_alive_until_barrier": tree_alive_at_barrier,
+        "cleanup_proved": cleanup["ok"] == true && proc_ended,
+        "scope_gone": !tree_dir.exists()
+            && cleanup["steps"]["scopes"][0]["result"].as_str().is_some_and(|r| r == "removed" || r == "empty"),
+        "release_after_proof": cleanup["finished"]["mono"].as_f64() <= released["released"]["mono"].as_f64(),
+        "competitor_after_release": after.status.code() == Some(0) && after_marker.exists()
+            && released["released"]["mono"].as_f64().is_some_and(|r| r <= acquired),
+        "proof_within_30s_of_barrier": cleanup["proof_s"].as_f64().is_some_and(|p| p <= 30.0 + released_by_barrier.duration_since(ended_at).as_secs_f64()),
+    });
+    let mut raw = vec![
+        out_dir.join("wrapper.json"),
+        out_dir.join("guardian/cleanup.json"),
+        out_dir.join("guardian/released.json"),
+        out_dir.join("guardian/manifest.json"),
+        out_dir.join("guardian/guardian.jsonl"),
+        dir.join("competitor-blocked/wrapper.json"),
+        dir.join("competitor-after/wrapper.json"),
+        dir.join("wrapper.stdout"),
+        dir.join("wrapper.stderr"),
+    ];
+    raw.extend(place.keep(&format!("{variant}/competitor-blocked"), &blocked)?);
+    raw.extend(place.keep(&format!("{variant}/competitor-after"), &after)?);
+    Ok(
+        json!({"variant": variant, "manifest": manifest["manifest"], "cleanup_trigger": cleanup["trigger"],
+              "cleanup_steps": cleanup["steps"], "released": released, "competitor_acquired_mono": acquired,
+              "competitor_workload": workload_start, "assertions": checks,
+              "raw": raw.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()}),
+    )
+}
+
+#[test]
+fn test_064_01_cleanup() -> R {
+    let context = inherited()?;
+    let place = place("cleanup")?;
+    let cancel = dummy_run(&place, "cancel", &|child| {
+        // A cancel reaches the wrapper (the runner) as SIGTERM, as run_check's timeout sends it.
+        let pid = rustix::process::Pid::from_raw(i32::try_from(child.id())?).ok_or("pid")?;
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
+        Ok(())
+    })?;
+    let killed = dummy_run(&place, "sigkill", &|child| {
+        // SIGKILL to the dummy runner (the wrapper's group) and the workload's whole process group at once; the parent
+        // check is in neither.
+        let manifest = read_json(&place.dir.join("sigkill/wrapper/guardian/manifest.json"))?;
+        let workload = manifest["manifest"]["processes"]
+            .as_array()
+            .and_then(|ps| ps.iter().find(|p| p["role"] == "workload"))
+            .and_then(|p| p["pid"].as_i64())
+            .ok_or("no registered workload")?;
+        for leader in [i64::from(child.id()), workload] {
+            let pid = rustix::process::Pid::from_raw(i32::try_from(leader)?).ok_or("pid")?;
+            rustix::process::kill_process_group(pid, rustix::process::Signal::KILL)?;
+        }
+        Ok(())
+    })?;
+    let parent_locks_kept = context.is_none() || inherited()?.is_some();
+    let mut raw = Vec::new();
+    for run in [&cancel, &killed] {
+        for p in run["raw"].as_array().ok_or("raw")? {
+            raw.push(PathBuf::from(p.as_str().ok_or("path")?));
+        }
+    }
+    let ok = |run: &Value| {
+        run["assertions"]
+            .as_object()
+            .is_some_and(|m| m.values().all(|v| v == true))
+    };
+    place.record(
+        "cleanup",
+        &json!({"label": "component", "gate": false, "fixture_locks": true, "context": context,
+                "parent_locks_kept": parent_locks_kept, "cancel": cancel, "sigkill": killed}),
+        &raw,
+    )?;
+    assert!(ok(&cancel), "cancel: {cancel}");
+    assert!(ok(&killed), "sigkill: {killed}");
+    assert!(parent_locks_kept);
+    Ok(())
+}
+
+mod installed;
+
+/// `m4measure register <item>` with this process's measurement context (HOH_M4_GUARDIAN).
+fn register(item: &Value) -> R<Value> {
+    let out = Command::new("python3")
+        .arg(package())
+        .arg("register")
+        .arg(item.to_string())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()?;
+    if !out.status.success() {
+        return Err(format!("register {item}: {}", String::from_utf8_lossy(&out.stderr)).into());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+fn start_of(pid: u32) -> R<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    Ok(stat
+        .rsplit_once(')')
+        .ok_or("stat")?
+        .1
+        .split_whitespace()
+        .nth(19)
+        .ok_or("starttime")?
+        .to_owned())
+}
+
+fn cgroup_of(pid: u32) -> R<String> {
+    Ok(std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .ok_or("no cgroup v2 line")?
+        .to_owned())
+}
+
+/// The identity of a live process and its cgroup: pid, start time, pgid, cgroup and the inode of each cgroup directory
+/// from the root down, with the limits each one sets (per-sample attribution, CR-028 section 5.1 item 5).
+fn identity(pid: u32) -> R<Value> {
+    use std::os::unix::fs::MetadataExt as _;
+    let cgroup = cgroup_of(pid)?;
+    let mut chain = Vec::new();
+    let mut dir = PathBuf::from("/sys/fs/cgroup");
+    for part in cgroup.split('/').filter(|p| !p.is_empty()) {
+        dir.push(part);
+        let read = |f: &str| {
+            std::fs::read_to_string(dir.join(f))
+                .map(|t| t.trim().to_owned())
+                .ok()
+        };
+        chain.push(json!({"dir": part, "ino": std::fs::metadata(&dir)?.ino(), "memory.max": read("memory.max"),
+                          "memory.swap.max": read("memory.swap.max"), "cpu.max": read("cpu.max")}));
+    }
+    let pgid = rustix::process::getpgid(rustix::process::Pid::from_raw(i32::try_from(pid)?))
+        .map(|p| p.as_raw_nonzero().get())
+        .ok();
+    Ok(
+        json!({"pid": pid, "start": start_of(pid)?, "pgid": pgid, "cgroup": cgroup, "chain": chain,
+              "boot_id": std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim()}),
+    )
+}
+
+/// The fake claude of the lifecycle experiment (2.1.318 by its recorded probe answers): a turn of the developer Task T1
+/// leaves a setsid descendant (its own session, so no process group reaches it) and then never ends; any other turn
+/// (the Commander's) replays the recorded `success` turn.
+fn hanging_claude(bin: &Path) -> R {
+    let protocol = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/protocol");
+    std::fs::create_dir_all(bin.join("claude.d"))?;
+    installed::script(
+        &bin.join("claude"),
+        &format!(
+            "#!/bin/bash\nf='{protocol}/claude/2.1.318'; d='{bin}/claude.d'\n\
+             case \"$1\" in --version) echo '2.1.318 (Claude Code)'; exit 0;; --help) cat \"$f/help.txt\"; exit 0;; esac\n\
+             cat > \"$d/stdin.$$\"\n\
+             case \"$HOH_ATTEMPT_ID\" in\n\
+              *T1/attempt*)\n\
+               setsid sleep 3600 < /dev/null > /dev/null 2>&1 &\n\
+               echo $! > \"$d/descendant.part\"; echo $$ > \"$d/agent.pid\"; mv \"$d/descendant.part\" \"$d/descendant.pid\"\n\
+               head -n 1 \"$f/success/stdout.jsonl\"\n\
+               while [ ! -e \"$d/never\" ]; do sleep 0.1; done;;\n\
+             esac\n\
+             cat \"$f/success/stdout.jsonl\"\n",
+            bin = bin.display()
+        ),
+    )
+}
+
+/// M4-T03 lifecycle delivery experiment (CR-028 section 5.1 检查进程生命周期; M4A-1502: delivery evidence, not
+/// TEST-064-01 gate evidence; no TEST id). Run only under the measurement wrapper by
+/// scripts/dev/m4_lifecycle_experiment.py, which then ends it normally, by failure, by its phase limit, by a cancel or
+/// by SIGKILL. It starts the private manager in the outer scope hoh-m4-manager-<execution> (RuntimeMaxSec=3600, root
+/// on the project disk), the product host on the service path (installed hoh, hoh-host@ unit) or the scope path (this
+/// build's hoh, not the installed one: client::delegated_scope), and a Commander Attempt whose fake agent leaves a
+/// setsid descendant in the Attempt cgroup; registers every object with the guardian before ending as told.
+#[test]
+#[ignore = "M4-T03 lifecycle experiment: only under scripts/dev/m4_lifecycle_experiment.py"]
+fn m4_lifecycle_driver() -> R {
+    let path = std::env::var("M4_DRIVER_PATH")?;
+    let mode = std::env::var("M4_DRIVER_MODE")?;
+    let exec = std::env::var("HOH_M4_EXEC_ID")?;
+    let out = PathBuf::from(std::env::var("M4_DRIVER_OUT")?);
+    std::fs::create_dir_all(&out)?;
+    let scope = format!("hoh-m4-manager-{exec}");
+    register(&json!({"kind": "scope", "name": format!("{scope}.scope"), "role": "outer"}))?;
+    let manager = installed::Manager::start_with(installed::Options {
+        scope: Some(scope.clone()),
+        runtime_max_sec: 3600,
+        root_in: Some(PathBuf::from("/home/ai/dev")),
+        prefix: "m4spec-",
+    })?;
+    let cgroup = manager
+        .cgroup()
+        .strip_prefix("/sys/fs/cgroup")?
+        .display()
+        .to_string();
+    let cgroup = format!("/{cgroup}");
+    register(
+        &json!({"kind": "scope", "name": format!("{scope}.scope"), "cgroup": cgroup, "role": "outer"}),
+    )?;
+    register(&json!({"kind": "root", "path": manager.root()}))?;
+    let manager_pid = manager.pid().ok_or("no manager")?;
+    register(
+        &json!({"kind": "process", "pid": manager_pid, "start": start_of(manager_pid)?, "role": "private-manager"}),
+    )?;
+    let root = manager.root().to_path_buf();
+    let project = root.join("p");
+    std::fs::create_dir(&project)?;
+    let git = manager
+        .command("git")
+        .args(["init", "-q"])
+        .current_dir(&project)
+        .output()?;
+    assert!(git.status.success());
+    let project = std::fs::canonicalize(project)?;
+    let hoh = if path == "service" {
+        let bundle = installed::stage_bundle(&root.join("bundle"), b"")?;
+        let installed_out =
+            manager.install(&bundle, &["--project", project.to_str().ok_or("path")?])?;
+        assert_eq!(
+            installed_out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&installed_out.stderr)
+        );
+        manager.home().join(".local/bin/hoh")
+    } else {
+        PathBuf::from(env!("CARGO_BIN_EXE_hoh"))
+    };
+    hanging_claude(&manager.bin())?;
+    {
+        use std::io::Write as _;
+        std::fs::create_dir_all(project.join(".hoh"))?;
+        let mut text = "config_version = \"1.0\"\n".to_owned();
+        for (role, binding) in hoh_core::config::Config::default().team {
+            if binding.agent.as_str() != "claude" {
+                text.push_str(&format!("[team.{role}]\nagent = \"claude\"\n"));
+            }
+        }
+        std::fs::File::create(project.join(".hoh/config.toml"))?.write_all(text.as_bytes())?;
+    }
+    let tools = root.join("tools");
+    std::fs::create_dir(&tools)?;
+    for tool in [
+        "cat",
+        "head",
+        "sleep",
+        "python3",
+        "systemctl",
+        "systemd-run",
+        "setsid",
+        "mv",
+    ] {
+        let found = ["/usr/bin", "/bin"]
+            .iter()
+            .map(|d| Path::new(d).join(tool))
+            .find(|p| p.exists())
+            .ok_or(format!("no {tool}"))?;
+        std::os::unix::fs::symlink(found, tools.join(tool))?;
+    }
+    let search = format!(
+        "{}:{}:{}",
+        manager.bin().display(),
+        tools.display(),
+        manager.home().join(".local/bin").display()
+    );
+    let run_hoh = |goal: &str| -> R<Output> {
+        Ok(manager
+            .command(&hoh)
+            .env("PATH", &search)
+            .args(["-p", goal, "--detach", "--output", "json"])
+            .current_dir(&project)
+            .stdin(Stdio::null())
+            .output()?)
+    };
+    // A first run creates the host's database (BLOCKED on no_spec); the approved spec then lets R wake its Commander.
+    let first = run_hoh("规格之前")?;
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let db = project.join(".hoh/state.db");
+    let seed = Command::new("python3")
+        .args(["-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute(\"INSERT INTO specs(spec_id, project_id, sha256, revision) SELECT 's1', project_id, printf('%064d', 1), 1 FROM projects\"); c.commit()"])
+        .arg(&db)
+        .output()?;
+    assert!(
+        seed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let second = run_hoh("x")?;
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let run_id = serde_json::from_slice::<Value>(&second.stdout)?["run_id"]
+        .as_str()
+        .ok_or("no run_id")?
+        .to_owned();
+    // A developer Task T1 READY on the spec, the run RUNNING: its Attempt runs in an Attempt cgroup of its own (the
+    // Commander's turn does not). Fixture rows, as TEST-005-04 seeds them (product+synthetic, not live).
+    let task = Command::new("python3")
+        .args(["-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=sys.argv[2]; c.executescript(f\"UPDATE runs SET state='RUNNING', spec_id='s1' WHERE run_id='{r}'; INSERT INTO tasks(task_id, run_id, spec_id, state, revision, role, writer, created_seq, cost_estimate) VALUES ('T1', '{r}', 's1', 'READY', 1, 'developer', 0, 1, 1);\"); c.commit()"])
+        .arg(&db)
+        .arg(&run_id)
+        .output()?;
+    assert!(
+        task.status.success(),
+        "{}",
+        String::from_utf8_lossy(&task.stderr)
+    );
+    let d = manager.bin().join("claude.d");
+    let limit = Instant::now() + Duration::from_secs(120);
+    while !d.join("descendant.pid").exists() {
+        if Instant::now() > limit {
+            return Err(format!("no Attempt reached the agent: {}", manager.log()).into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let info: Value =
+        serde_json::from_str(&std::fs::read_to_string(project.join(".hoh/host.json"))?)?;
+    let host = u32::try_from(info["pid"].as_u64().ok_or("host pid")?)?;
+    let agent: u32 = std::fs::read_to_string(d.join("agent.pid"))?
+        .trim()
+        .parse()?;
+    let descendant: u32 = std::fs::read_to_string(d.join("descendant.pid"))?
+        .trim()
+        .parse()?;
+    let host_id = identity(host)?;
+    let agent_id = identity(agent)?;
+    let descendant_id = identity(descendant)?;
+    // The host's unit in the private manager: the service, or the scope client::delegated_scope started.
+    // What the client and the host said, kept before any assertion on where they run.
+    std::fs::write(
+        out.join("launch.json"),
+        serde_json::to_vec_pretty(
+            &json!({"host_json": info, "client_stderr": String::from_utf8_lossy(&second.stderr),
+            "first_client_stderr": String::from_utf8_lossy(&first.stderr),
+            "host_log": std::fs::read_to_string(project.join(".hoh/host.log")).unwrap_or_default(),
+            "manager_log": manager.log(),
+            "host": host_id, "agent": agent_id, "setsid_descendant": descendant_id}),
+        )?,
+    )?;
+    let host_unit = host_id["cgroup"]
+        .as_str()
+        .and_then(|c| {
+            c.split('/')
+                .rev()
+                .find(|p| p.ends_with(".service") || p.ends_with(".scope"))
+        })
+        .ok_or("host unit")?
+        .to_owned();
+    let unit_show = manager.show(
+        &host_unit,
+        "Id,MainPID,ControlGroup,InvocationID,ActiveState",
+    )?;
+    let attempt_cgroup = agent_id["cgroup"].as_str().ok_or("cgroup")?.to_owned();
+    assert!(
+        attempt_cgroup.contains("/attempt-"),
+        "the agent is not in an Attempt cgroup: {attempt_cgroup}"
+    );
+    assert_eq!(
+        descendant_id["cgroup"], agent_id["cgroup"],
+        "the setsid descendant left the Attempt cgroup"
+    );
+    assert!(
+        attempt_cgroup.starts_with(&format!("{cgroup}/")),
+        "the Attempt cgroup {attempt_cgroup} is not under the outer scope {cgroup}"
+    );
+    register(
+        &json!({"kind": "unit", "name": host_unit, "runtime_dir": manager.runtime(), "role": "host"}),
+    )?;
+    register(&json!({"kind": "cgroup", "path": attempt_cgroup, "role": "attempt"}))?;
+    for (pid, id, role) in [
+        (host, &host_id, "host"),
+        (agent, &agent_id, "agent"),
+        (descendant, &descendant_id, "setsid-descendant"),
+    ] {
+        register(&json!({"kind": "process", "pid": pid, "start": id["start"], "role": role}))?;
+    }
+    let tracking = Command::new("python3")
+        .args(["-c", "import json,sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); print(json.dumps([json.loads(r[0]) for r in c.execute(\"SELECT payload_json FROM events WHERE kind='attempt.tracking'\")]))"])
+        .arg(&db)
+        .output()?;
+    let identities = json!({
+        "path": path, "mode": mode, "exec_id": exec, "outer_scope": {"name": format!("{scope}.scope"), "cgroup": cgroup},
+        "private_manager": {"pid": manager_pid, "start": start_of(manager_pid)?, "root": manager.root()},
+        "host_json": info, "host_unit": host_unit, "unit_show": unit_show,
+        "host": host_id, "agent": agent_id, "setsid_descendant": descendant_id,
+        "attempt_tracking_events": serde_json::from_slice::<Value>(&tracking.stdout).unwrap_or(Value::Null),
+    });
+    std::fs::write(
+        out.join("identities.json"),
+        serde_json::to_vec_pretty(&identities)?,
+    )?;
+    std::fs::write(out.join("ready"), b"")?;
+    match mode.as_str() {
+        "normal" => Ok(()),
+        "fail" => Err("the driver fails on purpose (lifecycle experiment)".into()),
+        _ => loop {
+            std::thread::sleep(Duration::from_secs(1));
+        },
+    }
+}

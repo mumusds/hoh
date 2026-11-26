@@ -145,8 +145,35 @@ pub struct Manager {
 /// How long the manager may take to answer, and to end.
 const MANAGER_WAIT: Duration = Duration::from_secs(10);
 
+/// Where and how [`Manager::start_with`] runs its manager: the default is the tests' (a `hohsd.` root under TMPDIR,
+/// RuntimeMaxSec=900); the M4 measurement's names its outer scope `hoh-m4-manager-<execution>`, lets it live 3600 s
+/// and puts its root on the project disk (docs/cr/CR-028-m4-detailed-spec.md section 5.1, CR28D-302).
+pub struct Options {
+    /// The scope's unit name without `.scope`; None derives `hoh-test-<pid>-<root suffix>`.
+    pub scope: Option<String>,
+    pub runtime_max_sec: u32,
+    /// The directory the root is made in; None is TMPDIR.
+    pub root_in: Option<PathBuf>,
+    pub prefix: &'static str,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            scope: None,
+            runtime_max_sec: 900,
+            root_in: None,
+            prefix: "hohsd.",
+        }
+    }
+}
+
 impl Manager {
     pub fn start() -> R<Manager> {
+        Manager::start_with(Options::default())
+    }
+
+    pub fn start_with(options: Options) -> R<Manager> {
         if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
             return Err("precondition: cgroup v2 is not mounted at /sys/fs/cgroup".into());
         }
@@ -164,15 +191,23 @@ impl Manager {
         if !systemd.is_file() {
             return Err("precondition: /usr/lib/systemd/systemd is missing".into());
         }
-        let root = tempfile::Builder::new().prefix("hohsd.").tempdir()?.keep();
-        let scope = format!(
-            "hoh-test-{}-{}",
-            std::process::id(),
-            root.file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_prefix("hohsd."))
-                .unwrap_or("x")
-        );
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(options.prefix);
+        let root = match &options.root_in {
+            Some(dir) => builder.tempdir_in(dir)?,
+            None => builder.tempdir()?,
+        }
+        .keep();
+        let scope = options.scope.unwrap_or_else(|| {
+            format!(
+                "hoh-test-{}-{}",
+                std::process::id(),
+                root.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix(options.prefix))
+                    .unwrap_or("x")
+            )
+        });
         let mut manager = Manager {
             root,
             scope,
@@ -199,14 +234,8 @@ impl Manager {
         let log = std::fs::File::create(manager.root.join("manager.log"))?;
         let mut command = Command::new("systemd-run");
         command
-            .args([
-                "--user",
-                "--scope",
-                "-p",
-                "Delegate=yes",
-                "-p",
-                "RuntimeMaxSec=900",
-            ])
+            .args(["--user", "--scope", "-p", "Delegate=yes", "-p"])
+            .arg(format!("RuntimeMaxSec={}", options.runtime_max_sec))
             .arg(format!("--unit={}", manager.scope))
             .args(["--quiet", "--collect", "--", "/usr/bin/env", "-i"]);
         for (key, value) in manager.vars() {
@@ -251,6 +280,16 @@ impl Manager {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The scope's cgroup directory under /sys/fs/cgroup.
+    pub fn cgroup(&self) -> &Path {
+        &self.cgroup
+    }
+
+    /// The private manager's process (`systemd --user`, exec'd by systemd-run in the scope).
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
     }
 
     pub fn home(&self) -> PathBuf {
