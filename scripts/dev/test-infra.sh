@@ -28,8 +28,22 @@ M4_ONLY=0
 M4_LOCK=/run/lock/hoh-m4-measure.lock
 M4_CONF=/etc/tmpfiles.d/hoh-m4-measure.conf
 # Machine-wide test files live beside the main checkout (its parent directory, shared by every worktree): the test slot,
-# the D4 registry and the ENOSPC image; no source names a home path (M4T03A-012).
-DEV_DIR="$(dirname -- "$(dirname -- "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)")")"
+# the D4 registry and the ENOSPC image; no source names a home path (M4T03A-012). Without a git checkout there is no
+# such place: then all three must be given, as absolute paths, or nothing is done (M4T03A-206).
+if common="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"; then
+  DEV_DIR="$(dirname -- "$(dirname -- "$common")")"
+elif [[ -n "${HOH_TEST_SLOT:-}" && -n "${HOH_ENOSPC_IMAGE:-}" && -n "${HOH_ENOSPC_MOUNT:-}" ]]; then
+  DEV_DIR=
+else
+  echo 'test-infra: no git checkout to place the machine-wide test files beside; set HOH_TEST_SLOT, HOH_ENOSPC_IMAGE and HOH_ENOSPC_MOUNT' >&2
+  exit 64
+fi
+for given in HOH_TEST_SLOT HOH_ENOSPC_IMAGE HOH_ENOSPC_MOUNT; do
+  if [[ -n "${!given:-}" && "${!given}" != /* ]]; then
+    echo "test-infra: $given must be an absolute path, not ${!given}" >&2
+    exit 64
+  fi
+done
 ENOSPC_IMAGE="${HOH_ENOSPC_IMAGE:-$DEV_DIR/.hoh-enospc.img}"
 ENOSPC_MOUNT="${HOH_ENOSPC_MOUNT:-$DEV_DIR/.hoh-enospc}"
 ENOSPC_MIB=64
