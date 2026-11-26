@@ -28,9 +28,21 @@ def relative(evidence: Path, path: Path) -> str:
         raise CollectError(f'{path} is outside the evidence directory {ev}') from None
 
 
+MODES = ('gate', 'component')
+
+
+def check_mode(record) -> None:
+    """Every subcase says whether it is gate evidence (M4A-2001): `gate` (bool) and `mode` (gate|component, matching)."""
+    if not isinstance(record, dict) or not isinstance(record.get('gate'), bool) or record.get('mode') not in MODES \
+            or record['gate'] != (record['mode'] == 'gate'):
+        raise CollectError('a subcase record needs gate (true/false) and the matching mode (gate|component): '
+                           f'{ {k: record.get(k) for k in ("gate", "mode")} if isinstance(record, dict) else record!r}')
+
+
 def subrecord(evidence: Path, name: str, record: dict, raw: list[Path]) -> Path:
     if not NAME.match(name):
         raise CollectError(f'bad subcase name {name!r}')
+    check_mode(record)
     files = [{'path': relative(evidence, f), 'sha256': sha256_file(f)} for f in raw]
     out = Path(evidence) / 'm4' / name / 'record.json'
     if out.exists():
@@ -47,6 +59,7 @@ def collect(evidence: Path) -> dict:
     subcases = {}
     for rec_path in sorted((evidence / 'm4').glob('*/record.json')):
         rec = json.loads(rec_path.read_text())
+        check_mode(rec.get('record'))
         for f in rec['files']:
             p = evidence / f['path']
             if relative(evidence, p) != f['path'] or sha256_file(p) != f['sha256']:

@@ -597,8 +597,16 @@ class Collect(unittest.TestCase):
         f=m['subcases']['busy']['files'][0];self.assertEqual(f['path'],'m4/busy/stdout.log');self.assertEqual(len(f['sha256']),64)
         self.assertEqual(m['subcases']['busy']['record']['gate'],False)
         r=subprocess.run(CLI+['collect','--evidence',str(ev)],capture_output=True,text=True);self.assertEqual(r.returncode,1)
+    def test_a_record_without_its_gate_flag_and_mode_is_refused(self):
+        # M4T03A-008: the T10 merger keys on gate; every subcase says gate (bool) and mode (gate/component).
+        ev=tmpdir(self);env=dict(os.environ,HOH_EVIDENCE_DIR=str(ev))
+        for bad in ({},{'gate':False},{'mode':'component'},{'gate':'false','mode':'component'},{'gate':True,'mode':'live'}):
+            with self.subTest(bad=bad):
+                inp=ev/'in.json';inp.write_text(json.dumps(bad))
+                r=subprocess.run(CLI+['subrecord','--name','noise','--record',str(inp)],env=env,capture_output=True,text=True)
+                self.assertEqual(r.returncode,1,r.stderr);self.assertIn('gate',r.stderr);self.assertFalse((ev/'m4/noise/record.json').exists())
     def test_a_file_outside_the_evidence_dir_or_a_changed_file_is_refused(self):
-        ev=tmpdir(self);other=tmpdir(self);(other/'x').write_text('x');inp=ev/'in.json';inp.write_text('{}')
+        ev=tmpdir(self);other=tmpdir(self);(other/'x').write_text('x');inp=ev/'in.json';inp.write_text('{"gate":false,"mode":"component"}')
         env=dict(os.environ,HOH_EVIDENCE_DIR=str(ev))
         r=subprocess.run(CLI+['subrecord','--name','busy','--record',str(inp),'--raw',str(other/'x')],env=env,capture_output=True,text=True)
         self.assertEqual(r.returncode,1)
