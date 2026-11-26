@@ -22,6 +22,7 @@ use crate::adapter::{
 use crate::frame::{Frame, Skip};
 use crate::known;
 use crate::process::{Config, Event, Process};
+use hoh_core::kinds::ProducedEventKind;
 use hoh_core::lifecycle::{AttemptState, InputState};
 use hoh_core::persistence::{AttemptFacts, CancelLatch, PersistError, Store};
 use serde_json::{Value, json};
@@ -296,9 +297,13 @@ impl State<'_> {
         *n
     }
 
-    async fn event(&self, name: &str, kind: &str, mut payload: Value) -> Result<(), PersistError> {
+    async fn event(
+        &self,
+        name: &str,
+        kind: ProducedEventKind,
+        mut payload: Value,
+    ) -> Result<(), PersistError> {
         payload["attempt_id"] = json!(self.attempt.attempt_id);
-        let (kind, payload) = crate::adapter::classify_adapter_event(kind, payload);
         match self.store {
             Some(store) => {
                 store
@@ -321,8 +326,12 @@ impl State<'_> {
 
     async fn diagnostic(&mut self, payload: Value) -> Result<(), PersistError> {
         let n = self.next("diagnostic");
-        self.event(&format!("diagnostic-{n}"), "adapter.diagnostic", payload)
-            .await
+        self.event(
+            &format!("diagnostic-{n}"),
+            ProducedEventKind::AdapterDiagnostic,
+            payload,
+        )
+        .await
     }
 
     /// End the process now: close stdin, then SIGTERM and SIGKILL to the group (`None`: a replay, no process).
@@ -448,7 +457,7 @@ impl State<'_> {
                 for key in facts {
                     payload[*key] = item[*key].clone();
                 }
-                self.event(&format!("item-{n}"), "adapter.item", payload)
+                self.event(&format!("item-{n}"), ProducedEventKind::AdapterItem, payload)
                     .await?;
                 if method == "item/completed" && kind == "agentMessage" {
                     self.reply = item["text"].as_str().map(str::to_owned);
@@ -516,7 +525,7 @@ impl State<'_> {
                 let n = self.next("error");
                 self.event(
                     &format!("error-{n}"),
-                    "adapter.error",
+                    ProducedEventKind::AdapterError,
                     json!({"error": params["error"], "willRetry": params["willRetry"],
                            "threadId": params["threadId"], "turnId": params["turnId"]}),
                 )
@@ -526,7 +535,7 @@ impl State<'_> {
                 let n = self.next("unknown");
                 self.event(
                     &format!("unknown-{n}"),
-                    "adapter.unknown_event",
+                    ProducedEventKind::AdapterUnknownEvent,
                     json!({"method": method, "key": method, "frame_sha256": known::frame_sha256(line),
                            "frame": frame}),
                 )
@@ -551,7 +560,7 @@ impl State<'_> {
             let n = self.next("unknown");
             self.event(
                 &format!("unknown-{n}"),
-                "adapter.unknown_event",
+                ProducedEventKind::AdapterUnknownEvent,
                 json!({"method": method, "key": method, "frame_sha256": known::frame_sha256(line),
                        "frame": frame}),
             )
@@ -572,7 +581,7 @@ impl State<'_> {
         self.conn.send(&reply);
         self.event(
             &format!("server-request-{n}"),
-            "adapter.server_request",
+            ProducedEventKind::AdapterServerRequest,
             json!({"method": method, "id": id, "answer": recorded}),
         )
         .await
@@ -625,7 +634,8 @@ impl State<'_> {
                 {
                     self.failure = Some(crate::adapter::COMPAT_UNVERIFIED.to_owned());
                     let (key, payload) = changed.event();
-                    self.event(&key, "adapter.diagnostic", payload).await?;
+                    self.event(&key, ProducedEventKind::AdapterDiagnostic, payload)
+                        .await?;
                     self.changed = Some(changed);
                     self.close_gently();
                 }
@@ -706,7 +716,7 @@ impl State<'_> {
                     self.phase = Phase::Active;
                     self.event(
                         "turn",
-                        "adapter.turn",
+                        ProducedEventKind::AdapterTurn,
                         json!({"threadId": self.thread_id, "turnId": self.turn_id}),
                     )
                     .await?;
@@ -935,7 +945,7 @@ impl<'a> State<'a> {
             }
             self.event(
                 "unconfirmed-turn",
-                "adapter.diagnostic",
+                ProducedEventKind::AdapterDiagnostic,
                 json!({"reason": "notifications of this thread for a turn never confirmed",
                        "methods": early.iter().map(|(m, _, _)| m.clone()).collect::<Vec<_>>(),
                        "items_started": started.iter().map(|i| json!({"id": i["id"], "type": i["type"]})).collect::<Vec<_>>()}),
@@ -945,7 +955,7 @@ impl<'a> State<'a> {
         if logs_incomplete && let Some(r) = &report {
             self.event(
                 "raw-log-incomplete",
-                "adapter.diagnostic",
+                ProducedEventKind::AdapterDiagnostic,
                 json!({"reason": "RAW_LOG_INCOMPLETE",
                        "stdout": {"eof": r.stdout.eof, "error": r.stdout.error},
                        "stderr": {"eof": r.stderr.eof, "error": r.stderr.error}}),
@@ -990,7 +1000,7 @@ impl<'a> State<'a> {
             let reason = failure_of(self.error.as_ref(), false);
             self.event(
                 "turn-failed",
-                "adapter.turn_failed",
+                ProducedEventKind::AdapterTurnFailed,
                 json!({"status": self.status, "error": self.error,
                        "blocked_reason": (reason == "BLOCKED_AUTH").then_some("BLOCKED_AUTH"),
                        "retry": if reason == "TRANSIENT_EXTERNAL" { "transient" } else { "none" }}),
@@ -1288,7 +1298,8 @@ pub(super) async fn drive(
             // A re-check that is due comes before output (the same branch wakes an idle loop for it).
             () = watch.due(), if watch.on() => {
                 for (key, payload) in watch.check() {
-                    s.event(&key, "adapter.diagnostic", payload).await?;
+                    s.event(&key, ProducedEventKind::AdapterDiagnostic, payload)
+                        .await?;
                 }
                 continue;
             }
@@ -1341,8 +1352,12 @@ pub(super) async fn drive(
                 let n = s.next("reduced");
                 let mut payload = crate::adapter::skipped_frame(&original);
                 payload["reason"] = json!("known item strings truncated");
-                s.event(&format!("frame-reduced-{n}"), "adapter.diagnostic", payload)
-                    .await?;
+                s.event(
+                    &format!("frame-reduced-{n}"),
+                    ProducedEventKind::AdapterDiagnostic,
+                    payload,
+                )
+                .await?;
                 line
             }
             Some(Event::Frame(Frame::TooLarge(refused))) => {
@@ -1350,7 +1365,7 @@ pub(super) async fn drive(
                 s.hard_stop(Some(process));
                 s.event(
                     "frame-too-large",
-                    "adapter.diagnostic",
+                    ProducedEventKind::AdapterDiagnostic,
                     json!({"reason": "PROTOCOL_FRAME_TOO_LARGE",
                            "length": refused.length, "prefix_sha256": refused.prefix_sha256,
                            "head": String::from_utf8_lossy(&refused.head)}),
@@ -1363,7 +1378,7 @@ pub(super) async fn drive(
                 let key = format!("frame-skipped-{}", s.skipped);
                 s.event(
                     &key,
-                    "adapter.diagnostic",
+                    ProducedEventKind::AdapterDiagnostic,
                     crate::adapter::skipped_frame(&skipped),
                 )
                 .await?;

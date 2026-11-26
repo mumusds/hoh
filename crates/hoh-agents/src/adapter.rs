@@ -545,21 +545,6 @@ impl Watch {
     }
 }
 
-/// Classify an adapter event name into the closed `ProducedEventKind` set; any unknown name becomes
-/// `AdapterUnknownEvent` with its sanitised original name attached to the payload (CR-028 §2).
-pub(crate) fn classify_adapter_event(
-    kind: &str,
-    mut payload: serde_json::Value,
-) -> (hoh_core::kinds::ProducedEventKind, serde_json::Value) {
-    let (typed, original) = hoh_core::kinds::ProducedEventKind::from_adapter_recorded(kind);
-    if let Some(name) = original
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert("original_kind".to_owned(), serde_json::json!(name));
-    }
-    (typed, payload)
-}
-
 /// One thing a turn recorded for its attempt: an event (key, kind, payload, as the direct mode writes them), or the
 /// agent's own session id.
 #[derive(Debug, Clone, PartialEq)]
@@ -761,10 +746,9 @@ impl Sink<'_> {
         &mut self,
         attempt_id: &str,
         key: &str,
-        kind: &str,
+        kind: hoh_core::kinds::ProducedEventKind,
         payload: serde_json::Value,
     ) -> Result<(), PersistError> {
-        let (kind, payload) = classify_adapter_event(kind, payload);
         match self.store {
             Some(store) => store.attempt_event(attempt_id, key, kind, payload).await,
             None => {
@@ -838,10 +822,9 @@ impl Recorder<'_> {
     pub(crate) async fn event(
         &mut self,
         key: &str,
-        kind: &str,
+        kind: hoh_core::kinds::ProducedEventKind,
         payload: serde_json::Value,
     ) -> Result<(), PersistError> {
-        let (kind, payload) = classify_adapter_event(kind, payload);
         match self {
             Recorder::Store { store, attempt, .. } => {
                 store

@@ -11,6 +11,7 @@ use crate::adapter::{
 use crate::frame::Frame;
 use crate::known;
 use crate::process::{Cause, Config, Event, Process};
+use hoh_core::kinds::ProducedEventKind;
 use hoh_core::lifecycle::AttemptState;
 use hoh_core::persistence::{AttemptFacts, CancelLatch, PersistError, Store};
 use serde_json::{Value, json};
@@ -217,7 +218,7 @@ impl Seen {
             return recorder
                 .event(
                     &format!("exec-diagnostic-{}", self.diagnostics),
-                    "adapter.diagnostic",
+                    ProducedEventKind::AdapterDiagnostic,
                     json!({"attempt_id": id, "reason": "stdout line is not a JSON object", "bytes": line.len(),
                            "head": String::from_utf8_lossy(&line[..line.len().min(256)])}),
                 )
@@ -243,7 +244,7 @@ impl Seen {
                 recorder
                     .event(
                         &format!("exec-item-{}", self.items),
-                        "adapter.item",
+                        ProducedEventKind::AdapterItem,
                         payload,
                     )
                     .await?;
@@ -269,7 +270,7 @@ impl Seen {
                 recorder
                     .event(
                         &format!("exec-error-{}", self.errors),
-                        "adapter.error",
+                        ProducedEventKind::AdapterError,
                         json!({"attempt_id": id, "error": {"message": message}}),
                     )
                     .await?;
@@ -281,7 +282,7 @@ impl Seen {
                 recorder
                     .event(
                         &format!("exec-unknown-{}", self.unknown),
-                        "adapter.unknown_event",
+                        ProducedEventKind::AdapterUnknownEvent,
                         json!({"attempt_id": id, "method": kind, "key": kind,
                                "frame_sha256": known::frame_sha256(line), "frame": frame}),
                     )
@@ -309,7 +310,7 @@ impl Seen {
             recorder
                 .event(
                     "exec-raw-log-incomplete",
-                    "adapter.diagnostic",
+                    ProducedEventKind::AdapterDiagnostic,
                     json!({"attempt_id": id, "reason": "RAW_LOG_INCOMPLETE",
                            "stdout": {"eof": r.stdout.eof, "error": r.stdout.error},
                            "stderr": {"eof": r.stderr.eof, "error": r.stderr.error}}),
@@ -343,7 +344,7 @@ impl Seen {
             recorder
                 .event(
                     "exec-turn-failed",
-                    "adapter.turn_failed",
+                    ProducedEventKind::AdapterTurnFailed,
                     json!({"attempt_id": id, "status": self.status, "error": self.error,
                            "blocked_reason": (reason == "BLOCKED_AUTH").then_some("BLOCKED_AUTH"),
                            "retry": if reason == "TRANSIENT_EXTERNAL" { "transient" } else { "none" }}),
@@ -411,7 +412,13 @@ pub(super) async fn drive(
             // A re-check that is due comes before output (the same branch wakes an idle loop for it).
             () = watch.due(), if watch.on() => {
                 for (key, payload) in watch.check() {
-                    recorder.event(&format!("exec-{key}"), "adapter.diagnostic", payload).await?;
+                    recorder
+                        .event(
+                            &format!("exec-{key}"),
+                            ProducedEventKind::AdapterDiagnostic,
+                            payload,
+                        )
+                        .await?;
                 }
                 continue;
             }
@@ -438,7 +445,7 @@ pub(super) async fn drive(
                 recorder
                     .event(
                         &format!("exec-frame-reduced-{}", seen.items),
-                        "adapter.diagnostic",
+                        ProducedEventKind::AdapterDiagnostic,
                         payload,
                     )
                     .await?;
@@ -450,7 +457,7 @@ pub(super) async fn drive(
                 recorder
                     .event(
                         "exec-frame-too-large",
-                        "adapter.diagnostic",
+                        ProducedEventKind::AdapterDiagnostic,
                         json!({"attempt_id": id, "reason": "PROTOCOL_FRAME_TOO_LARGE",
                                "length": refused.length, "prefix_sha256": refused.prefix_sha256,
                                "head": String::from_utf8_lossy(&refused.head)}),
@@ -464,7 +471,11 @@ pub(super) async fn drive(
                 let mut payload = crate::adapter::skipped_frame(&skipped);
                 payload["attempt_id"] = json!(id);
                 recorder
-                    .event("exec-frame-skipped", "adapter.diagnostic", payload)
+                    .event(
+                        "exec-frame-skipped",
+                        ProducedEventKind::AdapterDiagnostic,
+                        payload,
+                    )
                     .await?;
                 continue;
             }
