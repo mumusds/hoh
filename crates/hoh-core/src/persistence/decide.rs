@@ -860,6 +860,11 @@ fn load_snapshot(
         _ => None,
     };
     let baselined = proposal.kind() == "transition_run" && super::baseline::recorded(tx, run_id)?;
+    let low_space = if proposal.kind() == "dispatch" && task.as_ref().is_some_and(|t| t.writer) {
+        ctx.writer_low_space(tx)?
+    } else {
+        None
+    };
     Ok(Snapshot {
         run,
         commander_epoch,
@@ -875,6 +880,7 @@ fn load_snapshot(
         readiness,
         admission: None,
         baselined,
+        low_space,
     })
 }
 

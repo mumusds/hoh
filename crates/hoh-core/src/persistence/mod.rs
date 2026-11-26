@@ -161,6 +161,8 @@ pub struct Options {
     /// The clock the writer stamps each commit with (docs/adr/ADR-025.md decision 2: the supervisor's debounce and
     /// latency run from commit instants): the host's clock; `None`, the system clock.
     pub clock: Option<StoreClock>,
+    /// Minimum free bytes reserve for object writes and new-writing Attempt dispatch preflight (`observability.min_free_bytes`).
+    pub min_free_bytes: u64,
 }
 
 /// A clock for [`Options::clock`].
@@ -184,6 +186,7 @@ impl Options {
             spawner,
             faults: Arc::new(NoFaults),
             clock: None,
+            min_free_bytes: crate::space::DEFAULT_MIN_FREE_BYTES,
         }
     }
 }

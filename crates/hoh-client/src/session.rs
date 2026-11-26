@@ -22,7 +22,14 @@ fn terminal() -> bool {
 
 /// Say why the client could not do what it was asked (the code, the message and any `details`); its exit code.
 pub fn fail(failure: &Failure) -> u8 {
-    say!("hoh: {}: {}", failure.code, failure.message);
+    if failure.code == "STORAGE_LOW_SPACE" {
+        say!(
+            "hoh: 输入未接受：存储空间不足（STORAGE_LOW_SPACE）: {}",
+            failure.message
+        );
+    } else {
+        say!("hoh: {}: {}", failure.code, failure.message);
+    }
     if !failure.details.is_null() {
         say!("hoh: details: {}", failure.details);
     }

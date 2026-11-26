@@ -74,6 +74,9 @@ pub mod schedule;
 pub mod schema;
 #[forbid(clippy::disallowed_methods)]
 pub mod skills;
+/// File-system capacity preflight for object writes and new-writing Attempts (CR-028 §5, REQ-064).
+#[forbid(clippy::disallowed_methods)]
+pub mod space;
 /// Who starts a process and how it is owned until it is reaped (docs/adr/ADR-031.md, 设计修正 2).
 #[forbid(clippy::disallowed_methods)]
 pub mod spawn;

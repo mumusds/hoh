@@ -1610,7 +1610,7 @@ fn finish(outcome: R, project: Project, mount: Mount) -> R {
 #[ignore = "mounts a tmpfs with sudo -n (docs/09 fault matrix item 7); run with --ignored"]
 fn full_a_full_file_system_is_db_full_and_retryable_writes_nothing_and_writes_resume_with_room() -> R
 {
-    let mount = Mount::tmpfs("16m")?;
+    let mount = Mount::tmpfs("48m")?;
     let project = Project::in_dir(&mount.point)?;
     let outcome = (|| -> R {
         project.accepted("first")?;
@@ -1639,7 +1639,7 @@ fn full_a_full_file_system_is_db_full_and_retryable_writes_nothing_and_writes_re
 #[test]
 #[ignore = "mounts a tmpfs with sudo -n (docs/09 fault matrix item 7); run with --ignored"]
 fn full_a_host_started_on_a_full_file_system_says_db_full_not_wal() -> R {
-    let mount = Mount::tmpfs("16m")?;
+    let mount = Mount::tmpfs("48m")?;
     let project = Project::in_dir(&mount.point)?;
     let outcome = (|| -> R {
         project.accepted("first")?;
@@ -1667,7 +1667,7 @@ fn full_a_host_started_with_a_few_kib_left_says_db_full_not_wal() -> R {
     // the file system out of room, DB_FULL (the client 69), not DB_WAL_UNSUPPORTED (78); nothing is written.
     // F7-100: the same for other amounts left, up to where the self-test passes and the start's first write fails
     // instead; with 32 KiB or less the -shm's growth fails, and the room probe (64 KiB) is refused for want of space.
-    let mount = Mount::tmpfs("16m")?;
+    let mount = Mount::tmpfs("48m")?;
     let project = Project::in_dir(&mount.point)?;
     let outcome = (|| -> R {
         project.accepted("first")?;

@@ -985,7 +985,9 @@ pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Val
                         _ => return Err(failure),
                     }
                 }
-                if !(reply.status == 503 && error["retryable"] == json!(true)) {
+                if code == "STORAGE_LOW_SPACE"
+                    || !(reply.status == 503 && error["retryable"] == json!(true))
+                {
                     return Err(failure);
                 }
                 failure
@@ -1735,6 +1737,93 @@ pub(crate) mod tests {
                 && why.contains("no version here"),
             "{why}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn storage_low_space_is_never_auto_retried_even_if_retryable_true() -> R {
+        // M4A-2003 / CR-028 §5: STORAGE_LOW_SPACE must never auto-retry even if a host sets retryable=true,
+        // and must return exit 69 with code and details intact.
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = tempfile::Builder::new().prefix("hoh").tempdir_in("/tmp")?;
+        let socket = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let posts = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (posts_srv, stop_srv) = (Arc::clone(&posts), Arc::clone(&stop));
+        let details = json!({
+            "reason": "STORAGE_LOW_SPACE",
+            "available_bytes": 1_000_000u64,
+            "required_bytes": 33_587_200u64,
+            "min_free_bytes": 33_554_432u64,
+        });
+        let body = json!({
+            "code": "STORAGE_LOW_SPACE",
+            "message": "input not accepted: storage space is insufficient",
+            "retryable": true,
+            "current_revision": 1,
+            "details": details,
+        })
+        .to_string();
+        let served = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                        let mut length = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0
+                                || line == "\r\n"
+                                || line == "\n"
+                            {
+                                break;
+                            }
+                            if let Some(n) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                length = n.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut req = vec![0; length];
+                        let _ = reader.read_exact(&mut req);
+                        posts_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let host = HostInfo {
+            pid: 1,
+            socket,
+            token: "t".to_owned(),
+        };
+        let failure = submit(
+            dir.path(),
+            &host,
+            json!({"kind": "SendInput", "run_id": "R", "expected_revision": 1, "payload": {"text": "x"}}),
+        )
+        .err()
+        .ok_or("expected STORAGE_LOW_SPACE refusal")?;
+        stop.store(true, Ordering::SeqCst);
+        served.join().map_err(|_| "server panicked")?;
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "must not auto-retry");
+        assert_eq!(failure.code, "STORAGE_LOW_SPACE");
+        assert_eq!(failure.status, Some(503));
+        assert_eq!(failure.exit, 69);
+        assert_eq!(failure.details, details);
         Ok(())
     }
 }

@@ -167,6 +167,10 @@ pub(in super::super) fn route(
                 // A prior sender crossed the external-effect boundary. Never send it a second time blindly.
                 reject(&tx, &mut row, "UNKNOWN_DELIVERY", ctx)?;
             } else if row.state == InputState::Queued {
+                if defer_if_low_space(&tx, &row, ctx)? {
+                    writer::commit(tx, ctx)?;
+                    return Ok(result);
+                }
                 let active = if let Some(id) = attempt.as_ref().filter(|_| {
                     row.kind == "STEER" && row.payload.get("consultation_recovery_of").is_none()
                 }) {

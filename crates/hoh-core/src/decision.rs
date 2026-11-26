@@ -404,6 +404,9 @@ pub struct Snapshot {
     pub admission: Option<Rejection>,
     /// For a move of the run, whether its project discovery wrote its `run.baseline` (REQ-028 behaviour 1).
     pub baselined: bool,
+    /// For a writer dispatch, capacity preflight refusal (`STORAGE_LOW_SPACE`, CR-028 §5); checked after CR-025
+    /// `ROLE_BINDING_PENDING`, budget, and lease checks so existing priority rules stay intact.
+    pub low_space: Option<crate::space::LowSpace>,
 }
 
 /// Whether the run may leave DISCOVERING (REQ-028 behaviour 1, CR26D-151; docs/adr/ADR-039.md decision 5): only once its
@@ -769,6 +772,15 @@ fn dispatch(snapshot: &Snapshot, task_id: &str, role: &str) -> Result<Effect, Re
             ),
         );
     };
+    if task.writer
+        && let Some(low) = &snapshot.low_space
+    {
+        return Err(Rejection {
+            reason: StorageLowSpace,
+            detail: low.to_string(),
+            details: Some(low.details_json()),
+        });
+    }
     Ok(Effect::Dispatch {
         task_id: task_id.to_owned(),
         task_revision: task.revision,
