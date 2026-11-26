@@ -1138,7 +1138,15 @@ fn m4_lifecycle_driver() -> R {
             };
             let forked = Command::new("sh").args(["-c", line]).output()?;
             let pid: u32 = String::from_utf8_lossy(&forked.stdout).trim().parse()?;
-            identity(pid)?
+            // `$!` is known before setsid(2) has run in the child: record it once it leads its own session.
+            let limit = Instant::now() + Duration::from_secs(5);
+            loop {
+                let id = identity(pid)?;
+                if mode != "setsid" || id["pgid"] == json!(pid) || Instant::now() > limit {
+                    break id;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         _ => Value::Null,
     };
