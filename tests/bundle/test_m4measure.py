@@ -177,6 +177,22 @@ class Shared(unittest.TestCase):
         env=dict(os.environ,HOH_M4_LOCKS='{"exec_id":"x"}')
         r=self.run_shared(sys.executable,'-c','print("ran")',env=env)
         self.assertEqual(r.returncode,1);self.assertNotIn('ran',r.stdout)
+    def test_held_says_whether_the_caller_already_has_the_shared_lock(self):
+        # M4T03A-210: the entry points' re-exec guard (scripts/product/m4shared.sh): 0 when the calling process holds the
+        # measurement lock (or sits in a verified exclusive context, or the host registers none), 1 otherwise.
+        held=[*CLI,'shared','--fixture-locks',str(self.dir),'--held']
+        r=subprocess.run(held,capture_output=True,text=True,timeout=30);self.assertEqual(r.returncode,1,r.stderr)
+        r=self.run_shared('bash','-c',' '.join(held)+'; exit $?');self.assertEqual(r.returncode,0,r.stderr)
+        lock=locks.acquire_exclusive(self.ls,cap=2.0);self.addCleanup(lock.close)
+        env=dict(os.environ,HOH_M4_LOCKS=locks.export_context(self.ls,lock,'x3'))
+        r=subprocess.run(held,capture_output=True,text=True,timeout=30,env=env);self.assertEqual(r.returncode,0,r.stderr)
+        r=subprocess.run(held,capture_output=True,text=True,timeout=30,env=dict(os.environ,HOH_M4_LOCKS='{"exec_id":"x"}'))
+        self.assertEqual(r.returncode,1)
+        lock.close();self.ls.conf.unlink()
+        r=subprocess.run(held,capture_output=True,text=True,timeout=30);self.assertEqual(r.returncode,0,r.stderr)
+        self.assertIn('not a measurement host',r.stderr)
+        locks.fixture_init(self.ls);self.ls.measure.unlink()
+        r=subprocess.run(held,capture_output=True,text=True,timeout=30);self.assertEqual(r.returncode,1);self.assertIn('FAIL',r.stderr)
     def test_a_facility_failure_runs_nothing(self):
         self.ls.measure.unlink()
         r=self.run_shared(sys.executable,'-c','print("ran")')

@@ -22,6 +22,8 @@
 # The parent agent session's variables are removed first, as the protocol recorder does, so a nested run is a fresh
 # native session.
 set -Eeuo pipefail
+# shellcheck source=scripts/product/m4shared.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/m4shared.sh"  # under the shared D4 measurement lock
 cd "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 out="${HOH_EVIDENCE_DIR:-$(mktemp -d)}"
 mkdir -p "$out"

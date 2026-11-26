@@ -9,6 +9,8 @@
 # per-test results of both runs are written to $HOH_EVIDENCE_DIR/test-results.jsonl (a test counts in each), also
 # when tests fail. Fails if either run fails, or if no test passed.
 set -Eeuo pipefail
+# shellcheck source=scripts/product/m4shared.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/m4shared.sh"  # under the shared D4 measurement lock
 cd "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 log="$(mktemp)"; trap 'rm -f "$log"' EXIT
 rc=0

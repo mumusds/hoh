@@ -2,6 +2,8 @@
 
   shared      -- CMD   run CMD under the shared D4 lock (ordinary cargo/check loads); a no-op with a note where the
                        host registers no measurement lock (Q4); inside a verified exclusive holder no request is made.
+  shared --held        exit 0 if the calling process already holds that lock (or is inside a verified exclusive
+                       context, or the host registers none), else 1: the entry points' guard (scripts/product/m4shared.sh).
   facility             check (and on first use in this boot register) the machine's D4 lock; exit 1 on a FAIL.
   verify-inherited     print the verified exclusive context of HOH_M4_LOCKS (exit 1 when it does not verify).
   exclusive   -- CMD   the measurement wrapper: both locks exclusively (<=30 s, else MEASUREMENT_BUSY/78), the guardian
@@ -34,8 +36,32 @@ def say(text: str) -> None:
     print(f'm4measure: {text}', file=sys.stderr, flush=True)
 
 
+def held_by_caller(ls) -> int:
+    """`shared --held`: 0 when the calling process (this one's parent: the entry point that asks) already holds the
+    measurement lock, sits in a verified exclusive context, or the host registers no lock (a recorded no-op); else 1."""
+    if 'HOH_M4_LOCKS' in os.environ:
+        try:
+            ctx = locks.verify_inherited(os.environ)
+        except locks.InheritError as exc:
+            say(f'FAIL: inherited measurement locks do not verify: {exc}')
+            return 1
+        return 0 if ctx['measure']['path'] == str(ls.measure) else 1
+    try:
+        fac = locks.check_facility(ls)
+    except locks.FacilityError as exc:
+        say(f'FAIL: measurement facility: {exc}')
+        return 1
+    if not fac['registered']:
+        say(f'{fac["note"]}; running without the shared measurement lock')
+        return 0
+    dev_ino = (fac['lock']['dev'], fac['lock']['ino'])
+    return 0 if locks.holds_lock(os.getppid(), ls.measure, write=False, dev_ino=dev_ino) else 1
+
+
 def cmd_shared(a) -> int:
     ls = lockset(a)
+    if a.held:
+        return held_by_caller(ls)
     argv = command(a)
     if not argv:
         say('shared needs a command')
@@ -239,6 +265,7 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest='cmd', required=True)
     s = sub.add_parser('shared')
     s.add_argument('--fixture-locks', help='component seam: the lock pair under this directory, never the machine locks')
+    s.add_argument('--held', action='store_true', help='only answer whether the calling process holds the lock already')
     s.set_defaults(func=cmd_shared)
     s = sub.add_parser('facility')
     s.add_argument('--fixture-locks')
