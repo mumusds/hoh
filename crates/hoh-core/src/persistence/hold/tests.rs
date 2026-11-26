@@ -860,21 +860,19 @@ fn has_struct_literal(text: &str, ident: &str) -> bool {
 ///    production files.
 fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
     let mut violations = Vec::new();
+    let insert_sql_re = regex::Regex::new(
+        r#"(?i)\b(?:INSERT(?:\s+OR\s+(?:IGNORE|REPLACE|ABORT|FAIL|ROLLBACK))?|REPLACE)\s+INTO\s+(?:["`\[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?\s*\.\s*)?["`\[]?EVENTS\b"#,
+    )
+    .expect("valid INSERT INTO events guard regex");
     let insert_sql_hit = |text: &str| -> usize {
-        let upper = text.to_ascii_uppercase();
-        let mut hits = 0;
-        for needle in [
-            "INSERT INTO EVENTS",
-            "INSERT OR IGNORE INTO EVENTS",
-            "INSERT OR REPLACE INTO EVENTS",
-            "INSERT OR ABORT INTO EVENTS",
-            "INSERT OR FAIL INTO EVENTS",
-            "INSERT OR ROLLBACK INTO EVENTS",
-            "REPLACE INTO EVENTS",
-        ] {
-            hits += upper.matches(needle).count();
-        }
-        hits
+        let unescaped = text
+            .replace("\\\r\n", " ")
+            .replace("\\\n", " ")
+            .replace("\\n", " ")
+            .replace("\\r", " ")
+            .replace("\\t", " ");
+        let collapsed = unescaped.split_whitespace().collect::<Vec<_>>().join(" ");
+        insert_sql_re.find_iter(&collapsed).count()
     };
 
     let debug_symbols = [
@@ -1114,17 +1112,41 @@ fn kind_registry_source_guard_rejects_bypasses() -> R {
             .any(|v| v.contains("non-ProducedEventKind kind expression"))
     );
 
-    // 3. Second INSERT INTO events outside writer::insert.
-    let mut second_insert = base.clone();
-    second_insert.push((
-        PathBuf::from("crates/hoh-core/src/persistence/bypass.rs"),
-        "const SQL: &str = \"INSERT INTO events(project_id) VALUES (?1)\";".to_owned(),
-    ));
-    assert!(
-        scan_event_write_guard(&second_insert)
-            .iter()
-            .any(|v| v.contains("bypass INSERT INTO events"))
-    );
+    // 3. Second INSERT INTO events outside writer::insert (including multi-line and schema-qualified forms).
+    for (label, sql_src) in [
+        (
+            "plain",
+            "const SQL: &str = \"INSERT INTO events(project_id) VALUES (?1)\";",
+        ),
+        (
+            "multiline_escaped",
+            "const SQL: &str = \"INSERT INTO\\n events(project_id) VALUES (?1)\";",
+        ),
+        (
+            "multiline_raw",
+            "const SQL: &str = \"INSERT INTO\n    events(project_id) VALUES (?1)\";",
+        ),
+        (
+            "schema_qualified",
+            "const SQL: &str = \"INSERT INTO main.events(project_id) VALUES (?1)\";",
+        ),
+        (
+            "schema_qualified_or_ignore",
+            "const SQL: &str = \"INSERT OR IGNORE INTO temp.events(project_id) VALUES (?1)\";",
+        ),
+    ] {
+        let mut second_insert = base.clone();
+        second_insert.push((
+            PathBuf::from("crates/hoh-core/src/persistence/bypass.rs"),
+            sql_src.to_owned(),
+        ));
+        assert!(
+            scan_event_write_guard(&second_insert)
+                .iter()
+                .any(|v| v.contains("bypass INSERT INTO events")),
+            "guard must reject {label} bypass INSERT INTO events"
+        );
+    }
 
     // 4. Production reference to the debug-only unknown-kind helper.
     let mut debug_ref = base.clone();
