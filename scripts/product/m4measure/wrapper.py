@@ -9,7 +9,10 @@ HOH_M4_LOCKS/HOH_M4_GUARDIAN set, the scope (by cgroup and inode) and the proces
 it runs anything (DC-M4T03B); forwards a cancel to the workload by pidfd; and asks the guardian for the one cleanup and
 its proof. From the handoff on it keeps its own copies of the descriptors and its own work (3000 s) and cleanup (3300 s)
 deadlines: should the guardian die or a deadline pass without a proof, it performs the same cleanup itself from the
-guardian's persisted manifest. It closes its copies only after a successful proof, never on an error. A NOISE verdict
+guardian's persisted manifest. It closes its copies only after a successful proof, never on an error. Should this
+wrapper and the guardian both die, no holder is left: the lock files are free again, and the workload is bounded by its
+work scope's RuntimeMaxSec (3600 s; its user manager stops the scope, SIGKILL after TimeoutStopSec), which the
+guardian's manifest.json records with the scope's cgroup and inode. A NOISE verdict
 exits 78 (MEASUREMENT_NOISE) unless the run already failed. Every record goes to --out.
 """
 from __future__ import annotations
