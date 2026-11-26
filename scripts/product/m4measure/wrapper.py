@@ -97,6 +97,37 @@ def abandon_guardian(unit: str, sock: Path, real_env: dict) -> dict:
     return out
 
 
+def unverifiable(why: str) -> dict:
+    return {'status': 'NOISE', 'reason': 'MEASUREMENT_NOISE', 'classes': ['lock_coverage_unverifiable'], 'windows': 0,
+            'evidence': {'lock_coverage_unverifiable': [{'why': why}]},
+            'counts': {c: int(c == 'lock_coverage_unverifiable') for c in admission.CLASSES}}
+
+
+def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, end: float) -> tuple[dict, str]:
+    """The noise verdict when this wrapper cleaned up itself (M4T03A-200): the one the guardian recorded when its
+    cleanup began; else its samples judged here with the hello's allow-set and the registered tree; without a hello or
+    without samples the lock coverage is unverifiable, which is NOISE (fail closed)."""
+    try:
+        return json.loads((state / 'noise-verdict.json').read_text()), 'guardian noise-verdict.json'
+    except (OSError, ValueError):
+        pass
+    try:
+        hello = json.loads((state / 'manifest.json').read_text()).get('hello')
+        events = [json.loads(line) for line in (state / 'guardian.jsonl').read_text().splitlines() if line.strip()]
+        windows = [json.loads(line) for line in (state / 'noise-samples.jsonl').read_text().splitlines() if line.strip()]
+    except (OSError, ValueError) as exc:
+        return unverifiable(f'guardian records unreadable: {exc}'), 'wrapper: no samples'
+    start = next((e['mono'] for e in events if e.get('event') == 'hello'), None)
+    if not hello or start is None:
+        return unverifiable('no hello recorded'), 'wrapper: no hello'
+    if not windows:
+        return unverifiable('no noise sample recorded'), 'wrapper: no samples'
+    tree = {'tree_cgroups': [guardian_cgroup] + [x['cgroup'] for x in described.get('scopes', []) if x.get('cgroup')]
+            + [x['path'] for x in described.get('cgroups', [])],
+            'declared_cgroups': hello.get('declared_cgroups', [])}
+    return admission.evaluate(windows, start, end, tree), 'wrapper: noise-samples.jsonl'
+
+
 def open_fds() -> dict:
     """This process's open descriptors and what they name: no lock of an ancestor is inherited."""
     out = {}
@@ -277,7 +308,10 @@ class Run:
         done = self.guardian_cleanup(reason) if trigger != 'guardian_died' else None
         if done is None:
             proof = self.own_cleanup(reason)
-            rec['cleanup'] = {'by': 'wrapper', 'ok': proof['ok'], 'verdict': None, 'timeouts': None}
+            verdict, source = fallback_verdict(self.state, (self.guardian or {}).get('cgroup'), proof.get('manifest') or {},
+                                               proof['trigger']['mono'])
+            rec['cleanup'] = {'by': 'wrapper', 'ok': proof['ok'], 'verdict': verdict, 'verdict_source': source,
+                              'timeouts': None}
         else:
             proof = done.get('proof') or {}
             rec['cleanup'] = {'by': 'guardian', **{k: done.get(k) for k in ('ok', 'error', 'timeouts', 'verdict')}}
