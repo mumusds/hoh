@@ -255,7 +255,7 @@ pub(super) fn submit_in(
                     .1
                     .team
                     .into_keys(),
-                ctx.resource_bundle,
+                ctx,
             )?;
             // The project's latest approved specification, adopted after run.created; with none, the run is BLOCKED
             // on its question runtime:no_spec in this commit (docs/adr/ADR-031.md decision 1).

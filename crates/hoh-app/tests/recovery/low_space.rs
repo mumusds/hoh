@@ -28,6 +28,8 @@ struct SpaceFault {
     available: AtomicU64,
     /// When true, `before_commit` returns `PersistError::Full` (simulating state-tx ENOSPC/EDQUOT).
     fail_db_full: AtomicBool,
+    /// Optional post-preflight object write fault `(PutStep, raw_os_error)`.
+    put_step_fault: std::sync::Mutex<Option<(PutStep, i32)>>,
 }
 
 impl SpaceFault {
@@ -35,6 +37,7 @@ impl SpaceFault {
         Arc::new(Self {
             available: AtomicU64::new(available.unwrap_or(u64::MAX)),
             fail_db_full: AtomicBool::new(false),
+            put_step_fault: std::sync::Mutex::new(None),
         })
     }
 
@@ -46,12 +49,25 @@ impl SpaceFault {
     fn set_db_full(&self, on: bool) {
         self.fail_db_full.store(on, Ordering::SeqCst);
     }
+
+    fn set_put_step_fault(&self, fault: Option<(PutStep, i32)>) {
+        *self.put_step_fault.lock().unwrap() = fault;
+    }
 }
 
 impl FaultHooks for SpaceFault {
     fn public_available_bytes(&self) -> Option<u64> {
         let v = self.available.load(Ordering::SeqCst);
         (v != u64::MAX).then_some(v)
+    }
+
+    fn public_put_step(&self, step: PutStep) -> std::io::Result<()> {
+        if let Some((target, errno)) = *self.put_step_fault.lock().unwrap()
+            && step == target
+        {
+            return Err(std::io::Error::from_raw_os_error(errno));
+        }
+        Ok(())
     }
 
     fn before_commit(&self) -> Result<(), PersistError> {
@@ -781,5 +797,161 @@ async fn test_064_04_replay_once() -> R {
         "1",
         "recovery must not create a second user block"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_064_04_resource_pin_low_space_is_not_db_full() -> R {
+    // M4T03B-101 (fault injection): A resource bundle pin refused by object space preflight must
+    // return HTTP 503 STORAGE_LOW_SPACE (retryable=false) with byte fields, NEVER DB_FULL (retryable=true).
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("p");
+    init_git(&project)?;
+    let avail = 4 << 20;
+    let fault = SpaceFault::new(Some(avail));
+    let host = start_host_with(&project, Arc::clone(&fault)).await?;
+
+    let bundle_bytes =
+        serde_json::to_vec(&hoh_core::resource_bundle::Bundle::current())?.len() as u64;
+    let body = json!({
+        "schema_version": "1.0",
+        "command_id": "cmd-start-low-pin",
+        "idempotency_key": "key-start-low-pin",
+        "run_id": null,
+        "expected_revision": 0,
+        "kind": "StartRun",
+        "payload": {"goal": "resource pin low space", "mode": "AUTO", "interactive": false}
+    });
+    let (status, reply) = world::exchange(&host, "POST", "/v1/commands", Some(&body)).await?;
+    assert_eq!(status, 503, "{reply}");
+    assert_eq!(
+        reply["code"], "STORAGE_LOW_SPACE",
+        "resource pin low space must not become DB_FULL: {reply}"
+    );
+    assert_eq!(reply["retryable"], false, "{reply}");
+    assert_eq!(reply["details"]["reason"], "STORAGE_LOW_SPACE", "{reply}");
+    assert_eq!(reply["details"]["available_bytes"], avail, "{reply}");
+    assert_eq!(reply["details"]["min_free_bytes"], MIN_FREE, "{reply}");
+    assert_eq!(
+        reply["details"]["required_bytes"],
+        MIN_FREE + bundle_bytes,
+        "{reply}"
+    );
+    assert_eq!(query(&db(&project), "SELECT count(*) FROM runs")?, "0");
+    assert_eq!(
+        query(
+            &db(&project),
+            "SELECT count(*) FROM commands WHERE command_id = 'cmd-start-low-pin'"
+        )?,
+        "0"
+    );
+
+    // Recover space -> StartRun succeeds and pins the resource bundle.
+    fault.set_available(Some(256 << 20));
+    let (ok_status, ok_reply) = world::exchange(&host, "POST", "/v1/commands", Some(&body)).await?;
+    assert_eq!(ok_status, 202, "{ok_reply}");
+    host.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_064_04_post_preflight_space_error_maps_to_low_space() -> R {
+    // M4T03B-105 (fault injection): A write/fsync ENOSPC or EDQUOT after preflight passes must map
+    // via is_space_error to HTTP 503 STORAGE_LOW_SPACE (retryable=false) with fresh byte fields,
+    // NEVER 503 UNPROCESSABLE or DB_FULL, leaving no staged files or accepted rows.
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("p");
+    init_git(&project)?;
+    let fake_preflight_avail = 999_999_999_999u64;
+    let fault = SpaceFault::new(Some(fake_preflight_avail));
+    let host = start_host_with(&project, Arc::clone(&fault)).await?;
+    let (run_id, rev) = start_run_http(&host).await?;
+
+    let payload_len = 32 << 10;
+    for (idx, (step, errno)) in [(PutStep::WriteTemp, 28), (PutStep::FsyncTemp, 122)]
+        .into_iter()
+        .enumerate()
+    {
+        fault.set_put_step_fault(Some((step, errno)));
+        let text = format!("{idx}-{}", large_input_text(payload_len - 2));
+        assert_eq!(text.len(), payload_len);
+        let expected_sha = hoh_core::specindex::digest(text.as_bytes());
+        let expected_path = objects::object_path(&project, &expected_sha)?;
+        let send_body = json!({
+            "schema_version": "1.0",
+            "command_id": format!("cmd-post-preflight-{idx}"),
+            "idempotency_key": format!("key-post-preflight-{idx}"),
+            "run_id": run_id,
+            "expected_revision": rev,
+            "kind": "SendInput",
+            "payload": {"text": text, "target_role": null, "input_kind": "REPLY"}
+        });
+        let (status, reply) =
+            world::exchange(&host, "POST", "/v1/commands", Some(&send_body)).await?;
+        assert_eq!(status, 503, "step={step:?} errno={errno}: {reply}");
+        assert_eq!(
+            reply["code"], "STORAGE_LOW_SPACE",
+            "step={step:?} errno={errno}: must not be UNPROCESSABLE or DB_FULL: {reply}"
+        );
+        assert_eq!(reply["retryable"], false, "{reply}");
+        assert_eq!(reply["details"]["reason"], "STORAGE_LOW_SPACE", "{reply}");
+        assert_eq!(reply["details"]["min_free_bytes"], MIN_FREE, "{reply}");
+        assert_eq!(
+            reply["details"]["required_bytes"],
+            MIN_FREE + payload_len as u64,
+            "{reply}"
+        );
+        // Fresh statvfs value, not the stale fake preflight override.
+        let reported_avail = reply["details"]["available_bytes"]
+            .as_u64()
+            .ok_or("missing available_bytes")?;
+        assert_ne!(
+            reported_avail, fake_preflight_avail,
+            "must report fresh filesystem available_bytes, not stale preflight override"
+        );
+        assert!(
+            !expected_path.exists(),
+            "failed seal must not publish object"
+        );
+        if let Some(shard) = expected_path.parent()
+            && shard.exists()
+        {
+            for entry in std::fs::read_dir(shard)? {
+                let name = entry?.file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.starts_with('.'),
+                    "dangling staged file {name} after {step:?}"
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        query(
+            &db(&project),
+            "SELECT count(*) FROM events WHERE kind IN ('input.accepted', 'public.message')"
+        )?,
+        "0"
+    );
+    assert_eq!(
+        query(&db(&project), "SELECT count(*) FROM input_queue")?,
+        "0"
+    );
+
+    // Clear fault -> SendInput succeeds.
+    fault.set_put_step_fault(None);
+    let ok_body = json!({
+        "schema_version": "1.0",
+        "command_id": "cmd-post-preflight-ok",
+        "idempotency_key": "key-post-preflight-ok",
+        "run_id": run_id,
+        "expected_revision": rev,
+        "kind": "SendInput",
+        "payload": {"text": large_input_text(payload_len), "target_role": null, "input_kind": "REPLY"}
+    });
+    let (ok_status, ok_reply) =
+        world::exchange(&host, "POST", "/v1/commands", Some(&ok_body)).await?;
+    assert_eq!(ok_status, 202, "{ok_reply}");
+    host.shutdown().await;
     Ok(())
 }

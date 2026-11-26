@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::persistence::{
     Availability, NewAttempt, Options, RunTarget, Store, SubmitCommand, selftest,
 };
+use crate::resource_bundle::Bundle;
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},

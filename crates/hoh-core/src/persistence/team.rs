@@ -643,7 +643,7 @@ pub(super) fn checkpoint(
             .iter()
             .filter(|b| !live.contains(&b.role))
             .map(|b| b.role.clone()),
-        ctx.resource_bundle,
+        ctx,
     )?;
     let mut outbox = Vec::new();
     let mut changed = !events.is_empty();
@@ -821,7 +821,7 @@ pub(super) fn checkpoint(
             &project_id,
             run_id,
             [name.clone()],
-            ctx.resource_bundle,
+            ctx,
         )?);
         events.push(applied(name, 1, serde_json::Value::Null, to));
     }

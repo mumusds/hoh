@@ -154,6 +154,24 @@ pub fn is_space_error(err: &std::io::Error) -> bool {
     ) || matches!(err.raw_os_error(), Some(28 | 122))
 }
 
+/// Build a fresh [`LowSpace`] snapshot after a post-preflight OS space error (`ENOSPC`/`EDQUOT`).
+/// Always queries current filesystem capacity via `statvfs` (falling back to 0 if unavailable),
+/// never reusing a stale preflight estimate.
+pub fn low_space_after_io(
+    dir: &Path,
+    object_write_bytes: Option<u64>,
+    min_free_bytes: u64,
+) -> LowSpace {
+    let write_bytes = object_write_bytes.unwrap_or(UNKNOWN_LENGTH_RESERVE_BYTES);
+    let required_bytes = write_bytes.saturating_add(min_free_bytes);
+    let available_bytes = available_bytes(dir).unwrap_or(0);
+    LowSpace {
+        available_bytes,
+        required_bytes,
+        min_free_bytes,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
