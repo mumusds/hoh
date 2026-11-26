@@ -105,17 +105,41 @@ fn kind_registry_dynamic_branches_produce_registered_variants() {
         ProducedEventKind::InputRejected
     );
 
-    // PublicKind variants.
-    for (pk, expected) in [
-        (PublicKind::Message, ProducedEventKind::PublicMessage),
-        (PublicKind::ToolStart, ProducedEventKind::PublicToolStarted),
-        (PublicKind::ToolEnd, ProducedEventKind::PublicToolCompleted),
-        (PublicKind::Activity, ProducedEventKind::PublicActivity),
-        (PublicKind::Gap, ProducedEventKind::PublicGap),
-        (PublicKind::Diagnostic, ProducedEventKind::PublicDiagnostic),
+    // PublicKind variants (public.diagnostic follows the CR-028 Unknown row).
+    for (pk, expected, expected_class) in [
+        (
+            PublicKind::Message,
+            ProducedEventKind::PublicMessage,
+            &[Layer::Agent][..],
+        ),
+        (
+            PublicKind::ToolStart,
+            ProducedEventKind::PublicToolStarted,
+            &[Layer::Agent][..],
+        ),
+        (
+            PublicKind::ToolEnd,
+            ProducedEventKind::PublicToolCompleted,
+            &[Layer::Agent][..],
+        ),
+        (
+            PublicKind::Activity,
+            ProducedEventKind::PublicActivity,
+            &[Layer::Agent][..],
+        ),
+        (
+            PublicKind::Gap,
+            ProducedEventKind::PublicGap,
+            &[Layer::Agent][..],
+        ),
+        (
+            PublicKind::Diagnostic,
+            ProducedEventKind::PublicDiagnostic,
+            &[Layer::Project, Layer::Iteration, Layer::Agent][..],
+        ),
     ] {
         assert_eq!(ProducedEventKind::from_public_kind(pk), expected);
-        assert_eq!(expected.class(), &[Layer::Agent]);
+        assert_eq!(expected.class(), expected_class);
     }
 
     // All 30 settle step combinations (15 suffixes x 2 prefixes).
@@ -338,4 +362,60 @@ fn kind_registry_layers_for_never_empty_and_falls_back_to_project() {
             "{record_kind:?} with run_id must stay Iteration"
         );
     }
+}
+
+#[test]
+fn kind_registry_public_diagnostic_follows_unknown_row() {
+    let diag = ProducedEventKind::PublicDiagnostic;
+    assert_eq!(
+        diag.class(),
+        &[Layer::Project, Layer::Iteration, Layer::Agent]
+    );
+    let unknown = EventKind::Unknown("unlisted.kind".to_owned());
+    for has_run in [false, true] {
+        for has_iteration in [false, true] {
+            for has_role_epoch in [false, true] {
+                for has_attempt in [false, true] {
+                    let id = EventIdentity {
+                        has_run,
+                        has_iteration,
+                        has_role_epoch,
+                        has_attempt,
+                    };
+                    assert_eq!(
+                        diag.layers_for(id),
+                        unknown.layers_for(id),
+                        "public.diagnostic must match Unknown row for {id:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        diag.layers_for(EventIdentity::default()),
+        vec![Layer::Project]
+    );
+    assert_eq!(
+        diag.layers_for(EventIdentity {
+            has_run: true,
+            ..Default::default()
+        }),
+        vec![Layer::Project, Layer::Iteration]
+    );
+    assert_eq!(
+        diag.layers_for(EventIdentity {
+            has_run: true,
+            has_iteration: true,
+            has_role_epoch: true,
+            has_attempt: true,
+        }),
+        vec![Layer::Project, Layer::Iteration, Layer::Agent]
+    );
+    assert_eq!(
+        diag.layers_for(EventIdentity {
+            has_role_epoch: true,
+            ..Default::default()
+        }),
+        vec![Layer::Project]
+    );
 }

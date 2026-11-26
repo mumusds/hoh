@@ -353,7 +353,8 @@ macro_rules! define_produced_event_kinds {
             CommanderWorkdir => ("commander.workdir", &[Layer::Iteration]),
             PlanWriteObservationFailed => ("plan.write_observation_failed", &[Layer::Iteration]),
             NeedDecision => ("need_decision", &[Layer::Iteration]),
-            PublicDiagnostic => ("public.diagnostic", &[Layer::Agent]),
+            // Not listed in CR-028 §2 table: classified per the Unknown row (P; I with run; A with attempt).
+            PublicDiagnostic => ("public.diagnostic", &[Layer::Project, Layer::Iteration, Layer::Agent]),
         ] [ $( $( $extra ),+ )? ]);
     };
 }
@@ -521,6 +522,9 @@ impl ProducedEventKind {
                 vec![Layer::Project]
             };
         }
+        if self == Self::PublicDiagnostic {
+            return unknown_layers(id);
+        }
         let mut out = Vec::with_capacity(2);
         for &layer in self.class() {
             match layer {
@@ -533,6 +537,18 @@ impl ProducedEventKind {
         }
         out
     }
+}
+
+/// Layer rule for the CR-028 §2 Unknown row: `P`; plus `I` with a Run/iteration; plus `A` with an Attempt.
+fn unknown_layers(id: EventIdentity) -> Vec<Layer> {
+    let mut layers = vec![Layer::Project];
+    if id.has_run || id.has_iteration {
+        layers.push(Layer::Iteration);
+    }
+    if id.has_attempt {
+        layers.push(Layer::Agent);
+    }
+    layers
 }
 
 /// Strip control characters (including ESC/NUL/newlines) and cap length for unrecognised adapter event names.
@@ -576,16 +592,7 @@ impl EventKind {
     pub fn layers_for(&self, id: EventIdentity) -> Vec<Layer> {
         match self {
             Self::Produced(k) => k.layers_for(id),
-            Self::Unknown(_) => {
-                let mut layers = vec![Layer::Project];
-                if id.has_run || id.has_iteration {
-                    layers.push(Layer::Iteration);
-                }
-                if id.has_attempt {
-                    layers.push(Layer::Agent);
-                }
-                layers
-            }
+            Self::Unknown(_) => unknown_layers(id),
         }
     }
 }
