@@ -108,8 +108,11 @@ def policy(ls: LockSet) -> dict | None:
     for line in text.splitlines():
         parts = line.split()
         if len(parts) >= 5 and parts[0] == 'f' and parts[1] == str(ls.measure):
-            return {'mode': int(parts[2], 8), 'uid': pwd.getpwnam(parts[3]).pw_uid,
-                    'gid': grp.getgrnam(parts[4]).gr_gid, 'line': line}
+            try:
+                return {'mode': int(parts[2], 8), 'uid': pwd.getpwnam(parts[3]).pw_uid,
+                        'gid': grp.getgrnam(parts[4]).gr_gid, 'line': line}
+            except (KeyError, ValueError) as exc:
+                raise FacilityError(f'{ls.conf}: the measurement lock entry {line!r} is malformed ({exc})') from None
     raise FacilityError(f'{ls.conf} has no "f {ls.measure} ..." entry')
 
 
@@ -136,8 +139,14 @@ def check_facility(ls: LockSet) -> dict:
     fd = os.open(ls.registry, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        rows = [json.loads(line) for line in Path(ls.registry).read_text().splitlines() if line.strip()]
-        first = next((r for r in rows if r.get('boot_id') == boot and r.get('path') == str(ls.measure)), None)
+        try:
+            rows = [json.loads(line) for line in Path(ls.registry).read_text().splitlines() if line.strip()]
+            first = next((r for r in rows if r['boot_id'] == boot and r['path'] == str(ls.measure)), None)
+            if first is not None:
+                first = {'dev': int(first['dev']), 'ino': int(first['ino'])}
+        except (ValueError, KeyError, TypeError) as exc:
+            raise FacilityError(f'the lock registry {ls.registry} is malformed ({type(exc).__name__}: {exc}); it is '
+                                f'never rewritten here') from None
         if first is None:
             os.write(fd, (json.dumps({'boot_id': boot, 'path': str(ls.measure), 'dev': st.st_dev, 'ino': st.st_ino,
                                       'at': time.time(), 'by': os.getpid()}) + '\n').encode())

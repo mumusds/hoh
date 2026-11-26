@@ -54,6 +54,22 @@ class Facility(unittest.TestCase):
         self.ls.measure.unlink()
         r=subprocess.run(CLI+['facility','--fixture-locks',str(self.dir)],capture_output=True,text=True)
         self.assertEqual(r.returncode,1);self.assertIn('missing',r.stderr)
+    def test_malformed_policy_or_registry_lines_are_facility_failures(self):
+        # M4T03A-007: a broken registration is a FAIL with a reason, never a traceback.
+        user=__import__('pwd').getpwuid(os.getuid()).pw_name;group=__import__('grp').getgrgid(os.getgid()).gr_name
+        top=f'{locks.TOPOLOGY}slot={self.ls.slot} registry={self.ls.registry}\n'
+        for line in (f'f {self.ls.measure} 0664 no-such-user-m4t03 {group} -',f'f {self.ls.measure} 06x4 {user} {group} -',
+                     f'f {self.ls.measure} 0664 {user} no-such-group-m4t03 -'):
+            with self.subTest(line=line):
+                self.ls.conf.write_text(top+line+'\n')
+                with self.assertRaises(locks.FacilityError):locks.check_facility(self.ls)
+        locks.fixture_init(self.ls)
+        for row in ('{"boot_id": "x", "path"','{"boot_id": "%s", "path": "%s"}'%(locks.boot_id(),self.ls.measure),'[1]'):
+            with self.subTest(row=row):
+                self.ls.registry.write_text(row+'\n')
+                with self.assertRaises(locks.FacilityError):locks.check_facility(self.ls)
+        r=subprocess.run(CLI+['facility','--fixture-locks',str(self.dir)],capture_output=True,text=True)
+        self.assertEqual(r.returncode,1);self.assertIn('FAIL: measurement facility',r.stderr);self.assertNotIn('Traceback',r.stderr)
     def test_the_fixture_seam_cannot_name_the_machine_locks(self):
         with self.assertRaises(ValueError):locks.LockSet.fixture(Path(locks.MACHINE_MEASURE).parent)
         self.assertTrue(locks.LockSet.machine().gate);self.assertFalse(self.ls.gate)
@@ -84,6 +100,12 @@ class Admission(unittest.TestCase):
         self.assertLessEqual(sum(r['waited_s'] for r in recs),0.4+0.2)
         # The slot taken first is released again with the failure.
         fd=os.open(self.ls.slot,os.O_RDONLY);self.addCleanup(os.close,fd);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    def test_a_lock_inode_that_changed_after_the_check_is_a_facility_failure(self):
+        # M4T03A-006: the inode opened is compared with the one the registration check saw; both locks go again.
+        st=os.stat(self.ls.measure)
+        with self.assertRaisesRegex(locks.FacilityError,'changed'):
+            locks.acquire_exclusive(self.ls,cap=2.0,expect={'dev':st.st_dev,'ino':st.st_ino+1})
+        self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
     def test_the_machine_budget_cannot_be_lowered(self):
         with self.assertRaises(ValueError):locks.wait_cap(locks.LockSet.machine(),3.0)
         self.assertEqual(locks.wait_cap(locks.LockSet.machine(),None),30.0)
@@ -112,6 +134,16 @@ class Inheritance(unittest.TestCase):
         self.assertNotEqual(r.returncode,0);self.assertIn('ancestor',r.stderr)
     def test_an_owner_whose_files_do_not_hold_the_lock_fails(self):
         ctx=locks.export_context(self.ls,self.held,'x1');self.held.close()
+        r=self.verify_in_child(dict(os.environ,HOH_M4_LOCKS=ctx))
+        self.assertNotEqual(r.returncode,0);self.assertIn('does not hold',r.stderr)
+
+    def test_an_ancestor_holding_only_a_shared_lock_is_not_the_exclusive_holder(self):
+        # M4T03A-006: the holder's open file must hold each lock WRITE; a READ (shared) flock proves nothing.
+        ctx=locks.export_context(self.ls,self.held,'x1');self.held.close()
+        fds=[]
+        for path in (self.ls.slot,self.ls.measure):
+            fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC);fcntl.flock(fd,fcntl.LOCK_SH);fds.append(fd);self.addCleanup(os.close,fd)
+        self.assertTrue(locks.holds_lock(os.getpid(),self.ls.measure,write=False))
         r=self.verify_in_child(dict(os.environ,HOH_M4_LOCKS=ctx))
         self.assertNotEqual(r.returncode,0);self.assertIn('does not hold',r.stderr)
 
