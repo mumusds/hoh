@@ -27,8 +27,11 @@ DRY=0
 M4_ONLY=0
 M4_LOCK=/run/lock/hoh-m4-measure.lock
 M4_CONF=/etc/tmpfiles.d/hoh-m4-measure.conf
-ENOSPC_IMAGE="${HOH_ENOSPC_IMAGE:-/home/ai/dev/.hoh-enospc.img}"
-ENOSPC_MOUNT="${HOH_ENOSPC_MOUNT:-/home/ai/dev/.hoh-enospc}"
+# Machine-wide test files live beside the main checkout (its parent directory, shared by every worktree): the test slot,
+# the D4 registry and the ENOSPC image; no source names a home path (M4T03A-012).
+DEV_DIR="$(dirname -- "$(dirname -- "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)")")"
+ENOSPC_IMAGE="${HOH_ENOSPC_IMAGE:-$DEV_DIR/.hoh-enospc.img}"
+ENOSPC_MOUNT="${HOH_ENOSPC_MOUNT:-$DEV_DIR/.hoh-enospc}"
 ENOSPC_MIB=64
 for arg in "$@"; do
   case "$arg" in
@@ -45,7 +48,7 @@ APT+=("${SSH_LIBS[@]}")
 # The M4 measurement facility: the D4 lock policy and the ENOSPC loop mount, recorded under "m4" in test-infra.json.
 m4_facility() {
   local slot want
-  slot="${HOH_TEST_SLOT:-/home/ai/dev/.hoh-test-slot.lock}"
+  slot="${HOH_TEST_SLOT:-$DEV_DIR/.hoh-test-slot.lock}"
   # The policy is the host's registration: the lock it creates at boot, and the slot and inode registry it pairs with.
   want="$(printf '# Managed by hoh scripts/dev/test-infra.sh: the D4 measurement lock (CR-028 section 5.1, C1)\n# hoh-m4-locks slot=%s registry=%s\nf %s 0664 %s %s -' \
     "$slot" "$(dirname -- "$slot")/.hoh-m4-measure-registry.jsonl" "$M4_LOCK" "$(id -un)" "$(id -gn)")"
