@@ -1,0 +1,275 @@
+"""The two machine-wide locks of the M4 measurement (CR-028 §5.1, C1; CTO decisions Q1, Q3, Q4).
+
+1. The development test slot (`MACHINE_SLOT`, the flock pre-pr and run_check callers take, docs/19 BT-03).
+2. The D4 measurement lock (`MACHINE_MEASURE`): one inode on /run/lock, created at boot by the tmpfiles.d policy
+   `MACHINE_CONF` that scripts/dev/test-infra.sh installs. The policy is this host's registration: without it the host
+   is not a measurement host (GitHub CI) and the shared wrapper is a recorded no-op (Q4); with it a missing file, another
+   owner/mode or another inode than the first one registered under this boot_id is a facility FAILURE (Q3). Nothing
+   here creates, unlinks or replaces the machine lock.
+
+The measurement wrapper takes both exclusively, slot first, within one wait budget of 30 s; ordinary loads take the D4
+lock shared. A descendant of the exclusive holder proves the inheritance from the kernel, never from the environment
+string alone: the holder named by HOH_M4_LOCKS is its ancestor with the same start time, each lock path still has the
+named inode, and the holder's own open file holds that inode's WRITE flock (/proc/<pid>/fdinfo, which lists the locks
+owned by that open file only). run_check closes inherited descriptors, so the proof does not need them.
+
+The fixture seam (`LockSet.fixture`) puts the same files under a test's own directory; it can never name the machine
+paths, its records say gate=false, and only it may lower the wait budget (inventory §2.2).
+"""
+from __future__ import annotations
+import dataclasses, fcntl, grp, json, os, pwd, stat, time
+from pathlib import Path
+from proc import alive_as, ancestors, boot_id, start_time  # noqa: F401  (start_time re-exported for tests)
+
+MACHINE_SLOT = '/home/ai/dev/.hoh-test-slot.lock'
+MACHINE_MEASURE = '/run/lock/hoh-m4-measure.lock'
+MACHINE_CONF = '/etc/tmpfiles.d/hoh-m4-measure.conf'
+MACHINE_REGISTRY = '/home/ai/dev/.hoh-m4-measure-registry.jsonl'
+WAIT_CAP = 30.0
+POLL = 0.05
+
+
+class FacilityError(Exception):
+    """The registered measurement facility is not as registered: a FAIL, never a skip."""
+
+
+class InheritError(Exception):
+    """HOH_M4_LOCKS is present but the kernel does not confirm it: fail closed."""
+
+
+class Busy(Exception):
+    def __init__(self, records):
+        super().__init__('MEASUREMENT_BUSY')
+        self.records = records
+
+
+@dataclasses.dataclass(frozen=True)
+class LockSet:
+    slot: Path
+    measure: Path
+    conf: Path
+    registry: Path
+    gate: bool
+
+    @staticmethod
+    def machine() -> 'LockSet':
+        return LockSet(Path(MACHINE_SLOT), Path(MACHINE_MEASURE), Path(MACHINE_CONF), Path(MACHINE_REGISTRY), True)
+
+    @staticmethod
+    def fixture(directory: Path) -> 'LockSet':
+        d = Path(directory).resolve()
+        reserved = {Path(p).parent.resolve() for p in (MACHINE_SLOT, MACHINE_MEASURE, MACHINE_CONF, MACHINE_REGISTRY)}
+        if d in reserved:
+            raise ValueError(f'a fixture lock directory cannot be a machine lock directory: {d}')
+        return LockSet(d / 'slot.lock', d / 'measure.lock', d / 'tmpfiles.conf', d / 'registry.jsonl', False)
+
+    def describe(self) -> dict:
+        return {'slot': str(self.slot), 'measure': str(self.measure), 'policy': str(self.conf),
+                'registry': str(self.registry), 'gate': self.gate}
+
+
+def fixture_init(ls: LockSet) -> None:
+    """The fixture's test-infra: both lock files and a policy naming this user, as the machine's tmpfiles entry does."""
+    if ls.gate:
+        raise ValueError('fixture_init never touches the machine locks')
+    ls.slot.parent.mkdir(parents=True, exist_ok=True)
+    for path, mode in ((ls.slot, 0o644), (ls.measure, 0o664)):
+        if not path.exists():
+            path.write_text('')
+        os.chmod(path, mode)
+    user, group = pwd.getpwuid(os.getuid()).pw_name, grp.getgrgid(os.getgid()).gr_name
+    ls.conf.write_text(f'# fixture policy\nf {ls.measure} 0664 {user} {group} -\n')
+
+
+def policy(ls: LockSet) -> dict | None:
+    """The tmpfiles.d `f` line for the measurement lock: mode, user and group it must have, or None if not registered."""
+    try:
+        text = ls.conf.read_text()
+    except FileNotFoundError:
+        return None
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0] == 'f' and parts[1] == str(ls.measure):
+            return {'mode': int(parts[2], 8), 'uid': pwd.getpwnam(parts[3]).pw_uid,
+                    'gid': grp.getgrnam(parts[4]).gr_gid, 'line': line}
+    raise FacilityError(f'{ls.conf} has no "f {ls.measure} ..." entry')
+
+
+def check_facility(ls: LockSet) -> dict:
+    """Registration state of the measurement lock; raises FacilityError when a registered facility is not compliant."""
+    rule = policy(ls)
+    if rule is None:
+        return {'registered': False, 'locks': ls.describe(),
+                'note': f'not a measurement host: no lock policy {ls.conf} (Q4)'}
+    try:
+        st = os.lstat(ls.measure)
+    except FileNotFoundError:
+        raise FacilityError(f'measurement lock {ls.measure} is missing on a registered host') from None
+    if not stat.S_ISREG(st.st_mode):
+        raise FacilityError(f'measurement lock {ls.measure} is not a regular file')
+    if stat.S_IMODE(st.st_mode) != rule['mode']:
+        raise FacilityError(f'measurement lock {ls.measure} has mode {stat.S_IMODE(st.st_mode):o}, policy {rule["mode"]:o}')
+    if st.st_uid != rule['uid'] or st.st_gid != rule['gid']:
+        raise FacilityError(f'measurement lock {ls.measure} is owned by {st.st_uid}:{st.st_gid}, policy {rule["uid"]}:{rule["gid"]}')
+    boot = boot_id()
+    lock = {'path': str(ls.measure), 'dev': st.st_dev, 'ino': st.st_ino, 'uid': st.st_uid, 'mode': f'{rule["mode"]:o}'}
+    fd = os.open(ls.registry, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rows = [json.loads(line) for line in Path(ls.registry).read_text().splitlines() if line.strip()]
+        first = next((r for r in rows if r.get('boot_id') == boot and r.get('path') == str(ls.measure)), None)
+        if first is None:
+            os.write(fd, (json.dumps({'boot_id': boot, 'path': str(ls.measure), 'dev': st.st_dev, 'ino': st.st_ino,
+                                      'at': time.time(), 'by': os.getpid()}) + '\n').encode())
+            state = 'new'
+        elif (first['dev'], first['ino']) != (st.st_dev, st.st_ino):
+            raise FacilityError(f'measurement lock {ls.measure} inode {st.st_dev}:{st.st_ino} differs from the first '
+                                f'registration {first["dev"]}:{first["ino"]} under boot {boot}')
+        else:
+            state = 'match'
+    finally:
+        os.close(fd)
+    return {'registered': True, 'locks': ls.describe(), 'policy': rule['line'], 'boot_id': boot, 'lock': lock,
+            'registration': state}
+
+
+def wait_cap(ls: LockSet, requested: float | None) -> float:
+    if requested is None:
+        return WAIT_CAP
+    if ls.gate and requested != WAIT_CAP:
+        raise ValueError('the machine locks keep the production 30 s admission budget')
+    if not 0 < requested <= WAIT_CAP:
+        raise ValueError('a wait cap is in (0, 30] s')
+    return requested
+
+
+@dataclasses.dataclass
+class Held:
+    slot_fd: int
+    measure_fd: int
+    records: list
+
+    def close(self) -> dict:
+        at = time.monotonic()
+        for name in ('slot_fd', 'measure_fd'):
+            fd = getattr(self, name)
+            if fd >= 0:
+                os.close(fd)
+                setattr(self, name, -1)
+        return {'closed_mono': at, 'closed_wall': time.time(), 'pid': os.getpid()}
+
+
+def _take(path: Path, flags: int, deadline: float, name: str, records: list) -> int | None:
+    fd = os.open(path, flags, 0o644)
+    st = os.fstat(fd)
+    rec = {'lock': name, 'path': str(path), 'dev': st.st_dev, 'ino': st.st_ino, 'fd': fd, 'pid': os.getpid(),
+           'requested_mono': time.monotonic(), 'requested_wall': time.time(), 'acquired_mono': None,
+           'acquired_wall': None, 'waited_s': 0.0}
+    records.append(rec)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rec.update(acquired_mono=time.monotonic(), acquired_wall=time.time())
+            rec['waited_s'] = round(rec['acquired_mono'] - rec['requested_mono'], 3)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                rec['waited_s'] = round(time.monotonic() - rec['requested_mono'], 3)
+                os.close(fd)
+                rec['fd'] = None
+                return None
+            time.sleep(POLL)
+
+
+def acquire_exclusive(ls: LockSet, cap: float | None = None, expect: dict | None = None) -> Held:
+    """Slot, then the D4 lock, exclusively, both within `cap` seconds in total; Busy if not."""
+    deadline = time.monotonic() + wait_cap(ls, cap)
+    records: list = []
+    slot = _take(ls.slot, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, deadline, 'slot', records)
+    if slot is None:
+        raise Busy(records)
+    measure = _take(ls.measure, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, deadline, 'measure', records)
+    if measure is None:
+        os.close(slot)
+        records[0]['released_mono'] = time.monotonic()
+        raise Busy(records)
+    if expect and (records[1]['dev'], records[1]['ino']) != (expect['dev'], expect['ino']):
+        os.close(slot)
+        os.close(measure)
+        raise FacilityError('the measurement lock changed between its registration check and its open')
+    return Held(slot, measure, records)
+
+
+def _lock_lines(pid: int):
+    base = Path(f'/proc/{pid}/fdinfo')
+    for entry in base.iterdir():
+        try:
+            text = entry.read_text()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if line.startswith('lock:'):
+                yield entry.name, line.split()[1:]
+
+
+def holds_lock(pid: int, path: Path | str, write: bool, dev_ino: tuple[int, int] | None = None) -> bool:
+    """Whether an open file of `pid` holds a FLOCK on `path`'s inode (WRITE when `write`), by /proc/<pid>/fdinfo."""
+    if dev_ino is None:
+        st = os.stat(path)
+        dev_ino = (st.st_dev, st.st_ino)
+    want = (os.major(dev_ino[0]), os.minor(dev_ino[0]), dev_ino[1])
+    try:
+        for _fd, f in _lock_lines(pid):
+            if len(f) < 6 or f[1] == '->' or f[1] != 'FLOCK':
+                continue
+            if write and f[3] != 'WRITE':
+                continue
+            major, minor, ino = f[5].split(':')
+            if (int(major, 16), int(minor, 16), int(ino)) == want:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def export_context(ls: LockSet, held: Held, exec_id: str, guardian: dict | None = None) -> str:
+    rec = {r['lock']: r for r in held.records}
+    return json.dumps({'v': 1, 'exec_id': exec_id, 'owner': {'pid': os.getpid(), 'start': start_time(os.getpid())},
+                       'slot': {'path': str(ls.slot), 'dev': rec['slot']['dev'], 'ino': rec['slot']['ino']},
+                       'measure': {'path': str(ls.measure), 'dev': rec['measure']['dev'], 'ino': rec['measure']['ino']},
+                       'guardian': guardian}, separators=(',', ':'))
+
+
+def verify_inherited(env) -> dict:
+    """The verified exclusive context named by env['HOH_M4_LOCKS']; InheritError if any part is not confirmed."""
+    raw = env.get('HOH_M4_LOCKS')
+    if raw is None:
+        raise InheritError('no HOH_M4_LOCKS')
+    try:
+        ctx = json.loads(raw)
+        owner, exec_id = ctx['owner'], ctx['exec_id']
+        entries = {name: ctx[name] for name in ('slot', 'measure')}
+        pid, start = int(owner['pid']), str(owner['start'])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise InheritError(f'HOH_M4_LOCKS is malformed: {exc}') from None
+    if (pid, start) not in ancestors():
+        raise InheritError(f'lock holder {pid} (start {start}) is not an ancestor of this process')
+    for name, e in entries.items():
+        try:
+            st = os.stat(e['path'])
+        except OSError as exc:
+            raise InheritError(f'{name} lock {e["path"]}: {exc}') from None
+        if (st.st_dev, st.st_ino) != (e['dev'], e['ino']):
+            raise InheritError(f'{name} lock {e["path"]} inode {st.st_dev}:{st.st_ino} is not the named {e["dev"]}:{e["ino"]}')
+        if not holds_lock(pid, e['path'], write=True, dev_ino=(st.st_dev, st.st_ino)):
+            raise InheritError(f'lock holder {pid} does not hold the {name} lock {e["path"]}')
+    guardian = ctx.get('guardian')
+    if guardian:
+        g = (int(guardian['pid']), str(guardian['start']))
+        if not alive_as(*g):
+            raise InheritError(f'guardian {g[0]} is gone')
+        for name, e in entries.items():
+            if not holds_lock(g[0], e['path'], write=True, dev_ino=(e['dev'], e['ino'])):
+                raise InheritError(f'guardian {g[0]} does not hold the {name} lock {e["path"]}')
+    machine = (entries['slot']['path'], entries['measure']['path']) == (MACHINE_SLOT, MACHINE_MEASURE)
+    return {'exec_id': exec_id, 'gate': machine, 'owner': {'pid': pid, 'start': start}, **entries, 'guardian': guardian}
