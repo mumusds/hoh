@@ -173,7 +173,7 @@ async fn enqueue(store: &Store, tag: &str, messages: &[Message]) -> R {
                 project_id: "p1".to_owned(),
                 event_id: format!("enqueue/{tag}"),
                 run_id: Some("R".to_owned()),
-                kind: "test.enqueued".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::HandoffPrepared,
                 payload: json!({"tag": tag}),
             }],
             outbox: messages
@@ -235,7 +235,7 @@ impl Consumer for Touch {
                 project_id: "p1".to_owned(),
                 event_id: format!("{}/touched", message.message_id),
                 run_id: Some(message.run_id.clone()),
-                kind: "qa.touched".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::AttemptCreated,
                 payload: json!({"message_id": message.message_id}),
             }],
             attempts: Vec::new(),
@@ -382,7 +382,10 @@ async fn test_022_01_duplicates_and_reordering_apply_each_message_once() -> R {
             answers.push(((*id).to_owned(), reply));
         }
         let revision = one(&db, "SELECT revision FROM tasks WHERE task_id = 'T'")?;
-        let moves = one(&db, "SELECT count(*) FROM events WHERE kind = 'qa.touched'")?;
+        let moves = one(
+            &db,
+            "SELECT count(*) FROM events WHERE kind = 'attempt.created'",
+        )?;
         let receipts = one(&db, "SELECT count(*) FROM receipts")?;
         let replies: Vec<Value> = answers
             .iter()
@@ -737,7 +740,10 @@ async fn test_022_05_stale_epoch_spec_candidate_and_an_empty_handoff_are_refused
     );
     assert_eq!(after, before);
     assert_eq!(
-        one(&db, "SELECT count(*) FROM events WHERE kind = 'qa.touched'")?,
+        one(
+            &db,
+            "SELECT count(*) FROM events WHERE kind = 'attempt.created'"
+        )?,
         json!(0)
     );
     let refusals = rows(
@@ -816,7 +822,7 @@ async fn test_062_03_redelivery_applies_once_and_a_bad_foreign_key_rolls_back_it
             project_id: "p1".to_owned(),
             event_id: "bad/valid-event".to_owned(),
             run_id: Some("R".to_owned()),
-            kind: "qa.valid".to_owned(),
+            kind: hoh_core::kinds::ProducedEventKind::AttemptCreated,
             payload: json!({}),
         }],
         attempts: vec![NewAttempt {
@@ -1208,7 +1214,7 @@ async fn runtime_notices_in_the_outbox_are_left_for_their_own_consumer() -> R {
                 project_id: "p1".to_owned(),
                 event_id: "notice".to_owned(),
                 run_id: Some("R".to_owned()),
-                kind: "test.notice".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::RunnerDiagnostic,
                 payload: json!({}),
             }],
             outbox: vec![NewOutbox {
@@ -1361,7 +1367,10 @@ async fn a_handoffs_package_is_fenced_in_full_and_must_agree_with_its_envelope()
         json!(3)
     );
     assert_eq!(
-        one(&db, "SELECT count(*) FROM events WHERE kind = 'qa.touched'")?,
+        one(
+            &db,
+            "SELECT count(*) FROM events WHERE kind = 'attempt.created'"
+        )?,
         json!(0)
     );
     Ok(())
@@ -2153,7 +2162,7 @@ async fn a_returned_claim_does_not_make_other_writes_wait_longer_for_a_busy_data
                 project_id: "p1".to_owned(),
                 event_id: "w/event".to_owned(),
                 run_id: Some("R".to_owned()),
-                kind: "test.write".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::RunnerDiagnostic,
                 payload: json!({}),
             }],
             ..Commit::default()
@@ -2338,7 +2347,7 @@ async fn a_claim_held_when_the_writer_panics_cannot_start() -> R {
                 project_id: "p1".to_owned(),
                 event_id: "boom".to_owned(),
                 run_id: Some("R".to_owned()),
-                kind: "test.boom".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::RunnerDiagnostic,
                 payload: json!({}),
             }],
             ..Commit::default()
@@ -2530,7 +2539,7 @@ async fn resume(store: &Store, db: &Path, run: &str) -> R {
                 project_id: "p1".to_owned(),
                 event_id: format!("{run}-resumed-{revision}"),
                 run_id: Some(run.to_owned()),
-                kind: "run.resumed".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::RunResumed,
                 payload: json!({"reason": "test"}),
             },
             outbox: None,
@@ -2782,7 +2791,7 @@ async fn a_delivery_whose_run_stops_before_its_consume_is_given_back_unapplied()
             one(
                 &db,
                 "SELECT (SELECT count(*) FROM receipts) || '/' || (SELECT count(*) FROM events WHERE kind IN \
-                       ('qa.touched', 'message.applied', 'message.rejected', 'outbox.dead_letter'))"
+                       ('attempt.created', 'message.applied', 'message.rejected', 'outbox.dead_letter'))"
             )?,
             json!("0/0"),
             "{variant}"
@@ -2847,7 +2856,7 @@ async fn a_delivery_whose_run_stops_before_its_consume_is_given_back_unapplied()
             one(
                 &db,
                 "SELECT (SELECT count(*) FROM receipts) || '/' || (SELECT count(*) FROM events \
-                       WHERE kind = 'qa.touched' AND run_id = 'R')"
+                       WHERE kind = 'attempt.created' AND run_id = 'R')"
             )?,
             json!("1/1")
         );
@@ -2918,7 +2927,7 @@ async fn test_017_01_first_input_gate_also_returns_an_hcp_delivery_claimed_befor
                 project_id: "p1".to_owned(),
                 run_id: Some("R".to_owned()),
                 event_id: "input-gate-start".to_owned(),
-                kind: "handoff.prepared".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::HandoffPrepared,
                 payload: json!({}),
             }],
             outbox: vec![NewOutbox {

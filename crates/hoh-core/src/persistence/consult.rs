@@ -22,7 +22,7 @@ pub(super) fn event(
     project: &str,
     message: &Message,
     id: String,
-    kind: &str,
+    kind: crate::kinds::ProducedEventKind,
     payload: Value,
 ) -> Result<(), PersistError> {
     if !closing::exists(tx, &id)? {
@@ -32,7 +32,7 @@ pub(super) fn event(
                 project_id: project.into(),
                 run_id: Some(message.run_id.clone()),
                 event_id: id,
-                kind: kind.into(),
+                kind,
                 payload,
                 intent: Intent::Progress,
             },
@@ -178,9 +178,9 @@ pub(super) fn request(
         message,
         key,
         if reply["status"] == "rejected" {
-            "request.rejected"
+            crate::kinds::ProducedEventKind::RequestRejected
         } else {
-            "consult.request"
+            crate::kinds::ProducedEventKind::ConsultRequest
         },
         payload,
     )?;
@@ -211,7 +211,7 @@ fn discussion(
             project,
             message,
             child_id(key, "conclusion"),
-            "discussion.conclusion",
+            crate::kinds::ProducedEventKind::DiscussionConclusion,
             json!({"controversy_id":controversy,"message_id":message.message_id,"conclusion":message.payload}),
         )?;
         return Ok(json!({"status":"accepted"}));
@@ -278,7 +278,7 @@ fn discussion(
         project,
         message,
         id.clone(),
-        "discussion.opinion",
+        crate::kinds::ProducedEventKind::DiscussionOpinion,
         json!({"controversy_id":controversy,"evidence_sha":evidence,"message_id":message.message_id,"opinion":message.payload}),
     )?;
     Ok(json!({"status":"accepted","event_id":id,"round":opinions.len()+1}))

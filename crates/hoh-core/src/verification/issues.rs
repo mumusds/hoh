@@ -221,7 +221,7 @@ pub struct Transition {
     /// RESOLVED or REOPENED.
     pub to: &'static str,
     /// `issue.resolved` or `issue.reopened`.
-    pub kind: &'static str,
+    pub kind: crate::kinds::ProducedEventKind,
     /// The suffix of its event id under the Issue: one per (Issue, basis), so a replay writes nothing new.
     pub key: String,
     pub basis: String,
@@ -234,7 +234,7 @@ pub fn transition(state: &str, judged: &Judged, last_resolved: Option<&str>) -> 
     match (state, judged) {
         ("OPEN" | "REOPENED", Judged::Resolved { basis }) => Some(Transition {
             to: "RESOLVED",
-            kind: "issue.resolved",
+            kind: crate::kinds::ProducedEventKind::IssueResolved,
             key: format!("resolved/{basis}"),
             basis: basis.clone(),
             undoes: None,
@@ -245,7 +245,7 @@ pub fn transition(state: &str, judged: &Judged, last_resolved: Option<&str>) -> 
             let undoes = last_resolved.unwrap_or("state").to_owned();
             Some(Transition {
                 to: "REOPENED",
-                kind: "issue.reopened",
+                kind: crate::kinds::ProducedEventKind::IssueReopened,
                 key: format!("reopened/{undoes}"),
                 basis: basis.clone().unwrap_or_else(|| "unknown".to_owned()),
                 undoes: Some(undoes),

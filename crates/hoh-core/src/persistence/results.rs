@@ -247,7 +247,7 @@ pub(super) fn accept_in(
                     project_id: run.project_id,
                     event_id: rejected_id,
                     run_id: Some(result.run_id.clone()),
-                    kind: "task_result.rejected".to_owned(),
+                    kind: crate::kinds::ProducedEventKind::TaskResultRejected,
                     payload: json!({
                         "task_id": result.task_id,
                         "attempt_id": result.attempt_id,
@@ -329,7 +329,7 @@ pub(super) fn accept_in(
                     project_id: run.project_id,
                     event_id: ready_id,
                     run_id: Some(result.run_id.clone()),
-                    kind: "candidate_ready".to_owned(),
+                    kind: crate::kinds::ProducedEventKind::CandidateReady,
                     payload: json!({
                         "task_id": result.task_id,
                         "candidate_id": candidate.id,

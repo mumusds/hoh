@@ -209,12 +209,12 @@ fn judge(
     let since = asked.last().copied().unwrap_or(0);
     let c = stalled.iter().filter(|seq| **seq > since).count()
         + usize::from(retries.iter().any(|(_, seq)| *seq > since));
-    let event = |id: String, kind: &str, payload: Value| NewEvent {
+    let event = |id: String, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
         intent: Intent::Progress,
         project_id: project_id.clone(),
         event_id: id,
         run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
+        kind,
         payload,
     };
     if c < K {
@@ -230,7 +230,7 @@ fn judge(
                 // Its turn is shown it, and how many turns in a row (this one's included) moved the run no further.
                 events: vec![event(
                     id,
-                    "supervisor.retrigger",
+                    crate::kinds::ProducedEventKind::SupervisorRetrigger,
                     json!({"reason": STALLED, "base_fingerprint": base, "progress": marker, "n": n,
                         "spec_revision": spec_revision, "turns": c + 1,
                         "text": format!("已连续 {} 个没有进展的 turn", c + 1)}),

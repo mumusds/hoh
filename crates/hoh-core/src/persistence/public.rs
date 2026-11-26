@@ -145,7 +145,7 @@ pub(super) fn accepted(
             project_id: project,
             run_id: Some(run.into()),
             event_id: child_id(input, "public/message"),
-            kind: "public.message".into(),
+            kind: crate::kinds::ProducedEventKind::PublicMessage,
             payload,
         },
     )?;
@@ -312,7 +312,7 @@ pub(super) fn native(
             project_id: project,
             run_id: Some(run),
             event_id,
-            kind: part.kind.event_kind().into(),
+            kind: part.kind.produced_kind(),
             payload,
         },
     )?;

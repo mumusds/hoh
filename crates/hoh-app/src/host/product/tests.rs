@@ -613,7 +613,7 @@ fn a_turns_facts_become_its_outcome() {
             Recorded::NativeSession("n-1".to_owned()),
             Recorded::Event {
                 key: "k".to_owned(),
-                kind: "adapter.diagnostic".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::AdapterDiagnostic,
                 payload: serde_json::json!({"reason": "PROTOCOL_FRAME_TOO_LARGE"}),
             },
         ],

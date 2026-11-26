@@ -31,7 +31,6 @@ const HORIZON: &str = "supervisor.horizon";
 const SUPERVISOR: &str = "supervisor";
 /// The cooldown before a half-open probe: ADR-020's largest backoff (decision 5).
 const COOLDOWN: Duration = crate::retry::CAP;
-const TURN_LIMIT: &str = "supervisor.turn_limit";
 const WORKDIR: &str = "commander.workdir";
 
 /// How long a supervision turn may be in flight, and how long a wake waits before it goes first (decision 3).
@@ -486,7 +485,7 @@ pub(super) fn rearm(
             project_id: project_id.to_owned(),
             event_id: child_id(&turn.attempt_id, "rearmed"),
             run_id: Some(run_id.to_owned()),
-            kind: REARMED.to_owned(),
+            kind: crate::kinds::ProducedEventKind::SupervisorRearmed,
             payload: json!({
                 "wake": wake.id,
                 "dedup_key": {"run_id": run_id, "fingerprint": wake.fingerprint, "spec_id": wake.spec_id},
@@ -1150,7 +1149,7 @@ pub(super) fn allocate(
                     project_id: chosen.project_id.clone(),
                     event_id: child_id(&task_id, "workdir"),
                     run_id: Some(chosen.run_id.clone()),
-                    kind: WORKDIR.to_owned(),
+                    kind: crate::kinds::ProducedEventKind::CommanderWorkdir,
                     payload: json!({"session_id": session, "path": path.display().to_string()}),
                 });
             }
@@ -1162,7 +1161,7 @@ pub(super) fn allocate(
             project_id: chosen.project_id.clone(),
             event_id: child_id(&task_id, "probe"),
             run_id: Some(chosen.run_id.clone()),
-            kind: PROBE.to_owned(),
+            kind: crate::kinds::ProducedEventKind::SupervisorProbe,
             payload: json!({"wake": chosen.wake.id, "attempt_id": attempt_id, "observation": null, "at": rfc3339_utc(now)}),
         });
     }
@@ -1178,7 +1177,7 @@ pub(super) fn allocate(
             project_id: chosen.project_id.clone(),
             event_id: child_id(&task_id, "allocated"),
             run_id: Some(chosen.run_id.clone()),
-            kind: ALLOCATED.to_owned(),
+            kind: crate::kinds::ProducedEventKind::SupervisorAllocated,
             payload: json!({
                 "input_id": super::inputs::for_wake(&tx,&chosen.wake.event_seqs)?.map(|i|i.input_id),
                 "wake": chosen.wake.id,
@@ -1555,12 +1554,12 @@ pub(super) fn judge(
     let wakes = of_run(tx, run_id)?;
     let (reasons, observation) = (&verdict.reasons, &verdict.observation);
     let last = recorded(tx, run_id)?;
-    let event = |id: String, kind: &str, payload: Value| NewEvent {
+    let event = |id: String, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
         intent: Intent::Progress,
         project_id: project_id.to_owned(),
         event_id: id,
         run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
+        kind,
         payload,
     };
     let number: i64 = tx
@@ -1576,7 +1575,7 @@ pub(super) fn judge(
         if last.as_ref().is_some_and(|r| r.unavailable) {
             commit.events.push(event(
                 child_id(run_id, &format!("supervisor/{number}")),
-                AVAILABLE,
+                crate::kinds::ProducedEventKind::SupervisorAvailable,
                 json!({"at": at, "role_epoch": epoch}),
             ));
         }
@@ -1595,7 +1594,7 @@ pub(super) fn judge(
         }) {
             commit.events.push(event(
                 child_id(run_id, &format!("supervisor/{number}")),
-                UNAVAILABLE,
+                crate::kinds::ProducedEventKind::SupervisorUnavailable,
                 json!({"reasons": reasons, "observation": observation, "refused_attempt": verdict.refused,
                     "at": at, "role_epoch": epoch}),
             ));
@@ -1642,7 +1641,7 @@ pub(super) fn judge(
                 .map_err(sqlite_error)?;
                 commit.events.push(event(
                     child_id(&trigger_id, "superseded"),
-                    SUPERSEDED,
+                    crate::kinds::ProducedEventKind::SupervisorSuperseded,
                     json!({"trigger_id": trigger_id, "reason": "COMMANDER_UNAVAILABLE"}),
                 ));
                 continue;
@@ -1683,7 +1682,7 @@ pub(super) fn judge(
             .map_err(sqlite_error)?;
         commit.events.push(event(
             child_id(run_id, &format!("supervisor/blocked/{episode}")),
-            "supervisor.blocked",
+            crate::kinds::ProducedEventKind::SupervisorBlocked,
             json!({"reasons": reasons, "owed": owed_records}),
         ));
     }
@@ -1845,7 +1844,7 @@ pub(super) fn advance_horizon(
         project_id: project_id.to_owned(),
         event_id: child_id(run_id, &format!("supervisor/horizon/{next}")),
         run_id: Some(run_id.to_owned()),
-        kind: HORIZON.to_owned(),
+        kind: crate::kinds::ProducedEventKind::SupervisorHorizon,
         payload: json!({"seq": next}),
     }))
 }
@@ -2015,7 +2014,7 @@ fn defer_once(
         project_id: project_id.to_owned(),
         event_id: child_id(run_id, &format!("deferred/{n}")),
         run_id: Some(run_id.to_owned()),
-        kind: "supervisor.deferred".to_owned(),
+        kind: crate::kinds::ProducedEventKind::SupervisorDeferred,
         payload: json!({"reason": reason, "role_epoch": epoch, "wakes": owed, "at": rfc3339_utc(now)}),
     }))
 }
@@ -2119,7 +2118,7 @@ pub(super) fn stops(
                         project_id: project_id.to_owned(),
                         event_id: child_id(&turn.attempt_id, "turn_limit"),
                         run_id: Some(run_id.clone()),
-                        kind: TURN_LIMIT.to_owned(),
+                        kind: crate::kinds::ProducedEventKind::SupervisorTurnLimit,
                         payload: json!({
                             "wake": wake.id,
                             "attempt_id": turn.attempt_id,
@@ -2218,7 +2217,7 @@ pub(super) fn withdraw_turn(
                 project_id,
                 event_id: child_id(attempt_id, "withdrawn"),
                 run_id: Some(run_id),
-                kind: "supervisor.withdrawn".to_owned(),
+                kind: crate::kinds::ProducedEventKind::SupervisorWithdrawn,
                 payload: json!({"attempt_id": attempt_id, "task_id": task_id}),
             }],
             ..Commit::default()

@@ -122,7 +122,8 @@ async fn events(store: &Store, tag: &str, list: &[(&str, Value)]) -> R<Vec<i64>>
                     project_id: "p1".to_owned(),
                     event_id: format!("{tag}/{i}"),
                     run_id: Some("R".to_owned()),
-                    kind: (*kind).to_owned(),
+                    kind: crate::kinds::ProducedEventKind::parse(kind)
+                        .unwrap_or(crate::kinds::ProducedEventKind::PublicActivity),
                     payload: payload.clone(),
                 })
                 .collect(),
@@ -1214,7 +1215,7 @@ async fn a_run_with_no_cursor_starts_at_its_own_first_event() -> R {
                         project_id: "p1".to_owned(),
                         event_id: format!("other/{n}/{i}"),
                         run_id: Some("O".to_owned()),
-                        kind: "token.delta".to_owned(),
+                        kind: crate::kinds::ProducedEventKind::PublicActivity,
                         payload: json!({}),
                     })
                     .collect(),

@@ -270,7 +270,7 @@ fn complete_boundaries(conn: &Connection, generation: i64) -> Result<bool, Persi
                 project_id: project,
                 run_id: None,
                 event_id,
-                kind: "runner.diagnostic".into(),
+                kind: crate::kinds::ProducedEventKind::RunnerDiagnostic,
                 payload: serde_json::json!({"reason":"ui_missing_close","run_id":run,"iteration":number,"generation":generation}),
             },
         )?;
@@ -376,7 +376,7 @@ fn try_index(
                         project_id: project,
                         run_id: None,
                         event_id,
-                        kind: "runner.diagnostic".into(),
+                        kind: crate::kinds::ProducedEventKind::RunnerDiagnostic,
                         payload: serde_json::json!({"reason":"ui_index_invalid","source_seq":seq,"generation":generation,"detail":e.to_string()}),
                     },
                 )?;

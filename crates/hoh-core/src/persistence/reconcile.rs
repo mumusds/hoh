@@ -119,7 +119,7 @@ pub(super) fn run(
             ctx,
             &project_id,
             host_epoch,
-            "reconcile.started",
+            crate::kinds::ProducedEventKind::ReconcileStarted,
             // The start to the millisecond (created_at has seconds): AC-041-01's kill-to-reconcile time.
             json!({"host_epoch": host_epoch, "unfinished": unfinished, "at_ms": std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -135,7 +135,7 @@ pub(super) fn run(
             ctx,
             &project_id,
             host_epoch,
-            "reconcile.completed",
+            crate::kinds::ProducedEventKind::ReconcileCompleted,
             json!({"host_epoch": host_epoch, "attempts": summary}),
         ),
     }
@@ -286,7 +286,7 @@ fn host_event(
     ctx: &Ctx<'_>,
     project_id: &str,
     host_epoch: i64,
-    kind: &str,
+    kind: crate::kinds::ProducedEventKind,
     payload: Value,
 ) -> Result<ReconcileDone, PersistError> {
     let tx = writer::begin(conn, ctx)?;
@@ -296,9 +296,9 @@ fn host_event(
             events: vec![NewEvent {
                 intent: Intent::Progress,
                 project_id: project_id.to_owned(),
-                event_id: child_id(&format!("host-epoch/{host_epoch}"), kind),
+                event_id: child_id(&format!("host-epoch/{host_epoch}"), kind.as_str()),
                 run_id: None,
-                kind: kind.to_owned(),
+                kind,
                 payload,
             }],
             ..Commit::default()
@@ -533,7 +533,7 @@ fn apply(
         project_id: row.project_id.clone(),
         event_id: child_id(&row.attempt_id, &format!("{cause}/{pass}/attempt")),
         run_id: Some(row.run_id.clone()),
-        kind: "reconcile.attempt".to_owned(),
+        kind: crate::kinds::ProducedEventKind::ReconcileAttempt,
         payload: json!({
             "attempt_id": row.attempt_id,
             "task_id": row.task_id,
@@ -567,7 +567,7 @@ fn apply(
             project_id: row.project_id.clone(),
             event_id: child_id(&row.attempt_id, &format!("{cause}/{pass}/diagnostic")),
             run_id: Some(row.run_id.clone()),
-            kind: "reconcile.diagnostic".to_owned(),
+            kind: crate::kinds::ProducedEventKind::ReconcileDiagnostic,
             payload,
         });
     }

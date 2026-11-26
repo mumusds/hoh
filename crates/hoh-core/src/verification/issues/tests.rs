@@ -380,7 +380,10 @@ fn a_veto_of_the_confirming_candidate_undoes_its_resolution_whatever_its_state_m
         }
     );
     let first = transition("OPEN", &resolved, None).expect("resolved");
-    assert_eq!((first.to, first.kind), ("RESOLVED", "issue.resolved"));
+    assert_eq!(
+        (first.to, first.kind),
+        ("RESOLVED", crate::kinds::ProducedEventKind::IssueResolved)
+    );
     add(&mut world, &Item::Veto("C2".to_owned()));
     let vetoed = judge(&issue, &world);
     assert_eq!(
@@ -392,7 +395,11 @@ fn a_veto_of_the_confirming_candidate_undoes_its_resolution_whatever_its_state_m
     let reopened = transition("RESOLVED", &vetoed, Some("a2")).expect("reopened");
     assert_eq!(
         (reopened.to, reopened.kind, reopened.undoes.as_deref()),
-        ("REOPENED", "issue.reopened", Some("a2"))
+        (
+            "REOPENED",
+            crate::kinds::ProducedEventKind::IssueReopened,
+            Some("a2")
+        )
     );
     assert_eq!(transition("REOPENED", &vetoed, Some("a2")), None);
     add(

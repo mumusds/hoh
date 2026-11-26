@@ -204,7 +204,7 @@ pub(super) enum AttemptJob {
     Event {
         attempt_id: String,
         name: String,
-        kind: String,
+        kind: crate::kinds::ProducedEventKind,
         payload: Value,
     },
 }
@@ -243,7 +243,7 @@ pub(super) fn apply(
                 ctx,
                 &task_id,
                 child_id(attempt_id, name),
-                kind,
+                *kind,
                 payload.clone(),
             )?
         }
@@ -333,7 +333,7 @@ fn event(
     ctx: &super::writer::Ctx<'_>,
     task_id: &str,
     event_id: String,
-    kind: &str,
+    kind: crate::kinds::ProducedEventKind,
     payload: Value,
 ) -> Result<(), PersistError> {
     let (project_id, run_id) = owner(tx, task_id)?;
@@ -343,7 +343,7 @@ fn event(
             project_id,
             event_id,
             run_id: Some(run_id),
-            kind: kind.to_owned(),
+            kind,
             payload,
         }],
         ..Commit::default()
@@ -402,7 +402,7 @@ pub(super) fn create(
         ctx,
         &a.task_id,
         child_id(&a.attempt_id, "PREPARED"),
-        "attempt.created",
+        crate::kinds::ProducedEventKind::AttemptCreated,
         json!({"attempt_id": a.attempt_id, "task_id": a.task_id, "state": "PREPARED"}),
     )
 }
@@ -510,7 +510,7 @@ pub(super) fn move_attempt(
             ctx,
             &task_id,
             child_id(&m.attempt_id, "workspace"),
-            "attempt.workspace",
+            crate::kinds::ProducedEventKind::AttemptWorkspace,
             json!({
                 "attempt_id": m.attempt_id,
                 "task_id": task_id,
@@ -531,7 +531,7 @@ pub(super) fn move_attempt(
         ctx,
         &task_id,
         child_id(&m.attempt_id, m.to.as_str()),
-        "attempt.moved",
+        crate::kinds::ProducedEventKind::AttemptMoved,
         json!({
             "attempt_id": m.attempt_id,
             "task_id": task_id,
@@ -562,7 +562,7 @@ pub(super) fn move_attempt(
                         project_id,
                         event_id: crate::ids::child_id(&m.attempt_id, "implemented"),
                         run_id: Some(run_id),
-                        kind: "task.implemented".to_owned(),
+                        kind: crate::kinds::ProducedEventKind::TaskImplemented,
                         payload: serde_json::json!({
                             "task_id": task_id,
                             "attempt_id": m.attempt_id,

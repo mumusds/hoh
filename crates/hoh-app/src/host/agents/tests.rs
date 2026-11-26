@@ -698,8 +698,9 @@ fn a_manifest_missing_unreadable_or_not_schema_valid_is_empty_and_leftovers_go()
         std::fs::write(&manifest, &bytes)?;
         let said = registry.open_manifest(project.path());
         assert!(
-            said.as_ref()
-                .is_some_and(|d| d.kind == "compat.manifest_unreadable"),
+            said.as_ref().is_some_and(
+                |d| d.kind == hoh_core::kinds::ProducedEventKind::CompatManifestUnreadable
+            ),
             "{what}: {said:?}"
         );
         assert!(matches!(compat(&registry)?, Compat::Pending(_)), "{what}");

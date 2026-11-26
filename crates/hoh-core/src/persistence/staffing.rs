@@ -341,7 +341,7 @@ struct Writes<'a> {
 
 impl Writes<'_> {
     /// The next staffing event of the epoch: `kind` with `payload`'s fields after the binding's own.
-    fn staffing(&mut self, kind: &str, payload: Value) {
+    fn staffing(&mut self, kind: crate::kinds::ProducedEventKind, payload: Value) {
         let mut body = json!({
             "run_id": self.change.run_id, "role": self.change.role, "role_epoch": self.change.role_epoch,
             "agent": self.change.agent,
@@ -354,20 +354,20 @@ impl Writes<'_> {
             project_id: self.project_id.clone(),
             event_id: member(&self.stem, self.next),
             run_id: Some(self.change.run_id.clone()),
-            kind: kind.to_owned(),
+            kind,
             payload: body,
         });
         self.next += 1;
     }
 
     /// Another event of the write.
-    fn event(&mut self, event_id: String, kind: &str, payload: Value) {
+    fn event(&mut self, event_id: String, kind: crate::kinds::ProducedEventKind, payload: Value) {
         self.events.push(NewEvent {
             intent: Intent::Progress,
             project_id: self.project_id.clone(),
             event_id,
             run_id: Some(self.change.run_id.clone()),
-            kind: kind.to_owned(),
+            kind,
             payload,
         });
     }
@@ -467,7 +467,7 @@ pub(super) fn staff(
     let withdrawn = |writes: &mut Writes<'_>| {
         if let Some((pending, _)) = &pending {
             writes.staffing(
-                CHANGE_WITHDRAWN,
+                crate::kinds::ProducedEventKind::TeamBindingChangeWithdrawn,
                 json!({"cause": pending.cause.as_str(), "to": pending.to}),
             );
         }
@@ -492,7 +492,10 @@ pub(super) fn staff(
         StaffWrite::Unblock => {
             if let Some(reason) = &judged.blocked {
                 set(&tx, "ACTIVE", None, &[])?;
-                writes.staffing(BINDING_UNBLOCKED, json!({"reason": reason}));
+                writes.staffing(
+                    crate::kinds::ProducedEventKind::TeamBindingUnblocked,
+                    json!({"reason": reason}),
+                );
             }
             withdrawn(&mut writes);
         }
@@ -506,7 +509,7 @@ pub(super) fn staff(
                 let artifact = register(&tx, evidence)?;
                 set(&tx, "BLOCKED", Some(reason.as_str()), missing)?;
                 writes.staffing(
-                    BINDING_BLOCKED,
+                    crate::kinds::ProducedEventKind::TeamBindingBlocked,
                     with(
                         json!({"reason": reason.as_str(), "missing": missing, "evaluated": missing,
                                "cause": "staffing"}),
@@ -537,7 +540,7 @@ pub(super) fn staff(
                     )?;
                 }
                 writes.staffing(
-                    BINDING_BLOCKED,
+                    crate::kinds::ProducedEventKind::TeamBindingBlocked,
                     with(
                         json!({"reason": reason.as_str(), "missing": [line], "evaluated": evaluated,
                                "cause": "staffing"}),
@@ -551,7 +554,7 @@ pub(super) fn staff(
                     .is_some_and(|(p, _)| p.cause == Cause::Fallback && &p.to == to);
                 if !same {
                     writes.staffing(
-                        CHANGE_PENDING,
+                        crate::kinds::ProducedEventKind::TeamBindingChangePending,
                         with(
                             json!({"cause": Cause::Fallback.as_str(), "to": to, "model": model,
                                    "evaluated": evaluated}),
@@ -571,7 +574,7 @@ pub(super) fn staff(
                 let epoch = change.role_epoch + 1;
                 writes.event(
                     child_id(&change.run_id, &format!("fallback/{}/{epoch}", change.role)),
-                    BINDING_FALLBACK,
+                    crate::kinds::ProducedEventKind::TeamBindingFallback,
                     with(
                         json!({"run_id": change.run_id, "role": change.role, "from": change.agent, "to": to,
                                "evaluated": evaluated, "chosen": to}),
@@ -588,7 +591,7 @@ pub(super) fn staff(
                     .is_some_and(|(p, _)| p.cause == Cause::Rebind && p.to == change.agent);
                 if !same {
                     writes.staffing(
-                        CHANGE_PENDING,
+                        crate::kinds::ProducedEventKind::TeamBindingChangePending,
                         json!({"cause": Cause::Rebind.as_str(), "to": change.agent, "model": judged.model}),
                     );
                 }
@@ -790,14 +793,15 @@ pub(super) fn turn_failed(
     else {
         return Ok(Vec::new());
     };
-    let event = |event_id: String, kind: &str, payload: Value| NewEvent {
-        intent: Intent::Progress,
-        project_id: project_id.to_owned(),
-        event_id,
-        run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
-        payload,
-    };
+    let event =
+        |event_id: String, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
+            intent: Intent::Progress,
+            project_id: project_id.to_owned(),
+            event_id,
+            run_id: Some(run_id.to_owned()),
+            kind,
+            payload,
+        };
     let mut events = Vec::new();
     let missing = vec![format!("{agent}:{}", reason.as_str())];
     let bound: Option<(String, Option<String>, String)> = tx
@@ -836,7 +840,7 @@ pub(super) fn turn_failed(
             let n = super::series::count(tx, &stem)? + 1;
             events.push(event(
                 member(&stem, n),
-                BINDING_BLOCKED,
+                crate::kinds::ProducedEventKind::TeamBindingBlocked,
                 json!({"run_id": run_id, "role": role, "role_epoch": role_epoch, "agent": agent,
                        "reason": reason.as_str(), "missing": missing, "evaluated": missing, "cause": "turn",
                        "attempt_id": attempt_id}),
@@ -878,14 +882,14 @@ pub(super) fn turn_failed(
     events.push(match session {
         Some((agent_version, identity)) => event(
             excluded,
-            BINDING_EXCLUDED,
+            crate::kinds::ProducedEventKind::TeamBindingExcluded,
             json!({"run_id": run_id, "role": role, "config_revision": config_revision, "agent": agent,
                    "agent_version": agent_version, "identity": identity, "reason": excludes,
                    "attempt_id": attempt_id}),
         ),
         None => event(
             skipped,
-            EXCLUSION_SKIPPED,
+            crate::kinds::ProducedEventKind::TeamExclusionSkipped,
             json!({"attempt_id": attempt_id, "session_id": session_id,
                    "reason": "the session has no identity"}),
         ),
@@ -1061,7 +1065,7 @@ fn apply(
     let (from, onto) = sides(judged, change, to, model);
     writes.event(
         child_id(&change.run_id, &format!("team/{}/{epoch}", change.role)),
-        "team.binding_applied",
+        crate::kinds::ProducedEventKind::TeamBindingApplied,
         json!({"run_id": change.run_id, "role": change.role, "config_revision": judged.config_revision,
                "cause": cause.as_str(), "from": from, "to": onto}),
     );

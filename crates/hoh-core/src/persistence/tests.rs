@@ -54,7 +54,7 @@ fn event(id: &str) -> NewEvent {
         project_id: "p1".to_owned(),
         event_id: id.to_owned(),
         run_id: Some("r1".to_owned()),
-        kind: "run.state_changed".to_owned(),
+        kind: crate::kinds::ProducedEventKind::RunStarted,
         payload: json!({"id": id}),
     }
 }
@@ -685,7 +685,7 @@ async fn a_run_is_unblocked_only_from_blocked_with_every_claim_released() -> R {
         project_id: "p1".to_owned(),
         event_id: "release-1".to_owned(),
         run_id: Some("r1".to_owned()),
-        kind: "run.blocker_released".to_owned(),
+        kind: crate::kinds::ProducedEventKind::RunBlockerReleased,
         payload: serde_json::json!({"reason": "BLOCKED_AUTH", "source": "pace"}),
     };
     match unblock(RunState::Running, Vec::new()).await {
@@ -1641,7 +1641,7 @@ async fn the_watermark_follows_committed_events() -> R {
     assert_eq!(events.len(), 1);
     assert_eq!(
         (events[0].seq, events[0].kind.as_str()),
-        (event_seq, "run.state_changed")
+        (event_seq, "run.started")
     );
     let (run, seen) = reader.snapshot("r1")?.ok_or("no run")?;
     assert_eq!(
@@ -1993,7 +1993,7 @@ async fn a_watchdog_event_is_recorded_only_while_its_attempt_runs_with_no_cancel
         project_id: "p1".to_owned(),
         event_id: format!("{attempt}/watchdog/1/inactive"),
         run_id: Some(run.to_owned()),
-        kind: "attempt.inactive".to_owned(),
+        kind: crate::kinds::ProducedEventKind::AttemptInactive,
         payload: json!({"attempt_id": attempt}),
     };
     let mut recorded = Vec::new();
@@ -2091,7 +2091,7 @@ async fn test_013_05_writer_attributes_interleaved_runs_and_close_to_stable_roun
         conn.execute_batch("INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES('r2','p1','CREATED','AUTO','now');")?;
     }
     let mut closed = event("close-1");
-    closed.kind = "iteration.completed".into();
+    closed.kind = crate::kinds::ProducedEventKind::IterationCompleted;
     closed.payload = json!({"iteration":1});
     let mut other = event("other");
     other.run_id = Some("r2".into());
@@ -2152,7 +2152,7 @@ async fn test_013_05_invalid_close_preserves_authoritative_event_but_refuses_com
         })
         .await?;
     let mut bad = event("missing-close-one");
-    bad.kind = "iteration.completed".into();
+    bad.kind = crate::kinds::ProducedEventKind::IterationCompleted;
     bad.payload = json!({"iteration":2});
     let result = store
         .commit(Commit {

@@ -474,7 +474,7 @@ pub async fn run(
             .attempt_event(
                 id,
                 "blocked",
-                "adapter.blocked",
+                hoh_core::kinds::ProducedEventKind::AdapterBlocked,
                 json!({"attempt_id": id, "reason": reason, "detail": detail}),
             )
             .await?;

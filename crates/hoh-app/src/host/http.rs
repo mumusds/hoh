@@ -460,7 +460,7 @@ pub(super) async fn sync_config(
                         project_id: shared.project_id.clone(),
                         event_id,
                         run_id: None,
-                        kind: "config.invalid".to_owned(),
+                        kind: hoh_core::kinds::ProducedEventKind::ConfigInvalid,
                         payload: json!({
                             "path": error.file.as_ref().map(|f| f.display().to_string()),
                             "key_path": error.key, "line": error.line, "column": error.column,
@@ -524,7 +524,7 @@ pub(super) async fn sync_config(
                 project_id: shared.project_id.clone(),
                 event_id: command_id.clone(),
                 run_id: None,
-                kind: "team.configured".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::TeamConfigured,
                 payload: json!({"command_id": command_id, "revision": base + 1, "source": source}),
             },
             outbox: None,
@@ -895,7 +895,7 @@ async fn submit_command(
                         .unwrap_or_default(),
                     unattended: !start.interactive,
                 },
-                "run.created",
+                hoh_core::kinds::ProducedEventKind::RunCreated,
                 None,
                 json!({"goal": start.goal, "mode": mode, "interactive": start.interactive}),
             )
@@ -903,21 +903,21 @@ async fn submit_command(
         CommandBody::SetMode(change) => (
             "SetMode",
             RunTarget::SetMode(change.mode),
-            "run.mode_changed",
+            hoh_core::kinds::ProducedEventKind::RunModeChanged,
             None,
             json!({}),
         ),
         CommandBody::PauseRun(reason) => (
             "PauseRun",
             RunTarget::To(RunState::PauseRequested),
-            "run.pause_requested",
+            hoh_core::kinds::ProducedEventKind::RunPauseRequested,
             Some("PAUSE_REQUESTED"),
             json!({"state": "PAUSE_REQUESTED", "reason": reason.reason}),
         ),
         CommandBody::CancelRun(reason) => (
             "CancelRun",
             RunTarget::To(RunState::CancelRequested),
-            "run.cancel_requested",
+            hoh_core::kinds::ProducedEventKind::RunCancelRequested,
             Some("CANCEL_REQUESTED"),
             json!({"state": "CANCEL_REQUESTED", "reason": reason.reason}),
         ),
@@ -930,7 +930,7 @@ async fn submit_command(
                 root: Some(shared.root.clone()),
                 file: None,
             }),
-            "team.configured",
+            hoh_core::kinds::ProducedEventKind::TeamConfigured,
             None,
             // The project's event whether or not a run is named (ADR-022 decision 4; docs/adr/ADR-031.md correction
             // D, -501): the named run, if any, only in its payload.
@@ -945,7 +945,7 @@ async fn submit_command(
         CommandBody::ResumeRun(reason) => (
             "ResumeRun",
             RunTarget::Resume,
-            "run.resumed",
+            hoh_core::kinds::ProducedEventKind::RunResumed,
             None,
             json!({"reason": reason.reason}),
         ),
@@ -961,7 +961,7 @@ async fn submit_command(
                     .unwrap_or("REPLY")
                     .to_owned(),
             }),
-            "input.accepted",
+            hoh_core::kinds::ProducedEventKind::InputAccepted,
             None,
             json!({}),
         ),
@@ -972,7 +972,7 @@ async fn submit_command(
                 answer: answer.answer.clone(),
                 choice_id: answer.choice_id.clone().flatten(),
             }),
-            "question.answer_accepted",
+            hoh_core::kinds::ProducedEventKind::QuestionAnswerAccepted,
             None,
             json!({}),
         ),
@@ -1023,7 +1023,7 @@ async fn submit_command(
                     action,
                     files,
                 })),
-                "spec.changed",
+                hoh_core::kinds::ProducedEventKind::SpecChanged,
                 None,
                 json!({}),
             )
@@ -1112,7 +1112,7 @@ async fn submit_command(
             project_id: shared.project_id.clone(),
             event_id: event_id.clone(),
             run_id: (!run_id.is_empty() && !project_scoped).then(|| run_id.clone()),
-            kind: event_kind.to_owned(),
+            kind: event_kind,
             payload,
         },
         outbox: control.map(|control| NewOutbox {

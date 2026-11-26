@@ -33,7 +33,7 @@ fn input_command(
             project_id: world.query("SELECT project_id FROM runs")?,
             run_id: Some(run.into()),
             event_id: "matrix-accepted".into(),
-            kind: "input.accepted".into(),
+            kind: hoh_core::kinds::ProducedEventKind::InputAccepted,
             payload: json!({"command_id":"matrix-input"}),
         },
         outbox: None,

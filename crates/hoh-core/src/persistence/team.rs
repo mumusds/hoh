@@ -654,7 +654,7 @@ pub(super) fn checkpoint(
             project_id: project_id.clone(),
             event_id: crate::ids::child_id(run_id, &format!("team/{role}/{epoch}")),
             run_id: Some(run_id.to_owned()),
-            kind: "team.binding_applied".to_owned(),
+            kind: crate::kinds::ProducedEventKind::TeamBindingApplied,
             payload: serde_json::json!({
                 "run_id": run_id, "role": role, "config_revision": revision, "from": from, "to": to,
             }),
@@ -671,16 +671,18 @@ pub(super) fn checkpoint(
             continue;
         }
         let (written, refused) = verdicts(&tx, run_id, &binding.role, revision)?;
-        let verdict = |kind: &str, payload: serde_json::Value| super::writer::NewEvent {
-            intent: super::writer::Intent::Progress,
-            project_id: project_id.clone(),
-            event_id: crate::ids::child_id(
-                run_id,
-                &format!("team-verdict/{}/{revision}/{}", binding.role, written + 1),
-            ),
-            run_id: Some(run_id.to_owned()),
-            kind: kind.to_owned(),
-            payload,
+        let verdict = |kind: crate::kinds::ProducedEventKind, payload: serde_json::Value| {
+            super::writer::NewEvent {
+                intent: super::writer::Intent::Progress,
+                project_id: project_id.clone(),
+                event_id: crate::ids::child_id(
+                    run_id,
+                    &format!("team-verdict/{}/{revision}/{}", binding.role, written + 1),
+                ),
+                run_id: Some(run_id.to_owned()),
+                kind,
+                payload,
+            }
         };
         let target = wanted.team.get(&binding.role);
         if target.is_some_and(|role| availability.unknown(role.agent.as_str())) {
@@ -699,7 +701,7 @@ pub(super) fn checkpoint(
             if new_refusal("AGENT_UNAVAILABLE", why) {
                 changed = true;
                 events.push(verdict(
-                    REFUSED,
+                    crate::kinds::ProducedEventKind::TeamBindingRefused,
                     serde_json::json!({
                         "run_id": run_id, "role": binding.role, "config_revision": revision,
                         "agent": role.agent.as_str(), "reason": "AGENT_UNAVAILABLE", "detail": why,
@@ -718,7 +720,7 @@ pub(super) fn checkpoint(
             if new_refusal(BLOCKED_AUTH, why) {
                 changed = true;
                 events.push(verdict(
-                    REFUSED,
+                    crate::kinds::ProducedEventKind::TeamBindingRefused,
                     serde_json::json!({
                         "run_id": run_id, "role": binding.role, "config_revision": revision,
                         "agent": role.agent.as_str(), "reason": BLOCKED_AUTH, "detail": why,
@@ -740,7 +742,7 @@ pub(super) fn checkpoint(
             if refused.is_some() {
                 changed = true;
                 events.push(verdict(
-                    PENDING_AGAIN,
+                    crate::kinds::ProducedEventKind::TeamBindingPending,
                     serde_json::json!({
                         "run_id": run_id, "role": binding.role, "config_revision": revision,
                         "agent": target.map(|role| role.agent.as_str()),
@@ -1247,7 +1249,7 @@ pub(super) fn bind_session(
                 project_id,
                 event_id: crate::ids::child_id(&id, "bound"),
                 run_id: Some(grant.run_id.clone()),
-                kind: "team.session_bound".to_owned(),
+                kind: crate::kinds::ProducedEventKind::TeamSessionBound,
                 payload: serde_json::json!({
                     "run_id": grant.run_id, "role": grant.role, "role_epoch": grant.role_epoch,
                     "session_id": id, "agent": grant.agent, "agent_version": grant.agent_version,

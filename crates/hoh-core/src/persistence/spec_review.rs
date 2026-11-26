@@ -18,13 +18,6 @@ use std::collections::BTreeSet;
 pub(super) const OPENED: &str = "spec_review.opened";
 /// The event that records a review's report taken in.
 pub(super) const REPORTED: &str = "spec_review.reported";
-/// The event of a review that cannot be opened yet: its revision has no commit of its own (docs/adr/ADR-035.md
-/// decision 5).
-pub(super) const WAITING: &str = "spec_review.waiting";
-/// The event of a review task not dispatched: its reviewer's session is not independent (CR-029).
-pub(super) const DISPATCH_REFUSED: &str = "spec_review.dispatch_refused";
-/// The event of a review task ended without a report taken in (REQ-031 behaviour 3): the revision is reviewed again.
-pub(super) const ENDED: &str = "spec_review.ended";
 /// The origin of a review task's dispatch notice: Runtime's, taken in the run's working states only.
 pub(super) const ORIGIN: &str = "spec_review";
 
@@ -116,7 +109,7 @@ pub(super) fn open(
                 project_id: due.project_id.clone(),
                 event_id: child_id(&review_id, "opened"),
                 run_id: Some(run_id.to_owned()),
-                kind: OPENED.to_owned(),
+                kind: crate::kinds::ProducedEventKind::SpecReviewOpened,
                 payload: json!({"review_id": review_id, "run_id": run_id, "spec_id": spec_id,
                     "spec_revision": due.spec_revision, "spec_sha256": due.spec_sha256, "git_commit": git_commit,
                     "task_id": task_id}),
@@ -161,7 +154,7 @@ pub(super) fn waiting(
                 project_id: due.project_id,
                 event_id,
                 run_id: Some(run_id.to_owned()),
-                kind: WAITING.to_owned(),
+                kind: crate::kinds::ProducedEventKind::SpecReviewWaiting,
                 payload: json!({"spec_id": spec_id, "spec_revision": due.spec_revision, "head": head,
                     "reason": "spec_not_committed"}),
             }],
@@ -299,7 +292,7 @@ pub(super) fn dispatch_refused(
                 project_id: project_id.to_owned(),
                 event_id,
                 run_id: Some(run_id.to_owned()),
-                kind: DISPATCH_REFUSED.to_owned(),
+                kind: crate::kinds::ProducedEventKind::SpecReviewDispatchRefused,
                 payload: json!({"task_id": task_id, "session_id": session, "reason": codes::NOT_INDEPENDENT,
                     "shared": named}),
             }],
@@ -505,7 +498,7 @@ pub(super) fn intake_in(
                 project_id: opened.project_id.clone(),
                 event_id,
                 run_id: Some(opened.run_id.clone()),
-                kind: REPORTED.to_owned(),
+                kind: crate::kinds::ProducedEventKind::SpecReviewReported,
                 payload,
             }],
             ..Commit::default()
@@ -645,7 +638,7 @@ pub(super) fn ended_without_report(
                 project_id: opened.project_id.clone(),
                 event_id,
                 run_id: Some(opened.run_id.clone()),
-                kind: ENDED.to_owned(),
+                kind: crate::kinds::ProducedEventKind::SpecReviewEnded,
                 payload: json!({"review_id": work.review_id, "spec_id": opened.spec_id,
                     "spec_revision": work.spec_revision, "task_id": task_id, "attempt_id": attempt_id,
                     "reason": reason}),

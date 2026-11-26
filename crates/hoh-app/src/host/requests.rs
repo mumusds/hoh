@@ -259,7 +259,7 @@ async fn rejected_message(
                     project_id,
                     run_id: Some(message.run_id.clone()),
                     event_id,
-                    kind: "runner.diagnostic".into(),
+                    kind: hoh_core::kinds::ProducedEventKind::RunnerDiagnostic,
                     intent: Intent::Record,
                     payload: json!({"attempt_id":message.attempt_id,"message_id":message.message_id,
                     "source_message":message,"reply":reply,"cause":"bridge_message_rejected"}),

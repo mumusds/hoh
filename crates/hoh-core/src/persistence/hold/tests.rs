@@ -2,6 +2,7 @@
 //! "停住之后的写入口" (1)), Held in the writer's answer (2), the backstop trigger and the scans that keep every events
 //! insert in the insert function and every by-run read of a Record kind on `hold::of_run`.
 
+use crate::kinds::{EventKind, ProducedEventKind};
 use crate::persistence::writer::{self, Ctx};
 use crate::persistence::{
     Change, Commit, Intent, NewEvent, NewOutbox, Options, PersistError, RunTarget, StateCas, Store,
@@ -34,12 +35,12 @@ fn world(path: &Path, state: &str) -> R {
     Ok(())
 }
 
-fn event(id: &str, run: Option<&str>, kind: &str, intent: Intent) -> NewEvent {
+fn event(id: &str, run: Option<&str>, kind: ProducedEventKind, intent: Intent) -> NewEvent {
     NewEvent {
         project_id: "p1".to_owned(),
         event_id: id.to_owned(),
         run_id: run.map(str::to_owned),
-        kind: kind.to_owned(),
+        kind,
         payload: json!({"n": id}),
         intent,
     }
@@ -63,7 +64,12 @@ async fn enter(store: &Store, path: &Path, to: RunState, id: &str) -> R {
                 expected_revision: revision(path)?,
                 change: Change::Run(to),
             }],
-            events: vec![event(id, Some("R"), "test.moved", Intent::Progress)],
+            events: vec![event(
+                id,
+                Some("R"),
+                ProducedEventKind::RunStarted,
+                Intent::Progress,
+            )],
             ..Commit::default()
         })
         .await?;
@@ -154,7 +160,7 @@ async fn a_stopped_runs_progress_is_held_with_nothing_of_its_transaction_written
                 events: vec![event(
                     "progress",
                     Some("R"),
-                    "test.progress",
+                    ProducedEventKind::AttemptCreated,
                     Intent::Progress,
                 )],
                 outbox: vec![NewOutbox {
@@ -181,7 +187,12 @@ async fn a_stopped_runs_progress_is_held_with_nothing_of_its_transaction_written
         // The project's events are not the run's: written as they are.
         store
             .commit(Commit {
-                events: vec![event("project", None, "test.project", Intent::Progress)],
+                events: vec![event(
+                    "project",
+                    None,
+                    ProducedEventKind::TeamConfigured,
+                    Intent::Progress,
+                )],
                 ..Commit::default()
             })
             .await?;
@@ -210,14 +221,19 @@ async fn a_stopped_runs_records_are_written_project_scoped_and_it_stays_stopped(
                 .find(|(_, event_id, ..)| *event_id == id)
                 .ok_or("not written")?;
             assert_eq!(written.2, None, "{kind}");
-            assert_eq!(written.3, kind);
+            assert_eq!(written.3, kind.as_str());
             assert_eq!(written.4, json!({"n": id, "run_id": "R"}), "{kind}");
             assert_eq!(stopped(&path)?, Some(state), "{kind}");
         }
         let before = events(&path)?;
         let other_kind = store
             .commit(Commit {
-                events: vec![event("x", Some("R"), "test.progress", Intent::Record)],
+                events: vec![event(
+                    "x",
+                    Some("R"),
+                    ProducedEventKind::AttemptCreated,
+                    Intent::Record,
+                )],
                 ..Commit::default()
             })
             .await;
@@ -225,7 +241,12 @@ async fn a_stopped_runs_records_are_written_project_scoped_and_it_stays_stopped(
             matches!(other_kind, Err(PersistError::IntegrityViolation(_))),
             "{other_kind:?}"
         );
-        let mut naming = event("y", Some("R"), "runner.diagnostic", Intent::Record);
+        let mut naming = event(
+            "y",
+            Some("R"),
+            ProducedEventKind::RunnerDiagnostic,
+            Intent::Record,
+        );
         naming.payload = json!({"run_id": "OTHER"});
         let other_run = store
             .commit(Commit {
@@ -250,7 +271,12 @@ async fn records_of_a_run_not_stopped_stay_its_own() -> R {
     world(&path, "RUNNING")?;
     store
         .commit(Commit {
-            events: vec![event("d", Some("R"), "runner.diagnostic", Intent::Record)],
+            events: vec![event(
+                "d",
+                Some("R"),
+                ProducedEventKind::RunnerDiagnostic,
+                Intent::Record,
+            )],
             ..Commit::default()
         })
         .await?;
@@ -274,7 +300,7 @@ fn cancel(revision: i64) -> SubmitCommand {
         event: event(
             "e-cancel",
             Some("R"),
-            "run.cancel_requested",
+            ProducedEventKind::RunCancelRequested,
             Intent::Progress,
         ),
         outbox: None,
@@ -315,7 +341,7 @@ async fn a_command_of_a_stopped_incomplete_run_is_written_and_none_is_accepted_f
             events: vec![event(
                 "commanded",
                 Some("R"),
-                "test.input",
+                ProducedEventKind::InputAccepted,
                 Intent::Progress,
             )],
             ..Commit::default()
@@ -330,7 +356,7 @@ async fn a_command_of_a_stopped_incomplete_run_is_written_and_none_is_accepted_f
             .take(2)
             .map(|e| e.3.as_str())
             .collect::<Vec<_>>(),
-        ["run.result", "test.input"]
+        ["run.result", "input.accepted"]
     );
     // A command's run that has ended is an IntegrityViolation at the commit, and nothing of it is written.
     for state in [RunState::Completed, RunState::Failed, RunState::Cancelled] {
@@ -343,7 +369,12 @@ async fn a_command_of_a_stopped_incomplete_run_is_written_and_none_is_accepted_f
         super::command(&tx, "R")?;
         writer::insert_event(
             &tx,
-            &event("commanded", Some("R"), "test.input", Intent::Progress),
+            &event(
+                "commanded",
+                Some("R"),
+                ProducedEventKind::InputAccepted,
+                Intent::Progress,
+            ),
         )?;
         let refused = writer::commit(tx, &ctx);
         assert!(
@@ -374,7 +405,7 @@ async fn the_commit_that_stops_and_a_direct_move_from_a_stay_state_are_not_held(
             events: vec![event(
                 "to-failed",
                 Some("R"),
-                "test.moved",
+                ProducedEventKind::RunStarted,
                 Intent::Progress,
             )],
             ..Commit::default()
@@ -400,7 +431,12 @@ async fn the_commit_that_stops_and_a_direct_move_from_a_stay_state_are_not_held(
         );
         let refused = store
             .commit(Commit {
-                events: vec![event("late", Some("R"), "test.progress", Intent::Progress)],
+                events: vec![event(
+                    "late",
+                    Some("R"),
+                    ProducedEventKind::AttemptCreated,
+                    Intent::Progress,
+                )],
                 ..Commit::default()
             })
             .await;
@@ -422,11 +458,16 @@ async fn paused_blocked_and_runs_with_no_result_are_not_stopped() -> R {
         assert_eq!(stopped(&path)?, None);
         store
             .commit(Commit {
-                events: vec![event("after", Some("R"), "test.progress", Intent::Progress)],
+                events: vec![event(
+                    "after",
+                    Some("R"),
+                    ProducedEventKind::AttemptCreated,
+                    Intent::Progress,
+                )],
                 ..Commit::default()
             })
             .await?;
-        assert_eq!(latest(&path)?.0, "test.progress");
+        assert_eq!(latest(&path)?.0, ProducedEventKind::AttemptCreated.as_str());
     }
     for state in ["COMPLETED", "FAILED", "CANCELLED", "INCOMPLETE"] {
         let dir = tempfile::tempdir()?;
@@ -435,7 +476,12 @@ async fn paused_blocked_and_runs_with_no_result_are_not_stopped() -> R {
         assert_eq!(stopped(&path)?, None);
         store
             .commit(Commit {
-                events: vec![event("after", Some("R"), "test.progress", Intent::Progress)],
+                events: vec![event(
+                    "after",
+                    Some("R"),
+                    ProducedEventKind::AttemptCreated,
+                    Intent::Progress,
+                )],
                 ..Commit::default()
             })
             .await?;
@@ -459,7 +505,7 @@ async fn raw_sql_around_the_insert_function_meets_the_backstop_trigger() -> R {
             params![id, kind],
         )
     };
-    let refused = insert("raw", "test.progress");
+    let refused = insert("raw", ProducedEventKind::AttemptCreated.as_str());
     assert!(
         refused
             .as_ref()
@@ -468,7 +514,7 @@ async fn raw_sql_around_the_insert_function_meets_the_backstop_trigger() -> R {
     );
     // A command's run is let through.
     conn.execute("INSERT INTO temp.command_run(run_id) VALUES ('R')", [])?;
-    insert("commanded", "test.input")?;
+    insert("commanded", "input.accepted")?;
     Ok(())
 }
 
@@ -476,7 +522,12 @@ async fn raw_sql_around_the_insert_function_meets_the_backstop_trigger() -> R {
 fn product_sources() -> R<Vec<(PathBuf, String)>> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut found = Vec::new();
-    let mut stack = vec![crates.join("hoh-core/src"), crates.join("hoh-app/src")];
+    let mut stack = vec![
+        crates.join("hoh-core/src"),
+        crates.join("hoh-app/src"),
+        crates.join("hoh-agents/src"),
+        crates.join("hoh-client/src"),
+    ];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir)? {
             let path = entry?.path();
@@ -524,25 +575,289 @@ fn body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-#[test]
-fn every_events_insert_is_the_insert_function() -> R {
-    // (1), scan: the SQL `INSERT INTO events` appears in the product only in writer::insert's body, the one
-    // insert_event calls (the six direct inserts of before go through it).
-    let mut found = Vec::new();
-    for (path, text) in product_sources()? {
+/// Scan `sources` for event-write bypasses:
+/// 1. Any `INSERT [OR ...] INTO events` or `REPLACE INTO events` outside `persistence/writer.rs::insert`.
+/// 2. `struct NewEvent`'s `kind` field not typed `ProducedEventKind`.
+/// 3. Any `NewEvent { ... }` construction whose `kind:` field uses a string literal, `format!`, `.replace(`,
+///    or `.to_owned()`/`.into()` on a string literal rather than `ProducedEventKind`.
+/// 4. Any production reference to the debug-only unknown-kind helper outside its definitions in
+///    `persistence/writer.rs` and `persistence/mod.rs`.
+fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
+    let mut violations = Vec::new();
+    let insert_sql_hit = |text: &str| -> usize {
+        let upper = text.to_ascii_uppercase();
+        let mut hits = 0;
+        for needle in [
+            "INSERT INTO EVENTS",
+            "INSERT OR IGNORE INTO EVENTS",
+            "INSERT OR REPLACE INTO EVENTS",
+            "INSERT OR ABORT INTO EVENTS",
+            "INSERT OR FAIL INTO EVENTS",
+            "INSERT OR ROLLBACK INTO EVENTS",
+            "REPLACE INTO EVENTS",
+        ] {
+            hits += upper.matches(needle).count();
+        }
+        hits
+    };
+
+    let mut saw_new_event_struct = false;
+    for (path, text) in sources {
         let allowed = (path.ends_with("persistence/writer.rs"))
-            .then(|| body(&text, "insert"))
+            .then(|| body(text, "insert"))
             .flatten();
         let outside = match allowed {
             Some(inside) => text.replacen(inside, "", 1),
             None => text.clone(),
         };
-        let n = outside.matches("INSERT INTO events").count();
+        let n = insert_sql_hit(&outside);
         if n > 0 {
-            found.push(format!("{}: {n}", path.display()));
+            violations.push(format!("{}: {n} bypass INSERT INTO events", path.display()));
+        }
+
+        // Check `pub struct NewEvent` field type in writer.rs.
+        if path.ends_with("persistence/writer.rs")
+            && let Some(start) = text.find("pub struct NewEvent")
+            && let Some(end) = text[start..].find('}')
+        {
+            saw_new_event_struct = true;
+            let block = &text[start..start + end];
+            if !block.contains("pub kind: ProducedEventKind") {
+                violations.push(format!(
+                    "{}: NewEvent.kind is not typed ProducedEventKind",
+                    path.display()
+                ));
+            }
+        }
+
+        // Check every `NewEvent { ... }` construction's `kind:` expression.
+        let mut cursor = 0;
+        while let Some(rel) = text[cursor..].find("NewEvent") {
+            let at = cursor + rel;
+            cursor = at + "NewEvent".len();
+            // Skip `struct NewEvent`, `-> NewEvent {` return types, or identifiers like `MyNewEvent`.
+            if at > 0 && text.as_bytes()[at - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let before = text[..at].trim_end();
+            if before.ends_with("->") || before.ends_with("struct") {
+                continue;
+            }
+            let rest = text[cursor..].trim_start();
+            if !rest.starts_with('{') {
+                continue;
+            }
+            let open = cursor + (text[cursor..].len() - rest.len());
+            let mut depth = 0usize;
+            let mut close = None;
+            for (i, ch) in text[open..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close) = close else {
+                violations.push(format!("{}: unclosed NewEvent literal", path.display()));
+                continue;
+            };
+            let literal = &text[open..=close];
+            let line_no = text[..at].bytes().filter(|&b| b == b'\n').count() + 1;
+            if let Some(kpos) = literal.find("kind:") {
+                let after = literal[kpos + 5..].trim_start();
+                let expr = after.split([',', '}']).next().unwrap_or("").trim();
+                let bad = expr.starts_with('"')
+                    || expr.contains("format!(")
+                    || expr.contains(".replace(")
+                    || expr.contains(".to_owned()")
+                    || expr.contains(".to_string()");
+                if bad {
+                    violations.push(format!(
+                        "{}:{line_no}: non-ProducedEventKind kind expression `{expr}`",
+                        path.display()
+                    ));
+                }
+            } else if !literal.contains("kind,")
+                && !literal.contains("kind\n")
+                && !literal.contains("kind ")
+            {
+                violations.push(format!(
+                    "{}:{line_no}: NewEvent literal with unanalysable kind field",
+                    path.display()
+                ));
+            }
+        }
+
+        // Forbid any production reference to the debug-only unknown-kind helper outside its definitions.
+        let debug_helper_allowed =
+            path.ends_with("persistence/writer.rs") || path.ends_with("persistence/mod.rs");
+        if !debug_helper_allowed {
+            for symbol in [
+                "debug_insert_unknown_event",
+                "debug_commit_unknown_event",
+                "DebugUnknownEvent",
+            ] {
+                if text.contains(symbol) {
+                    violations.push(format!(
+                        "{}: production code references debug-only helper `{symbol}`",
+                        path.display()
+                    ));
+                }
+            }
         }
     }
-    assert_eq!(found, Vec::<String>::new());
+    if !saw_new_event_struct {
+        violations.push("persistence/writer.rs: pub struct NewEvent not found".to_owned());
+    }
+    violations
+}
+
+#[test]
+fn kind_registry_source_guard_rejects_bypasses() -> R {
+    let base = product_sources()?;
+    assert_eq!(scan_event_write_guard(&base), Vec::<String>::new());
+
+    // 1. Non-ProducedEventKind struct field on NewEvent.
+    let mut non_typed = base.clone();
+    let writer_entry = non_typed
+        .iter_mut()
+        .find(|(p, _)| p.ends_with("persistence/writer.rs"))
+        .ok_or("writer.rs missing")?;
+    writer_entry.1 = writer_entry
+        .1
+        .replacen("pub kind: ProducedEventKind", "pub kind: String", 1);
+    assert!(
+        scan_event_write_guard(&non_typed)
+            .iter()
+            .any(|v| v.contains("NewEvent.kind is not typed ProducedEventKind"))
+    );
+
+    // 2. format! / string literal kind on NewEvent.
+    let mut format_kind = base.clone();
+    format_kind.push((
+        PathBuf::from("crates/hoh-core/src/persistence/fake.rs"),
+        "fn f() -> NewEvent { NewEvent { kind: format!(\"x.{}\", 1) } }".to_owned(),
+    ));
+    assert!(
+        scan_event_write_guard(&format_kind)
+            .iter()
+            .any(|v| v.contains("non-ProducedEventKind kind expression"))
+    );
+
+    // 3. Second INSERT INTO events outside writer::insert.
+    let mut second_insert = base.clone();
+    second_insert.push((
+        PathBuf::from("crates/hoh-core/src/persistence/bypass.rs"),
+        "const SQL: &str = \"INSERT INTO events(project_id) VALUES (?1)\";".to_owned(),
+    ));
+    assert!(
+        scan_event_write_guard(&second_insert)
+            .iter()
+            .any(|v| v.contains("bypass INSERT INTO events"))
+    );
+
+    // 4. Production reference to the debug-only unknown-kind helper.
+    let mut debug_ref = base.clone();
+    debug_ref.push((
+        PathBuf::from("crates/hoh-app/src/host/sneaky.rs"),
+        "fn f(s: &Store) { let _ = s.debug_commit_unknown_event; }".to_owned(),
+    ));
+    assert!(
+        scan_event_write_guard(&debug_ref)
+            .iter()
+            .any(|v| v.contains("debug-only helper"))
+    );
+    Ok(())
+}
+
+#[test]
+fn kind_registry_completeness_derived_from_code() -> R {
+    // Completeness derived from the production sources themselves, never a hand-written list.
+    let sources = product_sources()?;
+    let mut referenced = std::collections::BTreeSet::new();
+    let needle = "ProducedEventKind::";
+    for (_, text) in &sources {
+        let mut cursor = 0;
+        while let Some(rel) = text[cursor..].find(needle) {
+            let start = cursor + rel + needle.len();
+            let ident: String = text[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            cursor = start + ident.len();
+            // Variant names start with an uppercase ASCII letter (methods/ALL start with lowercase or are ALL).
+            if ident.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && ident != "ALL" {
+                referenced.insert(ident);
+            }
+        }
+    }
+    assert!(
+        !referenced.is_empty(),
+        "expected production code to reference ProducedEventKind variants"
+    );
+    let registered: std::collections::BTreeSet<String> = ProducedEventKind::ALL
+        .iter()
+        .map(|k| format!("{k:?}"))
+        .collect();
+    for variant in &referenced {
+        assert!(
+            registered.contains(variant),
+            "production code references unregistered ProducedEventKind::{variant}"
+        );
+    }
+    for &kind in ProducedEventKind::ALL {
+        assert!(!kind.class().is_empty(), "{kind:?} has empty class()");
+        assert_eq!(ProducedEventKind::parse(kind.as_str()), Some(kind));
+        assert_eq!(
+            EventKind::from_wire(kind.as_str()),
+            EventKind::Produced(kind)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn kind_registry_debug_unknown_event_helper_roundtrip() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    world(&path, "RUNNING")?;
+    let seq = store
+        .debug_commit_unknown_event(crate::persistence::DebugUnknownEvent {
+            project_id: "p1".to_owned(),
+            event_id: "dbg/unknown/1".to_owned(),
+            run_id: Some("R".to_owned()),
+            kind: "fixture.unknown".to_owned(),
+            payload: json!({"source": "debug_helper"}),
+        })
+        .await?;
+    assert!(seq > 0);
+    let stored_kind: String = Connection::open(&path)?.query_row(
+        "SELECT kind FROM events WHERE event_id = 'dbg/unknown/1'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(stored_kind, "fixture.unknown");
+    let decoded = EventKind::from_wire(&stored_kind);
+    assert_eq!(decoded, EventKind::Unknown("fixture.unknown".to_owned()));
+    assert!(decoded.is_unknown());
+    Ok(())
+}
+
+#[test]
+fn every_events_insert_is_the_insert_function() -> R {
+    // (1), scan: the SQL `INSERT INTO events` appears in the product only in writer::insert's body,
+    // NewEvent.kind is ProducedEventKind, no NewEvent uses a raw string/format! kind, and no production
+    // code references the debug-only unknown-kind helper.
+    let sources = product_sources()?;
+    let violations = scan_event_write_guard(&sources);
+    assert_eq!(violations, Vec::<String>::new());
     // The scan sees one where it is.
     let writer = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence/writer.rs"),
@@ -847,7 +1162,7 @@ fn resume(revision: i64) -> SubmitCommand {
         event: event(
             &format!("e-resume-{revision}"),
             Some("R"),
-            "run.resumed",
+            ProducedEventKind::RunResumed,
             Intent::Progress,
         ),
         ..cancel(revision)
@@ -874,14 +1189,24 @@ async fn a_runs_stop_read_by_its_current_results_id_is_the_adrs_on_every_path() 
         same(&path, &format!("{state:?} entered"))?;
         store
             .commit(Commit {
-                events: vec![event("rec", Some("R"), "runner.diagnostic", Intent::Record)],
+                events: vec![event(
+                    "rec",
+                    Some("R"),
+                    ProducedEventKind::RunnerDiagnostic,
+                    Intent::Record,
+                )],
                 ..Commit::default()
             })
             .await?;
         same(&path, &format!("{state:?} a record"))?;
         let _held = store
             .commit(Commit {
-                events: vec![event("prog", Some("R"), "test.progress", Intent::Progress)],
+                events: vec![event(
+                    "prog",
+                    Some("R"),
+                    ProducedEventKind::AttemptCreated,
+                    Intent::Progress,
+                )],
                 ..Commit::default()
             })
             .await;
@@ -897,7 +1222,12 @@ async fn a_runs_stop_read_by_its_current_results_id_is_the_adrs_on_every_path() 
         same(&path, &format!("{state:?} touched"))?;
         let _held = store
             .commit(Commit {
-                events: vec![event("prog2", Some("R"), "test.progress", Intent::Progress)],
+                events: vec![event(
+                    "prog2",
+                    Some("R"),
+                    ProducedEventKind::AttemptCreated,
+                    Intent::Progress,
+                )],
                 ..Commit::default()
             })
             .await;
@@ -909,7 +1239,12 @@ async fn a_runs_stop_read_by_its_current_results_id_is_the_adrs_on_every_path() 
                     expected_revision: revision(&path)?,
                     change: Change::Touch(writer::Entity::Run),
                 }],
-                events: vec![event("prog3", Some("R"), "test.progress", Intent::Progress)],
+                events: vec![event(
+                    "prog3",
+                    Some("R"),
+                    ProducedEventKind::AttemptCreated,
+                    Intent::Progress,
+                )],
                 ..Commit::default()
             })
             .await;
@@ -933,7 +1268,12 @@ async fn a_runs_stop_read_by_its_current_results_id_is_the_adrs_on_every_path() 
     super::command(&tx, "R")?;
     writer::insert_event(
         &tx,
-        &event("commanded", Some("R"), "test.input", Intent::Progress),
+        &event(
+            "commanded",
+            Some("R"),
+            ProducedEventKind::InputAccepted,
+            Intent::Progress,
+        ),
     )?;
     let refused = writer::commit(tx, &ctx);
     assert!(
@@ -955,7 +1295,7 @@ async fn a_runs_stop_read_by_its_current_results_id_is_the_adrs_on_every_path() 
             events: vec![event(
                 "commanded",
                 Some("R"),
-                "test.input",
+                ProducedEventKind::InputAccepted,
                 Intent::Progress,
             )],
             ..Commit::default()
@@ -982,7 +1322,12 @@ async fn a_runs_stop_read_by_its_current_results_id_is_the_adrs_on_every_path() 
     same(&path, "seeded")?;
     store
         .commit(Commit {
-            events: vec![event("after", Some("R"), "test.progress", Intent::Progress)],
+            events: vec![event(
+                "after",
+                Some("R"),
+                ProducedEventKind::AttemptCreated,
+                Intent::Progress,
+            )],
             ..Commit::default()
         })
         .await?;
@@ -1614,7 +1959,12 @@ async fn a_stopped_run_is_moved_by_its_command_only_in_any_order_within_a_transa
                 "touch + progress",
                 Commit {
                     cas: vec![touch()?],
-                    events: vec![event("p", Some("R"), "test.progress", Intent::Progress)],
+                    events: vec![event(
+                        "p",
+                        Some("R"),
+                        ProducedEventKind::AttemptCreated,
+                        Intent::Progress,
+                    )],
                     ..Commit::default()
                 },
             ),
@@ -1622,7 +1972,12 @@ async fn a_stopped_run_is_moved_by_its_command_only_in_any_order_within_a_transa
                 "touch + record",
                 Commit {
                     cas: vec![touch()?],
-                    events: vec![event("r", Some("R"), "runner.diagnostic", Intent::Record)],
+                    events: vec![event(
+                        "r",
+                        Some("R"),
+                        ProducedEventKind::RunnerDiagnostic,
+                        Intent::Record,
+                    )],
                     ..Commit::default()
                 },
             ),
@@ -1643,7 +1998,12 @@ async fn a_stopped_run_is_moved_by_its_command_only_in_any_order_within_a_transa
                         expected_revision: revision(&path)?,
                         change: Change::Run(RunState::Failed),
                     }],
-                    events: vec![event("f", Some("R"), "test.progress", Intent::Progress)],
+                    events: vec![event(
+                        "f",
+                        Some("R"),
+                        ProducedEventKind::AttemptCreated,
+                        Intent::Progress,
+                    )],
                     ..Commit::default()
                 },
             ));
@@ -1885,26 +2245,42 @@ fn a_runs_recovery_reads_do_not_grow_with_another_runs_records() -> R {
 
 #[test]
 fn the_recovery_facts_are_named_only_by_their_module() -> R {
-    // M2T13R-102: the kinds of a candidate's recovery facts are named in persistence/recovery.rs only — so every read of
-    // them is one of its reads by the product's ids and every write takes its ids from it (a read by a scan of the
-    // history, or a write under another id, would have to name a kind) — and its list of them is used only by hold.rs's
-    // list of the kinds written as Records.
+    // M2T13R-102: the kinds of a candidate's recovery facts are used in persistence/recovery.rs only (and registered
+    // in kinds.rs) — so every read of them is one of its reads by the product's ids and every write takes its ids from
+    // it (a read by a scan of the history, or a write under another id, would have to name a kind) — and its list of
+    // them is used only by hold.rs's list of the kinds written as Records.
     let module = |path: &Path| path.ends_with("hoh-core/src/persistence/recovery.rs");
+    let registry = |path: &Path| path.ends_with("hoh-core/src/kinds.rs");
     let kinds = super::super::recovery::KINDS;
     let sources = product_sources()?;
     assert!(
         sources.iter().any(|(path, code)| module(path)
-            && kinds
-                .iter()
-                .all(|kind| code.contains(&format!("\"{kind}\"")))),
+            && kinds.iter().all(|kind| code.contains(&format!("{kind:?}")))),
         "the scan reads the module that names them"
     );
+    assert!(
+        sources.iter().any(|(path, code)| registry(path)
+            && kinds
+                .iter()
+                .all(|kind| code.contains(&format!("\"{}\"", kind.as_str())))),
+        "the scan reads the registry that maps their wire names"
+    );
     for (path, code) in &sources {
-        if module(path) {
+        if module(path) || registry(path) {
             continue;
         }
         for kind in kinds {
-            assert!(!code.contains(kind), "{} names {kind}", path.display());
+            assert!(
+                !code.contains(kind.as_str()),
+                "{} names {}",
+                path.display(),
+                kind.as_str()
+            );
+            assert!(
+                !code.contains(&format!("ProducedEventKind::{kind:?}")),
+                "{} names ProducedEventKind::{kind:?}",
+                path.display()
+            );
         }
         if !path.ends_with("hoh-core/src/persistence/hold.rs") {
             assert!(

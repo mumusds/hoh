@@ -287,7 +287,7 @@ pub(super) fn end(
         &project,
         &request,
         done,
-        "task.consult_finished",
+        crate::kinds::ProducedEventKind::TaskConsultFinished,
         json!({"task_id":task,"parent_task_id":request.task_id,"attempt_id":latest.as_ref().map(|a|&a.0),"input_id":parent_current.then_some(input),"reason":reason,"detail":detail,"status":actual.as_ref().map_or(json!("CANCELLED"), |r|json!(r.status))}),
     )?;
     Ok(revision + 1)

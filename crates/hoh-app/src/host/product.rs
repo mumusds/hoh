@@ -432,7 +432,7 @@ fn outcome(facts: Facts) -> Outcome {
                 mut payload,
             } => {
                 // A frame too large: how much the reader held at most, the test probe of AC-027-03.
-                if kind == "adapter.diagnostic"
+                if kind == hoh_core::kinds::ProducedEventKind::AdapterDiagnostic
                     && payload["reason"] == "PROTOCOL_FRAME_TOO_LARGE"
                     && let Some(object) = payload.as_object_mut()
                 {
@@ -490,7 +490,7 @@ fn keep_diagnostics(outcome: &Outcome) {
         .observed
         .events
         .iter()
-        .filter(|(_, kind, _)| kind == "adapter.diagnostic")
+        .filter(|(_, kind, _)| *kind == hoh_core::kinds::ProducedEventKind::AdapterDiagnostic)
         .map(|(_, _, payload)| format!("{payload}\n"))
         .collect();
     if lines.is_empty() {
@@ -1446,7 +1446,7 @@ impl Executor for ProductExecutor {
                 if let Some((bytes, sha256)) = digest_of(&bridge) {
                     outcome.observed.events.push((
                         "bridge-ignored".to_owned(),
-                        "supervisor.bridge_ignored".to_owned(),
+                        hoh_core::kinds::ProducedEventKind::SupervisorBridgeIgnored,
                         serde_json::json!({"attempt_id": id, "bytes": bytes, "sha256": sha256}),
                     ));
                 }

@@ -456,7 +456,7 @@ fn event(project_id: &str, run_id: &str, event_id: String, base: Value, fields: 
         project_id: project_id.to_owned(),
         event_id,
         run_id: Some(run_id.to_owned()),
-        kind: KIND.to_owned(),
+        kind: crate::kinds::ProducedEventKind::NeedDecision,
         payload,
     }
 }
@@ -503,7 +503,7 @@ pub(super) fn run_question(
         project_id: q.project_id.to_owned(),
         event_id: q.question_id.clone(),
         run_id: Some(q.run_id.to_owned()),
-        kind: QUESTION_ASKED.to_owned(),
+        kind: crate::kinds::ProducedEventKind::QuestionAsked,
         payload,
     });
     let follow = blockers::follow(
@@ -543,7 +543,7 @@ pub(super) fn discussion_limit(
         project_id: project.into(),
         run_id: Some(run.into()),
         event_id: crate::ids::child_id(run, &format!("discussion/{controversy}/limit")),
-        kind: KIND.into(),
+        kind: crate::kinds::ProducedEventKind::NeedDecision,
         payload: json!({"reason":"discussion_limit","fingerprint":format!("discussion/{controversy}"),"controversy_id":controversy,"opinions":opinions,"cause":cause}),
     }
 }
@@ -556,7 +556,7 @@ pub(super) fn major_decision(project: &str, run: &str, class: &Value, statement:
         project_id: project.into(),
         run_id: Some(run.into()),
         event_id: crate::ids::child_id(run, &format!("major/{fingerprint}")),
-        kind: KIND.into(),
+        kind: crate::kinds::ProducedEventKind::NeedDecision,
         payload: json!({"reason":"major_decision","fingerprint":format!("major/{fingerprint}"),"decision_class":class,"statement":statement}),
     }
 }

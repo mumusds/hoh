@@ -50,7 +50,7 @@ fn start(run_id: &str, budget: Budget) -> SubmitCommand {
             project_id: "p1".to_owned(),
             event_id: format!("e-{run_id}"),
             run_id: Some(run_id.to_owned()),
-            kind: "run.created".to_owned(),
+            kind: crate::kinds::ProducedEventKind::RunCreated,
             payload: json!({"to": "CREATED"}),
         },
         outbox: None,
@@ -337,7 +337,7 @@ fn team_change(key: &str, expected: i64, bindings: Value) -> SubmitCommand {
             project_id: "p1".to_owned(),
             event_id: format!("e-{key}"),
             run_id: None,
-            kind: "team.configured".to_owned(),
+            kind: crate::kinds::ProducedEventKind::TeamConfigured,
             payload: json!({"revision": expected + 1}),
         },
         outbox: None,
@@ -543,7 +543,7 @@ async fn a_change_made_while_a_run_is_incomplete_applies_at_its_first_checkpoint
                 project_id: "p1".to_owned(),
                 event_id: "e-resume".to_owned(),
                 run_id: Some("R1".to_owned()),
-                kind: "run.resumed".to_owned(),
+                kind: crate::kinds::ProducedEventKind::RunResumed,
                 payload: json!({"reason": "test"}),
             },
             outbox: None,
@@ -2518,7 +2518,7 @@ async fn a_session_native_record_comes_only_from_a_completed_turns_settle() -> R
         project_id: "p1".to_owned(),
         event_id: format!("forged/{attempt}"),
         run_id: Some("R1".to_owned()),
-        kind: "session.native".to_owned(),
+        kind: crate::kinds::ProducedEventKind::SessionNative,
         payload: json!({"session_id": "sd", "native_id": "forged", "attempt_id": attempt}),
     };
     let refused = |got: Result<(), crate::persistence::PersistError>, what: &str| -> R {
@@ -2542,7 +2542,7 @@ async fn a_session_native_record_comes_only_from_a_completed_turns_settle() -> R
             .attempt_event(
                 "A0",
                 "native",
-                "session.native",
+                crate::kinds::ProducedEventKind::SessionNative,
                 json!({"session_id": "sd", "native_id": "forged", "attempt_id": "A0"}),
             )
             .await,
@@ -2581,7 +2581,7 @@ async fn a_session_native_record_comes_only_from_a_completed_turns_settle() -> R
                     observed: crate::persistence::Observed {
                         events: vec![(
                             "native".to_owned(),
-                            "session.native".to_owned(),
+                            crate::kinds::ProducedEventKind::SessionNative,
                             json!({"session_id": "sd", "native_id": "forged", "attempt_id": first.attempt_id}),
                         )],
                         ..crate::persistence::Observed::default()
@@ -3037,7 +3037,7 @@ async fn a_control_notice_to_the_commander_carries_its_epoch_after_a_handover() 
                 project_id: "p1".to_owned(),
                 event_id: "e-pause".to_owned(),
                 run_id: Some("R1".to_owned()),
-                kind: "run.pause_requested".to_owned(),
+                kind: crate::kinds::ProducedEventKind::RunPauseRequested,
                 payload: json!({"to": "PAUSE_REQUESTED"}),
             },
             outbox: Some(crate::persistence::NewOutbox {
