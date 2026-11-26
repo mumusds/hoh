@@ -206,6 +206,15 @@ pub struct Web {
     pub port: u16,
 }
 
+/// Diagnostic log rotation, orphan object grace period, and free-space write preflight (CR-028 §5, REQ-018, REQ-064).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Observability {
+    pub log_segment_bytes: u64,
+    pub log_segments: u32,
+    pub orphan_grace_seconds: u64,
+    pub min_free_bytes: u64,
+}
+
 /// The decision classes `[assumptions]` may never list (REQ-030 behaviour 4, the owner's decision O2): they are never
 /// assumed, so naming one refuses the configuration like an unknown key.
 pub const RESERVED_ASSUMPTIONS: [&str; 3] = ["product_direction", "scope", "non_goals"];
@@ -232,6 +241,7 @@ pub struct Config {
     pub budget: Budget,
     pub ui: Ui,
     pub web: Web,
+    pub observability: Observability,
     /// By decision class: what an unattended run may assume (REQ-030 behaviour 4); empty by default.
     pub assumptions: BTreeMap<String, Assumed>,
 }
@@ -296,6 +306,12 @@ impl Default for Config {
             web: Web {
                 host: "127.0.0.1".to_owned(),
                 port: 8787,
+            },
+            observability: Observability {
+                log_segment_bytes: 8_388_608,
+                log_segments: 5,
+                orphan_grace_seconds: 172_800,
+                min_free_bytes: crate::space::DEFAULT_MIN_FREE_BYTES,
             },
             assumptions: BTreeMap::new(),
         }
@@ -692,6 +708,9 @@ impl Reader<'_> {
                 "budget" => self.budget(self.table(name, value)?, &mut config.budget)?,
                 "ui" => self.ui(self.table(name, value)?, &mut config.ui)?,
                 "web" => self.web(self.table(name, value)?, &mut config.web)?,
+                "observability" => {
+                    self.observability(self.table(name, value)?, &mut config.observability)?;
+                }
                 "assumptions" => {
                     self.assumptions(self.table(name, value)?, &mut config.assumptions)?;
                 }
@@ -1124,6 +1143,56 @@ impl Reader<'_> {
                     },
                 )
             })
+    }
+
+    /// An integer within `min..=max` as `u64`.
+    fn count_u64(&self, path: &str, value: &Node, min: u64, max: u64) -> Result<u64, ConfigError> {
+        let Item::Int(integer) = &value.item else {
+            return Err(self.error(path, value.at, "expected an integer"));
+        };
+        integer
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|n| (min..=max).contains(n))
+            .ok_or_else(|| {
+                self.error(
+                    path,
+                    value.at,
+                    format!("expected an integer from {min} to {max}"),
+                )
+            })
+    }
+
+    fn observability(
+        &self,
+        table: &[Entry],
+        observability: &mut Observability,
+    ) -> Result<(), ConfigError> {
+        for (key, at, value) in table {
+            let path = format!("observability.{key}");
+            match key.as_str() {
+                // CR-028 §5 / REQ-018: 1 MiB..=64 MiB (default 8 MiB).
+                "log_segment_bytes" => {
+                    observability.log_segment_bytes =
+                        self.count_u64(&path, value, 1_048_576, 67_108_864)?;
+                }
+                // 2..=64 segments (default 5).
+                "log_segments" => {
+                    observability.log_segments = self.count(&path, value, 2, 64)?;
+                }
+                // 1 h..=7 d (default 48 h).
+                "orphan_grace_seconds" => {
+                    observability.orphan_grace_seconds =
+                        self.count_u64(&path, value, 3_600, 604_800)?;
+                }
+                // 16 MiB..=1024 MiB (default 32 MiB).
+                "min_free_bytes" => {
+                    observability.min_free_bytes =
+                        self.count_u64(&path, value, 16_777_216, 1_073_741_824)?;
+                }
+                _ => return Err(self.unknown(&path, *at)),
+            }
+        }
+        Ok(())
     }
 
     /// A number above zero, integer or float.

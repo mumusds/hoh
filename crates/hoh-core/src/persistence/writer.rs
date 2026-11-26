@@ -316,6 +316,8 @@ pub(super) struct Ctx<'a> {
     /// How long its transactions may wait for the write lock: until the request's deadline, one busy_timeout after it
     /// was submitted (DC-FLK14b); none outside the writer loop (SQLite's busy_timeout as set).
     lock_wait: Option<LockWait>,
+    /// Minimum free bytes reserve (`observability.min_free_bytes`).
+    min_free_bytes: u64,
 }
 
 /// A request's wait for the write lock (DC-FLK14b, reports/reviews/M3-cleanup.md): its DB_BUSY comes one busy_timeout
@@ -336,6 +338,42 @@ impl Ctx<'_> {
         self.hooks.public_available_bytes()
     }
 
+    pub(super) fn min_free_bytes(&self) -> u64 {
+        self.min_free_bytes
+    }
+
+    /// Check whether a new-writing Attempt (unknown write length -> 1 MiB reserve + `min_free_bytes`)
+    /// is blocked by low space on the project filesystem holding `conn`.
+    pub(super) fn writer_low_space(
+        &self,
+        conn: &Connection,
+    ) -> Result<Option<crate::space::LowSpace>, PersistError> {
+        let project_root = conn
+            .path()
+            .filter(|p| !p.is_empty())
+            .and_then(|p| std::path::Path::new(p).parent())
+            .and_then(std::path::Path::parent);
+        let check = match (project_root, self.public_available_bytes()) {
+            (Some(root), override_bytes) => crate::space::preflight_with(
+                &root.join(".hoh"),
+                None,
+                self.min_free_bytes,
+                override_bytes,
+            ),
+            (None, Some(available)) => {
+                crate::space::check(available, None, self.min_free_bytes).map_err(Into::into)
+            }
+            (None, None) => Ok(()),
+        };
+        match check {
+            Ok(()) => Ok(None),
+            Err(crate::space::SpaceError::LowSpace(low)) => Ok(Some(low)),
+            Err(crate::space::SpaceError::Io(err)) => {
+                Err(PersistError::Storage(format!("statvfs preflight: {err}")))
+            }
+        }
+    }
+
     /// A request outside the writer loop in a unit test: no hooks, no fence.
     #[cfg(test)]
     pub(super) fn quiet() -> Ctx<'static> {
@@ -350,6 +388,7 @@ impl Ctx<'_> {
             commits: Box::leak(Box::default()),
             clock: None,
             lock_wait: None,
+            min_free_bytes: crate::space::DEFAULT_MIN_FREE_BYTES,
         }
     }
 
@@ -657,6 +696,7 @@ impl Writer {
         let (jobs, mut rx) = mpsc::channel::<Queued>(options.queue.max(1));
         let (urgent, mut urgent_rx) = mpsc::channel::<Queued>(URGENT);
         let busy_timeout = options.busy_timeout;
+        let min_free_bytes = options.min_free_bytes;
         // The claims handed out and not yet handed to a transport (ADR-018 decision 4).
         let writer_claims = Registry::default();
         let faults = options.faults.clone();
@@ -704,6 +744,7 @@ impl Writer {
                             deadline: submitted + busy_timeout,
                             busy_timeout,
                         }),
+                        min_free_bytes,
                     };
                     let mut deferred: Option<Reply> = None;
                     match job {
@@ -962,6 +1003,7 @@ impl Writer {
                     commits: &commits,
                     clock: clock.as_ref(),
                     lock_wait: None,
+                    min_free_bytes,
                 };
                 let _ = super::outbox::unclaim_all(&mut conn, &left, &close);
                 drop(conn);

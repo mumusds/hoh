@@ -59,6 +59,7 @@ fn snapshot() -> Snapshot {
         readiness: None,
         admission: None,
         baselined: true,
+        low_space: None,
     }
 }
 
@@ -830,4 +831,34 @@ fn leaving_discovering_before_the_baseline_is_an_illegal_transition() {
     created.baselined = false;
     let discover = proposal(json!({"kind": "transition_run", "to_state": "DISCOVERING"}));
     assert!(validate(&discover, &created).is_ok());
+}
+
+#[test]
+fn role_binding_pending_outranks_storage_low_space_and_readonly_bypasses_low_space() {
+    let low = crate::space::LowSpace {
+        available_bytes: 1_000,
+        required_bytes: 34_603_008,
+        min_free_bytes: 33_554_432,
+    };
+    let req = proposal(json!({"kind": "dispatch", "task_id": "T1", "role": "developer"}));
+    let mut s = held(
+        &[Pending::NoSession],
+        &["structured_events", "command_exec"],
+    );
+    s.low_space = Some(low);
+    let err = validate(&req, &s).expect_err("must reject");
+    assert_eq!(err.reason, RejectionReason::RoleBindingPending);
+
+    let mut s2 = snapshot();
+    s2.low_space = Some(low);
+    let err2 = validate(&req, &s2).expect_err("must reject low space");
+    assert_eq!(err2.reason, RejectionReason::StorageLowSpace);
+    assert_eq!(err2.details, Some(low.details_json()));
+
+    let mut s3 = snapshot();
+    s3.low_space = Some(low);
+    if let Some(task) = &mut s3.task {
+        task.writer = false;
+    }
+    assert!(validate(&req, &s3).is_ok());
 }
