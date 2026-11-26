@@ -1254,7 +1254,10 @@ fn adapter_event_emitters_take_typed_produced_event_kind() {
         ("claude.rs", include_str!("../claude.rs")),
         ("pi.rs", include_str!("../pi.rs")),
         ("codex/exec.rs", include_str!("../codex/exec.rs")),
-        ("codex/app_server.rs", include_str!("../codex/app_server.rs")),
+        (
+            "codex/app_server.rs",
+            include_str!("../codex/app_server.rs"),
+        ),
     ] {
         let code = strip_comments(raw);
         for literal in [
