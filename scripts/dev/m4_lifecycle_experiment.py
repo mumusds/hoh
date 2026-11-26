@@ -11,10 +11,11 @@ cleanup proof within 30 s of the ending, the outer scope's cgroup gone, every re
 removed and no unit of this execution left in the real manager.
 
 Usage (run under the development test slot): flock /home/ai/dev/.hoh-test-slot.lock \
-  python3 scripts/dev/m4_lifecycle_experiment.py --binary <target/debug/deps/m4measure-*> --out <fresh dir>
+  python3 scripts/dev/m4_lifecycle_experiment.py --binary <target/debug/deps/m4measure-*> --out <fresh dir> \
+  --root-parent <a directory on the project disk>
 """
 from __future__ import annotations
-import argparse, json, os, signal, subprocess, sys, tempfile, time
+import argparse, json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,9 +39,9 @@ def units(exec_id: str) -> list[str]:
     return [line.split()[0] for line in r.stdout.splitlines() if line.strip()]
 
 
-def case(binary: Path, path: str, mode: str, out: Path) -> dict:
+def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> dict:
     out.mkdir(parents=True)
-    locks = Path(tempfile.mkdtemp(prefix=f'm4t03-sA-locks-{path}-{mode}-', dir='/home/ai/dev'))
+    locks = out / 'locks'
     sys.path.insert(0, str(PKG))
     import locks as lk
     lk.fixture_init(lk.LockSet.fixture(locks))
@@ -49,7 +50,7 @@ def case(binary: Path, path: str, mode: str, out: Path) -> dict:
     driver_mode = {'normal': 'normal', 'fail': 'fail'}.get(mode, 'hang')
     exec_id = time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + f'-{path[:2]}{mode[:2]}'
     wrapper_out = out / 'wrapper'
-    env = dict(os.environ, M4_DRIVER_PATH=path, M4_DRIVER_MODE=driver_mode, M4_DRIVER_OUT=str(out / 'driver'),
+    env = dict(os.environ, M4_ROOT_PARENT=str(root_parent), M4_DRIVER_PATH=path, M4_DRIVER_MODE=driver_mode, M4_DRIVER_OUT=str(out / 'driver'),
                PYTHONDONTWRITEBYTECODE='1')
     argv = [sys.executable, str(PKG), 'exclusive', '--fixture-locks', str(locks), '--wait-cap', '5', '--exec-id', exec_id,
             '--out', str(wrapper_out), '--', sys.executable, str(PKG), 'phase', 'measure', '--dry-run-limits',
@@ -122,8 +123,6 @@ def case(binary: Path, path: str, mode: str, out: Path) -> dict:
               'still_alive': still, 'units_left': left, 'roots_left': roots_left, 'checks': checks,
               'ok': all(checks.values())}
     (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
-    import shutil
-    shutil.rmtree(locks)
     return result
 
 
@@ -131,6 +130,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--binary', type=Path, required=True)
     ap.add_argument('--out', type=Path, required=True)
+    ap.add_argument('--root-parent', type=Path, required=True,
+                    help='where the private manager roots go: a directory on the project disk, never a tmpfs')
     ap.add_argument('--paths', default=','.join(PATHS))
     ap.add_argument('--modes', default=','.join(MODES))
     a = ap.parse_args()
@@ -140,7 +141,7 @@ def main() -> int:
     results = []
     for path in a.paths.split(','):
         for mode in a.modes.split(','):
-            r = case(a.binary.resolve(), path, mode, a.out / f'{path}-{mode}')
+            r = case(a.binary.resolve(), path, mode, a.out / f'{path}-{mode}', a.root_parent.resolve())
             results.append(r)
             print(f'{path:8} {mode:8} ok={r["ok"]} proof_s={r["proof_s"]} ending_to_proof_s={r["ending_to_proof_s"]} '
                   f'failed={[k for k, v in r["checks"].items() if not v]}', flush=True)
