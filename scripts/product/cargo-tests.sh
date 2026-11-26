@@ -4,6 +4,8 @@
 # integration = tests/ targets. Under tools/run_check.py the per-test results are written to
 # $HOH_EVIDENCE_DIR/test-results.jsonl (CR-003), also when tests fail.
 set -Eeuo pipefail
+# shellcheck source=scripts/product/m4shared.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/m4shared.sh"  # under the shared D4 measurement lock
 cd "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 case "${1:-}" in
   unit) selector=(--lib --bins);;

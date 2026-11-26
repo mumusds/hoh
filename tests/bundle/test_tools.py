@@ -467,6 +467,19 @@ class TestResultsConverter(unittest.TestCase):
             from jsonschema import Draft202012Validator
             for line in out.read_text().splitlines():Draft202012Validator(schema).validate(json.loads(line))
 
+# A stand-in scripts/product/m4measure for copies of the cargo entry points: it records its arguments; `shared --held`
+# answers M4_HELD (default 0: the shared measurement lock is held, so the script runs on), `shared -- CMD` exits 0.
+STAND_IN_M4MEASURE=r"""import os, sys
+with open(os.environ['M4_CALLS'], 'a') as f: f.write(' '.join(sys.argv[1:]) + '\n')
+sys.exit(int(os.environ.get('M4_HELD', '0')) if '--held' in sys.argv else 0)
+"""
+
+def install_m4_stand_in(product):
+    """m4shared.sh (when the repository has it) and a stand-in m4measure beside a copied entry point."""
+    if (ROOT/'scripts/product/m4shared.sh').exists():shutil.copy(ROOT/'scripts/product/m4shared.sh',product/'m4shared.sh')
+    (product/'m4measure').mkdir();(product/'m4measure/__main__.py').write_text(STAND_IN_M4MEASURE)
+    return product.parent.parent/'m4calls'
+
 # A stand-in cargo for scripts/product/cargo-tests.sh: `cargo test` over two test binaries, the first with a failing test,
 # as cargo runs them (`cargo test --help`: "--no-fail-fast  Run all tests regardless of failure"): without the flag it
 # stops after the first binary that failed; with it it runs the second too; either way it exits 101. `--doc` passes.
@@ -491,9 +504,10 @@ class CargoTestsScript(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d=Path(d);product=d/'repo/scripts/product';product.mkdir(parents=True)
             for name in ('cargo-tests.sh','test_results.py'):shutil.copy(ROOT/'scripts/product'/name,product/name)
+            calls=install_m4_stand_in(product)
             bin_=d/'bin';bin_.mkdir();cargo=bin_/'cargo';cargo.write_text(STAND_IN_CARGO);cargo.chmod(0o755)
             evidence=d/'evidence';evidence.mkdir()
-            env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','HOH_EVIDENCE_DIR':str(evidence)}
+            env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','HOH_EVIDENCE_DIR':str(evidence),'M4_CALLS':str(calls)}
             r=subprocess.run(['bash',str(product/'cargo-tests.sh'),kind],capture_output=True,text=True,env=env,timeout=60)
             results=[(x['test_id'],x['status']) for x in map(json.loads,(evidence/'test-results.jsonl').read_text().splitlines())]
             return r,results
@@ -534,11 +548,12 @@ class TestLogStreams(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='hoh-qa018-') as d:
             d=Path(d);product=d/'repo/scripts/product';product.mkdir(parents=True)
             for name in (script,'test_results.py'):shutil.copy(ROOT/'scripts/product'/name,product/name)
+            calls=install_m4_stand_in(product)
             bin_=d/'bin';bin_.mkdir();cargo=bin_/'cargo';cargo.write_text(INTERLEAVING_CARGO);cargo.chmod(0o755)
             # recovery.sh's second run: a stand-in systemd-run that runs the command after `--` as it is.
             run=bin_/'systemd-run';run.write_text('#!/usr/bin/env bash\nwhile [[ "$1" != -- ]];do shift;done;shift;exec "$@"\n');run.chmod(0o755)
             evidence=d/'evidence';evidence.mkdir()
-            env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','HOH_EVIDENCE_DIR':str(evidence),**(env_extra or {})}
+            env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','HOH_EVIDENCE_DIR':str(evidence),'M4_CALLS':str(calls),**(env_extra or {})}
             r=subprocess.run(['bash',str(product/script),*args],capture_output=True,text=True,env=env,timeout=60)
             path=evidence/'test-results.jsonl'
             results=[(x['test_id'],x['status']) for x in map(json.loads,path.read_text().splitlines())] if path.exists() else []
@@ -781,6 +796,40 @@ class TestLogStreams(unittest.TestCase):
             self.assertIn('.scope',cgroup_file.read_text(),'second run did not run inside a systemd scope')
             results=[(x['test_id'],x['status']) for x in map(json.loads,(evidence/'test-results.jsonl').read_text().splitlines())]
             self.assertEqual(results,[('TEST-036-01','PASS'),('TEST-036-01','FAIL')])
+
+class M4SharedEntryPoints(unittest.TestCase):
+    """M4T03A-210 (CR-028 §5.1 C1): every everyday cargo entry point runs itself under the shared D4 measurement lock,
+    through `m4measure shared` (a recorded no-op on a host without the lock's registration, such as CI; no request
+    inside a verified exclusive context), and never takes the test slot (run_check stays slot-free, BT-03)."""
+    SCRIPTS={'cargo-tests.sh':('unit',),'tui-pty.sh':(),'deployment.sh':(),'recovery.sh':(),'adapter-live.sh':()}
+    def run_script(self,name,args,held):
+        with tempfile.TemporaryDirectory(prefix='hoh-m4shared-') as d:
+            d=Path(d);product=d/'repo/scripts/product';product.mkdir(parents=True)
+            shutil.copy(ROOT/'scripts/product'/name,product/name);calls=install_m4_stand_in(product)
+            bin_=d/'bin';bin_.mkdir()
+            for tool in ('cargo','systemd-run','flock'):  # nothing of the script's body may run in this test
+                t=bin_/tool;t.write_text('#!/bin/sh\necho "$0 $*" >> "$M4_CALLS.body"\nexit 99\n');t.chmod(0o755)
+            env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','M4_CALLS':str(calls),'M4_HELD':str(held),
+                 'HOH_EVIDENCE_DIR':str(d/'evidence')}
+            env.pop('HOH_M4_LOCKS',None)
+            r=subprocess.run(['bash',str(product/name),*args],capture_output=True,text=True,env=env,timeout=60,cwd=d)
+            got=calls.read_text().splitlines() if calls.exists() else []
+            body=Path(str(calls)+'.body').read_text().splitlines() if Path(str(calls)+'.body').exists() else []
+            return r,got,body,product/name
+    def test_each_entry_point_reruns_itself_under_the_shared_lock(self):
+        for name,args in self.SCRIPTS.items():
+            with self.subTest(script=name):
+                r,got,body,path=self.run_script(name,args,held=1)
+                self.assertEqual(got,['shared --held',' '.join(['shared','--','bash',str(path),*args])],r.stderr)
+                self.assertEqual((r.returncode,body),(0,[]),r.stderr)
+    def test_once_held_the_body_runs_without_a_second_request(self):
+        r,got,body,_=self.run_script('cargo-tests.sh',('unit',),held=0)
+        self.assertEqual(got,['shared --held']);self.assertTrue(body and body[0].split()[1:3]==['test','--workspace'],body)
+    def test_no_entry_point_takes_the_slot(self):
+        for name in self.SCRIPTS:
+            with self.subTest(script=name):
+                text=(ROOT/'scripts/product'/name).read_text()
+                self.assertNotIn('flock',text);self.assertNotIn('HOH_TEST_SLOT',text)
 
 def scan_metadata(root,graph,dirs=None,features=None,targets=None,member_features=None,path_deps=(),target_dir=None):
     """cargo metadata JSON for persistence_scan.py: graph maps a package to [(extern name, package, kind)]; dirs maps a

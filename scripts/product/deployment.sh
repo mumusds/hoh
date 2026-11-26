@@ -11,6 +11,8 @@
 # Under tools/run_check.py the per-test results are written to $HOH_EVIDENCE_DIR/test-results.jsonl, also when tests
 # fail. Fails if no test passed, or TEST-005-06 or the upgrade's TEST-047-03 did not pass.
 set -Eeuo pipefail
+# shellcheck source=scripts/product/m4shared.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/m4shared.sh"  # under the shared D4 measurement lock
 cd "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 # shellcheck source=scripts/product/build-commit.sh
 source scripts/product/build-commit.sh

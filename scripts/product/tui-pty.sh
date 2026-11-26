@@ -5,6 +5,8 @@
 # $HOH_EVIDENCE_DIR/test-results.jsonl, also when tests fail; tests whose names carry no TEST id count but add no line
 # (TEST-001-01/02 arrive with M2-T13). Fails if no test passed.
 set -Eeuo pipefail
+# shellcheck source=scripts/product/m4shared.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/m4shared.sh"  # under the shared D4 measurement lock
 cd "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 log="$(mktemp)"; trap 'rm -f "$log"' EXIT
 rc=0
