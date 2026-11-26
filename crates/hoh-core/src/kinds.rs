@@ -509,47 +509,10 @@ impl ProducedEventKind {
         }
     }
 
-    /// Whether a diagnostic kind classified as `I` falls back to `P` when stored without a `run_id`.
-    const fn host_diagnostic_without_run(self) -> bool {
-        matches!(
-            self,
-            Self::ReconcileAttempt
-                | Self::ReconcileCompleted
-                | Self::ReconcileDiagnostic
-                | Self::ReconcileRun
-                | Self::ReconcileStarted
-                | Self::RunnerDiagnostic
-                | Self::RunnerOutside
-                | Self::RunnerReceived
-                | Self::RunnerRefused
-                | Self::RunnerUnreaped
-                | Self::CancelDiagnostic
-                | Self::CancelWorkspace
-                | Self::CancelNativeCancel
-                | Self::CancelSigterm
-                | Self::CancelSigkill
-                | Self::CancelReaped
-                | Self::CancelLost
-                | Self::CancelUnreaped
-                | Self::IntegrityViolation
-                | Self::BridgeRejected
-                | Self::RegistryTurnAuthIgnored
-                | Self::ConsultRequest
-                | Self::DiscussionOpinion
-                | Self::DiscussionConclusion
-                | Self::TaskConsult
-                | Self::TaskConsultFinished
-                | Self::TaskConsultRecovered
-                | Self::ProgressObserved
-                | Self::ProgressReset
-                | Self::ReportNativeSessions
-                | Self::CommanderWorkdir
-                | Self::PlanWriteObservationFailed
-                | Self::NeedDecision
-        )
-    }
-
     /// Effective Timeline layers at query time given the stored event's identity (CR-028 §2).
+    /// When identity filtering would yield an empty layer set (for example, an `I`-only Record
+    /// kind stored project-scoped with `run_id = NULL` after a run stops, or a host diagnostic
+    /// without a run), falls back to [`Layer::Project`] just like the Unknown row.
     pub fn layers_for(self, id: EventIdentity) -> Vec<Layer> {
         if self == Self::SessionNative {
             return if id.has_role_epoch {
@@ -558,15 +521,15 @@ impl ProducedEventKind {
                 vec![Layer::Project]
             };
         }
-        if self.host_diagnostic_without_run() && !id.has_run {
-            return vec![Layer::Project];
-        }
         let mut out = Vec::with_capacity(2);
         for &layer in self.class() {
             match layer {
                 Layer::Iteration if !id.has_run => continue,
                 _ => out.push(layer),
             }
+        }
+        if out.is_empty() {
+            out.push(Layer::Project);
         }
         out
     }
