@@ -54,7 +54,10 @@ impl SpaceFault {
     }
 
     fn set_put_step_fault(&self, fault: Option<(PutStep, i32)>) {
-        *self.put_step_fault.lock().unwrap() = fault;
+        *self
+            .put_step_fault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = fault;
     }
 }
 
@@ -65,7 +68,10 @@ impl FaultHooks for SpaceFault {
     }
 
     fn public_put_step(&self, step: PutStep) -> std::io::Result<()> {
-        if let Some((target, errno)) = *self.put_step_fault.lock().unwrap()
+        if let Some((target, errno)) = *self
+            .put_step_fault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             && step == target
         {
             return Err(std::io::Error::from_raw_os_error(errno));

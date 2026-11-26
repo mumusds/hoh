@@ -850,6 +850,8 @@ async fn a_judgment_whose_evidence_cannot_be_kept_writes_nothing() -> R {
         judge(&qa(&["pi"]), &snapshot),
         &snapshot,
         project.path(),
+        hoh_core::space::DEFAULT_MIN_FREE_BYTES,
+        None,
     )
     .await
     else {
@@ -874,6 +876,8 @@ async fn a_judgment_whose_evidence_cannot_be_kept_writes_nothing() -> R {
         judge(&qa(&["pi", "claude"]), &snapshot),
         &snapshot,
         project.path(),
+        hoh_core::space::DEFAULT_MIN_FREE_BYTES,
+        None,
     )
     .await
     else {
@@ -900,10 +904,26 @@ async fn a_judgment_whose_evidence_cannot_be_kept_writes_nothing() -> R {
             judge(&qa(order), &snapshot),
             &snapshot,
             broken.path(),
+            hoh_core::space::DEFAULT_MIN_FREE_BYTES,
+            None,
         )
         .await;
         assert_eq!(written, None, "{order:?}");
     }
+    // Non-default 64 MiB reserve at 48 MiB available refuses evidence write (M4T03B-100).
+    let low_dir = tempfile::tempdir()?;
+    assert_eq!(
+        write_of(
+            &qa(&["pi"]),
+            judge(&qa(&["pi"]), &snapshot),
+            &snapshot,
+            low_dir.path(),
+            64 << 20,
+            Some(48 << 20),
+        )
+        .await,
+        None
+    );
     Ok(())
 }
 

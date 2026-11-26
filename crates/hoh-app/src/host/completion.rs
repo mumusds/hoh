@@ -352,27 +352,6 @@ fn report_of(
 /// block; none without one) and kept as objects, for the store's one intake entry, which checks them; any other result,
 /// or none, fails the attempt (its task retried by a read task's rules) with nothing exported. Without its raw
 /// session log nothing can be reported either: failed too. Blocking (its objects).
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn spec_review_end(
-    project: &Path,
-    identity: &Identity,
-    session_id: &str,
-    review: &hoh_core::persistence::ReviewWork,
-    hooks: &dyn super::HostHooks,
-    ending: Ending,
-) -> (Ending, Option<hoh_core::persistence::SpecReviewIntake>) {
-    spec_review_end_with(
-        project,
-        identity,
-        session_id,
-        review,
-        hooks,
-        ending,
-        hoh_core::space::DEFAULT_MIN_FREE_BYTES,
-        None,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spec_review_end_with(
     project: &Path,
