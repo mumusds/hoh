@@ -1,0 +1,121 @@
+"""Noise admission and the result merge of the M4 measurement (CR-028 §5.1 测量排他, M4A-1502 NOISE).
+
+The guardian samples, once a second from admission to cleanup, every runnable task (state R) whose last CPU is one of
+the measured CPUs (0-3) with its kernel identity and cgroup. A task is allowed when it is a kernel thread, part of this
+measurement's tree (a descendant of the registered runner, or in a registered tree cgroup: outer scope, guardian), or in
+a cgroup the frozen environment declares as a necessary service. `evaluate` is pure: the same function judges real
+windows and injected synthetic ones (test_064_01_noise). Three classes make the measurement MEASUREMENT_NOISE:
+an unregistered runnable workload, an observation gap > 2 s, and lock coverage that cannot be verified. HoH's own load
+is never noise: a product overrun stays FAIL.
+
+`merge` applies a verdict to test-result rows: affected rows become SKIPPED with detail reason MEASUREMENT_BUSY or
+MEASUREMENT_NOISE, but an existing FAIL row is kept as FAIL; exit 78 for a skip, 1 whenever any row FAILS.
+"""
+from __future__ import annotations
+import json, os, time
+from pathlib import Path
+from proc import ancestors, cgroup_of, stat_fields
+
+PF_KTHREAD = 0x00200000
+MAX_GAP = 2.0
+EXIT_SKIPPED = 78
+CLASSES = ('unregistered_workload', 'observation_gap', 'lock_coverage_unverifiable')
+
+
+def classify(task: dict, tree: dict) -> str:
+    if task.get('kthread'):
+        return 'kernel'
+    if task.get('runner_descendant'):
+        return 'measurement'
+    cg = task.get('cgroup') or ''
+    if any(cg == p or cg.startswith(p.rstrip('/') + '/') for p in tree.get('tree_cgroups', []) if p):
+        return 'measurement'
+    if any(cg == p or cg.startswith(p.rstrip('/') + '/') for p in tree.get('declared_cgroups', []) if p):
+        return 'declared'
+    return 'unregistered'
+
+
+def sample(cpus: set[int], runner: tuple[int, str] | None, lock_coverage: bool) -> dict:
+    """One window: the runnable tasks on `cpus` now, read from /proc."""
+    window = {'mono': time.monotonic(), 'wall': time.time(), 'lock_coverage': lock_coverage, 'tasks': []}
+    for pid_name in os.listdir('/proc'):
+        if not pid_name.isdigit():
+            continue
+        pid = int(pid_name)
+        try:
+            tids = os.listdir(f'/proc/{pid}/task')
+        except OSError:
+            continue
+        for tid_name in tids:
+            try:
+                f = stat_fields(pid, int(tid_name))
+            except (OSError, ValueError):
+                continue
+            if f[0] != 'R' or int(f[36]) not in cpus:
+                continue
+            try:
+                comm = Path(f'/proc/{pid}/task/{tid_name}/comm').read_text().strip()
+            except OSError:
+                comm = '?'
+            kthread = bool(int(f[6]) & PF_KTHREAD)
+            descendant = False
+            if runner and not kthread:
+                try:
+                    descendant = pid == runner[0] or runner in ancestors(pid)
+                except (OSError, IndexError):
+                    descendant = False
+            window['tasks'].append({'pid': pid, 'tid': int(tid_name), 'start': f[19], 'comm': comm, 'cpu': int(f[36]),
+                                    'cgroup': cgroup_of(pid), 'kthread': kthread, 'runner_descendant': descendant})
+    return window
+
+
+def evaluate(windows: list[dict], start: float, end: float, tree: dict, max_gap: float = MAX_GAP) -> dict:
+    """The admission verdict over the windows of [start, end] (monotonic seconds)."""
+    found: dict[str, list] = {c: [] for c in CLASSES}
+    marks = [start] + [w['mono'] for w in windows] + [end]
+    for a, b in zip(marks, marks[1:]):
+        if b - a > max_gap:
+            found['observation_gap'].append({'from': a, 'to': b, 'gap_s': round(b - a, 3)})
+    for w in windows:
+        if not w.get('lock_coverage', False):
+            found['lock_coverage_unverifiable'].append({'mono': w['mono']})
+        for t in w.get('tasks', []):
+            if classify(t, tree) == 'unregistered':
+                found['unregistered_workload'].append({'mono': w['mono'], **{k: t.get(k) for k in ('pid', 'tid', 'start', 'comm', 'cgroup')}})
+    classes = [c for c in CLASSES if found[c]]
+    return {'status': 'NOISE' if classes else 'OK', 'reason': 'MEASUREMENT_NOISE' if classes else None,
+            'classes': classes, 'windows': len(windows), 'evidence': {c: found[c][:20] for c in classes},
+            'counts': {c: len(found[c]) for c in CLASSES}}
+
+
+def merge(rows: list[dict], affected: list[str], verdict: dict | None = None, busy: dict | None = None) -> tuple[list[dict], int]:
+    """Apply a busy or noise verdict to test-result rows (contracts/test-result.schema.json)."""
+    out = [dict(r) for r in rows]
+    skip = None
+    if busy is not None:
+        skip = {'reason': 'MEASUREMENT_BUSY', **busy}
+    elif verdict is not None and verdict.get('status') == 'NOISE':
+        skip = {'reason': 'MEASUREMENT_NOISE', 'classes': verdict['classes']}
+    if skip:
+        seen = set()
+        for r in out:
+            if r['test_id'] in affected:
+                seen.add(r['test_id'])
+                if r['status'] != 'FAIL':
+                    r['detail'] = json.dumps({**skip, 'was': r['status']}, separators=(',', ':'))[:4096]
+                    r['status'] = 'SKIPPED'
+        for test_id in affected:
+            if test_id not in seen:
+                out.append({'schema_version': '1.0', 'test_id': test_id, 'name': f'm4-measurement::{test_id}',
+                            'status': 'SKIPPED', 'detail': json.dumps({**skip, 'was': None}, separators=(',', ':'))[:4096]})
+    if any(r['status'] == 'FAIL' for r in out):
+        return out, 1
+    return out, EXIT_SKIPPED if skip else 0
+
+
+def runner_tree(runner: dict | None, tree_cgroups: list[str], declared: list[str]) -> dict:
+    return {'runner': runner, 'tree_cgroups': [c for c in tree_cgroups if c], 'declared_cgroups': list(declared)}
+
+
+def own_cgroup() -> str:
+    return cgroup_of(os.getpid())
