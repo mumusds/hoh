@@ -14,16 +14,27 @@
 #   Playwright deps system libraries for Chromium; browsers are installed by web/ (M6) from its own lockfile
 #   cargo-deny      license/source/ban policy in the static check (deny.toml)
 #   user linger     systemd --user services survive logout (AC-005-04, soak)
+#   M4 measurement  (CR-028 §5.1 C1/D4, M4-T03 Q3/Q14) the D4 measurement lock /run/lock/hoh-m4-measure.lock by a
+#                   tmpfiles.d policy (re-created at every boot; HoH never creates, unlinks or replaces it), registered
+#                   per boot_id by scripts/product/m4measure; and a loop-mounted ext4 image on the project disk for the
+#                   real-ENOSPC tests (TEST-064-04). `--m4-only` sets up just these two.
 # Writes .hoh-dev/test-infra.json with the resolved versions.
 set -Eeuo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 CARGO_DENY_VERSION=0.20.2      # 2026-07-09, MSRV 1.88
 PLAYWRIGHT_VERSION=1.64.1      # 2026-10-14; only its install-deps step is used here
 DRY=0
+M4_ONLY=0
+M4_LOCK=/run/lock/hoh-m4-measure.lock
+M4_CONF=/etc/tmpfiles.d/hoh-m4-measure.conf
+ENOSPC_IMAGE="${HOH_ENOSPC_IMAGE:-/home/ai/dev/.hoh-enospc.img}"
+ENOSPC_MOUNT="${HOH_ENOSPC_MOUNT:-/home/ai/dev/.hoh-enospc}"
+ENOSPC_MIB=64
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY=1;;
-    -h|--help) echo 'test-infra.sh [--dry-run]'; exit 0;;
+    --m4-only) M4_ONLY=1;;
+    -h|--help) echo 'test-infra.sh [--dry-run] [--m4-only]'; exit 0;;
     *) echo "Unknown option: $arg" >&2; exit 64;;
   esac
 done
@@ -31,14 +42,58 @@ APT=(strace sqlite3 qemu-system-x86 qemu-utils cloud-image-utils shellcheck jq)
 # Library dependencies of the test sshd only (no SSH package, no service units).
 mapfile -t SSH_LIBS < <(apt-cache depends --no-recommends --no-suggests openssh-server | awk '$1=="Depends:" && $2 ~ /^lib/ {print $2}' | sort -u)
 APT+=("${SSH_LIBS[@]}")
+# The M4 measurement facility: the D4 lock policy and the ENOSPC loop mount, recorded under "m4" in test-infra.json.
+m4_facility() {
+  local line conf_now
+  line="f $M4_LOCK 0664 $(id -un) $(id -gn) -"
+  conf_now="$(sudo -n cat "$M4_CONF" 2>/dev/null || true)"
+  if [[ "$conf_now" != *"$line"* ]]; then
+    printf '# Managed by hoh scripts/dev/test-infra.sh: the D4 measurement lock (CR-028 section 5.1, C1)\n%s\n' "$line" \
+      | sudo -n tee "$M4_CONF" >/dev/null
+  fi
+  sudo -n systemd-tmpfiles --create "$M4_CONF"
+  python3 "$ROOT/scripts/product/m4measure" facility > "$ROOT/.hoh-dev/m4-facility.json"
+  if ! mountpoint -q "$ENOSPC_MOUNT"; then
+    if [[ ! -f "$ENOSPC_IMAGE" ]]; then
+      truncate -s "${ENOSPC_MIB}M" "$ENOSPC_IMAGE"
+      mkfs.ext4 -q -F -m 0 -L hoh-enospc "$ENOSPC_IMAGE"
+    fi
+    mkdir -p "$ENOSPC_MOUNT"
+    sudo -n mount -o loop,nosuid,nodev "$ENOSPC_IMAGE" "$ENOSPC_MOUNT"
+    sudo -n chown "$(id -un):$(id -gn)" "$ENOSPC_MOUNT"
+  fi
+  python3 - "$ROOT/.hoh-dev/test-infra.json" "$ROOT/.hoh-dev/m4-facility.json" "$M4_CONF" "$ENOSPC_IMAGE" "$ENOSPC_MOUNT" "$ENOSPC_MIB" <<'PY'
+import json,subprocess,sys,datetime,pathlib
+out,fac,conf,img,mnt,mib=sys.argv[1:]
+p=pathlib.Path(out);data=json.loads(p.read_text()) if p.exists() else {'schema_version':'1.1'}
+run=lambda *a:subprocess.run(a,capture_output=True,text=True).stdout.strip()
+src,fstype,size=(run('findmnt','-n','-o','SOURCE,FSTYPE,SIZE',mnt).split()+['','',''])[:3]
+data['m4']={'at':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+  'measurement_lock':{**json.loads(pathlib.Path(fac).read_text()),'tmpfiles_conf':conf,
+                      'cleanup':f'sudo -n rm -f {conf} (the lock file goes with the next boot)'},
+  'enospc':{'image':img,'mount':mnt,'size_mib':int(mib),'source':src,'fstype':fstype,'size':size,
+            'loop':run('losetup','-j',img),'owner':run('stat','-c','%U:%G',mnt),
+            'cleanup':f'sudo -n umount {mnt} && rm -f {img}'}}
+if data['m4']['enospc']['fstype']!='ext4':sys.exit(f'ENOSPC mount {mnt} is not ext4: {data["m4"]["enospc"]}')
+p.write_text(json.dumps(data,indent=2)+'\n');print(json.dumps(data['m4'],indent=2))
+PY
+  rm -f "$ROOT/.hoh-dev/m4-facility.json"
+}
 if [[ "$DRY" == 1 ]]; then
   printf 'DRY RUN: would install apt packages: %s\n' "${APT[*]}"
+  printf 'DRY RUN: write %s (f %s 0664 %s), create the lock, register it for this boot; loop-mount a %s MiB ext4 %s at %s\n' \
+    "$M4_CONF" "$M4_LOCK" "$(id -un)" "$ENOSPC_MIB" "$ENOSPC_IMAGE" "$ENOSPC_MOUNT"
   printf 'DRY RUN: extract openssh-server into .hoh-dev/tools (not installed; only a marked legacy hoh drop-in is removed, no ssh unit is touched); add %s to kvm, enable linger, playwright@%s install-deps chromium, cargo-deny@%s\n' "$USER" "$PLAYWRIGHT_VERSION" "$CARGO_DENY_VERSION"
   exit 0
 fi
 [[ "$(id -u)" != 0 ]] || { echo 'Run as the non-root development user.' >&2; exit 78; }
 sudo -n true 2>/dev/null || { echo 'Needs working sudo -n in the dedicated VM.' >&2; exit 78; }
 [[ -f "$ROOT/.hoh-dev/env.sh" ]] && source "$ROOT/.hoh-dev/env.sh"
+mkdir -p "$ROOT/.hoh-dev"
+if [[ "$M4_ONLY" == 1 ]]; then
+  m4_facility
+  exit 0
+fi
 
 missing=()
 for p in "${APT[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p"); done
@@ -85,3 +140,4 @@ data={'schema_version':'1.1','at':datetime.datetime.now(datetime.timezone.utc).i
       'note':'kvm group membership applies to new login sessions; until then qemu uses sg kvm or falls back to TCG.'}
 json.dump(data,open(sys.argv[1],'w'),indent=2);print(json.dumps(data,indent=2))
 PY
+m4_facility
