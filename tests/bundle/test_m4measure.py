@@ -482,6 +482,19 @@ class GuardianHello(unittest.TestCase):
         for fd in fds:
             with self.assertRaises(OSError):os.fstat(fd)
         self.assertEqual(g.lock_fds,[])
+    def test_group_members_found_later_are_persisted_for_the_wrappers_own_cleanup(self):
+        import guardian
+        d=tmpdir(self);g=guardian.Guardian(d/'state',d/'sock');g.manifest=lifecycle.Manifest({});self.addCleanup(g.manifest.close)
+        go=d/'go';pids=d/'pids'
+        leader=subprocess.Popen(['bash','-c',f'while [ ! -e {go} ]; do sleep 0.05; done; sleep 600 & echo $! > {pids}.part; mv {pids}.part {pids}; wait'],start_new_session=True)
+        self.addCleanup(lambda:leader.poll() is None and (leader.kill(),leader.wait()))
+        g.manifest.register({'kind':'group','pgid':leader.pid,'leader_pid':leader.pid,'leader_start':locks.start_time(leader.pid),'role':'workload'})
+        g.persist();go.write_text('')
+        wait_for(pids.exists,10,'member');member=int(pids.read_text());ident=(member,locks.start_time(member))
+        self.addCleanup(lambda:alive(*ident) and os.kill(member,signal.SIGKILL))
+        g.refresh_members()
+        persisted=json.loads((d/'state/manifest.json').read_text())['manifest']['groups'][0]['members']
+        self.assertIn({'pid':member,'start':ident[1]},persisted)
 
 class Limits(unittest.TestCase):
     """C5: five positive integer limits, sum <= 3000, fixture_build/backfill <= 600; nothing prefilled."""

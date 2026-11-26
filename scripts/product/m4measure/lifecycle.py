@@ -142,10 +142,12 @@ class Manifest:
         """The registered leader still holds its pid (running or not yet reaped), so its PGID names its group."""
         return g.get('fd') is not None and alive_as(g['leader_pid'], g['leader_start'])
 
-    def track_members(self, g: dict) -> None:
-        """Take a pidfd of every process now in the group, while its leader still lives (the PGID is then the group)."""
+    def track_members(self, g: dict) -> int:
+        """Take a pidfd of every process now in the group, while its leader still lives (the PGID is then the group);
+        returns how many members are new."""
         if not self.leader_alive(g):
-            return
+            return 0
+        before = len(g['members'])
         known = {(x['pid'], x['start']) for x in g['members']} | {(g['leader_pid'], g['leader_start'])}
         for name in os.listdir('/proc'):
             if not name.isdigit():
@@ -168,10 +170,10 @@ class Manifest:
                 known.add(ident)
             else:
                 os.close(fd)
+        return len(g['members']) - before
 
-    def refresh_groups(self) -> None:
-        for g in self.groups:
-            self.track_members(g)
+    def refresh_groups(self) -> int:
+        return sum(self.track_members(g) for g in self.groups)
 
     def end_group(self, g: dict, sig=signal.SIGKILL) -> list[dict]:
         """Signal a registered group's leader and tracked members through their pidfds (never by PGID)."""
