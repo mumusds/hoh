@@ -484,14 +484,16 @@ fn place_with_fault(
     placed
 }
 
-/// Keeps the file `file` as an object, copied and hashed in pieces (a raw log is not bounded), and returns its sha256
-/// and size: preflights free space (using the file's length when known, else reserving 1 MiB), copies to a staged file
-/// under `.hoh/objects/staging`, syncs, then links to its place as [`put`] does.
+/// Keeps the file `file` as an object, hashed in pieces (a raw log is not bounded), and returns its sha256 and size:
+/// hashes first and reuses an already-held verified object without preflight or staging; otherwise preflights free
+/// space using the hashed size, copies to a staged file under `.hoh/objects/staging`, syncs, then links to its place
+/// as [`put`] does.
 pub fn put_file(project: &Path, file: &Path) -> Result<(String, u64), String> {
     put_file_checked(project, file, space::DEFAULT_MIN_FREE_BYTES, None).map_err(|e| e.to_string())
 }
 
 /// Preflighted [`put_file`] with explicit `min_free_bytes` and optional test-only `available_override`.
+/// Hashes `file` first and skips preflight and staging when the object is already held and verified.
 pub fn put_file_checked(
     project: &Path,
     file: &Path,
@@ -500,10 +502,26 @@ pub fn put_file_checked(
 ) -> Result<(String, u64), PutError> {
     use std::io::{Read as _, Write as _};
     use std::sync::atomic::Ordering;
-    let file_len = std::fs::metadata(file).ok().map(|m| m.len());
+    let (initial_sha, initial_size) = hash_file(file).map_err(std::io::Error::other)?;
+    let initial_path = object_path(project, &initial_sha).map_err(std::io::Error::other)?;
+    let initial_dir = initial_path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no directory"))?;
+    if holds(&initial_path, &initial_sha).unwrap_or(false) {
+        state_dir(project)?;
+        let top = project.join(".hoh");
+        let mut at = Some(initial_dir);
+        while let Some(d) = at {
+            std::fs::File::open(d)
+                .and_then(|f| f.sync_all())
+                .map_err(|e| io_at(d, e))?;
+            at = if d == top { None } else { d.parent() };
+        }
+        return Ok((initial_sha, initial_size));
+    }
     space::preflight_with(
         &project.join(".hoh"),
-        file_len,
+        Some(initial_size),
         min_free_bytes,
         available_override,
     )?;
