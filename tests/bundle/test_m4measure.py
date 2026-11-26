@@ -43,6 +43,12 @@ class Facility(unittest.TestCase):
     def test_no_policy_means_not_a_measurement_host(self):
         self.ls.conf.unlink()
         self.assertEqual(locks.check_facility(self.ls)['registered'],False)
+    def test_the_facility_command_reports_and_fails_closed(self):
+        r=subprocess.run(CLI+['facility','--fixture-locks',str(self.dir)],capture_output=True,text=True)
+        self.assertEqual(r.returncode,0,r.stderr);self.assertEqual(json.loads(r.stdout)['registration'],'new')
+        self.ls.measure.unlink()
+        r=subprocess.run(CLI+['facility','--fixture-locks',str(self.dir)],capture_output=True,text=True)
+        self.assertEqual(r.returncode,1);self.assertIn('missing',r.stderr)
     def test_the_fixture_seam_cannot_name_the_machine_locks(self):
         with self.assertRaises(ValueError):locks.LockSet.fixture(Path(locks.MACHINE_SLOT).parent)
         self.assertTrue(locks.LockSet.machine().gate);self.assertFalse(self.ls.gate)

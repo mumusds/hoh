@@ -42,13 +42,16 @@ os.execvp(sys.argv[1], sys.argv[1:])' "$@" 9>&-; then
 # once; its waiting flock helper then takes and drops the slot without running anything.
 slot=${HOH_TEST_SLOT:-/home/ai/dev/.hoh-test-slot.lock}
 exec 9>"$slot"
-locked() {  # name, command...: run under the machine-wide test slot
+# After the slot, each locked step takes the D4 measurement lock shared (CR-028 section 5.1, C1: slot first, then the
+# measurement lock), so no test run of pre-pr overlaps an M4 measurement; where the host registers no measurement lock
+# (GitHub CI) scripts/product/m4measure says so and runs the step without it (M4-T03 Q4).
+locked() {  # name, command...: run under the machine-wide test slot and the shared measurement lock
   local name=$1; shift
   if ! flock -n 9; then
     printf '== %s: waiting for the test slot %s\n' "$name" "$slot"
     flock 9
   fi
-  run "$name" "$@"
+  run "$name" python3 scripts/product/m4measure shared -- "$@"
   flock -u 9
 }
 run shellcheck shellcheck -S warning scripts/*.sh scripts/product/*.sh scripts/dev/*.sh
