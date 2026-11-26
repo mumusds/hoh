@@ -174,6 +174,12 @@ class Guardian:
     def verdict(self, end: float) -> dict:
         return admission.evaluate(self.windows, self.sample_start, end, self.tree())
 
+    def refresh_members(self) -> None:
+        """Group members by pidfd while each leader lives (DC-M4T03A 3); persisted, so that the wrapper's own cleanup
+        knows them should this guardian die after their leader."""
+        if self.manifest.refresh_groups():
+            self.persist()
+
     # -- cleanup ----------------------------------------------------------------------------------------------------
     def start_cleanup(self, reason: str) -> None:
         if self.proof is not None:
@@ -274,7 +280,7 @@ class Guardian:
                 if time.monotonic() >= self.next_sample:
                     self.next_sample = time.monotonic() + SAMPLE_EVERY
                     self.take_sample()
-                    self.manifest.refresh_groups()  # members by pidfd while each leader lives (DC-M4T03A 3)
+                    self.refresh_members()
                 self.check_deadlines()
             if self.proof is not None and self.proof['ok'] and self.over:
                 self.release()
