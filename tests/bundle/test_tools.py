@@ -1852,7 +1852,9 @@ class PrePr(unittest.TestCase):
     """scripts/dev/pre-pr.sh runs what CI's bundle job runs (PREPR-01, PREPR-02) and refuses arguments it does not know (PREPR-04)."""
     STEPS={'scripts/check.sh','scripts/bootstrap.sh','scripts/product/static.sh','scripts/product/deployment.sh'}
     def setUp(self):
-        self.t=tempfile.TemporaryDirectory(prefix='hoh-prepr-');self.addCleanup(self.t.cleanup);self.root=Path(self.t.name)
+        # The copy lives one level down in the test's own directory, so the default slot beside it (pre-pr's
+        # default_slot: the parent of the checkout) is this test's file, never a machine-shared one (M4T03A-202).
+        self.t=tempfile.TemporaryDirectory(prefix='hoh-prepr-');self.addCleanup(self.t.cleanup);self.root=Path(self.t.name)/'repo'
         (self.root/'scripts/dev').mkdir(parents=True);(self.root/'scripts/product').mkdir()
         shutil.copy(ROOT/'scripts/dev/pre-pr.sh',self.root/'scripts/dev/pre-pr.sh')
         shutil.copytree(ROOT/'scripts/product/m4measure',self.root/'scripts/product/m4measure',ignore=shutil.ignore_patterns('__pycache__'))
@@ -1893,7 +1895,7 @@ class PrePr(unittest.TestCase):
     def test_the_fixture_lock_seam_needs_a_test_slot_of_its_own(self):
         # M4T03A-010: HOH_M4_FIXTURE_LOCKS with the default (or no) HOH_TEST_SLOT is refused before any step.
         subprocess.run(['git','init','-q',str(self.root)],check=True)
-        default=self.root.parent/'.hoh-test-slot.lock'
+        default=self.root.parent/'.hoh-test-slot.lock';self.assertEqual(self.root.parent,Path(self.t.name))
         for slot in (None,str(default)):
             with self.subTest(slot=slot):
                 env={k:v for k,v in self.env.items() if k!='HOH_TEST_SLOT'}|({'HOH_TEST_SLOT':slot} if slot else {})
