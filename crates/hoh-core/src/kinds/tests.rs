@@ -418,14 +418,21 @@ fn kind_registry_public_diagnostic_follows_unknown_row() {
 
 #[test]
 fn kind_registry_settle_steps_are_typed_and_derived_from_enum() {
-    let reconcile_src = include_str!("../reconcile.rs");
-    assert!(
-        !reconcile_src.contains("Stopped { steps: Vec<String>"),
-        "Process::Stopped.steps must use typed SettleStep, not Vec<String>"
-    );
-    let kinds_src = include_str!("../kinds.rs");
-    assert!(
-        !kinds_src.contains("fn from_settle_step(lease_expired: bool, step: &str)"),
-        "from_settle_step must take typed SettleStep, not &str"
-    );
+    let mapper: fn(bool, crate::reconcile::SettleStep) -> ProducedEventKind =
+        ProducedEventKind::from_settle_step;
+    let process = crate::reconcile::Process::Stopped {
+        steps: crate::reconcile::SettleStep::ALL.to_vec(),
+        reaped: true,
+    };
+    let crate::reconcile::Process::Stopped { steps, .. } = process else {
+        unreachable!();
+    };
+    assert_eq!(steps.len(), crate::reconcile::SettleStep::ALL.len());
+    let mut kinds = BTreeSet::new();
+    for lease_expired in [true, false] {
+        for &step in &steps {
+            assert!(kinds.insert(mapper(lease_expired, step)));
+        }
+    }
+    assert_eq!(kinds.len(), crate::reconcile::SettleStep::ALL.len() * 2);
 }
