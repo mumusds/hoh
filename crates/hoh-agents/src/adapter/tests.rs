@@ -1226,3 +1226,57 @@ async fn a_gate_refusal_outranks_a_handshake_that_timed_out() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn adapter_event_emitters_take_typed_produced_event_kind() {
+    let strip_comments = |src: &str| -> String {
+        src.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let adapter_src = strip_comments(include_str!("../adapter.rs"));
+    let app_server_src = strip_comments(include_str!("../codex/app_server.rs"));
+    for (name, src) in [
+        ("adapter.rs", &adapter_src),
+        ("codex/app_server.rs", &app_server_src),
+    ] {
+        assert!(
+            !src.contains("classify_adapter_event("),
+            "{name} must not map &str adapter kinds at runtime via classify_adapter_event"
+        );
+        assert!(
+            !src.contains("kind: &str"),
+            "{name} event emitters must take ProducedEventKind rather than &str"
+        );
+    }
+    for (name, raw) in [
+        ("claude.rs", include_str!("../claude.rs")),
+        ("pi.rs", include_str!("../pi.rs")),
+        ("codex/exec.rs", include_str!("../codex/exec.rs")),
+        ("codex/app_server.rs", include_str!("../codex/app_server.rs")),
+    ] {
+        let code = strip_comments(raw);
+        for literal in [
+            "\"adapter.agent_start\"",
+            "\"adapter.blocked\"",
+            "\"adapter.degraded\"",
+            "\"adapter.diagnostic\"",
+            "\"adapter.error\"",
+            "\"adapter.item\"",
+            "\"adapter.prompt_refused\"",
+            "\"adapter.result\"",
+            "\"adapter.server_request\"",
+            "\"adapter.turn\"",
+            "\"adapter.turn_failed\"",
+            "\"adapter.ui_data\"",
+            "\"adapter.ui_request\"",
+            "\"adapter.unknown_event\"",
+        ] {
+            assert!(
+                !code.contains(literal),
+                "{name} still passes raw string adapter event kind {literal}"
+            );
+        }
+    }
+}

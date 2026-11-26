@@ -33,6 +33,7 @@ pub use crate::adapter::{Facts, GateCommand, Held, Observe, Recorded, Refused};
 use crate::clock::{Clock, Timer};
 use crate::frame::{Frame, Skip, SkippedFrame};
 use crate::known;
+use hoh_core::kinds::ProducedEventKind;
 use crate::process::{Config, Escalation, Event, Process, Step, Termination};
 use hoh_core::lifecycle::{AttemptState, InputState};
 use hoh_core::persistence::{AttemptFacts, CancelLatch, PersistError, Session, Store};
@@ -1047,7 +1048,7 @@ impl<'a> Rpc<'a> {
                 .attempt_event(
                     id,
                     &format!("diagnostic-{}", self.parse_errors),
-                    "adapter.diagnostic",
+                    ProducedEventKind::AdapterDiagnostic,
                     json!({"attempt_id": id, "reason": "stdout line is not a JSON object", "bytes": bytes.len(),
                            "head": String::from_utf8_lossy(&bytes[..bytes.len().min(256)])}),
                 )
@@ -1062,7 +1063,7 @@ impl<'a> Rpc<'a> {
             sink.attempt_event(
                 id,
                 &format!("unknown-{}", self.unknown_records),
-                "adapter.unknown_event",
+                ProducedEventKind::AdapterUnknownEvent,
                 known::unknown_event(id, key.as_deref(), bytes, &record),
             )
             .await?;
@@ -1084,7 +1085,7 @@ impl<'a> Rpc<'a> {
         sink.attempt_event(
             id,
             &format!("frame-skipped-{}", self.skipped),
-            "adapter.diagnostic",
+            ProducedEventKind::AdapterDiagnostic,
             payload,
         )
         .await?;
@@ -1124,12 +1125,16 @@ impl<'a> Rpc<'a> {
                             opened.as_ref(),
                         ) {
                             self.failure = Some("SESSION_MISMATCH".to_owned());
-                            sink.attempt_event(id, "session-mismatch", "adapter.diagnostic",
-                                               json!({"attempt_id": id, "reason": "SESSION_MISMATCH",
-                                                      "asked": launch.session_id, "got": self.native_session,
-                                                      "noted": self.noted.iter().map(|(p, _, _)| p).collect::<Vec<_>>(),
-                                                      "opened": record["data"]["sessionFile"]}))
-                                .await?;
+                            sink.attempt_event(
+                                id,
+                                "session-mismatch",
+                                ProducedEventKind::AdapterDiagnostic,
+                                json!({"attempt_id": id, "reason": "SESSION_MISMATCH",
+                                       "asked": launch.session_id, "got": self.native_session,
+                                       "noted": self.noted.iter().map(|(p, _, _)| p).collect::<Vec<_>>(),
+                                       "opened": record["data"]["sessionFile"]}),
+                            )
+                            .await?;
                             self.close();
                         } else if let Some(changed) = self
                             .expect
@@ -1142,8 +1147,13 @@ impl<'a> Rpc<'a> {
                             self.failure = Some(crate::adapter::COMPAT_UNVERIFIED.to_owned());
                             let (key, mut payload) = changed.event();
                             payload["attempt_id"] = json!(id);
-                            sink.attempt_event(id, &key, "adapter.diagnostic", payload)
-                                .await?;
+                            sink.attempt_event(
+                                id,
+                                &key,
+                                ProducedEventKind::AdapterDiagnostic,
+                                payload,
+                            )
+                            .await?;
                             self.changed = Some(changed);
                             self.close();
                         } else if self.lines.is_some() {
@@ -1176,7 +1186,7 @@ impl<'a> Rpc<'a> {
                         sink.attempt_event(
                             id,
                             "prompt-refused",
-                            "adapter.prompt_refused",
+                            ProducedEventKind::AdapterPromptRefused,
                             json!({"attempt_id": id, "reason": reason, "error": error}),
                         )
                         .await?;
@@ -1224,7 +1234,7 @@ impl<'a> Rpc<'a> {
                 sink.attempt_event(
                     id,
                     &format!("agent-start-{}", self.agent_starts),
-                    "adapter.agent_start",
+                    ProducedEventKind::AdapterAgentStart,
                     json!({"attempt_id": id}),
                 )
                 .await?;
@@ -1280,7 +1290,7 @@ impl<'a> Rpc<'a> {
                     sink.attempt_event(
                         id,
                         &format!("ui-request-{}", self.dialogs),
-                        "adapter.ui_request",
+                        ProducedEventKind::AdapterUiRequest,
                         json!({"attempt_id": id, "method": method, "request": record,
                                               "decision": "cancelled"}),
                     )
@@ -1290,7 +1300,7 @@ impl<'a> Rpc<'a> {
                     sink.attempt_event(
                         id,
                         &format!("ui-data-{}", self.data),
-                        "adapter.ui_data",
+                        ProducedEventKind::AdapterUiData,
                         json!({"attempt_id": id, "method": method, "request": record}),
                     )
                     .await?;
@@ -1316,7 +1326,7 @@ impl<'a> Rpc<'a> {
             sink.attempt_event(
                 id,
                 "raw-log-incomplete",
-                "adapter.diagnostic",
+                ProducedEventKind::AdapterDiagnostic,
                 json!({"attempt_id": id, "reason": "RAW_LOG_INCOMPLETE",
                            "stdout": {"eof": r.stdout.eof, "error": r.stdout.error},
                            "stderr": {"eof": r.stderr.eof, "error": r.stderr.error}}),
@@ -1339,7 +1349,7 @@ impl<'a> Rpc<'a> {
             sink.attempt_event(
                 id,
                 "provider-failed",
-                "adapter.turn_failed",
+                ProducedEventKind::AdapterTurnFailed,
                 json!({"attempt_id": id, "reason": class, "errorMessage": message}),
             )
             .await?;
@@ -1437,7 +1447,8 @@ async fn drive(
             () = watch.due(), if watch.on() => {
                 for (key, mut payload) in watch.check() {
                     payload["attempt_id"] = json!(id);
-                    sink.attempt_event(id, &key, "adapter.diagnostic", payload).await?;
+                    sink.attempt_event(id, &key, ProducedEventKind::AdapterDiagnostic, payload)
+                        .await?;
                 }
                 continue;
             }
@@ -1469,10 +1480,13 @@ async fn drive(
                 };
                 // Pi can no longer be told anything: stop it; the stream's end decides the outcome.
                 if let Some(e) = failed.filter(|_| r.lines.is_some()) {
-                    sink
-                        .attempt_event(id, "stdin-failed", "adapter.diagnostic",
-                                       json!({"attempt_id": id, "reason": "stdin failed", "error": e}))
-                        .await?;
+                    sink.attempt_event(
+                        id,
+                        "stdin-failed",
+                        ProducedEventKind::AdapterDiagnostic,
+                        json!({"attempt_id": id, "reason": "stdin failed", "error": e}),
+                    )
+                    .await?;
                     r.lines = None;
                     hard_stop(process);
                     r.stopped = true;
@@ -1493,16 +1507,15 @@ async fn drive(
                 r.lines = None;
                 hard_stop(process);
                 r.stopped = true;
-                sink
-                    .attempt_event(
-                        id,
-                        "frame-too-large",
-                        "adapter.diagnostic",
-                        json!({"attempt_id": id, "reason": "PROTOCOL_FRAME_TOO_LARGE", "length": refused.length,
-                               "prefix_sha256": refused.prefix_sha256,
-                               "head": String::from_utf8_lossy(&refused.head)}),
-                    )
-                    .await?;
+                sink.attempt_event(
+                    id,
+                    "frame-too-large",
+                    ProducedEventKind::AdapterDiagnostic,
+                    json!({"attempt_id": id, "reason": "PROTOCOL_FRAME_TOO_LARGE", "length": refused.length,
+                           "prefix_sha256": refused.prefix_sha256,
+                           "head": String::from_utf8_lossy(&refused.head)}),
+                )
+                .await?;
                 continue;
             }
             Some(Event::Exit(report)) => break Some(*report),
