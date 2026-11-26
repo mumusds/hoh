@@ -77,6 +77,82 @@ pub struct Effect {
     pub observation: Option<Observation>,
 }
 
+/// One recorded step of an attempt's stop/settle sequence (CR-028 §2, AC-041-02).
+/// Every settle producer (`host/runner.rs`, `host/reconcile.rs`, `host/cgroup.rs`,
+/// `host/processes.rs`) emits variants of this closed enum instead of raw strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SettleStep {
+    Inspected,
+    NativeCancel,
+    Sigterm,
+    Sigkill,
+    Reaped,
+    LostTrack,
+    CgroupSigterm,
+    CgroupSigtermIncomplete,
+    CgroupKill,
+    CgroupReaped,
+    CgroupUnreadable,
+    OutsideSigterm,
+    OutsideSigkill,
+    OutsideReaped,
+    OutsideUnreadable,
+}
+
+impl SettleStep {
+    /// Every settle step produced across runner inspection, group stop, cgroup stop, and outside stop.
+    pub const ALL: &'static [Self] = &[
+        Self::Inspected,
+        Self::NativeCancel,
+        Self::Sigterm,
+        Self::Sigkill,
+        Self::Reaped,
+        Self::LostTrack,
+        Self::CgroupSigterm,
+        Self::CgroupSigtermIncomplete,
+        Self::CgroupKill,
+        Self::CgroupReaped,
+        Self::CgroupUnreadable,
+        Self::OutsideSigterm,
+        Self::OutsideSigkill,
+        Self::OutsideReaped,
+        Self::OutsideUnreadable,
+    ];
+
+    /// Persisted wire suffix for this step (`lease.<suffix>` / `runner.<suffix>` and reconcile JSON).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inspected => "inspected",
+            Self::NativeCancel => "native_cancel",
+            Self::Sigterm => "sigterm",
+            Self::Sigkill => "sigkill",
+            Self::Reaped => "reaped",
+            Self::LostTrack => "lost_track",
+            Self::CgroupSigterm => "cgroup_sigterm",
+            Self::CgroupSigtermIncomplete => "cgroup_sigterm_incomplete",
+            Self::CgroupKill => "cgroup_kill",
+            Self::CgroupReaped => "cgroup_reaped",
+            Self::CgroupUnreadable => "cgroup_unreadable",
+            Self::OutsideSigterm => "outside_sigterm",
+            Self::OutsideSigkill => "outside_sigkill",
+            Self::OutsideReaped => "outside_reaped",
+            Self::OutsideUnreadable => "outside_unreadable",
+        }
+    }
+}
+
+impl std::fmt::Display for SettleStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl serde::Serialize for SettleStep {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 /// What the host found about the attempt's process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Process {
@@ -85,7 +161,7 @@ pub enum Process {
     /// Not there, or the pid names another process (`basis`, e.g. "start_time_differs"): no signal was sent.
     Gone { basis: String },
     /// Ours and alive: stopped by these steps; `reaped` whether it and its group are gone.
-    Stopped { steps: Vec<String>, reaped: bool },
+    Stopped { steps: Vec<SettleStep>, reaped: bool },
     /// Whether anything of it still runs cannot be told (its leader gone with members left in its group, or a
     /// RUNNING attempt with no process recorded): no signal was sent, and its slot stays held (M2T05R-01, -02).
     Uncertain { basis: String },
@@ -749,7 +825,7 @@ mod tests {
     #[test]
     fn a_process_that_could_not_be_reaped_moves_nothing() {
         let stuck = Process::Stopped {
-            steps: vec!["term".to_owned(), "kill".to_owned()],
+            steps: vec![SettleStep::Sigterm, SettleStep::Sigkill],
             reaped: false,
         };
         assert_eq!(
