@@ -2310,6 +2310,23 @@ impl Store {
             .map(|done| done.input_reply)
     }
 
+    /// Delivery-stage preflight for a queued input whose next step writes an object of `write_bytes`
+    /// (`Some(0)` never delays; `Some(len)` uses exact `len`; `None` reserves 1 MiB for unknown-length streams).
+    /// Returns `Ok(true)` when deferred under low space with an idempotent `STORAGE_LOW_SPACE` diagnostic.
+    pub async fn defer_input_if_low_space(
+        &self,
+        input_id: impl Into<String>,
+        write_bytes: Option<u64>,
+    ) -> Result<bool, PersistError> {
+        self.writer
+            .outbox(writer::OutboxJob::DeferInputLowSpace(
+                input_id.into(),
+                write_bytes,
+            ))
+            .await
+            .map(|done| done.deferred)
+    }
+
     /// Runtime CHANGE delivery: proposal/snapshot commit, followed by publication confirmation.
     pub async fn change_input(&self, request: ChangeInput) -> Result<ChangedInput, PersistError> {
         self.writer
