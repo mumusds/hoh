@@ -40,6 +40,11 @@ class Facility(unittest.TestCase):
         os.chmod(self.ls.measure,0o664);target=self.dir/'other';target.write_text('');self.ls.measure.unlink()
         self.ls.measure.symlink_to(target)
         with self.assertRaisesRegex(locks.FacilityError,'regular file'):locks.check_facility(self.ls)
+    def test_the_policy_names_the_slot_and_registry(self):
+        self.assertEqual(locks.topology(self.ls.conf),{'slot':str(self.ls.slot),'registry':str(self.ls.registry)})
+        self.ls.conf.write_text(f'f {self.ls.measure} 0664 {__import__("pwd").getpwuid(os.getuid()).pw_name} {__import__("grp").getgrgid(os.getgid()).gr_name} -\n')
+        no_topology=locks.LockSet(None,self.ls.measure,self.ls.conf,None,True)
+        with self.assertRaisesRegex(locks.FacilityError,'does not name the slot'):locks.check_facility(no_topology)
     def test_no_policy_means_not_a_measurement_host(self):
         self.ls.conf.unlink()
         self.assertEqual(locks.check_facility(self.ls)['registered'],False)
@@ -50,7 +55,7 @@ class Facility(unittest.TestCase):
         r=subprocess.run(CLI+['facility','--fixture-locks',str(self.dir)],capture_output=True,text=True)
         self.assertEqual(r.returncode,1);self.assertIn('missing',r.stderr)
     def test_the_fixture_seam_cannot_name_the_machine_locks(self):
-        with self.assertRaises(ValueError):locks.LockSet.fixture(Path(locks.MACHINE_SLOT).parent)
+        with self.assertRaises(ValueError):locks.LockSet.fixture(Path(locks.MACHINE_MEASURE).parent)
         self.assertTrue(locks.LockSet.machine().gate);self.assertFalse(self.ls.gate)
 
 class Admission(unittest.TestCase):

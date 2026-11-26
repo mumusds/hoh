@@ -44,12 +44,13 @@ mapfile -t SSH_LIBS < <(apt-cache depends --no-recommends --no-suggests openssh-
 APT+=("${SSH_LIBS[@]}")
 # The M4 measurement facility: the D4 lock policy and the ENOSPC loop mount, recorded under "m4" in test-infra.json.
 m4_facility() {
-  local line conf_now
-  line="f $M4_LOCK 0664 $(id -un) $(id -gn) -"
-  conf_now="$(sudo -n cat "$M4_CONF" 2>/dev/null || true)"
-  if [[ "$conf_now" != *"$line"* ]]; then
-    printf '# Managed by hoh scripts/dev/test-infra.sh: the D4 measurement lock (CR-028 section 5.1, C1)\n%s\n' "$line" \
-      | sudo -n tee "$M4_CONF" >/dev/null
+  local slot want
+  slot="${HOH_TEST_SLOT:-/home/ai/dev/.hoh-test-slot.lock}"
+  # The policy is the host's registration: the lock it creates at boot, and the slot and inode registry it pairs with.
+  want="$(printf '# Managed by hoh scripts/dev/test-infra.sh: the D4 measurement lock (CR-028 section 5.1, C1)\n# hoh-m4-locks slot=%s registry=%s\nf %s 0664 %s %s -' \
+    "$slot" "$(dirname -- "$slot")/.hoh-m4-measure-registry.jsonl" "$M4_LOCK" "$(id -un)" "$(id -gn)")"
+  if [[ "$(sudo -n cat "$M4_CONF" 2>/dev/null || true)" != "$want" ]]; then
+    printf '%s\n' "$want" | sudo -n tee "$M4_CONF" >/dev/null
   fi
   sudo -n systemd-tmpfiles --create "$M4_CONF"
   python3 "$ROOT/scripts/product/m4measure" facility > "$ROOT/.hoh-dev/m4-facility.json"

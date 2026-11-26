@@ -723,7 +723,8 @@ fn m4_lifecycle_driver() -> R {
     let manager = installed::Manager::start_with(installed::Options {
         scope: Some(scope.clone()),
         runtime_max_sec: 3600,
-        root_in: Some(PathBuf::from("/home/ai/dev")),
+        // The project disk (never a tmpfs), given by the experiment (CR28D-302).
+        root_in: Some(PathBuf::from(std::env::var("M4_ROOT_PARENT")?)),
         prefix: "m4spec-",
     })?;
     let cgroup = manager
