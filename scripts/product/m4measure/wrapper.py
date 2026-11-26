@@ -52,8 +52,12 @@ def socket_path(exec_id: str, real_env: dict, out: Path) -> Path:
     return base / f'{exec_id}.sock'
 
 
+def guardian_unit(exec_id: str) -> str:
+    return f'hoh-m4-guardian-{exec_id}.service'
+
+
 def start_guardian(exec_id: str, state: Path, sock: Path, real_env: dict) -> dict:
-    unit = f'hoh-m4-guardian-{exec_id}.service'
+    unit = guardian_unit(exec_id)
     state.mkdir(parents=True, exist_ok=True)
     argv = ['systemd-run', '--user', '--quiet', '--collect', f'--unit={unit}', '-p', 'RuntimeMaxSec=3600',
             '-p', f'StandardOutput=append:{state}/guardian.out', '-p', f'StandardError=append:{state}/guardian.out',
@@ -71,6 +75,26 @@ def start_guardian(exec_id: str, state: Path, sock: Path, real_env: dict) -> dic
                           env=real_env, capture_output=True, text=True, timeout=15).stdout
     props = dict(line.split('=', 1) for line in show.splitlines() if '=' in line)
     return {'unit': unit, 'argv': argv, 'show': props}
+
+
+def abandon_guardian(unit: str, sock: Path, real_env: dict) -> dict:
+    """After a failed hello (nothing started or registered): stop the guardian's unit. One without a hello removes its
+    socket itself, one whose reply was lost proves its empty manifest and releases; one that is dead already cannot, so
+    once the unit is no longer running its socket is removed here (M4T03A-303)."""
+    out: dict = {'unit': unit, 'socket': str(sock)}
+    try:
+        stop = subprocess.run(['systemctl', '--user', 'stop', unit], env=real_env, capture_output=True, text=True, timeout=30)
+        out['stop'] = {'exit': stop.returncode, 'stderr': stop.stderr.strip()[-500:]}
+        show = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'ActiveState', '--value'], env=real_env,
+                              capture_output=True, text=True, timeout=15)
+        out['active_state'] = show.stdout.strip()
+    except subprocess.TimeoutExpired as exc:
+        out['error'] = f'timeout: {exc.cmd}'
+        return out
+    if out['active_state'] in ('inactive', 'failed', '') and sock.exists():
+        sock.unlink(missing_ok=True)
+        out['socket_removed'] = True
+    return out
 
 
 def open_fds() -> dict:
@@ -167,6 +191,7 @@ def exclusive(a, argv: list[str], say) -> int:
         # Before the workload: nothing was started or registered, so this wrapper's copies may go. A guardian that did
         # take the descriptors keeps its own until its runner (this process) is gone and its empty manifest is proven.
         say(f'FAIL: guardian: {exc}')
+        rec['guardian_abandoned'] = abandon_guardian(guardian_unit(exec_id), sock, real_env)
         rec['released'] = held.close()
         return finish(1, result='FAIL', reason='GUARDIAN', detail=str(exc))
     return Run(a, rec, held, ls, exec_id, out, sock, state, deadlines, real_env, reply['guardian'], say).run(argv, finish)

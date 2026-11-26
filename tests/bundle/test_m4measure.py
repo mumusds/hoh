@@ -422,6 +422,27 @@ class Exclusive(unittest.TestCase):
         self.assertNotIn('observation_gap',v['classes']);self.assertNotIn('lock_coverage_unverifiable',v['classes'])
         self.assertIn(f'verdict-exit={78 if v["status"]=="NOISE" else 0}',r.stdout)
         rows=(self.out/'guardian/noise-samples.jsonl').read_text().splitlines();self.assertGreaterEqual(len(rows),2)
+    def test_a_guardian_that_died_before_the_hello_leaves_no_socket(self):
+        # M4T03A-303: the hello fails because the guardian was SIGKILLed after it bound its socket; nothing started,
+        # the wrapper's copies go, and the dead guardian's socket is removed by the wrapper.
+        import argparse,wrapper
+        exec_id=f't{os.getpid()}-{time.monotonic_ns()}';marker=self.dir/'started';real=wrapper.start_guardian
+        def dying(*args):
+            info=real(*args)
+            k=subprocess.run(['systemctl','--user','kill','-s','KILL',info['unit']],capture_output=True,text=True,timeout=15)
+            self.assertEqual(k.returncode,0,k.stderr)
+            wait_for(lambda:unit_state(info['unit']) in ('inactive','failed',''),10,'the guardian died')
+            return info
+        wrapper.start_guardian=dying;self.addCleanup(setattr,wrapper,'start_guardian',real)
+        sock=Path(os.environ.get('XDG_RUNTIME_DIR',f'/run/user/{os.getuid()}'),'hoh-m4',f'{exec_id}.sock')
+        self.addCleanup(lambda:sock.unlink(missing_ok=True))
+        a=argparse.Namespace(exec_id=exec_id,out=str(self.out),fixture_locks=str(self.locks),barrier=None,work_s=None,
+                             cleanup_s=None,scope_max_s=None,declared_cgroup=None,formal=False,wait_cap=2.0,
+                             environment=str(self.dir/'environment.json'),cpus=[0])
+        said=[];code=wrapper.exclusive(a,['touch',str(marker)],said.append)
+        self.assertEqual(code,1,said);self.assertFalse(marker.exists())
+        self.assertFalse(sock.exists(),f'the dead guardian\'s socket {sock} is left behind')
+        self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
     def test_busy_locks_start_nothing_and_exit_78(self):
         fd=os.open(self.ls.slot,os.O_RDONLY);self.addCleanup(os.close,fd);fcntl.flock(fd,fcntl.LOCK_EX)
         marker=self.dir/'started';t=time.monotonic()
