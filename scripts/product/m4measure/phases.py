@@ -122,8 +122,9 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     gate = Gated(argv, process_group=0)
     child = gate.child
     own = lifecycle.Manifest({})
-    group = own.register({'kind': 'group', 'pgid': child.pid, 'leader_pid': child.pid,
-                          'leader_start': start_time(child.pid), 'phase': name, 'role': 'phase'})
+    own.register({'kind': 'group', 'pgid': child.pid, 'leader_pid': child.pid, 'leader_start': start_time(child.pid),
+                  'phase': name, 'role': 'phase'})
+    group = own.groups[-1]  # the row with its pidfds (register returns a copy without them)
     stop = {'signal': None}
 
     def forward(sig, _frame):

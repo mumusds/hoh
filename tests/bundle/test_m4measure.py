@@ -363,6 +363,9 @@ class Exclusive(unittest.TestCase):
         self.assertIn('first=1',r.stdout);self.assertIn('second=1',r.stdout);self.assertIn('PHASE_TIMEOUT',r.stderr)
         rec=json.loads((self.out/'m4/phases/measure.json').read_text())
         self.assertEqual((rec['reason'],rec['phase'],rec['limit_seconds']),('PHASE_TIMEOUT','measure',1))
+        # The runner stops its own group through the leader's pidfd: SIGTERM reaches `sleep 30`, no KILL is needed.
+        self.assertEqual([(s['signal'],[x['result'] for x in s['sent'] if x['role']=='leader']) for s in rec['stop_signals']],
+                         [('SIGTERM',['signalled'])],rec)
         self.assertGreaterEqual(rec['elapsed_seconds'],1);self.assertFalse(rec['formal'])
         self.assertEqual(json.loads((self.out/'m4/phases/backfill.json').read_text())['reason'],'PHASE_REFUSED')
         self.assertNotEqual(r.returncode,0);self.assertTrue(self.record()['cleanup']['timeouts'])
@@ -465,6 +468,20 @@ class Cleanup(unittest.TestCase):
         broken.register({'kind':'scope','name':name,'role':'outer'})
         r=broken.cleanup(time.monotonic()+2)
         self.assertFalse(r['ok'],r);self.assertEqual(r['steps']['scopes'][0]['result'],'unconfirmed')
+
+class Gate(unittest.TestCase):
+    """A gated child runs its command only once released, with the signal dispositions a plain spawn would give it."""
+    def test_the_command_does_not_inherit_the_gates_ignored_signals(self):
+        import proc
+        g=proc.Gated(['grep','^SigIgn:','/proc/self/status'],stdout=subprocess.PIPE);g.release()
+        out,_=g.child.communicate(timeout=10)
+        mask=int(out.split()[1],16)
+        self.assertFalse(mask&(1<<(signal.SIGPIPE-1)),f'SIGPIPE ignored: {out!r}')
+        self.assertFalse(mask&(1<<(signal.SIGXFSZ-1)),f'SIGXFSZ ignored: {out!r}')
+    def test_an_aborted_gate_runs_nothing(self):
+        import proc
+        d=tmpdir(self);g=proc.Gated(['touch',str(d/'ran')]);g.abort()
+        self.assertEqual(g.child.wait(timeout=10),125);self.assertFalse((d/'ran').exists())
 
 class GuardianHello(unittest.TestCase):
     """M4T03A-112: a refused hello leaves no lock descriptor open in the guardian."""
