@@ -5,7 +5,8 @@
   facility             check (and on first use in this boot register) the machine's D4 lock; exit 1 on a FAIL.
   verify-inherited     print the verified exclusive context of HOH_M4_LOCKS (exit 1 when it does not verify).
   exclusive   -- CMD   the measurement wrapper: both locks exclusively (<=30 s, else MEASUREMENT_BUSY/78), the guardian
-                       service with the lock descriptors, CMD in its own session, then the guardian's cleanup proof.
+                       service with the lock descriptors, CMD in its own session, then the guardian's cleanup proof (or
+                       its own, should the guardian die); a NOISE verdict exits 78 (MEASUREMENT_NOISE).
   guardian             the guardian service's main (started by `exclusive` through the real user manager only).
   phase NAME  -- CMD   one of the five measured phases under its frozen limit (PHASE_TIMEOUT -> FAIL).
   limits               validate the frozen m4_reference.phase_limits of an environment file.
@@ -166,7 +167,15 @@ def cmd_outer_scope(a) -> int:
         return 1
     for item in ({'kind': 'scope', 'name': unit, 'cgroup': cg, 'role': 'outer'},
                  {'kind': 'process', 'pid': child.pid, 'start': start_time(child.pid), 'role': 'outer-scope-main'}):
-        client.from_env({'op': 'register', 'item': item})
+        try:
+            r = client.from_env({'op': 'register', 'item': item})
+        except client.GuardianError as exc:
+            r = {'ok': False, 'error': str(exc)}
+        if not r.get('ok'):  # the guardian's cleanup stops the scope by its registered name and proves it gone
+            say(f'FAIL: {item["kind"]} of {unit} not registered: {r.get("error")}')
+            child.kill()
+            child.wait()
+            return 1
     if a.ready:
         Path(a.ready).write_text(json.dumps({'unit': unit, 'cgroup': cg, 'pid': child.pid}))
     return child.wait()
@@ -247,7 +256,9 @@ def main(argv=None) -> int:
     s.add_argument('--formal', action='store_true', help='the formal measurement: frozen phase limits required (C5)')
     s.add_argument('--environment', default=str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json'))
     s.add_argument('--cpus', type=lambda v: [int(c) for c in v.split(',')], default=[0, 1, 2, 3])
-    s.add_argument('--declared-cgroup', action='append', help='a necessary service cgroup the frozen environment declares')
+    s.add_argument('--declared-cgroup', action='append',
+                   help='component seam only (fixture locks, not --formal): one necessary service or scope cgroup of the '
+                        'allow-set; a formal measurement reads m4_reference.declared_cgroups of the frozen environment')
     s.set_defaults(func=cmd_exclusive)
     s = sub.add_parser('guardian')
     s.add_argument('--state', required=True)

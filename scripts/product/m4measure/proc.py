@@ -1,6 +1,6 @@
 """Kernel identities read from /proc and small file helpers shared by the M4 measurement tools (CR-028 §5.1)."""
 from __future__ import annotations
-import datetime, hashlib, json, os, time
+import datetime, hashlib, json, os, subprocess, sys, time
 from pathlib import Path
 
 
@@ -88,3 +88,28 @@ def append_jsonl(path: Path, data) -> None:
     with open(path, 'a', encoding='utf-8') as f:
         f.write(json.dumps(data, ensure_ascii=False) + '\n')
         f.flush()
+
+
+# The gate a registered child starts behind: it waits for one byte on a pipe and only then execs the command, so the
+# child is registered (by pid and start time, which exec keeps) before it runs anything. If the parent dies first, the
+# pipe closes empty and the gate exits 125 without running the command.
+GATE = ('import os, sys\nfd = int(sys.argv[1])\ngo = os.read(fd, 1) == b"1"\nos.close(fd)\n'
+        'if not go:\n    sys.exit(125)\ntry:\n    os.execvp(sys.argv[2], sys.argv[2:])\n'
+        'except OSError as exc:\n    print(f"m4measure: cannot run {sys.argv[2]}: {exc}", file=sys.stderr)\n    sys.exit(127)\n')
+
+
+class Gated:
+    """A child started behind GATE: `release()` lets it exec its command, `abort()` makes it exit 125 unrun."""
+    def __init__(self, argv: list[str], **popen):
+        r, self.w = os.pipe()
+        try:
+            self.child = subprocess.Popen([sys.executable, '-c', GATE, str(r), *argv], pass_fds=(r,), **popen)
+        finally:
+            os.close(r)
+
+    def release(self) -> None:
+        os.write(self.w, b'1')
+        os.close(self.w)
+
+    def abort(self) -> None:
+        os.close(self.w)
