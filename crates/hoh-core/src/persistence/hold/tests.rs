@@ -555,33 +555,309 @@ fn product_sources() -> R<Vec<(PathBuf, String)>> {
     Ok(found)
 }
 
-/// The body of function `name` in `text` (from its `fn` to the matching close brace).
-fn body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    let start = text.find(&format!("fn {name}("))?;
-    let open = start + text[start..].find('{')?;
-    let mut depth = 0;
-    for (i, c) in text[open..].char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
+/// Skip a Rust string, raw string, char literal, or comment starting at `i` in `text`.
+fn skip_rust_literal_or_comment(text: &str, i: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let n = b.len();
+    if i >= n {
+        return None;
+    }
+    // Line comment `// ... \n`.
+    if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
+        let mut j = i + 2;
+        while j < n && b[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    // Nested block comment `/* ... */`.
+    if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+        let mut j = i + 2;
+        let mut depth = 1usize;
+        while j + 1 < n && depth > 0 {
+            if b[j] == b'/' && b[j + 1] == b'*' {
+                depth += 1;
+                j += 2;
+            } else if b[j] == b'*' && b[j + 1] == b'/' {
+                depth -= 1;
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        return Some(j);
+    }
+    // Raw string `r#"..."#` or `br#"..."#` (only at identifier start).
+    let prev_ident = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+    if !prev_ident && (b[i] == b'r' || (b[i] == b'b' && i + 1 < n && b[i + 1] == b'r')) {
+        let mut j = if b[i] == b'b' { i + 2 } else { i + 1 };
+        let mut hashes = 0usize;
+        while j < n && b[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j < n && b[j] == b'"' {
+            j += 1;
+            while j < n {
+                if b[j] == b'"' {
+                    let mut k = j + 1;
+                    let mut got = 0usize;
+                    while got < hashes && k < n && b[k] == b'#' {
+                        got += 1;
+                        k += 1;
+                    }
+                    if got == hashes {
+                        return Some(k);
+                    }
+                }
+                j += 1;
+            }
+            return Some(n);
+        }
+    }
+    // Normal or byte string `"..."` / `b"..."`.
+    if b[i] == b'"' || (!prev_ident && b[i] == b'b' && i + 1 < n && b[i + 1] == b'"') {
+        let mut j = if b[i] == b'b' { i + 2 } else { i + 1 };
+        while j < n {
+            if b[j] == b'\\' {
+                j += 2;
+            } else if b[j] == b'"' {
+                return Some(j + 1);
+            } else {
+                j += 1;
+            }
+        }
+        return Some(n);
+    }
+    // Char literal `'a'`, `'\n'`, `'\''`, `'\u{...}'` (never lifetimes like `'a`).
+    if b[i] == b'\'' && i + 2 < n {
+        if b[i + 1] == b'\\' {
+            let mut j = i + 2;
+            let limit = (i + 16).min(n);
+            if j < limit {
+                j += 1;
+            }
+            while j < limit {
+                if b[j] == b'\'' {
+                    return Some(j + 1);
+                }
+                j += 1;
+            }
+        } else if let Some(ch) = text[i + 1..].chars().next() {
+            let end = i + 1 + ch.len_utf8();
+            if end < n && b[end] == b'\'' {
+                return Some(end + 1);
+            }
+        }
+    }
+    None
+}
+
+/// Find the matching closing brace index for the `{` at `open`, skipping literals and comments.
+fn matching_brace(text: &str, open: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut i = open;
+    let mut depth = 0usize;
+    while i < n {
+        if let Some(next) = skip_rust_literal_or_comment(text, i) {
+            i = next;
+            continue;
+        }
+        match b[i] {
+            b'{' => depth += 1,
+            b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(&text[start..=open + i]);
+                    return Some(i);
                 }
             }
             _ => {}
         }
+        i += 1;
     }
     None
+}
+
+/// Replace all items, enum variants, match arms, and statements annotated directly with
+/// `#[cfg(debug_assertions)]` or `#[cfg(test)]` with spaces (preserving newlines).
+/// This produces the exact release-compiled view of a Rust source file.
+fn strip_cfg_debug_items(text: &str) -> String {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+
+    let parse_attr = |pos: usize| -> Option<(usize, String)> {
+        if pos + 1 >= n || b[pos] != b'#' || b[pos + 1] != b'[' {
+            return None;
+        }
+        let mut j = pos + 2;
+        let mut depth = 1usize;
+        while j < n && depth > 0 {
+            if let Some(next) = skip_rust_literal_or_comment(text, j) {
+                j = next;
+                continue;
+            }
+            match b[j] {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+        let compact: String = text[pos + 2..j - 1]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        Some((j, compact))
+    };
+
+    while i < n {
+        if let Some(next) = skip_rust_literal_or_comment(text, i) {
+            out.extend_from_slice(&b[i..next]);
+            i = next;
+            continue;
+        }
+        if let Some((after_attr, compact)) = parse_attr(i)
+            && (compact == "cfg(debug_assertions)" || compact == "cfg(test)")
+        {
+            let start = i;
+            let mut j = after_attr;
+            // Skip whitespace, comments, and any stacked attributes (`#[derive(...)]`, etc.).
+            loop {
+                while j < n && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if let Some(next) = skip_rust_literal_or_comment(text, j)
+                    && (b[j] == b'/')
+                {
+                    j = next;
+                    continue;
+                }
+                if let Some((next, _)) = parse_attr(j) {
+                    j = next;
+                    continue;
+                }
+                break;
+            }
+            // Detect whether this is a block-owning item (`fn`, `struct`, `enum`, `impl`, `mod`, `trait`).
+            let item_head = text[j..].trim_start();
+            let is_named_item = [
+                "pub ", "pub(", "async ", "unsafe ", "const ", "fn ", "struct ", "enum ", "impl",
+                "mod ", "trait ",
+            ]
+            .iter()
+            .any(|kw| item_head.starts_with(kw))
+                && !item_head.starts_with("pub use ");
+
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            let mut brace = 0usize;
+            while j < n {
+                if let Some(next) = skip_rust_literal_or_comment(text, j) {
+                    j = next;
+                    continue;
+                }
+                match b[j] {
+                    b'(' => paren += 1,
+                    b')' => paren = paren.saturating_sub(1),
+                    b'[' => bracket += 1,
+                    b']' => bracket = bracket.saturating_sub(1),
+                    b'{' => brace += 1,
+                    b'}' => {
+                        if paren == 0 && bracket == 0 && brace == 0 {
+                            // End of enclosing block (match arm / variant without trailing comma).
+                            break;
+                        }
+                        brace -= 1;
+                        if paren == 0 && bracket == 0 && brace == 0 {
+                            j += 1;
+                            // Optional trailing comma after a `{ ... }` match arm.
+                            let mut k = j;
+                            while k < n && b[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                            if k < n && b[k] == b',' {
+                                j = k + 1;
+                            }
+                            break;
+                        }
+                    }
+                    b';' if paren == 0 && bracket == 0 && brace == 0 => {
+                        j += 1;
+                        break;
+                    }
+                    b',' if !is_named_item && paren == 0 && bracket == 0 && brace == 0 => {
+                        j += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            for &ch in &b[start..j] {
+                out.push(if ch == b'\n' { b'\n' } else { b' ' });
+            }
+            i = j;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).expect("valid utf-8 preserved")
+}
+
+/// Extract a named item's full text (`struct Name { ... }`, `enum Name { ... }`, `impl... Name... { ... }`).
+fn braced_item<'a>(text: &'a str, needle: &str) -> Option<&'a str> {
+    let start = text.find(needle)?;
+    let open = start + text[start..].find('{')?;
+    let close = matching_brace(text, open)?;
+    Some(&text[start..=close])
+}
+
+/// The body of function `name` in `text` (from its `fn` to the matching close brace).
+fn body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let start = text.find(&format!("fn {name}("))?;
+    let open = start + text[start..].find('{')?;
+    let close = matching_brace(text, open)?;
+    Some(&text[start..=close])
+}
+
+/// Whether `text` contains a struct-literal construction `ident { ... }` (ignoring `struct ident`).
+fn has_struct_literal(text: &str, ident: &str) -> bool {
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find(ident) {
+        let at = cursor + rel;
+        cursor = at + ident.len();
+        if at > 0 && (text.as_bytes()[at - 1].is_ascii_alphanumeric() || text.as_bytes()[at - 1] == b'_') {
+            continue;
+        }
+        let before = text[..at].trim_end();
+        if before.ends_with("struct") || before.ends_with("->") || before.ends_with("impl") {
+            continue;
+        }
+        if text[cursor..].trim_start().starts_with('{') {
+            return true;
+        }
+    }
+    false
 }
 
 /// Scan `sources` for event-write bypasses:
 /// 1. Any `INSERT [OR ...] INTO events` or `REPLACE INTO events` outside `persistence/writer.rs::insert`.
 /// 2. `struct NewEvent`'s `kind` field not typed `ProducedEventKind`.
 /// 3. Any `NewEvent { ... }` construction whose `kind:` field uses a string literal, `format!`, `.replace(`,
-///    or `.to_owned()`/`.into()` on a string literal rather than `ProducedEventKind`.
-/// 4. Any production reference to the debug-only unknown-kind helper outside its definitions in
-///    `persistence/writer.rs` and `persistence/mod.rs`.
+///    or `.to_owned()`/`.to_string()` rather than `ProducedEventKind`.
+/// 4. `InsertRow` / `InsertKind` in release view: `InsertKind` must only carry `Produced(ProducedEventKind)`,
+///    `InsertRow.kind` must be `InsertKind`, and `InsertRow` may only be constructed in `InsertRow::produced`
+///    (and in `#[cfg(debug_assertions)] fn debug_insert_unknown_event`).
+/// 5. Any reference to the debug-only unknown-kind helper outside `#[cfg(debug_assertions)]`/`#[cfg(test)]`
+///    items (including inside `persistence/writer.rs` and `persistence/mod.rs`), or anywhere in other
+///    production files.
 fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
     let mut violations = Vec::new();
     let insert_sql_hit = |text: &str| -> usize {
@@ -601,8 +877,18 @@ fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
         hits
     };
 
+    let debug_symbols = [
+        "debug_insert_unknown_event",
+        "debug_commit_unknown_event",
+        "DebugUnknownEvent",
+        "DebugUnknown",
+    ];
+
     let mut saw_new_event_struct = false;
+    let mut saw_insert_kind = false;
+    let mut saw_insert_row = false;
     for (path, text) in sources {
+        let release = strip_cfg_debug_items(text);
         let allowed = (path.ends_with("persistence/writer.rs"))
             .then(|| body(text, "insert"))
             .flatten();
@@ -615,19 +901,105 @@ fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
             violations.push(format!("{}: {n} bypass INSERT INTO events", path.display()));
         }
 
-        // Check `pub struct NewEvent` field type in writer.rs.
-        if path.ends_with("persistence/writer.rs")
-            && let Some(start) = text.find("pub struct NewEvent")
-            && let Some(end) = text[start..].find('}')
-        {
-            saw_new_event_struct = true;
-            let block = &text[start..start + end];
-            if !block.contains("pub kind: ProducedEventKind") {
+        // Check `pub struct NewEvent`, `enum InsertKind`, `struct InsertRow`, and `impl InsertRow` in writer.rs.
+        if path.ends_with("persistence/writer.rs") {
+            if let Some(block) = braced_item(&release, "pub struct NewEvent") {
+                saw_new_event_struct = true;
+                if !block.contains("pub kind: ProducedEventKind") {
+                    violations.push(format!(
+                        "{}: NewEvent.kind is not typed ProducedEventKind",
+                        path.display()
+                    ));
+                }
+            }
+            if let Some(block) = braced_item(&release, "enum InsertKind") {
+                saw_insert_kind = true;
+                let inner = block
+                    .split_once('{')
+                    .and_then(|(_, rest)| rest.rsplit_once('}'))
+                    .map(|(mid, _)| {
+                        mid.chars()
+                            .filter(|c| !c.is_whitespace())
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default();
+                let inner = inner.trim_end_matches(',');
+                if inner != "Produced(ProducedEventKind)" {
+                    violations.push(format!(
+                        "{}: release InsertKind must only contain Produced(ProducedEventKind), found `{inner}`",
+                        path.display()
+                    ));
+                }
+            }
+            if let Some(block) = braced_item(&release, "struct InsertRow") {
+                saw_insert_row = true;
+                let has_typed_kind = block
+                    .lines()
+                    .map(str::trim)
+                    .any(|line| line.trim_end_matches(',') == "kind: InsertKind");
+                let has_bypass_field = block.lines().map(str::trim).any(|line| {
+                    line.starts_with("produced:")
+                        || (line.starts_with("kind:")
+                            && (line.contains("str") || line.contains("String")))
+                });
+                if !has_typed_kind || has_bypass_field {
+                    violations.push(format!(
+                        "{}: release InsertRow must carry only typed kind: InsertKind",
+                        path.display()
+                    ));
+                }
+            }
+            if let Some(impl_block) = braced_item(&release, "impl<'a> InsertRow<'a>") {
+                let Some(produced_fn) = body(impl_block, "produced") else {
+                    violations.push(format!(
+                        "{}: InsertRow::produced missing in release view",
+                        path.display()
+                    ));
+                    continue;
+                };
+                if !produced_fn.contains("event: &'a NewEvent")
+                    || !produced_fn.contains("InsertKind::Produced(event.kind)")
+                {
+                    violations.push(format!(
+                        "{}: InsertRow::produced must construct InsertKind::Produced(event.kind) from NewEvent",
+                        path.display()
+                    ));
+                }
+                let rest = impl_block.replacen(produced_fn, "", 1);
+                if has_struct_literal(&rest, "Self")
+                    || has_struct_literal(&rest, "InsertRow")
+                    || rest.contains("fn ")
+                {
+                    violations.push(format!(
+                        "{}: impl InsertRow has extra release constructor outside InsertRow::produced",
+                        path.display()
+                    ));
+                }
+            } else {
                 violations.push(format!(
-                    "{}: NewEvent.kind is not typed ProducedEventKind",
+                    "{}: impl<'a> InsertRow<'a> not found in release view",
                     path.display()
                 ));
             }
+        }
+
+        // Forbid any InsertRow { ... } construction outside InsertRow::produced and cfg(debug) debug_insert_unknown_event.
+        let mut insert_row_scan = text.clone();
+        if path.ends_with("persistence/writer.rs") {
+            if let Some(produced_fn) = body(text, "produced") {
+                insert_row_scan = insert_row_scan.replacen(produced_fn, "", 1);
+            }
+            if !release.contains("debug_insert_unknown_event")
+                && let Some(debug_fn) = body(text, "debug_insert_unknown_event")
+            {
+                insert_row_scan = insert_row_scan.replacen(debug_fn, "", 1);
+            }
+        }
+        if has_struct_literal(&insert_row_scan, "InsertRow") {
+            violations.push(format!(
+                "{}: unauthorised InsertRow construction outside InsertRow::produced / cfg(debug) debug_insert_unknown_event",
+                path.display()
+            ));
         }
 
         // Check every `NewEvent { ... }` construction's `kind:` expression.
@@ -648,22 +1020,7 @@ fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
                 continue;
             }
             let open = cursor + (text[cursor..].len() - rest.len());
-            let mut depth = 0usize;
-            let mut close = None;
-            for (i, ch) in text[open..].char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            close = Some(open + i);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let Some(close) = close else {
+            let Some(close) = matching_brace(text, open) else {
                 violations.push(format!("{}: unclosed NewEvent literal", path.display()));
                 continue;
             };
@@ -694,26 +1051,33 @@ fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
             }
         }
 
-        // Forbid any production reference to the debug-only unknown-kind helper outside its definitions.
-        let debug_helper_allowed =
+        // Forbid any release-compiled reference to the debug-only unknown-kind helper in EVERY file
+        // (including persistence/writer.rs and persistence/mod.rs), and forbid any reference at all
+        // outside persistence/writer.rs and persistence/mod.rs.
+        let is_helper_home =
             path.ends_with("persistence/writer.rs") || path.ends_with("persistence/mod.rs");
-        if !debug_helper_allowed {
-            for symbol in [
-                "debug_insert_unknown_event",
-                "debug_commit_unknown_event",
-                "DebugUnknownEvent",
-            ] {
-                if text.contains(symbol) {
-                    violations.push(format!(
-                        "{}: production code references debug-only helper `{symbol}`",
-                        path.display()
-                    ));
-                }
+        for symbol in debug_symbols {
+            if release.contains(symbol) {
+                violations.push(format!(
+                    "{}: non-cfg(debug) production code references debug-only helper `{symbol}`",
+                    path.display()
+                ));
+            } else if !is_helper_home && text.contains(symbol) {
+                violations.push(format!(
+                    "{}: production code references debug-only helper `{symbol}`",
+                    path.display()
+                ));
             }
         }
     }
     if !saw_new_event_struct {
         violations.push("persistence/writer.rs: pub struct NewEvent not found".to_owned());
+    }
+    if !saw_insert_kind {
+        violations.push("persistence/writer.rs: enum InsertKind not found".to_owned());
+    }
+    if !saw_insert_row {
+        violations.push("persistence/writer.rs: struct InsertRow not found".to_owned());
     }
     violations
 }
@@ -772,6 +1136,119 @@ fn kind_registry_source_guard_rejects_bypasses() -> R {
         scan_event_write_guard(&debug_ref)
             .iter()
             .any(|v| v.contains("debug-only helper"))
+    );
+
+    // 5. Mutation A: direct InsertRow bypass construction in writer.rs.
+    let mut insert_row_bypass = base.clone();
+    let writer_entry = insert_row_bypass
+        .iter_mut()
+        .find(|(p, _)| p.ends_with("persistence/writer.rs"))
+        .ok_or("writer.rs missing")?;
+    writer_entry.1.push_str(
+        "\nfn sneaky_insert(tx: &Connection, e: &NewEvent) -> Result<i64, PersistError> {\n    insert(tx, InsertRow { project_id: &e.project_id, event_id: &e.event_id, run_id: None, kind: InsertKind::Produced(e.kind), payload: &e.payload, intent: e.intent })\n}\n",
+    );
+    assert!(
+        !scan_event_write_guard(&insert_row_bypass).is_empty(),
+        "guard must reject direct InsertRow construction in writer.rs (Mutation A)"
+    );
+
+    // 6. Mutation B: calling debug helper from production code inside writer.rs.
+    let mut writer_debug_call = base.clone();
+    let writer_entry = writer_debug_call
+        .iter_mut()
+        .find(|(p, _)| p.ends_with("persistence/writer.rs"))
+        .ok_or("writer.rs missing")?;
+    writer_entry.1.push_str(
+        "\nfn prod_caller(conn: &mut Connection, e: &DebugUnknownEvent, ctx: &Ctx<'_>) -> Result<i64, PersistError> { debug_insert_unknown_event(conn, e, ctx) }\n",
+    );
+    assert!(
+        !scan_event_write_guard(&writer_debug_call).is_empty(),
+        "guard must reject non-cfg(debug) debug helper call in writer.rs (Mutation B)"
+    );
+
+    // 7. Mutation H: calling debug helper from production code inside persistence/mod.rs.
+    let mut mod_debug_call = base.clone();
+    let mod_entry = mod_debug_call
+        .iter_mut()
+        .find(|(p, _)| p.ends_with("persistence/mod.rs"))
+        .ok_or("mod.rs missing")?;
+    mod_entry.1.push_str(
+        "\nasync fn prod_mod_caller(s: &Store, e: DebugUnknownEvent) -> Result<i64, PersistError> { s.debug_commit_unknown_event(e).await }\n",
+    );
+    assert!(
+        !scan_event_write_guard(&mod_debug_call).is_empty(),
+        "guard must reject non-cfg(debug) debug helper call in persistence/mod.rs (Mutation H)"
+    );
+
+    // 8. Release-path string kind added to InsertKind (Raw(String)) or unguarded DebugUnknown.
+    let mut release_string_kind = base.clone();
+    let writer_entry = release_string_kind
+        .iter_mut()
+        .find(|(p, _)| p.ends_with("persistence/writer.rs"))
+        .ok_or("writer.rs missing")?;
+    writer_entry.1 = writer_entry.1.replacen(
+        "Produced(ProducedEventKind),",
+        "Produced(ProducedEventKind), Raw(String),",
+        1,
+    );
+    assert!(
+        scan_event_write_guard(&release_string_kind)
+            .iter()
+            .any(|v| v.contains("release InsertKind")),
+        "guard must reject a release-compiled string kind arm on InsertKind"
+    );
+
+    let mut unguarded_debug_arm = base.clone();
+    let writer_entry = unguarded_debug_arm
+        .iter_mut()
+        .find(|(p, _)| p.ends_with("persistence/writer.rs"))
+        .ok_or("writer.rs missing")?;
+    writer_entry.1 = writer_entry.1.replacen(
+        "#[cfg(debug_assertions)]\n    DebugUnknown(String),",
+        "DebugUnknown(String),",
+        1,
+    );
+    assert!(
+        scan_event_write_guard(&unguarded_debug_arm)
+            .iter()
+            .any(|v| v.contains("release InsertKind") || v.contains("DebugUnknown")),
+        "guard must reject unguarded DebugUnknown variant on InsertKind"
+    );
+
+    // 9. Extra constructor inside impl InsertRow.
+    let mut extra_ctor = base.clone();
+    let writer_entry = extra_ctor
+        .iter_mut()
+        .find(|(p, _)| p.ends_with("persistence/writer.rs"))
+        .ok_or("writer.rs missing")?;
+    writer_entry.1 = writer_entry.1.replacen(
+        "impl<'a> InsertRow<'a> {",
+        "impl<'a> InsertRow<'a> {\n    fn raw(e: &'a NewEvent) -> Self { Self::produced(e) }\n",
+        1,
+    );
+    assert!(
+        scan_event_write_guard(&extra_ctor)
+            .iter()
+            .any(|v| v.contains("extra release constructor")),
+        "guard must reject extra constructors on impl InsertRow"
+    );
+
+    // 10. Removing #[cfg(debug_assertions)] from debug_insert_unknown_event.
+    let mut unguarded_debug_fn = base.clone();
+    let writer_entry = unguarded_debug_fn
+        .iter_mut()
+        .find(|(p, _)| p.ends_with("persistence/writer.rs"))
+        .ok_or("writer.rs missing")?;
+    writer_entry.1 = writer_entry.1.replacen(
+        "#[cfg(debug_assertions)]\nfn debug_insert_unknown_event(",
+        "fn debug_insert_unknown_event(",
+        1,
+    );
+    assert!(
+        scan_event_write_guard(&unguarded_debug_fn)
+            .iter()
+            .any(|v| v.contains("debug_insert_unknown_event")),
+        "guard must reject unguarded debug_insert_unknown_event"
     );
     Ok(())
 }
