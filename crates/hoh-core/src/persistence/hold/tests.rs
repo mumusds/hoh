@@ -833,7 +833,9 @@ fn has_struct_literal(text: &str, ident: &str) -> bool {
     while let Some(rel) = text[cursor..].find(ident) {
         let at = cursor + rel;
         cursor = at + ident.len();
-        if at > 0 && (text.as_bytes()[at - 1].is_ascii_alphanumeric() || text.as_bytes()[at - 1] == b'_') {
+        if at > 0
+            && (text.as_bytes()[at - 1].is_ascii_alphanumeric() || text.as_bytes()[at - 1] == b'_')
+        {
             continue;
         }
         let before = text[..at].trim_end();
