@@ -560,10 +560,12 @@ class Exclusive(unittest.TestCase):
         limits=json.dumps({'debug_integration':1,'release_build':1,'fixture_build':1,'backfill':1,'measure':1})
         script=(f'{sys.executable} {PKG} phase measure --dry-run-limits {limits!r} -- sleep 30; echo first=$?; '
                 f'{sys.executable} {PKG} phase backfill --dry-run-limits {limits!r} -- true; echo second=$?')
-        t=time.monotonic();r=self.wrap('bash','-c',script)
+        t=time.monotonic();r=self.wrap('bash','-c',script,extra=['--scope-max-s','30'])
         self.assertLess(time.monotonic()-t,40)
         self.assertIn('first=1',r.stdout);self.assertIn('second=1',r.stdout);self.assertIn('PHASE_TIMEOUT',r.stderr)
         rec=json.loads((self.out/'m4/phases/measure.json').read_text())
+        # DC-M4T03B (4): the phase's own scope ends no later than the work scope (30 s here), not at limit + 60 s.
+        self.assertTrue(rec['scope']['unit'].startswith('hoh-m4-phase-'));self.assertLessEqual(rec['scope']['runtime_max_s'],30)
         self.assertEqual((rec['reason'],rec['phase'],rec['limit_seconds']),('PHASE_TIMEOUT','measure',1))
         # The runner stops its phase through the leader's pidfd: SIGTERM reaches `sleep 30`, no cgroup.kill is needed.
         self.assertEqual([(s['signal'],[x['result'] for x in s['sent'] if x['role']=='leader']) for s in rec['stop_signals']],
@@ -589,12 +591,14 @@ class Exclusive(unittest.TestCase):
     def test_a_killed_runner_is_cleaned_up_by_the_guardian_before_the_locks_are_free(self):
         ready=self.dir/'ready'
         script=f'{sys.executable} {PKG} outer-scope --name hoh-m4-manager-$HOH_M4_EXEC_ID --ready {ready} -- sleep 600'
-        p=self.wrap('bash','-c',script,wait=False);self.addCleanup(lambda:p.poll() is None and p.kill())
+        p=self.wrap('bash','-c',script,extra=['--scope-max-s','120'],wait=False);self.addCleanup(lambda:p.poll() is None and p.kill())
         end=time.monotonic()+30
         while not ready.exists():
             self.assertLess(time.monotonic(),end,'workload never got ready');self.assertIsNone(p.poll());time.sleep(0.1)
         man=json.loads((self.out/'guardian/manifest.json').read_text())['manifest']
         scope=next(x for x in man['scopes'] if x['role']=='outer');self.assertTrue(scope['cgroup'].endswith('/'+scope['name']),scope)
+        bound=subprocess.run(['systemctl','--user','show',scope['name'],'-p','RuntimeMaxUSec','--value'],capture_output=True,text=True).stdout.strip()
+        self.assertRegex(bound,r'^(1min [0-9]+s|2min|[0-9]+s)$','the outer scope ends no later than the work scope (120 s)')
         self.assertFalse(free(self.ls.slot))
         work=next(x for x in man['processes'] if x['role']=='workload');self.addCleanup(self.kill_ids,[(work['pid'],work['start'])])
         os.kill(p.pid,signal.SIGKILL);p.wait()  # the wrapper only: the guardian ends the rest (M4T03A-101)
