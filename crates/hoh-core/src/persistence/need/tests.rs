@@ -312,30 +312,71 @@ fn product_sources() -> R<Vec<(PathBuf, String)>> {
 
 #[test]
 fn every_need_decision_is_written_here_and_read_only_where_listed() -> R {
-    // Correction A's guard (4), the scan: the Rust literal "need_decision" appears in the product only in need.rs and
-    // in its listed readers (the supervisor's KINDS, the classification, the wake's urgency, the deferred questions'
-    // filter and a repair's replayed verdict), once each; a writer that builds the event itself turns this red.
-    let allowed = [
+    // Correction A's guard (4), the scan: the Rust literal "need_decision" and the typed variant
+    // `ProducedEventKind::NeedDecision` appear in the product only in kinds.rs, need.rs and its listed
+    // readers (the supervisor's KINDS, the classification, the wake's urgency, the deferred questions'
+    // filter and a repair's replayed verdict); a writer that builds the event itself turns this red.
+    let allowed_literals = [
+        ("hoh-core/src/kinds.rs", 1),
         ("hoh-core/src/persistence/need.rs", 1),
         ("hoh-core/src/persistence/supervise.rs", 1),
         ("hoh-core/src/supervise.rs", 1),
         ("hoh-core/src/persistence/wakes.rs", 1),
-        ("hoh-core/src/persistence/verification.rs", 1),
         ("hoh-core/src/persistence/retry.rs", 1),
     ];
-    let mut found = Vec::new();
+    let allowed_typed = [
+        ("hoh-core/src/persistence/need.rs", 3),
+        ("hoh-core/src/persistence/verification.rs", 1),
+        // `enum BlockedReason`'s variant declaration (not an event kind).
+        ("hoh-core/src/protocol.rs", 1),
+    ];
+    let mut found_literals = Vec::new();
+    let mut found_typed = Vec::new();
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     for (path, text) in product_sources()? {
+        let name = path
+            .strip_prefix(&crates)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
         let n = text.matches("\"need_decision\"").count();
         if n > 0 {
-            let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-            let name = path.strip_prefix(&crates).unwrap_or(&path);
-            found.push((name.display().to_string(), n));
+            found_literals.push((name.clone(), n));
+        }
+        // Catch both `ProducedEventKind::NeedDecision` and any bare `use ...::NeedDecision` import
+        // (excluding `BlockedReason::NeedDecision` and `NeedDecisionAppended`).
+        let m = text
+            .match_indices("NeedDecision")
+            .filter(|&(idx, _)| {
+                let before = &text[..idx];
+                let after = &text[idx + "NeedDecision".len()..];
+                let word_after = after
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+                word_after
+                    && !before.ends_with("BlockedReason::")
+                    && name != "hoh-core/src/kinds.rs"
+            })
+            .count();
+        if m > 0 {
+            found_typed.push((name, m));
         }
     }
-    let mut want: Vec<(String, usize)> =
-        allowed.iter().map(|(p, n)| ((*p).to_owned(), *n)).collect();
-    want.sort();
-    found.sort();
-    assert_eq!(found, want);
+    let mut want_literals: Vec<(String, usize)> = allowed_literals
+        .iter()
+        .map(|(p, n)| ((*p).to_owned(), *n))
+        .collect();
+    want_literals.sort();
+    found_literals.sort();
+    assert_eq!(found_literals, want_literals);
+
+    let mut want_typed: Vec<(String, usize)> = allowed_typed
+        .iter()
+        .map(|(p, n)| ((*p).to_owned(), *n))
+        .collect();
+    want_typed.sort();
+    found_typed.sort();
+    assert_eq!(found_typed, want_typed);
     Ok(())
 }
