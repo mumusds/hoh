@@ -160,6 +160,22 @@ def cgroup_signal(path: str, ino: int, sig) -> dict | str:
         os.close(dfd)
 
 
+WORK_END_ENV = 'HOH_M4_WORK_SCOPE_END'
+
+
+def bounded(runtime_max_s: float, env=None) -> int:
+    """A RuntimeMaxSec for a scope the workload starts: at most `runtime_max_s`, and no later than the work scope's
+    own end (HOH_M4_WORK_SCOPE_END, epoch seconds), so after a double death every registered scope is bounded by it."""
+    end = (os.environ if env is None else env).get(WORK_END_ENV)
+    left = runtime_max_s
+    if end:
+        try:
+            left = min(runtime_max_s, float(end) - time.time())
+        except ValueError:
+            pass
+    return max(1, int(left))
+
+
 _SYSTEMD_RUN_VERSION: list[int] = []
 
 

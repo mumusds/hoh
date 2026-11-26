@@ -123,7 +123,8 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     # whole phase, however its processes fork, setsid or daemonize, is that cgroup (DC-M4T03B). The leader is signalled
     # through its pidfd, the rest through the registered cgroup's cgroup.kill: never by pid or PGID.
     unit = f'hoh-m4-phase-{ctx["exec_id"]}-{name}.scope'
-    gate = lifecycle.Scoped(argv, unit, limit + SCOPE_SLACK)
+    runtime_max = lifecycle.bounded(limit + SCOPE_SLACK)
+    gate = lifecycle.Scoped(argv, unit, runtime_max)
     child = gate.child
     leader = os.pidfd_open(child.pid)
     stop = {'signal': None}
@@ -148,7 +149,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         say(f'FAIL: phase {name} scope not registered with the guardian: {r.get("error")}')
         return 1
     ino = lifecycle.cgroup_ino(gate.cgroup)
-    rec['scope'] = {'unit': unit, 'cgroup': gate.cgroup, 'ino': ino, 'runtime_max_s': limit + SCOPE_SLACK}
+    rec['scope'] = {'unit': unit, 'cgroup': gate.cgroup, 'ino': ino, 'runtime_max_s': runtime_max}
     gate.release()
     deadline = t0 + limit
     rc = None
