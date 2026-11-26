@@ -112,10 +112,3 @@ def merge(rows: list[dict], affected: list[str], verdict: dict | None = None, bu
         return out, 1
     return out, EXIT_SKIPPED if skip else 0
 
-
-def runner_tree(runner: dict | None, tree_cgroups: list[str], declared: list[str]) -> dict:
-    return {'runner': runner, 'tree_cgroups': [c for c in tree_cgroups if c], 'declared_cgroups': list(declared)}
-
-
-def own_cgroup() -> str:
-    return cgroup_of(os.getpid())
