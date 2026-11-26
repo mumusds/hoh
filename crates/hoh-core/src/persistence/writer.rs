@@ -1704,14 +1704,39 @@ fn append_result(tx: &Transaction<'_>, run: &str) -> Result<Option<i64>, Persist
     Ok(Some(seq))
 }
 
+/// Event kind carried by [`InsertRow`]: in release builds only [`ProducedEventKind`] exists;
+/// the unregistered-kind arm is compiled solely under `cfg(debug_assertions)` for test fixtures.
+enum InsertKind {
+    Produced(ProducedEventKind),
+    #[cfg(debug_assertions)]
+    DebugUnknown(String),
+}
+
+impl InsertKind {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Produced(k) => k.as_str(),
+            #[cfg(debug_assertions)]
+            Self::DebugUnknown(s) => s.as_str(),
+        }
+    }
+
+    fn produced(&self) -> Option<ProducedEventKind> {
+        match self {
+            Self::Produced(k) => Some(*k),
+            #[cfg(debug_assertions)]
+            Self::DebugUnknown(_) => None,
+        }
+    }
+}
+
 /// Internal row shape for [`insert`]: production always passes [`InsertRow::produced`];
-/// debug-only fixture helper may pass an unregistered wire kind with `produced: None`.
+/// the debug-only fixture helper passes `InsertKind::DebugUnknown` under `cfg(debug_assertions)`.
 struct InsertRow<'a> {
     project_id: &'a str,
     event_id: &'a str,
     run_id: Option<&'a str>,
-    produced: Option<ProducedEventKind>,
-    kind: &'a str,
+    kind: InsertKind,
     payload: &'a serde_json::Value,
     intent: Intent,
 }
@@ -1722,8 +1747,7 @@ impl<'a> InsertRow<'a> {
             project_id: &event.project_id,
             event_id: &event.event_id,
             run_id: event.run_id.as_deref(),
-            produced: Some(event.kind),
-            kind: event.kind.as_str(),
+            kind: InsertKind::Produced(event.kind),
             payload: &event.payload,
             intent: event.intent,
         }
@@ -1749,8 +1773,7 @@ fn debug_insert_unknown_event(
             project_id: &event.project_id,
             event_id: &event.event_id,
             run_id: event.run_id.as_deref(),
-            produced: None,
-            kind: &event.kind,
+            kind: InsertKind::DebugUnknown(event.kind.clone()),
             payload: &event.payload,
             intent: Intent::Progress,
         },
@@ -1777,15 +1800,17 @@ pub(super) fn insert_event(tx: &Connection, event: &NewEvent) -> Result<i64, Per
 /// [`insert_event`] for every kind, `run.result` included.
 fn insert(tx: &Connection, event: InsertRow<'_>) -> Result<i64, PersistError> {
     let is_record_kind = event
-        .produced
+        .kind
+        .produced()
         .is_some_and(|k| super::hold::RECORD_KINDS.contains(&k));
     if event.intent == Intent::Record && !is_record_kind {
         return Err(PersistError::IntegrityViolation(format!(
             "event {}: {} is not a kind written as a record",
-            event.event_id, event.kind
+            event.event_id,
+            event.kind.as_str()
         )));
     }
-    let is_run_result = event.produced == Some(ProducedEventKind::RunResult);
+    let is_run_result = event.kind.produced() == Some(ProducedEventKind::RunResult);
     let mut run_id = event.run_id;
     let mut payload = std::borrow::Cow::Borrowed(event.payload);
     if let Some(run) = run_id
@@ -1807,7 +1832,7 @@ fn insert(tx: &Connection, event: InsertRow<'_>) -> Result<i64, PersistError> {
             }
         }
     }
-    let kind_wire = event.kind;
+    let kind_wire = event.kind.as_str();
     tx.execute(
         "INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
