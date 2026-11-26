@@ -39,6 +39,9 @@ class Guardian:
         self.next_sample = 0.0
         self.final_verdict = None
         self.term = False
+        # The locks go only when the execution is over: the wrapper asked for the cleanup, the runner died, or the
+        # service is being stopped. A cleanup a phase timeout or the work deadline started keeps them until then.
+        self.over = False
 
     def log(self, event: str, **data) -> None:
         append_jsonl(self.events, {'event': event, **now(), **data})
@@ -87,6 +90,7 @@ class Guardian:
         if op == 'verdict':
             return {'ok': True, 'verdict': self.verdict(time.monotonic()), 'timeouts': self.timeouts}
         if op == 'cleanup':
+            self.over = True
             self.start_cleanup(msg.get('reason', 'requested'))
             return {'ok': True, 'proof': self.proof, 'timeouts': self.timeouts, 'verdict': self.final_verdict}
         return {'ok': False, 'error': f'unknown op {op!r}'}
@@ -234,10 +238,13 @@ class Guardian:
             if self.hello is None and (self.term or time.monotonic() > idle_until):
                 self.log('no_hello')
                 return 1
-            if self.term and not self.trigger:
+            if self.term and not self.over:
+                self.over = True
                 self.start_cleanup('guardian_sigterm')
-            if self.runner_fd is not None and self.runner_fd in ready and not self.trigger:
+            if self.runner_fd is not None and self.runner_fd in ready and not self.over:
                 self.log('runner_ended')
+                self.over = True
+                self.runner_fd = None
                 self.start_cleanup('runner_died')
             if srv in ready:
                 conn, _ = srv.accept()
@@ -255,7 +262,7 @@ class Guardian:
                     self.next_sample = time.monotonic() + SAMPLE_EVERY
                     self.take_sample()
                 self.check_deadlines()
-            if self.proof is not None:
+            if self.proof is not None and self.over:
                 self.release()
                 srv.close()
                 try:

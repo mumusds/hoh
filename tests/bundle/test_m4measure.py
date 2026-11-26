@@ -222,6 +222,20 @@ class Exclusive(unittest.TestCase):
         self.assertGreaterEqual(rec['elapsed_seconds'],1);self.assertFalse(rec['formal'])
         self.assertEqual(json.loads((self.out/'m4/phases/backfill.json').read_text())['reason'],'PHASE_REFUSED')
         self.assertNotEqual(r.returncode,0);self.assertTrue(self.record()['cleanup']['timeouts'])
+    def test_the_guardian_enforces_the_limit_of_a_phase_whose_runner_died(self):
+        limits=json.dumps({'debug_integration':1,'release_build':1,'fixture_build':1,'backfill':1,'measure':1})
+        marker=self.dir/'sleeper'
+        script=(f'{sys.executable} {PKG} phase measure --dry-run-limits {limits!r} -- bash -c "echo \\$\\$ > {marker}; exec sleep 60" & '
+                f'pr=$!; while [ ! -s {marker} ]; do sleep 0.05; done; sleep 0.3; kill -9 $pr; sleep 9; echo workload-done')
+        r=self.wrap('bash','-c',script)
+        self.assertIn('workload-done',r.stdout,r.stderr)
+        rec=self.record();self.assertTrue(rec['proof_ok'],rec);self.assertNotEqual(r.returncode,0)
+        t=rec['cleanup']['timeouts'][0];self.assertEqual((t['phase'],t['by'],t['limit_seconds']),('measure','guardian',1))
+        events=[json.loads(l) for l in (self.out/'guardian/guardian.jsonl').read_text().splitlines()]
+        kinds=[e['event'] for e in events]
+        self.assertLess(kinds.index('phase_timeout'),kinds.index('locks_released'))
+        self.assertEqual([e['reason'] for e in events if e['event']=='cleanup_triggered'],['phase_timeout'])
+        pid=int(marker.read_text());self.assertFalse(Path(f'/proc/{pid}').exists() and locks.start_time(pid))
     def test_a_killed_runner_is_cleaned_up_by_the_guardian_before_the_locks_are_free(self):
         ready=self.dir/'ready'
         script=f'{sys.executable} {PKG} outer-scope --name hoh-m4-manager-$HOH_M4_EXEC_ID --ready {ready} -- sleep 600'
