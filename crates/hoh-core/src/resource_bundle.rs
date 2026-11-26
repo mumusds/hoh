@@ -161,15 +161,39 @@ impl Bundle {
 
     /// Store durable bytes before any transaction publishes a pin. Failed transactions leave only harmless objects.
     pub fn store(&self, project: &Path) -> Result<Pin, String> {
-        self.store_io(project).map_err(|e| e.to_string())
+        self.store_checked(project, crate::space::DEFAULT_MIN_FREE_BYTES, None)
+            .map_err(|e| e.to_string())
     }
 
-    /// Preserve the write's I/O kind until the persistence boundary classifies it.
-    pub(crate) fn store_io(&self, project: &Path) -> std::io::Result<Pin> {
+    /// Store the bundle with explicit `min_free_bytes` and optional test-only `available_override`,
+    /// preserving typed `PutError::LowSpace` so the persistence boundary maps it to `STORAGE_LOW_SPACE`.
+    pub(crate) fn store_checked(
+        &self,
+        project: &Path,
+        min_free_bytes: u64,
+        available_override: Option<u64>,
+    ) -> Result<Pin, objects::PutError> {
+        self.store_with_fault(project, min_free_bytes, available_override, &|_| Ok(()))
+    }
+
+    /// Like [`Bundle::store_checked`], with a CR-006 per-step fault hook (no-op in product).
+    pub(crate) fn store_with_fault(
+        &self,
+        project: &Path,
+        min_free_bytes: u64,
+        available_override: Option<u64>,
+        fault: &dyn Fn(objects::PutStep) -> std::io::Result<()>,
+    ) -> Result<Pin, objects::PutError> {
         let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
         Ok(Pin {
             resource_bundle_version: self.version(),
-            bundle_sha256: objects::put_io(project, &bytes)?,
+            bundle_sha256: objects::put_with_fault(
+                project,
+                &bytes,
+                min_free_bytes,
+                available_override,
+                fault,
+            )?,
         })
     }
 }

@@ -338,6 +338,10 @@ impl Ctx<'_> {
         self.hooks.public_available_bytes()
     }
 
+    pub(super) fn public_put_step(&self, step: crate::objects::PutStep) -> std::io::Result<()> {
+        self.hooks.public_put_step(step)
+    }
+
     pub(super) fn min_free_bytes(&self) -> u64 {
         self.min_free_bytes
     }

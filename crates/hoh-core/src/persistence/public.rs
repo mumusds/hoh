@@ -421,18 +421,35 @@ fn body(
             end -= 1;
         }
         let bytes = &rest.as_bytes()[..end];
-        let sha =
-            crate::objects::put_public_checked(root, bytes, min_free, ctx.public_available_bytes())
-                .map_err(|e| match e {
-                    crate::objects::PutError::LowSpace(low) => PersistError::StorageLowSpace {
-                        available_bytes: low.available_bytes,
-                        required_bytes: low.required_bytes,
-                        min_free_bytes: low.min_free_bytes,
-                    },
-                    crate::objects::PutError::Io(io) => {
-                        PersistError::Storage(format!("public object seal: {io}"))
-                    }
-                })?;
+        let sha = crate::objects::put_public_with_fault(
+            root,
+            bytes,
+            min_free,
+            ctx.public_available_bytes(),
+            &|step| ctx.public_put_step(step),
+        )
+        .map_err(|e| match e {
+            crate::objects::PutError::LowSpace(low) => PersistError::StorageLowSpace {
+                available_bytes: low.available_bytes,
+                required_bytes: low.required_bytes,
+                min_free_bytes: low.min_free_bytes,
+            },
+            crate::objects::PutError::Io(io) if crate::space::is_space_error(&io) => {
+                let low = crate::space::low_space_after_io(
+                    &root.join(".hoh"),
+                    Some(write_bytes),
+                    min_free,
+                );
+                PersistError::StorageLowSpace {
+                    available_bytes: low.available_bytes,
+                    required_bytes: low.required_bytes,
+                    min_free_bytes: low.min_free_bytes,
+                }
+            }
+            crate::objects::PutError::Io(io) => {
+                PersistError::Storage(format!("public object seal: {io}"))
+            }
+        })?;
         let row = super::runner::ArtifactRow {
             path: crate::objects::relative_path(&sha),
             sha256: sha,

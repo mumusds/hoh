@@ -200,6 +200,11 @@ pub trait FaultHooks: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Inject a per-step I/O error on object sealing in fault tests only (CR-006, AC-064-04).
+    fn public_put_step(&self, _step: crate::objects::PutStep) -> std::io::Result<()> {
+        Ok(())
+    }
+
     /// Before a write transaction commits: an error fails the commit with it, and the transaction rolls back.
     fn before_commit(&self) -> Result<(), PersistError> {
         Ok(())
