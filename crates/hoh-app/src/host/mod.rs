@@ -181,7 +181,8 @@ impl HostConfig {
             executor: Arc::new(
                 product::ProductExecutor::new(registry, project.to_path_buf(), gate, graces)
                     .with_global_root(global_root)
-                    .with_resources(resources),
+                    .with_resources(resources)
+                    .with_min_free_bytes(config.observability.min_free_bytes),
             ),
             context: hoh_core::decision::Context {
                 reader_slots: Some(execution.reader_slots),

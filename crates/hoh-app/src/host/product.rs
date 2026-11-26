@@ -52,6 +52,8 @@ pub struct ProductExecutor {
     resources: Option<hoh_core::resource_bundle::Bundle>,
     /// Explicit global-layer injection; outer None uses the normal product environment.
     global_root: Option<Option<PathBuf>>,
+    /// Configured minimum free bytes reserve (`observability.min_free_bytes`) for object writes.
+    min_free_bytes: u64,
 }
 
 /// How long the host's stop waits for a turn's raw logs being kept as objects when it stops (a blocking copy).
@@ -126,7 +128,14 @@ impl ProductExecutor {
             watchers: Mutex::default(),
             resources: None,
             global_root: None,
+            min_free_bytes: hoh_core::space::DEFAULT_MIN_FREE_BYTES,
         }
+    }
+
+    /// Configure the minimum free bytes reserve (`observability.min_free_bytes`) used by this executor's object writes.
+    pub fn with_min_free_bytes(mut self, min_free_bytes: u64) -> Self {
+        self.min_free_bytes = min_free_bytes;
+        self
     }
 
     /// Isolate an embedded executor or test from user configuration. None disables the global layer.
@@ -226,14 +235,48 @@ pub fn first_input_path(project: &Path, session_id: &str) -> PathBuf {
 /// notice is removed first: the notice is given again until it is settled, so none outlives its settle. Taken means
 /// the directory was synced on this call too, whether the link was made now or found (M2T17R-102: a sync that failed
 /// before the answer was lost is done again before the notice can be settled).
+#[cfg_attr(not(test), allow(dead_code))]
 fn keep_first_input(project: &Path, start: &SessionStart) -> Result<(), String> {
-    keep_first_input_with(project, start, &|dir| std::fs::File::open(dir)?.sync_all())
+    keep_first_input_checked(
+        project,
+        start,
+        hoh_core::space::DEFAULT_MIN_FREE_BYTES,
+        None,
+    )
+}
+
+fn keep_first_input_checked(
+    project: &Path,
+    start: &SessionStart,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
+) -> Result<(), String> {
+    keep_first_input_with_space(project, start, min_free_bytes, available_override, &|dir| {
+        std::fs::File::open(dir)?.sync_all()
+    })
 }
 
 /// [`keep_first_input`] with `sync_dir` syncing the directory.
+#[cfg_attr(not(test), allow(dead_code))]
 fn keep_first_input_with(
     project: &Path,
     start: &SessionStart,
+    sync_dir: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    keep_first_input_with_space(
+        project,
+        start,
+        hoh_core::space::DEFAULT_MIN_FREE_BYTES,
+        None,
+        sync_dir,
+    )
+}
+
+fn keep_first_input_with_space(
+    project: &Path,
+    start: &SessionStart,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
     sync_dir: &dyn Fn(&Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     use std::io::Write as _;
@@ -244,7 +287,8 @@ fn keep_first_input_with(
     // The package's object, whose digest its handoffs row registered (docs/adr/ADR-028.md decision 9).
     let package =
         hoh_core::persistence::package_bytes(&start.package).map_err(|e| e.to_string())?;
-    hoh_core::objects::put(project, &package)?;
+    hoh_core::objects::put_checked(project, &package, min_free_bytes, available_override)
+        .map_err(|e| e.to_string())?;
     let path = first_input_path(project, session);
     let body = serde_json::to_vec(&serde_json::json!({
         "message_id": start.message_id, "session_id": session, "package": start.package,
@@ -849,11 +893,17 @@ impl ProductExecutor {
         }
         let mut artifacts = Vec::new();
         for object in &recorded.objects {
-            let sha = hoh_core::objects::put(&self.project, &object.bytes).map_err(|why| {
+            let sha = hoh_core::objects::put_checked(
+                &self.project,
+                &object.bytes,
+                self.min_free_bytes,
+                None,
+            )
+            .map_err(|why| {
                 refused(
                     "CONTEXT_UNAVAILABLE",
                     FailureClass::Transient { retry_after: None },
-                    why,
+                    why.to_string(),
                 )
             })?;
             artifacts.push(hoh_core::persistence::ArtifactRow {
@@ -871,13 +921,15 @@ impl ProductExecutor {
                 .map_err(prompt_refusal)?
         {
             let bytes = report.to_string().into_bytes();
-            let sha = hoh_core::objects::put(&self.project, &bytes).map_err(|why| {
-                refused(
-                    "CONTEXT_UNAVAILABLE",
-                    FailureClass::Transient { retry_after: None },
-                    why,
-                )
-            })?;
+            let sha =
+                hoh_core::objects::put_checked(&self.project, &bytes, self.min_free_bytes, None)
+                    .map_err(|why| {
+                        refused(
+                            "CONTEXT_UNAVAILABLE",
+                            FailureClass::Transient { retry_after: None },
+                            why.to_string(),
+                        )
+                    })?;
             drift_refs.push(serde_json::json!({"layer":report["layer"], "path":report["path"], "base_status":report["base_status"], "sha256":sha}));
             artifacts.push(hoh_core::persistence::ArtifactRow {
                 path: hoh_core::objects::relative_path(&sha),
@@ -1328,7 +1380,12 @@ impl Executor for ProductExecutor {
     /// begin with it (M2-T08).
     fn open_session(&self, start: &SessionStart) -> oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = oneshot::channel();
-        let _ = tx.send(keep_first_input(&self.project, start));
+        let _ = tx.send(keep_first_input_checked(
+            &self.project,
+            start,
+            self.min_free_bytes,
+            None,
+        ));
         rx
     }
 
@@ -1411,6 +1468,7 @@ impl Executor for ProductExecutor {
         let bridge = attempt_logs(&self.project, &work.attempt_id).join(BRIDGE);
         let logs = attempt_logs(&self.project, &work.attempt_id);
         let project = self.project.clone();
+        let min_free_bytes = self.min_free_bytes;
         let mut stopping = self.stopping.subscribe();
         let keeping = self.keeping.clone();
         let watcher = super::begun::spawn(async move {
@@ -1464,7 +1522,7 @@ impl Executor for ProductExecutor {
                 if let Some(KeepingHook(hook)) = &keeping {
                     hook(&kept_for);
                 }
-                keep_logs(&kept_in, &logs)
+                keep_logs_with(&kept_in, &logs, min_free_bytes, None)
             })
             .await
             .unwrap_or_else(|e| {
@@ -1616,9 +1674,22 @@ fn output_bytes(logs: &Path) -> Option<u64> {
 /// full) is registered where it is, under its own sha256 read in pieces, so it can still be referenced; one that cannot
 /// even be read, or a directory that cannot be listed, is returned as a failure (`{name, error}`) to be recorded with
 /// the rest, never dropped in silence (M2T09R-01).
+#[cfg_attr(not(test), allow(dead_code))]
 fn keep_logs(
     project: &Path,
     logs: &Path,
+) -> (
+    Vec<hoh_core::persistence::ArtifactRow>,
+    Vec<serde_json::Value>,
+) {
+    keep_logs_with(project, logs, hoh_core::space::DEFAULT_MIN_FREE_BYTES, None)
+}
+
+fn keep_logs_with(
+    project: &Path,
+    logs: &Path,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
 ) -> (
     Vec<hoh_core::persistence::ArtifactRow>,
     Vec<serde_json::Value>,
@@ -1654,23 +1725,24 @@ fn keep_logs(
         } else {
             "text/plain"
         };
-        let kept = hoh_core::objects::put_file(project, &file)
-            .map(|(sha, bytes)| {
-                (
-                    hoh_core::objects::relative_path(&sha),
-                    sha,
-                    bytes,
-                    "raw_log",
-                )
-            })
-            .or_else(|_| {
-                let (sha, bytes) = hoh_core::objects::hash_file(&file)?;
-                let path = file
-                    .strip_prefix(project)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| file.display().to_string());
-                Ok::<_, String>((path, sha, bytes, "raw_log_in_place"))
-            });
+        let kept =
+            hoh_core::objects::put_file_checked(project, &file, min_free_bytes, available_override)
+                .map(|(sha, bytes)| {
+                    (
+                        hoh_core::objects::relative_path(&sha),
+                        sha,
+                        bytes,
+                        "raw_log",
+                    )
+                })
+                .or_else(|_| {
+                    let (sha, bytes) = hoh_core::objects::hash_file(&file)?;
+                    let path = file
+                        .strip_prefix(project)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| file.display().to_string());
+                    Ok::<_, String>((path, sha, bytes, "raw_log_in_place"))
+                });
         match kept {
             Ok((path, sha256, bytes, kind)) => rows.push(hoh_core::persistence::ArtifactRow {
                 path,

@@ -955,3 +955,279 @@ async fn test_064_04_post_preflight_space_error_maps_to_low_space() -> R {
     host.shutdown().await;
     Ok(())
 }
+
+fn commit_minimal_freezable_repo(project: &Path) -> R<hoh_app::verify::freeze::Inputs> {
+    init_git(project)?;
+    let spec_md = "# 用户\n无\n# 范围\n无\n# 非目标\n无\n# 决策\n无\n# 开放问题\n无\n# 需求\n## REQ-A Work\n### AC-A-01\ngiven: a\nwhen: b\nthen: c\ncheck: unit\n";
+    let files = [
+        (".gitignore", ".hoh/\n"),
+        ("docs/spec/a.md", spec_md),
+        ("environment.json", "{}\n"),
+        (
+            "tests/check-plan.json",
+            "{\"checks\":{\"unit\":{\"argv\":[\"true\"],\"mode\":\"product\",\"cwd\":\".\",\"artifacts\":[]}}}\n",
+        ),
+    ];
+    for (rel, body) in files {
+        let p = project.join(rel);
+        std::fs::create_dir_all(p.parent().ok_or("no parent")?)?;
+        std::fs::write(&p, body)?;
+    }
+    let sources = vec![hoh_core::specindex::Source {
+        path: "docs/spec/a.md".to_owned(),
+        bytes: spec_md.as_bytes().to_vec(),
+    }];
+    let index = hoh_core::specindex::generate_index(&sources)?;
+    std::fs::write(project.join(hoh_core::specindex::PATH), index.bytes())?;
+    for args in [&["add", "."][..], &["commit", "-qm", "freezable repo"]] {
+        let out = Command::new("git")
+            .current_dir(project)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(hoh_app::verify::freeze::Inputs {
+        spec: hoh_core::specindex::PATH.into(),
+        environment: "environment.json".into(),
+        test_plan: "tests/check-plan.json".into(),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_064_04_non_default_min_free_bytes_applies_to_writes() -> R {
+    // M4T03B-100 (fault injection): Non-default observability.min_free_bytes (both 64 MiB > 32 MiB
+    // default and 16 MiB < 32 MiB default) must govern resource pin, SendInput, freeze, and check
+    // object writes, as well as HostConfig::product wiring.
+    const HIGH_RESERVE: u64 = 64 << 20;
+    const MID_AVAIL: u64 = 48 << 20; // > 32 MiB default, < 64 MiB configured
+    const LOW_RESERVE: u64 = 16 << 20;
+    const LOW_AVAIL: u64 = 24 << 20; // < 32 MiB default, > 16 MiB configured
+
+    // Part 1: 64 MiB reserve with 48 MiB available -> must reject (old 32 MiB hardcode allowed it).
+    let dir_hi = tempfile::tempdir()?;
+    let proj_hi = dir_hi.path().join("p");
+    let inputs_hi = commit_minimal_freezable_repo(&proj_hi)?;
+    std::fs::create_dir_all(proj_hi.join(".hoh"))?;
+    std::fs::write(
+        proj_hi.join(".hoh/config.toml"),
+        format!("config_version = \"1.0\"\n[observability]\nmin_free_bytes = {HIGH_RESERVE}\n"),
+    )?;
+    let loaded_hi = hoh_core::config::load(&proj_hi)?;
+    assert_eq!(loaded_hi.observability.min_free_bytes, HIGH_RESERVE);
+    let prod_cfg = hoh_app::host::HostConfig::product(
+        &proj_hi,
+        loaded_hi,
+        std::path::PathBuf::from(HOH),
+        std::ffi::OsString::from("/usr/bin:/bin"),
+    );
+    assert_eq!(prod_cfg.store.min_free_bytes, HIGH_RESERVE);
+
+    let fault_hi = SpaceFault::new(Some(MID_AVAIL));
+    let mut cfg_hi = config(&proj_hi);
+    cfg_hi.store.min_free_bytes = HIGH_RESERVE;
+    cfg_hi.store.faults = fault_hi.clone();
+    let host_hi = Host::start(cfg_hi).await?;
+
+    // Resource pin refused under 64 MiB reserve at 48 MiB available.
+    let start_body = json!({
+        "schema_version": "1.0",
+        "command_id": "cmd-hi-start",
+        "idempotency_key": "key-hi-start",
+        "run_id": null,
+        "expected_revision": 0,
+        "kind": "StartRun",
+        "payload": {"goal": "high reserve test", "mode": "AUTO", "interactive": false}
+    });
+    let (s, r) = world::exchange(&host_hi, "POST", "/v1/commands", Some(&start_body)).await?;
+    assert_eq!(s, 503, "{r}");
+    assert_eq!(r["code"], "STORAGE_LOW_SPACE", "{r}");
+    assert_eq!(r["details"]["min_free_bytes"], HIGH_RESERVE, "{r}");
+
+    // Allow StartRun, then drop back to 48 MiB for SendInput, freeze, and check.
+    fault_hi.set_available(Some(256 << 20));
+    let (s, r) = world::exchange(&host_hi, "POST", "/v1/commands", Some(&start_body)).await?;
+    assert_eq!(s, 202, "{r}");
+    let run_id = r["run_id"].as_str().ok_or("run_id")?.to_owned();
+    let rev = r["revision"].as_i64().ok_or("rev")?;
+
+    fault_hi.set_available(Some(MID_AVAIL));
+    let send_body = json!({
+        "schema_version": "1.0",
+        "command_id": "cmd-hi-send",
+        "idempotency_key": "key-hi-send",
+        "run_id": run_id,
+        "expected_revision": rev,
+        "kind": "SendInput",
+        "payload": {"text": large_input_text(32 << 10), "target_role": null, "input_kind": "REPLY"}
+    });
+    let (s, r) = world::exchange(&host_hi, "POST", "/v1/commands", Some(&send_body)).await?;
+    assert_eq!(s, 503, "{r}");
+    assert_eq!(r["code"], "STORAGE_LOW_SPACE", "{r}");
+    assert_eq!(r["details"]["min_free_bytes"], HIGH_RESERVE, "{r}");
+    host_hi.shutdown().await;
+
+    // Freeze and check must also enforce the store's 64 MiB reserve!
+    let store_hi = hoh_core::persistence::Store::open(
+        &db(&proj_hi),
+        hoh_core::persistence::Options {
+            wal_probe: Some(super::probe()),
+            faults: fault_hi.clone(),
+            min_free_bytes: HIGH_RESERVE,
+            ..hoh_core::persistence::Options::new(hoh_core::spawn::Direct::shared())
+        },
+    )?;
+    let freeze_err = hoh_app::verify::freeze::freeze(
+        &store_hi,
+        &proj_hi,
+        &proj_hi.join(".hoh"),
+        &run_id,
+        &inputs_hi,
+    )
+    .await
+    .expect_err("freeze must fail under 64 MiB reserve when only 48 MiB available");
+    let freeze_msg = freeze_err.to_string();
+    assert!(
+        freeze_msg.contains("STORAGE_LOW_SPACE")
+            && freeze_msg.contains(&format!("min_free_bytes {HIGH_RESERVE}")),
+        "expected STORAGE_LOW_SPACE with 64 MiB reserve, got: {freeze_msg}"
+    );
+
+    // Recover space -> freeze succeeds.
+    fault_hi.set_available(Some(256 << 20));
+    let frozen = hoh_app::verify::freeze::freeze(
+        &store_hi,
+        &proj_hi,
+        &proj_hi.join(".hoh"),
+        &run_id,
+        &inputs_hi,
+    )
+    .await?;
+    let frozen_id = match frozen {
+        hoh_core::persistence::Frozen::New { candidate_id, .. }
+        | hoh_core::persistence::Frozen::Existing { candidate_id, .. } => candidate_id,
+    };
+
+    // Seed a QA attempt and run check::record_attempt_change under 64 MiB reserve / 48 MiB available.
+    let sp_hi = super::sha(11);
+    super::seed(
+        &proj_hi,
+        &format!(
+            "INSERT INTO specs(spec_id, project_id, sha256, revision)
+               VALUES ('sp-hi', (SELECT project_id FROM projects LIMIT 1), '{sp_hi}', 1);
+             INSERT INTO tasks(task_id, run_id, spec_id, role, writer, state, revision, created_seq)
+               VALUES ('T-qa-hi', '{run_id}', 'sp-hi', 'qa', 0, 'LEASED', 1, 1);
+             INSERT INTO attempts(attempt_id, task_id, role_epoch, host_epoch, config_revision, state, started_at)
+               VALUES ('A-qa-hi', 'T-qa-hi', 1, 1, 1, 'RUNNING', '2026-11-26T00:00:00Z');"
+        ),
+    )?;
+    let change = hoh_app::verify::check::AttemptChange {
+        candidate_id: frozen_id,
+        check_id: "unit".to_owned(),
+        attempt_id: "A-qa-hi".to_owned(),
+        tree_before: json!({"tree": "0".repeat(40)}),
+        tree_after: json!({"tree": "1".repeat(40)}),
+        reasons: vec!["synthetic tree change".to_owned()],
+    };
+    fault_hi.set_available(Some(MID_AVAIL));
+    let check_err = hoh_app::verify::check::record_attempt_change(
+        &store_hi,
+        &proj_hi.join(".hoh"),
+        &change,
+    )
+    .await
+    .expect_err(
+        "check::record_attempt_change must fail under 64 MiB reserve when only 48 MiB available",
+    );
+    let check_msg = format!("{check_err:?}");
+    assert!(
+        check_msg.contains("STORAGE_LOW_SPACE")
+            && check_msg.contains(&format!("min_free_bytes {HIGH_RESERVE}")),
+        "expected STORAGE_LOW_SPACE with 64 MiB reserve, got: {check_msg}"
+    );
+
+    fault_hi.set_available(Some(256 << 20));
+    hoh_app::verify::check::record_attempt_change(&store_hi, &proj_hi.join(".hoh"), &change)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    drop(store_hi);
+
+    // Part 2: 16 MiB reserve with 24 MiB available -> must succeed (old 32 MiB hardcode rejected it).
+    let dir_lo = tempfile::tempdir()?;
+    let proj_lo = dir_lo.path().join("p");
+    let inputs_lo = commit_minimal_freezable_repo(&proj_lo)?;
+    let fault_lo = SpaceFault::new(Some(LOW_AVAIL));
+    let mut cfg_lo = config(&proj_lo);
+    cfg_lo.store.min_free_bytes = LOW_RESERVE;
+    cfg_lo.store.faults = fault_lo.clone();
+    let host_lo = Host::start(cfg_lo).await?;
+    let (run_lo, rev_lo) = start_run_http(&host_lo).await?;
+    let send_lo = json!({
+        "schema_version": "1.0",
+        "command_id": "cmd-lo-send",
+        "idempotency_key": "key-lo-send",
+        "run_id": run_lo,
+        "expected_revision": rev_lo,
+        "kind": "SendInput",
+        "payload": {"text": large_input_text(32 << 10), "target_role": null, "input_kind": "REPLY"}
+    });
+    let (s, r) = world::exchange(&host_lo, "POST", "/v1/commands", Some(&send_lo)).await?;
+    assert_eq!(
+        s, 202,
+        "16 MiB reserve with 24 MiB available must pass: {r}"
+    );
+    host_lo.shutdown().await;
+
+    let store_lo = hoh_core::persistence::Store::open(
+        &db(&proj_lo),
+        hoh_core::persistence::Options {
+            wal_probe: Some(super::probe()),
+            faults: fault_lo,
+            min_free_bytes: LOW_RESERVE,
+            ..hoh_core::persistence::Options::new(hoh_core::spawn::Direct::shared())
+        },
+    )?;
+    let frozen_lo = hoh_app::verify::freeze::freeze(
+        &store_lo,
+        &proj_lo,
+        &proj_lo.join(".hoh"),
+        &run_lo,
+        &inputs_lo,
+    )
+    .await?;
+    let frozen_lo_id = match frozen_lo {
+        hoh_core::persistence::Frozen::New { candidate_id, .. }
+        | hoh_core::persistence::Frozen::Existing { candidate_id, .. } => candidate_id,
+    };
+    let sp_lo = super::sha(12);
+    super::seed(
+        &proj_lo,
+        &format!(
+            "INSERT INTO specs(spec_id, project_id, sha256, revision)
+               VALUES ('sp-lo', (SELECT project_id FROM projects LIMIT 1), '{sp_lo}', 1);
+             INSERT INTO tasks(task_id, run_id, spec_id, role, writer, state, revision, created_seq)
+               VALUES ('T-qa-lo', '{run_lo}', 'sp-lo', 'qa', 0, 'LEASED', 1, 1);
+             INSERT INTO attempts(attempt_id, task_id, role_epoch, host_epoch, config_revision, state, started_at)
+               VALUES ('A-qa-lo', 'T-qa-lo', 1, 1, 1, 'RUNNING', '2026-11-26T00:00:00Z');"
+        ),
+    )?;
+    hoh_app::verify::check::record_attempt_change(
+        &store_lo,
+        &proj_lo.join(".hoh"),
+        &hoh_app::verify::check::AttemptChange {
+            candidate_id: frozen_lo_id,
+            check_id: "unit".to_owned(),
+            attempt_id: "A-qa-lo".to_owned(),
+            tree_before: json!({"tree": "0".repeat(40)}),
+            tree_after: json!({"tree": "1".repeat(40)}),
+            reasons: vec!["synthetic tree change".to_owned()],
+        },
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))?;
+    Ok(())
+}
