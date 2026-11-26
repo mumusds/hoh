@@ -189,13 +189,24 @@ impl Claims {
                     PACE
                 };
                 claims.open.insert((source.to_owned(), reason));
-                claims.record(CLAIMED, source, reason, true);
+                claims.record(
+                    crate::kinds::ProducedEventKind::RunBlockerClaimed,
+                    source,
+                    reason,
+                    true,
+                );
             }
         }
         Ok(claims)
     }
 
-    fn record(&mut self, kind: &str, source: &str, reason: BlockedReason, migrated: bool) {
+    fn record(
+        &mut self,
+        kind: crate::kinds::ProducedEventKind,
+        source: &str,
+        reason: BlockedReason,
+        migrated: bool,
+    ) {
         // With the open claims after it and its number: the next load reads this one event (v20).
         let open: Vec<Value> = self
             .open
@@ -212,7 +223,7 @@ impl Claims {
             project_id: self.project_id.clone(),
             event_id: child_id(&self.run_id, &format!("blocker/{}", self.next)),
             run_id: Some(self.run_id.clone()),
-            kind: kind.to_owned(),
+            kind,
             payload,
         });
         self.next += 1;
@@ -229,11 +240,21 @@ impl Claims {
         );
         for reason in have.iter().filter(|r| !want.contains(r)) {
             self.open.remove(&(source.to_owned(), *reason));
-            self.record(RELEASED, source, *reason, false);
+            self.record(
+                crate::kinds::ProducedEventKind::RunBlockerReleased,
+                source,
+                *reason,
+                false,
+            );
         }
         for reason in want.iter().filter(|r| !have.contains(r)) {
             self.open.insert((source.to_owned(), *reason));
-            self.record(CLAIMED, source, *reason, false);
+            self.record(
+                crate::kinds::ProducedEventKind::RunBlockerClaimed,
+                source,
+                *reason,
+                false,
+            );
         }
     }
 
@@ -333,14 +354,15 @@ pub(super) fn follow(
         )
         .map_err(sqlite_error)?;
     let state = writer::parse::<RunState>(&state)?;
-    let event = |id: String, kind: &str, payload: serde_json::Value| NewEvent {
-        intent: Intent::Progress,
-        project_id: project_id.to_owned(),
-        event_id: id,
-        run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
-        payload,
-    };
+    let event =
+        |id: String, kind: crate::kinds::ProducedEventKind, payload: serde_json::Value| NewEvent {
+            intent: Intent::Progress,
+            project_id: project_id.to_owned(),
+            event_id: id,
+            run_id: Some(run_id.to_owned()),
+            kind,
+            payload,
+        };
     let working = crate::lifecycle::is_working(state) || state == RunState::WaitingExternal;
     if !union.is_empty() && working {
         let (moves, withdrawn) = super::control::withdraw(
@@ -360,7 +382,7 @@ pub(super) fn follow(
         });
         commit.events.push(event(
             child_id(run_id, &format!("blocked/{revision}")),
-            "run.blocked",
+            crate::kinds::ProducedEventKind::RunBlocked,
             serde_json::json!({"reasons": union.iter().map(|r| r.as_str()).collect::<Vec<_>>(), "detail": detail}),
         ));
     } else if state == RunState::Blocked && changed {
@@ -377,7 +399,7 @@ pub(super) fn follow(
             });
             commit.events.push(event(
                 child_id(run_id, &format!("resumed/{revision}")),
-                "run.resumed",
+                crate::kinds::ProducedEventKind::RunResumed,
                 serde_json::json!({"from": state.as_str(), "to": to.as_str(), "due": []}),
             ));
         } else {

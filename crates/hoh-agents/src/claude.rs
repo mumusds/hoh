@@ -379,7 +379,7 @@ pub async fn run(
                 .attempt_event(
                     &attempt.attempt_id,
                     "blocked",
-                    "adapter.blocked",
+                    hoh_core::kinds::ProducedEventKind::AdapterBlocked,
                     json!({"reason": "BLOCKED_CAPABILITY", "detail": detail}),
                 )
                 .await?;

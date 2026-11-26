@@ -169,7 +169,8 @@ fn command(id: &str, revision: i64, kind: &str, event: &str, input: Input) -> Su
             project_id: "p1".to_owned(),
             event_id: format!("e-{id}"),
             run_id: Some("R".to_owned()),
-            kind: event.to_owned(),
+            kind: crate::kinds::ProducedEventKind::parse(event)
+                .unwrap_or_else(|| panic!("unknown event kind {event}")),
             payload: json!({"command_id": id}),
         },
         outbox: None,
@@ -471,7 +472,7 @@ async fn moved(store: &Store, path: &Path, through: &[RunState]) -> R {
                     project_id: "p1".to_owned(),
                     event_id: format!("move-{n}"),
                     run_id: Some("R".to_owned()),
-                    kind: "test.moved".to_owned(),
+                    kind: crate::kinds::ProducedEventKind::RunStarted,
                     payload: json!({}),
                 }],
                 ..Commit::default()
@@ -980,7 +981,7 @@ mod real {
                 project_id: "p1".to_owned(),
                 event_id: format!("e-{id}"),
                 run_id: Some("R".to_owned()),
-                kind: "question.answer_accepted".to_owned(),
+                kind: crate::kinds::ProducedEventKind::QuestionAnswerAccepted,
                 payload: json!({"command_id": id}),
             },
             outbox: None,
@@ -1957,7 +1958,8 @@ mod real {
                     project_id: "p1".to_owned(),
                     event_id: format!("e-{id}"),
                     run_id: Some("R".to_owned()),
-                    kind: event.to_owned(),
+                    kind: crate::kinds::ProducedEventKind::parse(event)
+                        .unwrap_or_else(|| panic!("unknown event kind {event}")),
                     payload: json!({"command_id": id}),
                 },
                 outbox: None,

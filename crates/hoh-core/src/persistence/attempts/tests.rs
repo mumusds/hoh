@@ -197,25 +197,40 @@ async fn moves_outside_the_table_or_from_another_state_write_nothing() -> R {
         .attempt_event(
             "A1",
             "diag-1",
-            "adapter.diagnostic",
+            crate::kinds::ProducedEventKind::AdapterDiagnostic,
             json!({"line": "not json"}),
         )
         .await?;
     assert!(matches!(
         store
-            .attempt_event("A1", "diag-1", "adapter.diagnostic", json!({}))
+            .attempt_event(
+                "A1",
+                "diag-1",
+                crate::kinds::ProducedEventKind::AdapterDiagnostic,
+                json!({})
+            )
             .await,
         Err(PersistError::IntegrityViolation(_))
     ));
     assert!(matches!(
         store
-            .attempt_event("A9", "diag-1", "adapter.diagnostic", json!({}))
+            .attempt_event(
+                "A9",
+                "diag-1",
+                crate::kinds::ProducedEventKind::AdapterDiagnostic,
+                json!({})
+            )
             .await,
         Err(PersistError::IntegrityViolation(_))
     ));
     // A long event name gives a bounded id and leaves the writer working (M1T03R-06).
     store
-        .attempt_event("A1", &"n".repeat(400), "adapter.diagnostic", json!({}))
+        .attempt_event(
+            "A1",
+            &"n".repeat(400),
+            crate::kinds::ProducedEventKind::AdapterDiagnostic,
+            json!({}),
+        )
         .await?;
     let before = events()?;
     // A terminal attempt stays terminal; a retry is a new attempt.

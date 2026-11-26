@@ -265,7 +265,7 @@ async fn test_017_03_all_input_kinds_obey_stopped_command_boundaries() -> R {
                     project_id: world.query("SELECT project_id FROM runs")?,
                     run_id: Some(run.clone()),
                     event_id: "stopped-input-event".into(),
-                    kind: "input.accepted".into(),
+                    kind: hoh_core::kinds::ProducedEventKind::InputAccepted,
                     payload: json!({"command_id":"cmd-stopped-input"}),
                 },
                 outbox: None,

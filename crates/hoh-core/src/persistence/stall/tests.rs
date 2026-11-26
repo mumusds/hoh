@@ -1454,7 +1454,8 @@ fn input(
             project_id: "p1".to_owned(),
             event_id: format!("e-{id}"),
             run_id: Some("R".to_owned()),
-            kind: event.to_owned(),
+            kind: crate::kinds::ProducedEventKind::parse(event)
+                .unwrap_or_else(|| panic!("unknown event kind {event}")),
             payload: json!({"command_id": id}),
         },
         outbox: None,

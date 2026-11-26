@@ -116,7 +116,7 @@ fn event(
     ctx: &super::writer::Ctx<'_>,
     run_id: &str,
     event_id: String,
-    kind: &str,
+    kind: crate::kinds::ProducedEventKind,
     payload: Value,
 ) -> Result<(), PersistError> {
     event_with_outbox(tx, ctx, run_id, event_id, kind, payload, None).map(drop)
@@ -127,7 +127,7 @@ fn event_with_outbox(
     ctx: &super::writer::Ctx<'_>,
     run_id: &str,
     event_id: String,
-    kind: &str,
+    kind: crate::kinds::ProducedEventKind,
     payload: Value,
     outbox: Option<NewOutbox>,
 ) -> Result<i64, PersistError> {
@@ -142,7 +142,7 @@ fn event_with_outbox(
         .ok_or_else(|| PersistError::IntegrityViolation(format!("no run {run_id}")))?;
     let commit = Commit {
         events: vec![NewEvent {
-            intent: if kind == "input.rejected" {
+            intent: if kind == crate::kinds::ProducedEventKind::InputRejected {
                 Intent::Record
             } else {
                 Intent::Progress
@@ -150,7 +150,7 @@ fn event_with_outbox(
             project_id,
             event_id,
             run_id: Some(run_id.to_owned()),
-            kind: kind.to_owned(),
+            kind,
             payload,
         }],
         outbox: outbox.into_iter().collect(),
@@ -272,7 +272,7 @@ fn enqueue_outcome(
                 project_id,
                 run_id: Some(i.run_id.clone()),
                 event_id: child_id(&i.input_id, state.as_str()),
-                kind: "input.queued".to_owned(),
+                kind: crate::kinds::ProducedEventKind::InputQueued,
                 payload: event_payload,
             }],
             outbox: vec![outbox],
@@ -326,7 +326,7 @@ pub(super) fn move_input(
         ctx,
         &run_id,
         child_id(&m.input_id, m.to.as_str()),
-        "input.moved",
+        crate::kinds::ProducedEventKind::InputMoved,
         json!({
             "input_id": m.input_id,
             "from": m.from.as_str(),
@@ -469,11 +469,7 @@ fn transition(
     ctx: &super::writer::Ctx<'_>,
     outbox: Option<NewOutbox>,
 ) -> Result<i64, PersistError> {
-    let kind = match to {
-        InputState::Delivered => "input.delivered",
-        InputState::Applied => "input.applied",
-        _ => "input.rejected",
-    };
+    let kind = crate::kinds::ProducedEventKind::from_input_state(to);
     let mut payload = row.payload.clone();
     if let Some(answer) = answer {
         payload["answer"] = json!(answer);

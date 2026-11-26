@@ -266,7 +266,7 @@ fn closed(project_id: &str, run_id: &str, state: RunState, last: i64, at: System
         project_id: project_id.to_owned(),
         event_id: child_id(run_id, &format!("supervisor/closed/{last}")),
         run_id: Some(run_id.to_owned()),
-        kind: CLOSED.to_owned(),
+        kind: crate::kinds::ProducedEventKind::SupervisorClosed,
         payload: json!({"state": state.as_str(), "at": rfc3339_millis_utc(at)}),
     }
 }
@@ -473,7 +473,7 @@ pub(super) fn step_failed(
                 project_id,
                 event_id,
                 run_id: Some(run_id.to_owned()),
-                kind: STEP_FAILED.to_owned(),
+                kind: crate::kinds::ProducedEventKind::SupervisorStepFailed,
                 payload: json!({"error": error}),
             }],
             ..Commit::default()
@@ -483,8 +483,6 @@ pub(super) fn step_failed(
     super::writer::commit(tx, ctx)?;
     Ok(true)
 }
-
-const STEP_FAILED: &str = "supervisor.step_failed";
 
 /// A run's supervision closed (v13, M2T08R-06).
 pub(super) const CLOSED: &str = "supervisor.closed";
@@ -836,7 +834,7 @@ pub(super) fn supersede_in(
         project_id: project_id.to_owned(),
         event_id: id,
         run_id: Some(run_id.to_owned()),
-        kind: wakes::SUPERSEDED.to_owned(),
+        kind: crate::kinds::ProducedEventKind::SupervisorSuperseded,
         payload,
     };
     let mut events = Vec::new();
@@ -897,12 +895,12 @@ fn fire(
     if !bound {
         return Ok((fired, events, None));
     }
-    let event = |id: String, kind: &str, payload: Value| NewEvent {
+    let event = |id: String, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
         intent: Intent::Progress,
         project_id: project_id.to_owned(),
         event_id: id,
         run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
+        kind,
         payload,
     };
     match admission(state) {
@@ -931,7 +929,7 @@ fn fire(
                 payload["reason"] = json!("NO_SPEC");
                 events.push(event(
                     child_id(&t.trigger_id, "deferred/NO_SPEC"),
-                    "supervisor.deferred",
+                    crate::kinds::ProducedEventKind::SupervisorDeferred,
                     payload,
                 ));
             }
@@ -989,7 +987,7 @@ fn fire(
             super::inputs::close_wake(tx, &t.seqs, "commander_unavailable", ctx)?;
             events.push(event(
                 child_id(&t.trigger_id, "superseded"),
-                wakes::SUPERSEDED,
+                crate::kinds::ProducedEventKind::SupervisorSuperseded,
                 payload,
             ));
             continue;
@@ -1105,7 +1103,7 @@ fn fire(
         let record = payload.clone();
         events.push(event(
             child_id(&t.trigger_id, "woken"),
-            wakes::WOKEN,
+            crate::kinds::ProducedEventKind::SupervisorWoken,
             payload,
         ));
         // At its edge an integrity wake preempts its own run's turn in flight of a wake never preempted, when it could
@@ -1120,7 +1118,7 @@ fn fire(
             preempt["target_attempt"] = json!(target_attempt);
             events.push(event(
                 child_id(&target_attempt, "preempt"),
-                wakes::PREEMPT,
+                crate::kinds::ProducedEventKind::SupervisorPreempt,
                 preempt,
             ));
         }

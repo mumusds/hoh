@@ -134,12 +134,12 @@ pub(super) fn intake_in(
             session: session.as_deref(),
         },
     )?;
-    let event = |name: &str, kind: &str, payload: Value| NewEvent {
+    let event = |name: &str, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
         intent: Intent::Progress,
         project_id: project_id.clone(),
         event_id: child_id(&report_id, name),
         run_id: Some(run_id.clone()),
-        kind: kind.to_owned(),
+        kind,
         payload,
     };
     let reference =
@@ -151,7 +151,7 @@ pub(super) fn intake_in(
             &Commit {
                 events: vec![event(
                     "rejected",
-                    "report.rejected",
+                    crate::kinds::ProducedEventKind::ReportRejected,
                     json!({"report_id": null, "attempt_id": intake.attempt_id, "reasons": reasons,
                         "report": reference}),
                 )],
@@ -170,7 +170,7 @@ pub(super) fn intake_in(
             ReportState::Rejected,
             vec![event(
                 "rejected",
-                "report.rejected",
+                crate::kinds::ProducedEventKind::ReportRejected,
                 json!({"report_id": report_id, "attempt_id": intake.attempt_id, "reasons": reasons,
                     "report": reference}),
             )],
@@ -180,7 +180,7 @@ pub(super) fn intake_in(
             ReportState::Stale,
             vec![event(
                 "stale",
-                "report.stale",
+                crate::kinds::ProducedEventKind::ReportStale,
                 json!({"report_ids": [report_id], "candidate_id": candidate, "reason": reason, "by": "intake"}),
             )],
         )
@@ -227,7 +227,7 @@ pub(super) fn intake_in(
             .collect();
         events.push(event(
             "native-sessions",
-            "report.native_sessions",
+            crate::kinds::ProducedEventKind::ReportNativeSessions,
             json!({"report_id": report_id, "attempt_id": intake.attempt_id, "candidate_id": candidate,
                 "role": task_role, "session_id": session, "agent": agent,
                 "native_session_ids": native_ids}),
@@ -690,7 +690,7 @@ pub(super) fn stale_reports(
             project_id,
             event_id: child_id(first, "made-stale"),
             run_id: Some(run_id.to_owned()),
-            kind: "report.stale".to_owned(),
+            kind: crate::kinds::ProducedEventKind::ReportStale,
             payload: json!({"report_ids": flipped, "reason": reason, "by": by}),
             intent: Intent::Progress,
         },

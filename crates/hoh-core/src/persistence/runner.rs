@@ -264,7 +264,7 @@ pub struct Observed {
     /// The agent's own session id, for the session row (resumed by later turns).
     pub native_session: Option<String>,
     /// The attempt's events, in order: (key, kind, payload); each event's id is the attempt's id and its key.
-    pub events: Vec<(String, String, serde_json::Value)>,
+    pub events: Vec<(String, crate::kinds::ProducedEventKind, serde_json::Value)>,
     /// Its public stream's process-end gap, written with the attempt's identity in the commit of its end (DC-M4T09c).
     pub public_end_gap: Option<crate::public_output::PublicEndGap>,
     /// The prompt it was sent (docs/adr/ADR-022.md decision 11).
@@ -769,13 +769,19 @@ fn task_of(
     ))
 }
 
-fn event(project_id: &str, run_id: &str, id: String, kind: &str, payload: Value) -> NewEvent {
+fn event(
+    project_id: &str,
+    run_id: &str,
+    id: String,
+    kind: crate::kinds::ProducedEventKind,
+    payload: Value,
+) -> NewEvent {
     NewEvent {
         intent: Intent::Progress,
         project_id: project_id.to_owned(),
         event_id: id,
         run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
+        kind,
         payload,
     }
 }
@@ -851,7 +857,7 @@ fn received(
                 observed: Observed {
                     events: vec![(
                         "draft/start-refused".into(),
-                        "spec.draft_start_refused".into(),
+                        crate::kinds::ProducedEventKind::SpecDraftStartRefused,
                         json!({"attempt_id":notice.attempt_id,"proof":"not_started","refusal":format!("{refusal:?}")}),
                     )],
                     ..Observed::default()
@@ -902,7 +908,7 @@ fn received(
                 &project_id,
                 &run_id,
                 child_id(&notice.attempt_id, "refused"),
-                "runner.refused",
+                crate::kinds::ProducedEventKind::RunnerRefused,
                 json!({"attempt_id": notice.attempt_id, "task_id": task_id, "reason": "repair_refused",
                     "detail": "a refused repair of this task waits for a decision"}),
             )],
@@ -961,7 +967,7 @@ fn received(
                 &project_id,
                 &run_id,
                 child_id(&notice.attempt_id, "received"),
-                "runner.received",
+                crate::kinds::ProducedEventKind::RunnerReceived,
                 json!({"attempt_id": notice.attempt_id, "task_id": notice.task_id, "message_id": notice.message_id,
                        "effect_key": key}),
             )],
@@ -1021,7 +1027,13 @@ fn effect(
         return Ok(false);
     }
     let (task_id, _, _, run_id, project_id) = task_of(&tx, attempt_id)?;
-    let kind = format!("effect.{}", to.as_str().to_ascii_lowercase());
+    let kind = crate::kinds::ProducedEventKind::from_effect_target(to).ok_or_else(|| {
+        PersistError::IntegrityViolation(format!(
+            "effect {} cannot transition to {} as an event",
+            key,
+            to.as_str()
+        ))
+    })?;
     let mut detail = detail;
     // Its bridge lines: a supervision turn's recorded as its outputs in the transaction of its work's OBSERVED when it
     // succeeded, else discarded (docs/adr/ADR-025.md decision 8); a work attempt's kept as `attempt.outputs` whatever
@@ -1056,8 +1068,8 @@ fn effect(
     let mut events = vec![event(
         &project_id,
         &run_id,
-        child_id(key, &kind),
-        &kind,
+        child_id(key, kind.as_str()),
+        kind,
         json!({"effect_key": key, "attempt_id": attempt_id, "from": from.as_str(), "detail": detail}),
     )];
     if to == EffectState::Observed && key == child_id(attempt_id, "templates") {
@@ -1068,7 +1080,7 @@ fn effect(
             &project_id,
             &run_id,
             child_id(key, "instantiated"),
-            "templates.instantiated",
+            crate::kinds::ProducedEventKind::TemplatesInstantiated,
             payload,
         ));
     }
@@ -1089,7 +1101,7 @@ fn effect(
             &project_id,
             &run_id,
             child_id(attempt_id, "artifacts"),
-            "attempt.artifacts",
+            crate::kinds::ProducedEventKind::AttemptArtifacts,
             json!({"attempt_id": attempt_id, "run_id": run_id, "role": role, "session_id": session,
                 "items": artifacts.iter().map(ArtifactRow::json).collect::<Vec<_>>(), "failed": failed}),
         ));
@@ -1098,7 +1110,7 @@ fn effect(
         if super::wakes::is_supervision(&tx, &task_id)? {
             if super::inputs::for_attempt(&tx, attempt_id)?.is_some_and(|i| i.kind == "ASK") {
                 if !messages.is_empty() {
-                    events.push(event(&project_id,&run_id,child_id(attempt_id,"outputs-discarded"),"supervisor.output_discarded",json!({"attempt_id":attempt_id,"count":messages.len(),"detail":"read_only_ask"})));
+                    events.push(event(&project_id,&run_id,child_id(attempt_id,"outputs-discarded"),crate::kinds::ProducedEventKind::SupervisorOutputDiscarded,json!({"attempt_id":attempt_id,"count":messages.len(),"detail":"read_only_ask"})));
                 }
             } else {
                 events.extend(super::outputs::recorded(
@@ -1176,7 +1188,7 @@ fn deliver_handoff(
         project_id,
         run_id,
         child_id(attempt_id, "handoff"),
-        "handoff.delivered",
+        crate::kinds::ProducedEventKind::HandoffDelivered,
         json!({"handoff_id": message_id, "attempt_id": attempt_id, "to_role": role, "role_epoch": role_epoch,
             "package": package.json()}),
     ))
@@ -1212,7 +1224,7 @@ fn outputs(
         project_id,
         run_id,
         id,
-        "attempt.outputs",
+        crate::kinds::ProducedEventKind::AttemptOutputs,
         json!({"attempt_id": attempt_id, "success": success, "truncated": truncated, "lines": lines}),
     )))
 }
@@ -1275,7 +1287,7 @@ fn running(
                             &project_id,
                             &run_id,
                             child_id(attempt_id, "tracking"),
-                            "attempt.tracking",
+                            crate::kinds::ProducedEventKind::AttemptTracking,
                             tracking,
                         )],
                         ..Commit::default()
@@ -1314,7 +1326,7 @@ fn running(
             &project_id,
             &run_id,
             child_id(attempt_id, "verification_started"),
-            "verification.attempt_started",
+            crate::kinds::ProducedEventKind::VerificationAttemptStarted,
             payload,
         )
     });
@@ -1328,7 +1340,7 @@ fn running(
             &project_id,
             &run_id,
             child_id(attempt_id, "workspace_start"),
-            "attempt.workspace_start",
+            crate::kinds::ProducedEventKind::AttemptWorkspaceStart,
             payload,
         )
     });
@@ -1370,14 +1382,14 @@ fn running(
                     &project_id,
                     &run_id,
                     child_id(&key, "effect.started"),
-                    "effect.started",
+                    crate::kinds::ProducedEventKind::EffectStarted,
                     json!({"effect_key": key, "attempt_id": attempt_id, "from": "PREPARED", "detail": {}}),
                 ),
                 event(
                     &project_id,
                     &run_id,
                     child_id(attempt_id, "tracking"),
-                    "attempt.tracking",
+                    crate::kinds::ProducedEventKind::AttemptTracking,
                     tracking,
                 ),
             ])
@@ -1529,7 +1541,7 @@ pub(super) fn record_prompt(
         project_id,
         run_id,
         child_id(attempt_id, "context.packed"),
-        "context.packed",
+        crate::kinds::ProducedEventKind::ContextPacked,
         payload,
     )];
     if let Some(reports) = packed.event["resource_drift"]
@@ -1542,7 +1554,7 @@ pub(super) fn record_prompt(
                 project_id,
                 run_id,
                 child_id(attempt_id, "resource.drift"),
-                "resource.drift",
+                crate::kinds::ProducedEventKind::ResourceDrift,
                 json!({"attempt_id":attempt_id,"role":prompt.role,"reports":reports}),
             ),
         );
@@ -1734,7 +1746,7 @@ fn finish_in(
             project_id: project_id.clone(),
             event_id: crate::ids::child_id(attempt_id, key),
             run_id: Some(run_id.clone()),
-            kind: kind.clone(),
+            kind: *kind,
             payload: payload.clone(),
         });
     }
@@ -1754,7 +1766,7 @@ fn finish_in(
             project_id: project_id.clone(),
             event_id: crate::ids::child_id(attempt_id, "runner/unknown-effect"),
             run_id: Some(run_id.clone()),
-            kind: "runner.diagnostic".to_owned(),
+            kind: crate::kinds::ProducedEventKind::RunnerDiagnostic,
             payload: serde_json::json!({
                 "code": "UNKNOWN_EFFECT", "attempt_id": attempt_id, "effect_keys": started,
                 "detail": ending.detail,

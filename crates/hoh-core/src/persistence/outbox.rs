@@ -260,7 +260,7 @@ fn dead_letter(
                 project_id,
                 event_id: child_id(message_id, "dead_letter"),
                 run_id,
-                kind: "outbox.dead_letter".to_owned(),
+                kind: crate::kinds::ProducedEventKind::OutboxDeadLetter,
                 payload: {
                     let mut payload = json!({
                         "message_id": message_id,
@@ -325,7 +325,7 @@ pub(super) fn settle(
                         project_id,
                         run_id,
                         event_id: child_id(message_id, "outbox-rejected"),
-                        kind: "outbox.rejected".into(),
+                        kind: crate::kinds::ProducedEventKind::OutboxRejected,
                         payload: json!({"message_id":message_id,"recipient_role":recipient,"reason":reason}),
                     }],
                     ..Default::default()
@@ -358,7 +358,7 @@ pub(super) fn settle(
                         project_id,
                         event_id: child_id(message_id, &format!("delivered-late/{generation}")),
                         run_id,
-                        kind: "outbox.delivered_late".to_owned(),
+                        kind: crate::kinds::ProducedEventKind::OutboxDeliveredLate,
                         payload: json!({"message_id": message_id, "generation": generation, "attempt_count": count}),
                     }],
                     ..Commit::default()
@@ -751,7 +751,7 @@ pub(super) fn consume(
                         project_id: found.project_id.clone(),
                         event_id: child_id(&message.message_id, &format!("{consumer}/rejected")),
                         run_id: Some(message.run_id.clone()),
-                        kind: "message.rejected".to_owned(),
+                        kind: crate::kinds::ProducedEventKind::MessageRejected,
                         payload: json!({
                             "message_id": message.message_id,
                             "consumer": consumer,
@@ -776,7 +776,7 @@ pub(super) fn consume(
                 project_id: found.project_id.clone(),
                 event_id: child_id(&message.message_id, &format!("{consumer}/applied")),
                 run_id: Some(message.run_id.clone()),
-                kind: "message.applied".to_owned(),
+                kind: crate::kinds::ProducedEventKind::MessageApplied,
                 payload: json!({"message_id": message.message_id, "consumer": consumer, "kind": message.kind}),
             });
             writer::write(
@@ -878,7 +878,7 @@ pub(super) fn invalid(
                 project_id,
                 event_id,
                 run_id: run_id.map(str::to_owned),
-                kind: "message.invalid".to_owned(),
+                kind: crate::kinds::ProducedEventKind::MessageInvalid,
                 payload: json!({"message_id": message_id, "consumer": consumer, "violations": violations}),
             }],
             ..Commit::default()

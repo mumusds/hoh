@@ -746,7 +746,7 @@ async fn an_ending_records_what_the_agents_turn_showed() -> R {
                     }),
                     events: vec![(
                         "frame-too-large".to_owned(),
-                        "adapter.diagnostic".to_owned(),
+                        crate::kinds::ProducedEventKind::AdapterDiagnostic,
                         json!({"attempt_id": attempt, "reason": "PROTOCOL_FRAME_TOO_LARGE", "length": 8}),
                     )],
                     raw_log_path: Some("/logs/a".to_owned()),
@@ -1982,7 +1982,7 @@ async fn a_task_refused_again_and_again_asks_its_question_and_its_answer_dispatc
                     project_id: "p1".to_owned(),
                     event_id: "e-c1".to_owned(),
                     run_id: Some("R".to_owned()),
-                    kind: "question.answer_accepted".to_owned(),
+                    kind: crate::kinds::ProducedEventKind::QuestionAnswerAccepted,
                     payload: json!({"command_id": "c1"}),
                 },
                 outbox: None,

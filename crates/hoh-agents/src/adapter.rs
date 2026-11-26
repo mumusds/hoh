@@ -435,8 +435,12 @@ impl Observer {
     }
 
     /// Show an event a turn collects to the observer if it is a diagnostic.
-    pub(crate) fn collected(&self, kind: &str, payload: &serde_json::Value) {
-        if kind == "adapter.diagnostic"
+    pub(crate) fn collected(
+        &self,
+        kind: hoh_core::kinds::ProducedEventKind,
+        payload: &serde_json::Value,
+    ) {
+        if kind == hoh_core::kinds::ProducedEventKind::AdapterDiagnostic
             && let Some(Observe(observe)) = &self.observe
         {
             observe(&self.attempt_id, payload);
@@ -450,7 +454,7 @@ impl Observer {
             if let Recorded::Event { key, kind, payload } = recorded
                 && key == "gate-refused"
             {
-                self.collected(kind, payload);
+                self.collected(*kind, payload);
             }
         }
         facts
@@ -541,13 +545,28 @@ impl Watch {
     }
 }
 
+/// Classify an adapter event name into the closed `ProducedEventKind` set; any unknown name becomes
+/// `AdapterUnknownEvent` with its sanitised original name attached to the payload (CR-028 §2).
+pub(crate) fn classify_adapter_event(
+    kind: &str,
+    mut payload: serde_json::Value,
+) -> (hoh_core::kinds::ProducedEventKind, serde_json::Value) {
+    let (typed, original) = hoh_core::kinds::ProducedEventKind::from_adapter_recorded(kind);
+    if let Some(name) = original
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("original_kind".to_owned(), serde_json::json!(name));
+    }
+    (typed, payload)
+}
+
 /// One thing a turn recorded for its attempt: an event (key, kind, payload, as the direct mode writes them), or the
 /// agent's own session id.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Recorded {
     Event {
         key: String,
-        kind: String,
+        kind: hoh_core::kinds::ProducedEventKind,
         payload: serde_json::Value,
     },
     NativeSession(String),
@@ -630,7 +649,7 @@ impl Facts {
             failure: Some("COMPAT_UNVERIFIED".to_owned()),
             recorded: vec![Recorded::Event {
                 key: "gate-refused".to_owned(),
-                kind: "adapter.diagnostic".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::AdapterDiagnostic,
                 payload: json!({"reason": "GATE_REFUSED", "item": refusal.item,
                                 "expected": refusal.expected, "seen": refusal.seen}),
             }],
@@ -745,13 +764,14 @@ impl Sink<'_> {
         kind: &str,
         payload: serde_json::Value,
     ) -> Result<(), PersistError> {
+        let (kind, payload) = classify_adapter_event(kind, payload);
         match self.store {
             Some(store) => store.attempt_event(attempt_id, key, kind, payload).await,
             None => {
                 self.observer.collected(kind, &payload);
                 self.recorded.push(Recorded::Event {
                     key: key.to_owned(),
-                    kind: kind.to_owned(),
+                    kind,
                     payload,
                 });
                 Ok(())
@@ -821,6 +841,7 @@ impl Recorder<'_> {
         kind: &str,
         payload: serde_json::Value,
     ) -> Result<(), PersistError> {
+        let (kind, payload) = classify_adapter_event(kind, payload);
         match self {
             Recorder::Store { store, attempt, .. } => {
                 store
@@ -831,7 +852,7 @@ impl Recorder<'_> {
                 observer.collected(kind, &payload);
                 recorded.push(Recorded::Event {
                     key: key.to_owned(),
-                    kind: kind.to_owned(),
+                    kind,
                     payload,
                 });
                 Ok(())
@@ -965,7 +986,15 @@ pub(crate) fn replayed_exit() -> crate::process::ExitReport {
 pub(crate) fn unknown_events(recorded: &[Recorded]) -> usize {
     recorded
         .iter()
-        .filter(|r| matches!(r, Recorded::Event { kind, .. } if kind == "adapter.unknown_event"))
+        .filter(|r| {
+            matches!(
+                r,
+                Recorded::Event {
+                    kind: hoh_core::kinds::ProducedEventKind::AdapterUnknownEvent,
+                    ..
+                }
+            )
+        })
         .count()
 }
 
@@ -1298,7 +1327,7 @@ pub(crate) async fn soft_move(
                 .attempt_event(
                     attempt_id,
                     &format!("input-not-moved-{}", NOT_MOVED.fetch_add(1, Ordering::Relaxed)),
-                    "adapter.diagnostic",
+                    hoh_core::kinds::ProducedEventKind::AdapterDiagnostic,
                     json!({"attempt_id": attempt_id, "reason": "input not moved", "input_id": input_id,
                            "to": to.as_str(), "error": e.to_string()}),
                 )

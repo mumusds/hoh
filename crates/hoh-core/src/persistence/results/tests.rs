@@ -46,7 +46,7 @@ fn event(id: &str, run: &str) -> NewEvent {
         project_id: "p1".to_owned(),
         event_id: id.to_owned(),
         run_id: Some(run.to_owned()),
-        kind: "test.moved".to_owned(),
+        kind: crate::kinds::ProducedEventKind::RunStarted,
         payload: json!({}),
         intent: Intent::Progress,
     }

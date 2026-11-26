@@ -546,7 +546,7 @@ mod tests {
                 .iter()
                 .find_map(|event| match event {
                     crate::adapter::Recorded::Event { kind, payload, .. }
-                        if kind == "adapter.item" =>
+                        if *kind == hoh_core::kinds::ProducedEventKind::AdapterItem =>
                     {
                         Some(payload)
                     }

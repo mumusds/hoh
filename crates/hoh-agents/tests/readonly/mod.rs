@@ -534,7 +534,11 @@ fn items(c: &Case) -> Vec<&Value> {
         .recorded
         .iter()
         .filter_map(|r| match r {
-            Recorded::Event { kind, payload, .. } if kind == "adapter.item" => Some(payload),
+            Recorded::Event { kind, payload, .. }
+                if *kind == hoh_core::kinds::ProducedEventKind::AdapterItem =>
+            {
+                Some(payload)
+            }
             _ => None,
         })
         .collect()
@@ -633,7 +637,7 @@ fn untaken(c: &Case) -> Vec<String> {
     f.recorded
         .iter()
         .filter(|r| {
-            matches!(r, Recorded::Event { kind, payload, .. } if kind == "adapter.diagnostic"
+            matches!(r, Recorded::Event { kind, payload, .. } if *kind == hoh_core::kinds::ProducedEventKind::AdapterDiagnostic
                 && payload["reason"] == "a notification of another thread or turn"
                 && payload["threadId"] == thread.as_str() && payload["turnId"] == turn.as_str())
         })

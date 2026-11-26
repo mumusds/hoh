@@ -40,6 +40,9 @@ pub mod handoff;
 pub mod ids;
 #[forbid(clippy::disallowed_methods)]
 pub mod integer;
+/// Central produced-event-kind registry and query-time Timeline classification (CR-028 §2, REQ-064, REQ-013).
+#[forbid(clippy::disallowed_methods)]
+pub mod kinds;
 /// The names the client and the host share (docs/adr/ADR-031.md, 设计修正 2).
 #[forbid(clippy::disallowed_methods)]
 pub mod layout;

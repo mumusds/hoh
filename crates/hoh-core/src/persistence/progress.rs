@@ -23,7 +23,7 @@ fn event(
     project: &str,
     run: &str,
     id: String,
-    kind: &str,
+    kind: crate::kinds::ProducedEventKind,
     payload: Value,
 ) -> Result<(), PersistError> {
     if !exists(tx, &id)? {
@@ -33,7 +33,7 @@ fn event(
                 project_id: project.into(),
                 run_id: Some(run.into()),
                 event_id: id,
-                kind: kind.into(),
+                kind,
                 payload,
                 intent: Intent::Progress,
             },
@@ -217,7 +217,7 @@ pub(super) fn closed(
                 &project,
                 run,
                 child_id(round, "progress/reset"),
-                "progress.reset",
+                crate::kinds::ProducedEventKind::ProgressReset,
                 reset,
             )?;
         }
@@ -234,7 +234,14 @@ pub(super) fn closed(
                         payload["fingerprint"].as_str().unwrap_or_default()
                     ),
                 );
-                event(tx, &project, run, key, "no_progress", payload)?;
+                event(
+                    tx,
+                    &project,
+                    run,
+                    key,
+                    crate::kinds::ProducedEventKind::NoProgress,
+                    payload,
+                )?;
             }
         }
         if !now.requirements.is_empty() && now.requirements.is_subset(&passed) {
@@ -243,7 +250,7 @@ pub(super) fn closed(
                 &project,
                 run,
                 milestone,
-                "milestone_ready",
+                crate::kinds::ProducedEventKind::MilestoneReady,
                 json!({"spec_id":spec,"spec_revision":revision}),
             )?;
         }
@@ -253,7 +260,7 @@ pub(super) fn closed(
                 &project,
                 run,
                 release,
-                "release_request",
+                crate::kinds::ProducedEventKind::ReleaseRequest,
                 json!({"spec_id":spec,"spec_revision":revision}),
             )?;
         }
@@ -262,7 +269,7 @@ pub(super) fn closed(
             &project,
             run,
             id,
-            "progress.observed",
+            crate::kinds::ProducedEventKind::ProgressObserved,
             json!({"round_id":round,"round":fact,"snapshot":now}),
         )?;
     }

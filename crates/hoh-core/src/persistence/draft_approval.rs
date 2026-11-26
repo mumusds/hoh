@@ -113,7 +113,7 @@ pub(super) fn apply_answer(
         files: files.clone(),
     }));
     derived.event.event_id = child_id(&derived.command_id, "approved");
-    derived.event.kind = "spec.changed".into();
+    derived.event.kind = crate::kinds::ProducedEventKind::SpecChanged;
     let done = super::commands::submit_in(tx, &derived, ctx)?;
     let super::commands::CommandOutcome::Accepted {
         revision,
@@ -195,7 +195,7 @@ pub(super) fn answered(
     let changed = claims.changed();
     let reasons = claims.reasons();
     let mut events = claims.store(tx)?;
-    events.push(NewEvent{intent:Intent::Progress,project_id:command.event.project_id.clone(),run_id:Some(command.run_id.clone()),event_id:child_id(&command.command_id,"draft/answered"),kind:"question.answered".into(),payload:json!({"question_id":q.question_id,"reason":"spec_approval","subject":"run","exit":"draft","task_id":task,"answer":approval.note.as_deref().unwrap_or_default(),"note":approval.note,"choice_id":if approval.decision==SpecDecision::Reject{"reject"}else{"approve"},"decision":approval.decision,"command_id":command.command_id})});
+    events.push(NewEvent{intent:Intent::Progress,project_id:command.event.project_id.clone(),run_id:Some(command.run_id.clone()),event_id:child_id(&command.command_id,"draft/answered"),kind: crate::kinds::ProducedEventKind::QuestionAnswered,payload:json!({"question_id":q.question_id,"reason":"spec_approval","subject":"run","exit":"draft","task_id":task,"answer":approval.note.as_deref().unwrap_or_default(),"note":approval.note,"choice_id":if approval.decision==SpecDecision::Reject{"reject"}else{"approve"},"decision":approval.decision,"command_id":command.command_id})});
     let mut follow = blockers::follow(
         tx,
         &command.event.project_id,
@@ -229,7 +229,7 @@ pub(super) fn retry(
                 project_id: a.project_id.into(),
                 run_id: Some(a.run_id.into()),
                 event_id: child_id(a.command_id, "draft/note"),
-                kind: "spec.draft_note".into(),
+                kind: crate::kinds::ProducedEventKind::SpecDraftNote,
                 payload: json!({"task_id":task,"note":a.answer}),
             }],
             ..Commit::default()

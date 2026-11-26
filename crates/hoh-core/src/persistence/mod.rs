@@ -129,6 +129,8 @@ pub use commands::{
 pub use decide::{Decided, Fenced};
 pub use inputs::runtime::{ChangeInput, ChangedInput};
 pub use inputs::{InputMove, InputRow, NewInput};
+#[cfg(debug_assertions)]
+pub use writer::DebugUnknownEvent;
 pub use writer::{
     Change, Claimed, Commit, Committed, Entity, Intent, NewEvent, NewOutbox, StateCas,
 };
@@ -1241,6 +1243,16 @@ impl Store {
 
     pub async fn ui_backfill(&self) -> Result<UiIndexStatus, PersistError> {
         self.writer.ui_backfill().await
+    }
+
+    /// Debug-only fixture helper for inserting an unknown event kind through the single writer
+    /// (CR-028 §2; not compiled in release builds, forbidden in production call graph).
+    #[cfg(debug_assertions)]
+    pub async fn debug_commit_unknown_event(
+        &self,
+        event: DebugUnknownEvent,
+    ) -> Result<i64, PersistError> {
+        self.writer.debug_commit_unknown_event(event).await
     }
 
     pub async fn commit(&self, commit: Commit) -> Result<Committed, PersistError> {
@@ -2404,14 +2416,14 @@ impl Store {
         &self,
         attempt_id: &str,
         name: &str,
-        kind: &str,
+        kind: crate::kinds::ProducedEventKind,
         payload: serde_json::Value,
     ) -> Result<(), PersistError> {
         self.writer
             .attempt(attempts::AttemptJob::Event {
                 attempt_id: attempt_id.to_owned(),
                 name: name.to_owned(),
-                kind: kind.to_owned(),
+                kind,
                 payload,
             })
             .await

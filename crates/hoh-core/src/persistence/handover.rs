@@ -209,7 +209,7 @@ pub(super) fn prepare(
         project_id: project_id.to_owned(),
         event_id: crate::ids::child_id(run_id, &format!("handoff/{role}/{epoch}")),
         run_id: Some(run_id.to_owned()),
-        kind: "handoff.prepared".to_owned(),
+        kind: crate::kinds::ProducedEventKind::HandoffPrepared,
         payload: json!({
             "run_id": run_id, "role": role, "role_epoch": epoch, "from": from, "to": to,
             "message_id": message_id, "spec_revision": package["spec_revision"],
@@ -355,7 +355,7 @@ pub(super) fn undelivered(
                 project_id,
                 event_id,
                 run_id: Some(run_id.clone()),
-                kind: "handoff.undelivered".to_owned(),
+                kind: crate::kinds::ProducedEventKind::HandoffUndelivered,
                 payload: json!({
                     "run_id": run_id, "role": role, "role_epoch": epoch, "message_id": message_id, "detail": detail,
                 }),
@@ -396,11 +396,11 @@ pub(super) fn settle(
     };
     let (kind, result) = match delivered_to {
         Some(to) if current == epoch && session.as_deref() == Some(to) => (
-            "handoff.delivered",
+            crate::kinds::ProducedEventKind::HandoffDelivered,
             json!({"session_id": to, "role_epoch": epoch}),
         ),
         None if current > epoch => (
-            "handoff.superseded",
+            crate::kinds::ProducedEventKind::HandoffSuperseded,
             json!({"rejected": "STALE_ROLE_EPOCH", "role_epoch": epoch, "current_epoch": current}),
         ),
         _ => return Ok(false),
@@ -437,9 +437,9 @@ pub(super) fn settle(
             events: vec![super::writer::NewEvent {
                 intent: super::writer::Intent::Progress,
                 project_id,
-                event_id: crate::ids::child_id(message_id, kind),
+                event_id: crate::ids::child_id(message_id, kind.as_str()),
                 run_id: Some(run_id),
-                kind: kind.to_owned(),
+                kind,
                 payload,
             }],
             ..super::writer::Commit::default()

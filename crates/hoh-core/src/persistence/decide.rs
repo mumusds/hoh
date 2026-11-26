@@ -471,7 +471,7 @@ fn retrigger(
         project_id: project_id.to_owned(),
         event_id: child_id(&proposal.decision_id, "retrigger"),
         run_id: Some(proposal.run_id.clone()),
-        kind: "supervisor.retrigger".to_owned(),
+        kind: crate::kinds::ProducedEventKind::SupervisorRetrigger,
         payload: json!({
             "decision_id": proposal.decision_id,
             "reason": reason_name(rejection.reason),
@@ -619,7 +619,7 @@ fn applied(
             project_id: project_id.to_owned(),
             event_id: child_id(&proposal.decision_id, "applied"),
             run_id: Some(proposal.run_id.clone()),
-            kind: "decision.applied".to_owned(),
+            kind: crate::kinds::ProducedEventKind::DecisionApplied,
             payload: details,
         }],
         outbox,
@@ -749,7 +749,7 @@ fn rejected(
         project_id: project_id.to_owned(),
         event_id: child_id(&proposal.decision_id, "rejected"),
         run_id: Some(proposal.run_id.clone()),
-        kind: "decision.rejected".to_owned(),
+        kind: crate::kinds::ProducedEventKind::DecisionRejected,
         payload,
     }
 }
@@ -1336,7 +1336,7 @@ pub(super) fn commander_message(
                 project_id,
                 event_id: child_id(&message.message_id, "rejected"),
                 run_id: Some(message.run_id.clone()),
-                kind: "decision.rejected".to_owned(),
+                kind: crate::kinds::ProducedEventKind::DecisionRejected,
                 payload: json!({
                     "decision_id": message.message_id,
                     "kind": message.kind,

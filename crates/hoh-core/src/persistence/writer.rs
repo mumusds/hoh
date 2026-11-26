@@ -9,6 +9,7 @@ use super::commands::{self, CommandOutcome, HostStart, SubmitCommand};
 use super::decide::{self, Decided};
 use super::{FaultHooks, Options, PersistError, Pragmas, WritePoint, commit_error, sqlite_error};
 use crate::decision::{Context, Proposal};
+use crate::kinds::ProducedEventKind;
 use crate::lifecycle::AttemptState;
 use crate::lifecycle::{self, Lifecycle};
 use crate::protocol::{RunState, TaskState};
@@ -81,10 +82,22 @@ pub struct NewEvent {
     pub project_id: String,
     pub event_id: String,
     pub run_id: Option<String>,
-    pub kind: String,
+    pub kind: ProducedEventKind,
     pub payload: serde_json::Value,
     /// What it is written as once its run has stopped ([`insert_event`]).
     pub intent: Intent,
+}
+
+/// Debug-only fixture input for inserting a historic/unknown event kind through the single writer
+/// (CR-028 §2). Not compiled in release builds; production code may never reference it.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DebugUnknownEvent {
+    pub project_id: String,
+    pub event_id: String,
+    pub run_id: Option<String>,
+    pub kind: String,
+    pub payload: serde_json::Value,
 }
 
 /// An event's write intent (docs/adr/ADR-031.md correction D, rule 1, E17), judged by [`insert_event`] only for an
@@ -142,6 +155,11 @@ enum Job {
         oneshot::Sender<Result<Option<i64>, PersistError>>,
     ),
     UiBackfill(oneshot::Sender<Result<super::UiIndexStatus, PersistError>>),
+    #[cfg(debug_assertions)]
+    DebugUnknownEvent(
+        DebugUnknownEvent,
+        oneshot::Sender<Result<i64, PersistError>>,
+    ),
     Commit(Commit, oneshot::Sender<Result<Committed, PersistError>>),
     EnsureProject(String, String, oneshot::Sender<Result<(), PersistError>>),
     /// Project, run and task ids (and the repo path) for [`scratch_task`].
@@ -525,6 +543,8 @@ impl Job {
             Job::Public(..) => "Public",
             Job::PublicGap(..) => "PublicGap",
             Job::UiBackfill(..) => "UiBackfill",
+            #[cfg(debug_assertions)]
+            Job::DebugUnknownEvent(..) => "DebugUnknownEvent",
             Job::Commit(..) => "Commit",
             Job::EnsureProject(..) => "EnsureProject",
             Job::ScratchTask(..) => "ScratchTask",
@@ -704,6 +724,14 @@ impl Writer {
                         Job::UiBackfill(reply) => {
                             deferred =
                                 Some(answer(&ctx, reply, super::ui::backfill(&mut conn, &ctx)));
+                        }
+                        #[cfg(debug_assertions)]
+                        Job::DebugUnknownEvent(event, reply) => {
+                            deferred = Some(answer(
+                                &ctx,
+                                reply,
+                                debug_insert_unknown_event(&mut conn, &event, &ctx),
+                            ));
                         }
                         Job::Commit(commit, reply) => {
                             deferred = Some(answer(&ctx, reply, apply(&mut conn, &commit, &ctx)));
@@ -1027,6 +1055,14 @@ impl Writer {
         self.submit(Job::UiBackfill).await
     }
 
+    #[cfg(debug_assertions)]
+    pub(super) async fn debug_commit_unknown_event(
+        &self,
+        event: DebugUnknownEvent,
+    ) -> Result<i64, PersistError> {
+        self.submit(|tx| Job::DebugUnknownEvent(event, tx)).await
+    }
+
     pub(super) async fn commit(&self, commit: Commit) -> Result<Committed, PersistError> {
         self.submit(|tx| Job::Commit(commit, tx)).await
     }
@@ -1340,7 +1376,7 @@ fn apply(conn: &mut Connection, writes: &Commit, ctx: &Ctx<'_>) -> Result<Commit
 /// The kind of the record that names the native session a later turn of a HoH session resumes: written only by the
 /// runner's settle of a turn that completed, through [`write_session_native`]; every other writer is refused
 /// (docs/adr/ADR-024.md decision 4, M2T17R-700).
-pub(super) const SESSION_NATIVE: &str = "session.native";
+pub(super) const SESSION_NATIVE: ProducedEventKind = ProducedEventKind::SessionNative;
 
 /// The record that turn `attempt_id` of HoH session `session_id` completed with the agent's native session `native`
 /// (decision 4): the only way a session.native event is written, inside the settle's own transaction.
@@ -1356,9 +1392,9 @@ pub(super) fn write_session_native(
         tx,
         &NewEvent {
             project_id: project_id.to_owned(),
-            event_id: crate::ids::child_id(attempt_id, SESSION_NATIVE),
+            event_id: crate::ids::child_id(attempt_id, SESSION_NATIVE.as_str()),
             run_id: Some(run_id.to_owned()),
-            kind: SESSION_NATIVE.to_owned(),
+            kind: SESSION_NATIVE,
             payload: serde_json::json!({"session_id": session_id, "native_id": native, "attempt_id": attempt_id}),
             intent: Intent::Progress,
         },
@@ -1607,13 +1643,13 @@ fn append_result(tx: &Transaction<'_>, run: &str) -> Result<Option<i64>, Persist
         project_id,
         event_id: crate::ids::child_id(run, &format!("result/{revision}")),
         run_id: Some(run.to_owned()),
-        kind: crate::protocol::RunResult::EVENT_KIND.to_owned(),
+        kind: ProducedEventKind::RunResult,
         payload: serde_json::to_value(&result).map_err(|e| {
             PersistError::IntegrityViolation(format!("the run.result of {run}: {e}"))
         })?,
         intent: Intent::Progress,
     };
-    let written = insert(tx, &event)?;
+    let written = insert(tx, InsertRow::produced(&event))?;
     if written != seq {
         return Err(PersistError::IntegrityViolation(format!(
             "the run.result of {run} was predicted at seq {seq} and written at {written}"
@@ -1622,33 +1658,92 @@ fn append_result(tx: &Transaction<'_>, run: &str) -> Result<Option<i64>, Persist
     Ok(Some(seq))
 }
 
+/// Internal row shape for [`insert`]: production always passes [`InsertRow::produced`];
+/// debug-only fixture helper may pass an unregistered wire kind with `produced: None`.
+struct InsertRow<'a> {
+    project_id: &'a str,
+    event_id: &'a str,
+    run_id: Option<&'a str>,
+    produced: Option<ProducedEventKind>,
+    kind: &'a str,
+    payload: &'a serde_json::Value,
+    intent: Intent,
+}
+
+impl<'a> InsertRow<'a> {
+    fn produced(event: &'a NewEvent) -> Self {
+        Self {
+            project_id: &event.project_id,
+            event_id: &event.event_id,
+            run_id: event.run_id.as_deref(),
+            produced: Some(event.kind),
+            kind: event.kind.as_str(),
+            payload: &event.payload,
+            intent: event.intent,
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn debug_insert_unknown_event(
+    conn: &mut Connection,
+    event: &DebugUnknownEvent,
+    ctx: &Ctx<'_>,
+) -> Result<i64, PersistError> {
+    if ProducedEventKind::parse(&event.kind).is_some() {
+        return Err(PersistError::IntegrityViolation(format!(
+            "debug_insert_unknown_event requires an unregistered kind, got `{}`",
+            event.kind
+        )));
+    }
+    let tx = begin(conn, ctx)?;
+    let seq = insert(
+        &tx,
+        InsertRow {
+            project_id: &event.project_id,
+            event_id: &event.event_id,
+            run_id: event.run_id.as_deref(),
+            produced: None,
+            kind: &event.kind,
+            payload: &event.payload,
+            intent: Intent::Progress,
+        },
+    )?;
+    commit(tx, ctx)?;
+    Ok(seq)
+}
+
 /// The only `INSERT INTO events` of the product (docs/adr/ADR-031.md correction D, rule 1, E17); every writer's events
 /// come through it. An event of run R is written as it is unless R has stopped (`hold::stopped`); then it is written
 /// as it is when R is the run of the command this transaction accepts, project-scoped when it is a Record (its
 /// `run_id` null and R in its payload, its id kept), and refused with `RunStopped` when it is Progress. `run.result` is
 /// written only by [`commit`]. Returns the event's seq.
 pub(super) fn insert_event(tx: &Connection, event: &NewEvent) -> Result<i64, PersistError> {
-    if event.kind == crate::protocol::RunResult::EVENT_KIND {
+    if event.kind == ProducedEventKind::RunResult {
         return Err(PersistError::IntegrityViolation(format!(
             "event {}: run.result is written only at the end of its transaction",
             event.event_id
         )));
     }
-    insert(tx, event)
+    insert(tx, InsertRow::produced(event))
 }
 
 /// [`insert_event`] for every kind, `run.result` included.
-fn insert(tx: &Connection, event: &NewEvent) -> Result<i64, PersistError> {
-    if event.intent == Intent::Record && !super::hold::RECORD_KINDS.contains(&event.kind.as_str()) {
+fn insert(tx: &Connection, event: InsertRow<'_>) -> Result<i64, PersistError> {
+    let is_record_kind = event
+        .produced
+        .is_some_and(|k| super::hold::RECORD_KINDS.contains(&k));
+    if event.intent == Intent::Record && !is_record_kind {
         return Err(PersistError::IntegrityViolation(format!(
             "event {}: {} is not a kind written as a record",
             event.event_id, event.kind
         )));
     }
-    let mut run_id = event.run_id.as_deref();
-    let mut payload = std::borrow::Cow::Borrowed(&event.payload);
+    let is_run_result = event.produced == Some(ProducedEventKind::RunResult);
+    let mut run_id = event.run_id;
+    let mut payload = std::borrow::Cow::Borrowed(event.payload);
     if let Some(run) = run_id
-        && event.kind != crate::protocol::RunResult::EVENT_KIND
+        && !is_run_result
         && let Some(state) = super::hold::stopped(tx, run)?
         && !super::hold::commanded(tx, run)?
     {
@@ -1660,35 +1755,40 @@ fn insert(tx: &Connection, event: &NewEvent) -> Result<i64, PersistError> {
                 });
             }
             Intent::Record => {
-                payload = std::borrow::Cow::Owned(project_scoped(event, run)?);
+                payload =
+                    std::borrow::Cow::Owned(project_scoped(event.event_id, event.payload, run)?);
                 run_id = None;
             }
         }
     }
+    let kind_wire = event.kind;
     tx.execute(
         "INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             event.project_id,
             event.event_id,
             run_id,
-            event.kind,
+            kind_wire,
             payload.to_string(),
             crate::time::now_rfc3339()
         ],
     )
     .map_err(sqlite_error)?;
     let seq = tx.last_insert_rowid();
-    super::ui::inserted(tx, seq, run_id, &event.kind, &payload)?;
+    super::ui::inserted(tx, seq, run_id, kind_wire, &payload)?;
     Ok(seq)
 }
 
 /// The payload of Record `event` of stopped run `run`, written project-scoped: the run named in it (`run_id`).
-fn project_scoped(event: &NewEvent, run: &str) -> Result<serde_json::Value, PersistError> {
-    let mut payload = event.payload.clone();
+fn project_scoped(
+    event_id: &str,
+    raw_payload: &serde_json::Value,
+    run: &str,
+) -> Result<serde_json::Value, PersistError> {
+    let mut payload = raw_payload.clone();
     let object = payload.as_object_mut().ok_or_else(|| {
         PersistError::IntegrityViolation(format!(
-            "record {} of run {run}: its payload is not an object",
-            event.event_id
+            "record {event_id} of run {run}: its payload is not an object",
         ))
     })?;
     match object.get("run_id") {
@@ -1698,8 +1798,7 @@ fn project_scoped(event: &NewEvent, run: &str) -> Result<serde_json::Value, Pers
         Some(named) if named.as_str() == Some(run) => {}
         Some(named) => {
             return Err(PersistError::IntegrityViolation(format!(
-                "record {} of run {run} names run {named} in its payload",
-                event.event_id
+                "record {event_id} of run {run} names run {named} in its payload",
             )));
         }
     }

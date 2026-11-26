@@ -529,7 +529,7 @@ async fn answer_question(
                 project_id: "p1".to_owned(),
                 event_id: format!("e-{id}"),
                 run_id: Some("R".to_owned()),
-                kind: "question.answer_accepted".to_owned(),
+                kind: crate::kinds::ProducedEventKind::QuestionAnswerAccepted,
                 payload: serde_json::json!({"command_id": id, "question_id": question}),
             },
             outbox: None,

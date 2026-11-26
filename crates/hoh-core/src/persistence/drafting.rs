@@ -9,13 +9,19 @@ use serde_json::{Value, json};
 
 mod revisions;
 
-fn event(project: &str, run: &str, id: String, kind: &str, payload: Value) -> NewEvent {
+fn event(
+    project: &str,
+    run: &str,
+    id: String,
+    kind: crate::kinds::ProducedEventKind,
+    payload: Value,
+) -> NewEvent {
     NewEvent {
         intent: Intent::Progress,
         project_id: project.into(),
         run_id: Some(run.into()),
         event_id: id,
-        kind: kind.into(),
+        kind,
         payload,
     }
 }
@@ -35,7 +41,7 @@ pub(super) fn request(
                 project,
                 run,
                 child_id(run, "draft/request"),
-                "spec.draft_requested",
+                crate::kinds::ProducedEventKind::SpecDraftRequested,
                 json!({"run_id":run,"command_id":command,"cause":"no_spec","base_spec_id":null,"generation":1}),
             )],
             ..Commit::default()
@@ -101,7 +107,7 @@ pub(super) fn step(
         &project,
         run,
         child_id(run, &format!("draft/{}", to.as_str())),
-        "run.transitioned",
+        crate::kinds::ProducedEventKind::RunTransitioned,
         json!({"from":state,"to":to,"cause":"spec_draft"}),
     )];
     if to == RunState::Specifying {
@@ -112,7 +118,7 @@ pub(super) fn step(
             &project,
             run,
             child_id(run, "draft/created"),
-            "spec.drafting",
+            crate::kinds::ProducedEventKind::SpecDrafting,
             json!({"run_id":run,"task_id":task,"generation":1,"base_spec_id":null}),
         ));
     }
@@ -238,7 +244,7 @@ pub(super) fn dispatch(
                 &project,
                 run,
                 child_id(&leased.attempt_id, "draft/dispatch"),
-                "spec.draft_dispatched",
+                crate::kinds::ProducedEventKind::SpecDraftDispatched,
                 json!({"task_id":task,"attempt_id":leased.attempt_id,"lease":lease}),
             )],
             outbox: vec![NewOutbox {
@@ -377,7 +383,7 @@ pub(super) fn completed(
     }
     let command = child_id(attempt, "draft/completed");
     let (base, mut events) = super::spec::draft_proposal(tx, &project, &run, &command, files, ctx)?;
-    events.push(event(&project,&run,command.clone(),"spec.draft_completed",json!({"task_id":task,"attempt_id":attempt,"spec_sha256":index.sha256(),"git_commit":git_commit,"base_spec_id":base})));
+    events.push(event(&project,&run,command.clone(),crate::kinds::ProducedEventKind::SpecDraftCompleted,json!({"task_id":task,"attempt_id":attempt,"spec_sha256":index.sha256(),"git_commit":git_commit,"base_spec_id":base})));
     super::draft_approval::move_task(tx, &task, TaskState::Implemented, ctx)?;
     writer::write(
         tx,
@@ -447,9 +453,9 @@ pub(super) fn blocked(
                     &run,
                     child_id(attempt, "plan/write-violation"),
                     if paths.is_empty() {
-                        "plan.write_observation_failed"
+                        crate::kinds::ProducedEventKind::PlanWriteObservationFailed
                     } else {
-                        "plan.write_violation"
+                        crate::kinds::ProducedEventKind::PlanWriteViolation
                     },
                     json!({"task_id":task,"attempt_id":attempt,"paths":paths,"detail":detail}),
                 )],

@@ -2449,7 +2449,7 @@ print(json.dumps({{"steps": steps, "grant": list(grant), "disposed": disposed,
                 project_id: host.project_id.clone(),
                 event_id: "old-host-write".to_owned(),
                 run_id: Some("R".to_owned()),
-                kind: "test.write".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::RunnerDiagnostic,
                 payload: json!({}),
             }],
             ..Commit::default()

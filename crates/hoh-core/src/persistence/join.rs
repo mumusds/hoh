@@ -203,13 +203,18 @@ struct Joining<'a> {
 }
 
 impl Joining<'_> {
-    fn event(&self, event_id: String, kind: &str, payload: Value) -> NewEvent {
+    fn event(
+        &self,
+        event_id: String,
+        kind: crate::kinds::ProducedEventKind,
+        payload: Value,
+    ) -> NewEvent {
         NewEvent {
             intent: Intent::Progress,
             project_id: self.project_id.to_owned(),
             event_id,
             run_id: Some(self.run_id.to_owned()),
-            kind: kind.to_owned(),
+            kind,
             payload,
         }
     }
@@ -220,7 +225,7 @@ impl Joining<'_> {
         payload["outcome"] = json!(outcome);
         self.event(
             child_id(self.join_id, "joined"),
-            "verification.joined",
+            crate::kinds::ProducedEventKind::VerificationJoined,
             payload,
         )
     }
@@ -234,7 +239,7 @@ impl Joining<'_> {
                 events: vec![
                     self.event(
                         child_id(self.join_id, "not_verifying"),
-                        "integrity_violation",
+                        crate::kinds::ProducedEventKind::IntegrityViolation,
                         json!({"candidate_id": self.candidate, "join_id": self.join_id,
                             "reason": "join_candidate_not_verifying"}),
                     ),
@@ -327,7 +332,7 @@ fn accept(
             events: vec![
                 at.event(
                     child_id(at.join_id, "gate_disagrees"),
-                    "integrity_violation",
+                    crate::kinds::ProducedEventKind::IntegrityViolation,
                     json!({"candidate_id": at.candidate, "join_id": at.join_id, "tasks": names,
                         "reason": "join_gate_disagrees"}),
                 ),
@@ -380,7 +385,7 @@ fn accept(
             at.joined("accepted"),
             at.event(
                 child_id(at.candidate, "accepted"),
-                "candidate.accepted",
+                crate::kinds::ProducedEventKind::CandidateAccepted,
                 json!({"candidate_id": at.candidate, "join_id": at.join_id}),
             ),
         ],
@@ -394,7 +399,7 @@ fn accept(
         });
         commit.events.push(at.event(
             child_id(at.join_id, &format!("accepted/{}", p.task)),
-            "task.accepted",
+            crate::kinds::ProducedEventKind::TaskAccepted,
             json!({"task_id": p.task, "candidate_id": at.candidate, "join_id": at.join_id, "by": "runtime"}),
         ));
     }
@@ -432,14 +437,14 @@ fn reject(
         at.joined("rejected"),
         at.event(
             child_id(at.candidate, "rejected"),
-            "candidate.rejected",
+            crate::kinds::ProducedEventKind::CandidateRejected,
             json!({"candidate_id": at.candidate, "join_id": at.join_id}),
         ),
     ];
     if !items.is_empty() {
         events.push(at.event(
             child_id(at.join_id, "failures"),
-            "verification.failures",
+            crate::kinds::ProducedEventKind::VerificationFailures,
             json!({"round_id": at.join_id, "candidate_id": at.candidate, "items": items.iter().map(|i| json!({
                 "task_id": i.task_id, "item": i.item, "fingerprint": i.fingerprint(),
             })).collect::<Vec<_>>()}),

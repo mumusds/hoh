@@ -296,14 +296,15 @@ pub(super) fn complete_verifier(
         task_id,
         revision,
     };
-    let event = |name: &str, kind: &str, payload: serde_json::Value| NewEvent {
-        intent: Intent::Progress,
-        project_id: task.project_id.clone(),
-        event_id: child_id(&job.attempt_id, name),
-        run_id: Some(task.run_id.clone()),
-        kind: kind.to_owned(),
-        payload,
-    };
+    let event =
+        |name: &str, kind: crate::kinds::ProducedEventKind, payload: serde_json::Value| NewEvent {
+            intent: Intent::Progress,
+            project_id: task.project_id.clone(),
+            event_id: child_id(&job.attempt_id, name),
+            run_id: Some(task.run_id.clone()),
+            kind,
+            payload,
+        };
     let (done, status) = match &job.outcome {
         VerifierOutcome::Settle { report } => {
             // Its report, judged and kept (docs/adr/ADR-029.md decision 7), and named for the round's classification
@@ -329,7 +330,7 @@ pub(super) fn complete_verifier(
             };
             let mut events = vec![event(
                 "verification_report",
-                "verification.report",
+                crate::kinds::ProducedEventKind::VerificationReport,
                 json!({"attempt_id": job.attempt_id, "task_id": task.task_id, "round_id": round_id,
                     "role": report.role, "status": report.status, "findings": report.findings,
                     "report": {"path": report.report.path, "sha256": report.report.sha256},
@@ -341,7 +342,7 @@ pub(super) fn complete_verifier(
             if !dropped.is_empty() {
                 events.push(event(
                     "confirmations_dropped",
-                    "verification.confirmations_dropped",
+                    crate::kinds::ProducedEventKind::VerificationConfirmationsDropped,
                     json!({"attempt_id": job.attempt_id, "round_id": round_id, "dropped": dropped}),
                 ));
             }
@@ -390,7 +391,7 @@ pub(super) fn complete_verifier(
                 &Commit {
                     events: vec![event(
                         "output_invalid",
-                        "verification.output_invalid",
+                        crate::kinds::ProducedEventKind::VerificationOutputInvalid,
                         json!({"attempt_id": job.attempt_id, "task_id": task.task_id, "round_id": round_id,
                             "reasons": reasons}),
                     )],
@@ -431,7 +432,7 @@ pub(super) fn complete_verifier(
                     project_id: task.project_id.clone(),
                     event_id: child_id(&job.attempt_id, "reverify"),
                     run_id: Some(task.run_id.clone()),
-                    kind: "task.reverify".to_owned(),
+                    kind: crate::kinds::ProducedEventKind::TaskReverify,
                     payload: json!({"task_id": task.task_id, "attempt_id": job.attempt_id, "round_id": round_id,
                         "round_root": root, "status": status, "reason": reason}),
                 });
@@ -448,7 +449,7 @@ pub(super) fn complete_verifier(
                 project_id: task.project_id.clone(),
                 event_id: child_id(&job.attempt_id, "verification_result"),
                 run_id: Some(task.run_id.clone()),
-                kind: "verification.result".to_owned(),
+                kind: crate::kinds::ProducedEventKind::VerificationResult,
                 payload: json!({"attempt_id": job.attempt_id, "task_id": task.task_id, "round_id": round_id,
                     "result_status": status}),
             }],
@@ -503,7 +504,7 @@ fn register_self_tests(
                 project_id: task.project_id.clone(),
                 event_id: child_id(attempt_id, super::context::SELF_TESTS_EVENT),
                 run_id: Some(task.run_id.clone()),
-                kind: "attempt.artifacts".to_owned(),
+                kind: crate::kinds::ProducedEventKind::AttemptArtifacts,
                 payload: json!({"attempt_id": attempt_id, "run_id": task.run_id, "role": role,
                     "session_id": session, "items": kept.items.iter().map(super::runner::ArtifactRow::json)
                         .collect::<Vec<_>>(), "failed": kept.failed}),
@@ -567,7 +568,7 @@ fn freeze_and_accept(
                     project_id: task.project_id.clone(),
                     event_id: child_id(&job.attempt_id, "rework"),
                     run_id: Some(task.run_id.clone()),
-                    kind: "task.rework".to_owned(),
+                    kind: crate::kinds::ProducedEventKind::TaskRework,
                     payload: json!({"task_id": task.task_id, "attempt_id": job.attempt_id,
                         "reason": "failures_after_prompt"}),
                 }],
@@ -757,7 +758,7 @@ fn correct_attempt(
             project_id: task.project_id.clone(),
             event_id: child_id(attempt_id, "protocol_correction"),
             run_id: Some(task.run_id.clone()),
-            kind: "task.protocol_correction".to_owned(),
+            kind: crate::kinds::ProducedEventKind::TaskProtocolCorrection,
             payload: json!({
                 "task_id": task.task_id, "attempt_id": attempt_id, "root": root, "reasons": reasons,
             }),

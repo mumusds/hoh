@@ -9,6 +9,7 @@ use hoh_agents::launch;
 use hoh_agents::login::{self, Login};
 use hoh_agents::probe::{self, ProbeEnv, ProbeError};
 use hoh_core::decision::Observation;
+use hoh_core::kinds::ProducedEventKind;
 use hoh_core::persistence::{Evidence, StaffChange, StaffWrite, Store};
 use hoh_core::staffing::{
     AgentIdentity, BindingState, Cause, Compat, Fact, FileStamp, Judgment, Kind, Snapshot, Staffed,
@@ -35,11 +36,11 @@ const HOST_CHECK_EVERY: Duration = Duration::from_secs(60);
 const READ_ONLY_WORKSPACE: &str = "read_only_workspace";
 
 /// The diagnostic of a compat manifest that cannot be read or is not schema-valid (docs/adr/ADR-030.md decision 10).
-pub const MANIFEST_UNREADABLE: &str = "compat.manifest_unreadable";
+pub const MANIFEST_UNREADABLE: ProducedEventKind = ProducedEventKind::CompatManifestUnreadable;
 
 /// The diagnostic of a turn's BLOCKED_AUTH that is not the agent's fact: another identity's, or older than the agent's
 /// latest recovery (docs/adr/ADR-030.md decision 2, M2T15D-07).
-pub const TURN_AUTH_IGNORED: &str = "registry.turn_auth_ignored";
+pub const TURN_AUTH_IGNORED: ProducedEventKind = ProducedEventKind::RegistryTurnAuthIgnored;
 
 /// An agent found and probed: what starting its turns needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +164,7 @@ pub struct Ran {
 /// itself writes nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
-    pub kind: &'static str,
+    pub kind: ProducedEventKind,
     pub detail: String,
 }
 

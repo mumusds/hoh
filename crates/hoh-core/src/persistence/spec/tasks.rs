@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 const OPENED: &str = "spec.task_replacements_opened";
-const CONSUMED: &str = "spec.task_replacements_consumed";
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Cancelled {
@@ -27,13 +26,13 @@ fn event(
     template: &NewEvent,
     id: String,
     run: &str,
-    kind: &str,
+    kind: crate::kinds::ProducedEventKind,
     payload: serde_json::Value,
 ) -> NewEvent {
     NewEvent {
         event_id: id,
         run_id: Some(run.to_owned()),
-        kind: kind.to_owned(),
+        kind,
         payload,
         ..template.clone()
     }
@@ -124,7 +123,7 @@ pub(super) fn migrate(
             },
         });
         commit.events.push(event(template,child_id(&template.event_id,&format!("task/{task}")),run,
-            if deleted.is_empty() {"task.migrated"} else {"task.cancelled"},
+            if deleted.is_empty() {crate::kinds::ProducedEventKind::TaskMigrated} else {crate::kinds::ProducedEventKind::TaskCancelled},
             json!({"task_id":task,"from_spec_id":old,"to_spec_id":spec_id,"spec_revision":spec_revision,
                 "reason":"spec_changed","question_id":question.map(|q| &q.question_id),"deleted_requirement_ids":deleted})));
     }
@@ -134,7 +133,7 @@ pub(super) fn migrate(
             template,
             child_id(&template.event_id, &format!("task-replacements/{run}")),
             run,
-            OPENED,
+            crate::kinds::ProducedEventKind::SpecTaskReplacementsOpened,
             json!({"spec_revision":spec_revision,"spec_id":spec_id,"cancelled":cancelled}),
         ));
     }
@@ -199,13 +198,13 @@ pub(in crate::persistence) fn replace_after_import(
             template,
             child_id(&opening, &format!("replaced/{}", from.from)),
             run,
-            "task.replaced",
+            crate::kinds::ProducedEventKind::TaskReplaced,
             json!({"from":from.from,"to":to,"opening_id":opening,"spec_revision":revision}),
         ));
     }
     // Consume even unpaired cancellations. An empty creation list cannot reserve them for a later import.
     for (opening, consumed) in pending {
-        events.push(event(template,consumed,run,CONSUMED,
+        events.push(event(template,consumed,run,crate::kinds::ProducedEventKind::SpecTaskReplacementsConsumed,
             json!({"opening_id":opening,"plan_event_id":template.event_id,"spec_revision":revision})));
     }
     Ok(events)

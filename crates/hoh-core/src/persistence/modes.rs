@@ -117,11 +117,10 @@ fn change(
                     },
                 ),
                 kind: if waiting {
-                    "run.mode_change_pending"
+                    crate::kinds::ProducedEventKind::RunModeChangePending
                 } else {
-                    "run.mode_changed"
-                }
-                .to_owned(),
+                    crate::kinds::ProducedEventKind::RunModeChanged
+                },
                 payload: json!({"from":run.mode,"to":to,"command_id":command}),
             }],
             ..Commit::default()

@@ -104,7 +104,8 @@ async fn event(store: &Store, run: &str, id: &str, kind: &str, payload: Value) -
                 project_id: "p1".to_owned(),
                 event_id: id.to_owned(),
                 run_id: Some(run.to_owned()),
-                kind: kind.to_owned(),
+                kind: crate::kinds::ProducedEventKind::parse(kind)
+                    .unwrap_or_else(|| panic!("unknown event kind {kind}")),
                 payload,
             }],
             ..Commit::default()
@@ -2310,7 +2311,7 @@ async fn a_turns_assignment_carries_its_wake_its_nonce_and_a_bounded_summary() -
                     project_id: "p1".to_owned(),
                     event_id: format!("nd/{i}"),
                     run_id: Some("R".to_owned()),
-                    kind: "need_decision".to_owned(),
+                    kind: crate::kinds::ProducedEventKind::NeedDecision,
                     payload: json!({"task_id": "D", "fingerprint": "fp", "n": i, "detail": "x".repeat(10_000)}),
                 })
                 .collect(),
@@ -2961,7 +2962,7 @@ async fn a_turns_summary_bounds_its_tasks_and_other_wakes_and_keeps_every_snapsh
                     project_id: "p1".to_owned(),
                     event_id: format!("nd/{i}"),
                     run_id: Some("R".to_owned()),
-                    kind: "need_decision".to_owned(),
+                    kind: crate::kinds::ProducedEventKind::NeedDecision,
                     payload: json!({"task_id": format!("T{i}"), "fingerprint": "many"}),
                 })
                 .chain((0..55).map(|i| NewEvent {
@@ -2969,7 +2970,7 @@ async fn a_turns_summary_bounds_its_tasks_and_other_wakes_and_keeps_every_snapsh
                     project_id: "p1".to_owned(),
                     event_id: format!("other/{i}"),
                     run_id: Some("R".to_owned()),
-                    kind: "need_decision".to_owned(),
+                    kind: crate::kinds::ProducedEventKind::NeedDecision,
                     payload: json!({"task_id": "D", "fingerprint": format!("other-{i}")}),
                 }))
                 .collect(),
@@ -3897,7 +3898,7 @@ async fn a_disposal_job_is_budgeted_by_the_snapshots_its_decisions_compare() -> 
                         project_id: "p1".to_owned(),
                         event_id: format!("nd/{c}/{i}"),
                         run_id: Some("R".to_owned()),
-                        kind: "need_decision".to_owned(),
+                        kind: crate::kinds::ProducedEventKind::NeedDecision,
                         payload: json!({"task_id": format!("T{}", c * 1000 + i), "fingerprint": "many"}),
                     })
                     .collect(),
@@ -5485,7 +5486,7 @@ async fn an_end_takes_in_what_its_supervisor_had_not_and_sets_the_cursor_to_its_
                         project_id: "p1".to_owned(),
                         event_id: "R/own".to_owned(),
                         run_id: Some("R".to_owned()),
-                        kind: "need_decision".to_owned(),
+                        kind: crate::kinds::ProducedEventKind::NeedDecision,
                         payload: json!({"task_id": "D", "fingerprint": "own"}),
                     }],
                     ..Commit::default()
@@ -5778,7 +5779,8 @@ fn r_command(
             project_id: "p1".to_owned(),
             event_id: format!("e-{id}"),
             run_id: Some("R".to_owned()),
-            kind: event.to_owned(),
+            kind: crate::kinds::ProducedEventKind::parse(event)
+                .unwrap_or_else(|| panic!("unknown event kind {event}")),
             payload: json!({"command_id": id}),
         },
         outbox: None,

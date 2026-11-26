@@ -2280,7 +2280,7 @@ async fn codex_runner_mode_ends_a_refused_handshake_for_exec_next_and_starts_no_
     );
     assert!(
         facts.recorded.iter().any(
-            |r| matches!(r, codex::Recorded::Event { kind, .. } if kind == "adapter.degraded")
+            |r| matches!(r, codex::Recorded::Event { kind, .. } if *kind == hoh_core::kinds::ProducedEventKind::AdapterDegraded)
         )
     );
     let ran = argvs(&fake)?;
@@ -2550,7 +2550,7 @@ async fn unanswered_steer_at_end(end: &str) -> R {
         assert!(facts.state != AttemptState::Settled, "{facts:?}");
         let observed_item=facts.recorded.iter().any(|r|matches!(r,
             hoh_agents::adapter::Recorded::Event {kind,payload,..}
-                if kind=="adapter.item" && payload["itemId"]=="01a1a3ff-7ed0-7413-aa9c-227e731c4a91"));
+                if *kind==hoh_core::kinds::ProducedEventKind::AdapterItem && payload["itemId"]=="01a1a3ff-7ed0-7413-aa9c-227e731c4a91"));
         assert_eq!(
             observed_item, seen_item,
             "{end}: the adapter must actually see the matching item"

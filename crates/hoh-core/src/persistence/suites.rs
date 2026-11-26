@@ -150,13 +150,18 @@ pub(super) fn run(
     })
 }
 
-fn event(project_id: &str, event_id: String, kind: &str, payload: Value) -> NewEvent {
+fn event(
+    project_id: &str,
+    event_id: String,
+    kind: crate::kinds::ProducedEventKind,
+    payload: Value,
+) -> NewEvent {
     NewEvent {
         intent: Intent::Progress,
         project_id: project_id.to_owned(),
         event_id,
         run_id: None,
-        kind: kind.to_owned(),
+        kind,
         payload,
     }
 }
@@ -215,7 +220,7 @@ pub(super) fn begin(
             events.push(event(
                 project_id,
                 id,
-                SUITE_DEFERRED,
+                crate::kinds::ProducedEventKind::CompatSuiteDeferred,
                 json!({
                     "agent": subject.agent,
                     "cli_version": subject.cli_version,
@@ -237,7 +242,7 @@ pub(super) fn begin(
             events.push(event(
                 project_id,
                 suite_id.clone(),
-                SUITE_OPENED,
+                crate::kinds::ProducedEventKind::CompatSuiteOpened,
                 json!({
                     "suite_id": suite_id,
                     "agent": subject.agent,
@@ -252,7 +257,7 @@ pub(super) fn begin(
         events.push(event(
             project_id,
             leases::suite_started_id(&suite_id),
-            SUITE_STARTED,
+            crate::kinds::ProducedEventKind::CompatSuiteStarted,
             json!({"suite_id": suite_id}),
         ));
     }
@@ -322,11 +327,16 @@ pub(super) fn publish(
         ended["error"] = Value::from(why);
     }
     let events = vec![
-        event(&p.project_id, open.ended_id.clone(), SUITE_ENDED, ended),
+        event(
+            &p.project_id,
+            open.ended_id.clone(),
+            crate::kinds::ProducedEventKind::CompatSuiteEnded,
+            ended,
+        ),
         event(
             &p.project_id,
             child_id(&p.suite_id, "completed"),
-            SUITE_COMPLETED,
+            crate::kinds::ProducedEventKind::CompatSuiteCompleted,
             json!({
                 "suite_id": p.suite_id,
                 "agent": p.agent,
@@ -379,7 +389,12 @@ pub(super) fn end(
     writer::write(
         &tx,
         &Commit {
-            events: vec![event(project_id, open.ended_id, SUITE_ENDED, payload)],
+            events: vec![event(
+                project_id,
+                open.ended_id,
+                crate::kinds::ProducedEventKind::CompatSuiteEnded,
+                payload,
+            )],
             ..Commit::default()
         },
         ctx,

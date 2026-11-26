@@ -155,7 +155,7 @@ async fn inputs_ride_outbox_and_wait_for_the_first_input_without_spending_delive
                 project_id: "p1".to_owned(),
                 run_id: Some("R".to_owned()),
                 event_id: "start".to_owned(),
-                kind: "session.start".to_owned(),
+                kind: crate::kinds::ProducedEventKind::SessionStart,
                 payload: json!({}),
             }],
             outbox: vec![NewOutbox {
@@ -372,7 +372,7 @@ async fn test_017_02_unstaffed_binding_without_handoff_does_not_hold_hcp() -> R 
                 project_id: "p1".into(),
                 run_id: Some("R".into()),
                 event_id: "dispatch".into(),
-                kind: "dispatch.queued".into(),
+                kind: crate::kinds::ProducedEventKind::AttemptCreated,
                 payload: json!({}),
             }],
             outbox: vec![NewOutbox::hcp(0, &message)?],
@@ -886,7 +886,7 @@ async fn test_017_02_historical_deferred_request_is_never_backfilled() -> R {
                 project_id: "p1".into(),
                 run_id: Some("R".into()),
                 event_id: crate::ids::child_id(&key, "deferred"),
-                kind: "request.deferred".into(),
+                kind: crate::kinds::ProducedEventKind::RequestDeferred,
                 payload: json!({"message_id":"old"}),
             }],
             ..Default::default()
@@ -1066,7 +1066,7 @@ async fn test_017_05_both_claim_paths_exclude_verification_even_with_an_input_no
         .tempdir()?;
     let (store, path) = open(&dir)?;
     routed_world(&path)?;
-    store.commit(Commit{events:vec![NewEvent{intent:Intent::Progress,project_id:"p1".into(),run_id:Some("R".into()),event_id:"handoff".into(),kind:"verification.handoff".into(),payload:json!({})}],outbox:vec![NewOutbox{message_id:"verify".into(),event:0,run_id:Some("R".into()),recipient_role:"developer".into(),role_epoch:1,payload:json!({"notice":"input","kind":"ASK","payload":{"handoff_kind":"verification"}})}],..Default::default()}).await?;
+    store.commit(Commit{events:vec![NewEvent{intent:Intent::Progress,project_id:"p1".into(),run_id:Some("R".into()),event_id:"handoff".into(),kind:crate::kinds::ProducedEventKind::VerificationHandoffReissued,payload:json!({})}],outbox:vec![NewOutbox{message_id:"verify".into(),event:0,run_id:Some("R".into()),recipient_role:"developer".into(),role_epoch:1,payload:json!({"notice":"input","kind":"ASK","payload":{"handoff_kind":"verification"}})}],..Default::default()}).await?;
     let now = std::time::SystemTime::now();
     let (inputs, messages) = tokio::join!(
         store.claim_inputs(now, vec!["developer".into()], 1),

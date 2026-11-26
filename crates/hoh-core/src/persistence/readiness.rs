@@ -18,8 +18,6 @@ use std::collections::BTreeSet;
 
 /// The project event an approval writes for its new revision's open questions (docs/adr/ADR-035.md decision 1).
 pub(super) const OPEN_QUESTIONS: &str = "spec.open_questions";
-/// The event of a run moved from SPECIFYING to READY by its readiness (REQ-031 behaviour 7).
-pub(super) const PASSED: &str = "readiness.passed";
 
 /// An open question of a specification revision as the run's projection lists it (REQ-031 behaviour 6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +52,7 @@ pub(super) fn open_questions_event(
         .collect();
     Some(NewEvent {
         event_id: child_id(spec_id, "open_questions"),
-        kind: OPEN_QUESTIONS.to_owned(),
+        kind: crate::kinds::ProducedEventKind::SpecOpenQuestions,
         payload: json!({"spec_id": spec_id, "spec_revision": revision, "questions": listed}),
         ..template.clone()
     })
@@ -502,14 +500,15 @@ fn judged(
         .collect::<Result<_, _>>()
         .map_err(sqlite_error)?;
     drop(statement);
-    let event = |event_id: String, kind: &str, payload: Value| NewEvent {
-        intent: Intent::Progress,
-        project_id: project_id.clone(),
-        event_id,
-        run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
-        payload,
-    };
+    let event =
+        |event_id: String, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
+            intent: Intent::Progress,
+            project_id: project_id.clone(),
+            event_id,
+            run_id: Some(run_id.to_owned()),
+            kind,
+            payload,
+        };
     let mut commit = Commit::default();
     let mut reasons_set = Vec::new();
     for (task_id, task_state, task_revision) in tasks
@@ -530,7 +529,7 @@ fn judged(
                 let paths = super::plan::task_paths(tx, &task_id)?;
                 commit.events.push(event(
                     child_id(&task_id, &format!("readiness/blocked/{task_revision}")),
-                    "task.blocked",
+                    crate::kinds::ProducedEventKind::TaskBlocked,
                     json!({"task_id": task_id, "reason": reason, "spec_revision": revision.revision,
                            "details": {"reasons": reasons.iter().map(readiness::Reason::json).collect::<Vec<_>>(),
                                        "paths": paths}}),
@@ -558,7 +557,7 @@ fn judged(
                 });
                 commit.events.push(event(
                     child_id(&task_id, &format!("readiness/unblocked/{task_revision}")),
-                    super::staffing::TASK_UNBLOCKED,
+                    crate::kinds::ProducedEventKind::TaskUnblocked,
                     json!({"task_id": task_id, "reason": reason, "to": to.as_str(),
                            "spec_revision": revision.revision}),
                 ));
@@ -577,7 +576,7 @@ fn judged(
                 run_id,
                 &format!("readiness/passed/{}/{run_revision}", revision.revision),
             ),
-            PASSED,
+            crate::kinds::ProducedEventKind::ReadinessPassed,
             json!({"run_id": run_id, "spec_id": spec_id, "spec_revision": revision.revision}),
         ));
     }

@@ -46,13 +46,19 @@ pub(super) struct Failed {
     pub events: Vec<NewEvent>,
 }
 
-fn event(project_id: &str, run_id: &str, id: String, kind: &str, payload: Value) -> NewEvent {
+fn event(
+    project_id: &str,
+    run_id: &str,
+    id: String,
+    kind: crate::kinds::ProducedEventKind,
+    payload: Value,
+) -> NewEvent {
     NewEvent {
         intent: Intent::Progress,
         project_id: project_id.to_owned(),
         event_id: id,
         run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
+        kind,
         payload,
     }
 }
@@ -91,7 +97,7 @@ pub(super) fn fail_task(
             task.project_id,
             task.run_id,
             child_id(attempt_id, "turn_failed"),
-            "supervisor.turn_failed",
+            crate::kinds::ProducedEventKind::SupervisorTurnFailed,
             json!({"task_id": task.task_id, "attempt_id": attempt_id, "failure": failure.class.to_json()}),
         )];
         events.extend(binding);
@@ -149,7 +155,7 @@ pub(super) fn fail_task(
                 task.project_id,
                 task.run_id,
                 child_id(attempt_id, "retry"),
-                "task.retry_scheduled",
+                crate::kinds::ProducedEventKind::TaskRetryScheduled,
                 json!({
                     "task_id": task.task_id,
                     "attempt_id": attempt_id,
@@ -228,7 +234,7 @@ pub(super) fn fail_task(
             task.project_id,
             task.run_id,
             child_id(attempt_id, "blocked"),
-            "task.blocked",
+            crate::kinds::ProducedEventKind::TaskBlocked,
             json!({
                 "task_id": task.task_id,
                 "attempt_id": attempt_id,
@@ -597,7 +603,7 @@ pub(super) fn pace(
                 &project_id,
                 run_id,
                 child_id(run_id, &format!("incomplete/{revision}")),
-                "run.incomplete",
+                crate::kinds::ProducedEventKind::RunIncomplete,
                 json!({"stop": stop.as_str(), "from": state.as_str(), "remaining": remaining(&tasks)}),
             ));
             paced.incomplete = Some(stop.as_str());
@@ -647,7 +653,7 @@ pub(super) fn pace(
                 &project_id,
                 run_id,
                 child_id(&task.task_id, &format!("unblocked/{}", task.revision)),
-                super::staffing::TASK_UNBLOCKED,
+                crate::kinds::ProducedEventKind::TaskUnblocked,
                 json!({"task_id": task.task_id, "reason": reason.as_str(), "role": task.role, "role_epoch": epoch}),
             ));
             paced.recovered.push(task.task_id.clone());
@@ -703,7 +709,7 @@ pub(super) fn pace(
                 &project_id,
                 run_id,
                 child_id(&task.task_id, &format!("blocked/{}", task.revision)),
-                "task.blocked",
+                crate::kinds::ProducedEventKind::TaskBlocked,
                 payload,
             ));
             if vacant {
@@ -771,7 +777,7 @@ pub(super) fn pace(
                     &project_id,
                     run_id,
                     child_id(run_id, &format!("blocked/{revision}")),
-                    "run.blocked",
+                    crate::kinds::ProducedEventKind::RunBlocked,
                     json!({"reasons": reasons.iter().map(|r| r.as_str()).collect::<Vec<_>>(), "detail": detail}),
                 ));
                 paced.blocked = reasons;
@@ -794,7 +800,7 @@ pub(super) fn pace(
                 &project_id,
                 run_id,
                 child_id(run_id, &format!("resumed/{revision}")),
-                "run.resumed",
+                crate::kinds::ProducedEventKind::RunResumed,
                 json!({"from": state.as_str(), "to": to.as_str(), "due": tasks.iter().filter(|t| due(t)).map(|t| t.task_id.as_str()).collect::<Vec<_>>()}),
             ));
             if blocked {
@@ -817,7 +823,7 @@ pub(super) fn pace(
                 &project_id,
                 run_id,
                 child_id(run_id, &format!("waiting/{revision}")),
-                "run.waiting",
+                crate::kinds::ProducedEventKind::RunWaiting,
                 json!({"next_retry_at": next, "waiting": tasks.iter().filter(|t| waiting(t)).map(|t| t.task_id.as_str()).collect::<Vec<_>>()}),
             ));
             paced.waiting_until = Some(next);
@@ -870,7 +876,7 @@ fn budget_risks(
                 project_id,
                 run_id,
                 id,
-                "budget.risk",
+                crate::kinds::ProducedEventKind::BudgetRisk,
                 json!({"kind": risk.kind.as_str(), "used": number(risk.used), "limit": limit, "unit": risk.unit(),
                        "threshold": budget::RISK_THRESHOLD}),
             ));
@@ -941,12 +947,16 @@ pub const REVERIFY_LIMIT: u32 = 2;
 
 impl Repair {
     /// The kind of the events that count it.
-    fn kind(&self) -> &'static str {
+    fn event_kind(&self) -> crate::kinds::ProducedEventKind {
         match self {
-            Repair::Local { .. } => "repair.local",
-            Repair::Protocol { .. } => "repair.protocol",
-            Repair::Reverify { .. } => "repair.reverify",
+            Repair::Local { .. } => crate::kinds::ProducedEventKind::RepairLocal,
+            Repair::Protocol { .. } => crate::kinds::ProducedEventKind::RepairProtocol,
+            Repair::Reverify { .. } => crate::kinds::ProducedEventKind::RepairReverify,
         }
+    }
+
+    fn kind(&self) -> &'static str {
+        self.event_kind().as_str()
     }
 
     /// The payload field naming what it repairs, and its value.
@@ -1106,7 +1116,7 @@ pub(super) fn repair_in(
             &project_id,
             &request.run_id,
             child_id(&request.run_id, &format!("{}/{key}/{n}", request.repair.kind())),
-            request.repair.kind(),
+            request.repair.event_kind(),
             json!({
                 "task_id": request.task_id, field: key, "count": n, "limit": request.limit, "detail": request.detail,
                 "action_id": action,

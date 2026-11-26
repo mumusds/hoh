@@ -298,6 +298,7 @@ impl State<'_> {
 
     async fn event(&self, name: &str, kind: &str, mut payload: Value) -> Result<(), PersistError> {
         payload["attempt_id"] = json!(self.attempt.attempt_id);
+        let (kind, payload) = crate::adapter::classify_adapter_event(kind, payload);
         match self.store {
             Some(store) => {
                 store
@@ -309,7 +310,7 @@ impl State<'_> {
                 if let Ok(mut recorded) = self.recorded.lock() {
                     recorded.push(Recorded::Event {
                         key: name.to_owned(),
-                        kind: kind.to_owned(),
+                        kind,
                         payload,
                     });
                 }

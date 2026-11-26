@@ -235,7 +235,7 @@ pub(super) fn open_in(
         project_id: o.project_id.to_owned(),
         event_id: child_id(&round_id, "opened"),
         run_id: Some(o.run_id.to_owned()),
-        kind: ROUND_OPENED.to_owned(),
+        kind: crate::kinds::ProducedEventKind::VerificationRoundOpened,
         payload: json!({
             "round_id": round_id,
             "candidate_id": o.candidate.id,
@@ -379,7 +379,7 @@ pub(super) fn refusal_cleared(
         project_id: project_id.to_owned(),
         event_id: child_id(task_id, &format!("refusal_cleared/{decision_id}")),
         run_id: Some(run_id.to_owned()),
-        kind: "repair.refusal_cleared".to_owned(),
+        kind: crate::kinds::ProducedEventKind::RepairRefusalCleared,
         payload: json!({"task_id": task_id, "decision_id": decision_id}),
     }
 }
@@ -525,7 +525,7 @@ pub(super) fn rebuild_handoff(
             project_id,
             event_id: child_id(&message.message_id, "issued"),
             run_id: Some(run_id.to_owned()),
-            kind: HANDOFF_REISSUED.to_owned(),
+            kind: crate::kinds::ProducedEventKind::VerificationHandoffReissued,
             payload: json!({
                 "round_id": round_id, "role": role, "from": bad, "to": message.message_id,
                 "role_epoch": role_epoch, "reason": "rebuilt", "command_id": command_id,
@@ -698,7 +698,7 @@ pub(super) fn with_deferred(commit: &mut super::writer::Commit, deferred: &[serd
     for event in commit
         .events
         .iter_mut()
-        .filter(|e| e.kind == "need_decision")
+        .filter(|e| e.kind == crate::kinds::ProducedEventKind::NeedDecision)
     {
         event.payload["deferred"] = json!(deferred);
     }
@@ -853,7 +853,7 @@ pub(super) fn admit(
         project_id: project_id.to_owned(),
         event_id: child_id(&again.message_id, "issued"),
         run_id: Some(run_id.to_owned()),
-        kind: HANDOFF_REISSUED.to_owned(),
+        kind: crate::kinds::ProducedEventKind::VerificationHandoffReissued,
         payload: json!({
             "round_id": round_id, "role": role, "from": handoff, "to": again.message_id, "role_epoch": role_epoch,
         }),
@@ -864,7 +864,7 @@ pub(super) fn admit(
             project_id: project_id.to_owned(),
             event_id: child_id(&handoff, "dead_letter"),
             run_id: Some(run_id.to_owned()),
-            kind: "outbox.dead_letter".to_owned(),
+            kind: crate::kinds::ProducedEventKind::OutboxDeadLetter,
             payload: json!({
                 "message_id": handoff, "recipient_role": role, "reason": "STALE_ROLE_EPOCH",
                 "role_epoch": message.role_epoch, "current_role_epoch": role_epoch,
@@ -948,12 +948,14 @@ pub(super) fn refuse(
     )
     .map_err(sqlite_error)?;
     let key = |what: &str| child_id(r.task_id, &format!("{}/{}/{what}", r.cause, r.revision));
-    let event = |event_id: String, kind: &str, payload: serde_json::Value| NewEvent {
+    let event = |event_id: String,
+                 kind: crate::kinds::ProducedEventKind,
+                 payload: serde_json::Value| NewEvent {
         intent: Intent::Progress,
         project_id: r.project_id.to_owned(),
         event_id,
         run_id: Some(r.run_id.to_owned()),
-        kind: kind.to_owned(),
+        kind,
         payload,
     };
     let mut events = Vec::new();
@@ -965,7 +967,7 @@ pub(super) fn refuse(
         .map_err(sqlite_error)?;
         events.push(event(
             child_id(message_id, &format!("{role}/invalid")),
-            "message.invalid",
+            crate::kinds::ProducedEventKind::MessageInvalid,
             json!({"message_id": message_id, "consumer": role, "violations": violations}),
         ));
     }
@@ -974,7 +976,11 @@ pub(super) fn refuse(
     for (key, value) in r.facts.as_object().into_iter().flatten() {
         integrity[key] = value.clone();
     }
-    events.push(event(key("integrity"), "integrity_violation", integrity));
+    events.push(event(
+        key("integrity"),
+        crate::kinds::ProducedEventKind::IntegrityViolation,
+        integrity,
+    ));
     // W11 (docs/adr/ADR-031.md correction A).
     events.push(super::need::task_event(
         tx,
@@ -1061,12 +1067,14 @@ pub(super) fn request(
         )
         .map_err(sqlite_error)?;
     let key = child_id(attempt_id, &format!("request/{message_id}"));
-    let event = |event_id: String, kind: &str, payload: serde_json::Value| NewEvent {
+    let event = |event_id: String,
+                 kind: crate::kinds::ProducedEventKind,
+                 payload: serde_json::Value| NewEvent {
         intent: Intent::Progress,
         project_id: project_id.clone(),
         event_id,
         run_id: Some(run_id.clone()),
-        kind: kind.to_owned(),
+        kind,
         payload,
     };
     let answered: bool = tx
@@ -1096,14 +1104,14 @@ pub(super) fn request(
                 vec![
                     event(
                         child_id(&key, "rejected"),
-                        "request.rejected",
+                        crate::kinds::ProducedEventKind::RequestRejected,
                         json!({"attempt_id": r.attempt_id, "message_id": r.message_id, "round_id": r.round_id,
                             "reason_code": "ILLEGAL_TRANSITION",
                             "detail": "the candidate under verification is not changed; an Issue for the next candidate"}),
                     ),
                     event(
                         child_id(&key, "issue"),
-                        "issue.opened",
+                        crate::kinds::ProducedEventKind::IssueOpened,
                         json!({"issue_id": key, "round_id": r.round_id, "candidate_id": r.candidate_id,
                             "severity": severity, "fingerprint": fingerprint, "attempt_id": r.attempt_id,
                             "source": "change_request"}),
@@ -1116,7 +1124,7 @@ pub(super) fn request(
         VerifierRequest::Defer(d) => (
             vec![event(
                 child_id(&key, "deferred"),
-                "request.deferred",
+                crate::kinds::ProducedEventKind::RequestDeferred,
                 json!({"attempt_id": d.attempt_id, "message_id": d.message_id, "recipient_role": d.recipient_role}),
             )],
             None,
