@@ -1380,9 +1380,15 @@ async fn attempt(
     let handoff_package = match work.assignment.handoff.clone() {
         Some(handoff) => {
             let root = common.shared.root.clone();
-            let kept = super::begun::spawn_blocking(move || keep_handoff(&root, &handoff))
-                .await
-                .unwrap_or_else(|e| Err(format!("its keeping ended: {e}")));
+            let (min_free, avail) = (
+                common.shared.store.min_free_bytes(),
+                common.shared.store.public_available_bytes(),
+            );
+            let kept = super::begun::spawn_blocking(move || {
+                keep_handoff(&root, &handoff, min_free, avail)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("its keeping ended: {e}")));
             match kept {
                 Ok(kept) => Some(Box::new(kept)),
                 Err(why) => {
@@ -1906,14 +1912,17 @@ async fn attempt(
             common.shared.hooks.clone(),
         );
         let ended = ending.clone();
+        let (min_free, avail) = (store.min_free_bytes(), store.public_available_bytes());
         let (ending, intake) = super::begun::spawn_blocking(move || {
-            super::completion::spec_review_end(
+            super::completion::spec_review_end_with(
                 &project,
                 &identity,
                 &session,
                 &r,
                 hooks.as_ref(),
                 ending,
+                min_free,
+                avail,
             )
         })
         .await
@@ -2315,9 +2324,12 @@ async fn answer_bridge_messages(
 fn keep_handoff(
     root: &std::path::Path,
     handoff: &hoh_core::persistence::Handoff,
+    min_free_bytes: u64,
+    available_override: Option<u64>,
 ) -> Result<(String, hoh_core::persistence::ArtifactRow), String> {
     let bytes = serde_json::to_vec(&handoff.package).map_err(|e| e.to_string())?;
-    let sha256 = hoh_core::objects::put(root, &bytes)?;
+    let sha256 = hoh_core::objects::put_checked(root, &bytes, min_free_bytes, available_override)
+        .map_err(|e| e.to_string())?;
     Ok((
         handoff.message_id.clone(),
         hoh_core::persistence::ArtifactRow {
