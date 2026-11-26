@@ -10,8 +10,9 @@
 //! - `test_064_01_noise`: synthetic windows of the three noise classes, an existing FAIL and a product overrun go
 //!   through the same admission/merge component (`m4measure admit`); labelled synthetic.
 //! - `test_064_01_cleanup`: a dummy runner under the same wrapper/guardian lifecycle code on a fixture lock pair (its
-//!   own inodes, never the machine locks) is cancelled, then SIGKILLed with its group; a competing wrapper cannot start
-//!   until the guardian proved the registered tree empty and released both locks.
+//!   own inodes, never the machine locks) is cancelled; then only the wrapper is SIGKILLed (the guardian ends the rest);
+//!   then only the guardian is SIGKILLed (the wrapper cleans up itself). A competing wrapper cannot start until the
+//!   registered tree is proven empty and both locks are released; every registered process has ended by then.
 //!
 //! With HOH_EVIDENCE_DIR set each writes its raw outputs under `$HOH_EVIDENCE_DIR/m4/<subcase>/` and a subrecord with
 //! relative paths and sha256 (`m4measure subrecord`); the check's EXIT collector merges them. The children's expected
@@ -394,7 +395,7 @@ fn test_064_01_noise() -> R {
     }
     place.record(
         "noise",
-        &json!({"label": "synthetic", "component": "scripts/product/m4measure/admission.py (evaluate, merge)",
+        &json!({"label": "synthetic", "mode": "component", "gate": false, "component": "scripts/product/m4measure/admission.py (evaluate, merge)",
                 "release_statistics": false, "cases": results, "failures": failures}),
         &raw,
     )?;
@@ -402,10 +403,64 @@ fn test_064_01_noise() -> R {
     Ok(())
 }
 
-/// What a failed dummy run must not leave behind: the barrier is opened (so its guardian can finish its cleanup) and
-/// the wrapper's group and the registered workload's group get SIGKILL. Only the groups this test started.
+/// The start time (field 22 of /proc/<pid>/stat) of a live process, or None.
+fn start_time(pid: i64) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some(
+        stat.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(19)?
+            .to_owned(),
+    )
+}
+
+/// Whether the process `pid` started at `start` is still alive.
+fn alive_as(pid: i64, start: &str) -> bool {
+    start_time(pid).is_some_and(|s| s == start)
+}
+
+/// SIGKILL to one process through a pidfd opened for it and checked against its start time afterwards (never a pid or
+/// a process group alone: either may name another process by then).
+fn kill_identity(pid: i64, start: &str) {
+    let Some(p) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return;
+    };
+    if let Ok(fd) = rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty())
+        && alive_as(pid, start)
+    {
+        let _ = rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::KILL);
+    }
+}
+
+/// Every process identity a dummy run's manifest names: registered processes, group leaders and tracked members.
+fn manifest_identities(manifest: &Value) -> Vec<(i64, String)> {
+    let m = &manifest["manifest"];
+    let mut out = Vec::new();
+    let mut push = |pid: &Value, start: &Value| {
+        if let (Some(pid), Some(start)) = (pid.as_i64(), start.as_str()) {
+            out.push((pid, start.to_owned()));
+        }
+    };
+    for p in m["processes"].as_array().into_iter().flatten() {
+        push(&p["pid"], &p["start"]);
+    }
+    for g in m["groups"].as_array().into_iter().flatten() {
+        push(&g["leader_pid"], &g["leader_start"]);
+        for x in g["members"].as_array().into_iter().flatten() {
+            push(&x["pid"], &x["start"]);
+        }
+    }
+    out
+}
+
+/// What a failed dummy run must not leave behind: the barrier is opened (so its cleanup can finish) and every process
+/// this test started, or the run registered, still alive as itself gets SIGKILL by pidfd. Only those processes.
 struct Leftovers {
-    wrapper: u32,
+    wrapper: (i64, String),
     barrier: PathBuf,
     manifest: PathBuf,
 }
@@ -413,28 +468,20 @@ struct Leftovers {
 impl Drop for Leftovers {
     fn drop(&mut self) {
         let _ = std::fs::write(&self.barrier, b"");
-        let workload = read_json(&self.manifest).ok().and_then(|m| {
-            m["manifest"]["processes"]
-                .as_array()
-                .and_then(|ps| ps.iter().find(|p| p["role"] == "workload"))
-                .and_then(|p| p["pid"].as_i64())
-        });
-        for leader in [Some(i64::from(self.wrapper)), workload]
-            .into_iter()
-            .flatten()
-        {
-            if let Some(pid) = i32::try_from(leader)
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-            {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        kill_identity(self.wrapper.0, &self.wrapper.1);
+        if let Ok(m) = read_json(&self.manifest) {
+            for (pid, start) in manifest_identities(&m) {
+                kill_identity(pid, &start);
             }
         }
     }
 }
 
+/// How a dummy run ends: the wrapper's child handle, its exec id (unit names) and its records directory.
+type Ending<'a> = &'a dyn Fn(&std::process::Child, &str) -> R;
+
 /// One dummy-runner lifecycle under the fixture locks, ended by `end` once its tree is up.
-fn dummy_run(place: &Place, variant: &str, end: &dyn Fn(&std::process::Child) -> R) -> R<Value> {
+fn dummy_run(place: &Place, variant: &str, end: Ending) -> R<Value> {
     let dir = place.dir.join(variant);
     std::fs::create_dir_all(&dir)?;
     let locks = dir.join("locks");
@@ -449,6 +496,13 @@ fn dummy_run(place: &Place, variant: &str, end: &dyn Fn(&std::process::Child) ->
     let ready = dir.join("ready");
     let tree = dir.join("tree.json");
     let pkg = package();
+    let exec_id = format!(
+        "t064c-{variant}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+    );
     // The dummy runner: an outer scope with a setsid descendant, every process in it registered by pid and start time.
     let script = format!(
         "set -e; py() {{ python3 {pkg} \"$@\"; }}\n\
@@ -469,6 +523,7 @@ fn dummy_run(place: &Place, variant: &str, end: &dyn Fn(&std::process::Child) ->
     let mut wrapper = m4(&["exclusive", "--fixture-locks"]);
     wrapper
         .arg(&locks)
+        .args(["--exec-id", &exec_id])
         .args(["--wait-cap", "3", "--cleanup-s", "120", "--barrier"])
         .arg(&barrier)
         .arg("--out")
@@ -478,15 +533,15 @@ fn dummy_run(place: &Place, variant: &str, end: &dyn Fn(&std::process::Child) ->
         .stderr(std::fs::File::create(dir.join("wrapper.stderr"))?)
         .process_group(0);
     let mut child = wrapper.spawn()?;
+    let wrapper_id = i64::from(child.id());
     let _guard = Leftovers {
-        wrapper: child.id(),
+        wrapper: (wrapper_id, start_time(wrapper_id).unwrap_or_default()),
         barrier: barrier.clone(),
         manifest: out_dir.join("guardian/manifest.json"),
     };
     let limit = Instant::now() + Duration::from_secs(60);
     while !ready.exists() {
         if Instant::now() > limit || child.try_wait()?.is_some() {
-            let _ = child.kill();
             return Err(format!(
                 "{variant}: the dummy runner never got ready: {}",
                 std::fs::read_to_string(dir.join("wrapper.stderr")).unwrap_or_default()
@@ -496,12 +551,13 @@ fn dummy_run(place: &Place, variant: &str, end: &dyn Fn(&std::process::Child) ->
         std::thread::sleep(Duration::from_millis(50));
     }
     let manifest = read_json(&out_dir.join("guardian/manifest.json"))?;
+    let registered = manifest_identities(&manifest);
     let scope_cgroup = read_json(&tree)?["cgroup"]
         .as_str()
         .ok_or("cgroup")?
         .to_owned();
     let tree_dir = PathBuf::from(format!("/sys/fs/cgroup{scope_cgroup}"));
-    end(&child)?;
+    end(&child, &exec_id)?;
     let ended_at = Instant::now();
     // Cleanup is held at the barrier: the tree is still there and a competing load cannot start.
     let blocked_marker = dir.join("competitor-blocked-started");
@@ -515,8 +571,18 @@ fn dummy_run(place: &Place, variant: &str, end: &dyn Fn(&std::process::Child) ->
     let tree_alive_at_barrier = tree_dir.exists();
     std::fs::write(&barrier, b"")?;
     let released_by_barrier = Instant::now();
-    // The wrapper ends only with its guardian's cleanup reply, which the barrier held back until now.
-    let _ = child.wait();
+    // The wrapper ends only after the cleanup proof (its guardian's, or its own when the guardian is gone), which the
+    // barrier held back until now; a SIGKILLed wrapper has ended already, so wait for the guardian's release instead.
+    let wrapper_status = child.wait()?;
+    let released_path = out_dir.join("guardian/released.json");
+    let own_path = out_dir.join("wrapper-cleanup.json");
+    let limit = Instant::now() + Duration::from_secs(60);
+    while !released_path.exists() && !own_path.exists() {
+        if Instant::now() > limit {
+            return Err(format!("{variant}: no release within 60 s of the barrier").into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let after_marker = dir.join("competitor-after-started");
     let after = m4(&["exclusive", "--fixture-locks"])
         .arg(&locks)
@@ -525,45 +591,89 @@ fn dummy_run(place: &Place, variant: &str, end: &dyn Fn(&std::process::Child) ->
         .args(["--", "touch"])
         .arg(&after_marker)
         .output()?;
-    let cleanup = read_json(&out_dir.join("guardian/cleanup.json"))?;
-    let released = read_json(&out_dir.join("guardian/released.json"))?;
+    let alive_after: Vec<&(i64, String)> = registered
+        .iter()
+        .filter(|(pid, start)| alive_as(*pid, start))
+        .collect();
+    let by_wrapper = own_path.exists();
+    let cleanup_path = if by_wrapper {
+        own_path.clone()
+    } else {
+        out_dir.join("guardian/cleanup.json")
+    };
+    let cleanup = read_json(&cleanup_path)?;
+    let wrapper_json = out_dir.join("wrapper.json");
+    let wrapper_rec = read_json(&wrapper_json).unwrap_or(Value::Null);
+    let released_mono = if by_wrapper {
+        wrapper_rec["released"]["closed_mono"].as_f64()
+    } else {
+        read_json(&released_path)?["released"]["mono"].as_f64()
+    };
     let competitor = read_json(&dir.join("competitor-after/wrapper.json"))?;
     let acquired = competitor["admission"][1]["acquired_mono"]
         .as_f64()
         .unwrap_or(f64::NAN);
-    let workload_start = competitor["workload"]["start"].clone();
+    let competitor_noise = competitor["cleanup"]["verdict"]["status"] == "NOISE";
     let proc_ended = cleanup["steps"]["processes"]
         .as_array()
         .is_some_and(|ps| ps.len() >= 3 && ps.iter().all(|p| p["result"] == "ended"));
-    let checks = json!({
+    let mut checks = json!({
         "competitor_blocked_78": blocked.status.code() == Some(78) && !blocked_marker.exists(),
         "tree_alive_until_barrier": tree_alive_at_barrier,
         "cleanup_proved": cleanup["ok"] == true && proc_ended,
+        "registered_processes_ended": alive_after.is_empty(),
         "scope_gone": !tree_dir.exists()
             && cleanup["steps"]["scopes"][0]["result"].as_str().is_some_and(|r| r == "removed" || r == "empty"),
-        "release_after_proof": cleanup["finished"]["mono"].as_f64() <= released["released"]["mono"].as_f64(),
-        "competitor_after_release": after.status.code() == Some(0) && after_marker.exists()
-            && released["released"]["mono"].as_f64().is_some_and(|r| r <= acquired),
+        "release_after_proof": cleanup["finished"]["mono"].as_f64().zip(released_mono).is_some_and(|(f, r)| f <= r),
+        // A NOISE verdict (another load on this shared machine's measured CPUs) makes the competitor 78, not 0.
+        "competitor_after_release": (after.status.code() == Some(0) || (after.status.code() == Some(78) && competitor_noise))
+            && after_marker.exists() && released_mono.is_some_and(|r| r <= acquired),
         "proof_within_30s_of_barrier": cleanup["proof_s"].as_f64().is_some_and(|p| p <= 30.0 + released_by_barrier.duration_since(ended_at).as_secs_f64()),
     });
-    let mut raw = vec![
-        out_dir.join("wrapper.json"),
+    let facts = match variant {
+        "wrapper-sigkill" => {
+            checks["guardian_cleaned_up_after_runner_died"] =
+                json!(!by_wrapper && cleanup["trigger"]["reason"] == "runner_died");
+            checks["wrapper_killed"] = json!(wrapper_status.code().is_none());
+            json!({"wrapper_json": if wrapper_json.exists() { "present" } else { "absent: the runner was SIGKILLed before it could write one" }})
+        }
+        "guardian-sigkill" => {
+            checks["wrapper_cleaned_up_after_guardian_died"] = json!(
+                by_wrapper
+                    && wrapper_rec["reason"] == "guardian_died"
+                    && wrapper_rec["cleanup"]["by"] == "wrapper"
+                    && wrapper_status.code() == Some(1)
+            );
+            json!({"guardian_released_json": released_path.exists()})
+        }
+        _ => {
+            checks["guardian_cleaned_up"] = json!(!by_wrapper);
+            json!({})
+        }
+    };
+    let mut raw: Vec<PathBuf> = [
+        wrapper_json,
         out_dir.join("guardian/cleanup.json"),
-        out_dir.join("guardian/released.json"),
+        released_path,
+        own_path,
         out_dir.join("guardian/manifest.json"),
         out_dir.join("guardian/guardian.jsonl"),
         dir.join("competitor-blocked/wrapper.json"),
         dir.join("competitor-after/wrapper.json"),
         dir.join("wrapper.stdout"),
         dir.join("wrapper.stderr"),
-    ];
+    ]
+    .into_iter()
+    .filter(|p| p.is_file())
+    .collect();
     raw.extend(place.keep(&format!("{variant}/competitor-blocked"), &blocked)?);
     raw.extend(place.keep(&format!("{variant}/competitor-after"), &after)?);
     Ok(
-        json!({"variant": variant, "manifest": manifest["manifest"], "cleanup_trigger": cleanup["trigger"],
-              "cleanup_steps": cleanup["steps"], "released": released, "competitor_acquired_mono": acquired,
-              "competitor_workload": workload_start, "assertions": checks,
-              "raw": raw.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()}),
+        json!({"variant": variant, "exec_id": exec_id, "manifest": manifest["manifest"], "cleanup_by": if by_wrapper { "wrapper" } else { "guardian" },
+              "cleanup_trigger": cleanup["trigger"], "cleanup_steps": cleanup["steps"], "released_mono": released_mono,
+              "wrapper_exit": wrapper_status.code(), "facts": facts, "alive_after_release": alive_after,
+              "competitor_acquired_mono": acquired, "competitor_workload": competitor["workload"]["start"].clone(),
+              "assertions": checks, "raw": raw.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()}),
     )
 }
 
@@ -571,30 +681,34 @@ fn dummy_run(place: &Place, variant: &str, end: &dyn Fn(&std::process::Child) ->
 fn test_064_01_cleanup() -> R {
     let context = inherited()?;
     let place = place("cleanup")?;
-    let cancel = dummy_run(&place, "cancel", &|child| {
+    let cancel = dummy_run(&place, "cancel", &|child, _| {
         // A cancel reaches the wrapper (the runner) as SIGTERM, as run_check's timeout sends it.
         let pid = rustix::process::Pid::from_raw(i32::try_from(child.id())?).ok_or("pid")?;
         rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
         Ok(())
     })?;
-    let killed = dummy_run(&place, "sigkill", &|child| {
-        // SIGKILL to the dummy runner (the wrapper's group) and the workload's whole process group at once; the parent
-        // check is in neither.
-        let manifest = read_json(&place.dir.join("sigkill/wrapper/guardian/manifest.json"))?;
-        let workload = manifest["manifest"]["processes"]
-            .as_array()
-            .and_then(|ps| ps.iter().find(|p| p["role"] == "workload"))
-            .and_then(|p| p["pid"].as_i64())
-            .ok_or("no registered workload")?;
-        for leader in [i64::from(child.id()), workload] {
-            let pid = rustix::process::Pid::from_raw(i32::try_from(leader)?).ok_or("pid")?;
-            rustix::process::kill_process_group(pid, rustix::process::Signal::KILL)?;
+    let wrapper_killed = dummy_run(&place, "wrapper-sigkill", &|child, _| {
+        // SIGKILL to the dummy runner only (the wrapper, an unreaped child of this test): the guardian must end the
+        // workload, its group and the setsid descendant itself (M4T03A-101). Nothing else is signalled here.
+        let pid = rustix::process::Pid::from_raw(i32::try_from(child.id())?).ok_or("pid")?;
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL)?;
+        Ok(())
+    })?;
+    let guardian_killed = dummy_run(&place, "guardian-sigkill", &|_, exec_id| {
+        // SIGKILL to the guardian service only: the wrapper must clean up itself before releasing (M4T03A-100).
+        let out = Command::new("systemctl")
+            .args(["--user", "kill", "-s", "KILL"])
+            .arg(format!("hoh-m4-guardian-{exec_id}.service"))
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("systemctl kill: {}", String::from_utf8_lossy(&out.stderr)).into());
         }
         Ok(())
     })?;
     let parent_locks_kept = context.is_none() || inherited()?.is_some();
+    let runs = [&cancel, &wrapper_killed, &guardian_killed];
     let mut raw = Vec::new();
-    for run in [&cancel, &killed] {
+    for run in runs {
         for p in run["raw"].as_array().ok_or("raw")? {
             raw.push(PathBuf::from(p.as_str().ok_or("path")?));
         }
@@ -606,12 +720,14 @@ fn test_064_01_cleanup() -> R {
     };
     place.record(
         "cleanup",
-        &json!({"label": "component", "gate": false, "fixture_locks": true, "context": context,
-                "parent_locks_kept": parent_locks_kept, "cancel": cancel, "sigkill": killed}),
+        &json!({"label": "component", "mode": "component", "gate": false, "fixture_locks": true, "context": context,
+                "parent_locks_kept": parent_locks_kept, "cancel": cancel, "wrapper_sigkill": wrapper_killed,
+                "guardian_sigkill": guardian_killed}),
         &raw,
     )?;
-    assert!(ok(&cancel), "cancel: {cancel}");
-    assert!(ok(&killed), "sigkill: {killed}");
+    for run in runs {
+        assert!(ok(run), "{}: {run}", run["variant"]);
+    }
     assert!(parent_locks_kept);
     Ok(())
 }
