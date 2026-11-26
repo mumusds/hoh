@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""M4-T03 lifecycle delivery experiment (CR-028 §5.1 检查进程生命周期; M4A-1502: infrastructure delivery evidence,
+never TEST-064-01 gate evidence). Development tool, not part of the product or of any check.
+
+For each launch path (service: the installed hoh and its hoh-host@ unit; scope: this build's hoh through
+client::delegated_scope) and each ending (normal, fail, timeout = the phase limit, cancel = SIGTERM to the runner,
+sigkill = SIGKILL to the runner, its workload group and the driver's group), it runs the measurement wrapper
+(`m4measure exclusive`, on a fixture lock pair: the experiment is about lifecycle, not about the machine locks) around
+`m4measure phase measure -- <m4measure test binary> m4_lifecycle_driver`, and then checks from outside: the guardian's
+cleanup proof within 30 s of the ending, the outer scope's cgroup gone, every registered process ended, the test root
+removed and no unit of this execution left in the real manager.
+
+Usage (run under the development test slot): flock /home/ai/dev/.hoh-test-slot.lock \
+  python3 scripts/dev/m4_lifecycle_experiment.py --binary <target/debug/deps/m4measure-*> --out <fresh dir>
+"""
+from __future__ import annotations
+import argparse, json, os, signal, subprocess, sys, tempfile, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PKG = ROOT / 'scripts/product/m4measure'
+PATHS = ('service', 'scope')
+MODES = ('normal', 'fail', 'timeout', 'cancel', 'sigkill')
+SETUP_LIMIT = 240
+TIMEOUT_LIMIT = 150
+
+
+def alive(pid: int, start: str) -> bool:
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19] == start
+    except (OSError, IndexError):
+        return False
+
+
+def units(exec_id: str) -> list[str]:
+    r = subprocess.run(['systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend', f'*{exec_id}*'],
+                       capture_output=True, text=True)
+    return [line.split()[0] for line in r.stdout.splitlines() if line.strip()]
+
+
+def case(binary: Path, path: str, mode: str, out: Path) -> dict:
+    out.mkdir(parents=True)
+    locks = Path(tempfile.mkdtemp(prefix=f'm4t03-sA-locks-{path}-{mode}-', dir='/home/ai/dev'))
+    sys.path.insert(0, str(PKG))
+    import locks as lk
+    lk.fixture_init(lk.LockSet.fixture(locks))
+    limit = TIMEOUT_LIMIT if mode == 'timeout' else SETUP_LIMIT + 600
+    limits = {'debug_integration': 1, 'release_build': 1, 'fixture_build': 1, 'backfill': 1, 'measure': limit}
+    driver_mode = {'normal': 'normal', 'fail': 'fail'}.get(mode, 'hang')
+    exec_id = time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + f'-{path[:2]}{mode[:2]}'
+    wrapper_out = out / 'wrapper'
+    env = dict(os.environ, M4_DRIVER_PATH=path, M4_DRIVER_MODE=driver_mode, M4_DRIVER_OUT=str(out / 'driver'),
+               PYTHONDONTWRITEBYTECODE='1')
+    argv = [sys.executable, str(PKG), 'exclusive', '--fixture-locks', str(locks), '--wait-cap', '5', '--exec-id', exec_id,
+            '--out', str(wrapper_out), '--', sys.executable, str(PKG), 'phase', 'measure', '--dry-run-limits',
+            json.dumps(limits), '--', str(binary), '--exact', 'm4_lifecycle_driver', '--ignored', '--nocapture']
+    t0 = time.monotonic()
+    with open(out / 'wrapper.stdout', 'wb') as so, open(out / 'wrapper.stderr', 'wb') as se:
+        p = subprocess.Popen(argv, env=env, stdout=so, stderr=se, start_new_session=True)
+        ready = out / 'driver/ready'
+        while not ready.exists() and p.poll() is None and time.monotonic() - t0 < SETUP_LIMIT:
+            time.sleep(0.2)
+        got_ready = ready.exists()
+        identities = json.loads((out / 'driver/identities.json').read_text()) if got_ready else None
+        ended_at = None
+        if got_ready and mode == 'cancel':
+            ended_at = time.monotonic()
+            os.kill(p.pid, signal.SIGTERM)
+        elif got_ready and mode == 'sigkill':
+            man = json.loads((wrapper_out / 'guardian/manifest.json').read_text())['manifest']
+            groups = [p.pid] + [pr['pid'] for pr in man['processes'] if pr['role'] == 'workload'] + [g['pgid'] for g in man['groups']]
+            ended_at = time.monotonic()
+            for g in groups:
+                try:
+                    os.killpg(g, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        elif not got_ready and p.poll() is None:
+            os.killpg(p.pid, signal.SIGTERM)
+        try:
+            rc = p.wait(timeout=limit + 120)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            rc = p.wait()
+        if ended_at is None:
+            ended_at = time.monotonic()
+    cleanup_path = wrapper_out / 'guardian/cleanup.json'
+    deadline = time.monotonic() + 60
+    while not (wrapper_out / 'guardian/released.json').exists() and time.monotonic() < deadline:
+        time.sleep(0.2)
+    cleanup = json.loads(cleanup_path.read_text()) if cleanup_path.exists() else {}
+    manifest = json.loads((wrapper_out / 'guardian/manifest.json').read_text()) if (wrapper_out / 'guardian/manifest.json').exists() else {}
+    man = manifest.get('manifest') or {}
+    scope = (man.get('scopes') or [{}])[0]
+    still = [pr for pr in man.get('processes', []) if alive(pr['pid'], pr['start'])]
+    left = units(exec_id)
+    roots_left = [r['path'] for r in man.get('roots', []) if Path(r['path']).exists()]
+    proof_mono = (cleanup.get('finished') or {}).get('mono')
+    trigger_mono = (cleanup.get('trigger') or {}).get('mono')
+    phase = {}
+    if (wrapper_out / 'm4/phases/measure.json').exists():
+        phase = json.loads((wrapper_out / 'm4/phases/measure.json').read_text())
+    checks = {
+        'driver_ready': got_ready,
+        'attempt_cgroup_with_setsid_descendant': bool(identities) and '/attempt-' in identities['agent']['cgroup']
+            and identities['setsid_descendant']['cgroup'] == identities['agent']['cgroup'],
+        'cleanup_proof_ok': cleanup.get('ok') is True,
+        'proof_within_30s_of_trigger': cleanup.get('proof_s') is not None and cleanup['proof_s'] <= 30,
+        'outer_scope_cgroup_gone': bool(scope.get('cgroup')) and not Path('/sys/fs/cgroup', scope['cgroup'].lstrip('/')).exists(),
+        'registered_processes_ended': bool(man.get('processes')) and not still,
+        'no_units_of_this_execution': not left,
+        'test_root_removed': bool(man.get('roots')) and not roots_left,
+        'phase_timeout_recorded': mode != 'timeout' or phase.get('reason') == 'PHASE_TIMEOUT',
+    }
+    if proof_mono is not None:
+        checks['proof_within_30s_of_ending'] = proof_mono - ended_at <= 30 if mode in ('cancel', 'sigkill') else True
+    result = {'path': path, 'mode': mode, 'exec_id': exec_id, 'argv': argv, 'wrapper_exit': rc,
+              'cleanup_trigger': cleanup.get('trigger'), 'proof_s': cleanup.get('proof_s'),
+              'ending_to_proof_s': round(proof_mono - ended_at, 3) if proof_mono is not None else None,
+              'trigger_after_ending_s': round(trigger_mono - ended_at, 3) if trigger_mono is not None else None,
+              'phase': {k: phase.get(k) for k in ('status', 'reason', 'limit_seconds', 'elapsed_seconds', 'exit')},
+              'still_alive': still, 'units_left': left, 'roots_left': roots_left, 'checks': checks,
+              'ok': all(checks.values())}
+    (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+    import shutil
+    shutil.rmtree(locks)
+    return result
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--binary', type=Path, required=True)
+    ap.add_argument('--out', type=Path, required=True)
+    ap.add_argument('--paths', default=','.join(PATHS))
+    ap.add_argument('--modes', default=','.join(MODES))
+    a = ap.parse_args()
+    if a.out.exists() and any(a.out.iterdir()):
+        print(f'{a.out} is not empty', file=sys.stderr)
+        return 64
+    results = []
+    for path in a.paths.split(','):
+        for mode in a.modes.split(','):
+            r = case(a.binary.resolve(), path, mode, a.out / f'{path}-{mode}')
+            results.append(r)
+            print(f'{path:8} {mode:8} ok={r["ok"]} proof_s={r["proof_s"]} ending_to_proof_s={r["ending_to_proof_s"]} '
+                  f'failed={[k for k, v in r["checks"].items() if not v]}', flush=True)
+    summary = {'label': 'M4-T03 lifecycle delivery experiment (product+synthetic fixture agent; not live, not gate evidence)',
+               'results': results, 'ok': all(r['ok'] for r in results)}
+    (a.out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    return 0 if summary['ok'] else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
