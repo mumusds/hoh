@@ -1,9 +1,12 @@
 //! AC-064-04 / TEST-064-04 recovery tests (CR-028 §5, M4-T03 slice 3): object space preflight,
 //! STORAGE_LOW_SPACE refusals, CLI exit 69 / no auto-retry, Pause/Cancel under low space,
-//! DB_FULL distinction, QUEUED delivery diagnostic, and post-recovery idempotent replay.
+//! DB_FULL distinction, QUEUED delivery diagnostic, post-recovery idempotent replay, and
+//! real loop ext4 ENOSPC.
 //!
-//! Uses documented CR-006 in-process `FaultHooks` and object fault seams (fault injection; never
-//! claims live or loop-mount ENOSPC until test-infra.json provides the loop ext4 facility, Q14).
+//! Fault-injection subcases (CR-006 in-process `FaultHooks` / `available_override` / `PutStep`
+//! errno injection) are explicitly labelled `[fault injection]` and kept separate from
+//! `test_064_04_real_enospc_loop_ext4`, which exercises real `statvfs` and real kernel `ENOSPC`
+//! on the loop ext4 mount named by `HOH_ENOSPC_MOUNT` (failing with `FACILITY_MISSING` when absent).
 
 use super::world;
 use super::{Host, HostConfig, R, Value, config, db, json, query};
@@ -119,7 +122,8 @@ fn large_input_text(bytes: usize) -> String {
 
 #[test]
 fn test_064_04_object_write_faults() -> R {
-    // CR-028 §5 / AC-064-04 (fault injection; real loop ext4 ENOSPC waits on sibling stream test-infra.json, Q14):
+    // [fault injection] CR-028 §5 / AC-064-04 (PutStep errno + available_override injection;
+    // real loop ext4 ENOSPC is covered separately by test_064_04_real_enospc_loop_ext4):
     // - Existing object E stays readable with unchanged hash across every fault.
     // - New object N fails cleanly on WriteTemp / FsyncTemp / Publish / SyncDir with injected EDQUOT (errno 122)
     //   and ENOSPC (errno 28), leaving no temp files or dangling unreadable object.
@@ -225,6 +229,7 @@ fn test_064_04_object_write_faults() -> R {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_064_04_low_space_http_body() -> R {
+    // [fault injection] SpaceFault available_override:
     // 1. 32 KiB SendInput under low space -> ONLY 503 STORAGE_LOW_SPACE, retryable=false,
     //    exact arithmetic details, zero command/input/input.accepted/public.message rows.
     // 2. New-writing Attempt admission rejected with RejectionReason::StorageLowSpace in
@@ -432,7 +437,7 @@ async fn test_064_04_low_space_http_body() -> R {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_064_04_cli_no_retry_exit_69() -> R {
-    // CR-028 §5 / M4A-2003: hoh -p --resume in text, json, and stream-json under low space:
+    // [fault injection] CR-028 §5 / M4A-2003 (SpaceFault available_override): hoh -p --resume in text, json, and stream-json under low space:
     // exit 69, 0 stdout bytes, explicit text + STORAGE_LOW_SPACE + details on stderr,
     // zero auto-retry, no run.result, no Run state change.
     let dir = tempfile::tempdir()?;
@@ -551,7 +556,7 @@ async fn test_064_04_cli_no_retry_exit_69() -> R {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_064_04_controls_accepted_under_low_space() -> R {
-    // CR-028 §5: Under low space where state tx still commits, PauseRun and CancelRun
+    // [fault injection] CR-028 §5 (SpaceFault available_override): Under low space where state tx still commits, PauseRun and CancelRun
     // still return 202 with durable events (while 32 KiB SendInput returns 503 STORAGE_LOW_SPACE).
     let dir = tempfile::tempdir()?;
     let project = dir.path().join("p");
@@ -618,7 +623,7 @@ async fn test_064_04_controls_accepted_under_low_space() -> R {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_064_04_db_full_is_not_low_space() -> R {
-    // CR-028 §5: State transaction failure (ENOSPC/EDQUOT) produces 503 DB_FULL with retryable=true,
+    // [fault injection] CR-028 §5 (SpaceFault before_commit EDQUOT): State transaction failure (ENOSPC/EDQUOT) produces 503 DB_FULL with retryable=true,
     // strictly distinct from 503 STORAGE_LOW_SPACE (retryable=false), and writes nothing.
     let dir = tempfile::tempdir()?;
     let project = dir.path().join("p");
@@ -655,7 +660,7 @@ async fn test_064_04_db_full_is_not_low_space() -> R {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_064_04_replay_once() -> R {
-    // CR-028 §5:
+    // [fault injection] CR-028 §5 (SpaceFault available_override + before_commit):
     // 1. After low space recovers, submitting/replaying the same HTTP idempotency key is accepted at most once,
     //    creating at most one user block (public.message).
     // 2. If HTTP already 202-accepted a >16 KiB input and space drops low before delivery, the input stays QUEUED,
@@ -1383,5 +1388,432 @@ async fn test_064_04_non_default_min_free_bytes_applies_to_writes() -> R {
     )
     .await
     .map_err(|e| format!("{e:?}"))?;
+    Ok(())
+}
+
+fn unescape_mountinfo(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let v =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Validate that `env_val` (`HOH_ENOSPC_MOUNT`) names an existing, user-writable `ext4` mountpoint
+/// in `mountinfo`. Returns an explicit `FACILITY_MISSING` error otherwise (AC-064-04 / Q14).
+fn validate_enospc_mount(
+    env_val: Option<&std::ffi::OsStr>,
+    mountinfo: &str,
+) -> Result<std::path::PathBuf, String> {
+    let Some(raw) = env_val.filter(|v| !v.is_empty()) else {
+        return Err("FACILITY_MISSING: HOH_ENOSPC_MOUNT is unset or empty \
+             (provision a user-writable loop ext4 mount via scripts/dev/test-infra.sh --m4-only)"
+            .to_owned());
+    };
+    let path = std::path::PathBuf::from(raw);
+    let meta = std::fs::metadata(&path).map_err(|e| {
+        format!(
+            "FACILITY_MISSING: HOH_ENOSPC_MOUNT={} is inaccessible: {e}",
+            path.display()
+        )
+    })?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "FACILITY_MISSING: HOH_ENOSPC_MOUNT={} is not a directory",
+            path.display()
+        ));
+    }
+    let canonical = std::fs::canonicalize(&path).map_err(|e| {
+        format!(
+            "FACILITY_MISSING: cannot canonicalize HOH_ENOSPC_MOUNT={}: {e}",
+            path.display()
+        )
+    })?;
+    let mount_str = canonical.to_string_lossy();
+    let mut matched_fstype: Option<String> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let left_fields: Vec<&str> = left.split_whitespace().collect();
+        let right_fields: Vec<&str> = right.split_whitespace().collect();
+        if left_fields.len() < 5 || right_fields.is_empty() {
+            continue;
+        }
+        if unescape_mountinfo(left_fields[4]) == mount_str {
+            matched_fstype = Some(right_fields[0].to_owned());
+        }
+    }
+    match matched_fstype.as_deref() {
+        Some("ext4") => {}
+        Some(other) => {
+            return Err(format!(
+                "FACILITY_MISSING: HOH_ENOSPC_MOUNT={} has fstype {other}, expected ext4 mountpoint",
+                canonical.display()
+            ));
+        }
+        None => {
+            return Err(format!(
+                "FACILITY_MISSING: HOH_ENOSPC_MOUNT={} is not a mountpoint in /proc/self/mountinfo",
+                canonical.display()
+            ));
+        }
+    }
+    let probe = tempfile::Builder::new()
+        .prefix("hoh-enospc-probe-")
+        .tempdir_in(&canonical)
+        .map_err(|e| {
+            format!(
+                "FACILITY_MISSING: HOH_ENOSPC_MOUNT={} is not writable by current user: {e}",
+                canonical.display()
+            )
+        })?;
+    std::fs::write(probe.path().join("write-check"), b"ok").map_err(|e| {
+        format!(
+            "FACILITY_MISSING: HOH_ENOSPC_MOUNT={} write probe failed: {e}",
+            canonical.display()
+        )
+    })?;
+    drop(probe);
+    Ok(canonical)
+}
+
+fn fill_leaving_bytes(dir: &Path, name: &str, leave_bytes: u64) -> R<std::path::PathBuf> {
+    use std::io::Write as _;
+    let filler = dir.join(name);
+    let mut file = std::fs::File::create(&filler)?;
+    let block = vec![0xA5u8; 256 << 10];
+    loop {
+        let avail = hoh_core::space::available_bytes(dir)?;
+        if avail <= leave_bytes {
+            break;
+        }
+        let want = (avail - leave_bytes).min(block.len() as u64) as usize;
+        match file.write_all(&block[..want]) {
+            Ok(()) => {}
+            Err(e) if hoh_core::space::is_space_error(&e) => break,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let _ = file.sync_all();
+    Ok(filler)
+}
+
+fn fill_to_real_enospc(dir: &Path, name: &str) -> R<std::path::PathBuf> {
+    use std::io::Write as _;
+    let filler = dir.join(name);
+    let mut file = std::fs::File::create(&filler)?;
+    let mut hit_enospc = false;
+    for chunk_size in [1 << 20, 64 << 10, 4 << 10] {
+        let chunk = vec![0x5Au8; chunk_size];
+        loop {
+            match file.write_all(&chunk) {
+                Ok(()) => {}
+                Err(e) if hoh_core::space::is_space_error(&e) => {
+                    hit_enospc = true;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    let _ = file.sync_all();
+    assert!(
+        hit_enospc,
+        "expected real kernel ENOSPC while filling loop ext4 mount"
+    );
+    Ok(filler)
+}
+
+#[test]
+fn test_064_04_facility_missing_validation() -> R {
+    // M4T03B-103: validate_enospc_mount must fail explicitly with FACILITY_MISSING when
+    // HOH_ENOSPC_MOUNT is unset, empty, missing, not a mountpoint, or not ext4.
+    let dir = tempfile::tempdir()?;
+    let canon = std::fs::canonicalize(dir.path())?;
+    let empty_mountinfo = "";
+    for bad in [
+        None,
+        Some(std::ffi::OsStr::new("")),
+        Some(std::ffi::OsStr::new("/nonexistent/hoh-enospc-missing")),
+        Some(canon.as_os_str()),
+    ] {
+        let err = validate_enospc_mount(bad, empty_mountinfo)
+            .expect_err("invalid or unmounted path must fail");
+        assert!(
+            err.contains("FACILITY_MISSING"),
+            "expected FACILITY_MISSING, got: {err}"
+        );
+    }
+    let tmpfs_mountinfo = format!(
+        "99 44 0:99 / {} rw,relatime - tmpfs tmpfs rw\n",
+        canon.display()
+    );
+    let err = validate_enospc_mount(Some(canon.as_os_str()), &tmpfs_mountinfo)
+        .expect_err("non-ext4 mountpoint must fail");
+    assert!(
+        err.contains("FACILITY_MISSING") && err.contains("tmpfs"),
+        "expected FACILITY_MISSING for tmpfs, got: {err}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_064_04_real_enospc_loop_ext4() -> R {
+    // [real loop ext4 ENOSPC] M4T03B-103 / AC-064-04 / Q14:
+    // Writes into the real loop ext4 mount named by HOH_ENOSPC_MOUNT; FAILS with FACILITY_MISSING
+    // when unset or not a user-writable ext4 mountpoint. Exercises:
+    // 1. Real statvfs low-space preflight (NoFaults) for 32 KiB SendInput, resource pin, object reuse, and PauseRun.
+    // 2. Real kernel ENOSPC (errno 28) on ext4 mapped through space::is_space_error to STORAGE_LOW_SPACE (never DB_FULL / UNPROCESSABLE).
+    // 3. Recovery after freeing space and full cleanup of our temporary directory inside the mount.
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let env_val = std::env::var_os("HOH_ENOSPC_MOUNT");
+    let mount =
+        validate_enospc_mount(env_val.as_deref(), &mountinfo).unwrap_or_else(|msg| panic!("{msg}"));
+
+    let td = tempfile::Builder::new()
+        .prefix("hoh-064-04-real-")
+        .tempdir_in(&mount)?;
+    let td_path = td.path().to_path_buf();
+
+    // Step 1: Real NoFaults host on the ext4 mount with enough initial room (> 32 MiB).
+    let project = td.path().join("p");
+    init_git(&project)?;
+    let host = Host::start(config(&project)).await?;
+    let (run_id, rev) = start_run_http(&host).await?;
+    let e_bytes = b"real-ext4-existing-verified-object-E";
+    let e_sha = objects::put_checked(&project, e_bytes, MIN_FREE, None)?;
+    assert_eq!(objects::get(&project, &e_sha)?, e_bytes);
+
+    // Step 2: Fill the ext4 mount so real statvfs available_bytes drops to ~8 MiB (< 32 MiB min_free,
+    // while keeping plenty of room for SQLite state transactions).
+    let filler_low = fill_leaving_bytes(td.path(), "filler-low.bin", 8 << 20)?;
+    let avail_low = hoh_core::space::available_bytes(&project.join(".hoh"))?;
+    assert!(
+        avail_low < MIN_FREE,
+        "expected real statvfs available_bytes ({avail_low}) < MIN_FREE ({MIN_FREE})"
+    );
+
+    // Real NoFaults host refuses 32 KiB SendInput with 503 STORAGE_LOW_SPACE, retryable=false.
+    let payload_len = 32 << 10;
+    let send_low = json!({
+        "schema_version": "1.0",
+        "command_id": "cmd-real-ext4-low",
+        "idempotency_key": "key-real-ext4-low",
+        "run_id": run_id,
+        "expected_revision": rev,
+        "kind": "SendInput",
+        "payload": {"text": large_input_text(payload_len), "target_role": null, "input_kind": "REPLY"}
+    });
+    let (s, r) = world::exchange(&host, "POST", "/v1/commands", Some(&send_low)).await?;
+    assert_eq!(s, 503, "real ext4 low space must refuse SendInput: {r}");
+    assert_eq!(r["code"], "STORAGE_LOW_SPACE", "{r}");
+    assert_eq!(r["retryable"], false, "{r}");
+    assert_eq!(r["details"]["reason"], "STORAGE_LOW_SPACE", "{r}");
+    assert_eq!(r["details"]["min_free_bytes"], MIN_FREE, "{r}");
+    assert_eq!(
+        r["details"]["required_bytes"],
+        MIN_FREE + payload_len as u64,
+        "{r}"
+    );
+    assert!(
+        r["details"]["available_bytes"]
+            .as_u64()
+            .is_some_and(|a| a < MIN_FREE),
+        "real statvfs available_bytes must be < MIN_FREE: {r}"
+    );
+    assert_eq!(
+        query(
+            &db(&project),
+            "SELECT count(*) FROM events WHERE kind IN ('input.accepted', 'public.message')"
+        )?,
+        "0"
+    );
+
+    // Existing object E stays readable and reusable under real low space.
+    assert_eq!(
+        objects::put_checked(&project, e_bytes, MIN_FREE, None)?,
+        e_sha
+    );
+    assert_eq!(objects::get(&project, &e_sha)?, e_bytes);
+
+    // PauseRun state tx still succeeds (202) under real low space on ext4.
+    super::seed(
+        &project,
+        &format!("UPDATE runs SET state = 'RUNNING' WHERE run_id = '{run_id}';"),
+    )?;
+    let pause = json!({
+        "schema_version": "1.0",
+        "command_id": "cmd-real-ext4-pause",
+        "idempotency_key": "key-real-ext4-pause",
+        "run_id": run_id,
+        "expected_revision": rev,
+        "kind": "PauseRun",
+        "payload": {"reason": "real ext4 low space pause"}
+    });
+    let (ps, pr) = world::exchange(&host, "POST", "/v1/commands", Some(&pause)).await?;
+    assert_eq!(
+        ps, 202,
+        "PauseRun must succeed on real low-space ext4: {pr}"
+    );
+    assert!(
+        pr["revision"].as_i64().is_some(),
+        "missing pause revision: {pr}"
+    );
+
+    // Fresh project on the same real low-space ext4 mount: resource bundle pin returns 503 STORAGE_LOW_SPACE
+    // (retryable=false), NEVER DB_FULL (M4T03B-101 on real ext4).
+    let project_pin = td.path().join("p-pin");
+    init_git(&project_pin)?;
+    let host_pin = Host::start(config(&project_pin)).await?;
+    let start_pin = json!({
+        "schema_version": "1.0",
+        "command_id": "cmd-real-pin-low",
+        "idempotency_key": "key-real-pin-low",
+        "run_id": null,
+        "expected_revision": 0,
+        "kind": "StartRun",
+        "payload": {"goal": "real ext4 resource pin low space", "mode": "AUTO", "interactive": false}
+    });
+    let (pin_s, pin_r) =
+        world::exchange(&host_pin, "POST", "/v1/commands", Some(&start_pin)).await?;
+    assert_eq!(pin_s, 503, "{pin_r}");
+    assert_eq!(pin_r["code"], "STORAGE_LOW_SPACE", "{pin_r}");
+    assert_eq!(pin_r["retryable"], false, "{pin_r}");
+    host_pin.shutdown().await;
+    host.shutdown().await;
+
+    // Step 3: Real kernel ENOSPC (errno 28) on ext4 during object write/fsync!
+    // Start host_race while 8 MiB remain (so WAL selftest passes); its preflight override lets
+    // SendInput reach put_public_with_fault with NO PutStep fault injection, simulating a TOCTOU
+    // race into real kernel ENOSPC once filler-enospc.bin consumes the remaining ext4 blocks.
+    let race_fault = SpaceFault::new(Some(256 << 20));
+    let host_race = start_host_with(&project, Arc::clone(&race_fault)).await?;
+    let filler_enospc = fill_to_real_enospc(td.path(), "filler-enospc.bin")?;
+
+    // Direct object write hits REAL kernel ENOSPC (errno 28), cleaned up with E intact.
+    let new_64k = vec![b'R'; 64 << 10];
+    let new_sha = hoh_core::specindex::digest(&new_64k);
+    let new_path = objects::object_path(&project, &new_sha)?;
+    let raw_err = objects::put_checked(&project, &new_64k, 0, Some(256 << 20))
+        .expect_err("real kernel ENOSPC must fail object write");
+    assert!(
+        matches!(raw_err, PutError::Io(ref io) if hoh_core::space::is_space_error(io)),
+        "expected real kernel space error (ENOSPC), got {raw_err:?}"
+    );
+    assert!(
+        !new_path.exists(),
+        "failed ENOSPC write must not publish object"
+    );
+    if let Some(shard) = new_path.parent()
+        && shard.exists()
+    {
+        for entry in std::fs::read_dir(shard)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with('.'),
+                "dangling staged file {name} after real ENOSPC"
+            );
+        }
+    }
+    assert_eq!(objects::get(&project, &e_sha)?, e_bytes);
+
+    // Product SendInput sealing hits REAL kernel ENOSPC on ext4 -> mapped via is_space_error
+    // to HTTP 503 STORAGE_LOW_SPACE (retryable=false) with fresh statvfs available_bytes,
+    // NEVER UNPROCESSABLE or DB_FULL.
+    let rev_race: i64 = query(
+        &db(&project),
+        &format!("SELECT revision FROM runs WHERE run_id = '{run_id}'"),
+    )?
+    .parse()?;
+    let send_enospc = json!({
+        "schema_version": "1.0",
+        "command_id": "cmd-real-ext4-enospc",
+        "idempotency_key": "key-real-ext4-enospc",
+        "run_id": run_id,
+        "expected_revision": rev_race,
+        "kind": "SendInput",
+        "payload": {"text": large_input_text(64 << 10), "target_role": null, "input_kind": "REPLY"}
+    });
+    let (es, er) = world::exchange(&host_race, "POST", "/v1/commands", Some(&send_enospc)).await?;
+    assert_eq!(es, 503, "{er}");
+    assert_eq!(
+        er["code"], "STORAGE_LOW_SPACE",
+        "real kernel ENOSPC during public object seal must map via is_space_error to STORAGE_LOW_SPACE: {er}"
+    );
+    assert_eq!(er["retryable"], false, "{er}");
+    assert_eq!(er["details"]["reason"], "STORAGE_LOW_SPACE", "{er}");
+    assert!(
+        er["details"]["available_bytes"]
+            .as_u64()
+            .is_some_and(|a| a < (1 << 20)),
+        "expected fresh near-zero statvfs available_bytes on full ext4, got: {er}"
+    );
+    assert_eq!(
+        query(
+            &db(&project),
+            "SELECT count(*) FROM events WHERE kind = 'public.message'"
+        )?,
+        "0"
+    );
+    host_race.shutdown().await;
+
+    // Step 4: Free space on ext4 -> real NoFaults host accepts 32 KiB SendInput (202) and writes object.
+    std::fs::remove_file(&filler_enospc)?;
+    std::fs::remove_file(&filler_low)?;
+    assert!(
+        hoh_core::space::available_bytes(&project.join(".hoh"))? > MIN_FREE + payload_len as u64
+    );
+
+    let host_after = Host::start(config(&project)).await?;
+    let rev_after: i64 = query(
+        &db(&project),
+        &format!("SELECT revision FROM runs WHERE run_id = '{run_id}'"),
+    )?
+    .parse()?;
+    let send_ok = json!({
+        "schema_version": "1.0",
+        "command_id": "cmd-real-ext4-recovered",
+        "idempotency_key": "key-real-ext4-recovered",
+        "run_id": run_id,
+        "expected_revision": rev_after,
+        "kind": "SendInput",
+        "payload": {"text": large_input_text(payload_len), "target_role": null, "input_kind": "REPLY"}
+    });
+    let (ok_s, ok_r) = world::exchange(&host_after, "POST", "/v1/commands", Some(&send_ok)).await?;
+    assert_eq!(
+        ok_s, 202,
+        "SendInput must succeed once ext4 space recovers: {ok_r}"
+    );
+    assert_eq!(
+        query(
+            &db(&project),
+            "SELECT count(*) FROM events WHERE kind = 'public.message'"
+        )?,
+        "1"
+    );
+    host_after.shutdown().await;
+
+    // Step 5: Remove all test files created inside HOH_ENOSPC_MOUNT and verify clean mount.
+    drop(td);
+    assert!(
+        !td_path.exists(),
+        "tempdir inside HOH_ENOSPC_MOUNT must be removed"
+    );
     Ok(())
 }
