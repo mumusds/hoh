@@ -4,13 +4,17 @@ never TEST-064-01 gate evidence). Development tool, not part of the product or o
 
 For each launch path (service: the installed hoh and its hoh-host@ unit; scope: this build's hoh through
 client::delegated_scope) and each ending (normal, fail, timeout = the phase limit, cancel = SIGTERM to the runner,
-sigkill = SIGKILL to the runner (the wrapper) only, gkill = SIGKILL to the guardian service only), it runs the
+sigkill = SIGKILL to the runner (the wrapper) only, gkill = SIGKILL to the guardian service only, forkexit = the
+driver leaves an unregistered forked child and ends normally, setsid = an unregistered setsid child and SIGKILL to the
+runner, dkill = SIGKILL to both the runner and the guardian, the work scope bounded to DKILL_BOUND s), it runs the
 measurement wrapper (`m4measure exclusive`, on a fixture lock pair: the experiment is about lifecycle, not about the
 machine locks) around `m4measure phase measure -- <m4measure test binary> m4_lifecycle_driver`, and then checks from
 outside: the cleanup proof (the guardian's; the wrapper's own after gkill) within 30 s of the ending, measured for every
 ending (normal/fail: the phase's end; timeout: the moment the limit was reached; the others: the signal), the outer
-scope's, the phase scope's and the work scope's cgroups gone, every registered process ended, the test root removed and
-no unit of this execution left in the real manager. The experiment signals nothing but the runner or the guardian it is told to end.
+scope's, the phase scope's and the work scope's cgroups gone, every registered (and the unregistered) process ended, the
+test root removed and no unit of this execution left in the real manager. After a double death (dkill) there is no
+proof: it checks that no cleanup record appears, the lock files are free, and the scopes' bounds end the whole tree in
+time; the test root and the socket are left by design, recorded, then removed by the experiment. The experiment signals nothing but the runner or the guardian it is told to end.
 
 Usage (run under the development test slot): flock <the test slot> \
   python3 scripts/dev/m4_lifecycle_experiment.py --binary <target/debug/deps/m4measure-*> --out <fresh dir> \
@@ -23,9 +27,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'scripts/product/m4measure'
 PATHS = ('service', 'scope')
-MODES = ('normal', 'fail', 'timeout', 'cancel', 'sigkill', 'gkill')
+MODES = ('normal', 'fail', 'timeout', 'cancel', 'sigkill', 'gkill', 'forkexit', 'setsid', 'dkill')
 SETUP_LIMIT = 240
 TIMEOUT_LIMIT = 150
+DKILL_BOUND = 180  # dkill's work scope bound (--scope-max-s): every scope of the run must end by it (DC-M4T03B 4)
 
 
 def alive(pid: int, start: str) -> bool:
@@ -33,6 +38,18 @@ def alive(pid: int, start: str) -> bool:
         return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19] == start
     except (OSError, IndexError):
         return False
+
+
+def free(path: Path) -> bool:
+    import fcntl
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def units(exec_id: str) -> list[str]:
@@ -49,13 +66,14 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
     lk.fixture_init(lk.LockSet.fixture(locks))
     limit = TIMEOUT_LIMIT if mode == 'timeout' else SETUP_LIMIT + 600
     limits = {'debug_integration': 1, 'release_build': 1, 'fixture_build': 1, 'backfill': 1, 'measure': limit}
-    driver_mode = {'normal': 'normal', 'fail': 'fail'}.get(mode, 'hang')
+    driver_mode = {'normal': 'normal', 'fail': 'fail', 'forkexit': 'forkexit', 'setsid': 'setsid'}.get(mode, 'hang')
     exec_id = time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + f'-{path[:2]}{mode[:2]}'
     wrapper_out = out / 'wrapper'
     env = dict(os.environ, M4_ROOT_PARENT=str(root_parent), M4_DRIVER_PATH=path, M4_DRIVER_MODE=driver_mode, M4_DRIVER_OUT=str(out / 'driver'),
                PYTHONDONTWRITEBYTECODE='1')
+    bound = ['--scope-max-s', str(DKILL_BOUND)] if mode == 'dkill' else []
     argv = [sys.executable, str(PKG), 'exclusive', '--fixture-locks', str(locks), '--wait-cap', '5', '--exec-id', exec_id,
-            '--out', str(wrapper_out), '--', sys.executable, str(PKG), 'phase', 'measure', '--dry-run-limits',
+            '--out', str(wrapper_out), *bound, '--', sys.executable, str(PKG), 'phase', 'measure', '--dry-run-limits',
             json.dumps(limits), '--', str(binary), '--exact', 'm4_lifecycle_driver', '--ignored', '--nocapture']
     t0 = time.monotonic()
     with open(out / 'wrapper.stdout', 'wb') as so, open(out / 'wrapper.stderr', 'wb') as se:
@@ -69,9 +87,15 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
         if got_ready and mode == 'cancel':
             ended_at = time.monotonic()
             p.send_signal(signal.SIGTERM)
-        elif got_ready and mode == 'sigkill':
+        elif got_ready and mode in ('sigkill', 'setsid'):
             ended_at = time.monotonic()
             p.send_signal(signal.SIGKILL)  # the wrapper only: an unreaped child of this script, nothing else
+        elif got_ready and mode == 'dkill':  # the guardian and the wrapper: nobody is left to clean up
+            ended_at = time.monotonic()
+            k = subprocess.run(['systemctl', '--user', 'kill', '-s', 'KILL', f'hoh-m4-guardian-{exec_id}.service'],
+                               capture_output=True, text=True, timeout=15)
+            p.send_signal(signal.SIGKILL)
+            (out / 'dkill.json').write_text(json.dumps({'exit': k.returncode, 'stderr': k.stderr}) + '\n')
         elif got_ready and mode == 'gkill':
             ended_at = time.monotonic()
             k = subprocess.run(['systemctl', '--user', 'kill', '-s', 'KILL', f'hoh-m4-guardian-{exec_id}.service'],
@@ -87,7 +111,7 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
     released = wrapper_out / 'guardian/released.json'
     own = wrapper_out / 'wrapper-cleanup.json'
     deadline = time.monotonic() + 60
-    while not (released.exists() or own.exists()) and time.monotonic() < deadline:
+    while mode != 'dkill' and not (released.exists() or own.exists()) and time.monotonic() < deadline:
         time.sleep(0.2)
     cleanup_path = own if own.exists() else wrapper_out / 'guardian/cleanup.json'
     cleanup = json.loads(cleanup_path.read_text()) if cleanup_path.exists() else {}
@@ -98,7 +122,18 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
     scopes_gone = [x['name'] for x in man.get('scopes', []) if x.get('cgroup')
                    and Path('/sys/fs/cgroup', x['cgroup'].lstrip('/')).exists()]
     ids = [(pr['pid'], pr['start']) for pr in man.get('processes', [])]
-    still = [i for i in ids if alive(*i)]
+    extra = (identities or {}).get('unregistered_child') or {}
+    unregistered = [(extra['pid'], extra['start'])] if extra else []
+    dead_after_s = None
+    if mode == 'dkill':  # nobody cleans up: the work scope's bound and the user manager end the tree, or nothing does
+        end = t0 + DKILL_BOUND + 90
+        while time.monotonic() < end and (any(alive(*i) for i in ids + unregistered) or any(
+                Path('/sys/fs/cgroup', x['cgroup'].lstrip('/')).exists() for x in man.get('scopes', []) if x.get('cgroup'))):
+            time.sleep(0.5)
+        dead_after_s = round(time.monotonic() - t0, 3)
+        scopes_gone = [x['name'] for x in man.get('scopes', []) if x.get('cgroup')
+                       and Path('/sys/fs/cgroup', x['cgroup'].lstrip('/')).exists()]
+    still = [i for i in ids + unregistered if alive(*i)]
     left = units(exec_id)
     roots_left = [r['path'] for r in man.get('roots', []) if Path(r['path']).exists()]
     proof_mono = (cleanup.get('finished') or {}).get('mono')
@@ -107,7 +142,7 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
     if (wrapper_out / 'm4/phases/measure.json').exists():
         phase = json.loads((wrapper_out / 'm4/phases/measure.json').read_text())
     # The ending, measured: normal/fail end when the phase's command ended; a timeout when the runner reached the limit.
-    if mode in ('normal', 'fail'):
+    if mode in ('normal', 'fail', 'forkexit'):
         ended_at = (phase.get('ended') or {}).get('mono')
     elif mode == 'timeout':
         start = (phase.get('started') or {}).get('mono')
@@ -130,13 +165,33 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
         'test_root_removed': bool(man.get('roots')) and not roots_left,
         'phase_timeout_recorded': mode != 'timeout' or phase.get('reason') == 'PHASE_TIMEOUT',
     }
+    if mode in ('forkexit', 'setsid'):
+        checks['unregistered_child_recorded'] = bool(unregistered) and (mode != 'setsid' or extra.get('pgid') == extra['pid'])
+    socket = Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'), 'hoh-m4', f'{exec_id}.sock')
+    socket_left = socket.exists()
+    if mode == 'dkill':
+        for k in ('cleanup_proof_ok', 'cleanup_by_expected', 'proof_within_30s_of_ending', 'proof_within_30s_of_trigger',
+                  'test_root_removed'):
+            del checks[k]
+        checks['no_cleanup_after_the_double_death'] = not (released.exists() or own.exists()
+                                                           or (wrapper_out / 'guardian/cleanup.json').exists())
+        checks['lock_files_free'] = all(free(f) for f in (locks / 'slot.lock', locks / 'measure.lock'))
+        checks['ended_by_the_work_scope_bound'] = not still and dead_after_s is not None \
+            and dead_after_s <= DKILL_BOUND + 30
+        checks['work_scope_bound_recorded'] = (wrapper_rec.get('work_scope') or {}).get('runtime_max_s') == DKILL_BOUND
+        # Left by design after a double death, recorded here, then removed by this experiment (its own files).
+        for r in roots_left:
+            subprocess.run(['chmod', '-R', 'u+rwx', r], capture_output=True)
+            subprocess.run(['rm', '-rf', r], capture_output=True)
+        socket.unlink(missing_ok=True)
     result = {'path': path, 'mode': mode, 'exec_id': exec_id, 'argv': argv, 'wrapper_exit': rc,
               'cleanup_trigger': cleanup.get('trigger'), 'proof_s': cleanup.get('proof_s'),
               'cleanup_by': by if cleanup else None, 'cleanup_path': str(cleanup_path), 'ended_at_mono': ended_at,
               'ending_to_proof_s': round(proof_mono - ended_at, 3) if None not in (proof_mono, ended_at) else None,
               'trigger_after_ending_s': round(trigger_mono - ended_at, 3) if None not in (trigger_mono, ended_at) else None,
               'phase': {k: phase.get(k) for k in ('status', 'reason', 'limit_seconds', 'elapsed_seconds', 'exit')},
-              'still_alive': still, 'units_left': left, 'roots_left': roots_left, 'checks': checks,
+              'still_alive': still, 'units_left': left, 'roots_left': roots_left, 'socket_left': socket_left,
+              'unregistered_child': extra or None, 'dead_after_s': dead_after_s, 'checks': checks,
               'ok': all(checks.values())}
     (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     return result

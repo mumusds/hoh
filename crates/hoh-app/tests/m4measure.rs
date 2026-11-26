@@ -839,6 +839,24 @@ fn hanging_claude(bin: &Path) -> R {
 /// on the project disk), the product host on the service path (installed hoh, hoh-host@ unit) or the scope path (this
 /// build's hoh, not the installed one: client::delegated_scope), and a Commander Attempt whose fake agent leaves a
 /// setsid descendant in the Attempt cgroup; registers every object with the guardian before ending as told.
+/// A RuntimeMaxSec of at most `secs` that also ends no later than the measurement's work scope
+/// (HOH_M4_WORK_SCOPE_END, epoch seconds), as scripts/product/m4measure bounds the scopes it starts (DC-M4T03B 4).
+fn work_scope_bound(secs: u32) -> u32 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    std::env::var("HOH_M4_WORK_SCOPE_END")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map_or(secs, |end| {
+            let left = (end - now).clamp(1.0, f64::from(secs));
+            // In [1, secs]: the cast neither truncates a sign nor overflows.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let left = left as u32;
+            left
+        })
+}
+
 #[test]
 #[ignore = "M4-T03 lifecycle experiment: only under scripts/dev/m4_lifecycle_experiment.py"]
 fn m4_lifecycle_driver() -> R {
@@ -851,7 +869,7 @@ fn m4_lifecycle_driver() -> R {
     register(&json!({"kind": "scope", "name": format!("{scope}.scope"), "role": "outer"}))?;
     let manager = installed::Manager::start_with(installed::Options {
         scope: Some(scope.clone()),
-        runtime_max_sec: 3600,
+        runtime_max_sec: work_scope_bound(3600),
         // The project disk (never a tmpfs), given by the experiment (CR28D-302).
         root_in: Some(PathBuf::from(std::env::var("M4_ROOT_PARENT")?)),
         prefix: "m4spec-",
@@ -1109,8 +1127,24 @@ fn m4_lifecycle_driver() -> R {
         .args(["-c", "import json,sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); print(json.dumps([json.loads(r[0]) for r in c.execute(\"SELECT payload_json FROM events WHERE kind='attempt.tracking'\")]))"])
         .arg(&db)
         .output()?;
+    // forkexit and setsid: one more process nobody registers, forked off (and, for setsid, in a session of its own) so
+    // that no process group or session reaches it: only its scope's cgroup contains it (M4T03A-300/301).
+    let unregistered = match mode.as_str() {
+        "forkexit" | "setsid" => {
+            let line = if mode == "setsid" {
+                "setsid sleep 600 </dev/null >/dev/null 2>&1 & echo $!"
+            } else {
+                "sleep 600 </dev/null >/dev/null 2>&1 & echo $!"
+            };
+            let forked = Command::new("sh").args(["-c", line]).output()?;
+            let pid: u32 = String::from_utf8_lossy(&forked.stdout).trim().parse()?;
+            identity(pid)?
+        }
+        _ => Value::Null,
+    };
     let identities = json!({
-        "path": path, "mode": mode, "exec_id": exec, "outer_scope": {"name": format!("{scope}.scope"), "cgroup": cgroup},
+        "path": path, "mode": mode, "exec_id": exec, "unregistered_child": unregistered,
+        "outer_scope": {"name": format!("{scope}.scope"), "cgroup": cgroup},
         "private_manager": {"pid": manager_pid, "start": start_of(manager_pid)?, "root": manager.root()},
         "host_json": info, "host_unit": host_unit, "unit_show": unit_show,
         "host": host_id, "agent": agent_id, "setsid_descendant": descendant_id,
@@ -1122,7 +1156,7 @@ fn m4_lifecycle_driver() -> R {
     )?;
     std::fs::write(out.join("ready"), b"")?;
     match mode.as_str() {
-        "normal" => Ok(()),
+        "normal" | "forkexit" => Ok(()),
         "fail" => Err("the driver fails on purpose (lifecycle experiment)".into()),
         _ => loop {
             std::thread::sleep(Duration::from_secs(1));
