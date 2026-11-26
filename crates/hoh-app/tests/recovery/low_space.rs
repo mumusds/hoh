@@ -711,6 +711,92 @@ async fn test_064_04_replay_once() -> R {
             ..hoh_core::persistence::Options::new(hoh_core::spawn::Direct::shared())
         },
     )?;
+    // M4T03B-102 stall band: an input accepted at MIN_FREE + text.len() leaves ~MIN_FREE free
+    // (< MIN_FREE + 1 MiB). Neither consume_input nor route_input writes an object afterwards, so
+    // neither may stall the input in QUEUED inside [MIN_FREE, MIN_FREE + 1 MiB).
+    let stall_cmd_id = "inp-stall-band-cmd";
+    store
+        .enqueue_input(NewInput {
+            input_id: stall_cmd_id.to_owned(),
+            run_id: run_id.clone(),
+            kind: "STEER".to_owned(),
+            target_role: Some("commander".to_owned()),
+            payload: json!({"text": text}),
+        })
+        .await?;
+    let stall_dev_id = "inp-stall-band-dev";
+    super::seed(
+        &project,
+        &format!(
+            "INSERT OR IGNORE INTO sessions(session_id, agent, role, agent_version, capabilities_json)
+               VALUES ('s-dev', 'claude', 'developer', '1.0', '{{}}');
+             INSERT OR REPLACE INTO role_bindings(run_id, role, agent, session_id, role_epoch, state, config_revision, bound_at)
+               VALUES ('{run_id}', 'developer', 'claude', 's-dev', 1, 'ACTIVE', 1, '2026-11-26T00:00:00Z');"
+        ),
+    )?;
+    store
+        .enqueue_input(NewInput {
+            input_id: stall_dev_id.to_owned(),
+            run_id: run_id.clone(),
+            kind: "STEER".to_owned(),
+            target_role: Some("developer".to_owned()),
+            payload: json!({"text": text}),
+        })
+        .await?;
+    // Remaining space right after HTTP 202 accepted a 32 KiB input: MIN_FREE (strictly < MIN_FREE + 1 MiB).
+    fault.set_available(Some(MIN_FREE));
+    let stall_now = SystemTime::UNIX_EPOCH + Duration::from_secs(19_000);
+    let cmd_claimed = store
+        .claim_inputs(stall_now, vec!["commander".to_owned()], 16)
+        .await?;
+    let cmd_row = cmd_claimed
+        .into_iter()
+        .find_map(|c| c.start().filter(|row| row.message_id == stall_cmd_id))
+        .ok_or("expected commander stall-band input")?;
+    let dev_claimed = store
+        .claim_inputs(stall_now, vec!["developer".to_owned()], 16)
+        .await?;
+    let dev_row = dev_claimed
+        .into_iter()
+        .find_map(|c| c.start().filter(|row| row.message_id == stall_dev_id))
+        .ok_or("expected developer stall-band input")?;
+    let cmd_consumed = store.consume_input(cmd_row.clone(), stall_now).await?;
+    assert!(
+        cmd_consumed.is_some(),
+        "consume_input writes no object and must not stall at MIN_FREE remaining"
+    );
+    store
+        .settle_outbox(
+            &cmd_row.message_id,
+            cmd_row.attempt_count,
+            hoh_core::persistence::Settlement::Delivered,
+            16,
+        )
+        .await?;
+    assert_eq!(
+        store.reader()?.input(stall_cmd_id)?.map(|r| r.state),
+        Some(InputState::Delivered)
+    );
+    let dev_routed = store
+        .route_input(hoh_core::persistence::InputRouting::Stage {
+            row: dev_row.clone(),
+            attempt: None,
+            now: stall_now,
+        })
+        .await?;
+    assert!(
+        dev_routed.reply.is_some(),
+        "route_input(Stage) writes no object and must not stall at MIN_FREE remaining"
+    );
+    store
+        .settle_outbox(
+            &dev_row.message_id,
+            dev_row.attempt_count,
+            hoh_core::persistence::Settlement::Delivered,
+            16,
+        )
+        .await?;
+
     let queued_id = "inp-queued-low-1";
     store
         .enqueue_input(NewInput {
@@ -721,7 +807,49 @@ async fn test_064_04_replay_once() -> R {
             payload: json!({"text": text}),
         })
         .await?;
+    let stream_id = "inp-queued-stream-1";
+    store
+        .enqueue_input(NewInput {
+            input_id: stream_id.to_owned(),
+            run_id: run_id.clone(),
+            kind: "STEER".to_owned(),
+            target_role: Some("commander".to_owned()),
+            payload: json!({"text": text}),
+        })
+        .await?;
+
+    // Known-length delivery write uses text.len() (NOT max(text.len(), 1 MiB)): at MIN_FREE + text.len()
+    // (inside the old [MIN_FREE, MIN_FREE + 1 MiB) stall band), known-length does NOT defer, whereas
+    // an unknown-length stream (None) reserves 1 MiB and DOES defer with required_bytes = MIN_FREE + 1 MiB.
+    fault.set_available(Some(MIN_FREE + text.len() as u64));
+    assert!(
+        !store
+            .defer_input_if_low_space(queued_id, Some(text.len() as u64))
+            .await?,
+        "known-length delivery write must use text.len(), not 1 MiB"
+    );
+    assert!(
+        store.defer_input_if_low_space(stream_id, None).await?,
+        "unknown-length stream delivery write must reserve 1 MiB"
+    );
+    assert_eq!(
+        query(
+            &db(&project),
+            &format!(
+                "SELECT json_extract(payload_json, '$.required_bytes') FROM events \
+                 WHERE kind = 'runner.diagnostic' \
+                 AND json_extract(payload_json, '$.input_id') = '{stream_id}'"
+            )
+        )?,
+        (MIN_FREE + hoh_core::space::UNKNOWN_LENGTH_RESERVE_BYTES).to_string()
+    );
+    // A step that writes no object (Some(0)) never delays even under low space.
     fault.set_available(Some(2 << 20));
+    assert!(
+        !store.defer_input_if_low_space(queued_id, Some(0)).await?,
+        "zero-byte (no object write) step must never defer"
+    );
+
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(20_000);
     let claimed = store
         .claim_inputs(now, vec!["commander".to_owned()], 8)
@@ -733,7 +861,9 @@ async fn test_064_04_replay_once() -> R {
     // First: if the state tx itself fails with DB_FULL during low-space delivery, input stays QUEUED
     // and we report DB_FULL without claiming any diagnostic was persisted.
     fault.set_db_full(true);
-    let err_full = store.consume_input(row.clone(), now).await;
+    let err_full = store
+        .defer_input_if_low_space(queued_id, Some(text.len() as u64))
+        .await;
     assert!(
         matches!(err_full, Err(PersistError::Full(_))),
         "state tx failure during diagnostic must report DB_FULL, got {err_full:?}"
@@ -755,11 +885,14 @@ async fn test_064_04_replay_once() -> R {
         "must not claim diagnostic persisted when state tx failed with DB_FULL"
     );
 
-    // Second: state tx can commit while object space is low -> input stays QUEUED, diagnostic persisted once.
-    let consumed = store.consume_input(row.clone(), now).await?;
+    // Second: state tx can commit while object space is low -> input stays QUEUED, diagnostic persisted once
+    // with exact known-length required_bytes = MIN_FREE + text.len().
+    let deferred = store
+        .defer_input_if_low_space(queued_id, Some(text.len() as u64))
+        .await?;
     assert!(
-        consumed.is_none(),
-        "low-space delivery must defer and keep input QUEUED, got {consumed:?}"
+        deferred,
+        "low-space delivery object write must defer and keep input QUEUED"
     );
     assert_eq!(
         store.reader()?.input(queued_id)?.map(|r| r.state),
@@ -772,15 +905,24 @@ async fn test_064_04_replay_once() -> R {
             &format!(
                 "SELECT count(*) FROM events WHERE kind = 'runner.diagnostic' \
                  AND json_extract(payload_json, '$.input_id') = '{queued_id}' \
-                 AND json_extract(payload_json, '$.reason') = 'STORAGE_LOW_SPACE'"
+                 AND json_extract(payload_json, '$.reason') = 'STORAGE_LOW_SPACE' \
+                 AND json_extract(payload_json, '$.required_bytes') = {}",
+                MIN_FREE + text.len() as u64
             )
         )?,
         "1",
-        "must persist low-space delivery diagnostic with input_id"
+        "must persist low-space delivery diagnostic with input_id and exact known-length required_bytes"
     );
 
-    // Recover space -> consume succeeds, transitions QUEUED -> DELIVERED, still 1 public.message!
-    fault.set_available(Some(256 << 20));
+    // Recover space to exact boundary MIN_FREE + text.len() -> delivery proceeds, transitions QUEUED -> DELIVERED,
+    // still 1 public.message!
+    fault.set_available(Some(MIN_FREE + text.len() as u64));
+    assert!(
+        !store
+            .defer_input_if_low_space(queued_id, Some(text.len() as u64))
+            .await?,
+        "delivery object write must proceed at MIN_FREE + text.len()"
+    );
     let delivered = store
         .consume_input(row, now + Duration::from_secs(2))
         .await?;

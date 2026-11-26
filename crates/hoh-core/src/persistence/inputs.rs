@@ -495,38 +495,35 @@ fn transition(
     )
 }
 
-/// Preflight free space before delivering a large (`>16 KiB` or externalised) `QUEUED` input (CR-028 §5):
+/// Preflight free space before a delivery step that writes an object (`write_bytes: Some(len)` for
+/// known-length payloads, `None` for unknown-length streams reserving 1 MiB, `Some(0)` for steps
+/// that write no object and therefore never delay) (CR-028 §5, M4T03B-102):
 /// on low space, keep the input `QUEUED`, write NO receipt, persist an idempotent `runner.diagnostic` naming
 /// `input_id` + `STORAGE_LOW_SPACE` + byte counts, and return `Ok(true)` so the delivery defers for retry.
 /// If the diagnostic commit itself fails (e.g. `DB_FULL`), the error propagates without claiming persistence.
 pub(super) fn defer_if_low_space(
     tx: &Transaction<'_>,
     row: &InputRow,
+    write_bytes: Option<u64>,
     ctx: &super::writer::Ctx<'_>,
 ) -> Result<bool, PersistError> {
     if row.state != InputState::Queued {
         return Ok(false);
     }
-    let text_len = row.payload["text"].as_str().map_or(0, str::len);
-    let has_refs = row.payload.get("refs").is_some_and(|v| !v.is_null());
-    if text_len <= (16 << 10) && !has_refs {
+    if write_bytes == Some(0) {
         return Ok(false);
     }
-    let write_bytes = (text_len as u64).max(crate::space::UNKNOWN_LENGTH_RESERVE_BYTES);
     let root = tx
         .path()
         .filter(|p| !p.is_empty())
         .and_then(|p| std::path::Path::new(p).parent())
         .and_then(std::path::Path::parent);
     let preflight = match (root, ctx.public_available_bytes()) {
-        (Some(root), ov) => crate::space::preflight_with(
-            &root.join(".hoh"),
-            Some(write_bytes),
-            ctx.min_free_bytes(),
-            ov,
-        ),
+        (Some(root), ov) => {
+            crate::space::preflight_with(&root.join(".hoh"), write_bytes, ctx.min_free_bytes(), ov)
+        }
         (None, Some(avail)) => {
-            crate::space::check(avail, Some(write_bytes), ctx.min_free_bytes()).map_err(Into::into)
+            crate::space::check(avail, write_bytes, ctx.min_free_bytes()).map_err(Into::into)
         }
         (None, None) => Ok(()),
     };
@@ -578,6 +575,28 @@ pub(super) fn defer_if_low_space(
         )?;
     }
     Ok(true)
+}
+
+/// Delivery-stage preflight for a queued input whose next step will write an object of `write_bytes`
+/// (`Some(0)` never delays; `Some(n)` uses exact `n`; `None` reserves 1 MiB for unknown-length streams).
+pub(super) fn defer_low_space(
+    conn: &mut Connection,
+    input_id: &str,
+    write_bytes: Option<u64>,
+    ctx: &super::writer::Ctx<'_>,
+) -> Result<bool, PersistError> {
+    if write_bytes == Some(0) {
+        return Ok(false);
+    }
+    let tx = writer::begin(conn, ctx)?;
+    let Some(row) = read_input(&tx, input_id)? else {
+        return Ok(false);
+    };
+    if defer_if_low_space(&tx, &row, write_bytes, ctx)? {
+        writer::commit(tx, ctx)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Consume an input notice once, using its stored envelope and a durable receipt.
@@ -637,10 +656,6 @@ pub(super) fn consume(
     } else {
         None
     };
-    if reason.is_none() && defer_if_low_space(&tx, &row, ctx)? {
-        writer::commit(tx, ctx)?;
-        return Ok(None);
-    }
     if row.state == InputState::Queued {
         change(
             &tx,
