@@ -161,7 +161,10 @@ pub enum Process {
     /// Not there, or the pid names another process (`basis`, e.g. "start_time_differs"): no signal was sent.
     Gone { basis: String },
     /// Ours and alive: stopped by these steps; `reaped` whether it and its group are gone.
-    Stopped { steps: Vec<SettleStep>, reaped: bool },
+    Stopped {
+        steps: Vec<SettleStep>,
+        reaped: bool,
+    },
     /// Whether anything of it still runs cannot be told (its leader gone with members left in its group, or a
     /// RUNNING attempt with no process recorded): no signal was sent, and its slot stays held (M2T05R-01, -02).
     Uncertain { basis: String },

@@ -457,8 +457,12 @@ impl State<'_> {
                 for key in facts {
                     payload[*key] = item[*key].clone();
                 }
-                self.event(&format!("item-{n}"), ProducedEventKind::AdapterItem, payload)
-                    .await?;
+                self.event(
+                    &format!("item-{n}"),
+                    ProducedEventKind::AdapterItem,
+                    payload,
+                )
+                .await?;
                 if method == "item/completed" && kind == "agentMessage" {
                     self.reply = item["text"].as_str().map(str::to_owned);
                 }

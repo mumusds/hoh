@@ -165,7 +165,10 @@ fn kind_registry_dynamic_branches_produce_registered_variants() {
             assert!(settle_kinds.insert(kind));
         }
     }
-    assert_eq!(settle_kinds.len(), crate::reconcile::SettleStep::ALL.len() * 2);
+    assert_eq!(
+        settle_kinds.len(),
+        crate::reconcile::SettleStep::ALL.len() * 2
+    );
     assert_eq!(settle_kinds.len(), 30);
 
     // Runner outside helper.
