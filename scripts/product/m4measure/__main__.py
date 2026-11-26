@@ -12,6 +12,7 @@
   outer-scope -- CMD   CMD in the transient real-manager scope hoh-m4-manager-<exec>.scope (RuntimeMaxSec=3600),
                        registered with the guardian before it starts.
   register JSON        register one owned object (process/cgroup/unit/scope/root) with the guardian.
+  verdict              the guardian's noise verdict so far (exit 0 OK, 78 MEASUREMENT_NOISE), for the check's EXIT merge.
   admit                judge injected or recorded noise windows and merge the verdict into test-result rows.
   subrecord            write one subcase record ($HOH_EVIDENCE_DIR/m4/<name>/record.json) with its raw files' digests.
   collect              merge every subcase record into $HOH_EVIDENCE_DIR/m4-measurements.json, once.
@@ -171,6 +172,18 @@ def cmd_outer_scope(a) -> int:
     return child.wait()
 
 
+def cmd_verdict(a) -> int:
+    try:
+        r = client.from_env({'op': 'verdict'})
+    except client.GuardianError as exc:
+        say(f'FAIL: {exc}')
+        return 1
+    print(json.dumps(r))
+    if not r.get('ok'):
+        return 1
+    return 78 if r['verdict']['status'] == 'NOISE' else 0
+
+
 def cmd_admit(a) -> int:
     import admission
     from proc import write_json
@@ -255,6 +268,8 @@ def main(argv=None) -> int:
     s.add_argument('--name', required=True)
     s.add_argument('--ready')
     s.set_defaults(func=cmd_outer_scope)
+    s = sub.add_parser('verdict')
+    s.set_defaults(func=cmd_verdict)
     s = sub.add_parser('admit')
     s.add_argument('--windows', required=True)
     s.add_argument('--start', type=float, required=True)

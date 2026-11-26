@@ -121,6 +121,12 @@ class Shared(unittest.TestCase):
                'try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);print("free")\nexcept BlockingIOError:print("held")\n')
         r=self.run_shared(sys.executable,'-c',probe,str(self.ls.measure))
         self.assertEqual((r.returncode,r.stdout.strip()),(0,'held'),r.stderr)
+    def test_an_ordinary_load_does_not_start_while_a_measurement_holds_the_lock(self):
+        held=locks.acquire_exclusive(self.ls,cap=2.0);marker=self.dir/'started'
+        p=subprocess.Popen(CLI+['shared','--fixture-locks',str(self.dir),'--','touch',str(marker)],stderr=subprocess.PIPE,text=True)
+        time.sleep(1.5);self.assertFalse(marker.exists());self.assertIsNone(p.poll())
+        held.close();_,err=p.communicate(timeout=10)
+        self.assertEqual(p.returncode,0);self.assertTrue(marker.exists());self.assertIn('waiting for the shared measurement lock',err)
     def test_no_registration_runs_without_the_lock_and_says_so(self):
         self.ls.conf.unlink()
         r=self.run_shared(sys.executable,'-c','print("ran")')
@@ -176,6 +182,14 @@ class Exclusive(unittest.TestCase):
         end=time.monotonic()+10
         while unit_state(unit) not in ('inactive','') and time.monotonic()<end:time.sleep(0.1)
         self.assertIn(unit_state(unit),('inactive',''))
+    def test_the_guardian_samples_noise_once_a_second_and_answers_its_verdict(self):
+        r=self.wrap('bash','-c',f'sleep 2.5; {sys.executable} {PKG} verdict; echo verdict-exit=$?')
+        self.assertEqual(r.returncode,0,r.stderr)
+        reply=json.loads(r.stdout.splitlines()[0]);v=reply['verdict']
+        self.assertIn(v['status'],('OK','NOISE'));self.assertGreaterEqual(v['windows'],2)
+        self.assertNotIn('observation_gap',v['classes']);self.assertNotIn('lock_coverage_unverifiable',v['classes'])
+        self.assertIn(f'verdict-exit={78 if v["status"]=="NOISE" else 0}',r.stdout)
+        rows=(self.out/'guardian/noise-samples.jsonl').read_text().splitlines();self.assertGreaterEqual(len(rows),2)
     def test_busy_locks_start_nothing_and_exit_78(self):
         fd=os.open(self.ls.slot,os.O_RDONLY);self.addCleanup(os.close,fd);fcntl.flock(fd,fcntl.LOCK_EX)
         marker=self.dir/'started';t=time.monotonic()
