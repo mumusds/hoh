@@ -241,6 +241,8 @@ class Run:
             rec['cleanup'] = {'by': 'guardian', **{k: done.get(k) for k in ('ok', 'error', 'timeouts', 'verdict')}}
         # Only here, after a successful proof, do this wrapper's copies of the lock descriptors go.
         rec['released'] = self.held.close()
+        if done is None and not self.guardian_alive():
+            self.sock.unlink(missing_ok=True)  # the guardian unlinks its socket itself; a dead one cannot
         rec['proof_ok'] = bool(proof.get('ok'))
         if rc is None:
             rc = self.child.wait()

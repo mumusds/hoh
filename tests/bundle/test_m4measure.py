@@ -237,6 +237,9 @@ class Exclusive(unittest.TestCase):
         rec=self.record()
         self.assertEqual((p.returncode,rec['reason'],rec['cleanup']['by'],rec['proof_ok']),(1,'guardian_died','wrapper',True),rec)
         own=json.loads((self.out/'wrapper-cleanup.json').read_text());self.assertTrue(own['ok'],own)
+        sock=Path(rec['guardian']['argv'][rec['guardian']['argv'].index('--socket')+1])
+        self.addCleanup(lambda:sock.unlink(missing_ok=True))
+        self.assertFalse(sock.exists(),f'the dead guardian\'s socket {sock} is left behind')
         self.assertLessEqual(own['finished']['mono'],rec['released']['closed_mono'])
         self.assertFalse(any(alive(*i) for i in ids),ids)
         self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
@@ -499,6 +502,11 @@ class GuardianHello(unittest.TestCase):
         for fd in fds:
             with self.assertRaises(OSError):os.fstat(fd)
         self.assertEqual(g.lock_fds,[])
+    def test_a_guardian_that_never_got_a_hello_removes_its_socket(self):
+        import guardian
+        d=tmpdir(self);g=guardian.Guardian(d/'state',d/'sock');g.term=True
+        old=signal.getsignal(signal.SIGTERM);self.addCleanup(signal.signal,signal.SIGTERM,old)
+        self.assertEqual(g.serve(),1);self.assertFalse((d/'sock').exists())
     def test_group_members_found_later_are_persisted_for_the_wrappers_own_cleanup(self):
         import guardian
         d=tmpdir(self);g=guardian.Guardian(d/'state',d/'sock');g.manifest=lifecycle.Manifest({});self.addCleanup(g.manifest.close)

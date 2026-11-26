@@ -256,6 +256,8 @@ class Guardian:
             ready, _, _ = select.select(fds, [], [], timeout)
             if self.hello is None and (self.term or time.monotonic() > idle_until):
                 self.log('no_hello')
+                srv.close()
+                self.sock_path.unlink(missing_ok=True)
                 return 1
             if self.term and not self.over:
                 self.over = True
