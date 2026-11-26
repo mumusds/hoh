@@ -213,7 +213,7 @@ fn by_cgroup(
     outside: &mut Outside,
     row: &UnfinishedRow,
     (term, kill): (Duration, Duration),
-    mut steps: Vec<String>,
+    mut steps: Vec<hoh_core::reconcile::SettleStep>,
 ) -> Process {
     let (in_steps, in_cgroup) = cgroup.stop(term, kill);
     steps.extend(in_steps);
@@ -227,7 +227,11 @@ fn by_cgroup(
 }
 
 /// The process as recorded once its processes outside the group were stopped: unchanged when there were none.
-fn with_outside(group: Process, outside: Vec<String>, proof: Proof) -> Process {
+fn with_outside(
+    group: Process,
+    outside: Vec<hoh_core::reconcile::SettleStep>,
+    proof: Proof,
+) -> Process {
     match group {
         group if proof == Proof::Done && outside.is_empty() => group,
         Process::Stopped { mut steps, reaped } => {
@@ -262,17 +266,15 @@ pub(super) fn stopped(stopped: &identity::Stopped) -> Process {
 }
 
 /// A stop's steps as the reconcile records them.
-fn step_names(steps: &[StopStep]) -> Vec<String> {
+fn step_names(steps: &[StopStep]) -> Vec<hoh_core::reconcile::SettleStep> {
+    use hoh_core::reconcile::SettleStep;
     steps
         .iter()
-        .map(|s| {
-            match s {
-                StopStep::Term => "sigterm",
-                StopStep::Kill => "sigkill",
-                StopStep::Reaped => "reaped",
-                StopStep::Lost => "lost_track",
-            }
-            .to_owned()
+        .map(|s| match s {
+            StopStep::Term => SettleStep::Sigterm,
+            StopStep::Kill => SettleStep::Sigkill,
+            StopStep::Reaped => SettleStep::Reaped,
+            StopStep::Lost => SettleStep::LostTrack,
         })
         .collect()
 }
@@ -495,11 +497,12 @@ mod tests {
     #[test]
     fn without_the_proof_the_process_is_recorded_unreaped() {
         // M2T06R-251 (decision 8d): the group's record, then what was done outside it; no proof, no end.
+        use hoh_core::reconcile::SettleStep;
         let stopped = |reaped| Process::Stopped {
-            steps: vec!["sigterm".to_owned(), "reaped".to_owned()],
+            steps: vec![SettleStep::Sigterm, SettleStep::Reaped],
             reaped,
         };
-        let outside = vec!["outside_sigterm".to_owned()];
+        let outside = vec![SettleStep::OutsideSigterm];
         assert_eq!(
             with_outside(stopped(true), Vec::new(), Proof::Done),
             stopped(true)
@@ -509,9 +512,9 @@ mod tests {
                 with_outside(stopped(true), outside.clone(), proof),
                 Process::Stopped {
                     steps: vec![
-                        "sigterm".to_owned(),
-                        "reaped".to_owned(),
-                        "outside_sigterm".to_owned()
+                        SettleStep::Sigterm,
+                        SettleStep::Reaped,
+                        SettleStep::OutsideSigterm
                     ],
                     reaped: false
                 }

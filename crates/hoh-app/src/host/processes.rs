@@ -721,20 +721,29 @@ impl Outside {
         &mut self,
         term_grace: Duration,
         kill_grace: Duration,
-    ) -> (Vec<String>, Proof) {
+    ) -> (Vec<hoh_core::reconcile::SettleStep>, Proof) {
+        use hoh_core::reconcile::SettleStep;
         // Only scans made after the group was stopped count for the proof (M2T06R-252).
         self.group_alive();
         let mut steps = Vec::new();
         let mut proof = self.scan();
-        for (signal, name, grace) in [
-            (rustix::process::Signal::TERM, "outside_sigterm", term_grace),
-            (rustix::process::Signal::KILL, "outside_sigkill", kill_grace),
+        for (signal, step, grace) in [
+            (
+                rustix::process::Signal::TERM,
+                SettleStep::OutsideSigterm,
+                term_grace,
+            ),
+            (
+                rustix::process::Signal::KILL,
+                SettleStep::OutsideSigkill,
+                kill_grace,
+            ),
         ] {
             if proof == Proof::Done {
                 break;
             }
             if self.signal(signal) {
-                steps.push(name.to_owned());
+                steps.push(step);
             }
             let end = Instant::now() + grace;
             loop {
@@ -746,10 +755,10 @@ impl Outside {
             }
         }
         if proof == Proof::Done && !steps.is_empty() {
-            steps.push("outside_reaped".to_owned());
+            steps.push(SettleStep::OutsideReaped);
         }
         if proof == Proof::Incomplete {
-            steps.push("outside_unreadable".to_owned());
+            steps.push(SettleStep::OutsideUnreadable);
         }
         (steps, proof)
     }
@@ -1115,7 +1124,10 @@ mod tests {
         assert_eq!(outside.scan(), Proof::Pending);
         scans.store(0, std::sync::atomic::Ordering::SeqCst);
         let (steps, proof) = outside.stop(Duration::from_secs(5), Duration::from_secs(5));
-        assert_eq!((steps, proof), (Vec::<String>::new(), Proof::Done));
+        assert_eq!(
+            (steps, proof),
+            (Vec::<hoh_core::reconcile::SettleStep>::new(), Proof::Done)
+        );
         assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 2);
         Ok(())
     }

@@ -142,38 +142,31 @@ fn kind_registry_dynamic_branches_produce_registered_variants() {
         assert_eq!(expected.class(), expected_class);
     }
 
-    // All 30 settle step combinations (15 suffixes x 2 prefixes).
-    let suffixes = [
-        "inspected",
-        "native_cancel",
-        "sigterm",
-        "sigkill",
-        "reaped",
-        "lost_track",
-        "cgroup_sigterm",
-        "cgroup_sigterm_incomplete",
-        "cgroup_kill",
-        "cgroup_reaped",
-        "cgroup_unreadable",
-        "outside_sigterm",
-        "outside_sigkill",
-        "outside_reaped",
-        "outside_unreadable",
-    ];
+    // All 30 settle step combinations derived from typed SettleStep::ALL (no hand-written suffix list).
     let mut settle_kinds = BTreeSet::new();
+    let mut step_wires = BTreeSet::new();
+    for &step in crate::reconcile::SettleStep::ALL {
+        assert!(
+            step_wires.insert(step.as_str()),
+            "duplicate SettleStep wire string `{}`",
+            step.as_str()
+        );
+        assert_eq!(
+            serde_json::to_value(step).expect("serialize SettleStep"),
+            serde_json::Value::String(step.as_str().to_owned())
+        );
+    }
     for lease_expired in [true, false] {
         let prefix = if lease_expired { "lease" } else { "runner" };
-        for suffix in suffixes {
-            let kind = ProducedEventKind::from_settle_step(lease_expired, suffix)
-                .unwrap_or_else(|| panic!("missing settle step {prefix}.{suffix}"));
-            assert_eq!(kind.as_str(), format!("{prefix}.{suffix}"));
+        for &step in crate::reconcile::SettleStep::ALL {
+            let kind = ProducedEventKind::from_settle_step(lease_expired, step);
+            assert_eq!(kind.as_str(), format!("{prefix}.{}", step.as_str()));
             assert_eq!(kind.class(), &[Layer::Iteration]);
             assert!(settle_kinds.insert(kind));
         }
     }
+    assert_eq!(settle_kinds.len(), crate::reconcile::SettleStep::ALL.len() * 2);
     assert_eq!(settle_kinds.len(), 30);
-    assert_eq!(ProducedEventKind::from_settle_step(true, "bogus"), None);
-    assert_eq!(ProducedEventKind::from_settle_step(false, "bogus"), None);
 
     // Runner outside helper.
     assert_eq!(
@@ -417,5 +410,19 @@ fn kind_registry_public_diagnostic_follows_unknown_row() {
             ..Default::default()
         }),
         vec![Layer::Project]
+    );
+}
+
+#[test]
+fn kind_registry_settle_steps_are_typed_and_derived_from_enum() {
+    let reconcile_src = include_str!("../reconcile.rs");
+    assert!(
+        !reconcile_src.contains("Stopped { steps: Vec<String>"),
+        "Process::Stopped.steps must use typed SettleStep, not Vec<String>"
+    );
+    let kinds_src = include_str!("../kinds.rs");
+    assert!(
+        !kinds_src.contains("fn from_settle_step(lease_expired: bool, step: &str)"),
+        "from_settle_step must take typed SettleStep, not &str"
     );
 }

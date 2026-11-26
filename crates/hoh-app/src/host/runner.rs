@@ -2366,21 +2366,18 @@ fn step(
     row: &UnfinishedRow,
     lease_expired: bool,
     pass: &str,
-    name: &str,
+    step: hoh_core::reconcile::SettleStep,
     payload: Value,
-) -> Result<NewEvent, PersistError> {
-    let kind = hoh_core::kinds::ProducedEventKind::from_settle_step(lease_expired, name)
-        .ok_or_else(|| {
-            PersistError::IntegrityViolation(format!("unknown settle step event kind: {name}"))
-        })?;
-    Ok(NewEvent {
+) -> NewEvent {
+    let kind = hoh_core::kinds::ProducedEventKind::from_settle_step(lease_expired, step);
+    NewEvent {
         intent: Intent::Progress,
         project_id: row.project_id.clone(),
-        event_id: hoh_core::ids::child_id(&row.attempt_id, &format!("{pass}/{name}")),
+        event_id: hoh_core::ids::child_id(&row.attempt_id, &format!("{pass}/{}", step.as_str())),
         run_id: Some(row.run_id.clone()),
         kind,
         payload,
-    })
+    }
 }
 
 /// Settle `id`, which this host can no longer trust to end by itself: its lease expired (`lease_expired`), its
@@ -2477,26 +2474,26 @@ async fn settle(
             &row,
             lease_expired,
             &pass,
-            "inspected",
+            hoh_core::reconcile::SettleStep::Inspected,
             json!({"attempt_id": id, "cause": cause, "lease_epoch": row.lease_epoch, "found": found}),
-        )?,
+        ),
         step(
             &row,
             lease_expired,
             &pass,
-            "native_cancel",
+            hoh_core::reconcile::SettleStep::NativeCancel,
             json!({"attempt_id": id, "sent": cancelled}),
-        )?,
+        ),
     ];
     if let Process::Stopped { steps, .. } = &process {
-        for name in steps {
+        for &settle_step in steps {
             events.push(step(
                 &row,
                 lease_expired,
                 &pass,
-                name,
+                settle_step,
                 json!({"attempt_id": id}),
-            )?);
+            ));
         }
     }
     store

@@ -659,33 +659,38 @@ impl AttemptGroup {
     /// Stop what is left in it as a group is stopped (SIGTERM, `term_grace`, `cgroup.kill`, `kill_grace`), the
     /// attempt's group already stopped or gone (blocking): the steps taken and where the proof ended. It is removed
     /// once proved empty.
-    pub(super) fn stop(&self, term_grace: Duration, kill_grace: Duration) -> (Vec<String>, Proof) {
+    pub(super) fn stop(
+        &self,
+        term_grace: Duration,
+        kill_grace: Duration,
+    ) -> (Vec<hoh_core::reconcile::SettleStep>, Proof) {
+        use hoh_core::reconcile::SettleStep;
         let mut steps = Vec::new();
         let mut proof = self.proof();
         if proof == Proof::Pending {
             let termed = self.terminate();
             if termed.sent {
-                steps.push("cgroup_sigterm".to_owned());
+                steps.push(SettleStep::CgroupSigterm);
             }
             if !termed.whole {
-                steps.push("cgroup_sigterm_incomplete".to_owned());
+                steps.push(SettleStep::CgroupSigtermIncomplete);
             }
             proof = self.wait(term_grace);
         }
         if proof == Proof::Pending {
             if self.kill() {
-                steps.push("cgroup_kill".to_owned());
+                steps.push(SettleStep::CgroupKill);
             }
             proof = self.wait(kill_grace);
         }
         match proof {
             Proof::Done => {
                 if !steps.is_empty() {
-                    steps.push("cgroup_reaped".to_owned());
+                    steps.push(SettleStep::CgroupReaped);
                 }
                 self.remove();
             }
-            Proof::Incomplete => steps.push("cgroup_unreadable".to_owned()),
+            Proof::Incomplete => steps.push(SettleStep::CgroupUnreadable),
             Proof::Pending => {}
         }
         (steps, proof)
@@ -1021,8 +1026,8 @@ mod tests {
             stopped,
             (
                 vec![
-                    "cgroup_sigterm_incomplete".to_owned(),
-                    "cgroup_kill".to_owned()
+                    hoh_core::reconcile::SettleStep::CgroupSigtermIncomplete,
+                    hoh_core::reconcile::SettleStep::CgroupKill
                 ],
                 Proof::Pending
             )
@@ -1464,7 +1469,10 @@ mod tests {
         let (steps, proof) = group.stop(Duration::from_millis(30), Duration::from_millis(30));
         assert_eq!(
             (steps, proof),
-            (vec!["cgroup_kill".to_owned()], Proof::Pending)
+            (
+                vec![hoh_core::reconcile::SettleStep::CgroupKill],
+                Proof::Pending
+            )
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("cgroup.kill"))?,
@@ -1491,7 +1499,10 @@ mod tests {
         )?;
         assert_eq!(
             (steps, proof),
-            (vec!["cgroup_unreadable".to_owned()], Proof::Incomplete)
+            (
+                vec![hoh_core::reconcile::SettleStep::CgroupUnreadable],
+                Proof::Incomplete
+            )
         );
         Ok(())
     }
@@ -1750,7 +1761,10 @@ mod tests {
         assert_eq!(
             stopped,
             (
-                vec!["cgroup_sigterm".to_owned(), "cgroup_reaped".to_owned()],
+                vec![
+                    hoh_core::reconcile::SettleStep::CgroupSigterm,
+                    hoh_core::reconcile::SettleStep::CgroupReaped
+                ],
                 Proof::Done
             )
         );
