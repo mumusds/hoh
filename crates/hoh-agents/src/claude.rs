@@ -27,6 +27,7 @@ use crate::adapter::{
 use crate::frame::{Frame, Skip};
 use crate::known;
 use crate::process::{Cause, Config, Escalation, Event, Process, Signal, Step, Termination};
+use hoh_core::kinds::ProducedEventKind;
 use hoh_core::lifecycle::AttemptState;
 use hoh_core::persistence::{AttemptFacts, CancelLatch, PersistError, Session, Store};
 use serde_json::{Value, json};
@@ -839,7 +840,7 @@ impl Driven {
             return recorder
                 .event(
                     &format!("diagnostic-{}", self.diagnostics),
-                    "adapter.diagnostic",
+                    ProducedEventKind::AdapterDiagnostic,
                     json!({
                         "reason": "stdout line is not JSON",
                         "bytes": line.len(),
@@ -855,7 +856,7 @@ impl Driven {
             recorder
                 .event(
                     &format!("unknown-{}", self.unknown_records),
-                    "adapter.unknown_event",
+                    ProducedEventKind::AdapterUnknownEvent,
                     known::unknown_event(attempt_id, key.as_deref(), line, &frame),
                 )
                 .await?;
@@ -884,7 +885,7 @@ impl Driven {
                 recorder
                     .event(
                         &format!("result-{}", self.results),
-                        "adapter.result",
+                        ProducedEventKind::AdapterResult,
                         json!({
                             "subtype": frame_result.subtype,
                             "is_error": frame_result.is_error,
@@ -962,7 +963,9 @@ async fn drive(
             }
             () = watch.due(), if watch.on() => {
                 for (key, payload) in watch.check() {
-                    recorder.event(&key, "adapter.diagnostic", payload).await?;
+                    recorder
+                        .event(&key, ProducedEventKind::AdapterDiagnostic, payload)
+                        .await?;
                 }
                 continue;
             }
@@ -983,7 +986,7 @@ async fn drive(
                 recorder
                     .event(
                         "frame-too-large",
-                        "adapter.diagnostic",
+                        ProducedEventKind::AdapterDiagnostic,
                         json!({
                             "reason": "PROTOCOL_FRAME_TOO_LARGE",
                             "length": refused.length,
@@ -999,7 +1002,7 @@ async fn drive(
                 recorder
                     .event(
                         &format!("frame-skipped-{}", driven.skipped),
-                        "adapter.diagnostic",
+                        ProducedEventKind::AdapterDiagnostic,
                         crate::adapter::skipped_frame(&skipped),
                     )
                     .await?;
@@ -1016,7 +1019,7 @@ async fn drive(
         recorder
             .event(
                 "raw-log-incomplete",
-                "adapter.diagnostic",
+                ProducedEventKind::AdapterDiagnostic,
                 json!({
                     "reason": "RAW_LOG_INCOMPLETE",
                     "stdout": {"eof": r.stdout.eof, "error": r.stdout.error},
