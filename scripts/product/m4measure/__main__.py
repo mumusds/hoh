@@ -2,6 +2,7 @@
 
   shared      -- CMD   run CMD under the shared D4 lock (ordinary cargo/check loads); a no-op with a note where the
                        host registers no measurement lock (Q4); inside a verified exclusive holder no request is made.
+  facility             check (and on first use in this boot register) the machine's D4 lock; exit 1 on a FAIL.
   verify-inherited     print the verified exclusive context of HOH_M4_LOCKS (exit 1 when it does not verify).
   exclusive   -- CMD   the measurement wrapper: both locks exclusively (<=30 s, else MEASUREMENT_BUSY/78), the guardian
                        service with the lock descriptors, CMD in its own session, then the guardian's cleanup proof.
@@ -68,6 +69,15 @@ def cmd_shared(a) -> int:
     os.set_inheritable(fd, True)
     os.execvp(argv[0], argv)
     return 127
+
+
+def cmd_facility(a) -> int:
+    try:
+        print(json.dumps(locks.check_facility(lockset(a)), indent=2))
+        return 0
+    except locks.FacilityError as exc:
+        say(f'FAIL: measurement facility: {exc}')
+        return 1
 
 
 def cmd_verify(a) -> int:
@@ -208,6 +218,9 @@ def main(argv=None) -> int:
     s = sub.add_parser('shared')
     s.add_argument('--fixture-locks', help='component seam: the lock pair under this directory, never the machine locks')
     s.set_defaults(func=cmd_shared)
+    s = sub.add_parser('facility')
+    s.add_argument('--fixture-locks')
+    s.set_defaults(func=cmd_facility)
     s = sub.add_parser('verify-inherited')
     s.set_defaults(func=cmd_verify)
     s = sub.add_parser('exclusive')

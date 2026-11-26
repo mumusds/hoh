@@ -64,6 +64,17 @@ def start_guardian(exec_id: str, state: Path, sock: Path, real_env: dict) -> dic
     return {'unit': unit, 'argv': argv, 'show': props}
 
 
+def open_fds() -> dict:
+    """This process's open descriptors and what they name: no lock of an ancestor is inherited."""
+    out = {}
+    for fd in sorted(os.listdir('/proc/self/fd'), key=int):
+        try:
+            out[fd] = os.readlink(f'/proc/self/fd/{fd}')
+        except OSError:
+            pass
+    return out
+
+
 def exclusive(a, argv: list[str], say) -> int:
     exec_id = a.exec_id or new_exec_id()
     out = Path(a.out).resolve()
@@ -82,7 +93,8 @@ def exclusive(a, argv: list[str], say) -> int:
         return 64
     t_start = time.monotonic()
     rec = {'exec_id': exec_id, 'argv': sys.argv, 'command': argv, 'locks': ls.describe(), 'gate': ls.gate,
-           'formal': bool(a.formal), 'started': now(), 'wrapper': identity(os.getpid()), 'wait_cap_s': cap}
+           'formal': bool(a.formal), 'started': now(), 'wrapper': identity(os.getpid()), 'wait_cap_s': cap,
+           'fds_at_start': open_fds()}
     path = out / 'wrapper.json'
 
     def finish(code: int, **data) -> int:
