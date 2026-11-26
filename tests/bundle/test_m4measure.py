@@ -278,6 +278,9 @@ class Exclusive(unittest.TestCase):
         self.addCleanup(self.kill_ids,ids)
         self.assertEqual(os.getsid(ids[2][0]),ids[2][0],'the descendant is in a session of its own')
         os.kill(p.pid,signal.SIGKILL);p.wait();killed=time.monotonic()
+        # M4T03A-212: what the SIGKILLed wrapper recorded before: its locks, the handoff and the work scope; no exit.
+        rec=self.record();self.assertEqual([r['lock'] for r in rec['admission']],['slot','measure'])
+        self.assertIn('identity',rec['guardian']);self.assertTrue(rec['work_scope']['cgroup']);self.assertNotIn('exit',rec)
         wait_for(lambda:(self.out/'guardian/released.json').exists(),40,'the guardian released the locks')
         alive_at_release=[i for i in ids if alive(*i)]
         cleanup=json.loads((self.out/'guardian/cleanup.json').read_text())
@@ -345,6 +348,7 @@ class Exclusive(unittest.TestCase):
         self.addCleanup(self.kill_ids,ids)
         scope=next(x for x in man['scopes'] if x['role']=='work')
         self.assertEqual(scope['name'],f'hoh-m4-work-{exec_id}.scope')
+        rec=self.record();self.assertEqual((rec['work_scope']['unit'],rec['work_scope']['runtime_max_s']),(scope['name'],4))
         sock=Path(os.environ.get('XDG_RUNTIME_DIR',f'/run/user/{os.getuid()}'),'hoh-m4',f'{exec_id}.sock')
         self.addCleanup(lambda:sock.unlink(missing_ok=True))  # nobody is left to remove it
         k=subprocess.run(['systemctl','--user','kill','-s','KILL',f'hoh-m4-guardian-{exec_id}.service'],capture_output=True,text=True,timeout=15)

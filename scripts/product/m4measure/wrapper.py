@@ -195,6 +195,7 @@ def exclusive(a, argv: list[str], say) -> int:
                       waited_s=waited, load_started=0)
     rec['admission'] = held.records
     rec['declared_cgroups'] = {'source': 'cli (component)' if a.declared_cgroup else None, 'cgroups': declared}
+    write_json(path, rec)  # the locks are held: recorded now, should this wrapper be SIGKILLed (M4T03A-212)
     if a.formal:
         try:
             rec['phase_limits'] = phases.load_limits(Path(a.environment))
@@ -219,6 +220,7 @@ def exclusive(a, argv: list[str], say) -> int:
         if not reply.get('ok'):
             raise client.GuardianError(reply.get('error'))
         rec['guardian']['identity'] = reply['guardian']
+        write_json(path, rec)  # the handoff
     except (client.GuardianError, OSError, subprocess.SubprocessError) as exc:
         # Before the workload: nothing was started or registered, so this wrapper's copies may go. A guardian that did
         # take the descriptors keeps its own until its runner (this process) is gone and its empty manifest is proven.
@@ -289,6 +291,7 @@ class Run:
             else:
                 gate.abort()
                 trigger = 'registration_failed'
+        write_json(self.out / 'wrapper.json', rec)  # the work scope and the workload, before the wait
         rc = None
         while trigger is None:
             try:
