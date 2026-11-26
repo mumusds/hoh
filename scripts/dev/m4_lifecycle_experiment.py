@@ -4,13 +4,15 @@ never TEST-064-01 gate evidence). Development tool, not part of the product or o
 
 For each launch path (service: the installed hoh and its hoh-host@ unit; scope: this build's hoh through
 client::delegated_scope) and each ending (normal, fail, timeout = the phase limit, cancel = SIGTERM to the runner,
-sigkill = SIGKILL to the runner, its workload group and the driver's group), it runs the measurement wrapper
-(`m4measure exclusive`, on a fixture lock pair: the experiment is about lifecycle, not about the machine locks) around
-`m4measure phase measure -- <m4measure test binary> m4_lifecycle_driver`, and then checks from outside: the guardian's
-cleanup proof within 30 s of the ending, the outer scope's cgroup gone, every registered process ended, the test root
-removed and no unit of this execution left in the real manager.
+sigkill = SIGKILL to the runner (the wrapper) only, gkill = SIGKILL to the guardian service only), it runs the
+measurement wrapper (`m4measure exclusive`, on a fixture lock pair: the experiment is about lifecycle, not about the
+machine locks) around `m4measure phase measure -- <m4measure test binary> m4_lifecycle_driver`, and then checks from
+outside: the cleanup proof (the guardian's; the wrapper's own after gkill) within 30 s of the ending, measured for every
+ending (normal/fail: the phase's end; timeout: the moment the limit was reached; the others: the signal), the outer
+scope's cgroup gone, every registered process and tracked group member ended, the test root removed and no unit of this
+execution left in the real manager. The experiment signals nothing but the runner or the guardian it is told to end.
 
-Usage (run under the development test slot): flock /home/ai/dev/.hoh-test-slot.lock \
+Usage (run under the development test slot): flock <the test slot> \
   python3 scripts/dev/m4_lifecycle_experiment.py --binary <target/debug/deps/m4measure-*> --out <fresh dir> \
   --root-parent <a directory on the project disk>
 """
@@ -21,7 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'scripts/product/m4measure'
 PATHS = ('service', 'scope')
-MODES = ('normal', 'fail', 'timeout', 'cancel', 'sigkill')
+MODES = ('normal', 'fail', 'timeout', 'cancel', 'sigkill', 'gkill')
 SETUP_LIMIT = 240
 TIMEOUT_LIMIT = 150
 
@@ -66,34 +68,37 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
         ended_at = None
         if got_ready and mode == 'cancel':
             ended_at = time.monotonic()
-            os.kill(p.pid, signal.SIGTERM)
+            p.send_signal(signal.SIGTERM)
         elif got_ready and mode == 'sigkill':
-            man = json.loads((wrapper_out / 'guardian/manifest.json').read_text())['manifest']
-            groups = [p.pid] + [pr['pid'] for pr in man['processes'] if pr['role'] == 'workload'] + [g['pgid'] for g in man['groups']]
             ended_at = time.monotonic()
-            for g in groups:
-                try:
-                    os.killpg(g, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            p.send_signal(signal.SIGKILL)  # the wrapper only: an unreaped child of this script, no group, no workload
+        elif got_ready and mode == 'gkill':
+            ended_at = time.monotonic()
+            k = subprocess.run(['systemctl', '--user', 'kill', '-s', 'KILL', f'hoh-m4-guardian-{exec_id}.service'],
+                               capture_output=True, text=True, timeout=15)
+            (out / 'gkill.json').write_text(json.dumps({'exit': k.returncode, 'stderr': k.stderr}) + '\n')
         elif not got_ready and p.poll() is None:
-            os.killpg(p.pid, signal.SIGTERM)
+            p.send_signal(signal.SIGTERM)
         try:
             rc = p.wait(timeout=limit + 120)
         except subprocess.TimeoutExpired:
             p.kill()
             rc = p.wait()
-        if ended_at is None:
-            ended_at = time.monotonic()
-    cleanup_path = wrapper_out / 'guardian/cleanup.json'
+    released = wrapper_out / 'guardian/released.json'
+    own = wrapper_out / 'wrapper-cleanup.json'
     deadline = time.monotonic() + 60
-    while not (wrapper_out / 'guardian/released.json').exists() and time.monotonic() < deadline:
+    while not (released.exists() or own.exists()) and time.monotonic() < deadline:
         time.sleep(0.2)
+    cleanup_path = own if own.exists() else wrapper_out / 'guardian/cleanup.json'
     cleanup = json.loads(cleanup_path.read_text()) if cleanup_path.exists() else {}
+    wrapper_rec = json.loads((wrapper_out / 'wrapper.json').read_text()) if (wrapper_out / 'wrapper.json').exists() else {}
     manifest = json.loads((wrapper_out / 'guardian/manifest.json').read_text()) if (wrapper_out / 'guardian/manifest.json').exists() else {}
-    man = manifest.get('manifest') or {}
+    man = cleanup.get('manifest') or manifest.get('manifest') or {}
     scope = (man.get('scopes') or [{}])[0]
-    still = [pr for pr in man.get('processes', []) if alive(pr['pid'], pr['start'])]
+    ids = [(pr['pid'], pr['start']) for pr in man.get('processes', [])]
+    for g in man.get('groups', []):
+        ids += [(g['leader_pid'], g['leader_start'])] + [(x['pid'], x['start']) for x in g.get('members', [])]
+    still = [i for i in ids if alive(*i)]
     left = units(exec_id)
     roots_left = [r['path'] for r in man.get('roots', []) if Path(r['path']).exists()]
     proof_mono = (cleanup.get('finished') or {}).get('mono')
@@ -101,24 +106,33 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
     phase = {}
     if (wrapper_out / 'm4/phases/measure.json').exists():
         phase = json.loads((wrapper_out / 'm4/phases/measure.json').read_text())
+    # The ending, measured: normal/fail end when the phase's command ended; a timeout when the runner reached the limit.
+    if mode in ('normal', 'fail'):
+        ended_at = (phase.get('ended') or {}).get('mono')
+    elif mode == 'timeout':
+        start = (phase.get('started') or {}).get('mono')
+        ended_at = start + phase['elapsed_seconds'] if start is not None and phase.get('elapsed_seconds') is not None else None
+    by = {'gkill': 'wrapper'}.get(mode, 'guardian')
     checks = {
         'driver_ready': got_ready,
         'attempt_cgroup_with_setsid_descendant': bool(identities) and '/attempt-' in identities['agent']['cgroup']
             and identities['setsid_descendant']['cgroup'] == identities['agent']['cgroup'],
         'cleanup_proof_ok': cleanup.get('ok') is True,
+        'cleanup_by_expected': (own.exists() and by == 'wrapper' and wrapper_rec.get('reason') == 'guardian_died')
+            or (not own.exists() and by == 'guardian' and released.exists()),
+        'proof_within_30s_of_ending': proof_mono is not None and ended_at is not None and proof_mono - ended_at <= 30,
         'proof_within_30s_of_trigger': cleanup.get('proof_s') is not None and cleanup['proof_s'] <= 30,
         'outer_scope_cgroup_gone': bool(scope.get('cgroup')) and not Path('/sys/fs/cgroup', scope['cgroup'].lstrip('/')).exists(),
-        'registered_processes_ended': bool(man.get('processes')) and not still,
+        'registered_processes_ended': bool(ids) and not still,
         'no_units_of_this_execution': not left,
         'test_root_removed': bool(man.get('roots')) and not roots_left,
         'phase_timeout_recorded': mode != 'timeout' or phase.get('reason') == 'PHASE_TIMEOUT',
     }
-    if proof_mono is not None:
-        checks['proof_within_30s_of_ending'] = proof_mono - ended_at <= 30 if mode in ('cancel', 'sigkill') else True
     result = {'path': path, 'mode': mode, 'exec_id': exec_id, 'argv': argv, 'wrapper_exit': rc,
               'cleanup_trigger': cleanup.get('trigger'), 'proof_s': cleanup.get('proof_s'),
-              'ending_to_proof_s': round(proof_mono - ended_at, 3) if proof_mono is not None else None,
-              'trigger_after_ending_s': round(trigger_mono - ended_at, 3) if trigger_mono is not None else None,
+              'cleanup_by': by if cleanup else None, 'cleanup_path': str(cleanup_path), 'ended_at_mono': ended_at,
+              'ending_to_proof_s': round(proof_mono - ended_at, 3) if None not in (proof_mono, ended_at) else None,
+              'trigger_after_ending_s': round(trigger_mono - ended_at, 3) if None not in (trigger_mono, ended_at) else None,
               'phase': {k: phase.get(k) for k in ('status', 'reason', 'limit_seconds', 'elapsed_seconds', 'exit')},
               'still_alive': still, 'units_left': left, 'roots_left': roots_left, 'checks': checks,
               'ok': all(checks.values())}
