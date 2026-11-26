@@ -3,13 +3,21 @@
   shared      -- CMD   run CMD under the shared D4 lock (ordinary cargo/check loads); a no-op with a note where the
                        host registers no measurement lock (Q4); inside a verified exclusive holder no request is made.
   verify-inherited     print the verified exclusive context of HOH_M4_LOCKS (exit 1 when it does not verify).
+  exclusive   -- CMD   the measurement wrapper: both locks exclusively (<=30 s, else MEASUREMENT_BUSY/78), the guardian
+                       service with the lock descriptors, CMD in its own session, then the guardian's cleanup proof.
+  guardian             the guardian service's main (started by `exclusive` through the real user manager only).
+  phase NAME  -- CMD   one of the five measured phases under its frozen limit (PHASE_TIMEOUT -> FAIL).
+  limits               validate the frozen m4_reference.phase_limits of an environment file.
+  outer-scope -- CMD   CMD in the transient real-manager scope hoh-m4-manager-<exec>.scope (RuntimeMaxSec=3600),
+                       registered with the guardian before it starts.
+  register JSON        register one owned object (process/cgroup/unit/scope/root) with the guardian.
 """
 from __future__ import annotations
 import argparse, fcntl, json, os, sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import locks  # noqa: E402
+import client, locks, phases, wrapper  # noqa: E402
 
 
 def lockset(a) -> locks.LockSet:
@@ -22,7 +30,7 @@ def say(text: str) -> None:
 
 def cmd_shared(a) -> int:
     ls = lockset(a)
-    argv = a.command[1:] if a.command[:1] == ['--'] else a.command
+    argv = command(a)
     if not argv:
         say('shared needs a command')
         return 64
@@ -68,16 +76,132 @@ def cmd_verify(a) -> int:
         return 1
 
 
+def command(a) -> list:
+    return a.command
+
+
+def cmd_exclusive(a) -> int:
+    argv = command(a)
+    if not argv:
+        say('exclusive needs a command')
+        return 64
+    return wrapper.exclusive(a, argv, say)
+
+
+def cmd_guardian(a) -> int:
+    import guardian
+    return guardian.main(Path(a.state), Path(a.socket))
+
+
+def cmd_phase(a) -> int:
+    argv = command(a)
+    if not argv:
+        say('phase needs a command')
+        return 64
+    limits = json.loads(a.dry_run_limits) if a.dry_run_limits else None
+    return phases.run_phase(a.name, argv, Path(a.environment), limits, say)
+
+
+def cmd_limits(a) -> int:
+    try:
+        print(json.dumps(phases.load_limits(Path(a.environment))))
+        return 0
+    except phases.LimitsError as exc:
+        say(f'FAIL: {exc}')
+        return 1
+
+
+def cmd_register(a) -> int:
+    try:
+        r = client.from_env({'op': 'register', 'item': json.loads(a.item)})
+    except (client.GuardianError, ValueError) as exc:
+        say(f'FAIL: {exc}')
+        return 1
+    print(json.dumps(r))
+    return 0 if r.get('ok') else 1
+
+
+def cmd_outer_scope(a) -> int:
+    import subprocess, time
+    from proc import start_time
+    argv = command(a)
+    if not a.name.startswith('hoh-m4-manager-') or not argv:
+        say('outer-scope needs --name hoh-m4-manager-<exec> and a command')
+        return 64
+    unit = a.name + '.scope'
+    try:
+        r = client.from_env({'op': 'register', 'item': {'kind': 'scope', 'name': unit, 'role': 'outer'}})
+        if not r.get('ok'):
+            raise client.GuardianError(r.get('error'))
+    except client.GuardianError as exc:
+        say(f'FAIL: outer scope not registered: {exc}')
+        return 1
+    env = wrapper.real_manager_env()
+    child = subprocess.Popen(['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', 'Delegate=yes',
+                              '-p', 'RuntimeMaxSec=3600', f'--unit={a.name}', '--', *argv], env=env)
+    end, cg = time.monotonic() + 10, ''
+    while not cg and time.monotonic() < end and child.poll() is None:
+        cg = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'ControlGroup', '--value'], env=env,
+                            capture_output=True, text=True).stdout.strip()
+        if not cg:
+            time.sleep(0.05)
+    if not cg:
+        say(f'FAIL: {unit} has no cgroup')
+        child.kill()
+        child.wait()
+        return 1
+    for item in ({'kind': 'scope', 'name': unit, 'cgroup': cg, 'role': 'outer'},
+                 {'kind': 'process', 'pid': child.pid, 'start': start_time(child.pid), 'role': 'outer-scope-main'}):
+        client.from_env({'op': 'register', 'item': item})
+    if a.ready:
+        Path(a.ready).write_text(json.dumps({'unit': unit, 'cgroup': cg, 'pid': child.pid}))
+    return child.wait()
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog='m4measure', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='cmd', required=True)
     s = sub.add_parser('shared')
     s.add_argument('--fixture-locks', help='component seam: the lock pair under this directory, never the machine locks')
-    s.add_argument('command', nargs=argparse.REMAINDER)
     s.set_defaults(func=cmd_shared)
     s = sub.add_parser('verify-inherited')
     s.set_defaults(func=cmd_verify)
-    a = p.parse_args(argv)
+    s = sub.add_parser('exclusive')
+    s.add_argument('--out', required=True, help='a fresh directory for this execution\'s records')
+    s.add_argument('--exec-id')
+    s.add_argument('--fixture-locks', help='component seam: the lock pair under this directory, never the machine locks')
+    s.add_argument('--wait-cap', type=float, help='fixture seam only: a lower admission budget than 30 s')
+    s.add_argument('--work-s', type=float, help='fixture seam only: a lower work deadline than 3000 s')
+    s.add_argument('--cleanup-s', type=float, help='fixture seam only: a lower cleanup deadline than 3300 s')
+    s.add_argument('--barrier', help='fixture seam only: the guardian waits for this file before its cleanup')
+    s.add_argument('--formal', action='store_true', help='the formal measurement: frozen phase limits required (C5)')
+    s.add_argument('--environment', default=str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json'))
+    s.add_argument('--cpus', type=lambda v: [int(c) for c in v.split(',')], default=[0, 1, 2, 3])
+    s.add_argument('--declared-cgroup', action='append', help='a necessary service cgroup the frozen environment declares')
+    s.set_defaults(func=cmd_exclusive)
+    s = sub.add_parser('guardian')
+    s.add_argument('--state', required=True)
+    s.add_argument('--socket', required=True)
+    s.set_defaults(func=cmd_guardian)
+    s = sub.add_parser('phase')
+    s.add_argument('name', choices=phases.PHASES)
+    s.add_argument('--environment', default=str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json'))
+    s.add_argument('--dry-run-limits', help='a dry run\'s own limits (JSON); its records say formal=false')
+    s.set_defaults(func=cmd_phase)
+    s = sub.add_parser('limits')
+    s.add_argument('--environment', default=str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json'))
+    s.set_defaults(func=cmd_limits)
+    s = sub.add_parser('register')
+    s.add_argument('item')
+    s.set_defaults(func=cmd_register)
+    s = sub.add_parser('outer-scope')
+    s.add_argument('--name', required=True)
+    s.add_argument('--ready')
+    s.set_defaults(func=cmd_outer_scope)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    head, tail = (argv[:argv.index('--')], argv[argv.index('--') + 1:]) if '--' in argv else (argv, [])
+    a = p.parse_args(head)
+    a.command = tail
     return a.func(a)
 
 

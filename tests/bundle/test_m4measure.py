@@ -8,7 +8,7 @@ from helpers import ROOT
 
 PKG=ROOT/'scripts/product/m4measure'
 sys.path.insert(0,str(PKG))
-import locks  # noqa: E402
+import locks, phases  # noqa: E402
 
 CLI=[sys.executable,str(PKG)]
 
@@ -132,5 +132,119 @@ class Shared(unittest.TestCase):
         self.ls.measure.unlink()
         r=self.run_shared(sys.executable,'-c','print("ran")')
         self.assertEqual(r.returncode,1);self.assertNotIn('ran',r.stdout);self.assertIn('FAIL',r.stderr)
+
+def free(path):
+    fd=os.open(path,os.O_RDONLY)
+    try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);return True
+    except BlockingIOError:return False
+    finally:os.close(fd)
+
+def unit_state(unit):
+    r=subprocess.run(['systemctl','--user','show',unit,'-p','ActiveState','--value'],capture_output=True,text=True)
+    return r.stdout.strip()
+
+@unittest.skipUnless(os.environ.get('XDG_RUNTIME_DIR') and Path(os.environ.get('XDG_RUNTIME_DIR',''),'systemd/private').exists() or os.environ.get('CI'),
+                     'needs a systemd user manager (CI provides one: then this never skips)')
+class Exclusive(unittest.TestCase):
+    """The wrapper, its guardian service and the phase runner on a fixture lock pair (component seam)."""
+    def setUp(self):
+        self.dir=tmpdir(self);self.locks=self.dir/'locks';self.ls=locks.LockSet.fixture(self.locks);locks.fixture_init(self.ls)
+        self.out=self.dir/'out'
+    def wrap(self,*cmd,extra=(),timeout=120,wait=True):
+        argv=CLI+['exclusive','--fixture-locks',str(self.locks),'--wait-cap','2','--out',str(self.out),*extra,'--',*cmd]
+        if not wait:return subprocess.Popen(argv,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        return subprocess.run(argv,capture_output=True,text=True,timeout=timeout)
+    def record(self,name='wrapper.json'):return json.loads((self.out/name).read_text())
+    def test_a_workload_runs_inside_a_verified_context_and_the_guardian_proves_cleanup(self):
+        probe=f'import subprocess,sys;sys.exit(subprocess.run([sys.executable,{str(PKG)!r},"verify-inherited"]).returncode)'
+        r=self.wrap(sys.executable,'-c',probe)
+        self.assertEqual(r.returncode,0,r.stderr+r.stdout)
+        ctx=json.loads(r.stdout);self.assertFalse(ctx['gate']);self.assertIsNotNone(ctx['guardian'])
+        rec=self.record();self.assertTrue(rec['proof_ok']);self.assertEqual(rec['reason'],'normal')
+        unit=rec['guardian']['unit'];self.assertTrue(unit.startswith('hoh-m4-guardian-'))
+        self.assertEqual(rec['guardian']['show']['RuntimeMaxUSec'],'1h')
+        released=json.loads((self.out/'guardian/released.json').read_text())
+        cleanup=json.loads((self.out/'guardian/cleanup.json').read_text());self.assertTrue(cleanup['ok'])
+        self.assertLessEqual(cleanup['finished']['mono'],released['released']['mono'])
+        self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
+        end=time.monotonic()+10
+        while unit_state(unit) not in ('inactive','') and time.monotonic()<end:time.sleep(0.1)
+        self.assertIn(unit_state(unit),('inactive',''))
+    def test_busy_locks_start_nothing_and_exit_78(self):
+        fd=os.open(self.ls.slot,os.O_RDONLY);self.addCleanup(os.close,fd);fcntl.flock(fd,fcntl.LOCK_EX)
+        marker=self.dir/'started';t=time.monotonic()
+        r=self.wrap('touch',str(marker))
+        self.assertEqual(r.returncode,78,r.stderr);self.assertIn('MEASUREMENT_BUSY',r.stderr)
+        self.assertFalse(marker.exists());self.assertLess(time.monotonic()-t,10)
+        rec=self.record();self.assertEqual((rec['reason'],rec['load_started']),('MEASUREMENT_BUSY',0))
+        self.assertLessEqual(rec['waited_s'],2.5)
+    def test_machine_locks_refuse_the_fixture_seams(self):
+        r=subprocess.run(CLI+['exclusive','--out',str(self.out),'--wait-cap','3','--','true'],capture_output=True,text=True)
+        self.assertEqual(r.returncode,64,r.stderr)
+        r=subprocess.run(CLI+['exclusive','--out',str(self.dir/'o2'),'--barrier',str(self.dir/'b'),'--','true'],capture_output=True,text=True)
+        self.assertEqual(r.returncode,64,r.stderr)
+    def test_formal_without_frozen_phase_limits_refuses_before_the_guardian(self):
+        env=self.dir/'environment.json';env.write_text(json.dumps({'mode':'fixture'}))
+        marker=self.dir/'started'
+        r=self.wrap('touch',str(marker),extra=['--formal','--environment',str(env)])
+        self.assertEqual(r.returncode,1,r.stderr);self.assertIn('phase_limits missing',r.stderr)
+        self.assertFalse(marker.exists());self.assertNotIn('guardian',self.record())
+        self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
+    def test_a_phase_over_its_limit_is_phase_timeout_and_later_phases_are_refused(self):
+        limits=json.dumps({'debug_integration':1,'release_build':1,'fixture_build':1,'backfill':1,'measure':1})
+        script=(f'{sys.executable} {PKG} phase measure --dry-run-limits {limits!r} -- sleep 30; echo first=$?; '
+                f'{sys.executable} {PKG} phase backfill --dry-run-limits {limits!r} -- true; echo second=$?')
+        t=time.monotonic();r=self.wrap('bash','-c',script)
+        self.assertLess(time.monotonic()-t,40)
+        self.assertIn('first=1',r.stdout);self.assertIn('second=1',r.stdout);self.assertIn('PHASE_TIMEOUT',r.stderr)
+        rec=json.loads((self.out/'m4/phases/measure.json').read_text())
+        self.assertEqual((rec['reason'],rec['phase'],rec['limit_seconds']),('PHASE_TIMEOUT','measure',1))
+        self.assertGreaterEqual(rec['elapsed_seconds'],1);self.assertFalse(rec['formal'])
+        self.assertEqual(json.loads((self.out/'m4/phases/backfill.json').read_text())['reason'],'PHASE_REFUSED')
+        self.assertNotEqual(r.returncode,0);self.assertTrue(self.record()['cleanup']['timeouts'])
+    def test_a_killed_runner_is_cleaned_up_by_the_guardian_before_the_locks_are_free(self):
+        ready=self.dir/'ready'
+        script=f'{sys.executable} {PKG} outer-scope --name hoh-m4-manager-$HOH_M4_EXEC_ID --ready {ready} -- sleep 600'
+        p=self.wrap('bash','-c',script,wait=False);self.addCleanup(lambda:p.poll() is None and p.kill())
+        end=time.monotonic()+30
+        while not ready.exists():
+            self.assertLess(time.monotonic(),end,'workload never got ready');self.assertIsNone(p.poll());time.sleep(0.1)
+        man=json.loads((self.out/'guardian/manifest.json').read_text())['manifest']
+        scope=man['scopes'][0];self.assertTrue(scope['cgroup'].endswith('/'+scope['name']),scope)
+        self.assertFalse(free(self.ls.slot))
+        wrapper_pid=p.pid;os.killpg(wrapper_pid,signal.SIGKILL);p.wait()
+        killed=time.monotonic()
+        # the workload's own session too: the whole run_check group
+        for pr in man['processes']:
+            try:os.killpg(pr['pid'],signal.SIGKILL)
+            except ProcessLookupError:pass
+        while not free(self.ls.measure):
+            self.assertLess(time.monotonic()-killed,35,'locks still held 35 s after the kill');time.sleep(0.1)
+        cleanup=json.loads((self.out/'guardian/cleanup.json').read_text())
+        self.assertTrue(cleanup['ok'],cleanup);self.assertEqual(cleanup['trigger']['reason'],'runner_died')
+        self.assertLessEqual(cleanup['proof_s'],30)
+        self.assertIn(cleanup['steps']['scopes'][0]['result'],('removed','empty'))
+        self.assertFalse(Path('/sys/fs/cgroup',scope['cgroup'].lstrip('/')).exists())
+
+class Limits(unittest.TestCase):
+    """C5: five positive integer limits, sum <= 3000, fixture_build/backfill <= 600; nothing prefilled."""
+    ok={'debug_integration':900,'release_build':600,'fixture_build':600,'backfill':600,'measure':300}
+    def test_valid_limits(self):self.assertEqual(phases.validate(dict(self.ok)),self.ok)
+    def test_missing_extra_and_bad_values(self):
+        for bad in (None,{},{**self.ok,'extra':1},{k:v for k,v in self.ok.items() if k!='measure'},
+                    {**self.ok,'measure':0},{**self.ok,'measure':True},{**self.ok,'measure':1.5},
+                    {**self.ok,'backfill':601},{**self.ok,'fixture_build':601},{**self.ok,'debug_integration':901}):
+            with self.assertRaises(phases.LimitsError,msg=bad):phases.validate(bad)
+    def test_the_repository_environment_has_no_prefilled_limits(self):
+        env=ROOT/'.hoh-dev/environment.json'
+        if env.exists():
+            ref=json.loads(env.read_text()).get('m4_reference') or {}
+            self.assertNotIn('phase_limits',ref)
+    def test_a_phase_outside_a_wrapper_is_lock_coverage_noise(self):
+        d=tmpdir(self);env=dict(os.environ,HOH_EVIDENCE_DIR=str(d));env.pop('HOH_M4_LOCKS',None)
+        r=subprocess.run(CLI+['phase','measure','--','true'],capture_output=True,text=True,env=env)
+        self.assertEqual(r.returncode,78,r.stderr)
+        rec=json.loads((d/'m4/phases/measure.json').read_text())
+        self.assertEqual((rec['reason'],rec['classes']),('MEASUREMENT_NOISE',['lock_coverage_unverifiable']))
 
 if __name__=='__main__':unittest.main()
