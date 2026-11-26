@@ -27,6 +27,7 @@ mod pty;
 mod recovery {
     use super::*;
     mod drafting;
+    mod low_space;
     mod spec_change;
     mod spec_review;
 }

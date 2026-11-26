@@ -67,6 +67,12 @@ mode_cycle = ["PLAN", "BUILD", "AUTO"]
 host = "127.0.0.1"   # loopback only; remote use: ssh -L 8787:127.0.0.1:8787 vm
 port = 8787
 # Requests need the per-host token from .hoh/host.json and a loopback Host/Origin (contracts/openapi.json).
+[observability]
+# Diagnostic log rotation, orphan object grace period, and free-space write preflight (CR-028 §5, REQ-064).
+log_segment_bytes = 8388608     # 1 MiB..=64 MiB (1048576..=67108864)
+log_segments = 5                # 2..=64 rotated diagnostic segments
+orphan_grace_seconds = 172800   # 3600..=604800 (1 h..=7 d; default 48 h)
+min_free_bytes = 33554432       # 16 MiB..=1024 MiB (16777216..=1073741824; default 32 MiB)
 [assumptions]
 # Defaults an unattended run (hoh -p) may assume, by decision class (ASCII lowercase letters, digits, underscores):
 # a string or an array of strings; the Commander's record_assumption cites one as basis "assumptions.<class>".

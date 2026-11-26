@@ -19,7 +19,6 @@ type NativeIdentity = (
 );
 const INLINE: usize = 16 << 10;
 const SEGMENT: usize = 1 << 20;
-const RESERVE: u64 = 32 << 20;
 fn digest(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
@@ -393,23 +392,25 @@ fn body(
         .ok_or_else(|| {
             PersistError::Storage("public object needs a file-backed project database".into())
         })?;
-    let available = if let Some(n) = ctx.public_available_bytes() {
-        n
+    let min_free = ctx.min_free_bytes();
+    let write_bytes = (if streaming {
+        text.len().max(SEGMENT)
     } else {
-        let fs = rustix::fs::statvfs(root).map_err(|e| PersistError::Storage(e.to_string()))?;
-        fs.f_bavail.saturating_mul(fs.f_frsize)
-    };
-    let required = RESERVE
-        + (if streaming {
-            text.len().max(SEGMENT)
-        } else {
-            text.len()
-        }) as u64;
-    if available < required {
-        return Err(PersistError::StorageLowSpace {
-            available_bytes: available,
-            required_bytes: required,
-            min_free_bytes: RESERVE,
+        text.len()
+    }) as u64;
+    if let Err(err) = crate::space::preflight_with(
+        &root.join(".hoh"),
+        Some(write_bytes),
+        min_free,
+        ctx.public_available_bytes(),
+    ) {
+        return Err(match err {
+            crate::space::SpaceError::LowSpace(low) => PersistError::StorageLowSpace {
+                available_bytes: low.available_bytes,
+                required_bytes: low.required_bytes,
+                min_free_bytes: low.min_free_bytes,
+            },
+            crate::space::SpaceError::Io(io) => PersistError::Storage(io.to_string()),
         });
     }
     let mut rest = text;
@@ -420,8 +421,18 @@ fn body(
             end -= 1;
         }
         let bytes = &rest.as_bytes()[..end];
-        let sha = crate::objects::put_public_io(root, bytes)
-            .map_err(|e| PersistError::Storage(format!("public object seal: {e}")))?;
+        let sha =
+            crate::objects::put_public_checked(root, bytes, min_free, ctx.public_available_bytes())
+                .map_err(|e| match e {
+                    crate::objects::PutError::LowSpace(low) => PersistError::StorageLowSpace {
+                        available_bytes: low.available_bytes,
+                        required_bytes: low.required_bytes,
+                        min_free_bytes: low.min_free_bytes,
+                    },
+                    crate::objects::PutError::Io(io) => {
+                        PersistError::Storage(format!("public object seal: {io}"))
+                    }
+                })?;
         let row = super::runner::ArtifactRow {
             path: crate::objects::relative_path(&sha),
             sha256: sha,

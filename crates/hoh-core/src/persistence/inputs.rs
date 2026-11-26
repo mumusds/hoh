@@ -495,6 +495,91 @@ fn transition(
     )
 }
 
+/// Preflight free space before delivering a large (`>16 KiB` or externalised) `QUEUED` input (CR-028 §5):
+/// on low space, keep the input `QUEUED`, write NO receipt, persist an idempotent `runner.diagnostic` naming
+/// `input_id` + `STORAGE_LOW_SPACE` + byte counts, and return `Ok(true)` so the delivery defers for retry.
+/// If the diagnostic commit itself fails (e.g. `DB_FULL`), the error propagates without claiming persistence.
+pub(super) fn defer_if_low_space(
+    tx: &Transaction<'_>,
+    row: &InputRow,
+    ctx: &super::writer::Ctx<'_>,
+) -> Result<bool, PersistError> {
+    if row.state != InputState::Queued {
+        return Ok(false);
+    }
+    let text_len = row.payload["text"].as_str().map_or(0, str::len);
+    let has_refs = row.payload.get("refs").is_some_and(|v| !v.is_null());
+    if text_len <= (16 << 10) && !has_refs {
+        return Ok(false);
+    }
+    let write_bytes = (text_len as u64).max(crate::space::UNKNOWN_LENGTH_RESERVE_BYTES);
+    let root = tx
+        .path()
+        .filter(|p| !p.is_empty())
+        .and_then(|p| std::path::Path::new(p).parent())
+        .and_then(std::path::Path::parent);
+    let preflight = match (root, ctx.public_available_bytes()) {
+        (Some(root), ov) => crate::space::preflight_with(
+            &root.join(".hoh"),
+            Some(write_bytes),
+            ctx.min_free_bytes(),
+            ov,
+        ),
+        (None, Some(avail)) => {
+            crate::space::check(avail, Some(write_bytes), ctx.min_free_bytes()).map_err(Into::into)
+        }
+        (None, None) => Ok(()),
+    };
+    let low = match preflight {
+        Ok(()) => return Ok(false),
+        Err(crate::space::SpaceError::LowSpace(low)) => low,
+        Err(crate::space::SpaceError::Io(err)) => {
+            return Err(PersistError::Storage(format!(
+                "input delivery statvfs preflight: {err}"
+            )));
+        }
+    };
+    let event_id = child_id(&row.input_id, "delivery/low_space");
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE event_id = ?1)",
+            params![&event_id],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_error)?;
+    if !exists {
+        let project_id: String = tx
+            .query_row(
+                "SELECT project_id FROM runs WHERE run_id = ?1",
+                params![row.run_id],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_error)?;
+        writer::write(
+            tx,
+            &Commit {
+                events: vec![NewEvent {
+                    intent: Intent::Record,
+                    project_id,
+                    run_id: Some(row.run_id.clone()),
+                    event_id,
+                    kind: crate::kinds::ProducedEventKind::RunnerDiagnostic,
+                    payload: json!({
+                        "input_id": row.input_id,
+                        "reason": "STORAGE_LOW_SPACE",
+                        "available_bytes": low.available_bytes,
+                        "required_bytes": low.required_bytes,
+                        "min_free_bytes": low.min_free_bytes,
+                    }),
+                }],
+                ..Commit::default()
+            },
+            ctx,
+        )?;
+    }
+    Ok(true)
+}
+
 /// Consume an input notice once, using its stored envelope and a durable receipt.
 /// None means the first-input gate closed since the claim; the caller returns the generation.
 pub(super) fn consume(
@@ -552,6 +637,10 @@ pub(super) fn consume(
     } else {
         None
     };
+    if reason.is_none() && defer_if_low_space(&tx, &row, ctx)? {
+        writer::commit(tx, ctx)?;
+        return Ok(None);
+    }
     if row.state == InputState::Queued {
         change(
             &tx,

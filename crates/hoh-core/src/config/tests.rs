@@ -787,3 +787,84 @@ fn test_023_03_discussion_round_configuration_is_bounded() -> R {
     }
     Ok(())
 }
+
+#[test]
+fn observability_section_is_validated_with_req_018_ranges_and_example_matches() -> R {
+    // CR-028 §5 / REQ-018: [observability] defaults, boundaries, unknown keys, and config/hoh.example.toml parity.
+    let defaults = serde_json::to_value(Config::default())?;
+    assert_eq!(
+        defaults["observability"]["log_segment_bytes"],
+        serde_json::json!(8_388_608u64)
+    );
+    assert_eq!(
+        defaults["observability"]["log_segments"],
+        serde_json::json!(5)
+    );
+    assert_eq!(
+        defaults["observability"]["orphan_grace_seconds"],
+        serde_json::json!(172_800u64)
+    );
+    assert_eq!(
+        defaults["observability"]["min_free_bytes"],
+        serde_json::json!(33_554_432u64)
+    );
+    let example_text = example()?;
+    for key in [
+        "log_segment_bytes",
+        "log_segments",
+        "orphan_grace_seconds",
+        "min_free_bytes",
+    ] {
+        assert!(
+            example_text.contains(&format!("{key} =")),
+            "missing {key} in example"
+        );
+    }
+    // Lower and upper boundary values accepted.
+    let low = parse(&with(
+        "[observability]\nlog_segment_bytes = 1048576\nlog_segments = 2\norphan_grace_seconds = 3600\nmin_free_bytes = 16777216\n",
+    ))?;
+    let low_json = serde_json::to_value(low)?;
+    assert_eq!(low_json["observability"]["log_segment_bytes"], 1_048_576u64);
+    assert_eq!(low_json["observability"]["log_segments"], 2);
+    assert_eq!(low_json["observability"]["orphan_grace_seconds"], 3_600u64);
+    assert_eq!(low_json["observability"]["min_free_bytes"], 16_777_216u64);
+    let high = parse(&with(
+        "[observability]\nlog_segment_bytes = 67108864\nlog_segments = 64\norphan_grace_seconds = 604800\nmin_free_bytes = 1073741824\n",
+    ))?;
+    let high_json = serde_json::to_value(high)?;
+    assert_eq!(
+        high_json["observability"]["log_segment_bytes"],
+        67_108_864u64
+    );
+    assert_eq!(high_json["observability"]["log_segments"], 64);
+    assert_eq!(
+        high_json["observability"]["orphan_grace_seconds"],
+        604_800u64
+    );
+    assert_eq!(
+        high_json["observability"]["min_free_bytes"],
+        1_073_741_824u64
+    );
+    // Out-of-range and wrong-type values rejected with key paths.
+    for (key, bad) in [
+        ("log_segment_bytes", "1048575"),
+        ("log_segment_bytes", "67108865"),
+        ("log_segment_bytes", "\"8m\""),
+        ("log_segments", "1"),
+        ("log_segments", "65"),
+        ("orphan_grace_seconds", "3599"),
+        ("orphan_grace_seconds", "604801"),
+        ("min_free_bytes", "16777215"),
+        ("min_free_bytes", "1073741825"),
+        ("unknown_key", "1"),
+    ] {
+        let err = refused(&with(&format!("[observability]\n{key} = {bad}\n")));
+        assert_eq!(
+            err.key.as_deref(),
+            Some(&*format!("observability.{key}")),
+            "{err}"
+        );
+    }
+    Ok(())
+}

@@ -129,6 +129,27 @@ pub(super) fn round(
         .map(|(task, _)| task.clone())
         .collect();
     rows.retain(|r| matches!(admitted.get(&r.candidate.task_id), Some(Ok(_))));
+    // CR-028 §5: low space rejects new-writing Attempts (including write retries) while leaving read-only tasks,
+    // controls, and existing executions untouched. Tasks stay READY and retry once space recovers.
+    let mut low_space_rejected: Vec<Value> = Vec::new();
+    let mut low_space_task_ids: Vec<String> = Vec::new();
+    if rows.iter().any(|r| r.candidate.writer)
+        && let Some(low) = ctx.writer_low_space(&tx)?
+    {
+        for row in &rows {
+            if row.candidate.writer {
+                low_space_task_ids.push(row.candidate.task_id.clone());
+                low_space_rejected.push(json!({
+                    "task_id": row.candidate.task_id,
+                    "reason_code": "STORAGE_LOW_SPACE",
+                    "available_bytes": low.available_bytes,
+                    "required_bytes": low.required_bytes,
+                    "min_free_bytes": low.min_free_bytes,
+                }));
+            }
+        }
+        rows.retain(|r| !r.candidate.writer);
+    }
     let slots = Slots {
         writer: leases::free_slot(&tx, &project_id, true, context.reader_slots(), now)?.is_some(),
         readers: u32::from(
@@ -138,7 +159,59 @@ pub(super) fn round(
     let board: Vec<Candidate> = rows.iter().map(|r| r.candidate.clone()).collect();
     let outcome = schedule::round(&params, &board, slots);
     let Some(selected) = outcome.selected else {
-        if !held_dirty.is_empty() {
+        let mut wrote = !held_dirty.is_empty();
+        if !low_space_rejected.is_empty() {
+            low_space_task_ids.sort();
+            let event_id = child_id(
+                run_id,
+                &format!(
+                    "round/low-space/{run_revision}/{}",
+                    low_space_task_ids.join(",")
+                ),
+            );
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE event_id = ?1)",
+                    params![&event_id],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_error)?;
+            if !exists {
+                let w = params.weights;
+                writer::write(
+                    &tx,
+                    &Commit {
+                        events: vec![NewEvent {
+                            intent: Intent::Progress,
+                            project_id,
+                            event_id,
+                            run_id: Some(run_id.to_owned()),
+                            kind: crate::kinds::ProducedEventKind::ScheduleRound,
+                            payload: json!({
+                                "task_id": Value::Null,
+                                "attempt_id": Value::Null,
+                                "weights": {
+                                    "user_value": w.user_value,
+                                    "unblock_value": w.unblock_value,
+                                    "risk_reduction": w.risk_reduction,
+                                    "information_gain": w.information_gain,
+                                },
+                                "max_wait_rounds": params.max_wait_rounds,
+                                "waited": [],
+                                "promoted": [],
+                                "held_by_open_round": held,
+                                "mode_change_pending": held_by_mode,
+                                "rejected": low_space_rejected,
+                            }),
+                        }],
+                        ..Commit::default()
+                    },
+                    ctx,
+                )?;
+                wrote = true;
+            }
+        }
+        if wrote {
             super::writer::commit_unhooked(tx, ctx)?;
         }
         return Ok(RoundOutcome::default());
@@ -322,6 +395,7 @@ pub(super) fn round(
                 "promoted": promoted,
                 "held_by_open_round": held,
                 "mode_change_pending": held_by_mode,
+                "rejected": low_space_rejected,
             }),
         }],
         outbox: vec![NewOutbox {

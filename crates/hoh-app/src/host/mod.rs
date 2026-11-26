@@ -168,6 +168,7 @@ impl HostConfig {
         host.port = config.web.port;
         host.store.queue =
             usize::try_from(config.persistence.writer_queue_capacity).unwrap_or(WRITER_QUEUE);
+        host.store.min_free_bytes = config.observability.min_free_bytes;
         host.reconcile.native_grace = graces.0;
         host.reconcile.term_grace = graces.1;
         host.cancel = hoh_core::cancel::Graces {
