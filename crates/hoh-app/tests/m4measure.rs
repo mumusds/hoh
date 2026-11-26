@@ -562,7 +562,8 @@ fn dummy_run(place: &Place, variant: &str, end: Ending) -> R<Value> {
     let released_by_barrier = Instant::now();
     // The wrapper ends only after the cleanup proof (its guardian's, or its own when the guardian is gone), which the
     // barrier held back until now; a SIGKILLed wrapper has ended already, so wait for the guardian's release instead.
-    let wrapper_status = child.wait()?;
+    let wrapper_status =
+        wait_bounded(&mut child, Duration::from_secs(90)).map_err(|e| format!("{variant}: {e}"))?;
     let released_path = out_dir.join("guardian/released.json");
     let own_path = out_dir.join("wrapper-cleanup.json");
     let limit = Instant::now() + Duration::from_secs(60);
@@ -668,6 +669,25 @@ fn dummy_run(place: &Place, variant: &str, end: Ending) -> R<Value> {
               "competitor_acquired_mono": acquired, "competitor_workload": competitor["workload"]["start"].clone(),
               "assertions": checks, "raw": raw.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()}),
     )
+}
+
+/// The wrapper's exit within `limit`, or an error (the caller's Leftovers guard then ends what is left): a wrapper that
+/// never ends after its proof fails the test instead of hanging it (M4T03A-207).
+fn wait_bounded(child: &mut std::process::Child, limit: Duration) -> R<std::process::ExitStatus> {
+    let end = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() > end {
+            return Err(format!(
+                "the wrapper did not end within {} s of the barrier",
+                limit.as_secs()
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
