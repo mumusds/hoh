@@ -384,6 +384,50 @@ class Exclusive(unittest.TestCase):
         rec=self.record()
         self.assertEqual(rec['cleanup']['by'],'wrapper',rec);self.assertEqual(rec['cleanup']['verdict']['status'],'NOISE',rec['cleanup'])
         self.assertEqual((p.returncode,rec['result'],rec['reason']),(78,'SKIPPED','MEASUREMENT_NOISE'),err)
+    def test_a_cleanup_proof_that_keeps_failing_keeps_both_locks_until_it_holds(self):
+        # M4T03A-201 / DC-M4T03A (1), M4T03A-203: a registered cgroup whose cgroup.kill this user may not write (the test
+        # took the write bit) and whose process ignores SIGTERM can never be proven empty. Past the cleanup deadline
+        # both the guardian and the wrapper keep failing: competitors get 78 the whole time, each records the failure,
+        # the wrapper reports and records every overdue pass, and nobody releases until the test ends the process.
+        if os.geteuid()==0:self.skipTest('root writes cgroup.kill whatever its mode')
+        stub=lifecycle.Scoped([sys.executable,'-c','import signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\ntime.sleep(600)'],
+                              f'hoh-m4-t201-{os.getpid()}-{time.monotonic_ns()}.scope',300)
+        self.assertIsNotNone(stub.cgroup);stub.release()
+        kill_file=lifecycle.cgroup_dir(stub.cgroup)/'cgroup.kill';mode=os.stat(kill_file).st_mode&0o777
+        self.addCleanup(lambda:(lifecycle.send_child(stub.child,signal.SIGKILL),stub.child.wait(timeout=30)))
+        os.chmod(kill_file,0o444);self.addCleanup(lambda:kill_file.exists() and os.chmod(kill_file,mode))
+        item=json.dumps({'kind':'cgroup','path':stub.cgroup,'role':'stubborn'});ready=self.dir/'ready'
+        err=open(self.dir/'wrapper.stderr','w');self.addCleanup(err.close)
+        p=subprocess.Popen(CLI+['exclusive','--fixture-locks',str(self.locks),'--wait-cap','2','--out',str(self.out),'--cleanup-s','3','--proof-s','1','--',
+                                'bash','-c',f"{sys.executable} {PKG} register '{item}' > /dev/null && echo ok > {ready}"],
+                           stdout=subprocess.DEVNULL,stderr=err,start_new_session=True)
+        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
+        self.ready_files(ready,p=p)
+        end=time.monotonic()+30
+        while not (self.out/'wrapper-cleanup-failed.json').exists():
+            self.assertIsNone(p.poll(),'the wrapper ended without a proof')
+            self.assertFalse((self.out/'guardian/released.json').exists(),'the guardian released without a proof')
+            self.assertLess(time.monotonic(),end,'the wrapper\'s own cleanup never failed past the deadline');time.sleep(0.05)
+        end=time.monotonic()+6
+        while time.monotonic()<end:
+            self.assertFalse(free(self.ls.slot) or free(self.ls.measure),'a lock went without a proof')
+            self.assertIsNone(p.poll(),'the wrapper ended without a proof');time.sleep(0.25)
+        comp=subprocess.run(CLI+['exclusive','--fixture-locks',str(self.locks),'--wait-cap','1','--out',str(self.dir/'competitor'),'--','true'],
+                            capture_output=True,text=True,timeout=30)
+        self.assertEqual(comp.returncode,78,comp.stderr)
+        self.assertTrue((self.out/'guardian/cleanup-failed.json').exists())
+        self.assertFalse((self.out/'guardian/released.json').exists());self.assertFalse((self.out/'wrapper-cleanup.json').exists())
+        rec=json.loads((self.out/'wrapper.json').read_text()) if (self.out/'wrapper.json').exists() else {}
+        self.assertNotIn('released',rec);self.assertNotIn('exit',rec)
+        overdue=(self.out/'wrapper-cleanup-overdue.jsonl').read_text().splitlines()
+        self.assertGreaterEqual(len(overdue),4);self.assertIn('still populated',json.loads(overdue[-1])['problems'][0])
+        self.assertGreaterEqual((self.dir/'wrapper.stderr').read_text().count('cleanup still unproven'),1)
+        # The test ends the stubborn process itself; the next passes prove the cgroup empty and only then release.
+        os.chmod(kill_file,mode);self.assertEqual(lifecycle.send_child(stub.child,signal.SIGKILL),'signalled');stub.child.wait(timeout=10)
+        p.wait(timeout=60);rec=self.record()
+        self.assertTrue(rec['proof_ok'],rec);self.assertEqual(rec['cleanup']['by'],'wrapper')
+        wait_for(lambda:(self.out/'guardian/released.json').exists(),40,'the guardian proved and released too')
+        self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
     def test_an_unregistered_host_runs_nothing(self):
         # M4T03A-005 (Q4): without the lock policy `exclusive` is a FAIL: exit 1, no workload, no guardian.
         self.ls.conf.unlink();marker=self.dir/'started'
@@ -455,7 +499,7 @@ class Exclusive(unittest.TestCase):
         sock=Path(os.environ.get('XDG_RUNTIME_DIR',f'/run/user/{os.getuid()}'),'hoh-m4',f'{exec_id}.sock')
         self.addCleanup(lambda:sock.unlink(missing_ok=True))
         a=argparse.Namespace(exec_id=exec_id,out=str(self.out),fixture_locks=str(self.locks),barrier=None,work_s=None,
-                             cleanup_s=None,scope_max_s=None,declared_cgroup=None,formal=False,wait_cap=2.0,
+                             cleanup_s=None,scope_max_s=None,proof_s=None,declared_cgroup=None,formal=False,wait_cap=2.0,
                              environment=str(self.dir/'environment.json'),cpus=[0])
         said=[];code=wrapper.exclusive(a,['touch',str(marker)],said.append)
         self.assertEqual(code,1,said);self.assertFalse(marker.exists())
@@ -526,6 +570,7 @@ class Exclusive(unittest.TestCase):
         killed=time.monotonic()
         while not free(self.ls.measure):
             self.assertLess(time.monotonic()-killed,35,'locks still held 35 s after the kill');time.sleep(0.1)
+        wait_for(lambda:(self.out/'guardian/released.json').exists(),10,'the guardian recorded its release')
         cleanup=json.loads((self.out/'guardian/cleanup.json').read_text())
         self.assertTrue(cleanup['ok'],cleanup);self.assertEqual(cleanup['trigger']['reason'],'runner_died')
         self.assertLessEqual(cleanup['proof_s'],30)

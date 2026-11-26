@@ -19,12 +19,13 @@ from __future__ import annotations
 import json, os, secrets, signal, subprocess, sys, time
 from pathlib import Path
 import admission, client, lifecycle, locks, phases
-from proc import identity, now, write_json
+from proc import append_jsonl, identity, now, write_json
 
 PKG = Path(__file__).resolve().parent
 WORK_S = 3000.0
 CLEANUP_S = 3300.0
 PROOF_S = 30.0
+REPORT_EVERY = 10.0
 SCOPE_MAX_S = 3600
 CANCEL_GRACE = 10.0
 EXIT_SKIPPED = 78
@@ -147,9 +148,9 @@ def exclusive(a, argv: list[str], say) -> int:
         say(f'--out {out} is not empty: every execution writes a fresh directory')
         return 64
     ls = locks.LockSet.fixture(Path(a.fixture_locks)) if a.fixture_locks else locks.LockSet.machine()
-    if ls.gate and (a.barrier or a.work_s or a.cleanup_s or a.scope_max_s):
-        say('--barrier, --work-s, --cleanup-s and --scope-max-s are fixture seams; the machine locks keep the '
-            'production limits')
+    if ls.gate and (a.barrier or a.work_s or a.cleanup_s or a.scope_max_s or a.proof_s):
+        say('--barrier, --work-s, --cleanup-s, --proof-s and --scope-max-s are fixture seams; the machine locks keep '
+            'the production limits')
         return 64
     if a.declared_cgroup and (a.formal or ls.gate):
         say('--declared-cgroup is a component seam: a formal measurement takes its allow-set from the frozen '
@@ -207,7 +208,7 @@ def exclusive(a, argv: list[str], say) -> int:
     sock = socket_path(exec_id, real_env, out)
     state = out / 'guardian'
     deadlines = {'work_mono': t_start + (a.work_s or WORK_S), 'cleanup_mono': t_start + (a.cleanup_s or CLEANUP_S),
-                 'proof_s': PROOF_S}
+                 'proof_s': a.proof_s or PROOF_S}
     try:
         rec['guardian'] = start_guardian(exec_id, state, sock, real_env)
         hello = {'op': 'hello', 'exec_id': exec_id, 'runner': {'pid': os.getpid(), 'start': rec['wrapper']['start']},
@@ -315,6 +316,9 @@ class Run:
         else:
             proof = done.get('proof') or {}
             rec['cleanup'] = {'by': 'guardian', **{k: done.get(k) for k in ('ok', 'error', 'timeouts', 'verdict')}}
+        while not proof.get('ok'):  # neither path returns an unproven cleanup; should one, the locks still stay
+            proof = self.own_cleanup(reason)
+            rec['cleanup'].update(by='wrapper', ok=proof['ok'])
         # Only here, after a successful proof, do this wrapper's copies of the lock descriptors go.
         rec['released'] = self.held.close()
         if done is None and not self.guardian_alive():
@@ -359,12 +363,10 @@ class Run:
         self.say('the guardian is gone: cleaning up here')
         return None
 
-    def own_cleanup(self, reason: str) -> dict:
-        """The same cleanup as the guardian's, from its persisted manifest plus this wrapper's own child, repeated until
-        it is proven (the locks stay held until then)."""
-        path = self.state / 'manifest.json'
+    def restored_manifest(self) -> lifecycle.Manifest:
+        """The guardian's persisted manifest plus this wrapper's own work scope and child, should they be missing."""
         try:
-            described = json.loads(path.read_text()).get('manifest') or {}
+            described = json.loads((self.state / 'manifest.json').read_text()).get('manifest') or {}
         except (OSError, ValueError):
             described = {}
         m = lifecycle.Manifest.restore(self.real_env, described)
@@ -374,22 +376,41 @@ class Run:
                              'phase': None})
         if self.rec['workload'].get('start') and not any(p['pid'] == self.child.pid for p in m.processes):
             m.register({'kind': 'process', 'pid': self.child.pid, 'start': self.rec['workload']['start'], 'role': 'workload'})
+        return m
+
+    def own_cleanup(self, reason: str) -> dict:
+        """The same cleanup as the guardian's, from its persisted manifest plus this wrapper's own child, repeated until
+        it is proven (the locks stay held until then). A pass that raises (EMFILE, say) is a failed pass, recorded like
+        any other; every failed pass is appended to wrapper-cleanup-overdue.jsonl and reported on stderr periodically."""
         trigger = {'reason': reason, 'by': 'wrapper', 'guardian_alive': self.guardian_alive(), **now()}
         barrier = self.a.barrier
         if barrier:  # fixture seam only, as in the guardian
             while not Path(barrier).exists() and time.monotonic() < self.deadlines['cleanup_mono']:
                 time.sleep(0.05)
-        failed = None
+        m, failed, passes, reported = None, None, 0, None
         while True:
-            result = m.cleanup(time.monotonic() + PROOF_S)
+            passes += 1
+            try:
+                if m is None:
+                    m = self.restored_manifest()
+                result = m.cleanup(time.monotonic() + self.deadlines['proof_s'])
+            except Exception as exc:  # noqa: BLE001 -- any failure of a pass keeps the locks and is retried
+                result = {'ok': False, 'problems': [f'the cleanup pass raised {type(exc).__name__}: {exc}'], 'steps': {}}
             if result['ok']:
                 break
             if failed is None:
                 failed = result
                 write_json(self.out / 'wrapper-cleanup-failed.json', dict(result, trigger=trigger))
+            append_jsonl(self.out / 'wrapper-cleanup-overdue.jsonl', {'pass': passes, 'problems': result['problems'],
+                                                                     'since_trigger_s': round(time.monotonic() - trigger['mono'], 3),
+                                                                     **now()})
+            if reported is None or time.monotonic() - reported >= REPORT_EVERY:
+                reported = time.monotonic()
+                self.say(f'cleanup still unproven after {passes} pass(es), {round(reported - trigger["mono"])} s: both '
+                         f'locks stay held; {result["problems"][:3]} (records: {self.out})')
             time.sleep(0.5)
         result.update(trigger=trigger, finished=now(), proof_s=round(time.monotonic() - trigger['mono'], 3),
-                      manifest=m.describe(), passes_failed=failed is not None)
+                      manifest=m.describe(), passes_failed=passes - 1)
         write_json(self.out / 'wrapper-cleanup.json', result)
         m.close()
         return result
