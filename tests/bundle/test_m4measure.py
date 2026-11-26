@@ -735,6 +735,32 @@ class FallbackVerdict(unittest.TestCase):
         for f in self.state.iterdir():f.unlink()
         v,_=self.w.fallback_verdict(self.state,'/g',{},1.5);self.assertEqual(v['classes'],['lock_coverage_unverifiable'])
 
+class OwnCleanup(unittest.TestCase):
+    """M4T03A-204: in the wrapper's own cleanup a pass that raises (EMFILE reopening pidfds, say) is a failed pass:
+    recorded and retried, the locks kept; it never ends the wrapper with a traceback."""
+    def test_a_raising_pass_is_recorded_and_retried(self):
+        import argparse,wrapper
+        r=wrapper.Run.__new__(wrapper.Run);d=tmpdir(self);said=[]
+        r.a=argparse.Namespace(barrier=None);r.deadlines={'proof_s':1.0,'cleanup_mono':0.0};r.out=d;r.say=said.append;r.guardian_fd=None
+        calls=[]
+        class Proven:
+            def cleanup(self,deadline):
+                calls.append('cleanup')
+                if calls.count('cleanup')==1:raise OSError(24,'Too many open files')
+                return {'ok':True,'problems':[],'steps':{}}
+            def describe(self):return {}
+            def close(self):pass
+        def restored():
+            calls.append('restore')
+            if calls.count('restore')==1:raise OSError(24,'Too many open files')
+            return Proven()
+        r.restored_manifest=restored
+        res=r.own_cleanup('normal')
+        self.assertTrue(res['ok']);self.assertEqual(res['passes_failed'],2)
+        rows=[json.loads(x) for x in (d/'wrapper-cleanup-overdue.jsonl').read_text().splitlines()]
+        self.assertEqual([x['pass'] for x in rows],[1,2]);self.assertTrue(all('OSError' in x['problems'][0] for x in rows),rows)
+        self.assertTrue((d/'wrapper-cleanup-failed.json').exists());self.assertIn('cleanup still unproven',said[0])
+
 class GuardianHello(unittest.TestCase):
     """M4T03A-112: a refused hello leaves no lock descriptor open in the guardian."""
     def test_a_hello_for_a_gone_runner_closes_the_received_descriptors(self):
