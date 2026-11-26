@@ -801,14 +801,69 @@ fn m4_lifecycle_driver() -> R {
         tools.display(),
         manager.home().join(".local/bin").display()
     );
+    let calls = std::cell::Cell::new(0u32);
     let run_hoh = |goal: &str| -> R<Output> {
-        Ok(manager
-            .command(&hoh)
-            .env("PATH", &search)
+        if path == "service" {
+            return Ok(manager
+                .command(&hoh)
+                .env("PATH", &search)
+                .args(["-p", goal, "--detach", "--output", "json"])
+                .current_dir(&project)
+                .stdin(Stdio::null())
+                .output()?);
+        }
+        // The scope path: the client runs as a transient service of the private manager, inside its delegated tree, so
+        // the scope systemd-run asks for can take the host in. From outside that tree the private manager cannot move
+        // the client's child ("Job failed") and the client starts its host directly, outside the measurement.
+        calls.set(calls.get() + 1);
+        let n = calls.get();
+        let (o, e, x) = (
+            root.join(format!("client-{n}.out")),
+            root.join(format!("client-{n}.err")),
+            root.join(format!("client-{n}.exit")),
+        );
+        let mut c = manager.command("systemd-run");
+        c.args(["--user", "--quiet", "--collect"])
+            .arg(format!("--unit=hoh-m4-client-{n}"))
+            .arg("-p")
+            .arg(format!("WorkingDirectory={}", project.display()))
+            .arg("-p")
+            .arg(format!("StandardOutput=file:{}", o.display()))
+            .arg("-p")
+            .arg(format!("StandardError=file:{}", e.display()));
+        for (key, value) in manager.vars() {
+            c.arg(format!("--setenv={key}={}", value.to_string_lossy()));
+        }
+        let started = c
+            .arg(format!("--setenv=PATH={search}"))
+            .arg(format!("--setenv=EXIT_FILE={}", x.display()))
+            .args([
+                "--",
+                "/bin/sh",
+                "-c",
+                "\"$0\" \"$@\"; echo $? > \"$EXIT_FILE\"",
+            ])
+            .arg(&hoh)
             .args(["-p", goal, "--detach", "--output", "json"])
-            .current_dir(&project)
-            .stdin(Stdio::null())
-            .output()?)
+            .output()?;
+        if !started.status.success() {
+            return Err(
+                format!("client unit: {}", String::from_utf8_lossy(&started.stderr)).into(),
+            );
+        }
+        let limit = Instant::now() + Duration::from_secs(120);
+        while !x.exists() {
+            if Instant::now() > limit {
+                return Err("the client unit did not end within 120 s".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let code: i32 = std::fs::read_to_string(&x)?.trim().parse()?;
+        Ok(Output {
+            status: std::os::unix::process::ExitStatusExt::from_raw(code << 8),
+            stdout: std::fs::read(&o)?,
+            stderr: std::fs::read(&e)?,
+        })
     };
     // A first run creates the host's database (BLOCKED on no_spec); the approved spec then lets R wake its Commander.
     let first = run_hoh("规格之前")?;
