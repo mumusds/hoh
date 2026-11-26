@@ -1855,13 +1855,16 @@ class PrePr(unittest.TestCase):
         self.t=tempfile.TemporaryDirectory(prefix='hoh-prepr-');self.addCleanup(self.t.cleanup);self.root=Path(self.t.name)
         (self.root/'scripts/dev').mkdir(parents=True);(self.root/'scripts/product').mkdir()
         shutil.copy(ROOT/'scripts/dev/pre-pr.sh',self.root/'scripts/dev/pre-pr.sh')
+        shutil.copytree(ROOT/'scripts/product/m4measure',self.root/'scripts/product/m4measure',ignore=shutil.ignore_patterns('__pycache__'))
         self.calls=self.root/'calls';bin_=self.root/'bin';bin_.mkdir()
         recorder='#!/bin/sh\nprintf \'%s CI=%s\\n\' "$0 $*" "${CI-unset}" >>"$CALLS"\n'
         for step in self.STEPS:(self.root/step).write_text(recorder)
         for name in ['cargo','sudo','shellcheck']:
             p=bin_/name;p.write_text(recorder);p.chmod(0o755)
         env={k:v for k,v in os.environ.items() if k!='CI'}
-        self.env=env|{'PATH':str(bin_)+os.pathsep+env.get('PATH',''),'CALLS':str(self.calls),'HOH_TEST_SLOT':str(self.root/'slot.lock')}
+        (self.root/'m4locks').mkdir()  # a fixture pair with no lock policy: this "host" registers no measurement lock (Q4)
+        self.env=env|{'PATH':str(bin_)+os.pathsep+env.get('PATH',''),'CALLS':str(self.calls),'HOH_TEST_SLOT':str(self.root/'slot.lock'),
+                      'HOH_M4_FIXTURE_LOCKS':str(self.root/'m4locks')}
     def pre_pr(self,*args):
         return subprocess.run(['bash',str(self.root/'scripts/dev/pre-pr.sh'),*args],capture_output=True,text=True,env=self.env,timeout=60)
     def recorded(self):
@@ -1884,6 +1887,8 @@ class PrePr(unittest.TestCase):
         calls=self.recorded();self.assertIn('scripts/check.sh --bundle CI=1',calls)
         self.assertIn('scripts/product/deployment.sh  CI=unset',calls)
         self.assertTrue(all(c.endswith('CI=unset') for c in calls if 'check.sh --bundle' not in c),calls)
+        # Each step under the slot goes through the shared measurement lock wrapper, a recorded no-op here (C1, Q4).
+        self.assertEqual(p.stderr.count('not a measurement host'),4,p.stderr)
 
 class MachinePathScan(unittest.TestCase):
     """M4L1-100 / M4L1-101: scripts/product/machine_path_scan.py catches unquoted shell paths, /home/<user> without
