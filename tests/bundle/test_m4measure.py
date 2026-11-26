@@ -366,6 +366,24 @@ class Exclusive(unittest.TestCase):
         self.assertIn('unregistered_workload',rec['cleanup']['verdict']['classes'])
         self.assertEqual((r.returncode,rec['result'],rec['reason']),(78,'SKIPPED','MEASUREMENT_NOISE'),r.stderr)
         self.assertIn('MEASUREMENT_NOISE',r.stderr);self.assertTrue(rec['proof_ok'])
+    def test_a_noise_verdict_survives_the_wrappers_own_cleanup(self):
+        # M4T03A-200 (E2): the guardian records a NOISE verdict, then dies at the cleanup barrier after a workload that
+        # exited 0; the wrapper's own cleanup keeps that verdict: 78 MEASUREMENT_NOISE, not 0.
+        cpu=sorted(os.sched_getaffinity(0))[0];barrier=self.dir/'barrier';exec_id=f't{os.getpid()}-{time.monotonic_ns()}'
+        spin=subprocess.Popen([sys.executable,'-c',f'import os;os.sched_setaffinity(0,{{{cpu}}})\nwhile True:pass'])
+        self.addCleanup(spin.wait);self.addCleanup(spin.kill)
+        p=subprocess.Popen(CLI+['exclusive','--fixture-locks',str(self.locks),'--wait-cap','2','--out',str(self.out),'--exec-id',exec_id,
+                                '--cpus',str(cpu),'--barrier',str(barrier),'--','sleep','2.5'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        self.addCleanup(lambda:p.poll() is None and (barrier.write_text(''),p.kill(),p.wait()))
+        self.ready_files(self.out/'guardian/noise-verdict.json',p=p)
+        self.assertEqual(json.loads((self.out/'guardian/noise-verdict.json').read_text())['status'],'NOISE')
+        k=subprocess.run(['systemctl','--user','kill','-s','KILL',f'hoh-m4-guardian-{exec_id}.service'],capture_output=True,text=True,timeout=15)
+        self.assertEqual(k.returncode,0,k.stderr)
+        wait_for(lambda:unit_state(f'hoh-m4-guardian-{exec_id}.service') in ('inactive','failed',''),10,'the guardian died')
+        barrier.write_text('');_,err=p.communicate(timeout=60)
+        rec=self.record()
+        self.assertEqual(rec['cleanup']['by'],'wrapper',rec);self.assertEqual(rec['cleanup']['verdict']['status'],'NOISE',rec['cleanup'])
+        self.assertEqual((p.returncode,rec['result'],rec['reason']),(78,'SKIPPED','MEASUREMENT_NOISE'),err)
     def test_an_unregistered_host_runs_nothing(self):
         # M4T03A-005 (Q4): without the lock policy `exclusive` is a FAIL: exit 1, no workload, no guardian.
         self.ls.conf.unlink();marker=self.dir/'started'
@@ -639,6 +657,38 @@ class Gate(unittest.TestCase):
         import proc
         d=tmpdir(self);g=proc.Gated(['touch',str(d/'ran')]);g.abort()
         self.assertEqual(g.child.wait(timeout=10),125);self.assertFalse((d/'ran').exists())
+
+class FallbackVerdict(unittest.TestCase):
+    """M4T03A-200: the wrapper's own cleanup keeps the noise verdict: the guardian's recorded one, else its samples
+    judged with the hello's allow-set, else (no samples, no hello) lock coverage unverifiable, NOISE."""
+    def setUp(self):
+        import wrapper;self.w=wrapper;self.state=tmpdir(self)/'guardian';self.state.mkdir()
+        self.hello={'op':'hello','cpus':[0],'declared_cgroups':['/system.slice/systemd-journald.service']}
+    def write(self,windows,hello=True):
+        (self.state/'manifest.json').write_text(json.dumps({'hello':self.hello if hello else None,'manifest':{}}))
+        (self.state/'guardian.jsonl').write_text(json.dumps({'event':'hello','mono':0.5})+'\n' if hello else '')
+        (self.state/'noise-samples.jsonl').write_text(''.join(json.dumps(x)+'\n' for x in windows))
+    def test_the_guardians_recorded_verdict_wins(self):
+        self.write([window(1.0)]);(self.state/'noise-verdict.json').write_text(json.dumps({'status':'NOISE','classes':['observation_gap']}))
+        v,src=self.w.fallback_verdict(self.state,'/g',{},1.5)
+        self.assertEqual((v['status'],v['classes'],src),('NOISE',['observation_gap'],'guardian noise-verdict.json'))
+    def test_without_it_the_samples_are_judged_with_the_hellos_allow_set(self):
+        self.write([window(1.0,[JOURNAL,dict(OURS,cgroup='/g/x')]),window(2.0)])
+        v,src=self.w.fallback_verdict(self.state,'/g',{'scopes':[],'cgroups':[]},2.5)
+        self.assertEqual((v['status'],src),('OK','wrapper: noise-samples.jsonl'),v)
+        self.write([window(1.0,[STRANGER]),window(2.0)])
+        v,_=self.w.fallback_verdict(self.state,'/g',{'scopes':[],'cgroups':[]},2.5)
+        self.assertEqual(v['classes'],['unregistered_workload'])
+        self.write([window(1.0)])  # the guardian died after its last sample: the rest was not observed
+        v,_=self.w.fallback_verdict(self.state,'/g',{},5.0);self.assertEqual(v['classes'],['observation_gap'])
+    def test_no_samples_or_no_hello_is_lock_coverage_unverifiable(self):
+        for windows,hello in (([],True),([window(1.0)],False)):
+            with self.subTest(hello=hello):
+                self.write(windows,hello)
+                v,_=self.w.fallback_verdict(self.state,'/g',{},1.5)
+                self.assertEqual((v['status'],v['reason'],v['classes']),('NOISE','MEASUREMENT_NOISE',['lock_coverage_unverifiable']))
+        for f in self.state.iterdir():f.unlink()
+        v,_=self.w.fallback_verdict(self.state,'/g',{},1.5);self.assertEqual(v['classes'],['lock_coverage_unverifiable'])
 
 class GuardianHello(unittest.TestCase):
     """M4T03A-112: a refused hello leaves no lock descriptor open in the guardian."""
