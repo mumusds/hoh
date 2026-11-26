@@ -7,14 +7,14 @@ records say formal=false.
 
 `run_phase` runs one phase inside a verified measurement context: it announces the phase to the guardian (refused after
 an earlier PHASE_TIMEOUT, past the work deadline or once cleanup began), starts the command in a process group of its
-own, registers that group, and at the limit records PHASE_TIMEOUT{phase,limit_seconds,elapsed_seconds}, stops the
-group and exits 1. The guardian enforces the same limit (plus a grace) should this runner die or hang.
+own, registers that group before the command runs, and at the limit records PHASE_TIMEOUT{phase,limit_seconds,
+elapsed_seconds}, stops the group (TERM, then KILL, through pidfds) and exits 1. The guardian enforces the same limit (plus a grace) should this runner die or hang.
 """
 from __future__ import annotations
 import json, os, signal, subprocess, time
 from pathlib import Path
-import client, locks
-from proc import now, start_time, write_json
+import admission, client, lifecycle, locks
+from proc import Gated, now, start_time, write_json
 
 PHASES = ('debug_integration', 'release_build', 'fixture_build', 'backfill', 'measure')
 WORK_TOTAL = 3000
@@ -46,13 +46,30 @@ def validate(limits) -> dict:
     return {p: limits[p] for p in PHASES}
 
 
-def load_limits(environment: Path) -> dict:
+def reference(environment: Path) -> dict:
     try:
         env = json.loads(Path(environment).read_text())
     except (OSError, ValueError) as exc:
         raise LimitsError(f'frozen environment {environment}: {exc}') from None
     ref = env.get('m4_reference') if isinstance(env, dict) else None
-    return validate(ref.get('phase_limits') if isinstance(ref, dict) else None)
+    return ref if isinstance(ref, dict) else {}
+
+
+def load_limits(environment: Path) -> dict:
+    return validate(reference(environment).get('phase_limits'))
+
+
+def load_declared(environment: Path) -> list[str]:
+    """m4_reference.declared_cgroups of the frozen environment: the formal allow-set's necessary services, each named
+    (an empty list declares none; a missing key is a FAIL, not an empty set)."""
+    ref = reference(environment)
+    if 'declared_cgroups' not in ref:
+        raise LimitsError('m4_reference.declared_cgroups missing: the formal allow-set is declared item by item in the '
+                          'frozen environment (an empty list declares none)')
+    try:
+        return admission.validate_declared(ref['declared_cgroups'])
+    except admission.DeclaredError as exc:
+        raise LimitsError(f'm4_reference.declared_cgroups: {exc}') from None
 
 
 def record_dir() -> Path:
@@ -100,21 +117,34 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         say(f'FAIL: phase {name} refused: {r.get("error")}')
         return 1
     rec['started'] = now()
-    child = subprocess.Popen(argv, process_group=0)
+    # The phase's own process group, registered with the guardian before it runs (Gated), and signalled only through
+    # the pidfds of its leader and of the members found while the leader lived: never by PGID (DC-M4T03A 3).
+    gate = Gated(argv, process_group=0)
+    child = gate.child
+    own = lifecycle.Manifest({})
+    group = own.register({'kind': 'group', 'pgid': child.pid, 'leader_pid': child.pid,
+                          'leader_start': start_time(child.pid), 'phase': name, 'role': 'phase'})
     stop = {'signal': None}
 
     def forward(sig, _frame):
         stop['signal'] = sig
-        try:
-            os.killpg(child.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
+        own.end_group(group, signal.SIGTERM)
     old = {s: signal.signal(s, forward) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        client.from_env({'op': 'register', 'item': {'kind': 'group', 'pgid': child.pid, 'leader_pid': child.pid,
-                                                    'leader_start': start_time(child.pid), 'phase': name}})
-    except (client.GuardianError, OSError) as exc:
-        say(f'warning: phase group not registered: {exc}')
+        r = client.from_env({'op': 'register', 'item': {'kind': 'group', 'pgid': child.pid, 'leader_pid': child.pid,
+                                                        'leader_start': group['leader_start'], 'phase': name,
+                                                        'role': 'phase'}})
+    except client.GuardianError as exc:
+        r = {'ok': False, 'error': str(exc)}
+    if not r.get('ok'):
+        gate.abort()
+        child.wait()
+        own.close()
+        rec.update(status='FAIL', reason='PHASE_UNREGISTERED', detail=r.get('error'))
+        write_json(out / f'{name}.json', rec)
+        say(f'FAIL: phase {name} group not registered with the guardian: {r.get("error")}')
+        return 1
+    gate.release()
     deadline = t0 + limit
     rc = None
     while rc is None:
@@ -134,20 +164,19 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         except client.GuardianError as exc:
             say(f'warning: {exc}')
         for sig, wait in ((signal.SIGTERM, STOP_GRACE), (signal.SIGKILL, STOP_GRACE)):
-            try:
-                os.killpg(child.pid, sig)
-            except ProcessLookupError:
-                break
+            rec.setdefault('stop_signals', []).append({'signal': sig.name, 'sent': own.end_group(group, sig)})
             try:
                 child.wait(timeout=wait)
                 break
             except subprocess.TimeoutExpired:
                 continue
+        own.close()
         rec['stopped'] = now()
         write_json(out / f'{name}.json', rec)
         return 1
     for s, h in old.items():
         signal.signal(s, h)
+    own.close()
     rec.update(status='PASS' if rc == 0 else 'FAIL', exit=rc, elapsed_seconds=round(elapsed, 3), ended=now(),
                cancelled_by=stop['signal'])
     try:

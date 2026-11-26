@@ -2,24 +2,30 @@
 
 The guardian keeps the manifest of everything the measured run registered before starting it: processes by pid and
 start time (held by pidfd), cgroups by path and inode, units of the private manager, the outer scope of the real
-manager, phase process groups, and the test root. Cleanup touches only those exact objects, in this order:
+manager, process groups (the workload's session group and each phase group: the leader by pidfd, and every member by a
+pidfd taken while the leader still lived), and the test root. Cleanup touches only those exact objects (DC-M4T03A):
 
-1. phase process groups whose leader is still the registered process (pidfd + start time) get SIGKILL;
+1. every registered process, group leader and tracked group member still alive gets SIGTERM through its pidfd;
 2. registered cgroups that are still the registered inode get cgroup.kill and must reach populated=0;
 3. registered private-manager units are stopped (that manager may be dead already: recorded, not fatal);
-4. registered real-manager scopes are stopped and their cgroup must be gone or populated=0;
-5. every registered pidfd must report its process ended;
-6. only after that proof the registered test root is removed.
+4. registered real-manager scopes are stopped;
+5. what has not ended after KILL_GRACE gets SIGKILL through its pidfd; every pidfd must then report its process ended;
+6. a registered scope proves empty only by its registered cgroup being gone or populated=0, or, when it was registered
+   before it had a cgroup, by systemd answering that no such unit is loaded (after the processes above ended);
+7. only after that proof the registered test root is removed.
 
-A cgroup or process that is no longer the registered one (another inode, another start time) is never signalled: it is
-reported as an identity mismatch and the proof fails. Nothing is found by name.
+A PGID or a pid alone is never signalled (no kill, no killpg): a process whose start time did not match at registration
+gets no pidfd and no signal; a cgroup that is no longer the registered inode is reported and the proof fails. Group
+members are found by PGID only while the leader's pidfd shows it alive, so the PGID cannot have been reused; each
+member's pidfd then carries its identity. Nothing is found by name.
 """
 from __future__ import annotations
 import os, select, shutil, signal, subprocess, time
 from pathlib import Path
-from proc import alive_as
+from proc import alive_as, stat_fields
 
 CGROUP_ROOT = Path('/sys/fs/cgroup')
+KILL_GRACE = 5.0
 
 
 def pidfd_for(pid: int, start: str) -> int | None:
@@ -99,8 +105,9 @@ class Manifest:
         elif kind == 'group':
             pid, start = int(item['leader_pid']), str(item['leader_start'])
             rec = {'pgid': int(item['pgid']), 'leader_pid': pid, 'leader_start': start, 'fd': pidfd_for(pid, start),
-                   'phase': item.get('phase', '')}
+                   'phase': item.get('phase', ''), 'role': item.get('role', ''), 'members': []}
             self.groups.append(rec)
+            self.track_members(rec)
         elif kind == 'root':
             rec = {'path': str(Path(item['path']).resolve())}
             self.roots.append(rec)
@@ -110,19 +117,76 @@ class Manifest:
 
     def describe(self) -> dict:
         strip = lambda rows: [{k: v for k, v in r.items() if k != 'fd'} for r in rows]  # noqa: E731
+        groups = [dict({k: v for k, v in g.items() if k not in ('fd', 'members')}, members=strip(g['members']))
+                  for g in self.groups]
         return {'processes': strip(self.processes), 'cgroups': strip(self.cgroups), 'units': self.units,
-                'scopes': self.scopes, 'groups': strip(self.groups), 'roots': self.roots}
+                'scopes': self.scopes, 'groups': groups, 'roots': self.roots}
 
-    def kill_group(self, g: dict, sig=signal.SIGKILL) -> str:
-        """Signal a registered phase group only while its leader is still the registered process."""
-        if g.get('fd') is None or ended(g['fd']) or not alive_as(g['leader_pid'], g['leader_start']):
-            return 'leader_gone'
-        try:
-            signal.pidfd_send_signal(g['fd'], sig)
-            os.killpg(g['pgid'], sig)
-            return 'signalled'
-        except ProcessLookupError:
-            return 'gone'
+    @staticmethod
+    def restore(real_env: dict, described: dict) -> 'Manifest':
+        """A manifest rebuilt from a persisted describe() (the wrapper's own cleanup after its guardian died): every
+        process and group member is reopened by pid and start time, so one that ended in between gets no pidfd."""
+        m = Manifest(real_env)
+        for p in described.get('processes', []):
+            m.processes.append({**p, 'fd': pidfd_for(int(p['pid']), str(p['start']))})
+        m.cgroups = [dict(c) for c in described.get('cgroups', [])]
+        m.units = [dict(u) for u in described.get('units', [])]
+        m.scopes = [dict(s) for s in described.get('scopes', [])]
+        for g in described.get('groups', []):
+            members = [{**x, 'fd': pidfd_for(int(x['pid']), str(x['start']))} for x in g.get('members', [])]
+            m.groups.append({**g, 'fd': pidfd_for(int(g['leader_pid']), str(g['leader_start'])), 'members': members})
+        m.roots = [dict(r) for r in described.get('roots', [])]
+        return m
+
+    def leader_alive(self, g: dict) -> bool:
+        """The registered leader still holds its pid (running or not yet reaped), so its PGID names its group."""
+        return g.get('fd') is not None and alive_as(g['leader_pid'], g['leader_start'])
+
+    def track_members(self, g: dict) -> None:
+        """Take a pidfd of every process now in the group, while its leader still lives (the PGID is then the group)."""
+        if not self.leader_alive(g):
+            return
+        known = {(x['pid'], x['start']) for x in g['members']} | {(g['leader_pid'], g['leader_start'])}
+        for name in os.listdir('/proc'):
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            try:
+                if int(stat_fields(pid)[2]) != g['pgid']:
+                    continue
+                fd = os.pidfd_open(pid)
+            except (OSError, IndexError, ValueError):
+                continue
+            try:
+                f = stat_fields(pid)
+                ident = (pid, f[19])
+                ok = int(f[2]) == g['pgid'] and ident not in known and self.leader_alive(g)
+            except (OSError, IndexError, ValueError):
+                ok = False
+            if ok:
+                g['members'].append({'pid': pid, 'start': ident[1], 'fd': fd})
+                known.add(ident)
+            else:
+                os.close(fd)
+
+    def refresh_groups(self) -> None:
+        for g in self.groups:
+            self.track_members(g)
+
+    def end_group(self, g: dict, sig=signal.SIGKILL) -> list[dict]:
+        """Signal a registered group's leader and tracked members through their pidfds (never by PGID)."""
+        self.track_members(g)
+        rows = [{'pid': g['leader_pid'], 'role': 'leader', 'result': send(g.get('fd'), sig)}]
+        rows += [{'pid': x['pid'], 'role': 'member', 'result': send(x.get('fd'), sig)} for x in g['members']]
+        return rows
+
+    def targets(self) -> list[dict]:
+        """Every registered process, group leader and tracked member, with its pidfd (None: never signalled)."""
+        out = [{'row': p, 'kind': 'process'} for p in self.processes]
+        for g in self.groups:
+            out.append({'row': g, 'kind': 'leader', 'pid': g['leader_pid']})
+            out += [{'row': x, 'kind': 'member'} for x in g['members']]
+        return out
 
     def systemctl(self, args: list[str], runtime_dir: str) -> dict:
         env = {k: v for k, v in self.real_env.items() if k != 'DBUS_SESSION_BUS_ADDRESS'}
@@ -133,13 +197,28 @@ class Manifest:
         except subprocess.TimeoutExpired:
             return {'argv': args, 'exit': None, 'stderr': 'timeout'}
 
+    def scope_state(self, name: str) -> dict:
+        """What the real manager says about a unit: LoadState, ActiveState, ControlGroup, InvocationID (or why not)."""
+        env = {k: v for k, v in self.real_env.items() if k != 'DBUS_SESSION_BUS_ADDRESS'}
+        try:
+            r = subprocess.run(['systemctl', '--user', 'show', name, '-p', 'LoadState,ActiveState,ControlGroup,InvocationID'],
+                               env=env, capture_output=True, text=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            return {'exit': None, 'error': 'timeout'}
+        props = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
+        return {'exit': r.returncode, **props, **({'error': r.stderr.strip()[-500:]} if r.returncode else {})}
+
     def cleanup(self, deadline: float) -> dict:
         """Run the cleanup in the order above; the proof says ok only if every registered object is accounted for."""
         t0 = time.monotonic()
         steps: dict = {'groups': [], 'cgroups': [], 'units': [], 'scopes': [], 'processes': [], 'roots': []}
         problems: list[str] = []
-        for g in self.groups:
-            steps['groups'].append({'pgid': g['pgid'], 'phase': g['phase'], 'result': self.kill_group(g)})
+        self.refresh_groups()
+        targets = self.targets()
+        for t in targets:
+            t['signals'] = []
+            if send(t['row'].get('fd'), signal.SIGTERM) == 'signalled':
+                t['signals'].append('SIGTERM')
         for c in self.cgroups:
             ino = cgroup_ino(c['path'])
             row = {'path': c['path'], 'role': c['role'], 'registered_ino': c['ino'], 'ino': ino}
@@ -164,15 +243,40 @@ class Manifest:
         for u in self.units:
             steps['units'].append({'name': u['name'], 'role': u['role'],
                                    **self.systemctl(['stop', u['name']], u['runtime_dir'])})
-        for s in self.scopes:
-            row = {'name': s['name'], 'cgroup': s['cgroup'], 'registered_ino': s['ino'],
-                   'stop': self.systemctl(['stop', s['name']], self.real_env.get('XDG_RUNTIME_DIR', ''))}
+        scope_rows = [{'name': s['name'], 'cgroup': s['cgroup'], 'registered_ino': s['ino'],
+                       'stop': self.systemctl(['stop', s['name']], self.real_env.get('XDG_RUNTIME_DIR', ''))}
+                      for s in self.scopes]
+        # The registered processes: TERM went out above; KILL to what is still alive after the grace.
+        grace = min(deadline, time.monotonic() + KILL_GRACE)
+        while any(t['row'].get('fd') is not None and not ended(t['row']['fd']) for t in targets) and time.monotonic() < grace:
+            time.sleep(0.05)
+        for t in targets:
+            if t['row'].get('fd') is not None and not ended(t['row']['fd']):
+                if send(t['row']['fd'], signal.SIGKILL) == 'signalled':
+                    t['signals'].append('SIGKILL')
+        while any(t['row'].get('fd') is not None and not ended(t['row']['fd']) for t in targets) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        for t in targets:
+            r = t['row']
+            done = r.get('fd') is None or ended(r['fd'])
+            row = {'pid': t.get('pid', r.get('pid')), 'start': r.get('start', r.get('leader_start')), 'role': r.get('role', ''),
+                   'kind': t['kind'], 'signals': t['signals'],
+                   'result': 'ended' if r.get('fd') is not None and done else ('alive' if not done else 'not_held')}
+            if t['kind'] == 'process':
+                steps['processes'].append(row)
+            if not done:
+                problems.append(f'{t["kind"]} {row["pid"]} ({row["role"]}) did not end')
+        for g in self.groups:
+            steps['groups'].append({'pgid': g['pgid'], 'phase': g['phase'], 'role': g.get('role', ''),
+                                    'leader': {'pid': g['leader_pid'], 'start': g['leader_start']},
+                                    'members': [{'pid': x['pid'], 'start': x['start'],
+                                                 'result': 'ended' if x.get('fd') is None or ended(x['fd']) else 'alive'}
+                                                for x in g['members']]})
+        for s, row in zip(self.scopes, scope_rows):
             if s['cgroup']:
                 while time.monotonic() < deadline:
                     ino = cgroup_ino(s['cgroup'])
-                    if ino is None or (ino == s['ino'] and not populated(s['cgroup'])):
-                        break
-                    if ino != s['ino']:
+                    if ino is None or ino != s['ino'] or not populated(s['cgroup']):
                         break
                     time.sleep(0.05)
                 ino = cgroup_ino(s['cgroup'])
@@ -186,21 +290,18 @@ class Manifest:
                     if row['result'] == 'populated':
                         problems.append(f'scope {s["name"]} still populated')
             else:
-                row['result'] = 'never_started'
+                # Registered before systemd-run made it: no cgroup of ours to look at. Only the manager answering that
+                # no such unit is loaded (it never started, or it stopped and its cgroup went with it) proves it empty.
+                state = self.scope_state(s['name'])
+                row['show'] = state
+                if state.get('exit') == 0 and state.get('LoadState') == 'not-found' and not state.get('ControlGroup') \
+                        and not state.get('InvocationID'):
+                    row['result'] = 'not_loaded'
+                else:
+                    row['result'] = 'unconfirmed'
+                    problems.append(f'scope {s["name"]} was registered without its cgroup and the manager does not '
+                                    f'confirm that no such unit is loaded: {state}')
             steps['scopes'].append(row)
-        for p in self.processes:
-            fd = p['fd']
-            if fd is not None:
-                while not ended(fd) and time.monotonic() < deadline:
-                    time.sleep(0.05)
-            done = fd is None or ended(fd)
-            steps['processes'].append({'pid': p['pid'], 'start': p['start'], 'role': p['role'],
-                                       'result': 'ended' if done else 'alive'})
-            if not done:
-                problems.append(f'process {p["pid"]} ({p["role"]}) did not end')
-        for g in self.groups:
-            if g.get('fd') is not None and not ended(g['fd']):
-                problems.append(f'phase group leader {g["leader_pid"]} did not end')
         if not problems:
             for r in self.roots:
                 steps['roots'].append({'path': r['path'], 'result': remove_root(Path(r['path']))})
@@ -210,10 +311,23 @@ class Manifest:
                 'elapsed_s': round(time.monotonic() - t0, 3)}
 
     def close(self):
-        for row in self.processes + self.groups:
+        for row in self.processes + self.groups + [x for g in self.groups for x in g['members']]:
             if row.get('fd') is not None:
                 os.close(row['fd'])
                 row['fd'] = None
+
+
+def send(fd: int | None, sig) -> str:
+    """Signal one process through its pidfd: the identity the pidfd was opened for, or nobody."""
+    if fd is None:
+        return 'not_held'
+    if ended(fd):
+        return 'ended'
+    try:
+        signal.pidfd_send_signal(fd, sig)
+        return 'signalled'
+    except ProcessLookupError:
+        return 'ended'
 
 
 def remove_root(path: Path) -> str:

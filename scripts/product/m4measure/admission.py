@@ -12,7 +12,7 @@ is never noise: a product overrun stays FAIL.
 MEASUREMENT_NOISE, but an existing FAIL row is kept as FAIL; exit 78 for a skip, 1 whenever any row FAILS.
 """
 from __future__ import annotations
-import json, os, time
+import json, os, re, time
 from pathlib import Path
 from proc import ancestors, cgroup_of, stat_fields
 
@@ -20,6 +20,34 @@ PF_KTHREAD = 0x00200000
 MAX_GAP = 2.0
 EXIT_SKIPPED = 78
 CLASSES = ('unregistered_workload', 'observation_gap', 'lock_coverage_unverifiable')
+
+
+class DeclaredError(ValueError):
+    pass
+
+
+BROAD = (re.compile(r'.*\.slice$'), re.compile(r'^user@\d+\.service$'), re.compile(r'^session-[^/]+\.scope$'))
+
+
+def validate_declared(entries) -> list[str]:
+    """The necessary-service cgroups of the allow-set, one by one (CR-028 §5.1: declared item by item in the frozen
+    environment, never a broad user slice): absolute cgroup paths of a .service or .scope that is not a slice, not a
+    user manager (user@N.service) and not a login session (session-*.scope), each of which would mask other loads."""
+    if not isinstance(entries, list):
+        raise DeclaredError('declared_cgroups must be a list of cgroup paths')
+    out = []
+    for e in entries:
+        if not isinstance(e, str) or not e.startswith('/') or e.endswith('/') or '//' in e or '/../' in e + '/' \
+                or '/./' in e + '/':
+            raise DeclaredError(f'declared cgroup {e!r} is not a normalised absolute cgroup path')
+        leaf = e.rsplit('/', 1)[1]
+        if not (leaf.endswith('.service') or leaf.endswith('.scope')) or any(b.match(leaf) for b in BROAD):
+            raise DeclaredError(f'declared cgroup {e!r} is not one service or scope: a slice, a user manager or a login '
+                                f'session would hide other loads')
+        if e in out:
+            raise DeclaredError(f'declared cgroup {e!r} appears twice')
+        out.append(e)
+    return out
 
 
 def classify(task: dict, tree: dict) -> str:

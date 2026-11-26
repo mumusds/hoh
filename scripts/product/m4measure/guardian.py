@@ -6,7 +6,9 @@ over a Unix socket (SCM_RIGHTS): the same open file descriptions, so it holds th
 stay held when the runner is SIGKILLed. It keeps the ownership manifest (lifecycle.Manifest), watches the runner by
 pidfd, enforces the phase limits and the work (3000 s) and cleanup (3300 s) deadlines, samples noise once a second,
 and on the runner's death, a cleanup request or a deadline performs the one cleanup. It closes the lock descriptors
-only after the cleanup proof (or at the cleanup deadline when no proof could be made, recorded as a failure).
+only after a successful cleanup proof, never otherwise (DC-M4T03A): a failed pass is recorded and the cleanup repeated,
+each pass ending what is still registered and alive by pidfd. The wrapper holds the same descriptors and, should this
+guardian die or overrun the cleanup deadline, performs the same cleanup itself before it closes its copies.
 
 Protocol: one JSON object per connection and one reply. The first connection is `hello` with the two descriptors.
 """
@@ -108,11 +110,13 @@ class Guardian:
                 for f in fds:
                     os.close(f)
                 return {'ok': False, 'error': f'the {name} descriptor is not the held lock {want}'}
-        self.lock_fds = fds
         runner = msg['runner']
         self.runner_fd = lifecycle.pidfd_for(int(runner['pid']), str(runner['start']))
         if self.runner_fd is None:
+            for f in fds:
+                os.close(f)
             return {'ok': False, 'error': 'the runner is gone'}
+        self.lock_fds = fds
         self.hello = msg
         self.manifest = lifecycle.Manifest(msg['real_env'])
         self.sample_start = time.monotonic()
@@ -183,17 +187,24 @@ class Guardian:
             while not Path(barrier).exists() and time.monotonic() < self.hello['deadlines']['cleanup_mono']:
                 time.sleep(0.05)
             self.log('barrier_released', path=barrier)
-        deadline = min(self.hello['deadlines']['cleanup_mono'], time.monotonic() + self.hello['deadlines'].get('proof_s', 30))
-        result = self.manifest.cleanup(deadline)
-        while not result['ok'] and time.monotonic() < deadline:
-            time.sleep(0.5)
+        # The proof is retried until it holds: the locks are never released on a failed one (DC-M4T03A 1). Each pass
+        # signals what is still registered and alive (TERM, then KILL after the grace), so a pass that failed because
+        # a process had not yet ended is followed by one after its SIGKILL; past the cleanup deadline that is logged.
+        failed = None
+        while True:
+            deadline = time.monotonic() + self.hello['deadlines'].get('proof_s', 30)
             result = self.manifest.cleanup(deadline)
-        result.update(trigger=self.trigger, finished=now(),
+            if result['ok']:
+                break
+            if failed is None:
+                failed = dict(result, trigger=self.trigger, at=now(), manifest=self.manifest.describe())
+                write_json(self.state / 'cleanup-failed.json', failed)
+                self.log('cleanup_unproven', problems=result['problems'])
+            if time.monotonic() >= self.hello['deadlines']['cleanup_mono']:
+                self.log('cleanup_overdue', problems=result['problems'])
+            time.sleep(0.5)
+        result.update(trigger=self.trigger, finished=now(), passes_failed=failed is not None,
                       proof_s=round(time.monotonic() - self.trigger['mono'], 3), manifest=self.manifest.describe())
-        if not result['ok']:
-            # No proof: keep the locks to the cleanup deadline, so no other load starts on a dirty machine.
-            while time.monotonic() < self.hello['deadlines']['cleanup_mono']:
-                time.sleep(0.5)
         self.proof = result
         write_json(self.state / 'cleanup.json', result)
         self.log('cleanup_done', ok=result['ok'], problems=result['problems'], proof_s=result['proof_s'])
@@ -219,7 +230,7 @@ class Guardian:
                 ph['ended'] = now()
                 for g in self.manifest.groups:
                     if g['phase'] == name:
-                        self.manifest.kill_group(g)
+                        self.manifest.end_group(g)
                 self.start_cleanup('phase_timeout')
         if self.hello and t >= self.hello['deadlines']['work_mono'] and not self.trigger:
             self.log('work_deadline')
@@ -263,8 +274,9 @@ class Guardian:
                 if time.monotonic() >= self.next_sample:
                     self.next_sample = time.monotonic() + SAMPLE_EVERY
                     self.take_sample()
+                    self.manifest.refresh_groups()  # members by pidfd while each leader lives (DC-M4T03A 3)
                 self.check_deadlines()
-            if self.proof is not None and self.over:
+            if self.proof is not None and self.proof['ok'] and self.over:
                 self.release()
                 srv.close()
                 try:
@@ -272,7 +284,7 @@ class Guardian:
                 except FileNotFoundError:
                     pass
                 self.manifest.close()
-                return 0 if self.proof['ok'] else 1
+                return 0
 
 
 def main(state: Path, sock: Path) -> int:

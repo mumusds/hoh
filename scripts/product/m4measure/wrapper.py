@@ -1,17 +1,21 @@
-"""The exclusive measurement wrapper (CR-028 §5.1 测量排他, C1; inventory §2.1 D-a..D-g).
+"""The exclusive measurement wrapper (CR-028 §5.1 测量排他, C1; inventory §2.1 D-a..D-g; DC-M4T03A).
 
 Outside run_check: takes the development test slot exclusively, then the D4 measurement lock, both within 30 s
-(else MEASUREMENT_BUSY, exit 78, nothing started); checks the frozen phase limits when formal (C5); starts the guardian
-as a transient service of the real user manager and hands it both lock descriptors (SCM_RIGHTS); runs the workload
-(normally `python3 tools/run_check.py --check-id integration ...`, unchanged and slot-free per BT-03) in a session of its
-own with HOH_M4_LOCKS/HOH_M4_GUARDIAN set; forwards a cancel to the workload's group; asks the guardian for the one
-cleanup and its proof; and only then closes its own copies of the descriptors. Every record goes to --out.
+(else MEASUREMENT_BUSY, exit 78, nothing started); checks the frozen phase limits and allow-set when formal (C5); starts
+the guardian as a transient service of the real user manager and hands it both lock descriptors (SCM_RIGHTS); runs the
+workload (normally `python3 tools/run_check.py --check-id integration ...`, unchanged and slot-free per BT-03) in a
+session of its own with HOH_M4_LOCKS/HOH_M4_GUARDIAN set, registered with the guardian (as a process and as a group)
+before it runs anything; forwards a cancel to the workload by pidfd; and asks the guardian for the one cleanup and its
+proof. From the handoff on it keeps its own copies of the descriptors and its own work (3000 s) and cleanup (3300 s)
+deadlines: should the guardian die or a deadline pass without a proof, it performs the same cleanup itself from the
+guardian's persisted manifest. It closes its copies only after a successful proof, never on an error. A NOISE verdict
+exits 78 (MEASUREMENT_NOISE) unless the run already failed. Every record goes to --out.
 """
 from __future__ import annotations
-import os, secrets, signal, subprocess, sys, time
+import json, os, secrets, signal, subprocess, sys, time
 from pathlib import Path
-import client, locks, phases
-from proc import identity, now, write_json
+import admission, client, lifecycle, locks, phases
+from proc import Gated, identity, now, write_json
 
 PKG = Path(__file__).resolve().parent
 WORK_S = 3000.0
@@ -86,8 +90,13 @@ def exclusive(a, argv: list[str], say) -> int:
     if ls.gate and (a.barrier or a.work_s or a.cleanup_s):
         say('--barrier, --work-s and --cleanup-s are fixture seams; the machine locks keep the production limits')
         return 64
+    if a.declared_cgroup and (a.formal or ls.gate):
+        say('--declared-cgroup is a component seam: a formal measurement takes its allow-set from the frozen '
+            'environment (m4_reference.declared_cgroups) and the machine locks take no other')
+        return 64
     try:
         cap = locks.wait_cap(ls, a.wait_cap)
+        declared = admission.validate_declared(a.declared_cgroup or [])
     except ValueError as exc:
         say(str(exc))
         return 64
@@ -123,12 +132,15 @@ def exclusive(a, argv: list[str], say) -> int:
         return finish(EXIT_SKIPPED, result='SKIPPED', reason='MEASUREMENT_BUSY', admission=busy.records,
                       waited_s=waited, load_started=0)
     rec['admission'] = held.records
+    rec['declared_cgroups'] = {'source': 'cli (component)' if a.declared_cgroup else None, 'cgroups': declared}
     if a.formal:
         try:
             rec['phase_limits'] = phases.load_limits(Path(a.environment))
+            declared = phases.load_declared(Path(a.environment))
+            rec['declared_cgroups'] = {'source': 'frozen environment m4_reference.declared_cgroups', 'cgroups': declared}
         except phases.LimitsError as exc:
             say(f'FAIL: {exc}')
-            rec['released'] = held.close()
+            rec['released'] = held.close()  # nothing started: no workload, no guardian
             return finish(1, result='FAIL', reason='PHASE_LIMITS', detail=str(exc))
     real_env = real_manager_env()
     sock = socket_path(exec_id, real_env, out)
@@ -140,64 +152,165 @@ def exclusive(a, argv: list[str], say) -> int:
         hello = {'op': 'hello', 'exec_id': exec_id, 'runner': {'pid': os.getpid(), 'start': rec['wrapper']['start']},
                  'locks': {r['lock']: {'path': r['path'], 'dev': r['dev'], 'ino': r['ino']} for r in held.records},
                  'deadlines': deadlines, 'fixture': not ls.gate, 'barrier': a.barrier, 'cpus': a.cpus,
-                 'declared_cgroups': a.declared_cgroup or [], 'real_env': {k: real_env[k] for k in ('XDG_RUNTIME_DIR', 'PATH', 'HOME') if k in real_env}}
+                 'declared_cgroups': declared, 'real_env': {k: real_env[k] for k in ('XDG_RUNTIME_DIR', 'PATH', 'HOME') if k in real_env}}
         reply = client.request(sock, hello, fds=[held.slot_fd, held.measure_fd])
         if not reply.get('ok'):
             raise client.GuardianError(reply.get('error'))
         rec['guardian']['identity'] = reply['guardian']
     except (client.GuardianError, OSError, subprocess.SubprocessError) as exc:
+        # Before the workload: nothing was started or registered, so this wrapper's copies may go. A guardian that did
+        # take the descriptors keeps its own until its runner (this process) is gone and its empty manifest is proven.
         say(f'FAIL: guardian: {exc}')
         rec['released'] = held.close()
         return finish(1, result='FAIL', reason='GUARDIAN', detail=str(exc))
-    g = reply['guardian']
-    env = dict(os.environ, HOH_M4_EXEC_ID=exec_id, HOH_M4_GUARDIAN=str(sock), HOH_M4_OUT=str(out),
-               HOH_M4_LOCKS=locks.export_context(ls, held, exec_id, guardian={'pid': g['pid'], 'start': g['start']}))
-    stop = {'signal': None, 'at': None}
-    child = subprocess.Popen(argv, env=env, start_new_session=True)
-    try:
-        rec['workload'] = identity(child.pid)
-    except (OSError, IndexError):
-        rec['workload'] = {'pid': child.pid, 'start': ''}
-    try:
-        client.request(sock, {'op': 'register', 'item': {'kind': 'process', 'pid': child.pid,
-                                                         'start': rec['workload'].get('start', ''), 'role': 'workload'}})
-    except client.GuardianError as exc:
-        say(f'warning: workload not registered: {exc}')
+    return Run(a, rec, held, ls, exec_id, out, sock, state, deadlines, real_env, reply['guardian'], say).run(argv, finish)
 
-    def cancel(sig, _frame):
-        if stop['signal'] is None:
-            stop.update(signal=sig, at=time.monotonic())
+
+class Run:
+    """The measured workload from the handoff to the proof: the part where the locks may only go after a proof."""
+    def __init__(self, a, rec, held, ls, exec_id, out, sock, state, deadlines, real_env, guardian, say):
+        self.a, self.rec, self.held, self.ls, self.exec_id = a, rec, held, ls, exec_id
+        self.out, self.sock, self.state, self.deadlines, self.real_env, self.say = out, sock, state, deadlines, real_env, say
+        self.guardian = guardian
+        self.guardian_fd = lifecycle.pidfd_for(int(guardian['pid']), str(guardian['start']))
+        self.stop = {'signal': None, 'at': None, 'killed': False}
+        self.child = None
+        self.child_fd = None
+
+    def guardian_alive(self) -> bool:
+        return self.guardian_fd is not None and not lifecycle.ended(self.guardian_fd)
+
+    def register(self, item: dict) -> bool:
         try:
-            os.killpg(child.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(s, cancel)
-    rc = None
-    while rc is None:
+            r = client.request(self.sock, {'op': 'register', 'item': item})
+        except client.GuardianError as exc:
+            r = {'ok': False, 'error': str(exc)}
+        if not r.get('ok'):
+            self.say(f'FAIL: {item["kind"]} {item.get("pid", item.get("pgid"))} not registered: {r.get("error")}')
+        return bool(r.get('ok'))
+
+    def cancel(self, sig, _frame):
+        if self.stop['signal'] is None:
+            self.stop.update(signal=sig, at=time.monotonic())
+        lifecycle.send(self.child_fd, signal.SIGTERM)
+
+    def run(self, argv: list[str], finish) -> int:
+        rec, g = self.rec, self.guardian
+        env = dict(os.environ, HOH_M4_EXEC_ID=self.exec_id, HOH_M4_GUARDIAN=str(self.sock), HOH_M4_OUT=str(self.out),
+                   HOH_M4_LOCKS=locks.export_context(self.ls, self.held, self.exec_id,
+                                                     guardian={'pid': g['pid'], 'start': g['start']}))
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, self.cancel)
+        gate = Gated(argv, env=env, start_new_session=True)
+        self.child = gate.child
+        self.child_fd = os.pidfd_open(self.child.pid)
+        rec['workload'] = identity(self.child.pid)
+        start = rec['workload']['start']
+        # Registered before it runs: the process and its session's group (whose members the guardian follows).
+        ok = self.register({'kind': 'process', 'pid': self.child.pid, 'start': start, 'role': 'workload'}) and \
+            self.register({'kind': 'group', 'pgid': self.child.pid, 'leader_pid': self.child.pid, 'leader_start': start,
+                           'role': 'workload'})
+        trigger = None
+        if ok:
+            gate.release()
+        else:
+            gate.abort()
+            trigger = 'registration_failed'
+        rc = None
+        while trigger is None:
+            try:
+                rc = self.child.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if not self.guardian_alive():
+                trigger = 'guardian_died'
+            elif time.monotonic() >= self.deadlines['work_mono']:
+                trigger = 'work_deadline'
+            elif self.stop['at'] is not None and not self.stop['killed'] and time.monotonic() - self.stop['at'] > CANCEL_GRACE:
+                lifecycle.send(self.child_fd, signal.SIGKILL)
+                self.stop['killed'] = True
+        reason = trigger or ('cancel' if self.stop['signal'] else ('normal' if rc == 0 else 'workload_failed'))
+        rec['workload'].update(exit=rc, cancelled_by=self.stop['signal'], ended=now() if rc is not None else None)
+        done = self.guardian_cleanup(reason) if trigger != 'guardian_died' else None
+        if done is None:
+            proof = self.own_cleanup(reason)
+            rec['cleanup'] = {'by': 'wrapper', 'ok': proof['ok'], 'verdict': None, 'timeouts': None}
+        else:
+            proof = done.get('proof') or {}
+            rec['cleanup'] = {'by': 'guardian', **{k: done.get(k) for k in ('ok', 'error', 'timeouts', 'verdict')}}
+        # Only here, after a successful proof, do this wrapper's copies of the lock descriptors go.
+        rec['released'] = self.held.close()
+        rec['proof_ok'] = bool(proof.get('ok'))
+        if rc is None:
+            rc = self.child.wait()
+            rec['workload'].update(exit=rc, ended=now())
+        for fd in (self.child_fd, self.guardian_fd):
+            if fd is not None:
+                os.close(fd)
+        code = rc if rc >= 0 else 128 - rc
+        if trigger:
+            self.say(f'FAIL: {trigger}: the workload was ended by the cleanup (its exit {rc})')
+            code = 1
+        if rec['cleanup'].get('timeouts'):
+            code = code or 1
+        verdict = rec['cleanup'].get('verdict') or {}
+        if code == 0 and verdict.get('status') == 'NOISE':
+            self.say(f'MEASUREMENT_NOISE: {verdict.get("classes")}: the measurement is skipped, not passed')
+            return finish(EXIT_SKIPPED, result='SKIPPED', reason='MEASUREMENT_NOISE', cleanup_reason=reason)
+        return finish(code, result='DONE' if not trigger else 'FAIL', reason=reason)
+
+    def guardian_cleanup(self, reason: str) -> dict | None:
+        """The guardian's cleanup reply with a successful proof, or None when this wrapper must clean up itself: the
+        guardian died, or the cleanup deadline passed without a proof."""
+        while self.guardian_alive():
+            left = self.deadlines['cleanup_mono'] - time.monotonic()
+            if left <= 0:
+                self.say('the cleanup deadline passed without the guardian\'s proof: cleaning up here')
+                return None
+            try:
+                done = client.request(self.sock, {'op': 'cleanup', 'reason': reason}, timeout=max(1.0, left))
+            except client.GuardianError as exc:
+                self.rec.setdefault('cleanup_errors', []).append({'error': str(exc), **now()})
+                time.sleep(0.5)
+                continue
+            if (done.get('proof') or {}).get('ok'):
+                return done
+            self.rec.setdefault('cleanup_errors', []).append({'reply': {k: done.get(k) for k in ('ok', 'error')}, **now()})
+            time.sleep(0.5)
+        self.say('the guardian is gone: cleaning up here')
+        return None
+
+    def own_cleanup(self, reason: str) -> dict:
+        """The same cleanup as the guardian's, from its persisted manifest plus this wrapper's own child, repeated until
+        it is proven (the locks stay held until then)."""
+        path = self.state / 'manifest.json'
         try:
-            rc = child.wait(timeout=0.2)
-        except subprocess.TimeoutExpired:
-            if stop['at'] is not None and time.monotonic() - stop['at'] > CANCEL_GRACE:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-    rec['workload'].update(exit=rc, ended=now(), cancelled_by=stop['signal'])
-    reason = 'cancel' if stop['signal'] else ('normal' if rc == 0 else 'workload_failed')
-    try:
-        done = client.request(sock, {'op': 'cleanup', 'reason': reason},
-                              timeout=max(30.0, deadlines['cleanup_mono'] - time.monotonic() + 30))
-    except client.GuardianError as exc:
-        done = {'ok': False, 'error': str(exc)}
-    rec['cleanup'] = {k: done.get(k) for k in ('ok', 'error', 'timeouts', 'verdict')}
-    proof = done.get('proof') or {}
-    rec['released'] = held.close()
-    rec['proof_ok'] = bool(proof.get('ok'))
-    code = rc if rc >= 0 else 128 - rc
-    if not proof.get('ok'):
-        say(f'FAIL: no cleanup proof: {proof.get("problems") or done.get("error")}')
-        code = 1
-    if done.get('timeouts'):
-        code = code or 1
-    return finish(code, result='DONE', reason=reason)
+            described = json.loads(path.read_text()).get('manifest') or {}
+        except (OSError, ValueError):
+            described = {}
+        m = lifecycle.Manifest.restore(self.real_env, described)
+        if not any(p['pid'] == self.child.pid for p in m.processes):
+            m.register({'kind': 'process', 'pid': self.child.pid, 'start': self.rec['workload']['start'], 'role': 'workload'})
+        if not any(gr['pgid'] == self.child.pid for gr in m.groups):
+            m.register({'kind': 'group', 'pgid': self.child.pid, 'leader_pid': self.child.pid,
+                        'leader_start': self.rec['workload']['start'], 'role': 'workload'})
+        trigger = {'reason': reason, 'by': 'wrapper', 'guardian_alive': self.guardian_alive(), **now()}
+        barrier = self.a.barrier
+        if barrier:  # fixture seam only, as in the guardian
+            while not Path(barrier).exists() and time.monotonic() < self.deadlines['cleanup_mono']:
+                time.sleep(0.05)
+        failed = None
+        while True:
+            result = m.cleanup(time.monotonic() + PROOF_S)
+            if result['ok']:
+                break
+            if failed is None:
+                failed = result
+                write_json(self.out / 'wrapper-cleanup-failed.json', dict(result, trigger=trigger))
+            time.sleep(0.5)
+        result.update(trigger=trigger, finished=now(), proof_s=round(time.monotonic() - trigger['mono'], 3),
+                      manifest=m.describe(), passes_failed=failed is not None)
+        write_json(self.out / 'wrapper-cleanup.json', result)
+        m.close()
+        return result

@@ -8,7 +8,7 @@ from helpers import ROOT
 
 PKG=ROOT/'scripts/product/m4measure'
 sys.path.insert(0,str(PKG))
-import admission, locks, phases  # noqa: E402
+import admission, lifecycle, locks, phases  # noqa: E402
 
 CLI=[sys.executable,str(PKG)]
 
@@ -204,12 +204,119 @@ class Exclusive(unittest.TestCase):
         if not wait:return subprocess.Popen(argv,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
         return subprocess.run(argv,capture_output=True,text=True,timeout=timeout)
     def record(self,name='wrapper.json'):return json.loads((self.out/name).read_text())
+    def expected_exit(self,rec):
+        # A NOISE verdict (another load on the measured CPUs of this shared machine) turns a passing run into 78.
+        return 78 if (rec['cleanup'].get('verdict') or {}).get('status')=='NOISE' else 0
+    def ready_files(self,*paths,p,limit=30):
+        end=time.monotonic()+limit
+        while not all(x.exists() and x.stat().st_size>0 for x in paths):
+            if p.poll() is not None:self.fail(f'the wrapper ended early ({p.returncode})')
+            self.assertLess(time.monotonic(),end,f'{paths} not ready within {limit} s');time.sleep(0.05)
+    def kill_ids(self,ids):
+        for pid,start in ids:
+            if alive(pid,start):os.kill(pid,signal.SIGKILL)
+    def test_a_killed_guardian_leaves_the_cleanup_to_the_wrapper_which_then_releases(self):
+        # M4T03A-100 / DC-M4T03A (1)(2): SIGKILL of the guardian only. The wrapper keeps both locks, ends the registered
+        # workload and its group member by pidfd from the guardian's manifest, proves it, and only then releases.
+        marker=self.dir/'member';exec_id=f't{os.getpid()}-{time.monotonic_ns()}'
+        p=self.wrap('bash','-c',f'sleep 600 & echo $! > {marker}; wait',extra=['--exec-id',exec_id],wait=False)
+        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
+        self.ready_files(marker,p=p)
+        self.ready_files(self.out/'guardian/manifest.json',p=p)
+        wait_for(lambda:any(x['role']=='workload' for x in json.loads((self.out/'guardian/manifest.json').read_text())['manifest']['processes']),10,'workload')
+        man=json.loads((self.out/'guardian/manifest.json').read_text())['manifest']
+        work=next(x for x in man['processes'] if x['role']=='workload')
+        member=int(marker.read_text());ids=[(work['pid'],work['start']),(member,locks.start_time(member))]
+        self.addCleanup(self.kill_ids,ids)
+        unit=f'hoh-m4-guardian-{exec_id}.service'
+        k=subprocess.run(['systemctl','--user','kill','-s','KILL',unit],capture_output=True,text=True,timeout=15)
+        self.assertEqual(k.returncode,0,k.stderr);killed=time.monotonic()
+        try:p.wait(timeout=30)
+        except subprocess.TimeoutExpired:self.fail('the wrapper still waits 30 s after its guardian was SIGKILLed')
+        self.assertLess(time.monotonic()-killed,30)
+        rec=self.record()
+        self.assertEqual((p.returncode,rec['reason'],rec['cleanup']['by'],rec['proof_ok']),(1,'guardian_died','wrapper',True),rec)
+        own=json.loads((self.out/'wrapper-cleanup.json').read_text());self.assertTrue(own['ok'],own)
+        self.assertLessEqual(own['finished']['mono'],rec['released']['closed_mono'])
+        self.assertFalse(any(alive(*i) for i in ids),ids)
+        self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
+    def test_a_killed_wrapper_alone_leaves_the_guardian_to_end_the_workload_group_and_a_setsid_descendant(self):
+        # M4T03A-101 / DC-M4T03A (3): SIGKILL of the wrapper only; nothing else is signalled by this test. The guardian
+        # signals the registered workload, the member of its session group and the registered setsid descendant by
+        # pidfd and releases the locks only after all of them ended.
+        member,desc,ready=self.dir/'member',self.dir/'descendant',self.dir/'ready'
+        reg=(f'{sys.executable} {PKG} register "{{\\"kind\\":\\"process\\",\\"pid\\":$d,\\"start\\":\\"$s\\",'
+             f'\\"role\\":\\"setsid-descendant\\"}}" > /dev/null')
+        script=(f'sleep 600 & echo $! > {member}; setsid sleep 600 & d=$!; echo $d > {desc}; '
+                f's=$(cut -d" " -f22 /proc/$d/stat); {reg} && echo ok > {ready}; wait')
+        p=self.wrap('bash','-c',script,extra=['--cleanup-s','25'],wait=False)
+        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
+        self.ready_files(member,desc,p=p);self.ready_files(ready,p=p)
+        man=json.loads((self.out/'guardian/manifest.json').read_text())['manifest']
+        work=next(x for x in man['processes'] if x['role']=='workload')
+        ids=[(work['pid'],work['start'])]+[(int(f.read_text()),locks.start_time(int(f.read_text()))) for f in (member,desc)]
+        self.addCleanup(self.kill_ids,ids)
+        self.assertEqual(os.getsid(ids[2][0]),ids[2][0],'the descendant is in a session of its own')
+        os.kill(p.pid,signal.SIGKILL);p.wait();killed=time.monotonic()
+        wait_for(lambda:(self.out/'guardian/released.json').exists(),40,'the guardian released the locks')
+        alive_at_release=[i for i in ids if alive(*i)]
+        cleanup=json.loads((self.out/'guardian/cleanup.json').read_text())
+        self.assertEqual(alive_at_release,[],cleanup.get('problems'))
+        self.assertTrue(cleanup['ok'],cleanup);self.assertEqual(cleanup['trigger']['reason'],'runner_died')
+        self.assertLessEqual(cleanup['finished']['mono']-killed,30)
+        rows={r['role']:r for r in cleanup['steps']['processes']}
+        self.assertIn('SIGTERM',rows['setsid-descendant']['signals']);self.assertEqual(rows['workload']['result'],'ended')
+        self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
+    def test_a_noise_verdict_is_skipped_78_not_passed(self):
+        # M4T03A-003: a stranger spinning on the measured CPU makes the verdict NOISE; the wrapper exits 78.
+        cpu=sorted(os.sched_getaffinity(0))[0]
+        spin=subprocess.Popen([sys.executable,'-c',f'import os;os.sched_setaffinity(0,{{{cpu}}})\nwhile True:pass'])
+        self.addCleanup(spin.wait);self.addCleanup(spin.kill)
+        r=self.wrap('sleep','3',extra=['--cpus',str(cpu)])
+        rec=self.record()
+        self.assertEqual(rec['cleanup']['verdict']['status'],'NOISE',rec['cleanup'])
+        self.assertIn('unregistered_workload',rec['cleanup']['verdict']['classes'])
+        self.assertEqual((r.returncode,rec['result'],rec['reason']),(78,'SKIPPED','MEASUREMENT_NOISE'),r.stderr)
+        self.assertIn('MEASUREMENT_NOISE',r.stderr);self.assertTrue(rec['proof_ok'])
+    def test_an_unregistered_host_runs_nothing(self):
+        # M4T03A-005 (Q4): without the lock policy `exclusive` is a FAIL: exit 1, no workload, no guardian.
+        self.ls.conf.unlink();marker=self.dir/'started'
+        r=self.wrap('touch',str(marker))
+        rec=self.record()
+        self.assertEqual((r.returncode,rec['reason']),(1,'MEASUREMENT_FACILITY_MISSING'),r.stderr)
+        self.assertFalse(marker.exists());self.assertNotIn('guardian',rec);self.assertFalse((self.out/'guardian').exists())
+    def test_the_allow_set_is_declared_item_by_item(self):
+        # M4T03A-004: formal takes it from the frozen environment only; the CLI seam is component-only and recorded so.
+        env=self.dir/'environment.json';marker=self.dir/'started'
+        limits={'debug_integration':1,'release_build':1,'fixture_build':1,'backfill':1,'measure':1}
+        r=self.wrap('touch',str(marker),extra=['--formal','--environment',str(env),'--declared-cgroup','/system.slice/a.service'])
+        self.assertEqual(r.returncode,64,r.stderr);self.assertFalse(marker.exists())
+        r=subprocess.run(CLI+['exclusive','--out',str(self.dir/'o-machine'),'--declared-cgroup','/system.slice/a.service','--','touch',str(marker)],
+                         capture_output=True,text=True,timeout=30)
+        self.assertEqual(r.returncode,64,r.stderr);self.assertFalse(marker.exists())
+        for broad in ('/user.slice/user-1000.slice','/user.slice/user-1000.slice/user@1000.service','/user.slice/user-1000.slice/session-c1.scope'):
+            with self.subTest(broad=broad):
+                r=self.wrap('touch',str(marker),extra=['--declared-cgroup',broad])
+                self.assertEqual(r.returncode,64,r.stderr);self.assertFalse(marker.exists())
+                env.write_text(json.dumps({'m4_reference':{'phase_limits':limits,'declared_cgroups':[broad]}}))
+                r=self.wrap('touch',str(marker),extra=['--formal','--environment',str(env)])
+                self.assertEqual(r.returncode,1,r.stderr);self.assertIn('declared_cgroups',r.stderr)
+                self.assertFalse(marker.exists());self.assertNotIn('guardian',self.record())
+                import shutil;shutil.rmtree(self.out)
+        env.write_text(json.dumps({'m4_reference':{'phase_limits':limits}}))
+        r=self.wrap('touch',str(marker),extra=['--formal','--environment',str(env)])
+        self.assertEqual(r.returncode,1,r.stderr);self.assertIn('declared_cgroups missing',r.stderr);self.assertFalse(marker.exists())
+        import shutil;shutil.rmtree(self.out)
+        r=self.wrap('true',extra=['--declared-cgroup','/system.slice/systemd-journald.service'])
+        rec=self.record()
+        self.assertEqual(rec['declared_cgroups'],{'source':'cli (component)','cgroups':['/system.slice/systemd-journald.service']})
+        self.assertFalse(rec['gate'])
     def test_a_workload_runs_inside_a_verified_context_and_the_guardian_proves_cleanup(self):
         probe=f'import subprocess,sys;sys.exit(subprocess.run([sys.executable,{str(PKG)!r},"verify-inherited"]).returncode)'
         r=self.wrap(sys.executable,'-c',probe)
-        self.assertEqual(r.returncode,0,r.stderr+r.stdout)
+        rec=self.record();self.assertEqual(r.returncode,self.expected_exit(rec),r.stderr+r.stdout)
         ctx=json.loads(r.stdout);self.assertFalse(ctx['gate']);self.assertIsNotNone(ctx['guardian'])
-        rec=self.record();self.assertTrue(rec['proof_ok']);self.assertEqual(rec['reason'],'normal')
+        self.assertTrue(rec['proof_ok']);self.assertEqual(rec.get('cleanup_reason',rec['reason']),'normal')
         unit=rec['guardian']['unit'];self.assertTrue(unit.startswith('hoh-m4-guardian-'))
         self.assertEqual(rec['guardian']['show']['RuntimeMaxUSec'],'1h')
         released=json.loads((self.out/'guardian/released.json').read_text())
@@ -221,7 +328,7 @@ class Exclusive(unittest.TestCase):
         self.assertIn(unit_state(unit),('inactive',''))
     def test_the_guardian_samples_noise_once_a_second_and_answers_its_verdict(self):
         r=self.wrap('bash','-c',f'sleep 2.5; {sys.executable} {PKG} verdict; echo verdict-exit=$?')
-        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(r.returncode,self.expected_exit(self.record()),r.stderr)
         reply=json.loads(r.stdout.splitlines()[0]);v=reply['verdict']
         self.assertIn(v['status'],('OK','NOISE'));self.assertGreaterEqual(v['windows'],2)
         self.assertNotIn('observation_gap',v['classes']);self.assertNotIn('lock_coverage_unverifiable',v['classes'])
@@ -265,7 +372,8 @@ class Exclusive(unittest.TestCase):
         script=(f'{sys.executable} {PKG} phase measure --dry-run-limits {limits!r} -- bash -c "echo \\$\\$ > {marker}; exec sleep 60" & '
                 f'pr=$!; while [ ! -s {marker} ]; do sleep 0.05; done; sleep 0.3; kill -9 $pr; sleep 9; echo workload-done')
         r=self.wrap('bash','-c',script)
-        self.assertIn('workload-done',r.stdout,r.stderr)
+        # The cleanup that PHASE_TIMEOUT starts ends every registered process, the workload included (DC-M4T03A 3).
+        self.assertNotIn('workload-done',r.stdout,r.stderr)
         rec=self.record();self.assertTrue(rec['proof_ok'],rec);self.assertNotEqual(r.returncode,0)
         t=rec['cleanup']['timeouts'][0];self.assertEqual((t['phase'],t['by'],t['limit_seconds']),('measure','guardian',1))
         events=[json.loads(l) for l in (self.out/'guardian/guardian.jsonl').read_text().splitlines()]
@@ -283,12 +391,9 @@ class Exclusive(unittest.TestCase):
         man=json.loads((self.out/'guardian/manifest.json').read_text())['manifest']
         scope=man['scopes'][0];self.assertTrue(scope['cgroup'].endswith('/'+scope['name']),scope)
         self.assertFalse(free(self.ls.slot))
-        wrapper_pid=p.pid;os.killpg(wrapper_pid,signal.SIGKILL);p.wait()
+        work=next(x for x in man['processes'] if x['role']=='workload');self.addCleanup(self.kill_ids,[(work['pid'],work['start'])])
+        os.kill(p.pid,signal.SIGKILL);p.wait()  # the wrapper only: the guardian ends the rest (M4T03A-101)
         killed=time.monotonic()
-        # the workload's own session too: the whole run_check group
-        for pr in man['processes']:
-            try:os.killpg(pr['pid'],signal.SIGKILL)
-            except ProcessLookupError:pass
         while not free(self.ls.measure):
             self.assertLess(time.monotonic()-killed,35,'locks still held 35 s after the kill');time.sleep(0.1)
         cleanup=json.loads((self.out/'guardian/cleanup.json').read_text())
@@ -296,6 +401,87 @@ class Exclusive(unittest.TestCase):
         self.assertLessEqual(cleanup['proof_s'],30)
         self.assertIn(cleanup['steps']['scopes'][0]['result'],('removed','empty'))
         self.assertFalse(Path('/sys/fs/cgroup',scope['cgroup'].lstrip('/')).exists())
+
+def alive(pid,start):
+    try:return locks.start_time(pid)==start
+    except (OSError,IndexError):return False
+
+def wait_for(cond,limit,what):
+    end=time.monotonic()+limit
+    while not cond():
+        if time.monotonic()>end:raise AssertionError(f'{what}: not within {limit} s')
+        time.sleep(0.05)
+
+class Cleanup(unittest.TestCase):
+    """DC-M4T03A (3)/(4): cleanup ends every registered process by pidfd (TERM, then KILL after a bounded grace), follows
+    a group's members by pidfd after its leader died, never signals another identity, never uses killpg, and proves a
+    registered scope empty only by its matching cgroup or by systemd confirming no such unit."""
+    def setUp(self):
+        self.m=lifecycle.Manifest(dict(os.environ));self.addCleanup(self.m.close)
+        orig=lifecycle.KILL_GRACE if hasattr(lifecycle,'KILL_GRACE') else None
+        lifecycle.KILL_GRACE=0.5
+        self.addCleanup(setattr,lifecycle,'KILL_GRACE',orig)
+        def no_killpg(*a):raise AssertionError(f'os.killpg{a}: a PGID is not an identity')
+        real=lifecycle.os.killpg;lifecycle.os.killpg=no_killpg;self.addCleanup(setattr,lifecycle.os,'killpg',real)
+    def spawn(self,code,**kw):
+        p=subprocess.Popen([sys.executable,'-c',code],**kw);self.addCleanup(lambda:p.poll() is None and (p.kill(),p.wait()))
+        return p
+    def test_a_registered_process_that_ignores_sigterm_is_killed_and_proven_ended(self):
+        p=self.spawn('import signal,time,sys\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nprint("up",flush=True)\ntime.sleep(600)',stdout=subprocess.PIPE)
+        self.addCleanup(p.stdout.close);p.stdout.readline();start=locks.start_time(p.pid)
+        self.m.register({'kind':'process','pid':p.pid,'start':start,'role':'workload'})
+        t=time.monotonic();r=self.m.cleanup(time.monotonic()+10);p.wait(timeout=5)
+        self.assertTrue(r['ok'],r);self.assertLess(time.monotonic()-t,5)
+        row=r['steps']['processes'][0];self.assertEqual((row['result'],row['signals']),('ended',['SIGTERM','SIGKILL']))
+    def test_another_identity_is_never_signalled(self):
+        p=self.spawn('import time;time.sleep(600)')
+        wait_for(lambda:Path(f'/proc/{p.pid}/stat').exists(),5,'child')
+        self.m.register({'kind':'process','pid':p.pid,'start':str(int(locks.start_time(p.pid))+1),'role':'stale'})
+        r=self.m.cleanup(time.monotonic()+3)
+        self.assertIsNone(p.poll());self.assertEqual(r['steps']['processes'][0]['signals'],[])
+    def test_the_members_of_a_group_whose_leader_died_are_ended_by_pidfd(self):
+        d=tmpdir(self);pids=d/'pids'
+        leader=subprocess.Popen(['bash','-c',f'sleep 600 & a=$!; sleep 600 & echo "$a $!" > {pids}.part; mv {pids}.part {pids}; wait'],
+                                start_new_session=True)
+        self.addCleanup(lambda:leader.poll() is None and (leader.kill(),leader.wait()))
+        wait_for(pids.exists,10,'members')
+        members=[int(x) for x in pids.read_text().split()];ids=[(m,locks.start_time(m)) for m in members]
+        self.addCleanup(lambda:[os.kill(m,signal.SIGKILL) for m,s in ids if alive(m,s)])
+        self.m.register({'kind':'group','pgid':leader.pid,'leader_pid':leader.pid,'leader_start':locks.start_time(leader.pid),'role':'workload'})
+        self.m.refresh_groups()
+        leader.kill();leader.wait()  # the leader is gone: its PGID alone identifies nothing any more
+        self.assertTrue(all(alive(*i) for i in ids))
+        r=self.m.cleanup(time.monotonic()+10)
+        self.assertTrue(r['ok'],r);self.assertFalse(any(alive(*i) for i in ids))
+        self.assertEqual(sorted(m['pid'] for m in r['steps']['groups'][0]['members']),sorted(members))
+    @unittest.skipUnless(os.environ.get('XDG_RUNTIME_DIR') and Path(os.environ.get('XDG_RUNTIME_DIR',''),'systemd/private').exists() or os.environ.get('CI'),
+                         'needs a systemd user manager (CI provides one: then this never skips)')
+    def test_a_scope_registered_before_its_cgroup_proves_empty_only_when_systemd_confirms_no_such_unit(self):
+        name=f'hoh-m4-manager-t{os.getpid()}-{time.monotonic_ns()}.scope'
+        self.m.register({'kind':'scope','name':name,'role':'outer'})
+        r=self.m.cleanup(time.monotonic()+5)
+        self.assertTrue(r['ok'],r);self.assertEqual(r['steps']['scopes'][0]['result'],'not_loaded')
+        broken=lifecycle.Manifest(dict(os.environ,XDG_RUNTIME_DIR=str(tmpdir(self))));self.addCleanup(broken.close)
+        broken.register({'kind':'scope','name':name,'role':'outer'})
+        r=broken.cleanup(time.monotonic()+2)
+        self.assertFalse(r['ok'],r);self.assertEqual(r['steps']['scopes'][0]['result'],'unconfirmed')
+
+class GuardianHello(unittest.TestCase):
+    """M4T03A-112: a refused hello leaves no lock descriptor open in the guardian."""
+    def test_a_hello_for_a_gone_runner_closes_the_received_descriptors(self):
+        import guardian
+        d=tmpdir(self);ls=locks.LockSet.fixture(d/'locks');locks.fixture_init(ls)
+        held=locks.acquire_exclusive(ls,cap=2.0);self.addCleanup(held.close)
+        fds=[os.dup(held.slot_fd),os.dup(held.measure_fd)]
+        gone=subprocess.Popen(['true']);gone.wait()
+        g=guardian.Guardian(d/'state',d/'sock')
+        msg={'op':'hello','exec_id':'x','runner':{'pid':gone.pid,'start':'1'},'deadlines':{},
+             'locks':{r['lock']:{'path':r['path'],'dev':r['dev'],'ino':r['ino']} for r in held.records}}
+        reply=g.handle(msg,fds)
+        self.assertFalse(reply['ok'])
+        for fd in fds:
+            with self.assertRaises(OSError):os.fstat(fd)
+        self.assertEqual(g.lock_fds,[])
 
 class Limits(unittest.TestCase):
     """C5: five positive integer limits, sum <= 3000, fixture_build/backfill <= 600; nothing prefilled."""
@@ -331,6 +517,14 @@ class Noise(unittest.TestCase):
     def test_allowed_tasks_are_not_noise(self):
         v=admission.evaluate([window(1.0,[KERNEL,OURS,CHILD,JOURNAL]),window(2.0),window(3.0)],0.5,3.5,TREE)
         self.assertEqual((v['status'],v['classes']),('OK',[]))
+    def test_declared_cgroups_are_single_services_or_scopes(self):
+        ok=['/system.slice/systemd-journald.service','/init.scope','/user.slice/user-1000.slice/user@1000.service/app.slice/x.service']
+        self.assertEqual(admission.validate_declared(ok),ok)
+        for bad in ('/','/user.slice','/system.slice/','/user.slice/user-1000.slice/user@1000.service','/a/session-3.scope',
+                    'system.slice/x.service','/a/../x.service','/x.service/','/x.mount',None,['/x.service','/x.service']):
+            with self.subTest(bad=bad),self.assertRaises(admission.DeclaredError):
+                admission.validate_declared(bad if isinstance(bad,list) else [bad])
+        with self.assertRaises(admission.DeclaredError):admission.validate_declared('/x.service')
     def test_each_class_alone_is_noise(self):
         cases={'unregistered_workload':([window(1.0,[STRANGER]),window(2.0)],0.5,2.5),
                'observation_gap':([window(1.0),window(3.5)],0.5,4.0),
