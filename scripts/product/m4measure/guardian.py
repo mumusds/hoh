@@ -88,7 +88,7 @@ class Guardian:
             return {'ok': True}
         if op == 'phase_timeout':
             self.record_timeout(msg['phase'], msg['limit_seconds'], msg['elapsed_seconds'], by='phase_runner')
-            if msg['phase'] in self.phases:  # the phase runner stops its own group; no second stop by the timer
+            if msg['phase'] in self.phases:  # the phase runner stops its own scope; no second stop by the timer
                 self.phases[msg['phase']]['ended'] = now()
             return {'ok': True}
         if op == 'verdict':
@@ -118,7 +118,7 @@ class Guardian:
             return {'ok': False, 'error': 'the runner is gone'}
         self.lock_fds = fds
         self.hello = msg
-        self.manifest = lifecycle.Manifest(msg['real_env'])
+        self.manifest = lifecycle.Manifest(msg['real_env'], [cgroup_of(os.getpid()), cgroup_of(int(runner['pid']))])
         self.sample_start = time.monotonic()
         me = identity(os.getpid())
         self.log('hello', exec_id=msg['exec_id'], runner=runner, locks=msg['locks'], deadlines=msg['deadlines'],
@@ -174,12 +174,6 @@ class Guardian:
     def verdict(self, end: float) -> dict:
         return admission.evaluate(self.windows, self.sample_start, end, self.tree())
 
-    def refresh_members(self) -> None:
-        """Group members by pidfd while each leader lives (DC-M4T03A 3); persisted, so that the wrapper's own cleanup
-        knows them should this guardian die after their leader."""
-        if self.manifest.refresh_groups():
-            self.persist()
-
     # -- cleanup ----------------------------------------------------------------------------------------------------
     def start_cleanup(self, reason: str) -> None:
         if self.proof is not None:
@@ -234,10 +228,7 @@ class Guardian:
             if ph['ended'] is None and t >= ph['deadline_mono']:
                 self.record_timeout(name, ph['limit_seconds'], t - ph['started_mono'], by='guardian')
                 ph['ended'] = now()
-                for g in self.manifest.groups:
-                    if g['phase'] == name:
-                        self.manifest.end_group(g)
-                self.start_cleanup('phase_timeout')
+                self.start_cleanup('phase_timeout')  # its scope's cgroup ends with every other registered object
         if self.hello and t >= self.hello['deadlines']['work_mono'] and not self.trigger:
             self.log('work_deadline')
             self.start_cleanup('work_deadline')
@@ -282,7 +273,6 @@ class Guardian:
                 if time.monotonic() >= self.next_sample:
                     self.next_sample = time.monotonic() + SAMPLE_EVERY
                     self.take_sample()
-                    self.refresh_members()
                 self.check_deadlines()
             if self.proof is not None and self.proof['ok'] and self.over:
                 self.release()

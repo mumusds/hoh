@@ -6,20 +6,22 @@ durations are measured and recorded, the formal measurement refuses to start. A 
 records say formal=false.
 
 `run_phase` runs one phase inside a verified measurement context: it announces the phase to the guardian (refused after
-an earlier PHASE_TIMEOUT, past the work deadline or once cleanup began), starts the command in a process group of its
-own, registers that group before the command runs, and at the limit records PHASE_TIMEOUT{phase,limit_seconds,
-elapsed_seconds}, stops the group (TERM, then KILL, through pidfds) and exits 1. The guardian enforces the same limit (plus a grace) should this runner die or hang.
+an earlier PHASE_TIMEOUT, past the work deadline or once cleanup began), starts the command in a transient scope of its
+own (hoh-m4-phase-<exec>-<phase>.scope, registered with its cgroup before the command runs), and at the limit records
+PHASE_TIMEOUT{phase,limit_seconds,elapsed_seconds}, stops the phase (SIGTERM to the leader through its pidfd, then
+cgroup.kill of its registered scope) and exits 1. The guardian enforces the same limit (plus a grace) should this runner die or hang.
 """
 from __future__ import annotations
 import json, os, signal, subprocess, time
 from pathlib import Path
 import admission, client, lifecycle, locks
-from proc import Gated, now, start_time, write_json
+from proc import now, write_json
 
 PHASES = ('debug_integration', 'release_build', 'fixture_build', 'backfill', 'measure')
 WORK_TOTAL = 3000
 CAPPED = {'fixture_build': 600, 'backfill': 600}
 STOP_GRACE = 5.0
+SCOPE_SLACK = 60  # the phase scope's RuntimeMaxSec over its limit: a bound for when runner and guardian both died
 EXIT_SKIPPED = 78
 
 
@@ -117,34 +119,36 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         say(f'FAIL: phase {name} refused: {r.get("error")}')
         return 1
     rec['started'] = now()
-    # The phase's own process group, registered with the guardian before it runs (Gated), and signalled only through
-    # the pidfds of its leader and of the members found while the leader lived: never by PGID (DC-M4T03A 3).
-    gate = Gated(argv, process_group=0)
+    # The phase's own transient scope, registered with the guardian (by cgroup and inode) before the command runs: the
+    # whole phase, however its processes fork, setsid or daemonize, is that cgroup (DC-M4T03B). The leader is signalled
+    # through its pidfd, the rest through the registered cgroup's cgroup.kill: never by pid or PGID.
+    unit = f'hoh-m4-phase-{ctx["exec_id"]}-{name}.scope'
+    gate = lifecycle.Scoped(argv, unit, limit + SCOPE_SLACK)
     child = gate.child
-    own = lifecycle.Manifest({})
-    own.register({'kind': 'group', 'pgid': child.pid, 'leader_pid': child.pid, 'leader_start': start_time(child.pid),
-                  'phase': name, 'role': 'phase'})
-    group = own.groups[-1]  # the row with its pidfds (register returns a copy without them)
+    leader = os.pidfd_open(child.pid)
     stop = {'signal': None}
 
     def forward(sig, _frame):
         stop['signal'] = sig
-        own.end_group(group, signal.SIGTERM)
+        lifecycle.send(leader, signal.SIGTERM)
     old = {s: signal.signal(s, forward) for s in (signal.SIGTERM, signal.SIGHUP)}
-    try:
-        r = client.from_env({'op': 'register', 'item': {'kind': 'group', 'pgid': child.pid, 'leader_pid': child.pid,
-                                                        'leader_start': group['leader_start'], 'phase': name,
-                                                        'role': 'phase'}})
-    except client.GuardianError as exc:
-        r = {'ok': False, 'error': str(exc)}
+    item = {'kind': 'scope', 'name': unit, 'cgroup': gate.cgroup, 'role': 'phase', 'phase': name}
+    if gate.cgroup is None:
+        r = {'ok': False, 'error': f'the phase did not reach its scope {unit}'}
+    else:
+        try:
+            r = client.from_env({'op': 'register', 'item': item})
+        except client.GuardianError as exc:
+            r = {'ok': False, 'error': str(exc)}
     if not r.get('ok'):
         gate.abort()
-        child.wait()
-        own.close()
+        os.close(leader)
         rec.update(status='FAIL', reason='PHASE_UNREGISTERED', detail=r.get('error'))
         write_json(out / f'{name}.json', rec)
-        say(f'FAIL: phase {name} group not registered with the guardian: {r.get("error")}')
+        say(f'FAIL: phase {name} scope not registered with the guardian: {r.get("error")}')
         return 1
+    ino = lifecycle.cgroup_ino(gate.cgroup)
+    rec['scope'] = {'unit': unit, 'cgroup': gate.cgroup, 'ino': ino, 'runtime_max_s': limit + SCOPE_SLACK}
     gate.release()
     deadline = t0 + limit
     rc = None
@@ -164,20 +168,29 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
             client.from_env({'op': 'phase_timeout', **timeout})
         except client.GuardianError as exc:
             say(f'warning: {exc}')
-        for sig, wait in ((signal.SIGTERM, STOP_GRACE), (signal.SIGKILL, STOP_GRACE)):
-            rec.setdefault('stop_signals', []).append({'signal': sig.name, 'sent': own.end_group(group, sig)})
-            try:
-                child.wait(timeout=wait)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        own.close()
+        rec['stop_signals'] = [{'signal': 'SIGTERM', 'sent': [{'role': 'leader', 'result': lifecycle.send(leader, signal.SIGTERM)}]}]
+        try:
+            child.wait(timeout=STOP_GRACE)
+        except subprocess.TimeoutExpired:
+            pass
+        if lifecycle.cgroup_state(gate.cgroup, ino) == 'populated':
+            rec['stop_signals'].append({'signal': 'SIGKILL', 'sent': [
+                {'role': 'cgroup', 'path': gate.cgroup, 'result': lifecycle.cgroup_kill(gate.cgroup, ino)}]})
+            end = time.monotonic() + STOP_GRACE
+            while lifecycle.cgroup_state(gate.cgroup, ino) == 'populated' and time.monotonic() < end:
+                time.sleep(0.05)
+        rec['scope']['result'] = lifecycle.cgroup_state(gate.cgroup, ino)
+        try:
+            child.wait(timeout=STOP_GRACE)
+        except subprocess.TimeoutExpired:
+            pass
+        os.close(leader)
         rec['stopped'] = now()
         write_json(out / f'{name}.json', rec)
         return 1
     for s, h in old.items():
         signal.signal(s, h)
-    own.close()
+    os.close(leader)
     rec.update(status='PASS' if rc == 0 else 'FAIL', exit=rc, elapsed_seconds=round(elapsed, 3), ended=now(),
                cancelled_by=stop['signal'])
     try:
