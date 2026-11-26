@@ -14,6 +14,7 @@
 //! - project-scoped records are read by run through [`of_run`].
 
 use super::{PersistError, sqlite_error};
+use crate::kinds::ProducedEventKind;
 use crate::protocol::RunState;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -32,34 +33,34 @@ pub(super) fn in_g(conn: &Connection, run: &str) -> Result<bool, PersistError> {
 
 /// The kinds an event may be written as a Record (docs/adr/ADR-031.md correction D, rule 1): the history of evidence
 /// and integrity, the outbox's bookkeeping and the diagnostics. A Record of a stopped run is written project-scoped.
-pub(super) const RECORD_KINDS: [&str; 24] = [
-    "input.rejected",
+pub(super) const RECORD_KINDS: [ProducedEventKind; 24] = [
+    ProducedEventKind::InputRejected,
     // (i) evidence and integrity history: a check's evidence, its Issues, a candidate's recovery.
-    "evidence.recorded",
-    "integrity_violation",
-    "issue.resolved",
-    "issue.reopened",
+    ProducedEventKind::EvidenceRecorded,
+    ProducedEventKind::IntegrityViolation,
+    ProducedEventKind::IssueResolved,
+    ProducedEventKind::IssueReopened,
     super::recovery::KINDS[0],
     super::recovery::KINDS[1],
     super::recovery::KINDS[2],
     // (ii) delivery bookkeeping.
-    "outbox.dead_letter",
-    "outbox.rejected",
-    "outbox.delivered_late",
-    "message.invalid",
+    ProducedEventKind::OutboxDeadLetter,
+    ProducedEventKind::OutboxRejected,
+    ProducedEventKind::OutboxDeliveredLate,
+    ProducedEventKind::MessageInvalid,
     // (iii) diagnostics.
-    "reconcile.diagnostic",
-    "runner.diagnostic",
-    "public.message",
-    "public.tool_started",
-    "public.tool_completed",
-    "public.activity",
-    "public.gap",
-    "public.diagnostic",
-    "runner.outside",
-    "runner.unreaped",
-    "cancel.diagnostic",
-    "supervisor.step_failed",
+    ProducedEventKind::ReconcileDiagnostic,
+    ProducedEventKind::RunnerDiagnostic,
+    ProducedEventKind::PublicMessage,
+    ProducedEventKind::PublicToolStarted,
+    ProducedEventKind::PublicToolCompleted,
+    ProducedEventKind::PublicActivity,
+    ProducedEventKind::PublicGap,
+    ProducedEventKind::PublicDiagnostic,
+    ProducedEventKind::RunnerOutside,
+    ProducedEventKind::RunnerUnreaped,
+    ProducedEventKind::CancelDiagnostic,
+    ProducedEventKind::SupervisorStepFailed,
 ];
 
 /// SQL: whether the run named by the SQL expression `run` is stopped — in G, its latest event the `run.result` of that

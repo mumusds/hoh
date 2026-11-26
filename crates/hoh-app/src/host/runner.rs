@@ -754,7 +754,7 @@ async fn open_manifest(common: &Common, registry: &Arc<super::agents::Registry>)
                     &format!("compat-manifest-unreadable/{}", common.host_epoch),
                 ),
                 run_id: None,
-                kind: said.kind.to_owned(),
+                kind: said.kind,
                 payload: json!({"host_epoch": common.host_epoch, "detail": said.detail}),
             }],
             ..Commit::default()
@@ -1288,13 +1288,13 @@ async fn inactivity(
     let (name, kind, payload) = match change {
         Change::Inactive { episode, since } => (
             format!("watchdog/{episode}/inactive"),
-            "attempt.inactive",
+            hoh_core::kinds::ProducedEventKind::AttemptInactive,
             json!({"attempt_id": id, "episode": episode, "since_ms": millis(since),
                 "quiet_ms": millis(common.watchdog.quiet), "tool_running": false}),
         ),
         Change::Cleared { episode, after } => (
             format!("watchdog/{episode}/cleared"),
-            "attempt.inactive_cleared",
+            hoh_core::kinds::ProducedEventKind::AttemptInactiveCleared,
             json!({"attempt_id": id, "episode": episode, "inactive_ms": millis(after)}),
         ),
     };
@@ -1308,7 +1308,7 @@ async fn inactivity(
                 project_id: common.shared.project_id.clone(),
                 event_id: hoh_core::ids::child_id(id, &name),
                 run_id: Some(work.run_id.clone()),
-                kind: kind.to_owned(),
+                kind,
                 payload,
             },
         )
@@ -1544,7 +1544,7 @@ async fn attempt(
             if let Some(detail) = refusal.detail {
                 ending.observed.events.push((
                     "start-refused".to_owned(),
-                    "attempt.start_refused".to_owned(),
+                    hoh_core::kinds::ProducedEventKind::AttemptStartRefused,
                     serde_json::json!({"attempt_id": id, "reason": refusal.reason, "detail": detail,
                         "details": refusal.details}),
                 ));
@@ -1760,7 +1760,7 @@ async fn attempt(
                     project_id: common.shared.project_id.clone(),
                     event_id: hoh_core::ids::child_id(&id, "runner/unreaped"),
                     run_id: Some(work.run_id.clone()),
-                    kind: "runner.unreaped".to_owned(),
+                    kind: hoh_core::kinds::ProducedEventKind::RunnerUnreaped,
                     payload: json!({"attempt_id": id, "detail":
                         "its leader ended but its process group was not emptied; the attempt and its slot stay"}),
                 }],
@@ -1815,7 +1815,9 @@ async fn attempt(
                     project_id: common.shared.project_id.clone(),
                     event_id: hoh_core::ids::child_id(&id, name),
                     run_id: Some(work.run_id.clone()),
-                    kind: name.replace('/', "."),
+                    kind: hoh_core::kinds::ProducedEventKind::from_runner_outside(
+                        proof == Proof::Done,
+                    ),
                     payload: json!({"attempt_id": id, "steps": steps, "detail": detail}),
                 }],
                 ..Commit::default()
@@ -2016,7 +2018,7 @@ async fn refuse_draft_gate(
                 project_id: work.project_id.clone(),
                 run_id: Some(work.run_id.clone()),
                 event_id: hoh_core::ids::child_id(&work.attempt_id, "draft/start-refused"),
-                kind: "spec.draft_start_refused".into(),
+                kind: hoh_core::kinds::ProducedEventKind::SpecDraftStartRefused,
                 payload: json!({"attempt_id":work.attempt_id,"proof":format!("{process:?}")}),
             }],
             ..Commit::default()
@@ -2083,7 +2085,7 @@ where
         if let Some(said) = registry.turn_auth_failed(ran, id) {
             ending.observed.events.push((
                 "registry/turn-auth".to_owned(),
-                said.kind.to_owned(),
+                said.kind,
                 json!({"attempt_id": id, "agent": ran.agent.as_str(), "detail": said.detail}),
             ));
         }
@@ -2221,7 +2223,7 @@ async fn run_check(
                     project_id: common.shared.project_id.clone(),
                     event_id: hoh_core::ids::child_id(&work.attempt_id, &format!("check_refused/{n}")),
                     run_id: Some(work.run_id.clone()),
-                    kind: "verification.check_refused".to_owned(),
+                    kind: hoh_core::kinds::ProducedEventKind::VerificationCheckRefused,
                     payload: json!({"attempt_id": work.attempt_id, "check_id": check_id, "reasons": reasons}),
                 }],
                 ..Commit::default()
@@ -2348,15 +2350,25 @@ fn identity_of(work: &Work) -> Result<hoh_core::bridge::Identity, PersistError> 
 /// One step event of a settle. A pass's steps are committed together, in their order (AC-041-02), after its stop
 /// (M2T05R-452): a pass whose commit fails leaves no record, and its id is the pass's own, so the next pass does not
 /// collide with it (M2T05R-06).
-fn step(row: &UnfinishedRow, prefix: &str, pass: &str, name: &str, payload: Value) -> NewEvent {
-    NewEvent {
+fn step(
+    row: &UnfinishedRow,
+    lease_expired: bool,
+    pass: &str,
+    name: &str,
+    payload: Value,
+) -> Result<NewEvent, PersistError> {
+    let kind = hoh_core::kinds::ProducedEventKind::from_settle_step(lease_expired, name)
+        .ok_or_else(|| {
+            PersistError::IntegrityViolation(format!("unknown settle step event kind: {name}"))
+        })?;
+    Ok(NewEvent {
         intent: Intent::Progress,
         project_id: row.project_id.clone(),
         event_id: hoh_core::ids::child_id(&row.attempt_id, &format!("{pass}/{name}")),
         run_id: Some(row.run_id.clone()),
-        kind: format!("{prefix}.{name}"),
+        kind,
         payload,
-    }
+    })
 }
 
 /// Settle `id`, which this host can no longer trust to end by itself: its lease expired (`lease_expired`), its
@@ -2442,11 +2454,7 @@ async fn settle(
             last.unwrap_or_default().to_owned(),
         )));
     };
-    let prefix = if cause == "lease_expired" {
-        "lease"
-    } else {
-        "runner"
-    };
+    let lease_expired = cause == "lease_expired";
     let pass = format!(
         "{cause}/{}/{}",
         common.host_epoch,
@@ -2455,22 +2463,28 @@ async fn settle(
     let mut events = vec![
         step(
             &row,
-            prefix,
+            lease_expired,
             &pass,
             "inspected",
             json!({"attempt_id": id, "cause": cause, "lease_epoch": row.lease_epoch, "found": found}),
-        ),
+        )?,
         step(
             &row,
-            prefix,
+            lease_expired,
             &pass,
             "native_cancel",
             json!({"attempt_id": id, "sent": cancelled}),
-        ),
+        )?,
     ];
     if let Process::Stopped { steps, .. } = &process {
         for name in steps {
-            events.push(step(&row, prefix, &pass, name, json!({"attempt_id": id})));
+            events.push(step(
+                &row,
+                lease_expired,
+                &pass,
+                name,
+                json!({"attempt_id": id}),
+            )?);
         }
     }
     store
@@ -2531,11 +2545,14 @@ async fn settle(
 /// decision 10): the store registers the logs with their producer in this OBSERVED's transaction.
 /// The event of a failed turn whose provider said when its limit lifts (M2T07R-256): that instant and the Retry-After
 /// it gave the failure (none when it was already past).
-fn provider_reset(attempt_id: &str, outcome: &Outcome) -> Option<(String, String, Value)> {
+fn provider_reset(
+    attempt_id: &str,
+    outcome: &Outcome,
+) -> Option<(String, hoh_core::kinds::ProducedEventKind, Value)> {
     let reset = outcome.retry_at.filter(|_| !outcome.success)?;
     Some((
         "provider-reset".to_owned(),
-        "attempt.provider_reset".to_owned(),
+        hoh_core::kinds::ProducedEventKind::AttemptProviderReset,
         json!({"attempt_id": attempt_id, "retry_at": hoh_core::time::rfc3339_utc(reset),
                "retry_after_ms": outcome.class.to_json()["retry_after_ms"]}),
     ))

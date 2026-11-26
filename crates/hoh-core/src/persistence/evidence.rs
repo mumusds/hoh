@@ -271,14 +271,14 @@ pub(super) fn record(
         )
         .map_err(sqlite_error)?;
     }
-    let event = |id: String, kind: &str, payload: Value| {
+    let event = |id: String, kind: crate::kinds::ProducedEventKind, payload: Value| {
         super::writer::insert_event(
             &tx,
             &NewEvent {
                 project_id: project_id.clone(),
                 event_id: id,
                 run_id: Some(run_id.clone()),
-                kind: kind.to_owned(),
+                kind,
                 payload,
                 intent,
             },
@@ -287,7 +287,7 @@ pub(super) fn record(
     };
     event(
         crate::ids::child_id(&r.record_id, "evidence"),
-        "evidence.recorded",
+        crate::kinds::ProducedEventKind::EvidenceRecorded,
         json!({
             "evidence_id": r.record_id, "record_id": r.record_id, "attempt_id": attempt, "check_id": r.check_id,
             "outcome": job.outcome.status.code(), "outcome_reason": job.outcome.reason,
@@ -302,7 +302,7 @@ pub(super) fn record(
     if !job.integrity.is_empty() {
         event(
             crate::ids::child_id(&r.record_id, "integrity"),
-            "integrity_violation",
+            crate::kinds::ProducedEventKind::IntegrityViolation,
             json!({
                 "candidate_id": r.candidate_id, "check_id": r.check_id, "record_id": r.record_id,
                 "reasons": job.integrity, "tree_before": job.tree_before, "tree_after": job.tree_after,

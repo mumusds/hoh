@@ -3,6 +3,7 @@
 //! removed once it is.
 
 use crate::verify::rundir::{self, Unprepared};
+use hoh_core::kinds::ProducedEventKind;
 use hoh_core::persistence::{Commit, Ending, Intent, NewEvent, PersistError, Store};
 use hoh_core::retry::FailureClass;
 use hoh_core::verification::Sealed;
@@ -116,7 +117,7 @@ pub(super) async fn check(
     project: &Path,
     attempt_id: &str,
     v: &Verifier,
-) -> (String, String, Value) {
+) -> (String, ProducedEventKind, Value) {
     let (dir, pre_tree, manifest) = (v.dir.clone(), v.pre_tree.clone(), v.sealed.manifest.clone());
     let checked = super::begun::spawn_blocking(move || rundir::post(&dir, &pre_tree, &manifest))
         .await
@@ -150,7 +151,7 @@ pub(super) async fn check(
     }
     (
         "verification/tree_checked".to_owned(),
-        "verification.tree_checked".to_owned(),
+        ProducedEventKind::VerificationTreeChecked,
         json!({"attempt_id": attempt_id, "candidate_id": v.candidate_id, "pre_tree": v.pre_tree,
             "post_tree": checked.post_tree, "equal": checked.equal, "status": checked.status}),
     )

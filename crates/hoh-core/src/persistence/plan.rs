@@ -314,7 +314,7 @@ pub(super) fn import_in(
             project_id,
             event_id: child_id(run_id, &format!("plan/{}", base + 1)),
             run_id: Some(run_id.to_owned()),
-            kind: "plan.imported".to_owned(),
+            kind: crate::kinds::ProducedEventKind::PlanImported,
             payload: imported,
         }],
         ..Commit::default()

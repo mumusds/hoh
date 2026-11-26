@@ -256,7 +256,7 @@ fn a_verifiers_local_repair_is_refused_and_its_refusals_are_typed_by_its_task() 
         let need = commit
             .events
             .iter()
-            .find(|e| e.kind == KIND)
+            .find(|e| e.kind == crate::kinds::ProducedEventKind::NeedDecision)
             .ok_or("a refusal's question")?;
         assert_eq!(need.payload["reason"], reason, "{task}");
     }

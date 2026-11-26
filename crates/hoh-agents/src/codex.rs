@@ -467,7 +467,7 @@ pub async fn run(
             .attempt_event(
                 &attempt.attempt_id,
                 "blocked",
-                "adapter.blocked",
+                hoh_core::kinds::ProducedEventKind::AdapterBlocked,
                 json!({"attempt_id": attempt.attempt_id, "reason": "BLOCKED_CAPABILITY", "detail": detail}),
             )
             .await?;
@@ -561,7 +561,7 @@ pub async fn run(
         .attempt_event(
             &attempt.attempt_id,
             "degraded",
-            "adapter.degraded",
+            hoh_core::kinds::ProducedEventKind::AdapterDegraded,
             json!({"attempt_id": attempt.attempt_id, "reason": reason, "mode": "exec"}),
         )
         .await?;
@@ -591,7 +591,7 @@ pub async fn run(
                 .attempt_event(
                     &attempt.attempt_id,
                     "blocked",
-                    "adapter.blocked",
+                    hoh_core::kinds::ProducedEventKind::AdapterBlocked,
                     json!({"attempt_id": attempt.attempt_id, "reason": "BLOCKED_CAPABILITY", "detail": detail}),
                 )
                 .await?;
@@ -1048,7 +1048,7 @@ fn app_server_facts(
             let mut recorded = degraded.recorded;
             recorded.push(Recorded::Event {
                 key: "degraded".to_owned(),
-                kind: "adapter.degraded".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::AdapterDegraded,
                 payload: json!({"attempt_id": attempt_id, "reason": degraded.reason, "mode": "exec",
                                 "next_attempt": true}),
             });

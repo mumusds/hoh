@@ -14,16 +14,17 @@
 
 use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
+use crate::kinds::ProducedEventKind;
 use rusqlite::{Connection, OptionalExtension, Statement, StatementStatus, Transaction, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 /// The kinds of a candidate's recovery facts — a failure, a recovery after failures, the judgment — for
 /// `hold::RECORD_KINDS` (the kinds written as Records), and only for it.
-pub(super) const KINDS: [&str; 3] = [
-    "candidate.reconcile_failed",
-    "candidate.reconcile_recovered",
-    "candidate.stale",
+pub(super) const KINDS: [ProducedEventKind; 3] = [
+    ProducedEventKind::CandidateReconcileFailed,
+    ProducedEventKind::CandidateReconcileRecovered,
+    ProducedEventKind::CandidateStale,
 ];
 
 /// A recovery failure's `attempt` and `at_ms`, as its event has them.
@@ -49,7 +50,7 @@ enum Family {
 }
 
 impl Family {
-    fn kind(self) -> &'static str {
+    fn kind(self) -> ProducedEventKind {
         match self {
             Family::Failures => KINDS[0],
             Family::Recoveries => KINDS[1],
@@ -66,12 +67,12 @@ impl Family {
 }
 
 /// The id and kind of candidate `candidate`'s `n`-th recovery failure (from 1).
-pub(super) fn failure(candidate: &str, n: u64) -> (String, &'static str) {
+pub(super) fn failure(candidate: &str, n: u64) -> (String, ProducedEventKind) {
     (Family::Failures.id(candidate, n), Family::Failures.kind())
 }
 
 /// The id and kind of candidate `candidate`'s `m`-th recovery after failures (from 1).
-pub(super) fn recovery(candidate: &str, m: u64) -> (String, &'static str) {
+pub(super) fn recovery(candidate: &str, m: u64) -> (String, ProducedEventKind) {
     (
         Family::Recoveries.id(candidate, m),
         Family::Recoveries.kind(),
@@ -79,7 +80,7 @@ pub(super) fn recovery(candidate: &str, m: u64) -> (String, &'static str) {
 }
 
 /// The id and kind of candidate `candidate`'s one judgment: unrecoverable evidence or a changed specification.
-pub(super) fn judgment(candidate: &str) -> (String, &'static str) {
+pub(super) fn judgment(candidate: &str) -> (String, ProducedEventKind) {
     (child_id(candidate, "stale"), KINDS[2])
 }
 
@@ -131,7 +132,7 @@ pub(super) fn spec_changed(
             let mut event = template.clone();
             event.event_id = id;
             event.run_id = Some(run.to_owned());
-            event.kind = kind.to_owned();
+            event.kind = kind;
             event.payload =
                 json!({"candidate_id":candidate,"reason":"spec_changed","spec_revision":revision});
             events.push(event);
@@ -152,7 +153,7 @@ struct Fact {
 fn fact(
     conn: &Connection,
     candidate: &str,
-    (id, kind): (String, &str),
+    (id, kind): (String, ProducedEventKind),
     work: &mut Work,
 ) -> Result<Option<Fact>, PersistError> {
     let mut statement = conn
@@ -162,7 +163,7 @@ fn fact(
         )
         .map_err(sqlite_error)?;
     let found: Option<(i64, Option<String>, String)> = statement
-        .query_row(params![id, kind, candidate], |r| {
+        .query_row(params![id, kind.as_str(), candidate], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .optional()

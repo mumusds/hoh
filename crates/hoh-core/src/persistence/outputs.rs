@@ -19,7 +19,6 @@ use serde_json::{Value, json};
 
 pub(super) const OUTPUT: &str = "supervisor.output";
 const DISPOSED: &str = "supervisor.output_disposed";
-const FAILED: &str = "supervisor.output_failed";
 /// A disposal that fails for a reason other than the data ends the output INTERNAL at its third failure.
 const FAILURES: i64 = 3;
 
@@ -32,12 +31,12 @@ pub(super) fn recorded(
     succeeded: bool,
     lines: &[Value],
 ) -> Vec<NewEvent> {
-    let event = |id: String, kind: &str, payload: Value| NewEvent {
+    let event = |id: String, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
         intent: Intent::Progress,
         project_id: project_id.to_owned(),
         event_id: id,
         run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
+        kind,
         payload,
     };
     if !succeeded {
@@ -46,7 +45,7 @@ pub(super) fn recorded(
         } else {
             vec![event(
                 child_id(attempt_id, "outputs-discarded"),
-                "supervisor.output_discarded",
+                crate::kinds::ProducedEventKind::SupervisorOutputDiscarded,
                 json!({"attempt_id": attempt_id, "count": lines.len(), "detail": "the turn did not succeed"}),
             )]
         };
@@ -58,7 +57,7 @@ pub(super) fn recorded(
             let output_id = child_id(attempt_id, &format!("output/{n}"));
             event(
                 output_id.clone(),
-                OUTPUT,
+                crate::kinds::ProducedEventKind::SupervisorOutput,
                 json!({
                     "output_id": output_id,
                     "attempt_id": attempt_id,
@@ -363,7 +362,7 @@ pub(super) fn dispose(
                                 project_id: project_id.clone(),
                                 event_id: child_id(&output_id, "disposed"),
                                 run_id: Some(run_id.to_owned()),
-                                kind: DISPOSED.to_owned(),
+                                kind: crate::kinds::ProducedEventKind::SupervisorOutputDisposed,
                                 payload,
                             }],
                             ..Commit::default()
@@ -421,7 +420,7 @@ pub(super) fn supersede_in(
             project_id: project_id.to_owned(),
             event_id: child_id(&w.output_id, "disposed"),
             run_id: Some(run_id.to_owned()),
-            kind: DISPOSED.to_owned(),
+            kind: crate::kinds::ProducedEventKind::SupervisorOutputDisposed,
             payload: json!({"output_id": w.output_id, "attempt_id": w.attempt_id, "outcome": "superseded"}),
         })
         .collect())
@@ -483,7 +482,7 @@ fn failed(
         project_id: project_id.to_owned(),
         event_id: child_id(output_id, &format!("failed/{n}")),
         run_id: Some(run_id.to_owned()),
-        kind: FAILED.to_owned(),
+        kind: crate::kinds::ProducedEventKind::SupervisorOutputFailed,
         payload: json!({"output_id": output_id, "attempt_id": attempt_id, "n": n, "error": error.to_string()}),
     }];
     if n >= FAILURES {
@@ -492,7 +491,7 @@ fn failed(
             project_id: project_id.to_owned(),
             event_id: child_id(output_id, "disposed"),
             run_id: Some(run_id.to_owned()),
-            kind: DISPOSED.to_owned(),
+            kind: crate::kinds::ProducedEventKind::SupervisorOutputDisposed,
             payload: json!({"output_id": output_id, "attempt_id": attempt_id, "outcome": "invalid", "reason": "INTERNAL"}),
         });
     }
@@ -642,7 +641,7 @@ fn person(
             project_id: project_id.to_owned(),
             event_id: child_id(&proposal.decision_id, "question"),
             run_id: Some(run_id.to_owned()),
-            kind: super::need::QUESTION_ASKED.to_owned(),
+            kind: crate::kinds::ProducedEventKind::QuestionAsked,
             payload: asked,
         });
     }

@@ -182,8 +182,14 @@ pub(super) fn withdraw(
             .map_err(sqlite_error)?
     };
     let (kind, suffix) = match why {
-        Withdraw::Pause => ("pause.withdrawn", "pause/withdrawn"),
-        Withdraw::Blocked => ("blocked.withdrawn", "blocked/withdrawn"),
+        Withdraw::Pause => (
+            crate::kinds::ProducedEventKind::PauseWithdrawn,
+            "pause/withdrawn",
+        ),
+        Withdraw::Blocked => (
+            crate::kinds::ProducedEventKind::BlockedWithdrawn,
+            "blocked/withdrawn",
+        ),
     };
     let mut cas = Vec::new();
     let mut events = Vec::new();
@@ -227,7 +233,7 @@ pub(super) fn withdraw(
             project_id: project_id.to_owned(),
             event_id: child_id(&attempt_id, suffix),
             run_id: Some(run_id.to_owned()),
-            kind: kind.to_owned(),
+            kind,
             payload: json!({"attempt_id": attempt_id, "task_id": task_id}),
         });
     }
@@ -300,7 +306,7 @@ fn pause_step(
             project_id: project_id.clone(),
             event_id: child_id(run_id, &format!("paused/{number}")),
             run_id: Some(run_id.to_owned()),
-            kind: "run.paused".to_owned(),
+            kind: crate::kinds::ProducedEventKind::RunPaused,
             payload: json!({"state": "PAUSED", "at": rfc3339_utc(at)}),
         });
         tx.execute(
@@ -359,12 +365,12 @@ fn record_pass(
             |r| r.get(0),
         )
         .map_err(sqlite_error)?;
-    let event = |kind: &str, at: SystemTime| NewEvent {
+    let event = |kind: crate::kinds::ProducedEventKind, suffix: &str, at: SystemTime| NewEvent {
         intent: Intent::Progress,
         project_id: project_id.clone(),
-        event_id: child_id(&pass.attempt_id, &format!("cancel/{number}/{kind}")),
+        event_id: child_id(&pass.attempt_id, &format!("cancel/{number}/{suffix}")),
         run_id: Some(run_id.clone()),
-        kind: format!("cancel.{kind}"),
+        kind,
         payload: json!({
             "attempt_id": pass.attempt_id,
             "at": rfc3339_utc(at),
@@ -374,7 +380,13 @@ fn record_pass(
     let mut events: Vec<NewEvent> = pass
         .sent
         .iter()
-        .map(|(signal, at)| event(signal.as_str(), *at))
+        .map(|(signal, at)| {
+            event(
+                crate::kinds::ProducedEventKind::from_cancel_signal(*signal),
+                signal.as_str(),
+                *at,
+            )
+        })
         .collect();
     // Its SIGTERM may have missed some of the attempt's processes (CGW-50, docs/adr/ADR-021.md decision 8d): said
     // whether or not it reached any, as stop() records `cgroup_sigterm_incomplete` on the other paths.
@@ -384,7 +396,7 @@ fn record_pass(
             project_id: project_id.clone(),
             event_id: child_id(&pass.attempt_id, &format!("cancel/{number}/sigterm_incomplete")),
             run_id: Some(run_id.clone()),
-            kind: "cancel.diagnostic".to_owned(),
+            kind: crate::kinds::ProducedEventKind::CancelDiagnostic,
             payload: json!({
                 "code": "CGROUP_SIGTERM_INCOMPLETE", "attempt_id": pass.attempt_id,
                 "detail": "its SIGTERM may have missed some of its processes: the walk of its cgroup left part of the \
@@ -392,12 +404,16 @@ fn record_pass(
             }),
         });
     }
-    let end = match pass.end {
+    let end_suffix = match pass.end {
         PassEnd::Empty => "reaped",
         PassEnd::Lost => "lost",
         PassEnd::Unreaped => "unreaped",
     };
-    events.push(event(end, pass.at));
+    events.push(event(
+        crate::kinds::ProducedEventKind::from_cancel_end(pass.end),
+        end_suffix,
+        pass.at,
+    ));
     let ends = pass.end == PassEnd::Empty
         && matches!(
             state,
@@ -416,7 +432,7 @@ fn record_pass(
             project_id: project_id.clone(),
             event_id: child_id(&pass.attempt_id, &format!("cancel/{number}/diagnostic")),
             run_id: Some(run_id.clone()),
-            kind: "cancel.diagnostic".to_owned(),
+            kind: crate::kinds::ProducedEventKind::CancelDiagnostic,
             payload: json!({
                 "code": "UNKNOWN_EFFECT", "attempt_id": pass.attempt_id, "effect_keys": unknown,
                 "detail": "cancelled with effects started and never observed: what they did is not known",
@@ -606,12 +622,12 @@ fn finish_cancel(
     if let Some(record) = workspace.as_object_mut() {
         record.insert("logs".to_owned(), Value::Array(logs));
     }
-    let event = |kind: &str, payload: Value| NewEvent {
+    let event = |kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
         intent: Intent::Progress,
         project_id: project_id.clone(),
-        event_id: child_id(run_id, kind),
+        event_id: child_id(run_id, kind.as_str()),
         run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
+        kind,
         payload,
     };
     writer::write(
@@ -619,9 +635,9 @@ fn finish_cancel(
         &Commit {
             cas,
             events: vec![
-                event("cancel.workspace", workspace),
+                event(crate::kinds::ProducedEventKind::CancelWorkspace, workspace),
                 event(
-                    "run.cancelled",
+                    crate::kinds::ProducedEventKind::RunCancelled,
                     json!({"state": "CANCELLED", "at": rfc3339_utc(at)}),
                 ),
             ],

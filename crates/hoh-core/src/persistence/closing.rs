@@ -400,14 +400,15 @@ pub(super) fn reconcile_in(
     // materialisation included).
     super::issues::settle_all(tx, run_id, Intent::Progress)?;
     let cancelling = matches!(run_state.as_str(), "CANCEL_REQUESTED" | "CANCELLED");
-    let event = |event_id: String, kind: &str, payload: Value| NewEvent {
-        intent: Intent::Progress,
-        project_id: project_id.clone(),
-        event_id,
-        run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
-        payload,
-    };
+    let event =
+        |event_id: String, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
+            intent: Intent::Progress,
+            project_id: project_id.clone(),
+            event_id,
+            run_id: Some(run_id.to_owned()),
+            kind,
+            payload,
+        };
     let all = rounds(tx, run_id)?;
     let mut verdicts = closed(tx, run_id)?;
     // (1) A round whose candidate is no longer under verification: its unsettled verifier tasks cancelled.
@@ -442,7 +443,7 @@ pub(super) fn reconcile_in(
             .map_err(sqlite_error)?;
             let mut events = vec![event(
                 child_id(task, "cancelled"),
-                "task.cancelled",
+                crate::kinds::ProducedEventKind::TaskCancelled,
                 json!({"task_id": task, "round_id": round.id, "reason": "superseded"}),
             )];
             // Its handoff never taken: DEAD_LETTER, superseded.
@@ -474,7 +475,7 @@ pub(super) fn reconcile_in(
                 .map_err(sqlite_error)?;
                 events.push(event(
                     child_id(&message, "dead_letter"),
-                    "outbox.dead_letter",
+                    crate::kinds::ProducedEventKind::OutboxDeadLetter,
                     json!({"message_id": message, "recipient_role": role, "reason": "superseded"}),
                 ));
             }
@@ -646,7 +647,7 @@ pub(super) fn reconcile_in(
             .collect();
         let mut events = vec![event(
             child_id(&round.id, "closed"),
-            ROUND_CLOSED,
+            crate::kinds::ProducedEventKind::VerificationRoundClosed,
             json!({"round_id": round.id, "candidate_id": round.candidate, "verdict": verdict,
                 "class": class.map(|c| format!("{c:?}").to_lowercase()), "inputs": inputs,
                 "source_task_ids": round.sources, "candidate_state": candidate, "result_status": results,
@@ -655,7 +656,7 @@ pub(super) fn reconcile_in(
         if !items.is_empty() {
             events.push(event(
                 child_id(&round.id, "failures"),
-                "verification.failures",
+                crate::kinds::ProducedEventKind::VerificationFailures,
                 json!({"round_id": round.id, "candidate_id": round.candidate, "items": items.iter().map(|i| json!({
                     "task_id": i.task_id, "item": i.item, "fingerprint": i.fingerprint(),
                 })).collect::<Vec<_>>()}),
@@ -669,7 +670,7 @@ pub(super) fn reconcile_in(
             .map_err(sqlite_error)?;
             events.push(event(
                 child_id(&round.candidate, "rejected"),
-                "candidate.rejected",
+                crate::kinds::ProducedEventKind::CandidateRejected,
                 json!({"candidate_id": round.candidate, "round_id": round.id}),
             ));
         }
@@ -715,7 +716,7 @@ pub(super) fn reconcile_in(
                     .map_err(sqlite_error)?;
                     events.push(event(
                         child_id(&message, "dead_letter"),
-                        "outbox.dead_letter",
+                        crate::kinds::ProducedEventKind::OutboxDeadLetter,
                         json!({"message_id": message, "recipient_role": role, "reason": "superseded"}),
                     ));
                 }
@@ -788,7 +789,7 @@ pub(super) fn reconcile_in(
                 }],
                 events: vec![event(
                     child_id(&task, &format!("refusal_holds/{revision}")),
-                    "task.blocked",
+                    crate::kinds::ProducedEventKind::TaskBlocked,
                     json!({"task_id": task, "reason": "NEED_DECISION", "from": state.as_str(),
                         "detail": "a refused repair waits for a decision"}),
                 )],
@@ -1182,14 +1183,15 @@ pub(super) fn consume(
             .1
             .push((item, fingerprint));
     }
-    let event = |event_id: String, kind: &str, payload: Value| NewEvent {
-        intent: Intent::Progress,
-        project_id: project_id.to_owned(),
-        event_id,
-        run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
-        payload,
-    };
+    let event =
+        |event_id: String, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
+            intent: Intent::Progress,
+            project_id: project_id.to_owned(),
+            event_id,
+            run_id: Some(run_id.to_owned()),
+            kind,
+            payload,
+        };
     let limit = super::completion::repair_limit(tx, run_id, "local")?;
     for ((round, task), (candidate, items)) in groups {
         let Some((state, _, blocked)) = task_state(tx, &task)? else {
@@ -1199,7 +1201,7 @@ pub(super) fn consume(
         let consumed = |by: &str| {
             event(
                 child_id(&round, &format!("consumed/{task}")),
-                "verification.failures_consumed",
+                crate::kinds::ProducedEventKind::VerificationFailuresConsumed,
                 json!({"round_id": round, "task_id": task, "by": by, "items": names}),
             )
         };
@@ -1210,7 +1212,7 @@ pub(super) fn consume(
                     events: vec![
                         event(
                             child_id(&round, &format!("abandoned/{task}")),
-                            "verification.failures_abandoned",
+                            crate::kinds::ProducedEventKind::VerificationFailuresAbandoned,
                             json!({"round_id": round, "task_id": task, "items": names,
                                 "reason": if cancelling { "run_cancelling" } else { state.as_str() }}),
                         ),
@@ -1230,7 +1232,7 @@ pub(super) fn consume(
                     events: vec![
                         event(
                             child_id(&round, &format!("appended/{task}")),
-                            "need_decision.appended",
+                            crate::kinds::ProducedEventKind::NeedDecisionAppended,
                             json!({"task_id": task, "round_id": round, "items": names}),
                         ),
                         consumed("decision"),
@@ -1284,7 +1286,7 @@ pub(super) fn consume(
             });
             commit.events.push(event(
                 child_id(&round, &format!("rework/{task}")),
-                "task.rework",
+                crate::kinds::ProducedEventKind::TaskRework,
                 json!({"task_id": task, "round_id": round, "candidate_id": candidate, "items": names,
                     "counts": counts}),
             ));
@@ -1292,7 +1294,7 @@ pub(super) fn consume(
         } else {
             commit.events.push(event(
                 child_id(&round, &format!("attached/{task}")),
-                "verification.failures_attached",
+                crate::kinds::ProducedEventKind::VerificationFailuresAttached,
                 json!({"task_id": task, "round_id": round, "state": state.as_str(), "items": names,
                     "counts": counts}),
             ));
@@ -1334,7 +1336,7 @@ pub(super) fn consume(
                 }
                 commit.events.push(event(
                     id,
-                    "issue.consumed_by_rework",
+                    crate::kinds::ProducedEventKind::IssueConsumedByRework,
                     json!({"issue_id": issue, "task_id": task, "round_id": round}),
                 ));
             }
@@ -1418,14 +1420,15 @@ fn exits(
     if cancelling {
         return Ok(());
     }
-    let event = |event_id: String, kind: &str, payload: Value| NewEvent {
-        intent: Intent::Progress,
-        project_id: project_id.to_owned(),
-        event_id,
-        run_id: Some(run_id.to_owned()),
-        kind: kind.to_owned(),
-        payload,
-    };
+    let event =
+        |event_id: String, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
+            intent: Intent::Progress,
+            project_id: project_id.to_owned(),
+            event_id,
+            run_id: Some(run_id.to_owned()),
+            kind,
+            payload,
+        };
     let sources: BTreeSet<&str> = all
         .iter()
         .flat_map(|r| r.sources.iter().map(String::as_str))
@@ -1532,7 +1535,7 @@ fn exits(
                     });
                     commit.events.push(event(
                         child_id(&round.id, &format!("superseded/{task}")),
-                        "task.superseded",
+                        crate::kinds::ProducedEventKind::TaskSuperseded,
                         json!({"task_id": task, "round_id": round.id, "candidate_id": round.candidate,
                             "candidate_state": candidate,
                             "detail": "the candidate is no longer valid for other reasons; when the content is \
@@ -1613,7 +1616,7 @@ fn exits(
                 &Commit {
                     events: vec![event(
                         id,
-                        "verification.candidate_ready_for_join",
+                        crate::kinds::ProducedEventKind::VerificationCandidateReadyForJoin,
                         json!({"candidate_id": candidate, "rounds": rounds.iter().map(|r| r.id.clone()).collect::<Vec<_>>()}),
                     )],
                     ..Commit::default()
@@ -1804,7 +1807,7 @@ pub(super) fn iteration(
                 project_id: project_id.to_owned(),
                 event_id: id,
                 run_id: Some(run_id.to_owned()),
-                kind: "iteration.completed".to_owned(),
+                kind: crate::kinds::ProducedEventKind::IterationCompleted,
                 payload: json!({"iteration": number, "candidate_id": candidate, "verdict": verdict}),
             }],
             ..Commit::default()
@@ -1913,14 +1916,15 @@ pub(super) fn record_recovery(
         t.duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis())
     };
-    let event = |event_id: String, kind: &str, payload: Value| NewEvent {
-        intent,
-        project_id: project_id.clone(),
-        event_id,
-        run_id: Some(run_id.clone()),
-        kind: kind.to_owned(),
-        payload,
-    };
+    let event =
+        |event_id: String, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
+            intent,
+            project_id: project_id.clone(),
+            event_id,
+            run_id: Some(run_id.clone()),
+            kind,
+            payload,
+        };
     let mut events = Vec::new();
     match outcome {
         Ok(recorded) => {
@@ -1955,7 +1959,7 @@ pub(super) fn record_recovery(
             if at_start && !superseded && !judged {
                 events.push(event(
                     child_id(candidate, &format!("reconcile_failed/{}/start", streak.failures + 1)),
-                    "integrity_violation",
+                    crate::kinds::ProducedEventKind::IntegrityViolation,
                     json!({"candidate_id": candidate, "reason": "reconcile_failed_at_start", "error": error}),
                 ));
             }
@@ -1973,7 +1977,7 @@ pub(super) fn record_recovery(
                 ));
                 events.push(event(
                     child_id(candidate, "unrecoverable"),
-                    "integrity_violation",
+                    crate::kinds::ProducedEventKind::IntegrityViolation,
                     json!({"candidate_id": candidate, "reason": "evidence_unrecoverable", "error": error}),
                 ));
             }

@@ -661,7 +661,7 @@ fn the_replay_of_a_recorded_turn_builds_the_product_messages_from_the_launch() {
         assert!(
             facts.recorded.iter().any(
                 |r| matches!(r, crate::adapter::Recorded::Event { kind, payload, .. }
-                if kind == "adapter.item" && payload["itemType"] == "commandExecution"
+                if *kind == hoh_core::kinds::ProducedEventKind::AdapterItem && payload["itemType"] == "commandExecution"
                     && payload["command"].as_str().is_some_and(|c| c.ends_with("cells.sh'"))
                     && payload["aggregatedOutput"].is_string())
             ),

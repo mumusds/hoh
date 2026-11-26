@@ -106,7 +106,7 @@ pub(super) fn sweep(
                 project_id: project.into(),
                 run_id: Some(old.run_id),
                 event_id: done,
-                kind: "task.consult_recovered".into(),
+                kind: crate::kinds::ProducedEventKind::TaskConsultRecovered,
                 intent: Intent::Progress,
                 payload: json!({"task_id":child,"parent_task_id":parent,"input_id":input,"original_input_id":id,
                 "previous_attempt_id":old.payload["attempt_id"],"reason":old.payload["reason"],"boundary":"next_attempt"}),

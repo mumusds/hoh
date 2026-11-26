@@ -136,7 +136,7 @@ pub(super) fn freeze_in(tx: &Transaction<'_>, job: &Freeze) -> Result<Frozen, Pe
             project_id: project_id.clone(),
             event_id: crate::ids::child_id(id, "frozen"),
             run_id: Some(job.run_id.clone()),
-            kind: "candidate.frozen".to_owned(),
+            kind: crate::kinds::ProducedEventKind::CandidateFrozen,
             payload: json!({"candidate_id": id, "superseded": superseded, "source_path": job.export.path}),
             intent: super::writer::Intent::Progress,
         },

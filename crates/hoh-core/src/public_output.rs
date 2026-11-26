@@ -12,14 +12,11 @@ pub enum PublicKind {
 }
 impl PublicKind {
     pub fn event_kind(self) -> &'static str {
-        match self {
-            Self::Message => "public.message",
-            Self::ToolStart => "public.tool_started",
-            Self::ToolEnd => "public.tool_completed",
-            Self::Activity => "public.activity",
-            Self::Gap => "public.gap",
-            Self::Diagnostic => "public.diagnostic",
-        }
+        self.produced_kind().as_str()
+    }
+
+    pub const fn produced_kind(self) -> crate::kinds::ProducedEventKind {
+        crate::kinds::ProducedEventKind::from_public_kind(self)
     }
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

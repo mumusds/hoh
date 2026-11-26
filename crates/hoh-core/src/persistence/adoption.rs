@@ -48,7 +48,7 @@ pub(super) fn adopt(
         project_id: project_id.to_owned(),
         event_id: child_id(run_id, "spec/adopted"),
         run_id: Some(run_id.to_owned()),
-        kind: "spec.changed".to_owned(),
+        kind: crate::kinds::ProducedEventKind::SpecChanged,
         payload: json!({"run_id": run_id, "spec_id": spec_id, "spec_revision": revision, "spec_sha256": sha256,
             "from": null, "cause": "adopted"}),
     }))

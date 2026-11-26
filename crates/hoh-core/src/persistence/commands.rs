@@ -422,7 +422,7 @@ pub(super) fn submit_in(
                         project_id: project_id.clone(),
                         event_id: crate::ids::child_id(&command.run_id, &format!("resumed-blocked/{}", command.command_id)),
                         run_id: Some(command.run_id.clone()),
-                        kind: "run.blocked".to_owned(),
+                        kind: crate::kinds::ProducedEventKind::RunBlocked,
                         payload: serde_json::json!({"reasons": reasons, "detail": "resumed with its blockers claimed"}),
                     });
                 }
@@ -838,7 +838,7 @@ fn resume_reconcile(
         project_id: project_id.to_owned(),
         event_id: crate::ids::child_id(&command.run_id, &format!("resume/{}", command.command_id)),
         run_id: Some(command.run_id.clone()),
-        kind: "reconcile.run".to_owned(),
+        kind: crate::kinds::ProducedEventKind::ReconcileRun,
         payload: serde_json::json!({
             "run_id": command.run_id,
             "command_id": command.command_id,

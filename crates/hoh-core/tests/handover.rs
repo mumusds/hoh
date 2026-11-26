@@ -137,7 +137,7 @@ async fn world(store: &Store, path: &Path) -> R {
                 project_id: "p1".to_owned(),
                 event_id: "e-start".to_owned(),
                 run_id: Some("R".to_owned()),
-                kind: "run.created".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::RunCreated,
                 payload: json!({"to": "CREATED"}),
             },
             outbox: None,
@@ -184,7 +184,7 @@ async fn hand_over(store: &Store, path: &Path) -> R {
                 project_id: "p1".to_owned(),
                 event_id: "e-pi".to_owned(),
                 run_id: None,
-                kind: "team.configured".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::TeamConfigured,
                 payload: json!({"revision": 1}),
             },
             outbox: None,
@@ -476,7 +476,7 @@ async fn queue(store: &Store, message: &Message) -> R {
                 project_id: "p1".to_owned(),
                 event_id: format!("queued/{}", message.message_id),
                 run_id: Some("R".to_owned()),
-                kind: "message.queued".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::HandoffPrepared,
                 payload: json!({"message_id": message.message_id}),
             }],
             outbox: vec![NewOutbox::hcp(0, message)?],
@@ -494,7 +494,7 @@ fn applied(message: &Message) -> ConsumeEffect {
             project_id: "p1".to_owned(),
             event_id: format!("effect/{}", message.message_id),
             run_id: Some("R".to_owned()),
-            kind: "steer.taken".to_owned(),
+            kind: hoh_core::kinds::ProducedEventKind::DecisionApplied,
             payload: json!({"message_id": message.message_id}),
         }],
         ..ConsumeEffect::default()
@@ -532,7 +532,7 @@ async fn an_old_commanders_steer_queued_before_the_handover_is_rejected_when_con
     assert_eq!(
         one(
             &path,
-            "SELECT count(*) FROM events WHERE kind = 'steer.taken'"
+            "SELECT count(*) FROM events WHERE kind = 'decision.applied'"
         )?,
         "0",
         "its effect never committed"
@@ -575,7 +575,7 @@ async fn an_old_commanders_steer_queued_before_the_handover_is_rejected_when_con
     assert_eq!(
         one(
             &path,
-            "SELECT count(*) FROM events WHERE kind = 'steer.taken'"
+            "SELECT count(*) FROM events WHERE kind = 'decision.applied'"
         )?,
         "1"
     );
@@ -660,7 +660,7 @@ async fn another_message_under_a_rejected_messages_id_is_key_reuse_at_either_fen
     assert_eq!(
         one(
             &path,
-            "SELECT count(*) FROM events WHERE kind = 'steer.taken'"
+            "SELECT count(*) FROM events WHERE kind = 'decision.applied'"
         )?,
         "0"
     );
@@ -759,7 +759,7 @@ async fn test_017_05_commander_key_reuse_records_one_rejection_receipt_without_r
     assert_eq!(
         one(
             &path,
-            "SELECT count(*) FROM events WHERE kind IN ('outbox.dead_letter','steer.taken')"
+            "SELECT count(*) FROM events WHERE kind IN ('outbox.dead_letter','decision.applied')"
         )?,
         "0"
     );

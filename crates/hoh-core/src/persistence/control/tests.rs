@@ -60,7 +60,7 @@ fn cancel_run(revision: i64) -> SubmitCommand {
             project_id: "p1".to_owned(),
             event_id: "e-cancel".to_owned(),
             run_id: Some("R".to_owned()),
-            kind: "run.cancel_requested".to_owned(),
+            kind: crate::kinds::ProducedEventKind::RunCancelRequested,
             payload: json!({"command_id": "c-cancel", "state": "CANCEL_REQUESTED"}),
         },
         outbox: Some(NewOutbox {
@@ -443,7 +443,18 @@ fn command(kind: &str, key: &str, revision: i64, target: RunTarget) -> SubmitCom
         event: NewEvent {
             intent: Intent::Progress,
             event_id: format!("e-{key}"),
-            kind: format!("run.{}", kind.to_lowercase()),
+            kind: match kind {
+                "StartRun" => crate::kinds::ProducedEventKind::RunCreated,
+                "PauseRun" => crate::kinds::ProducedEventKind::RunPauseRequested,
+                "CancelRun" => crate::kinds::ProducedEventKind::RunCancelRequested,
+                "ResumeRun" => crate::kinds::ProducedEventKind::RunResumed,
+                other => panic!("unexpected test command kind: {other}"),
+            },
+            payload: if kind == "ResumeRun" {
+                json!({"command_id": format!("c-{key}"), "reason": "test"})
+            } else {
+                cancel_run(revision).event.payload
+            },
             ..cancel_run(revision).event
         },
         outbox: None,
@@ -490,7 +501,7 @@ async fn a_resume_records_the_runs_reconcile_before_it_works_again_and_only_from
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    assert_eq!(kinds, "reconcile.run,run.resumerun");
+    assert_eq!(kinds, "reconcile.run,run.resumed");
     assert_eq!(unknown, "[\"A1\"]");
     // RUNNING now: no resume.
     let again = store
@@ -680,7 +691,7 @@ async fn a_resume_from_paused_or_a_commander_decided_incomplete_moves_first_and_
         );
         let events = events_after(&path, before)?;
         let kinds: Vec<&str> = events.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(kinds, ["reconcile.run", "run.resumerun"], "{from:?}");
+        assert_eq!(kinds, ["reconcile.run", "run.resumed"], "{from:?}");
         assert_eq!(events[0].1["from"], from.as_str(), "{from:?}");
         assert_eq!(
             count(
@@ -755,12 +766,7 @@ async fn a_resume_of_an_incomplete_run_with_blockers_claimed_is_blocked_until_th
     let kinds: Vec<&str> = events.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(
         kinds,
-        [
-            "reconcile.run",
-            "run.resumerun",
-            "run.blocked",
-            "run.result"
-        ]
+        ["reconcile.run", "run.resumed", "run.blocked", "run.result"]
     );
     assert_eq!(events[0].1["from"], "INCOMPLETE");
     assert_eq!(events[2].1["reasons"], json!(["BLOCKED_CAPABILITY"]));

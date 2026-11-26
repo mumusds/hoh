@@ -194,7 +194,7 @@ pub(super) fn apply(
         )?;
         let mut event = command.event.clone();
         event.event_id = child_id(&command.command_id, "draft/reconfirm");
-        event.kind = "question.asked".into();
+        event.kind = crate::kinds::ProducedEventKind::QuestionAsked;
         event.payload = q.anchor.clone();
         event.payload["question_id"] = json!(event.event_id);
         event.payload["base_spec_id"] = json!(new_base);
@@ -231,7 +231,7 @@ pub(super) fn apply(
             });
         }
         let mut event = command.event.clone();
-        event.kind = "spec.draft_unchanged".into();
+        event.kind = crate::kinds::ProducedEventKind::SpecDraftUnchanged;
         event.payload = json!({"command_id":command.command_id,"spec_id":base.id,"spec_sha256":actual,"task_id":q.anchor["task_id"]});
         follow.events.push(event);
         let done = writer::write(tx, &follow, ctx)?;
@@ -357,7 +357,7 @@ fn propose(
     let mut event = command.event.clone();
     if index.sha256() == base.sha256 {
         // Regeneration repairs a generated file, but does not revise the approved specification.
-        event.kind = "spec.regenerated".into();
+        event.kind = crate::kinds::ProducedEventKind::SpecRegenerated;
         event.payload = json!({"command_id":command.command_id,"run_id":command.run_id,
             "spec_revision":base.revision,"spec_sha256":base.sha256});
     } else {
@@ -370,7 +370,7 @@ fn propose(
         tx.execute("INSERT INTO change_requests(cr_id,project_id,base_spec_id,state,reason,impact_json,created_at) VALUES(?1,?2,?3,'PROPOSED',?4,?5,?6)",
             params![id,command.event.project_id,base.id,proposal.reason,impact.to_string(),crate::time::now_rfc3339()]).map_err(sqlite_error)?;
         // The locked CR row has no proposal digest column. This durable event binds it without changing Q8's shape.
-        event.kind = "spec.proposed".into();
+        event.kind = crate::kinds::ProducedEventKind::SpecProposed;
         event.payload = json!({"command_id":command.command_id,"run_id":command.run_id,"cr_id":id,"base_spec_id":base.id,
             "spec_revision":base.revision,"spec_sha256":index.sha256()});
     }
@@ -386,7 +386,7 @@ fn propose(
         payload["command_id"] = json!(command.command_id);
         let mut drift = command.event.clone();
         drift.event_id = child_id(&command.event.event_id, "generated-drift");
-        drift.kind = "spec.generated_drift".into();
+        drift.kind = crate::kinds::ProducedEventKind::SpecGeneratedDrift;
         drift.payload = payload;
         events.push(drift);
     }
@@ -454,13 +454,13 @@ fn reject(
     let mut event = command.event.clone();
     let cr = proposed.map(|(id, _)| id);
     if cr.is_none() && base.is_some() {
-        event.kind = "spec.draft_rejected".into();
+        event.kind = crate::kinds::ProducedEventKind::SpecDraftRejected;
         event.payload = json!({"command_id":command.command_id,"note":approval.note});
     } else {
         if let Some(cr) = &cr {
             tx.execute("UPDATE change_requests SET state='REJECTED',decided_by=?1 WHERE cr_id=?2 AND state='PROPOSED'",params![command.command_id,cr]).map_err(sqlite_error)?;
         }
-        event.kind = "spec.rejected".into();
+        event.kind = crate::kinds::ProducedEventKind::SpecRejected;
         event.payload = json!({"command_id":command.command_id,"cr_id":cr,"spec_revision":base.map_or(0,|b| b.revision)});
     }
     let mut follow = match question {
@@ -521,7 +521,7 @@ fn approve(
     if let Some(cr) = &cr {
         tx.execute("UPDATE change_requests SET state='APPLIED',result_spec_id=?1,decided_by=?2 WHERE cr_id=?3 AND state='PROPOSED'",params![id,command.command_id,cr]).map_err(sqlite_error)?;
     }
-    event.kind = "spec.changed".into();
+    event.kind = crate::kinds::ProducedEventKind::SpecChanged;
     event.payload = json!({"command_id":command.command_id,"run_id":command.run_id,"spec_id":id,"spec_revision":revision,
         "spec_sha256":index.sha256(),"cause":if base.is_some() {"changed"} else {"approved"},"from":base.map(|b| b.revision)});
     if let Some(cr) = cr {
@@ -543,7 +543,7 @@ pub(super) fn failed(
     ctx: &Ctx<'_>,
 ) -> Result<(), PersistError> {
     let mut event = command.event.clone();
-    event.kind = "spec.index_failed".into();
+    event.kind = crate::kinds::ProducedEventKind::SpecIndexFailed;
     event.payload = json!({"command_id":command.command_id,"path":error.path,"line":error.line,"error":error.error,
         "spec_revision":latest(tx,&command.event.project_id)?.map_or(0,|b| b.revision)});
     writer::write(
@@ -657,7 +657,7 @@ pub(super) fn draft_proposal(
                     project_id: project.into(),
                     run_id: Some(run.into()),
                     event_id: child_id(id, "draft/adopted"),
-                    kind: "spec.changed".into(),
+                    kind: crate::kinds::ProducedEventKind::SpecChanged,
                     payload: json!({"cause":"adopted","run_id":run,"spec_id":base.id,"spec_revision":base.revision,"spec_sha256":base.sha256}),
                 }],
                 ..Commit::default()
@@ -688,7 +688,7 @@ pub(super) fn draft_proposal(
             project_id: project.into(),
             run_id: Some(run.into()),
             event_id: child_id(id, "cr"),
-            kind: "spec.proposed".into(),
+            kind: crate::kinds::ProducedEventKind::SpecProposed,
             payload: json!({}),
         },
         outbox: None,

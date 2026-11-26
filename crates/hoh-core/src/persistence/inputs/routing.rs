@@ -279,7 +279,7 @@ pub(in super::super) fn route(
                         ctx,
                         &row.run_id,
                         child_id(&id, &format!("reserved/{attempt}")),
-                        "input.reserved",
+                        crate::kinds::ProducedEventKind::InputReserved,
                         json!({"input_id":id,"attempt_id":attempt,"boundary":"next_attempt"}),
                     )?;
                     if previous(&tx, &id, &role)?.is_none() {
@@ -359,7 +359,7 @@ pub(in super::super) fn finish_attempt(
                 ctx,
                 &row.run_id,
                 child_id(&id, &format!("released/{attempt}")),
-                "input.released",
+                crate::kinds::ProducedEventKind::InputReleased,
                 json!({"input_id":id,"attempt_id":attempt,"reason":"attempt_not_started"}),
             )?;
         } else if state == "SETTLED" {
@@ -454,7 +454,7 @@ pub(in super::super) fn request(
         ctx,
         &message.run_id,
         child_id(&key, "routed"),
-        "request.routed",
+        crate::kinds::ProducedEventKind::RequestRouted,
         json!({"input_id":id,"message_id":message.message_id,"attempt_id":message.attempt_id,"recipient_role":message.recipient_role}),
     )?;
     writer::commit(tx, ctx)?;

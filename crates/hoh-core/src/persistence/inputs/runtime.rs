@@ -99,7 +99,7 @@ pub(in crate::persistence) fn apply_change(
             "ProposeSpecChange",
             payload,
             RunTarget::Specification(Box::new(request.clone())),
-            "spec.proposed",
+            crate::kinds::ProducedEventKind::SpecProposed,
         )?;
         match application(&tx, || commands::submit_in(&tx, &command, ctx)) {
             Ok(_) => {}
@@ -204,14 +204,19 @@ pub(in crate::persistence) fn control(
         Some("PauseRun") => Some((
             "PauseRun",
             RunTarget::To(RunState::PauseRequested),
-            "run.pause_requested",
+            crate::kinds::ProducedEventKind::RunPauseRequested,
             "PAUSE_REQUESTED",
         )),
-        Some("ResumeRun") => Some(("ResumeRun", RunTarget::Resume, "run.resumed", "RESUME")),
+        Some("ResumeRun") => Some((
+            "ResumeRun",
+            RunTarget::Resume,
+            crate::kinds::ProducedEventKind::RunResumed,
+            "RESUME",
+        )),
         Some("CancelRun") => Some((
             "CancelRun",
             RunTarget::To(RunState::CancelRequested),
-            "run.cancel_requested",
+            crate::kinds::ProducedEventKind::RunCancelRequested,
             "CANCEL_REQUESTED",
         )),
         _ => None,
@@ -268,7 +273,7 @@ fn command(
     kind: &str,
     payload: Value,
     target: RunTarget,
-    event: &str,
+    event: crate::kinds::ProducedEventKind,
 ) -> Result<SubmitCommand, PersistError> {
     let run = commands::snapshot_rows(tx, &row.run_id)?
         .map(|(run, _)| run)
@@ -277,7 +282,7 @@ fn command(
     Ok(SubmitCommand {
         command_id: id.clone(),
         idempotency_key: id.clone(),
-        kind: kind.into(),
+        kind: kind.to_owned(),
         run_id: row.run_id.clone(),
         expected_revision: run.revision,
         payload_sha256: crate::specindex::digest(
@@ -292,7 +297,7 @@ fn command(
             project_id: run.project_id,
             run_id: Some(row.run_id.clone()),
             event_id: child_id(&id, "event"),
-            kind: event.into(),
+            kind: event,
             payload: json!({"command_id":id,"input_id":row.input_id}),
         },
         outbox: None,

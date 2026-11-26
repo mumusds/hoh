@@ -70,7 +70,7 @@ fn command(key: &str, revision: i64, target: RunTarget) -> SubmitCommand {
             project_id: "P".into(),
             event_id: format!("event-{key}"),
             run_id: Some("R".into()),
-            kind: "run.created".into(),
+            kind: hoh_core::kinds::ProducedEventKind::RunCreated,
             payload: json!({"goal":"specification"}),
             intent: Intent::Progress,
         },

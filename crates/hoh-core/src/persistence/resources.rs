@@ -66,7 +66,7 @@ pub(super) fn events(
         events.push(NewEvent {
             intent: Intent::Progress, project_id: project.to_owned(), run_id: Some(run.to_owned()),
             event_id: crate::ids::child_id(run, &format!("resource/{}/{}/after-{previous_seq}", crate::layout::component(&role), saved.resource_bundle_version)),
-            kind: "resource.pinned".to_owned(),
+            kind: crate::kinds::ProducedEventKind::ResourcePinned,
             payload: serde_json::json!({"role": role, "resource_bundle_version": saved.resource_bundle_version, "bundle_sha256": saved.bundle_sha256}),
         });
     }

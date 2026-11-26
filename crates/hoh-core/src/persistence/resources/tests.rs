@@ -56,7 +56,7 @@ async fn setup() -> R<(tempfile::TempDir, PathBuf)> {
                 project_id: "p".to_owned(),
                 run_id: Some("R".to_owned()),
                 event_id: "created".to_owned(),
-                kind: "run.created".to_owned(),
+                kind: crate::kinds::ProducedEventKind::RunCreated,
                 payload: json!({"goal":"resource order"}),
             },
             outbox: None,

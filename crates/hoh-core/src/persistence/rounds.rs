@@ -299,7 +299,7 @@ pub(super) fn round(
             project_id,
             event_id: child_id(&attempt_id, "round"),
             run_id: Some(run_id.to_owned()),
-            kind: "schedule.round".to_owned(),
+            kind: crate::kinds::ProducedEventKind::ScheduleRound,
             payload: json!({
                 "task_id": selected.task_id,
                 "attempt_id": attempt_id,

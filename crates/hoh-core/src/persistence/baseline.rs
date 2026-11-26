@@ -9,9 +9,6 @@ use crate::protocol::RunState;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
-/// The kind of the baseline event.
-pub(super) const KIND: &str = "run.baseline";
-
 /// The id of run `run_id`'s baseline event: one per run.
 fn event_id(run_id: &str) -> String {
     child_id(run_id, "baseline")
@@ -91,7 +88,7 @@ pub(super) fn record(
                 project_id: project_id.clone(),
                 event_id: event_id(run_id),
                 run_id: Some(run_id.to_owned()),
-                kind: KIND.to_owned(),
+                kind: crate::kinds::ProducedEventKind::RunBaseline,
                 payload: Value::Object(payload),
             }],
             ..Commit::default()
@@ -123,9 +120,6 @@ pub(super) fn record(
 
 /// The question's text (docs/adr/ADR-039.md decision 8).
 const TESTS_TEXT: &str = "发现检测到了项目的测试命令。答复 run：HoH 运行它们一次，按命令把通过与失败的测试记入基线，之后基线中已失败的测试不算 HoH 引入的回归；答复 skip：不运行。";
-
-/// The kind of the event recording the baseline's test run.
-pub(super) const TESTS_KIND: &str = "run.baseline_tests";
 
 /// The id of run `run_id`'s baseline test run event: one per run.
 fn tests_event_id(run_id: &str) -> String {
@@ -167,7 +161,7 @@ fn tests_event(project_id: &str, run_id: &str, fields: Value) -> NewEvent {
         project_id: project_id.to_owned(),
         event_id: tests_event_id(run_id),
         run_id: Some(run_id.to_owned()),
-        kind: TESTS_KIND.to_owned(),
+        kind: crate::kinds::ProducedEventKind::RunBaselineTests,
         payload,
     }
 }
@@ -342,7 +336,7 @@ pub(super) fn process_started(
                 project_id,
                 event_id: id.clone(),
                 run_id: Some(run_id.to_owned()),
-                kind: PROCESS_KIND.to_owned(),
+                kind: crate::kinds::ProducedEventKind::RunBaselineProcess,
                 payload: fields,
             }],
             ..Commit::default()
@@ -391,7 +385,7 @@ pub(super) fn process_ended(
                 project_id,
                 event_id: ended_event_id(process),
                 run_id: Some(run_id.to_owned()),
-                kind: ENDED_KIND.to_owned(),
+                kind: crate::kinds::ProducedEventKind::RunBaselineProcessEnded,
                 payload: fields,
             }],
             ..Commit::default()

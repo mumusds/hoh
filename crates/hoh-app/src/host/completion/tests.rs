@@ -145,7 +145,7 @@ fn no_result_or_one_that_cannot_be_trusted_is_a_correction() -> R {
             .observed
             .events
             .iter()
-            .filter(|(_, kind, _)| kind == "bridge.rejected")
+            .filter(|(_, kind, _)| *kind == hoh_core::kinds::ProducedEventKind::BridgeRejected)
             .collect();
         assert_eq!(rejected.len(), usize::from(lines.len() == 2), "{got}");
         if let Some((key, _, payload)) = rejected.first() {
@@ -293,7 +293,7 @@ fn a_completed_results_self_test_records_are_kept_by_their_digests_the_rest_refu
         .observed
         .events
         .iter()
-        .filter(|(_, kind, _)| kind == "bridge.rejected")
+        .filter(|(_, kind, _)| *kind == hoh_core::kinds::ProducedEventKind::BridgeRejected)
         .filter_map(|(_, _, p)| p["evidence"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(

@@ -635,7 +635,7 @@ async fn approve_revision_2(store: &Store, path: &Path) -> R<String> {
                     project_id: "p1".into(),
                     event_id: format!("event-{id}"),
                     run_id: Some("R".into()),
-                    kind: "spec.changed".into(),
+                    kind: crate::kinds::ProducedEventKind::SpecChanged,
                     payload: json!({}),
                 },
                 outbox: None,

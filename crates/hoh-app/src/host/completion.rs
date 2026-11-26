@@ -100,7 +100,7 @@ fn self_tests(
         if let Err(reason) = admissible(project, &dir, &item.path) {
             ending.observed.events.push((
                 format!("bridge/rejected/evidence/{n}"),
-                "bridge.rejected".to_owned(),
+                hoh_core::kinds::ProducedEventKind::BridgeRejected,
                 json!({"attempt_id": attempt_id, "evidence": item.path, "sha256": item.sha256,
                     "reason": reason}),
             ));
@@ -183,7 +183,7 @@ pub(super) fn result_of(
     for refused in &parsed.refused {
         ending.observed.events.push((
             format!("bridge/rejected/{}", refused.line),
-            "bridge.rejected".to_owned(),
+            hoh_core::kinds::ProducedEventKind::BridgeRejected,
             json!({"attempt_id": identity.attempt_id, "line": refused.line, "line_sha256": refused.sha256,
                 "reason": refused.reason}),
         ));

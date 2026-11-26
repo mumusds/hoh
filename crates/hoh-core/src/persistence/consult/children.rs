@@ -113,7 +113,7 @@ pub(super) fn create(
                 project_id: project.into(),
                 run_id: Some(message.run_id.clone()),
                 event_id: child_id(key, "created"),
-                kind: "task.consult".into(),
+                kind: crate::kinds::ProducedEventKind::TaskConsult,
                 intent: Intent::Progress,
                 payload: json!({"task_id":task,"parent_task_id":message.task_id,"parent_role":message.sender_role,"parent_epoch":message.role_epoch,"recipient_epoch":target_epoch,"spec_id":spec,"role":message.recipient_role,"question":question,"budget":budget,"reserved_budget":reserved,"deadline":deadline,"message_id":message.message_id,"waiting_id":waiting,"source_message":source}),
             }],

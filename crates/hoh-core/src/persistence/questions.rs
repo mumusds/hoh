@@ -715,17 +715,17 @@ pub(super) fn answer(
     let choice = choose(&question, a.choice_id, a.answer)?;
     let picked = choice.as_deref().unwrap_or_default();
     let exit = exit_name(question.route, picked);
-    let event = |id: String, kind: &str, payload: Value| NewEvent {
+    let event = |id: String, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
         intent: Intent::Progress,
         project_id: a.project_id.to_owned(),
         event_id: id,
         run_id: Some(a.run_id.to_owned()),
-        kind: kind.to_owned(),
+        kind,
         payload,
     };
     let mut first = vec![event(
         child_id(a.command_id, "answered"),
-        "question.answered",
+        crate::kinds::ProducedEventKind::QuestionAnswered,
         json!({"question_id": question.question_id, "source": question.source, "task_id": question.task_id,
             "subject": question.subject, "reason": question.reason, "choice_id": choice, "answer": a.answer,
             "command_id": a.command_id, "exit": exit}),
@@ -779,7 +779,7 @@ pub(super) fn answer(
                         // basis is read where the other kinds' are.
                         event(
                             child_id(decision_id, "applied"),
-                            "decision.applied",
+                            crate::kinds::ProducedEventKind::DecisionApplied,
                             json!({"decision_id": decision_id, "kind": "request_user_decision",
                                 "answered_by": a.command_id, "payload": question.anchor}),
                         ),
@@ -847,7 +847,7 @@ pub(super) fn answer(
                 let mut all = events;
                 all.push(event(
                     child_id(a.command_id, "cancel_requested"),
-                    "run.cancel_requested",
+                    crate::kinds::ProducedEventKind::RunCancelRequested,
                     json!({"state": "CANCEL_REQUESTED", "command_id": a.command_id,
                         "reason": format!("问题 {} 答复 cancel", question.question_id)}),
                 ));
@@ -1026,12 +1026,12 @@ fn task_exit(
             state.as_str()
         )));
     }
-    let event = |id: String, kind: &str, payload: Value| NewEvent {
+    let event = |id: String, kind: crate::kinds::ProducedEventKind, payload: Value| NewEvent {
         intent: Intent::Progress,
         project_id: a.project_id.to_owned(),
         event_id: id,
         run_id: Some(a.run_id.to_owned()),
-        kind: kind.to_owned(),
+        kind,
         payload,
     };
     match (q.route, choice) {
@@ -1041,7 +1041,7 @@ fn task_exit(
         (Route::Rework, "cancel") => {
             let abandoned = event(
                 child_id(a.command_id, "abandoned"),
-                "verification.failures_abandoned",
+                crate::kinds::ProducedEventKind::VerificationFailuresAbandoned,
                 json!({"task_id": task, "reason": "answered", "question_id": q.question_id,
                     "command_id": a.command_id, "fingerprint": q.anchor["fingerprint"],
                     "detail": q.anchor["detail"]}),

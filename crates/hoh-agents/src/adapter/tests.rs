@@ -186,7 +186,7 @@ fn a_gate_refusal_is_a_typed_compat_failure_with_its_diagnostic() -> R {
     report.stdout.bytes = 0;
     let earlier = vec![Recorded::Event {
         key: "k".to_owned(),
-        kind: "adapter.diagnostic".to_owned(),
+        kind: hoh_core::kinds::ProducedEventKind::AdapterDiagnostic,
         payload: serde_json::json!({"reason": "stdin failed"}),
     }];
     let facts = refused_at_gate(&gate, "/logs", Some(&report), &earlier).ok_or("not refused")?;
@@ -203,7 +203,7 @@ fn a_gate_refusal_is_a_typed_compat_failure_with_its_diagnostic() -> R {
             earlier[0].clone(),
             Recorded::Event {
                 key: "gate-refused".to_owned(),
-                kind: "adapter.diagnostic".to_owned(),
+                kind: hoh_core::kinds::ProducedEventKind::AdapterDiagnostic,
                 payload: serde_json::json!({"reason": "GATE_REFUSED", "item": "implementation_sha256",
                                             "expected": "e", "seen": "s"}),
             }
@@ -792,7 +792,7 @@ fn a_gate_refusal_is_shown_to_the_observer_as_its_diagnostic_is_collected() -> R
     report.stdout.bytes = 0;
     let earlier = vec![Recorded::Event {
         key: "stdin-failed".to_owned(),
-        kind: "adapter.diagnostic".to_owned(),
+        kind: hoh_core::kinds::ProducedEventKind::AdapterDiagnostic,
         payload: serde_json::json!({"reason": "stdin failed"}),
     }];
     let seen: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> =
@@ -959,7 +959,7 @@ fn kinds(recorded: &[Recorded]) -> Vec<(String, serde_json::Value)> {
         .iter()
         .filter_map(|r| match r {
             Recorded::Event { kind, payload, .. } => {
-                Some((kind.clone(), payload["reason"].clone()))
+                Some((kind.as_str().to_owned(), payload["reason"].clone()))
             }
             Recorded::NativeSession(_) => None,
         })
