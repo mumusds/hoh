@@ -49,17 +49,6 @@ impl From<std::io::Error> for PutError {
     }
 }
 
-impl PutError {
-    pub fn into_io(self) -> std::io::Error {
-        match self {
-            Self::LowSpace(low) => {
-                std::io::Error::new(std::io::ErrorKind::StorageFull, low.to_string())
-            }
-            Self::Io(err) => err,
-        }
-    }
-}
-
 /// Every resource built into the binary that a packed prompt can depend on, by its path in the source tree: the
 /// built-in role contracts and the schemas the output contracts come from.
 pub const RESOURCES: [(&str, &str); 41] = [
@@ -254,12 +243,7 @@ static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// its name says is right, then checked again (docs/adr/ADR-026.md decision 6).
 /// Preflights free space with [`space::DEFAULT_MIN_FREE_BYTES`] before writing any new object.
 pub fn put(project: &Path, bytes: &[u8]) -> Result<String, String> {
-    put_io(project, bytes).map_err(|e| e.to_string())
-}
-
-/// The same write with its I/O error kind intact, so command transactions can report capacity failures accurately.
-pub(crate) fn put_io(project: &Path, bytes: &[u8]) -> std::io::Result<String> {
-    put_checked(project, bytes, space::DEFAULT_MIN_FREE_BYTES, None).map_err(PutError::into_io)
+    put_checked(project, bytes, space::DEFAULT_MIN_FREE_BYTES, None).map_err(|e| e.to_string())
 }
 
 /// Preflighted object write with explicit `min_free_bytes` and optional test-only `available_override`.
@@ -318,11 +302,25 @@ pub fn put_with_fault(
 }
 
 /// Public segments are sealed before their ArtifactRef is committed (CR-028): preflight, fsync, rename, directory fsync.
+#[allow(dead_code)]
 pub(crate) fn put_public_checked(
     project: &Path,
     bytes: &[u8],
     min_free_bytes: u64,
     available_override: Option<u64>,
+) -> Result<String, PutError> {
+    put_public_with_fault(project, bytes, min_free_bytes, available_override, &|_| {
+        Ok(())
+    })
+}
+
+/// Like [`put_public_checked`], with a CR-006 per-step fault hook (no-op in product).
+pub(crate) fn put_public_with_fault(
+    project: &Path,
+    bytes: &[u8],
+    min_free_bytes: u64,
+    available_override: Option<u64>,
+    fault: &dyn Fn(PutStep) -> std::io::Result<()>,
 ) -> Result<String, PutError> {
     use std::io::Write as _;
     use std::sync::atomic::Ordering;
@@ -349,10 +347,14 @@ pub(crate) fn put_public_checked(
         ));
         let mut file = std::fs::File::create_new(&staged)?;
         let sealed = (|| {
+            fault(PutStep::WriteTemp)?;
             file.write_all(bytes)?;
+            fault(PutStep::FsyncTemp)?;
             file.sync_all()?;
+            fault(PutStep::Publish)?;
             std::fs::rename(&staged, &path)
         })();
+        drop(file);
         // This exact path was created above. No other temporary object is removed.
         if sealed.is_err() {
             let _ = std::fs::remove_file(&staged);
@@ -364,17 +366,11 @@ pub(crate) fn put_public_checked(
     let top = project.join(".hoh");
     let mut at = Some(dir);
     while let Some(d) = at {
+        fault(PutStep::SyncDir)?;
         std::fs::File::open(d)?.sync_all()?;
         at = if d == top { None } else { d.parent() };
     }
     Ok(sha256)
-}
-
-/// Public segments are sealed before their ArtifactRef is committed (CR-028): fsync, rename, directory fsync.
-#[allow(dead_code)]
-pub(crate) fn put_public_io(project: &Path, bytes: &[u8]) -> std::io::Result<String> {
-    put_public_checked(project, bytes, space::DEFAULT_MIN_FREE_BYTES, None)
-        .map_err(PutError::into_io)
 }
 
 fn io_at(path: &Path, error: std::io::Error) -> std::io::Error {
@@ -411,7 +407,7 @@ fn put_with(
             space::DEFAULT_MIN_FREE_BYTES,
             None,
         )
-        .map_err(|e| PutError::from(e).into_io())?;
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
         state_dir(project)?;
         std::fs::create_dir_all(dir).map_err(|e| io_at(dir, e))?;
         place_with_fault(&path, &sha256, bytes, &|_| Ok(()))?;
