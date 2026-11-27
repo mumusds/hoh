@@ -14,11 +14,13 @@ only PATH, HOME, CARGO_HOME, RUSTUP_HOME and CARGO_TARGET_DIR:
 
 Then one fixture per `--fixture` size: built by the old driver, read back (user_version 2, no 003 object, the object
 files against their artifact rows), backed up, `integrity_check`ed and read back again from the copy. Every elapsed
-time is a CLOCK_MONOTONIC difference. The summary (JSON) and the build and run logs go to --log-dir; the root is
-removed at the end unless --keep.
+time is a CLOCK_MONOTONIC difference. The summary (JSON) and the build and run logs go to --log-dir, each named
+`<--prefix>-<name>`; the root is removed at the end unless --keep. The fixtures fitted for the full estimate keep the
+full fixture's density per run (10,000 events and 100 objects of 16 KiB per run of 10 iterations):
 
-    python3 scripts/dev/m4_r0_spike.py --log-dir .hoh-dev/self-tests/m4t03 --tmp-parent /home/ai/dev \\
-        --fixture minimal=1,2,1000,10 --fixture probe=10,10,100000,1000 --fixture runs40=40,10,1,4000
+    python3 scripts/dev/m4_r0_spike.py --log-dir .hoh-dev/self-tests/m4t03 --tmp-parent /home/ai/dev --prefix r0b \\
+        --fixture minimal=1,2,1000,10 --fixture runs10=10,10,100000,1000 --fixture runs20=20,10,200000,2000 \\
+        --fixture runs40=40,10,400000,4000
 """
 from __future__ import annotations
 import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
@@ -210,16 +212,20 @@ def unpack(commit: str, dest: Path, log: Path) -> str:
 
 def parse_size(spec: str) -> tuple:
     name, _, numbers = spec.partition('=')
-    fields = numbers.split(',')
-    placement = fields.pop() if len(fields) == 5 else 'tail'
     try:
-        values = [int(v) for v in fields]
+        values = [int(v) for v in numbers.split(',')]
     except ValueError:
         values = []
-    if not name or len(values) != 4 or min(values) < 1 or placement not in ('tail', 'ends'):
-        raise argparse.ArgumentTypeError(f'{spec!r}: NAME=RUNS,ITERATIONS,EVENTS,OBJECTS[,tail|ends]')
-    return name, dict(zip(('runs', 'iterations', 'events', 'objects'), values), object_bytes=FULL['object_bytes'],
-                      events_at=placement)
+    if not name or len(values) != 4 or min(values) < 1:
+        raise argparse.ArgumentTypeError(f'{spec!r}: NAME=RUNS,ITERATIONS,EVENTS,OBJECTS')
+    return name, dict(zip(('runs', 'iterations', 'events', 'objects'), values), object_bytes=FULL['object_bytes'])
+
+
+def log_name(prefix: str, name: str) -> str:
+    """The file name of log `name` under the run's prefix (`r0`, `r0b`, ...): one path component."""
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', prefix):
+        raise SpikeError(f'log prefix {prefix!r}: letters, digits, _ . - only, not first')
+    return f'{prefix}-{name}'
 
 
 def fit_runs(points: list, full: dict = FULL) -> dict:
@@ -242,10 +248,10 @@ def fit_runs(points: list, full: dict = FULL) -> dict:
     return out
 
 
-def build_all(root: Path, logs: Path, summary: dict) -> dict:
+def build_all(root: Path, logs, summary: dict) -> dict:
     env_old = scrubbed_env(root / 'target-old')
     old = root / 'old'
-    tree = unpack(PIN['commit'], old, logs / 'r0-unpack.log')
+    tree = unpack(PIN['commit'], old, logs('unpack.log'))
     if tree != PIN['tree']:
         raise SpikeError(f'{PIN["commit"]}: tree {tree}, not the pin\'s {PIN["tree"]}')
     summary['pin'] = {'tree': tree, 'files': check_pin_files(old)}
@@ -256,7 +262,7 @@ def build_all(root: Path, logs: Path, summary: dict) -> dict:
     summary['pin']['m4_fixture_sha256'] = sha256_file(example)
     argv = ['cargo', 'build', '--release', '--locked', '--offline', '-p', 'hoh-app', '--bin', 'hoh',
             '--example', 'm4_fixture']
-    _, _, t = run(argv, logs / 'r0-build-old.log', cwd=old, env=env_old)
+    _, _, t = run(argv, logs('build-old.log'), cwd=old, env=env_old)
     out = Path(env_old['CARGO_TARGET_DIR']) / 'release'
     builds = {'old': {'argv': argv, 'env': sorted(env_old), 'elapsed_s': t,
                       'hoh_sha256': sha256_file(out / 'hoh'),
@@ -267,9 +273,9 @@ def build_all(root: Path, logs: Path, summary: dict) -> dict:
     checked = compare_locks((helper / 'Cargo.lock').read_text(), (old / 'Cargo.lock').read_text())
     env_helper = scrubbed_env(root / 'target-helper')
     argv = ['cargo', 'build', '--release', '--locked', '--offline']
-    _, _, t = run(argv, logs / 'r0-build-helper.log', cwd=helper, env=env_helper)
+    _, _, t = run(argv, logs('build-helper.log'), cwd=helper, env=env_helper)
     sqlite = Path(env_helper['CARGO_TARGET_DIR']) / 'release/m4-sqlite'
-    _, out_v, _ = run([str(sqlite), 'version'], logs / 'r0-helper.log')
+    _, out_v, _ = run([str(sqlite), 'version'], logs('helper.log'))
     version = json.loads(out_v)
     headers = sorted(Path(env_helper['CARGO_HOME']).glob(f'registry/src/*/{SQLITE_CRATE}/sqlite3/sqlite3.h'))
     if not headers:
@@ -279,7 +285,7 @@ def build_all(root: Path, logs: Path, summary: dict) -> dict:
         raise SpikeError(f'm4-sqlite links {version}, not {SQLITE_VERSION} {source_ids}')
     usage = {}
     for args in ([], ['vacuum', 'x'], ['backup', 'a'], ['readback', 'x'], ['integrity', str(root / 'missing.db')]):
-        code, _, _ = run([str(sqlite), *args], logs / 'r0-helper.log', check=False)
+        code, _, _ = run([str(sqlite), *args], logs('helper.log'), check=False)
         usage[' '.join(args) or '(none)'] = code
     if usage != {'(none)': 2, 'vacuum x': 2, 'backup a': 2, 'readback x': 2, 'integrity ' + str(root / 'missing.db'): 1}:
         raise SpikeError(f'm4-sqlite argument handling: {usage}')
@@ -290,10 +296,10 @@ def build_all(root: Path, logs: Path, summary: dict) -> dict:
     cand = root / 'candidate'
     head = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], capture_output=True, text=True,
                           check=True).stdout.strip()
-    unpack(head, cand, logs / 'r0-unpack.log')
+    unpack(head, cand, logs('unpack.log'))
     env_cand = scrubbed_env(root / 'target-candidate')
     argv = ['cargo', 'build', '--release', '--locked', '--offline', '-p', 'hoh-app', '--bin', 'hoh']
-    _, _, t = run(argv, logs / 'r0-build-candidate.log', cwd=cand, env=env_cand)
+    _, _, t = run(argv, logs('build-candidate.log'), cwd=cand, env=env_cand)
     builds['candidate'] = {'commit': head, 'argv': argv, 'env': sorted(env_cand), 'elapsed_s': t,
                            'hoh_sha256': sha256_file(Path(env_cand['CARGO_TARGET_DIR']) / 'release/hoh'),
                            'note': 'example m4_measure not delivered yet: --bin hoh only'}
@@ -303,14 +309,13 @@ def build_all(root: Path, logs: Path, summary: dict) -> dict:
             'forbidden': created_names((old / 'contracts/sql/003_ui_observability.sql').read_text())}
 
 
-def fixture(root: Path, logs: Path, tools: dict, name: str, size: dict) -> dict:
+def fixture(root: Path, logs, tools: dict, name: str, size: dict) -> dict:
     project = root / f'fixture-{name}'
     project.mkdir()
-    log = logs / f'r0-fixture-{name}.log'
+    log = logs(f'fixture-{name}.log')
     argv = [str(tools['driver']), 'build', '--project', str(project), '--hoh', str(tools['hoh']),
             '--runs', str(size['runs']), '--iterations', str(size['iterations']), '--events', str(size['events']),
-            '--objects', str(size['objects']), '--object-bytes', str(size['object_bytes']),
-            '--events-at', size['events_at']]
+            '--objects', str(size['objects']), '--object-bytes', str(size['object_bytes'])]
     _, out, built = run(argv, log, env={'PATH': os.environ['PATH'], 'HOME': os.environ['HOME']})
     report = json.loads(out.strip().splitlines()[-1])
     db = project / '.hoh' / 'state.db'
@@ -337,31 +342,62 @@ def fixture(root: Path, logs: Path, tools: dict, name: str, size: dict) -> dict:
             'fixture_build_s': built + t_backup, 'extrapolated': extrapolate(timings, size)}
 
 
+def fit_per_run(series: list, full: dict = FULL) -> dict:
+    """Least-squares fit of one fixture's per-run seconds (the driver's `per_run`: [seconds, watermark] of run r, in
+    order) to a + b*r, summed for the full run count: a cross-check of `fit_runs` from inside one build."""
+    if len(series) < 2:
+        raise SpikeError('fit_per_run needs at least two runs')
+    n = len(series)
+    xs = list(range(n))
+    ys = [float(row[0]) for row in series]
+    mx, my = sum(xs) / n, sum(ys) / n
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+    a = my - b * mx
+    r = full['runs']
+    return {'a_s': a, 'b_s': b, 'runs': n, 'full_s': r * a + b * r * (r - 1) / 2}
+
+
+def density(size: dict) -> tuple:
+    """Events and objects per run, and iterations per run, of a fixture size."""
+    return (size['events'] / size['runs'], size['objects'] / size['runs'], size['iterations'])
+
+
 def full_estimate(fixtures: dict) -> dict | None:
-    """The full fixture's estimate from the tail-placed fixtures: the per-run parts fitted over the two largest run
-    counts of the same iterations per run (`fit_runs`); events, objects, ends, backup and integrity scaled from the
-    fixture with the most events (`extrapolate`)."""
-    tail = [f for f in fixtures.values() if f['size']['events_at'] == 'tail']
-    if not tail:
+    """The full fixture's estimate. The per-run parts (iterations and setup) are fitted with `fit_runs` over the two
+    largest run counts among the fixtures of more than one run and the full iterations per run, which must all have
+    the same events and objects per run (the fit reads growth with earlier runs, not with density); every other such
+    fixture is a check of the fit (its measured parts against the fitted model). The other parts scale by their own
+    count from the fixture with the most events (`extrapolate`); the largest fitted fixture's per-run series, when the
+    driver reported one, is fitted on its own as a cross-check (`fit_per_run`)."""
+    if not fixtures:
         return None
-    biggest = max(tail, key=lambda f: f['size']['events'])
+    biggest = max(fixtures.values(), key=lambda f: f['size']['events'])
     linear = extrapolate(biggest['timings_s'], biggest['size'])
-    parts = dict(linear['parts_s'])
-    by_runs = {}
-    for f in tail:
-        if f['size']['iterations'] == FULL['iterations']:
-            by_runs[f['size']['runs']] = f['timings_s']
+    parts = {k: v for k, v in linear['parts_s'].items() if biggest['timings_s'].get(k) or k == 'fixed'}
+    fit = [f for f in fixtures.values() if f['size']['runs'] > 1 and f['size']['iterations'] == FULL['iterations']]
+    if len({density(f['size']) for f in fit}) > 1:
+        raise SpikeError(f'fixtures of different density per run cannot be fitted together: '
+                         f'{sorted({density(f["size"]) for f in fit})}')
+    by_runs = {f['size']['runs']: f for f in fit}
     method = 'linear by count (one run count)'
-    fitted = None
+    fitted, checks, per_run, fitted_runs = None, {}, None, []
     if len(by_runs) >= 2:
-        two = sorted(by_runs.items())[-2:]
-        fitted = fit_runs(two)
+        fitted_runs = sorted(by_runs)[-2:]
+        fitted = fit_runs([(r, by_runs[r]['timings_s']) for r in fitted_runs])
         for part in ('iterations', 'setup'):
             parts[part] = fitted[part]['full_s']
-        method = f'per-run parts fitted over runs {[r for r, _ in two]}, the rest linear by count'
+        for r in sorted(set(by_runs) - set(fitted_runs)):
+            checks[r] = {part: {'measured_s': by_runs[r]['timings_s'].get(part, 0.0),
+                                'predicted_s': r * fitted[part]['a_s'] + fitted[part]['b_s'] * r * (r - 1) / 2}
+                         for part in ('iterations', 'setup')}
+        series = by_runs[fitted_runs[-1]].get('driver_report', {}).get('per_run')
+        if series:
+            per_run = fit_per_run(series)
+        method = f'per-run parts fitted over runs {fitted_runs}, the rest linear by count'
     total = sum(parts.values())
-    return {'method': method, 'from': biggest['size'], 'parts_s': parts, 'fitted': fitted, 'total_s': total,
-            'cap_s': FIXTURE_BUILD_CAP, 'fits': total <= FIXTURE_BUILD_CAP,
+    return {'method': method, 'from': biggest['size'], 'parts_s': parts, 'fitted': fitted, 'fitted_runs': fitted_runs,
+            'checks': checks, 'per_run_fit': per_run, 'total_s': total, 'cap_s': FIXTURE_BUILD_CAP,
+            'fits': total <= FIXTURE_BUILD_CAP, 'margin_s': FIXTURE_BUILD_CAP - total,
             'naive_linear_total_s': linear['total_s']}
 
 
@@ -369,18 +405,24 @@ def main(argv: list | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--log-dir', type=Path, required=True)
     p.add_argument('--fixture', type=parse_size, action='append', default=[],
-                   help='NAME=RUNS,ITERATIONS,EVENTS,OBJECTS[,tail|ends] (16 KiB objects); repeatable')
+                   help='NAME=RUNS,ITERATIONS,EVENTS,OBJECTS (16 KiB objects); repeatable')
     p.add_argument('--tmp-parent', type=Path, required=True, help='where the measurement root is made (project disk)')
     p.add_argument('--keep', action='store_true', help='keep the measurement root')
+    p.add_argument('--prefix', default='r0', help='the log files\' name prefix (default r0)')
     a = p.parse_args(argv)
+    log_name(a.prefix, 'x')
     a.log_dir.mkdir(parents=True, exist_ok=True)
+
+    def logs(name: str) -> Path:
+        return a.log_dir / log_name(a.prefix, name)
+
     root = Path(tempfile.mkdtemp(prefix='m4t03-r0-spike-', dir=a.tmp_parent))
     summary = {'root': str(root), 'pin_constants': PIN, 'full': FULL, 'fixtures': {}}
     status = 0
     try:
-        tools = build_all(root, a.log_dir, summary)
+        tools = build_all(root, logs, summary)
         for name, size in a.fixture:
-            summary['fixtures'][name] = fixture(root, a.log_dir, tools, name, size)
+            summary['fixtures'][name] = fixture(root, logs, tools, name, size)
         summary['extrapolation'] = full_estimate(summary['fixtures'])
     except SpikeError as e:
         summary['error'] = str(e)
@@ -389,8 +431,8 @@ def main(argv: list | None = None) -> int:
         if not a.keep:
             shutil.rmtree(root, ignore_errors=True)
         summary['root_removed'] = not root.exists()
-        (a.log_dir / 'r0-spike-summary.json').write_text(json.dumps(summary, indent=1, default=str) + '\n')
-    print(json.dumps({'status': status, 'error': summary.get('error'), 'summary': str(a.log_dir / 'r0-spike-summary.json')}))
+        logs('spike-summary.json').write_text(json.dumps(summary, indent=1, default=str) + '\n')
+    print(json.dumps({'status': status, 'error': summary.get('error'), 'summary': str(logs('spike-summary.json'))}))
     return status
 
 

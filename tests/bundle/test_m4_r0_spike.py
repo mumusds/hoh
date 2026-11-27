@@ -119,17 +119,40 @@ class Extrapolation(unittest.TestCase):
         self.assertAlmostEqual(out['iterations']['full_s'],595.0);self.assertAlmostEqual(out['setup']['full_s'],200.0)
         with self.assertRaises(spike.SpikeError):spike.fit_runs([(10,cost(10)),(10,cost(10))])
     def test_full_estimate_uses_the_fit_and_the_biggest_event_fixture(self):
-        size=lambda r,e:{'runs':r,'iterations':10,'events':e,'objects':100*r,'object_bytes':16384,'events_at':'tail'}
-        fx={'a':{'size':size(10,100000),'timings_s':{'iterations':14.5*10,'setup':20,'events':4,'objects':1}},
-            'b':{'size':size(40,1),'timings_s':{'iterations':118*10,'setup':80}}}
+        size=lambda r:{'runs':r,'iterations':10,'events':10000*r,'objects':100*r,'object_bytes':16384}
+        fx={'a':{'size':size(10),'timings_s':{'iterations':14.5*10,'setup':20,'objects':1}},
+            'b':{'size':size(40),'timings_s':{'iterations':118*10,'setup':80,'objects':4}}}
         out=spike.full_estimate(fx)
-        self.assertAlmostEqual(out['parts_s']['iterations'],5950.0);self.assertAlmostEqual(out['parts_s']['events'],40.0)
+        self.assertAlmostEqual(out['parts_s']['iterations'],5950.0);self.assertAlmostEqual(out['parts_s']['objects'],10.0)
+        self.assertNotIn('events',out['parts_s'])
         self.assertFalse(out['fits']);self.assertIn('fitted',out['method'])
+    def test_full_estimate_fits_only_fixtures_of_the_same_density_per_run(self):
+        # The fit reads growth with earlier runs; fixtures with other events or objects per run would mix in growth
+        # with density, so they are left out of it (a minimal fixture beside the probes is not fitted).
+        size=lambda r,e,o:{'runs':r,'iterations':10,'events':e,'objects':o,'object_bytes':16384}
+        fx={'min':{'size':size(1,1000,10),'timings_s':{'iterations':1,'setup':1}},
+            'a':{'size':size(10,100000,1000),'timings_s':{'iterations':145,'setup':20}},
+            'b':{'size':size(40,400000,4000),'timings_s':{'iterations':1180,'setup':80}}}
+        out=spike.full_estimate(fx)
+        self.assertEqual(out['fitted_runs'],[10,40])
+        fx['b']['size']=size(40,1,4000)
+        with self.assertRaisesRegex(spike.SpikeError,'density'):spike.full_estimate(fx)
+    def test_per_run_series_fit_by_least_squares(self):
+        # Run r costs 2 + 0.5*r seconds: a and b come back from the series alone, and the full sum follows.
+        series=[[2+0.5*r,1000*(r+1)] for r in range(10)]
+        out=spike.fit_per_run(series)
+        self.assertAlmostEqual(out['a_s'],2.0);self.assertAlmostEqual(out['b_s'],0.5)
+        self.assertAlmostEqual(out['full_s'],100*2+0.5*100*99/2)
+        with self.assertRaises(spike.SpikeError):spike.fit_per_run([[1,1]])
     def test_size_specs(self):
         self.assertEqual(spike.parse_size('p=1,2,3,4')[1]['iterations'],2)
-        self.assertEqual(spike.parse_size('p=1,2,3,4')[1]['events_at'],'tail')
-        self.assertEqual(spike.parse_size('p=1,2,3,4,ends')[1]['events_at'],'ends')
-        for bad in ('p=1,2,3','=1,2,3,4','p=0,1,1,1','p=1,2,3,4,mid','p=1,2,x,4'):
+        self.assertNotIn('events_at',spike.parse_size('p=1,2,3,4')[1])
+        for bad in ('p=1,2,3','=1,2,3,4','p=0,1,1,1','p=1,2,3,4,ends','p=1,2,3,4,tail','p=1,2,x,4'):
             with self.subTest(bad=bad),self.assertRaises(Exception):spike.parse_size(bad)
+    def test_log_names_carry_the_prefix(self):
+        self.assertEqual(spike.log_name('r0b','build-old.log'),'r0b-build-old.log')
+        self.assertEqual(spike.log_name('r0','spike-summary.json'),'r0-spike-summary.json')
+        for bad in ('','a/b','..','r0 b'):
+            with self.subTest(bad=bad),self.assertRaises(spike.SpikeError):spike.log_name(bad,'x.log')
 
 if __name__=='__main__':unittest.main()
