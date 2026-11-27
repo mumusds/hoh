@@ -4120,7 +4120,7 @@ async fn test_039_03_a_new_commanders_prompt_carries_references_and_none_of_the_
             return Err(format!("the pi Commander was sent {} prompts", prompts.len()).into());
         };
         assert_eq!(sent.matches(sentinel).count(), 0);
-        assert!(sent.contains(&sha), "the reference is in the package it was sent");
+        assert!(sent.contains(sha.as_str()), "the reference is in the package it was sent");
         // The turn's own identity, which its answers name (M2T09R-03).
         let turn = query(
             &project,

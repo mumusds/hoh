@@ -142,6 +142,22 @@ pub struct Committed {
 }
 
 enum Job {
+    #[cfg(debug_assertions)]
+    ObjectRootsFixture(oneshot::Sender<Result<Vec<(String, String)>, PersistError>>),
+    ObjectGcScan(
+        std::path::PathBuf,
+        std::time::Duration,
+        super::object_lifecycle::Mark,
+        oneshot::Sender<Result<super::ObjectScan, PersistError>>,
+    ),
+    ObjectGcSweep(
+        super::ObjectScan,
+        oneshot::Sender<Result<super::GcReport, PersistError>>,
+    ),
+    ObjectLifecycle(
+        super::object_lifecycle::Request,
+        oneshot::Sender<Result<(), PersistError>>,
+    ),
     Public(
         String,
         i64,
@@ -586,6 +602,11 @@ impl Job {
             Job::Public(..) => "Public",
             Job::PublicGap(..) => "PublicGap",
             Job::UiBackfill(..) => "UiBackfill",
+            Job::ObjectLifecycle(..) => "ObjectLifecycle",
+            Job::ObjectGcScan(..) => "ObjectGcScan",
+            #[cfg(debug_assertions)]
+            Job::ObjectRootsFixture(..) => "ObjectRootsFixture",
+            Job::ObjectGcSweep(..) => "ObjectGcSweep",
             #[cfg(debug_assertions)]
             Job::DebugUnknownEvent(..) => "DebugUnknownEvent",
             Job::Commit(..) => "Commit",
@@ -752,6 +773,37 @@ impl Writer {
                     };
                     let mut deferred: Option<Reply> = None;
                     match job {
+                        #[cfg(debug_assertions)]
+                        Job::ObjectRootsFixture(reply) => {
+                            deferred = Some(answer(
+                                &ctx,
+                                reply,
+                                super::object_lifecycle::fixtures::seed(&mut conn, &ctx),
+                            ));
+                        }
+
+                        Job::ObjectGcScan(root, grace, mark, reply) => {
+                            deferred = Some(answer(
+                                &ctx,
+                                reply,
+                                super::object_lifecycle::scan(&mut conn, &root, grace, mark, &ctx),
+                            ));
+                        }
+                        Job::ObjectGcSweep(scan, reply) => {
+                            deferred = Some(answer(
+                                &ctx,
+                                reply,
+                                super::object_lifecycle::sweep(&mut conn, scan, &ctx),
+                            ));
+                        }
+
+                        Job::ObjectLifecycle(request, reply) => {
+                            deferred = Some(answer(
+                                &ctx,
+                                reply,
+                                super::object_lifecycle::apply(&mut conn, request, &ctx),
+                            ));
+                        }
                         Job::Public(attempt, epoch, part, reply) => {
                             deferred = Some(answer(
                                 &ctx,
@@ -1094,6 +1146,33 @@ impl Writer {
         drop: crate::public_output::PublicDrop,
     ) -> Result<Option<i64>, PersistError> {
         self.submit(|reply| Job::PublicGap(attempt, epoch, Box::new(drop), reply))
+            .await
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) async fn object_roots_fixture(&self) -> Result<Vec<(String, String)>, PersistError> {
+        self.submit(Job::ObjectRootsFixture).await
+    }
+    pub(super) async fn object_gc_scan(
+        &self,
+        root: std::path::PathBuf,
+        grace: std::time::Duration,
+        mark: super::object_lifecycle::Mark,
+    ) -> Result<super::ObjectScan, PersistError> {
+        self.submit(|reply| Job::ObjectGcScan(root, grace, mark, reply))
+            .await
+    }
+    pub(super) async fn object_gc_sweep(
+        &self,
+        scan: super::ObjectScan,
+    ) -> Result<super::GcReport, PersistError> {
+        self.submit(|reply| Job::ObjectGcSweep(scan, reply)).await
+    }
+    pub(super) async fn object_lifecycle(
+        &self,
+        request: super::object_lifecycle::Request,
+    ) -> Result<(), PersistError> {
+        self.submit(|reply| Job::ObjectLifecycle(request, reply))
             .await
     }
 

@@ -76,7 +76,7 @@ fn a_staged_file_a_crash_left_does_not_stand_in_the_way() -> R {
 fn many_writers_of_the_same_bytes_at_once_all_get_one_whole_object() -> R {
     let dir = tempfile::tempdir()?;
     let bytes = vec![7u8; 1 << 20];
-    let shas: Vec<String> = std::thread::scope(|scope| -> Result<Vec<String>, String> {
+    let shas: Vec<ObjectHash> = std::thread::scope(|scope| -> Result<Vec<ObjectHash>, String> {
         let handles: Vec<_> = (0..8)
             .map(|_| scope.spawn(|| put(dir.path(), &bytes)))
             .collect();
@@ -338,5 +338,61 @@ fn put_file_checked_skips_preflight_and_staging_when_object_already_held() -> R 
     assert_eq!(repaired_sha, sha);
     assert_eq!(repaired_size, bytes.len() as u64);
     assert_eq!(get(dir.path(), &sha)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn put_reservation_is_shared_and_survives_until_the_result_is_released() -> R {
+    let dir = tempfile::tempdir()?;
+    let pins = pins::Pins::for_project(dir.path())?;
+    let sha = put_checked(dir.path(), b"reservation", 0, None)?;
+    assert_eq!(
+        pins.count(&sha),
+        1,
+        "put must reserve before reuse and return the reservation"
+    );
+    let clone = sha.clone();
+    drop(sha);
+    assert_eq!(pins.count(&clone), 1);
+    let hash = clone.to_string();
+    drop(clone);
+    assert_eq!(pins.count(&hash), 0);
+    Ok(())
+}
+
+#[test]
+fn staged_objects_keep_a_pin_while_the_write_is_in_progress()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let pins = super::pins::Pins::for_project(root.path())?;
+    for public in [false, true] {
+        let fault = |step| {
+            if step == super::PutStep::WriteTemp {
+                for shard in std::fs::read_dir(root.path().join(".hoh/objects/sha256"))? {
+                    for file in std::fs::read_dir(shard?.path())? {
+                        let file = file?;
+                        if file.file_name().to_string_lossy().starts_with('.') {
+                            let path = file.path();
+                            let relative = path
+                                .strip_prefix(root.path())
+                                .map_err(std::io::Error::other)?
+                                .to_string_lossy();
+                            assert_eq!(
+                                pins.count(&format!("staged:{relative}")),
+                                1,
+                                "an ongoing stage is not stale garbage"
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        if public {
+            super::put_public_with_fault(root.path(), b"public stage", 0, None, &fault)?;
+        } else {
+            super::put_with_fault(root.path(), b"ordinary stage", 0, None, &fault)?;
+        }
+    }
     Ok(())
 }

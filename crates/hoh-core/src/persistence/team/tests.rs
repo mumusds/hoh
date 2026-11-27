@@ -1314,7 +1314,7 @@ async fn the_binder_binds_a_session_per_role_and_epoch_or_blocks_an_unavailable_
                     reason: crate::protocol::BlockedReason::AgentUnavailable,
                     missing: vec!["claude:not_installed".to_owned()],
                     evidence: crate::persistence::Evidence {
-                        sha256: "1".repeat(64),
+                        sha256: "1".repeat(64).into(),
                         bytes: 2,
                     },
                 },

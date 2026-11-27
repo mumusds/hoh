@@ -41,7 +41,7 @@ impl Eq for Bundle {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pin {
     pub resource_bundle_version: String,
-    pub bundle_sha256: String,
+    pub bundle_sha256: crate::objects::ObjectHash,
 }
 
 impl Bundle {

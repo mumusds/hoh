@@ -186,7 +186,7 @@ fn identity(tag: &str) -> AgentIdentity {
 /// An evidence object as the host registers it (its bytes are not read by the store).
 fn evidence(n: u8) -> Evidence {
     Evidence {
-        sha256: format!("{n:x}").repeat(64),
+        sha256: format!("{n:x}").repeat(64).into(),
         bytes: 100 + u64::from(n),
     }
 }

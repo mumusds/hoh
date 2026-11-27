@@ -1741,7 +1741,7 @@ fn keep_logs_with(
                         .strip_prefix(project)
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|_| file.display().to_string());
-                    Ok::<_, String>((path, sha, bytes, "raw_log_in_place"))
+                    Ok::<_, String>((path, sha.into(), bytes, "raw_log_in_place"))
                 });
         match kept {
             Ok((path, sha256, bytes, kind)) => rows.push(hoh_core::persistence::ArtifactRow {
