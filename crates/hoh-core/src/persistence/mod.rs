@@ -197,6 +197,9 @@ impl Options {
 /// [`NoFaults`], does nothing; the implementations that make faults are test code, passed in process through
 /// [`Options::faults`]. No product entry point passes another, and no environment variable, argument or file does.
 pub trait FaultHooks: Send + Sync + std::fmt::Debug {
+    /// Before streaming an orphan's digest (CR-006 deterministic GC/control concurrency observation).
+    fn object_gc_verifying(&self, _path: &str) {}
+
     /// Override the public-object capacity probe in fault tests only.
     fn public_available_bytes(&self) -> Option<u64> {
         None
@@ -1469,7 +1472,22 @@ impl Store {
         to: crate::reconcile::EffectState,
         detail: serde_json::Value,
     ) -> Result<bool, PersistError> {
+        self.runner_effect_with_artifacts(attempt_id, key, from, to, detail, Vec::new())
+            .await
+    }
+
+    /// Typed publications retain their reservations in the queued writer job, including caller cancellation.
+    pub async fn runner_effect_with_artifacts(
+        &self,
+        attempt_id: &str,
+        key: &str,
+        from: crate::reconcile::EffectState,
+        to: crate::reconcile::EffectState,
+        detail: serde_json::Value,
+        artifacts: Vec<ArtifactRow>,
+    ) -> Result<bool, PersistError> {
         self.runner_step(runner::RunnerJob::Effect {
+            artifacts,
             attempt_id: attempt_id.to_owned(),
             key: key.to_owned(),
             from,

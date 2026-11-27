@@ -1917,24 +1917,20 @@ fn restore(
     available_override: Option<u64>,
 ) -> Result<Vec<String>, CheckError> {
     let io = CheckError::Io;
-    let sha = &facts.record_object.sha256;
-    let record_bytes = match hoh_core::objects::get(project, sha) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            let bytes = serde_json::to_vec_pretty(&facts.record).map_err(|e| io(e.to_string()))?;
-            if &hoh_core::objects::put_checked(project, &bytes, min_free_bytes, available_override)
-                .map_err(|e| io(e.to_string()))?
-                != sha
-            {
-                // Trying again cannot give its bytes back: permanent (decision 11, M2T16R-62).
-                return Err(CheckError::Damaged(format!(
-                    "{}: the record object {sha} is lost and the record does not give its bytes",
-                    record_dir.display()
-                )));
-            }
-            bytes
-        }
-    };
+    let sha = facts.record_object.sha256.to_string();
+    let record_bytes = hoh_core::objects::get(project, &sha)
+        .or_else(|_| serde_json::to_vec_pretty(&facts.record).map_err(|e| e.to_string()))
+        .map_err(io)?;
+    let reserved =
+        hoh_core::objects::put_checked(project, &record_bytes, min_free_bytes, available_override)
+            .map_err(|e| io(e.to_string()))?;
+    if reserved != sha {
+        return Err(CheckError::Damaged(format!(
+            "{}: the record object {sha} is lost and the record does not give its bytes",
+            record_dir.display()
+        )));
+    }
+    facts.record_object.sha256 = reserved;
     // Written where a crash left none; one there must be those bytes, as a regular file, or the record is not the
     // one its evidence would name and the reconciliation refuses it (M2T10R-300).
     let execution = record_dir.join("execution.json");
@@ -1966,19 +1962,30 @@ fn restore(
     let mut lost = Vec::new();
     let mut kept = Vec::new();
     for o in &facts.objects {
-        let back = hoh_core::objects::present(project, &o.sha256)
-            || source(o).is_some_and(|f| {
-                hoh_core::objects::hash_file(&f).is_ok_and(|(sha, _)| sha == o.sha256)
-                    && hoh_core::objects::put_file_checked(
-                        project,
-                        &f,
-                        min_free_bytes,
-                        available_override,
-                    )
-                    .is_ok_and(|(sha, _)| sha == o.sha256)
-            });
-        if back {
-            kept.push(o.clone());
+        // Keep reuse protected while hashing the existing object and carry the verified put reservation into
+        // Recording. A restored JSON digest alone is not a live publication guard.
+        let hold = hoh_core::objects::pins::Pins::for_project(project)
+            .map_err(|e| io(e.to_string()))?
+            .pin(&o.sha256);
+        let canonical = project.join(&o.path);
+        let input = if hoh_core::objects::present(project, &o.sha256) {
+            Some(canonical)
+        } else {
+            source(o)
+        };
+        let restored = input.and_then(|file| {
+            if !hoh_core::objects::hash_file(&file).is_ok_and(|(sha, _)| sha == o.sha256) {
+                return None;
+            }
+            hoh_core::objects::put_file_checked(project, &file, min_free_bytes, available_override)
+                .ok()
+                .filter(|(sha, bytes)| sha == &o.sha256 && *bytes == o.bytes)
+        });
+        drop(hold);
+        if let Some((sha, _)) = restored {
+            let mut row = o.clone();
+            row.sha256 = sha;
+            kept.push(row);
         } else {
             lost.push(o.name.clone());
         }
@@ -2070,5 +2077,107 @@ mod tests {
             recorded_exit(Some(Termination::Code(0)), Cause::DeadlineExceeded),
             (0, true)
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_reservation_tests {
+    use super::*;
+    #[test]
+    fn restored_pending_facts_reacquire_reservations_for_existing_and_recreated_objects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for remove_objects in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let record_dir = dir.path().join("record");
+            std::fs::create_dir(&record_dir)?;
+            let stdout = record_dir.join("stdout.log");
+            std::fs::write(&stdout, b"pending output")?;
+            let (sha, bytes) = hoh_core::objects::put_file_checked(dir.path(), &stdout, 0, None)?;
+            let file = FileRef {
+                path: "record/stdout.log".into(),
+                sha256: sha.to_string(),
+            };
+            let record = Record {
+                schema_version: "1.1".into(),
+                record_type: "command_execution".into(),
+                record_id: "pending".into(),
+                check_id: "fixture".into(),
+                candidate_id: format!("CAND-{}", "a".repeat(64)),
+                spec_sha256: "a".repeat(64),
+                mode: "product".into(),
+                command: vec!["fixture".into()],
+                cwd: ".".into(),
+                started_at: "2026-11-27T00:00:00Z".into(),
+                finished_at: "2026-11-27T00:00:01Z".into(),
+                duration_seconds: 1.0,
+                started: true,
+                exit_code: 0,
+                timed_out: false,
+                stdout: file.clone(),
+                stderr: file.clone(),
+                candidate_manifest: file,
+                source_unchanged: true,
+                environment_sha256: "b".repeat(64),
+                test_plan_sha256: "c".repeat(64),
+                artifacts: vec![],
+                missing_artifacts: vec![],
+                producer_attempt_id: "attempt".into(),
+                runner: Runner {
+                    tool: "hoh".into(),
+                    euid: 1000,
+                    boot_id: None,
+                },
+            };
+            let record_bytes = serde_json::to_vec_pretty(&record)?;
+            let record_sha = hoh_core::objects::put_checked(dir.path(), &record_bytes, 0, None)?;
+            let facts = Facts {
+                record,
+                record_object: ArtifactRow {
+                    path: hoh_core::objects::relative_path(&record_sha),
+                    sha256: record_sha,
+                    bytes: record_bytes.len() as u64,
+                    mime: "application/json".into(),
+                    kind: "execution".into(),
+                    name: "execution.json".into(),
+                },
+                objects: vec![ArtifactRow {
+                    path: hoh_core::objects::relative_path(&sha),
+                    sha256: sha,
+                    bytes,
+                    mime: "text/plain".into(),
+                    kind: "stdout".into(),
+                    name: "stdout.log".into(),
+                }],
+                tree_before: Value::Null,
+                tree_after: Value::Null,
+                integrity: vec![],
+                clock: Value::Null,
+            };
+            let encoded = serde_json::to_vec(&facts)?;
+            drop(facts);
+            let mut facts: Facts = serde_json::from_slice(&encoded)?;
+            if remove_objects {
+                std::fs::remove_file(dir.path().join(&facts.record_object.path))?;
+                std::fs::remove_file(dir.path().join(&facts.objects[0].path))?;
+            }
+            assert!(
+                restore(dir.path(), &record_dir, &mut facts, 0, None)
+                    .map_err(|e| format!("{e:?}"))?
+                    .is_empty()
+            );
+            let pins = hoh_core::objects::pins::Pins::for_project(dir.path())?;
+            assert_eq!(
+                pins.count(&facts.record_object.sha256),
+                1,
+                "record publication reservation survives restore"
+            );
+            assert_eq!(
+                pins.count(&facts.objects[0].sha256),
+                1,
+                "raw output reservation survives restore, including reuse"
+            );
+            assert_eq!(facts.objects[0].sha256.text_classification(), Some(true));
+        }
+        Ok(())
     }
 }

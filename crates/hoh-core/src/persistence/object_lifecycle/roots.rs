@@ -1,14 +1,20 @@
 //! Explicit authoritative-root resolvers (CR-028 §5). A failure prevents the entire sweep.
 use super::*;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+
+pub(super) type Reference = (String, String, String, Option<String>);
+type DocumentKey = (String, String, String, Parser);
+type FileIdentity = (u64, u64, u64, i64, i64, i64, i64);
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct Closure {
-    pub refs: BTreeSet<(String, String, String, Option<String>)>,
+    pub refs: BTreeSet<Reference>,
     pub diagnostics: Vec<String>,
     pub hashes: HashSet<String>,
+    documents: HashMap<DocumentKey, FileIdentity>,
 }
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Parser {
@@ -25,6 +31,7 @@ struct Resolver<'a> {
     root: &'a Path,
     closure: Closure,
     visited: HashSet<(String, String, String, Parser)>,
+    known: Option<&'a Closure>,
 }
 impl Resolver<'_> {
     fn diagnostic(&mut self, kind: &str, id: &str, why: impl std::fmt::Display) {
@@ -159,6 +166,13 @@ impl Resolver<'_> {
             self.diagnostic(kind, id, format!("malformed {key}"));
         }
     }
+    fn required_hash(&mut self, kind: &str, id: &str, v: &Value, key: &str) {
+        if v.get(key).and_then(Value::as_str).is_none() {
+            self.diagnostic(kind, id, format!("missing or malformed required {key}"));
+        } else {
+            self.hashes(kind, id, v, key);
+        }
+    }
     fn array<'a>(
         &mut self,
         kind: &str,
@@ -190,6 +204,10 @@ impl Resolver<'_> {
         Ok(())
     }
     fn object(&mut self, kind: &str, id: &str, sha: &str, path: Option<&str>, parser: Parser) {
+        if crate::objects::object_path(self.root, sha).is_err() {
+            self.diagnostic(kind, id, "invalid manifest sha256");
+            return;
+        }
         self.hash(kind, id, sha, None);
         if !self
             .visited
@@ -198,7 +216,7 @@ impl Resolver<'_> {
             return;
         }
         // Manifests are structured metadata, bounded independently of opaque body objects.
-        let parsed = (|| -> Result<Value, String> {
+        let parsed = (|| -> Result<Option<Value>, String> {
             let canonical = crate::objects::relative_path(sha);
             let path = path.unwrap_or(&canonical);
             let path = if self.root.join(&canonical).is_file() {
@@ -208,7 +226,26 @@ impl Resolver<'_> {
             };
             let mut file =
                 crate::objects::open_relative(self.root, path).map_err(|e| e.to_string())?;
-            if file.metadata().map_err(|e| e.to_string())?.len() > 16 * 1024 * 1024 {
+            let metadata = file.metadata().map_err(|e| e.to_string())?;
+            let identity = (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.len(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            );
+            let key = (kind.to_owned(), id.to_owned(), sha.to_owned(), parser);
+            if let Some(known) = self.known {
+                if known.documents.get(&key) == Some(&identity) {
+                    return Ok(None);
+                }
+                return Err(
+                    "manifest appeared or changed after mark; retained for a fresh scan".into(),
+                );
+            }
+            if metadata.len() > 16 * 1024 * 1024 {
                 return Err("manifest exceeds resolver bound".into());
             }
             let mut bytes = Vec::new();
@@ -216,10 +253,13 @@ impl Resolver<'_> {
             if crate::context::sha256_hex(&bytes) != sha {
                 return Err("manifest digest mismatch".into());
             }
-            serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+            let value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            self.closure.documents.insert(key, identity);
+            Ok(Some(value))
         })();
         match parsed {
-            Ok(v) => {
+            Ok(None) => {}
+            Ok(Some(v)) => {
                 if let Err(e) = self.document(kind, id, &v, parser) {
                     self.diagnostic(kind, id, e);
                 }
@@ -347,16 +387,16 @@ impl Resolver<'_> {
                     self.diagnostic(kind, id, "unknown context format");
                     return Ok(());
                 }
-                self.hashes(kind, id, &v["template"], "sha256");
+                self.required_hash(kind, id, &v["template"], "sha256");
                 for entry in self.array(kind, id, v, "entries", true) {
-                    self.hashes(kind, id, entry, "sha256");
+                    self.required_hash(kind, id, entry, "sha256");
                     self.hashes(kind, id, entry, "summary_sha256");
                 }
                 self.provenance(kind, id, v);
             }
             Parser::Index => {
                 for entry in self.array(kind, id, v, "items", true) {
-                    self.hashes(kind, id, entry, "sha256");
+                    self.required_hash(kind, id, entry, "sha256");
                 }
             }
         }
@@ -380,12 +420,14 @@ pub(super) fn resolve_after(
     conn: &Connection,
     root: &Path,
     after: i64,
+    known: Option<&Closure>,
 ) -> Result<Closure, PersistError> {
     let mut r = Resolver {
         conn,
         root,
         closure: Closure::default(),
         visited: HashSet::new(),
+        known,
     };
     for (kind, sql, parser) in [
         (
@@ -580,7 +622,28 @@ fn events(r: &mut Resolver<'_>, after: i64) -> Result<(), PersistError> {
                 }
             }
             "report.rejected" => r.reference(&kind, &id, &v["report"], Some(Parser::Report))?,
-            "handoff.delivered" => r.reference(&kind, &id, &v["package"], Some(Parser::Handoff))?,
+            "handoff.delivered" => {
+                if let Some(package) = v.get("package") {
+                    r.reference(&kind, &id, package, Some(Parser::Handoff))?;
+                } else if let Some(message) = v.get("message_id").and_then(Value::as_str) {
+                    let artifact: Option<String> = r
+                        .conn
+                        .query_row(
+                            "SELECT package_artifact_id FROM handoffs WHERE handoff_id=?1",
+                            [message],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(sqlite_error)?;
+                    if let Some(artifact) = artifact {
+                        r.artifact(&kind, &id, &artifact, Some(Parser::Handoff))?;
+                    } else {
+                        r.diagnostic(&kind, &id, "unresolved handoff message_id");
+                    }
+                } else {
+                    r.diagnostic(&kind, &id, "missing package or handoff message_id");
+                }
+            }
             "run.baseline_process" | "run.baseline_process_ended" => {
                 if let Some(path) = v.get("log").and_then(Value::as_str) {
                     r.path(&kind, &id, path, None)?;
@@ -637,5 +700,6 @@ impl Closure {
         self.refs.extend(other.refs);
         self.hashes.extend(other.hashes);
         self.diagnostics.extend(other.diagnostics);
+        self.documents.extend(other.documents);
     }
 }

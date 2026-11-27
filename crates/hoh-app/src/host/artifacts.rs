@@ -206,11 +206,17 @@ pub(super) async fn get(
     if hoh_core::objects::object_path(&shared.root, &info.sha256).is_err() {
         return failure(Failure::Invalid, &id);
     }
-    let pins = match Pins::for_project(&shared.root) {
-        Ok(p) => p,
-        Err(e) => return failure(e.into(), &id),
+    let root = shared.root.clone();
+    let sha = info.sha256.clone();
+    let pin = match super::begun::spawn_blocking(move || {
+        Pins::for_project(&root).map(|pins| pins.pin(&sha))
+    })
+    .await
+    {
+        Ok(Ok(pin)) => pin,
+        Ok(Err(e)) => return failure(e.into(), &id),
+        Err(e) => return failure(Failure::Io(io::Error::other(e)), &id),
     };
-    let pin = pins.pin(&info.sha256);
     // Acquiring a pin may wait behind GC. Re-read tombstone after it, never trust the first lookup.
     let lookup = id.clone();
     match http::read(&shared, move |r| r.artifact(&lookup)).await {
