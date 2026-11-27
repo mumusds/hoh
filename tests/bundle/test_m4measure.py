@@ -28,7 +28,11 @@ class Facility(unittest.TestCase):
         self.assertEqual(len(rows),1);self.assertEqual(rows[0]['boot_id'],locks.boot_id())
     def test_another_inode_in_the_same_boot_is_a_facility_failure(self):
         locks.check_facility(self.ls)
-        self.ls.measure.unlink();self.ls.measure.write_text('');os.chmod(self.ls.measure,0o664)
+        # M4T03A-600: an unlinked inode can be reused at once, so the registered file is kept (renamed) while the new one
+        # is made, and the test first proves the identity really changed.
+        old=os.stat(self.ls.measure);self.ls.measure.rename(self.dir/'registered-lock-kept')
+        self.ls.measure.write_text('');os.chmod(self.ls.measure,0o664);new=os.stat(self.ls.measure)
+        self.assertNotEqual((old.st_dev,old.st_ino),(new.st_dev,new.st_ino))
         with self.assertRaisesRegex(locks.FacilityError,'inode'):locks.check_facility(self.ls)
     def test_a_missing_lock_on_a_registered_host_fails_and_is_never_created(self):
         self.ls.measure.unlink()
