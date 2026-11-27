@@ -371,8 +371,16 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     } else {
         0
     };
+    // The longest notice is the one a PageUp must still reach after a question
+    // block shortens the page (M4A-050). A later one-line event is not that
+    // notice: using it would hand the input rows back and push the head out.
+    let newest_rows = notices
+        .iter()
+        .map(|text| wrap_text(text, width).len())
+        .max()
+        .unwrap_or(0);
     let notice_rows = wrap_blocks(&notices, width);
-    let mut scrollable = compose_body(&prefix, &inputs, &notice_rows, room, protected);
+    let mut scrollable = compose_body(&prefix, &inputs, &notice_rows, room, protected, newest_rows);
     if body_height == 0 {
         scrollable.extend(exchange_wrapped.iter().cloned());
     } else if summarized {
@@ -520,6 +528,7 @@ fn compose_body(
     dialogue: &[String],
     height: usize,
     protected: usize,
+    newest_rows: usize,
 ) -> Vec<String> {
     let (p_show, i_show, d_show) = viewport_shares(
         prefix.len(),
@@ -527,6 +536,7 @@ fn compose_body(
         dialogue.len(),
         height,
         protected,
+        newest_rows,
     );
     let (p_old, p_tail) = split_tail(prefix, p_show);
     let (i_old, i_tail) = split_tail(inputs, i_show);
@@ -558,6 +568,7 @@ fn viewport_shares(
     dialogue: usize,
     height: usize,
     protected: usize,
+    newest_rows: usize,
 ) -> (usize, usize, usize) {
     let total = prefix + inputs + dialogue;
     if height == 0 || total == 0 {
@@ -576,11 +587,27 @@ fn viewport_shares(
     } else {
         inputs.min(room / 2)
     };
-    let d_extra = extra.min(room.saturating_sub(i_show));
+    let mut d_extra = extra.min(room.saturating_sub(i_show));
     let spare = room - i_show - d_extra;
     let added_inputs = (inputs - i_show).min(spare);
     i_show += added_inputs;
     p_show += (prefix - p_show).min(spare - added_inputs);
+    // Input rows sit between the newest notice and the dialogue tail. A shorter
+    // page (a reserved question block) then leaves that notice's first row more
+    // than one PageUp away (M4A-050). Move the extra input rows into the dialogue
+    // tail. Prefix rows stay: they are the run-list tail of the follow view.
+    let newest = newest_rows.min(dialogue);
+    let cap = height
+        .saturating_mul(2)
+        .saturating_sub(newest)
+        .saturating_sub(p_show);
+    if i_show > cap {
+        let give = i_show - cap;
+        let dialogue_left = dialogue.saturating_sub(protect + d_extra);
+        let take = give.min(dialogue_left);
+        i_show -= take;
+        d_extra += take;
+    }
     (p_show, i_show, protect + d_extra)
 }
 
