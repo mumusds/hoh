@@ -127,6 +127,9 @@ enum BodyBlock {
     Input(String),
     /// An event or an older message. The layout wraps it.
     Notice(String),
+    /// Unanswered Plan questions and the selection hint. Reserved with the exchange so an
+    /// event flood cannot push them off the frame (every size class that has a body row).
+    Questions(Vec<String>),
     /// The latest exchange. It keeps its own text; nothing here is an index into `messages`.
     Exchange {
         user: String,
@@ -303,12 +306,14 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     let mut prefix = Vec::new();
     let mut inputs = Vec::new();
     let mut notices = Vec::new();
+    let mut questions: Vec<String> = Vec::new();
     let mut exchange: Option<HeldExchange> = None;
     for block in blocks {
         match block {
             BodyBlock::Prefix(text) => prefix.push(cut(text, width)),
             BodyBlock::Input(text) => inputs.push(cut(text, width)),
             BodyBlock::Notice(text) => notices.push(text.clone()),
+            BodyBlock::Questions(lines) => questions.clone_from(lines),
             BodyBlock::Exchange {
                 user,
                 answer,
@@ -335,11 +340,20 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         }
     }
     let exchange_wrapped = wrap_blocks(&exchange_text, width);
+    // Questions are protected in every size class that has rows: they take the tail first, and
+    // the exchange uses what remains. A 1×1 frame never reaches here (`height` is 0).
+    let question_rows = wrap_blocks(&questions, width);
+    let question_shown: Vec<String> = question_rows.into_iter().take(height).collect();
+    let body_height = height - question_shown.len();
     // A body of two or more rows keeps one for the scrollable document. An exchange that would
     // take every row is summarised instead (M4A-204).
-    let leave = usize::from(height >= 2);
-    let summarized = !exchange_wrapped.is_empty() && exchange_wrapped.len() + leave > height;
-    let reserved = if let (true, Some(held)) = (summarized, &exchange) {
+    let leave = usize::from(body_height >= 2);
+    let summarized = body_height > 0
+        && !exchange_wrapped.is_empty()
+        && exchange_wrapped.len() + leave > body_height;
+    let reserved = if body_height == 0 {
+        Vec::new()
+    } else if let (true, Some(held)) = (summarized, &exchange) {
         vec![exchange_summary(
             &held.user,
             held.answer.as_deref(),
@@ -349,7 +363,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     } else {
         exchange_wrapped.clone()
     };
-    let room = height.saturating_sub(reserved.len());
+    let room = body_height.saturating_sub(reserved.len());
     // No exchange: the newest notice blocks stay in the follow view, so a prefix cannot spend
     // every row. An exchange already owns the bottom, so the rest is not protected by position.
     let protected = if exchange.is_none() {
@@ -359,7 +373,9 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     };
     let notice_rows = wrap_blocks(&notices, width);
     let mut scrollable = compose_body(&prefix, &inputs, &notice_rows, room, protected);
-    if summarized {
+    if body_height == 0 {
+        scrollable.extend(exchange_wrapped.iter().cloned());
+    } else if summarized {
         let at = if scrollable.len() > room {
             scrollable.len() - room
         } else {
@@ -386,6 +402,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         .skip(start)
         .take(end.saturating_sub(start))
         .collect();
+    visible.extend(question_shown);
     visible.extend(reserved);
     Laid {
         lines: visible.into_iter().map(Line::from).collect(),
@@ -740,6 +757,11 @@ enum Layer {
     Focus,
     RunPicker,
     Slash,
+    /// Plan choices. Sits above Slash: Tab and a selected choice own the key before the menu.
+    /// A frame with no editor row does not open it.
+    Question,
+    /// The rejection note. Owns Enter and Esc, including a note that starts with `/`.
+    RejectNote,
     Palette,
     Status,
     Target,
@@ -1480,6 +1502,7 @@ impl App {
 
     /// The only input entry. Keys, pastes and mouse events all arrive here.
     fn dispatch(&mut self, input: Input) -> Option<Exit> {
+        self.sync_question_layer();
         match input {
             Input::Key(key) => self.dispatch_top(key),
             Input::Paste(text) => {
@@ -1516,6 +1539,8 @@ impl App {
                 self.target_key(key);
                 None
             }
+            Layer::RejectNote => self.reject_note_key(key),
+            Layer::Question => self.question_key(key),
             Layer::Slash => self.slash_dispatch(key),
             Layer::Status => {
                 self.status_key(key);
@@ -1532,6 +1557,163 @@ impl App {
             }
             Layer::RunPicker => self.picker_key(key),
             Layer::Diagnosis => self.diagnosis_key(key),
+        }
+    }
+
+    /// Keep Question above Slash, and RejectNote above both, without covering a modal overlay.
+    fn sync_question_layer(&mut self) {
+        if self.reject_note.is_some() {
+            self.pop_layer(Layer::Question);
+            self.place_above_slash(Layer::RejectNote);
+            return;
+        }
+        self.pop_layer(Layer::RejectNote);
+        let show = !self.question_options().is_empty() && self.editor_on_screen();
+        if show {
+            self.place_above_slash(Layer::Question);
+        } else {
+            self.pop_layer(Layer::Question);
+        }
+    }
+
+    /// Insert `layer` just above Slash, or at the bottom when Slash is closed.
+    fn place_above_slash(&mut self, layer: Layer) {
+        self.stack.retain(|open| *open != layer);
+        let at = self
+            .stack
+            .iter()
+            .position(|open| *open == Layer::Slash)
+            .map_or(0, |index| index + 1);
+        self.stack.insert(at, layer);
+    }
+
+    /// Tab, arrows, Enter and Esc for an open Plan question. Other keys clear a selection and
+    /// fall through, so the editor and Slash still see them. A frame with no editor row closes
+    /// the layer instead of taking the key.
+    fn question_key(&mut self, key: KeyEvent) -> Option<Exit> {
+        if !self.editor_on_screen() || self.question_options().is_empty() {
+            self.pop_layer(Layer::Question);
+            return self.dispatch_top(key);
+        }
+        let options = self.question_options();
+        if key.code == KeyCode::Tab && !options.is_empty() {
+            let next = self
+                .question_choice
+                .as_ref()
+                .and_then(|(q, c)| {
+                    options
+                        .iter()
+                        .position(|(id, choice, _)| id == q && choice == c)
+                })
+                .map_or(0, |i| (i + 1) % options.len());
+            self.question_choice = Some((options[next].0.clone(), options[next].1.clone()));
+            return None;
+        }
+        if let Some((q, c)) = self.question_choice.clone() {
+            let selected = options
+                .iter()
+                .position(|(id, choice, _)| id == &q && choice == &c);
+            match (key.code, selected) {
+                (KeyCode::Enter, Some(_)) => {
+                    if c == "reject"
+                        && self.run.as_ref().is_some_and(|r| {
+                            r.snapshot["projection"]["questions"]
+                                .as_array()
+                                .is_some_and(|qs| {
+                                    qs.iter().any(|v| {
+                                        v["question_id"] == q && v["reason"] == "spec_approval"
+                                    })
+                                })
+                        })
+                    {
+                        self.reject_note = Some(q);
+                        self.question_choice = None;
+                        self.editor.clear();
+                        self.say("请输入修改意见；Enter 提交，Esc 返回".into());
+                        self.pop_layer(Layer::Question);
+                        self.place_above_slash(Layer::RejectNote);
+                        return None;
+                    }
+                    let label = options
+                        .iter()
+                        .find(|(id, choice, _)| id == &q && choice == &c)
+                        .map(|(_, _, label)| label.clone())
+                        .unwrap_or_else(|| c.clone());
+                    let id = self.open_exchange(&format!("答复 {label}"));
+                    self.push_request(
+                        id,
+                        Request::Answer {
+                            question_id: q,
+                            choice: c,
+                        },
+                    );
+                    self.question_choice = None;
+                    return None;
+                }
+                (KeyCode::Up | KeyCode::Down, Some(i)) => {
+                    let next = if key.code == KeyCode::Up {
+                        i.saturating_sub(1)
+                    } else {
+                        (i + 1).min(options.len() - 1)
+                    };
+                    self.question_choice = Some((options[next].0.clone(), options[next].1.clone()));
+                    return None;
+                }
+                _ => self.question_choice = None,
+            }
+            if key.code == KeyCode::Esc {
+                return None;
+            }
+        }
+        self.pop_layer(Layer::Question);
+        let exit = self.dispatch_top(key);
+        self.sync_question_layer();
+        exit
+    }
+
+    /// Enter submits a non-empty note; Esc returns. A slash-shaped note stays in this layer.
+    fn reject_note_key(&mut self, key: KeyEvent) -> Option<Exit> {
+        let Some(q) = self.reject_note.clone() else {
+            self.pop_layer(Layer::RejectNote);
+            return self.dispatch_top(key);
+        };
+        if !self
+            .question_options()
+            .iter()
+            .any(|(id, choice, _)| id == &q && choice == "reject")
+        {
+            self.reject_note = None;
+            self.pop_layer(Layer::RejectNote);
+            self.say("问题已更新，请重新选择".into());
+            self.sync_question_layer();
+            return None;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.reject_note = None;
+                self.pop_layer(Layer::RejectNote);
+                self.sync_question_layer();
+                None
+            }
+            KeyCode::Enter => {
+                let note = self.editor.text().trim().to_owned();
+                if !note.is_empty() {
+                    let id = self.open_exchange(&note);
+                    self.push_request(
+                        id,
+                        Request::RejectDraft {
+                            question_id: q,
+                            note,
+                        },
+                    );
+                    self.reject_note = None;
+                    self.editor.clear();
+                    self.pop_layer(Layer::RejectNote);
+                    self.sync_question_layer();
+                }
+                None
+            }
+            _ => self.editor_key(key),
         }
     }
 
@@ -1902,7 +2084,7 @@ impl App {
             | Layer::Target
             | Layer::Settings => {}
             Layer::Search => self.paste_into_search(text),
-            Layer::Slash | Layer::Team | Layer::Focus => {
+            Layer::Question | Layer::RejectNote | Layer::Slash | Layer::Team | Layer::Focus => {
                 if self.editor_on_screen() {
                     self.paste_into_editor(text);
                 }
@@ -2060,6 +2242,12 @@ impl App {
     }
 
     fn update_slash(&mut self) {
+        // A rejection note owns Enter. A leading `/` must not open Slash over that layer.
+        if self.reject_note.is_some() {
+            self.slash = None;
+            self.pop_layer(Layer::Slash);
+            return;
+        }
         if !self.editor_on_screen() {
             self.slash = None;
             self.pop_layer(Layer::Slash);
@@ -2576,6 +2764,40 @@ impl App {
             .collect()
     }
 
+    /// Unanswered rows for [`BodyBlock::Questions`]. Same text the Plan choice used to draw in
+    /// the body: the question, each choice, then the key hint. An empty list leaves the exchange
+    /// reservation unchanged.
+    fn question_lines(&self) -> Vec<String> {
+        let Some(run) = &self.run else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        for question in run.snapshot["projection"]["questions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            lines.push(format!(
+                "问题：{}",
+                question["text"].as_str().unwrap_or_default()
+            ));
+            for choice in question["choices"].as_array().into_iter().flatten() {
+                let selected = self.question_choice.as_ref().is_some_and(|(id, chosen)| {
+                    question["question_id"] == *id && choice["choice_id"] == *chosen
+                });
+                lines.push(format!(
+                    "{} {}",
+                    if selected { ">" } else { " " },
+                    choice["label"].as_str().unwrap_or_default()
+                ));
+            }
+        }
+        if !lines.is_empty() {
+            lines.push("Tab 选择答复 · ↑↓ 选项 · Enter 确认 · Esc 返回输入".to_owned());
+        }
+        lines
+    }
+
     /// Typed blocks for the main pane. Run, anchor, focus and drawer rows are prefixes. The
     /// latest unsettled exchange is one block of its own text, not a pair of message indexes.
     fn body_blocks(&self, with_focus: bool) -> Vec<BodyBlock> {
@@ -2596,6 +2818,10 @@ impl App {
             blocks.extend(self.focus_lines().into_iter().map(BodyBlock::Prefix));
         }
         blocks.extend(self.input_texts().into_iter().map(BodyBlock::Input));
+        let questions = self.question_lines();
+        if !questions.is_empty() {
+            blocks.push(BodyBlock::Questions(questions));
+        }
         for line in &self.messages {
             blocks.push(BodyBlock::Notice(line.clone()));
         }
@@ -3051,6 +3277,7 @@ impl App {
                     }
                 }
                 Layer::Search => self.draw_search(frame),
+                Layer::Question | Layer::RejectNote => {}
                 Layer::Diagnosis => {
                     let text = self.diagnosis();
                     let start = self.diag_scroll.min(text.chars().count().saturating_sub(1));
