@@ -2154,6 +2154,71 @@ fn questions_stay_visible_in_every_size_class() {
     assert_eq!(screen(&app, 1, 1).join("\n"), "!");
 }
 
+/// M4A-050. A reserved question must not push the wrapped head past one PageUp.
+#[test]
+fn page_up_reaches_a_wrapped_head_while_a_question_is_reserved() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "BLOCKED");
+    app.projection(&serde_json::json!({"state":"BLOCKED","projection":{"mode":"BUILD","questions":[{
+        "question_id":"Q","reason":"no_spec",
+        "text":"项目还没有已批准的规格。答复 draft：HoH 先只读地了解项目，再由 Plan 起草规格并请你批准，批准之前不改产品代码；项目有了已批准的规格之后，也可以答复 adopt 采用它。",
+        "choices":[
+            {"choice_id":"adopt","label":"采用项目已批准的规格"},
+            {"choice_id":"draft","label":"由 Plan 起草规格并请我批准"}
+        ]
+    }]}}));
+    for seq in 1..=30 {
+        app.event(&serde_json::json!({
+            "seq": seq,
+            "kind": "input.queued",
+            "payload": {
+                "input_id": format!("input-{seq:02}"),
+                "to": "QUEUED",
+                "target_role": "commander",
+                "role_epoch": 1
+            }
+        }));
+    }
+    typed(&mut app, &format!("OLD_HEAD{}", "x".repeat(3000)));
+    app.key(key(KeyCode::Enter));
+    let _ = app.take_requests();
+    typed(&mut app, "/nope");
+    app.key(key(KeyCode::Enter));
+    let _ = app.take_requests();
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("未知命令")
+            && shown.contains("问题：")
+            && shown.contains("Tab 选择答复")
+            && !shown.contains("OLD_HEAD"),
+        "follow view:\n{shown}"
+    );
+    // A live attach keeps delivering short events after that frame. They must
+    // not hand the input rows back and push the wrapped head past one PageUp.
+    for seq in 31..=38 {
+        app.event(&serde_json::json!({
+            "seq": seq,
+            "kind": "public.message",
+            "payload": {"text": "later"}
+        }));
+    }
+    let mut found_at = None;
+    for step in 1..=6 {
+        app.key(key(KeyCode::PageUp));
+        let older = screen(&app, 120, 24).join("\n");
+        if older.contains("OLD_HEAD") {
+            found_at = Some(step);
+            break;
+        }
+    }
+    assert_eq!(
+        found_at,
+        Some(1),
+        "OLD_HEAD first appeared after {found_at:?} PageUps"
+    );
+}
+
 /// RejectNote owns Enter, including a note that starts with `/`. Slash must not take that key.
 #[test]
 fn reject_note_owns_enter_even_when_the_note_starts_with_a_slash() {
