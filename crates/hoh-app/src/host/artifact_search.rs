@@ -764,9 +764,7 @@ fn clip_grapheme_context(
             return String::new();
         };
         let mut end = start + 1;
-        while end < clamped_hi
-            && (graphemes[end].1 - graphemes[start].0) <= MAX_CONTEXT_BYTES
-        {
+        while end < clamped_hi && (graphemes[end].1 - graphemes[start].0) <= MAX_CONTEXT_BYTES {
             end += 1;
         }
         return window[graphemes[start].0..graphemes[end - 1].1].to_owned();
