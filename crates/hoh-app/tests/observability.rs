@@ -1,4 +1,6 @@
 //! REQ-064 slice 4: production object/log lifecycle, isolated fixtures and explicit fault seams.
+// The approved TEST-064-03 component uses debug-only writer/clock/fault fixtures; release measurement is separate.
+#![cfg(debug_assertions)]
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
@@ -1257,6 +1259,99 @@ async fn test_064_03_handoff_publication_revives_collected_package() -> R {
         200,
         "successful role package delivery clears its old tombstone"
     );
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_03_low_space_in_place_publication_is_not_collected() -> R {
+    use hoh_core::reconcile::EffectState;
+    let dir = tempfile::tempdir()?;
+    let host = host(dir.path()).await?;
+    let bytes = b"previously collected raw log";
+    let old = register(&host, dir.path(), bytes).await?;
+    aged(dir.path(), &old)?;
+    host.store().collect_objects(dir.path(), GRACE).await?;
+    assert_eq!(get(&host, &old, "").await?.0, 404);
+    host.store().debug_seed_object_roots().await?;
+    let logs = dir.path().join(".hoh/attempts/s4-fallback");
+    std::fs::create_dir_all(&logs)?;
+    std::fs::write(logs.join("stdout.log"), bytes)?;
+    std::fs::write(logs.join("stderr.log"), b"new binary\0log")?;
+    let (rows, failed) = hoh_app::host::product::debug_keep_logs_low_space(dir.path(), &logs);
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.kind == "raw_log_in_place"));
+    assert!(
+        rows.iter()
+            .all(|r| r.sha256.reservation().is_some() && !r.sha256.published_canonical())
+    );
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|r| (r.name.clone(), format!("{}:{}", r.sha256, r.path)))
+        .collect();
+    let detail = serde_json::json!({"success":true,"ended_at":"2026-11-27T00:00:00Z","artifacts": rows.iter().map(|r|r.json()).collect::<Vec<_>>()});
+    assert!(
+        host.store()
+            .runner_effect_with_artifacts(
+                "gc-attempt",
+                &hoh_core::reconcile::work_key("gc-attempt"),
+                EffectState::Started,
+                EffectState::Observed,
+                detail,
+                rows
+            )
+            .await?
+    );
+    let mut info = Vec::new();
+    for (name, id) in &ids {
+        info.push((
+            name.clone(),
+            host.store()
+                .reader()?
+                .artifact(id)?
+                .ok_or("in-place artifact")?,
+        ));
+    }
+    let stdout = ids
+        .iter()
+        .find(|(n, _)| n == "stdout.log")
+        .ok_or("stdout")?;
+    assert_eq!(
+        get(&host, &stdout.1, "").await?.0,
+        200,
+        "the real in-place raw log is outside GC's deletion scope"
+    );
+    for (name, a) in info {
+        assert_eq!(
+            a.text_kind.as_deref(),
+            Some(if name == "stdout.log" {
+                "text"
+            } else {
+                "binary"
+            }),
+            "classify at publication before any read"
+        );
+    }
+    let (_, _, body) = get(&host, &old, "").await?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body)?["details"]["reason"],
+        "collected",
+        "in-place publication cannot resurrect a missing canonical object"
+    );
+    assert!(!hoh_core::objects::object_path(dir.path(), &old[..64])?.exists());
+    let sha = hoh_core::objects::put_checked(dir.path(), bytes, 0, None)?;
+    host.store()
+        .debug_register_artifacts(vec![hoh_core::persistence::ArtifactRow {
+            path: hoh_core::objects::relative_path(&sha),
+            sha256: sha,
+            bytes: bytes.len() as u64,
+            mime: "text/plain".into(),
+            kind: "raw_log".into(),
+            name: "stdout.log".into(),
+        }])
+        .await?;
+    assert_eq!(get(&host, &old, "").await?.0, 200);
     assert!(host.shutdown().await);
     Ok(())
 }
