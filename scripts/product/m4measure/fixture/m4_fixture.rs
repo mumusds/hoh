@@ -8,18 +8,21 @@
 //! batch of events at most 500 rows and 1 MiB, the durability PRAGMAs as `Store::open` sets them. The calls and their
 //! places in the old tree are listed in scripts/product/m4measure/fixture/CALLS.md.
 //!
-//!     m4_fixture build --project DIR --hoh OLD_HOH --runs R --iterations K --events E --objects O --object-bytes B \
-//!         [--events-at tail|ends]
+//!     m4_fixture build --project DIR --hoh OLD_HOH --runs R --iterations K --events E --objects O --object-bytes B
 //!
 //! makes `DIR/.hoh/state.db` and its objects, closes the store and prints one JSON line: the counts, the store's
-//! watermark and the time of each part (CLOCK_MONOTONIC differences, seconds).
+//! watermark, the time of each part and of each run (CLOCK_MONOTONIC differences, seconds).
+//!
+//! The runs are made one after another, each ended (FAILED) before the next starts. The fixture's events are the
+//! codex adapter's `adapter.item` lines of each attempt, carried by the attempt's end (`Ending.observed.events`, the
+//! old runner's path for an adapter's recorded events), so they land inside the attempt's iteration.
 
 use hoh_core::decision::{Context, Proposal};
 use hoh_core::persistence::selftest::{PROBE_ARG, ProbeCommand};
 use hoh_core::persistence::{
-    ArtifactRow, AttemptFacts, CommandOutcome, Decided, DispatchNotice, Ending, Input, Intent,
-    KeptObject, NewEvent, Observed, Options, RunTarget, SessionGrant, SpecAction, SpecFiles,
-    SpecRequest, SpecReviewIntake, Store, SubmitCommand,
+    ArtifactRow, AttemptFacts, CommandOutcome, Decided, DispatchNotice, Ending, FileTeam, Input,
+    Intent, KeptObject, NewEvent, Observed, Options, RunTarget, SessionGrant, SpecAction,
+    SpecFiles, SpecRequest, SpecReviewIntake, Store, SubmitCommand, TeamChange,
 };
 use hoh_core::protocol::{ApproveSpec, DecisionPayload, RunState, SpecDecision};
 use hoh_core::reconcile::EffectState;
@@ -35,9 +38,11 @@ type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const BATCH_ROWS: usize = 500;
 const BATCH_BYTES: usize = 1 << 20;
 const FILLER_MAX: usize = 400;
-/// The event kind of the attempt lines the fixture adds through `Ending.observed.events` (the old tree has no
-/// per-line producer before M4-T09; see CALLS.md).
-const FILLER_KIND: &str = "attempt.fixture_line";
+/// The kind of the fixture's events: what the old codex adapter records for each `item.started`/`item.completed`
+/// line of `codex exec --json` (crates/hoh-agents/src/codex/exec.rs:230-243 at cc2c2df6), collected by the runner
+/// and written by the attempt's end (crates/hoh-app/src/host/product.rs:414-438, persistence/runner.rs:1729-1738).
+/// The old tree has no per-line event of the claude or pi adapters; see CALLS.md.
+const FILLER_KIND: &str = "adapter.item";
 
 #[derive(Debug, Clone)]
 struct Args {
@@ -48,20 +53,11 @@ struct Args {
     events: usize,
     objects: usize,
     object_bytes: usize,
-    /// Where the fixture's events go: `ends` (each attempt's end, `Ending.observed.events`) or `tail` (after every
-    /// run's iterations, `Store::commit` batches of the attempts' events).
-    events_at: EventsAt,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EventsAt {
-    Ends,
-    Tail,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let usage = "usage: m4_fixture build --project DIR --hoh OLD_HOH --runs R --iterations K --events E \
-                 --objects O --object-bytes B [--events-at tail|ends]";
+                 --objects O --object-bytes B";
     let Some((first, rest)) = args.split_first() else {
         return Err(usage.into());
     };
@@ -97,13 +93,8 @@ fn parse(args: &[String]) -> Result<Args, String> {
         events: count("--events")?,
         objects: count("--objects")?,
         object_bytes: count("--object-bytes")?,
-        events_at: match seen.get("--events-at").copied().unwrap_or("tail") {
-            "ends" => EventsAt::Ends,
-            "tail" => EventsAt::Tail,
-            other => return Err(format!("--events-at {other}: ends or tail")),
-        },
     };
-    if seen.len() != 7 + usize::from(seen.contains_key("--events-at")) {
+    if seen.len() != 7 {
         return Err(usage.into());
     }
     Ok(parsed)
@@ -122,24 +113,18 @@ struct Quota {
     filler_made: usize,
     max_filler: usize,
     max_filler_bytes: usize,
-    events_at: EventsAt,
-    /// Each ended attempt's run and id, in order (where `tail` puts the events).
-    ended: Vec<(String, String)>,
 }
 
 impl Quota {
-    /// The fixture events of the next attempt's end: an even share of what the watermark still lacks.
+    /// The fixture events of the next attempt's end: an even share of what the watermark still lacks, each the codex
+    /// exec adapter's `adapter.item` of one item line (key `exec-item-N`, payload as exec.rs:234-238 builds it for an
+    /// `agent_message` item of thread `thread`).
     fn filler(
         &mut self,
-        run: &str,
         attempt: &str,
+        thread: &str,
         watermark: i64,
     ) -> R<Vec<(String, String, Value)>> {
-        self.ended.push((run.to_owned(), attempt.to_owned()));
-        if self.events_at == EventsAt::Tail {
-            self.attempts_left = self.attempts_left.saturating_sub(1);
-            return Ok(Vec::new());
-        }
         let have = usize::try_from(watermark.max(0))?;
         let lacking = self.events.saturating_sub(have);
         let n = lacking.div_ceil(self.attempts_left.max(1));
@@ -152,11 +137,12 @@ impl Quota {
             )
             .into());
         }
-        let events: Vec<(String, String, Value)> = (0..n)
+        let events: Vec<(String, String, Value)> = (1..=n)
             .map(|i| {
-                let n = self.filler_made + i;
-                (format!("fixture/line/{i}"), FILLER_KIND.to_owned(),
-                 json!({"attempt_id": attempt, "n": n, "text": format!("M4 fixture line {n} of attempt {attempt}")}))
+                let method = if i % 2 == 1 { "item.started" } else { "item.completed" };
+                (format!("exec-item-{i}"), FILLER_KIND.to_owned(),
+                 json!({"attempt_id": attempt, "method": method, "threadId": thread, "turnId": null,
+                        "itemId": format!("item_{}", (i - 1) / 2), "itemType": "agent_message"}))
             })
             .collect();
         let bytes: usize = events
@@ -215,72 +201,6 @@ fn calls_json() -> Value {
     )
 }
 
-/// The fixture's events after every run's iterations: what the watermark still lacks, spread evenly over the ended
-/// attempts in their order, each event as the old `attempt_event` writes one (crates/hoh-core/src/persistence/
-/// attempts.rs:331-352 at cc2c2df6: Progress, the attempt's run, id `child_id(attempt, name)`), in `Store::commit`
-/// batches of at most BATCH_ROWS rows and BATCH_BYTES bytes, each its own transaction, ACK and fsync.
-async fn tail(store: &Store, project_id: &str, quota: &mut Quota) -> R {
-    let have = usize::try_from((*store.watermark().borrow()).max(0))?;
-    let lacking = quota.events.saturating_sub(have);
-    let ended = std::mem::take(&mut quota.ended);
-    let attempts = ended.len().max(1);
-    let mut batch: Vec<NewEvent> = Vec::new();
-    let mut bytes = 0usize;
-    let mut made = 0usize;
-    for (i, (run, attempt)) in ended.iter().enumerate() {
-        let share = lacking * (i + 1) / attempts - lacking * i / attempts;
-        for line in 0..share {
-            let n = made;
-            made += 1;
-            let event = NewEvent {
-                intent: Intent::Progress,
-                project_id: project_id.to_owned(),
-                event_id: hoh_core::ids::child_id(attempt, &format!("fixture/line/{line}")),
-                run_id: Some(run.clone()),
-                kind: FILLER_KIND.to_owned(),
-                payload: json!({"attempt_id": attempt, "n": n, "text": format!("M4 fixture line {n} of attempt {attempt}")}),
-            };
-            let size =
-                event.event_id.len() + event.kind.len() + event.payload.to_string().len() + 64;
-            if batch.len() == BATCH_ROWS || bytes + size > BATCH_BYTES {
-                flush(store, &mut batch, &mut bytes, quota).await?;
-            }
-            bytes += size;
-            batch.push(event);
-        }
-    }
-    flush(store, &mut batch, &mut bytes, quota).await?;
-    quota.filler_made += made;
-    Ok(())
-}
-
-async fn flush(
-    store: &Store,
-    batch: &mut Vec<NewEvent>,
-    bytes: &mut usize,
-    quota: &mut Quota,
-) -> R {
-    if batch.is_empty() {
-        return Ok(());
-    }
-    quota.max_filler = quota.max_filler.max(batch.len());
-    quota.max_filler_bytes = quota.max_filler_bytes.max(*bytes);
-    let events = std::mem::take(batch);
-    *bytes = 0;
-    let committed = timed(
-        "commit",
-        store.commit(hoh_core::persistence::Commit {
-            events,
-            ..Default::default()
-        }),
-    )
-    .await?;
-    if committed.event_seqs.is_empty() {
-        return Err("a fixture batch wrote no event".into());
-    }
-    Ok(())
-}
-
 /// `n` bytes no other object of the fixture has: a SHA-256 chain from its label.
 fn object_bytes(label: &str, n: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(n + 32);
@@ -293,17 +213,104 @@ fn object_bytes(label: &str, n: usize) -> Vec<u8> {
     out
 }
 
+/// The label naming the large objects of run `r`'s iteration `k`.
+fn parts_label(r: usize, k: usize) -> String {
+    format!("m4-fixture/run/{r}/iteration/{k}")
+}
+
 /// The time of each part of the build, in seconds.
 #[derive(Debug, Default)]
 struct Timings {
     parts: std::collections::BTreeMap<&'static str, f64>,
 }
 
-/// Seconds spent keeping the fixture's objects and registering them.
+/// Seconds spent keeping the fixture's large objects (on the prefetch threads, and waited for on the build's own
+/// path) and registering them.
 #[derive(Debug, Default)]
 struct Times {
-    objects: f64,
+    objects_wait: f64,
+    objects_work: f64,
     register: f64,
+}
+
+/// The threads that keep one developer attempt's large objects.
+const PUT_THREADS: usize = 4;
+
+/// One developer attempt's large objects, kept on PUT_THREADS threads off the writer's path: the rows and the seconds
+/// the threads took (wall). Each object's bytes are named by its run, iteration and number, so they can be kept
+/// before the attempt is dispatched.
+fn keep_parts(
+    project: PathBuf,
+    label: String,
+    n: usize,
+    bytes: usize,
+) -> R<(Vec<ArtifactRow>, f64)> {
+    let t = Instant::now();
+    let names: Vec<String> = (0..n).map(|i| format!("part-{i}.log")).collect();
+    let chunks: Vec<&[String]> = names.chunks(n.div_ceil(PUT_THREADS).max(1)).collect();
+    let kept: Vec<R<Vec<ArtifactRow>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .iter()
+            .map(|chunk| {
+                let (project, label) = (&project, &label);
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|name| {
+                            keep(
+                                project,
+                                &object_bytes(&format!("{label}/{name}"), bytes),
+                                "raw_log",
+                                name,
+                            )
+                        })
+                        .collect::<R<Vec<_>>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err("an object thread panicked".into()))
+            })
+            .collect()
+    });
+    let mut rows = Vec::with_capacity(n);
+    for chunk in kept {
+        rows.extend(chunk?);
+    }
+    Ok((rows, t.elapsed().as_secs_f64()))
+}
+
+type Parts = tokio::task::JoinHandle<R<(Vec<ArtifactRow>, f64)>>;
+
+/// The large objects of the developer attempts in build order: the next attempt's are kept while the writer serves
+/// the current one.
+struct Prefetch {
+    project: PathBuf,
+    bytes: usize,
+    next: Option<Parts>,
+}
+
+impl Prefetch {
+    fn start(&mut self, label: String, n: usize) {
+        let (project, bytes) = (self.project.clone(), self.bytes);
+        self.next = Some(tokio::task::spawn_blocking(move || {
+            keep_parts(project, label, n, bytes)
+        }));
+    }
+
+    async fn take(&mut self, times: &mut Times) -> R<Vec<ArtifactRow>> {
+        let t = Instant::now();
+        let (rows, work) = match self.next.take() {
+            Some(handle) => handle.await??,
+            None => (Vec::new(), 0.0),
+        };
+        times.objects_wait += t.elapsed().as_secs_f64();
+        times.objects_work += work;
+        Ok(rows)
+    }
 }
 
 impl Timings {
@@ -372,12 +379,19 @@ async fn build(args: Args) -> R<Value> {
         filler_made: 0,
         max_filler: 0,
         max_filler_bytes: 0,
-        events_at: args.events_at,
-        ended: Vec::new(),
     };
     let mut times = Times::default();
-    let mut runs = Vec::new();
+    let mut prefetch = Prefetch {
+        project: project.clone(),
+        bytes: args.object_bytes,
+        next: None,
+    };
+    prefetch.start(parts_label(0, 0), quota.objects());
+    // Each run's seconds (start to end) and the store's watermark after it: how the cost of a run grows with what the
+    // earlier runs left in the store.
+    let mut per_run = Vec::with_capacity(args.runs);
     for r in 0..args.runs {
+        let run_started = Instant::now();
         let t = Instant::now();
         let mut run = world.start_run(&store, r).await?;
         world.review_spec(&store, &project, &mut run).await?;
@@ -385,8 +399,19 @@ async fn build(args: Args) -> R<Value> {
         timings.add("setup", t);
         for k in 0..args.iterations {
             let t = Instant::now();
+            let parts = prefetch.take(&mut times).await?;
+            let next = if k + 1 < args.iterations {
+                Some((r, k + 1))
+            } else {
+                (r + 1 < args.runs).then_some((r + 1, 0))
+            };
+            if let Some((r, k)) = next {
+                prefetch.start(parts_label(r, k), quota.objects());
+            }
             let done = world
-                .develop(&store, &project, &run, &task, k, &mut quota, &mut times)
+                .develop(
+                    &store, &project, &run, &task, k, parts, &mut quota, &mut times,
+                )
                 .await?;
             let hoh_core::persistence::WriterCompleted::Verifying { candidate_id, .. } = done
             else {
@@ -411,41 +436,22 @@ async fn build(args: Args) -> R<Value> {
             }
             timings.add("iterations", t);
         }
-        if args.events_at == EventsAt::Ends {
-            let t = Instant::now();
-            world.end(&store, &mut run).await?;
-            timings.add("ends", t);
-        } else {
-            let t = Instant::now();
-            world.pause(&store, &mut run).await?;
-            timings.add("ends", t);
-            runs.push(run);
-        }
-    }
-    if args.events_at == EventsAt::Tail {
         let t = Instant::now();
-        for run in &mut runs {
-            world.resume(&store, run).await?;
-        }
+        world.end(&store, &mut run).await?;
         timings.add("ends", t);
-        let t = Instant::now();
-        tail(&store, &world.project_id, &mut quota).await?;
-        timings.add("events", t);
-        let t = Instant::now();
-        for run in &mut runs {
-            world.end(&store, run).await?;
-        }
-        timings.add("ends", t);
+        per_run.push(json!([
+            run_started.elapsed().as_secs_f64(),
+            *store.watermark().borrow()
+        ]));
     }
     if quota.objects_left != 0 || *store.watermark().borrow() < i64::try_from(args.events)? {
         return Err(format!("fixture short: {quota:?}").into());
     }
-    // The objects' share of the iterations, apart (extrapolated by objects, not by iterations).
-    let objects_s = times.objects;
+    // The objects' wait on the build's own path, apart from the iterations (extrapolated by objects).
     if let Some(it) = timings.parts.get_mut("iterations") {
-        *it -= objects_s;
+        *it -= times.objects_wait;
     }
-    timings.parts.insert("objects", objects_s);
+    timings.parts.insert("objects", times.objects_wait);
     let watermark = *store.watermark().borrow();
     let pragmas = store.writer_pragmas().await?;
     let t = Instant::now();
@@ -465,6 +471,8 @@ async fn build(args: Args) -> R<Value> {
         "batches": {"max_fixture_events_per_end": quota.max_filler, "max_fixture_event_bytes_per_end":
             quota.max_filler_bytes, "rows_max": BATCH_ROWS, "bytes_max": BATCH_BYTES},
         "register_s": times.register,
+        "objects_work_s": times.objects_work,
+        "per_run": per_run,
         "calls": calls_json(),
         "timings_s": timings.parts,
         "total_s": started.elapsed().as_secs_f64(),
@@ -523,12 +531,24 @@ const SPEC: &str = "# 用户\nM4 fixture\n# 范围\nM4 fixture\n# 非目标\n无
     check: integration\n";
 
 /// The roles with a session of their own (the commander has none: `decide` compares epochs only).
-const STAFFED: [(&str, &str); 3] = [("developer", "claude"), ("qa", "pi"), ("reviewer", "codex")];
+/// Every role is staffed with codex, the one old adapter that records an event per stream line (`adapter.item`), so
+/// every attempt's end can carry its share of the fixture's events within the 500-row batch.
+const STAFFED: [(&str, &str); 3] = [
+    ("developer", "codex"),
+    ("qa", "codex"),
+    ("reviewer", "codex"),
+];
 const CAPABILITIES: [&str; 3] = ["structured_events", "command_execution", "resume"];
 
-/// The project, its host epoch and the specification.
+/// The project's configuration file (`.hoh/config.toml`, config/hoh.example.toml's keys): every working role staffed
+/// with codex (see STAFFED), the reviewer's session independent as always.
+const CONFIG_TOML: &str = "config_version = \"1.0\"\n[team.developer]\nagent = \"codex\"\n[team.qa]\nagent = \"codex\"\n\
+    [team.reviewer]\nagent = \"codex\"\nindependent_session = true\n";
+
+/// The project, its host epoch, its configuration and the specification.
 struct World {
     project_id: String,
+    config: hoh_core::config::Config,
     spec: hoh_core::specindex::Index,
     sources: Vec<hoh_core::specindex::Source>,
 }
@@ -544,6 +564,11 @@ struct Run {
 #[derive(Debug)]
 struct Running {
     notice: DispatchNotice,
+}
+
+/// The codex thread (its native session) of attempt `attempt`: a fixture value, one per attempt.
+fn thread(attempt: &str) -> String {
+    uuid(&format!("{attempt}/thread"))
 }
 
 /// 40 hex digits named by `label`: a commit or tree id of the fixture (no git repository is read by these calls).
@@ -583,6 +608,56 @@ fn keep(project: &Path, bytes: &[u8], kind: &str, name: &str) -> R<ArtifactRow> 
     })
 }
 
+/// The project's configuration file written and loaded by the old loader, and its team applied as the old host applies
+/// it when it starts (ConfigureTeam with the file's team, crates/hoh-app/src/host/http.rs:478-536 at cc2c2df6).
+async fn configure_team(
+    store: &Store,
+    project: &Path,
+    project_id: &str,
+) -> R<hoh_core::config::Config> {
+    std::fs::write(project.join(hoh_core::config::FILE), CONFIG_TOML)?;
+    let (config, text) =
+        hoh_core::config::load_file(project).map_err(|e| format!("config: {e:?}"))?;
+    let text = text.ok_or("config: the file was not read")?;
+    let source =
+        json!({"kind": "file", "path": hoh_core::config::FILE, "sha256": sha256(text.as_bytes())});
+    let base = store.reader()?.team_revision(project_id)?;
+    let command_id = format!("config-file/{}/{base}", sha256(text.as_bytes()));
+    let payload = json!({"source": source});
+    let submit = SubmitCommand {
+        command_id: command_id.clone(),
+        idempotency_key: command_id.clone(),
+        kind: "ConfigureTeam".to_owned(),
+        run_id: String::new(),
+        expected_revision: base,
+        payload: payload.clone(),
+        payload_sha256: sha256(payload.to_string().as_bytes()),
+        target: RunTarget::Team(TeamChange {
+            bindings: None,
+            scheduler: None,
+            root: None,
+            file: Some(FileTeam {
+                team: config.team.clone(),
+                scheduler: config.scheduler,
+                source: source.clone(),
+            }),
+        }),
+        event: NewEvent {
+            intent: Intent::Progress,
+            project_id: project_id.to_owned(),
+            event_id: command_id.clone(),
+            run_id: None,
+            kind: "team.configured".to_owned(),
+            payload: json!({"command_id": command_id, "revision": base + 1, "source": source}),
+        },
+        outbox: None,
+    };
+    match store.submit_command(submit).await? {
+        CommandOutcome::Accepted { .. } => Ok(config),
+        other => Err(format!("ConfigureTeam: {other:?}").into()),
+    }
+}
+
 fn ending(observed: Observed) -> Ending {
     Ending {
         success: true,
@@ -604,8 +679,10 @@ impl World {
             bytes: SPEC.as_bytes().to_vec(),
         }];
         let spec = hoh_core::specindex::generate_index(&sources)?;
+        let config = configure_team(store, project, &start.project_id).await?;
         Ok(World {
             project_id: start.project_id,
+            config,
             spec,
             sources,
         })
@@ -668,7 +745,7 @@ impl World {
     async fn start_run(&self, store: &Store, r: usize) -> R<Run> {
         let label = format!("run/{r}");
         let run_id = uuid(&label);
-        let config = hoh_core::config::Config::default();
+        let config = &self.config;
         let goal =
             json!({"goal": format!("M4 fixture run {r}"), "mode": "AUTO", "interactive": false});
         let start = RunTarget::Start {
@@ -908,6 +985,7 @@ impl World {
         run: &Run,
         task: &str,
         k: usize,
+        parts: Vec<ArtifactRow>,
         quota: &mut Quota,
         times: &mut Times,
     ) -> R<hoh_core::persistence::WriterCompleted> {
@@ -919,18 +997,8 @@ impl World {
             "raw_log",
             "stdout.jsonl",
         )?;
-        let t = Instant::now();
         let mut logs = vec![raw.clone()];
-        for n in 0..quota.objects() {
-            let name = format!("part-{n}.log");
-            logs.push(keep(
-                project,
-                &object_bytes(&format!("{id}/{name}"), quota.object_bytes),
-                "raw_log",
-                &name,
-            )?);
-        }
-        times.objects += t.elapsed().as_secs_f64();
+        logs.extend(parts);
         let t = Instant::now();
         self.observe(store, &id, logs).await?;
         times.register += t.elapsed().as_secs_f64();
@@ -993,7 +1061,8 @@ impl World {
             attempt_id: id.clone(),
             ending: ending(Observed {
                 artifacts: vec![raw],
-                events: quota.filler(&run.run_id, &id, *store.watermark().borrow())?,
+                events: quota.filler(&id, &thread(&id), *store.watermark().borrow())?,
+                native_session: Some(thread(&id)),
                 ..Observed::default()
             }),
             outcome: hoh_core::persistence::WriterOutcome::Freeze {
@@ -1102,7 +1171,8 @@ impl World {
             attempt_id: id.clone(),
             ending: ending(Observed {
                 artifacts: vec![raw],
-                events: quota.filler(&run.run_id, &id, *store.watermark().borrow())?,
+                events: quota.filler(&id, &thread(&id), *store.watermark().borrow())?,
+                native_session: Some(thread(&id)),
                 ..Observed::default()
             }),
             outcome: hoh_core::persistence::VerifierOutcome::Settle {
@@ -1240,72 +1310,6 @@ impl World {
         .await?
         {
             return Err(format!("{attempt}: work not COMMITTED").into());
-        }
-        Ok(())
-    }
-
-    /// The run paused after its iterations while the others are built (the user's PauseRun, then the runner's pause
-    /// step: nothing of it runs), so the runner's polls of the later runs do not read it (`tail` only).
-    async fn pause(&self, store: &Store, run: &mut Run) -> R {
-        run.revision = self.revision(store, &run.run_id)?;
-        let label = format!("{}/pause", run.run_id);
-        let mut command = self.command(
-            &label,
-            "PauseRun",
-            &run.run_id,
-            run.revision,
-            json!({"reason": "m4 fixture"}),
-            RunTarget::To(RunState::PauseRequested),
-            "run.pause_requested",
-        );
-        command.event.payload = json!({"command_id": command.command_id, "state": "PAUSE_REQUESTED",
-            "reason": "m4 fixture"});
-        command.outbox = Some(hoh_core::persistence::NewOutbox {
-            message_id: uuid(&format!("{label}/notice")),
-            event: 0,
-            run_id: Some(run.run_id.clone()),
-            recipient_role: "commander".to_owned(),
-            role_epoch: 1,
-            payload: json!({"notice": "runtime", "kind": "run.control", "control": "PAUSE_REQUESTED",
-                "run_id": run.run_id, "command_id": command.command_id, "event_id": command.event.event_id,
-                "reason": "m4 fixture"}),
-        });
-        run.revision = self.submit(store, command).await?;
-        match timed(
-            "pause_step",
-            store.pause_step(&run.run_id, std::time::SystemTime::now()),
-        )
-        .await?
-        {
-            hoh_core::persistence::PauseStep::Paused => {
-                run.revision = self.revision(store, &run.run_id)?;
-                Ok(())
-            }
-            other => Err(format!("{}: pause step {other:?}", run.run_id).into()),
-        }
-    }
-
-    /// The user's ResumeRun of a paused run (back to RUNNING, its reconcile recorded in the command).
-    async fn resume(&self, store: &Store, run: &mut Run) -> R {
-        let label = format!("{}/resume", run.run_id);
-        let mut command = self.command(
-            &label,
-            "ResumeRun",
-            &run.run_id,
-            run.revision,
-            json!({"reason": "m4 fixture"}),
-            RunTarget::Resume,
-            "run.resumed",
-        );
-        command.event.payload = json!({"command_id": command.command_id, "reason": "m4 fixture"});
-        run.revision = timed("resume", self.submit(store, command)).await?;
-        if self.state(store, &run.run_id)? != "RUNNING" {
-            return Err(format!(
-                "{}: {} after its resume",
-                run.run_id,
-                self.state(store, &run.run_id)?
-            )
-            .into());
         }
         Ok(())
     }
