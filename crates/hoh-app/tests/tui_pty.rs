@@ -2440,6 +2440,152 @@ fn test_008_03_plan_question_is_shown_and_explicit_answer_restores_specifying() 
     outcome
 }
 
+/// AC-011-01. The Workspace starts with no role selected. Team then Focus lists every role of the same agent
+/// (cto and developer are both claude) with the session getRun reports, and waits for an explicit choice.
+/// Width below 100 is one pane, 100–159 is main plus one detail, and 160 or more is three columns only after
+/// the user picks 分屏. Draft text and the block anchor survive. Navigation posts nothing.
+#[test]
+fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R {
+    use serde_json::json;
+    use unicode_width::UnicodeWidthStr as _;
+    let world = world::World::named("focus-layout")?;
+    world.configure(&[], "")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_plain_host(None))?;
+    let outcome = (|| -> R {
+        let body = json!({"schema_version":"1.0","command_id":"start-focus","idempotency_key":"start-focus",
+            "expected_revision":0,"kind":"StartRun","run_id":null,
+            "payload":{"goal":"focus","mode":"BUILD","interactive":true}});
+        let (status, accepted) =
+            runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+        assert_eq!(status, 202, "{accepted}");
+        let run = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
+        world.staff(&run)?;
+        let (status, snapshot) = runtime.block_on(world::exchange(
+            &host,
+            "GET",
+            &format!("/v1/runs/{run}"),
+            None,
+        ))?;
+        assert_eq!(status, 200, "{snapshot}");
+        let member = |role: &str| -> R<serde_json::Value> {
+            snapshot["projection"]["team"]
+                .as_array()
+                .and_then(|team| team.iter().find(|m| m["role"] == role).cloned())
+                .ok_or_else(|| format!("no {role}").into())
+        };
+        let cto = member("cto")?;
+        let developer = member("developer")?;
+        let cto_session = cto["session_id"].as_str().ok_or("cto session")?.to_owned();
+        let developer_session = developer["session_id"]
+            .as_str()
+            .ok_or("developer session")?
+            .to_owned();
+        assert_ne!(cto_session, developer_session);
+        assert_eq!(cto["agent"], "claude");
+        assert_eq!(developer["agent"], "claude");
+        let watermark = snapshot["watermark"].as_i64().ok_or("watermark")?;
+        let project = world
+            .project()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("project name")?
+            .to_owned();
+        let rows = 32u16;
+        let mut pty = Pty::new(rows, 120)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        pty::screen_until(&pty, rows, 120, WAIT, |s| {
+            s.lines().next().is_some_and(|top| top.contains(&run))
+        })?;
+        let counts = || -> R<(String, String, String)> {
+            Ok((
+                world.query("SELECT count(*) FROM commands")?,
+                world.query("SELECT count(*) FROM tasks")?,
+                world.query("SELECT count(*) FROM attempts")?,
+            ))
+        };
+        let before = counts()?;
+        pty.send("尚未发送".as_bytes())?;
+        pty::screen_until(&pty, rows, 120, WAIT, |s| s.contains("尚未发送"))?;
+        for _ in 0..12 {
+            pty.send(&[0x0e])?;
+        }
+        let anchor = format!("event:{project}:{watermark}:0/12");
+        pty::screen_until(&pty, rows, 120, WAIT, |s| s.contains(&anchor))?;
+        // 工作区, 团队, 聚焦, 分屏, 状态 — Down once is 团队.
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B")?;
+        pty.send(b"\r")?;
+        pty::screen_until(&pty, rows, 120, WAIT, |s| s.contains("commander"))?;
+        // commander is first; Down reaches cto, whose agent also holds developer.
+        pty.send(b"\x1b[B")?;
+        pty.send(b"\r")?;
+        let open = pty::screen_until(&pty, rows, 120, WAIT, |s| {
+            s.contains("聚焦内容为空") && s.contains(&cto_session) && s.contains(&developer_session)
+        })?;
+        assert!(open.contains("选择聚焦"), "{open}");
+        assert!(!open.contains("聚焦 developer"), "{open}");
+        pty.send(b"\x1b[B")?;
+        pty.send(b"\r")?;
+        let chosen = pty::screen_until(&pty, rows, 120, WAIT, |s| s.contains("聚焦 developer"))?;
+        assert!(chosen.contains(&developer_session), "{chosen}");
+        assert!(
+            !chosen.contains(&cto_session),
+            "cto stays unselected: {chosen}"
+        );
+        let fits =
+            |screen: &str, cols: u16| screen.lines().all(|line| line.width() <= usize::from(cols));
+        for (cols, label) in [
+            (80u16, "布局 单区"),
+            (99, "布局 单区"),
+            (100, "布局 主区+详情"),
+            (120, "布局 主区+详情"),
+            (159, "布局 主区+详情"),
+            (160, "布局 主区 │"),
+            (180, "布局 主区 │"),
+        ] {
+            pty.resize(rows, cols)?;
+            let screen = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+                s.lines().next().is_some_and(|top| top.contains(label))
+            })?;
+            assert!(
+                !screen.contains("布局 三列"),
+                "split was not chosen at {cols}: {screen}"
+            );
+            if !label.contains("主区+详情") {
+                assert!(
+                    !screen.contains("布局 主区+详情"),
+                    "two panes are only for 100–159: {screen}"
+                );
+            }
+            assert!(fits(&screen, cols), "{cols} {screen}");
+        }
+        // 分屏 is the fourth palette row.
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B\x1b[B\x1b[B")?;
+        pty.send(b"\r")?;
+        let split = pty::screen_until(&pty, rows, 180, WAIT, |s| s.contains("布局 三列"))?;
+        assert!(fits(&split, 180), "{split}");
+        pty.send(&[0x10])?;
+        pty.send(b"\r")?;
+        let back = pty::screen_until(&pty, rows, 180, WAIT, |s| {
+            s.contains("布局 主区 │") && !s.contains("布局 三列")
+        })?;
+        assert!(back.contains("尚未发送"), "{back}");
+        assert!(back.contains(&anchor), "{back}");
+        assert_eq!(counts()?, before, "navigation must not post");
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
 /// The project's files outside `.git/`, `docs/` and `.hoh/` (its product sources) and their sha256.
 fn product_digests(root: &Path) -> R<std::collections::BTreeMap<String, String>> {
     let mut digests = std::collections::BTreeMap::new();
@@ -2733,4 +2879,893 @@ fn test_008_01_running_plan_pause_resume_approval_review() -> R {
     drop(drop_release);
     runtime.block_on(host.shutdown());
     result
+}
+
+/// The line AC-010-04's fold draws for `input_id`, built from the run's committed input events.
+fn input_fact_line(world: &world::World, input_id: &str) -> R<(String, String)> {
+    let rows = world.rows(&format!(
+        "SELECT kind, payload_json FROM events \
+         WHERE json_extract(payload_json, '$.input_id') = '{input_id}' ORDER BY seq"
+    ))?;
+    let mut path = Vec::new();
+    let mut role = None;
+    let mut epoch = None;
+    let mut boundary = None;
+    let mut reason = None;
+    for row in rows {
+        let payload: serde_json::Value =
+            serde_json::from_str(row["payload_json"].as_str().unwrap_or("{}"))?;
+        let kind = row["kind"].as_str().unwrap_or("");
+        if let Some(state) = payload["to"].as_str().map(str::to_owned).or_else(|| {
+            Some(
+                match kind {
+                    "input.queued" => "QUEUED",
+                    "input.delivered" => "DELIVERED",
+                    "input.applied" => "APPLIED",
+                    "input.rejected" => "REJECTED",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        }) {
+            path.push(state);
+        }
+        if let Some(found) = payload["target_role"]
+            .as_str()
+            .or_else(|| payload["role"].as_str())
+        {
+            role = Some(found.to_owned());
+        }
+        if let Some(found) = payload["role_epoch"].as_i64() {
+            epoch = Some(found);
+        }
+        if let Some(found) = payload["boundary"].as_str() {
+            boundary = Some(found.to_owned());
+        }
+        if let Some(found) = payload["reason"].as_str() {
+            reason = Some(found.to_owned());
+        }
+    }
+    let path = if path.is_empty() {
+        "无".to_owned()
+    } else {
+        path.join("→")
+    };
+    let epoch = epoch
+        .map(|epoch| epoch.to_string())
+        .unwrap_or_else(|| "无".to_owned());
+    let mut line = format!(
+        "输入 {input_id} {path} role={} epoch={epoch} boundary={}",
+        role.as_deref().unwrap_or("无"),
+        boundary.as_deref().unwrap_or("无"),
+    );
+    if let Some(reason) = &reason {
+        line.push_str(" reason=");
+        line.push_str(reason);
+    }
+    Ok((path, line))
+}
+
+/// AC-010-02. A writer attempt is running. `/plan` shows BUILD and a pending PLAN, and only PLAN after the safe
+/// point. Two inputs show the states the product committed, with the role, epoch, boundary and rejection reason
+/// from those events. One SetMode with a stale expected_revision is refused once and does not change the mode.
+#[test]
+fn test_010_02_pending_plan_and_input_states_survive_one_conflict() -> R {
+    use serde_json::json;
+    use std::time::Instant;
+    let world = world::World::named("pending-mode")?;
+    world.commit_project(&world::fixture_spec())?;
+    let team = world::Team::holding(
+        |turn| {
+            if turn.state != "CREATED" {
+                return Vec::new();
+            }
+            let mut decided = vec![json!({
+                "kind": "record_assumption",
+                "statement": "fixture 默认：沿用项目已批准的规格，不另作假设",
+                "basis": "assumptions.world",
+            })];
+            decided.extend(world::steps("CREATED", "SPECIFYING"));
+            decided.push(json!({
+                "kind": "create_tasks",
+                "plan": {"tasks": [{
+                    "task_id": format!("{}-dev", turn.run_id),
+                    "title": "write",
+                    "role": "developer",
+                    "writer": true,
+                    "depends_on": [],
+                    "requirement_ids": ["REQ-901"],
+                }]},
+            }));
+            decided.push(world::transition("READY"));
+            decided.push(world::transition("RUNNING"));
+            decided
+        },
+        |turn| match turn.summary["user_input"]["text"].as_str() {
+            Some("empty-answer") => None,
+            Some(text) => Some(format!("收到 {text}")),
+            None => None,
+        },
+        Duration::from_secs(90),
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.team_host(team.clone(), None))?;
+    let outcome = (|| -> R {
+        world.seed_spec()?;
+        let body = json!({"schema_version":"1.0","command_id":"start-pending","idempotency_key":"start-pending",
+            "expected_revision":0,"kind":"StartRun","run_id":null,
+            "payload":{"goal":"pending mode","mode":"BUILD","interactive":true}});
+        let (status, accepted) =
+            runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+        assert_eq!(status, 202, "{accepted}");
+        let run = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
+        world.staff(&run)?;
+        let writer = format!(
+            "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+             WHERE t.run_id = '{run}' AND t.role = 'developer' AND a.state = 'RUNNING'"
+        );
+        if let Err(error) = world.wait(&writer, "1", Duration::from_secs(60)) {
+            let state = world.query(&format!(
+                "SELECT state || ' mode=' || mode FROM runs WHERE run_id = '{run}'"
+            ))?;
+            let decisions = world.rows(&format!(
+                "SELECT json_extract(payload_json, '$.kind') AS kind, state, \
+                 coalesce(reason_code, '') AS reason FROM decisions WHERE run_id = '{run}'"
+            ))?;
+            return Err(format!(
+                "{error}; run {state}; turns {}; decisions {decisions:?}",
+                team.turns().len()
+            )
+            .into());
+        }
+        let revision_file = world.root().join("setmode-revision");
+        let trace = world.root().join("tui-commands");
+        std::fs::write(&revision_file, b"")?;
+        let (rows, cols) = (36, 180);
+        let mut pty = Pty::new(rows, cols)?;
+        let mut child = world.spawn_pty_with(
+            &pty,
+            std::ffi::OsStr::new(world::HOH),
+            &["attach", &run],
+            true,
+            &[
+                ("HOH_DEBUG_TUI_SETMODE_REVISION", revision_file.as_os_str()),
+                ("HOH_DEBUG_TUI_COMMANDS", trace.as_os_str()),
+            ],
+        )?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            screen.lines().next().is_some_and(|top| {
+                top.contains(&run[..8]) && top.contains("模式 BUILD") && !top.contains("待 PLAN")
+            })
+        })?;
+        let setmodes = || -> R<usize> {
+            Ok(std::fs::read_to_string(&trace)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| *line == "SetMode")
+                .count())
+        };
+        pty.send(b"/plan\r")?;
+        let pending = pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
+            screen
+                .lines()
+                .next()
+                .is_some_and(|top| top.contains("模式 BUILD · 待 PLAN"))
+        })?;
+        assert!(
+            !pending.lines().next().unwrap_or("").contains("模式 PLAN"),
+            "{pending}"
+        );
+        assert_eq!(
+            world.query(&format!("SELECT mode FROM runs WHERE run_id = '{run}'"))?,
+            "BUILD",
+            "pending PLAN must not replace BUILD while the writer runs"
+        );
+        assert_eq!(
+            world.query(&writer)?,
+            "1",
+            "the writer ended before /plan showed"
+        );
+        assert_eq!(setmodes()?, 1, "/plan submits one SetMode");
+        pty.send(b"apply-me\r")?;
+        world.wait(
+            &format!(
+                "SELECT count(*) FROM input_queue WHERE run_id = '{run}' AND state = 'APPLIED'"
+            ),
+            "1",
+            Duration::from_secs(30),
+        )?;
+        pty.send(b"empty-answer\r")?;
+        world.wait(
+            &format!(
+                "SELECT count(*) FROM input_queue WHERE run_id = '{run}' AND state = 'REJECTED'"
+            ),
+            "1",
+            Duration::from_secs(30),
+        )?;
+        let ids = world.rows(&format!(
+            "SELECT input_id, state FROM input_queue WHERE run_id = '{run}' ORDER BY rowid"
+        ))?;
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        let mut applied = None;
+        let mut rejected = None;
+        for row in &ids {
+            let id = row["input_id"].as_str().ok_or("input_id")?;
+            let (path, line) = input_fact_line(&world, id)?;
+            if row["state"] == "APPLIED" {
+                assert_eq!(path, "QUEUED→DELIVERED→APPLIED", "{line}");
+                // Commander consume does not put a boundary string on the events. ADR-041 decision 4
+                // shows that missing field as 无 and does not invent one.
+                assert!(
+                    !line.contains("role=无") && !line.contains("epoch=无"),
+                    "{line}"
+                );
+                applied = Some(line);
+            } else {
+                assert!(
+                    path == "QUEUED→REJECTED" || path == "QUEUED→DELIVERED→REJECTED",
+                    "{path}"
+                );
+                assert!(
+                    line.contains(" reason=") && !line.contains("role=无"),
+                    "{line}"
+                );
+                rejected = Some(line);
+            }
+        }
+        let applied = applied.ok_or("no applied input")?;
+        let rejected = rejected.ok_or("no rejected input")?;
+        let shown = pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
+            screen.contains(&applied) && screen.contains(&rejected)
+        })?;
+        assert!(
+            shown.contains(&applied) && shown.contains(&rejected),
+            "{shown}"
+        );
+        let mode_before = world.query(&format!("SELECT mode FROM runs WHERE run_id = '{run}'"))?;
+        let before_conflict = setmodes()?;
+        std::fs::write(&revision_file, b"0")?;
+        pty.send(b"/auto\r")?;
+        let end = Instant::now() + Duration::from_secs(5);
+        while setmodes()? == before_conflict {
+            if Instant::now() > end {
+                return Err(format!(
+                    "SetMode was not traced within 5 s (trace {:?})",
+                    std::fs::read_to_string(&trace).ok()
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(
+            setmodes()?,
+            before_conflict + 1,
+            "a stale SetMode must not be submitted again"
+        );
+        assert_eq!(
+            world.query(&format!("SELECT mode FROM runs WHERE run_id = '{run}'"))?,
+            mode_before,
+            "a 409 must not change the mode"
+        );
+        assert_eq!(
+            world.query("SELECT count(*) FROM commands WHERE kind = 'SetMode'")?,
+            "1",
+            "the refused SetMode is not a second accepted command"
+        );
+        std::fs::write(&revision_file, b"")?;
+        world.wait(
+            &format!("SELECT mode FROM runs WHERE run_id = '{run}'"),
+            "PLAN",
+            Duration::from_secs(120),
+        )?;
+        let settled = pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
+            screen.lines().next().is_some_and(|top| {
+                top.contains("模式 PLAN") && !top.contains("待 PLAN") && !top.contains("待 BUILD")
+            })
+        })?;
+        assert!(settled.contains(&applied), "{settled}");
+        assert!(settled.contains(&rejected), "{settled}");
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    drop(team);
+    outcome
+}
+
+/// AC-011-04. A normal 80×24 shell has a draft and an anchor. 40×8 and 1×1 keep that draft, accept one more
+/// grapheme each without submitting, and a removed role stays marked. Requirements and issue counts stay `unknown`.
+#[test]
+fn test_011_04_small_terminal_keeps_draft_and_shows_status_fields() -> R {
+    use serde_json::json;
+    use std::time::Instant;
+    let world = world::World::named("small-sh")?;
+    world.configure(
+        &[
+            ("commander", "codex"),
+            ("cto", "claude"),
+            ("developer", "claude"),
+            ("qa", "claude"),
+            ("researcher", "claude"),
+            ("reviewer", "codex"),
+        ],
+        "",
+    )?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_plain_host(None))?;
+    let outcome = (|| -> R {
+        let body = json!({"schema_version":"1.0","command_id":"start-small","idempotency_key":"start-small",
+            "expected_revision":0,"kind":"StartRun","run_id":null,
+            "payload":{"goal":"small terminal","mode":"BUILD","interactive":true}});
+        let (status, accepted) =
+            runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+        assert_eq!(status, 202, "{accepted}");
+        let run = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
+        let team_rev = || -> R<i64> {
+            Ok(world
+                .query("SELECT coalesce(max(revision),0) FROM team_revisions")?
+                .parse()?)
+        };
+        let configure = |key: &str, rev: i64, bindings: serde_json::Value| {
+            json!({"schema_version":"1.0","command_id":key,"idempotency_key":key,
+                "expected_revision":rev,"kind":"ConfigureTeam","run_id":null,
+                "payload":{"bindings":bindings,"apply_at":"checkpoint"}})
+        };
+        let (status, reply) = runtime.block_on(world::exchange(
+            &host,
+            "POST",
+            "/v1/commands",
+            Some(&configure(
+                "add-auditor",
+                team_rev()?,
+                json!({"auditor": {"agent": "pi", "prompt": "builtin:qa"}}),
+            )),
+        ))?;
+        assert_eq!(status, 202, "{reply}");
+        runtime.block_on(
+            host.store()
+                .team_checkpoint(&run, std::collections::BTreeSet::<String>::new()),
+        )?;
+        let (status, reply) = runtime.block_on(world::exchange(
+            &host,
+            "POST",
+            "/v1/commands",
+            Some(&configure(
+                "remove-auditor",
+                team_rev()?,
+                json!({"auditor": null}),
+            )),
+        ))?;
+        assert_eq!(status, 202, "{reply}");
+        runtime.block_on(
+            host.store()
+                .team_checkpoint(&run, std::collections::BTreeSet::<String>::new()),
+        )?;
+        let end = Instant::now() + Duration::from_secs(10);
+        let state = loop {
+            let (status, snapshot) = runtime.block_on(world::exchange(
+                &host,
+                "GET",
+                &format!("/v1/runs/{run}"),
+                None,
+            ))?;
+            assert_eq!(status, 200, "{snapshot}");
+            let removed = snapshot["projection"]["team"]
+                .as_array()
+                .and_then(|team| team.iter().find(|member| member["role"] == "auditor"))
+                .is_some_and(|member| member["removed"] == true);
+            if removed {
+                break snapshot["state"].as_str().unwrap_or("unknown").to_owned();
+            }
+            if Instant::now() > end {
+                return Err(format!("auditor was not removed: {snapshot}").into());
+            }
+            runtime.block_on(
+                host.store()
+                    .team_checkpoint(&run, std::collections::BTreeSet::<String>::new()),
+            )?;
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let revision = world.query(&format!("SELECT revision FROM runs WHERE run_id = '{run}'"))?;
+        let commands = world.query("SELECT count(*) FROM commands")?;
+        let (rows, cols) = (24u16, 80u16);
+        let mut pty = Pty::new(rows, cols)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            screen
+                .lines()
+                .next()
+                .is_some_and(|top| top.contains("small-sh"))
+        })?;
+        // Role list, then back to the Workspace before the draft.
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B")?;
+        pty.send(b"\r")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            screen.contains("commander")
+        })?;
+        // A lone Esc. The next bytes must not follow in the same read, or the decoder takes Esc+byte as Alt.
+        pty.send(b"\x1b")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| !screen.contains("团队 ·"))?;
+        pty.send("稿".as_bytes())?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| screen.contains("稿"))?;
+        pty.send(&[0x0e])?;
+        let anchored = pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            screen.contains("event:small-sh:")
+        })?;
+        let anchor = anchored
+            .split_whitespace()
+            .find(|word| word.starts_with("event:small-sh:"))
+            .ok_or("anchor")?
+            .to_owned();
+        pty.resize(8, 40)?;
+        let compact = pty::screen_until(&pty, 8, 40, WAIT, |screen| {
+            screen.contains("窗口过小") && screen.contains("输入 / Ctrl+C退出")
+        })?;
+        assert!(!compact.contains("host 已连接"), "{compact}");
+        pty.send(b"a")?;
+        pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains('a'))?;
+        pty.send(&[0x10])?;
+        for _ in 0..4 {
+            pty.send(b"\x1b[B")?;
+        }
+        pty.send(b"\r")?;
+        let status = pty::screen_until(&pty, 8, 40, Duration::from_secs(20), |screen| {
+            screen.contains("requirements unknown") && screen.contains(&format!("phase {state}"))
+        })?;
+        for field in [
+            "mode BUILD",
+            &format!("phase {state}"),
+            "task unknown",
+            "requirements unknown",
+            "blocked unknown",
+            "open unknown",
+            "reopened unknown",
+        ] {
+            assert!(status.contains(field), "{field} in {status}");
+        }
+        assert!(
+            !status.contains("acceptance"),
+            "n/m is not acceptance.accepted/total: {status}"
+        );
+        pty.send(b"\x1b")?;
+        pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("窗口过小"))?;
+        pty.resize(1, 1)?;
+        let bang = pty::screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
+        assert!(bang.is_ascii(), "{bang}");
+        pty.send(b"a")?;
+        pty::screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
+        pty.send(&[0x10])?;
+        let mut diagnosis = String::new();
+        let first = pty::screen_until(&pty, 1, 1, WAIT, |screen| screen != "!")?;
+        diagnosis.push(first.chars().next().unwrap_or(' '));
+        while !diagnosis.contains("reopened=unknown") {
+            if diagnosis.len() > 400 {
+                return Err(format!("diagnosis did not finish: {diagnosis}").into());
+            }
+            pty.send(b"\x1b[B")?;
+            let previous = diagnosis.chars().last().unwrap_or(' ');
+            let deadline = Instant::now() + Duration::from_millis(600);
+            let shown = loop {
+                let shown = pty::snapshot(&pty.output(), 1, 1)?
+                    .chars()
+                    .next()
+                    .unwrap_or(' ');
+                if shown != previous || Instant::now() >= deadline {
+                    break shown;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            diagnosis.push(shown);
+        }
+        assert!(
+            diagnosis.starts_with("small terminal/input/Ctrl+C exit"),
+            "{diagnosis}"
+        );
+        assert!(diagnosis.is_ascii(), "{diagnosis}");
+        for field in [
+            "mode=BUILD",
+            &format!("phase={state}"),
+            "task=unknown",
+            "requirements=unknown",
+            "blocked=unknown",
+            "open=unknown",
+            "reopened=unknown",
+        ] {
+            assert!(diagnosis.contains(field), "{field} in {diagnosis}");
+        }
+        pty.send(b"\x1b")?;
+        pty::screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
+        pty.resize(32, 120)?;
+        let restored = pty::screen_until(&pty, 32, 120, Duration::from_secs(20), |screen| {
+            screen.contains("稿aa") && screen.contains(&anchor)
+        })?;
+        assert!(!restored.contains("窗口过小"), "{restored}");
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B")?;
+        pty.send(b"\r")?;
+        for _ in 0..6 {
+            pty.send(b"\x1b[B")?;
+        }
+        let marked = pty::screen_until(&pty, 32, 120, WAIT, |screen| {
+            screen.contains("> auditor") && screen.contains("已移除")
+        })?;
+        assert!(marked.contains("已移除"), "{marked}");
+        pty.send(b"\r")?;
+        let focused = pty::screen_until(&pty, 32, 120, WAIT, |screen| {
+            screen.contains("聚焦 auditor") && screen.contains("已移除")
+        })?;
+        assert!(focused.contains(&anchor), "{focused}");
+        assert!(focused.contains("稿aa"), "{focused}");
+        pty.send(&[0x03])?;
+        pty::screen_until(&pty, 32, 120, WAIT, |screen| !screen.contains("稿aa"))?;
+        pty.send(&[0x03])?;
+        pty::screen_until(&pty, 32, 120, WAIT, |screen| screen.contains("脱离"))?;
+        assert_eq!(
+            world.query(&format!("SELECT revision FROM runs WHERE run_id = '{run}'"))?,
+            revision,
+            "resize and the status page must not change the run revision"
+        );
+        assert_eq!(
+            world.query("SELECT count(*) FROM commands")?,
+            commands,
+            "the shell posts nothing for resize, status or the removed role"
+        );
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
+/// The seq the status bar is counting (`事件 N · #seq`). None until that bar is drawn.
+fn status_seq(screen: &str) -> Option<i64> {
+    screen.lines().find_map(|line| {
+        let rest = line.split_once("事件 ")?.1;
+        let num = rest.split_once(" · #")?.1;
+        num.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .ok()
+    })
+}
+
+/// M4A-001. A 24×120 Workspace body is 21 rows. Thirty accepted inputs are more than that.
+/// After they are on the client, the newest message and an unknown-command error stay visible.
+#[test]
+fn test_010_02_pty_command_error_stays_visible_past_a_screen_of_inputs() -> R {
+    use serde_json::json;
+    let world = world::World::named("m4a001")?;
+    world.configure(&[], "")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_plain_host(None))?;
+    let outcome = (|| -> R {
+        let body = json!({"schema_version":"1.0","command_id":"start-overflow","idempotency_key":"start-overflow",
+            "expected_revision":0,"kind":"StartRun","run_id":null,
+            "payload":{"goal":"overflow","mode":"BUILD","interactive":true}});
+        let (status, accepted) =
+            runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+        assert_eq!(status, 202, "{accepted}");
+        let run = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
+        for i in 0..30 {
+            let (_, snapshot) = runtime.block_on(world::exchange(
+                &host,
+                "GET",
+                &format!("/v1/runs/{run}"),
+                None,
+            ))?;
+            let command = json!({"schema_version":"1.0","command_id":format!("input-{i}"),
+                "idempotency_key":format!("input-{i}"),"expected_revision":snapshot["revision"],
+                "kind":"SendInput","run_id":run,
+                "payload":{"text":format!("queued-{i}"),"target_role":null,"input_kind":"ASK"}});
+            let (status, reply) = runtime.block_on(world::exchange(
+                &host,
+                "POST",
+                "/v1/commands",
+                Some(&command),
+            ))?;
+            assert_eq!(status, 202, "{reply}");
+        }
+        let queued = world.query(&format!(
+            "SELECT count(*) FROM input_queue WHERE run_id = '{run}'"
+        ))?;
+        assert_eq!(queued, "30", "the body cannot show thirty input rows");
+        let watermark: i64 = world
+            .query(&format!(
+                "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}'"
+            ))?
+            .parse()?;
+        let (rows, cols) = (24u16, 120u16);
+        let mut pty = Pty::new(rows, cols)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
+            status_seq(screen).is_some_and(|seq| seq >= watermark)
+        })?;
+        pty.send(b"/missing-command\rDRAFT_BARRIER")?;
+        let shown = pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            screen.contains("DRAFT_BARRIER")
+        })?;
+        assert!(
+            shown.contains("你：/missing-command"),
+            "latest message is not on screen:\n{shown}"
+        );
+        assert!(
+            shown.contains("未知命令"),
+            "command error is not on screen:\n{shown}"
+        );
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
+/// M4A-002. Team draws under the slash menu. `/plan` then Enter submits one SetMode.
+#[test]
+fn test_007_01_pty_team_slash_enter_submits_setmode() -> R {
+    use serde_json::json;
+    let world = world::World::named("m4a002")?;
+    world.configure(&[], "")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_plain_host(None))?;
+    let outcome = (|| -> R {
+        let body = json!({"schema_version":"1.0","command_id":"start-slash","idempotency_key":"start-slash",
+            "expected_revision":0,"kind":"StartRun","run_id":null,
+            "payload":{"goal":"team slash","mode":"BUILD","interactive":true}});
+        let (status, accepted) =
+            runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+        assert_eq!(status, 202, "{accepted}");
+        let run = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
+        let (rows, cols) = (24u16, 120u16);
+        let mut pty = Pty::new(rows, cols)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            screen
+                .lines()
+                .next()
+                .is_some_and(|top| top.contains("模式 BUILD"))
+        })?;
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B")?;
+        pty.send(b"\r")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| screen.contains("团队 ·"))?;
+        pty.send(b"/plan")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            screen.contains("> /plan") && screen.contains("Enter 执行")
+        })?;
+        pty.send(b"\r")?;
+        let shown = pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            screen
+                .lines()
+                .next()
+                .is_some_and(|top| top.contains("模式 PLAN"))
+        })?;
+        assert_eq!(
+            world.query("SELECT count(*) FROM commands WHERE kind = 'SetMode'")?,
+            "1",
+            "Enter did not run SetMode:\n{shown}"
+        );
+        assert!(
+            !shown.contains("聚焦内容为空"),
+            "Enter focused a member:\n{shown}"
+        );
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
+/// M4A-050. At 120×24 a long wrapped message must not push a later short command error off the
+/// body. PageUp reaches the head of that message; PageDown returns to the error.
+#[test]
+fn test_010_02_pty_wrapped_message_keeps_command_error_visible() -> R {
+    use serde_json::json;
+    let world = world::World::named("m4a050")?;
+    world.configure(&[], "")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_plain_host(None))?;
+    let outcome = (|| -> R {
+        let body = json!({"schema_version":"1.0","command_id":"start-wrap","idempotency_key":"start-wrap",
+            "expected_revision":0,"kind":"StartRun","run_id":null,
+            "payload":{"goal":"wrap","mode":"BUILD","interactive":true}});
+        let (status, accepted) =
+            runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+        assert_eq!(status, 202, "{accepted}");
+        let run = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
+        for i in 0..30 {
+            let (_, snapshot) = runtime.block_on(world::exchange(
+                &host,
+                "GET",
+                &format!("/v1/runs/{run}"),
+                None,
+            ))?;
+            let command = json!({"schema_version":"1.0","command_id":format!("wrap-input-{i}"),
+                "idempotency_key":format!("wrap-input-{i}"),"expected_revision":snapshot["revision"],
+                "kind":"SendInput","run_id":run,
+                "payload":{"text":format!("queued-{i}"),"target_role":null,"input_kind":"ASK"}});
+            let (status, reply) = runtime.block_on(world::exchange(
+                &host,
+                "POST",
+                "/v1/commands",
+                Some(&command),
+            ))?;
+            assert_eq!(status, 202, "{reply}");
+        }
+        let watermark: i64 = world
+            .query(&format!(
+                "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}'"
+            ))?
+            .parse()?;
+        let (rows, cols) = (24u16, 120u16);
+        let mut pty = Pty::new(rows, cols)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
+            status_seq(screen).is_some_and(|seq| seq >= watermark)
+        })?;
+        let mut burst = format!("OLD_HEAD{}", "x".repeat(3000)).into_bytes();
+        burst.extend_from_slice(b"\r/nope\rDRAFT_BARRIER");
+        pty.send(&burst)?;
+        let shown = pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            screen.contains("DRAFT_BARRIER")
+        })?;
+        assert!(
+            shown.contains("未知命令") && !shown.contains("OLD_HEAD"),
+            "a wrapped message hid the command error or kept its head on screen:\n{shown}"
+        );
+        pty.send(b"\x1b[5~")?;
+        let older =
+            pty::screen_until(&pty, rows, cols, WAIT, |screen| screen.contains("OLD_HEAD"))?;
+        assert!(
+            older.contains("OLD_HEAD"),
+            "PageUp did not reach the wrapped message:\n{older}"
+        );
+        pty.send(b"\x1b[6~")?;
+        let tail = pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            screen.contains("未知命令") && !screen.contains("OLD_HEAD")
+        })?;
+        assert!(
+            tail.contains("未知命令") && !tail.contains("OLD_HEAD"),
+            "PageDown did not return to the command error:\n{tail}"
+        );
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
+/// M4A-051. `/resume` from Team and from the Focus picker draws the Run picker on top, and that
+/// picker owns Down and Enter (attach), not the layer it was opened from.
+#[test]
+fn test_007_01_pty_resume_picker_owns_enter_from_team_and_focus() -> R {
+    use serde_json::json;
+    let world = world::World::named("m4a051")?;
+    world.configure(&[], "")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_plain_host(None))?;
+    let outcome = (|| -> R {
+        let start = |key: &str, goal: &str| -> R<String> {
+            let body = json!({"schema_version":"1.0","command_id":key,"idempotency_key":key,
+                "expected_revision":0,"kind":"StartRun","run_id":null,
+                "payload":{"goal":goal,"mode":"BUILD","interactive":true}});
+            let (status, accepted) =
+                runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+            assert_eq!(status, 202, "{accepted}");
+            let run = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
+            world.staff(&run)?;
+            Ok(run)
+        };
+        let first = start("start-older", "older")?;
+        let second = start("start-newer", "newer")?;
+        let (rows, cols) = (24u16, 120u16);
+        let mut pty = Pty::new(rows, cols)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &second])?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            screen
+                .lines()
+                .next()
+                .is_some_and(|top| top.contains(&second))
+        })?;
+        // Attach whichever run is not current. Down must move the picker; Enter must attach.
+        let attach_other = |pty: &mut Pty, current: &str| -> R<String> {
+            let other = if current == first {
+                second.as_str()
+            } else {
+                first.as_str()
+            };
+            let current8 = &current[..8];
+            let other8 = &other[..8];
+            let opened = pty::screen_until(pty, rows, cols, WAIT, |screen| {
+                screen.contains("选择 Run · Enter 附着")
+            })?;
+            assert!(
+                !opened.contains("团队 ·") && !opened.contains("选择聚焦"),
+                "the run picker is not the visible layer:\n{opened}"
+            );
+            if opened.contains(&format!("> {current8}")) {
+                pty.send(b"\x1b[B")?;
+                let moved = pty::screen_until(pty, rows, cols, WAIT, |screen| {
+                    screen.contains(&format!("> {other8}"))
+                })?;
+                assert!(
+                    !moved.contains(&format!("> {current8}")),
+                    "Down did not leave the attached run:\n{moved}"
+                );
+            } else {
+                assert!(
+                    opened.contains(&format!("> {other8}")),
+                    "neither run is selected:\n{opened}"
+                );
+                pty.send(b"\x1b[B")?;
+                pty::screen_until(pty, rows, cols, WAIT, |screen| {
+                    screen.contains(&format!("> {current8}"))
+                })?;
+                pty.send(b"\x1b[A")?;
+                let back = pty::screen_until(pty, rows, cols, WAIT, |screen| {
+                    screen.contains(&format!("> {other8}"))
+                })?;
+                assert!(
+                    !back.contains(&format!("> {current8}")),
+                    "Up did not return to the other run:\n{back}"
+                );
+            }
+            pty.send(b"\r")?;
+            let attached = pty::screen_until(pty, rows, cols, WAIT, |screen| {
+                screen.lines().next().is_some_and(|top| top.contains(other))
+            })?;
+            assert!(
+                !attached.contains("选择 Run · Enter 附着"),
+                "Enter left the picker open:\n{attached}"
+            );
+            Ok(other.to_owned())
+        };
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B")?;
+        pty.send(b"\r")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| screen.contains("团队 ·"))?;
+        pty.send(b"/resume\r")?;
+        let current = attach_other(&mut pty, &second)?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| screen.contains("团队 ·"))?;
+        pty.send(b"\r")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| screen.contains("选择聚焦"))?;
+        pty.send(b"/resume\r")?;
+        attach_other(&mut pty, &current)?;
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
 }

@@ -7,14 +7,14 @@
 //! loop does in order. The Ctrl+C choice offers only "脱离" with no run attached; attached (docs/adr/ADR-021.md decision
 //! 10) the run's events are shown and counted on the status bar, and the choice also offers "暂停" and "取消任务".
 
-use super::editor::{Editor, cells};
+use super::editor::{Editor, cells as grapheme_cells};
 use super::history::History;
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -93,9 +93,8 @@ impl Listed {
         crate::follow::TERMINAL.contains(&self.state.as_str())
     }
 
-    /// `<short id>  <label>  <blocked reason?>  <goal>` on one line of at most `width` cells: the short id is the run
-    /// id's first 8 characters, a goal of several lines is joined, and what does not fit is cut with "…".
-    fn line(&self, width: usize) -> String {
+    /// `<short id>  <label>  <blocked reason?>  <goal>`. The layout cuts it to the body width.
+    fn text(&self) -> String {
         let mut line: String = self.run_id.chars().take(8).collect();
         for part in [
             Some(&self.label),
@@ -109,8 +108,563 @@ impl Listed {
             line.push_str("  ");
             line.extend(part.chars().map(|c| if c.is_control() { ' ' } else { c }));
         }
-        cut(&line, width)
+        line
     }
+
+    /// [`Self::text`] cut to `width` cells. The run picker uses this; the body layout cuts its own copy.
+    fn line(&self, width: usize) -> String {
+        cut(&self.text(), width)
+    }
+}
+
+/// One typed block of the body (ADR-041 DC-M4T02c). The latest exchange is a
+/// [`BodyBlock::Exchange`], identified when it was written, not by where it sits in the list
+/// afterwards. Named apart from ratatui's `Block` widget.
+enum BodyBlock {
+    /// Run list, anchor, focus and drawer rows. The layout cuts each to one line.
+    Prefix(String),
+    /// One live input-state fact. The layout cuts it to one line.
+    Input(String),
+    /// An event or an older message. The layout wraps it.
+    Notice(String),
+    /// The latest exchange. It keeps its own text; nothing here is an index into `messages`.
+    Exchange {
+        user: String,
+        answer: Option<String>,
+        error_title: Option<String>,
+        error: Option<String>,
+    },
+}
+
+/// One result of a submission (ADR-041 DC-M4T02d). An error names the title the summary keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub text: String,
+    pub error_title: Option<String>,
+}
+
+impl Outcome {
+    pub fn answer(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            error_title: None,
+        }
+    }
+
+    pub fn error(title: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            error_title: Some(title.into()),
+        }
+    }
+}
+
+/// Graphemes kept of the user text on a late result. Display width stays in the layout (`cut`);
+/// this only bounds the stored line so a wrapped submission is not copied back (M4A-253).
+const LATE_QUOTE_GRAPHEMES: usize = 24;
+
+/// A result that arrived after its exchange left the reserved block. The quote is a short
+/// summary so the line still names the submission (M4A-253).
+fn attribute_late(user: &str, line: &str) -> String {
+    let quote = user.strip_prefix("你：").unwrap_or(user);
+    format!("答复「{}」：{line}", summarize_quote(quote))
+}
+
+/// At most [`LATE_QUOTE_GRAPHEMES`] graphemes, then `…` when the submission is longer.
+fn summarize_quote(quote: &str) -> String {
+    let mut end = quote.len();
+    for (count, (index, _)) in quote.grapheme_indices(true).enumerate() {
+        if count == LATE_QUOTE_GRAPHEMES {
+            end = index;
+            break;
+        }
+    }
+    if end == quote.len() {
+        quote.to_owned()
+    } else {
+        format!("{}…", &quote[..end])
+    }
+}
+
+/// One submission. The text lives here, not at an index into [`App::messages`].
+#[derive(Debug, Clone)]
+struct Exchange {
+    id: String,
+    aliases: Vec<String>,
+    /// The user line, already prefixed with `你：`.
+    user: String,
+    answer: Option<String>,
+    error_title: Option<String>,
+    error: Option<String>,
+    /// Copied into `messages` when a newer submission opened. A result that arrives after that
+    /// is one attributed line, not a bare answer (M4A-253).
+    settled: bool,
+}
+
+/// The window [`layout_body`] fills. `scroll_from_end` is how many rows above the tail the window
+/// sat when the document was `scroll_doc` rows long. Lines appended after that stay below the
+/// window, so a page the user already reached does not slide off.
+struct BodyWindow {
+    width: usize,
+    height: usize,
+    scroll_from_end: usize,
+    scroll_doc: usize,
+}
+
+/// Visible lines, how far that document can scroll, and how many rows one page moves.
+/// Painting and paging share these values. `page` is the scrollable window, not the rows the
+/// latest exchange keeps.
+struct Laid {
+    lines: Vec<Line<'static>>,
+    scroll_max: usize,
+    page: usize,
+    /// Rows in the scrollable document. The next page step shares this length.
+    doc_len: usize,
+}
+
+/// Which size class [`App::plan_frame`] chose. Painting does not decide again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameClass {
+    Tiny,
+    Compact,
+    Standard,
+}
+
+/// One frame's body rectangle, lines and scroll bound (ADR-041 DC-M4T02c).
+#[derive(Debug, Clone)]
+struct FrameBody {
+    class: FrameClass,
+    lines: Vec<Line<'static>>,
+    main: Rect,
+    cover: Rect,
+    extras: Vec<(Rect, Vec<Line<'static>>)>,
+    scroll_max: usize,
+    doc_len: usize,
+    /// Rows a PageUp or PageDown moves: the scrollable window of this frame's layout.
+    page: usize,
+    /// Where the search layer draws. None on a 1×1 frame.
+    search_row: Option<Rect>,
+    top: Rect,
+    editor: Rect,
+    status: Rect,
+}
+
+impl Default for FrameBody {
+    fn default() -> Self {
+        Self {
+            class: FrameClass::Tiny,
+            lines: Vec::new(),
+            main: Rect::default(),
+            cover: Rect::default(),
+            extras: Vec::new(),
+            scroll_max: 0,
+            doc_len: 0,
+            page: 0,
+            search_row: None,
+            top: Rect::default(),
+            editor: Rect::default(),
+            status: Rect::default(),
+        }
+    }
+}
+
+/// The latest exchange, copied out of a [`BodyBlock`] so the layout can own it.
+#[derive(Debug)]
+struct HeldExchange {
+    user: String,
+    answer: Option<String>,
+    error_title: Option<String>,
+    error: Option<String>,
+}
+
+/// One body layout (ADR-041 DC-M4T02c). Every block is cut or wrapped at `width`.
+///
+/// Runs, drawers, inputs and notices fill the rows left after the latest exchange. That exchange
+/// is drawn at the bottom whenever `height` is at least one: the whole block when it fits and still
+/// leaves a row for the scrollable document (when `height` is at least two), otherwise a one-line
+/// summary. The error title and the answer each keep their own share; the user text yields first.
+/// Nothing else can take the reserved row. `scroll_from_end` moves only the other rows, and the
+/// returned [`Laid::scroll_max`] is that same document.
+fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
+    let BodyWindow {
+        width,
+        height,
+        scroll_from_end,
+        scroll_doc,
+    } = window;
+    if width == 0 || height == 0 {
+        return Laid {
+            lines: Vec::new(),
+            scroll_max: 0,
+            page: 1,
+            doc_len: 0,
+        };
+    }
+    let mut prefix = Vec::new();
+    let mut inputs = Vec::new();
+    let mut notices = Vec::new();
+    let mut exchange: Option<HeldExchange> = None;
+    for block in blocks {
+        match block {
+            BodyBlock::Prefix(text) => prefix.push(cut(text, width)),
+            BodyBlock::Input(text) => inputs.push(cut(text, width)),
+            BodyBlock::Notice(text) => notices.push(text.clone()),
+            BodyBlock::Exchange {
+                user,
+                answer,
+                error_title,
+                error,
+            } => {
+                exchange = Some(HeldExchange {
+                    user: user.clone(),
+                    answer: answer.clone(),
+                    error_title: error_title.clone(),
+                    error: error.clone(),
+                });
+            }
+        }
+    }
+    let mut exchange_text = Vec::new();
+    if let Some(held) = &exchange {
+        exchange_text.push(held.user.clone());
+        if let Some(error) = &held.error {
+            exchange_text.push(error.clone());
+        }
+        if let Some(answer) = &held.answer {
+            exchange_text.push(answer.clone());
+        }
+    }
+    let exchange_wrapped = wrap_blocks(&exchange_text, width);
+    // A body of two or more rows keeps one for the scrollable document. An exchange that would
+    // take every row is summarised instead (M4A-204).
+    let leave = usize::from(height >= 2);
+    let summarized = !exchange_wrapped.is_empty() && exchange_wrapped.len() + leave > height;
+    let reserved = if let (true, Some(held)) = (summarized, &exchange) {
+        vec![exchange_summary(
+            &held.user,
+            held.answer.as_deref(),
+            held.error_title.as_deref(),
+            width,
+        )]
+    } else {
+        exchange_wrapped.clone()
+    };
+    let room = height.saturating_sub(reserved.len());
+    // No exchange: the newest notice blocks stay in the follow view, so a prefix cannot spend
+    // every row. An exchange already owns the bottom, so the rest is not protected by position.
+    let protected = if exchange.is_none() {
+        protected_tail_rows(&notices, width)
+    } else {
+        0
+    };
+    let notice_rows = wrap_blocks(&notices, width);
+    let mut scrollable = compose_body(&prefix, &inputs, &notice_rows, room, protected);
+    if summarized {
+        let at = if scrollable.len() > room {
+            scrollable.len() - room
+        } else {
+            scrollable.len()
+        };
+        for (offset, line) in exchange_wrapped.iter().cloned().enumerate() {
+            scrollable.insert(at + offset, line);
+        }
+    }
+    let max_from_end = scrollable.len().saturating_sub(room);
+    let doc_len = scrollable.len();
+    // A page-up records rows above the tail of the document it saw. Lines that arrive afterwards
+    // are appended, so they must not pull that page back toward the new tail (M4A-150).
+    let growth = if scroll_from_end == 0 {
+        0
+    } else {
+        doc_len.saturating_sub(scroll_doc)
+    };
+    let from_end = scroll_from_end.saturating_add(growth).min(max_from_end);
+    let end = scrollable.len().saturating_sub(from_end);
+    let start = end.saturating_sub(room);
+    let mut visible: Vec<String> = scrollable
+        .into_iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect();
+    visible.extend(reserved);
+    Laid {
+        lines: visible.into_iter().map(Line::from).collect(),
+        scroll_max: max_from_end,
+        // The exchange stays on screen, so a page is only the rows above it. A longer step
+        // would skip lines between pages (M4A-150, the wrapped head).
+        page: room.max(1),
+        doc_len,
+    }
+}
+
+/// Display width of one grapheme, shared with the editor. Wrapping and cutting both call this.
+fn cells(g: &str) -> usize {
+    grapheme_cells(g)
+}
+
+/// Display width of `text`, in cells.
+fn text_width(text: &str) -> usize {
+    text.graphemes(true).map(cells).sum()
+}
+
+/// One summary line. Order is the error title, the answer, then the user text. The user text
+/// yields first. The title keeps one cell while anything of it remains.
+fn exchange_summary(user: &str, answer: Option<&str>, title: Option<&str>, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let sep = text_width(" · ");
+    // Shrink rank 0 yields first. The title's floor is one cell.
+    let mut items: Vec<(&str, usize, u8)> = Vec::new();
+    if let Some(title) = title.filter(|text| !text.is_empty()) {
+        items.push((title, 1, 2));
+    }
+    if let Some(answer) = answer.filter(|text| !text.is_empty()) {
+        items.push((answer, 0, 1));
+    }
+    if !user.is_empty() {
+        items.push((user, 0, 0));
+    }
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut budget: Vec<usize> = items.iter().map(|(text, _, _)| text_width(text)).collect();
+    loop {
+        let present: Vec<usize> = (0..items.len())
+            .filter(|&index| budget[index] > 0)
+            .collect();
+        if present.is_empty() {
+            return String::new();
+        }
+        let seps = present.len().saturating_sub(1) * sep;
+        let used = present.iter().map(|&index| budget[index]).sum::<usize>() + seps;
+        if used <= width {
+            break;
+        }
+        let over = used - width;
+        let victim = present
+            .iter()
+            .copied()
+            .filter(|&index| budget[index] > items[index].1)
+            .min_by_key(|&index| items[index].2);
+        let Some(victim) = victim else {
+            let Some(drop) = present.iter().copied().min_by_key(|&index| items[index].2) else {
+                return String::new();
+            };
+            budget[drop] = 0;
+            continue;
+        };
+        let can = budget[victim] - items[victim].1;
+        budget[victim] -= can.min(over);
+    }
+    let shown: Vec<String> = items
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (text, _, _))| {
+            if budget[index] == 0 {
+                None
+            } else {
+                let part = cut(text, budget[index]);
+                if part.is_empty() { None } else { Some(part) }
+            }
+        })
+        .collect();
+    shown.join(" · ")
+}
+
+/// Wrapped rows of the newest notice and the one before it.
+fn protected_tail_rows(notices: &[String], width: usize) -> usize {
+    if width == 0 || notices.is_empty() {
+        return 0;
+    }
+    let mut rows = wrap_text(&notices[notices.len() - 1], width).len();
+    if notices.len() >= 2 {
+        rows += wrap_text(&notices[notices.len() - 2], width).len();
+    }
+    rows
+}
+
+/// Wrapped rows of one group.
+fn wrap_blocks(blocks: &[String], width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    blocks
+        .iter()
+        .flat_map(|block| wrap_text(block, width))
+        .collect()
+}
+
+/// Document order, oldest first. The last `height` rows are the follow-tail view. Rows that do
+/// not fit sit above it, so PageUp reaches them.
+fn compose_body(
+    prefix: &[String],
+    inputs: &[String],
+    dialogue: &[String],
+    height: usize,
+    protected: usize,
+) -> Vec<String> {
+    let (p_show, i_show, d_show) = viewport_shares(
+        prefix.len(),
+        inputs.len(),
+        dialogue.len(),
+        height,
+        protected,
+    );
+    let (p_old, p_tail) = split_tail(prefix, p_show);
+    let (i_old, i_tail) = split_tail(inputs, i_show);
+    let (d_old, d_tail) = split_tail(dialogue, d_show);
+    let mut rows = Vec::with_capacity(prefix.len() + inputs.len() + dialogue.len());
+    rows.extend_from_slice(p_old);
+    rows.extend_from_slice(i_old);
+    rows.extend_from_slice(d_old);
+    rows.extend_from_slice(p_tail);
+    rows.extend_from_slice(i_tail);
+    rows.extend_from_slice(d_tail);
+    rows
+}
+
+fn split_tail(rows: &[String], show: usize) -> (&[String], &[String]) {
+    let show = show.min(rows.len());
+    let at = rows.len() - show;
+    (&rows[..at], &rows[at..])
+}
+
+/// Rows of each group inside the follow-tail view. Shares sum to `min(total, height)`.
+///
+/// `protected` dialogue rows (the newest blocks) are reserved first. The prefix may spend only
+/// the rows that remain, and only up to that budget; spare rows go back to the prefix after
+/// inputs and older dialogue have taken their share.
+fn viewport_shares(
+    prefix: usize,
+    inputs: usize,
+    dialogue: usize,
+    height: usize,
+    protected: usize,
+) -> (usize, usize, usize) {
+    let total = prefix + inputs + dialogue;
+    if height == 0 || total == 0 {
+        return (0, 0, 0);
+    }
+    if total <= height {
+        return (prefix, inputs, dialogue);
+    }
+    let protect = protected.min(dialogue).min(height);
+    let free = height - protect;
+    let mut p_show = prefix.min(free);
+    let room = free - p_show;
+    let extra = dialogue - protect;
+    let mut i_show = if inputs + extra <= room {
+        inputs
+    } else {
+        inputs.min(room / 2)
+    };
+    let d_extra = extra.min(room.saturating_sub(i_show));
+    let spare = room - i_show - d_extra;
+    let added_inputs = (inputs - i_show).min(spare);
+    i_show += added_inputs;
+    p_show += (prefix - p_show).min(spare - added_inputs);
+    (p_show, i_show, protect + d_extra)
+}
+
+/// Word wrap at `width` cells, the same breaks a wrapped paragraph would use: a word that fits
+/// stays whole, a longer word breaks by grapheme, and a space that does not fit ends the line
+/// instead of starting the next one. A symbol wider than the line is skipped.
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0usize;
+    let graphemes: Vec<&str> = text.graphemes(true).collect();
+    let mut index = 0;
+    while index < graphemes.len() {
+        let space = graphemes[index].chars().all(char::is_whitespace);
+        let mut end = index + 1;
+        while end < graphemes.len() && graphemes[end].chars().all(char::is_whitespace) == space {
+            end += 1;
+        }
+        let segment: String = graphemes[index..end].concat();
+        index = end;
+        if space {
+            place_space(&mut lines, &mut line, &mut used, &segment, width);
+        } else {
+            place_word(&mut lines, &mut line, &mut used, &segment, width);
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn place_space(
+    lines: &mut Vec<String>,
+    line: &mut String,
+    used: &mut usize,
+    segment: &str,
+    width: usize,
+) {
+    for grapheme in segment.graphemes(true) {
+        let cells = cells(grapheme);
+        if cells > width {
+            continue;
+        }
+        if *used > 0 && *used + cells > width {
+            break_line(lines, line, used);
+            continue;
+        }
+        line.push_str(grapheme);
+        *used += cells;
+    }
+}
+
+fn place_word(
+    lines: &mut Vec<String>,
+    line: &mut String,
+    used: &mut usize,
+    segment: &str,
+    width: usize,
+) {
+    let wide: usize = segment
+        .graphemes(true)
+        .map(cells)
+        .filter(|w| *w <= width)
+        .sum();
+    if wide <= width {
+        if *used > 0 && *used + wide > width {
+            break_line(lines, line, used);
+        }
+        for grapheme in segment.graphemes(true) {
+            let cells = cells(grapheme);
+            if cells > width {
+                continue;
+            }
+            line.push_str(grapheme);
+            *used += cells;
+        }
+        return;
+    }
+    if *used > 0 {
+        break_line(lines, line, used);
+    }
+    for grapheme in segment.graphemes(true) {
+        let cells = cells(grapheme);
+        if cells > width {
+            continue;
+        }
+        if *used + cells > width {
+            break_line(lines, line, used);
+        }
+        line.push_str(grapheme);
+        *used += cells;
+    }
+}
+
+fn break_line(lines: &mut Vec<String>, line: &mut String, used: &mut usize) {
+    lines.push(std::mem::take(line));
+    *used = 0;
 }
 
 /// `text` within `width` cells: whole graphemes, then "…" when some had to go.
@@ -140,6 +694,8 @@ struct Picker {
     selected: usize,
     /// Esc leaves the shell (attach's selector) instead of closing the selector (`/resume`'s).
     leaves: bool,
+    /// The `/resume` submission. None for the startup selector, which opens its own exchange.
+    exchange_id: Option<String>,
 }
 
 const COMMANDS: &[&str] = &[
@@ -152,6 +708,7 @@ struct TargetPicker {
     selected: usize,
     text: String,
     draft: String,
+    exchange_id: String,
 }
 
 /// The Ctrl+C choice with no run attached.
@@ -163,6 +720,70 @@ const RUN_CHOICES: &[(&str, Exit)] = &[
     ("暂停", Exit::Pause),
     ("取消任务", Exit::Cancel),
 ];
+
+/// Ctrl+P (ADR-041). Client state only: nothing here is posted.
+const PALETTE: &[&str] = &["工作区", "团队", "聚焦", "分屏", "状态"];
+
+/// Which surface the body shows. Workspace is the start; nothing is focused yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Workspace,
+    Team,
+    Focus,
+}
+
+/// One overlay. Draw order is this stack from bottom to top, and the last entry owns keys
+/// (ADR-041 DC-M4T02). Opening pushes; closing pops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    Team,
+    Focus,
+    RunPicker,
+    Slash,
+    Palette,
+    Status,
+    Target,
+    Settings,
+    Search,
+    Detach,
+    /// 1×1 Ctrl+P. One ASCII character of [`App::diagnosis`]; a larger frame draws the text.
+    Diagnosis,
+}
+
+/// One input event. [`App::dispatch`] is the only reader (ADR-041 DC-M4T02b).
+enum Input {
+    Key(KeyEvent),
+    Paste(String),
+    Mouse(MouseEvent),
+}
+
+/// `单区` below 100 columns, `主区+详情` for 100–159 when a detail is open, `三列` at 160 or more
+/// only after the user picks 分屏 (ADR-041).
+fn columns(width: u16, split: bool, detail: bool) -> (&'static str, u8) {
+    if width < 100 {
+        ("单区", 1)
+    } else if width < 160 {
+        if detail {
+            ("主区+详情", 2)
+        } else {
+            ("主区", 1)
+        }
+    } else if split {
+        ("三列", 3)
+    } else {
+        ("主区", 1)
+    }
+}
+
+/// One role as getRun's `projection.team` gives it.
+#[derive(Debug, Clone)]
+struct Member {
+    role: String,
+    agent: String,
+    epoch: i64,
+    session: String,
+    removed: bool,
+}
 
 /// The run a client is attached to, with how many of its events it received and the latest one's seq, and its attempts
 /// tracked by the degraded /proc scan (docs/adr/ADR-021.md decision 8d, M2T06R-560).
@@ -176,6 +797,8 @@ struct Attached {
     events: u64,
     last: i64,
     degraded: std::collections::BTreeSet<String>,
+    /// Committed events folded so far (AC-010-04). A projection refresh does not clear it.
+    folded: super::fold::Projection,
 }
 
 /// The built-in default mode (REQ-001; docs/adr/ADR-022.md decision 6).
@@ -220,11 +843,51 @@ pub struct App {
     reject_note: Option<String>,
     slash: Option<usize>,
     requests: Vec<Request>,
+    /// Parallel to `requests`: the exchange each request answers.
+    exchange_ids: Vec<String>,
     /// The commands of inputs sent whose acceptance event has not come yet.
     awaiting: Vec<String>,
     /// Bundle the settings screen diffs against. Production uses the binary's bundle (M3G-54).
     resources: hoh_core::resource_bundle::Bundle,
     global_root: Option<Option<std::path::PathBuf>>,
+    view: View,
+    /// Three columns only after the user picks 分屏. Returning to the Workspace clears it.
+    split: bool,
+    /// The role Focus shows. None until the user picks one. A shared agent never fills this in.
+    focus_role: Option<String>,
+    /// The agent whose roles the open Focus picker lists.
+    focus_agent: Option<String>,
+    /// Selected row while the Focus picker is open.
+    focus_at: Option<usize>,
+    /// Selected row of the team list.
+    team_at: usize,
+    /// Selected row while Ctrl+P is open.
+    palette: Option<usize>,
+    /// The status page (AC-011-04). Scroll is the first visible fact.
+    status_page: bool,
+    status_scroll: usize,
+    /// `event:<project>:<seq>:0` pinned on the first Ctrl+N, plus the grapheme offset.
+    anchor_seq: Option<i64>,
+    anchor_offset: usize,
+    /// The last frame's size. `(0, 0)` means nothing has been drawn yet, which is not a tiny frame.
+    drawn: std::cell::Cell<(u16, u16)>,
+    /// How far Ctrl+P has scrolled the ASCII diagnosis, in characters.
+    diag_scroll: usize,
+    /// Bottom to top. The last layer is drawn last and owns keys.
+    stack: Vec<Layer>,
+    /// Rows above the tail of the body, measured against [`Self::scroll_doc`]. Zero follows the
+    /// newest line.
+    body_scroll: usize,
+    /// Document length `body_scroll` was counted on. Later appended rows stay below that page.
+    scroll_doc: usize,
+    /// Every submission still in this shell. Attach clears messages and leaves these.
+    exchanges: Vec<Exchange>,
+    /// The submission drawn at the bottom. Later events do not move it.
+    latest_id: Option<String>,
+    /// Local ids for submissions the host has not named (`local-N`).
+    local_seq: u64,
+    /// The body laid out for the last frame. Paging reads it; the next frame replaces it.
+    frame_body: std::cell::RefCell<FrameBody>,
 }
 
 impl App {
@@ -250,9 +913,30 @@ impl App {
             reject_note: None,
             slash: None,
             requests: Vec::new(),
+            exchange_ids: Vec::new(),
             awaiting: Vec::new(),
             resources: hoh_core::resource_bundle::Bundle::current(),
             global_root: None,
+            view: View::Workspace,
+            split: false,
+            focus_role: None,
+            focus_agent: None,
+            focus_at: None,
+            team_at: 0,
+            palette: None,
+            status_page: false,
+            status_scroll: 0,
+            anchor_seq: None,
+            anchor_offset: 0,
+            drawn: std::cell::Cell::new((0, 0)),
+            diag_scroll: 0,
+            stack: Vec::new(),
+            body_scroll: 0,
+            scroll_doc: 0,
+            exchanges: Vec::new(),
+            latest_id: None,
+            local_seq: 0,
+            frame_body: std::cell::RefCell::new(FrameBody::default()),
         }
     }
 
@@ -284,7 +968,7 @@ impl App {
         app
     }
 
-    /// The mode new runs start in: the one the top bar shows.
+    /// The mode new runs start in: the applied mode.
     pub fn mode(&self) -> &str {
         self.run.as_ref().map_or(self.mode.as_str(), |r| &r.mode)
     }
@@ -313,6 +997,19 @@ impl App {
                     })
             })
             .collect()
+    }
+
+    /// Applied mode, plus `待 {pending}` while a requested mode has not taken effect (AC-010-02).
+    fn mode_label(&self) -> String {
+        let mode = self.mode();
+        match self
+            .run
+            .as_ref()
+            .and_then(|run| run.pending_mode.as_deref())
+        {
+            Some(pending) if pending != mode => format!("{mode} · 待 {pending}"),
+            _ => mode.to_owned(),
+        }
     }
 
     pub fn projection(&mut self, value: &Value) {
@@ -363,9 +1060,9 @@ impl App {
                 .any(|r| matches!(r, Request::Start { .. }))
     }
 
-    fn choose_mode(&mut self, mode: &str) {
+    fn choose_mode(&mut self, exchange_id: &str, mode: &str) {
         if self.has_run() {
-            self.requests.push(Request::SetMode(mode.to_owned()));
+            self.push_request(exchange_id.to_owned(), Request::SetMode(mode.to_owned()));
         } else {
             self.mode = mode.to_owned();
         }
@@ -382,10 +1079,15 @@ impl App {
             events: 0,
             last: 0,
             degraded: std::collections::BTreeSet::new(),
+            folded: super::fold::Projection::default(),
         });
         self.messages.clear();
         self.picker = None;
         self.target_picker = None;
+        self.pop_layer(Layer::RunPicker);
+        self.pop_layer(Layer::Target);
+        self.body_scroll = 0;
+        self.scroll_doc = 0;
     }
 
     /// The project's runs as list_runs gives them (every page): listed those not ended first, each group newest first.
@@ -414,7 +1116,7 @@ impl App {
     }
 
     /// Open the selector of the runs not ended; false when there is none.
-    fn open_picker(&mut self, leaves: bool) -> bool {
+    fn open_picker(&mut self, leaves: bool, exchange_id: Option<String>) -> bool {
         let runs: Vec<Listed> = self.runs.iter().filter(|r| !r.ended()).cloned().collect();
         if runs.is_empty() {
             return false;
@@ -423,23 +1125,197 @@ impl App {
             runs,
             selected: 0,
             leaves,
+            exchange_id,
         });
+        self.push_layer(Layer::RunPicker);
         true
+    }
+
+    fn push_layer(&mut self, layer: Layer) {
+        self.stack.retain(|open| *open != layer);
+        self.stack.push(layer);
+    }
+
+    fn pop_layer(&mut self, layer: Layer) {
+        self.stack.retain(|open| *open != layer);
     }
 
     /// Open attach's selector (docs/adr/ADR-031.md decision 12): Esc leaves the shell.
     pub fn pick(&mut self) {
-        if !self.open_picker(true) {
+        if !self.open_picker(true, None) {
             self.messages.push("没有可附着的 Run。".to_owned());
         }
     }
 
+    fn push_request(&mut self, exchange_id: String, request: Request) {
+        self.exchange_ids.push(exchange_id);
+        self.requests.push(request);
+    }
+
+    /// What was asked of the host since the last call, in order, each with its exchange.
+    pub fn take_bound_requests(&mut self) -> Vec<(String, Request)> {
+        let requests = std::mem::take(&mut self.requests);
+        let ids = std::mem::take(&mut self.exchange_ids);
+        ids.into_iter().zip(requests).collect()
+    }
+
     /// What was asked of the host since the last call, in order.
+    ///
+    /// Tests compare [`Request`] values. The loop uses [`Self::take_bound_requests`] so each
+    /// request keeps its exchange id.
+    #[cfg(test)]
     pub fn take_requests(&mut self) -> Vec<Request> {
+        self.exchange_ids.clear();
         std::mem::take(&mut self.requests)
     }
 
+    fn exchange_index(&self, key: &str) -> Option<usize> {
+        if key.is_empty() {
+            return None;
+        }
+        self.exchanges.iter().position(|exchange| {
+            exchange.id == key || exchange.aliases.iter().any(|alias| alias == key)
+        })
+    }
+
+    /// Remember `extra` as another name of the exchange `known` already names.
+    pub fn alias(&mut self, known: &str, extra: &str) {
+        if known.is_empty() || extra.is_empty() || known == extra {
+            return;
+        }
+        let Some(index) = self.exchange_index(known) else {
+            return;
+        };
+        let exchange = &mut self.exchanges[index];
+        if exchange.id != extra && !exchange.aliases.iter().any(|alias| alias == extra) {
+            exchange.aliases.push(extra.to_owned());
+        }
+    }
+
+    /// The host's command id answers this submission, and its acceptance is still outstanding.
+    ///
+    /// An intake rejection names only `child_id(command_id, "input")`, not the command
+    /// (M4A-251), so that id is an alias from the moment the command is bound.
+    pub fn bind_command(&mut self, exchange_id: &str, command_id: &str) {
+        self.alias(exchange_id, command_id);
+        if command_id.is_empty() {
+            return;
+        }
+        self.alias(exchange_id, &hoh_core::ids::child_id(command_id, "input"));
+        if !self.awaiting.iter().any(|id| id == command_id) {
+            self.awaiting.push(command_id.to_owned());
+        }
+    }
+
+    /// The command ids of this exchange are no longer waiting for an acceptance receipt.
+    fn retire_awaiting(&mut self, index: usize) {
+        let exchange = &self.exchanges[index];
+        let names: Vec<String> = std::iter::once(exchange.id.clone())
+            .chain(exchange.aliases.iter().cloned())
+            .collect();
+        self.awaiting
+            .retain(|id| !names.iter().any(|name| name == id));
+    }
+
+    /// Copy the latest exchange into the notice list once, so a newer submission can take the bottom.
+    fn settle_latest(&mut self) {
+        let Some(id) = self.latest_id.clone() else {
+            return;
+        };
+        let Some(exchange) = self.exchanges.iter_mut().find(|exchange| exchange.id == id) else {
+            return;
+        };
+        if exchange.settled {
+            return;
+        }
+        exchange.settled = true;
+        let user = exchange.user.clone();
+        let error = exchange.error.clone();
+        let answer = exchange.answer.clone();
+        self.messages.push(user);
+        if let Some(error) = error {
+            self.messages.push(error);
+        }
+        if let Some(answer) = answer {
+            self.messages.push(answer);
+        }
+    }
+
+    /// Open a submission. Its id is local until the host names the command.
+    fn open_exchange(&mut self, text: &str) -> String {
+        self.settle_latest();
+        self.local_seq = self.local_seq.saturating_add(1);
+        let id = format!("local-{}", self.local_seq);
+        self.exchanges.push(Exchange {
+            id: id.clone(),
+            aliases: Vec::new(),
+            user: format!("你：{text}"),
+            answer: None,
+            error_title: None,
+            error: None,
+            settled: false,
+        });
+        self.latest_id = Some(id.clone());
+        id
+    }
+
+    /// Pause or Cancel from the Ctrl+C menu (M4A-254). `label` is the user line, `暂停` or `取消任务`.
+    pub(crate) fn open_control(&mut self, label: &str) -> String {
+        self.open_exchange(label)
+    }
+
+    /// Record one result of the submission `exchange_id`. An unknown id is a notice: it answers nothing.
+    pub fn outcome(&mut self, exchange_id: &str, outcome: Outcome) {
+        self.record_outcome(exchange_id, outcome, true);
+    }
+
+    /// Store `outcome` on the exchange. `announce` writes a settled or non-latest result back into
+    /// the follow view. A settled acceptance receipt passes `announce` false: the receipt stays on
+    /// the exchange and is not quoted onto the tail (M4A-250).
+    fn record_outcome(&mut self, exchange_id: &str, outcome: Outcome, announce: bool) {
+        let Some(index) = self.exchange_index(exchange_id) else {
+            self.say(outcome.text);
+            return;
+        };
+        let latest = self.latest_id.clone();
+        let exchange = &mut self.exchanges[index];
+        let line = if let Some(title) = outcome.error_title {
+            exchange.error_title = Some(title);
+            exchange.error = Some(outcome.text.clone());
+            outcome.text
+        } else if exchange.answer.as_deref() == Some(outcome.text.as_str()) {
+            return;
+        } else if let Some(existing) = exchange.answer.clone() {
+            let line = outcome.text;
+            exchange.answer = Some(format!("{existing} · {line}"));
+            line
+        } else {
+            exchange.answer = Some(outcome.text.clone());
+            outcome.text
+        };
+        let id = self.exchanges[index].id.clone();
+        let settled = self.exchanges[index].settled;
+        let user = self.exchanges[index].user.clone();
+        if announce && (latest.as_deref() != Some(id.as_str()) || settled) {
+            self.messages.push(attribute_late(&user, &line));
+        }
+    }
+
+    /// The editor row is on this frame. Before the first draw the size is unset, so a layer may
+    /// still forward into the editor. A drawn frame shorter than three rows has no editor row:
+    /// Team and Focus then keep the character and the paste (M4A-205). Slash stays closed, so
+    /// the draft keeps what was typed and Enter does not run an undrawn item (M4A-252). The
+    /// editor itself still keeps the draft, including on a 1×1 cell that only shows `!`.
+    fn editor_on_screen(&self) -> bool {
+        let (width, height) = self.drawn.get();
+        width == 0 || height == 0 || (width >= 2 && height >= 3)
+    }
+
     /// The acceptance event of input command `command_id` is to be said when it comes.
+    ///
+    /// Tests that only watch the acceptance notice use this. A submission that should receive
+    /// the answer calls [`Self::bind_command`] instead.
+    #[cfg(test)]
     pub fn awaiting(&mut self, command_id: &str) {
         self.awaiting.push(command_id.to_owned());
     }
@@ -447,62 +1323,107 @@ impl App {
     /// An event of the attached run: shown and counted once (its seq past the latest one's); the acceptance of an
     /// input sent says whether it answered a question. True for a new `run.*` event (the run's label may change).
     pub fn event(&mut self, event: &Value) -> bool {
-        let Some(run) = self.run.as_mut() else {
-            return false;
+        let applied = {
+            let Some(run) = self.run.as_mut() else {
+                return false;
+            };
+            // One event through the pure fold, then merged. A repeated seq keeps the first write.
+            run.folded
+                .merge(&super::fold::fold_events(std::slice::from_ref(event)));
+            let Some(seq) = event["seq"].as_i64().filter(|seq| *seq > run.last) else {
+                return false;
+            };
+            run.last = seq;
+            run.events += 1;
+            let kind = event["kind"].as_str().unwrap_or_default();
+            let payload = &event["payload"];
+            let pending_mode = if let Some(mode) = payload["to"].as_str() {
+                if kind == "run.mode_changed" {
+                    run.mode = mode.to_owned();
+                    run.pending_mode = None;
+                    None
+                } else if kind == "run.mode_change_pending" {
+                    run.pending_mode = Some(mode.to_owned());
+                    Some(mode.to_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let line = match payload["attempt_id"].as_str() {
+                // An attempt tracked by the degraded /proc scan: said with which and why, and counted on the status bar.
+                Some(attempt) if kind == "attempt.tracking" && payload["tracking"] == "proc" => {
+                    run.degraded.insert(attempt.to_owned());
+                    format!(
+                        "#{seq} {kind}：{attempt} 的进程跟踪降级为 proc（{}）",
+                        payload["reason"].as_str().unwrap_or("原因未记录")
+                    )
+                }
+                _ => format!("#{seq} {kind}"),
+            };
+            (
+                kind.to_owned(),
+                line,
+                payload["command_id"].as_str().map(str::to_owned),
+                payload["input_id"].as_str().map(str::to_owned),
+                payload["answer"].as_str().map(str::to_owned),
+                payload["reason"].as_str().map(str::to_owned),
+                payload["question_id"].as_str().map(str::to_owned),
+                pending_mode,
+            )
         };
-        let Some(seq) = event["seq"].as_i64().filter(|seq| *seq > run.last) else {
-            return false;
-        };
-        run.last = seq;
-        run.events += 1;
-        let kind = event["kind"].as_str().unwrap_or_default();
-        let payload = &event["payload"];
-        if let Some(mode) = payload["to"].as_str() {
-            if kind == "run.mode_changed" {
-                run.mode = mode.to_owned();
-                run.pending_mode = None;
-            } else if kind == "run.mode_change_pending" {
-                run.pending_mode = Some(mode.to_owned());
-                self.messages
-                    .push(format!("模式 {mode} 待当前写任务结束后生效"));
-            }
+        let (kind, line, command_id, input_id, answer, reason, question, pending_mode) = applied;
+        if let Some(mode) = pending_mode {
+            self.note(format!("模式 {mode} 待当前写任务结束后生效"));
         }
-        match payload["attempt_id"].as_str() {
-            // An attempt tracked by the degraded /proc scan: said with which and why, and counted on the status bar.
-            Some(attempt) if kind == "attempt.tracking" && payload["tracking"] == "proc" => {
-                run.degraded.insert(attempt.to_owned());
-                self.messages.push(format!(
-                    "#{seq} {kind}：{attempt} 的进程跟踪降级为 proc（{}）",
-                    payload["reason"].as_str().unwrap_or("原因未记录")
-                ));
-            }
-            _ => self.messages.push(format!("#{seq} {kind}")),
+        self.note(line);
+        if let (Some(command_id), Some(input_id)) = (command_id.as_deref(), input_id.as_deref()) {
+            self.alias(command_id, input_id);
         }
+        let key = input_id.as_deref().or(command_id.as_deref()).unwrap_or("");
         if kind == "input.applied"
-            && let Some(answer) = payload["answer"].as_str()
+            && let Some(answer) = answer
         {
-            self.messages.push(format!("Commander：{answer}"));
+            self.outcome(key, Outcome::answer(format!("Commander：{answer}")));
         }
         if kind == "input.rejected"
-            && let Some(reason) = payload["reason"].as_str()
+            && let Some(reason) = reason
         {
-            self.messages.push(format!("输入未应用：{reason}"));
+            self.outcome(
+                key,
+                Outcome::error("输入未应用", format!("输入未应用：{reason}")),
+            );
+        }
+        if kind == "input.rejected"
+            && let Some(index) = self.exchange_index(key)
+        {
+            self.retire_awaiting(index);
         }
         if kind != "run.result"
-            && let Some(command) = event["payload"]["command_id"].as_str()
+            && let Some(command) = command_id.as_deref()
             && let Some(at) = self.awaiting.iter().position(|c| c == command)
         {
             self.awaiting.remove(at);
-            self.messages
-                .push(match event["payload"]["question_id"].as_str() {
-                    Some(question) => format!("已答复 {question}"),
-                    None => "已排队".to_owned(),
-                });
+            let text = match question.as_deref() {
+                Some(question) => format!("已答复 {question}"),
+                None => "已排队".to_owned(),
+            };
+            // A live exchange keeps the receipt in the reserved block. Once the submission has
+            // settled, restating it would quote the user text back onto the tail (M4A-250).
+            let announce = match self.exchange_index(command) {
+                Some(index) => {
+                    let exchange = &self.exchanges[index];
+                    !exchange.settled && self.latest_id.as_deref() == Some(exchange.id.as_str())
+                }
+                None => true,
+            };
+            self.record_outcome(command, Outcome::answer(text), announce);
         }
         kind.starts_with("question.")
             || kind.starts_with("run.")
             || kind.starts_with("team.")
-            || matches!(kind, "attempt.moved" | "attempt.ended")
+            || matches!(kind.as_str(), "attempt.moved" | "attempt.ended")
     }
 
     /// The attached run's attempts tracked by the degraded /proc scan, as getRun's `projection.degraded_tracking`
@@ -526,8 +1447,13 @@ impl App {
         }
     }
 
-    /// A line in the message area (an event of the run, a command's answer).
+    /// A line in the message area that answers no submission.
     pub fn say(&mut self, line: String) {
+        self.note(line);
+    }
+
+    /// Append one notice. Submission, response and control paths do not call this.
+    fn note(&mut self, line: String) {
         self.messages.push(line);
     }
 
@@ -545,177 +1471,258 @@ impl App {
     }
 
     /// Handle one key; `Some` when the user leaves.
+    ///
+    /// Every key goes through [`Self::dispatch`]. The top of [`Self::stack`] owns it, and draw
+    /// uses the same stack (ADR-041 DC-M4T02b).
     pub fn key(&mut self, key: KeyEvent) -> Option<Exit> {
+        self.dispatch(Input::Key(key))
+    }
+
+    /// The only input entry. Keys, pastes and mouse events all arrive here.
+    fn dispatch(&mut self, input: Input) -> Option<Exit> {
+        match input {
+            Input::Key(key) => self.dispatch_top(key),
+            Input::Paste(text) => {
+                self.paste_top(&text);
+                None
+            }
+            Input::Mouse(event) => {
+                self.mouse_top(event);
+                None
+            }
+        }
+    }
+
+    /// A drawn frame smaller than 2×2. The unset size `(0, 0)` is not tiny, so Ctrl+P still
+    /// opens the palette before the first frame.
+    fn tiny_frame(&self) -> bool {
+        let (width, height) = self.drawn.get();
+        width > 0 && height > 0 && (width < 2 || height < 2)
+    }
+
+    /// Give `key` to the top layer, or to the editor when the stack is empty.
+    fn dispatch_top(&mut self, key: KeyEvent) -> Option<Exit> {
+        let Some(layer) = self.stack.last().copied() else {
+            return self.editor_key(key);
+        };
+        match layer {
+            Layer::Detach => self.menu_key(key),
+            Layer::Settings => {
+                self.settings_key(key);
+                None
+            }
+            Layer::Search => self.search_dispatch(key),
+            Layer::Target => {
+                self.target_key(key);
+                None
+            }
+            Layer::Slash => self.slash_dispatch(key),
+            Layer::Status => {
+                self.status_key(key);
+                None
+            }
+            Layer::Palette => self.palette_key(key),
+            Layer::Focus => self.focus_dispatch(key),
+            Layer::Team => {
+                if self.team_key(key) || self.keep_off_hidden_editor(&key) {
+                    None
+                } else {
+                    self.editor_key(key)
+                }
+            }
+            Layer::RunPicker => self.picker_key(key),
+            Layer::Diagnosis => self.diagnosis_key(key),
+        }
+    }
+
+    /// Keys of the 1×1 diagnosis. Anything else is given to the layer underneath, then this
+    /// layer is put back unless that key opened the detach menu.
+    fn diagnosis_key(&mut self, key: KeyEvent) -> Option<Exit> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if let Some(selected) = self.menu {
-            let choices = self.choices();
-            match key.code {
-                KeyCode::Enter => {
-                    self.menu = None;
-                    return choices.get(selected).map(|(_, exit)| *exit);
+        match key.code {
+            KeyCode::Char('p') if ctrl => {
+                self.diag_scroll = self.diag_scroll.saturating_add(1);
+                None
+            }
+            KeyCode::Down => {
+                self.diag_scroll = self.diag_scroll.saturating_add(1);
+                None
+            }
+            KeyCode::Up => {
+                self.diag_scroll = self.diag_scroll.saturating_sub(1);
+                None
+            }
+            KeyCode::Esc => {
+                self.pop_layer(Layer::Diagnosis);
+                None
+            }
+            _ => self.forward_under(key),
+        }
+    }
+
+    fn forward_under(&mut self, key: KeyEvent) -> Option<Exit> {
+        self.pop_layer(Layer::Diagnosis);
+        let exit = self.dispatch_top(key);
+        if self.stack.last() != Some(&Layer::Detach) {
+            self.push_layer(Layer::Diagnosis);
+        }
+        exit
+    }
+
+    fn menu_key(&mut self, key: KeyEvent) -> Option<Exit> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(selected) = self.menu else {
+            self.pop_layer(Layer::Detach);
+            return self.dispatch_top(key);
+        };
+        let choices = self.choices();
+        match key.code {
+            KeyCode::Enter => {
+                self.menu = None;
+                self.pop_layer(Layer::Detach);
+                choices.get(selected).map(|(_, exit)| *exit)
+            }
+            KeyCode::Up => {
+                self.menu = Some(selected.saturating_sub(1));
+                None
+            }
+            KeyCode::Down => {
+                self.menu = Some((selected + 1).min(choices.len() - 1));
+                None
+            }
+            KeyCode::Esc => {
+                self.menu = None;
+                self.pop_layer(Layer::Detach);
+                None
+            }
+            KeyCode::Char('c') if ctrl => {
+                self.menu = None;
+                self.pop_layer(Layer::Detach);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn settings_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(settings) = self.settings.as_mut() else {
+            self.pop_layer(Layer::Settings);
+            return;
+        };
+        match key.code {
+            KeyCode::Esc => {
+                self.settings = None;
+                self.pop_layer(Layer::Settings);
+            }
+            KeyCode::Char('c') if ctrl => {
+                // Settings stays open. Ctrl+C always offers detach, even when the editor has text.
+                self.menu = Some(0);
+                self.push_layer(Layer::Detach);
+            }
+            KeyCode::Char('r') => {
+                if let Some(root) = &self.root {
+                    settings.restore(root);
                 }
-                KeyCode::Up => self.menu = Some(selected.saturating_sub(1)),
-                KeyCode::Down => self.menu = Some((selected + 1).min(choices.len() - 1)),
-                KeyCode::Esc => self.menu = None,
-                KeyCode::Char('c') if ctrl => self.menu = None,
-                _ => {}
+            }
+            KeyCode::Down => settings.scroll(1),
+            KeyCode::Up => settings.scroll(-1),
+            KeyCode::PageDown => settings.scroll(20),
+            KeyCode::PageUp => settings.scroll(-20),
+            _ => (),
+        }
+    }
+
+    fn slash_dispatch(&mut self, key: KeyEvent) -> Option<Exit> {
+        // The selection is not drawn when the editor row is absent. Close the layer and let the
+        // editor keep the key, so Enter submits the draft (M4A-252).
+        if !self.editor_on_screen() {
+            self.slash = None;
+            self.pop_layer(Layer::Slash);
+            return self.dispatch_top(key);
+        }
+        let Some(selected) = self.slash else {
+            self.pop_layer(Layer::Slash);
+            return self.dispatch_top(key);
+        };
+        match key.code {
+            KeyCode::Up => self.slash = Some(selected.saturating_sub(1)),
+            KeyCode::Down => {
+                self.slash = Some((selected + 1).min(self.slash_items().len().saturating_sub(1)));
+            }
+            KeyCode::Esc => {
+                self.slash = None;
+                self.pop_layer(Layer::Slash);
+            }
+            KeyCode::Enter => {
+                if let Some(command) = self.slash_items().get(selected) {
+                    self.editor.set(command);
+                }
+                self.slash = None;
+                self.pop_layer(Layer::Slash);
+                self.submit();
+            }
+            _ => return self.editor_key(key),
+        }
+        None
+    }
+
+    fn focus_dispatch(&mut self, key: KeyEvent) -> Option<Exit> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Up | KeyCode::Down | KeyCode::Enter | KeyCode::Esc => self.focus_key(key),
+            KeyCode::Char('c' | 'p') if ctrl => self.focus_key(key),
+            _ if self.keep_off_hidden_editor(&key) => None,
+            _ => self.editor_key(key),
+        }
+    }
+
+    /// Team and Focus forward a plain character only while the editor row is on screen.
+    fn keep_off_hidden_editor(&self, key: &KeyEvent) -> bool {
+        let plain = matches!(key.code, KeyCode::Char(_))
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT);
+        plain && !self.editor_on_screen()
+    }
+
+    fn search_dispatch(&mut self, key: KeyEvent) -> Option<Exit> {
+        if self.search_key(key) {
+            if self.search.is_none() {
+                self.pop_layer(Layer::Search);
             }
             return None;
         }
-        if let Some(settings) = self.settings.as_mut() {
-            match key.code {
-                KeyCode::Esc => self.settings = None,
-                KeyCode::Char('c') if ctrl => self.menu = Some(0),
-                KeyCode::Char('r') => {
-                    if let Some(root) = &self.root {
-                        settings.restore(root);
-                    }
-                }
-                KeyCode::Down => settings.scroll(1),
-                KeyCode::Up => settings.scroll(-1),
-                KeyCode::PageDown => settings.scroll(20),
-                KeyCode::PageUp => settings.scroll(-20),
-                _ => (),
-            }
-            return None;
-        }
-        if self.picker.is_some() {
-            return self.picker_key(key);
-        }
-        if self.target_picker.is_some() {
-            self.target_key(key);
-            return None;
-        }
-        if let Some(q) = self.reject_note.clone() {
-            if !self
-                .question_options()
-                .iter()
-                .any(|(id, choice, _)| id == &q && choice == "reject")
-            {
-                self.reject_note = None;
-                self.say("问题已更新，请重新选择".into());
-                return None;
-            }
-            if key.code == KeyCode::Esc {
-                self.reject_note = None;
-                return None;
-            }
-            if key.code == KeyCode::Enter {
-                let note = self.editor.text().trim().to_owned();
-                if !note.is_empty() {
-                    self.requests.push(Request::RejectDraft {
-                        question_id: q,
-                        note,
-                    });
-                    self.reject_note = None;
-                    self.editor.clear();
-                }
-                return None;
-            }
-        }
-        let options = self.question_options();
-        if key.code == KeyCode::Tab && !options.is_empty() {
-            let next = self
-                .question_choice
-                .as_ref()
-                .and_then(|(q, c)| {
-                    options
-                        .iter()
-                        .position(|(id, choice, _)| id == q && choice == c)
-                })
-                .map_or(0, |i| (i + 1) % options.len());
-            self.question_choice = Some((options[next].0.clone(), options[next].1.clone()));
-            return None;
-        }
-        if let Some((q, c)) = self.question_choice.clone() {
-            let selected = options
-                .iter()
-                .position(|(id, choice, _)| id == &q && choice == &c);
-            match (key.code, selected) {
-                (KeyCode::Enter, Some(_)) => {
-                    if c == "reject"
-                        && self.run.as_ref().is_some_and(|r| {
-                            r.snapshot["projection"]["questions"]
-                                .as_array()
-                                .is_some_and(|qs| {
-                                    qs.iter().any(|v| {
-                                        v["question_id"] == q && v["reason"] == "spec_approval"
-                                    })
-                                })
-                        })
-                    {
-                        self.reject_note = Some(q);
-                        self.question_choice = None;
-                        self.editor.clear();
-                        self.say("请输入修改意见；Enter 提交，Esc 返回".into());
-                        return None;
-                    }
-                    self.requests.push(Request::Answer {
-                        question_id: q,
-                        choice: c,
-                    });
-                    self.question_choice = None;
-                    return None;
-                }
-                (KeyCode::Up | KeyCode::Down, Some(i)) => {
-                    let next = if key.code == KeyCode::Up {
-                        i.saturating_sub(1)
-                    } else {
-                        (i + 1).min(options.len() - 1)
-                    };
-                    self.question_choice = Some((options[next].0.clone(), options[next].1.clone()));
-                    return None;
-                }
-                _ => self.question_choice = None,
-            }
-            if key.code == KeyCode::Esc {
-                return None;
-            }
-        }
-        if let Some(selected) = self.slash {
-            match key.code {
-                KeyCode::Up => {
-                    self.slash = Some(selected.saturating_sub(1));
-                    return None;
-                }
-                KeyCode::Down => {
-                    self.slash =
-                        Some((selected + 1).min(self.slash_items().len().saturating_sub(1)));
-                    return None;
-                }
-                KeyCode::Esc => {
-                    self.slash = None;
-                    return None;
-                }
-                KeyCode::Enter => {
-                    if let Some(command) = self.slash_items().get(selected) {
-                        self.editor.set(command);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if self.search.is_some() && self.search_key(key) {
-            return None;
-        }
+        self.pop_layer(Layer::Search);
+        self.dispatch_top(key)
+    }
+
+    /// Keys of the editor, the bottom layer. PageUp and PageDown scroll the body.
+    fn editor_key(&mut self, key: KeyEvent) -> Option<Exit> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let plain = !ctrl && !key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Char('c') if ctrl => {
-                if self.editor.is_empty() {
-                    self.menu = Some(0);
+            KeyCode::Char('c') if ctrl => self.ctrl_c(),
+            KeyCode::Char('p') if ctrl => {
+                if self.tiny_frame() {
+                    self.diag_scroll = 0;
+                    self.palette = None;
+                    self.pop_layer(Layer::Palette);
+                    self.push_layer(Layer::Diagnosis);
                 } else {
-                    self.editor.clear();
-                    self.browsing = None;
-                    self.slash = None;
+                    self.palette = Some(0);
+                    self.push_layer(Layer::Palette);
                 }
             }
+            KeyCode::Char('n') if ctrl => self.bump_anchor(),
             KeyCode::Char('r') if ctrl => {
                 self.slash = None;
+                self.pop_layer(Layer::Slash);
                 self.search = Some(Search {
                     query: String::new(),
                     found: None,
                     draft: self.editor.text().to_owned(),
                 });
+                self.push_layer(Layer::Search);
             }
             KeyCode::Char(c) if plain => {
                 self.editor.insert(c.encode_utf8(&mut [0; 4]));
@@ -724,7 +1731,8 @@ impl App {
             }
             KeyCode::BackTab => {
                 if self.has_run() {
-                    self.requests.push(Request::CycleMode);
+                    let id = self.open_exchange("切换模式");
+                    self.push_request(id, Request::CycleMode);
                 } else {
                     self.mode = self.next_mode();
                 }
@@ -744,9 +1752,38 @@ impl App {
             KeyCode::End => self.editor.end(),
             KeyCode::Up => self.older(),
             KeyCode::Down => self.newer(),
+            KeyCode::PageUp => self.scroll_body(true),
+            KeyCode::PageDown => self.scroll_body(false),
             _ => {}
         }
         None
+    }
+
+    /// Page toward older rows when `older` is set, otherwise toward the tail.
+    ///
+    /// The page and the bound are the last frame's layout. Nothing here measures width.
+    fn scroll_body(&mut self, older: bool) {
+        let frame = self.frame_body.borrow();
+        let page = frame.page.max(1);
+        let max = frame.scroll_max;
+        let doc = frame.doc_len;
+        drop(frame);
+        // Keys can repeat before the next draw, so the step accumulates on the stored offset.
+        // Lines appended since that offset was recorded are added first; otherwise a page already
+        // reached slides back toward the new tail.
+        let growth = if self.body_scroll == 0 {
+            0
+        } else {
+            doc.saturating_sub(self.scroll_doc)
+        };
+        let current = self.body_scroll.saturating_add(growth).min(max);
+        let next = if older {
+            current.saturating_add(page)
+        } else {
+            current.saturating_sub(page)
+        };
+        self.body_scroll = next.min(max);
+        self.scroll_doc = doc;
     }
 
     /// A key while the selector is open: Up and Down choose, Enter attaches the run chosen, Esc closes the selector (or
@@ -761,14 +1798,23 @@ impl App {
             }
             KeyCode::Enter => {
                 let run = picker.runs.get(picker.selected).map(|r| r.run_id.clone());
+                let exchange_id = picker.exchange_id.clone();
                 self.picker = None;
+                self.pop_layer(Layer::RunPicker);
                 if let Some(run) = run {
-                    self.requests.push(Request::Attach(run));
+                    let id = exchange_id.unwrap_or_else(|| self.open_exchange("附着"));
+                    self.push_request(id, Request::Attach(run));
                 }
             }
             KeyCode::Esc if picker.leaves => return Some(Exit::Detach),
-            KeyCode::Esc => self.picker = None,
-            KeyCode::Char('c') if ctrl => self.menu = Some(0),
+            KeyCode::Esc => {
+                self.picker = None;
+                self.pop_layer(Layer::RunPicker);
+            }
+            KeyCode::Char('c') if ctrl => {
+                self.menu = Some(0);
+                self.push_layer(Layer::Detach);
+            }
             _ => {}
         }
         None
@@ -833,17 +1879,65 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.menu.is_some()
-            || self.picker.is_some()
-            || self.target_picker.is_some()
-            || self.settings.is_some()
-        {
+        self.dispatch(Input::Paste(text.to_owned()));
+    }
+
+    /// One mouse event, routed through the same stack. Mouse mode stays off (ADR-041 Q6); this
+    /// does not move a selection or change the editor.
+    pub fn mouse(&mut self, event: MouseEvent) {
+        self.dispatch(Input::Mouse(event));
+    }
+
+    fn paste_top(&mut self, text: &str) {
+        let Some(layer) = self.stack.last().copied() else {
+            self.paste_into_editor(text);
             return;
+        };
+        match layer {
+            Layer::Diagnosis
+            | Layer::Detach
+            | Layer::RunPicker
+            | Layer::Palette
+            | Layer::Status
+            | Layer::Target
+            | Layer::Settings => {}
+            Layer::Search => self.paste_into_search(text),
+            Layer::Slash | Layer::Team | Layer::Focus => {
+                if self.editor_on_screen() {
+                    self.paste_into_editor(text);
+                }
+            }
         }
-        self.search = None;
+    }
+
+    fn paste_into_editor(&mut self, text: &str) {
         self.browsing = None;
         self.editor.insert(text);
         self.update_slash();
+    }
+
+    fn paste_into_search(&mut self, text: &str) {
+        let total = self.history.entries().len();
+        let Some(search) = self.search.as_mut() else {
+            self.pop_layer(Layer::Search);
+            return;
+        };
+        let flat = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        search.query.push_str(&flat);
+        let query = search.query.clone();
+        let from = Self::from(search.found, total);
+        let found = self.history.search(&query, from);
+        if let Some(search) = self.search.as_mut() {
+            search.found = found;
+        }
+        if let Some(matched) = found.and_then(|i| self.history.entries().get(i).cloned()) {
+            self.editor.set(&matched);
+        }
+    }
+
+    fn mouse_top(&mut self, event: MouseEvent) {
+        let _layer = self.stack.last().copied();
+        let _received = (event.kind, event.column, event.row, event.modifiers);
     }
 
     fn submit(&mut self) {
@@ -852,15 +1946,16 @@ impl App {
         }
         let text = self.editor.take();
         self.slash = None;
+        self.pop_layer(Layer::Slash);
         self.browsing = None;
+        self.body_scroll = 0;
+        self.scroll_doc = 0;
         match self.history.append(&text) {
-            Err(e) => self.messages.push(format!("输入历史未能保存：{e}")),
-            Ok(Some(diagnostic)) => self
-                .messages
-                .push(format!("项目状态目录的权限未能收紧：{diagnostic}")),
+            Err(e) => self.note(format!("输入历史未能保存：{e}")),
+            Ok(Some(diagnostic)) => self.note(format!("项目状态目录的权限未能收紧：{diagnostic}")),
             Ok(None) => {}
         }
-        self.messages.push(format!("你：{text}"));
+        let id = self.open_exchange(&text);
         let mut words = text.split_whitespace();
         if words.next() == Some("/settings") {
             let role = words.next().unwrap_or("developer");
@@ -874,52 +1969,76 @@ impl App {
                         .clone()
                         .unwrap_or_else(hoh_core::prompt_files::global_root),
                 ) {
-                    Ok(settings) => self.settings = Some(settings),
-                    Err(e) => self.messages.push(format!("设置无法打开：{e}")),
+                    Ok(settings) => {
+                        self.settings = Some(settings);
+                        self.push_layer(Layer::Settings);
+                    }
+                    Err(e) => self.outcome(
+                        &id,
+                        Outcome::error("设置无法打开", format!("设置无法打开：{e}")),
+                    ),
                 }
             }
             return;
         }
         let command = text.trim();
         match command {
-            "/plan" => self.choose_mode("PLAN"),
-            "/build" => self.choose_mode("BUILD"),
-            "/auto" => self.choose_mode("AUTO"),
+            "/plan" => self.choose_mode(&id, "PLAN"),
+            "/build" => self.choose_mode(&id, "BUILD"),
+            "/auto" => self.choose_mode(&id, "AUTO"),
             "/resume" => {
-                if !self.open_picker(false) {
-                    self.messages.push("没有可附着的 Run。".to_owned());
+                if !self.open_picker(false, Some(id.clone())) {
+                    self.outcome(
+                        &id,
+                        Outcome::error("没有可附着的 Run", "没有可附着的 Run。"),
+                    );
                 }
             }
-            "/status" | "/help" | "/team" | "/model" => self.information(command),
+            "/status" | "/help" | "/team" | "/model" => self.information(&id, command),
             _ if command.split_whitespace().next() == Some("/agent") => {
                 let rest = command.strip_prefix("/agent").unwrap_or_default().trim();
                 let (role, body) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-                self.requests.push(Request::ResolveTarget {
-                    name: role.into(),
-                    text: body.trim().into(),
-                    draft: text.clone(),
-                    role_only: true,
-                });
+                self.push_request(
+                    id,
+                    Request::ResolveTarget {
+                        name: role.into(),
+                        text: body.trim().into(),
+                        draft: text.clone(),
+                        role_only: true,
+                    },
+                );
             }
-            _ if command.starts_with('/') => self
-                .messages
-                .push(format!("未知命令（unknown command）：{command}，未发送。")),
+            _ if command.starts_with('/') => {
+                self.outcome(
+                    &id,
+                    Outcome::error(
+                        "未知命令",
+                        format!("未知命令（unknown command）：{command}，未发送。"),
+                    ),
+                );
+            }
             _ if command.starts_with('@') => {
                 let (name, body) = command[1..]
                     .split_once(char::is_whitespace)
                     .unwrap_or((&command[1..], ""));
-                self.requests.push(Request::ResolveTarget {
-                    name: name.into(),
-                    text: body.trim().into(),
-                    draft: text.clone(),
-                    role_only: false,
-                });
+                self.push_request(
+                    id,
+                    Request::ResolveTarget {
+                        name: name.into(),
+                        text: body.trim().into(),
+                        draft: text,
+                        role_only: false,
+                    },
+                );
             }
-            _ if self.has_run() => self.requests.push(Request::Input(text)),
-            _ => self.requests.push(Request::Start {
-                goal: text,
-                mode: self.mode.clone(),
-            }),
+            _ if self.has_run() => self.push_request(id, Request::Input(text)),
+            _ => self.push_request(
+                id,
+                Request::Start {
+                    goal: text,
+                    mode: self.mode.clone(),
+                },
+            ),
         }
     }
 
@@ -941,26 +2060,54 @@ impl App {
     }
 
     fn update_slash(&mut self) {
-        self.slash = (!self.slash_items().is_empty()).then_some(0);
+        if !self.editor_on_screen() {
+            self.slash = None;
+            self.pop_layer(Layer::Slash);
+            return;
+        }
+        if self.slash_items().is_empty() {
+            self.slash = None;
+            self.pop_layer(Layer::Slash);
+        } else {
+            self.slash = Some(0);
+            self.push_layer(Layer::Slash);
+        }
     }
 
-    pub fn target(&mut self, name: &str, text: &str, draft: &str, role_only: bool) {
-        let Some(run) = &self.run else {
-            self.say("输入未发送：没有附着的 Run".into());
+    pub fn target(
+        &mut self,
+        exchange_id: &str,
+        name: &str,
+        text: &str,
+        draft: &str,
+        role_only: bool,
+    ) {
+        let Some(snapshot) = self.run.as_ref().map(|run| run.snapshot.clone()) else {
+            self.outcome(
+                exchange_id,
+                Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
+            );
             return;
         };
         if name.is_empty() || text.is_empty() {
-            self.say("输入未发送：请指定目标和正文（@role 正文 或 /agent <role> <text>）".into());
+            self.outcome(
+                exchange_id,
+                Outcome::error(
+                    "输入未发送",
+                    "输入未发送：请指定目标和正文（@role 正文 或 /agent <role> <text>）",
+                ),
+            );
             return;
         }
-        let members: Vec<_> = run.snapshot["projection"]["team"]
+        let members: Vec<_> = snapshot["projection"]["team"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|m| m["removed"] != true && m["agent"].is_string())
+            .cloned()
             .collect();
-        let explicit = members.iter().find(|m| m["role"] == name);
-        let mut roles: Vec<String> = if explicit.is_some() {
+        let explicit = members.iter().any(|m| m["role"] == name);
+        let mut roles: Vec<String> = if explicit {
             vec![name.to_owned()]
         } else if role_only {
             Vec::new()
@@ -977,7 +2124,7 @@ impl App {
             let active: Vec<_> = roles
                 .iter()
                 .filter(|r| {
-                    run.snapshot["projection"]["active_roles"]
+                    snapshot["projection"]["active_roles"]
                         .as_array()
                         .is_some_and(|active| active.iter().any(|a| a.as_str() == Some(r.as_str())))
                 })
@@ -988,22 +2135,28 @@ impl App {
             }
         }
         match roles.as_slice() {
-            [] => self.say(format!("输入未发送：未知目标 {name}")),
-            [role] => self.send_to(role.clone(), text.to_owned()),
+            [] => self.outcome(
+                exchange_id,
+                Outcome::error("输入未发送", format!("输入未发送：未知目标 {name}")),
+            ),
+            [role] => self.send_to(exchange_id, role.clone(), text.to_owned()),
             _ => {
                 self.target_picker = Some(TargetPicker {
                     roles,
                     selected: 0,
                     text: text.to_owned(),
                     draft: draft.to_owned(),
-                })
+                    exchange_id: exchange_id.to_owned(),
+                });
+                self.push_layer(Layer::Target);
             }
         }
     }
 
-    fn send_to(&mut self, role: String, text: String) {
-        self.say(format!("→ {role}：{text}"));
-        self.requests.push(Request::InputTo { role, text });
+    fn send_to(&mut self, exchange_id: &str, role: String, text: String) {
+        let said = format!("→ {role}：{text}");
+        self.outcome(exchange_id, Outcome::answer(said));
+        self.push_request(exchange_id.to_owned(), Request::InputTo { role, text });
     }
 
     fn target_key(&mut self, key: KeyEvent) {
@@ -1016,75 +2169,87 @@ impl App {
                 picker.selected = (picker.selected + 1).min(picker.roles.len().saturating_sub(1))
             }
             KeyCode::Enter => {
-                if let Some(picker) = self.target_picker.take()
-                    && let Some(role) = picker.roles.get(picker.selected)
-                {
-                    self.send_to(role.clone(), picker.text);
+                if let Some(picker) = self.target_picker.take() {
+                    let TargetPicker {
+                        roles,
+                        selected,
+                        text,
+                        exchange_id,
+                        ..
+                    } = picker;
+                    self.pop_layer(Layer::Target);
+                    if let Some(role) = roles.get(selected) {
+                        self.send_to(&exchange_id, role.clone(), text);
+                    }
+                } else {
+                    self.pop_layer(Layer::Target);
                 }
             }
             KeyCode::Esc => {
                 let draft = picker.draft.clone();
                 self.target_picker = None;
+                self.pop_layer(Layer::Target);
                 self.editor.set(&draft);
             }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.target_picker = None;
+                self.pop_layer(Layer::Target);
                 self.editor.clear();
             }
             _ => {}
         }
     }
 
-    fn information(&mut self, command: &str) {
-        if command == "/help" {
-            self.say("键位：Enter 发送 · Shift+Tab 切换模式 · ↑↓ 选择/历史 · Esc 返回 · Ctrl+R 搜索 · Ctrl+C 清空/退出".into());
-            self.say(format!(
-                "命令：{}；/agent <role> <text> 显式转发；@role 正文指定职位",
+    fn information(&mut self, exchange_id: &str, command: &str) {
+        let mode = self.mode().to_owned();
+        let text = if command == "/help" {
+            format!(
+                "键位：Enter 发送 · Shift+Tab 切换模式 · ↑↓ 选择/历史 · PgUp/PgDn 翻阅正文 · Esc 返回 · Ctrl+R 搜索 · Ctrl+C 清空/退出 命令：{}；/agent <role> <text> 显式转发；@role 正文指定职位",
                 COMMANDS.join(" ")
-            ));
-            return;
-        }
-        let Some(run) = &self.run else {
-            self.say(format!(
-                "当前没有附着的 Run；下次启动模式 {}。",
-                self.mode()
-            ));
-            return;
-        };
-        if command == "/status" {
-            let trace = trace_summary(&run.snapshot["projection"]["trace"]);
-            self.say(format!(
-                "Run {} · 状态 {} · 模式 {} · revision {}",
-                run.run_id,
-                run.snapshot["state"].as_str().unwrap_or(&run.label),
-                run.mode,
-                run.snapshot["revision"]
-            ));
-            if let Some(line) = trace {
-                self.say(line);
+            )
+        } else if let Some(run) = &self.run {
+            if command == "/status" {
+                let mut status = format!(
+                    "Run {} · 状态 {} · 模式 {} · revision {}",
+                    run.run_id,
+                    run.snapshot["state"].as_str().unwrap_or(&run.label),
+                    run.mode,
+                    run.snapshot["revision"]
+                );
+                if let Some(line) = trace_summary(&run.snapshot["projection"]["trace"]) {
+                    status.push_str(" · ");
+                    status.push_str(&line);
+                }
+                status
+            } else {
+                let mut lines: Vec<_> = run.snapshot["projection"]["team"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|m| {
+                        format!(
+                            "{} → {} · model {}{}",
+                            m["role"].as_str().unwrap_or("?"),
+                            m["agent"].as_str().unwrap_or("未绑定"),
+                            m["model"].as_str().unwrap_or("底座默认"),
+                            if m["removed"] == true {
+                                "（已移除）"
+                            } else {
+                                ""
+                            }
+                        )
+                    })
+                    .collect();
+                lines.push(
+                    "以上为当前 Run 的职位绑定与模型；项目团队/模型设置在 checkpoint 生效。TUI 编辑属后续任务。"
+                        .to_owned(),
+                );
+                lines.join(" · ")
             }
         } else {
-            let lines: Vec<_> = run.snapshot["projection"]["team"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|m| {
-                    format!(
-                        "{} → {} · model {}{}",
-                        m["role"].as_str().unwrap_or("?"),
-                        m["agent"].as_str().unwrap_or("未绑定"),
-                        m["model"].as_str().unwrap_or("底座默认"),
-                        if m["removed"] == true {
-                            "（已移除）"
-                        } else {
-                            ""
-                        }
-                    )
-                })
-                .collect();
-            self.messages.extend(lines);
-            self.say("以上为当前 Run 的职位绑定与模型；项目团队/模型设置在 checkpoint 生效。TUI 编辑属后续任务。".into());
-        }
+            format!("当前没有附着的 Run；下次启动模式 {mode}。")
+        };
+        self.outcome(exchange_id, Outcome::answer(text));
     }
 
     fn older(&mut self) {
@@ -1117,153 +2282,888 @@ impl App {
         }
     }
 
-    pub fn draw(&self, frame: &mut Frame) {
-        let [top, body, input, status] = Layout::vertical([
+    fn members(&self) -> Vec<Member> {
+        let Some(run) = &self.run else {
+            return Vec::new();
+        };
+        run.snapshot["projection"]["team"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|member| {
+                Some(Member {
+                    role: member["role"].as_str()?.to_owned(),
+                    agent: member["agent"].as_str().unwrap_or("未绑定").to_owned(),
+                    epoch: member["role_epoch"].as_i64().unwrap_or(0),
+                    session: member["session_id"].as_str().unwrap_or("无").to_owned(),
+                    removed: member["removed"] == true,
+                })
+            })
+            .collect()
+    }
+
+    fn member_line(member: &Member) -> String {
+        format!(
+            "{} · {} · epoch {} · session {}{}",
+            member.role,
+            member.agent,
+            member.epoch,
+            member.session,
+            if member.removed { " 已移除" } else { "" }
+        )
+    }
+
+    fn focus_members(&self) -> Vec<Member> {
+        let members = self.members();
+        match &self.focus_agent {
+            Some(agent) => members
+                .into_iter()
+                .filter(|member| &member.agent == agent)
+                .collect(),
+            None => members,
+        }
+    }
+
+    /// Lines of the Focus detail. Empty until a role is chosen, and only that role afterwards.
+    fn focus_lines(&self) -> Vec<String> {
+        if self.view != View::Focus {
+            return Vec::new();
+        }
+        if self.focus_at.is_some() || self.focus_role.is_none() {
+            return vec!["聚焦内容为空".to_owned(), "选择聚焦 · 未选择".to_owned()];
+        }
+        let role = self.focus_role.as_deref().unwrap_or_default();
+        let Some(member) = self.members().into_iter().find(|m| m.role == role) else {
+            return vec![format!("聚焦 {role}")];
+        };
+        // The session is its own line so a detail pane still shows the whole id.
+        let mut lines = vec![
+            format!("聚焦 {role}"),
+            member.session.clone(),
+            format!("epoch {}", member.epoch),
+        ];
+        if member.removed {
+            lines.push("已移除".to_owned());
+        }
+        lines
+    }
+
+    fn anchor_line(&self) -> Option<String> {
+        if self.anchor_offset == 0 || self.run.is_none() {
+            return None;
+        }
+        let seq = self.anchor_seq.unwrap_or(0);
+        Some(format!(
+            "锚 event:{}:{seq}:0/{}",
+            self.project, self.anchor_offset
+        ))
+    }
+
+    fn bump_anchor(&mut self) {
+        let Some(run) = &self.run else {
+            return;
+        };
+        if self.anchor_seq.is_none() {
+            self.anchor_seq = Some(run.snapshot["watermark"].as_i64().unwrap_or(run.last));
+        }
+        self.anchor_offset = self.anchor_offset.saturating_add(1);
+    }
+
+    fn apply_palette(&mut self, selected: usize) {
+        self.pop_layer(Layer::Palette);
+        self.palette = None;
+        self.status_page = false;
+        self.pop_layer(Layer::Status);
+        match PALETTE.get(selected).copied() {
+            Some("工作区") => {
+                self.view = View::Workspace;
+                self.split = false;
+                self.focus_at = None;
+                self.pop_layer(Layer::Focus);
+                self.pop_layer(Layer::Team);
+            }
+            Some("团队") => {
+                self.view = View::Team;
+                self.focus_at = None;
+                self.pop_layer(Layer::Focus);
+                self.push_layer(Layer::Team);
+            }
+            Some("聚焦") => {
+                self.view = View::Focus;
+                self.pop_layer(Layer::Team);
+                if self.focus_role.is_none() {
+                    self.focus_at = Some(0);
+                    self.push_layer(Layer::Focus);
+                } else {
+                    self.focus_at = None;
+                    self.pop_layer(Layer::Focus);
+                }
+            }
+            Some("分屏") => self.split = true,
+            Some("状态") => {
+                self.status_page = true;
+                self.status_scroll = 0;
+                self.push_layer(Layer::Status);
+            }
+            _ => {}
+        }
+    }
+
+    fn palette_key(&mut self, key: KeyEvent) -> Option<Exit> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let selected = self.palette.unwrap_or(0);
+        match key.code {
+            KeyCode::Up => self.palette = Some(selected.saturating_sub(1)),
+            KeyCode::Down => {
+                self.palette = Some((selected + 1).min(PALETTE.len().saturating_sub(1)));
+            }
+            KeyCode::Enter => {
+                self.palette = None;
+                self.apply_palette(selected);
+            }
+            KeyCode::Esc | KeyCode::Char('p') if ctrl || key.code == KeyCode::Esc => {
+                self.palette = None;
+                self.pop_layer(Layer::Palette);
+            }
+            KeyCode::Char('c') if ctrl => {
+                self.palette = None;
+                self.pop_layer(Layer::Palette);
+                self.ctrl_c();
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn ctrl_c(&mut self) {
+        if self.editor.is_empty() {
+            self.menu = Some(0);
+            self.push_layer(Layer::Detach);
+        } else {
+            self.editor.clear();
+            self.browsing = None;
+            self.slash = None;
+            self.pop_layer(Layer::Slash);
+        }
+    }
+
+    fn focus_key(&mut self, key: KeyEvent) -> Option<Exit> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let selected = self.focus_at.unwrap_or(0);
+        let last = self.focus_members().len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up => self.focus_at = Some(selected.saturating_sub(1)),
+            KeyCode::Down => self.focus_at = Some((selected + 1).min(last)),
+            KeyCode::Enter => {
+                if let Some(member) = self.focus_members().get(selected) {
+                    self.focus_role = Some(member.role.clone());
+                }
+                self.focus_at = None;
+                self.pop_layer(Layer::Focus);
+                self.pop_layer(Layer::Team);
+            }
+            KeyCode::Esc => {
+                self.focus_at = None;
+                self.focus_role = None;
+                self.pop_layer(Layer::Focus);
+                self.view = View::Team;
+                self.push_layer(Layer::Team);
+            }
+            KeyCode::Char('c') if ctrl => {
+                self.focus_at = None;
+                self.pop_layer(Layer::Focus);
+                self.ctrl_c();
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.palette = Some(0);
+                self.push_layer(Layer::Palette);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Keys of the team list. False when the key belongs to the editor.
+    fn team_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let last = self.members().len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up => self.team_at = self.team_at.saturating_sub(1),
+            KeyCode::Down => self.team_at = (self.team_at + 1).min(last),
+            KeyCode::Enter => self.choose_member(),
+            KeyCode::Esc => {
+                self.view = View::Workspace;
+                self.split = false;
+                self.focus_at = None;
+                self.pop_layer(Layer::Focus);
+                self.pop_layer(Layer::Team);
+            }
+            KeyCode::Char('c') if ctrl => self.ctrl_c(),
+            KeyCode::Char('p') if ctrl => {
+                self.palette = Some(0);
+                self.push_layer(Layer::Palette);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn choose_member(&mut self) {
+        let members = self.members();
+        let Some(member) = members.get(self.team_at).cloned() else {
+            return;
+        };
+        let shared = members
+            .iter()
+            .filter(|other| other.agent == member.agent && other.agent != "未绑定")
+            .count();
+        self.focus_agent = Some(member.agent);
+        self.view = View::Focus;
+        if shared > 1 {
+            self.focus_role = None;
+            self.focus_at = Some(0);
+            self.push_layer(Layer::Focus);
+        } else {
+            self.focus_role = Some(member.role);
+            self.focus_at = None;
+            self.pop_layer(Layer::Focus);
+            self.pop_layer(Layer::Team);
+        }
+    }
+
+    fn status_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.status_page = false;
+                self.pop_layer(Layer::Status);
+            }
+            KeyCode::Down => {
+                let last = self.status_facts().len().saturating_sub(1);
+                self.status_scroll = (self.status_scroll + 1).min(last);
+            }
+            KeyCode::Up => self.status_scroll = self.status_scroll.saturating_sub(1),
+            KeyCode::Char('c') if ctrl => {
+                self.status_page = false;
+                self.pop_layer(Layer::Status);
+                self.ctrl_c();
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.status_page = false;
+                self.pop_layer(Layer::Status);
+                self.palette = Some(0);
+                self.push_layer(Layer::Palette);
+            }
+            _ => {}
+        }
+    }
+
+    /// Input rows, oldest first. Order is the last committed seq of each id. The layout cuts them.
+    fn input_texts(&self) -> Vec<String> {
+        let Some(run) = &self.run else {
+            return Vec::new();
+        };
+        let mut last_seq: std::collections::BTreeMap<&str, i64> = std::collections::BTreeMap::new();
+        for (seq, fact) in &run.folded.seqs {
+            if let Some(id) = fact.input_id.as_deref() {
+                last_seq.insert(id, *seq);
+            }
+        }
+        let mut ids: Vec<&str> = run.folded.inputs.keys().map(String::as_str).collect();
+        ids.sort_by_key(|id| (last_seq.get(id).copied().unwrap_or(0), *id));
+        ids.into_iter()
+            .map(|id| run.folded.inputs[id].line(id))
+            .collect()
+    }
+
+    /// Typed blocks for the main pane. Run, anchor, focus and drawer rows are prefixes. The
+    /// latest unsettled exchange is one block of its own text, not a pair of message indexes.
+    fn body_blocks(&self, with_focus: bool) -> Vec<BodyBlock> {
+        let mut blocks = Vec::new();
+        if self.run.is_none() {
+            if self.runs.is_empty() {
+                blocks.push(BodyBlock::Prefix(
+                    "还没有 Run：输入目标并回车新建一个。".to_owned(),
+                ));
+            }
+            // Drawers join this prefix. This slice has none.
+            blocks.extend(self.runs.iter().map(|run| BodyBlock::Prefix(run.text())));
+        }
+        if let Some(anchor) = self.anchor_line() {
+            blocks.push(BodyBlock::Prefix(anchor));
+        }
+        if with_focus {
+            blocks.extend(self.focus_lines().into_iter().map(BodyBlock::Prefix));
+        }
+        blocks.extend(self.input_texts().into_iter().map(BodyBlock::Input));
+        for line in &self.messages {
+            blocks.push(BodyBlock::Notice(line.clone()));
+        }
+        if let Some(exchange) = self.latest_id.as_ref().and_then(|id| {
+            self.exchanges
+                .iter()
+                .find(|exchange| &exchange.id == id && !exchange.settled)
+        }) {
+            blocks.push(BodyBlock::Exchange {
+                user: exchange.user.clone(),
+                answer: exchange.answer.clone(),
+                error_title: exchange.error_title.clone(),
+                error: exchange.error.clone(),
+            });
+        }
+        blocks
+    }
+
+    /// The main pane through the one body layout. `body_scroll` is rows above the tail.
+    fn pane_lines(&self, with_focus: bool, width: usize, height: usize) -> Laid {
+        layout_body(
+            &self.body_blocks(with_focus),
+            BodyWindow {
+                width,
+                height,
+                scroll_from_end: self.body_scroll,
+                scroll_doc: self.scroll_doc,
+            },
+        )
+    }
+
+    /// The body rectangle and its lines, once. Compact uses the full frame width. Standard splits
+    /// columns from that same rectangle, so the scroll bound cannot use a different width.
+    fn plan_frame(&self, area: Rect) -> FrameBody {
+        if area.width < 2 || area.height < 2 {
+            let laid = self.pane_lines(true, usize::from(area.width), 0);
+            return FrameBody {
+                class: FrameClass::Tiny,
+                lines: laid.lines,
+                main: area,
+                cover: area,
+                extras: Vec::new(),
+                scroll_max: laid.scroll_max,
+                doc_len: laid.doc_len,
+                page: laid.page,
+                search_row: None,
+                top: area,
+                editor: Rect::default(),
+                status: Rect::default(),
+            };
+        }
+        if area.width < 80 || area.height < 12 {
+            let body = Rect {
+                x: area.x,
+                y: area.y.saturating_add(1),
+                width: area.width,
+                height: area.height.saturating_sub(3),
+            };
+            let laid = self.pane_lines(true, usize::from(body.width), usize::from(body.height));
+            let top = Rect {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: 1,
+            };
+            let status = if area.height >= 2 {
+                Rect {
+                    x: area.x,
+                    y: area.bottom().saturating_sub(1),
+                    width: area.width,
+                    height: 1,
+                }
+            } else {
+                Rect::default()
+            };
+            let editor = if area.height >= 3 {
+                Rect {
+                    x: area.x,
+                    y: area.bottom().saturating_sub(2),
+                    width: area.width,
+                    height: 1,
+                }
+            } else {
+                Rect::default()
+            };
+            // The cover is the top bar plus the body. The editor row stays outside it (M4A-205).
+            let cover = if editor.height > 0 {
+                Rect {
+                    x: area.x,
+                    y: area.y,
+                    width: area.width,
+                    height: editor.y.saturating_sub(area.y),
+                }
+            } else {
+                area
+            };
+            return FrameBody {
+                class: FrameClass::Compact,
+                lines: laid.lines,
+                main: body,
+                cover,
+                extras: Vec::new(),
+                scroll_max: laid.scroll_max,
+                doc_len: laid.doc_len,
+                page: laid.page,
+                search_row: (editor.height > 0).then_some(editor),
+                top,
+                editor,
+                status,
+            };
+        }
+        let [top, body, editor, status] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
-        .areas(frame.area());
+        .areas(area);
+        let (_, panes) = columns(area.width, self.split, self.view != View::Workspace);
+        // The detail pane is wide enough for a session id (`world-<uuid>-<role>`).
+        let areas: Vec<Rect> = match panes {
+            1 => vec![body],
+            2 => Layout::horizontal([Constraint::Min(0), Constraint::Length(56)])
+                .split(body)
+                .to_vec(),
+            _ => Layout::horizontal([
+                Constraint::Min(0),
+                Constraint::Length(56),
+                Constraint::Length(8),
+            ])
+            .split(body)
+            .to_vec(),
+        };
+        let main = areas[0];
+        let laid = self.pane_lines(
+            panes == 1,
+            usize::from(main.width),
+            usize::from(main.height),
+        );
+        let mut extras = Vec::new();
+        if let Some(detail) = areas.get(1).copied() {
+            let focus: Vec<BodyBlock> = self
+                .focus_lines()
+                .into_iter()
+                .map(BodyBlock::Notice)
+                .collect();
+            let detail_lines = layout_body(
+                &focus,
+                BodyWindow {
+                    width: usize::from(detail.width),
+                    height: usize::from(detail.height),
+                    scroll_from_end: 0,
+                    scroll_doc: 0,
+                },
+            );
+            extras.push((detail, detail_lines.lines));
+        }
+        if let Some(third) = areas.get(2).copied() {
+            let column = vec![BodyBlock::Notice("第三列".to_owned())];
+            let third_lines = layout_body(
+                &column,
+                BodyWindow {
+                    width: usize::from(third.width),
+                    height: usize::from(third.height),
+                    scroll_from_end: 0,
+                    scroll_doc: 0,
+                },
+            );
+            extras.push((third, third_lines.lines));
+        }
+        FrameBody {
+            class: FrameClass::Standard,
+            lines: laid.lines,
+            main,
+            cover: body,
+            extras,
+            scroll_max: laid.scroll_max,
+            doc_len: laid.doc_len,
+            page: laid.page,
+            search_row: Some(status),
+            top,
+            editor,
+            status,
+        }
+    }
+
+    pub fn draw(&self, frame: &mut Frame) {
+        self.layout(frame);
+    }
+
+    /// Classify the frame, lay the body out once, then paint that result.
+    fn layout(&self, frame: &mut Frame) {
+        let area = frame.area();
+        self.drawn.set((area.width, area.height));
+        let planned = self.plan_frame(area);
+        *self.frame_body.borrow_mut() = planned;
+        let class = self.frame_body.borrow().class;
+        match class {
+            FrameClass::Tiny => self.paint_tiny(frame),
+            FrameClass::Compact => self.paint_compact(frame),
+            FrameClass::Standard => self.paint_standard(frame),
+        }
+    }
+
+    fn paint_standard(&self, frame: &mut Frame) {
+        let planned = self.frame_body.borrow().clone();
         let bar = Style::new().add_modifier(Modifier::REVERSED);
         let run = match &self.run {
             Some(run) => format!("run {} {}", run.run_id, run.label),
             None => "run 无".to_owned(),
         };
-        frame.render_widget(
-            Paragraph::new(format!(
-                " HoH │ {} │ 模式 {} │ {run} │ baseline {} │ host 已连接 ",
-                self.project,
-                self.mode(),
-                self.baseline()
-            ))
-            .style(bar),
-            top,
+        let mut head = format!(
+            " HoH │ {} │ 模式 {} │ {run} │ baseline {} │ host 已连接 ",
+            self.project,
+            self.mode_label(),
+            self.baseline()
         );
-        // Unattached, the runs come first, then the latest messages that fit.
-        let mut lines: Vec<Line> = Vec::new();
-        if self.run.is_none() {
-            if self.runs.is_empty() {
-                lines.push(Line::from("还没有 Run：输入目标并回车新建一个。"));
-            }
-            let width = usize::from(body.width);
-            lines.extend(
-                self.runs
-                    .iter()
-                    .take(usize::from(body.height))
-                    .map(|r| Line::from(r.line(width))),
-            );
+        if planned.top.width >= 80 {
+            let (label, _) = columns(planned.top.width, self.split, self.view != View::Workspace);
+            head = format!("布局 {label} │{head}");
         }
-        if let Some(run) = &self.run {
-            for q in run.snapshot["projection"]["questions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                lines.push(Line::from(format!(
-                    "问题：{}",
-                    q["text"].as_str().unwrap_or_default()
-                )));
-                for c in q["choices"].as_array().into_iter().flatten() {
-                    let selected = self.question_choice.as_ref().is_some_and(|(id, choice)| {
-                        q["question_id"] == *id && c["choice_id"] == *choice
-                    });
-                    lines.push(Line::from(format!(
-                        "{} {}",
-                        if selected { ">" } else { " " },
-                        c["label"].as_str().unwrap_or_default()
-                    )));
-                }
-            }
-            if !lines.is_empty() {
-                lines.push(Line::from(
-                    "Tab 选择答复 · ↑↓ 选项 · Enter 确认 · Esc 返回输入",
-                ));
-            }
+        frame.render_widget(Paragraph::new(head).style(bar), planned.top);
+        // Lines are already wrapped or cut to the pane width. A second wrap would clip the tail.
+        frame.render_widget(Paragraph::new(planned.lines), planned.main);
+        for (area, lines) in &planned.extras {
+            frame.render_widget(Paragraph::new(lines.clone()), *area);
         }
-        let room = usize::from(body.height).saturating_sub(lines.len());
-        let shown = room.min(self.messages.len());
-        lines.extend(
-            self.messages[self.messages.len() - shown..]
-                .iter()
-                .map(|m| Line::from(m.as_str())),
-        );
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), body);
         let prompt = "> ";
-        let room = usize::from(input.width).saturating_sub(prompt.len());
+        let room = usize::from(planned.editor.width).saturating_sub(prompt.len());
         let (visible, column) = self.editor.view(room);
         // Two spans: ratatui splits each into graphemes on its own, so the text's first character never joins the
         // prompt's space (a halfwidth sound mark would, three cells wide; M1T08R-38).
         frame.render_widget(
             Paragraph::new(Line::from(vec![Span::raw(prompt), Span::raw(visible)])),
-            input,
+            planned.editor,
         );
-        let line = match &self.search {
-            Some(s) => format!(
-                " 反向搜索：{}{} │ Enter 选定 · Esc 取消 · Ctrl+R 更早",
-                s.query,
-                if s.found.is_none() && !s.query.is_empty() {
-                    "（无匹配）"
+        let line = match (&self.picker, &self.run) {
+            (Some(picker), _) => format!(
+                " 选择 Run │ ↑↓ 选择 · Enter 附着 · Esc {}",
+                if picker.leaves { "脱离" } else { "返回" }
+            ),
+            (None, Some(run)) => format!(
+                " {} │ 事件 {} · #{}{} │ Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出",
+                self.mode(),
+                run.events,
+                run.last,
+                if run.degraded.is_empty() {
+                    String::new()
                 } else {
-                    ""
+                    format!(" · 跟踪降级 {}", run.degraded.len())
                 }
             ),
-            None => match (&self.picker, &self.run) {
-                (Some(picker), _) => format!(
-                    " 选择 Run │ ↑↓ 选择 · Enter 附着 · Esc {}",
-                    if picker.leaves { "脱离" } else { "返回" }
-                ),
-                (None, Some(run)) => format!(
-                    " {} │ 事件 {} · #{}{} │ Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出",
-                    self.mode(),
-                    run.events,
-                    run.last,
-                    if run.degraded.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · 跟踪降级 {}", run.degraded.len())
-                    }
-                ),
-                (None, None) => format!(
-                    " {} │ host 已连接 │ Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出",
-                    self.mode()
-                ),
-            },
+            (None, None) => format!(
+                " {} │ host 已连接 │ Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出",
+                self.mode()
+            ),
         };
-        frame.render_widget(Paragraph::new(line).style(bar), status);
-        if let Some(picker) = &self.picker {
-            Self::draw_picker(frame, body, picker);
+        frame.render_widget(Paragraph::new(line).style(bar), planned.status);
+        self.cover(frame, planned.cover);
+        if !self.covers() {
+            let x = planned
+                .editor
+                .x
+                .saturating_add(u16::try_from(prompt.len() + column).unwrap_or(u16::MAX));
+            frame.set_cursor_position((
+                x.min(planned.editor.right().saturating_sub(1)),
+                planned.editor.y,
+            ));
         }
-        if let Some(picker) = &self.target_picker {
-            Self::draw_options(
-                frame,
-                body,
-                " 选择目标职位 · ↑↓ 选择 · Enter 发送 · Esc 返回 ",
-                &picker.roles,
-                picker.selected,
+    }
+
+    /// Width under 80 or height under 12 (AC-011-04). The body is the frame [`Self::plan_frame`]
+    /// stored. The editor row stays, and the menu is drawn over the whole frame.
+    fn paint_compact(&self, frame: &mut Frame) {
+        let planned = self.frame_body.borrow().clone();
+        if planned.main.width > 0 && planned.main.height > 0 {
+            frame.render_widget(Paragraph::new(planned.lines), planned.main);
+        }
+        if planned.top.height > 0 {
+            frame.render_widget(Paragraph::new("窗口过小"), planned.top);
+        }
+        if planned.status.height > 0 {
+            frame.render_widget(Paragraph::new("输入 / Ctrl+C退出"), planned.status);
+        }
+        let prompt = "> ";
+        let room = usize::from(planned.editor.width).saturating_sub(prompt.len());
+        let (visible, column) = self.editor.view(room);
+        if planned.editor.height > 0 {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![Span::raw(prompt), Span::raw(visible)])),
+                planned.editor,
             );
-        } else if let Some(selected) = self.slash {
-            Self::draw_options(
-                frame,
-                body,
-                " 命令 · 输入筛选 · ↑↓ 选择 · Enter 执行 · Esc 返回 ",
-                &self.slash_items(),
-                selected,
-            );
         }
-        if let Some(settings) = &self.settings {
-            settings.draw(frame, body);
-        }
-        match self.menu {
-            Some(selected) => self.draw_menu(frame, body, selected),
-            None if self.picker.is_some() || self.target_picker.is_some() => {}
-            None => {
-                let x = input
+        self.cover(frame, planned.cover);
+        if !self.covers() {
+            if planned.editor.height > 0 {
+                let x = planned
+                    .editor
                     .x
                     .saturating_add(u16::try_from(prompt.len() + column).unwrap_or(u16::MAX));
-                frame.set_cursor_position((x.min(input.right().saturating_sub(1)), input.y));
+                frame.set_cursor_position((
+                    x.min(planned.editor.right().saturating_sub(1)),
+                    planned.editor.y,
+                ));
+            } else {
+                frame.set_cursor_position((planned.cover.x, planned.cover.y));
             }
         }
+    }
+
+    /// One ASCII cell. A diagnosis layer replaces `!` with one character. The overlay is not drawn
+    /// here: a cursor outside this cell panics. [`Self::plan_frame`] already laid the body out.
+    fn paint_tiny(&self, frame: &mut Frame) {
+        let area = frame.area();
+        let ch = if self.stack.contains(&Layer::Diagnosis) {
+            self.diagnosis()
+                .chars()
+                .nth(self.diag_scroll)
+                .unwrap_or(' ')
+        } else {
+            '!'
+        };
+        let cell = Rect {
+            x: area.x,
+            y: area.y,
+            width: 1.min(area.width),
+            height: 1.min(area.height),
+        };
+        frame.render_widget(Paragraph::new(ch.to_string()), cell);
+        frame.set_cursor_position((cell.x, cell.y));
+    }
+
+    /// True when the editor cursor must stay off the input row. Slash, search and settings keep
+    /// it: the first two are typed in the editor, and settings draws no cursor of its own.
+    fn covers(&self) -> bool {
+        self.stack.iter().any(|layer| {
+            matches!(
+                layer,
+                Layer::Team
+                    | Layer::Focus
+                    | Layer::RunPicker
+                    | Layer::Palette
+                    | Layer::Status
+                    | Layer::Target
+                    | Layer::Detach
+                    | Layer::Diagnosis
+            )
+        })
+    }
+
+    /// The search layer's own row: the status line on a standard frame, the editor row when compact.
+    /// A 1×1 frame has no row, so this draws nothing there.
+    fn draw_search(&self, frame: &mut Frame) {
+        let rect = self.frame_body.borrow().search_row;
+        let Some(rect) = rect else {
+            return;
+        };
+        let Some(search) = &self.search else {
+            return;
+        };
+        if rect.width == 0 || rect.height == 0 {
+            return;
+        }
+        let line = format!(
+            " 反向搜索：{}{} │ Enter 选定 · Esc 取消 · Ctrl+R 更早",
+            search.query,
+            if search.found.is_none() && !search.query.is_empty() {
+                "（无匹配）"
+            } else {
+                ""
+            }
+        );
+        frame.render_widget(Paragraph::new(line), rect);
+    }
+
+    /// Popups over `body`, bottom to top. [`Self::dispatch_top`] reads keys from the same stack.
+    fn cover(&self, frame: &mut Frame, body: Rect) {
+        for layer in &self.stack {
+            match layer {
+                Layer::RunPicker => {
+                    if let Some(picker) = &self.picker {
+                        Self::draw_picker(frame, body, picker);
+                    }
+                }
+                Layer::Team => {
+                    let options: Vec<String> =
+                        self.members().iter().map(Self::member_line).collect();
+                    Self::draw_options(
+                        frame,
+                        body,
+                        " 团队 · ↑↓ 选择 · Enter 聚焦 · Esc 工作区 ",
+                        &options,
+                        self.team_at,
+                    );
+                }
+                Layer::Focus => {
+                    if let Some(selected) = self.focus_at {
+                        let options: Vec<String> =
+                            self.focus_members().iter().map(Self::member_line).collect();
+                        Self::draw_options(
+                            frame,
+                            body,
+                            " 聚焦内容为空 · 选择聚焦 · 未选择 ",
+                            &options,
+                            selected,
+                        );
+                    }
+                }
+                Layer::Palette => {
+                    if let Some(selected) = self.palette {
+                        Self::draw_options(
+                            frame,
+                            body,
+                            " 命令面板 · ↑↓ 选择 · Enter 执行 · Esc 返回 ",
+                            PALETTE,
+                            selected,
+                        );
+                    }
+                }
+                Layer::Status => {
+                    if self.status_page {
+                        self.draw_status_page(frame, body);
+                        // The compact cover stops above the editor, so a fact that does not fit
+                        // continues on the status row. The editor row stays clear (M4A-205).
+                        self.draw_status_overflow(frame, body);
+                    }
+                }
+                Layer::Target => {
+                    if let Some(picker) = &self.target_picker {
+                        Self::draw_options(
+                            frame,
+                            body,
+                            " 选择目标职位 · ↑↓ 选择 · Enter 发送 · Esc 返回 ",
+                            &picker.roles,
+                            picker.selected,
+                        );
+                    }
+                }
+                Layer::Slash => {
+                    if let Some(selected) = self.slash {
+                        Self::draw_options(
+                            frame,
+                            body,
+                            " 命令 · 输入筛选 · ↑↓ 选择 · Enter 执行 · Esc 返回 ",
+                            &self.slash_items(),
+                            selected,
+                        );
+                    }
+                }
+                Layer::Settings => {
+                    if let Some(settings) = &self.settings {
+                        settings.draw(frame, body);
+                    }
+                }
+                Layer::Search => self.draw_search(frame),
+                Layer::Diagnosis => {
+                    let text = self.diagnosis();
+                    let start = self.diag_scroll.min(text.chars().count().saturating_sub(1));
+                    let visible: String = text.chars().skip(start).collect();
+                    frame.render_widget(Clear, body);
+                    frame.render_widget(Paragraph::new(visible), body);
+                    frame
+                        .set_cursor_position((body.x, body.y.min(body.bottom().saturating_sub(1))));
+                }
+                Layer::Detach => {
+                    if let Some(selected) = self.menu {
+                        self.draw_menu(frame, body, selected);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Facts that did not fit in `covered`, drawn on the status row when that row is outside it.
+    fn draw_status_overflow(&self, frame: &mut Frame, covered: Rect) {
+        let status = self.frame_body.borrow().status;
+        if status.height == 0 || status.y < covered.bottom() {
+            return;
+        }
+        let facts = self.status_facts();
+        let first = self.status_scroll.min(facts.len().saturating_sub(1));
+        let lines: Vec<Line> = facts
+            .iter()
+            .skip(first.saturating_add(usize::from(covered.height)))
+            .take(usize::from(status.height))
+            .map(|line| Line::from(line.clone()))
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        frame.render_widget(Paragraph::new(lines), status);
+    }
+
+    fn draw_status_page(&self, frame: &mut Frame, area: Rect) {
+        let facts = self.status_facts();
+        let first = self.status_scroll.min(facts.len().saturating_sub(1));
+        let lines: Vec<Line> = facts
+            .iter()
+            .skip(first)
+            .take(usize::from(area.height))
+            .map(|line| Line::from(line.clone()))
+            .collect();
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(lines), area);
+        frame.set_cursor_position((area.x, area.y.min(area.bottom().saturating_sub(1))));
+    }
+
+    /// mode, phase/task, requirements n/m, and the three issue counts. n/m and the counts stay `unknown`
+    /// until `projection.progress` exists (ADR-041). Never `acceptance.accepted/total`.
+    fn status_facts(&self) -> Vec<String> {
+        let phase = self
+            .run
+            .as_ref()
+            .and_then(|run| run.snapshot["state"].as_str())
+            .unwrap_or("unknown");
+        let task = self
+            .run
+            .as_ref()
+            .and_then(|run| {
+                let task = &run.snapshot["projection"]["ui"]["task"];
+                task["task_id"].as_str().or_else(|| task.as_str())
+            })
+            .unwrap_or("unknown");
+        vec![
+            format!("mode {}", self.mode()),
+            format!("phase {phase}"),
+            format!("task {task}"),
+            "requirements unknown".to_owned(),
+            "blocked unknown".to_owned(),
+            "open unknown".to_owned(),
+            "reopened unknown".to_owned(),
+        ]
+    }
+
+    /// The 1×1 diagnosis. Non-ASCII and controls become `?` so one cell is one character.
+    fn diagnosis(&self) -> String {
+        let phase = self
+            .run
+            .as_ref()
+            .and_then(|run| run.snapshot["state"].as_str())
+            .unwrap_or("unknown");
+        let task = self
+            .run
+            .as_ref()
+            .and_then(|run| {
+                let task = &run.snapshot["projection"]["ui"]["task"];
+                task["task_id"].as_str().or_else(|| task.as_str())
+            })
+            .unwrap_or("unknown");
+        format!(
+            "small terminal/input/Ctrl+C exit mode={} phase={} task={} requirements=unknown blocked=unknown open=unknown reopened=unknown",
+            Self::ascii_token(self.mode()),
+            Self::ascii_token(phase),
+            Self::ascii_token(task),
+        )
+    }
+
+    fn ascii_token(value: &str) -> String {
+        value
+            .chars()
+            .map(|c| {
+                if c.is_ascii() && !c.is_control() {
+                    c
+                } else {
+                    '?'
+                }
+            })
+            .collect()
     }
 
     fn draw_options(
