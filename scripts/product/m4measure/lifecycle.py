@@ -50,15 +50,33 @@ def ended(pidfd: int) -> bool:
     return bool(select.select([pidfd], [], [], 0)[0])
 
 
+def cgroup_path(path: str) -> str:
+    """One spelling of a cgroup path: absolute, without `.`, `..`, trailing or doubled slashes (cgroupfs has no
+    symlinks, so the lexical form is the directory the kernel resolves)."""
+    return os.path.normpath('/' + path.lstrip('/'))
+
+
 def cgroup_dir(path: str) -> Path:
-    return CGROUP_ROOT / path.lstrip('/')
+    return CGROUP_ROOT / cgroup_path(path).lstrip('/')
+
+
+def cgroup_id(path: str) -> tuple[int, int] | None:
+    """(device, inode) of the cgroup directory at `path` (ADR-021): the identity of the object, None when it is gone."""
+    try:
+        st = os.stat(cgroup_dir(path))
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino
 
 
 def cgroup_ino(path: str) -> int | None:
-    try:
-        return os.stat(cgroup_dir(path)).st_ino
-    except FileNotFoundError:
-        return None
+    ident = cgroup_id(path)
+    return ident[1] if ident else None
+
+
+def same(fd: int, ident) -> bool:
+    st = os.fstat(fd)
+    return (st.st_dev, st.st_ino) == tuple(ident)
 
 
 def populated(path: str) -> bool | None:
@@ -72,7 +90,7 @@ def populated(path: str) -> bool | None:
     return None
 
 
-def cgroup_state(path: str, ino: int) -> str:
+def cgroup_state(path: str, ident: tuple[int, int]) -> str:
     """removed (no cgroup at the path), replaced (another inode: the registered one was deleted), empty or populated;
     read beneath a descriptor of the directory whose inode was checked, so the answer is about the registered object."""
     try:
@@ -80,7 +98,7 @@ def cgroup_state(path: str, ino: int) -> str:
     except FileNotFoundError:
         return 'removed'
     try:
-        if os.fstat(dfd).st_ino != ino:
+        if not same(dfd, ident):
             return 'replaced'
         try:
             fd = os.open('cgroup.events', os.O_RDONLY | os.O_CLOEXEC, dir_fd=dfd)
@@ -96,14 +114,14 @@ def cgroup_state(path: str, ino: int) -> str:
         os.close(dfd)
 
 
-def cgroup_kill(path: str, ino: int) -> str:
+def cgroup_kill(path: str, ident: tuple[int, int]) -> str:
     """cgroup.kill of the registered cgroup only: written beneath a descriptor of the directory whose inode matched."""
     try:
         dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except FileNotFoundError:
         return 'removed'
     try:
-        if os.fstat(dfd).st_ino != ino:
+        if not same(dfd, ident):
             return 'replaced'
         try:
             fd = os.open('cgroup.kill', os.O_WRONLY | os.O_CLOEXEC, dir_fd=dfd)
@@ -120,7 +138,7 @@ def cgroup_kill(path: str, ino: int) -> str:
         os.close(dfd)
 
 
-def cgroup_signal(path: str, ino: int, sig) -> dict | str:
+def cgroup_signal(path: str, ident: tuple[int, int], sig) -> dict | str:
     """`sig` to every process of the registered cgroup's subtree, each through a pidfd opened for it and confirmed in
     that subtree after the open (never a bare pid); the directory is walked beneath a descriptor whose inode matched."""
     try:
@@ -129,8 +147,9 @@ def cgroup_signal(path: str, ino: int, sig) -> dict | str:
         return 'removed'
     out = {'signalled': 0, 'ended': 0, 'skipped': 0}
     try:
-        if os.fstat(dfd).st_ino != ino:
+        if not same(dfd, ident):
             return 'replaced'
+        path = cgroup_path(path)
         prefix = path.rstrip('/') + '/'
         for _dirpath, _dirs, _files, sub in os.fwalk('.', dir_fd=dfd):
             try:
@@ -149,7 +168,7 @@ def cgroup_signal(path: str, ino: int, sig) -> dict | str:
                     continue
                 try:
                     cg = cgroup_of(pid)
-                    if (cg == path or cg.startswith(prefix)) and cgroup_ino(path) == ino:
+                    if (cg == path or cg.startswith(prefix)) and cgroup_id(path) == tuple(ident):
                         out[{'signalled': 'signalled', 'ended': 'ended'}.get(send(pfd, sig), 'skipped')] += 1
                     else:
                         out['skipped'] += 1
@@ -237,18 +256,24 @@ class Manifest:
     def __init__(self, real_env: dict, protected: list[str] | tuple = ()):
         self.real_env = real_env
         # The cgroups of the guardian and the runner: no registered cgroup may contain them.
-        self.protected = [c for c in protected if c]
+        self.protected = [cgroup_path(c) for c in protected if c]
         self.processes: list[dict] = []   # {pid, start, role, fd}
         self.cgroups: list[dict] = []     # {path, ino, role}
         self.units: list[dict] = []       # {name, runtime_dir, role}
         self.scopes: list[dict] = []      # {name, cgroup, ino, role, phase}
         self.roots: list[dict] = []       # {path}
 
-    def check_containment(self, path: str) -> None:
-        inner = path.rstrip('/') + '/'
+    def check_containment(self, path: str) -> str:
+        """The normalised `path` unless it is, or is above, a protected cgroup: compared as normalised paths and by
+        device and inode against each protected cgroup and every cgroup above it (M4T03A-500)."""
+        norm = cgroup_path(path)
+        inner = norm.rstrip('/') + '/'
+        ident = cgroup_id(norm)
         for c in self.protected:
-            if c == path or c.startswith(inner):
+            above = [c] + [str(p) for p in Path(c).parents]
+            if c == norm or c.startswith(inner) or (ident is not None and ident in (cgroup_id(a) for a in above)):
                 raise ValueError(f'cgroup {path} contains {c} (the guardian or the runner): it is never registered')
+        return norm
 
     def register(self, item: dict) -> dict:
         kind = item.get('kind')
@@ -258,23 +283,24 @@ class Manifest:
             rec = {'pid': pid, 'start': start, 'role': item.get('role', ''), 'fd': fd, 'alive_at_registration': fd is not None}
             self.processes.append(rec)
         elif kind == 'cgroup':
-            self.check_containment(item['path'])
-            ino = cgroup_ino(item['path'])
-            if ino is None:
+            path = self.check_containment(item['path'])
+            ident = cgroup_id(path)
+            if ident is None:
                 raise ValueError(f'cgroup {item["path"]} does not exist: there is no object to record')
-            rec = {'path': item['path'], 'ino': ino, 'role': item.get('role', '')}
+            rec = {'path': path, 'dev': ident[0], 'ino': ident[1], 'role': item.get('role', '')}
             self.cgroups.append(rec)
         elif kind == 'unit':
             rec = {'name': item['name'], 'runtime_dir': item['runtime_dir'], 'role': item.get('role', '')}
             self.units.append(rec)
         elif kind == 'scope':
-            rec = {'name': item['name'], 'cgroup': item.get('cgroup'), 'ino': None, 'role': item.get('role', ''),
-                   'phase': item.get('phase')}
+            rec = {'name': item['name'], 'cgroup': item.get('cgroup'), 'dev': None, 'ino': None,
+                   'role': item.get('role', ''), 'phase': item.get('phase')}
             if rec['cgroup']:
-                self.check_containment(rec['cgroup'])
-                rec['ino'] = cgroup_ino(rec['cgroup'])
-                if rec['ino'] is None:
+                rec['cgroup'] = self.check_containment(rec['cgroup'])
+                ident = cgroup_id(rec['cgroup'])
+                if ident is None:
                     raise ValueError(f'scope {rec["name"]}: cgroup {rec["cgroup"]} does not exist')
+                rec['dev'], rec['ino'] = ident
             existing = next((s for s in self.scopes if s['name'] == rec['name']), None)
             if existing:  # the intent registered before the scope existed, now with its cgroup
                 if existing['cgroup'] and existing['cgroup'] != rec['cgroup']:
@@ -330,8 +356,9 @@ class Manifest:
 
     def held_cgroups(self) -> list[dict]:
         """Every registered cgroup with an identity: the cgroup rows and the scopes that have their cgroup."""
-        rows = [{'kind': 'cgroup', 'path': c['path'], 'ino': c['ino'], 'role': c['role'], 'name': None} for c in self.cgroups]
-        rows += [{'kind': 'scope', 'path': s['cgroup'], 'ino': s['ino'], 'role': s['role'], 'name': s['name']}
+        rows = [{'kind': 'cgroup', 'path': c['path'], 'id': (c['dev'], c['ino']), 'role': c['role'], 'name': None}
+                for c in self.cgroups]
+        rows += [{'kind': 'scope', 'path': s['cgroup'], 'id': (s['dev'], s['ino']), 'role': s['role'], 'name': s['name']}
                  for s in self.scopes if s.get('cgroup') and s.get('ino') is not None]
         return rows
 
@@ -348,8 +375,8 @@ class Manifest:
         for c in cgs:
             # A registered cgroup is killed at once; a scope's processes get SIGTERM first (the work scope holds the
             # workload, which ends its own children), cgroup.kill after the grace.
-            c['actions'] = [{'cgroup.kill': cgroup_kill(c['path'], c['ino'])} if c['kind'] == 'cgroup'
-                            else {'SIGTERM': cgroup_signal(c['path'], c['ino'], signal.SIGTERM)}]
+            c['actions'] = [{'cgroup.kill': cgroup_kill(c['path'], c['id'])} if c['kind'] == 'cgroup'
+                            else {'SIGTERM': cgroup_signal(c['path'], c['id'], signal.SIGTERM)}]
         for u in self.units:
             steps['units'].append({'name': u['name'], 'role': u['role'],
                                    **self.systemctl(['stop', u['name']], u['runtime_dir'])})
@@ -360,7 +387,7 @@ class Manifest:
 
         def settled() -> bool:
             return all(t['row'].get('fd') is None or ended(t['row']['fd']) for t in procs) and \
-                all(cgroup_state(c['path'], c['ino']) != 'populated' for c in cgs)
+                all(cgroup_state(c['path'], c['id']) != 'populated' for c in cgs)
         grace = min(deadline, time.monotonic() + KILL_GRACE)
         while not settled() and time.monotonic() < grace:
             time.sleep(0.05)
@@ -369,8 +396,8 @@ class Manifest:
                 if send(t['row']['fd'], signal.SIGKILL) == 'signalled':
                     t['signals'].append('SIGKILL')
         for c in cgs:
-            if cgroup_state(c['path'], c['ino']) == 'populated':
-                c['actions'].append({'cgroup.kill': cgroup_kill(c['path'], c['ino'])})
+            if cgroup_state(c['path'], c['id']) == 'populated':
+                c['actions'].append({'cgroup.kill': cgroup_kill(c['path'], c['id'])})
         while not settled() and time.monotonic() < deadline:
             time.sleep(0.05)
         for t in procs:
@@ -382,8 +409,8 @@ class Manifest:
             if not done:
                 problems.append(f'process {row["pid"]} ({row["role"]}) did not end')
         for c in cgs:
-            state = cgroup_state(c['path'], c['ino'])
-            row = {'path': c['path'], 'role': c['role'], 'registered_ino': c['ino'], 'actions': c['actions'],
+            state = cgroup_state(c['path'], c['id'])
+            row = {'path': c['path'], 'role': c['role'], 'registered_id': list(c['id']), 'actions': c['actions'],
                    'result': state}
             if c['kind'] == 'scope':
                 row['name'] = c['name']
