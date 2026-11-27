@@ -5,7 +5,7 @@
 # Signals are reset to their defaults for the test runs (a backgrounded shell ignores SIGINT; M2QA-001).
 # Usage: bash scripts/dev/pre-pr.sh [--no-deployment]   (set CARGO_TARGET_DIR to your worktree's target first)
 # Test runs take one machine-wide slot (flock on HOH_TEST_SLOT, default .hoh-test-slot.lock beside the main checkout, on
-# this VM /home/ai/dev/.hoh-test-slot.lock); builds run outside it. Several sessions running the workspace suite at once drove the load to 50 and exhausted ephemeral ports,
+# this VM the dev directory that holds the hoh checkout); builds run outside it. Several sessions running the workspace suite at once drove the load to 50 and exhausted ephemeral ports,
 # which failed unrelated timing and bind tests (FLK-05 evidence, 2026-11-23); queueing the runs keeps them comparable to CI.
 # The bundle steps are CI's bundle job: shellcheck, the bootstrap dry run, then the bundle self-test with CI=1 as in CI, so
 # tests/bundle/test_record.py fails rather than skips its scope tests without a systemd user manager (PREPR-01, PREPR-02).
