@@ -168,8 +168,20 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
     let run_id = start_run_cmd(&host, "inputs-fixed-h", "inputs paging test").await?;
     let store = host.store();
 
-    // Enqueue 4 inputs and move them into QUEUED, DELIVERED, APPLIED, and REJECTED (including a run_id-NULL
-    // project-scoped input.rejected per Q10!).
+    // Seed distinct known positive role_epochs per role so enqueue_input records real distinct epochs.
+    seed_sql(
+        &dir.path().join(".hoh/state.db"),
+        &format!(
+            "INSERT OR REPLACE INTO role_bindings(run_id, role, agent, role_epoch, config_revision, state, bound_at) VALUES
+               ('{run_id}', 'developer', 'claude', 2, 1, 'ACTIVE', '2026-11-26T00:00:00Z'),
+               ('{run_id}', 'commander', 'codex',  1, 1, 'ACTIVE', '2026-11-26T00:00:00Z'),
+               ('{run_id}', 'qa',        'pi',     3, 1, 'ACTIVE', '2026-11-26T00:00:00Z'),
+               ('{run_id}', 'reviewer',  'codex',  4, 1, 'ACTIVE', '2026-11-26T00:00:00Z');"
+        ),
+    )?;
+
+    // Enqueue 4 inputs with distinct roles/epochs and move them into QUEUED (with reserve/release/re-reserve),
+    // DELIVERED, APPLIED, and REJECTED (including a run_id-NULL project-scoped input.rejected per Q10!).
     for (id, kind, target) in [
         ("inp-1", "STEER", Some("developer")),
         ("inp-2", "ASK", Some("commander")),
@@ -186,16 +198,102 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
             })
             .await?;
     }
-    // inp-2 -> DELIVERED
+
+    // inp-1: reserve on att-1 -> release -> re-reserve on att-2 (stays QUEUED at H).
+    let h_reserved = store
+        .commit(Commit {
+            events: vec![NewEvent {
+                intent: Intent::Progress,
+                project_id: host.project_id.clone(),
+                event_id: "inp-1/reserved/att-1".to_owned(),
+                run_id: Some(run_id.clone()),
+                kind: ProducedEventKind::InputReserved,
+                payload: json!({
+                    "input_id": "inp-1",
+                    "attempt_id": "att-1",
+                    "boundary": "next_attempt",
+                }),
+            }],
+            ..Commit::default()
+        })
+        .await?
+        .event_seqs[0];
+    let h_released = store
+        .commit(Commit {
+            events: vec![NewEvent {
+                intent: Intent::Progress,
+                project_id: host.project_id.clone(),
+                event_id: "inp-1/released/att-1".to_owned(),
+                run_id: Some(run_id.clone()),
+                kind: ProducedEventKind::InputReleased,
+                payload: json!({
+                    "input_id": "inp-1",
+                    "attempt_id": "att-1",
+                    "reason": "attempt_not_started",
+                }),
+            }],
+            ..Commit::default()
+        })
+        .await?
+        .event_seqs[0];
     store
-        .move_input(InputMove {
-            input_id: "inp-2".to_owned(),
-            from: InputState::Queued,
-            to: InputState::Delivered,
-            reason: None,
+        .commit(Commit {
+            events: vec![NewEvent {
+                intent: Intent::Progress,
+                project_id: host.project_id.clone(),
+                event_id: "inp-1/reserved/att-2".to_owned(),
+                run_id: Some(run_id.clone()),
+                kind: ProducedEventKind::InputReserved,
+                payload: json!({
+                    "input_id": "inp-1",
+                    "attempt_id": "att-2",
+                    "boundary": "next_attempt",
+                }),
+            }],
+            ..Commit::default()
         })
         .await?;
-    // inp-3 -> DELIVERED -> APPLIED
+
+    // inp-2 -> DELIVERED on turn boundary (commander, epoch 1).
+    let seq_inp2_deliv = store
+        .commit(Commit {
+            events: vec![NewEvent {
+                intent: Intent::Progress,
+                project_id: host.project_id.clone(),
+                event_id: "inp-2/delivered".to_owned(),
+                run_id: Some(run_id.clone()),
+                kind: ProducedEventKind::InputDelivered,
+                payload: json!({
+                    "input_id": "inp-2",
+                    "from": "QUEUED",
+                    "to": "DELIVERED",
+                    "boundary": "turn",
+                    "attempt_id": "att-cmd-1",
+                }),
+            }],
+            ..Commit::default()
+        })
+        .await?
+        .event_seqs[0];
+
+    // inp-3 -> reserved on att-qa-1, then DELIVERED -> APPLIED (qa, epoch 3).
+    store
+        .commit(Commit {
+            events: vec![NewEvent {
+                intent: Intent::Progress,
+                project_id: host.project_id.clone(),
+                event_id: "inp-3/reserved/att-qa-1".to_owned(),
+                run_id: Some(run_id.clone()),
+                kind: ProducedEventKind::InputReserved,
+                payload: json!({
+                    "input_id": "inp-3",
+                    "attempt_id": "att-qa-1",
+                    "boundary": "next_attempt",
+                }),
+            }],
+            ..Commit::default()
+        })
+        .await?;
     store
         .move_input(InputMove {
             input_id: "inp-3".to_owned(),
@@ -212,8 +310,9 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
             reason: None,
         })
         .await?;
+
     // inp-4 -> project-scoped (run_id = NULL, payload.run_id = run_id) input.rejected per Q10!
-    store
+    let seq_inp4_rej = store
         .commit(Commit {
             events: vec![NewEvent {
                 intent: Intent::Record,
@@ -232,7 +331,8 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
             }],
             ..Commit::default()
         })
-        .await?;
+        .await?
+        .event_seqs[0];
 
     let h = store.reader()?.max_seq()?;
 
@@ -245,6 +345,35 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
             reason: None,
         })
         .await?;
+    let h_after = store.reader()?.max_seq()?;
+
+    // Pre-H snapshots capture exact reserve -> release transitions and identity fields.
+    let at_reserved = get(
+        &host,
+        &format!("/v1/runs/{run_id}/inputs?watermark={h_reserved}&limit=10"),
+    )
+    .await?
+    .json()?;
+    let inp1_res = &at_reserved["items"][0];
+    assert_eq!(inp1_res["input_id"], json!("inp-1"));
+    assert_eq!(inp1_res["state"], json!("QUEUED"));
+    assert_eq!(inp1_res["role"], json!("developer"));
+    assert_eq!(inp1_res["role_epoch"], json!(2));
+    assert_eq!(inp1_res["boundary"], json!("next_attempt"));
+    assert_eq!(inp1_res["attempt_id"], json!("att-1"));
+
+    let at_released = get(
+        &host,
+        &format!("/v1/runs/{run_id}/inputs?watermark={h_released}&limit=10"),
+    )
+    .await?
+    .json()?;
+    let inp1_rel = &at_released["items"][0];
+    assert_eq!(inp1_rel["input_id"], json!("inp-1"));
+    assert_eq!(inp1_rel["state"], json!("QUEUED"));
+    assert_eq!(inp1_rel["role"], json!("developer"));
+    assert_eq!(inp1_rel["role_epoch"], json!(2));
+    assert!(inp1_rel["attempt_id"].is_null());
 
     // Paginate at fixed H with limit=2.
     let p1_reply = get(
@@ -288,7 +417,8 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
     let p2_again = get(&host, &p2_url).await?;
     assert_eq!(p2_again.json()?, p2);
 
-    // Union has exact 4 distinct items in stable (accept_seq, input_id) order with H-accurate states.
+    // Union has exact 4 distinct items in stable (accept_seq, input_id) order with H-accurate
+    // states, roles, role_epochs, boundaries, attempts, and source references.
     let all: Vec<&Value> = items1.iter().chain(items2.iter()).collect();
     let ids: Vec<&str> = all.iter().filter_map(|v| v["input_id"].as_str()).collect();
     assert_eq!(ids, vec!["inp-1", "inp-2", "inp-3", "inp-4"]);
@@ -298,9 +428,58 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
         vec!["QUEUED", "DELIVERED", "APPLIED", "REJECTED"],
         "inp-1 must remain QUEUED at H despite post-H transition, and inp-4 must fold run_id-NULL input.rejected (Q10)"
     );
-    assert_eq!(all[3]["rejection_reason"], json!("STALE_ROLE_EPOCH"));
-    assert!(all[3]["rejection_source"].is_object());
+
+    // Per-item identity, boundary, attempt, and source assertions (M4T03S5-103).
+    assert_eq!(all[0]["role"], json!("developer"));
+    assert_eq!(all[0]["role_epoch"], json!(2));
+    assert_eq!(all[0]["boundary"], json!("next_attempt"));
+    assert_eq!(all[0]["attempt_id"], json!("att-2"));
+    assert!(all[0]["rejection_reason"].is_null());
+    assert!(all[0]["rejection_source"].is_null());
+    assert_eq!(all[0]["accept_source"]["kind"], json!("input.queued"));
+    assert_eq!(all[0]["state_source"]["kind"], json!("input.queued"));
+
+    assert_eq!(all[1]["role"], json!("commander"));
+    assert_eq!(all[1]["role_epoch"], json!(1));
+    assert_eq!(all[1]["boundary"], json!("turn"));
+    assert_eq!(all[1]["attempt_id"], json!("att-cmd-1"));
+    assert!(all[1]["rejection_source"].is_null());
+    assert_eq!(all[1]["state_source"]["event_seq"], json!(seq_inp2_deliv));
+    assert_eq!(all[1]["state_source"]["event_id"], json!("inp-2/delivered"));
+    assert_eq!(all[1]["state_source"]["kind"], json!("input.delivered"));
+
+    assert_eq!(all[2]["role"], json!("qa"));
+    assert_eq!(all[2]["role_epoch"], json!(3));
+    assert_eq!(all[2]["boundary"], json!("next_attempt"));
+    assert_eq!(all[2]["attempt_id"], json!("att-qa-1"));
+    assert!(all[2]["rejection_source"].is_null());
+    assert_eq!(all[2]["state_source"]["kind"], json!("input.moved"));
+
+    assert_eq!(all[3]["role"], json!("reviewer"));
+    assert_eq!(all[3]["role_epoch"], json!(4));
     assert_eq!(all[3]["boundary"], json!("next_attempt"));
+    assert_eq!(all[3]["rejection_reason"], json!("STALE_ROLE_EPOCH"));
+    let expected_rej_src = json!({
+        "event_seq": seq_inp4_rej,
+        "event_id": "inp-4/project-scoped-rejected",
+        "kind": "input.rejected",
+    });
+    assert_eq!(all[3]["rejection_source"], expected_rej_src);
+    assert_eq!(all[3]["state_source"], expected_rej_src);
+
+    // Post-H watermark sees inp-1 as DELIVERED while preserving its known role/role_epoch.
+    let after = get(
+        &host,
+        &format!("/v1/runs/{run_id}/inputs?watermark={h_after}&limit=10"),
+    )
+    .await?
+    .json()?;
+    assert_eq!(after["items"][0]["input_id"], json!("inp-1"));
+    assert_eq!(after["items"][0]["state"], json!("DELIVERED"));
+    assert_eq!(after["items"][0]["role"], json!("developer"));
+    assert_eq!(after["items"][0]["role_epoch"], json!(2));
+    assert_eq!(after["items"][0]["boundary"], json!("next_attempt"));
+    assert_eq!(after["items"][0]["state_source"]["kind"], json!("input.moved"));
 
     assert!(host.shutdown().await);
     Ok(())
