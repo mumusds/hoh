@@ -45,13 +45,17 @@ mod object_lifecycle;
 mod outbox;
 pub use object_lifecycle::{ArtifactInfo, GcReport, ObjectScan};
 mod outputs;
+mod pages;
 mod plan;
 mod public;
 pub mod questions;
 mod readiness;
 mod ui;
+mod ui_task;
+pub use pages::{Cursor, CursorError, InputStatePageRef, QueryError, query_digest};
 pub use readiness::SpecQuestion;
 pub use ui::{UiIdentity, UiIndexStatus};
+pub use ui_task::UiTask;
 mod reconcile;
 mod recovery;
 mod reports;
@@ -1273,6 +1277,15 @@ impl Store {
 
     pub async fn ui_backfill(&self) -> Result<UiIndexStatus, PersistError> {
         self.writer.ui_backfill().await
+    }
+
+    /// Trigger a new UI index generation through the production rebuild/backfill path (debug only, CR-028 §2).
+    #[cfg(debug_assertions)]
+    pub async fn debug_rebuild_ui_index(
+        &self,
+        finish: bool,
+    ) -> Result<UiIndexStatus, PersistError> {
+        self.writer.debug_rebuild_ui_index(finish).await
     }
 
     /// Debug-only fixture helper for inserting an unknown event kind through the single writer
@@ -3110,6 +3123,11 @@ impl Reader {
         watermark: i64,
     ) -> Result<Vec<UiIdentity>, PersistError> {
         ui::at(&self.conn, run, watermark)
+    }
+
+    /// Selected primary RUNNING task at snapshot `watermark` (CR-028 C3 / M4A-002 / M4A-502).
+    pub fn ui_task(&self, run_id: &str, watermark: i64) -> Result<Option<UiTask>, PersistError> {
+        ui_task::ui_task(&self.conn, run_id, watermark)
     }
 
     /// The highest event seq.
