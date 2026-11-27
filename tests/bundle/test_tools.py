@@ -603,10 +603,11 @@ class TestLogStreams(unittest.TestCase):
                     with tempfile.TemporaryDirectory(prefix='hoh-m3r1001-') as d:
                         d=Path(d);product=d/'repo/scripts/product';product.mkdir(parents=True)
                         for name in (script,'test_results.py'):shutil.copy(ROOT/'scripts/product'/name,product/name)
+                        calls=install_m4_stand_in(product)
                         bin_=d/'bin';bin_.mkdir()
                         cargo=bin_/'cargo';cargo.write_text(fake_cargo);cargo.chmod(0o755)
                         run=bin_/'systemd-run';run.write_text('#!/usr/bin/env bash\nwhile [[ "$1" != -- ]];do shift;done;shift;exec "$@"\n');run.chmod(0o755)
-                        env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}'}
+                        env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','M4_CALLS':str(calls)}
                         env.pop('HOH_EVIDENCE_DIR',None)
                         r=subprocess.run(['bash',str(product/script),*self.args(script)],capture_output=True,text=True,env=env,timeout=60)
                         self.assertNotEqual(r.returncode,0,f'{script} ({label}) should fail on child fd-1 leak: {r.stdout}{r.stderr}')
@@ -649,6 +650,7 @@ class TestLogStreams(unittest.TestCase):
             # End-to-end through cargo-tests.sh unit (the path that appends `--doc`).
             product=d/'repo/scripts/product';product.mkdir(parents=True)
             for name in ('cargo-tests.sh','test_results.py'):shutil.copy(ROOT/'scripts/product'/name,product/name)
+            calls=install_m4_stand_in(product)
             bin_=d/'bin';bin_.mkdir()
             doc_fixture=d/'doctest-fixture.txt';doc_fixture.write_text(real_doctest_stdout,encoding='utf-8')
             fake_cargo=(
@@ -663,7 +665,7 @@ class TestLogStreams(unittest.TestCase):
             )
             cargo=bin_/'cargo';cargo.write_text(fake_cargo,encoding='utf-8');cargo.chmod(0o755)
             evidence=d/'evidence';evidence.mkdir()
-            env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','HOH_EVIDENCE_DIR':str(evidence),'DOC_FIXTURE':str(doc_fixture)}
+            env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','HOH_EVIDENCE_DIR':str(evidence),'DOC_FIXTURE':str(doc_fixture),'M4_CALLS':str(calls)}
             u=subprocess.run(['bash',str(product/'cargo-tests.sh'),'unit'],capture_output=True,text=True,env=env,timeout=60)
             self.assertEqual(u.returncode,0,f'cargo-tests.sh unit failed on real doctest stdout: {u.stdout}{u.stderr}')
             self.assertIn('unit: 3 tests passed.',u.stderr)
@@ -772,11 +774,12 @@ class TestLogStreams(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='hoh-m3r1003-') as d:
             d=Path(d);product=d/'repo/scripts/product';product.mkdir(parents=True)
             for name in ('recovery.sh','test_results.py'):shutil.copy(ROOT/'scripts/product'/name,product/name)
+            calls=install_m4_stand_in(product)
             bin_=d/'bin';bin_.mkdir()
             cargo=bin_/'cargo';cargo.write_text(fake_cargo);cargo.chmod(0o755)
             evidence=d/'evidence';evidence.mkdir()
             cgroup_file=d/'scope.cgroup'
-            env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','HOH_EVIDENCE_DIR':str(evidence),'SCOPE_CGROUP_FILE':str(cgroup_file)}
+            env={**os.environ,'PATH':f'{bin_}:{os.environ["PATH"]}','HOH_EVIDENCE_DIR':str(evidence),'SCOPE_CGROUP_FILE':str(cgroup_file),'M4_CALLS':str(calls)}
             r=subprocess.run(['bash',str(product/'recovery.sh')],capture_output=True,text=True,env=env,timeout=60)
             self.assertEqual(r.returncode,101,f'expected cargo exit 101 from scoped run: {r.stdout}{r.stderr}')
             self.assertTrue(cgroup_file.exists(),'second run did not execute inside systemd-run scope')
