@@ -148,8 +148,9 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         write_json(out / f'{name}.json', rec)
         say(f'FAIL: phase {name} scope not registered with the guardian: {r.get("error")}')
         return 1
-    ino = lifecycle.cgroup_ino(gate.cgroup)
-    rec['scope'] = {'unit': unit, 'cgroup': gate.cgroup, 'ino': ino, 'runtime_max_s': runtime_max}
+    ident = lifecycle.cgroup_id(gate.cgroup)
+    rec['scope'] = {'unit': unit, 'cgroup': gate.cgroup, 'dev': ident and ident[0], 'ino': ident and ident[1],
+                    'runtime_max_s': runtime_max}
     gate.release()
     deadline = t0 + limit
     rc = None
@@ -174,13 +175,13 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
             child.wait(timeout=STOP_GRACE)
         except subprocess.TimeoutExpired:
             pass
-        if lifecycle.cgroup_state(gate.cgroup, ino) == 'populated':
+        if lifecycle.cgroup_state(gate.cgroup, ident) == 'populated':
             rec['stop_signals'].append({'signal': 'SIGKILL', 'sent': [
-                {'role': 'cgroup', 'path': gate.cgroup, 'result': lifecycle.cgroup_kill(gate.cgroup, ino)}]})
+                {'role': 'cgroup', 'path': gate.cgroup, 'result': lifecycle.cgroup_kill(gate.cgroup, ident)}]})
             end = time.monotonic() + STOP_GRACE
-            while lifecycle.cgroup_state(gate.cgroup, ino) == 'populated' and time.monotonic() < end:
+            while lifecycle.cgroup_state(gate.cgroup, ident) == 'populated' and time.monotonic() < end:
                 time.sleep(0.05)
-        rec['scope']['result'] = lifecycle.cgroup_state(gate.cgroup, ino)
+        rec['scope']['result'] = lifecycle.cgroup_state(gate.cgroup, ident)
         try:
             child.wait(timeout=STOP_GRACE)
         except subprocess.TimeoutExpired:
