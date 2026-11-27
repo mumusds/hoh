@@ -25,7 +25,7 @@ gets no pidfd and no signal. Should the wrapper and the guardian both die, the w
 user manager end the workload (the lock files are then free, the workload bounded by its scope).
 """
 from __future__ import annotations
-import os, select, shutil, signal, subprocess, time
+import math, os, select, shutil, signal, subprocess, time
 from pathlib import Path
 from proc import Gated, alive_as, cgroup_of
 
@@ -182,17 +182,28 @@ def cgroup_signal(path: str, ident: tuple[int, int], sig) -> dict | str:
 WORK_END_ENV = 'HOH_M4_WORK_SCOPE_END'
 
 
+class BoundError(ValueError):
+    pass
+
+
 def bounded(runtime_max_s: float, env=None) -> int:
     """A RuntimeMaxSec for a scope the workload starts: at most `runtime_max_s`, and no later than the work scope's
-    own end (HOH_M4_WORK_SCOPE_END, epoch seconds), so after a double death every registered scope is bounded by it."""
-    end = (os.environ if env is None else env).get(WORK_END_ENV)
-    left = runtime_max_s
-    if end:
-        try:
-            left = min(runtime_max_s, float(end) - time.time())
-        except ValueError:
-            pass
-    return max(1, int(left))
+    own end (HOH_M4_WORK_SCOPE_END, epoch seconds), so after a double death every registered scope is bounded by it.
+    An end that is not a finite number, or less than one whole second left, is a BoundError: such a scope is not
+    started (it could only outlive the work scope)."""
+    env = os.environ if env is None else env
+    if WORK_END_ENV not in env:
+        return int(runtime_max_s)
+    try:
+        end = float(env[WORK_END_ENV])
+    except ValueError:
+        end = math.nan
+    if not math.isfinite(end):
+        raise BoundError(f'{WORK_END_ENV}={env[WORK_END_ENV]!r} is not the work scope\'s end: no scope is started')
+    left = int(min(runtime_max_s, end - time.time()))
+    if left < 1:
+        raise BoundError(f'{WORK_END_ENV}: the work scope ends in less than a second: no scope is started')
+    return left
 
 
 _SYSTEMD_RUN_VERSION: list[int] = []
@@ -206,13 +217,15 @@ def systemd_run_version() -> int:
     return _SYSTEMD_RUN_VERSION[0]
 
 
-def scope_argv(unit: str, runtime_max_s: int) -> list[str]:
-    """systemd-run of a transient scope of the calling user's manager, bounded by RuntimeMaxSec; the command runs in it
-    with the same pid (systemd-run moves itself into the scope, then execs). systemd 254 and later expand `$` in the
-    command unless told not to; older ones never expand a scope's command."""
+def scope_argv(unit: str, runtime_max_s: int, properties: list[str] | tuple = ()) -> list[str]:
+    """systemd-run of a transient scope of the calling user's manager, bounded by RuntimeMaxSec and stopped with SIGKILL
+    after TimeoutStopSec (plus `properties`); the command runs in it with the same pid (systemd-run moves itself into
+    the scope, then execs). systemd 254 and later expand `$` in the command unless told not to; older ones never expand
+    a scope's command."""
     no_expansion = ['--expand-environment=no'] if systemd_run_version() >= 254 else []
+    extra = [x for prop in properties for x in ('-p', prop)]
     return ['systemd-run', '--user', '--scope', '--quiet', '--collect', *no_expansion, f'--unit={unit}',
-            '-p', f'RuntimeMaxSec={int(runtime_max_s)}', '-p', f'TimeoutStopSec={SCOPE_STOP_S}', '--']
+            '-p', f'RuntimeMaxSec={int(runtime_max_s)}', '-p', f'TimeoutStopSec={SCOPE_STOP_S}', *extra, '--']
 
 
 class Scoped(Gated):
