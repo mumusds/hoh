@@ -13,6 +13,7 @@
 
 mod admission;
 mod adoption;
+mod artifact_lookup;
 mod attempts;
 mod baseline;
 mod blockers;
@@ -55,6 +56,7 @@ mod readiness;
 mod timeline;
 mod ui;
 mod ui_task;
+pub use artifact_lookup::ArtifactRecord;
 pub use evidence_page::{EvidenceAcceptanceRow, EvidenceArtifactRef, EvidenceItem, EvidencePage};
 pub use input_page::{InputSourceRef, InputStateItem, InputsPage};
 pub use pages::{Cursor, CursorError, InputStatePageRef, QueryError, query_digest};
@@ -3166,6 +3168,14 @@ impl Reader {
         cursor: Option<&str>,
     ) -> Result<InputsPage, QueryError> {
         input_page::query(&self.conn, run_id, watermark, limit, cursor)
+    }
+
+    /// Registered artifact metadata joined with tombstone and text classification (CR-028 §2).
+    pub fn artifact_record(
+        &self,
+        artifact_id: &str,
+    ) -> Result<Option<ArtifactRecord>, PersistError> {
+        artifact_lookup::by_id(&self.conn, artifact_id)
     }
 
     /// The highest event seq.

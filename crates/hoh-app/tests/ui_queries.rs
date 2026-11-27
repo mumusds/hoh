@@ -931,3 +931,404 @@ async fn evidence_route_paginates_filters_and_reports_diagnostics() -> R {
     assert!(host.shutdown().await);
     Ok(())
 }
+
+fn seed_sql(db: &Path, sql: &str) -> R {
+    let status = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import sqlite3, sys\n\
+             conn = sqlite3.connect(sys.argv[1], timeout=10.0)\n\
+             conn.executescript(sys.argv[2])\n\
+             conn.commit()\n\
+             conn.close()\n",
+        )
+        .arg(db)
+        .arg(sql)
+        .status()?;
+    if !status.success() {
+        return Err(format!("seed_sql failed with {status}").into());
+    }
+    Ok(())
+}
+
+fn register_raw_artifact(
+    project: &Path,
+    artifact_id: &str,
+    bytes: &[u8],
+    mime: &str,
+) -> R<(String, std::path::PathBuf)> {
+    let sha = hoh_core::objects::put(project, bytes)?;
+    let rel = hoh_core::objects::relative_path(&sha);
+    let db = project.join(".hoh/state.db");
+    seed_sql(
+        &db,
+        &format!(
+            "INSERT INTO artifacts(artifact_id, sha256, path, bytes, mime) \
+             VALUES('{artifact_id}', '{sha}', '{rel}', {}, '{mime}');",
+            bytes.len()
+        ),
+    )?;
+    Ok((sha, project.join(&rel)))
+}
+
+struct RestoreMode {
+    path: std::path::PathBuf,
+    mode: u32,
+}
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
+#[tokio::test]
+async fn artifact_search_streams_over_8mib_overlap_and_resumes_limit_one() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+
+    // Build a > 9 MiB valid UTF-8 text artifact:
+    // - "aaaa" at offset 0 (overlapping matches for "aa" at 0, 1, 2)
+    // - emoji + CJK surrounding "中文X" near offset 20
+    // - "跨界Y" (7 UTF-8 bytes) starting at 8 MiB - 3 (straddling the 8 MiB window boundary!)
+    // - another "跨界Y" at 9 MiB + 100
+    const EIGHT_MIB: usize = 8 * 1024 * 1024;
+    const TOTAL_LEN: usize = 9 * 1024 * 1024 + 256;
+    let mut buf = vec![b'z'; TOTAL_LEN];
+    buf[0..4].copy_from_slice(b"aaaa");
+    let emoji_block = "🙂👍🏽前导中文X后继👩‍💻".as_bytes();
+    let cjk_offset = 20 + "🙂👍🏽前导".len();
+    buf[20..20 + emoji_block.len()].copy_from_slice(emoji_block);
+
+    let boundary_needle = "跨界Y"; // 7 UTF-8 bytes
+    let boundary_pos = EIGHT_MIB - 3;
+    buf[boundary_pos..boundary_pos + boundary_needle.len()]
+        .copy_from_slice(boundary_needle.as_bytes());
+    let tail_pos = 9 * 1024 * 1024 + 100;
+    buf[tail_pos..tail_pos + boundary_needle.len()].copy_from_slice(boundary_needle.as_bytes());
+
+    let (_sha, _) = register_raw_artifact(dir.path(), "art-big-text", &buf, "text/plain")?;
+
+    // 1. Overlapping literal search for "aa" with limit=1 must report offsets 0, 1, 2 (resuming at last_start + 1).
+    let mut aa_offsets = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        pages += 1;
+        assert!(pages < 10, "too many pages for aa search");
+        let path = match &cursor {
+            None => "/v1/artifacts/art-big-text/search?query=aa&limit=1".to_owned(),
+            Some(c) => format!(
+                "/v1/artifacts/art-big-text/search?query=aa&limit=1&cursor={}",
+                url_encode(c)
+            ),
+        };
+        let resp = get(&host, &path).await?;
+        assert_eq!(
+            resp.status,
+            200,
+            "body: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let j = resp.json()?;
+        for item in j["items"].as_array().ok_or("items array")? {
+            let off = item["byte_offset"].as_u64().ok_or("byte_offset")? as usize;
+            let len = item["length"].as_u64().ok_or("length")? as usize;
+            let ctx = item["context"].as_str().ok_or("context")?;
+            assert_eq!(len, 2);
+            assert!(ctx.len() <= 256);
+            assert!(ctx.contains("aa"));
+            aa_offsets.push(off);
+        }
+        cursor = j["next_cursor"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(aa_offsets, vec![0, 1, 2]);
+
+    // 2. Match straddling the 8 MiB window boundary ("跨界Y" at 8 MiB - 3):
+    // First call scans <= 8 MiB -> empty items + continuation cursor; second call carries overlap tail and finds both!
+    let q_cross = url_encode(boundary_needle);
+    let w1 = get(
+        &host,
+        &format!("/v1/artifacts/art-big-text/search?query={q_cross}&limit=10"),
+    )
+    .await?;
+    assert_eq!(
+        w1.status,
+        200,
+        "body: {}",
+        String::from_utf8_lossy(&w1.body)
+    );
+    let w1j = w1.json()?;
+    assert_eq!(w1j["items"], json!([]));
+    let c1 = w1j["next_cursor"]
+        .as_str()
+        .ok_or("expected continuation cursor after first 8 MiB window")?
+        .to_owned();
+
+    let w2 = get(
+        &host,
+        &format!(
+            "/v1/artifacts/art-big-text/search?query={q_cross}&limit=10&cursor={}",
+            url_encode(&c1)
+        ),
+    )
+    .await?;
+    assert_eq!(w2.status, 200);
+    let w2j = w2.json()?;
+    let cross_offsets: Vec<usize> = w2j["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .map(|it| it["byte_offset"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(cross_offsets, vec![boundary_pos, tail_pos]);
+    assert!(w2j["next_cursor"].is_null());
+
+    // Replay c1 -> identical deterministic page.
+    let w2_replay = get(
+        &host,
+        &format!(
+            "/v1/artifacts/art-big-text/search?query={q_cross}&limit=10&cursor={}",
+            url_encode(&c1)
+        ),
+    )
+    .await?;
+    assert_eq!(w2_replay.status, 200);
+    assert_eq!(w2_replay.json()?, w2j);
+
+    // 3. Same boundary match with limit=1 must yield boundary_pos first, then resume and yield tail_pos without skipping.
+    let mut cross_one = Vec::new();
+    let mut cur: Option<String> = None;
+    for _ in 0..8 {
+        let path = match &cur {
+            None => format!("/v1/artifacts/art-big-text/search?query={q_cross}&limit=1"),
+            Some(c) => format!(
+                "/v1/artifacts/art-big-text/search?query={q_cross}&limit=1&cursor={}",
+                url_encode(c)
+            ),
+        };
+        let r = get(&host, &path).await?;
+        assert_eq!(r.status, 200);
+        let j = r.json()?;
+        for item in j["items"].as_array().ok_or("items")? {
+            let ctx = item["context"].as_str().ok_or("context")?;
+            assert!(ctx.len() <= 256);
+            assert!(ctx.contains(boundary_needle));
+            cross_one.push(item["byte_offset"].as_u64().unwrap() as usize);
+        }
+        cur = j["next_cursor"].as_str().map(str::to_owned);
+        if cur.is_none() {
+            break;
+        }
+    }
+    assert_eq!(cross_one, vec![boundary_pos, tail_pos]);
+
+    // 4. Grapheme-aligned context around emoji/CJK match ("中文X").
+    let q_cjk = url_encode("中文X");
+    let r_cjk = get(
+        &host,
+        &format!("/v1/artifacts/art-big-text/search?query={q_cjk}&limit=1"),
+    )
+    .await?;
+    assert_eq!(r_cjk.status, 200);
+    let r_cjk_j = r_cjk.json()?;
+    let item = &r_cjk_j["items"][0];
+    assert_eq!(item["byte_offset"], json!(cjk_offset));
+    assert_eq!(item["length"], json!("中文X".len()));
+    let ctx = item["context"].as_str().ok_or("context")?;
+    assert!(ctx.len() <= 256);
+    assert!(ctx.contains("中文X"));
+
+    // 5. No matches returns empty items across windows until next_cursor is null.
+    let mut empty_cur: Option<String> = None;
+    let mut windows = 0;
+    loop {
+        windows += 1;
+        assert!(windows < 6);
+        let path = match &empty_cur {
+            None => "/v1/artifacts/art-big-text/search?query=NO_MATCH_NEEDLE".to_owned(),
+            Some(c) => format!(
+                "/v1/artifacts/art-big-text/search?query=NO_MATCH_NEEDLE&cursor={}",
+                url_encode(c)
+            ),
+        };
+        let r = get(&host, &path).await?;
+        assert_eq!(r.status, 200);
+        let j = r.json()?;
+        assert_eq!(j["items"], json!([]));
+        empty_cur = j["next_cursor"].as_str().map(str::to_owned);
+        if empty_cur.is_none() {
+            break;
+        }
+    }
+    assert_eq!(windows, 2);
+
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn artifact_search_validates_errors_400_404_409_422_503() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+
+    // Valid text artifact.
+    let (_ok_sha, _) = register_raw_artifact(
+        dir.path(),
+        "art-valid",
+        b"alpha beta alpha gamma alpha",
+        "text/plain",
+    )?;
+
+    // 400 QUERY_INVALID parameter checks.
+    for (url, expected_param) in [
+        ("/v1/artifacts/art-valid/search", "query"),
+        ("/v1/artifacts/art-valid/search?query=", "query"),
+        (
+            &format!("/v1/artifacts/art-valid/search?query={}", "x".repeat(257)),
+            "query",
+        ),
+        ("/v1/artifacts/art-valid/search?query=a&limit=0", "limit"),
+        ("/v1/artifacts/art-valid/search?query=a&limit=101", "limit"),
+        ("/v1/artifacts/art-valid/search?query=a&limit=abc", "limit"),
+        ("/v1/artifacts/art-valid/search?query=a&unknown=1", "query"),
+    ] {
+        let r = get(&host, url).await?;
+        assert_eq!(r.status, 400, "url={url}");
+        let j = r.json()?;
+        assert_eq!(j["code"], json!("QUERY_INVALID"), "url={url}");
+        assert_eq!(j["details"]["param"], json!(expected_param), "url={url}");
+    }
+
+    // Cursor mismatch / tamper -> 400 QUERY_INVALID (param=cursor).
+    let p1 = get(&host, "/v1/artifacts/art-valid/search?query=alpha&limit=1").await?;
+    assert_eq!(p1.status, 200);
+    let cur = p1.json()?["next_cursor"]
+        .as_str()
+        .ok_or("expected next_cursor")?
+        .to_owned();
+    let wrong_q = get(
+        &host,
+        &format!(
+            "/v1/artifacts/art-valid/search?query=beta&limit=1&cursor={}",
+            url_encode(&cur)
+        ),
+    )
+    .await?;
+    assert_eq!(wrong_q.status, 400);
+    assert_eq!(wrong_q.json()?["code"], json!("QUERY_INVALID"));
+    assert_eq!(wrong_q.json()?["details"]["param"], json!("cursor"));
+
+    let mut tampered = cur.clone();
+    tampered.push('A');
+    let bad_cur = get(
+        &host,
+        &format!(
+            "/v1/artifacts/art-valid/search?query=alpha&limit=1&cursor={}",
+            url_encode(&tampered)
+        ),
+    )
+    .await?;
+    assert_eq!(bad_cur.status, 400);
+    assert_eq!(bad_cur.json()?["code"], json!("QUERY_INVALID"));
+    assert_eq!(bad_cur.json()?["details"]["param"], json!("cursor"));
+
+    // 404 ARTIFACT_NOT_FOUND: unknown_id.
+    let unk = get(&host, "/v1/artifacts/no-such-art/search?query=a").await?;
+    assert_eq!(unk.status, 404);
+    assert_eq!(unk.json()?["code"], json!("ARTIFACT_NOT_FOUND"));
+    assert_eq!(unk.json()?["details"]["reason"], json!("unknown_id"));
+
+    // 404 ARTIFACT_NOT_FOUND: collected (tombstoned).
+    let (coll_sha, coll_path) =
+        register_raw_artifact(dir.path(), "art-collected", b"collected text", "text/plain")?;
+    std::fs::remove_file(&coll_path)?;
+    seed_sql(
+        &dir.path().join(".hoh/state.db"),
+        &format!(
+            "INSERT INTO ui_object_tombstones(object_sha256, collected_at, reason) \
+             VALUES('{coll_sha}', '2026-11-26T00:00:00Z', 'unreferenced_after_grace');"
+        ),
+    )?;
+    let coll = get(&host, "/v1/artifacts/art-collected/search?query=collected").await?;
+    assert_eq!(coll.status, 404);
+    assert_eq!(coll.json()?["code"], json!("ARTIFACT_NOT_FOUND"));
+    assert_eq!(coll.json()?["details"]["reason"], json!("collected"));
+
+    // 404 ARTIFACT_NOT_FOUND: missing_file.
+    let (_miss_sha, miss_path) =
+        register_raw_artifact(dir.path(), "art-missing", b"gone text", "text/plain")?;
+    std::fs::remove_file(&miss_path)?;
+    let miss = get(&host, "/v1/artifacts/art-missing/search?query=gone").await?;
+    assert_eq!(miss.status, 404);
+    assert_eq!(miss.json()?["code"], json!("ARTIFACT_NOT_FOUND"));
+    assert_eq!(miss.json()?["details"]["reason"], json!("missing_file"));
+
+    // 409 ARTIFACT_INVALID: hash mismatch (same length) & size mismatch, no body bytes returned.
+    let (_bad_sha, bad_path) = register_raw_artifact(
+        dir.path(),
+        "art-hash-mismatch",
+        b"SECRET_ORIGINAL_BYTES",
+        "text/plain",
+    )?;
+    std::fs::write(&bad_path, b"TAMPERED_CHANGED_BYTE")?;
+    let bad_hash = get(
+        &host,
+        "/v1/artifacts/art-hash-mismatch/search?query=TAMPERED",
+    )
+    .await?;
+    assert_eq!(bad_hash.status, 409);
+    assert_eq!(bad_hash.json()?["code"], json!("ARTIFACT_INVALID"));
+    assert!(!String::from_utf8_lossy(&bad_hash.body).contains("TAMPERED_CHANGED_BYTE"));
+
+    let (_sz_sha, sz_path) =
+        register_raw_artifact(dir.path(), "art-size-mismatch", b"short text", "text/plain")?;
+    std::fs::write(&sz_path, b"shorter")?;
+    let bad_sz = get(&host, "/v1/artifacts/art-size-mismatch/search?query=short").await?;
+    assert_eq!(bad_sz.status, 409);
+    assert_eq!(bad_sz.json()?["code"], json!("ARTIFACT_INVALID"));
+
+    // 422 ARTIFACT_NOT_TEXT: NUL byte & invalid UTF-8.
+    let _ = register_raw_artifact(
+        dir.path(),
+        "art-nul",
+        b"hello\x00world",
+        "application/octet-stream",
+    )?;
+    let nul_resp = get(&host, "/v1/artifacts/art-nul/search?query=hello").await?;
+    assert_eq!(nul_resp.status, 422);
+    assert_eq!(nul_resp.json()?["code"], json!("ARTIFACT_NOT_TEXT"));
+
+    let _ = register_raw_artifact(
+        dir.path(),
+        "art-bad-utf8",
+        b"hello\xff\xfeworld",
+        "application/octet-stream",
+    )?;
+    let utf8_resp = get(&host, "/v1/artifacts/art-bad-utf8/search?query=hello").await?;
+    assert_eq!(utf8_resp.status, 422);
+    assert_eq!(utf8_resp.json()?["code"], json!("ARTIFACT_NOT_TEXT"));
+
+    // 503 ARTIFACT_UNREADABLE (permission): chmod 000 must return 503 (never 403).
+    let (_unr_sha, unr_path) =
+        register_raw_artifact(dir.path(), "art-unreadable", b"locked text", "text/plain")?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _restore = RestoreMode {
+            path: unr_path.clone(),
+            mode: 0o644,
+        };
+        std::fs::set_permissions(&unr_path, std::fs::Permissions::from_mode(0o000))?;
+        let unr = get(&host, "/v1/artifacts/art-unreadable/search?query=locked").await?;
+        assert_eq!(unr.status, 503);
+        assert_eq!(unr.json()?["code"], json!("ARTIFACT_UNREADABLE"));
+        assert_eq!(unr.json()?["details"]["reason"], json!("permission"));
+    }
+
+    assert!(host.shutdown().await);
+    Ok(())
+}
