@@ -12,8 +12,9 @@
   guardian             the guardian service's main (started by `exclusive` through the real user manager only).
   phase NAME  -- CMD   one of the five measured phases under its frozen limit (PHASE_TIMEOUT -> FAIL).
   limits               validate the frozen m4_reference.phase_limits of an environment file.
-  outer-scope -- CMD   CMD in the transient real-manager scope hoh-m4-manager-<exec>.scope (RuntimeMaxSec=3600, and
-                       no later than the work scope's end), registered with the guardian before it starts.
+  outer-scope -- CMD   CMD in the transient real-manager scope hoh-m4-manager-<exec>.scope (Delegate=yes,
+                       RuntimeMaxSec=3600 and no later than the work scope's end, TimeoutStopSec=5), registered with the
+                       guardian before it starts; without a valid bound it starts nothing (exit 1).
   register JSON        register one owned object (process/cgroup/unit/scope/root) with the guardian.
   verdict              the guardian's noise verdict so far (exit 0 OK, 78 MEASUREMENT_NOISE), for the check's EXIT merge.
   admit                judge injected or recorded noise windows and merge the verdict into test-result rows.
@@ -170,6 +171,12 @@ def cmd_outer_scope(a) -> int:
         say('outer-scope needs --name hoh-m4-manager-<exec> and a command')
         return 64
     unit = a.name + '.scope'
+    import lifecycle
+    try:
+        runtime_max = lifecycle.bounded(3600)
+    except lifecycle.BoundError as exc:
+        say(f'FAIL: {exc}')
+        return 1
     try:
         r = client.from_env({'op': 'register', 'item': {'kind': 'scope', 'name': unit, 'role': 'outer'}})
         if not r.get('ok'):
@@ -178,9 +185,7 @@ def cmd_outer_scope(a) -> int:
         say(f'FAIL: outer scope not registered: {exc}')
         return 1
     env = wrapper.real_manager_env()
-    import lifecycle
-    child = subprocess.Popen(['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', 'Delegate=yes',
-                              '-p', f'RuntimeMaxSec={lifecycle.bounded(3600)}', f'--unit={a.name}', '--', *argv], env=env)
+    child = subprocess.Popen([*lifecycle.scope_argv(unit, runtime_max, ['Delegate=yes']), *argv], env=env)
     end, cg = time.monotonic() + 10, ''
     while not cg and time.monotonic() < end and child.poll() is None:
         cg = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'ControlGroup', '--value'], env=env,

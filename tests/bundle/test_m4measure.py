@@ -597,8 +597,11 @@ class Exclusive(unittest.TestCase):
             self.assertLess(time.monotonic(),end,'workload never got ready');self.assertIsNone(p.poll());time.sleep(0.1)
         man=json.loads((self.out/'guardian/manifest.json').read_text())['manifest']
         scope=next(x for x in man['scopes'] if x['role']=='outer');self.assertTrue(scope['cgroup'].endswith('/'+scope['name']),scope)
-        bound=subprocess.run(['systemctl','--user','show',scope['name'],'-p','RuntimeMaxUSec','--value'],capture_output=True,text=True).stdout.strip()
-        self.assertRegex(bound,r'^(1min [0-9]+s|2min|[0-9]+s)$','the outer scope ends no later than the work scope (120 s)')
+        props=subprocess.run(['systemctl','--user','show',scope['name'],'-p','RuntimeMaxUSec,TimeoutStopUSec,Delegate'],capture_output=True,text=True).stdout
+        props=dict(l.split('=',1) for l in props.splitlines() if '=' in l)
+        self.assertRegex(props['RuntimeMaxUSec'],r'^(1min [0-9]+s|2min|[0-9]+s)$','the outer scope ends no later than the work scope (120 s)')
+        # M4T03A-503: its stop is bounded like every other scope's (SIGKILL after 5 s), not the manager's 90 s default.
+        self.assertEqual((props['TimeoutStopUSec'],props['Delegate']),('5s','yes'),props)
         self.assertFalse(free(self.ls.slot))
         work=next(x for x in man['processes'] if x['role']=='workload');self.addCleanup(self.kill_ids,[(work['pid'],work['start'])])
         os.kill(p.pid,signal.SIGKILL);p.wait()  # the wrapper only: the guardian ends the rest (M4T03A-101)
@@ -750,6 +753,28 @@ class Cleanup(unittest.TestCase):
         broken.register({'kind':'scope','name':name,'role':'outer'})
         r=broken.cleanup(time.monotonic()+2)
         self.assertFalse(r['ok'],r);self.assertEqual(r['steps']['scopes'][0]['result'],'unconfirmed')
+
+class Bounded(unittest.TestCase):
+    """M4T03A-501: a scope the workload starts ends no later than the work scope, or it does not start."""
+    def test_the_bound_is_the_request_or_what_is_left_of_the_work_scope(self):
+        now=time.time()
+        self.assertEqual(lifecycle.bounded(3600,{}),3600)
+        self.assertEqual(lifecycle.bounded(3600,{lifecycle.WORK_END_ENV:f'{now+12.9:.3f}'}),12)
+        self.assertEqual(lifecycle.bounded(5,{lifecycle.WORK_END_ENV:f'{now+600:.3f}'}),5)
+    def test_an_invalid_end_or_less_than_a_second_left_refuses_to_start(self):
+        now=time.time()
+        for end in ('not-a-time','',' ','nan','inf',f'{now+0.4:.3f}',f'{now-5:.3f}'):
+            with self.subTest(end=end),self.assertRaises(lifecycle.BoundError):
+                lifecycle.bounded(3600,{lifecycle.WORK_END_ENV:end})
+    def test_the_outer_scope_refuses_to_start_without_a_valid_bound(self):
+        d=tmpdir(self);marker=d/'ran'
+        for end in ('not-a-time',f'{time.time()+0.4:.3f}'):
+            with self.subTest(end=end):
+                env=dict(os.environ,HOH_M4_WORK_SCOPE_END=end,HOH_M4_GUARDIAN=str(d/'no-guardian.sock'))
+                r=subprocess.run(CLI+['outer-scope','--name','hoh-m4-manager-t501','--','touch',str(marker)],
+                                 capture_output=True,text=True,env=env,timeout=30)
+                self.assertEqual(r.returncode,1,r.stderr);self.assertIn('HOH_M4_WORK_SCOPE_END',r.stderr)
+                self.assertNotIn('not registered',r.stderr);self.assertFalse(marker.exists())
 
 class Gate(unittest.TestCase):
     """A gated child runs its command only once released, with the signal dispositions a plain spawn would give it."""
