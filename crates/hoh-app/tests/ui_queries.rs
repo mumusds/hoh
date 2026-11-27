@@ -9,7 +9,8 @@ use hoh_core::kinds::ProducedEventKind;
 use hoh_core::lifecycle::InputState;
 use hoh_core::persistence::selftest::{PROBE_ARG, ProbeCommand};
 use hoh_core::persistence::{
-    Commit, Cursor, DebugUnknownEvent, InputMove, Intent, NewEvent, NewInput, query_digest,
+    Commit, Cursor, DebugUnknownEvent, FaultHooks, InputMove, Intent, NewEvent, NewInput,
+    PersistError, query_digest, sse_event_bytes,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -1083,8 +1084,13 @@ async fn artifact_search_streams_over_8mib_overlap_and_resumes_limit_one() -> R 
         .as_array()
         .ok_or("items")?
         .iter()
-        .map(|it| it["byte_offset"].as_u64().unwrap() as usize)
-        .collect();
+        .map(|it| {
+            it["byte_offset"]
+                .as_u64()
+                .ok_or("byte_offset")
+                .map(|v| v as usize)
+        })
+        .collect::<Result<_, _>>()?;
     assert_eq!(cross_offsets, vec![boundary_pos, tail_pos]);
     assert!(w2j["next_cursor"].is_null());
 
@@ -1118,7 +1124,7 @@ async fn artifact_search_streams_over_8mib_overlap_and_resumes_limit_one() -> R 
             let ctx = item["context"].as_str().ok_or("context")?;
             assert!(ctx.len() <= 256);
             assert!(ctx.contains(boundary_needle));
-            cross_one.push(item["byte_offset"].as_u64().unwrap() as usize);
+            cross_one.push(item["byte_offset"].as_u64().ok_or("byte_offset")? as usize);
         }
         cur = j["next_cursor"].as_str().map(str::to_owned);
         if cur.is_none() {
@@ -1328,6 +1334,579 @@ async fn artifact_search_validates_errors_400_404_409_422_503() -> R {
         assert_eq!(unr.json()?["code"], json!("ARTIFACT_UNREADABLE"));
         assert_eq!(unr.json()?["details"]["reason"], json!("permission"));
     }
+
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+/// Synchronous barrier on `FaultHooks::before_commit` so a test can observe state strictly before COMMIT.
+#[derive(Debug)]
+struct CommitBarrier {
+    armed: std::sync::atomic::AtomicBool,
+    state: std::sync::Mutex<(bool, bool)>,
+    cvar: std::sync::Condvar,
+}
+
+impl CommitBarrier {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            armed: std::sync::atomic::AtomicBool::new(false),
+            state: std::sync::Mutex::new((false, false)),
+            cvar: std::sync::Condvar::new(),
+        })
+    }
+
+    fn arm(&self) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *g = (false, false);
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn wait_entered(&self, timeout: Duration) -> bool {
+        let g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (g, _) = self
+            .cvar
+            .wait_timeout_while(g, timeout, |s| !s.0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.0
+    }
+
+    fn release(&self) {
+        let mut g = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.1 = true;
+        self.cvar.notify_all();
+    }
+}
+
+impl FaultHooks for CommitBarrier {
+    fn before_commit(&self) -> Result<(), PersistError> {
+        if self
+            .armed
+            .compare_exchange(
+                true,
+                false,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            let mut g = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.0 = true;
+            self.cvar.notify_all();
+            while !g.1 {
+                g = self
+                    .cvar
+                    .wait(g)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct SseClient {
+    stream: tokio::net::TcpStream,
+    chunked: bool,
+    raw_buf: Vec<u8>,
+    chunk_remaining: usize,
+    expect_chunk_crlf: bool,
+    sse_buf: String,
+    eof: bool,
+}
+
+impl SseClient {
+    async fn connect(
+        host: &Host,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> R<(u16, String, Option<Self>)> {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", host.port)).await?;
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-HoH-Token: {}\r\n",
+            host.port, host.token
+        );
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await?;
+
+        let mut raw_buf = Vec::new();
+        let split = loop {
+            let mut tmp = [0u8; 4096];
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err("EOF before HTTP response headers".into());
+            }
+            raw_buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = std::str::from_utf8(&raw_buf[..split])?.to_owned();
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or("missing HTTP status")?;
+        let chunked = head.lines().any(|l| {
+            l.to_ascii_lowercase().starts_with("transfer-encoding:")
+                && l.to_ascii_lowercase().contains("chunked")
+        });
+        let leftover = raw_buf.split_off(split + 4);
+        if status != 200 {
+            return Ok((status, head, None));
+        }
+        let mut client = Self {
+            stream,
+            chunked,
+            raw_buf: leftover,
+            chunk_remaining: 0,
+            expect_chunk_crlf: false,
+            sse_buf: String::new(),
+            eof: false,
+        };
+        client.drain_raw()?;
+        Ok((status, head, Some(client)))
+    }
+
+    fn drain_raw(&mut self) -> R {
+        if !self.chunked {
+            if !self.raw_buf.is_empty() {
+                let text = String::from_utf8(std::mem::take(&mut self.raw_buf))?;
+                self.sse_buf.push_str(&text);
+            }
+            return Ok(());
+        }
+        loop {
+            if self.expect_chunk_crlf {
+                if self.raw_buf.len() < 2 {
+                    break;
+                }
+                self.raw_buf.drain(..2);
+                self.expect_chunk_crlf = false;
+            }
+            if self.chunk_remaining == 0 {
+                let Some(pos) = self.raw_buf.windows(2).position(|w| w == b"\r\n") else {
+                    break;
+                };
+                let size_str = std::str::from_utf8(&self.raw_buf[..pos])?
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let size = usize::from_str_radix(size_str, 16)?;
+                self.raw_buf.drain(..pos + 2);
+                if size == 0 {
+                    self.eof = true;
+                    break;
+                }
+                self.chunk_remaining = size;
+            }
+            let avail = self.raw_buf.len().min(self.chunk_remaining);
+            if avail == 0 {
+                break;
+            }
+            let chunk: Vec<u8> = self.raw_buf.drain(..avail).collect();
+            self.sse_buf.push_str(std::str::from_utf8(&chunk)?);
+            self.chunk_remaining -= avail;
+            if self.chunk_remaining == 0 {
+                self.expect_chunk_crlf = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn pop_frame(&mut self) -> R<Option<(i64, Value)>> {
+        loop {
+            let Some(pos) = self.sse_buf.find("\n\n") else {
+                return Ok(None);
+            };
+            let frame: String = self.sse_buf.drain(..pos + 2).collect();
+            let mut id: Option<i64> = None;
+            let mut data_lines: Vec<&str> = Vec::new();
+            for line in frame.lines() {
+                let line = line.trim_end_matches('\r');
+                if line.is_empty() || line.starts_with(':') {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("id:") {
+                    id = Some(rest.trim().parse()?);
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+                }
+            }
+            if let (Some(seq), false) = (id, data_lines.is_empty()) {
+                let val: Value = serde_json::from_str(&data_lines.join("\n"))?;
+                return Ok(Some((seq, val)));
+            }
+        }
+    }
+
+    async fn next_event(&mut self, timeout: Duration) -> R<Option<(i64, Value)>> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(ev) = self.pop_frame()? {
+                return Ok(Some(ev));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Ok(None);
+            }
+            let mut tmp = [0u8; 8192];
+            match tokio::time::timeout(rem, self.stream.read(&mut tmp)).await {
+                Ok(Ok(0)) => {
+                    self.eof = true;
+                    return Ok(None);
+                }
+                Ok(Ok(n)) => {
+                    self.raw_buf.extend_from_slice(&tmp[..n]);
+                    self.drain_raw()?;
+                }
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_064_05_uncommitted_invisible() -> R {
+    let dir = tempfile::tempdir()?;
+    let barrier = CommitBarrier::new();
+    let mut cfg = config(dir.path());
+    cfg.store.faults = barrier.clone();
+    let host = Host::start(cfg).await?;
+    let r1 = start_run_cmd(&host, "sse-uncommitted", "barrier test").await?;
+    let run_rev = get(&host, &format!("/v1/runs/{r1}")).await?.json()?["revision"]
+        .as_i64()
+        .ok_or("missing run revision")?;
+    let h_before = host.store().reader()?.max_seq()?;
+
+    // Open a live SSE stream starting at h_before.
+    let (status, head, sse_opt) =
+        SseClient::connect(&host, &format!("/v1/events?after={h_before}"), &[]).await?;
+    assert_eq!(status, 200, "headers: {head}");
+    let mut sse = sse_opt.ok_or("expected SSE client")?;
+
+    // Arm the before_commit barrier for the next transaction X (SendInput).
+    barrier.arm();
+    let port = host.port;
+    let token = host.token.clone();
+    let r1_for_cmd = r1.clone();
+    let cmd_task: tokio::task::JoinHandle<R<String>> = tokio::spawn(async move {
+        let body = json!({
+            "schema_version": "1.0",
+            "command_id": "cmd-sse-barrier-tx-x",
+            "idempotency_key": "sse-barrier-tx-x",
+            "expected_revision": run_rev,
+            "run_id": r1_for_cmd,
+            "kind": "SendInput",
+            "payload": {
+                "text": "BARRIER_TX_X",
+                "target_role": null,
+                "input_kind": "ASK"
+            }
+        });
+        let raw_body = serde_json::to_vec(&body)?;
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        let req = format!(
+            "POST /v1/commands HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-HoH-Token: {token}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            raw_body.len()
+        );
+        s.write_all(req.as_bytes()).await?;
+        s.write_all(&raw_body).await?;
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).await?;
+        Ok(String::from_utf8_lossy(&resp).into_owned())
+    });
+
+    // Wait until writer tx X has inserted its rows and is paused right before COMMIT.
+    let entered = tokio::task::spawn_blocking({
+        let b = barrier.clone();
+        move || b.wait_entered(Duration::from_secs(5))
+    })
+    .await?;
+    assert!(entered, "writer never entered before_commit barrier");
+
+    // While uncommitted:
+    // 1. HTTP 202 has NOT been returned yet (0 responses before commit).
+    assert!(!cmd_task.is_finished(), "HTTP 202 returned before commit!");
+    // 2. Reader still sees watermark == h_before.
+    assert_eq!(host.store().reader()?.max_seq()?, h_before);
+    // 3. SSE receives NO event for uncommitted transaction X.
+    let unseen = sse.next_event(Duration::from_millis(250)).await?;
+    assert!(
+        unseen.is_none(),
+        "uncommitted transaction X leaked to SSE: {unseen:?}"
+    );
+
+    // Release the barrier so transaction X commits!
+    barrier.release();
+
+    let cmd_resp = tokio::time::timeout(Duration::from_secs(5), cmd_task).await???;
+    assert!(
+        cmd_resp.starts_with("HTTP/1.1 202 "),
+        "expected 202 Accepted after commit, got: {cmd_resp}"
+    );
+
+    // Now SSE must deliver the committed events of transaction X cleanly.
+    let mut saw_x = false;
+    for _ in 0..8 {
+        if let Some((seq, val)) = sse.next_event(Duration::from_secs(3)).await? {
+            assert!(seq > h_before);
+            if val.to_string().contains("BARRIER_TX_X") {
+                saw_x = true;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(saw_x, "committed transaction X was not delivered over SSE");
+
+    drop(sse);
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_05_byte_bounded_batches() -> R {
+    const ONE_MIB: usize = 1 << 20;
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let r1 = start_run_cmd(&host, "sse-bounded", "byte bounded batches").await?;
+    let store = host.store();
+    let h_start = store.reader()?.max_seq()?;
+
+    // Commit 200 events of ~8 KiB each (~1.6 MiB total, > 1 MiB byte bound, < 500 item bound).
+    let chunk_text = "B".repeat(8 * 1024);
+    for batch_idx in 0..10 {
+        let mut events = Vec::with_capacity(20);
+        for j in 0..20 {
+            let idx = batch_idx * 20 + j;
+            events.push(NewEvent {
+                intent: Intent::Record,
+                project_id: host.project_id.clone(),
+                event_id: format!("sse-bound/ev-{idx:03}"),
+                run_id: Some(r1.clone()),
+                kind: ProducedEventKind::PublicMessage,
+                payload: json!({
+                    "block_id": format!("blk-sse-{idx:03}"),
+                    "idx": idx,
+                    "text": chunk_text,
+                }),
+            });
+        }
+        store
+            .commit(Commit {
+                events,
+                ..Commit::default()
+            })
+            .await?;
+    }
+    let h_after_200 = store.reader()?.max_seq()?;
+    assert_eq!(h_after_200 - h_start, 200);
+
+    // 1. Direct Reader::events_after_bounded(after, 500, 1 MiB) check:
+    let reader = store.reader()?;
+    let mut cur = h_start;
+    let mut batches = 0usize;
+    let mut seen_seqs = Vec::new();
+    loop {
+        let rows = reader.events_after_bounded(cur, 500, ONE_MIB)?;
+        if rows.is_empty() {
+            break;
+        }
+        batches += 1;
+        assert!(rows.len() <= 500);
+        let batch_bytes: usize = rows.iter().map(sse_event_bytes).sum();
+        assert!(
+            batch_bytes <= ONE_MIB,
+            "batch {batches} exceeded 1 MiB: {batch_bytes} bytes ({} items)",
+            rows.len()
+        );
+        for row in &rows {
+            seen_seqs.push(row.seq);
+            cur = row.seq;
+        }
+    }
+    assert!(
+        batches >= 2,
+        "200 x 8 KiB (~1.6 MiB) must split into >= 2 byte-bounded batches, got {batches}"
+    );
+    assert_eq!(seen_seqs.len(), 200);
+
+    // 2. Live HTTP SSE stream over all 200 events + per-stream gauge accounting on stream end.
+    let (status, _head, sse_opt) =
+        SseClient::connect(&host, &format!("/v1/events?after={h_start}"), &[]).await?;
+    assert_eq!(status, 200);
+    let mut sse = sse_opt.ok_or("expected SSE client")?;
+    let mut stream_seqs = Vec::with_capacity(200);
+    while stream_seqs.len() < 200 {
+        let (seq, _val) = sse
+            .next_event(Duration::from_secs(5))
+            .await?
+            .ok_or("SSE stream timed out before 200 events")?;
+        stream_seqs.push(seq);
+    }
+    assert_eq!(stream_seqs, seen_seqs);
+    drop(sse);
+
+    // Wait briefly for server task to detect disconnect and record stream-end gauges.
+    let mut metrics = host.sse_metrics();
+    for _ in 0..40 {
+        if metrics.streams_ended >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        metrics = host.sse_metrics();
+    }
+    assert!(
+        metrics.streams_ended >= 1,
+        "expected stream-end gauges to be recorded: {metrics:?}"
+    );
+    assert!(
+        metrics.max_pending_items > 0 && metrics.max_pending_items < 200,
+        "expected byte-bounded pending items < 200, got {metrics:?}"
+    );
+    assert!(
+        metrics.max_pending_bytes > 0 && metrics.max_pending_bytes <= ONE_MIB,
+        "expected max_pending_bytes <= 1 MiB, got {metrics:?}"
+    );
+    assert!(metrics.total_events_sent >= 200);
+    assert_eq!(metrics.total_oversized_events, 0);
+
+    // 3. Single oversized event (> 1 MiB) + small event after it:
+    // Reader::events_after_bounded must ALWAYS return >= 1 row (oversized alone), then small event next.
+    let big_text = "O".repeat(ONE_MIB + 64 * 1024);
+    store
+        .commit(Commit {
+            events: vec![
+                NewEvent {
+                    intent: Intent::Record,
+                    project_id: host.project_id.clone(),
+                    event_id: "sse-bound/oversized".to_owned(),
+                    run_id: Some(r1.clone()),
+                    kind: ProducedEventKind::PublicMessage,
+                    payload: json!({"block_id": "blk-big", "text": big_text}),
+                },
+                NewEvent {
+                    intent: Intent::Record,
+                    project_id: host.project_id.clone(),
+                    event_id: "sse-bound/after-oversized".to_owned(),
+                    run_id: Some(r1.clone()),
+                    kind: ProducedEventKind::PublicMessage,
+                    payload: json!({"block_id": "blk-small", "text": "after-big"}),
+                },
+            ],
+            ..Commit::default()
+        })
+        .await?;
+
+    let b1 = reader.events_after_bounded(h_after_200, 500, ONE_MIB)?;
+    assert_eq!(b1.len(), 1, "oversized event must be returned alone");
+    assert!(sse_event_bytes(&b1[0]) > ONE_MIB);
+    let b2 = reader.events_after_bounded(b1[0].seq, 500, ONE_MIB)?;
+    assert_eq!(
+        b2.len(),
+        1,
+        "trailing small event must follow in next batch"
+    );
+
+    let (status2, _, sse2_opt) =
+        SseClient::connect(&host, &format!("/v1/events?after={h_after_200}"), &[]).await?;
+    assert_eq!(status2, 200);
+    let mut sse2 = sse2_opt.ok_or("expected SSE client 2")?;
+    let (s1, v1) = sse2
+        .next_event(Duration::from_secs(5))
+        .await?
+        .ok_or("missing oversized event over SSE")?;
+    let (s2, v2) = sse2
+        .next_event(Duration::from_secs(5))
+        .await?
+        .ok_or("missing trailing event over SSE")?;
+    assert_eq!(s1, b1[0].seq);
+    assert_eq!(s2, b2[0].seq);
+    assert_eq!(v1["payload"]["block_id"], json!("blk-big"));
+    assert_eq!(v2["payload"]["block_id"], json!("blk-small"));
+    drop(sse2);
+
+    let mut m2 = host.sse_metrics();
+    for _ in 0..40 {
+        if m2.streams_ended >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        m2 = host.sse_metrics();
+    }
+    assert!(m2.streams_ended >= 2);
+    assert_eq!(m2.total_oversized_events, 1);
+
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_05_conflict_409() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+
+    // Disagreeing after and Last-Event-ID -> 409 CONFLICT.
+    let mismatch = http_req(
+        &host,
+        "GET",
+        "/v1/events?after=5",
+        &[("Last-Event-ID", "6")],
+        None,
+    )
+    .await?;
+    assert_eq!(mismatch.status, 409);
+    assert_eq!(mismatch.json()?["code"], json!("CONFLICT"));
+
+    // Negative after -> 409 CONFLICT.
+    let neg = get(&host, "/v1/events?after=-1").await?;
+    assert_eq!(neg.status, 409);
+    assert_eq!(neg.json()?["code"], json!("CONFLICT"));
+
+    // Non-numeric Last-Event-ID -> 409 CONFLICT.
+    let bad_hdr = http_req(
+        &host,
+        "GET",
+        "/v1/events",
+        &[("Last-Event-ID", "not-a-seq")],
+        None,
+    )
+    .await?;
+    assert_eq!(bad_hdr.status, 409);
+    assert_eq!(bad_hdr.json()?["code"], json!("CONFLICT"));
+
+    // Agreeing after and Last-Event-ID -> 200 text/event-stream.
+    let (status, head, sse_opt) =
+        SseClient::connect(&host, "/v1/events?after=0", &[("Last-Event-ID", "0")]).await?;
+    assert_eq!(status, 200);
+    assert!(
+        head.to_ascii_lowercase().contains("text/event-stream"),
+        "expected SSE content-type, got: {head}"
+    );
+    drop(sse_opt);
 
     assert!(host.shutdown().await);
     Ok(())

@@ -38,6 +38,7 @@ mod suites;
 #[cfg(test)]
 mod tests;
 mod watchdog;
+pub use http::SseMetrics;
 pub use processes::ATTEMPT_ENV;
 pub use reconcile::ReconcileSettings;
 pub use runner::{Executor, Gate, Outcome, Refusal, RunnerConfig, RunnerPoint, Started, Work};
@@ -555,6 +556,7 @@ impl Host {
             cgroups: delegated.as_ref().ok().cloned(),
             root: config.project.clone(),
             search_cache: artifact_search::SearchValidationCache::new(),
+            sse_stats: http::SseHostStats::default(),
         });
         // What the host starts (super::begun) keeps its shared state, and with it the store whose writer holds the
         // project's lock (ADR-016 decision 12): the lock goes only once every counted task and step has ended
@@ -740,6 +742,11 @@ impl Host {
     /// How many event streams were opened since the host started.
     pub fn streams_opened(&self) -> usize {
         self.shared.opened.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Snapshot of closed SSE stream gauges recorded at stream end (CR-028 Q8).
+    pub fn sse_metrics(&self) -> SseMetrics {
+        self.shared.sse_stats.snapshot()
     }
 
     /// How many `POST /v1/commands` requests the host has received since it started.
