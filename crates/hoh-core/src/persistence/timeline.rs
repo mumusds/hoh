@@ -2,18 +2,22 @@
 
 use super::pages::{Cursor, CursorError, QueryError, query_digest};
 use super::{PersistError, sqlite_error};
-use crate::kinds::{EventIdentity, EventKind, Layer};
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::kinds::{EventIdentity, EventKind, Layer, ProducedEventKind};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 /// Maximum serialized JSON byte budget for `items` per TimelinePage (CR-028 §1 / OpenAPI `TimelinePage`).
 const MAX_PAGE_BODY_BYTES: usize = 256 << 10;
 /// Maximum public summary byte length per block descriptor.
 const MAX_SUMMARY_BYTES: usize = 512;
-/// Internal SQLite scan batch size.
-const SCAN_BATCH: i64 = 512;
+/// Hard per-page row-read and payload-decode cap when a post-decode filter (H13 `handoff.prepared`
+/// tuple matching) rejects candidates; hitting this cap returns a continuation cursor rather than
+/// scanning unbounded history.
+const POST_DECODE_SCAN_CAP: usize = 256;
 
 /// Query parameters for `/v1/timeline` and `/v1/runs/{run_id}/timeline`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -103,11 +107,25 @@ fn filter_digest(filter: &TimelineFilter) -> String {
     }))
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct QueryStats {
+    pub(super) rows_read: usize,
+    pub(super) payloads_decoded: usize,
+}
+
 pub(super) fn query(
     conn: &Connection,
     route: &str,
     filter: &TimelineFilter,
 ) -> Result<TimelinePage, QueryError> {
+    query_with_stats(conn, route, filter).map(|(page, _)| page)
+}
+
+pub(super) fn query_with_stats(
+    conn: &Connection,
+    route: &str,
+    filter: &TimelineFilter,
+) -> Result<(TimelinePage, QueryStats), QueryError> {
     if !(1..=500).contains(&filter.limit) {
         return Err(QueryError::Invalid {
             param: "limit",
@@ -149,7 +167,7 @@ fn query_in_tx(
     conn: &Connection,
     route: &str,
     filter: &TimelineFilter,
-) -> Result<TimelinePage, QueryError> {
+) -> Result<(TimelinePage, QueryStats), QueryError> {
     let current_max = super::commands::max_seq(conn)?;
 
     // Explicitly named Run must exist (404 RUN_NOT_FOUND).
@@ -249,12 +267,16 @@ fn query_in_tx(
     // Cross-Run rejection for iteration_id and attempt_id (CR-028 §2).
     validate_cross_run(conn, idx.generation, filter)?;
 
+    let mut stats = QueryStats::default();
     if filter.before_seq == Some(0) || h == 0 {
-        return Ok(TimelinePage {
-            items: Vec::new(),
-            next_cursor: None,
-            watermark: h,
-        });
+        return Ok((
+            TimelinePage {
+                items: Vec::new(),
+                next_cursor: None,
+                watermark: h,
+            },
+            stats,
+        ));
     }
 
     let min_exclusive = filter.after_seq.unwrap_or(0).max(cursor_seq.unwrap_or(0));
@@ -263,42 +285,95 @@ fn query_in_tx(
         None => h,
     };
     if min_exclusive >= max_inclusive {
-        return Ok(TimelinePage {
-            items: Vec::new(),
-            next_cursor: None,
-            watermark: h,
-        });
+        return Ok((
+            TimelinePage {
+                items: Vec::new(),
+                next_cursor: None,
+                watermark: h,
+            },
+            stats,
+        ));
     }
 
-    let mut tail_cache: HashMap<String, bool> = HashMap::new();
+    // Pre-compute the set of runs whose open tail iteration is hidden at watermark H so level and
+    // iteration pushdown in SQL is exact before any payload decoding.
+    let hidden_runs = hidden_runs_at_h(conn, filter.run_id.as_deref(), h)?;
+
+    // Fast path: if filtering by a specific open iteration whose run is tail-hidden at H, no event
+    // can match (0 rows scanned).
+    if let Some(iter_key) = &filter.iteration_id
+        && !hidden_runs.is_empty()
+    {
+        let iter_info: Option<(String, Option<i64>)> = conn
+            .query_row(
+                "SELECT run_id, close_seq FROM ui_iteration_ranges WHERE generation = ?1 AND iteration_key = ?2",
+                params![idx.generation, iter_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(sqlite_error)?;
+        if let Some((iter_run, close_seq)) = iter_info
+            && hidden_runs.contains(&iter_run)
+            && close_seq.is_none_or(|c| c > h)
+        {
+            return Ok((
+                TimelinePage {
+                    items: Vec::new(),
+                    next_cursor: None,
+                    watermark: h,
+                },
+                stats,
+            ));
+        }
+    }
+
+    let hidden_runs_json = if hidden_runs.is_empty() {
+        None
+    } else {
+        let list: Vec<&str> = hidden_runs.iter().map(String::as_str).collect();
+        Some(serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_owned()))
+    };
+
+    let scan_cap = filter.limit.saturating_add(1).max(POST_DECODE_SCAN_CAP);
     let mut items: Vec<BlockDescriptor> = Vec::new();
     let mut body_bytes: usize = 2; // "[]"
-    let mut has_more = false;
+    let mut cursor_pos: Option<i64> = None;
     let mut scan_after = min_exclusive;
 
-    while !has_more && scan_after < max_inclusive {
-        let batch = fetch_batch(conn, idx.generation, filter, scan_after, max_inclusive)?;
-        if batch.is_empty() {
+    while cursor_pos.is_none() && scan_after < max_inclusive && stats.rows_read < scan_cap {
+        let remaining_budget = scan_cap - stats.rows_read;
+        let batch_limit = if stats.rows_read == 0 {
+            filter.limit.saturating_add(1).min(remaining_budget)
+        } else {
+            remaining_budget
+        };
+        let batch = fetch_batch(
+            conn,
+            idx.generation,
+            filter,
+            h,
+            hidden_runs_json.as_deref(),
+            scan_after,
+            max_inclusive,
+            i64::try_from(batch_limit).unwrap_or(501),
+        )?;
+        let batch_len = batch.len();
+        if batch_len == 0 {
             break;
         }
+        let mut overflowed = false;
         for row in batch {
+            stats.rows_read += 1;
             scan_after = row.seq;
+            stats.payloads_decoded += 1;
             let payload: Value = serde_json::from_str(&row.payload_json).unwrap_or(Value::Null);
 
-            let tail_hidden = match row.run_id.as_deref() {
-                Some(r)
-                    if row.raw_iteration_key.is_some() && row.close_seq.is_none_or(|c| c > h) =>
-                {
-                    if let Some(&cached) = tail_cache.get(r) {
-                        cached
-                    } else {
-                        let hidden = super::ui::tail_hidden(conn, r, h)?;
-                        tail_cache.insert(r.to_owned(), hidden);
-                        hidden
-                    }
-                }
-                _ => false,
-            };
+            let tail_hidden = row
+                .run_id
+                .as_deref()
+                .is_some_and(|r| hidden_runs.contains(r))
+                && row.raw_iteration_key.is_some()
+                && row.close_seq.is_none_or(|c| c > h);
 
             let effective_iter = if tail_hidden {
                 None
@@ -323,35 +398,49 @@ fn query_in_tx(
                 || (!items.is_empty()
                     && body_bytes.saturating_add(encoded_len) > MAX_PAGE_BODY_BYTES)
             {
-                has_more = true;
+                cursor_pos = items.last().map(|last| last.seq);
+                overflowed = true;
                 break;
             }
             body_bytes = body_bytes.saturating_add(encoded_len);
             items.push(desc);
         }
+
+        if overflowed {
+            break;
+        }
+        // Short SQL batch means all SQL-matching candidates <= max_inclusive were exhausted.
+        if batch_len < batch_limit {
+            break;
+        }
+        // If we exhausted the per-page scan cap before reaching max_inclusive, return a
+        // continuation cursor at scan_after rather than scanning unbounded history.
+        if stats.rows_read >= scan_cap && scan_after < max_inclusive {
+            cursor_pos = Some(scan_after);
+            break;
+        }
     }
 
-    let next_cursor = if has_more {
-        items.last().map(|last| {
-            Cursor {
-                route: route.to_owned(),
-                run: filter.run_id.clone(),
-                query_digest: digest,
-                h,
-                generation: idx.generation,
-                position: last.seq.to_string(),
-            }
-            .encode()
-        })
-    } else {
-        None
-    };
+    let next_cursor = cursor_pos.map(|pos| {
+        Cursor {
+            route: route.to_owned(),
+            run: filter.run_id.clone(),
+            query_digest: digest,
+            h,
+            generation: idx.generation,
+            position: pos.to_string(),
+        }
+        .encode()
+    });
 
-    Ok(TimelinePage {
-        items,
-        next_cursor,
-        watermark: h,
-    })
+    Ok((
+        TimelinePage {
+            items,
+            next_cursor,
+            watermark: h,
+        },
+        stats,
+    ))
 }
 
 fn validate_cross_run(
@@ -421,13 +510,247 @@ fn validate_cross_run(
     Ok(())
 }
 
-/// Fetch the next batch of candidate index rows using the most selective designated `ui_event_index` index.
+/// Pre-formatted SQL kind lists derived directly from the central slice-2 [`ProducedEventKind`]
+/// classification registry (never hand-maintained).
+struct KindSqlSets {
+    all_known: String,
+    project: String,
+    iteration: String,
+    agent: String,
+    iteration_only: String,
+}
+
+fn kind_sql_sets() -> &'static KindSqlSets {
+    static SETS: OnceLock<KindSqlSets> = OnceLock::new();
+    SETS.get_or_init(|| {
+        let quote = |k: ProducedEventKind| format!("'{}'", k.as_str().replace('\'', "''"));
+        let join = |iter: Vec<String>| iter.join(",");
+        let all_known = join(ProducedEventKind::ALL.iter().copied().map(quote).collect());
+        let project = join(
+            ProducedEventKind::ALL
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    k != ProducedEventKind::SessionNative
+                        && k != ProducedEventKind::PublicDiagnostic
+                        && k.class().contains(&Layer::Project)
+                })
+                .map(quote)
+                .collect(),
+        );
+        let iteration = join(
+            ProducedEventKind::ALL
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    k != ProducedEventKind::SessionNative
+                        && k != ProducedEventKind::PublicDiagnostic
+                        && k.class().contains(&Layer::Iteration)
+                })
+                .map(quote)
+                .collect(),
+        );
+        let agent = join(
+            ProducedEventKind::ALL
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    k != ProducedEventKind::SessionNative
+                        && k != ProducedEventKind::PublicDiagnostic
+                        && k.class().contains(&Layer::Agent)
+                })
+                .map(quote)
+                .collect(),
+        );
+        let iteration_only = join(
+            ProducedEventKind::ALL
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    k != ProducedEventKind::SessionNative
+                        && k != ProducedEventKind::PublicDiagnostic
+                        && k.class() == [Layer::Iteration]
+                })
+                .map(quote)
+                .collect(),
+        );
+        KindSqlSets {
+            all_known,
+            project,
+            iteration,
+            agent,
+            iteration_only,
+        }
+    })
+}
+
+/// Runs whose open tail iteration is hidden at watermark `h` (terminal or INCOMPLETE at `h`).
+fn hidden_runs_at_h(
+    conn: &Connection,
+    run_id: Option<&str>,
+    h: i64,
+) -> Result<BTreeSet<String>, QueryError> {
+    let mut hidden = BTreeSet::new();
+    if let Some(r) = run_id {
+        if super::ui::tail_hidden(conn, r, h)? {
+            hidden.insert(r.to_owned());
+        }
+        return Ok(hidden);
+    }
+    let candidates: Vec<String> = conn
+        .prepare(
+            "SELECT DISTINCT run_id FROM events \
+             WHERE seq <= ?1 AND run_id IS NOT NULL \
+               AND kind IN ('run.result', 'run.cancelled', 'run.incomplete')",
+        )
+        .map_err(sqlite_error)?
+        .query_map(params![h], |r| r.get(0))
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    for r in candidates {
+        if super::ui::tail_hidden(conn, &r, h)? {
+            hidden.insert(r);
+        }
+    }
+    Ok(hidden)
+}
+
+/// Append SQL predicates for all decidable filters (`run_id`, `attempt_id`, `iteration_id`, `role`,
+/// `role_epoch`, `session_id`, and `level` via [`kind_sql_sets`]) so non-matching rows are pruned
+/// before reaching Rust payload decoding.
+///
+/// Only H13 `handoff.prepared` tuple matching (`from.{role_epoch,session_id}` vs `to.{role_epoch,session_id}`)
+/// remains post-decode when `role_epoch` or `session_id` is active; that path is bounded by
+/// `POST_DECODE_SCAN_CAP` with a continuation cursor.
+fn push_extra_predicates(
+    sql: &mut String,
+    args: &mut Vec<SqlValue>,
+    filter: &TimelineFilter,
+    h: i64,
+    hidden_runs_json: Option<&str>,
+    primary: &str,
+) {
+    if primary != "run_id"
+        && let Some(run_id) = &filter.run_id
+    {
+        args.push(SqlValue::Text(run_id.clone()));
+        sql.push_str(&format!(" AND i.run_id = ?{}", args.len()));
+    }
+    if primary != "attempt_id"
+        && let Some(attempt_id) = &filter.attempt_id
+    {
+        args.push(SqlValue::Text(attempt_id.clone()));
+        sql.push_str(&format!(" AND i.attempt_id = ?{}", args.len()));
+    }
+    if primary != "iteration_id"
+        && let Some(iter_id) = &filter.iteration_id
+    {
+        args.push(SqlValue::Text(iter_id.clone()));
+        sql.push_str(&format!(" AND i.iteration_key = ?{}", args.len()));
+    }
+    if primary != "role"
+        && let Some(role) = &filter.role
+    {
+        args.push(SqlValue::Text(role.clone()));
+        sql.push_str(&format!(" AND i.role = ?{}", args.len()));
+    }
+    if let Some(epoch) = filter.role_epoch {
+        args.push(SqlValue::Integer(epoch));
+        let p = args.len();
+        // Ordinary events carry exact i.role_epoch; handoff.prepared carries separate from/to epochs
+        // that must be checked post-decode on the same tuple (H13).
+        sql.push_str(&format!(
+            " AND (i.role_epoch = ?{p} OR e.kind = 'handoff.prepared')"
+        ));
+    }
+    if primary != "session_id"
+        && let Some(session_id) = &filter.session_id
+    {
+        args.push(SqlValue::Text(session_id.clone()));
+        let p = args.len();
+        sql.push_str(&format!(
+            " AND (i.session_id = ?{p} OR ( \
+                e.kind IN ('handoff.prepared', 'handoff.delivered', 'handoff.undelivered', 'handoff.superseded', 'session.start') \
+                AND (json_extract(e.payload_json, '$.session_id') = ?{p} \
+                  OR json_extract(e.payload_json, '$.from.session_id') = ?{p} \
+                  OR json_extract(e.payload_json, '$.to.session_id') = ?{p}) \
+            ))"
+        ));
+    }
+
+    if let Some(level) = filter.level {
+        let sets = kind_sql_sets();
+        let tail_hidden_clause = if let Some(hj) = hidden_runs_json {
+            args.push(SqlValue::Text(hj.to_owned()));
+            let p_runs = args.len();
+            args.push(SqlValue::Integer(h));
+            let p_h = args.len();
+            Some(format!(
+                "(i.run_id IN (SELECT value FROM json_each(?{p_runs})) \
+                  AND i.iteration_key IS NOT NULL \
+                  AND (r.close_seq IS NULL OR r.close_seq > ?{p_h}))"
+            ))
+        } else {
+            None
+        };
+
+        match level {
+            Layer::Agent => {
+                if let Some(th) = &tail_hidden_clause {
+                    sql.push_str(&format!(" AND NOT {th}"));
+                }
+                sql.push_str(&format!(
+                    " AND (e.kind IN ({agent}) \
+                      OR (e.kind = 'session.native' AND i.role IS NOT NULL AND i.role_epoch IS NOT NULL) \
+                      OR (i.attempt_id IS NOT NULL AND (e.kind = 'public.diagnostic' OR e.kind NOT IN ({all}))))",
+                    agent = sets.agent,
+                    all = sets.all_known,
+                ));
+            }
+            Layer::Iteration => {
+                if let Some(th) = &tail_hidden_clause {
+                    sql.push_str(&format!(" AND NOT {th}"));
+                }
+                sql.push_str(&format!(
+                    " AND i.run_id IS NOT NULL \
+                      AND (e.kind IN ({iter}) OR e.kind = 'public.diagnostic' OR e.kind NOT IN ({all}))",
+                    iter = sets.iteration,
+                    all = sets.all_known,
+                ));
+            }
+            Layer::Project => {
+                let or_tail = match &tail_hidden_clause {
+                    Some(th) => format!(" OR {th}"),
+                    None => String::new(),
+                };
+                sql.push_str(&format!(
+                    " AND (e.kind IN ({proj}) \
+                      OR (e.kind = 'session.native' AND (i.role IS NULL OR i.role_epoch IS NULL)) \
+                      OR (i.run_id IS NULL AND e.kind IN ({iter_only})) \
+                      OR e.kind = 'public.diagnostic' \
+                      OR e.kind NOT IN ({all}){or_tail})",
+                    proj = sets.project,
+                    iter_only = sets.iteration_only,
+                    all = sets.all_known,
+                ));
+            }
+        }
+    }
+}
+
+/// Fetch the next batch of candidate index rows using the most selective designated `ui_event_index`
+/// index and pushing all decidable filters into SQL before payload decoding.
+#[allow(clippy::too_many_arguments)]
 fn fetch_batch(
     conn: &Connection,
     generation: i64,
     filter: &TimelineFilter,
+    h: i64,
+    hidden_runs_json: Option<&str>,
     after_seq: i64,
     max_seq: i64,
+    batch_limit: i64,
 ) -> Result<Vec<RawIndexRow>, PersistError> {
     const SELECT_JOIN: &str = "\
         SELECT i.seq, i.run_id, i.iteration_key, r.close_seq, i.attempt_id, i.role, i.role_epoch, \
@@ -452,42 +775,53 @@ fn fetch_batch(
         })
     };
 
+    let mut args: Vec<SqlValue> = Vec::with_capacity(12);
+    let mut sql = String::with_capacity(2048);
+
     if let Some(attempt_id) = &filter.attempt_id {
         // Uses ui_events_attempt_seq(attempt_id, seq, generation).
-        let sql = format!(
-            "{SELECT_JOIN} WHERE i.attempt_id = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4 \
-             ORDER BY i.seq ASC LIMIT ?5"
+        args.push(SqlValue::Text(attempt_id.clone()));
+        args.push(SqlValue::Integer(after_seq));
+        args.push(SqlValue::Integer(max_seq));
+        args.push(SqlValue::Integer(generation));
+        sql.push_str(SELECT_JOIN);
+        sql.push_str(
+            " WHERE i.attempt_id = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4",
         );
-        let mut stmt = conn.prepare(&sql).map_err(sqlite_error)?;
-        let rows = stmt
-            .query_map(
-                params![attempt_id, after_seq, max_seq, generation, SCAN_BATCH],
-                map_row,
-            )
-            .map_err(sqlite_error)?;
-        return rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_error);
-    }
-
-    if let Some(iteration_id) = &filter.iteration_id {
+        push_extra_predicates(
+            &mut sql,
+            &mut args,
+            filter,
+            h,
+            hidden_runs_json,
+            "attempt_id",
+        );
+    } else if let Some(iteration_id) = &filter.iteration_id {
         // Uses ui_events_iteration_seq(iteration_key, seq, generation).
-        let sql = format!(
-            "{SELECT_JOIN} WHERE i.iteration_key = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4 \
-             ORDER BY i.seq ASC LIMIT ?5"
+        args.push(SqlValue::Text(iteration_id.clone()));
+        args.push(SqlValue::Integer(after_seq));
+        args.push(SqlValue::Integer(max_seq));
+        args.push(SqlValue::Integer(generation));
+        sql.push_str(SELECT_JOIN);
+        sql.push_str(
+            " WHERE i.iteration_key = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4",
         );
-        let mut stmt = conn.prepare(&sql).map_err(sqlite_error)?;
-        let rows = stmt
-            .query_map(
-                params![iteration_id, after_seq, max_seq, generation, SCAN_BATCH],
-                map_row,
-            )
-            .map_err(sqlite_error)?;
-        return rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_error);
-    }
-
-    if let Some(session_id) = &filter.session_id {
+        push_extra_predicates(
+            &mut sql,
+            &mut args,
+            filter,
+            h,
+            hidden_runs_json,
+            "iteration_id",
+        );
+    } else if let Some(session_id) = &filter.session_id {
         // Uses ui_events_session_seq(session_id, seq, generation), plus H13 handoff events
         // whose `from.session_id`/`to.session_id`/`session_id` may not sit in sessions or ui_event_index.session_id.
-        let sql = format!(
+        args.push(SqlValue::Text(session_id.clone()));
+        args.push(SqlValue::Integer(after_seq));
+        args.push(SqlValue::Integer(max_seq));
+        args.push(SqlValue::Integer(generation));
+        sql.push_str(&format!(
             "WITH matched(seq) AS ( \
                 SELECT i.seq FROM ui_event_index i \
                  WHERE i.session_id = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4 \
@@ -501,59 +835,50 @@ fn fetch_batch(
              ) \
              {SELECT_JOIN} \
              JOIN matched m ON m.seq = i.seq \
-             WHERE i.generation = ?4 \
-             ORDER BY i.seq ASC LIMIT ?5"
+             WHERE i.generation = ?4"
+        ));
+        push_extra_predicates(
+            &mut sql,
+            &mut args,
+            filter,
+            h,
+            hidden_runs_json,
+            "session_id",
         );
-        let mut stmt = conn.prepare(&sql).map_err(sqlite_error)?;
-        let rows = stmt
-            .query_map(
-                params![session_id, after_seq, max_seq, generation, SCAN_BATCH],
-                map_row,
-            )
-            .map_err(sqlite_error)?;
-        return rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_error);
-    }
-
-    if let Some(role) = &filter.role {
+    } else if let Some(role) = &filter.role {
         // Uses ui_events_role_seq(role, seq, generation).
-        let sql = format!(
-            "{SELECT_JOIN} WHERE i.role = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4 \
-             ORDER BY i.seq ASC LIMIT ?5"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(sqlite_error)?;
-        let rows = stmt
-            .query_map(
-                params![role, after_seq, max_seq, generation, SCAN_BATCH],
-                map_row,
-            )
-            .map_err(sqlite_error)?;
-        return rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_error);
-    }
-
-    if let Some(run_id) = &filter.run_id {
+        args.push(SqlValue::Text(role.clone()));
+        args.push(SqlValue::Integer(after_seq));
+        args.push(SqlValue::Integer(max_seq));
+        args.push(SqlValue::Integer(generation));
+        sql.push_str(SELECT_JOIN);
+        sql.push_str(" WHERE i.role = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4");
+        push_extra_predicates(&mut sql, &mut args, filter, h, hidden_runs_json, "role");
+    } else if let Some(run_id) = &filter.run_id {
         // Uses ui_events_run_seq(run_id, seq, generation).
-        let sql = format!(
-            "{SELECT_JOIN} WHERE i.run_id = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4 \
-             ORDER BY i.seq ASC LIMIT ?5"
-        );
-        let mut stmt = conn.prepare(&sql).map_err(sqlite_error)?;
-        let rows = stmt
-            .query_map(
-                params![run_id, after_seq, max_seq, generation, SCAN_BATCH],
-                map_row,
-            )
-            .map_err(sqlite_error)?;
-        return rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_error);
+        args.push(SqlValue::Text(run_id.clone()));
+        args.push(SqlValue::Integer(after_seq));
+        args.push(SqlValue::Integer(max_seq));
+        args.push(SqlValue::Integer(generation));
+        sql.push_str(SELECT_JOIN);
+        sql.push_str(" WHERE i.run_id = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4");
+        push_extra_predicates(&mut sql, &mut args, filter, h, hidden_runs_json, "run_id");
+    } else {
+        // Project-wide scan: uses PRIMARY KEY(generation, seq).
+        args.push(SqlValue::Integer(generation));
+        args.push(SqlValue::Integer(after_seq));
+        args.push(SqlValue::Integer(max_seq));
+        sql.push_str(SELECT_JOIN);
+        sql.push_str(" WHERE i.generation = ?1 AND i.seq > ?2 AND i.seq <= ?3");
+        push_extra_predicates(&mut sql, &mut args, filter, h, hidden_runs_json, "project");
     }
 
-    // Project-wide scan: uses PRIMARY KEY(generation, seq).
-    let sql = format!(
-        "{SELECT_JOIN} WHERE i.generation = ?1 AND i.seq > ?2 AND i.seq <= ?3 \
-         ORDER BY i.seq ASC LIMIT ?4"
-    );
+    args.push(SqlValue::Integer(batch_limit));
+    sql.push_str(&format!(" ORDER BY i.seq ASC LIMIT ?{}", args.len()));
+
     let mut stmt = conn.prepare(&sql).map_err(sqlite_error)?;
     let rows = stmt
-        .query_map(params![generation, after_seq, max_seq, SCAN_BATCH], map_row)
+        .query_map(params_from_iter(args.iter()), map_row)
         .map_err(sqlite_error)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_error)
 }
@@ -879,53 +1204,4 @@ fn extract_refs(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-    #[test]
-    fn timeline_queries_use_designated_ui_event_index_plans() -> R {
-        let conn = Connection::open_in_memory()?;
-        crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
-        let plans = [
-            (
-                "run_id",
-                "EXPLAIN QUERY PLAN SELECT i.seq FROM ui_event_index i WHERE i.run_id = 'r1' AND i.seq > 0 AND i.seq <= 100 AND i.generation = 1 ORDER BY i.seq ASC LIMIT 100",
-                "ui_events_run_seq",
-            ),
-            (
-                "iteration_id",
-                "EXPLAIN QUERY PLAN SELECT i.seq FROM ui_event_index i WHERE i.iteration_key = 'k1' AND i.seq > 0 AND i.seq <= 100 AND i.generation = 1 ORDER BY i.seq ASC LIMIT 100",
-                "ui_events_iteration_seq",
-            ),
-            (
-                "attempt_id",
-                "EXPLAIN QUERY PLAN SELECT i.seq FROM ui_event_index i WHERE i.attempt_id = 'a1' AND i.seq > 0 AND i.seq <= 100 AND i.generation = 1 ORDER BY i.seq ASC LIMIT 100",
-                "ui_events_attempt_seq",
-            ),
-            (
-                "role",
-                "EXPLAIN QUERY PLAN SELECT i.seq FROM ui_event_index i WHERE i.role = 'developer' AND i.seq > 0 AND i.seq <= 100 AND i.generation = 1 ORDER BY i.seq ASC LIMIT 100",
-                "ui_events_role_seq",
-            ),
-            (
-                "session_id",
-                "EXPLAIN QUERY PLAN SELECT i.seq FROM ui_event_index i WHERE i.session_id = 's1' AND i.seq > 0 AND i.seq <= 100 AND i.generation = 1 ORDER BY i.seq ASC LIMIT 100",
-                "ui_events_session_seq",
-            ),
-        ];
-        for (label, sql, expected_index) in plans {
-            let mut stmt = conn.prepare(sql)?;
-            let details: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(3))?
-                .collect::<Result<_, _>>()?;
-            let joined = details.join(" | ");
-            assert!(
-                joined.contains(expected_index),
-                "{label}: expected plan to use {expected_index}, got: {joined}"
-            );
-        }
-        Ok(())
-    }
-}
+mod tests;
