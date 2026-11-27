@@ -20,6 +20,8 @@ case "${1:---bundle}" in
   python3 tools/preflight.py --output reports/environment-preflight.json >/dev/null || true
   ;;
  --product)
+  # shellcheck source=scripts/product/m4shared.sh
+  source "$ROOT/scripts/product/m4shared.sh"  # its cargo runs under the shared D4 measurement lock (M4T03A-405)
   [[ -f Cargo.toml ]] || { echo 'NOT_IMPLEMENTED: no Cargo workspace. Bundle checks cannot certify product acceptance.' >&2; exit 3; }
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets --locked -- -D warnings

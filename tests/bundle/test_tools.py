@@ -806,7 +806,9 @@ class M4SharedEntryPoints(unittest.TestCase):
     """M4T03A-210 (CR-028 §5.1 C1): every everyday cargo entry point runs itself under the shared D4 measurement lock,
     through `m4measure shared` (a recorded no-op on a host without the lock's registration, such as CI; no request
     inside a verified exclusive context), and never takes the test slot (run_check stays slot-free, BT-03)."""
-    SCRIPTS={'cargo-tests.sh':('unit',),'tui-pty.sh':(),'deployment.sh':(),'recovery.sh':(),'adapter-live.sh':()}
+    # M4T03A-405: also static.sh, release-exe.sh, traceability.sh (its cargo product steps) and check.sh --product.
+    SCRIPTS={'cargo-tests.sh':('unit',),'tui-pty.sh':(),'deployment.sh':(),'recovery.sh':(),'adapter-live.sh':(),
+             'static.sh':(),'release-exe.sh':(),'traceability.sh':('v1',),'../check.sh':('--product',)}
     def run_script(self,name,args,held):
         with tempfile.TemporaryDirectory(prefix='hoh-m4shared-') as d:
             d=Path(d);product=d/'repo/scripts/product';product.mkdir(parents=True)
@@ -825,7 +827,7 @@ class M4SharedEntryPoints(unittest.TestCase):
         for name,args in self.SCRIPTS.items():
             with self.subTest(script=name):
                 r,got,body,path=self.run_script(name,args,held=1)
-                self.assertEqual(got,['shared --held',' '.join(['shared','--','bash',str(path),*args])],r.stderr)
+                self.assertEqual(got,['shared --held',' '.join(['shared','--','bash',str(path.resolve()),*args])],r.stderr)
                 self.assertEqual((r.returncode,body),(0,[]),r.stderr)
     def test_once_held_the_body_runs_without_a_second_request(self):
         r,got,body,_=self.run_script('cargo-tests.sh',('unit',),held=0)
