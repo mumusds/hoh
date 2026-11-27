@@ -22,15 +22,16 @@ fn inputs_page_bounds_rows_and_deserializations_to_limit() -> R {
     // - inp-001..inp-608 have input.queued (unrelated history)
     // - inp-609 is a Q10 project-scoped (run_id = NULL, payload.run_id = 'r1') input.rejected
     let mut seq = 0i64;
-    let mut push_ev = |event_id: &str, run_id: Option<&str>, kind: &str, payload: Value| -> R<i64> {
-        seq += 1;
-        conn.execute(
-            "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+    let mut push_ev =
+        |event_id: &str, run_id: Option<&str>, kind: &str, payload: Value| -> R<i64> {
+            seq += 1;
+            conn.execute(
+                "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
              VALUES('p',?1,?2,?3,?4,'2026-11-26T00:00:00Z')",
-            params![event_id, run_id, kind, payload.to_string()],
-        )?;
-        Ok(seq)
-    };
+                params![event_id, run_id, kind, payload.to_string()],
+            )?;
+            Ok(seq)
+        };
 
     push_ev(
         "ev/inp-000/acc",

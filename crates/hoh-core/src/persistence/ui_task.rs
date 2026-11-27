@@ -95,57 +95,57 @@ pub(super) fn ui_task_in(
         )));
     }
 
-        let mut tasks: Vec<TaskMeta> = conn
-            .prepare(
-                "SELECT task_id, state, role, writer, kind FROM tasks \
+    let mut tasks: Vec<TaskMeta> = conn
+        .prepare(
+            "SELECT task_id, state, role, writer, kind FROM tasks \
                  WHERE run_id = ?1 AND created_seq <= ?2 ORDER BY task_id",
-            )
-            .map_err(sqlite_error)?
-            .query_map(params![run_id, watermark], |r| {
-                Ok(TaskMeta {
-                    task_id: r.get(0)?,
-                    state: r.get(1)?,
-                    role: r.get(2)?,
-                    writer: r.get::<_, i64>(3)? == 1,
-                    kind: r.get(4)?,
-                })
+        )
+        .map_err(sqlite_error)?
+        .query_map(params![run_id, watermark], |r| {
+            Ok(TaskMeta {
+                task_id: r.get(0)?,
+                state: r.get(1)?,
+                role: r.get(2)?,
+                writer: r.get::<_, i64>(3)? == 1,
+                kind: r.get(4)?,
             })
-            .map_err(sqlite_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?;
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
 
-        let mut attempts: HashMap<String, AttemptMeta> = conn
-            .prepare(
-                "SELECT a.attempt_id, a.task_id, a.state, a.started_at \
+    let mut attempts: HashMap<String, AttemptMeta> = conn
+        .prepare(
+            "SELECT a.attempt_id, a.task_id, a.state, a.started_at \
                  FROM attempts a JOIN tasks t USING(task_id) \
                  WHERE t.run_id = ?1 AND t.created_seq <= ?2",
-            )
-            .map_err(sqlite_error)?
-            .query_map(params![run_id, watermark], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    AttemptMeta {
-                        task_id: r.get(1)?,
-                        state: r.get(2)?,
-                        started_at: r.get(3)?,
-                    },
-                ))
-            })
-            .map_err(sqlite_error)?
-            .collect::<Result<HashMap<_, _>, _>>()
-            .map_err(sqlite_error)?;
+        )
+        .map_err(sqlite_error)?
+        .query_map(params![run_id, watermark], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                AttemptMeta {
+                    task_id: r.get(1)?,
+                    state: r.get(2)?,
+                    started_at: r.get(3)?,
+                },
+            ))
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<HashMap<_, _>, _>>()
+        .map_err(sqlite_error)?;
 
-        let mut task_states: HashMap<String, String> = tasks
-            .iter()
-            .map(|t| (t.task_id.clone(), t.state.clone()))
-            .collect();
-        let mut task_left_running_after_h: HashSet<String> = HashSet::new();
+    let mut task_states: HashMap<String, String> = tasks
+        .iter()
+        .map(|t| (t.task_id.clone(), t.state.clone()))
+        .collect();
+    let mut task_left_running_after_h: HashSet<String> = HashSet::new();
 
-        // If querying a historical H < current_max, unwind task and attempt lifecycle events in (watermark, current_max].
-        if watermark < current_max {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT kind, payload_json FROM events \
+    // If querying a historical H < current_max, unwind task and attempt lifecycle events in (watermark, current_max].
+    if watermark < current_max {
+        let mut stmt = conn
+            .prepare(
+                "SELECT kind, payload_json FROM events \
                      WHERE run_id = ?1 AND seq > ?2 AND seq <= ?3 \
                      AND kind IN ( \
                        'attempt.moved', 'attempt.created', 'reconcile.attempt', \
@@ -153,134 +153,132 @@ pub(super) fn ui_task_in(
                        'task.retry_scheduled', 'task.rework', 'task.accepted', 'task.superseded' \
                      ) \
                      ORDER BY seq DESC",
-                )
-                .map_err(sqlite_error)?;
-            let mut rows = stmt
-                .query(params![run_id, watermark, current_max])
-                .map_err(sqlite_error)?;
-            while let Some(row) = rows.next().map_err(sqlite_error)? {
-                let kind: String = row.get(0).map_err(sqlite_error)?;
-                let raw: String = row.get(1).map_err(sqlite_error)?;
-                let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
-                    continue;
-                };
-                match kind.as_str() {
-                    "reconcile.attempt" => {
-                        if let Some(task_id) = payload["task_id"].as_str()
-                            && !payload["task"]["to"].is_null()
-                            && let Some(from) = payload["task"]["from"].as_str()
-                            && let Some(st) = task_states.get_mut(task_id)
-                        {
-                            *st = from.to_owned();
-                        }
+            )
+            .map_err(sqlite_error)?;
+        let mut rows = stmt
+            .query(params![run_id, watermark, current_max])
+            .map_err(sqlite_error)?;
+        while let Some(row) = rows.next().map_err(sqlite_error)? {
+            let kind: String = row.get(0).map_err(sqlite_error)?;
+            let raw: String = row.get(1).map_err(sqlite_error)?;
+            let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            match kind.as_str() {
+                "reconcile.attempt" => {
+                    if let Some(task_id) = payload["task_id"].as_str()
+                        && !payload["task"]["to"].is_null()
+                        && let Some(from) = payload["task"]["from"].as_str()
+                        && let Some(st) = task_states.get_mut(task_id)
+                    {
+                        *st = from.to_owned();
                     }
-                    "task.implemented" => {
-                        if let Some(task_id) = payload["task_id"].as_str() {
-                            task_left_running_after_h.insert(task_id.to_owned());
-                            if let Some(st) = task_states.get_mut(task_id) {
-                                *st = "RUNNING".to_owned();
-                            }
-                        }
-                    }
-                    "task.blocked"
-                    | "task.cancelled"
-                    | "task.retry_scheduled"
-                    | "task.rework"
-                    | "task.accepted"
-                    | "task.superseded" => {
-                        if let Some(task_id) = payload["task_id"].as_str() {
-                            task_left_running_after_h.insert(task_id.to_owned());
-                        }
-                    }
-                    "attempt.moved" => {
-                        let Some(attempt_id) = payload["attempt_id"].as_str() else {
-                            continue;
-                        };
-                        let from = payload["from"].as_str();
-                        let to = payload["to"].as_str();
-                        let task_id = payload["task_id"].as_str().map(str::to_owned).or_else(|| {
-                            attempts.get(attempt_id).map(|m| m.task_id.clone())
-                        });
-                        if let (Some(from), Some(meta)) = (from, attempts.get_mut(attempt_id)) {
-                            meta.state = from.to_owned();
-                            if from == "PREPARED" && to == Some("STARTING") {
-                                meta.started_at = None;
-                            }
-                        }
-                        if let Some(task_id) = task_id
-                            && let Some(st) = task_states.get_mut(&task_id)
-                        {
-                            if from == Some("STARTING")
-                                && to == Some("RUNNING")
-                                && st == "RUNNING"
-                            {
-                                *st = "LEASED".to_owned();
-                            } else if from == Some("RUNNING")
-                                && matches!(
-                                    to,
-                                    Some("SETTLED" | "FAILED" | "CANCELLED" | "UNKNOWN_EFFECT")
-                                )
-                                && (matches!(st.as_str(), "LEASED" | "READY" | "IMPLEMENTED")
-                                    || task_left_running_after_h.contains(&task_id))
-                            {
-                                *st = "RUNNING".to_owned();
-                            }
-                        }
-                    }
-                    "attempt.created" => {
-                        if let Some(attempt_id) = payload["attempt_id"].as_str() {
-                            attempts.remove(attempt_id);
-                        }
-                    }
-                    _ => {}
                 }
+                "task.implemented" => {
+                    if let Some(task_id) = payload["task_id"].as_str() {
+                        task_left_running_after_h.insert(task_id.to_owned());
+                        if let Some(st) = task_states.get_mut(task_id) {
+                            *st = "RUNNING".to_owned();
+                        }
+                    }
+                }
+                "task.blocked"
+                | "task.cancelled"
+                | "task.retry_scheduled"
+                | "task.rework"
+                | "task.accepted"
+                | "task.superseded" => {
+                    if let Some(task_id) = payload["task_id"].as_str() {
+                        task_left_running_after_h.insert(task_id.to_owned());
+                    }
+                }
+                "attempt.moved" => {
+                    let Some(attempt_id) = payload["attempt_id"].as_str() else {
+                        continue;
+                    };
+                    let from = payload["from"].as_str();
+                    let to = payload["to"].as_str();
+                    let task_id = payload["task_id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| attempts.get(attempt_id).map(|m| m.task_id.clone()));
+                    if let (Some(from), Some(meta)) = (from, attempts.get_mut(attempt_id)) {
+                        meta.state = from.to_owned();
+                        if from == "PREPARED" && to == Some("STARTING") {
+                            meta.started_at = None;
+                        }
+                    }
+                    if let Some(task_id) = task_id
+                        && let Some(st) = task_states.get_mut(&task_id)
+                    {
+                        if from == Some("STARTING") && to == Some("RUNNING") && st == "RUNNING" {
+                            *st = "LEASED".to_owned();
+                        } else if from == Some("RUNNING")
+                            && matches!(
+                                to,
+                                Some("SETTLED" | "FAILED" | "CANCELLED" | "UNKNOWN_EFFECT")
+                            )
+                            && (matches!(st.as_str(), "LEASED" | "READY" | "IMPLEMENTED")
+                                || task_left_running_after_h.contains(&task_id))
+                        {
+                            *st = "RUNNING".to_owned();
+                        }
+                    }
+                }
+                "attempt.created" => {
+                    if let Some(attempt_id) = payload["attempt_id"].as_str() {
+                        attempts.remove(attempt_id);
+                    }
+                }
+                _ => {}
             }
         }
+    }
 
-        // Group RUNNING attempts at H by task_id.
-        let mut running_attempts: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
-        for meta in attempts.values() {
-            if meta.state == "RUNNING" {
-                running_attempts
-                    .entry(meta.task_id.clone())
-                    .or_default()
-                    .push(meta.started_at.clone());
-            }
+    // Group RUNNING attempts at H by task_id.
+    let mut running_attempts: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+    for meta in attempts.values() {
+        if meta.state == "RUNNING" {
+            running_attempts
+                .entry(meta.task_id.clone())
+                .or_default()
+                .push(meta.started_at.clone());
         }
+    }
 
-        // Keep ONLY tasks whose state is RUNNING at H (never bypass via a stray RUNNING attempt).
-        tasks.retain(|t| task_states.get(&t.task_id).map(String::as_str) == Some("RUNNING"));
+    // Keep ONLY tasks whose state is RUNNING at H (never bypass via a stray RUNNING attempt).
+    tasks.retain(|t| task_states.get(&t.task_id).map(String::as_str) == Some("RUNNING"));
 
-        if tasks.is_empty() {
-            return Ok(None);
-        }
+    if tasks.is_empty() {
+        return Ok(None);
+    }
 
-        // Compute sort key: Some(instant) descending, then None (unknown), tie-break task_id ascending.
-        let mut ranked: Vec<(Option<(u64, u32)>, TaskMeta)> = tasks
-            .into_iter()
-            .map(|t| {
-                let instant = running_attempts
-                    .get(&t.task_id)
-                    .filter(|list| list.len() == 1)
-                    .and_then(|list| list[0].as_deref())
-                    .and_then(parse_utc_instant);
-                (instant, t)
-            })
-            .collect();
+    // Compute sort key: Some(instant) descending, then None (unknown), tie-break task_id ascending.
+    let mut ranked: Vec<(Option<(u64, u32)>, TaskMeta)> = tasks
+        .into_iter()
+        .map(|t| {
+            let instant = running_attempts
+                .get(&t.task_id)
+                .filter(|list| list.len() == 1)
+                .and_then(|list| list[0].as_deref())
+                .and_then(parse_utc_instant);
+            (instant, t)
+        })
+        .collect();
 
-        ranked.sort_by(|(ta, a), (tb, b)| match (ta, tb) {
-            (Some(ia), Some(ib)) => ib.cmp(ia).then_with(|| a.task_id.cmp(&b.task_id)),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.task_id.cmp(&b.task_id),
-        });
+    ranked.sort_by(|(ta, a), (tb, b)| match (ta, tb) {
+        (Some(ia), Some(ib)) => ib.cmp(ia).then_with(|| a.task_id.cmp(&b.task_id)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.task_id.cmp(&b.task_id),
+    });
 
-        let selected = &ranked[0].1;
-        let phase = task_phase(conn, selected, watermark)?;
-        Ok(Some(UiTask {
-            task_id: selected.task_id.clone(),
-            phase,
-        }))
+    let selected = &ranked[0].1;
+    let phase = task_phase(conn, selected, watermark)?;
+    Ok(Some(UiTask {
+        task_id: selected.task_id.clone(),
+        phase,
+    }))
 }
 
 fn task_phase(

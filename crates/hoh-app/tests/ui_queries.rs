@@ -479,7 +479,10 @@ async fn test_064_01_inputs_pages_fixed_h() -> R {
     assert_eq!(after["items"][0]["role"], json!("developer"));
     assert_eq!(after["items"][0]["role_epoch"], json!(2));
     assert_eq!(after["items"][0]["boundary"], json!("next_attempt"));
-    assert_eq!(after["items"][0]["state_source"]["kind"], json!("input.moved"));
+    assert_eq!(
+        after["items"][0]["state_source"]["kind"],
+        json!("input.moved")
+    );
 
     assert!(host.shutdown().await);
     Ok(())
@@ -2198,10 +2201,18 @@ async fn future_h_cursor_rejected_on_all_routes_before_index_readiness() -> R {
     ) -> R {
         let r_in = get(
             host,
-            &format!("/v1/runs/{r1}/inputs?limit=1&cursor={}", url_encode(inputs_cur)),
+            &format!(
+                "/v1/runs/{r1}/inputs?limit=1&cursor={}",
+                url_encode(inputs_cur)
+            ),
         )
         .await?;
-        assert_eq!(r_in.status, 404, "inputs future-H cursor: {:?}", r_in.json());
+        assert_eq!(
+            r_in.status,
+            404,
+            "inputs future-H cursor: {:?}",
+            r_in.json()
+        );
         assert_eq!(r_in.json()?["code"], json!("BAD_REQUEST"));
 
         let r_rtl = get(

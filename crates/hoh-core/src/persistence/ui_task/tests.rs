@@ -303,21 +303,9 @@ fn ui_task_excludes_blocked_task_with_stray_running_attempt() -> R {
 fn ui_task_in_runs_inside_caller_read_transaction_and_matches_wrapper() -> R {
     let conn = db()?;
     add_task(&conn, "T1", "RUNNING", "developer", 1, 0)?;
-    add_attempt(
-        &conn,
-        "A1",
-        "T1",
-        "RUNNING",
-        Some("2026-11-26T10:00:00Z"),
-    )?;
+    add_attempt(&conn, "A1", "T1", "RUNNING", Some("2026-11-26T10:00:00Z"))?;
     add_task(&conn, "T2", "RUNNING", "qa", 0, 0)?;
-    add_attempt(
-        &conn,
-        "A2",
-        "T2",
-        "RUNNING",
-        Some("2026-11-26T12:00:00Z"),
-    )?;
+    add_attempt(&conn, "A2", "T2", "RUNNING", Some("2026-11-26T12:00:00Z"))?;
     let h = add_event(&conn, "run.control", serde_json::json!({"note": "snap"}))?;
 
     let via_wrapper = ui_task(&conn, "r1", h)?;

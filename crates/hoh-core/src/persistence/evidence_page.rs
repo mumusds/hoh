@@ -471,7 +471,9 @@ fn candidate_states_at_h(
         super::hold::of_run("e", "?1")
     );
     let mut stmt = conn.prepare(&sql).map_err(sqlite_error)?;
-    let mut rows = stmt.query(params![run_id, watermark]).map_err(sqlite_error)?;
+    let mut rows = stmt
+        .query(params![run_id, watermark])
+        .map_err(sqlite_error)?;
     let mut reconstructed: HashMap<String, (i64, String)> = HashMap::new();
     while let Some(row) = rows.next().map_err(sqlite_error)? {
         let seq: i64 = row.get(0).map_err(sqlite_error)?;
