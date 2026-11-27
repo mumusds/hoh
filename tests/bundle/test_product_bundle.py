@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import unittest
 
+from helpers import install_m4_stand_in
 
 ROOT = Path(__file__).resolve().parents[2]
 OLD_COMMIT = "1" * 40
@@ -28,6 +29,7 @@ class ProductBundle(unittest.TestCase):
         (self.root / "scripts/product").mkdir(parents=True)
         for script in ["bundle.sh", "release-exe.sh", "build.sh", "build-commit.sh"]:
             shutil.copy(ROOT / "scripts/product" / script, self.root / "scripts/product" / script)
+        install_m4_stand_in(self.root / "scripts/product")  # release-exe.sh's shared-lock guard, held (M4T03A-405)
         (self.root / "src").mkdir()
         (self.root / "Cargo.toml").write_text(
             '[package]\nname = "hoh"\nversion = "0.0.0"\nedition = "2024"\n'

@@ -10,7 +10,7 @@ missing, unreadable or foreign exports fail it, and outside a traceability run i
 tests/bundle/fixtures/trace-export.json is a snapshot regression only, never the scenario evidence."""
 import importlib.util,json,os,shutil,subprocess,sys,tempfile,unittest
 from pathlib import Path
-from helpers import ROOT,load_json,own_python
+from helpers import ROOT,install_m4_stand_in,load_json,own_python
 
 
 def load_mirror():
@@ -173,6 +173,7 @@ class ProductStep(unittest.TestCase):
         r=self.root=Path(self.temp.name)/'root';r.mkdir()
         self.bin=Path(self.temp.name)/'bin';self.bin.mkdir()
         for rel in self.FILES:(r/rel).parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/rel,r/rel)
+        install_m4_stand_in(r/'scripts/product')  # traceability.sh's shared-lock guard, held (M4T03A-405)
         spec={'requirements':[{'id':'REQ-032','release_targets':['v1'],'release_class':'required',
                                'acceptance':[{'id':'AC-032-01','test_id':'TEST-032-01'}]}]}
         (r/'contracts/requirements.json').write_text(json.dumps(spec))

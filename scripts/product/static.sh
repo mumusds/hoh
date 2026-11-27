@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Check "static": formatting and lints with warnings denied.
 set -Eeuo pipefail
+# shellcheck source=scripts/product/m4shared.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/m4shared.sh"  # under the shared D4 measurement lock (M4T03A-405)
 cd "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 cargo fmt --all -- --check
 # AC-062-05: clippy.toml's disallowed-methods keep SQLite inside hoh-core::persistence. Nothing from the environment may
