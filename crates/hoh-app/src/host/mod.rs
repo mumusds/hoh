@@ -10,6 +10,7 @@
 //! WAL self-test refuses.
 
 pub mod agents;
+mod artifact_search;
 mod artifacts;
 pub(crate) mod begun;
 mod cgroup;
@@ -553,6 +554,7 @@ impl Host {
             artifact_cache: artifacts::Cache::default(),
             cgroups: delegated.as_ref().ok().cloned(),
             root: config.project.clone(),
+            search_cache: artifact_search::SearchValidationCache::new(),
         });
         // What the host starts (super::begun) keeps its shared state, and with it the store whose writer holds the
         // project's lock (ADR-016 decision 12): the lock goes only once every counted task and step has ended
