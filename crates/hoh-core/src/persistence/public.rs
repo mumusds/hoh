@@ -83,7 +83,7 @@ fn gap(
         project_id: id.project.clone(),
         run_id: Some(id.run.clone()),
         event_id: child_id(attempt, key),
-        kind: PublicKind::Gap.event_kind().into(),
+        kind: PublicKind::Gap.produced_kind(),
         payload,
     }
 }
@@ -275,7 +275,7 @@ pub(super) fn native(
                 project_id: project,
                 run_id: Some(run),
                 event_id,
-                kind: "public.diagnostic".into(),
+                kind: PublicKind::Diagnostic.produced_kind(),
                 payload,
             },
         )?;

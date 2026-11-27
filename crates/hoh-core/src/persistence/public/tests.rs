@@ -196,7 +196,7 @@ async fn test_011_05_correlatable_native_user_echo_is_not_duplicated() -> R {
                 project_id: "p".into(),
                 run_id: Some("r".into()),
                 event_id: command_id.into(),
-                kind: "input.accepted".into(),
+                kind: crate::kinds::ProducedEventKind::InputAccepted,
                 payload: serde_json::json!({"command_id": command_id}),
             },
             outbox: None,

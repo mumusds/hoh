@@ -104,7 +104,7 @@ impl Drain {
                                     part.part
                                 ),
                             ),
-                            kind: "runner.diagnostic".into(),
+                            kind: hoh_core::kinds::ProducedEventKind::RunnerDiagnostic,
                             payload: serde_json::json!({
                                 "attempt_id": attempt,
                                 "role_epoch": epoch,

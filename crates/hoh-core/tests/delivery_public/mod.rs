@@ -600,7 +600,7 @@ async fn test_013_05_online_and_forced_rebuild_identities_match_field_by_field()
         project_id: "p".into(),
         run_id: Some("r".into()),
         event_id: id.into(),
-        kind: "task.started".into(),
+        kind: hoh_core::kinds::ProducedEventKind::TaskAccepted,
         payload: json!({"attempt_id":"a"}),
     };
     store

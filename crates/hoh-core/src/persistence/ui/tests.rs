@@ -218,7 +218,7 @@ async fn test_013_05_production_closing_iteration_and_budget_incomplete_paths() 
                 project_id: "p".into(),
                 run_id: Some("r".into()),
                 event_id: "before-close".into(),
-                kind: "task.started".into(),
+                kind: crate::kinds::ProducedEventKind::TaskAccepted,
                 payload: json!({"task_id":"t"}),
             }],
             ..Default::default()
@@ -241,7 +241,7 @@ async fn test_013_05_production_closing_iteration_and_budget_incomplete_paths() 
                 project_id: "p".into(),
                 run_id: Some("r".into()),
                 event_id: "tail-event".into(),
-                kind: "task.started".into(),
+                kind: crate::kinds::ProducedEventKind::TaskAccepted,
                 payload: json!({"task_id":"t"}),
             }],
             ..Default::default()
@@ -299,7 +299,7 @@ async fn test_013_05_production_closing_iteration_and_budget_incomplete_paths() 
                 project_id: "p".into(),
                 run_id: Some("r".into()),
                 event_id: "resume-real".into(),
-                kind: "run.resumed".into(),
+                kind: crate::kinds::ProducedEventKind::RunResumed,
                 payload: json!({"command_id":"resume-real","reason":"budget increased"}),
             },
             outbox: None,
