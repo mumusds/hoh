@@ -39,19 +39,34 @@ cap at full size; see "Cost" below and the R0b report.
 | events | `Ending.observed.events` of each attempt's end (`complete_writer_attempt`, `complete_verifier_attempt`), made into events by `runner::finished_in` `runner.rs:1729-1738` in the end's own transaction, inside the iteration | the old runner's path for what an adapter records: the codex adapter records one `adapter.item` per `item.started`/`item.completed` line of `codex exec --json` (`crates/hoh-agents/src/codex/exec.rs:230-243`), the runner collects them (`adapter.rs:741-760`, `host/product.rs:414-438`) and the attempt's end writes them. Key `exec-item-N`, payload `{attempt_id, method, threadId, turnId: null, itemId, itemType: "agent_message"}` as `exec.rs:234` builds it; `Observed.native_session` is the same thread. Each end carries an even share of what the store's watermark still lacks, at most 400 (`FILLER_MAX`, under the 500-row and 1 MiB batch). The pin has no per-line event of the claude or pi adapters (their stream lines stay in raw logs), hence the codex team above |
 | run end | `decide` TransitionRun RUNNING -> FAILED | right after the run's last iteration (no pause or resume) |
 
-Not reached by R0 (not needed for the CR elements, listed so nobody assumes them): `record_evidence` (no check
-evidence; the rounds close on the reports alone), `accept_task_result` (the developer's TaskResult rides
-`complete_writer_attempt`), the outbox consumer (`claim_outbox`/`settle_outbox`: the commander notices stay PENDING),
-COMPLETED runs (they need an accepted candidate and the join).
+Not reached (not needed for the CR elements, listed so nobody assumes them): `record_evidence` (no check evidence;
+the rounds close on the reports alone), `accept_task_result` (the developer's TaskResult rides
+`complete_writer_attempt`), the outbox consumer (`claim_outbox`/`settle_outbox`), COMPLETED runs. RUNNING -> COMPLETED
+passes the old evidence gate only when the run's one live candidate has passing acceptance evidence for every
+criterion of REQ-900 (`decision.rs:337-375, 903-916`), and that evidence is a `record_evidence` `Recording` the old host
+builds only from a real check run's execution record (`crates/hoh-app/src/verify/check.rs:1586`); the driver would have
+to run a check per run. Every run ends FAILED.
 
-## Cost (development VM, release build, `tail` unless noted)
+## Cost (development VM, 12 vCPU, release build)
 
-Measured per call in `.hoh-dev/self-tests/m4t03/r0-*` (see the R0 report for the runs). Several old writer jobs read
-the whole project:
+Measured in `.hoh-dev/self-tests/m4t03/r0b-*` (spike runs) and `r0b-study/` (a copy of the pin with a per-statement
+SQLite profile, `study_prof.rs`, diagnosis only). See the R0b report for the extrapolation.
 
-- `ends` placement: at 10 runs, 100,000 events, `complete_*`, `reconcile_verification`, `schedule_round` and
-  `runner_waiting` cost 50-90 ms per call, against 10-15 ms with 6,000 events. The build is quadratic in events.
-- `tail` placement: the per-call cost still grows with the number of runs built before (40 runs: about 1.6x the
-  10-run cost per iteration, with the finished runs PAUSED).
-
-The R0 report gives the extrapolation to 100 x 10 x 1,000,000 x 10,000 and its method.
+- **Why the cost grows.** About 68 statements per iteration in the old writer scan the whole `events` table: they filter
+  on `kind` and `json_extract(payload_json, ...)` without `run_id`, and the pin's only `events` indexes are
+  `(project_id, seq)` and `(run_id, kind, seq)` (`contracts/sql/001_initial.sql:51-52`); EXPLAIN QUERY PLAN gives
+  `SCAN events`. The largest are the `task.consult` checks (`SELECT EXISTS(... kind='task.consult' ...)` and the task
+  state UPDATE's `NOT EXISTS`) in `schedule_round`, `runner_running`, `complete_*` and `reconcile_verification`; the
+  `spec_id` lookups and the drafting `WITH roles(...)` in `schedule_round`; `attempt.workspace_start` and the process
+  lookup in `runner_waiting`. Each costs about 100 ns per row of `events`, so an iteration costs about 7-8.5 us per
+  event already in the store. With the events inside the iterations the build is quadratic in events; R0's `ends`
+  placement was slow for this reason, not for anything in the end's own write.
+- **What the build order changed.** Ending each run before the next (no PAUSED runs) removed the per-live-run loops of
+  `runner_waiting`/`schedule_round` (with 39 paused runs, 7,200 live-attempt checks and 14,646 binding reads per run;
+now 180 and about 600). Structure alone (the CR's
+  runs and iterations, no fixture events) now grows by 0.052 s per earlier run instead of 0.088 s, all of it the
+  same scans over the structure's own 639 events per run. Keeping the large objects on 4 threads leaves under 2 ms of
+  waiting on the build's path (10-run fixture), against 9.2 s in R0.
+- **What it cannot change.** The old API has no call that skips those scans, and the old schema has no index that
+  serves them; the driver writes no SQL. The 500-row batch makes at least about 1,900 of the 3,000 attempt ends carry
+  events, so most of the build runs with a large table, whatever the order.
