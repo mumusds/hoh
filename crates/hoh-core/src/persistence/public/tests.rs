@@ -514,24 +514,77 @@ fn test_011_05_public_gap_events_have_one_builder() -> R {
             .find("#[cfg(test)]\nmod tests {")
             .map_or(text.as_str(), |at| &text[..at]);
         let rel = file.strip_prefix(crates)?.display().to_string();
+        // M4-T03 typed every produced kind (CR-028 §2): the wire name lives only in the kind registry, and the typed
+        // kind only where the registry maps PublicKind::Gap to it and in the list of kinds a stopped run still records
+        // (neither builds a payload).
         let named = text.matches("\"public.gap\"").count();
-        let allowed = match rel.as_str() {
-            // The kind's name, and the list of kinds a stopped run still records: neither builds a payload.
-            "hoh-core/src/public_output.rs" | "hoh-core/src/persistence/hold.rs" => 1,
-            _ => 0,
-        };
+        let allowed = usize::from(rel == "hoh-core/src/kinds.rs");
         if named != allowed {
             offenders.push(format!("{rel}: \"public.gap\" x{named}"));
         }
-        let kinds = text.matches(".event_kind()").count();
-        if rel == "hoh-core/src/persistence/public.rs" {
-            builder = text.matches("PublicKind::Gap.event_kind()").count();
-            // The body path's kind, behind the dispatch that sends a native gap part to the gap builder.
-            if kinds != 2 || !text.contains("if part.kind == PublicKind::Gap {") {
-                offenders.push(format!("{rel}: .event_kind() x{kinds} or no gap dispatch"));
+        let typed = text.matches("ProducedEventKind::PublicGap").count();
+        let allowed = usize::from(rel == "hoh-core/src/persistence/hold.rs");
+        if typed != allowed {
+            offenders.push(format!("{rel}: ProducedEventKind::PublicGap x{typed}"));
+        }
+        let mapped = text.matches("Self::PublicGap").count();
+        let allowed = usize::from(rel == "hoh-core/src/kinds.rs");
+        if mapped != allowed {
+            offenders.push(format!("{rel}: Self::PublicGap x{mapped}"));
+        }
+        // A PublicKind becomes an event kind only in persistence/public.rs (and where the conversions are defined).
+        let produced = text.matches(".produced_kind()").count();
+        let named_kinds = text.matches(".event_kind()").count();
+        let from_public = text.matches("from_public_kind(").count();
+        match rel.as_str() {
+            "hoh-core/src/persistence/public.rs" => {
+                builder = text.matches("PublicKind::Gap.produced_kind()").count();
+                // The gap builder, the unverified echo's diagnostic, and the body path's kind behind the dispatch
+                // that sends a native gap part to the gap builder.
+                if produced != 3
+                    || text
+                        .matches("PublicKind::Diagnostic.produced_kind()")
+                        .count()
+                        != 1
+                    || named_kinds != 0
+                    || from_public != 0
+                    || !text.contains("if part.kind == PublicKind::Gap {")
+                {
+                    offenders.push(format!(
+                        "{rel}: .produced_kind() x{produced}, .event_kind() x{named_kinds}, from_public_kind x{from_public} or no gap dispatch"
+                    ));
+                }
             }
-        } else if kinds != 0 {
-            offenders.push(format!("{rel}: .event_kind() x{kinds}"));
+            // The conversions themselves: event_kind() is produced_kind()'s name, produced_kind() the registry's map.
+            "hoh-core/src/public_output.rs" => {
+                if produced != 1 || named_kinds != 0 || from_public != 1 {
+                    offenders.push(format!("{rel}: PublicKind conversions changed"));
+                }
+            }
+            "hoh-core/src/kinds.rs" => {
+                if produced + named_kinds != 0 || from_public != 1 {
+                    offenders.push(format!("{rel}: PublicKind conversions changed"));
+                }
+            }
+            // Its own Repair::event_kind (a repair step's kind, never a PublicKind), called exactly twice.
+            "hoh-core/src/persistence/retry.rs" => {
+                if produced + from_public != 0
+                    || named_kinds != 2
+                    || text.matches("self.event_kind()").count()
+                        + text.matches("request.repair.event_kind()").count()
+                        != 2
+                    || text.contains("PublicKind")
+                {
+                    offenders.push(format!("{rel}: .event_kind() beyond Repair's own"));
+                }
+            }
+            _ => {
+                if produced + named_kinds + from_public != 0 {
+                    offenders.push(format!(
+                        "{rel}: .produced_kind() x{produced}, .event_kind() x{named_kinds}, from_public_kind x{from_public}"
+                    ));
+                }
+            }
         }
     }
     assert!(
