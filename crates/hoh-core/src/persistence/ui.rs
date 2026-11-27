@@ -175,16 +175,7 @@ pub(super) fn backfill(
     if state.index_ready {
         let missing:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM events e LEFT JOIN ui_event_index i ON i.seq=e.seq AND i.generation=?1 WHERE e.seq<=?2 AND i.seq IS NULL)",params![state.generation,state.indexed_through],|r|r.get(0)).map_err(sqlite_error)?;
         if missing {
-            tx.execute(
-                "UPDATE ui_index_generations SET active=0 WHERE active=1",
-                [],
-            )
-            .map_err(sqlite_error)?;
-            tx.execute(
-                "INSERT INTO ui_index_generations(generation,target_watermark) VALUES(?1,?2)",
-                params![state.generation + 1, max],
-            )
-            .map_err(sqlite_error)?;
+            begin_new_generation(&tx, state.generation, max)?;
             state = status(&tx)?;
         } else if state.indexed_through == max {
             complete_boundaries(&tx, state.generation)?;
@@ -230,6 +221,51 @@ pub(super) fn backfill(
     tx.execute("UPDATE ui_index_generations SET indexed_through=?1,index_ready=?2,active=?2 WHERE generation=?3",params![through,ready,state.generation]).map_err(sqlite_error)?;
     super::writer::commit(tx, ctx)?;
     status(conn)
+}
+
+/// Start a fresh index generation in the caller's write transaction (shared by production hole repair
+/// and debug rebuild triggers, CR-028 §2).
+fn begin_new_generation(conn: &Connection, current_gen: i64, max: i64) -> Result<(), PersistError> {
+    conn.execute(
+        "UPDATE ui_index_generations SET active=0 WHERE active=1",
+        [],
+    )
+    .map_err(sqlite_error)?;
+    conn.execute(
+        "INSERT INTO ui_index_generations(generation,target_watermark) VALUES(?1,?2)",
+        params![current_gen + 1, max],
+    )
+    .map_err(sqlite_error)?;
+    Ok(())
+}
+
+/// Trigger a new index generation and optionally backfill to completion using the exact production
+/// `backfill` function (CR-028 §2 debug rebuild hook).
+#[cfg(debug_assertions)]
+pub(super) fn debug_rebuild(
+    conn: &mut Connection,
+    finish: bool,
+    ctx: &super::writer::Ctx<'_>,
+) -> Result<UiIndexStatus, PersistError> {
+    let tx = super::writer::begin(conn, ctx)?;
+    let max: i64 = tx
+        .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))
+        .map_err(sqlite_error)?;
+    let current = status(&tx)?;
+    begin_new_generation(&tx, current.generation, max)?;
+    super::writer::commit(tx, ctx)?;
+    if !finish {
+        return status(conn);
+    }
+    let mut state = backfill(conn, ctx)?;
+    while !state.index_ready && state.indexed_through < state.target_watermark {
+        let prev = state.indexed_through;
+        state = backfill(conn, ctx)?;
+        if state.indexed_through == prev {
+            break;
+        }
+    }
+    Ok(state)
 }
 
 // Engineering rows are only a corruption check, never the source of an event's membership.

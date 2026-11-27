@@ -172,6 +172,11 @@ enum Job {
     ),
     UiBackfill(oneshot::Sender<Result<super::UiIndexStatus, PersistError>>),
     #[cfg(debug_assertions)]
+    DebugRebuildUiIndex(
+        bool,
+        oneshot::Sender<Result<super::UiIndexStatus, PersistError>>,
+    ),
+    #[cfg(debug_assertions)]
     DebugUnknownEvent(
         DebugUnknownEvent,
         oneshot::Sender<Result<i64, PersistError>>,
@@ -618,6 +623,8 @@ impl Job {
             Job::ObjectRootsFixture(..) => "ObjectRootsFixture",
             Job::ObjectGcSweep(..) => "ObjectGcSweep",
             #[cfg(debug_assertions)]
+            Job::DebugRebuildUiIndex(..) => "DebugRebuildUiIndex",
+            #[cfg(debug_assertions)]
             Job::DebugUnknownEvent(..) => "DebugUnknownEvent",
             Job::Commit(..) => "Commit",
             Job::EnsureProject(..) => "EnsureProject",
@@ -831,6 +838,14 @@ impl Writer {
                         Job::UiBackfill(reply) => {
                             deferred =
                                 Some(answer(&ctx, reply, super::ui::backfill(&mut conn, &ctx)));
+                        }
+                        #[cfg(debug_assertions)]
+                        Job::DebugRebuildUiIndex(finish, reply) => {
+                            deferred = Some(answer(
+                                &ctx,
+                                reply,
+                                super::ui::debug_rebuild(&mut conn, finish, &ctx),
+                            ));
                         }
                         #[cfg(debug_assertions)]
                         Job::DebugUnknownEvent(event, reply) => {
@@ -1188,6 +1203,14 @@ impl Writer {
 
     pub(super) async fn ui_backfill(&self) -> Result<super::UiIndexStatus, PersistError> {
         self.submit(Job::UiBackfill).await
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) async fn debug_rebuild_ui_index(
+        &self,
+        finish: bool,
+    ) -> Result<super::UiIndexStatus, PersistError> {
+        self.submit(|tx| Job::DebugRebuildUiIndex(finish, tx)).await
     }
 
     #[cfg(debug_assertions)]
