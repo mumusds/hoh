@@ -291,16 +291,13 @@ impl Cursor {
         Ok(cursor)
     }
 
-    /// Verify route, run, query digest, optional explicit watermark, and index generation.
-    /// Binding mismatches are checked before generation expiry so tampered/cross-query cursors
-    /// never masquerade as 410 CURSOR_EXPIRED.
-    pub fn verify(
+    /// Verify route, run, query digest and optional explicit watermark (everything except index generation).
+    pub fn verify_binding(
         &self,
         expected_route: &str,
         expected_run: Option<&str>,
         expected_query_digest: &str,
         explicit_h: Option<i64>,
-        current_generation: i64,
     ) -> Result<(), CursorError> {
         if self.route != expected_route {
             return Err(CursorError::RouteMismatch);
@@ -314,6 +311,11 @@ impl Cursor {
         if explicit_h.is_some_and(|h| h != self.h) {
             return Err(CursorError::WatermarkMismatch);
         }
+        Ok(())
+    }
+
+    /// Verify index generation against the active generation.
+    pub fn verify_generation(&self, current_generation: i64) -> Result<(), CursorError> {
         if self.generation != current_generation {
             return Err(CursorError::GenerationExpired {
                 cursor_generation: self.generation,
@@ -321,6 +323,26 @@ impl Cursor {
             });
         }
         Ok(())
+    }
+
+    /// Verify route, run, query digest, optional explicit watermark, and index generation.
+    /// Binding mismatches are checked before generation expiry so tampered/cross-query cursors
+    /// never masquerade as 410 CURSOR_EXPIRED.
+    pub fn verify(
+        &self,
+        expected_route: &str,
+        expected_run: Option<&str>,
+        expected_query_digest: &str,
+        explicit_h: Option<i64>,
+        current_generation: i64,
+    ) -> Result<(), CursorError> {
+        self.verify_binding(
+            expected_route,
+            expected_run,
+            expected_query_digest,
+            explicit_h,
+        )?;
+        self.verify_generation(current_generation)
     }
 }
 

@@ -166,6 +166,55 @@ fn query_in_tx(
         }
     }
 
+    let digest = filter_digest(filter);
+    // Validate cursor binding, watermark upper bound (<= current_max), and position syntax BEFORE
+    // checking index readiness so invalid/future-H cursors never masquerade as retryable 503 DB_BUSY.
+    let (h, parsed_cursor, cursor_seq) = if let Some(raw_cursor) = &filter.cursor {
+        let parsed = Cursor::decode(raw_cursor).map_err(|e| QueryError::Invalid {
+            param: "cursor",
+            message: e.to_string(),
+        })?;
+        parsed
+            .verify_binding(route, filter.run_id.as_deref(), &digest, filter.watermark)
+            .map_err(|e| QueryError::Invalid {
+                param: "cursor",
+                message: e.to_string(),
+            })?;
+        if parsed.h > current_max {
+            return Err(QueryError::Invalid {
+                param: "cursor",
+                message: format!(
+                    "cursor watermark {} exceeds committed watermark {current_max}",
+                    parsed.h
+                ),
+            });
+        }
+        let pos = parsed
+            .position
+            .parse::<i64>()
+            .map_err(|_| QueryError::Invalid {
+                param: "cursor",
+                message: "cursor position is invalid".to_owned(),
+            })?;
+        if pos < 0 || pos > parsed.h {
+            return Err(QueryError::Invalid {
+                param: "cursor",
+                message: "cursor position out of watermark range".to_owned(),
+            });
+        }
+        let h = parsed.h;
+        (h, Some(parsed), Some(pos))
+    } else {
+        let h = filter.watermark.unwrap_or(current_max);
+        if h > current_max {
+            return Err(QueryError::Invalid {
+                param: "watermark",
+                message: format!("watermark {h} exceeds committed watermark {current_max}"),
+            });
+        }
+        (h, None, None)
+    };
+
     // Check UI index readiness before reading derived tables.
     let idx = super::ui::status(conn)?;
     let index_rebuilding =
@@ -174,19 +223,8 @@ fn query_in_tx(
         return Err(QueryError::IndexRebuilding);
     }
 
-    let digest = filter_digest(filter);
-    let (h, cursor_seq) = if let Some(raw_cursor) = &filter.cursor {
-        let parsed = Cursor::decode(raw_cursor).map_err(|e| QueryError::Invalid {
-            param: "cursor",
-            message: e.to_string(),
-        })?;
-        match parsed.verify(
-            route,
-            filter.run_id.as_deref(),
-            &digest,
-            filter.watermark,
-            idx.generation,
-        ) {
+    if let Some(parsed) = parsed_cursor {
+        match parsed.verify_generation(idx.generation) {
             Ok(()) => {}
             Err(CursorError::GenerationExpired { .. }) => {
                 return Err(QueryError::CursorExpired {
@@ -202,30 +240,7 @@ fn query_in_tx(
                 });
             }
         }
-        let pos = parsed
-            .position
-            .parse::<i64>()
-            .map_err(|_| QueryError::Invalid {
-                param: "cursor",
-                message: "cursor position is invalid".to_owned(),
-            })?;
-        if pos < 0 || pos > parsed.h {
-            return Err(QueryError::Invalid {
-                param: "cursor",
-                message: "cursor position out of watermark range".to_owned(),
-            });
-        }
-        (parsed.h, Some(pos))
-    } else {
-        let h = filter.watermark.unwrap_or(current_max);
-        if h > current_max {
-            return Err(QueryError::Invalid {
-                param: "watermark",
-                message: format!("watermark {h} exceeds committed watermark {current_max}"),
-            });
-        }
-        (h, None)
-    };
+    }
 
     if h > 0 && (!idx.index_ready || idx.indexed_through < h) {
         return Err(QueryError::IndexRebuilding);

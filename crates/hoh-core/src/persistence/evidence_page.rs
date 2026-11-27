@@ -113,6 +113,15 @@ fn query_in_tx(
                 param: "cursor",
                 message: e.to_string(),
             })?;
+        if parsed.h > current_max {
+            return Err(QueryError::Invalid {
+                param: "cursor",
+                message: format!(
+                    "cursor watermark {} exceeds committed watermark {current_max}",
+                    parsed.h
+                ),
+            });
+        }
         let rowid = parsed
             .position
             .parse::<i64>()

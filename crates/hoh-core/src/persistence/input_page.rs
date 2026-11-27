@@ -85,34 +85,29 @@ fn query_in_tx(
     }
 
     let current_max = super::commands::max_seq(conn)?;
-    let idx = super::ui::status(conn)?;
-    let index_rebuilding =
-        (idx.generation > 0 && !idx.index_ready) || (current_max > 0 && !idx.index_ready);
-    if index_rebuilding {
-        return Err(QueryError::IndexRebuilding);
-    }
-
     let digest = query_digest(&json!({"limit": limit}));
-    let (h, seek_after) = if let Some(raw) = cursor {
+
+    // Validate cursor binding, watermark upper bound (<= current_max), and position syntax BEFORE
+    // checking index readiness so invalid/future-H cursors never masquerade as retryable 503 DB_BUSY.
+    let (h, parsed_cursor, seek_after) = if let Some(raw) = cursor {
         let parsed = Cursor::decode(raw).map_err(|e| QueryError::Invalid {
             param: "cursor",
             message: e.to_string(),
         })?;
-        match parsed.verify(ROUTE, Some(run_id), &digest, watermark, idx.generation) {
-            Ok(()) => {}
-            Err(CursorError::GenerationExpired { .. }) => {
-                return Err(QueryError::CursorExpired {
-                    snapshot_watermark: current_max,
-                    message: "index generation changed; resnapshot from snapshot_watermark"
-                        .to_owned(),
-                });
-            }
-            Err(e) => {
-                return Err(QueryError::Invalid {
-                    param: "cursor",
-                    message: e.to_string(),
-                });
-            }
+        parsed
+            .verify_binding(ROUTE, Some(run_id), &digest, watermark)
+            .map_err(|e| QueryError::Invalid {
+                param: "cursor",
+                message: e.to_string(),
+            })?;
+        if parsed.h > current_max {
+            return Err(QueryError::Invalid {
+                param: "cursor",
+                message: format!(
+                    "cursor watermark {} exceeds committed watermark {current_max}",
+                    parsed.h
+                ),
+            });
         }
         let Some((seq_str, input_id)) = parsed.position.split_once(':') else {
             return Err(QueryError::Invalid {
@@ -130,7 +125,9 @@ fn query_in_tx(
                 message: "cursor position out of bounds".to_owned(),
             });
         }
-        (parsed.h, Some((seq, input_id.to_owned())))
+        let input_id = input_id.to_owned();
+        let h = parsed.h;
+        (h, Some(parsed), Some((seq, input_id)))
     } else {
         let h = watermark.unwrap_or(current_max);
         if h > current_max {
@@ -139,8 +136,34 @@ fn query_in_tx(
                 message: format!("watermark {h} exceeds committed watermark {current_max}"),
             });
         }
-        (h, None)
+        (h, None, None)
     };
+
+    let idx = super::ui::status(conn)?;
+    let index_rebuilding =
+        (idx.generation > 0 && !idx.index_ready) || (current_max > 0 && !idx.index_ready);
+    if index_rebuilding {
+        return Err(QueryError::IndexRebuilding);
+    }
+
+    if let Some(parsed) = parsed_cursor {
+        match parsed.verify_generation(idx.generation) {
+            Ok(()) => {}
+            Err(CursorError::GenerationExpired { .. }) => {
+                return Err(QueryError::CursorExpired {
+                    snapshot_watermark: current_max,
+                    message: "index generation changed; resnapshot from snapshot_watermark"
+                        .to_owned(),
+                });
+            }
+            Err(e) => {
+                return Err(QueryError::Invalid {
+                    param: "cursor",
+                    message: e.to_string(),
+                });
+            }
+        }
+    }
 
     if h > 0 && (!idx.index_ready || idx.indexed_through < h) {
         return Err(QueryError::IndexRebuilding);
