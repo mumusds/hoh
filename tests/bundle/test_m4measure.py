@@ -2,7 +2,7 @@
 
 Every lock here is a fixture pair under a temporary directory (the component seam); no test takes the machine's
 development test slot or the D4 measurement lock. Synthetic fixtures, never measurement evidence."""
-import fcntl,json,os,signal,subprocess,sys,tempfile,time,unittest
+import fcntl,json,os,shlex,shutil,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from helpers import ROOT
 
@@ -193,6 +193,28 @@ class Shared(unittest.TestCase):
         self.assertIn('not a measurement host',r.stderr)
         locks.fixture_init(self.ls);self.ls.measure.unlink()
         r=subprocess.run(held,capture_output=True,text=True,timeout=30);self.assertEqual(r.returncode,1);self.assertIn('FAIL',r.stderr)
+    def test_an_entry_point_reruns_itself_once_under_the_real_package_and_its_second_check_is_held(self):
+        # M4T03A-403: m4shared.sh with the real m4measure package (a shim only adds --fixture-locks): the first --held
+        # is 1, the entry point runs itself again once under `shared`, where --held is 0, so its body runs once,
+        # under the shared lock, with its arguments, and its exit code comes through; then the lock is free.
+        product=self.dir/'repo/scripts/product';(product/'m4measure').mkdir(parents=True)
+        shutil.copy(ROOT/'scripts/product/m4shared.sh',product/'m4shared.sh')
+        calls,body,entry=self.dir/'calls',self.dir/'body',product/'entry.sh'
+        (product/'m4measure/__main__.py').write_text(
+            'import os,sys\ncalls=os.environ["M4_CALLS"]\n'
+            'with open(calls,"a") as f:f.write(" ".join(sys.argv[1:])+"\\n")\n'
+            'if len(open(calls).read().splitlines())>6:sys.exit(99)  # a re-exec loop ends here\n'
+            'os.execv(sys.executable,[sys.executable,os.environ["M4_REAL"],sys.argv[1],"--fixture-locks",os.environ["M4_FIXTURE"],*sys.argv[2:]])\n')
+        probe=('import fcntl,os,sys\nfd=os.open(sys.argv[1],os.O_RDONLY)\n'
+               'try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);print("free")\nexcept BlockingIOError:print("held")\n')
+        entry.write_text('set -Eeuo pipefail\nsource "$(dirname -- "${BASH_SOURCE[0]}")/m4shared.sh"\n'
+                         f'{shlex.quote(sys.executable)} -c {shlex.quote(probe)} {shlex.quote(str(self.ls.measure))} >> {shlex.quote(str(body))}\n'
+                         f'echo "args $*" >> {shlex.quote(str(body))}\nexit 7\n')
+        env=dict(os.environ,M4_CALLS=str(calls),M4_REAL=str(PKG),M4_FIXTURE=str(self.dir));env.pop('HOH_M4_LOCKS',None)
+        r=subprocess.run(['bash',str(entry),'a b','c'],capture_output=True,text=True,env=env,timeout=60)
+        self.assertEqual(calls.read_text().splitlines(),['shared --held',f'shared -- bash {entry} a b c','shared --held'],r.stderr)
+        self.assertEqual(body.read_text().splitlines(),['held','args a b c'],r.stderr)
+        self.assertEqual(r.returncode,7,r.stderr);self.assertTrue(free(self.ls.measure))
     def test_a_facility_failure_runs_nothing(self):
         self.ls.measure.unlink()
         r=self.run_shared(sys.executable,'-c','print("ran")')
