@@ -41,6 +41,12 @@ pub struct InputsPage {
 
 const ROUTE: &str = "inputs";
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct QueryStats {
+    pub(super) rows_read: usize,
+    pub(super) payloads_decoded: usize,
+}
+
 pub(super) fn query(
     conn: &Connection,
     run_id: &str,
@@ -48,6 +54,16 @@ pub(super) fn query(
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<InputsPage, QueryError> {
+    query_with_stats(conn, run_id, watermark, limit, cursor).map(|(page, _)| page)
+}
+
+pub(super) fn query_with_stats(
+    conn: &Connection,
+    run_id: &str,
+    watermark: Option<i64>,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<(InputsPage, QueryStats), QueryError> {
     if !(1..=500).contains(&limit) {
         return Err(QueryError::Invalid {
             param: "limit",
@@ -72,7 +88,7 @@ fn query_in_tx(
     watermark: Option<i64>,
     limit: usize,
     cursor: Option<&str>,
-) -> Result<InputsPage, QueryError> {
+) -> Result<(InputsPage, QueryStats), QueryError> {
     let exists: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id = ?1)",
@@ -169,32 +185,109 @@ fn query_in_tx(
         return Err(QueryError::IndexRebuilding);
     }
 
-    // Fold all input.* events (plus question.answered and public.message with input_id) with seq <= H,
-    // including run_id-NULL project-scoped input events whose payload names this run (Q10, hold::of_run).
-    let sql = format!(
+    let mut stats = QueryStats::default();
+    let (after_seq, after_id) = match &seek_after {
+        Some((s, id)) => (*s, id.as_str()),
+        None => (0, ""),
+    };
+    let fetch_limit = i64::try_from(limit).unwrap_or(500).saturating_add(1);
+
+    // Phase 1: determine the bounded page of (accept_seq, input_id) identities after the cursor,
+    // preserving Q10 run_id-NULL attribution via hold::of_run.
+    let phase1_sql = format!(
+        "SELECT e.seq, json_extract(e.payload_json, '$.input_id') AS input_id \
+         FROM events e \
+         WHERE {} \
+           AND e.kind IN ( \
+             'input.accepted', 'input.queued', 'input.reserved', 'input.released', \
+             'input.moved', 'input.delivered', 'input.applied', 'input.rejected' \
+           ) \
+           AND e.seq <= ?2 \
+           AND json_valid(e.payload_json) \
+           AND json_extract(e.payload_json, '$.input_id') IS NOT NULL \
+           AND json_extract(e.payload_json, '$.input_id') != '' \
+           AND (e.seq > ?3 OR (e.seq = ?3 AND json_extract(e.payload_json, '$.input_id') > ?4)) \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM events prev \
+             WHERE {} \
+               AND prev.kind IN ( \
+                 'input.accepted', 'input.queued', 'input.reserved', 'input.released', \
+                 'input.moved', 'input.delivered', 'input.applied', 'input.rejected' \
+               ) \
+               AND prev.seq < e.seq \
+               AND json_valid(prev.payload_json) \
+               AND json_extract(prev.payload_json, '$.input_id') = json_extract(e.payload_json, '$.input_id') \
+           ) \
+         ORDER BY e.seq ASC, input_id ASC \
+         LIMIT ?5",
+        super::hold::of_run("e", "?1"),
+        super::hold::of_run("prev", "?1"),
+    );
+    let mut page_entries: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(&phase1_sql).map_err(sqlite_error)?;
+        let mut rows = stmt
+            .query(params![run_id, h, after_seq, after_id, fetch_limit])
+            .map_err(sqlite_error)?;
+        let mut out = Vec::with_capacity(limit.saturating_add(1));
+        while let Some(row) = rows.next().map_err(sqlite_error)? {
+            stats.rows_read += 1;
+            out.push((
+                row.get(0).map_err(sqlite_error)?,
+                row.get(1).map_err(sqlite_error)?,
+            ));
+        }
+        out
+    };
+
+    let has_more = page_entries.len() > limit;
+    page_entries.truncate(limit);
+    if page_entries.is_empty() {
+        return Ok((
+            InputsPage {
+                items: Vec::new(),
+                next_cursor: None,
+                watermark: h,
+            },
+            stats,
+        ));
+    }
+
+    let min_accept_seq = page_entries[0].0;
+    let page_ids: Vec<&str> = page_entries.iter().map(|(_, id)| id.as_str()).collect();
+    let page_ids_json = serde_json::to_string(&page_ids).unwrap_or_else(|_| "[]".to_owned());
+
+    // Phase 2: fold ONLY the selected page's input.* and public.message events with seq <= H.
+    let phase2_sql = format!(
         "SELECT e.seq, e.event_id, e.kind, e.payload_json \
          FROM events e \
          WHERE {} \
            AND e.kind IN ( \
              'input.accepted', 'input.queued', 'input.reserved', 'input.released', \
              'input.moved', 'input.delivered', 'input.applied', 'input.rejected', \
-             'question.answered', 'public.message' \
+             'public.message' \
            ) \
-           AND e.seq <= ?2 \
+           AND e.seq >= ?2 \
+           AND e.seq <= ?3 \
+           AND json_valid(e.payload_json) \
+           AND json_extract(e.payload_json, '$.input_id') IN (SELECT value FROM json_each(?4)) \
          ORDER BY e.seq ASC",
         super::hold::of_run("e", "?1")
     );
-    let mut stmt = conn.prepare(&sql).map_err(sqlite_error)?;
-    let mut rows = stmt.query(params![run_id, h]).map_err(sqlite_error)?;
+    let mut stmt = conn.prepare(&phase2_sql).map_err(sqlite_error)?;
+    let mut rows = stmt
+        .query(params![run_id, min_accept_seq, h, page_ids_json])
+        .map_err(sqlite_error)?;
 
-    let mut folded: HashMap<String, InputStateItem> = HashMap::new();
+    let mut folded: HashMap<String, InputStateItem> = HashMap::with_capacity(page_entries.len());
     let mut cmd_to_input: HashMap<String, String> = HashMap::new();
 
     while let Some(row) = rows.next().map_err(sqlite_error)? {
+        stats.rows_read += 1;
         let seq: i64 = row.get(0).map_err(sqlite_error)?;
         let event_id: String = row.get(1).map_err(sqlite_error)?;
         let kind: String = row.get(2).map_err(sqlite_error)?;
         let raw_payload: String = row.get(3).map_err(sqlite_error)?;
+        stats.payloads_decoded += 1;
         let Ok(payload) = serde_json::from_str::<Value>(&raw_payload) else {
             continue;
         };
@@ -204,18 +297,6 @@ fn query_in_tx(
             event_id,
             kind: kind.clone(),
         };
-
-        if kind == "question.answered" {
-            if let Some(cmd_id) = payload["command_id"].as_str()
-                && let Some(input_id) = cmd_to_input.get(cmd_id)
-                && let Some(entry) = folded.get_mut(input_id)
-            {
-                entry.state = "APPLIED".to_owned();
-                entry.last_seq = seq;
-                entry.state_source = source;
-            }
-            continue;
-        }
 
         let Some(input_id) = payload["input_id"]
             .as_str()
@@ -343,26 +424,57 @@ fn query_in_tx(
     drop(rows);
     drop(stmt);
 
-    // Stable ordering: (accept_seq ASC, input_id ASC).
-    let mut ordered: Vec<InputStateItem> = folded.into_values().collect();
-    ordered.sort_by(|a, b| {
-        a.accept_seq
-            .cmp(&b.accept_seq)
-            .then_with(|| a.input_id.cmp(&b.input_id))
-    });
+    // Phase 2b: fold any matching question.answered events for accepted commands in this page only.
+    if !cmd_to_input.is_empty() {
+        let cmd_ids: Vec<&str> = cmd_to_input.keys().map(String::as_str).collect();
+        let cmd_ids_json = serde_json::to_string(&cmd_ids).unwrap_or_else(|_| "[]".to_owned());
+        let qa_sql = format!(
+            "SELECT e.seq, e.event_id, e.kind, e.payload_json \
+             FROM events e \
+             WHERE {} \
+               AND e.kind = 'question.answered' \
+               AND e.seq >= ?2 \
+               AND e.seq <= ?3 \
+               AND json_valid(e.payload_json) \
+               AND json_extract(e.payload_json, '$.command_id') IN (SELECT value FROM json_each(?4)) \
+             ORDER BY e.seq ASC",
+            super::hold::of_run("e", "?1")
+        );
+        let mut qa_stmt = conn.prepare(&qa_sql).map_err(sqlite_error)?;
+        let mut qa_rows = qa_stmt
+            .query(params![run_id, min_accept_seq, h, cmd_ids_json])
+            .map_err(sqlite_error)?;
+        while let Some(row) = qa_rows.next().map_err(sqlite_error)? {
+            stats.rows_read += 1;
+            let seq: i64 = row.get(0).map_err(sqlite_error)?;
+            let event_id: String = row.get(1).map_err(sqlite_error)?;
+            let kind: String = row.get(2).map_err(sqlite_error)?;
+            let raw_payload: String = row.get(3).map_err(sqlite_error)?;
+            stats.payloads_decoded += 1;
+            let Ok(payload) = serde_json::from_str::<Value>(&raw_payload) else {
+                continue;
+            };
+            if let Some(cmd_id) = payload["command_id"].as_str()
+                && let Some(input_id) = cmd_to_input.get(cmd_id)
+                && let Some(entry) = folded.get_mut(input_id)
+                && seq >= entry.last_seq
+            {
+                entry.state = "APPLIED".to_owned();
+                entry.last_seq = seq;
+                entry.state_source = InputSourceRef {
+                    event_seq: seq,
+                    event_id,
+                    kind,
+                };
+            }
+        }
+    }
 
-    let filtered: Vec<InputStateItem> = match seek_after {
-        Some((after_seq, after_id)) => ordered
-            .into_iter()
-            .filter(|item| {
-                (item.accept_seq, item.input_id.as_str()) > (after_seq, after_id.as_str())
-            })
-            .collect(),
-        None => ordered,
-    };
-
-    let has_more = filtered.len() > limit;
-    let items: Vec<InputStateItem> = filtered.into_iter().take(limit).collect();
+    // Emit items in the exact stable (accept_seq ASC, input_id ASC) order chosen by Phase 1.
+    let items: Vec<InputStateItem> = page_entries
+        .into_iter()
+        .filter_map(|(_, id)| folded.remove(&id))
+        .collect();
 
     let next_cursor = if has_more {
         items.last().map(|last| {
@@ -380,9 +492,15 @@ fn query_in_tx(
         None
     };
 
-    Ok(InputsPage {
-        items,
-        next_cursor,
-        watermark: h,
-    })
+    Ok((
+        InputsPage {
+            items,
+            next_cursor,
+            watermark: h,
+        },
+        stats,
+    ))
 }
+
+#[cfg(test)]
+mod tests;
