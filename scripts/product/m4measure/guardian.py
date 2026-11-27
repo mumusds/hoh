@@ -31,6 +31,7 @@ class Guardian:
         self.hello: dict | None = None
         self.lock_fds: list[int] = []
         self.runner_fd: int | None = None
+        self.runner_cgroup: str | None = None
         self.manifest: lifecycle.Manifest | None = None
         self.phases: dict[str, dict] = {}
         self.timeouts: list[dict] = []
@@ -118,7 +119,8 @@ class Guardian:
             return {'ok': False, 'error': 'the runner is gone'}
         self.lock_fds = fds
         self.hello = msg
-        self.manifest = lifecycle.Manifest(msg['real_env'], [cgroup_of(os.getpid()), cgroup_of(int(runner['pid']))])
+        self.runner_cgroup = cgroup_of(int(runner['pid']))
+        self.manifest = lifecycle.Manifest(msg['real_env'], [cgroup_of(os.getpid()), self.runner_cgroup])
         self.sample_start = time.monotonic()
         me = identity(os.getpid())
         self.log('hello', exec_id=msg['exec_id'], runner=runner, locks=msg['locks'], deadlines=msg['deadlines'],
@@ -159,9 +161,10 @@ class Guardian:
 
     # -- noise ------------------------------------------------------------------------------------------------------
     def tree(self) -> dict:
-        cgroups = [cgroup_of(os.getpid())] + [s['cgroup'] for s in self.manifest.scopes if s.get('cgroup')]
+        cgroups = [s['cgroup'] for s in self.manifest.scopes if s.get('cgroup')]
         cgroups += [c['path'] for c in self.manifest.cgroups]
-        return {'tree_cgroups': cgroups, 'declared_cgroups': self.hello.get('declared_cgroups', [])}
+        return {'tree_cgroups': cgroups, 'declared_cgroups': self.hello.get('declared_cgroups', []),
+                'guardian_cgroup': cgroup_of(os.getpid()), 'runner_cgroup': self.runner_cgroup}
 
     def take_sample(self) -> None:
         cover = all(holds_lock(os.getpid(), self.hello['locks'][n]['path'], True,
