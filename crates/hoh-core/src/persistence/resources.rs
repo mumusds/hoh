@@ -86,6 +86,12 @@ pub(super) fn events(
                     })?,
             ),
         };
+        // Published on this same writer, before the resource-root event commits.
+        conn.execute(
+            "DELETE FROM ui_object_tombstones WHERE object_sha256=?1",
+            [saved.bundle_sha256.as_str()],
+        )
+        .map_err(sqlite_error)?;
         let previous_seq: i64 = conn.query_row("SELECT coalesce(max(seq), 0) FROM events WHERE run_id = ?1 AND kind = 'resource.pinned' AND json_extract(payload_json, '$.role') = ?2", params![run,role],|r|r.get(0)).map_err(sqlite_error)?;
         events.push(NewEvent {
             intent: Intent::Progress, project_id: project.to_owned(), run_id: Some(run.to_owned()),

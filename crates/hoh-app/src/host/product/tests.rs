@@ -315,7 +315,7 @@ fn a_turns_loads_and_code_source_are_read_into_its_prompt() -> Result<(), Box<dy
     if let Some(facts) = w.assignment.context.as_mut() {
         facts.loads.push(hoh_core::context::Load {
             path: "self-tests/report.txt".to_owned(),
-            sha256: sha,
+            sha256: sha.to_string(),
             name: "report.txt".to_owned(),
             label: "开发者自测（diagnostic）".to_owned(),
             relevance: 0,

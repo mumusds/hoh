@@ -51,7 +51,7 @@ fn object(n: u8, mime: &str, kind: &str, name: &str) -> ArtifactRow {
     let sha256: String = format!("{n:x}").repeat(64).chars().take(64).collect();
     ArtifactRow {
         path: format!(".hoh/objects/sha256/{}/{sha256}", &sha256[..2]),
-        sha256,
+        sha256: sha256.into(),
         bytes: 10 + u64::from(n),
         mime: mime.to_owned(),
         kind: kind.to_owned(),
@@ -63,7 +63,7 @@ fn object(n: u8, mime: &str, kind: &str, name: &str) -> ArtifactRow {
 fn freeze_of(run: &str, tree: char) -> Freeze {
     let file = |path: &str, n: u8| FileRef {
         path: path.to_owned(),
-        sha256: object(n, "", "", "").sha256,
+        sha256: object(n, "", "", "").sha256.to_string(),
     };
     let sealed = Manifest {
         git_commit: "a".repeat(40),

@@ -435,7 +435,7 @@ fn reviewer_end(
     let sha256 = if raw.is_some() {
         hoh_core::objects::put(dir, text.as_bytes())?
     } else {
-        "d".repeat(64)
+        "d".repeat(64).into()
     };
     ending.observed.artifacts = vec![ArtifactRow {
         path: hoh_core::objects::relative_path(&sha256),

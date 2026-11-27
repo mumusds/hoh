@@ -1251,7 +1251,7 @@ async fn evidence_whose_source_changed_wakes_the_commander_in_the_step_that_sees
         ),
     )?;
     let object = |n: char| crate::persistence::ArtifactRow {
-        sha256: n.to_string().repeat(64),
+        sha256: n.to_string().repeat(64).into(),
         path: format!(".hoh/objects/sha256/{n}{n}/{}", n.to_string().repeat(64)),
         bytes: 1,
         mime: "application/octet-stream".to_owned(),

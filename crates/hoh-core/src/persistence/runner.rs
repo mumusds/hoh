@@ -322,7 +322,7 @@ pub struct Packing {
 /// project (`.hoh/objects/sha256/<2>/<64>`), its size and type.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ArtifactRow {
-    pub sha256: String,
+    pub sha256: crate::objects::ObjectHash,
     pub path: String,
     pub bytes: u64,
     pub mime: String,
@@ -342,7 +342,7 @@ impl ArtifactRow {
     /// One read back from [`ArtifactRow::json`].
     pub fn from_json(v: &Value) -> Option<ArtifactRow> {
         Some(ArtifactRow {
-            sha256: v.get("sha256")?.as_str()?.to_owned(),
+            sha256: v.get("sha256")?.as_str()?.into(),
             path: v.get("path")?.as_str()?.to_owned(),
             bytes: v.get("bytes")?.as_u64()?,
             mime: v.get("mime")?.as_str()?.to_owned(),
@@ -384,6 +384,18 @@ pub(super) fn register(tx: &Transaction<'_>, rows: &[ArtifactRow]) -> Result<(),
                 "artifact {} at {} is registered with {bytes} bytes, not {}",
                 a.sha256, a.path, a.bytes
             )));
+        }
+        if let Some(text) = a.sha256.text_classification() {
+            tx.execute("INSERT INTO ui_object_metadata(object_sha256,bytes,text_kind,validated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(object_sha256) DO UPDATE SET bytes=excluded.bytes,text_kind=excluded.text_kind,validated_at=excluded.validated_at", params![a.sha256,a.bytes as i64,if text {"text"} else {"binary"},crate::time::rfc3339_millis_utc(std::time::SystemTime::now())]).map_err(sqlite_error)?;
+        }
+        // A new put holds its reservation until this transaction commits. Historical/deserialized rows alone
+        // cannot resurrect a collected object. GC cannot unlink between reuse and this publication (Q5).
+        if a.sha256.reservation().is_some() {
+            tx.execute(
+                "DELETE FROM ui_object_tombstones WHERE object_sha256=?1",
+                [&a.sha256],
+            )
+            .map_err(sqlite_error)?;
         }
     }
     Ok(())
@@ -1833,4 +1845,12 @@ fn finish_in(
         ctx,
     )?;
     Ok(true)
+}
+
+impl rusqlite::types::ToSql for crate::objects::ObjectHash {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(rusqlite::types::ToSqlOutput::Borrowed(
+            rusqlite::types::ValueRef::Text(self.as_bytes()),
+        ))
+    }
 }

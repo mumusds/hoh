@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 /// What every request handler shares.
 pub(super) struct Shared {
     pub(super) store: Store,
+    pub(super) artifact_cache: super::artifacts::Cache,
     /// Read-only connections, used off the async workers (`spawn_blocking`).
     pub(super) readers: Mutex<Vec<Reader>>,
     pub(super) project_id: String,
@@ -95,6 +96,7 @@ fn routes(shared: Arc<Shared>, via: Via) -> Router {
         .route("/v1/runs/{run_id}/tasks", get(list_tasks))
         .route("/v1/runs/{run_id}/issues", get(list_issues))
         .route("/v1/events", get(stream_events))
+        .route("/v1/artifacts/{artifact_id}", get(super::artifacts::get))
         .route("/healthz", get(health))
         .fallback(no_route)
         .method_not_allowed_fallback(no_route)
@@ -600,7 +602,7 @@ fn approval_refused(reason: &str) -> Response {
 
 /// A store error as the API answers it (ADR-016): conflicts are 409 with the current revision, a busy or full
 /// database is 503 and retryable; the database's own text never reaches the client.
-async fn store_error(shared: &Arc<Shared>, run_id: &str, e: PersistError) -> Response {
+pub(super) async fn store_error(shared: &Arc<Shared>, run_id: &str, e: PersistError) -> Response {
     match e {
         PersistError::StorageLowSpace{available_bytes,required_bytes,min_free_bytes} => (
             StatusCode::SERVICE_UNAVAILABLE,

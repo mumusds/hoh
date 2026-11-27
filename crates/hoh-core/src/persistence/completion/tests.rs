@@ -69,7 +69,7 @@ pub(in crate::persistence) fn object(n: u8, kind: &str, name: &str) -> ArtifactR
     let sha256: String = format!("{n:x}").repeat(64).chars().take(64).collect();
     ArtifactRow {
         path: format!(".hoh/objects/sha256/{}/{sha256}", &sha256[..2]),
-        sha256,
+        sha256: sha256.into(),
         bytes: 10 + u64::from(n),
         mime: "application/json".to_owned(),
         kind: kind.to_owned(),
@@ -81,7 +81,7 @@ pub(in crate::persistence) fn object(n: u8, kind: &str, name: &str) -> ArtifactR
 pub(in crate::persistence) fn freeze_of(tree: char) -> Freeze {
     let file = |path: &str, n: u8| FileRef {
         path: path.to_owned(),
-        sha256: object(n, "", "").sha256,
+        sha256: object(n, "", "").sha256.to_string(),
     };
     let sealed = Manifest {
         git_commit: "a".repeat(40),
@@ -1260,7 +1260,7 @@ pub(in crate::persistence) fn fresh_objects(path: &Path) -> R<[ArtifactRow; 3]> 
         let sha256 = format!("{:064x}", 0xfeed_0000 + n + offset);
         ArtifactRow {
             path: format!(".hoh/objects/sha256/{}/{sha256}", &sha256[..2]),
-            sha256,
+            sha256: sha256.into(),
             bytes: 10,
             mime: "application/json".to_owned(),
             kind: kind.to_owned(),
@@ -1299,7 +1299,7 @@ pub(in crate::persistence) fn consistent(
     )?;
     let reference = |a: &ArtifactRow| crate::verification::report::ObjectRef {
         path: a.path.clone(),
-        sha256: a.sha256.clone(),
+        sha256: a.sha256.to_string(),
     };
     let report_json = crate::verification::report::build(
         &json!({"status": status, "scope": ["AC-1-01"], "findings": []}),
@@ -3826,7 +3826,7 @@ pub(in crate::persistence) fn pass_recording(
     let dir = format!(".hoh/evidence/{candidate}/unit/{record_id}");
     let named = |name: &str, n: u8| FileRef {
         path: format!("{dir}/{name}"),
-        sha256: object(n, "", "").sha256,
+        sha256: object(n, "", "").sha256.to_string(),
     };
     crate::persistence::Recording {
         record: Record {
@@ -3836,7 +3836,7 @@ pub(in crate::persistence) fn pass_recording(
             record_id: record_id.to_owned(),
             check_id: "unit".to_owned(),
             candidate_id: candidate.to_owned(),
-            spec_sha256: object(1, "", "").sha256,
+            spec_sha256: object(1, "", "").sha256.to_string(),
             mode: "product".to_owned(),
             command: vec!["bash".to_owned(), "qa.sh".to_owned()],
             cwd: ".".to_owned(),
@@ -3849,15 +3849,15 @@ pub(in crate::persistence) fn pass_recording(
             stderr: named("stderr.log", 6),
             candidate_manifest: FileRef {
                 path: object(9, "", "").path,
-                sha256: object(9, "", "").sha256,
+                sha256: object(9, "", "").sha256.to_string(),
             },
             source_unchanged: true,
-            environment_sha256: object(2, "", "").sha256,
-            test_plan_sha256: object(3, "", "").sha256,
+            environment_sha256: object(2, "", "").sha256.to_string(),
+            test_plan_sha256: object(3, "", "").sha256.to_string(),
             artifacts: vec![NamedRef {
                 name: "test-results.jsonl".to_owned(),
                 path: format!("{dir}/artifacts/test-results.jsonl"),
-                sha256: object(10, "", "").sha256,
+                sha256: object(10, "", "").sha256.to_string(),
             }],
             missing_artifacts: Vec::new(),
             producer_attempt_id: producer.to_owned(),

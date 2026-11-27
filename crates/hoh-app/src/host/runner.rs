@@ -2611,7 +2611,7 @@ mod observed_tests {
     fn a_turns_kept_and_failed_logs_ride_its_observed_detail() {
         // M2T09R-151: the glue between the executor and the OBSERVED transaction carries both.
         let row = hoh_core::persistence::ArtifactRow {
-            sha256: "a".repeat(64),
+            sha256: "a".repeat(64).into(),
             path: ".hoh/attempts/A/stderr.log".to_owned(),
             bytes: 3,
             mime: "text/plain".to_owned(),

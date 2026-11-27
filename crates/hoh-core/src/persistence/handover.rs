@@ -182,7 +182,7 @@ pub(super) fn prepare(
     let sha256 = crate::context::sha256_hex(&bytes);
     let object = super::runner::ArtifactRow {
         path: crate::objects::relative_path(&sha256),
-        sha256,
+        sha256: sha256.into(),
         bytes: bytes.len() as u64,
         mime: "application/json".to_owned(),
         kind: "handoff_package".to_owned(),

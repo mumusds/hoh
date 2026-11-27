@@ -316,7 +316,7 @@ fn report_of(
     )?;
     let reference = |a: &hoh_core::persistence::ArtifactRow| report::ObjectRef {
         path: a.path.clone(),
-        sha256: a.sha256.clone(),
+        sha256: a.sha256.to_string(),
     };
     let built = report::build(
         &body,
@@ -436,7 +436,7 @@ pub(super) fn spec_review_end_with(
     };
     let reference = |a: &hoh_core::persistence::ArtifactRow| report::ObjectRef {
         path: a.path.clone(),
-        sha256: a.sha256.clone(),
+        sha256: a.sha256.to_string(),
     };
     // The report names the record the host built: a replaced or missing one is the intake's to find.
     let named = match spec_report::native(&binding, &sessions, &raw.sha256)

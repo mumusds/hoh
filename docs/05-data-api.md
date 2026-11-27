@@ -75,3 +75,17 @@ T02 先交付小屏显示与自身其余 AC；T06 写者在共享 progress 交�
 公开段的出现身份为 `(block_id,stream,first_offset)`；`artifact_id` 是可复用的内容对象外键。
 相同正文的不同消息、同块不同offset的相同段均保留，重放按input/native身份/offset幂等；
 AC-011-05与AC-015-03分别核对持久化和UI展开/导出。
+
+M4-T03 slice 4 接入已登记对象的 `GET /v1/artifacts/{artifact_id}`：正文按需流式读取，
+持有读 pin 至完成或取消；返回摘要 ETag、`Accept-Ranges: bytes`，支持单一 byte Range。
+有效局部范围返回 206；无效、多重或越界范围返回 416 和 `Content-Range: bytes */<size>`。
+首次读取流式校验完整大小/摘要，同一文件身份缓存校验结果；inode、大小或修改/变更时间变化后重验。
+登记不可变对象时保存完整 UTF-8 且无 NUL 的 text/binary 分类。缺登记、缺文件和已回收分别用
+404 `ARTIFACT_NOT_FOUND` 的 `details.reason=unknown_id/missing_file/collected` 区分；
+摘要/大小不符为 409 `ARTIFACT_INVALID`，权限/IO 失败为 503 `ARTIFACT_UNREADABLE`。
+
+同一单 writer 在启动 reconcile 之后和每小时发起对象回收。派生引用索引覆盖 CR-028 §5 和
+应用核对列出的历史根；解析不可靠时保留对象并记录诊断。仅无根、无读 pin/发布 reservation、
+已封口且达到 `observability.orphan_grace_seconds` 的对象可在事务内重查后写墓碑，再删除文件；
+崩溃后重复执行可完成未清理的墓碑。删除范围仅 `.hoh/objects/sha256/**` 和已知过期 staged 文件，
+不删除 events/evidence/acceptance，不轮换 Attempt 原始日志。artifact search 和查询页 cursor 由后续切片交付。

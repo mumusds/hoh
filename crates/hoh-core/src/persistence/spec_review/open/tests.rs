@@ -259,7 +259,7 @@ async fn an_intake_ends_its_review_task_accepted() -> R {
             native: None,
             raw: crate::persistence::ArtifactRow {
                 path: ".hoh/attempts/AR/stdout.jsonl".to_owned(),
-                sha256: sha256.clone(),
+                sha256: sha256.clone().into(),
                 bytes: raw.len() as u64,
                 mime: "application/jsonl".to_owned(),
                 kind: "raw_log".to_owned(),
@@ -379,7 +379,7 @@ fn bare_intake(review: &str, raw: &[u8]) -> crate::persistence::SpecReviewIntake
         native: None,
         raw: crate::persistence::ArtifactRow {
             path: ".hoh/attempts/AR/stdout.jsonl".to_owned(),
-            sha256: sha256.clone(),
+            sha256: sha256.clone().into(),
             bytes: raw.len() as u64,
             mime: "application/jsonl".to_owned(),
             kind: "raw_log".to_owned(),

@@ -268,7 +268,7 @@ fn traced(dir: &std::path::Path) -> IssueChain {
         path: crate::objects::relative_path(&sha256),
         sha256,
     };
-    let report = at(report);
+    let report = at(report.to_string());
     IssueChain {
         issue: ChainIssue {
             issue_id: "I1".to_owned(),
@@ -283,8 +283,8 @@ fn traced(dir: &std::path::Path) -> IssueChain {
             path: report.path,
             sha256: report.sha256,
         },
-        raw: at(raw),
-        native: Some(at(native)),
+        raw: at(raw.to_string()),
+        native: Some(at(native.to_string())),
     }
 }
 

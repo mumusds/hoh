@@ -10,11 +10,13 @@
 //! WAL self-test refuses.
 
 pub mod agents;
+mod artifacts;
 pub(crate) mod begun;
 mod cgroup;
 mod completion;
 mod discovery;
 mod drafting;
+mod object_gc;
 pub mod requests;
 mod verifying;
 #[cfg(test)]
@@ -220,6 +222,9 @@ pub trait HostHooks: Send + Sync + std::fmt::Debug {
     /// After a command committed, before its response is sent (AC-041-04: a test's implementation drops the
     /// connection here).
     fn after_commit(&self) {}
+
+    /// A scheduled object collection finished (CR-006 test observation only).
+    fn object_gc_finished(&self) {}
 
     /// Read-only drafting discovery finished; T07 supplies the full baseline and leave guard at this seam.
     fn draft_discovered(&self, _project: &Path, _run: &str) -> Result<(), String> {
@@ -544,6 +549,7 @@ impl Host {
             subscribers: std::sync::atomic::AtomicUsize::new(0),
             opened: std::sync::atomic::AtomicUsize::new(0),
             commands_posted: std::sync::atomic::AtomicUsize::new(0),
+            artifact_cache: artifacts::Cache::default(),
             cgroups: delegated.as_ref().ok().cloned(),
             root: config.project.clone(),
         });
@@ -681,6 +687,13 @@ impl Host {
             }));
             })
             .await;
+        served.push(tokio::spawn(begun.clone().scope(object_gc::run(
+            shared.clone(),
+            std::time::Duration::from_secs(config.config.observability.orphan_grace_seconds),
+            config.clock.0.clone(),
+            config.hooks.clone(),
+            stopped.clone(),
+        ))));
         // Pause and cancel move on with or without an executor (docs/adr/ADR-021.md decision 7).
         served.push(tokio::spawn(begun.clone().scope(control::run(
             shared.clone(),
