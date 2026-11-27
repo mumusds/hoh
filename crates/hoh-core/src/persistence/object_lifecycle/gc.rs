@@ -245,7 +245,8 @@ pub(super) fn mark(
         .map_err(sqlite_error)?;
     let closure = roots::resolve_after(&tx, &root, 0, None)?;
     let files = discover(&tx, &root, &closure, grace, now, hooks)?;
-    tx.commit().map_err(sqlite_error)?;
+    // This is a read snapshot, not a writer transaction; ending it needs no commit or writer lifecycle hook.
+    drop(tx);
     Ok(Mark {
         closure,
         watermark,
