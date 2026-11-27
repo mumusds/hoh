@@ -288,7 +288,9 @@ pub(in crate::persistence) fn scan(
         mark,
         index_needed: true,
     };
-    writer::commit(tx, ctx)?;
+    // Background maintenance is not the legacy command before_commit fault target. Keep the writer's
+    // finish/invariant/error handling; GC has its own named transaction fault points below.
+    writer::commit_unhooked(tx, ctx)?;
     Ok(result)
 }
 
@@ -356,7 +358,7 @@ pub(in crate::persistence) fn sweep(
         }
     }
     ctx.at(super::super::WritePoint::StateWritten);
-    writer::commit(tx, ctx)?;
+    writer::commit_unhooked(tx, ctx)?;
     ctx.at(super::super::WritePoint::Committed);
     for entry in removing {
         match objects::remove_managed(&project, &entry.path, entry.dev, entry.ino) {
