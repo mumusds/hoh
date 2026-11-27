@@ -109,21 +109,25 @@ fn host(args: &[OsString]) -> u8 {
     };
     let gate = std::env::current_exe().unwrap_or_else(|_| "hoh".into());
     let path = std::env::var_os("PATH").unwrap_or_default();
+    let segment_bytes = effective.observability.log_segment_bytes;
+    let segments = effective.observability.log_segments;
     let config = hoh_app::host::HostConfig::product(&project, effective, gate, path);
     let log = project.join(".hoh/host.log");
-    let code = runtime.block_on(hoh_app::host::run_ready(config, move || {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&log)
-        {
-            let _ = rustix::stdio::dup2_stderr(&file);
+    let mut logging = None;
+    let code = runtime.block_on(hoh_app::host::run_ready(config, || {
+        match hoh_app::host::log::StderrLog::start(&log, segment_bytes, segments) {
+            Ok(writer) => logging = Some(writer),
+            Err(e) => say!("hoh host: diagnostic log unavailable: {e}"),
         }
     }));
     // The runner ended its registry's probe before it stopped (docs/adr/ADR-022.md decision 10); whatever blocking work
     // is left gets a bound, not a wait without end.
     runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    if let Some(log) = logging
+        && let Err(e) = log.finish()
+    {
+        say!("hoh host: diagnostic log drain failed: {e}");
+        return 1;
+    }
     code
 }
