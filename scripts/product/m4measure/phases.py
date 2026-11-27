@@ -108,6 +108,13 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         return 1
     limit = limits[name]
     rec['limit_seconds'] = limit
+    try:
+        runtime_max = lifecycle.bounded(limit + SCOPE_SLACK)
+    except lifecycle.BoundError as exc:  # the phase could outlive the work scope: it does not start (M4T03A-501)
+        rec.update(status='FAIL', reason='WORK_SCOPE_END', detail=str(exc))
+        write_json(out / f'{name}.json', rec)
+        say(f'FAIL: {exc}')
+        return 1
     t0 = time.monotonic()
     try:
         r = client.from_env({'op': 'phase_start', 'phase': name, 'limit_seconds': limit, 'started_mono': t0})
@@ -123,7 +130,6 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     # whole phase, however its processes fork, setsid or daemonize, is that cgroup (DC-M4T03B). The leader is signalled
     # through its pidfd, the rest through the registered cgroup's cgroup.kill: never by pid or PGID.
     unit = f'hoh-m4-phase-{ctx["exec_id"]}-{name}.scope'
-    runtime_max = lifecycle.bounded(limit + SCOPE_SLACK)
     gate = lifecycle.Scoped(argv, unit, runtime_max)
     child = gate.child
     leader = os.pidfd_open(child.pid)
