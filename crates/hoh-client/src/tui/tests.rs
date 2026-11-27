@@ -1,6 +1,6 @@
 //! The TUI shell's editor, history, keys and screen (ADR-014), without a terminal.
 
-use super::app::{App, Exit, Request, mode_of};
+use super::app::{App, Exit, Outcome, Request, mode_of};
 use super::editor::Editor;
 use super::history::History;
 use ratatui::Terminal;
@@ -123,7 +123,7 @@ fn role_app(dir: &std::path::Path, active: serde_json::Value) -> App {
 
 /// The event loop supplies a fresh projection before resolving; these tests supply role_app's snapshot.
 fn resolve_targets(app: &mut App) -> Vec<Request> {
-    for request in app.take_requests() {
+    for (exchange_id, request) in app.take_bound_requests() {
         let Request::ResolveTarget {
             name,
             text,
@@ -133,7 +133,7 @@ fn resolve_targets(app: &mut App) -> Vec<Request> {
         else {
             panic!("not a target resolution: {request:?}");
         };
-        app.target(&name, &text, &draft, role_only);
+        app.target(&exchange_id, &name, &text, &draft, role_only);
     }
     app.take_requests()
 }
@@ -503,9 +503,14 @@ fn the_workspace_shows_the_project_the_mode_and_a_connected_host() {
     for part in ["demo", "AUTO", "run 无", "baseline 无", "host 已连接"] {
         assert!(top.contains(part), "{part:?} in {top:?}");
     }
-    // Narrow terminals still show the editor and the status line.
+    // Below 80×12 the shell is the compact one (AC-011-04).
     let rows = screen(&app, 40, 8);
-    assert!(rows.iter().any(|r| r.contains("host 已连接")));
+    assert!(rows.iter().any(|r| r.contains("窗口过小")), "{rows:?}");
+    assert!(
+        rows.iter().any(|r| r.contains("输入 / Ctrl+C退出")),
+        "{rows:?}"
+    );
+    assert!(!rows.iter().any(|r| r.contains("host 已连接")), "{rows:?}");
 }
 
 /// A line wider than the editor shows its end, with the cursor right after it (whole graphemes dropped in front).
@@ -1127,11 +1132,11 @@ fn the_top_bar_shows_the_baseline_of_the_candidate_accepted_last_among_completed
         completed("c2", "2026-11-02T00:00:00Z", Some((&b, 10))),
         completed("c1", "2026-11-03T00:00:00Z", Some((&a, 20))),
     ]);
-    let top = screen(&app, 120, 10)[0].clone();
+    let top = screen(&app, 120, 16)[0].clone();
     assert!(top.contains(&format!("baseline {} ", &a[..12])), "{top:?}");
     // The same while attached.
     app.attach("c1", "COMPLETED");
-    let top = screen(&app, 120, 10)[0].clone();
+    let top = screen(&app, 120, 16)[0].clone();
     assert!(top.contains(&format!("baseline {} ", &a[..12])), "{top:?}");
     for runs in [
         vec![],
@@ -1140,7 +1145,7 @@ fn the_top_bar_shows_the_baseline_of_the_candidate_accepted_last_among_completed
     ] {
         let mut app = app_in(dir.path());
         app.list(&runs);
-        let top = screen(&app, 120, 10)[0].clone();
+        let top = screen(&app, 120, 16)[0].clone();
         assert!(top.contains("baseline 无"), "{runs:?}: {top:?}");
     }
 }
@@ -1289,8 +1294,9 @@ fn enter_after_start_sends_plain_text_as_input() {
     assert_eq!(History::load(dir.path()).entries(), ["a", "followup", "b"]);
 }
 
-/// The status bar: the last row of a screen of `height` rows.
+/// The status bar: the last row of a screen of `height` rows. Shorter than 12 is the compact shell, which has no bar.
 fn status(app: &App, height: u16) -> String {
+    let height = height.max(12);
     screen(app, 100, height)[usize::from(height) - 1].clone()
 }
 
@@ -1329,7 +1335,7 @@ fn the_attached_runs_status_shows_its_attempts_tracked_degraded_and_says_which_a
         "{:?}",
         status(&app, 10)
     );
-    let rows = screen(&app, 100, 10);
+    let rows = screen(&app, 100, 16);
     assert!(
         rows.iter().any(|r| r.contains("#2 attempt.tracking")
             && r.contains("T3/attempt-1")
@@ -1950,6 +1956,69 @@ fn unattached_modes_are_local_and_slashes_never_become_input() {
     assert!(screen(&app, 120, 30).iter().any(|r| r.contains("未知命令")));
 }
 
+/// M4A-001. More input states than a 120×24 body (21 rows) must not cover the newest message
+/// or a command error. The input list is bounded; those two lines stay on screen.
+#[test]
+fn test_010_02_latest_message_and_command_error_stay_visible_past_a_screen_of_inputs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    for seq in 1..=40 {
+        app.event(&serde_json::json!({
+            "seq": seq,
+            "kind": "input.queued",
+            "payload": {
+                "input_id": format!("input-{seq:02}"),
+                "to": "QUEUED",
+                "target_role": "commander",
+                "role_epoch": 1
+            }
+        }));
+    }
+    app.say("LATEST_COMMANDER_RESPONSE".into());
+    typed(&mut app, "/missing-command");
+    app.key(key(KeyCode::Enter));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("LATEST_COMMANDER_RESPONSE"),
+        "latest message is not on screen:\n{shown}"
+    );
+    assert!(
+        shown.contains("你：/missing-command"),
+        "the submitted line is not on screen:\n{shown}"
+    );
+    assert!(
+        shown.contains("未知命令"),
+        "command error is not on screen:\n{shown}"
+    );
+}
+
+/// M4A-002. The slash menu is painted over Team, so the menu owns Enter.
+/// `/plan` then Enter submits SetMode and does not focus a member.
+#[test]
+fn test_007_01_slash_over_team_owns_enter() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    app.key(ctrl('p'));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    let opened = screen(&app, 120, 24).join("\n");
+    assert!(opened.contains("团队"), "{opened}");
+    typed(&mut app, "/plan");
+    let menu = screen(&app, 120, 24).join("\n");
+    assert!(menu.contains("Enter 执行"), "{menu}");
+    app.key(key(KeyCode::Enter));
+    let requests = app.take_requests();
+    assert!(
+        matches!(requests.first(), Some(Request::SetMode(mode)) if mode == "PLAN"),
+        "Enter must run SetMode, got {requests:?}"
+    );
+    let after = screen(&app, 120, 24).join("\n");
+    assert!(
+        !after.contains("聚焦内容为空"),
+        "Enter focused a member instead of SetMode:\n{after}"
+    );
+}
+
 #[test]
 fn top_bar_follows_the_attached_runs_mode_event() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2060,4 +2129,2350 @@ fn test_008_03_s8_reject_requests_a_note_before_answering() {
             note: "补充边界条件".into()
         }]
     );
+}
+
+/// DC-M4T02. Draw order and key ownership come from one stack: the layer opened last is the one
+/// on screen and the one that receives the probe key. A covered layer keeps neither.
+#[test]
+fn test_dc_m4t02_draw_order_equals_key_order_for_every_layer_combination() {
+    fn shown(app: &App) -> String {
+        screen(app, 120, 24).join("\n")
+    }
+    fn open_item(app: &mut App, downs: usize) {
+        app.key(ctrl('p'));
+        for _ in 0..downs {
+            app.key(key(KeyCode::Down));
+        }
+        app.key(key(KeyCode::Enter));
+    }
+    fn list_two(app: &mut App) {
+        app.list(&[
+            listed("bbbbbbbb-2", "PAUSED", "2026-11-02T00:00:00Z"),
+            listed("aaaaaaaa-1", "RUNNING", "2026-11-01T00:00:00Z"),
+        ]);
+    }
+    let mut failures = Vec::new();
+    let mut fail = |name: &str, detail: String| failures.push(format!("{name}: {detail}"));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "/");
+    let slash = shown(&app);
+    app.key(key(KeyCode::Down));
+    let moved = shown(&app);
+    if !slash.contains("命令 ·") || !moved.contains("> /build") || moved.contains("团队 ·") {
+        fail(
+            "slash",
+            format!("slash does not own Down\nbefore:\n{slash}\nafter:\n{moved}"),
+        );
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    app.key(ctrl('p'));
+    let palette = shown(&app);
+    app.key(key(KeyCode::Down));
+    let moved = shown(&app);
+    if !palette.contains("命令面板") || !moved.contains("> 团队") || moved.contains("团队 ·")
+    {
+        fail(
+            "palette",
+            format!("palette does not own Down\nbefore:\n{palette}\nafter:\n{moved}"),
+        );
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    open_item(&mut app, 1);
+    let team = shown(&app);
+    app.key(key(KeyCode::Down));
+    let moved = shown(&app);
+    if !team.contains("团队 ·") || !team.contains("> cto") || !moved.contains("> developer") {
+        fail(
+            "team",
+            format!("team does not own Down\nbefore:\n{team}\nafter:\n{moved}"),
+        );
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    open_item(&mut app, 1);
+    typed(&mut app, "/plan");
+    let menu = shown(&app);
+    app.key(key(KeyCode::Enter));
+    let requests = app.take_requests();
+    let after = shown(&app);
+    if !menu.contains("Enter 执行")
+        || menu.contains("团队 ·")
+        || !matches!(requests.first(), Some(Request::SetMode(mode)) if mode == "PLAN")
+        || after.contains("聚焦内容为空")
+    {
+        fail(
+            "team+slash",
+            format!("slash over team does not own Enter\n{menu}\n{requests:?}\n{after}"),
+        );
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    list_two(&mut app);
+    open_item(&mut app, 1);
+    typed(&mut app, "/resume");
+    app.key(key(KeyCode::Enter));
+    let picker = shown(&app);
+    if !picker.contains("选择 Run · Enter 附着") || picker.contains("团队 ·") {
+        fail(
+            "team+run-picker",
+            format!("the run picker opened from Team is not the top layer:\n{picker}"),
+        );
+    } else {
+        app.key(key(KeyCode::Down));
+        let moved = shown(&app);
+        app.take_requests();
+        app.key(key(KeyCode::Enter));
+        let requests = app.take_requests();
+        if !moved.contains("> aaaaaaaa") || requests != [Request::Attach("aaaaaaaa-1".to_owned())] {
+            fail(
+                "team+run-picker",
+                format!("the run picker does not own Down and Enter\n{moved}\n{requests:?}"),
+            );
+        }
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    open_item(&mut app, 1);
+    app.key(key(KeyCode::Enter));
+    let focus = shown(&app);
+    app.key(key(KeyCode::Down));
+    let moved = shown(&app);
+    if !focus.contains("选择聚焦") || focus.contains("团队 ·") || !moved.contains("> developer")
+    {
+        fail(
+            "focus",
+            format!("the focus picker does not own Down\nbefore:\n{focus}\nafter:\n{moved}"),
+        );
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    list_two(&mut app);
+    open_item(&mut app, 1);
+    app.key(key(KeyCode::Enter));
+    typed(&mut app, "/resume");
+    let menu = shown(&app);
+    if !menu.contains("命令 ·") || menu.contains("选择聚焦") {
+        fail(
+            "focus+resume",
+            format!("/resume from the focus picker did not open the slash menu:\n{menu}"),
+        );
+    } else {
+        app.key(key(KeyCode::Enter));
+        let picker = shown(&app);
+        if !picker.contains("选择 Run · Enter 附着") || picker.contains("选择聚焦") {
+            fail(
+                "focus+resume",
+                format!("the run picker is not above Focus:\n{picker}"),
+            );
+        } else {
+            app.key(key(KeyCode::Down));
+            let moved = shown(&app);
+            app.take_requests();
+            app.key(key(KeyCode::Enter));
+            let requests = app.take_requests();
+            if !moved.contains("> aaaaaaaa")
+                || requests != [Request::Attach("aaaaaaaa-1".to_owned())]
+            {
+                fail(
+                    "focus+resume",
+                    format!("Focus kept Enter\n{moved}\n{requests:?}"),
+                );
+            }
+        }
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    open_item(&mut app, 2);
+    let focus = shown(&app);
+    app.key(key(KeyCode::Esc));
+    let back = shown(&app);
+    if !focus.contains("选择聚焦") || !back.contains("团队 ·") || back.contains("选择聚焦")
+    {
+        fail(
+            "focus-esc",
+            format!("Esc did not restore Team under Focus\nbefore:\n{focus}\nafter:\n{back}"),
+        );
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    open_item(&mut app, 4);
+    let status = shown(&app);
+    app.key(key(KeyCode::Esc));
+    let back = shown(&app);
+    if !status.contains("requirements unknown") || back.contains("requirements unknown") {
+        fail(
+            "status",
+            format!("status does not own Esc\nbefore:\n{status}\nafter:\n{back}"),
+        );
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!(["cto", "developer"]));
+    typed(&mut app, "@claude 先写测试");
+    app.key(key(KeyCode::Enter));
+    let resolved = resolve_targets(&mut app);
+    let target = shown(&app);
+    app.key(key(KeyCode::Down));
+    let moved = shown(&app);
+    if !resolved.is_empty()
+        || !target.contains("选择目标职位")
+        || !moved.contains("> developer")
+        || moved.contains("> cto")
+    {
+        fail(
+            "target",
+            format!("the target picker does not own Down\n{resolved:?}\n{target}\n{moved}"),
+        );
+    }
+
+    let mut app = App::open(dir.path());
+    typed(&mut app, "/settings developer");
+    app.key(key(KeyCode::Enter));
+    let settings = shown(&app);
+    app.key(key(KeyCode::Esc));
+    let back = shown(&app);
+    if !settings.contains("设置：") || back.contains("设置：") {
+        fail(
+            "settings",
+            format!("settings does not own Esc\nbefore:\n{settings}\nafter:\n{back}"),
+        );
+    }
+
+    let mut app = app_in(dir.path());
+    app.key(ctrl('c'));
+    let menu = shown(&app);
+    app.key(key(KeyCode::Esc));
+    let back = shown(&app);
+    if !menu.contains("> 脱离") || back.contains("脱离") {
+        fail(
+            "detach",
+            format!("the detach menu does not own Esc\nbefore:\n{menu}\nafter:\n{back}"),
+        );
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    open_item(&mut app, 1);
+    app.key(ctrl('c'));
+    let menu = shown(&app);
+    app.key(key(KeyCode::Down));
+    let moved = shown(&app);
+    if !menu.contains("> 脱离") || !moved.contains("> 暂停") {
+        fail(
+            "team+detach",
+            format!("Team kept Down over the detach menu\nbefore:\n{menu}\nafter:\n{moved}"),
+        );
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    list_two(&mut app);
+    typed(&mut app, "/resume");
+    app.key(key(KeyCode::Enter));
+    app.key(ctrl('c'));
+    let menu = shown(&app);
+    app.key(key(KeyCode::Down));
+    let moved = shown(&app);
+    if !menu.contains("> 脱离") || !moved.contains("> 暂停") {
+        fail(
+            "run-picker+detach",
+            format!("the run picker kept Down over detach\nbefore:\n{menu}\nafter:\n{moved}"),
+        );
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    open_item(&mut app, 1);
+    app.key(ctrl('p'));
+    let palette = shown(&app);
+    app.key(key(KeyCode::Down));
+    let moved = shown(&app);
+    if !palette.contains("命令面板") || palette.contains("团队 ·") || !moved.contains("> 团队")
+    {
+        fail(
+            "palette-over-team",
+            format!("palette opened over Team does not own Down\n{palette}\n{moved}"),
+        );
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    open_item(&mut app, 1);
+    typed(&mut app, "/");
+    let menu = shown(&app);
+    app.key(key(KeyCode::Esc));
+    let back = shown(&app);
+    if !menu.contains("命令 ·") || menu.contains("团队 ·") || !back.contains("团队 ·") {
+        fail(
+            "slash-esc-restores-team",
+            format!("Esc did not restore Team\nbefore:\n{menu}\nafter:\n{back}"),
+        );
+    }
+
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    open_item(&mut app, 1);
+    app.key(ctrl('r'));
+    let search = shown(&app);
+    app.key(key(KeyCode::Down));
+    let moved = shown(&app);
+    if !search.contains("反向搜索") || moved.contains("反向搜索") || !moved.contains("> developer")
+    {
+        fail(
+            "team+search",
+            format!(
+                "search opened over Team does not take Down\nbefore:\n{search}\nafter:\n{moved}"
+            ),
+        );
+    }
+
+    assert!(
+        failures.is_empty(),
+        "draw order and key order disagree:\n{}",
+        failures.join("\n---\n")
+    );
+}
+
+/// DC-M4T02c (M4A-150). Twenty-four events after `/qq` are later items. The user line and the
+/// command error stay on a 120×24 screen because the exchange is reserved by identity.
+#[test]
+fn test_dc_m4t02c_events_after_qq_keep_the_exchange() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    app.paste("/qq");
+    app.key(key(KeyCode::Enter));
+    for seq in 1..=24 {
+        app.event(&serde_json::json!({
+            "seq": seq,
+            "kind": "input.queued",
+            "payload": {
+                "input_id": format!("queued-{seq}"),
+                "to": "QUEUED",
+                "target_role": "commander",
+                "role_epoch": 1
+            }
+        }));
+    }
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("你：/qq"),
+        "the user line was pushed out by later events:\n{shown}"
+    );
+    assert!(
+        shown.contains("未知命令"),
+        "the command error was pushed out by later events:\n{shown}"
+    );
+}
+
+/// DC-M4T02c (M4A-150). One long unknown command does not fit. The follow view keeps a one-line
+/// summary, error title first, so both the title and the user line stay visible.
+#[test]
+fn test_dc_m4t02c_long_unknown_command_keeps_its_title() {
+    for (width, height, len) in [(120u16, 24u16, 2600usize), (40, 8, 250)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = app_in(dir.path());
+        app.paste(&format!("/{}", "q".repeat(len)));
+        app.key(key(KeyCode::Enter));
+        let shown = screen(&app, width, height).join("\n");
+        assert!(
+            shown.contains("你："),
+            "{width}x{height}: the user line is not on screen:\n{shown}"
+        );
+        assert!(
+            shown.contains("未知命令"),
+            "{width}x{height}: the error title is not on screen:\n{shown}"
+        );
+    }
+}
+
+/// DC-M4T02c (M4A-151). The search layer draws its query in the compact size class. The no-match
+/// state is on that same screen, not only after the terminal grows.
+#[test]
+fn test_dc_m4t02c_compact_search_draws_its_query() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    let _ = screen(&app, 40, 8);
+    app.key(ctrl('r'));
+    app.paste("NEEDLE");
+    let shown = screen(&app, 40, 8).join("\n");
+    assert!(
+        shown.contains("反向搜索：NEEDLE"),
+        "compact search did not draw the query:\n{shown}"
+    );
+    assert!(
+        shown.contains("无匹配"),
+        "compact search did not draw the miss:\n{shown}"
+    );
+    assert!(
+        shown.contains("窗口过小") && shown.contains("输入 / Ctrl+C退出"),
+        "compact chrome was replaced by the search layer:\n{shown}"
+    );
+}
+
+/// DC-M4T02c (M4A-152). A 120×8 Focus frame paints the body at 120 columns. The scroll bound is
+/// that same layout, so the first PageDown from the top moves the text.
+#[test]
+fn test_dc_m4t02c_focus_paging_uses_the_painted_width() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    app.projection(&serde_json::json!({
+        "state": "RUNNING",
+        "projection": {
+            "mode": "AUTO",
+            "team": [{
+                "role": "developer",
+                "agent": "claude",
+                "role_epoch": 1,
+                "session_id": "S"
+            }]
+        }
+    }));
+    let _ = screen(&app, 120, 24);
+    app.key(ctrl('p'));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    app.key(key(KeyCode::Enter));
+    for i in 0..20 {
+        app.say(format!("message-{i:03} {}", "x".repeat(80)));
+    }
+    let _ = screen(&app, 120, 8);
+    for _ in 0..30 {
+        app.key(key(KeyCode::PageUp));
+    }
+    let top = screen(&app, 120, 8);
+    let top_text = top.join("\n");
+    assert!(
+        top_text.contains("message-000"),
+        "PageUp did not reach the first message:\n{top_text}"
+    );
+    app.key(key(KeyCode::PageDown));
+    let next = screen(&app, 120, 8).join("\n");
+    assert_ne!(
+        top_text, next,
+        "the first PageDown did not move; the scroll bound does not match the painted width:\n{top_text}"
+    );
+}
+
+fn progress(seq: i64) -> serde_json::Value {
+    serde_json::json!({"seq": seq, "kind": "task.progress", "payload": {}})
+}
+
+/// DC-M4T02d (M4A-203). A one-line summary keeps the answer. The user text yields first, so a
+/// long submission does not cut the answer off the follow view.
+#[test]
+fn test_dc_m4t02d_summary_keeps_the_answer() {
+    for (width, height, words) in [(120u16, 24u16, 600usize), (40, 8, 40)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = role_app(dir.path(), serde_json::json!([]));
+        for seq in 1..=30 {
+            app.event(&progress(seq));
+        }
+        app.paste(&format!("LONGMSG {}", "word ".repeat(words)));
+        app.key(key(KeyCode::Enter));
+        let bound = app.take_bound_requests();
+        let id = bound
+            .first()
+            .map(|(id, _)| id.clone())
+            .expect("the submission queues an input");
+        app.bind_command(&id, "cmd-1");
+        app.event(&serde_json::json!({
+            "seq": 31,
+            "kind": "input.accepted",
+            "payload": {"command_id": "cmd-1", "input_id": "i1"}
+        }));
+        app.event(&serde_json::json!({
+            "seq": 32,
+            "kind": "input.applied",
+            "payload": {"input_id": "i1", "answer": "ANSWER-XYZ"}
+        }));
+        for seq in 33..=60 {
+            app.event(&progress(seq));
+        }
+        let shown = screen(&app, width, height).join("\n");
+        assert!(
+            shown.contains("ANSWER-XYZ"),
+            "{width}x{height}: the answer was cut out of the summary:\n{shown}"
+        );
+        assert!(
+            shown.contains("你："),
+            "{width}x{height}: the user line is not on screen:\n{shown}"
+        );
+    }
+}
+
+/// DC-M4T02d (M4A-204). An exchange that would occupy every body row is summarised, so PageUp
+/// still reaches the older document. 40×8 has five body rows.
+#[test]
+fn test_dc_m4t02d_exact_fit_leaves_a_scroll_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    for i in 0..10 {
+        app.say(format!("OLDER-{i:02}"));
+    }
+    app.paste(&format!("/{}", "q".repeat(36)));
+    app.key(key(KeyCode::Enter));
+    let first = screen(&app, 40, 8).join("\n");
+    assert!(
+        first.contains("未知命令"),
+        "the command error is not on the first screen:\n{first}"
+    );
+    let mut saw_older = false;
+    for _ in 0..30 {
+        app.key(key(KeyCode::PageUp));
+        if screen(&app, 40, 8).join("\n").contains("OLDER-00") {
+            saw_older = true;
+            break;
+        }
+    }
+    assert!(
+        saw_older,
+        "PageUp never reached the older rows; the exchange took every body row:\n{first}"
+    );
+}
+
+/// DC-M4T02d (M4A-205). Compact Team still forwards a paste to the editor, and that editor row
+/// is visible at 40×8. The assertion reads this size, not a later 120×24 frame.
+#[test]
+fn test_dc_m4t02d_compact_team_paste_is_visible() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    let _ = screen(&app, 120, 24);
+    app.key(ctrl('p'));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    let _ = screen(&app, 40, 8);
+    app.paste("NEEDLE");
+    let shown = screen(&app, 40, 8).join("\n");
+    assert_eq!(app.editor_text(), "NEEDLE");
+    assert!(
+        shown.contains("NEEDLE"),
+        "the paste is in the editor but not on the 40×8 screen:\n{shown}"
+    );
+    assert!(
+        shown.contains("团队"),
+        "the team layer is not drawn at 40×8:\n{shown}"
+    );
+}
+
+/// DC-M4T02d (M4A-200). A SetMode refusal is the outcome of the `/plan` exchange, so later events
+/// cannot push it off the reserved rows.
+#[test]
+fn test_dc_m4t02d_setmode_refusal_stays_with_the_exchange() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "/plan");
+    app.key(key(KeyCode::Enter));
+    let bound = app.take_bound_requests();
+    let (id, request) = bound.first().expect("SetMode").clone();
+    assert!(
+        matches!(request, Request::SetMode(ref mode) if mode == "PLAN"),
+        "{request:?}"
+    );
+    app.outcome(
+        &id,
+        Outcome::error(
+            "模式未切换",
+            "模式未切换：STALE_REVISION：revision 7 is stale",
+        ),
+    );
+    for seq in 1..=24 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(shown.contains("你：/plan"), "{shown}");
+    assert!(shown.contains("模式未切换"), "{shown}");
+}
+
+/// DC-M4T02d (M4A-200). An unknown target is the outcome of that submission.
+#[test]
+fn test_dc_m4t02d_unknown_target_stays_with_the_exchange() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "@nobody hi");
+    app.key(key(KeyCode::Enter));
+    let _ = resolve_targets(&mut app);
+    for seq in 1..=24 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(shown.contains("未知目标"), "{shown}");
+    assert!(shown.contains("你："), "{shown}");
+}
+
+/// DC-M4T02d (M4A-201). Attaching clears the notice list and leaves the `/resume` exchange.
+#[test]
+fn test_dc_m4t02d_attach_keeps_the_exchange() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.list(&[listed("aaaaaaaa-1", "RUNNING", "2026-11-01T00:00:00Z")]);
+    typed(&mut app, "/help");
+    app.key(key(KeyCode::Enter));
+    typed(&mut app, "/resume");
+    app.key(key(KeyCode::Enter));
+    app.key(key(KeyCode::Enter));
+    let bound = app.take_bound_requests();
+    let (id, request) = bound
+        .iter()
+        .find(|(_, request)| matches!(request, Request::Attach(_)))
+        .cloned()
+        .expect("attach");
+    assert!(matches!(request, Request::Attach(run) if run == "aaaaaaaa-1"));
+    app.attach("aaaaaaaa-1", "RUNNING");
+    app.outcome(&id, Outcome::answer("已附着 Run aaaaaaaa-1"));
+    for seq in 1..=30 {
+        app.event(&serde_json::json!({
+            "seq": seq,
+            "kind": format!("task.k{seq}"),
+            "payload": {}
+        }));
+    }
+    let rows = screen(&app, 120, 24);
+    let shown = rows.join("\n");
+    assert!(shown.contains("已附着"), "{shown}");
+    assert!(shown.contains("你：/resume"), "{shown}");
+    let body: Vec<&String> = rows.iter().skip(1).take(21).collect();
+    assert!(
+        body.last().is_none_or(|line| !line.contains("#3")),
+        "the reserved row is a stale event:\n{shown}"
+    );
+}
+
+/// DC-M4T02d (M4A-202). Each answer stays on the submission whose input id it names.
+#[test]
+fn test_dc_m4t02d_answers_bind_to_their_submission() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "first question A");
+    app.key(key(KeyCode::Enter));
+    let id_a = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id_a, "cmd-a");
+    typed(&mut app, "second question B");
+    app.key(key(KeyCode::Enter));
+    let id_b = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id_b, "cmd-b");
+    app.event(&serde_json::json!({
+        "seq": 1,
+        "kind": "input.accepted",
+        "payload": {"command_id": "cmd-a", "input_id": "in-a"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 2,
+        "kind": "input.accepted",
+        "payload": {"command_id": "cmd-b", "input_id": "in-b"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 3,
+        "kind": "input.applied",
+        "payload": {"input_id": "in-a", "answer": "ANSWER-TO-A"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 4,
+        "kind": "input.applied",
+        "payload": {"input_id": "in-b", "answer": "ANSWER-TO-B"}
+    }));
+    for seq in 5..=40 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(shown.contains("ANSWER-TO-B"), "{shown}");
+    assert!(shown.contains("你：second"), "{shown}");
+    assert!(
+        !shown.contains("ANSWER-TO-A"),
+        "the first answer was bound to the latest submission:\n{shown}"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "first question A");
+    app.key(key(KeyCode::Enter));
+    let id_a = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id_a, "cmd-a");
+    typed(&mut app, "second question B");
+    app.key(key(KeyCode::Enter));
+    let _ = app.take_bound_requests();
+    app.event(&serde_json::json!({
+        "seq": 1,
+        "kind": "input.accepted",
+        "payload": {"command_id": "cmd-a", "input_id": "in-a"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 2,
+        "kind": "input.rejected",
+        "payload": {"input_id": "in-a", "reason": "stale"}
+    }));
+    for seq in 3..=40 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(shown.contains("你：second"), "{shown}");
+    assert!(
+        !shown.contains("输入未应用"),
+        "the first rejection landed on the second submission:\n{shown}"
+    );
+}
+
+/// M4A-250. The acceptance receipt of a plain submission stays on that exchange after an
+/// event flood. It is not a loose notice.
+#[test]
+fn test_m4a_250_accepted_receipt_stays_on_the_exchange() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "adopt plan A");
+    app.key(key(KeyCode::Enter));
+    let id = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id, "cmd-1");
+    app.event(&serde_json::json!({
+        "seq": 1,
+        "kind": "input.accepted",
+        "payload": {"command_id": "cmd-1", "input_id": "cmd-1/input", "question_id": "Q-1"}
+    }));
+    for seq in 2..=30 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("已答复 Q-1") && shown.contains("你：adopt plan A"),
+        "{shown}"
+    );
+}
+
+/// A receipt that arrives after its submission has settled stays on that exchange.
+/// Writing it back quotes the user text, so the head of a wrapped message sits beside
+/// the next command's error (the follow view of test_010_02).
+#[test]
+fn test_m4a_250_settled_receipt_does_not_restate_the_submission() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, &format!("OLD_HEAD{}", "x".repeat(3000)));
+    app.key(key(KeyCode::Enter));
+    let id = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id, "cmd-long");
+    typed(&mut app, "/nope");
+    app.key(key(KeyCode::Enter));
+    let _ = app.take_requests();
+    app.event(&serde_json::json!({
+        "seq": 1,
+        "kind": "input.accepted",
+        "payload": {"command_id": "cmd-long", "input_id": "cmd-long/input"}
+    }));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(shown.contains("未知命令"), "{shown}");
+    assert!(
+        !shown.contains("已排队") && !shown.contains("答复「"),
+        "the settled receipt was written back onto the follow view:\n{shown}"
+    );
+}
+
+/// M4A-251. A host intake rejection names only `child_id(command_id, "input")`, not the command.
+/// The refusal stays on the submission, and that command is no longer awaiting.
+#[test]
+fn test_m4a_251_intake_rejection_binds_by_input_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "hello there");
+    app.key(key(KeyCode::Enter));
+    let id = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id, "cmd-hello");
+    let input_id = hoh_core::ids::child_id("cmd-hello", "input");
+    app.event(&serde_json::json!({
+        "seq": 1,
+        "kind": "input.rejected",
+        "payload": {"input_id": input_id, "reason": "illegal_transition"}
+    }));
+    for seq in 2..=30 {
+        app.event(&progress(seq));
+    }
+    app.event(&serde_json::json!({
+        "seq": 31,
+        "kind": "input.accepted",
+        "payload": {"command_id": "cmd-hello"}
+    }));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("输入未应用") && shown.contains("你：hello there"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("已排队"),
+        "the rejected command was still awaiting:\n{shown}"
+    );
+}
+
+/// M4A-252. With no editor row (1×1, or a compact frame shorter than three rows) "/" must not
+/// open a menu that drops the rest of the draft and submits item 0.
+#[test]
+fn test_m4a_252_slash_without_editor_submits_what_was_typed() {
+    for (width, height, label) in [(1u16, 1u16, "1x1"), (40, 2, "40x2")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = role_app(dir.path(), serde_json::json!([]));
+        let _ = screen(&app, width, height);
+        typed(&mut app, "/build");
+        let draft = app.editor_text().to_owned();
+        app.key(key(KeyCode::Enter));
+        let requests = app.take_requests();
+        let draft_ok = draft == "/build";
+        let request_ok = matches!(requests.as_slice(), [Request::SetMode(mode)] if mode == "BUILD");
+        assert!(
+            draft_ok && request_ok,
+            "{label} draft={draft:?} requests={requests:?}"
+        );
+    }
+}
+
+/// M4A-253. A result that arrives after its exchange has settled names that submission.
+/// B is answered first; A's later answer is not a bare line above B.
+#[test]
+fn test_m4a_253_late_answer_names_its_submission() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "question A");
+    app.key(key(KeyCode::Enter));
+    let id_a = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id_a, "cmd-a");
+    typed(&mut app, "question B");
+    app.key(key(KeyCode::Enter));
+    let id_b = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id_b, "cmd-b");
+    app.event(&serde_json::json!({
+        "seq": 1,
+        "kind": "input.accepted",
+        "payload": {"command_id": "cmd-a", "input_id": "in-a"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 2,
+        "kind": "input.accepted",
+        "payload": {"command_id": "cmd-b", "input_id": "in-b"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 3,
+        "kind": "input.applied",
+        "payload": {"input_id": "in-b", "answer": "YES"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 4,
+        "kind": "input.applied",
+        "payload": {"input_id": "in-a", "answer": "NO"}
+    }));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("答复「question A」：Commander：NO"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("你：question B") && shown.contains("YES"),
+        "{shown}"
+    );
+    for seq in 5..=30 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("你：question B") && shown.contains("YES"),
+        "{shown}"
+    );
+}
+
+/// A late answer names its submission with a short quote. The whole user text of a
+/// wrapped message is not copied back into the follow view.
+#[test]
+fn test_m4a_253_late_answer_quotes_a_short_summary() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, &format!("OLD_HEAD{}", "x".repeat(3000)));
+    app.key(key(KeyCode::Enter));
+    let id_a = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id_a, "cmd-a");
+    typed(&mut app, "question B");
+    app.key(key(KeyCode::Enter));
+    let _ = app.take_bound_requests();
+    let input_id = hoh_core::ids::child_id("cmd-a", "input");
+    app.event(&serde_json::json!({
+        "seq": 1,
+        "kind": "input.applied",
+        "payload": {"input_id": input_id, "answer": "NO"}
+    }));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("答复「") && shown.contains("…」：Commander：NO"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains(&format!("OLD_HEAD{}", "x".repeat(40))),
+        "the late answer restated the submission:\n{shown}"
+    );
+}
+
+/// M4A-254. Pause/Cancel from the Ctrl+C menu is a submission. The loop must not `say` the
+/// host line, and `control` records it with `outcome`.
+#[test]
+fn test_m4a_254_control_is_not_a_plain_notice() {
+    let tui_src = include_str!("../tui.rs");
+    let fns = extract_functions(tui_src).expect("parse tui.rs");
+    let event_loop = fn_named(&fns, "event_loop").expect("event_loop");
+    assert!(
+        !event_loop.interior.contains(".say("),
+        "Pause/Cancel is recorded with say"
+    );
+    let control = fn_named(&fns, "control").expect("control");
+    assert!(
+        control.interior.contains(".outcome(") && control.interior.contains("open_control("),
+        "control does not record an outcome"
+    );
+    assert!(
+        !control.interior.contains(".say(") && !control.interior.contains("messages.push"),
+        "control bypasses outcome"
+    );
+}
+
+/// M4A-254. A refused Pause stays on its own exchange after later events. The earlier submission
+/// does not keep the reserved rows.
+#[test]
+fn test_m4a_254_pause_refusal_stays_on_its_exchange() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "keep going");
+    app.key(key(KeyCode::Enter));
+    let _ = app.take_bound_requests();
+    let id = app.open_control("暂停");
+    app.outcome(
+        &id,
+        Outcome::error(
+            "PauseRun 未受理",
+            "PauseRun 未受理：ILLEGAL_TRANSITION：busy",
+        ),
+    );
+    for seq in 1..=24 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(shown.contains("你：暂停"), "{shown}");
+    assert!(shown.contains("未受理"), "{shown}");
+}
+
+/// DC-M4T02d. Submission, response and control paths call `outcome`. They do not call `say`
+/// or push onto `messages`. A notice that answers no submission uses `note`.
+#[test]
+fn test_dc_m4t02d_source_pin_say_not_in_submission_paths() {
+    let app_src = include_str!("app.rs");
+    let tui_src = include_str!("../tui.rs");
+    let app_fns = extract_functions(app_src).expect("parse app.rs");
+    let tui_fns = extract_functions(tui_src).expect("parse tui.rs");
+    let mut failures = Vec::new();
+    for name in ["submit", "target", "information", "event", "send_to"] {
+        match fn_named(&app_fns, name) {
+            Some(item) => {
+                if item.interior.contains(".say(") {
+                    failures.push(format!("fn {name} calls say"));
+                }
+                if item.interior.contains("messages.push") {
+                    failures.push(format!("fn {name} pushes messages"));
+                }
+            }
+            None => failures.push(format!("fn {name} is missing")),
+        }
+    }
+    for name in ["target", "information", "send_to"] {
+        if let Some(item) = fn_named(&app_fns, name)
+            && item.interior.contains("note(")
+        {
+            failures.push(format!("fn {name} records a notice"));
+        }
+    }
+    for name in ["submit", "target", "information", "event", "send_to"] {
+        match fn_named(&app_fns, name) {
+            Some(item) if !item.interior.contains(".outcome(") => {
+                failures.push(format!("fn {name} does not call outcome"));
+            }
+            Some(_) => {}
+            None => {}
+        }
+    }
+    for name in ["perform", "set_mode", "deliver_input", "control"] {
+        match fn_named(&tui_fns, name) {
+            Some(item) => {
+                if item.interior.contains(".say(") {
+                    failures.push(format!("fn {name} calls say"));
+                }
+                if item.interior.contains("messages.push") {
+                    failures.push(format!("fn {name} pushes messages"));
+                }
+                if item.interior.contains("note(") {
+                    failures.push(format!("fn {name} records a notice"));
+                }
+                if !item.interior.contains(".outcome(") {
+                    failures.push(format!("fn {name} does not call outcome"));
+                }
+            }
+            None => failures.push(format!("fn {name} is missing")),
+        }
+    }
+    match fn_named(&tui_fns, "event_loop") {
+        Some(item) if item.interior.contains(".say(") => {
+            failures.push("fn event_loop calls say".to_owned());
+        }
+        Some(_) => {}
+        None => failures.push("fn event_loop is missing".to_owned()),
+    }
+    if app_src.contains("user_at") || app_src.contains("outcome_at") {
+        failures.push("app.rs still indexes an exchange into the message list".to_owned());
+    }
+    assert!(
+        failures.is_empty(),
+        "submission paths:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// DC-M4T02b (M4A-100..103) and DC-M4T02c (M4A-150..152). Every size class and every body prefix
+/// goes through one layout, and every key or paste is owned by the top of the same stack. The
+/// latest exchange stays on screen when the body has a row, including after an event flood, and
+/// the search layer draws in the compact size class. Older runs stay reachable by scrolling.
+#[test]
+fn test_dc_m4t02b_body_and_stack_hold_for_every_branch() {
+    const SIZES: [(u16, u16); 4] = [(1, 1), (40, 8), (80, 12), (120, 24)];
+    let mut failures = Vec::new();
+
+    for mix in [Mix::Runs, Mix::Inputs, Mix::Wrapped, Mix::InputsWrapped] {
+        for &(width, height) in &SIZES {
+            for overlay in [Overlay::None, Overlay::Search] {
+                let (_keep, mut app) = prepare(mix);
+                if overlay == Overlay::Search {
+                    let _ = screen(&app, 120, 24);
+                    app.key(ctrl('r'));
+                }
+                let shown = screen(&app, width, height).join("\n");
+                let rows = body_rows(width, height);
+                let name = format!("{mix:?}/{overlay:?}/{width}x{height}");
+                if rows > 0 {
+                    if !shown.contains("你：/qq") || !shown.contains("未知命令") {
+                        failures.push(format!("{name}: newest dialogue is not on screen\n{shown}"));
+                    }
+                    if overlay == Overlay::Search && !shown.contains("反向搜索") {
+                        failures.push(format!(
+                            "{name}: the search layer draws nothing at this size\n{shown}"
+                        ));
+                    }
+                    if matches!(mix, Mix::Wrapped | Mix::InputsWrapped)
+                        && shown.contains("OLD_HEAD")
+                    {
+                        failures.push(format!(
+                            "{name}: the older wrapped message is still in the follow view\n{shown}"
+                        ));
+                    }
+                    if matches!(mix, Mix::Runs | Mix::Wrapped) {
+                        let ids = run_numbers(&shown);
+                        let decreasing = ids.windows(2).all(|pair| pair[0] > pair[1]);
+                        if ids.is_empty() || !decreasing || !ids.contains(&0) || ids.contains(&24) {
+                            failures.push(format!(
+                                "{name}: run list is not the capped tail in order {ids:?}\n{shown}"
+                            ));
+                        }
+                    }
+                } else if !shown.starts_with('!') {
+                    failures.push(format!("{name}: a 1×1 frame is not '!'\n{shown}"));
+                }
+                if is_compact(width, height)
+                    && (!shown.contains("窗口过小")
+                        || !shown.contains("输入 / Ctrl+C退出")
+                        || shown.contains("host 已连接"))
+                {
+                    failures.push(format!("{name}: compact chrome is wrong\n{shown}"));
+                }
+                if rows > 0
+                    && overlay == Overlay::None
+                    && matches!(mix, Mix::Wrapped | Mix::InputsWrapped)
+                {
+                    let need_run = mix == Mix::Wrapped;
+                    let mut saw_old = false;
+                    let mut saw_run = !need_run;
+                    for _ in 0..80 {
+                        let page = screen(&app, width, height).join("\n");
+                        saw_old |= page.contains("OLD_HEAD");
+                        saw_run |= page.contains("run-24");
+                        if saw_old && saw_run {
+                            break;
+                        }
+                        app.key(key(KeyCode::PageUp));
+                    }
+                    if !saw_old || !saw_run {
+                        failures.push(format!(
+                            "{name}: PageUp did not reach the older rows (old={saw_old}, run={saw_run})"
+                        ));
+                    }
+                    let mut back = false;
+                    for _ in 0..80 {
+                        app.key(key(KeyCode::PageDown));
+                        let page = screen(&app, width, height).join("\n");
+                        if page.contains("未知命令") && !page.contains("OLD_HEAD") {
+                            back = true;
+                            break;
+                        }
+                    }
+                    if !back {
+                        failures.push(format!(
+                            "{name}: PageDown did not return to the command error"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    for view in [StackView::Workspace, StackView::Team, StackView::Focus] {
+        for overlay in [
+            Overlay::None,
+            Overlay::Search,
+            Overlay::Slash,
+            Overlay::Palette,
+            Overlay::Status,
+            Overlay::Detach,
+            Overlay::RunPicker,
+        ] {
+            if view != StackView::Workspace && overlay == Overlay::RunPicker {
+                continue;
+            }
+            if view == StackView::Workspace && overlay == Overlay::RunPicker {
+                // The picker is also opened from Team below.
+            }
+            for &(width, height) in &SIZES {
+                probe_stack(&mut failures, view, overlay, width, height);
+            }
+        }
+    }
+    for &(width, height) in &SIZES {
+        probe_stack(
+            &mut failures,
+            StackView::Team,
+            Overlay::RunPicker,
+            width,
+            height,
+        );
+        probe_target(&mut failures, width, height);
+        probe_settings(&mut failures, width, height);
+        probe_diagnosis(&mut failures, width, height);
+    }
+    probe_team_does_not_lose_ctrl_p_to_diagnosis(&mut failures);
+    for &(width, height) in &SIZES {
+        if body_rows(width, height) == 0 {
+            continue;
+        }
+        probe_host_refusal(&mut failures, width, height);
+        probe_unknown_target(&mut failures, width, height);
+        probe_out_of_order_answers(&mut failures, width, height);
+        probe_acceptance_receipt(&mut failures, width, height);
+        probe_intake_rejection(&mut failures, width, height);
+        probe_control_refusal(&mut failures, width, height);
+        probe_attach_keeps_exchange(&mut failures, width, height);
+        probe_exact_fit(&mut failures, width, height);
+    }
+
+    let names: Vec<String> = failures
+        .iter()
+        .map(|item| item.lines().next().unwrap_or(item).to_owned())
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} DC-M4T02b failures (showing 40):\n{}\nNAMES:\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .take(40)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n---\n"),
+        names.join("\n")
+    );
+}
+
+/// DC-M4T02b point 3. Render helpers are only reached from the layout, and input handlers are
+/// only reached from the stack dispatch. This reads the source; it does not draw.
+#[test]
+fn test_dc_m4t02b_source_pin_layout_and_stack() {
+    let app_src = include_str!("app.rs");
+    let tui_src = include_str!("../tui.rs");
+    let mut failures = Vec::new();
+    let app_fns = match extract_functions(app_src) {
+        Ok(fns) => fns,
+        Err(error) => {
+            panic!("source pin could not parse app.rs: {error}");
+        }
+    };
+    let tui_fns = match extract_functions(tui_src) {
+        Ok(fns) => fns,
+        Err(error) => {
+            panic!("source pin could not parse tui.rs: {error}");
+        }
+    };
+    for required in ["draw", "key", "paste", "layout_body", "dispatch_top"] {
+        if !app_fns.iter().any(|item| item.name == required) {
+            failures.push(format!("extractor missed fn {required} in app.rs"));
+        }
+    }
+    if !tui_fns.iter().any(|item| item.name == "handle") {
+        failures.push("extractor missed fn handle in tui.rs".to_owned());
+    }
+
+    if let Some(draw) = fn_named(&app_fns, "draw") {
+        let code = strip_code(&draw.interior);
+        if code != "self.layout(frame);" && code != "self.layout(frame)" {
+            failures.push(format!("fn draw is not only the layout call: {code}"));
+        }
+        for banned in [
+            "draw_tiny",
+            "draw_compact",
+            "draw_columns",
+            "pane_lines",
+            "layout_body",
+            "render_widget",
+            "return",
+        ] {
+            if draw.interior.contains(banned) {
+                failures.push(format!("fn draw contains {banned}"));
+            }
+        }
+    }
+    for paint in ["paint_tiny", "paint_compact", "paint_standard"] {
+        match callers(&app_fns, paint) {
+            None => failures.push(format!("fn {paint} is missing")),
+            Some(found) if found.as_slice() == ["layout"] => {}
+            Some(found) => {
+                failures.push(format!("fn {paint} callers are {found:?}, not only layout"))
+            }
+        }
+    }
+    // DC-M4T02c. One layout result per frame. Painting and paging do not compute widths or
+    // line counts, and the layout input is typed blocks.
+    for banned_fn in [
+        "protected_rows",
+        "wrapped_rows",
+        "main_pane_width",
+        "body_scroll_max",
+        "body_page",
+    ] {
+        if app_fns.iter().any(|item| item.name == banned_fn) {
+            failures.push(format!(
+                "fn {banned_fn} recomputes width or line counts outside the layout"
+            ));
+        }
+    }
+    match fn_named(&app_fns, "scroll_body") {
+        Some(item)
+            if item.interior.contains("scroll_max")
+                && !code_calls(&item.interior, "body_scroll_max")
+                && !code_calls(&item.interior, "wrap_text")
+                && !code_calls(&item.interior, "main_pane_width") => {}
+        Some(_) => failures.push("fn scroll_body does not page from the stored layout".to_owned()),
+        None => failures.push("fn scroll_body is missing".to_owned()),
+    }
+    match callers(&app_fns, "plan_frame") {
+        Some(found) if found.as_slice() == ["layout"] => {}
+        Some(found) => failures.push(format!("plan_frame callers are {found:?}")),
+        None => failures.push("fn plan_frame is missing".to_owned()),
+    }
+    match callers(&app_fns, "pane_lines") {
+        Some(found) if found.as_slice() == ["plan_frame"] => {}
+        Some(found) => failures.push(format!(
+            "pane_lines callers are {found:?}, not only plan_frame"
+        )),
+        None => failures.push("fn pane_lines is missing".to_owned()),
+    }
+    match callers(&app_fns, "layout_body") {
+        Some(found)
+            if found
+                .iter()
+                .all(|name| matches!(name.as_str(), "pane_lines" | "plan_frame"))
+                && found.iter().any(|name| name == "pane_lines") => {}
+        Some(found) => failures.push(format!("layout_body callers are {found:?}")),
+        None => failures.push("fn layout_body is missing".to_owned()),
+    }
+    if let Some(item) = fn_named(&app_fns, "layout_body") {
+        for word in ["Prefix", "Input", "Notice", "Exchange"] {
+            if !item.full.contains(word) {
+                failures.push(format!("layout_body does not mention {word}"));
+            }
+        }
+    }
+    match callers(&app_fns, "wrap_text") {
+        Some(found)
+            if found.iter().all(|name| {
+                matches!(
+                    name.as_str(),
+                    "wrap_blocks" | "protected_tail_rows" | "layout_body"
+                )
+            }) => {}
+        Some(found) => failures.push(format!("wrap_text callers are {found:?}")),
+        None => failures.push("fn wrap_text is missing".to_owned()),
+    }
+    match callers(&app_fns, "cut") {
+        Some(found)
+            if found.iter().all(|name| {
+                matches!(name.as_str(), "layout_body" | "line" | "exchange_summary")
+            }) => {}
+        Some(found) => failures.push(format!("cut callers are {found:?}")),
+        None => failures.push("fn cut is missing".to_owned()),
+    }
+    match callers(&app_fns, "cells") {
+        Some(found)
+            if found.iter().all(|name| {
+                matches!(
+                    name.as_str(),
+                    "place_space" | "place_word" | "cut" | "text_width"
+                )
+            }) => {}
+        Some(found) => failures.push(format!("cells callers are {found:?}")),
+        None => failures.push("cells( is missing from app.rs".to_owned()),
+    }
+    for paint in [
+        "paint_tiny",
+        "paint_compact",
+        "paint_standard",
+        "draw_columns",
+        "cover",
+    ] {
+        if let Some(item) = fn_named(&app_fns, paint) {
+            for banned in [
+                "pane_lines",
+                "layout_body",
+                "wrap_text",
+                "wrapped_rows",
+                "main_pane_width",
+                "protected_rows",
+            ] {
+                if code_calls(&item.interior, banned) {
+                    failures.push(format!("fn {paint} calls {banned}"));
+                }
+            }
+        }
+    }
+    match fn_named(&app_fns, "draw_search") {
+        Some(item) if item.interior.contains("反向搜索") => {}
+        Some(_) => failures.push("fn draw_search does not draw the query".to_owned()),
+        None => failures.push("fn draw_search is missing".to_owned()),
+    }
+    match callers(&app_fns, "draw_search") {
+        Some(found) if found.as_slice() == ["cover"] => {}
+        Some(found) => failures.push(format!("draw_search callers are {found:?}")),
+        None => {}
+    }
+    for banned in ["draw_tiny", "draw_compact"] {
+        if app_fns.iter().any(|item| item.name == banned) {
+            failures.push(format!("fn {banned} still exists"));
+        }
+    }
+    if app_src.contains("diag_open") {
+        failures.push("app.rs still has diag_open".to_owned());
+    }
+    for name in ["key", "paste", "mouse"] {
+        match fn_named(&app_fns, name) {
+            None => failures.push(format!("fn {name} is missing")),
+            Some(item) => {
+                if !item.interior.contains("self.dispatch(") {
+                    failures.push(format!("fn {name} does not call self.dispatch"));
+                }
+                for banned in [
+                    "diag_open",
+                    "self.menu",
+                    "editor.insert",
+                    "dispatch_top",
+                    "editor_key",
+                    "menu_key",
+                    "drawn",
+                ] {
+                    if item.interior.contains(banned) {
+                        failures.push(format!("fn {name} contains {banned}"));
+                    }
+                }
+            }
+        }
+    }
+    match fn_named(&app_fns, "dispatch") {
+        None => failures.push("fn dispatch is missing".to_owned()),
+        Some(item) => {
+            for needle in ["dispatch_top", "paste_top", "mouse_top"] {
+                if !item.interior.contains(needle) {
+                    failures.push(format!("fn dispatch does not call {needle}"));
+                }
+            }
+        }
+    }
+    match callers(&app_fns, "dispatch") {
+        Some(found)
+            if found
+                .iter()
+                .all(|name| matches!(name.as_str(), "key" | "paste" | "mouse")) => {}
+        Some(found) => failures.push(format!("dispatch callers are {found:?}")),
+        None => {}
+    }
+    const HANDLERS: &[&str] = &[
+        "menu_key",
+        "settings_key",
+        "slash_dispatch",
+        "focus_dispatch",
+        "search_dispatch",
+        "editor_key",
+        "picker_key",
+        "palette_key",
+        "status_key",
+        "target_key",
+        "team_key",
+        "focus_key",
+        "diagnosis_key",
+    ];
+    for handler in HANDLERS {
+        if let Some(found) = callers(&app_fns, handler) {
+            let allowed = |name: &str| name == "dispatch_top" || HANDLERS.contains(&name);
+            if found.iter().any(|name| !allowed(name)) {
+                failures.push(format!("fn {handler} callers are {found:?}"));
+            }
+        } else {
+            failures.push(format!("fn {handler} is missing"));
+        }
+    }
+    match callers(&app_fns, "dispatch_top") {
+        Some(found)
+            if found.iter().all(|name| {
+                matches!(
+                    name.as_str(),
+                    "dispatch"
+                        | "forward_under"
+                        | "menu_key"
+                        | "slash_dispatch"
+                        | "search_dispatch"
+                )
+            }) => {}
+        Some(found) => failures.push(format!("dispatch_top callers are {found:?}")),
+        None => failures.push("fn dispatch_top is missing".to_owned()),
+    }
+    match callers(&app_fns, "editor_key") {
+        Some(found)
+            if found.iter().all(|name| {
+                matches!(
+                    name.as_str(),
+                    "dispatch_top" | "slash_dispatch" | "focus_dispatch"
+                )
+            }) => {}
+        Some(found) => failures.push(format!("editor_key callers are {found:?}")),
+        None => {}
+    }
+    if let Some(handle) = fn_named(&tui_fns, "handle")
+        && (!handle.interior.contains("Event::Mouse") || !handle.interior.contains("app.mouse("))
+    {
+        failures.push("fn handle does not route Event::Mouse through app.mouse".to_owned());
+    }
+
+    assert!(
+        failures.is_empty(),
+        "{} source-pin failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mix {
+    Runs,
+    Inputs,
+    Wrapped,
+    InputsWrapped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Overlay {
+    None,
+    Search,
+    Slash,
+    Palette,
+    Status,
+    Detach,
+    RunPicker,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StackView {
+    Workspace,
+    Team,
+    Focus,
+}
+
+fn body_rows(width: u16, height: u16) -> usize {
+    if width < 2 || height < 2 {
+        0
+    } else {
+        usize::from(height.saturating_sub(3))
+    }
+}
+
+fn is_compact(width: u16, height: u16) -> bool {
+    body_rows(width, height) > 0 && (width < 80 || height < 12)
+}
+
+fn run_numbers(shown: &str) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for line in shown.lines() {
+        let Some(at) = line.find("run-") else {
+            continue;
+        };
+        let digits: String = line[at + 4..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.len() == 2
+            && let Ok(id) = digits.parse()
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn prepare(mix: Mix) -> (tempfile::TempDir, App) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let attached = matches!(mix, Mix::Inputs | Mix::InputsWrapped);
+    let mut app = if attached {
+        role_app(dir.path(), serde_json::json!([]))
+    } else {
+        app_in(dir.path())
+    };
+    if !attached {
+        let runs: Vec<serde_json::Value> = (0..25)
+            .map(|i| {
+                listed(
+                    &format!("run-{i:02}"),
+                    "PAUSED",
+                    &format!("2026-11-01T00:{i:02}:00Z"),
+                )
+            })
+            .collect();
+        app.list(&runs);
+    } else {
+        for seq in 1..=40 {
+            app.event(&serde_json::json!({
+                "seq": seq,
+                "kind": "input.queued",
+                "payload": {
+                    "input_id": format!("input-{seq:02}"),
+                    "to": "QUEUED",
+                    "target_role": "commander",
+                    "role_epoch": 1
+                }
+            }));
+        }
+    }
+    if matches!(mix, Mix::Wrapped | Mix::InputsWrapped) {
+        app.say(format!("OLD_HEAD{}", "w".repeat(1800)));
+    }
+    typed(&mut app, "/qq");
+    app.key(key(KeyCode::Enter));
+    // DC-M4T02c. Items that arrive after the exchange must not take its rows.
+    for n in 1..=24 {
+        app.say(format!("FLOOD-{n:02}"));
+        if attached {
+            app.event(&serde_json::json!({
+                "seq": 1000 + n,
+                "kind": "input.queued",
+                "payload": {
+                    "input_id": format!("flood-{n:02}"),
+                    "to": "QUEUED",
+                    "target_role": "commander",
+                    "role_epoch": 1
+                }
+            }));
+        }
+    }
+    (dir, app)
+}
+
+fn open_view(app: &mut App, view: StackView) {
+    let _ = screen(app, 120, 24);
+    if view == StackView::Workspace {
+        return;
+    }
+    app.key(ctrl('p'));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    if view == StackView::Focus {
+        app.key(key(KeyCode::Enter));
+    }
+}
+
+fn open_overlay(app: &mut App, overlay: Overlay) {
+    let _ = screen(app, 120, 24);
+    match overlay {
+        Overlay::None => {}
+        Overlay::Search => {
+            app.key(ctrl('r'));
+        }
+        Overlay::Slash => typed(app, "/"),
+        Overlay::Palette => {
+            app.key(ctrl('p'));
+        }
+        Overlay::Status => {
+            app.key(ctrl('p'));
+            for _ in 0..4 {
+                app.key(key(KeyCode::Down));
+            }
+            app.key(key(KeyCode::Enter));
+        }
+        Overlay::Detach => {
+            app.key(ctrl('c'));
+        }
+        Overlay::RunPicker => {
+            app.list(&[
+                listed("bbbbbbbb-2", "PAUSED", "2026-11-02T00:00:00Z"),
+                listed("aaaaaaaa-1", "RUNNING", "2026-11-01T00:00:00Z"),
+            ]);
+            typed(app, "/resume");
+            app.key(key(KeyCode::Enter));
+        }
+    }
+}
+
+fn probe_stack(
+    failures: &mut Vec<String>,
+    view: StackView,
+    overlay: Overlay,
+    width: u16,
+    height: u16,
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    open_view(&mut app, view);
+    open_overlay(&mut app, overlay);
+    let tiny = width < 2 || height < 2;
+    let before = screen(&app, width, height).join("\n");
+    let name = format!("stack {view:?}/{overlay:?}/{width}x{height}");
+    match overlay {
+        Overlay::None if view == StackView::Workspace => {
+            app.key(key(KeyCode::Char('q')));
+            app.paste("ZEDPASTE");
+            let shown = screen(&app, width, height).join("\n");
+            // A 1×1 cell stays `!`. The draft is the editor itself, so the key and the paste
+            // stay in it and show up once the frame is tall enough (test_011_04).
+            if tiny {
+                if shown != "!" || app.editor_text() != "qZEDPASTE" {
+                    failures.push(format!(
+                        "{name}: a 1×1 workspace keeps the draft and shows only ! ({})\n{shown}",
+                        app.editor_text()
+                    ));
+                }
+            } else if app.editor_text() != "qZEDPASTE" || !shown.contains("ZEDPASTE") {
+                failures.push(format!(
+                    "{name}: the editor did not take the key and the paste ({})\n{shown}",
+                    app.editor_text()
+                ));
+            }
+        }
+        Overlay::None => {
+            app.key(key(KeyCode::Down));
+            app.paste("ZEDPASTE");
+            let shown = screen(&app, width, height).join("\n");
+            if tiny {
+                if app.editor_text().contains("ZEDPASTE") || shown != "!" {
+                    failures.push(format!(
+                        "{name}: the hidden editor took the paste ({})\n{shown}",
+                        app.editor_text()
+                    ));
+                }
+            } else if !shown.contains("> developer") || !shown.contains("ZEDPASTE") {
+                failures.push(format!(
+                    "{name}: {view:?} did not show the selection and the paste\n{shown}"
+                ));
+            }
+        }
+        Overlay::Search => {
+            app.key(key(KeyCode::Char('q')));
+            app.paste("ZEDPASTE");
+            let shown = screen(&app, width, height).join("\n");
+            if tiny {
+                if shown != "!" {
+                    failures.push(format!("{name}: a 1×1 search frame is not '!'\n{shown}"));
+                }
+            } else if !shown.contains("反向搜索：qZEDPASTE") {
+                failures.push(format!("{name}: search did not keep the paste\n{shown}"));
+            }
+        }
+        Overlay::Slash => {
+            app.paste("build");
+            let shown = screen(&app, width, height).join("\n");
+            if tiny {
+                if app.editor_text().contains("build") || shown != "!" {
+                    failures.push(format!(
+                        "{name}: the hidden editor took the paste ({})\n{shown}",
+                        app.editor_text()
+                    ));
+                }
+            } else if app.editor_text() != "/build" || !shown.contains("/build") {
+                failures.push(format!(
+                    "{name}: slash did not take the paste ({})\n{shown}",
+                    app.editor_text()
+                ));
+            }
+        }
+        Overlay::Palette => {
+            app.key(key(KeyCode::Down));
+            app.paste("ZEDPASTE");
+            let shown = screen(&app, width, height).join("\n");
+            if tiny {
+                if app.editor_text().contains("ZEDPASTE") || shown != "!" {
+                    failures.push(format!("{name}: the hidden editor took the paste\n{shown}"));
+                }
+            } else if app.editor_text().contains("ZEDPASTE")
+                || !shown.contains("命令面板")
+                || !shown.contains("> 团队")
+            {
+                failures.push(format!(
+                    "{name}: palette does not own the key and the paste\n{shown}"
+                ));
+            }
+        }
+        Overlay::Status => {
+            app.key(key(KeyCode::Down));
+            app.paste("ZEDPASTE");
+            let shown = screen(&app, width, height).join("\n");
+            if tiny {
+                if app.editor_text().contains("ZEDPASTE") || shown != "!" {
+                    failures.push(format!("{name}: the hidden editor took the paste\n{shown}"));
+                }
+            } else if app.editor_text().contains("ZEDPASTE")
+                || !shown.contains("requirements unknown")
+                || shown == before
+            {
+                failures.push(format!(
+                    "{name}: status does not own the key and the paste\n{shown}"
+                ));
+            }
+        }
+        Overlay::Detach => {
+            app.key(key(KeyCode::Down));
+            app.paste("ZEDPASTE");
+            let shown = screen(&app, width, height).join("\n");
+            if tiny {
+                if app.editor_text().contains("ZEDPASTE") || shown != "!" {
+                    failures.push(format!("{name}: the hidden editor took the paste\n{shown}"));
+                }
+            } else if app.editor_text().contains("ZEDPASTE") || !shown.contains("> 暂停") {
+                failures.push(format!(
+                    "{name}: detach does not own the key and the paste\n{shown}"
+                ));
+            }
+        }
+        Overlay::RunPicker => {
+            app.key(key(KeyCode::Down));
+            app.paste("ZEDPASTE");
+            let shown = screen(&app, width, height).join("\n");
+            if tiny {
+                if app.editor_text().contains("ZEDPASTE") || shown != "!" {
+                    failures.push(format!("{name}: the hidden editor took the paste\n{shown}"));
+                }
+            } else if app.editor_text().contains("ZEDPASTE") || !shown.contains("> aaaaaaaa") {
+                failures.push(format!(
+                    "{name}: the run picker does not own the key and the paste\n{shown}"
+                ));
+            }
+        }
+    }
+}
+
+fn probe_target(failures: &mut Vec<String>, width: u16, height: u16) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!(["cto", "developer"]));
+    let _ = screen(&app, 120, 24);
+    typed(&mut app, "@claude 先写测试");
+    app.key(key(KeyCode::Enter));
+    assert!(
+        resolve_targets(&mut app).is_empty(),
+        "ambiguous input was submitted"
+    );
+    let tiny = width < 2 || height < 2;
+    let _ = screen(&app, width, height);
+    app.key(key(KeyCode::Down));
+    app.paste("ZEDPASTE");
+    let shown = screen(&app, width, height).join("\n");
+    if tiny {
+        if app.editor_text().contains("ZEDPASTE") || shown != "!" {
+            failures.push(format!(
+                "target/{width}x{height}: the hidden editor took the paste\n{shown}"
+            ));
+        }
+    } else if app.editor_text().contains("ZEDPASTE") || !shown.contains("> developer") {
+        failures.push(format!(
+            "target/{width}x{height}: the target picker does not own the key and the paste\n{shown}"
+        ));
+    }
+}
+
+fn probe_settings(failures: &mut Vec<String>, width: u16, height: u16) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = App::open(dir.path());
+    let _ = screen(&app, 120, 24);
+    typed(&mut app, "/settings developer");
+    app.key(key(KeyCode::Enter));
+    let tiny = width < 2 || height < 2;
+    let _ = screen(&app, width, height);
+    app.key(key(KeyCode::Char('q')));
+    app.paste("ZEDPASTE");
+    let shown = screen(&app, width, height).join("\n");
+    if tiny {
+        if app.editor_text().contains('q') || app.editor_text().contains("ZEDPASTE") || shown != "!"
+        {
+            failures.push(format!(
+                "settings/{width}x{height}: the hidden editor took input ({})\n{shown}",
+                app.editor_text()
+            ));
+        }
+    } else if app.editor_text().contains('q')
+        || app.editor_text().contains("ZEDPASTE")
+        || !shown.contains("设置：")
+    {
+        failures.push(format!(
+            "settings/{width}x{height}: settings does not own the key and the paste ({})\n{shown}",
+            app.editor_text()
+        ));
+    }
+}
+
+fn probe_host_refusal(failures: &mut Vec<String>, width: u16, height: u16) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "/plan");
+    app.key(key(KeyCode::Enter));
+    let Some((id, _)) = app.take_bound_requests().into_iter().next() else {
+        failures.push(format!("refusal/{width}x{height}: /plan queued nothing"));
+        return;
+    };
+    app.outcome(
+        &id,
+        Outcome::error(
+            "模式未切换",
+            "模式未切换：STALE_REVISION：revision 7 is stale",
+        ),
+    );
+    for seq in 1..=24 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, width, height).join("\n");
+    if !shown.contains("模式未切换") || !shown.contains("你：") {
+        failures.push(format!(
+            "refusal/{width}x{height}: the host refusal left the exchange\n{shown}"
+        ));
+    }
+}
+
+fn probe_unknown_target(failures: &mut Vec<String>, width: u16, height: u16) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "@nobody hi");
+    app.key(key(KeyCode::Enter));
+    let _ = resolve_targets(&mut app);
+    for seq in 1..=24 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, width, height).join("\n");
+    if !shown.contains("未知目标") || !shown.contains("你：") {
+        failures.push(format!(
+            "target-miss/{width}x{height}: the unknown target left the exchange\n{shown}"
+        ));
+    }
+}
+
+fn probe_out_of_order_answers(failures: &mut Vec<String>, width: u16, height: u16) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "A");
+    app.key(key(KeyCode::Enter));
+    let id_a = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id_a, "cmd-a");
+    typed(&mut app, "B");
+    app.key(key(KeyCode::Enter));
+    let id_b = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id_b, "cmd-b");
+    app.event(&serde_json::json!({
+        "seq": 1, "kind": "input.accepted",
+        "payload": {"command_id": "cmd-a", "input_id": "in-a"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 2, "kind": "input.accepted",
+        "payload": {"command_id": "cmd-b", "input_id": "in-b"}
+    }));
+    // B is answered first. A's later answer must name A (M4A-253).
+    app.event(&serde_json::json!({
+        "seq": 3, "kind": "input.applied",
+        "payload": {"input_id": "in-b", "answer": "ANSWER-TO-B"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 4, "kind": "input.applied",
+        "payload": {"input_id": "in-a", "answer": "ANSWER-TO-A"}
+    }));
+    let shown = screen(&app, width, height).join("\n");
+    if !shown.contains("ANSWER-TO-B")
+        || !shown.contains("你：B")
+        || !shown.contains("答复「A」")
+        || !shown.contains("ANSWER-TO-A")
+    {
+        failures.push(format!(
+            "answers/{width}x{height}: a late answer is not attributed to its submission\n{shown}"
+        ));
+    }
+    for seq in 5..=48 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, width, height).join("\n");
+    if !shown.contains("ANSWER-TO-B") || !shown.contains("你：B") {
+        failures.push(format!(
+            "answers/{width}x{height}: the latest answer left after the flood\n{shown}"
+        ));
+    }
+    if shown.contains("ANSWER-TO-A") && !shown.contains("答复「A」") {
+        failures.push(format!(
+            "answers/{width}x{height}: the late answer is visible without its submission\n{shown}"
+        ));
+    }
+}
+
+fn probe_acceptance_receipt(failures: &mut Vec<String>, width: u16, height: u16) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "adopt plan A");
+    app.key(key(KeyCode::Enter));
+    let id = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id, "cmd-1");
+    app.event(&serde_json::json!({
+        "seq": 1,
+        "kind": "input.accepted",
+        "payload": {"command_id": "cmd-1", "input_id": "cmd-1/input", "question_id": "Q-1"}
+    }));
+    for seq in 2..=30 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, width, height).join("\n");
+    if !shown.contains("已答复 Q-1") || !shown.contains("你：") {
+        failures.push(format!(
+            "receipt/{width}x{height}: the acceptance left the exchange\n{shown}"
+        ));
+    }
+}
+
+fn probe_intake_rejection(failures: &mut Vec<String>, width: u16, height: u16) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "hello there");
+    app.key(key(KeyCode::Enter));
+    let id = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id, "cmd-hello");
+    let input_id = hoh_core::ids::child_id("cmd-hello", "input");
+    app.event(&serde_json::json!({
+        "seq": 1,
+        "kind": "input.rejected",
+        "payload": {"input_id": input_id, "reason": "illegal_transition"}
+    }));
+    for seq in 2..=30 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, width, height).join("\n");
+    if !shown.contains("输入未应用") || !shown.contains("你：") {
+        failures.push(format!(
+            "intake/{width}x{height}: the rejection left the exchange\n{shown}"
+        ));
+    }
+}
+
+fn probe_control_refusal(failures: &mut Vec<String>, width: u16, height: u16) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    typed(&mut app, "keep going");
+    app.key(key(KeyCode::Enter));
+    let _ = app.take_bound_requests();
+    let id = app.open_control("暂停");
+    app.outcome(
+        &id,
+        Outcome::error(
+            "PauseRun 未受理",
+            "PauseRun 未受理：ILLEGAL_TRANSITION：busy",
+        ),
+    );
+    for seq in 1..=24 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, width, height).join("\n");
+    if !shown.contains("你：暂停") || !shown.contains("未受理") {
+        failures.push(format!(
+            "control/{width}x{height}: the pause refusal left the exchange\n{shown}"
+        ));
+    }
+}
+
+fn probe_attach_keeps_exchange(failures: &mut Vec<String>, width: u16, height: u16) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.list(&[listed("aaaaaaaa-1", "RUNNING", "2026-11-01T00:00:00Z")]);
+    typed(&mut app, "/help");
+    app.key(key(KeyCode::Enter));
+    typed(&mut app, "/resume");
+    app.key(key(KeyCode::Enter));
+    app.key(key(KeyCode::Enter));
+    let Some((id, _)) = app
+        .take_bound_requests()
+        .into_iter()
+        .find(|(_, request)| matches!(request, Request::Attach(_)))
+    else {
+        failures.push(format!("attach/{width}x{height}: /resume queued no attach"));
+        return;
+    };
+    app.attach("aaaaaaaa-1", "RUNNING");
+    app.outcome(&id, Outcome::answer("已附着 Run aaaaaaaa-1"));
+    for seq in 1..=30 {
+        app.event(&serde_json::json!({
+            "seq": seq,
+            "kind": format!("task.k{seq}"),
+            "payload": {}
+        }));
+    }
+    let shown = screen(&app, width, height).join("\n");
+    if !shown.contains("已附着") || !shown.contains("你：/resume") {
+        failures.push(format!(
+            "attach/{width}x{height}: the exchange did not survive attach\n{shown}"
+        ));
+    }
+}
+
+fn probe_exact_fit(failures: &mut Vec<String>, width: u16, height: u16) {
+    let rows = body_rows(width, height);
+    if rows < 2 {
+        return;
+    }
+    let limit = usize::from(width)
+        .saturating_mul(rows)
+        .saturating_add(8)
+        .min(240);
+    for n in 0..=limit {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = app_in(dir.path());
+        app.attach("R", "RUNNING");
+        app.say("OLDER-MARK".to_owned());
+        app.paste(&format!("/{}", "q".repeat(n)));
+        app.key(key(KeyCode::Enter));
+        let shown = screen(&app, width, height).join("\n");
+        if shown.contains("未知命令") && !shown.contains("OLDER-MARK") && !shown.contains(" · ")
+        {
+            failures.push(format!(
+                "exact-fit/{width}x{height} n={n}: the exchange took every body row\n{shown}"
+            ));
+            return;
+        }
+    }
+    if width == 40 && height == 8 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = app_in(dir.path());
+        for i in 0..10 {
+            app.say(format!("OLDER-{i:02}"));
+        }
+        app.paste(&format!("/{}", "q".repeat(36)));
+        app.key(key(KeyCode::Enter));
+        let mut saw = false;
+        for _ in 0..30 {
+            app.key(key(KeyCode::PageUp));
+            if screen(&app, 40, 8).join("\n").contains("OLDER-00") {
+                saw = true;
+                break;
+            }
+        }
+        if !saw {
+            failures.push("exact-fit/40x8 n=36: PageUp did not reach OLDER-00".to_owned());
+        }
+    }
+}
+
+fn probe_diagnosis(failures: &mut Vec<String>, width: u16, height: u16) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    let _ = screen(&app, 1, 1);
+    app.key(ctrl('p'));
+    let cell = screen(&app, 1, 1).join("\n");
+    app.paste("ZEDPASTE");
+    let _ = screen(&app, width, height);
+    let large = screen(&app, 120, 24).join("\n");
+    if cell != "s" || app.editor_text().contains("ZEDPASTE") || !large.contains("small terminal") {
+        failures.push(format!(
+            "diagnosis/{width}x{height}: diagnosis is not a layer (cell={cell:?}, editor={})\n{large}",
+            app.editor_text()
+        ));
+    }
+    app.key(key(KeyCode::Esc));
+    let back = screen(&app, 1, 1).join("\n");
+    if back != "!" {
+        failures.push(format!(
+            "diagnosis/{width}x{height}: Esc did not return to '!'\n{back}"
+        ));
+    }
+}
+
+fn probe_team_does_not_lose_ctrl_p_to_diagnosis(failures: &mut Vec<String>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    open_view(&mut app, StackView::Team);
+    let _ = screen(&app, 1, 1);
+    app.key(ctrl('p'));
+    app.key(key(KeyCode::Down));
+    let shown = screen(&app, 120, 24).join("\n");
+    if !shown.contains("命令面板") || !shown.contains("> 团队") {
+        failures.push(format!(
+            "team at 1×1: Ctrl+P was intercepted before the stack\n{shown}"
+        ));
+    }
+}
+
+struct FnItem {
+    name: String,
+    full: String,
+    interior: String,
+}
+
+fn fn_named<'a>(fns: &'a [FnItem], name: &str) -> Option<&'a FnItem> {
+    fns.iter().find(|item| item.name == name)
+}
+
+fn callers(fns: &[FnItem], name: &str) -> Option<Vec<String>> {
+    if !fns.iter().any(|item| item.name == name) {
+        return None;
+    }
+    let mut found: Vec<String> = fns
+        .iter()
+        .filter(|item| item.name != name && code_calls(&item.interior, name))
+        .map(|item| item.name.clone())
+        .collect();
+    found.sort();
+    found.dedup();
+    Some(found)
+}
+
+fn code_calls(body: &str, name: &str) -> bool {
+    let code = strip_code(body);
+    let bytes = code.as_bytes();
+    let needle = name.as_bytes();
+    let mut index = 0;
+    while index + needle.len() < bytes.len() {
+        if bytes[index..].starts_with(needle) {
+            let before_ok = index == 0 || !is_ident(bytes[index - 1]);
+            let after = index + needle.len();
+            if before_ok && bytes.get(after) == Some(&b'(') {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+fn strip_code(src: &str) -> String {
+    let mut out = String::new();
+    let mut index = 0;
+    while index < src.len() {
+        if src[index..].starts_with("//") {
+            index = src[index..]
+                .find('\n')
+                .map_or(src.len(), |at| index + at + 1);
+            out.push(' ');
+            continue;
+        }
+        if src[index..].starts_with("/*") {
+            index = src[index + 2..]
+                .find("*/")
+                .map_or(src.len(), |at| index + 2 + at + 2);
+            out.push(' ');
+            continue;
+        }
+        if src[index..].starts_with('"') {
+            let end = skip_string(src, index).unwrap_or(src.len());
+            out.push_str(&src[index..end]);
+            index = end;
+            continue;
+        }
+        if src[index..].starts_with('\'') {
+            let end = skip_tick(src, index);
+            out.push_str(&src[index..end]);
+            index = end;
+            continue;
+        }
+        let ch = src[index..].chars().next().unwrap_or(' ');
+        if ch.is_whitespace() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+        index += ch.len_utf8();
+    }
+    out.split_whitespace().collect::<Vec<_>>().join("")
+}
+
+fn extract_functions(src: &str) -> Result<Vec<FnItem>, String> {
+    let mut items = Vec::new();
+    let mut index = 0;
+    while index < src.len() {
+        if src[index..].starts_with("//") {
+            index = src[index..]
+                .find('\n')
+                .map_or(src.len(), |at| index + at + 1);
+            continue;
+        }
+        if src[index..].starts_with("/*") {
+            index = src[index + 2..]
+                .find("*/")
+                .map_or(src.len(), |at| index + 2 + at + 2);
+            continue;
+        }
+        if src[index..].starts_with('"') {
+            index = skip_string(src, index)?;
+            continue;
+        }
+        if src[index..].starts_with('\'') {
+            index = skip_tick(src, index);
+            continue;
+        }
+        if is_fn_at(src, index) {
+            let start = index;
+            let name = fn_name_at(src, index);
+            let (end, interior) = fn_body_at(src, index)?;
+            items.push(FnItem {
+                name,
+                full: src[start..end].to_owned(),
+                interior,
+            });
+            index = end;
+            continue;
+        }
+        let ch = src[index..].chars().next().unwrap_or(' ');
+        index += ch.len_utf8();
+    }
+    Ok(items)
+}
+
+fn is_fn_at(src: &str, index: usize) -> bool {
+    if !src[index..].starts_with("fn") {
+        return false;
+    }
+    let before_ok = index == 0
+        || src[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !is_ident_char(ch));
+    let after = index + 2;
+    let after_ok = src[after..]
+        .chars()
+        .next()
+        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
+    before_ok && after_ok
+}
+
+fn fn_name_at(src: &str, index: usize) -> String {
+    let rest = src[index + 2..].trim_start();
+    let mut name = String::new();
+    for ch in rest.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            name.push(ch);
+        } else {
+            break;
+        }
+    }
+    name
+}
+
+fn fn_body_at(src: &str, index: usize) -> Result<(usize, String), String> {
+    let mut cursor = index;
+    let mut depth = 0;
+    let mut opened = None;
+    while cursor < src.len() {
+        if src[cursor..].starts_with("//") {
+            cursor = src[cursor..]
+                .find('\n')
+                .map_or(src.len(), |at| cursor + at + 1);
+            continue;
+        }
+        if src[cursor..].starts_with("/*") {
+            cursor = src[cursor + 2..]
+                .find("*/")
+                .map_or(src.len(), |at| cursor + 2 + at + 2);
+            continue;
+        }
+        if src[cursor..].starts_with('"') {
+            cursor = skip_string(src, cursor)?;
+            continue;
+        }
+        if src[cursor..].starts_with('\'') {
+            cursor = skip_tick(src, cursor);
+            continue;
+        }
+        let ch = src[cursor..].chars().next().unwrap_or(' ');
+        if ch == '{' {
+            depth += 1;
+            if opened.is_none() {
+                opened = Some(cursor + 1);
+            }
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                let start = opened.ok_or_else(|| "fn body never opened".to_owned())?;
+                return Ok((cursor + 1, src[start..cursor].to_owned()));
+            }
+        }
+        cursor += ch.len_utf8();
+    }
+    Err(format!("unclosed fn at byte {index}"))
+}
+
+fn skip_string(src: &str, index: usize) -> Result<usize, String> {
+    let mut cursor = index + 1;
+    while cursor < src.len() {
+        let ch = src[cursor..].chars().next().unwrap_or('"');
+        if ch == '\\' {
+            cursor += ch.len_utf8();
+            if let Some(escaped) = src[cursor..].chars().next() {
+                cursor += escaped.len_utf8();
+            }
+            continue;
+        }
+        cursor += ch.len_utf8();
+        if ch == '"' {
+            return Ok(cursor);
+        }
+    }
+    Err(format!("unclosed string at byte {index}"))
+}
+
+fn skip_tick(src: &str, index: usize) -> usize {
+    let rest = &src[index + 1..];
+    let Some(first) = rest.chars().next() else {
+        return src.len().min(index + 1);
+    };
+    if first == '\\' {
+        let after = index + 1 + first.len_utf8();
+        let Some(escaped) = src[after..].chars().next() else {
+            return src.len();
+        };
+        let close = after + escaped.len_utf8();
+        if src[close..].starts_with('\'') {
+            return close + 1;
+        }
+        return index + 1;
+    }
+    let after = index + 1 + first.len_utf8();
+    if src[after..].starts_with('\'') {
+        return after + 1;
+    }
+    let mut cursor = index + 1;
+    while cursor < src.len() {
+        let ch = src[cursor..].chars().next().unwrap_or(' ');
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cursor += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    cursor
+}
+
+fn is_ident(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
 }

@@ -1,0 +1,442 @@
+//! Pure fold of committed run events into one projection (AC-010-04, ADR-041).
+//!
+//! The function reads values only. It does not open SQLite, speak HTTP, or write a terminal.
+//! A seq already folded is left as the first write (at-least-once delivery of the same event).
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// One committed seq after folding. Unknown kinds keep the seq and the code `UI_UNKNOWN_EVENT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeqView {
+    pub kind: String,
+    pub code: Option<&'static str>,
+    /// Visible text. Control bytes are tokens, never a raw ESC.
+    pub text: String,
+    pub mode_to: Option<String>,
+    pub pending_to: Option<String>,
+    pub input_id: Option<String>,
+    pub input_state: Option<String>,
+    pub role: Option<String>,
+    pub role_epoch: Option<i64>,
+    pub boundary: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// One input accumulated across its events, in seq order.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct InputView {
+    pub path: Vec<String>,
+    pub role: Option<String>,
+    pub role_epoch: Option<i64>,
+    pub boundary: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl InputView {
+    /// `输入 {id} {QUEUED→…} role=… epoch=… boundary=…` and ` reason=` when one was recorded.
+    pub fn line(&self, id: &str) -> String {
+        let path = if self.path.is_empty() {
+            "无".to_owned()
+        } else {
+            self.path.join("→")
+        };
+        let epoch = self
+            .role_epoch
+            .map(|epoch| epoch.to_string())
+            .unwrap_or_else(|| "无".to_owned());
+        let mut line = format!(
+            "输入 {id} {path} role={} epoch={epoch} boundary={}",
+            self.role.as_deref().unwrap_or("无"),
+            self.boundary.as_deref().unwrap_or("无"),
+        );
+        if let Some(reason) = &self.reason {
+            line.push_str(" reason=");
+            line.push_str(reason);
+        }
+        line
+    }
+}
+
+/// The projection of every seq folded so far. Pending mode does not replace the applied mode.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Projection {
+    pub applied_mode: Option<String>,
+    pub pending_mode: Option<String>,
+    pub seqs: BTreeMap<i64, SeqView>,
+    pub inputs: BTreeMap<String, InputView>,
+}
+
+impl Projection {
+    /// Fold `events` into this projection. A seq already present is unchanged.
+    pub fn absorb_all(&mut self, events: &[Value]) {
+        let mut changed = false;
+        for event in events {
+            let Some(seq) = event["seq"].as_i64() else {
+                continue;
+            };
+            if self.seqs.contains_key(&seq) {
+                continue;
+            }
+            self.seqs.insert(seq, view_of(event));
+            changed = true;
+        }
+        if changed {
+            self.recompute();
+        }
+    }
+
+    /// Take seqs from `other` that this projection does not have yet, then fold again.
+    pub fn merge(&mut self, other: &Projection) {
+        let mut changed = false;
+        for (seq, view) in &other.seqs {
+            if self.seqs.contains_key(seq) {
+                continue;
+            }
+            self.seqs.insert(*seq, view.clone());
+            changed = true;
+        }
+        if changed {
+            self.recompute();
+        }
+    }
+
+    fn recompute(&mut self) {
+        self.applied_mode = None;
+        self.pending_mode = None;
+        self.inputs.clear();
+        for fact in self.seqs.values() {
+            if let Some(mode) = &fact.mode_to {
+                self.applied_mode = Some(mode.clone());
+                if self.pending_mode.as_ref() == Some(mode) {
+                    self.pending_mode = None;
+                }
+            }
+            if let Some(pending) = &fact.pending_to {
+                self.pending_mode = Some(pending.clone());
+            }
+            let Some(id) = &fact.input_id else {
+                continue;
+            };
+            let input = self.inputs.entry(id.clone()).or_default();
+            if let Some(state) = &fact.input_state {
+                input.path.push(state.clone());
+            }
+            if fact.role.is_some() {
+                input.role.clone_from(&fact.role);
+            }
+            if fact.role_epoch.is_some() {
+                input.role_epoch = fact.role_epoch;
+            }
+            if fact.boundary.is_some() {
+                input.boundary.clone_from(&fact.boundary);
+            }
+            // A release records why a reservation ended. That is not a rejection, so it
+            // must not stick to a later APPLIED. Only input.rejected sets the reason.
+            if fact.kind == "input.rejected" && fact.reason.is_some() {
+                input.reason.clone_from(&fact.reason);
+            }
+        }
+    }
+}
+
+/// Fold `events` from an empty projection.
+pub fn fold_events(events: &[Value]) -> Projection {
+    let mut folded = Projection::default();
+    folded.absorb_all(events);
+    folded
+}
+
+const KNOWN: &[&str] = &[
+    "run.mode_changed",
+    "run.mode_change_pending",
+    "input.queued",
+    "input.delivered",
+    "input.applied",
+    "input.rejected",
+    "input.reserved",
+    "input.released",
+    "public.message",
+];
+
+fn view_of(event: &Value) -> SeqView {
+    let kind = event["kind"].as_str().unwrap_or("").to_owned();
+    let payload = &event["payload"];
+    let body = payload["text"]
+        .as_str()
+        .or_else(|| payload["message"].as_str())
+        .or_else(|| payload["body"].as_str());
+    let text = body.map_or_else(|| kind.clone(), visible);
+    let known = KNOWN.contains(&kind.as_str());
+    // Reservation and release are routing activity. They are not QUEUED, DELIVERED,
+    // APPLIED or REJECTED, even when the payload carries `to` or a release reason.
+    let input_state = if matches!(kind.as_str(), "input.reserved" | "input.released") {
+        None
+    } else if kind.starts_with("input.") {
+        payload["to"].as_str().map(str::to_owned).or_else(|| {
+            Some(
+                match kind.as_str() {
+                    "input.queued" => "QUEUED",
+                    "input.delivered" => "DELIVERED",
+                    "input.applied" => "APPLIED",
+                    "input.rejected" => "REJECTED",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        })
+    } else {
+        None
+    };
+    SeqView {
+        code: if known {
+            None
+        } else {
+            Some("UI_UNKNOWN_EVENT")
+        },
+        mode_to: (kind == "run.mode_changed")
+            .then(|| payload["to"].as_str().map(str::to_owned))
+            .flatten(),
+        pending_to: (kind == "run.mode_change_pending")
+            .then(|| payload["to"].as_str().map(str::to_owned))
+            .flatten(),
+        input_id: payload["input_id"].as_str().map(str::to_owned),
+        input_state,
+        role: payload["target_role"]
+            .as_str()
+            .or_else(|| payload["role"].as_str())
+            .map(str::to_owned),
+        role_epoch: payload["role_epoch"].as_i64(),
+        boundary: payload["boundary"].as_str().map(str::to_owned),
+        reason: if kind == "input.rejected" {
+            payload["reason"].as_str().map(str::to_owned)
+        } else {
+            None
+        },
+        kind,
+        text,
+    }
+}
+
+/// ESC, OSC (`ESC ]`) and other C0/DEL as visible tokens. The result holds no raw ESC.
+pub fn visible(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&']') {
+                chars.next();
+                out.push_str("<OSC>");
+            } else {
+                out.push_str("<ESC>");
+            }
+        } else if (c as u32) < 0x20 || c == '\u{7f}' {
+            out.push_str(&format!("<C0:{:02X}>", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ev(seq: i64, kind: &str, payload: Value) -> Value {
+        json!({"seq": seq, "kind": kind, "payload": payload})
+    }
+
+    fn fixture() -> Vec<Value> {
+        let mut events = vec![
+            ev(1, "public.message", json!({"text": "hello"})),
+            ev(
+                2,
+                "run.mode_changed",
+                json!({"from": "AUTO", "to": "BUILD"}),
+            ),
+            ev(
+                3,
+                "run.mode_change_pending",
+                json!({"from": "BUILD", "to": "PLAN"}),
+            ),
+            ev(
+                4,
+                "input.queued",
+                json!({"input_id": "in-a", "to": "QUEUED", "target_role": "commander", "role_epoch": 3}),
+            ),
+            ev(
+                5,
+                "input.delivered",
+                json!({"input_id": "in-a", "to": "DELIVERED", "boundary": "turn"}),
+            ),
+            ev(
+                6,
+                "input.applied",
+                json!({"input_id": "in-a", "to": "APPLIED"}),
+            ),
+            ev(
+                7,
+                "input.queued",
+                json!({"input_id": "in-b", "to": "QUEUED", "target_role": "commander", "role_epoch": 3}),
+            ),
+            ev(
+                8,
+                "input.rejected",
+                json!({"input_id": "in-b", "to": "REJECTED", "reason": "refused", "role": "commander", "role_epoch": 4, "boundary": "next_attempt"}),
+            ),
+            ev(
+                9,
+                "public.message",
+                json!({"text": "\u{1b}[31mred\u{1b}]0;title\u{7}"}),
+            ),
+            ev(10, "widget.frobnicate", json!({"text": "nope"})),
+        ];
+        for seq in 11..=20 {
+            events.push(ev(seq, &format!("probe.{seq}"), json!({"n": seq})));
+        }
+        events
+    }
+
+    fn fold_chunks(events: &[Value], size: usize) -> Projection {
+        let mut folded = Projection::default();
+        for chunk in events.chunks(size) {
+            folded.absorb_all(chunk);
+        }
+        folded
+    }
+
+    #[test]
+    fn test_010_04_projection_fold_matches_across_replay_batch_and_increment() {
+        let events = fixture();
+        let full = fold_events(&events);
+        assert_eq!(
+            full.applied_mode.as_deref(),
+            Some("BUILD"),
+            "pending must not replace the applied mode: {full:?}"
+        );
+        assert_eq!(full.pending_mode.as_deref(), Some("PLAN"), "{full:?}");
+        assert_eq!(full.seqs.len(), 20, "{full:?}");
+        assert!(full.seqs.keys().copied().eq(1..=20));
+
+        let by_three = fold_chunks(&events, 3);
+        let mut split = Projection::default();
+        split.absorb_all(&events[..8]);
+        split.absorb_all(&events[8..]);
+        let mut snapshot = fold_events(&events[..10]);
+        snapshot.absorb_all(&events[10..]);
+        let mut replay = events.clone();
+        replay.push(events[4].clone());
+        replay.push(events[9].clone());
+        let replayed = fold_events(&replay);
+        assert_eq!(full, by_three);
+        assert_eq!(full, split);
+        assert_eq!(full, snapshot);
+        assert_eq!(full, replayed);
+
+        let unknown = &full.seqs[&10];
+        assert_eq!(unknown.kind, "widget.frobnicate");
+        assert_eq!(unknown.code, Some("UI_UNKNOWN_EVENT"));
+        assert_eq!(full.seqs[&11].code, Some("UI_UNKNOWN_EVENT"));
+        assert_eq!(full.seqs[&2].code, None, "a known kind is not unknown");
+
+        let shown = &full.seqs[&9].text;
+        assert!(shown.contains("<ESC>"), "{shown}");
+        assert!(shown.contains("<OSC>"), "{shown}");
+        assert!(shown.contains("<C0:07>"), "{shown}");
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+        let dumped = format!("{full:?}");
+        assert!(!dumped.contains('\u{1b}'), "folded strings keep no raw ESC");
+
+        let a = &full.inputs["in-a"];
+        assert_eq!(a.path, ["QUEUED", "DELIVERED", "APPLIED"]);
+        assert_eq!(a.role.as_deref(), Some("commander"));
+        assert_eq!(a.role_epoch, Some(3));
+        assert_eq!(a.boundary.as_deref(), Some("turn"));
+        assert_eq!(a.reason, None);
+        let b = &full.inputs["in-b"];
+        assert_eq!(b.path, ["QUEUED", "REJECTED"]);
+        assert_eq!(b.role.as_deref(), Some("commander"));
+        assert_eq!(b.role_epoch, Some(4));
+        assert_eq!(b.boundary.as_deref(), Some("next_attempt"));
+        assert_eq!(b.reason.as_deref(), Some("refused"));
+        assert_eq!(
+            a.line("in-a"),
+            "输入 in-a QUEUED→DELIVERED→APPLIED role=commander epoch=3 boundary=turn"
+        );
+        assert_eq!(
+            b.line("in-b"),
+            "输入 in-b QUEUED→REJECTED role=commander epoch=4 boundary=next_attempt reason=refused"
+        );
+        assert_eq!(
+            full.seqs[&1].text, "hello",
+            "a public message without controls is kept"
+        );
+    }
+
+    /// M4A-003. Reservation and release are routing activity. A later APPLIED keeps no
+    /// rejection reason; only `input.rejected` records one.
+    #[test]
+    fn test_010_02_reservation_cycle_ends_applied_without_a_rejection_reason() {
+        let events = vec![
+            ev(
+                1,
+                "input.queued",
+                json!({"input_id": "I", "to": "QUEUED", "target_role": "developer", "role_epoch": 1}),
+            ),
+            ev(
+                2,
+                "input.reserved",
+                json!({"input_id": "I", "attempt_id": "A1", "boundary": "next_attempt"}),
+            ),
+            ev(
+                3,
+                "input.released",
+                json!({"input_id": "I", "attempt_id": "A1", "reason": "attempt_not_started"}),
+            ),
+            ev(
+                4,
+                "input.reserved",
+                json!({"input_id": "I", "attempt_id": "A2", "boundary": "next_attempt"}),
+            ),
+            ev(
+                5,
+                "input.delivered",
+                json!({"input_id": "I", "from": "QUEUED", "to": "DELIVERED", "boundary": "next_attempt"}),
+            ),
+            ev(
+                6,
+                "input.applied",
+                json!({"input_id": "I", "from": "DELIVERED", "to": "APPLIED", "reason": null}),
+            ),
+        ];
+        let folded = fold_events(&events);
+        let input = &folded.inputs["I"];
+        assert_eq!(
+            input.path,
+            ["QUEUED", "DELIVERED", "APPLIED"],
+            "{}",
+            input.line("I")
+        );
+        assert_eq!(input.reason, None, "{}", input.line("I"));
+        assert!(
+            !input
+                .path
+                .iter()
+                .any(|state| state == "RESERVED" || state == "RELEASED"),
+            "{}",
+            input.line("I")
+        );
+        let rejected = fold_events(&[
+            ev(1, "input.queued", json!({"input_id": "R", "to": "QUEUED"})),
+            ev(
+                2,
+                "input.rejected",
+                json!({"input_id": "R", "to": "REJECTED", "reason": "refused"}),
+            ),
+        ]);
+        assert_eq!(rejected.inputs["R"].path, ["QUEUED", "REJECTED"]);
+        assert_eq!(rejected.inputs["R"].reason.as_deref(), Some("refused"));
+    }
+}

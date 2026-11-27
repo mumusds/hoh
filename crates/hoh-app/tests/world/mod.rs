@@ -1982,8 +1982,18 @@ impl Team {
         script: impl Fn(&Turn) -> Vec<Value> + Send + Sync + 'static,
         hold: Duration,
     ) -> std::sync::Arc<Team> {
+        Self::holding(script, |_| None, hold)
+    }
+
+    /// [`Team::working`] whose Commander also answers a turn in text. A `None` answer is an empty final message
+    /// (the host records `empty_answer` when that turn was delivering an input). Work attempts still run for `hold`.
+    pub fn holding(
+        script: impl Fn(&Turn) -> Vec<Value> + Send + Sync + 'static,
+        answer: impl Fn(&Turn) -> Option<String> + Send + Sync + 'static,
+        hold: Duration,
+    ) -> std::sync::Arc<Team> {
         std::sync::Arc::new(Team {
-            answer: Box::new(|_| None),
+            answer: Box::new(answer),
             script: Box::new(script),
             work: Some(hold),
             work_gate: None,

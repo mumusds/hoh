@@ -9,6 +9,7 @@
 
 mod app;
 mod editor;
+mod fold;
 mod history;
 mod input;
 mod settings;
@@ -19,7 +20,7 @@ mod tests;
 use crate::client::{Failure, HostInfo};
 use crate::exit::{ClientEvent, Ending, exit_code};
 use crate::signals::State;
-use app::{App, Exit, Request};
+use app::{App, Exit, Outcome, Request};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{Event, KeyEventKind};
@@ -262,7 +263,10 @@ fn input_to(port: &impl Port, run_id: &str, text: &str, role: Option<&str>) -> S
         return said(format!("输入未发送：目标职位 {role} 当前未绑定"));
     }
     let accepted = match crate::client::fresh(
-        |command| port.submit(command),
+        |command| {
+            trace_command(command["kind"].as_str().unwrap_or(""));
+            port.submit(command)
+        },
         read,
         run_id,
         run["revision"].as_i64().unwrap_or_default(),
@@ -284,7 +288,10 @@ fn input_to(port: &impl Port, run_id: &str, text: &str, role: Option<&str>) -> S
     };
     if run["state"] == "INCOMPLETE" {
         match crate::client::fresh(
-            |command| port.submit(command),
+            |command| {
+                trace_command(command["kind"].as_str().unwrap_or(""));
+                port.submit(command)
+            },
             read,
             run_id,
             accepted["revision"].as_i64().unwrap_or_default(),
@@ -513,9 +520,20 @@ fn take_events(app: &mut App, link: &Link) -> bool {
     any
 }
 
-/// Send PauseRun or CancelRun for the attached run at its current revision (once more on a stale one); what to
-/// say about it.
-fn control(link: &Link, kind: &str) -> String {
+/// Pause or Cancel is a submission (M4A-254). The host's line is that exchange's outcome.
+fn control(app: &mut App, link: &Link, kind: &str) {
+    let label = match kind {
+        "PauseRun" => "暂停",
+        "CancelRun" => "取消任务",
+        other => other,
+    };
+    let id = app.open_control(label);
+    let line = control_line(link, kind);
+    app.outcome(&id, said_outcome(line));
+}
+
+/// Send PauseRun or CancelRun for the attached run at its current revision (once more on a stale one).
+fn control_line(link: &Link, kind: &str) -> String {
     let mut said = String::new();
     for _ in 0..2 {
         let revision = match link.get(&format!("/v1/runs/{}", crate::client::encode(&link.run_id)))
@@ -530,6 +548,7 @@ fn control(link: &Link, kind: &str) -> String {
             "run_id": link.run_id,
             "payload": {"reason": "TUI"},
         });
+        trace_command(kind);
         match crate::client::submit(&link.project, &link.host(), command) {
             Ok(_) => return format!("{kind} 已受理"),
             Err(failure) if failure.code == "STALE_REVISION" => {
@@ -541,9 +560,35 @@ fn control(link: &Link, kind: &str) -> String {
     said
 }
 
+/// A line `input` already composed. A refusal is an error on the submission; an acceptance is an answer.
+fn said_outcome(line: String) -> Outcome {
+    const MARKS: &[&str] = &[
+        "未发送",
+        "未受理",
+        "未恢复",
+        "未切换",
+        "未能",
+        "未提交",
+        "未应用",
+    ];
+    if MARKS.iter().any(|mark| line.contains(mark)) {
+        let title = line.split('：').next().unwrap_or(line.as_str()).to_owned();
+        Outcome::error(title, line)
+    } else {
+        Outcome::answer(line)
+    }
+}
+
 /// Do what Enter or the selector asked of the host (docs/adr/ADR-031.md decision 13): a new run is started and
-/// attached, a chosen run attached, an input sent to the attached run; each outcome said on the message bar.
-fn perform(app: &mut App, conn: &Conn, link: &mut Option<Link>, request: Request) {
+/// attached, a chosen run attached, an input sent to the attached run. Every result of that submission goes
+/// through [`App::outcome`] (ADR-041 DC-M4T02d).
+fn perform(
+    app: &mut App,
+    conn: &Conn,
+    link: &mut Option<Link>,
+    exchange_id: &str,
+    request: Request,
+) {
     match request {
         Request::Start { goal, mode } => {
             let command = json!({
@@ -552,29 +597,55 @@ fn perform(app: &mut App, conn: &Conn, link: &mut Option<Link>, request: Request
                 "run_id": null,
                 "payload": {"goal": goal, "mode": mode, "interactive": true},
             });
+            trace_command("StartRun");
             match conn.submit(command) {
                 Ok(accepted) => {
                     let run_id = accepted["run_id"].as_str().unwrap_or_default().to_owned();
                     if let Err(why) = attach_to(app, conn, link, &run_id) {
-                        app.say(format!("已新建 Run {run_id}，但未能附着：{why}"));
+                        app.outcome(
+                            exchange_id,
+                            Outcome::error(
+                                "未能附着",
+                                format!("已新建 Run {run_id}，但未能附着：{why}"),
+                            ),
+                        );
                         return;
                     }
-                    app.say(format!("已新建 Run {run_id}，已附着"));
+                    app.outcome(
+                        exchange_id,
+                        Outcome::answer(format!("已新建 Run {run_id}，已附着")),
+                    );
                 }
-                Err(f) => app.say(format!("未提交：{}：{}", f.code, f.message)),
+                Err(f) => app.outcome(
+                    exchange_id,
+                    Outcome::error("未提交", format!("未提交：{}：{}", f.code, f.message)),
+                ),
             }
         }
         Request::Answer {
             question_id,
             choice,
         } => {
-            answer_question(app, link.as_ref(), &question_id, &choice, &choice);
+            answer_question(
+                app,
+                link.as_ref(),
+                exchange_id,
+                &question_id,
+                &choice,
+                &choice,
+            );
         }
         Request::RejectDraft { question_id, note } => {
-            answer_question(app, link.as_ref(), &question_id, "reject", &note);
+            answer_question(
+                app,
+                link.as_ref(),
+                exchange_id,
+                &question_id,
+                "reject",
+                &note,
+            );
         }
-
-        Request::SetMode(mode) => set_mode(app, link.as_ref(), &mode),
+        Request::SetMode(mode) => set_mode(app, link.as_ref(), &mode, exchange_id),
         Request::CycleMode => {
             if let Some(link) = link.as_ref()
                 && let Ok(Some(run)) = link.run()
@@ -582,35 +653,28 @@ fn perform(app: &mut App, conn: &Conn, link: &mut Option<Link>, request: Request
                 app.projection(&run);
             }
             let mode = app.next_mode();
-            set_mode(app, link.as_ref(), &mode);
+            set_mode(app, link.as_ref(), &mode, exchange_id);
         }
         Request::Attach(run_id) => match attach_to(app, conn, link, &run_id) {
-            Ok(()) => app.say(format!("已附着 Run {run_id}")),
-            Err(why) => app.say(format!("未能附着 Run {run_id}：{why}")),
+            Ok(()) => app.outcome(exchange_id, Outcome::answer(format!("已附着 Run {run_id}"))),
+            Err(why) => app.outcome(
+                exchange_id,
+                Outcome::error("未能附着", format!("未能附着 Run {run_id}：{why}")),
+            ),
         },
         Request::Input(text) => match link.as_ref() {
-            Some(link) => {
-                let sent = input(link, &link.run_id, &text);
-                for line in sent.said {
-                    app.say(line);
-                }
-                if let Some(command) = sent.awaiting {
-                    app.awaiting(&command);
-                }
-            }
-            None => app.say("输入未发送：没有附着的 Run".to_owned()),
+            Some(link) => deliver_input(app, link, exchange_id, &text, None),
+            None => app.outcome(
+                exchange_id,
+                Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
+            ),
         },
         Request::InputTo { role, text } => match link.as_ref() {
-            Some(link) => {
-                let sent = input_to(link, &link.run_id, &text, Some(&role));
-                for line in sent.said {
-                    app.say(line);
-                }
-                if let Some(command) = sent.awaiting {
-                    app.awaiting(&command);
-                }
-            }
-            None => app.say("输入未发送：没有附着的 Run".into()),
+            Some(link) => deliver_input(app, link, exchange_id, &text, Some(&role)),
+            None => app.outcome(
+                exchange_id,
+                Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
+            ),
         },
         Request::ResolveTarget {
             name,
@@ -621,42 +685,83 @@ fn perform(app: &mut App, conn: &Conn, link: &mut Option<Link>, request: Request
             match link.as_ref().map(|l| l.run()) {
                 Some(Ok(Some(run))) => {
                     app.projection(&run);
-                    app.target(&name, &text, &draft, role_only);
+                    app.target(exchange_id, &name, &text, &draft, role_only);
                     // Finish this resolution before the next input in the same key batch.
-                    for resolved in app.take_requests() {
-                        perform(app, conn, link, resolved);
+                    for (follow_id, resolved) in app.take_bound_requests() {
+                        perform(app, conn, link, &follow_id, resolved);
                     }
                 }
-                Some(Err(f)) => app.say(format!("输入未发送：{}：{}", f.code, f.message)),
-                _ => app.say("输入未发送：没有附着的 Run".into()),
+                Some(Err(f)) => app.outcome(
+                    exchange_id,
+                    Outcome::error(
+                        "输入未发送",
+                        format!("输入未发送：{}：{}", f.code, f.message),
+                    ),
+                ),
+                _ => app.outcome(
+                    exchange_id,
+                    Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
+                ),
             }
         }
     }
 }
 
-/// The same SetMode command for Slash and Shift+Tab, refreshed on a revision conflict.
-fn set_mode(app: &mut App, link: Option<&Link>, mode: &str) {
+/// Send one input and bind its command id back to the submission. Each said line is that submission's outcome.
+fn deliver_input(app: &mut App, link: &Link, exchange_id: &str, text: &str, role: Option<&str>) {
+    let sent = match role {
+        Some(role) => input_to(link, &link.run_id, text, Some(role)),
+        None => input(link, &link.run_id, text),
+    };
+    if let Some(command) = sent.awaiting {
+        app.bind_command(exchange_id, &command);
+    }
+    for line in sent.said {
+        app.outcome(exchange_id, said_outcome(line));
+    }
+}
+
+/// The same SetMode command for Slash and Shift+Tab. A stale `expected_revision` is one refusal and does not
+/// submit again (AC-010-02). SendInput still refreshes, in [`input`].
+fn set_mode(app: &mut App, link: Option<&Link>, mode: &str, exchange_id: &str) {
     let Some(link) = link else {
-        app.say("模式未切换：没有附着的 Run".to_owned());
+        app.outcome(
+            exchange_id,
+            Outcome::error("模式未切换", "模式未切换：没有附着的 Run"),
+        );
         return;
     };
-    let result = link.run().and_then(|run| {
-        let run = run.ok_or_else(|| Failure::unreachable("Run 不存在"))?;
-        crate::client::fresh(
-            |command| link.submit(command), || link.run(), &link.run_id,
-            run["revision"].as_i64().unwrap_or_default(),
-            |revision| json!({"expected_revision":revision,"kind":"SetMode","run_id":link.run_id,"payload":{"mode":mode}}),
-        )
-    });
+    let result = (|| {
+        let run = link
+            .run()?
+            .ok_or_else(|| Failure::unreachable("Run 不存在"))?;
+        let revision = debug_setmode_revision(run["revision"].as_i64().unwrap_or_default());
+        trace_command("SetMode");
+        link.submit(json!({
+            "expected_revision": revision,
+            "kind": "SetMode",
+            "run_id": link.run_id,
+            "payload": {"mode": mode},
+        }))
+    })();
     match result {
         Ok(_) => {
             app.mode_requested(mode);
             if let Ok(Some(run)) = link.run() {
                 app.projection(&run);
             }
-            app.say(format!("SetMode {mode} 已受理"));
+            app.outcome(
+                exchange_id,
+                Outcome::answer(format!("SetMode {mode} 已受理")),
+            );
         }
-        Err(f) => app.say(format!("模式未切换：{}：{}", f.code, f.message)),
+        Err(f) => app.outcome(
+            exchange_id,
+            Outcome::error(
+                "模式未切换",
+                format!("模式未切换：{}：{}", f.code, f.message),
+            ),
+        ),
     }
 }
 
@@ -760,16 +865,16 @@ fn event_loop(
                     } else {
                         "CancelRun"
                     };
-                    app.say(control(link, kind));
+                    control(app, link, kind);
                 }
                 dirty = true;
             }
             Some(end) => return Ok(end),
             None => {}
         }
-        // What Enter and the selector asked of the host, in order.
-        for request in app.take_requests() {
-            perform(app, conn, link, request);
+        // What Enter and the selector asked of the host, in order, each on its own exchange.
+        for (exchange_id, request) in app.take_bound_requests() {
+            perform(app, conn, link, &exchange_id, request);
             dirty = true;
         }
     }
@@ -798,6 +903,10 @@ fn handle(
             }
             Event::Paste(text) => {
                 app.paste(&text);
+                *dirty = true;
+            }
+            Event::Mouse(mouse) => {
+                app.mouse(mouse);
                 *dirty = true;
             }
             _ => {}
@@ -857,6 +966,41 @@ fn received_trace() -> Option<std::fs::File> {
     None
 }
 
+/// Debug builds only: `HOH_DEBUG_TUI_SETMODE_REVISION` forces the next SetMode's `expected_revision`.
+/// An integer uses that revision. Anything else is a path read on each SetMode; an empty or unreadable file
+/// keeps the run's current revision (AC-010-02). Release builds ignore it.
+fn debug_setmode_revision(actual: i64) -> i64 {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("HOH_DEBUG_TUI_SETMODE_REVISION") {
+        if let Ok(forced) = raw.trim().parse::<i64>() {
+            return forced;
+        }
+        if let Ok(text) = std::fs::read_to_string(raw)
+            && let Ok(forced) = text.trim().parse::<i64>()
+        {
+            return forced;
+        }
+    }
+    actual
+}
+
+/// Debug builds only: `HOH_DEBUG_TUI_COMMANDS=<path>` appends each submitted command kind, one per line,
+/// including a refusal. Release builds write nothing.
+fn trace_command(kind: &str) {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_COMMANDS")
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "{kind}");
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = kind;
+}
+
 /// Debug builds only: `HOH_DEBUG_TUI_PANIC` panics after a draw, so the PTY test can see the terminal restored
 /// before the message (ADR-014 decision 8). Release builds have no such entry.
 fn debug_panic() {
@@ -866,24 +1010,61 @@ fn debug_panic() {
     }
 }
 
+/// AnswerQuestion is a host submission. Acceptance and refusal are that submission's outcome
+/// (ADR-041 DC-M4T02d), never a loose notice.
 fn answer_question(
     app: &mut App,
     link: Option<&Link>,
+    exchange_id: &str,
     question_id: &str,
     choice: &str,
     answer: &str,
 ) {
-    if let Some(link) = link {
-        let result=link.run().and_then(|run| {
-            let revision=run.as_ref().and_then(|r|r["revision"].as_i64()).unwrap_or_default();
-            crate::client::fresh(|c|link.submit(c),||link.run(),&link.run_id,revision,|revision|json!({"expected_revision":revision,"kind":"AnswerQuestion","run_id":link.run_id,"payload":{"question_id":question_id,"choice_id":choice,"answer":answer}}))
-        });
-        match result {
-            Ok(_) => app.say(format!("已答复 {question_id}：{choice}")),
-            Err(f) => app.say(format!("答复未受理：{}：{}", f.code, f.message)),
-        }
-        if let Ok(Some(run)) = link.run() {
-            app.projection(&run);
-        }
+    let Some(link) = link else {
+        app.outcome(
+            exchange_id,
+            Outcome::error("答复未受理", "答复未受理：没有附着的 Run"),
+        );
+        return;
+    };
+    let result = link.run().and_then(|run| {
+        let revision = run
+            .as_ref()
+            .and_then(|r| r["revision"].as_i64())
+            .unwrap_or_default();
+        crate::client::fresh(
+            |c| link.submit(c),
+            || link.run(),
+            &link.run_id,
+            revision,
+            |revision| {
+                json!({
+                    "expected_revision": revision,
+                    "kind": "AnswerQuestion",
+                    "run_id": link.run_id,
+                    "payload": {
+                        "question_id": question_id,
+                        "choice_id": choice,
+                        "answer": answer,
+                    },
+                })
+            },
+        )
+    });
+    match result {
+        Ok(_) => app.outcome(
+            exchange_id,
+            Outcome::answer(format!("已答复 {question_id}：{choice}")),
+        ),
+        Err(f) => app.outcome(
+            exchange_id,
+            Outcome::error(
+                "答复未受理",
+                format!("答复未受理：{}：{}", f.code, f.message),
+            ),
+        ),
+    }
+    if let Ok(Some(run)) = link.run() {
+        app.projection(&run);
     }
 }
