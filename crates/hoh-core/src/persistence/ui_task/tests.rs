@@ -243,3 +243,58 @@ fn ui_task_reconstructs_state_at_historical_watermark_h() -> R {
     assert!(ui_task(&conn, "r1", h3 + 1).is_err());
     Ok(())
 }
+
+#[test]
+fn ui_task_excludes_blocked_task_with_stray_running_attempt() -> R {
+    let conn = db()?;
+    add_task(&conn, "T-blocked", "BLOCKED", "developer", 1, 0)?;
+    add_attempt(
+        &conn,
+        "A-stray",
+        "T-blocked",
+        "RUNNING",
+        Some("2026-11-26T22:00:00Z"),
+    )?;
+    assert_eq!(
+        ui_task(&conn, "r1", 0)?,
+        None,
+        "BLOCKED task with stray RUNNING attempt must not be selected"
+    );
+
+    // Non-RUNNING task (READY) with stray RUNNING attempt is also excluded.
+    add_task(&conn, "T-ready", "READY", "qa", 0, 0)?;
+    add_attempt(
+        &conn,
+        "A-stray-ready",
+        "T-ready",
+        "RUNNING",
+        Some("2026-11-26T23:00:00Z"),
+    )?;
+    assert_eq!(ui_task(&conn, "r1", 0)?, None);
+
+    // Add a genuinely RUNNING task with an older started_at -> it must be selected over T-blocked.
+    add_task(&conn, "T-run", "RUNNING", "reviewer", 0, 0)?;
+    add_attempt(
+        &conn,
+        "A-run",
+        "T-run",
+        "RUNNING",
+        Some("2026-11-26T10:00:00Z"),
+    )?;
+    assert_eq!(
+        ui_task(&conn, "r1", 0)?,
+        Some(UiTask {
+            task_id: "T-run".to_owned(),
+            phase: Some("review".to_owned()),
+        })
+    );
+
+    // At historical H < current_max, T-blocked with stray RUNNING attempt stays excluded.
+    let h1 = add_event(&conn, "run.control", serde_json::json!({"note": "h1"}))?;
+    let _h2 = add_event(&conn, "run.control", serde_json::json!({"note": "h2"}))?;
+    assert_eq!(
+        ui_task(&conn, "r1", h1)?.map(|t| t.task_id),
+        Some("T-run".to_owned())
+    );
+    Ok(())
+}
