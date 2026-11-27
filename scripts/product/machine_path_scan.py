@@ -2,8 +2,9 @@
 """Machine-specific home path scan (DC-M4L1-001, M4L1-100, M4L1-101).
 
 Refuses machine-specific `/home/<user>` paths (quoted or unquoted, with or without a trailing slash,
-any username) and `tempdir_in` calls targeting `/home` in Rust, Python, shell, TOML, YAML, and JSON sources unless
-explicitly allowlisted in `scripts/product/machine-path-allowlist.json`.
+any username), `tempdir_in` calls targeting `/home` and shell default expansions naming the bare home directory in
+Rust, Python, shell, TOML, YAML, and JSON sources unless explicitly allowlisted in
+`scripts/product/machine-path-allowlist.json`. Every run first scans built-in canaries and fails if one is missed.
 """
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import argparse
 import json
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,11 +22,49 @@ EXTENSIONS = frozenset({".rs", ".py", ".sh", ".toml", ".yml", ".yaml", ".json"})
 SKIP_DIRS = frozenset({".git", "target", ".hoh-dev", "node_modules", "__pycache__"})
 
 # Matches `/home/<user>` (with optional trailing subpath) regardless of quoting or trailing slash,
-# as well as `tempdir_in` targeting `/home` even without a username segment.
+# as well as `tempdir_in` targeting `/home` even without a username segment, and a shell default or alternative
+# expansion (`${VAR:-..}`, `${VAR-..}`, `${VAR:=..}`, `${VAR=..}`, `${VAR:+..}`, `${VAR+..}`) whose word, quoted or not,
+# is the home directory itself (M4T03A-115, -205, -402); a word under /home/<user> is the first branch's, so an
+# allowlisted literal still matches whole.
 HOME_PATH = re.compile(
     r'(?<![A-Za-z0-9_])/home/(?P<user>[A-Za-z0-9._-]+)(?P<rest>/[^\s"\'<>|;)\]},`\\]*)?'
     r'|tempdir_in\(\s*"' + r'/home(?:/[^"]*)?"?'
+    r'|\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]["\']?' + r'/home/?(?=[}"\']|$)'
 )
+
+
+def canaries() -> list[tuple[str, str]]:
+    """Canary sources, built at run time so this file does not match itself (M4T03A-115, -205, -402)."""
+    h = "/" + "home"
+    return [
+        ("unquoted.sh", "slot=${HOH_X:-%s/someone/x}\n" % h),
+        ("quoted-default.sh", 'slot="${HOH_X:-%s/someone/x}"\n' % h),
+        ("assign-default.sh", "slot=${HOH_X:=%s/someone/x}\n" % h),
+        ("unset-default.sh", "slot=${HOH_X-%s/someone/x}\n" % h),
+        ("unset-assign-default.sh", "slot=${HOH_X=%s/someone/x}\n" % h),
+        ("quoted-inner-default.sh", 'slot=${HOH_X:-"%s/someone/x"}\n' % h),
+        ("set-alternative.sh", "slot=${HOH_X+%s/someone/x}\n" % h),
+        ("nonempty-alternative.sh", "slot=${HOH_X:+%s/someone/x}\n" % h),
+        ("bare-home.sh", "slot=${HOH_X:-%s}\n" % h),
+        ("quoted.py", 'p = "%s/ai/x"\n' % h),
+        ("tempdir.rs", 'tempfile::Builder::new().tempdir_in("%s/x")\n' % h),
+    ]
+
+
+def canary_problems() -> list[str]:
+    """Each canary, written as a source file and scanned without an allowlist, must be found; else the scan is not in
+    force (the shapes and the canary discipline static.sh's former grep scan had, now in this single guard)."""
+    with tempfile.TemporaryDirectory(prefix="hoh-mpath-canary-") as d:
+        root = Path(d)
+        (root / "scripts").mkdir()
+        for name, text in canaries():
+            (root / "scripts" / name).write_text(text, encoding="utf-8")
+        found = scan(root, None)
+    return [
+        f"the scan misses its canary {name}: it is not in force"
+        for name, _ in canaries()
+        if not any(p.startswith(f"scripts/{name}:") for p in found)
+    ]
 
 
 def iter_sources(root: Path, allowlist_path: Path | None) -> list[Path]:
@@ -127,6 +167,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-allowlist", action="store_true")
     args = parser.parse_args(argv)
     allowlist = None if args.no_allowlist else args.allowlist
+    problems = canary_problems()
+    if problems:
+        for problem in problems:
+            print(f"machine-path-scan: {problem}", file=sys.stderr)
+        return 1
     problems = scan(args.root, allowlist)
     if problems:
         for problem in problems:
