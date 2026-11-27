@@ -591,19 +591,31 @@ async fn test_064_04_controls_accepted_under_low_space() -> R {
         p_status, 202,
         "PauseRun must succeed under low space: {p_reply}"
     );
-    let rev2 = p_reply["revision"].as_i64().ok_or("rev2")?;
+    assert!(p_reply["revision"].as_i64().is_some(), "{p_reply}");
 
-    let cancel_body = json!({
-        "schema_version": "1.0",
-        "command_id": "cmd-cancel-low",
-        "idempotency_key": "key-cancel-low",
-        "run_id": run_id,
-        "expected_revision": rev2,
-        "kind": "CancelRun",
-        "payload": {"reason": "operator cancel under low space"}
-    });
-    let (c_status, c_reply) =
-        world::exchange(&host, "POST", "/v1/commands", Some(&cancel_body)).await?;
+    // M4T03B-L1: the host's control loop may move PAUSE_REQUESTED to PAUSED (a new revision) between the two
+    // commands, so CancelRun takes the run's current revision and, on 409 STALE_REVISION only, reads it again
+    // (bounded). Any other answer, 503 STORAGE_LOW_SPACE included, fails at once.
+    let mut c_reply = Value::Null;
+    let mut c_status = 0;
+    for attempt in 0..10 {
+        let (_, run) = world::exchange(&host, "GET", &format!("/v1/runs/{run_id}"), None).await?;
+        let current = run["revision"].as_i64().ok_or("run revision")?;
+        let cancel_body = json!({
+            "schema_version": "1.0",
+            "command_id": format!("cmd-cancel-low-{attempt}"),
+            "idempotency_key": format!("key-cancel-low-{attempt}"),
+            "run_id": run_id,
+            "expected_revision": current,
+            "kind": "CancelRun",
+            "payload": {"reason": "operator cancel under low space"}
+        });
+        (c_status, c_reply) =
+            world::exchange(&host, "POST", "/v1/commands", Some(&cancel_body)).await?;
+        if !(c_status == 409 && c_reply["code"] == "STALE_REVISION") {
+            break;
+        }
+    }
     assert_eq!(
         c_status, 202,
         "CancelRun must succeed under low space: {c_reply}"
