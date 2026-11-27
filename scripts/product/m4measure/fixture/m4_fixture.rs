@@ -8,7 +8,8 @@
 //! batch of events at most 500 rows and 1 MiB, the durability PRAGMAs as `Store::open` sets them. The calls and their
 //! places in the old tree are listed in scripts/product/m4measure/fixture/CALLS.md.
 //!
-//!     m4_fixture build --project DIR --hoh OLD_HOH --runs R --iterations K --events E --objects O --object-bytes B
+//!     m4_fixture build --project DIR --hoh OLD_HOH --runs R --iterations K --events E --objects O --object-bytes B \
+//!         [--events-at tail|ends]
 //!
 //! makes `DIR/.hoh/state.db` and its objects, closes the store and prints one JSON line: the counts, the store's
 //! watermark and the time of each part (CLOCK_MONOTONIC differences, seconds).
