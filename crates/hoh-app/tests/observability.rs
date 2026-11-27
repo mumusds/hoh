@@ -572,6 +572,95 @@ impl hoh_core::persistence::FaultHooks for KillAtGc {
     }
 }
 
+#[test]
+fn gc_single_blocking_child() -> R {
+    let Some(root) = std::env::var_os("HOH_S4_SINGLE_BLOCKING_CHILD") else {
+        return Ok(());
+    };
+    let root = std::path::PathBuf::from(root);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let first = host(&root).await?;
+        let id = register(&first, &root, b"one blocking worker orphan").await?;
+        aged(&root, &id)?;
+        assert!(first.shutdown().await);
+        let next = host(&root).await?;
+        assert!(
+            next.store()
+                .reader()?
+                .artifact(&id)?
+                .ok_or("artifact")?
+                .collected
+        );
+        assert!(!hoh_core::objects::object_path(&root, &id[..64])?.exists());
+        assert!(next.shutdown().await);
+        R::Ok(())
+    })
+}
+
+#[test]
+fn test_064_03_gc_with_one_blocking_worker() -> R {
+    let dir = tempfile::tempdir()?;
+    let stdout = dir.path().join("child.stdout");
+    let stderr = dir.path().join("child.stderr");
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "gc_single_blocking_child", "--nocapture"])
+        .env("HOH_S4_SINGLE_BLOCKING_CHILD", dir.path())
+        .stdout(std::fs::File::create(&stdout)?)
+        .stderr(std::fs::File::create(&stderr)?)
+        .spawn()?;
+    let proc_stat = format!("/proc/{}/stat", child.id());
+    let identity = std::fs::read_to_string(&proc_stat)?;
+    let start = identity
+        .rsplit_once(") ")
+        .ok_or("process stat")?
+        .1
+        .split_whitespace()
+        .nth(19)
+        .ok_or("process start")?
+        .to_owned();
+    std::fs::write(
+        dir.path().join("child-owner.json"),
+        serde_json::json!({
+            "pid": child.id(), "start_time": start, "task": "s4-single-blocking-worker"
+        })
+        .to_string(),
+    )?;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= end {
+            let current = std::fs::read_to_string(&proc_stat)?;
+            assert_eq!(
+                current
+                    .rsplit_once(") ")
+                    .ok_or("process stat")?
+                    .1
+                    .split_whitespace()
+                    .nth(19),
+                Some(start.as_str()),
+                "child identity changed"
+            );
+            child.kill()?;
+            child.wait()?;
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(
+        status.is_some_and(|s| s.success()),
+        "single blocking worker GC/start/stop did not finish: {status:?}\n{}\n{}",
+        std::fs::read_to_string(stdout)?,
+        std::fs::read_to_string(stderr)?
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn gc_kill_child() -> R {
     let Some(root) = std::env::var_os("HOH_S4_GC_CHILD") else {
