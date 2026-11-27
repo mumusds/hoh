@@ -396,3 +396,35 @@ fn staged_objects_keep_a_pin_while_the_write_is_in_progress()
     }
     Ok(())
 }
+
+#[test]
+fn in_place_publication_reserves_and_classifies_without_canonical_proof() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("raw.log");
+    let pins = pins::Pins::for_project(dir.path())?;
+    for (bytes, text) in [
+        (b"text".as_slice(), true),
+        (b"text\0tail".as_slice(), false),
+    ] {
+        std::fs::write(&path, bytes)?;
+        let (sha, size) = reserve_in_place(dir.path(), &path)?;
+        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(sha.text_classification(), Some(text));
+        assert_eq!(pins.count(&sha), 1);
+        assert!(!sha.published_canonical());
+        assert!(!object_path(dir.path(), &sha)?.exists());
+        let restored: ObjectHash = serde_json::from_str(&serde_json::to_string(&sha)?)?;
+        assert!(restored.reservation().is_none());
+        assert_eq!(restored.text_classification(), None);
+        assert!(!restored.published_canonical());
+        let digest = sha.to_string();
+        drop(sha);
+        assert_eq!(pins.count(&digest), 0);
+        let materialized = put_checked(dir.path(), bytes, 0, None)?;
+        assert!(materialized.published_canonical());
+    }
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&path, &link)?;
+    assert!(reserve_in_place(dir.path(), &link).is_err());
+    Ok(())
+}

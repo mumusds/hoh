@@ -637,6 +637,40 @@ pub fn hash_file(file: &Path) -> Result<(String, u64), String> {
     Ok((sha, size))
 }
 
+/// Verify a completed raw log in place when canonical publication failed. This reserves its digest and classifies
+/// the whole file without writing bytes, but deliberately grants no proof that a canonical object was recreated.
+pub fn reserve_in_place(project: &Path, file: &Path) -> Result<(ObjectHash, u64), String> {
+    use std::os::unix::fs::MetadataExt;
+    let at = |error: std::io::Error| format!("{}: {error}", file.display());
+    let relative = file
+        .strip_prefix(project)
+        .map_err(|e| e.to_string())?
+        .to_str()
+        .ok_or_else(|| "raw log path is not UTF-8".to_owned())?;
+    let mut input = open_relative(project, relative).map_err(at)?;
+    let identity = |m: &std::fs::Metadata| {
+        (
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    let before = identity(&input.metadata().map_err(at)?);
+    let (sha, bytes, text) = inspect::inspect(&mut input).map_err(at)?;
+    let reservation = pins::Pins::for_project(project).map_err(at)?.pin(&sha);
+    if bytes != before.2 || identity(&input.metadata().map_err(at)?) != before {
+        return Err(format!(
+            "{}: raw log changed during publication",
+            file.display()
+        ));
+    }
+    Ok((ObjectHash::in_place(sha, reservation, text), bytes))
+}
+
 /// The regular file `file`, opened without blocking; anything else refused without being read (M2T10R-04, -203).
 pub fn open_regular(file: &Path) -> Result<std::fs::File, String> {
     use rustix::fs::{Mode, OFlags};
