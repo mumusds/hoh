@@ -385,13 +385,23 @@ class Run:
     def guardian_cleanup(self, reason: str) -> dict | None:
         """The guardian's cleanup reply with a successful proof, or None when this wrapper must clean up itself: the
         guardian died, or the cleanup deadline passed without a proof."""
+        t0, reported = time.monotonic(), [None]
+
+        def unproven(n: int) -> None:  # M4T03A-400: every wait of proof_s without the proof is recorded and reported
+            since = round(time.monotonic() - t0, 3)
+            self.record(append_jsonl, 'wrapper-guardian-unproven.jsonl', {'wait': n, 'since_request_s': since, **now()})
+            if reported[0] is None or time.monotonic() - reported[0] >= REPORT_EVERY:
+                reported[0] = time.monotonic()
+                self.say(f'the guardian\'s cleanup is still unproven after {round(since)} s: both locks stay held '
+                         f'(records: {self.out})')
         while self.guardian_alive():
             left = self.deadlines['cleanup_mono'] - time.monotonic()
             if left <= 0:
                 self.say('the cleanup deadline passed without the guardian\'s proof: cleaning up here')
                 return None
             try:
-                done = client.request(self.sock, {'op': 'cleanup', 'reason': reason}, timeout=max(1.0, left))
+                done = client.request(self.sock, {'op': 'cleanup', 'reason': reason}, timeout=max(1.0, left),
+                                      wait=self.deadlines['proof_s'], on_wait=unproven)
             except client.GuardianError as exc:
                 self.rec.setdefault('cleanup_errors', []).append({'error': str(exc), **now()})
                 time.sleep(0.5)
@@ -402,6 +412,17 @@ class Run:
             time.sleep(0.5)
         self.say('the guardian is gone: cleaning up here')
         return None
+
+    def record(self, write, name: str, data) -> None:
+        """A failed-pass record under --out (M4T03A-401): a write that fails (disk full, EIO) is reported on stderr and
+        never raised, so the cleanup keeps retrying with both locks held."""
+        try:
+            write(self.out / name, data)
+        except Exception as exc:  # noqa: BLE001 -- a record that cannot be written never ends the cleanup
+            try:
+                self.say(f'could not record {name} under {self.out}: {type(exc).__name__}: {exc}; the cleanup goes on')
+            except Exception:  # noqa: BLE001
+                pass
 
     def restored_manifest(self) -> lifecycle.Manifest:
         """The guardian's persisted manifest plus this wrapper's own work scope and child, should they be missing."""
@@ -440,10 +461,10 @@ class Run:
                 break
             if failed is None:
                 failed = result
-                write_json(self.out / 'wrapper-cleanup-failed.json', dict(result, trigger=trigger))
-            append_jsonl(self.out / 'wrapper-cleanup-overdue.jsonl', {'pass': passes, 'problems': result['problems'],
-                                                                     'since_trigger_s': round(time.monotonic() - trigger['mono'], 3),
-                                                                     **now()})
+                self.record(write_json, 'wrapper-cleanup-failed.json', dict(result, trigger=trigger))
+            self.record(append_jsonl, 'wrapper-cleanup-overdue.jsonl', {'pass': passes, 'problems': result['problems'],
+                                                                       'since_trigger_s': round(time.monotonic() - trigger['mono'], 3),
+                                                                       **now()})
             if reported is None or time.monotonic() - reported >= REPORT_EVERY:
                 reported = time.monotonic()
                 self.say(f'cleanup still unproven after {passes} pass(es), {round(reported - trigger["mono"])} s: both '

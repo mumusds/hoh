@@ -13,7 +13,7 @@ guardian die or overrun the cleanup deadline, performs the same cleanup itself b
 Protocol: one JSON object per connection and one reply. The first connection is `hello` with the two descriptors.
 """
 from __future__ import annotations
-import json, os, select, signal, socket, time
+import json, os, select, signal, socket, sys, time
 from pathlib import Path
 import admission, lifecycle
 from locks import holds_lock
@@ -193,8 +193,9 @@ class Guardian:
         # The proof is retried until it holds: the locks are never released on a failed one (DC-M4T03A 1). Each pass
         # signals what is still registered and alive (TERM, then KILL after the grace), so a pass that failed because
         # a process had not yet ended is followed by one after its SIGKILL; past the cleanup deadline that is logged.
-        failed = None
+        failed, passes = None, 0
         while True:
+            passes += 1
             deadline = time.monotonic() + self.hello['deadlines'].get('proof_s', 30)
             try:
                 result = self.manifest.cleanup(deadline)
@@ -202,18 +203,30 @@ class Guardian:
                 result = {'ok': False, 'problems': [f'the cleanup pass raised {type(exc).__name__}: {exc}'], 'steps': {}}
             if result['ok']:
                 break
+            # Every failed pass is logged (M4T03A-400); a record that cannot be written is reported, never raised (401).
             if failed is None:
                 failed = dict(result, trigger=self.trigger, at=now(), manifest=self.manifest.describe())
-                write_json(self.state / 'cleanup-failed.json', failed)
-                self.log('cleanup_unproven', problems=result['problems'])
+                self.record(lambda: write_json(self.state / 'cleanup-failed.json', failed))
+            self.record(lambda: self.log('cleanup_unproven', **{'pass': passes, 'problems': result['problems']}))
             if time.monotonic() >= self.hello['deadlines']['cleanup_mono']:
-                self.log('cleanup_overdue', problems=result['problems'])
+                self.record(lambda: self.log('cleanup_overdue', **{'pass': passes, 'problems': result['problems']}))
             time.sleep(0.5)
         result.update(trigger=self.trigger, finished=now(), passes_failed=failed is not None,
                       proof_s=round(time.monotonic() - self.trigger['mono'], 3), manifest=self.manifest.describe())
         self.proof = result
         write_json(self.state / 'cleanup.json', result)
         self.log('cleanup_done', ok=result['ok'], problems=result['problems'], proof_s=result['proof_s'])
+
+    @staticmethod
+    def record(write) -> None:
+        try:
+            write()
+        except Exception as exc:  # noqa: BLE001 -- a failed-pass record never ends the cleanup (M4T03A-401)
+            try:
+                print(f'guardian: could not record a failed cleanup pass: {type(exc).__name__}: {exc}; retrying',
+                      file=sys.stderr, flush=True)
+            except Exception:  # noqa: BLE001
+                pass
 
     def release(self) -> None:
         for fd in self.lock_fds:

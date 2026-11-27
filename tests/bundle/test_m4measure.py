@@ -878,6 +878,70 @@ class OwnCleanup(unittest.TestCase):
         self.assertEqual([x['pass'] for x in rows],[1,2]);self.assertTrue(all('OSError' in x['problems'][0] for x in rows),rows)
         self.assertTrue((d/'wrapper-cleanup-failed.json').exists());self.assertIn('cleanup still unproven',said[0])
 
+    def guardian_wait(self,d,said):
+        # A guardian that is alive and busy with a proof that never holds: it takes the request and never answers.
+        import socket,threading,wrapper
+        srv=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);srv.bind(str(d/'g.sock'));srv.listen(4);held=[]
+        def serve():
+            try:
+                while True:held.append(srv.accept()[0])
+            except OSError:pass
+        threading.Thread(target=serve,daemon=True).start()
+        self.addCleanup(lambda:[c.close() for c in held+[srv]])
+        r=wrapper.Run.__new__(wrapper.Run)
+        r.deadlines={'proof_s':0.5,'cleanup_mono':time.monotonic()+2.5};r.out=d;r.say=said.append;r.rec={}
+        r.sock=d/'g.sock';r.state=d/'guardian';r.guardian_alive=lambda:True
+        return r
+    def test_a_guardian_proof_still_failing_before_the_deadline_is_polled_recorded_and_reported(self):
+        # M4T03A-400: while the guardian lives and its proof keeps failing, the wrapper waits at most proof_s at a time
+        # for its answer, records every unproven wait and reports on stderr; past the cleanup deadline it cleans up itself.
+        d=tmpdir(self);said=[];r=self.guardian_wait(d,said);t0=time.monotonic()
+        self.assertIsNone(r.guardian_cleanup('normal'))
+        rows=[json.loads(x) for x in (d/'wrapper-guardian-unproven.jsonl').read_text().splitlines()]
+        self.assertGreaterEqual(len(rows),4,rows);self.assertEqual([x['wait'] for x in rows],list(range(1,len(rows)+1)))
+        monos=[x['mono'] for x in rows];gaps=[b-a for a,b in zip([t0]+monos,monos)]
+        self.assertLessEqual(max(gaps),0.5+0.25,gaps)
+        self.assertTrue(any('still unproven' in x for x in said),said)
+    def test_a_failed_pass_that_cannot_be_recorded_is_reported_and_retried(self):
+        # M4T03A-401: the records of failed passes are written inside try/except: a write that fails (disk full, EIO;
+        # here a directory in the file's place) is reported on stderr and the cleanup keeps retrying, never released.
+        import argparse,wrapper
+        d=tmpdir(self);said=[]
+        for name in ('wrapper-cleanup-failed.json','wrapper-cleanup-overdue.jsonl','wrapper-guardian-unproven.jsonl'):
+            (d/name).mkdir()
+        r=wrapper.Run.__new__(wrapper.Run)
+        r.a=argparse.Namespace(barrier=None);r.deadlines={'proof_s':1.0,'cleanup_mono':0.0};r.out=d;r.say=said.append;r.guardian_fd=None
+        passes=[]
+        class Proven:
+            def cleanup(self,deadline):
+                passes.append(1);return {'ok':len(passes)>=3,'problems':[] if len(passes)>=3 else ['still populated'],'steps':{}}
+            def describe(self):return {}
+            def close(self):pass
+        r.restored_manifest=Proven
+        res=r.own_cleanup('normal')
+        self.assertTrue(res['ok']);self.assertEqual(res['passes_failed'],2)
+        self.assertTrue(any('could not record' in x for x in said),said)
+        said.clear();r=self.guardian_wait(d,said)
+        self.assertIsNone(r.guardian_cleanup('normal'))
+        self.assertTrue(any('could not record' in x for x in said),said)
+    def test_the_guardian_records_every_failed_pass_and_keeps_retrying_when_a_record_fails(self):
+        # M4T03A-400/401 in the guardian: each failed pass is logged; a failed-pass record that cannot be written is
+        # reported, and the passes go on until the proof holds.
+        import guardian
+        d=tmpdir(self);g=guardian.Guardian(d,d/'g.sock');(d/'cleanup-failed.json').mkdir()
+        g.hello={'deadlines':{'proof_s':0.2,'cleanup_mono':time.monotonic()+60},'declared_cgroups':[]}
+        passes=[]
+        class M:
+            scopes=[];cgroups=[]
+            def cleanup(self,deadline):
+                passes.append(1);return {'ok':len(passes)>=3,'problems':[] if len(passes)>=3 else ['still populated'],'steps':{}}
+            def describe(self):return {}
+        g.manifest=M();g.sample_start=time.monotonic()
+        g.start_cleanup('normal')
+        self.assertTrue(g.proof['ok']);self.assertEqual(len(passes),3)
+        events=[json.loads(x) for x in (d/'guardian.jsonl').read_text().splitlines()]
+        self.assertEqual([e['pass'] for e in events if e['event']=='cleanup_unproven'],[1,2])
+
 class GuardianHello(unittest.TestCase):
     """M4T03A-112: a refused hello leaves no lock descriptor open in the guardian."""
     def test_a_hello_for_a_gone_runner_closes_the_received_descriptors(self):
