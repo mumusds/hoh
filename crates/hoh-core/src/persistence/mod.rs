@@ -57,6 +57,7 @@ mod timeline;
 mod ui;
 mod ui_task;
 pub use artifact_lookup::ArtifactRecord;
+pub use commands::{sse_event_bytes, sse_event_json};
 pub use evidence_page::{EvidenceAcceptanceRow, EvidenceArtifactRef, EvidenceItem, EvidencePage};
 pub use input_page::{InputSourceRef, InputStateItem, InputsPage};
 pub use pages::{Cursor, CursorError, InputStatePageRef, QueryError, query_digest};
@@ -3118,6 +3119,17 @@ impl Reader {
     /// At most `limit` events after seq `after`, in order.
     pub fn events_after(&self, after: i64, limit: usize) -> Result<Vec<EventRow>, PersistError> {
         commands::events_after(&self.conn, after, limit)
+    }
+
+    /// At most `max_items` events after seq `after`, bounded by `max_bytes` serialized SSE bytes,
+    /// always returning at least 1 row when any row exists (AC-064-05).
+    pub fn events_after_bounded(
+        &self,
+        after: i64,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<EventRow>, PersistError> {
+        commands::events_after_bounded(&self.conn, after, max_items, max_bytes)
     }
 
     /// Event identities at the specified committed watermark (CR-028 section 2.1).

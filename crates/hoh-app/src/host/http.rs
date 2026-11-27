@@ -20,13 +20,46 @@ type ConnectionPeer =
     futures_util::future::Shared<futures_util::future::BoxFuture<'static, super::origin::Peer>>;
 use hoh_core::persistence::{
     CommandOutcome, EventRow, FileTeam, Input, Intent, NewEvent, NewOutbox, PersistError, Reader,
-    RunTarget, Store, SubmitCommand, TeamChange,
+    RunTarget, Store, SubmitCommand, TeamChange, sse_event_json,
 };
 use hoh_core::protocol::{self, Command, CommandBody, RunState};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
+
+/// Host-wide summary of ended SSE streams (per-stream gauges are logged once at stream end, Q8; `/healthz` unchanged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SseMetrics {
+    pub streams_ended: usize,
+    pub max_pending_items: usize,
+    pub max_pending_bytes: usize,
+    pub total_events_sent: usize,
+    pub total_oversized_events: usize,
+}
+
+#[derive(Default)]
+pub(super) struct SseHostStats {
+    pub(super) streams_ended: std::sync::atomic::AtomicUsize,
+    pub(super) max_pending_items: std::sync::atomic::AtomicUsize,
+    pub(super) max_pending_bytes: std::sync::atomic::AtomicUsize,
+    pub(super) total_events_sent: std::sync::atomic::AtomicUsize,
+    pub(super) total_oversized_events: std::sync::atomic::AtomicUsize,
+}
+
+impl SseHostStats {
+    pub(super) fn snapshot(&self) -> SseMetrics {
+        use std::sync::atomic::Ordering;
+        let streams_ended = self.streams_ended.load(Ordering::SeqCst);
+        SseMetrics {
+            streams_ended,
+            max_pending_items: self.max_pending_items.load(Ordering::SeqCst),
+            max_pending_bytes: self.max_pending_bytes.load(Ordering::SeqCst),
+            total_events_sent: self.total_events_sent.load(Ordering::SeqCst),
+            total_oversized_events: self.total_oversized_events.load(Ordering::SeqCst),
+        }
+    }
+}
 
 /// What every request handler shares.
 pub(super) struct Shared {
@@ -53,6 +86,8 @@ pub(super) struct Shared {
     pub(super) root: std::path::PathBuf,
     /// Per-process full-file validation cache for `searchArtifact` (CR-028 Q11).
     pub(super) search_cache: super::artifact_search::SearchValidationCache,
+    /// Aggregated per-stream SSE gauge roll-up recorded on stream drop (CR-028 Q8).
+    pub(super) sse_stats: SseHostStats,
 }
 
 /// One open event stream, counted while it lives.
@@ -85,8 +120,10 @@ enum Via {
     Unix,
 }
 
-/// Events read from the store per query while replaying.
+/// Events read from the store per query while replaying (max items per SSE batch, AC-064-05).
 const PAGE: usize = 500;
+/// Serialized byte ceiling per SSE replay batch (1 MiB, AC-064-05).
+const MAX_SSE_BYTES: usize = 1 << 20;
 
 fn routes(shared: Arc<Shared>, via: Via) -> Router {
     Router::new()
@@ -1681,22 +1718,100 @@ struct EventsQuery {
 /// The protocol `Event` of a stored one: its attempt is its payload's `attempt_id` when that is a string, else none
 /// (docs/adr/ADR-031.md decision 10).
 fn event_json(event: &EventRow) -> Value {
-    json!({
-        "schema_version": "1.0",
-        "project_id": event.project_id,
-        "seq": event.seq,
-        "event_id": event.event_id,
-        "run_id": event.run_id,
-        "attempt_id": event.payload.get("attempt_id").and_then(Value::as_str),
-        "at": event.created_at,
-        "kind": event.kind,
-        "payload": event.payload,
-    })
+    sse_event_json(event)
+}
+
+/// One pre-serialized SSE event awaiting emission.
+struct QueuedSse {
+    seq: i64,
+    data: String,
+    frame_bytes: usize,
+}
+
+impl QueuedSse {
+    fn from_row(event: &EventRow) -> Self {
+        let data = event_json(event).to_string();
+        let seq_len = event.seq.to_string().len();
+        let frame_bytes = "id: ".len() + seq_len + "\ndata: ".len() + data.len() + "\n\n".len();
+        Self {
+            seq: event.seq,
+            data,
+            frame_bytes,
+        }
+    }
+}
+
+/// Per-stream atomic SSE gauges logged once at stream end (CR-028 Q8; `/healthz` unchanged).
+struct StreamGauges {
+    shared: Arc<Shared>,
+    max_pending_items: std::sync::atomic::AtomicUsize,
+    max_pending_bytes: std::sync::atomic::AtomicUsize,
+    events_sent: std::sync::atomic::AtomicUsize,
+    oversized_events: std::sync::atomic::AtomicUsize,
+}
+
+impl StreamGauges {
+    fn new(shared: Arc<Shared>) -> Self {
+        Self {
+            shared,
+            max_pending_items: std::sync::atomic::AtomicUsize::new(0),
+            max_pending_bytes: std::sync::atomic::AtomicUsize::new(0),
+            events_sent: std::sync::atomic::AtomicUsize::new(0),
+            oversized_events: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn record_pending(&self, items: usize, bytes: usize) {
+        use std::sync::atomic::Ordering;
+        self.max_pending_items.fetch_max(items, Ordering::Relaxed);
+        self.max_pending_bytes.fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    fn record_sent(&self, frame_bytes: usize) {
+        use std::sync::atomic::Ordering;
+        self.events_sent.fetch_add(1, Ordering::Relaxed);
+        if frame_bytes > MAX_SSE_BYTES {
+            self.oversized_events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for StreamGauges {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        let items = self.max_pending_items.load(Ordering::Relaxed);
+        let bytes = self.max_pending_bytes.load(Ordering::Relaxed);
+        let sent = self.events_sent.load(Ordering::Relaxed);
+        let oversized = self.oversized_events.load(Ordering::Relaxed);
+        self.shared
+            .sse_stats
+            .max_pending_items
+            .fetch_max(items, Ordering::SeqCst);
+        self.shared
+            .sse_stats
+            .max_pending_bytes
+            .fetch_max(bytes, Ordering::SeqCst);
+        self.shared
+            .sse_stats
+            .total_events_sent
+            .fetch_add(sent, Ordering::SeqCst);
+        self.shared
+            .sse_stats
+            .total_oversized_events
+            .fetch_add(oversized, Ordering::SeqCst);
+        self.shared
+            .sse_stats
+            .streams_ended
+            .fetch_add(1, Ordering::SeqCst);
+        log(&format!(
+            "sse.stream_ended max_pending_items={items} max_pending_bytes={bytes} events_sent={sent} oversized_events={oversized}"
+        ));
+    }
 }
 
 /// `GET /v1/events` (openapi `streamEvents`): the high watermark H is taken first, then (after, H] is replayed from
-/// the database and every later commit is read from it as the watermark moves, so a client sees each committed event
-/// once, in seq order, and nothing that did not commit.
+/// the database in byte-bounded batches (<= 500 items, <= 1 MiB, always >= 1 row) and every later commit is read from
+/// it as the watermark moves, so a client sees each committed event once, in seq order, and nothing that did not commit.
 async fn stream_events(
     State(shared): State<Arc<Shared>>,
     query: Result<Query<EventsQuery>, axum::extract::rejection::QueryRejection>,
@@ -1758,11 +1873,15 @@ async fn stream_events(
     let state = Stream_ {
         stop: shared.stop.clone(),
         _subscribed: Subscribed::new(shared.clone()),
+        gauges: StreamGauges::new(shared.clone()),
         shared,
         watermark,
         cursor: after,
         target: high,
         pending: std::collections::VecDeque::new(),
+        pending_bytes: 0,
+        in_flight_items: 0,
+        in_flight_bytes: 0,
         run_id: query.run_id,
         kinds,
     };
@@ -1776,6 +1895,8 @@ struct Stream_ {
     shared: Arc<Shared>,
     /// Counts the stream while it is open.
     _subscribed: Subscribed,
+    /// Per-stream gauges logged once on drop (Q8).
+    gauges: StreamGauges,
     /// The host's stop: the stream ends with it.
     stop: tokio::sync::watch::Receiver<bool>,
     watermark: tokio::sync::watch::Receiver<i64>,
@@ -1783,47 +1904,73 @@ struct Stream_ {
     cursor: i64,
     /// The seq to read up to before waiting for the next commit.
     target: i64,
-    pending: std::collections::VecDeque<EventRow>,
+    pending: std::collections::VecDeque<QueuedSse>,
+    pending_bytes: usize,
+    /// Accounting for the single yielded item currently in flight to the HTTP writer.
+    in_flight_items: usize,
+    in_flight_bytes: usize,
     run_id: Option<String>,
     kinds: Option<Vec<String>>,
 }
 
 fn events(state: Stream_) -> impl Stream<Item = Result<SseEvent, Infallible>> {
     stream::unfold(state, |mut s| async move {
+        // The previously yielded item has now been consumed by the response writer.
+        s.in_flight_items = 0;
+        s.in_flight_bytes = 0;
         loop {
             // Every step looks at the stop, so a stream that is replaying ends with it too (M2T12R-98).
             if *s.stop.borrow() {
                 return None;
             }
-            if let Some(event) = s.pending.pop_front() {
-                let wanted = s
-                    .run_id
-                    .as_ref()
-                    .is_none_or(|id| event.run_id.as_ref() == Some(id))
-                    && s.kinds.as_ref().is_none_or(|k| k.contains(&event.kind));
-                if !wanted {
-                    continue;
-                }
-                let sse = SseEvent::default()
-                    .id(event.seq.to_string())
-                    .data(event_json(&event).to_string());
+            if let Some(item) = s.pending.pop_front() {
+                s.pending_bytes = s.pending_bytes.saturating_sub(item.frame_bytes);
+                s.in_flight_items = 1;
+                s.in_flight_bytes = item.frame_bytes;
+                s.gauges.record_pending(
+                    s.pending.len() + s.in_flight_items,
+                    s.pending_bytes + s.in_flight_bytes,
+                );
+                s.gauges.record_sent(item.frame_bytes);
+                let sse = SseEvent::default().id(item.seq.to_string()).data(item.data);
                 return Some((Ok(sse), s));
             }
             if s.cursor < s.target {
                 let (after, upto) = (s.cursor, s.target);
-                let page = read(&s.shared, move |reader| reader.events_after(after, PAGE)).await;
+                let page = read(&s.shared, move |reader| {
+                    reader.events_after_bounded(after, PAGE, MAX_SSE_BYTES)
+                })
+                .await;
                 match page {
                     Ok(rows) if !rows.is_empty() => {
+                        let mut saw_past_upto = false;
+                        let mut any_upto = false;
                         for row in rows {
                             if row.seq > upto {
+                                saw_past_upto = true;
                                 break;
                             }
+                            any_upto = true;
                             s.cursor = row.seq;
-                            s.pending.push_back(row);
+                            let wanted = s
+                                .run_id
+                                .as_ref()
+                                .is_none_or(|id| row.run_id.as_ref() == Some(id))
+                                && s.kinds.as_ref().is_none_or(|k| k.contains(&row.kind));
+                            if wanted {
+                                let queued = QueuedSse::from_row(&row);
+                                s.pending_bytes =
+                                    s.pending_bytes.saturating_add(queued.frame_bytes);
+                                s.pending.push_back(queued);
+                            }
                         }
-                        if s.pending.is_empty() {
+                        if saw_past_upto || !any_upto {
                             s.cursor = upto;
                         }
+                        s.gauges.record_pending(
+                            s.pending.len() + s.in_flight_items,
+                            s.pending_bytes + s.in_flight_bytes,
+                        );
                     }
                     // The watermark said there is more; an empty or failed read ends the stream, the client resumes.
                     _ => return None,

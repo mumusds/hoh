@@ -1260,6 +1260,86 @@ pub(super) fn events_after(
     Ok(events)
 }
 
+/// Protocol `Event` JSON representation of a stored event row (shared by persistence byte-bounding and HTTP SSE).
+pub fn sse_event_json(event: &EventRow) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": "1.0",
+        "project_id": event.project_id,
+        "seq": event.seq,
+        "event_id": event.event_id,
+        "run_id": event.run_id,
+        "attempt_id": event.payload.get("attempt_id").and_then(serde_json::Value::as_str),
+        "at": event.created_at,
+        "kind": event.kind,
+        "payload": event.payload,
+    })
+}
+
+/// Exact serialized SSE frame byte size (`id: <seq>\ndata: <json>\n\n`).
+pub fn sse_event_bytes(event: &EventRow) -> usize {
+    let data = sse_event_json(event).to_string();
+    let seq_len = event.seq.to_string().len();
+    "id: ".len() + seq_len + "\ndata: ".len() + data.len() + "\n\n".len()
+}
+
+/// At most `max_items` events with seq above `after`, bounded by `max_bytes` serialized SSE bytes,
+/// always returning at least 1 row if any row exists (CR-028 / AC-064-05).
+pub(super) fn events_after_bounded(
+    conn: &Connection,
+    after: i64,
+    max_items: usize,
+    max_bytes: usize,
+) -> Result<Vec<EventRow>, PersistError> {
+    let item_cap = max_items.max(1);
+    let mut statement = conn
+        .prepare(
+            "SELECT seq, project_id, event_id, run_id, kind, payload_json, created_at FROM events \
+             WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+        )
+        .map_err(sqlite_error)?;
+    let rows = statement
+        .query_map(
+            params![after, i64::try_from(item_cap).unwrap_or(i64::MAX)],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .map_err(sqlite_error)?;
+    let mut events = Vec::new();
+    let mut total_bytes: usize = 0;
+    for row in rows {
+        let (seq, project_id, event_id, run_id, kind, payload, created_at) =
+            row.map_err(sqlite_error)?;
+        let payload = serde_json::from_str(&payload).map_err(|e| {
+            PersistError::IntegrityViolation(format!("event {seq} has an unreadable payload: {e}"))
+        })?;
+        let event = EventRow {
+            seq,
+            project_id,
+            event_id,
+            run_id,
+            kind,
+            payload,
+            created_at,
+        };
+        let row_bytes = sse_event_bytes(&event);
+        if !events.is_empty() && total_bytes.saturating_add(row_bytes) > max_bytes {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(row_bytes);
+        events.push(event);
+    }
+    Ok(events)
+}
+
 /// Whether the connection refuses a write: a statement that would write nothing still needs a write transaction.
 pub(super) fn refuses_writes(conn: &Connection) -> bool {
     conn.execute("UPDATE projects SET host_epoch = host_epoch WHERE 0", [])
