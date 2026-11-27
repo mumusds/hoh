@@ -660,6 +660,10 @@ impl StreamingUtf8 {
     }
 }
 
+/// Extra padding bytes beyond `MAX_CONTEXT_BYTES` when reading context windows so any grapheme
+/// crossing a clipped window edge is guaranteed > `MAX_CONTEXT_BYTES` and can be safely excluded.
+const CONTEXT_READ_PAD: u64 = (MAX_CONTEXT_BYTES + 8) as u64;
+
 /// Extract valid UTF-8 context around `[match_offset .. match_offset + match_len)`,
 /// clipped at Unicode grapheme boundaries and at most 256 encoded bytes.
 fn extract_context(
@@ -668,10 +672,10 @@ fn extract_context(
     match_offset: u64,
     match_len: usize,
 ) -> Result<String, SearchError> {
-    let raw_start = match_offset.saturating_sub(MAX_CONTEXT_BYTES as u64);
+    let raw_start = match_offset.saturating_sub(CONTEXT_READ_PAD);
     let raw_end = match_offset
         .saturating_add(match_len as u64)
-        .saturating_add(MAX_CONTEXT_BYTES as u64)
+        .saturating_add(CONTEXT_READ_PAD)
         .min(file_size);
     let to_read = (raw_end - raw_start) as usize;
     let mut raw = vec![0u8; to_read];
@@ -724,7 +728,14 @@ fn clip_grapheme_context(
         return String::new();
     }
 
-    // Find minimal grapheme range covering [rel_start .. rel_end).
+    // Never return a potentially split edge grapheme when the read window was truncated.
+    let safe_lo = usize::from(clipped_left);
+    let safe_hi = graphemes.len().saturating_sub(usize::from(clipped_right));
+    if safe_lo >= safe_hi {
+        return String::new();
+    }
+
+    // Find minimal original-text grapheme range covering [rel_start .. rel_end).
     let mut lo = graphemes
         .iter()
         .rposition(|&(s, _)| s <= rel_start)
@@ -734,39 +745,44 @@ fn clip_grapheme_context(
         .position(|&(_, e)| e >= rel_end)
         .map_or(graphemes.len(), |i| i + 1);
 
-    // If the covering grapheme cluster(s) alone exceed 256 bytes (e.g. 256-byte match + trailing combining mark),
-    // fall back to grapheme-clipping the exact match slice (which is guaranteed <= 256 bytes and valid UTF-8).
-    let cur_bytes = graphemes[hi - 1].1 - graphemes[lo].0;
-    if cur_bytes > MAX_CONTEXT_BYTES {
-        let mut out = String::new();
-        for g in window[rel_start..rel_end].graphemes(true) {
-            if out.len() + g.len() > MAX_CONTEXT_BYTES {
-                break;
-            }
-            out.push_str(g);
+    // If the covering grapheme cluster(s) exceed 256 bytes or touch a clipped edge cluster,
+    // keep only complete original-text graphemes within [safe_lo .. safe_hi) that fit the budget;
+    // never re-segment the match slice or return a truncated fragment of an oversized grapheme.
+    let fits_whole_cover = lo >= safe_lo
+        && hi <= safe_hi
+        && lo < hi
+        && (graphemes[hi - 1].1 - graphemes[lo].0) <= MAX_CONTEXT_BYTES;
+    if !fits_whole_cover {
+        let clamped_lo = lo.max(safe_lo);
+        let clamped_hi = hi.min(safe_hi);
+        if clamped_lo >= clamped_hi {
+            return String::new();
         }
-        return out;
+        let Some(start) = (clamped_lo..clamped_hi)
+            .find(|&idx| (graphemes[idx].1 - graphemes[idx].0) <= MAX_CONTEXT_BYTES)
+        else {
+            return String::new();
+        };
+        let mut end = start + 1;
+        while end < clamped_hi
+            && (graphemes[end].1 - graphemes[start].0) <= MAX_CONTEXT_BYTES
+        {
+            end += 1;
+        }
+        return window[graphemes[start].0..graphemes[end - 1].1].to_owned();
     }
 
-    // Avoid exposing a potentially split edge grapheme when the read window was truncated.
-    let min_lo = usize::from(clipped_left && lo > 0);
-    let max_hi = if clipped_right && hi < graphemes.len() {
-        graphemes.len() - 1
-    } else {
-        graphemes.len()
-    };
-
-    // Expand symmetrically around the match within MAX_CONTEXT_BYTES.
+    // Expand symmetrically around the match within [safe_lo .. safe_hi) and MAX_CONTEXT_BYTES.
     loop {
         let mut grew = false;
-        if lo > min_lo {
+        if lo > safe_lo {
             let cand_bytes = graphemes[hi - 1].1 - graphemes[lo - 1].0;
             if cand_bytes <= MAX_CONTEXT_BYTES {
                 lo -= 1;
                 grew = true;
             }
         }
-        if hi < max_hi {
+        if hi < safe_hi {
             let cand_bytes = graphemes[hi].1 - graphemes[lo].0;
             if cand_bytes <= MAX_CONTEXT_BYTES {
                 hi += 1;
@@ -836,5 +852,47 @@ mod tests {
             assert!(!g.starts_with('\u{1F3FD}'));
             assert!(!g.starts_with('\u{200D}'));
         }
+    }
+
+    #[test]
+    fn grapheme_context_preserves_original_boundaries_for_oversized_cluster() {
+        // 1. Single 257-byte grapheme (`a` + 128 combining acute accents); matching `a` must NOT return truncated "a".
+        let huge_cluster = format!("a{}", "\u{0301}".repeat(128));
+        assert_eq!(huge_cluster.len(), 257);
+        assert_eq!(huge_cluster.graphemes(true).count(), 1);
+        let ctx1 = clip_grapheme_context(&huge_cluster, 0, 1, false, false);
+        assert_eq!(
+            ctx1, "",
+            "single grapheme exceeding budget must not be returned as a truncated fragment"
+        );
+
+        // 2. Oversized grapheme surrounded by normal ASCII: still never splits the oversized cluster.
+        let wrapped = format!("X{huge_cluster}Y");
+        let ctx2 = clip_grapheme_context(&wrapped, 1, 2, false, false);
+        assert_eq!(ctx2, "");
+
+        // 3. 256-byte match ending on base char `e` followed by combining acute accent `\u{0301}`:
+        // original text has 255 `a` graphemes + 1 `e\u{0301}` grapheme (258 bytes total);
+        // context must stop at the original grapheme boundary (255 `a`s), never splitting `e\u{0301}` into `e`.
+        let combined = format!("{}e\u{0301}", "a".repeat(255));
+        assert_eq!(combined.len(), 258);
+        let ctx3 = clip_grapheme_context(&combined, 0, 256, false, false);
+        assert_eq!(ctx3, "a".repeat(255));
+        assert!(ctx3.len() <= MAX_CONTEXT_BYTES);
+
+        // 4. File-backed extract_context on a 401-byte single grapheme that exceeds the read window.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("huge.txt");
+        let huge_401 = format!("a{}", "\u{0301}".repeat(200));
+        assert_eq!(huge_401.len(), 401);
+        std::fs::write(&path, huge_401.as_bytes()).expect("write");
+        let mut f = File::open(&path).expect("open");
+        let ctx4 = extract_context(&mut f, huge_401.len() as u64, 0, 1)
+            .ok()
+            .expect("extract");
+        assert_eq!(
+            ctx4, "",
+            "window-clipped oversized grapheme must not be returned as a truncated fragment"
+        );
     }
 }
