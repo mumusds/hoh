@@ -386,6 +386,36 @@ class Exclusive(unittest.TestCase):
         self.assertIn('unregistered_workload',rec['cleanup']['verdict']['classes'])
         self.assertEqual((r.returncode,rec['result'],rec['reason']),(78,'SKIPPED','MEASUREMENT_NOISE'),r.stderr)
         self.assertIn('MEASUREMENT_NOISE',r.stderr);self.assertTrue(rec['proof_ok'])
+    def test_a_descendant_moved_into_a_self_made_sibling_cgroup_is_unregistered_load_78(self):
+        # M4T03A-502: the same user can move a child of the workload into a cgroup it made beside the work scope; the
+        # cleanup cannot see it (a residual without privilege), so the noise verdict counts it as unregistered load and
+        # the measurement is skipped 78, never passed.
+        cpu=sorted(os.sched_getaffinity(0))[0];info=self.dir/'moved.json'
+        code=('import json,os,subprocess,sys,time\n'
+              'cg=open("/proc/self/cgroup").read().split("::",1)[1].strip()\n'
+              f'sib=os.path.join("/sys/fs/cgroup"+os.path.dirname(cg),"hoh-m4-t502-{os.getpid()}-{time.monotonic_ns()}")\n'
+              f'p=subprocess.Popen([sys.executable,"-c","import os\\nos.sched_setaffinity(0,{{{cpu}}})\\nwhile True:pass"],'
+              'stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n'
+              'os.mkdir(sib);open(os.path.join(sib,"cgroup.procs"),"w").write(str(p.pid))\n'
+              'start=open(f"/proc/{p.pid}/stat").read().rsplit(")",1)[1].split()[19]\n'
+              f'open("{info}.part","w").write(json.dumps({{"pid":p.pid,"start":start,"dir":sib}}));os.rename("{info}.part","{info}")\n'
+              'time.sleep(6)\n')
+        def cleanup():
+            if not info.exists():return
+            m=json.loads(info.read_text())
+            if alive(m['pid'],m['start']):os.kill(m['pid'],signal.SIGKILL)
+            wait_for(lambda:not alive(m['pid'],m['start']),10,'the moved spinner ended')
+            wait_for(lambda:(Path(m['dir'])/'cgroup.events').read_text().find('populated 0')>=0,10,'the sibling is empty')
+            os.rmdir(m['dir'])
+        self.addCleanup(cleanup)
+        r=self.wrap(sys.executable,'-c',code,extra=['--cpus',str(cpu)])
+        moved=json.loads(info.read_text());rec=self.record()
+        self.assertTrue(rec['proof_ok'],rec)
+        self.assertNotIn('hoh-m4-work-',lifecycle.cgroup_of(moved['pid']),'the spinner never left the work scope')
+        verdict=rec['cleanup']['verdict']
+        self.assertEqual((verdict['status'],r.returncode,rec['reason']),('NOISE',78,'MEASUREMENT_NOISE'),(verdict,r.stderr))
+        pids=[t['pid'] for t in verdict['evidence'].get('unregistered_workload',[])]
+        self.assertIn(moved['pid'],pids,verdict)
     def test_a_noise_verdict_survives_the_wrappers_own_cleanup(self):
         # M4T03A-200 (E2): the guardian records a NOISE verdict, then dies at the cleanup barrier after a workload that
         # exited 0; the wrapper's own cleanup keeps that verdict: 78 MEASUREMENT_NOISE, not 0.
@@ -892,18 +922,32 @@ class Limits(unittest.TestCase):
         self.assertEqual((rec['reason'],rec['classes']),('MEASUREMENT_NOISE',['lock_coverage_unverifiable']))
 
 def window(mono,tasks=(),cover=True):return {'mono':mono,'wall':mono,'lock_coverage':cover,'tasks':list(tasks)}
-TREE={'tree_cgroups':['/user.slice/m/hoh-m4-manager-x.scope'],'declared_cgroups':['/system.slice/systemd-journald.service']}
+TREE={'tree_cgroups':['/user.slice/m/hoh-m4-manager-x.scope'],'declared_cgroups':['/system.slice/systemd-journald.service'],
+      'guardian_cgroup':'/user.slice/m/app.slice/hoh-m4-guardian-x.service','runner_cgroup':'/user.slice/session-1.scope'}
 KERNEL={'pid':2,'tid':2,'start':'0','comm':'kworker/0:1','cgroup':'/','kthread':True,'runner_descendant':False}
 OURS={'pid':10,'tid':10,'start':'5','comm':'hoh','cgroup':'/user.slice/m/hoh-m4-manager-x.scope/h/x','kthread':False,'runner_descendant':False}
-CHILD={'pid':11,'tid':11,'start':'6','comm':'cargo','cgroup':'/user.slice/session-1.scope','kthread':False,'runner_descendant':True}
+CHILD={'pid':11,'tid':11,'start':'6','comm':'systemd-run','cgroup':'/user.slice/session-1.scope','kthread':False,'runner_descendant':True,'runner_child':True}
+GUARDIAN={'pid':13,'tid':13,'start':'2','comm':'systemctl','cgroup':'/user.slice/m/app.slice/hoh-m4-guardian-x.service','kthread':False,'runner_descendant':False}
+# M4T03A-502: a descendant of the runner that left the registered tree (a self-made sibling cgroup, the guardian's or the
+# runner's own cgroup below its direct children) escapes the cleanup, so it is load nobody registered.
+MOVED=[dict(CHILD,pid=20,comm='rustc',cgroup='/user.slice/m/app.slice/hoh-m4-sib-1',runner_child=False),
+       dict(CHILD,pid=21,comm='rustc',cgroup='/user.slice/m/app.slice/hoh-m4-sib-2',runner_child=True),
+       dict(CHILD,pid=22,comm='rustc',runner_child=False),dict(CHILD,pid=23,comm='rustc',runner_child=None),
+       dict(GUARDIAN,pid=24,comm='rustc',runner_descendant=True),dict(CHILD,pid=25,cgroup='/user.slice/session-1.scope/x')]
 JOURNAL={'pid':12,'tid':12,'start':'1','comm':'systemd-journal','cgroup':'/system.slice/systemd-journald.service','kthread':False,'runner_descendant':False}
 STRANGER={'pid':99,'tid':99,'start':'7','comm':'rustc','cgroup':'/user.slice/other.scope','kthread':False,'runner_descendant':False}
 
 class Noise(unittest.TestCase):
     """The admission component: three noise classes, never the product's own load (M4A-1502 NOISE)."""
     def test_allowed_tasks_are_not_noise(self):
-        v=admission.evaluate([window(1.0,[KERNEL,OURS,CHILD,JOURNAL]),window(2.0),window(3.0)],0.5,3.5,TREE)
+        v=admission.evaluate([window(1.0,[KERNEL,OURS,CHILD,JOURNAL,GUARDIAN]),window(2.0),window(3.0)],0.5,3.5,TREE)
         self.assertEqual((v['status'],v['classes']),('OK',[]))
+    def test_a_runner_descendant_outside_the_registered_tree_is_unregistered_load(self):
+        for t in MOVED:
+            with self.subTest(task=t):
+                self.assertEqual(admission.classify(t,TREE),'unregistered')
+                v=admission.evaluate([window(1.0,[t]),window(2.0)],0.5,2.5,TREE)
+                self.assertEqual((v['status'],v['classes']),('NOISE',['unregistered_workload']))
     def test_declared_cgroups_are_single_services_or_scopes(self):
         ok=['/system.slice/systemd-journald.service','/init.scope','/user.slice/user-1000.slice/user@1000.service/app.slice/x.service']
         self.assertEqual(admission.validate_declared(ok),ok)
@@ -955,8 +999,22 @@ class Noise(unittest.TestCase):
         while seen is None and time.monotonic()<end:
             w=admission.sample({cpu},me,True);seen=next((t for t in w['tasks'] if t['pid']==spin.pid),None)
         self.assertIsNotNone(seen,'the spinner was never sampled runnable')
-        self.assertEqual(admission.classify(seen,{'tree_cgroups':[]}),'measurement')
-        self.assertEqual(admission.classify(dict(seen,runner_descendant=False),{'tree_cgroups':[]}),'unregistered')
+        tree={'tree_cgroups':[],'runner_cgroup':lifecycle.cgroup_of(os.getpid())}
+        self.assertEqual((seen['runner_descendant'],seen['runner_child']),(True,True),seen)
+        self.assertEqual(admission.classify(seen,tree),'measurement')
+        self.assertEqual(admission.classify(dict(seen,runner_descendant=False,runner_child=False),tree),'unregistered')
+        # M4T03A-502: a grandchild in the runner's own cgroup is not one of the runner's own helpers.
+        spin.kill();spin.wait()
+        code=f'import os,subprocess,sys,time\np=subprocess.Popen([sys.executable,"-c","import os\\nos.sched_setaffinity(0,{{{cpu}}})\\nwhile True:pass"])\nprint(p.pid,flush=True)\ntime.sleep(600)'
+        mid=subprocess.Popen([sys.executable,'-c',code],stdout=subprocess.PIPE,text=True)
+        grand=int(mid.stdout.readline());gstart=locks.start_time(grand)
+        self.addCleanup(lambda:(alive(grand,gstart) and os.kill(grand,signal.SIGKILL),mid.kill(),mid.wait(),mid.stdout.close()))
+        seen=None;end=time.monotonic()+10
+        while seen is None and time.monotonic()<end:
+            w=admission.sample({cpu},me,True);seen=next((t for t in w['tasks'] if t['pid']==grand),None)
+        self.assertIsNotNone(seen,'the grandchild was never sampled runnable')
+        self.assertEqual((seen['runner_descendant'],seen['runner_child']),(True,False),seen)
+        self.assertEqual(admission.classify(seen,tree),'unregistered')
 
 class Collect(unittest.TestCase):
     """Each subcase writes its own record; the EXIT collector merges them with relative paths and sha256 (M4A-1502)."""
