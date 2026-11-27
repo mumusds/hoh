@@ -1649,7 +1649,7 @@ async fn a_turns_prompt_is_recorded_in_the_commit_that_marks_it_running() -> R {
             resource_bundle_version: "0.0.0+fixture".to_owned(),
             event: json!({"prompt_sha256": "d".repeat(64), "manifest": object}),
             artifacts: vec![crate::persistence::ArtifactRow {
-                sha256: object.clone(),
+                sha256: object.clone().into(),
                 path: format!(".hoh/objects/sha256/ab/{object}"),
                 bytes: 12,
                 mime: "application/json".to_owned(),
@@ -1735,7 +1735,7 @@ async fn a_turns_raw_logs_are_registered_with_their_producer_in_its_works_observ
     );
     let log = "e".repeat(64);
     let row = crate::persistence::ArtifactRow {
-        sha256: log.clone(),
+        sha256: log.clone().into(),
         path: crate::objects::relative_path(&log),
         bytes: 300,
         mime: "text/plain".to_owned(),

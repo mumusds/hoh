@@ -314,7 +314,7 @@ fn intake(f: &Fixture, role: &str) -> R<hoh_core::persistence::ReportIntake> {
     use hoh_core::persistence::{ArtifactRow, ReportIntake};
     let suffix = if role == "qa" { "Q" } else { "V" };
     let object = |n: u8, kind: &str| ArtifactRow {
-        sha256: format!("{n:064x}"),
+        sha256: format!("{n:064x}").into(),
         path: format!(".hoh/objects/{role}-{n}"),
         bytes: 10,
         mime: "application/json".into(),
@@ -325,7 +325,7 @@ fn intake(f: &Fixture, role: &str) -> R<hoh_core::persistence::ReportIntake> {
     let native = object(2, "native_attempt");
     let reference = |a: &ArtifactRow| hoh_core::verification::report::ObjectRef {
         path: a.path.clone(),
-        sha256: a.sha256.clone(),
+        sha256: a.sha256.to_string(),
     };
     let spec = f.world.query("SELECT spec_sha256 FROM candidates")?;
     let report = hoh_core::verification::report::build(

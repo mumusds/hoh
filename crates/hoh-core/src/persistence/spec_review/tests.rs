@@ -69,7 +69,7 @@ fn kept(value: &Value, kind: &str) -> KeptObject {
     KeptObject {
         artifact: ArtifactRow {
             path: crate::objects::relative_path(&sha256),
-            sha256,
+            sha256: sha256.into(),
             bytes: bytes.len() as u64,
             mime: "application/json".to_owned(),
             kind: kind.to_owned(),
@@ -82,7 +82,7 @@ fn kept(value: &Value, kind: &str) -> KeptObject {
 fn raw() -> ArtifactRow {
     ArtifactRow {
         path: ".hoh/runs/R/attempts/x/stdout.jsonl".to_owned(),
-        sha256: sha256_hex(RAW),
+        sha256: sha256_hex(RAW).into(),
         bytes: RAW.len() as u64,
         mime: "application/jsonl".to_owned(),
         kind: "raw_log".to_owned(),
@@ -111,7 +111,7 @@ fn intake(
     );
     let reference = |a: &ArtifactRow| ObjectRef {
         path: a.path.clone(),
-        sha256: a.sha256.clone(),
+        sha256: a.sha256.to_string(),
     };
     let body = json!({"status": "PASS", "scope": ["docs/spec"], "findings": [
         {"id": "F-1", "severity": "medium", "summary": "an example would help"}]});
@@ -475,7 +475,7 @@ async fn intake_rejects_objects_other_than_the_report_names() -> R {
     native_path.native.as_mut().ok_or("native")?.artifact.path = "other-native-object".to_owned();
     attempt(&path, "C3", "RV", "srv")?;
     let mut raw_digest = intake("C3", "srv", &[], |_| {});
-    raw_digest.raw.sha256 = "f".repeat(64);
+    raw_digest.raw.sha256 = "f".repeat(64).into();
     let cases = [
         (
             paths,

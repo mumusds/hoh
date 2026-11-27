@@ -3,6 +3,13 @@
 //! place only ever holds a whole object; read back only when the bytes still match their name. And the resource
 //! bundle version every packed prompt records (decision 7).
 
+pub mod inspect;
+mod paths;
+pub mod pins;
+pub use paths::open_relative;
+pub(crate) use paths::remove_managed;
+pub use pins::ObjectHash;
+
 use crate::space::{self, LowSpace, SpaceError};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -242,7 +249,7 @@ static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// bytes there already are taken; other bytes there (a damaged object) are replaced by this write's synced copy, which
 /// its name says is right, then checked again (docs/adr/ADR-026.md decision 6).
 /// Preflights free space with [`space::DEFAULT_MIN_FREE_BYTES`] before writing any new object.
-pub fn put(project: &Path, bytes: &[u8]) -> Result<String, String> {
+pub fn put(project: &Path, bytes: &[u8]) -> Result<ObjectHash, String> {
     put_checked(project, bytes, space::DEFAULT_MIN_FREE_BYTES, None).map_err(|e| e.to_string())
 }
 
@@ -253,7 +260,7 @@ pub fn put_checked(
     bytes: &[u8],
     min_free_bytes: u64,
     available_override: Option<u64>,
-) -> Result<String, PutError> {
+) -> Result<ObjectHash, PutError> {
     put_with_fault(project, bytes, min_free_bytes, available_override, &|_| {
         Ok(())
     })
@@ -266,8 +273,9 @@ pub fn put_with_fault(
     min_free_bytes: u64,
     available_override: Option<u64>,
     fault: &dyn Fn(PutStep) -> std::io::Result<()>,
-) -> Result<String, PutError> {
+) -> Result<ObjectHash, PutError> {
     let sha256 = sha256_hex(bytes);
+    let reservation = pins::Pins::for_project(project)?.pin(&sha256);
     let path = object_path(project, &sha256).map_err(std::io::Error::other)?;
     let dir = path
         .parent()
@@ -285,7 +293,7 @@ pub fn put_with_fault(
         )?;
         state_dir(project)?;
         std::fs::create_dir_all(dir).map_err(|e| io_at(dir, e))?;
-        place_with_fault(&path, &sha256, bytes, fault)?;
+        place_with_fault(project, &path, &sha256, bytes, fault)?;
     } else {
         state_dir(project)?;
     }
@@ -298,7 +306,11 @@ pub fn put_with_fault(
             .map_err(|e| io_at(d, e))?;
         at = if d == top { None } else { d.parent() };
     }
-    Ok(sha256)
+    Ok(ObjectHash::reserved(
+        sha256,
+        reservation,
+        !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
+    ))
 }
 
 /// Public segments are sealed before their ArtifactRef is committed (CR-028): preflight, fsync, rename, directory fsync.
@@ -308,7 +320,7 @@ pub(crate) fn put_public_checked(
     bytes: &[u8],
     min_free_bytes: u64,
     available_override: Option<u64>,
-) -> Result<String, PutError> {
+) -> Result<ObjectHash, PutError> {
     put_public_with_fault(project, bytes, min_free_bytes, available_override, &|_| {
         Ok(())
     })
@@ -321,10 +333,11 @@ pub(crate) fn put_public_with_fault(
     min_free_bytes: u64,
     available_override: Option<u64>,
     fault: &dyn Fn(PutStep) -> std::io::Result<()>,
-) -> Result<String, PutError> {
+) -> Result<ObjectHash, PutError> {
     use std::io::Write as _;
     use std::sync::atomic::Ordering;
     let sha256 = sha256_hex(bytes);
+    let reservation = pins::Pins::for_project(project)?.pin(&sha256);
     let path = object_path(project, &sha256).map_err(std::io::Error::other)?;
     let dir = path
         .parent()
@@ -345,6 +358,7 @@ pub(crate) fn put_public_with_fault(
             std::process::id(),
             STAGED.fetch_add(1, Ordering::Relaxed)
         ));
+        let _stage_pin = stage_pin(project, &staged)?;
         let mut file = std::fs::File::create_new(&staged)?;
         let sealed = (|| {
             fault(PutStep::WriteTemp)?;
@@ -370,7 +384,11 @@ pub(crate) fn put_public_with_fault(
         std::fs::File::open(d)?.sync_all()?;
         at = if d == top { None } else { d.parent() };
     }
-    Ok(sha256)
+    Ok(ObjectHash::reserved(
+        sha256,
+        reservation,
+        !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok(),
+    ))
 }
 
 fn io_at(path: &Path, error: std::io::Error) -> std::io::Error {
@@ -410,7 +428,7 @@ fn put_with(
         .map_err(|e| std::io::Error::other(e.to_string()))?;
         state_dir(project)?;
         std::fs::create_dir_all(dir).map_err(|e| io_at(dir, e))?;
-        place_with_fault(&path, &sha256, bytes, &|_| Ok(()))?;
+        place_with_fault(project, &path, &sha256, bytes, &|_| Ok(()))?;
     } else {
         state_dir(project)?;
     }
@@ -425,6 +443,7 @@ fn put_with(
 
 /// Publish only a whole, synced object; remove only this call's staged file, including on write failure.
 fn place_with_fault(
+    project: &Path,
     path: &Path,
     sha256: &str,
     bytes: &[u8],
@@ -436,14 +455,15 @@ fn place_with_fault(
         .parent()
         .ok_or_else(|| std::io::Error::other("no directory"))?;
     let mut tries = 0;
-    let (staged, mut file) = loop {
+    let (staged, mut file, _stage_pin) = loop {
         let staged = dir.join(format!(
             ".{sha256}.{}.{}",
             std::process::id(),
             STAGED.fetch_add(1, Ordering::Relaxed)
         ));
+        let stage_pin = stage_pin(project, &staged)?;
         match std::fs::File::create_new(&staged) {
-            Ok(file) => break (staged, file),
+            Ok(file) => break (staged, file, stage_pin),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 1_000 => tries += 1,
             Err(e) => return Err(io_at(&staged, e)),
         }
@@ -484,7 +504,7 @@ fn place_with_fault(
 /// hashes first and reuses an already-held verified object without preflight or staging; otherwise preflights free
 /// space using the hashed size, copies to a staged file under `.hoh/objects/staging`, syncs, then links to its place
 /// as [`put`] does.
-pub fn put_file(project: &Path, file: &Path) -> Result<(String, u64), String> {
+pub fn put_file(project: &Path, file: &Path) -> Result<(ObjectHash, u64), String> {
     put_file_checked(project, file, space::DEFAULT_MIN_FREE_BYTES, None).map_err(|e| e.to_string())
 }
 
@@ -495,10 +515,13 @@ pub fn put_file_checked(
     file: &Path,
     min_free_bytes: u64,
     available_override: Option<u64>,
-) -> Result<(String, u64), PutError> {
+) -> Result<(ObjectHash, u64), PutError> {
     use std::io::{Read as _, Write as _};
     use std::sync::atomic::Ordering;
-    let (initial_sha, initial_size) = hash_file(file).map_err(std::io::Error::other)?;
+    let (initial_sha, initial_size, initial_text) =
+        inspect::inspect(&mut open_regular(file).map_err(std::io::Error::other)?)?;
+    let pins = pins::Pins::for_project(project)?;
+    let initial_reservation = pins.pin(&initial_sha);
     let initial_path = object_path(project, &initial_sha).map_err(std::io::Error::other)?;
     let initial_dir = initial_path
         .parent()
@@ -513,7 +536,10 @@ pub fn put_file_checked(
                 .map_err(|e| io_at(d, e))?;
             at = if d == top { None } else { d.parent() };
         }
-        return Ok((initial_sha, initial_size));
+        return Ok((
+            ObjectHash::reserved(initial_sha, initial_reservation, initial_text),
+            initial_size,
+        ));
     }
     space::preflight_with(
         &project.join(".hoh"),
@@ -525,22 +551,24 @@ pub fn put_file_checked(
     state_dir(project)?;
     std::fs::create_dir_all(&staging).map_err(|e| io_at(&staging, e))?;
     let mut tries = 0;
-    let (staged, mut out) = loop {
+    let (staged, mut out, _stage_pin) = loop {
         let staged = staging.join(format!(
             ".{}.{}",
             std::process::id(),
             STAGED.fetch_add(1, Ordering::Relaxed)
         ));
+        let stage_pin = stage_pin(project, &staged)?;
         match std::fs::File::create_new(&staged) {
-            Ok(out) => break (staged, out),
+            Ok(out) => break (staged, out, stage_pin),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 1_000 => tries += 1,
             Err(e) => return Err(io_at(&staged, e).into()),
         }
     };
-    let copied = (|| -> Result<(String, u64), PutError> {
+    let copied = (|| -> Result<(ObjectHash, u64), PutError> {
         let at = |e: std::io::Error| io_at(file, e);
         let mut input = open_regular(file).map_err(std::io::Error::other)?;
         let mut digest = Sha256::new();
+        let mut classification = inspect::Text::default();
         let mut size = 0u64;
         let mut buffer = vec![0u8; 1 << 16];
         loop {
@@ -549,6 +577,7 @@ pub fn put_file_checked(
                 break;
             }
             digest.update(&buffer[..n]);
+            classification.update(&buffer[..n]);
             out.write_all(&buffer[..n]).map_err(|e| io_at(&staged, e))?;
             size += n as u64;
         }
@@ -558,6 +587,7 @@ pub fn put_file_checked(
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
+        let reservation = pins.pin(&sha);
         let path = object_path(project, &sha).map_err(std::io::Error::other)?;
         let dir = path
             .parent()
@@ -587,7 +617,10 @@ pub fn put_file_checked(
                 .map_err(|e| io_at(d, e))?;
             at = if d == top { None } else { d.parent() };
         }
-        Ok((sha, size))
+        Ok((
+            ObjectHash::reserved(sha, reservation, classification.is_text()),
+            size,
+        ))
     })();
     drop(out);
     let _ = std::fs::remove_file(&staged);
@@ -599,28 +632,9 @@ pub fn put_file_checked(
 /// and kept only if it is a regular file, since a FIFO blocks its reader until someone writes and a device may never end
 /// (M2T10R-04).
 pub fn hash_file(file: &Path) -> Result<(String, u64), String> {
-    use std::io::Read as _;
-    let at = |e: std::io::Error| format!("{}: {e}", file.display());
-    let mut input = open_regular(file)?;
-    let mut digest = Sha256::new();
-    let mut size = 0u64;
-    let mut buffer = vec![0u8; 1 << 16];
-    loop {
-        let n = input.read(&mut buffer).map_err(at)?;
-        if n == 0 {
-            break;
-        }
-        digest.update(&buffer[..n]);
-        size += n as u64;
-    }
-    Ok((
-        digest
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-        size,
-    ))
+    let (sha, size, _) = inspect::inspect(&mut open_regular(file)?)
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok((sha, size))
 }
 
 /// The regular file `file`, opened without blocking; anything else refused without being read (M2T10R-04, -203).
@@ -652,6 +666,10 @@ pub fn read_regular(file: &Path) -> Result<Vec<u8>, String> {
 
 /// Whether the project's object `sha256` is there and still holds its bytes.
 pub fn present(project: &Path, sha256: &str) -> bool {
+    let Ok(pins) = pins::Pins::for_project(project) else {
+        return false;
+    };
+    let _pin = pins.pin(sha256);
     object_path(project, sha256).is_ok_and(|p| holds(&p, sha256).unwrap_or(false))
 }
 
@@ -662,6 +680,9 @@ fn holds(path: &Path, sha256: &str) -> Result<bool, String> {
 
 /// The object named `sha256`, if its bytes still match its name.
 pub fn get(project: &Path, sha256: &str) -> Result<Vec<u8>, String> {
+    let _pin = pins::Pins::for_project(project)
+        .map_err(|e| e.to_string())?
+        .pin(sha256);
     let path = object_path(project, sha256)?;
     // A regular file opened without blocking, as every object read (M2T10R-301).
     let bytes = read_regular(&path)?;
@@ -730,3 +751,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+fn stage_pin(project: &Path, path: &Path) -> std::io::Result<pins::Pin> {
+    let relative = path
+        .strip_prefix(project)
+        .map_err(std::io::Error::other)?
+        .to_string_lossy();
+    Ok(pins::Pins::for_project(project)?.pin(&format!("staged:{relative}")))
+}

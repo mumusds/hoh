@@ -41,7 +41,7 @@ pub const TASK_UNBLOCKED: &str = "task.unblocked";
 /// digest and size; the transaction registers it as an artifact and the events name it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evidence {
-    pub sha256: String,
+    pub sha256: crate::objects::ObjectHash,
     pub bytes: u64,
 }
 

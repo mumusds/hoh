@@ -153,7 +153,7 @@ fn object(n: u8, kind: &str, name: &str) -> ArtifactRow {
     let sha256: String = format!("{n:x}").repeat(64).chars().take(64).collect();
     ArtifactRow {
         path: format!(".hoh/objects/sha256/{}/{sha256}", &sha256[..2]),
-        sha256,
+        sha256: sha256.into(),
         bytes: 10 + u64::from(n),
         mime: "application/json".to_owned(),
         kind: kind.to_owned(),
@@ -166,7 +166,7 @@ fn object(n: u8, kind: &str, name: &str) -> ArtifactRow {
 fn completion() -> R<(String, WriterCompletion)> {
     let file = |path: &str, n: u8| FileRef {
         path: path.to_owned(),
-        sha256: object(n, "", "").sha256,
+        sha256: object(n, "", "").sha256.to_string(),
     };
     let sealed = Manifest {
         git_commit: "a".repeat(40),
@@ -266,7 +266,7 @@ fn verifier_report(
     let native_attempt = kept(project, &native, "native_attempt", "native-attempt.json")?;
     let reference = |a: &ArtifactRow| report::ObjectRef {
         path: a.path.clone(),
-        sha256: a.sha256.clone(),
+        sha256: a.sha256.to_string(),
     };
     let built = report::build(
         &block,
@@ -457,7 +457,7 @@ async fn test_020_04_a_developer_sessions_qa_report_is_rejected_while_qa_is_bloc
                     reason: hoh_core::protocol::BlockedReason::BlockedAuth,
                     missing: vec!["pi:BLOCKED_AUTH".to_owned()],
                     evidence: hoh_core::persistence::Evidence {
-                        sha256: "e".repeat(64),
+                        sha256: "e".repeat(64).into(),
                         bytes: 10,
                     },
                 },

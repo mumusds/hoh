@@ -32,7 +32,7 @@ fn object(n: u8, kind: &str, name: &str) -> ArtifactRow {
     let sha256: String = format!("{n:x}").repeat(64).chars().take(64).collect();
     ArtifactRow {
         path: format!(".hoh/objects/sha256/{}/{sha256}", &sha256[..2]),
-        sha256,
+        sha256: sha256.into(),
         bytes: 10 + u64::from(n),
         mime: "application/octet-stream".to_owned(),
         kind: kind.to_owned(),
@@ -53,7 +53,7 @@ async fn world(dir: &Path) -> R<(Store, PathBuf, String)> {
     Connection::open(&path)?.execute_batch(WORLD)?;
     let file = |p: &str, n: u8| FileRef {
         path: p.to_owned(),
-        sha256: object(n, "", "").sha256,
+        sha256: object(n, "", "").sha256.to_string(),
     };
     let sealed = Manifest {
         git_commit: "a".repeat(40),
@@ -88,7 +88,7 @@ fn recording(record_id: &str, candidate: &str, producer: &str) -> Recording {
         let o = object(n, "", "");
         FileRef {
             path: format!("{dir}/{name}"),
-            sha256: o.sha256,
+            sha256: o.sha256.to_string(),
         }
     };
     let record = Record {
@@ -98,7 +98,7 @@ fn recording(record_id: &str, candidate: &str, producer: &str) -> Recording {
         record_id: record_id.to_owned(),
         check_id: "unit".to_owned(),
         candidate_id: candidate.to_owned(),
-        spec_sha256: object(1, "", "").sha256,
+        spec_sha256: object(1, "", "").sha256.to_string(),
         mode: "product".to_owned(),
         command: vec!["bash".to_owned(), "qa.sh".to_owned()],
         cwd: ".".to_owned(),
@@ -111,15 +111,15 @@ fn recording(record_id: &str, candidate: &str, producer: &str) -> Recording {
         stderr: named("stderr.log", 6),
         candidate_manifest: FileRef {
             path: object(9, "", "").path,
-            sha256: object(9, "", "").sha256,
+            sha256: object(9, "", "").sha256.to_string(),
         },
         source_unchanged: true,
-        environment_sha256: object(2, "", "").sha256,
-        test_plan_sha256: object(3, "", "").sha256,
+        environment_sha256: object(2, "", "").sha256.to_string(),
+        test_plan_sha256: object(3, "", "").sha256.to_string(),
         artifacts: vec![NamedRef {
             name: "test-results.jsonl".to_owned(),
             path: format!("{dir}/artifacts/test-results.jsonl"),
-            sha256: object(7, "", "").sha256,
+            sha256: object(7, "", "").sha256.to_string(),
         }],
         missing_artifacts: Vec::new(),
         producer_attempt_id: producer.to_owned(),
