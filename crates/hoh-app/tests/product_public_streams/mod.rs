@@ -687,12 +687,19 @@ async fn test_011_05_low_space_body_writes_gap_without_stalling_attempt_or_inact
     let body = world.claude_body(None)?;
     let script = world.bin().join("claude.d/public-lowspace.py");
     let emitted = world.bin().join("claude.d/public-lowspace-emitted");
+    // The attempt starts with space; the test takes it away before the big body (stream B: StartRun's resource pin and
+    // the attempt's start objects are refused under low space, so capacity drops only once the attempt runs).
+    let begun = world.bin().join("claude.d/public-lowspace-begun");
+    let go = world.bin().join("claude.d/public-lowspace-go");
     std::fs::write(
         &script,
-        r#"import json,signal,sys
+        r#"import json,os,signal,sys,time
 signal.signal(signal.SIGINT,lambda *_:sys.exit(0))
 signal.signal(signal.SIGTERM,lambda *_:sys.exit(0))
 print(json.dumps({'type':'system','subtype':'init','session_id':'lowspace','model':'fixture'}),flush=True)
+open(sys.argv[2],'w').close()
+while not os.path.exists(sys.argv[3]):
+    time.sleep(0.02)
 print(json.dumps({'type':'assistant','uuid':'big','session_id':'lowspace','message':{'id':'m1','content':[{'type':'text','text':'L'*24576}]}}),flush=True)
 print(json.dumps({'type':'assistant','uuid':'small','session_id':'lowspace','message':{'id':'m2','content':[{'type':'text','text':'AFTER_LOW_SPACE'}]}}),flush=True)
 open(sys.argv[1],'w').close()
@@ -702,23 +709,28 @@ signal.pause()
     let body = body.replace(
         "case \"$HOH_ATTEMPT_ID\" in",
         &format!(
-            "case \"$HOH_ATTEMPT_ID\" in\n *LOWSPACE*) exec python3 '{}' '{}' ;;",
+            "case \"$HOH_ATTEMPT_ID\" in\n *LOWSPACE*) exec python3 '{}' '{}' '{}' '{}' ;;",
             script.display(),
-            emitted.display()
+            emitted.display(),
+            begun.display(),
+            go.display()
         ),
     );
     world.script("claude", &body)?;
     world.bind_installed()?;
-    let capacity = Arc::new(PublicCapacity(AtomicU64::new(0)));
+    let capacity = Arc::new(PublicCapacity(AtomicU64::new(u64::MAX)));
     let mut config = watched(&world);
     config.watchdog.quiet = Duration::from_millis(500);
     config.watchdog.every = Duration::from_millis(25);
-    config.store.faults = capacity;
+    config.store.faults = capacity.clone();
     let host = start_when_free(config).await?;
     let outcome = async {
         let project = world.project();
         let run = started(&host, &project, "lowspace").await?;
         ready(&project, &run, &[("LOWSPACE", "developer")])?;
+        until_file(&begun, Duration::from_secs(10)).await?;
+        capacity.0.store(0, std::sync::atomic::Ordering::SeqCst);
+        std::fs::write(&go, "")?;
         until_file(&emitted, Duration::from_secs(10)).await?;
         super::until(
             &project,
