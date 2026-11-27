@@ -59,6 +59,37 @@ fn host_config(project: &std::path::Path) -> hoh_app::host::HostConfig {
     config
 }
 
+async fn seed_roots(
+    host: &hoh_app::host::Host,
+    project: &std::path::Path,
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    // External-connection setup is confined to this integration test, as in tests/host.rs. The production
+    // library's debug root helper consumes these identities but cannot create an unadmitted attempt.
+    let script = r#"
+import sqlite3,sys
+c=sqlite3.connect(sys.argv[1], timeout=10)
+c.execute('PRAGMA foreign_keys=ON')
+c.execute("INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('gc-spec',?,?,1)", (sys.argv[2], '0'*64))
+c.execute("INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('gc-run',?,'gc-spec','RUNNING','AUTO','2026-01-01T00:00:00Z')", (sys.argv[2],))
+c.execute("INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES('gc-task','gc-run','gc-spec','RUNNING','developer',0)")
+c.execute("INSERT INTO sessions(session_id,agent,role,agent_version,capabilities_json) VALUES('gc-session','codex','reviewer','fixture','{}')")
+c.execute("INSERT INTO attempts(attempt_id,task_id,session_id,state,role_epoch,host_epoch,config_revision) VALUES('gc-attempt','gc-task','gc-session','RUNNING',1,1,0)")
+c.execute("INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('gc-ended','gc-task','SETTLED',1,1,0)")
+c.commit()
+"#;
+    let output = std::process::Command::new("python3")
+        .args(["-c", script])
+        .arg(project.join(".hoh/state.db"))
+        .arg(&host.project_id)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(host.store().debug_seed_object_roots().await?)
+}
+
 async fn get(
     host: &hoh_app::host::Host,
     id: &str,
@@ -340,7 +371,7 @@ async fn test_064_03_every_root_protected() -> R {
     config.clock =
         hoh_app::host::HostClock(Arc::new(GcClock(AtomicU64::new(GC_BIRTH + 49 * 3600))));
     let host = start(config).await?;
-    let expected = host.store().debug_seed_object_roots().await?;
+    let expected = seed_roots(&host, dir.path()).await?;
     assert!(
         expected.len() > 40,
         "fixture enumerates the full root closure"
@@ -1045,7 +1076,7 @@ async fn test_064_03_observed_publication_keeps_guards() -> R {
             .ok_or("artifact")?
             .collected
     );
-    host.store().debug_seed_object_roots().await?;
+    seed_roots(&host, dir.path()).await?;
     let sha = hoh_core::objects::put_checked(dir.path(), b"republished attempt stdout", 0, None)?;
     let row = hoh_core::persistence::ArtifactRow {
         path: hoh_core::objects::relative_path(&sha),
@@ -1105,7 +1136,7 @@ async fn test_064_03_observed_publication_keeps_guards() -> R {
 async fn test_064_03_real_role_handoff_does_not_disable_gc() -> R {
     let dir = tempfile::tempdir()?;
     let host = host(dir.path()).await?;
-    let expected = host.store().debug_seed_object_roots().await?;
+    let expected = seed_roots(&host, dir.path()).await?;
     assert!(
         host.store()
             .deliver_session_start("gc-handoff", "gc-session")
@@ -1368,7 +1399,7 @@ async fn test_064_03_gc_yields_between_bounded_batches() -> R {
 async fn test_064_03_handoff_publication_revives_collected_package() -> R {
     let prototype = tempfile::tempdir()?;
     let seed = host(prototype.path()).await?;
-    let expected = seed.store().debug_seed_object_roots().await?;
+    let expected = seed_roots(&seed, prototype.path()).await?;
     let sha = &expected
         .iter()
         .find(|(label, _)| label == "handoff-package")
@@ -1388,7 +1419,7 @@ async fn test_064_03_handoff_publication_revives_collected_package() -> R {
             .ok_or("artifact")?
             .collected
     );
-    host.store().debug_seed_object_roots().await?;
+    seed_roots(&host, dir.path()).await?;
     assert!(
         host.store()
             .deliver_session_start("gc-handoff", "gc-session")
@@ -1413,7 +1444,7 @@ async fn test_064_03_low_space_in_place_publication_is_not_collected() -> R {
     aged(dir.path(), &old)?;
     host.store().collect_objects(dir.path(), GRACE).await?;
     assert_eq!(get(&host, &old, "").await?.0, 404);
-    host.store().debug_seed_object_roots().await?;
+    seed_roots(&host, dir.path()).await?;
     let logs = dir.path().join(".hoh/attempts/s4-fallback");
     std::fs::create_dir_all(&logs)?;
     std::fs::write(logs.join("stdout.log"), bytes)?;

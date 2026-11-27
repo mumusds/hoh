@@ -80,15 +80,8 @@ pub(in crate::persistence) fn seed(
         project: project.clone(),
         expected: vec![],
     };
-    tx.execute(
-        "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('gc-spec',?1,?2,1)",
-        params![project, "0".repeat(64)],
-    )
-    .map_err(sqlite_error)?;
-    tx.execute("INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('gc-run',?1,'gc-spec','RUNNING','AUTO','2026-01-01T00:00:00Z')",[&project]).map_err(sqlite_error)?;
-    tx.execute("INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES('gc-task','gc-run','gc-spec','RUNNING','developer',0)",[]).map_err(sqlite_error)?;
-    tx.execute("INSERT INTO sessions(session_id,agent,role,agent_version,capabilities_json) VALUES('gc-session','codex','reviewer','fixture','{}')",[]).map_err(sqlite_error)?;
-    tx.execute("INSERT INTO attempts(attempt_id,task_id,session_id,state,role_epoch,host_epoch,config_revision) VALUES('gc-attempt','gc-task','gc-session','RUNNING',1,1,0)",[]).map_err(sqlite_error)?;
+    // The integration-test harness owns its initial world, including attempt rows. Even a debug helper in
+    // the library must not introduce an attempt-creation path outside the production admission.
     let input = f.put("candidate-input", Value::Null, true)?;
     let environment = f.put("candidate-environment", Value::Null, true)?;
     let plan = f.put("candidate-test-plan", Value::Null, true)?;
@@ -168,7 +161,7 @@ pub(in crate::persistence) fn seed(
     let child = f.put("prompt-history-child", Value::Null, true)?;
     tx.execute("INSERT INTO prompt_revisions(revision_id,layer,role,parent_revision,content_sha256,path,created_at) VALUES('gc-child','run','developer','gc-parent',?1,?2,'2026-01-01T00:00:00Z')",params![child.sha256,child.path]).map_err(sqlite_error)?;
     let replay = f.put("ended-attempt-prompt", Value::Null, true)?;
-    tx.execute("INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,prompt_revision,prompt_sha256,resource_bundle_version) VALUES('gc-ended','gc-task','SETTLED',1,1,0,'gc-child',?1,'version-not-a-hash')",[replay.sha256.as_str()]).map_err(sqlite_error)?;
+    tx.execute("UPDATE attempts SET prompt_revision='gc-child',prompt_sha256=?1,resource_bundle_version='version-not-a-hash' WHERE attempt_id='gc-ended'",[replay.sha256.as_str()]).map_err(sqlite_error)?;
     let template = f.put("context-template", Value::Null, true)?;
     let entry = f.put("context-full-source", Value::Null, true)?;
     let summary = f.put("context-summary", Value::Null, true)?;
