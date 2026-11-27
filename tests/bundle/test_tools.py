@@ -2032,6 +2032,39 @@ class MachinePathScan(unittest.TestCase):
                     r=self.run_scan({rel:template%h})
                     self.assertEqual(r.returncode,1,f'{label} was not caught: {r.stdout}{r.stderr}')
                     self.assertIn(rel,r.stderr)
+    def test_catches_a_shell_default_whose_home_word_names_no_literal_user(self):
+        # M4T03I-002: stream A's grep caught a home word followed by a variable, a second slash, a glob or a tilde.
+        h='/'+'home'
+        canaries=[
+            ('user_variable','slot=${HOH_X:-%s/$USER/x}\n'),
+            ('assign_user_variable','slot=${HOH_X:=%s/$USER}\n'),
+            ('braced_user_variable','slot=${HOH_X:-%s/${USER}/x}\n'),
+            ('double_slash','slot=${HOH_X-%s//x}\n'),
+            ('glob','slot=${HOH_X:-%s/*}\n'),
+            ('tilde','slot=${HOH_X:-%s/~x}\n'),
+            ('quoted_user_variable','slot=${HOH_X:-"%s/$USER/x"}\n'),
+        ]
+        for label,template in canaries:
+            with self.subTest(case=label):
+                r=self.run_scan({'scripts/dev/example.sh':template%h})
+                self.assertEqual(r.returncode,1,f'{label} was not caught: {r.stdout}{r.stderr}')
+    def test_an_allowlisted_literal_is_refused_inside_a_shell_default(self):
+        # M4T03I-001: no allowlist entry admits a home path as a shell default or alternative word (stream A removed
+        # such defaults: M4T03A-115, -205, -402); the same literal outside an expansion stays admitted.
+        h='/'+'home/'
+        slot=f'{h}ai/dev/.hoh-test-slot.lock'
+        allow={'files':{'scripts/dev/pre-pr.sh':{'allowed_literals':[slot],'reason':'r'}},'directories':{}}
+        for label,text in [('default',f'slot=${{HOH_TEST_SLOT:-{slot}}}\n'),('quoted',f'slot="${{HOH_TEST_SLOT:-{slot}}}"\n'),
+                           ('quoted_word',f'slot=${{HOH_TEST_SLOT:="{slot}"}}\n'),('alternative',f'slot=${{HOH_TEST_SLOT+{slot}}}\n')]:
+            with self.subTest(case=label):
+                r=self.run_scan({'scripts/dev/pre-pr.sh':text},allowlist=allow)
+                self.assertEqual(r.returncode,1,f'{label}: {r.stderr}')
+                self.assertIn('scripts/dev/pre-pr.sh:1',r.stderr)
+    def test_the_real_allowlist_admits_no_shell_default_and_pre_pr_names_no_slot_path(self):
+        # M4T03I-001: pre-pr.sh derives its slot at run time; the allowlist keeps no entry for it.
+        allow=json.loads((ROOT/'scripts/product/machine-path-allowlist.json').read_text())
+        self.assertNotIn('scripts/dev/pre-pr.sh',allow['files'])
+        self.assertNotIn('/'+'home/','\n'.join(l for l in (ROOT/'scripts/dev/pre-pr.sh').read_text().splitlines()))
     def test_a_home_word_that_is_no_path_is_not_a_finding(self):
         # The bare-home branch needs the directory itself: a longer word or a default of another directory passes.
         h='/'+'home'
@@ -2050,7 +2083,7 @@ class MachinePathScan(unittest.TestCase):
         names={name for name,_ in mps.canaries()}
         for need in ('unquoted.sh','quoted-default.sh','assign-default.sh','unset-default.sh','unset-assign-default.sh',
                      'quoted-inner-default.sh','set-alternative.sh','nonempty-alternative.sh','bare-home.sh','quoted.py',
-                     'tempdir.rs'):
+                     'tempdir.rs','user-variable.sh','braced-user-variable.sh'):
             self.assertIn(need,names)
         weak=__import__('re').compile(r'tempdir_in\(\s*"'+'/ho'+'me')
         with patch.object(mps,'HOME_PATH',weak):
@@ -2074,10 +2107,11 @@ class MachinePathScan(unittest.TestCase):
             },
             'directories':{},
         }
-        ok=self.run_scan({'scripts/dev/pre-pr.sh':f'slot=${{HOH_TEST_SLOT:-{slot}}}\n'},allowlist=allow)
+        # A plain literal (not a shell default word: those are never admitted, M4T03I-001).
+        ok=self.run_scan({'scripts/dev/pre-pr.sh':f'slot={slot}\n'},allowlist=allow)
         self.assertEqual(ok.returncode,0,ok.stderr)
         other_in_same_file=self.run_scan(
-            {'scripts/dev/pre-pr.sh':f'slot=${{HOH_TEST_SLOT:-{slot}}}\nother={h}ai/other\n'},
+            {'scripts/dev/pre-pr.sh':f'slot={slot}\nother={h}ai/other\n'},
             allowlist=allow,
         )
         self.assertEqual(other_in_same_file.returncode,1,other_in_same_file.stderr)

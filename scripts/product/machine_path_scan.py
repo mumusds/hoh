@@ -24,13 +24,17 @@ SKIP_DIRS = frozenset({".git", "target", ".hoh-dev", "node_modules", "__pycache_
 # Matches `/home/<user>` (with optional trailing subpath) regardless of quoting or trailing slash,
 # as well as `tempdir_in` targeting `/home` even without a username segment, and a shell default or alternative
 # expansion (`${VAR:-..}`, `${VAR-..}`, `${VAR:=..}`, `${VAR=..}`, `${VAR:+..}`, `${VAR+..}`) whose word, quoted or not,
-# is the home directory itself (M4T03A-115, -205, -402); a word under /home/<user> is the first branch's, so an
-# allowlisted literal still matches whole.
+# is the home directory itself or a home path whose next segment is no literal user name (a variable, a second slash,
+# a glob, a tilde: M4T03A-115, -205, -402, M4T03I-002); a word under /home/<user> is the first branch's, and no allowlist
+# entry admits a match that is a shell expansion word (EXPANSION_WORD, M4T03I-001).
 HOME_PATH = re.compile(
     r'(?<![A-Za-z0-9_])/home/(?P<user>[A-Za-z0-9._-]+)(?P<rest>/[^\s"\'<>|;)\]},`\\]*)?'
     r'|tempdir_in\(\s*"' + r'/home(?:/[^"]*)?"?'
-    r'|\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]["\']?' + r'/home/?(?=[}"\']|$)'
+    r'|\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]["\']?' + r'/home(?:/?(?=[}"\']|$)|/(?![A-Za-z0-9._-]))'
 )
+# The text right before a match that makes it the word of a ${VAR:-..}/${VAR-..}/${VAR:=..}/${VAR=..}/${VAR:+..}/
+# ${VAR+..} expansion, quoted or not.
+EXPANSION_WORD = re.compile(r'\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]["\']?$')
 
 
 def canaries() -> list[tuple[str, str]]:
@@ -46,6 +50,8 @@ def canaries() -> list[tuple[str, str]]:
         ("set-alternative.sh", "slot=${HOH_X+%s/someone/x}\n" % h),
         ("nonempty-alternative.sh", "slot=${HOH_X:+%s/someone/x}\n" % h),
         ("bare-home.sh", "slot=${HOH_X:-%s}\n" % h),
+        ("user-variable.sh", "slot=${HOH_X:-%s/$USER/x}\n" % h),
+        ("braced-user-variable.sh", "slot=${HOH_X:-%s/${USER}/x}\n" % h),
         ("quoted.py", 'p = "%s/ai/x"\n' % h),
         ("tempdir.rs", 'tempfile::Builder::new().tempdir_in("%s/x")\n' % h),
     ]
@@ -113,6 +119,8 @@ def load_allowlist(path: Path) -> tuple[dict[str, dict], dict[str, dict], list[s
 
 def match_allowed(rel: str, match: re.Match[str], files: dict[str, dict], directories: dict[str, dict],
                   used_files: set[str], used_dirs: set[str]) -> bool:
+    if match.group(0).startswith("${") or EXPANSION_WORD.search(match.string[:match.start()]):
+        return False
     for prefix in directories:
         if rel.startswith(prefix):
             used_dirs.add(prefix)
