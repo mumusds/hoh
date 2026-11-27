@@ -1,0 +1,23 @@
+# m4-sqlite: the SQLite helper of the M4 release measurement (docs/adr/ADR-042.md decision 3, "SQLite helper").
+# Its own workspace, outside the repository's: built from a copy under the measurement root, so no target appears here.
+# libsqlite3-sys and its build dependencies are locked to the versions and checksums of the old-schema producer's
+# Cargo.lock (cc2c2df6). Default features stay on: libsqlite3-sys 0.39.1's build script compiles its linked-library
+# module (pkg-config, vcpkg) in every configuration, so `default-features = false` does not build. With `bundled` the
+# build script compiles the bundled SQLite 3.54.1 unless LIBSQLITE3_SYS_USE_PKG_CONFIG is set, which the scrubbed build
+# environment (env -i) never passes; `m4-sqlite version` checks the linked library at run time.
+[package]
+name = "m4-sqlite"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "m4-sqlite"
+path = "src/main.rs"
+
+[dependencies]
+libsqlite3-sys = { version = "=0.39.1", features = ["bundled"] }
+
+[workspace]
