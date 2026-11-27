@@ -29,6 +29,7 @@ mod origin;
 mod processes;
 pub mod product;
 mod public_stream;
+mod query;
 mod reconcile;
 mod runner;
 pub(crate) mod spec;
