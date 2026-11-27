@@ -81,15 +81,34 @@ impl Store {
         let root = project.to_owned();
         // The immutable history is marked on a read snapshot off the writer. The writer rechecks the new tail and
         // all mutable authority roots in its tombstone transaction, so controls are not held by a history scan.
-        let marked = tokio::task::spawn_blocking(move || gc::mark(reader, &root))
-            .await
-            .map_err(|e| PersistError::Storage(format!("object root scan: {e}")))??;
+        let now = self
+            .options
+            .clock
+            .as_ref()
+            .map_or_else(std::time::SystemTime::now, |c| c.0.now());
+        let hooks = self.options.faults.clone();
+        let marked = tokio::task::spawn_blocking(move || {
+            gc::mark(reader, &root, grace, now, hooks.as_ref())
+        })
+        .await
+        .map_err(|e| PersistError::Storage(format!("object root scan: {e}")))??;
         self.writer
             .object_gc_scan(project.to_owned(), grace, marked)
             .await
     }
-    pub async fn object_gc_sweep(&self, scan: ObjectScan) -> Result<GcReport, PersistError> {
-        self.writer.object_gc_sweep(scan).await
+    pub async fn object_gc_sweep(&self, mut scan: ObjectScan) -> Result<GcReport, PersistError> {
+        let mut total = GcReport::default();
+        loop {
+            let report = self.writer.object_gc_sweep(scan.batch()).await?;
+            total.collected.extend(report.collected);
+            total.removed_staged.extend(report.removed_staged);
+            total.diagnostics.extend(report.diagnostics);
+            if scan.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(total)
     }
     pub async fn collect_objects(
         &self,
