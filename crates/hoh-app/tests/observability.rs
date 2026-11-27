@@ -736,6 +736,57 @@ async fn start(
 }
 
 #[tokio::test]
+async fn test_064_03_gc_does_not_consume_command_commit_faults() -> R {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    #[derive(Debug, Default)]
+    struct CommandFailure(AtomicUsize);
+    impl hoh_core::persistence::FaultHooks for CommandFailure {
+        fn before_commit(&self) -> Result<(), hoh_core::persistence::PersistError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(hoh_core::persistence::PersistError::Full(
+                "command fault fixture".into(),
+            ))
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let first = host(dir.path()).await?;
+    let id = register(&first, dir.path(), b"orphan before command fault").await?;
+    aged(dir.path(), &id)?;
+    assert!(first.shutdown().await);
+    let faults = Arc::new(CommandFailure::default());
+    let mut config = host_config(dir.path());
+    config.store.faults = faults.clone();
+    let next = start(config).await?;
+    assert_eq!(
+        faults.0.load(Ordering::SeqCst),
+        0,
+        "background maintenance consumed the command commit fault"
+    );
+    assert!(
+        next.store()
+            .reader()?
+            .artifact(&id)?
+            .ok_or("artifact")?
+            .collected
+    );
+    assert!(!hoh_core::objects::object_path(dir.path(), &id[..64])?.exists());
+    assert!(matches!(
+        next.store().commit(Default::default()).await,
+        Err(hoh_core::persistence::PersistError::Full(_))
+    ));
+    assert_eq!(
+        faults.0.load(Ordering::SeqCst),
+        1,
+        "the explicit commit still exercises the original fault hook"
+    );
+    assert!(next.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_064_03_hourly_gc_uses_clock() -> R {
     use std::sync::{
         Arc,
