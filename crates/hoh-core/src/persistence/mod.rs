@@ -3150,6 +3150,16 @@ impl Reader {
         ui_task::ui_task(&self.conn, run_id, watermark)
     }
 
+    /// Transaction-free entry for [`Reader::ui_task`]: runs inside the caller's active read
+    /// transaction at the caller's `watermark` without issuing `BEGIN`/`COMMIT` (CR-028 C3 / M4T03S5-L1).
+    pub fn ui_task_in_tx(
+        &self,
+        run_id: &str,
+        watermark: i64,
+    ) -> Result<Option<UiTask>, PersistError> {
+        ui_task::ui_task_in(&self.conn, run_id, watermark)
+    }
+
     /// Typed Timeline query (`/v1/timeline` or `/v1/runs/{run_id}/timeline`, CR-028 §2).
     pub fn timeline_page(
         &self,

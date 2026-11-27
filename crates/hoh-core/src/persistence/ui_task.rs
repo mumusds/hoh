@@ -51,14 +51,8 @@ struct AttemptMeta {
     started_at: Option<String>,
 }
 
-/// Select the primary RUNNING task for `run_id` at snapshot `watermark` (M4A-002 / M4A-502):
-/// - Considers this Run's RUNNING tasks at snapshot H.
-/// - Ordering timestamp is `attempts.started_at` of that Task's unique current RUNNING Attempt at H
-///   (ignoring finished historical attempts, task creation time, first-ever start, or client clock).
-/// - Compares parsed UTC instants descending, then `task_id` ascending.
-/// - Missing/unparseable `started_at` or non-unique (0 or >=2) RUNNING Attempts yield unknown ordering time;
-///   unknowns sort after known times and among themselves by `task_id` ascending.
-/// - Returns `None` when there are no RUNNING tasks at H.
+/// Select the primary RUNNING task for `run_id` at snapshot `watermark` inside its own read transaction
+/// (M4A-002 / M4A-502). Wraps [`ui_task_in`].
 pub(super) fn ui_task(
     conn: &Connection,
     run_id: &str,
@@ -70,13 +64,36 @@ pub(super) fn ui_task(
         ));
     }
     conn.execute_batch("BEGIN").map_err(sqlite_error)?;
-    let res = (|| {
-        let current_max = super::commands::max_seq(conn)?;
-        if watermark > current_max {
-            return Err(PersistError::BadRequest(format!(
-                "watermark {watermark} exceeds committed watermark {current_max}"
-            )));
-        }
+    let res = ui_task_in(conn, run_id, watermark);
+    let _ = conn.execute_batch("COMMIT");
+    res
+}
+
+/// Transaction-free entry for [`ui_task`]: runs inside the caller's active read transaction at the
+/// caller's `watermark` without issuing `BEGIN`/`COMMIT` (CR-028 C3 / M4T03S5-L1).
+/// - Considers this Run's RUNNING tasks at snapshot H.
+/// - Ordering timestamp is `attempts.started_at` of that Task's unique current RUNNING Attempt at H
+///   (ignoring finished historical attempts, task creation time, first-ever start, or client clock).
+/// - Compares parsed UTC instants descending, then `task_id` ascending.
+/// - Missing/unparseable `started_at` or non-unique (0 or >=2) RUNNING Attempts yield unknown ordering time;
+///   unknowns sort after known times and among themselves by `task_id` ascending.
+/// - Returns `None` when there are no RUNNING tasks at H.
+pub(super) fn ui_task_in(
+    conn: &Connection,
+    run_id: &str,
+    watermark: i64,
+) -> Result<Option<UiTask>, PersistError> {
+    if watermark < 0 {
+        return Err(PersistError::BadRequest(
+            "watermark must be non-negative".to_owned(),
+        ));
+    }
+    let current_max = super::commands::max_seq(conn)?;
+    if watermark > current_max {
+        return Err(PersistError::BadRequest(format!(
+            "watermark {watermark} exceeds committed watermark {current_max}"
+        )));
+    }
 
         let mut tasks: Vec<TaskMeta> = conn
             .prepare(
@@ -264,9 +281,6 @@ pub(super) fn ui_task(
             task_id: selected.task_id.clone(),
             phase,
         }))
-    })();
-    let _ = conn.execute_batch("COMMIT");
-    res
 }
 
 fn task_phase(
