@@ -70,7 +70,7 @@ impl Drop for Lease {
     }
 }
 
-/// A digest returned by a put, carrying its reservation through registration and commit.
+/// A verified publication digest, carrying its reservation through registration and commit.
 /// Deserialized digests are historical facts and do not create a reservation.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
@@ -80,6 +80,8 @@ pub struct ObjectHash {
     reservation: Option<Pin>,
     #[serde(skip)]
     text: Option<bool>,
+    #[serde(skip)]
+    canonical: bool,
 }
 impl ObjectHash {
     pub fn as_str(&self) -> &str {
@@ -90,6 +92,15 @@ impl ObjectHash {
             sha,
             reservation: Some(reservation),
             text: Some(text),
+            canonical: true,
+        }
+    }
+    pub(super) fn in_place(sha: String, reservation: Pin, text: bool) -> Self {
+        Self {
+            sha,
+            reservation: Some(reservation),
+            text: Some(text),
+            canonical: false,
         }
     }
     pub fn text_classification(&self) -> Option<bool> {
@@ -97,6 +108,10 @@ impl ObjectHash {
     }
     pub fn reservation(&self) -> Option<&Pin> {
         self.reservation.as_ref()
+    }
+    /// Only a successful canonical put proves that the path covered by a GC tombstone exists again.
+    pub fn published_canonical(&self) -> bool {
+        self.canonical && self.reservation.is_some()
     }
 }
 impl std::ops::Deref for ObjectHash {
@@ -116,6 +131,7 @@ impl From<String> for ObjectHash {
             sha,
             reservation: None,
             text: None,
+            canonical: false,
         }
     }
 }

@@ -391,7 +391,7 @@ pub(super) fn register(tx: &Transaction<'_>, rows: &[ArtifactRow]) -> Result<(),
         }
         // A new put holds its reservation until this transaction commits. Historical/deserialized rows alone
         // cannot resurrect a collected object. GC cannot unlink between reuse and this publication (Q5).
-        if a.sha256.reservation().is_some() {
+        if a.sha256.published_canonical() {
             tx.execute(
                 "DELETE FROM ui_object_tombstones WHERE object_sha256=?1",
                 [&a.sha256],

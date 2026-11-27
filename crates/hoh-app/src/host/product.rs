@@ -1685,6 +1685,23 @@ fn keep_logs(
     keep_logs_with(project, logs, hoh_core::space::DEFAULT_MIN_FREE_BYTES, None)
 }
 
+/// Fault seam for the real raw-log keeper; publication and errors use the product path unchanged.
+#[cfg(debug_assertions)]
+pub fn debug_keep_logs_low_space(
+    project: &Path,
+    logs: &Path,
+) -> (
+    Vec<hoh_core::persistence::ArtifactRow>,
+    Vec<serde_json::Value>,
+) {
+    keep_logs_with(
+        project,
+        logs,
+        hoh_core::space::DEFAULT_MIN_FREE_BYTES,
+        Some(0),
+    )
+}
+
 fn keep_logs_with(
     project: &Path,
     logs: &Path,
@@ -1736,12 +1753,12 @@ fn keep_logs_with(
                     )
                 })
                 .or_else(|_| {
-                    let (sha, bytes) = hoh_core::objects::hash_file(&file)?;
+                    let (sha, bytes) = hoh_core::objects::reserve_in_place(project, &file)?;
                     let path = file
                         .strip_prefix(project)
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|_| file.display().to_string());
-                    Ok::<_, String>((path, sha.into(), bytes, "raw_log_in_place"))
+                    Ok::<_, String>((path, sha, bytes, "raw_log_in_place"))
                 });
         match kept {
             Ok((path, sha256, bytes, kind)) => rows.push(hoh_core::persistence::ArtifactRow {
