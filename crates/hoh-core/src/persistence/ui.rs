@@ -421,7 +421,7 @@ fn try_index(
         }
     }
 }
-fn tail_hidden(conn: &Connection, run: &str, h: i64) -> Result<bool, PersistError> {
+pub(super) fn tail_hidden(conn: &Connection, run: &str, h: i64) -> Result<bool, PersistError> {
     let mut hidden = false;
     let mut terminal = false;
     let mut resume = None;

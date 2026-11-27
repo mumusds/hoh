@@ -33,8 +33,10 @@ mod context;
 mod control;
 mod decide;
 mod evidence;
+mod evidence_page;
 mod handover;
 pub mod hold;
+mod input_page;
 mod inputs;
 mod issues;
 mod join;
@@ -50,10 +52,14 @@ mod plan;
 mod public;
 pub mod questions;
 mod readiness;
+mod timeline;
 mod ui;
 mod ui_task;
+pub use evidence_page::{EvidenceAcceptanceRow, EvidenceArtifactRef, EvidenceItem, EvidencePage};
+pub use input_page::{InputSourceRef, InputStateItem, InputsPage};
 pub use pages::{Cursor, CursorError, InputStatePageRef, QueryError, query_digest};
 pub use readiness::SpecQuestion;
+pub use timeline::{BlockDescriptor, BlockRef, TimelineFilter, TimelinePage};
 pub use ui::{UiIdentity, UiIndexStatus};
 pub use ui_task::UiTask;
 mod reconcile;
@@ -3128,6 +3134,38 @@ impl Reader {
     /// Selected primary RUNNING task at snapshot `watermark` (CR-028 C3 / M4A-002 / M4A-502).
     pub fn ui_task(&self, run_id: &str, watermark: i64) -> Result<Option<UiTask>, PersistError> {
         ui_task::ui_task(&self.conn, run_id, watermark)
+    }
+
+    /// Typed Timeline query (`/v1/timeline` or `/v1/runs/{run_id}/timeline`, CR-028 §2).
+    pub fn timeline_page(
+        &self,
+        route: &str,
+        filter: &TimelineFilter,
+    ) -> Result<TimelinePage, QueryError> {
+        timeline::query(&self.conn, route, filter)
+    }
+
+    /// Read-only paginated evidence query (`/v1/runs/{run_id}/evidence`, CR-028 §2).
+    pub fn evidence_page(
+        &self,
+        run_id: &str,
+        candidate_id: Option<&str>,
+        test_id: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<EvidencePage, QueryError> {
+        evidence_page::query(&self.conn, run_id, candidate_id, test_id, limit, cursor)
+    }
+
+    /// Reconstructed input history page at fixed watermark H (`/v1/runs/{run_id}/inputs`, CR-028 C3).
+    pub fn inputs_page(
+        &self,
+        run_id: &str,
+        watermark: Option<i64>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<InputsPage, QueryError> {
+        input_page::query(&self.conn, run_id, watermark, limit, cursor)
     }
 
     /// The highest event seq.
