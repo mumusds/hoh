@@ -2946,11 +2946,12 @@ fn input_fact_line(world: &world::World, input_id: &str) -> R<(String, String)> 
     Ok((path, line))
 }
 
-/// AC-010-02. A writer attempt is running. `/plan` shows BUILD and a pending PLAN, and only PLAN after the safe
+/// A writer attempt is running. `/plan` shows BUILD and a pending PLAN, and only PLAN after the safe
 /// point. Two inputs show the states the product committed, with the role, epoch, boundary and rejection reason
 /// from those events. One SetMode with a stale expected_revision is refused once and does not change the mode.
+/// The SendInput 409 half needs the inputs page, so it is S3. This name is not TEST-010-02 evidence.
 #[test]
-fn test_010_02_pending_plan_and_input_states_survive_one_conflict() -> R {
+fn pending_plan_and_input_states_survive_one_conflict() -> R {
     use serde_json::json;
     use std::time::Instant;
     let world = world::World::named("pending-mode")?;
@@ -3179,10 +3180,32 @@ fn test_010_02_pending_plan_and_input_states_survive_one_conflict() -> R {
     outcome
 }
 
-/// AC-011-04. A normal 80×24 shell has a draft and an anchor. 40×8 and 1×1 keep that draft, accept one more
-/// grapheme each without submitting, and a removed role stays marked. Requirements and issue counts stay `unknown`.
+/// M4A-1504. The four progress facts are not a pass while the status page prints `unknown`.
+/// T06 removes this ignore after shared progress and the real status page exist, and asserts
+/// requirements, blocked, open and reopened from that progress. Running it earlier must fail.
 #[test]
-fn test_011_04_small_terminal_keeps_draft_and_shows_status_fields() -> R {
+#[ignore = "M4A-1504: requirements, blocked, open and reopened stay unknown until shared progress; unknown is not a pass"]
+fn test_011_04_progress_facts_requirements_blocked_open_reopened() {
+    // T06 replaces these with the status page and the 1×1 diagnosis once shared progress
+    // exists. Until then each fact is still the unknown placeholder, so this must fail.
+    let status = "requirements unknown\nblocked unknown\nopen unknown\nreopened unknown";
+    let diagnosis = "requirements=unknown blocked=unknown open=unknown reopened=unknown";
+    for field in ["requirements", "blocked", "open", "reopened"] {
+        let status_unknown = format!("{field} unknown");
+        let diagnosis_unknown = format!("{field}=unknown");
+        assert!(
+            !status.contains(status_unknown.as_str())
+                && !diagnosis.contains(diagnosis_unknown.as_str()),
+            "M4A-1504: {field} is still unknown; that is not a pass"
+        );
+    }
+}
+
+/// Small-terminal shell. A normal 80×24 shell has a draft and an anchor. 40×8 and 1×1 keep that
+/// draft, accept one more grapheme each without submitting, and a removed role stays marked.
+/// The four progress facts are not asserted here (M4A-1504).
+#[test]
+fn small_terminal_keeps_draft_and_shows_the_shell() -> R {
     use serde_json::json;
     use std::time::Instant;
     let world = world::World::named("small-sh")?;
@@ -3320,17 +3343,9 @@ fn test_011_04_small_terminal_keeps_draft_and_shows_status_fields() -> R {
         }
         pty.send(b"\r")?;
         let status = pty::screen_until(&pty, 8, 40, Duration::from_secs(20), |screen| {
-            screen.contains("requirements unknown") && screen.contains(&format!("phase {state}"))
+            screen.contains("mode BUILD") && screen.contains(&format!("phase {state}"))
         })?;
-        for field in [
-            "mode BUILD",
-            &format!("phase {state}"),
-            "task unknown",
-            "requirements unknown",
-            "blocked unknown",
-            "open unknown",
-            "reopened unknown",
-        ] {
+        for field in ["mode BUILD", &format!("phase {state}"), "task unknown"] {
             assert!(status.contains(field), "{field} in {status}");
         }
         assert!(
@@ -3372,15 +3387,9 @@ fn test_011_04_small_terminal_keeps_draft_and_shows_status_fields() -> R {
             "{diagnosis}"
         );
         assert!(diagnosis.is_ascii(), "{diagnosis}");
-        for field in [
-            "mode=BUILD",
-            &format!("phase={state}"),
-            "task=unknown",
-            "requirements=unknown",
-            "blocked=unknown",
-            "open=unknown",
-            "reopened=unknown",
-        ] {
+        // The scroll stops on the current diagnosis tail. The four progress facts are not
+        // asserted here; test_011_04 holds them and stays ignored (M4A-1504).
+        for field in ["mode=BUILD", &format!("phase={state}"), "task=unknown"] {
             assert!(diagnosis.contains(field), "{field} in {diagnosis}");
         }
         pty.send(b"\x1b")?;

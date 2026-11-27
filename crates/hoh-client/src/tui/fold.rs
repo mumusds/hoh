@@ -376,9 +376,10 @@ mod tests {
     }
 
     /// M4A-003. Reservation and release are routing activity. A later APPLIED keeps no
-    /// rejection reason; only `input.rejected` records one.
+    /// rejection reason; only `input.rejected` records one. Not TEST-010-02 evidence:
+    /// that id belongs on the tui-pty check.
     #[test]
-    fn test_010_02_reservation_cycle_ends_applied_without_a_rejection_reason() {
+    fn reservation_cycle_ends_applied_without_a_rejection_reason() {
         let events = vec![
             ev(
                 1,
