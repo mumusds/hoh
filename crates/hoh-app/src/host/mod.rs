@@ -22,6 +22,7 @@ pub(crate) use completion::inputs as completion_inputs;
 pub(crate) mod control;
 mod http;
 mod inputs;
+pub mod log;
 mod origin;
 mod processes;
 pub mod product;

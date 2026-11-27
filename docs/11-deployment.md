@@ -43,3 +43,5 @@ v0.1 已以 `INTERIM_RELEASED` 发布，提供 CLI/TUI、三种原生 Agent 适�
 先暂停新派发→drain安全点→在线SQLite backup→备份resources/config/对象索引→新版本schema验证→原子切换→smoke；失败恢复旧binary和对应DB备份。活跃WAL不能只拷贝主文件 [S22]。保留最终证据引用的对象；空间不足先阻止新任务，不先删证据。
 
 回滚代码保持失败branch/worktree供分析；不reset用户dirty工作区。GitHub merge产生新SHA要重新绑定验证。无remote时完成本地发布，不因没有GitHub强制宣称失败或自动创建远程账户。
+
+Host 的普通诊断写入项目 `.hoh/host.log`。`observability.log_segment_bytes` 与 `log_segments` 控制逐字节分段和总段数（缺省 8 MiB、5 段，当前文件及 `.1` 至 `.4`）；重启后缩小配置时会重新分段现存诊断。fd 2 经管道交给轮换线程，正常停止时排空已接收字节。Attempt 的 stdout/stderr 属于原始证据，不参与此轮换。
