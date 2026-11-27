@@ -90,8 +90,10 @@ pub(in crate::persistence) fn seed(
     tx.execute("INSERT INTO sessions(session_id,agent,role,agent_version,capabilities_json) VALUES('gc-session','codex','reviewer','fixture','{}')",[]).map_err(sqlite_error)?;
     tx.execute("INSERT INTO attempts(attempt_id,task_id,session_id,state,role_epoch,host_epoch,config_revision) VALUES('gc-attempt','gc-task','gc-session','RUNNING',1,1,0)",[]).map_err(sqlite_error)?;
     let input = f.put("candidate-input", Value::Null, true)?;
+    let environment = f.put("candidate-environment", Value::Null, true)?;
+    let plan = f.put("candidate-test-plan", Value::Null, true)?;
     let source = f.put("candidate-source", Value::Null, true)?;
-    let candidate=f.put("candidate-manifest",json!({"schema_version":"1.0","spec":rf(&input),"environment":rf(&input),"test_plan":rf(&input),"source_files":[rf(&source)]}),true)?;
+    let candidate=f.put("candidate-manifest",json!({"schema_version":"1.0","spec":rf(&input),"environment":rf(&environment),"test_plan":rf(&plan),"source_files":[rf(&source)]}),true)?;
     tx.execute("INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at) VALUES('gc-candidate','gc-run',?1,?1,?2,?2,?2,?3,'STALE','2026-01-01T00:00:00Z')",params!["a".repeat(40),input.sha256,candidate.path]).map_err(sqlite_error)?;
     let stdout = f.put("execution-stdout", Value::Null, true)?;
     let stderr = f.put("execution-stderr", Value::Null, true)?;
@@ -112,12 +114,29 @@ pub(in crate::persistence) fn seed(
         json!({"report_id":"gc-report","native_session_ids":["identity-not-a-file"]}),
     )?;
     let handoff_ref = f.put("handoff-reference", Value::Null, true)?;
-    let handoff = f.put(
-        "handoff-package",
-        json!({"references":[rf(&handoff_ref)]}),
-        true,
-    )?;
+    let package = json!({"schema_version":"1.0","run_id":"gc-run","task_id":null,"goal":"root lifecycle fixture","role":"developer","role_epoch":1,"spec_sha256":"0".repeat(64),"spec_revision":1,"candidate":null,"acceptance_ids":[],"references":[rf(&handoff_ref)],"output_contract":"TaskResult","budget_tokens":1000,"handoff_kind":"role_change","state":{"applied_decision_ids":[],"open_issue_ids":[],"unacked_message_ids":[],"queued_input_ids":[]}});
+    // Handover preparation registers persisted package bytes before product delivery publishes its file.
+    let handoff = f.put("handoff-package", package.clone(), false)?;
+    let mut prepared = handoff.clone();
+    prepared.sha256 = prepared.sha256.to_string().into();
+    super::super::runner::register(&tx, std::slice::from_ref(&prepared))?;
     tx.execute("INSERT INTO handoffs(handoff_id,run_id,from_role,to_role,role_epoch,package_artifact_id,state,created_at) VALUES('gc-handoff','gc-run','developer','developer',1,?1,'DELIVERED','2026-01-01T00:00:00Z')",[aid(&handoff)]).map_err(sqlite_error)?;
+    // Real role-change settlement fixture; deliver_session_start emits its package-less event variant.
+    tx.execute("INSERT INTO role_bindings(run_id,role,agent,session_id,role_epoch,config_revision,bound_at) VALUES('gc-run','developer','codex','gc-session',1,0,'2026-01-01T00:00:00Z')",[]).map_err(sqlite_error)?;
+    let event_seq: i64 = tx
+        .query_row("SELECT max(seq) FROM events", [], |r| r.get(0))
+        .map_err(sqlite_error)?;
+    tx.execute(
+        "UPDATE handoffs SET state='PREPARED' WHERE handoff_id='gc-handoff'",
+        [],
+    )
+    .map_err(sqlite_error)?;
+    tx.execute("INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,role_epoch,payload_json,state) VALUES('gc-handoff',?1,'gc-run','developer',1,?2,'PENDING')",params![event_seq,json!({"kind":"session.start","notice":"runtime","role":"developer","package":package}).to_string()]).map_err(sqlite_error)?;
+    tx.execute(
+        "INSERT INTO effects(effect_key,attempt_id,state) VALUES(?1,'gc-attempt','STARTED')",
+        [crate::reconcile::work_key("gc-attempt")],
+    )
+    .map_err(sqlite_error)?;
     let active = f.put("active-raw-log", Value::Null, true)?;
     tx.execute(
         "UPDATE attempts SET raw_log_path=?1 WHERE attempt_id='gc-attempt'",
@@ -159,7 +178,9 @@ pub(in crate::persistence) fn seed(
     let adr = f.put("context-adr", Value::Null, true)?;
     let convention = f.put("context-convention", Value::Null, true)?;
     let drift = f.put("resource-drift", Value::Null, true)?;
-    let sources = json!({"role_contract":[{"sha256":override_text.sha256}],"project":{"spec":rf(&input),"adrs":[rf(&adr)],"conventions":rf(&convention)},"evidence":[rf(&evidence)],"skills":[{"sha256":skill.sha256,"registry_sha256":registry.sha256}]});
+    let context_spec = f.put("context-project-spec", Value::Null, true)?;
+    let context_evidence = f.put("context-evidence", Value::Null, true)?;
+    let sources = json!({"role_contract":[{"sha256":override_text.sha256}],"project":{"spec":rf(&context_spec),"adrs":[rf(&adr)],"conventions":rf(&convention)},"evidence":[rf(&context_evidence)],"skills":[{"sha256":skill.sha256,"registry_sha256":registry.sha256}]});
     let manifest=f.put("context-manifest",json!({"format":crate::context::FORMAT,"template":rf(&template),"entries":[{"sha256":entry.sha256,"summary_sha256":summary.sha256}],"sources":sources,"override_chain":[rf(&override_text)]}),true)?;
     let index = f.put(
         "context-index",
@@ -201,6 +222,20 @@ pub(in crate::persistence) fn seed(
         "team.binding_blocked",
         json!({"probe_artifact_id":aid(&probe),"probe_sha256":probe.sha256}),
     )?;
+    let drift_event = f.put("resource-drift-event", Value::Null, true)?;
+    f.event("resource.drift", json!({"reports":[rf(&drift_event)]}))?;
+    let event_evidence = f.put("evidence-event", Value::Null, true)?;
+    f.event(
+        "evidence.recorded",
+        json!({"artifacts":[event_evidence.json()]}),
+    )?;
+    let bridge = f.put("bridge-rejection", Value::Null, true)?;
+    f.event(
+        "bridge.rejected",
+        json!({"evidence":bridge.path,"sha256":bridge.sha256}),
+    )?;
+    f.event("report.rejected", json!({"report":rf(&report)}))?;
+    f.event("handoff.delivered", json!({"package":rf(&handoff)}))?;
     let release_diag = f.put("release-diagnostic", Value::Null, true)?;
     let observation = f.put("release-observation", Value::Null, true)?;
     let soak = f.put("release-soak", Value::Null, true)?;

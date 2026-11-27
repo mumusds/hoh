@@ -116,6 +116,7 @@ pub(super) enum RunnerJob {
         from: EffectState,
         to: EffectState,
         detail: Value,
+        artifacts: Vec<ArtifactRow>,
     },
     Running {
         attempt_id: String,
@@ -437,7 +438,9 @@ pub(super) fn run(
             from,
             to,
             detail,
-        } => effect(conn, &attempt_id, &key, from, to, detail, ctx).map(RunnerDone::Applied),
+            artifacts,
+        } => effect(conn, &attempt_id, &key, from, to, (detail, artifacts), ctx)
+            .map(RunnerDone::Applied),
         RunnerJob::Running {
             attempt_id,
             facts,
@@ -1025,9 +1028,10 @@ fn effect(
     key: &str,
     from: EffectState,
     to: EffectState,
-    detail: Value,
+    publication: (Value, Vec<ArtifactRow>),
     ctx: &Ctx<'_>,
 ) -> Result<bool, PersistError> {
+    let (detail, published) = publication;
     let tx = writer::begin(conn, ctx)?;
     let changed = tx
         .execute(
@@ -1072,6 +1076,18 @@ fn effect(
                 .map(|a| a.iter().filter_map(ArtifactRow::from_json).collect())
         })
         .unwrap_or_default();
+    let artifacts = if published.is_empty() {
+        artifacts
+    } else {
+        if published.iter().map(ArtifactRow::json).collect::<Vec<_>>()
+            != artifacts.iter().map(ArtifactRow::json).collect::<Vec<_>>()
+        {
+            return Err(PersistError::IntegrityViolation(
+                "typed effect publications differ from their durable metadata".into(),
+            ));
+        }
+        published
+    };
     let failed: Vec<Value> = detail
         .as_object_mut()
         .and_then(|d| d.remove("artifacts_failed"))

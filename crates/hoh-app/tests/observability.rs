@@ -98,6 +98,23 @@ async fn test_064_03_not_found_reasons() -> R {
     assert_eq!(status, 404);
     assert_eq!(body["code"], "ARTIFACT_NOT_FOUND");
     assert_eq!(body["details"]["reason"], "unknown_id");
+    let missing = register(&host, dir.path(), b"missing file reason").await?;
+    std::fs::remove_file(hoh_core::objects::object_path(dir.path(), &missing[..64])?)?;
+    let (status, _, bytes) = get(&host, &missing, "").await?;
+    assert_eq!(status, 404);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes)?["details"]["reason"],
+        "missing_file"
+    );
+    let collected = register(&host, dir.path(), b"collected reason").await?;
+    aged(dir.path(), &collected)?;
+    host.store().collect_objects(dir.path(), GRACE).await?;
+    let (status, _, bytes) = get(&host, &collected, "").await?;
+    assert_eq!(status, 404);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes)?["details"]["reason"],
+        "collected"
+    );
     assert!(host.shutdown().await);
     Ok(())
 }
@@ -337,13 +354,40 @@ async fn test_064_03_every_root_protected() -> R {
     assert_eq!(report.collected, vec![orphan[..64].to_owned()]);
     let references = host.store().reader()?.debug_object_references()?;
     for (label, sha) in &expected {
+        let (owner, identity) = root_owner(label)?;
         assert!(
-            references.iter().any(|r| &r.2 == sha),
-            "{label}: reference index missing {sha}"
+            references
+                .iter()
+                .any(|(kind, id, hash)| kind == owner && id == &identity && hash == sha),
+            "{label}: missing required resolver {owner}/{identity} for {sha}"
         );
         let (actual, _) =
             hoh_core::objects::hash_file(&hoh_core::objects::object_path(dir.path(), sha)?)?;
         assert_eq!(&actual, sha, "{label}: referenced bytes changed");
+    }
+    for (label, kind) in [
+        ("independent-report", "report.native_sessions"),
+        ("independent-report", "report.rejected"),
+        ("handoff-package", "handoff.delivered"),
+        ("execution", "release"),
+        ("independent-report", "release"),
+    ] {
+        let sha = &expected
+            .iter()
+            .find(|(name, _)| name == label)
+            .ok_or("required root fixture")?
+            .1;
+        let identity = if kind == "release" {
+            "gc-release".to_owned()
+        } else {
+            format!("gc-fixture-{kind}")
+        };
+        assert!(
+            references
+                .iter()
+                .any(|(owner, id, hash)| owner == kind && id == &identity && hash == sha),
+            "required nested owner {kind}/{identity}"
+        );
     }
     assert_eq!(
         host.store().reader()?.debug_history_counts()?,
@@ -839,6 +883,379 @@ async fn test_064_03_gc_only_sealed_managed_objects_and_stale_stages() -> R {
         host.store().reader()?.debug_history_counts()?,
         before,
         "no events/evidence/acceptance deletions"
+    );
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_03_observed_publication_keeps_guards() -> R {
+    use hoh_core::reconcile::EffectState;
+    let dir = tempfile::tempdir()?;
+    let host = host(dir.path()).await?;
+    let id = register(&host, dir.path(), b"republished attempt stdout").await?;
+    aged(dir.path(), &id)?;
+    host.store().collect_objects(dir.path(), GRACE).await?;
+    assert!(
+        host.store()
+            .reader()?
+            .artifact(&id)?
+            .ok_or("artifact")?
+            .collected
+    );
+    host.store().debug_seed_object_roots().await?;
+    let sha = hoh_core::objects::put_checked(dir.path(), b"republished attempt stdout", 0, None)?;
+    let row = hoh_core::persistence::ArtifactRow {
+        path: hoh_core::objects::relative_path(&sha),
+        sha256: sha,
+        bytes: b"republished attempt stdout".len() as u64,
+        mime: "text/plain".into(),
+        kind: "raw_log".into(),
+        name: "stdout.log".into(),
+    };
+    let fresh = hoh_core::objects::put_checked(dir.path(), b"new\0raw", 0, None)?;
+    let fresh_row = hoh_core::persistence::ArtifactRow {
+        path: hoh_core::objects::relative_path(&fresh),
+        sha256: fresh,
+        bytes: 7,
+        mime: "application/octet-stream".into(),
+        kind: "raw_log".into(),
+        name: "stderr.log".into(),
+    };
+    let fresh_id = format!("{}:{}", fresh_row.sha256, fresh_row.path);
+    let detail = serde_json::json!({"success":true,"ended_at":"2026-11-27T00:00:00Z","artifacts":[row.json(),fresh_row.json()]});
+    assert!(
+        host.store()
+            .runner_effect_with_artifacts(
+                "gc-attempt",
+                &hoh_core::reconcile::work_key("gc-attempt"),
+                EffectState::Started,
+                EffectState::Observed,
+                detail,
+                vec![row, fresh_row],
+            )
+            .await?
+    );
+    assert!(
+        !host
+            .store()
+            .reader()?
+            .artifact(&id)?
+            .ok_or("artifact")?
+            .collected,
+        "OBSERVED must publish reserved rows, not their guardless JSON copies"
+    );
+    assert_eq!(get(&host, &id, "").await?.0, 200);
+    assert_eq!(
+        host.store()
+            .reader()?
+            .artifact(&fresh_id)?
+            .ok_or("fresh artifact")?
+            .text_kind
+            .as_deref(),
+        Some("binary")
+    );
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_03_real_role_handoff_does_not_disable_gc() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = host(dir.path()).await?;
+    let expected = host.store().debug_seed_object_roots().await?;
+    assert!(
+        host.store()
+            .deliver_session_start("gc-handoff", "gc-session")
+            .await?
+    );
+    let id = register(&host, dir.path(), b"orphan after real handoff").await?;
+    aged(dir.path(), &id)?;
+    let report = host.store().collect_objects(dir.path(), GRACE).await?;
+    assert!(report.diagnostics.is_empty(), "{report:?}");
+    assert_eq!(report.collected, vec![id[..64].to_owned()]);
+    let refs = host.store().reader()?.debug_object_references()?;
+    for (label, sha) in expected
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("handoff"))
+    {
+        assert!(
+            refs.iter()
+                .any(|(kind, _, hash)| kind == "handoff" && hash == &sha),
+            "{label}"
+        );
+    }
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_03_malformed_structured_roots_keep_orphans() -> R {
+    for (manifest, index) in [
+        (
+            serde_json::json!({"format":"hoh-context/1","template":{},"entries":[{}]}),
+            serde_json::json!({"items":[]}),
+        ),
+        (
+            serde_json::json!({"format":"hoh-context/1","template":{"sha256":"a".repeat(64)},"entries":[]}),
+            serde_json::json!({"items":[{}]}),
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let host = host(dir.path()).await?;
+        let orphan = register(&host, dir.path(), b"reachability is unresolved").await?;
+        aged(dir.path(), &orphan)?;
+        let manifest = register(&host, dir.path(), manifest.to_string().as_bytes()).await?;
+        let index = register(&host, dir.path(), index.to_string().as_bytes()).await?;
+        host.store().commit(hoh_core::persistence::Commit {events:vec![hoh_core::persistence::NewEvent {project_id:host.project_id.clone(),run_id:None,event_id:"malformed-root".into(),intent:hoh_core::persistence::Intent::Progress,kind:hoh_core::kinds::ProducedEventKind::ContextPacked,payload:serde_json::json!({"manifest":&manifest[..64],"index":&index[..64],"inputs":[]})}],..Default::default()}).await?;
+        let report = host.store().collect_objects(dir.path(), GRACE).await?;
+        assert!(
+            !report.diagnostics.is_empty(),
+            "missing mandatory hashes must be diagnosed"
+        );
+        assert!(report.collected.is_empty(), "{report:?}");
+        assert!(host.shutdown().await);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_log_failure_child() -> R {
+    let Some(root) = std::env::var_os("HOH_S4_LOG_FAILURE_CHILD") else {
+        return Ok(());
+    };
+    let root = std::path::PathBuf::from(root);
+    let host = host(&root).await?;
+    let log = hoh_app::host::log::StderrLog::start(&root.join(".hoh/host.log"), 16, 2)?;
+    // Only this child's exact directory: force rotation unlink to fail after start succeeded.
+    std::fs::create_dir(root.join(".hoh/host.log.1"))?;
+    std::io::stderr().write_all(b"0123456789abcdefX")?;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(
+        std::io::stderr()
+            .write_all(b"later diagnostic survives\n")
+            .is_ok(),
+        "a failed logger must keep a live stderr sink"
+    );
+    host.store()
+        .commit(hoh_core::persistence::Commit {
+            events: vec![hoh_core::persistence::NewEvent {
+                project_id: host.project_id.clone(),
+                run_id: None,
+                event_id: "diagnostic-after-log-failure".into(),
+                intent: hoh_core::persistence::Intent::Progress,
+                kind: hoh_core::kinds::ProducedEventKind::ResourcePinned,
+                payload: serde_json::json!({}),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    assert!(
+        !host
+            .store()
+            .collect_objects(&root, GRACE)
+            .await?
+            .diagnostics
+            .is_empty()
+    );
+    assert_eq!(get(&host, "still-serving", "").await?.0, 404);
+    assert!(host.shutdown().await);
+    assert!(log.finish().is_err(), "failure remains observable");
+    Ok(())
+}
+
+#[test]
+fn test_064_03_log_failure_preserves_host() -> R {
+    let dir = tempfile::tempdir()?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "host_log_failure_child", "--nocapture"])
+        .env("HOH_S4_LOG_FAILURE_CHILD", dir.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "child: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("diagnostic log failed"),
+        "failure must be reported before shutdown"
+    );
+    Ok(())
+}
+
+fn root_owner(label: &str) -> Result<(&'static str, String), Box<dyn std::error::Error>> {
+    let direct = match label {
+        "report-raw" => Some(("raw_session", "gc-report")),
+        "report-native" | "trace-finding" | "independent-report" => {
+            Some(("independent_report", "gc-report"))
+        }
+        "active-raw-log" => Some(("active_attempt", "gc-attempt")),
+        "effect" => Some(("effect", "gc-effect")),
+        "public-segment" => Some(("public_block", "gc-block")),
+        "prompt-history-parent" => Some(("prompt_history", "gc-parent")),
+        "prompt-history-child" => Some(("prompt_history", "gc-child")),
+        "ended-attempt-prompt" => Some(("attempt_replay", "gc-ended")),
+        _ if label.starts_with("candidate-") => Some(("candidate", "gc-candidate")),
+        _ if label.starts_with("execution") => Some(("evidence", "gc-evidence")),
+        _ if label.starts_with("handoff-") => Some(("handoff", "gc-handoff")),
+        _ if label.starts_with("release-") => Some(("release", "gc-release")),
+        _ => None,
+    };
+    if let Some((kind, id)) = direct {
+        return Ok((kind, id.into()));
+    }
+    let event = match label {
+        "attempt-output" => "attempt.artifacts",
+        "public-event-only" => "public.tool_completed",
+        "resource-without-registration" => "resource.pinned",
+        "resource-drift-event" => "resource.drift",
+        "evidence-event" => "evidence.recorded",
+        "bridge-rejection" => "bridge.rejected",
+        "resource-drift" => "context.packed",
+        "baseline-start-log" => "run.baseline_process",
+        "baseline-ended-log" => "run.baseline_process_ended",
+        "baseline-command-log" => "run.baseline_tests",
+        "task-result-evidence" => "candidate_ready",
+        "staffing-probe" => "team.binding_blocked",
+        _ if label.starts_with("context-") => "context.packed",
+        _ if label.starts_with("spec-review-") => "spec_review.reported",
+        _ => return Err(format!("fixture root lacks independent expected owner: {label}").into()),
+    };
+    Ok((event, format!("gc-fixture-{event}")))
+}
+
+#[derive(Debug, Default)]
+struct GcVerifyBarrier {
+    entered: tokio::sync::Notify,
+    release: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+impl hoh_core::persistence::FaultHooks for GcVerifyBarrier {
+    fn object_gc_verifying(&self, _path: &str) {
+        self.entered.notify_one();
+        let Ok(mut released) = self.release.0.lock() else {
+            return;
+        };
+        while !*released {
+            match self.release.1.wait(released) {
+                Ok(value) => released = value,
+                Err(_) => return,
+            }
+        }
+    }
+}
+impl GcVerifyBarrier {
+    fn release(&self) {
+        if let Ok(mut value) = self.release.0.lock() {
+            *value = true;
+            self.release.1.notify_all();
+        }
+    }
+}
+#[tokio::test]
+async fn test_064_03_gc_verification_does_not_hold_writer() -> R {
+    let dir = tempfile::tempdir()?;
+    let barrier = std::sync::Arc::new(GcVerifyBarrier::default());
+    let mut config = host_config(dir.path());
+    config.store.faults = barrier.clone();
+    let host = std::sync::Arc::new(start(config).await?);
+    let id = register(&host, dir.path(), &vec![b'x'; 4 * 1024 * 1024]).await?;
+    aged(dir.path(), &id)?;
+    let owner = host.clone();
+    let root = dir.path().to_owned();
+    let collector = tokio::spawn(async move { owner.store().collect_objects(&root, GRACE).await });
+    if tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        barrier.entered.notified(),
+    )
+    .await
+    .is_err()
+    {
+        barrier.release();
+        collector.await??;
+        return Err("GC verification barrier not entered".into());
+    }
+    let responsive = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        host.store().commit(Default::default()),
+    )
+    .await;
+    barrier.release();
+    collector.await??;
+    let host = std::sync::Arc::try_unwrap(host).map_err(|_| "collector still holds host")?;
+    assert!(host.shutdown().await);
+    assert!(
+        responsive.is_ok_and(|v| v.is_ok()),
+        "slow orphan SHA verification must not occupy the only writer"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct GcBatchCount(std::sync::atomic::AtomicUsize);
+impl hoh_core::persistence::FaultHooks for GcBatchCount {
+    fn before_job(&self, job: &'static str) {
+        if job == "ObjectGcSweep" {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+#[tokio::test]
+async fn test_064_03_gc_yields_between_bounded_batches() -> R {
+    let dir = tempfile::tempdir()?;
+    let counted = std::sync::Arc::new(GcBatchCount::default());
+    let mut config = host_config(dir.path());
+    config.store.faults = counted.clone();
+    let host = start(config).await?;
+    for n in 0..65u8 {
+        let bytes = vec![n; 256 * 1024];
+        let id = register(&host, dir.path(), &bytes).await?;
+        aged(dir.path(), &id)?;
+    }
+    counted.0.store(0, std::sync::atomic::Ordering::SeqCst);
+    let report = host.store().collect_objects(dir.path(), GRACE).await?;
+    assert_eq!(report.collected.len(), 65, "{report:?}");
+    assert!(
+        counted.0.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+        "writer must yield between bounded deletion batches"
+    );
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_03_handoff_publication_revives_collected_package() -> R {
+    let prototype = tempfile::tempdir()?;
+    let seed = host(prototype.path()).await?;
+    let expected = seed.store().debug_seed_object_roots().await?;
+    let sha = &expected
+        .iter()
+        .find(|(label, _)| label == "handoff-package")
+        .ok_or("package")?
+        .1;
+    let bytes = hoh_core::objects::get(prototype.path(), sha)?;
+    assert!(seed.shutdown().await);
+    let dir = tempfile::tempdir()?;
+    let host = host(dir.path()).await?;
+    let id = register(&host, dir.path(), &bytes).await?;
+    aged(dir.path(), &id)?;
+    host.store().collect_objects(dir.path(), GRACE).await?;
+    assert!(
+        host.store()
+            .reader()?
+            .artifact(&id)?
+            .ok_or("artifact")?
+            .collected
+    );
+    host.store().debug_seed_object_roots().await?;
+    assert!(
+        host.store()
+            .deliver_session_start("gc-handoff", "gc-session")
+            .await?
+    );
+    assert_eq!(
+        get(&host, &id, "").await?.0,
+        200,
+        "successful role package delivery clears its old tombstone"
     );
     assert!(host.shutdown().await);
     Ok(())

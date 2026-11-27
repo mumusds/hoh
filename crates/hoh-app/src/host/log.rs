@@ -149,6 +149,8 @@ impl StderrLog {
         let mut log = RotatingLog::open(path, segment_bytes, segments)?;
         let original = rustix::io::dup(std::io::stderr())?;
         rustix::io::fcntl_setfd(&original, rustix::io::FdFlags::CLOEXEC)?;
+        let fallback = rustix::io::dup(&original)?;
+        rustix::io::fcntl_setfd(&fallback, rustix::io::FdFlags::CLOEXEC)?;
         let (input, output) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
         rustix::fs::fcntl_setfl(&input, rustix::fs::OFlags::NONBLOCK)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -157,6 +159,8 @@ impl StderrLog {
             .name("hoh-host-log".into())
             .spawn(move || {
                 let mut input = File::from(input);
+                let mut fallback = File::from(fallback);
+                let mut failure = None;
                 let mut buf = [0; 65536];
                 let mut deadline = None;
                 loop {
@@ -172,7 +176,23 @@ impl StderrLog {
                     }
                     match input.read(&mut buf) {
                         Ok(0) => break,
-                        Ok(n) => log.write_all(&buf[..n])?,
+                        Ok(n) => {
+                            if failure.is_none() {
+                                if let Err(error) = log.write_all(&buf[..n]) {
+                                    // Restore a live sink before the pipe reader can disappear. Descendants that
+                                    // already inherited the pipe are still drained; never log recursively to fd 2.
+                                    let _ = rustix::stdio::dup2_stderr(&fallback);
+                                    let _ = writeln!(
+                                        fallback,
+                                        "hoh host: diagnostic log failed: {error}; stderr restored"
+                                    );
+                                    let _ = fallback.write_all(&buf[..n]);
+                                    failure = Some(error);
+                                }
+                            } else {
+                                let _ = fallback.write_all(&buf[..n]);
+                            }
+                        }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                             if deadline.is_some() {
@@ -194,7 +214,11 @@ impl StderrLog {
                         Err(e) => return Err(e),
                     }
                 }
-                log.flush()
+                if let Some(error) = failure {
+                    Err(error)
+                } else {
+                    log.flush()
+                }
             })?;
         if let Err(e) = rustix::stdio::dup2_stderr(&output) {
             drop(output);

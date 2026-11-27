@@ -6,7 +6,7 @@ use super::{PersistError, sqlite_error};
 use crate::handoff::{self, RoleChange};
 use crate::protocol::HandoffState;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// The Commander: its own messages carry its epoch (decision 6).
 pub(super) const COMMANDER: &str = "commander";
@@ -405,6 +405,80 @@ pub(super) fn settle(
         ),
         _ => return Ok(false),
     };
+    if delivered_to.is_some() {
+        // The package was registered before its executor published it. Reuse/repair its persisted bytes on the
+        // same writer before ACK, carrying a verified reservation into metadata/tombstone publication.
+        let raw: String = tx
+            .query_row(
+                "SELECT payload_json FROM outbox WHERE message_id=?1",
+                [message_id],
+                |r| r.get(0),
+            )
+            .map_err(sqlite_error)?;
+        let payload: Value = serde_json::from_str(&raw)
+            .map_err(|e| PersistError::IntegrityViolation(e.to_string()))?;
+        let package: crate::protocol::ContextHandoff =
+            serde_json::from_value(payload["package"].clone())
+                .map_err(|e| PersistError::IntegrityViolation(e.to_string()))?;
+        let bytes = package_bytes(&package)?;
+        let expected:String=tx.query_row("SELECT a.sha256 FROM handoffs h JOIN artifacts a ON a.artifact_id=h.package_artifact_id WHERE h.handoff_id=?1",[message_id],|r|r.get(0)).map_err(sqlite_error)?;
+        if crate::context::sha256_hex(&bytes) != expected {
+            return Err(PersistError::IntegrityViolation(
+                "handoff package differs from its registration".into(),
+            ));
+        }
+        let state = tx
+            .path()
+            .and_then(|p| std::path::Path::new(p).parent())
+            .ok_or_else(|| {
+                PersistError::Storage("handoff publication needs a project store".into())
+            })?;
+        let root = if state.file_name().is_some_and(|n| n == ".hoh") {
+            state.parent().unwrap_or(state)
+        } else {
+            state
+        };
+        let sha = crate::objects::put_with_fault(
+            root,
+            &bytes,
+            ctx.min_free_bytes(),
+            ctx.public_available_bytes(),
+            &|step| ctx.public_put_step(step),
+        )
+        .map_err(|error| match error {
+            crate::objects::PutError::LowSpace(low) => PersistError::StorageLowSpace {
+                available_bytes: low.available_bytes,
+                required_bytes: low.required_bytes,
+                min_free_bytes: low.min_free_bytes,
+            },
+            crate::objects::PutError::Io(error) if crate::space::is_space_error(&error) => {
+                let low = crate::space::low_space_after_io(
+                    &root.join(".hoh"),
+                    Some(bytes.len() as u64),
+                    ctx.min_free_bytes(),
+                );
+                PersistError::StorageLowSpace {
+                    available_bytes: low.available_bytes,
+                    required_bytes: low.required_bytes,
+                    min_free_bytes: low.min_free_bytes,
+                }
+            }
+            crate::objects::PutError::Io(error) => {
+                PersistError::Storage(format!("handoff publication: {error}"))
+            }
+        })?;
+        super::runner::register(
+            &tx,
+            &[super::runner::ArtifactRow {
+                path: crate::objects::relative_path(&sha),
+                sha256: sha,
+                bytes: bytes.len() as u64,
+                mime: "application/json".into(),
+                kind: "handoff_package".into(),
+                name: message_id.into(),
+            }],
+        )?;
+    }
     let at = crate::time::now_rfc3339();
     tx.execute(
         "INSERT INTO receipts(consumer, message_id, applied_at, result_json) VALUES (?1, ?2, ?3, ?4)",

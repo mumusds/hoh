@@ -1741,12 +1741,13 @@ async fn attempt(
     // UNKNOWN_EFFECT too.
     if !unknown
         && !lasting(store, hooks, &id, || {
-            store.runner_effect(
+            store.runner_effect_with_artifacts(
                 &id,
                 &key,
                 EffectState::Started,
                 EffectState::Observed,
                 observed.clone(),
+                outcome.observed.artifacts.clone(),
             )
         })
         .await?
