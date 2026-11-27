@@ -51,6 +51,8 @@ pub(super) struct Shared {
     pub(super) cgroups: Option<super::cgroup::Delegated>,
     /// The project's root (prompt override files are checked against it, docs/adr/ADR-022.md decision 11).
     pub(super) root: std::path::PathBuf,
+    /// Per-process full-file validation cache for `searchArtifact` (CR-028 Q11).
+    pub(super) search_cache: super::artifact_search::SearchValidationCache,
 }
 
 /// One open event stream, counted while it lives.
@@ -105,6 +107,10 @@ fn routes(shared: Arc<Shared>, via: Via) -> Router {
             get(super::query::list_run_timeline),
         )
         .route("/v1/timeline", get(super::query::list_project_timeline))
+        .route(
+            "/v1/artifacts/{artifact_id}/search",
+            get(super::artifact_search::search_artifact),
+        )
         .route("/v1/events", get(stream_events))
         .route("/v1/artifacts/{artifact_id}", get(super::artifacts::get))
         .route("/healthz", get(health))
