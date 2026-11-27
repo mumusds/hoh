@@ -301,8 +301,9 @@ class Run:
         gate = lifecycle.Scoped(argv, unit, self.scope_max_s, env=env, start_new_session=True)
         self.child = gate.child
         self.child_fd = os.pidfd_open(self.child.pid)
+        ident = lifecycle.cgroup_id(gate.cgroup) if gate.cgroup else None
         rec['work_scope'] = {'unit': unit, 'cgroup': gate.cgroup, 'runtime_max_s': self.scope_max_s,
-                             'ino': lifecycle.cgroup_ino(gate.cgroup) if gate.cgroup else None}
+                             'dev': ident and ident[0], 'ino': ident and ident[1]}
         trigger = None
         if gate.cgroup is None:
             self.say(f'FAIL: the workload did not reach its scope {unit}')
@@ -402,8 +403,8 @@ class Run:
         m = lifecycle.Manifest.restore(self.real_env, described)
         work = self.rec.get('work_scope') or {}
         if work.get('cgroup') and not any(sc['name'] == work['unit'] and sc.get('cgroup') for sc in m.scopes):
-            m.scopes.append({'name': work['unit'], 'cgroup': work['cgroup'], 'ino': work['ino'], 'role': 'work',
-                             'phase': None})
+            m.scopes.append({'name': work['unit'], 'cgroup': work['cgroup'], 'dev': work['dev'], 'ino': work['ino'],
+                             'role': 'work', 'phase': None})
         if self.rec['workload'].get('start') and not any(p['pid'] == self.child.pid for p in m.processes):
             m.register({'kind': 'process', 'pid': self.child.pid, 'start': self.rec['workload']['start'], 'role': 'workload'})
         return m

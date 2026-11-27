@@ -664,6 +664,33 @@ class Cleanup(unittest.TestCase):
                 own.register({'kind':'cgroup','path':path,'role':'x'})
             with self.subTest(scope=path),self.assertRaisesRegex(ValueError,'contains'):
                 own.register({'kind':'scope','name':'x.scope','cgroup':path,'role':'x'})
+    def test_every_spelling_of_a_protected_cgroup_or_its_ancestor_is_refused(self):
+        # M4T03A-500: a path is compared after normalisation and by device and inode, never as a string: dot, dot-dot,
+        # trailing and doubled slashes of the guardian's or the runner's cgroup (or of a cgroup above it) are refused.
+        mine=lifecycle.cgroup_of(os.getpid());self.assertTrue(mine.startswith('/')and mine!='/',mine)
+        own=lifecycle.Manifest({},[mine]);self.addCleanup(own.close)
+        parent,base=mine.rsplit('/',1);parent=parent or '/'
+        spellings=[mine+'/.',f'{parent}/./{base}',f'{mine}/../{base}',mine+'/',mine+'//','/'+mine,mine.replace('/','//'),
+                   mine.lstrip('/'),parent+'/',parent+'/.',f'{mine}/..','//']
+        for path in spellings:
+            with self.subTest(path=path),self.assertRaisesRegex(ValueError,'contains'):
+                own.register({'kind':'cgroup','path':path,'role':'x'})
+            with self.subTest(scope=path),self.assertRaisesRegex(ValueError,'contains'):
+                own.register({'kind':'scope','name':'x.scope','cgroup':path,'role':'x'})
+        self.assertEqual((own.cgroups,own.scopes),([],[]))
+    def test_a_cgroup_is_recorded_by_device_and_inode_and_another_device_is_another_object(self):
+        # M4T03A-504 (ADR-021): the identity is the pair; the same inode number on another device is not the cgroup.
+        mine=lifecycle.cgroup_of(os.getpid());st=os.stat(lifecycle.cgroup_dir(mine))
+        self.assertEqual(lifecycle.cgroup_id(mine),(st.st_dev,st.st_ino))
+        self.assertEqual(lifecycle.cgroup_state(mine,(st.st_dev,st.st_ino)),'populated')
+        other=(st.st_dev+1,st.st_ino)
+        self.assertEqual(lifecycle.cgroup_state(mine,other),'replaced')
+        self.assertEqual(lifecycle.cgroup_kill(mine,other),'replaced')
+        self.assertEqual(lifecycle.cgroup_signal(mine,other,0),'replaced')
+        m=lifecycle.Manifest({});self.addCleanup(m.close)
+        rec=m.register({'kind':'cgroup','path':mine+'/','role':'x'})
+        self.assertEqual((rec['path'],rec['dev'],rec['ino']),(mine,st.st_dev,st.st_ino))
+        self.assertEqual(lifecycle.Manifest.restore({},m.describe()).held_cgroups()[0]['id'],(st.st_dev,st.st_ino))
     def scoped(self,argv,tag):
         unit=f'hoh-m4-t{tag}-{os.getpid()}-{time.monotonic_ns()}.scope'
         g=lifecycle.Scoped(argv,unit,120)
