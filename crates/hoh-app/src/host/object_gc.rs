@@ -22,7 +22,13 @@ pub(super) async fn run(
         // The mark phase reads a snapshot off the writer. Keep the complete operation counted, even if stopping
         // cancels this loop while a blocking filesystem read or an already-enqueued writer transaction finishes.
         let work = begun::spawn_blocking(move || {
-            runtime.block_on(owner.store.collect_objects(&root, grace))
+            let report = runtime.block_on(owner.store.collect_objects(&root, grace))?;
+            // The library returns diagnostics; only the host owns stderr. Emit off the async runtime and after
+            // the database writer/pin transaction has finished, including when shutdown stops awaiting this job.
+            for diagnostic in &report.diagnostics {
+                eprintln!("hoh host: {diagnostic}");
+            }
+            Ok::<_, hoh_core::persistence::PersistError>(report)
         });
         tokio::select! {
             _ = stop.changed() => return,
