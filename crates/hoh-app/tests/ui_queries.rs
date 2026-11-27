@@ -1921,3 +1921,212 @@ async fn test_064_05_conflict_409() -> R {
     assert!(host.shutdown().await);
     Ok(())
 }
+
+#[tokio::test]
+async fn future_h_cursor_rejected_on_all_routes_before_index_readiness() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let r1 = start_run_cmd(&host, "future-h-cur", "future h cursor test").await?;
+    let store = host.store();
+    let (sha, _) = register_raw_artifact(
+        dir.path(),
+        "art-future-h",
+        b"alpha beta alpha",
+        "text/plain",
+    )?;
+    let current_max = store.reader()?.max_seq()?;
+    let generation = store.reader()?.ui_index_status()?.generation;
+    let future_h = current_max + 100;
+
+    let inputs_cur = Cursor {
+        route: "inputs".to_owned(),
+        run: Some(r1.clone()),
+        query_digest: query_digest(&json!({"limit": 1})),
+        h: future_h,
+        generation,
+        position: "1:inp-1".to_owned(),
+    }
+    .encode();
+
+    let run_tl_digest = query_digest(&json!({
+        "run_id": r1,
+        "level": null,
+        "iteration_id": null,
+        "role": null,
+        "role_epoch": null,
+        "attempt_id": null,
+        "session_id": null,
+        "after_seq": null,
+        "before_seq": null,
+        "limit": 1,
+    }));
+    let run_tl_cur = Cursor {
+        route: "run_timeline".to_owned(),
+        run: Some(r1.clone()),
+        query_digest: run_tl_digest.clone(),
+        h: future_h,
+        generation,
+        position: "1".to_owned(),
+    }
+    .encode();
+    let proj_tl_cur = Cursor {
+        route: "project_timeline".to_owned(),
+        run: Some(r1.clone()),
+        query_digest: run_tl_digest,
+        h: future_h,
+        generation,
+        position: "1".to_owned(),
+    }
+    .encode();
+
+    let ev_cur = Cursor {
+        route: "evidence".to_owned(),
+        run: Some(r1.clone()),
+        query_digest: query_digest(&json!({
+            "candidate_id": null,
+            "test_id": null,
+            "limit": 1,
+        })),
+        h: future_h,
+        generation: 0,
+        position: "0".to_owned(),
+    }
+    .encode();
+
+    let search_cur = Cursor {
+        route: "artifact_search".to_owned(),
+        run: None,
+        query_digest: query_digest(&json!({
+            "artifact_id": "art-future-h",
+            "sha256": sha,
+            "query": "alpha",
+            "limit": 1,
+        })),
+        h: future_h,
+        generation: 0,
+        position: "1:1".to_owned(),
+    }
+    .encode();
+
+    async fn assert_all_rejected(
+        host: &Host,
+        r1: &str,
+        inputs_cur: &str,
+        run_tl_cur: &str,
+        proj_tl_cur: &str,
+        ev_cur: &str,
+        search_cur: &str,
+    ) -> R {
+        let r_in = get(
+            host,
+            &format!("/v1/runs/{r1}/inputs?limit=1&cursor={}", url_encode(inputs_cur)),
+        )
+        .await?;
+        assert_eq!(r_in.status, 404, "inputs future-H cursor: {:?}", r_in.json());
+        assert_eq!(r_in.json()?["code"], json!("BAD_REQUEST"));
+
+        let r_rtl = get(
+            host,
+            &format!(
+                "/v1/runs/{r1}/timeline?limit=1&cursor={}",
+                url_encode(run_tl_cur)
+            ),
+        )
+        .await?;
+        assert_eq!(
+            r_rtl.status,
+            404,
+            "run timeline future-H cursor: {:?}",
+            r_rtl.json()
+        );
+        assert_eq!(r_rtl.json()?["code"], json!("BAD_REQUEST"));
+
+        let r_ptl = get(
+            host,
+            &format!(
+                "/v1/timeline?run_id={r1}&limit=1&cursor={}",
+                url_encode(proj_tl_cur)
+            ),
+        )
+        .await?;
+        assert_eq!(
+            r_ptl.status,
+            400,
+            "project timeline future-H cursor: {:?}",
+            r_ptl.json()
+        );
+        assert_eq!(r_ptl.json()?["code"], json!("QUERY_INVALID"));
+        assert_eq!(r_ptl.json()?["details"]["param"], json!("cursor"));
+
+        let r_ev = get(
+            host,
+            &format!(
+                "/v1/runs/{r1}/evidence?limit=1&cursor={}",
+                url_encode(ev_cur)
+            ),
+        )
+        .await?;
+        assert_eq!(
+            r_ev.status,
+            404,
+            "evidence future-H cursor: {:?}",
+            r_ev.json()
+        );
+        assert_eq!(r_ev.json()?["code"], json!("BAD_REQUEST"));
+
+        let r_srch = get(
+            host,
+            &format!(
+                "/v1/artifacts/art-future-h/search?query=alpha&limit=1&cursor={}",
+                url_encode(search_cur)
+            ),
+        )
+        .await?;
+        assert_eq!(
+            r_srch.status,
+            400,
+            "search future-H cursor: {:?}",
+            r_srch.json()
+        );
+        assert_eq!(r_srch.json()?["code"], json!("QUERY_INVALID"));
+        assert_eq!(r_srch.json()?["details"]["param"], json!("cursor"));
+        Ok(())
+    }
+
+    // 1. When UI index is ready, all 5 cursor routes reject future-H cursors with invalid cursor errors.
+    assert_all_rejected(
+        &host,
+        &r1,
+        &inputs_cur,
+        &run_tl_cur,
+        &proj_tl_cur,
+        &ev_cur,
+        &search_cur,
+    )
+    .await?;
+
+    // 2. While UI index is rebuilding, future-H cursor rejection MUST precede 503 index_rebuilding.
+    #[cfg(debug_assertions)]
+    {
+        let building = store.debug_rebuild_ui_index(false).await?;
+        assert!(!building.index_ready);
+        // Sanity check: ordinary query without cursor sees 503 index_rebuilding.
+        let busy = get(&host, &format!("/v1/timeline?run_id={r1}")).await?;
+        assert_eq!(busy.status, 503);
+        assert_eq!(busy.json()?["details"]["reason"], json!("index_rebuilding"));
+
+        assert_all_rejected(
+            &host,
+            &r1,
+            &inputs_cur,
+            &run_tl_cur,
+            &proj_tl_cur,
+            &ev_cur,
+            &search_cur,
+        )
+        .await?;
+    }
+
+    assert!(host.shutdown().await);
+    Ok(())
+}
