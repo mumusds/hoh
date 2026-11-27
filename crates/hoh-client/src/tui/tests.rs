@@ -2131,6 +2131,50 @@ fn test_008_03_s8_reject_requests_a_note_before_answering() {
     );
 }
 
+/// A notice flood must not push the question block off Compact or Standard. A 1×1 frame stays `!`.
+#[test]
+fn questions_stay_visible_in_every_size_class() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "BLOCKED");
+    app.projection(&serde_json::json!({"state":"BLOCKED", "projection":{
+        "mode":"PLAN", "questions":[{"question_id":"Q-one", "text":"请选择发布方式",
+        "choices":[{"choice_id":"first","label":"第一种方式"},
+                   {"choice_id":"second","label":"第二种方式"}]}]}}));
+    for index in 0..40 {
+        app.say(format!("flood {index}"));
+    }
+    for (width, height) in [(40, 8), (80, 12), (120, 24)] {
+        let shown = screen(&app, width, height).join("\n");
+        assert!(
+            shown.contains("请选择发布方式") && shown.contains("第一种方式"),
+            "{width}x{height}\n{shown}"
+        );
+    }
+    assert_eq!(screen(&app, 1, 1).join("\n"), "!");
+}
+
+/// RejectNote owns Enter, including a note that starts with `/`. Slash must not take that key.
+#[test]
+fn reject_note_owns_enter_even_when_the_note_starts_with_a_slash() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "BLOCKED");
+    app.projection(&serde_json::json!({"state":"BLOCKED","projection":{"mode":"PLAN","questions":[{"question_id":"Q","reason":"spec_approval","text":"批准草稿","choices":[{"choice_id":"approve","label":"批准"},{"choice_id":"reject","label":"退回修改"}]}]}}));
+    app.key(key(KeyCode::Tab));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    typed(&mut app, "/plan");
+    app.key(key(KeyCode::Enter));
+    assert_eq!(
+        app.take_requests(),
+        vec![Request::RejectDraft {
+            question_id: "Q".into(),
+            note: "/plan".into()
+        }]
+    );
+}
+
 /// DC-M4T02. Draw order and key ownership come from one stack: the layer opened last is the one
 /// on screen and the one that receives the probe key. A covered layer keeps neither.
 #[test]
@@ -3086,7 +3130,13 @@ fn test_dc_m4t02d_source_pin_say_not_in_submission_paths() {
             None => {}
         }
     }
-    for name in ["perform", "set_mode", "deliver_input", "control"] {
+    for name in [
+        "perform",
+        "set_mode",
+        "deliver_input",
+        "control",
+        "answer_question",
+    ] {
         match fn_named(&tui_fns, name) {
             Some(item) => {
                 if item.interior.contains(".say(") {
@@ -3385,7 +3435,7 @@ fn test_dc_m4t02b_source_pin_layout_and_stack() {
         None => failures.push("fn layout_body is missing".to_owned()),
     }
     if let Some(item) = fn_named(&app_fns, "layout_body") {
-        for word in ["Prefix", "Input", "Notice", "Exchange"] {
+        for word in ["Prefix", "Input", "Notice", "Exchange", "Questions"] {
             if !item.full.contains(word) {
                 failures.push(format!("layout_body does not mention {word}"));
             }
@@ -3516,6 +3566,8 @@ fn test_dc_m4t02b_source_pin_layout_and_stack() {
         "team_key",
         "focus_key",
         "diagnosis_key",
+        "question_key",
+        "reject_note_key",
     ];
     for handler in HANDLERS {
         if let Some(found) = callers(&app_fns, handler) {
@@ -3537,6 +3589,8 @@ fn test_dc_m4t02b_source_pin_layout_and_stack() {
                         | "menu_key"
                         | "slash_dispatch"
                         | "search_dispatch"
+                        | "question_key"
+                        | "reject_note_key"
                 )
             }) => {}
         Some(found) => failures.push(format!("dispatch_top callers are {found:?}")),
@@ -3547,7 +3601,7 @@ fn test_dc_m4t02b_source_pin_layout_and_stack() {
             if found.iter().all(|name| {
                 matches!(
                     name.as_str(),
-                    "dispatch_top" | "slash_dispatch" | "focus_dispatch"
+                    "dispatch_top" | "slash_dispatch" | "focus_dispatch" | "reject_note_key"
                 )
             }) => {}
         Some(found) => failures.push(format!("editor_key callers are {found:?}")),
