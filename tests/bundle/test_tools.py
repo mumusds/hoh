@@ -2003,6 +2003,62 @@ class MachinePathScan(unittest.TestCase):
                 r=self.run_scan({rel:content})
                 self.assertEqual(r.returncode,1,f'{label} was not caught: {r.stdout}{r.stderr}')
                 self.assertIn(rel,r.stderr)
+    def test_catches_every_shell_default_expansion_shape(self):
+        # M4T03A-115, -205, -402 (ported from static.sh's former second scan): a ${VAR:-..}, ${VAR-..}, ${VAR:=..},
+        # ${VAR=..}, ${VAR:+..} or ${VAR+..} default naming a home path, its word quoted or not, the bare home
+        # directory included.
+        h='/'+'home'
+        canaries=[
+            ('unquoted_default','slot=${HOH_X:-%s/someone/x}\n'),
+            ('quoted_default','slot="${HOH_X:-%s/someone/x}"\n'),
+            ('assign_default','slot=${HOH_X:=%s/someone/x}\n'),
+            ('unset_default','slot=${HOH_X-%s/someone/x}\n'),
+            ('unset_assign_default','slot=${HOH_X=%s/someone/x}\n'),
+            ('quoted_inner_default','slot=${HOH_X:-"%s/someone/x"}\n'),
+            ('set_alternative','slot=${HOH_X+%s/someone/x}\n'),
+            ('nonempty_alternative','slot=${HOH_X:+%s/someone/x}\n'),
+            ('bare_home','slot=${HOH_X:-%s}\n'),
+            ('bare_home_trailing_slash','slot=${HOH_X:-%s/}\n'),
+            ('bare_home_quoted_word','slot=${HOH_X:-"%s"}\n'),
+            ('bare_home_single_quoted_word',"slot=${HOH_X=\'%s\'}\n"),
+            ('bare_home_unset_alternative','slot=${HOH_X+%s}\n'),
+        ]
+        for label,template in canaries:
+            for rel in ('scripts/dev/example.sh','tests/bundle/x.py','crates/a/src/lib.rs'):
+                with self.subTest(case=label,file=rel):
+                    r=self.run_scan({rel:template%h})
+                    self.assertEqual(r.returncode,1,f'{label} was not caught: {r.stdout}{r.stderr}')
+                    self.assertIn(rel,r.stderr)
+    def test_a_home_word_that_is_no_path_is_not_a_finding(self):
+        # The bare-home branch needs the directory itself: a longer word or a default of another directory passes.
+        h='/'+'home'
+        for label,text in [('longer_word','x=${HOH_X:-%sless}\n'),('other_dir','x=${HOH_X:-/var%s/x}\n'),
+                           ('plain_home_word','home=$HOME\n')]:
+            with self.subTest(case=label):
+                r=self.run_scan({'scripts/dev/example.sh':text%h if '%s' in text else text})
+                self.assertEqual(r.returncode,0,f'{label}: {r.stderr}')
+    def test_the_scan_refuses_to_run_when_a_built_in_canary_is_not_caught(self):
+        # Like static.sh's former canaries: each canary, built at run time so the scanner does not match itself, must
+        # be found on every run, or the scan is not in force (M4T03A-115).
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('machine_path_scan_t',ROOT/'scripts/product/machine_path_scan.py')
+        mps=importlib.util.module_from_spec(spec);spec.loader.exec_module(mps)
+        self.assertEqual(mps.canary_problems(),[])
+        names={name for name,_ in mps.canaries()}
+        for need in ('unquoted.sh','quoted-default.sh','assign-default.sh','unset-default.sh','unset-assign-default.sh',
+                     'quoted-inner-default.sh','set-alternative.sh','nonempty-alternative.sh','bare-home.sh','quoted.py',
+                     'tempdir.rs'):
+            self.assertIn(need,names)
+        weak=__import__('re').compile(r'tempdir_in\(\s*"'+'/ho'+'me')
+        with patch.object(mps,'HOME_PATH',weak):
+            problems=mps.canary_problems()
+            self.assertTrue(problems and all('not in force' in p for p in problems),problems)
+            self.assertEqual(mps.main(['--root',str(ROOT)]),1)
+    def test_static_sh_keeps_a_single_machine_path_guard(self):
+        # Integration of M4-T03 stream A with main: the scanner is the one guard; static.sh carries no second grep scan.
+        text=(ROOT/'scripts/product/static.sh').read_text()
+        self.assertEqual(text.count('machine_path_scan.py'),1)
+        self.assertNotIn('home_paths',text);self.assertNotIn('home-canary',text)
     def test_allowlist_admits_only_the_named_pre_pr_slot_and_rejects_other_or_stale_entries(self):
         h='/'+'home/'
         slot=f'{h}ai/dev/.hoh-test-slot.lock'
