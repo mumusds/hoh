@@ -401,6 +401,33 @@ mod scan {
         ),
         (
             "hoh-app/src/host/mod.rs",
+            "object_gc::run(",
+            1,
+            "a served task (startup/hourly GC): Host::shutdown joins it; its Begun scope counts the enclosing \
+             blocking collector through mark, writer sweeps and host diagnostic output, even after stop cancels awaiting it",
+        ),
+        (
+            "hoh-app/src/host/log.rs",
+            "std::thread::Builder::new()",
+            1,
+            "the host process's diagnostic-only drain thread: StderrLog owns its handle; finish/Drop restores fd 2, \
+             signals stop and joins it; it owns no Store or Attempt state",
+        ),
+        (
+            "hoh-app/src/host/log.rs",
+            ".spawn(move || {",
+            1,
+            "the same StderrLog-owned diagnostic drain thread's Builder chain",
+        ),
+        (
+            "hoh-core/src/persistence/object_lifecycle.rs",
+            "tokio::task::spawn_blocking(",
+            1,
+            "read-only GC mark from a Reader snapshot and immutable files; the host's enclosing counted blocking \
+             collector awaits it even if the served loop stops; outside a host it still writes no project data",
+        ),
+        (
+            "hoh-app/src/host/mod.rs",
             "tokio::spawn(async move {",
             1,
             "run_ready's SIGHUP logger: writes stderr only, lives as long as the host process",
