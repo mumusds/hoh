@@ -2,8 +2,13 @@
 
 The guardian samples, once a second from admission to cleanup, every runnable task (state R) whose last CPU is one of
 the measured CPUs (0-3) with its kernel identity and cgroup. A task is allowed when it is a kernel thread, part of this
-measurement's tree (a descendant of the registered runner, or in a registered tree cgroup: outer scope, guardian), or in
-a cgroup the frozen environment declares as a necessary service. `evaluate` is pure: the same function judges real
+measurement's tree, or in a cgroup the frozen environment declares as a necessary service. The tree is judged by cgroup
+first (M4T03A-502): a task in a registered tree cgroup (the work scope, each phase scope, the outer scope, a registered
+cgroup) is the measurement's; a descendant of the runner counts only there or as the runner itself or one of its direct
+children in the runner's own cgroup (its systemd-run and systemctl helpers); the guardian's cgroup holds the guardian
+and its helpers, none of which descends from the runner. A descendant of the runner anywhere else has left the tree it
+was started in (a self-made sibling cgroup, an unregistered systemd-run unit, the guardian's or the runner's cgroup
+below its direct children): the cleanup does not reach it, so it is unregistered load. `evaluate` is pure: the same function judges real
 windows and injected synthetic ones (test_064_01_noise). Three classes make the measurement MEASUREMENT_NOISE:
 an unregistered runnable workload, an observation gap > 2 s, and lock coverage that cannot be verified. HoH's own load
 is never noise: a product overrun stays FAIL.
@@ -50,15 +55,22 @@ def validate_declared(entries) -> list[str]:
     return out
 
 
+def within(cg: str, roots) -> bool:
+    return any(cg == p or cg.startswith(p.rstrip('/') + '/') for p in roots if p)
+
+
 def classify(task: dict, tree: dict) -> str:
     if task.get('kthread'):
         return 'kernel'
-    if task.get('runner_descendant'):
-        return 'measurement'
     cg = task.get('cgroup') or ''
-    if any(cg == p or cg.startswith(p.rstrip('/') + '/') for p in tree.get('tree_cgroups', []) if p):
+    if within(cg, tree.get('tree_cgroups', [])):
         return 'measurement'
-    if any(cg == p or cg.startswith(p.rstrip('/') + '/') for p in tree.get('declared_cgroups', []) if p):
+    if task.get('runner_descendant'):
+        runner_cg = tree.get('runner_cgroup')
+        return 'measurement' if task.get('runner_child') is True and runner_cg and cg == runner_cg else 'unregistered'
+    if within(cg, [tree.get('guardian_cgroup')]):
+        return 'measurement'
+    if within(cg, tree.get('declared_cgroups', [])):
         return 'declared'
     return 'unregistered'
 
@@ -86,14 +98,17 @@ def sample(cpus: set[int], runner: tuple[int, str] | None, lock_coverage: bool) 
             except OSError:
                 comm = '?'
             kthread = bool(int(f[6]) & PF_KTHREAD)
-            descendant = False
+            descendant = child = False
             if runner and not kthread:
                 try:
-                    descendant = pid == runner[0] or runner in ancestors(pid)
+                    up, me = ancestors(pid), (pid, f[19]) == tuple(runner)
+                    child = me or up[:1] == [tuple(runner)]
+                    descendant = me or tuple(runner) in up
                 except (OSError, IndexError):
-                    descendant = False
+                    descendant = child = False
             window['tasks'].append({'pid': pid, 'tid': int(tid_name), 'start': f[19], 'comm': comm, 'cpu': int(f[36]),
-                                    'cgroup': cgroup_of(pid), 'kthread': kthread, 'runner_descendant': descendant})
+                                    'cgroup': cgroup_of(pid), 'kthread': kthread, 'runner_descendant': descendant,
+                                    'runner_child': child})
     return window
 
 

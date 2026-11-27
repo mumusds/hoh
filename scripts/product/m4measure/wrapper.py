@@ -14,12 +14,20 @@ wrapper and the guardian both die, no holder is left: the lock files are free ag
 work scope's RuntimeMaxSec (3600 s; its user manager stops the scope, SIGKILL after TimeoutStopSec), which the
 guardian's manifest.json records with the scope's cgroup and inode. A NOISE verdict
 exits 78 (MEASUREMENT_NOISE) unless the run already failed. Every record goes to --out.
+
+Residuals of the same user (ADR-021; no privilege can prevent them, so they are detected, not contained): a workload
+process can leave the work scope without the cleanup reaching it, either through a systemd-run --user unit it starts
+and never registers (SA-F2-01) or by writing a descendant into a cgroup it made itself beside the work scope under the
+user manager's app.slice, whose cgroup.procs it may write (M4T03A-502). Such a process can outlive the proof and the
+released locks. While it runs, the noise sampler counts it as unregistered load (admission.classify: a runner descendant
+outside every registered tree cgroup), so a formal measurement it shares CPUs with fails closed as MEASUREMENT_NOISE
+(78), never PASS.
 """
 from __future__ import annotations
 import json, os, secrets, signal, subprocess, sys, time
 from pathlib import Path
 import admission, client, lifecycle, locks, phases
-from proc import append_jsonl, identity, now, write_json
+from proc import append_jsonl, cgroup_of, identity, now, write_json
 
 PKG = Path(__file__).resolve().parent
 WORK_S = 3000.0
@@ -123,9 +131,10 @@ def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, 
         return unverifiable('no hello recorded'), 'wrapper: no hello'
     if not windows:
         return unverifiable('no noise sample recorded'), 'wrapper: no samples'
-    tree = {'tree_cgroups': [guardian_cgroup] + [x['cgroup'] for x in described.get('scopes', []) if x.get('cgroup')]
+    tree = {'tree_cgroups': [x['cgroup'] for x in described.get('scopes', []) if x.get('cgroup')]
             + [x['path'] for x in described.get('cgroups', [])],
-            'declared_cgroups': hello.get('declared_cgroups', [])}
+            'declared_cgroups': hello.get('declared_cgroups', []), 'guardian_cgroup': guardian_cgroup,
+            'runner_cgroup': cgroup_of(os.getpid())}
     return admission.evaluate(windows, start, end, tree), 'wrapper: noise-samples.jsonl'
 
 
