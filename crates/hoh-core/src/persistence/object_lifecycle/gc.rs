@@ -377,9 +377,6 @@ pub(in crate::persistence) fn sweep(
         }
     }
     drop(counts);
-    for diagnostic in &report.diagnostics {
-        eprintln!("hoh host: {diagnostic}");
-    }
     Ok(report)
 }
 

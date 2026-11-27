@@ -132,12 +132,6 @@
       "reason": "the panic hook's words after the terminal's restore failed: the second written exception (C)"
     },
     {
-      "file": "crates/hoh-app/src/main.rs",
-      "item": "rustix::stdio::dup2_stderr",
-      "count": 1,
-      "reason": "`hoh __host` moves its own stderr to .hoh/host.log once it is ready: the host's process, which has no client writer"
-    },
-    {
       "file": "crates/hoh-core/src/persistence/selftest.rs",
       "item": "std::eprintln",
       "count": 2,
