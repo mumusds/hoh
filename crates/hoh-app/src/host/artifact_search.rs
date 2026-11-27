@@ -189,7 +189,7 @@ pub(super) async fn search_artifact(
 
     let shared_clone = shared.clone();
     let art_id_for_err = artifact_id.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = super::begun::spawn_blocking(move || {
         run_search(&shared_clone, &record, &query, limit, cursor.as_deref())
     })
     .await;
