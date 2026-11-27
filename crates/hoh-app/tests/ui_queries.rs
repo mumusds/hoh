@@ -7,10 +7,12 @@
 use hoh_app::host::{Host, HostConfig};
 use hoh_core::kinds::ProducedEventKind;
 use hoh_core::lifecycle::InputState;
+#[cfg(debug_assertions)]
+use hoh_core::persistence::DebugUnknownEvent;
 use hoh_core::persistence::selftest::{PROBE_ARG, ProbeCommand};
 use hoh_core::persistence::{
-    Commit, Cursor, DebugUnknownEvent, FaultHooks, InputMove, Intent, NewEvent, NewInput,
-    PersistError, query_digest, sse_event_bytes,
+    Commit, Cursor, FaultHooks, InputMove, Intent, NewEvent, NewInput, PersistError, query_digest,
+    sse_event_bytes,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -408,6 +410,7 @@ async fn test_064_01_inputs_cursor_binding() -> R {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn test_064_01_inputs_generation_410() -> R {
     let dir = tempfile::tempdir()?;
@@ -650,19 +653,24 @@ async fn timeline_routes_filter_classify_f13_h13_and_enforce_errors() -> R {
         .event_seqs[0];
 
     // R2 unknown event via debug helper -> P and I.
-    let seq_unknown = store
-        .debug_commit_unknown_event(DebugUnknownEvent {
-            project_id: host.project_id.clone(),
-            event_id: "tl/unknown".to_owned(),
-            run_id: Some(r2.clone()),
-            kind: "fixture.unknown".to_owned(),
-            payload: json!({"note": "future kind"}),
-        })
-        .await?;
+    #[cfg(debug_assertions)]
+    let seq_unknown = Some(
+        store
+            .debug_commit_unknown_event(DebugUnknownEvent {
+                project_id: host.project_id.clone(),
+                event_id: "tl/unknown".to_owned(),
+                run_id: Some(r2.clone()),
+                kind: "fixture.unknown".to_owned(),
+                payload: json!({"note": "future kind"}),
+            })
+            .await?,
+    );
+    #[cfg(not(debug_assertions))]
+    let seq_unknown: Option<i64> = None;
 
     let h = store.reader()?.max_seq()?;
 
-    // Project timeline (level=project, after_seq=baseline, watermark=h): includes seq_proj, seq_cand, seq_iter_close, seq_unknown; excludes seq_pub and seq_h1.
+    // Project timeline (level=project, after_seq=baseline, watermark=h): includes seq_proj, seq_cand, seq_iter_close, (and seq_unknown in debug); excludes seq_pub and seq_h1.
     let proj_reply = get(
         &host,
         &format!("/v1/timeline?level=project&after_seq={baseline}&watermark={h}&limit=2"),
@@ -691,10 +699,11 @@ async fn timeline_routes_filter_classify_f13_h13_and_enforce_errors() -> R {
             None => None,
         };
     }
-    assert_eq!(
-        proj_seqs,
-        vec![seq_proj, seq_cand, seq_iter_close, seq_unknown]
-    );
+    let mut expected_proj = vec![seq_proj, seq_cand, seq_iter_close];
+    if let Some(u) = seq_unknown {
+        expected_proj.push(u);
+    }
+    assert_eq!(proj_seqs, expected_proj);
 
     // Run timeline for R1 never includes run_id=NULL seq_proj or R2's seq_unknown.
     let r1_proj = get(
@@ -818,6 +827,7 @@ async fn timeline_routes_filter_classify_f13_h13_and_enforce_errors() -> R {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn timeline_routes_generation_410_and_index_rebuilding_503() -> R {
     let dir = tempfile::tempdir()?;
