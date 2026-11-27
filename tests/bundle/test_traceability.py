@@ -2,7 +2,7 @@
 Synthetic fixtures only: NEVER product acceptance evidence."""
 import copy,importlib.util,json,os,shutil,subprocess,sys,tempfile,unittest
 from pathlib import Path
-from helpers import ROOT,ReleaseFixture,json_file,load_json,own_python,ref_for,sha256
+from helpers import ROOT,ReleaseFixture,install_m4_stand_in,json_file,load_json,own_python,ref_for,sha256
 from release_gate import GateError,validate_manifest
 
 def load_replica():
@@ -454,6 +454,7 @@ class EndToEnd(unittest.TestCase):
         shims=Path(tempfile.mkdtemp(prefix='hoh-traceability-bin-'));self.addCleanup(shutil.rmtree,shims,True)
         self.path=own_python(shims,os.environ.get('PATH','/usr/bin:/bin'))
         for rel in self.FILES:(r/rel).parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/rel,r/rel)
+        install_m4_stand_in(r/'scripts/product')  # traceability.sh's shared-lock guard, held (M4T03A-405)
         spec={'requirements':[{'id':'REQ-901','release_targets':['v0.1'],'release_class':'required',
                                'acceptance':[{'id':'AC-901-01','test_id':'TEST-901-01'},{'id':'AC-901-02','test_id':'TEST-901-02'}]},
                               {'id':'REQ-902','release_targets':['v0.1'],'release_class':'required','acceptance':[{'id':'AC-902-01','test_id':'TEST-902-01'}]},

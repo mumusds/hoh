@@ -2,6 +2,8 @@
 # Build once; stdout is the executable Cargo named, diagnostics stay on stderr.
 # The caller sets HOH_BUILD_COMMIT and the workspace cwd before invoking this helper.
 set -Eeuo pipefail
+# shellcheck source=scripts/product/m4shared.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/m4shared.sh"  # under the shared D4 measurement lock (M4T03A-405)
 if ! executable="$(cargo build --workspace --release --locked --message-format=json-render-diagnostics | python3 -c '
 import json, os, sys
 try:
