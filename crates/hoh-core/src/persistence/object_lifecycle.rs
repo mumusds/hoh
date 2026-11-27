@@ -76,6 +76,36 @@ pub(super) fn apply(
 
 pub use gc::{GcReport, ObjectScan};
 impl Store {
+    /// Collection from an already-owned blocking worker. Mark directly on that worker: enqueueing another
+    /// blocking job here would deadlock a one-thread blocking pool while its owner waits for the nested job.
+    /// The runtime is used only to await the independent database writer and its bounded sweep batches.
+    pub fn collect_objects_blocking(
+        &self,
+        project: &std::path::Path,
+        grace: std::time::Duration,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<GcReport, PersistError> {
+        let now = self
+            .options
+            .clock
+            .as_ref()
+            .map_or_else(std::time::SystemTime::now, |c| c.0.now());
+        let marked = gc::mark(
+            self.reader()?,
+            project,
+            grace,
+            now,
+            self.options.faults.as_ref(),
+        )?;
+        runtime.block_on(async {
+            let scan = self
+                .writer
+                .object_gc_scan(project.to_owned(), grace, marked)
+                .await?;
+            self.object_gc_sweep(scan).await
+        })
+    }
+
     pub async fn object_gc_scan(
         &self,
         project: &std::path::Path,
