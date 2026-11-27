@@ -95,6 +95,16 @@ fn routes(shared: Arc<Shared>, via: Via) -> Router {
         .route("/v1/runs/{run_id}/acceptance", get(list_acceptance))
         .route("/v1/runs/{run_id}/tasks", get(list_tasks))
         .route("/v1/runs/{run_id}/issues", get(list_issues))
+        .route(
+            "/v1/runs/{run_id}/evidence",
+            get(super::query::list_evidence),
+        )
+        .route("/v1/runs/{run_id}/inputs", get(super::query::list_inputs))
+        .route(
+            "/v1/runs/{run_id}/timeline",
+            get(super::query::list_run_timeline),
+        )
+        .route("/v1/timeline", get(super::query::list_project_timeline))
         .route("/v1/events", get(stream_events))
         .route("/v1/artifacts/{artifact_id}", get(super::artifacts::get))
         .route("/healthz", get(health))
@@ -236,7 +246,7 @@ async fn stopped(mut stop: tokio::sync::watch::Receiver<bool>) {
 }
 
 /// An `Error` body (openapi `components.schemas.Error`).
-fn error(
+pub(super) fn error(
     status: StatusCode,
     code: &str,
     message: impl Into<String>,
@@ -1367,7 +1377,7 @@ fn unreadable_page() -> Response {
 }
 
 /// The answer for a run that does not exist.
-fn no_run(run_id: &str) -> Response {
+pub(super) fn no_run(run_id: &str) -> Response {
     error(
         StatusCode::NOT_FOUND,
         "RUN_NOT_FOUND",
