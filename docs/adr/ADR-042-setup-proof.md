@@ -157,6 +157,7 @@ review_id、attempt_id、spec_id、revision、spec_sha256、git_commit 的跨工
 | `cargo fmt --all` | 0 | `setup-fmt.log` |
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | 0 | `setup-clippy.log` |
 | `bash scripts/check.sh --bundle` | 0；737 项，3 项按既有条件 skipped | `setup-bundle.log` |
+| `bash scripts/dev/pre-pr.sh`（脚本自行取锁） | 0；bundle/static/build/workspace/fault-matrix-db/fault-matrix-selftest/deny/deployment 全部通过 | `setup-pre-pr.log` |
 | `python3 .hoh-dev/self-tests/m4t03/setup-verify-evidence.py` | 0；对象摘要/身份绑定/退出检查通过 | `setup-evidence-check.log` |
 | `python3 .hoh-dev/self-tests/m4t03/setup-check-cleanup.py` | 0；全部实验登记进程已退出，三个 Load 实验的 host/Attempt cgroup 均已移除 | `setup-cleanup-check.log` |
 
@@ -166,3 +167,8 @@ review_id、attempt_id、spec_id、revision、spec_sha256、git_commit 的跨工
 提交后显式探测 `setup-steer-probe-artifacts/` 再现相同的 seq 175 QUEUED 与 seq 188
 REJECTED/next_attempt；第 1–13 步均通过。该目录保留规范化对象及完整清理记录，
 因此可直接按最终测试源码重现 DC-ADR042a-01，而无需恢复中间版本。
+
+最终 `pre-pr.sh` 的 workspace 在 1348 秒后退出 0，其中本 setup 测试再次通过（9.61 秒）；
+数据库故障矩阵 5 项、空间耗尽自测 1 项、部署与升级检查 14 项均通过，末行前明确记录
+`== pre-pr: all ok`，包装日志记录 `exit_code=0`。pre-pr 内既有部署检查的 release 构建及私有
+manager 安装/升级验证，不等于本任务已证明 ADR-042 的 release 测量链；setup 证明仍限于上文的 debug 路径。
