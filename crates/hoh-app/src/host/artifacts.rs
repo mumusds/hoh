@@ -246,7 +246,12 @@ pub(super) async fn get(
             .record_object_metadata(info.sha256.clone(), info.bytes, text)
             .await
     {
-        return http::store_error(&shared, "", e).await;
+        // These bytes already passed size/hash validation. Derived text metadata must not make
+        // reads of committed objects depend on writer availability (CR-028 §5).
+        eprintln!(
+            "hoh host: artifact classification write failed for {}: {e}",
+            info.sha256
+        );
     }
     let ranges = headers.get_all(header::RANGE).iter().collect::<Vec<_>>();
     let selected = if ranges.is_empty() {
