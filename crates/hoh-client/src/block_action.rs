@@ -212,6 +212,15 @@ pub enum BlockAction {
     MarkUnrecoverable(String),
 }
 
+/// Ordered local action layers on the currently anchored block so `Return`/Esc leaves
+/// exactly one layer, the last one entered (CR-028 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionLayer {
+    Expand,
+    Search,
+    Fullscreen,
+}
+
 /// Saved parent anchor restored when leaving fullscreen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReturnPoint {
@@ -231,6 +240,7 @@ pub struct BlockState {
     filter: BlockFilter,
     viewport: Viewport,
     search: Option<SearchState>,
+    layer_stack: Vec<ActionLayer>,
 }
 
 impl BlockState {
@@ -253,8 +263,10 @@ impl BlockState {
                 self.select_adjacent(false);
             }
             BlockAction::Expand => {
-                if let Some(id) = self.visible_anchor().map(|a| a.block_id.clone()) {
-                    self.expanded.insert(id);
+                if let Some(id) = self.visible_anchor().map(|a| a.block_id.clone())
+                    && self.expanded.insert(id)
+                {
+                    self.push_layer(ActionLayer::Expand);
                 }
             }
             BlockAction::Collapse => {
@@ -268,6 +280,7 @@ impl BlockState {
                         self.collapse_id(&id);
                     } else {
                         self.expanded.insert(id);
+                        self.push_layer(ActionLayer::Expand);
                     }
                 }
             }
@@ -284,27 +297,41 @@ impl BlockState {
                         run_id,
                         seq,
                     });
+                    self.push_layer(ActionLayer::Fullscreen);
                 }
             }
             BlockAction::Return => {
-                if self.fullscreen.take().is_some() {
-                    if let Some(rp) = self.return_point.take() {
-                        if self.block(&rp.anchor.block_id).is_some() {
-                            self.anchor = Some(rp.anchor);
-                            self.clamp_anchor(&mut notices);
-                        } else {
-                            self.fallback_unrecoverable(
-                                &rp.anchor.block_id,
-                                rp.run_id,
-                                rp.seq,
-                                &mut notices,
-                            );
+                let pop_idx = self.layer_stack.iter().rposition(|layer| match layer {
+                    ActionLayer::Fullscreen | ActionLayer::Search => true,
+                    ActionLayer::Expand => self.visible_anchor().is_some(),
+                });
+                if let Some(idx) = pop_idx {
+                    match self.layer_stack.remove(idx) {
+                        ActionLayer::Fullscreen => {
+                            self.fullscreen = None;
+                            if let Some(rp) = self.return_point.take() {
+                                if self.block(&rp.anchor.block_id).is_some() {
+                                    self.anchor = Some(rp.anchor);
+                                    self.clamp_anchor(&mut notices);
+                                } else {
+                                    self.fallback_unrecoverable(
+                                        &rp.anchor.block_id,
+                                        rp.run_id,
+                                        rp.seq,
+                                        &mut notices,
+                                    );
+                                }
+                            }
+                        }
+                        ActionLayer::Search => {
+                            self.search = None;
+                        }
+                        ActionLayer::Expand => {
+                            if let Some(id) = self.visible_anchor().map(|a| a.block_id.clone()) {
+                                self.expanded.remove(&id);
+                            }
                         }
                     }
-                } else if self.search.take().is_some() {
-                    // Closed active search; keep anchor and expanded state intact.
-                } else if let Some(id) = self.visible_anchor().map(|a| a.block_id.clone()) {
-                    self.expanded.remove(&id);
                 }
             }
             BlockAction::Search(query) => {
@@ -319,6 +346,7 @@ impl BlockState {
                         matches,
                         current,
                     });
+                    self.raise_layer(ActionLayer::Search);
                 }
             }
             BlockAction::NextMatch => {
@@ -405,6 +433,10 @@ impl BlockState {
         self.search.as_ref()
     }
 
+    pub fn action_layers(&self) -> &[ActionLayer] {
+        &self.layer_stack
+    }
+
     pub fn filter(&self) -> &BlockFilter {
         &self.filter
     }
@@ -428,6 +460,36 @@ impl BlockState {
         self.blocks.iter().find(|b| b.block_id == block_id)
     }
 
+    fn push_layer(&mut self, layer: ActionLayer) {
+        if !self.layer_stack.contains(&layer) {
+            self.layer_stack.push(layer);
+        }
+    }
+
+    fn raise_layer(&mut self, layer: ActionLayer) {
+        self.layer_stack.retain(|existing| *existing != layer);
+        self.layer_stack.push(layer);
+    }
+
+    fn remove_layer(&mut self, layer: ActionLayer) {
+        self.layer_stack.retain(|existing| *existing != layer);
+    }
+
+    fn sync_layers_for_anchor(&mut self) {
+        self.layer_stack.clear();
+        if let Some(anchor) = &self.anchor
+            && self.expanded.contains(&anchor.block_id)
+        {
+            self.layer_stack.push(ActionLayer::Expand);
+        }
+        if self.search.is_some() {
+            self.layer_stack.push(ActionLayer::Search);
+        }
+        if self.fullscreen.is_some() {
+            self.layer_stack.push(ActionLayer::Fullscreen);
+        }
+    }
+
     fn select_id(&mut self, block_id: &str) {
         if self.block(block_id).is_none() {
             return;
@@ -444,6 +506,7 @@ impl BlockState {
         if self.search.as_ref().is_some_and(|s| s.block_id != block_id) {
             self.search = None;
         }
+        self.sync_layers_for_anchor();
     }
 
     fn select_adjacent(&mut self, forward: bool) {
@@ -495,9 +558,13 @@ impl BlockState {
 
     fn collapse_id(&mut self, block_id: &str) {
         self.expanded.remove(block_id);
+        if self.anchor.as_ref().is_some_and(|a| a.block_id == block_id) {
+            self.remove_layer(ActionLayer::Expand);
+        }
         if self.fullscreen.as_deref() == Some(block_id) {
             self.fullscreen = None;
             self.return_point = None;
+            self.remove_layer(ActionLayer::Fullscreen);
         }
     }
 
@@ -586,10 +653,12 @@ impl BlockState {
             .is_some_and(|s| s.block_id == lost.block_id)
         {
             self.search = None;
+            self.remove_layer(ActionLayer::Search);
         }
         if self.fullscreen.as_deref() == Some(lost.block_id.as_str()) {
             self.fullscreen = None;
             self.return_point = None;
+            self.remove_layer(ActionLayer::Fullscreen);
         }
         if self
             .anchor
@@ -671,6 +740,7 @@ impl BlockState {
         {
             self.search = None;
         }
+        self.sync_layers_for_anchor();
         notices.push(Notice::AnchorUnrecoverable {
             lost_block_id: lost_block_id.to_owned(),
             lost_run_id,
