@@ -89,8 +89,11 @@ fn sha256_file(path: &Path) -> R<String> {
         .collect())
 }
 
+/// The regular files under a root (relative path, bytes), and what else is there (links, other kinds).
+type Listing = (Vec<(String, u64)>, Vec<String>);
+
 /// Every regular file under `root` (relative path, bytes) and whether anything else (a link, another kind) is there.
-fn listing(root: &Path) -> R<(Vec<(String, u64)>, Vec<String>)> {
+fn listing(root: &Path) -> R<Listing> {
     let (mut files, mut other) = (Vec::new(), Vec::new());
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
