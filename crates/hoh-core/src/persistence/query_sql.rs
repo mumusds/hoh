@@ -1,7 +1,7 @@
 //! Declared query access paths (DC-M4T03S5b). Blocked paths are not registered as bounded.
 use super::{PersistError, sqlite_error};
 use crate::kinds::{Layer, ProducedEventKind};
-use rusqlite::{CachedStatement, Connection};
+use rusqlite::{CachedStatement, Connection, StatementStatus};
 use std::sync::{LazyLock, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +61,17 @@ pub(super) fn stmt(conn: &Connection, id: StmtId) -> Result<CachedStatement<'_>,
         .ok_or_else(|| {
             PersistError::Storage(format!("query statement {id:?} is not registered"))
         })?;
-    conn.prepare_cached(&path.sql).map_err(sqlite_error)
+    let statement = conn.prepare_cached(&path.sql).map_err(sqlite_error)?;
+    // Cached helpers also run without a measurement hook. Discard their previous work before
+    // this execution; retain Run so QueryStats can distinguish a new compilation from cache reuse.
+    for status in [
+        StatementStatus::VmStep,
+        StatementStatus::FullscanStep,
+        StatementStatus::RePrepare,
+    ] {
+        statement.reset_status(status);
+    }
+    Ok(statement)
 }
 
 /// Pre-formatted SQL kind lists derived directly from the central slice-2 [`ProducedEventKind`]

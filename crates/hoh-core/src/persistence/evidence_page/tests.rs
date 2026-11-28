@@ -222,6 +222,26 @@ fn evidence_page_rejected_candidate_stays_rejected_after_late_invalid_evidence_a
 }
 
 fn assert_bounded_16n(label: &str, small: QueryStats, big: QueryStats) {
+    // DC-M4T03S5b's exact ceiling, in addition to the original diagnostics below.
+    for (metric, n, n16) in [
+        ("vm_steps", small.vm_steps, big.vm_steps),
+        (
+            "payloads_decoded",
+            small.payloads_decoded as u64,
+            big.payloads_decoded as u64,
+        ),
+        ("statements", small.statements, big.statements),
+        (
+            "compiled_statements",
+            small.compiled_statements,
+            big.compiled_statements,
+        ),
+    ] {
+        assert!(
+            n16 * 2 <= n * 3,
+            "{label}: {metric} exceeds 1.5x; N={small:?}; 16N={big:?}"
+        );
+    }
     eprintln!("{label}: N={small:?}; 16N={big:?}");
     assert!(small.statements > 0 && big.statements > 0);
     assert!(
