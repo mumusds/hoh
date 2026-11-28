@@ -166,12 +166,10 @@ fn query_in_tx(
     filter: &TimelineFilter,
 ) -> Result<(TimelinePage, QueryStats), QueryError> {
     let mut stats = QueryStats::default();
-    let current_max: i64 = stats.query_row(
-        conn,
-        "SELECT coalesce(max(seq), 0) FROM events",
-        [],
-        |r| r.get(0),
-    )?;
+    let current_max: i64 =
+        stats.query_row(conn, "SELECT coalesce(max(seq), 0) FROM events", [], |r| {
+            r.get(0)
+        })?;
 
     // Explicitly named Run must exist (404 RUN_NOT_FOUND).
     if let Some(run_id) = &filter.run_id {
@@ -377,9 +375,7 @@ fn query_in_tx(
 
             let is_open_tail =
                 row.raw_iteration_key.is_some() && row.close_seq.is_none_or(|c| c > h);
-            let tail_hidden = if is_open_tail
-                && let Some(r) = row.run_id.as_deref()
-            {
+            let tail_hidden = if is_open_tail && let Some(r) = row.run_id.as_deref() {
                 if let Some(&cached) = tail_hidden_cache.get(r) {
                     cached
                 } else {
