@@ -204,11 +204,12 @@ def unpack(children: build.Children, work: Path, logs: Path) -> dict:
     return {'commit': PIN['commit'], 'tree': tree, 'files': pinned}
 
 
-def build_old(children: build.Children, work: Path, logs: Path) -> dict:
+def build_old(children: build.Children, work: Path, logs: Path, commit: str) -> dict:
+    """The pin's tree with the fixture driver of commit `commit` (its blob, not the working file) as an example."""
     old = work / 'old'
     example = old / 'crates/hoh-app/examples/m4_fixture.rs'
     example.parent.mkdir(exist_ok=True)
-    shutil.copyfile(REPO / DRIVER, example)
+    example.write_bytes(git('show', f'{commit}:{DRIVER}', text=False))
     env = build.scrubbed_env(work / 'target-old')
     row = build.checked(children.run(list(OLD_ARGV), cwd=old, env=env, stdout=logs / 'build-old.stdout',
                                      stderr=logs / 'build-old.stderr'), 'old tree build')
@@ -268,7 +269,7 @@ def created_names(sql: str) -> set:
                           sql, flags=re.I))
 
 
-def check(rb: dict, params: dict, calls: list[dict], pragmas: dict, objects: list[dict]) -> list[str]:
+def check(rb: dict, params: dict, calls: list[dict], pragmas: dict, objects: list[dict], commit: str) -> list[str]:
     """The readback against this run's parameters, by the conditions fixture_verify's step 5 lists (its own,
     separate code checks them again at every check): an empty list when the fixture is as it must be."""
     bad: list[str] = []
@@ -279,15 +280,15 @@ def check(rb: dict, params: dict, calls: list[dict], pragmas: dict, objects: lis
     runs, iters = params['runs'], params['iterations']
     need(rb.get('header') == {'write_version': 2, 'read_version': 2}, f'header bytes 18/19 {rb.get("header")}, not 2/2')
     need(rb.get('user_version') == 2, f'user_version {rb.get("user_version")}')
-    forbidden = created_names((REPO / 'contracts/sql/003_ui_observability.sql').read_text())
+    forbidden = created_names(git('show', f'{commit}:contracts/sql/003_ui_observability.sql'))
     present = sorted({row[1] for row in rb.get('schema', [])} & forbidden)
     need(not present, f'003 objects: {present}')
     tables = rb.get('tables', {})
     run_states = rb.get('runs_by_state', {})
     need(sum(run_states.values()) == runs and tables.get('runs') == runs, f'runs {run_states}, not {runs}')
     need(set(run_states) <= TERMINAL_RUNS, f'runs not terminal: {run_states}')
-    need(all(k.split('/')[0] in TERMINAL_RUNS for k in rb.get('tasks_by_run_state', {})),
-         f'tasks of a live run: {rb.get("tasks_by_run_state")}')
+    tasks = rb.get('tasks_by_run_state') or {}
+    need(bool(tasks) and all(k.split('/')[0] in TERMINAL_RUNS for k in tasks), f'tasks of a live run: {tasks}')
     need(set(rb.get('attempts_by_state', {})) <= ENDED_ATTEMPTS, f'unended attempts: {rb.get("attempts_by_state")}')
     need(set(rb.get('effects_by_state', {})) <= {'COMMITTED'}, f'effects {rb.get("effects_by_state")}')
     iterations = rb.get('iterations', [])
@@ -400,9 +401,14 @@ def run(root: Path, work: Path, params: dict, say) -> int:
     logs = root / 'logs'
     children = build.Children()
     pin = unpack(children, work, logs)
-    old = build_old(children, work, logs)
+    commit = pre['self']['commit']
+    old = build_old(children, work, logs, commit)
     pin_lock = (work / 'old' / 'Cargo.lock').read_text()
-    helper = build.build_helper(REPO, work, logs, pin_lock, children)
+    helper = build.build_helper(REPO, commit, work, logs, pin_lock, children)
+    built = {f['path']: f['sha256'] for f in pre['self']['files']}
+    if any(built.get(c['path']) != c['sha256'] for c in helper['copied']) or \
+            built.get(DRIVER) != old['driver']['sha256']:
+        raise PrepareError('the files built differ from the identity files recorded at the preflight')
     tools = toolchain(children, work, logs)
     binaries = {}
     for name, src in (('hoh', old.pop('hoh')), ('m4_fixture', old.pop('m4_fixture')),
@@ -448,7 +454,7 @@ def run(root: Path, work: Path, params: dict, say) -> int:
     with open(root / 'objects.jsonl', 'x', encoding='utf-8') as f:
         for o in objects:
             f.write(json.dumps({**o, 'registered': o['path'] not in registered}) + '\n')
-    problems = check(readback, params, calls, pragmas, objects)
+    problems = check(readback, params, calls, pragmas, objects, commit)
     if problems:
         raise PrepareError('the readback does not hold: ' + '; '.join(problems[:20]))
     if children.live:
