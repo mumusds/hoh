@@ -2251,3 +2251,12 @@ CR044-105 要求不完整生命周期事件为空语义变化，并在原 genera
 这些字段与 P32 使用同一个 reducer；旧 task.implemented 本身不能证明普通 Store::move_attempt 改过 Task。新增 registered `SourceEventById` 为 events(event_id) UNIQUE 的单行点查；`AttemptStartSource` 在既有 started_at 后追加不可变 task_id 列，仍为一个 attempt PK。每次生产者追加字段都保留旧字段及已有行为断言。
 
 E.5.1 的 `EffectiveEventAtH` 以完整 producer event_id（consult 的既有 child_id(task_id,"consult/finished")）定位 events UNIQUE，再按 generation/seq 定位 ui_event_index PK，要求 kind、seq≤H、effective=1，LIMIT1。取消不让错误的 consult_finished 尾行掩盖有效完成事实，也不以默认 kind=work 推断 consult 身份。
+
+
+### E.5.2 实施中的有界源读取与历史 round 身份
+
+`BackfillSourceNext` / `BackfillSourceAt` 按 events INTEGER PRIMARY KEY seek 只取 seq/run/kind；payload 通过已登记只读 blob 能力分段验证。验证阶段不发布 Task/Attempt/publication，完整源验证后才按原数组的字节位置逐成员应用。同代 pending_key 保存 parser/phase、源 seq/长度、最后成员键或 birth 键、pending Run 的最后键；不会把处理个数用于 shrinking heads。未知正文字符串/数字逐字节验证而不保存全文，UTF-8/escape/number/结构错误成为该源的空变化及诊断。
+
+旧 round_closed 无 additive tasks 时，`SourceEventById` 只取完整 opened event_id 对应的 seq/run/kind，再由 `HistoricalTaskSameSeq` 精确读取该源的两个 birth（LIMIT 3 用于拒绝非二元集合），核对不可变角色 qa/reviewer。其语义仍来自同一个 opened 源的 tasks；不重读可能很大的 opened payload、不猜 task 后缀、不读取可变状态。新的 round_closed 直接携带明确 tasks。
+
+backfill 每批实际 SQLite 派生写入（含 pending/checkpoint/诊断）不超过500、读取与携带字节不超过1MiB；live不使用这些停止条件。旧回填测试的500源事件检查点改为派生写入预算，保留不服务半成品、重开同代续跑、全部历史/诊断最终可见的原行为断言。
