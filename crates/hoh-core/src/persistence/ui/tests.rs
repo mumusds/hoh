@@ -339,3 +339,116 @@ async fn test_013_05_production_closing_iteration_and_budget_incomplete_paths() 
     assert_eq!(store.reader()?.ui_identities("r", h2)?, at_h2);
     Ok(())
 }
+
+// Reference replay retained from 4ca8bd64 for DC-M4T03S5b rule 6 equivalence.
+fn old_per_event_tail_replay(conn: &Connection, run: &str, h: i64) -> Result<bool, PersistError> {
+    let mut hidden = false;
+    let mut terminal = false;
+    let mut resume = None;
+    let mut stmt=conn.prepare("SELECT kind,payload_json FROM events WHERE run_id=?1 AND seq<=?2 AND kind IN ('run.result','run.cancelled','run.incomplete','reconcile.run','run.resumed') ORDER BY seq").map_err(sqlite_error)?;
+    let mut rows = stmt.query(params![run, h]).map_err(sqlite_error)?;
+    while let Some(row) = rows.next().map_err(sqlite_error)? {
+        let kind: String = row.get(0).map_err(sqlite_error)?;
+        let raw: String = row.get(1).map_err(sqlite_error)?;
+        let p: Value = serde_json::from_str(&raw)
+            .map_err(|_| PersistError::Busy("index_rebuilding: invalid lifecycle".into()))?;
+        validate(&kind, &p)
+            .map_err(|_| PersistError::Busy("index_rebuilding: invalid lifecycle".into()))?;
+        match kind.as_str() {
+            "run.result" => {
+                let state = p["state"].as_str().unwrap_or("");
+                terminal |= matches!(state, "COMPLETED" | "FAILED" | "CANCELLED");
+                hidden = terminal || state == "INCOMPLETE";
+            }
+            "run.cancelled" => {
+                terminal = true;
+                hidden = true;
+            }
+            "run.incomplete" => hidden = true,
+            "reconcile.run" if p["from"] == "INCOMPLETE" => {
+                resume = p["command_id"].as_str().map(str::to_owned)
+            }
+            "run.resumed"
+                if !terminal
+                    && ((resume.is_some() && p["command_id"].as_str() == resume.as_deref())
+                        || (p["from"] == "INCOMPLETE"
+                            && matches!(
+                                p["to"].as_str(),
+                                Some(
+                                    "RUNNING"
+                                        | "DISCOVERING"
+                                        | "SPECIFYING"
+                                        | "READY"
+                                        | "WAITING_EXTERNAL"
+                                        | "BLOCKED"
+                                )
+                            ))) =>
+            {
+                hidden = false;
+                resume = None;
+            }
+            _ => {}
+        }
+    }
+    Ok(hidden)
+}
+
+#[test]
+fn s5_fix3_602_bounded_tail_matches_old_replay_on_generated_lifecycles() -> R {
+    for seed in 0..32_u32 {
+        let conn = db()?;
+        let mut prng = seed + 1;
+        for cycle in 0..8 {
+            prng = prng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let command = format!("resume-{seed}-{cycle}");
+            append(
+                &conn,
+                "run.incomplete",
+                json!({"from":"RUNNING","stop":"budget","remaining":[]}),
+            )?;
+            append(&conn, "run.result", json!({"state":"INCOMPLETE"}))?;
+            if prng & 1 == 0 {
+                append(
+                    &conn,
+                    "reconcile.run",
+                    json!({"from":"INCOMPLETE","command_id":command}),
+                )?;
+                append(
+                    &conn,
+                    "run.resumed",
+                    json!({"command_id":command,"reason":"continue"}),
+                )?;
+            } else {
+                append(
+                    &conn,
+                    "run.resumed",
+                    json!({"from":"INCOMPLETE","to":"RUNNING","due":"user"}),
+                )?;
+            }
+            if prng & 2 != 0 {
+                append(&conn, "run.result", json!({"state":"PAUSED"}))?;
+                append(
+                    &conn,
+                    "run.resumed",
+                    json!({"from":"PAUSED","to":"RUNNING","due":"user"}),
+                )?;
+            }
+            if prng & 4 != 0 {
+                append(&conn, "run.result", json!({"state":"BLOCKED"}))?;
+            }
+        }
+        let terminal = ["COMPLETED", "FAILED", "CANCELLED", "INCOMPLETE"][(seed % 4) as usize];
+        if terminal == "CANCELLED" {
+            append(&conn, "run.cancelled", json!({"state":"CANCELLED"}))?;
+        }
+        let end = append(&conn, "run.result", json!({"state":terminal}))?;
+        for h in 0..=end {
+            assert_eq!(
+                tail_hidden_counted(&conn, "r", h, None)?,
+                old_per_event_tail_replay(&conn, "r", h)?,
+                "seed={seed}, H={h}"
+            );
+        }
+    }
+    Ok(())
+}
