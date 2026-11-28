@@ -1465,6 +1465,102 @@ fn anchor_uses_the_event_project_id_and_a_public_block_id() {
     );
 }
 
+/// M4T02P-105. One Ctrl+N pins `(block_id, grapheme_offset)` of the newest seq whose
+/// block identity is already resolved. A snapshot watermark that is not folded is not
+/// that pin, and an event id with an empty `project_id` is never shown. Delivering the
+/// pinned seq again as a `public.message`, then an SSE event that carries `project_id`,
+/// leaves the anchor line unchanged.
+#[test]
+fn anchor_line_stays_when_the_pinned_seq_arrives_late() {
+    let anchor_of = |shown: &str| {
+        shown
+            .lines()
+            .find(|line| line.trim_start().starts_with("锚 "))
+            .map(|line| line.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    app.event(&serde_json::json!({
+        "seq": 4,
+        "project_id": "proj-9",
+        "kind": "public.activity",
+        "payload": {"block_id": "attempt-1/public/activity/turn"}
+    }));
+    app.projection(&serde_json::json!({
+        "state": "RUNNING",
+        "watermark": 8,
+        "projection": {"mode": "BUILD"}
+    }));
+    app.key(ctrl('n'));
+    let pinned = anchor_of(&screen(&app, 120, 24).join("\n"));
+    assert!(
+        pinned.contains("锚 attempt-1/public/activity/turn/1"),
+        "the pin is the resolved block, not the unfolded watermark:\n{pinned}"
+    );
+    assert!(
+        !pinned.contains("event::"),
+        "an event id with an empty project_id:\n{pinned}"
+    );
+    // The pinned seq, delivered late. A different block id must not retarget the pin.
+    app.event(&serde_json::json!({
+        "seq": 4,
+        "project_id": "proj-9",
+        "kind": "public.message",
+        "payload": {"text": "late", "block_id": "input-4/public", "speaker": "assistant"}
+    }));
+    let after_pinned = anchor_of(&screen(&app, 120, 24).join("\n"));
+    assert_eq!(
+        after_pinned, pinned,
+        "the late public.message changed the anchor line"
+    );
+    // A later SSE event carries project_id. The unfolded watermark is not adopted.
+    app.event(&serde_json::json!({
+        "seq": 8,
+        "project_id": "proj-late",
+        "kind": "public.message",
+        "payload": {"text": "watermark", "block_id": "input-8/public", "speaker": "assistant"}
+    }));
+    let after_sse = anchor_of(&screen(&app, 120, 24).join("\n"));
+    assert_eq!(after_sse, pinned, "a later event changed the anchor line");
+
+    // Nothing resolved yet: Ctrl+N must not show `event::` for the watermark.
+    let mut bare = app_in(dir.path());
+    bare.attach("R", "RUNNING");
+    bare.projection(&serde_json::json!({
+        "state": "RUNNING",
+        "watermark": 8,
+        "projection": {"mode": "BUILD"}
+    }));
+    bare.event(&serde_json::json!({"seq": 2, "kind": "run.paused", "payload": {}}));
+    bare.key(ctrl('n'));
+    let early = screen(&bare, 120, 24).join("\n");
+    let early_anchor = anchor_of(&early);
+    assert!(
+        !early.contains("event::"),
+        "empty project_id on the anchor:\n{early}"
+    );
+    bare.event(&serde_json::json!({
+        "seq": 8,
+        "project_id": "proj-9",
+        "kind": "public.message",
+        "payload": {"text": "late", "block_id": "input-8/public"}
+    }));
+    bare.event(&serde_json::json!({
+        "seq": 9,
+        "project_id": "proj-9",
+        "kind": "run.paused",
+        "payload": {}
+    }));
+    let later = anchor_of(&screen(&bare, 120, 24).join("\n"));
+    assert_eq!(
+        later, early_anchor,
+        "the anchor line moved after the pin was shown"
+    );
+    assert!(!later.contains("event::"), "empty project_id:\n{later}");
+}
+
 /// AC-010-04. An unknown kind's Workspace line shows `UI_UNKNOWN_EVENT`, the seq, the kind and the
 /// public summary. Inline `public.message` text is on that line; a message with no `text` is a
 /// block reference. A registered kind is not labelled unknown.
