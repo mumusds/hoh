@@ -339,7 +339,10 @@ impl Keymap {
     /// Validate `overrides` over the schema defaults without mutating `self`.
     /// Suitable for passing into `ui_save`'s validation callback before the atomic commit completes;
     /// callers should call [`Self::apply_overrides`] only after the save returns `Ok`.
-    pub fn validate_overrides(&self, overrides: &[Keybinding]) -> Result<Vec<Binding>, KeymapError> {
+    pub fn validate_overrides(
+        &self,
+        overrides: &[Keybinding],
+    ) -> Result<Vec<Binding>, KeymapError> {
         let (_, effective) = self.compute_overrides(overrides)?;
         Ok(effective)
     }
@@ -1003,20 +1006,18 @@ mod tests {
             kb("palette.open", "global", "Ctrl+O"),
         ];
         let mut validated = false;
-        let res = ui_save::save_keybindings_cas(
-            dir.path(),
-            &snapshot,
-            &valid_overrides,
-            |kbs| {
-                map.validate_overrides(kbs)?;
-                validated = true;
-                Ok::<(), KeymapError>(())
-            },
-        );
+        let res = ui_save::save_keybindings_cas(dir.path(), &snapshot, &valid_overrides, |kbs| {
+            map.validate_overrides(kbs)?;
+            validated = true;
+            Ok::<(), KeymapError>(())
+        });
         if let Ok(outcome) = &res {
             map.apply_overrides(&outcome.config.ui.keybindings)?;
         }
-        assert!(validated, "validation callback must have succeeded before CAS check");
+        assert!(
+            validated,
+            "validation callback must have succeeded before CAS check"
+        );
         assert!(
             matches!(res, Err(ui_save::UiSaveError::CasConflict { .. })),
             "expected CasConflict, got {res:?}"
@@ -1036,18 +1037,30 @@ mod tests {
         let map = Keymap::from_schema(test_schema()?);
 
         // Scope-local binding: y -> list.copy in Scope::List.
-        let y_press = KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Press);
-        let y_repeat = KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
-        let y_release = KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Release);
+        let y_press =
+            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Press);
+        let y_repeat =
+            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        let y_release = KeyEvent::new_with_kind(
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
         assert_eq!(map.resolve_event(Scope::List, y_press), Some("list.copy"));
         assert_eq!(map.resolve_event(Scope::List, y_repeat), None);
         assert_eq!(map.resolve_event(Scope::List, y_release), None);
 
         // Global binding: Ctrl+P -> palette.open.
-        let ctrl_p_press =
-            KeyEvent::new_with_kind(KeyCode::Char('p'), KeyModifiers::CONTROL, KeyEventKind::Press);
-        let ctrl_p_repeat =
-            KeyEvent::new_with_kind(KeyCode::Char('p'), KeyModifiers::CONTROL, KeyEventKind::Repeat);
+        let ctrl_p_press = KeyEvent::new_with_kind(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        );
+        let ctrl_p_repeat = KeyEvent::new_with_kind(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        );
         let ctrl_p_release = KeyEvent::new_with_kind(
             KeyCode::Char('p'),
             KeyModifiers::CONTROL,
