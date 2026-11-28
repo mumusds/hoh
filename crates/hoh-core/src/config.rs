@@ -192,13 +192,29 @@ pub struct Budget {
     pub deadline_at: Option<String>,
 }
 
+/// Allowed values of `ui.icons` (REQ-016, CR-028 §4).
+pub const UI_ICONS: [&str; 2] = ["auto", "ascii"];
+
+/// Allowed scopes of each `ui.keybindings` entry (REQ-016, CR-028 §4).
+pub const KEYBINDING_SCOPES: [&str; 4] = ["global", "editor", "list", "dialog"];
+
+/// One custom keybinding override entry under `[ui] keybindings` (REQ-016, CR-028 §4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Keybinding {
+    pub action: String,
+    pub scope: String,
+    pub key: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Ui {
     pub view: String,
     pub statusline: String,
     pub mouse: bool,
+    pub icons: String,
     pub mode_cycle: Vec<String>,
     pub clipboard: String,
+    pub keybindings: Vec<Keybinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -302,8 +318,10 @@ impl Default for Config {
                 view: "workspace".to_owned(),
                 statusline: "standard".to_owned(),
                 mouse: true,
+                icons: "auto".to_owned(),
                 mode_cycle: ["PLAN", "BUILD", "AUTO"].map(str::to_owned).to_vec(),
                 clipboard: "file".to_owned(),
+                keybindings: Vec::new(),
             },
             web: Web {
                 host: "127.0.0.1".to_owned(),
@@ -963,6 +981,7 @@ impl Reader<'_> {
                 "view" => ui.view = self.one_of(&path, value, &["workspace", "team", "focus"])?,
                 "statusline" => ui.statusline = self.one_of(&path, value, &["standard"])?,
                 "mouse" => ui.mouse = self.boolean(&path, value)?,
+                "icons" => ui.icons = self.one_of_strict(&path, value, &UI_ICONS)?,
                 "mode_cycle" => {
                     let Item::Array(items) = &value.item else {
                         return Err(self.error(
@@ -1015,6 +1034,7 @@ impl Reader<'_> {
                         ));
                     }
                 }
+                "keybindings" => ui.keybindings = self.keybindings(&path, value)?,
                 _ => return Err(self.unknown(&path, *at)),
             }
         }
@@ -1126,6 +1146,112 @@ impl Reader<'_> {
                 format!("\"{text}\" is not one of {}", allowed.join(", ")),
             ))
         }
+    }
+
+    fn one_of_strict(
+        &self,
+        path: &str,
+        value: &Node,
+        allowed: &[&str],
+    ) -> Result<String, ConfigError> {
+        let Item::Str(text) = &value.item else {
+            return Err(self.error(
+                path,
+                value.at,
+                format!("expected a string (one of {})", allowed.join(", ")),
+            ));
+        };
+        if allowed.contains(&text.as_str()) {
+            Ok(text.clone())
+        } else {
+            Err(self.error(
+                path,
+                value.at,
+                format!("\"{text}\" is not one of {}", allowed.join(", ")),
+            ))
+        }
+    }
+
+    fn keybindings(&self, path: &str, value: &Node) -> Result<Vec<Keybinding>, ConfigError> {
+        let Item::Array(items) = &value.item else {
+            return Err(self.error(
+                path,
+                value.at,
+                "expected an array of { action, scope, key } tables",
+            ));
+        };
+        let mut parsed = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let item_path = format!("{path}[{i}]");
+            let Item::Table(entries) = &item.item else {
+                return Err(self.error(
+                    &item_path,
+                    item.at,
+                    "expected a table with action, scope and key",
+                ));
+            };
+            let mut action = None;
+            let mut scope = None;
+            let mut key = None;
+            for (field, field_at, field_val) in entries {
+                let field_path = format!("{item_path}.{field}");
+                match field.as_str() {
+                    "action" => {
+                        let s = self.string(&field_path, field_val)?;
+                        if s.trim().is_empty() {
+                            return Err(self.error(
+                                &field_path,
+                                field_val.at,
+                                "expected a non-empty action name",
+                            ));
+                        }
+                        action = Some(s);
+                    }
+                    "scope" => {
+                        scope =
+                            Some(self.one_of_strict(&field_path, field_val, &KEYBINDING_SCOPES)?);
+                    }
+                    "key" => {
+                        let s = self.string(&field_path, field_val)?;
+                        if s.trim().is_empty() {
+                            return Err(self.error(
+                                &field_path,
+                                field_val.at,
+                                "expected a non-empty key name",
+                            ));
+                        }
+                        key = Some(s);
+                    }
+                    _ => return Err(self.unknown(&field_path, *field_at)),
+                }
+            }
+            let Some(action) = action else {
+                return Err(self.error(
+                    &format!("{item_path}.action"),
+                    item.at,
+                    "missing required key (action)",
+                ));
+            };
+            let Some(scope) = scope else {
+                return Err(self.error(
+                    &format!("{item_path}.scope"),
+                    item.at,
+                    format!(
+                        "missing required key (one of {})",
+                        KEYBINDING_SCOPES.join(", ")
+                    ),
+                ));
+            };
+            let Some(key) = key else {
+                return Err(self.error(
+                    &format!("{item_path}.key"),
+                    item.at,
+                    "missing required key (key)",
+                ));
+            };
+            parsed.push(Keybinding { action, scope, key });
+        }
+        Ok(parsed)
     }
 
     fn agent(&self, path: &str, value: &Node) -> Result<Agent, ConfigError> {

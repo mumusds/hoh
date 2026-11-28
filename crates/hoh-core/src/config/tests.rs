@@ -70,6 +70,10 @@ fn test_018_01_no_config_and_the_example_give_the_same_effective_config() -> R {
         serde_json::to_value(&b)?["ui"]["clipboard"],
         serde_json::json!("file")
     );
+    assert_eq!(a.ui.icons, "auto");
+    assert!(a.ui.keybindings.is_empty());
+    assert_eq!(b.ui.icons, "auto");
+    assert!(b.ui.keybindings.is_empty());
     assert_eq!(a, Config::default());
     // The scenario's observations (TEST-018-01): both effective configurations and the example's sha256 (M2T07R-56).
     if let Some(dir) = std::env::var_os("HOH_EVIDENCE_DIR") {
@@ -128,6 +132,9 @@ fn every_key_of_the_key_table_is_read_and_the_example_lists_them_all() -> R {
         "statusline",
         "mouse",
         "clipboard",
+        "icons",
+        "mode_cycle",
+        "keybindings",
         "host",
         "port",
     ] {
@@ -175,6 +182,8 @@ view = "team"
 statusline = "standard"
 mouse = false
 clipboard = "file"
+icons = "ascii"
+keybindings = [{ action = "list.copy", scope = "list", key = "c" }]
 [web]
 host = "::1"
 port = 9000
@@ -224,6 +233,15 @@ port = 9000
     assert_eq!(config.ui.view, "team");
     assert!(!config.ui.mouse);
     assert_eq!(config.ui.clipboard, "file");
+    assert_eq!(config.ui.icons, "ascii");
+    assert_eq!(
+        config.ui.keybindings,
+        vec![Keybinding {
+            action: "list.copy".to_owned(),
+            scope: "list".to_owned(),
+            key: "c".to_owned(),
+        }]
+    );
     assert_eq!(config.web.host, "::1");
     assert_eq!(config.web.port, 9000);
     Ok(())
@@ -879,6 +897,163 @@ fn observability_section_is_validated_with_req_018_ranges_and_example_matches() 
             Some(&*format!("observability.{key}")),
             "{err}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn ui_icons_accepts_auto_and_ascii_and_refuses_others_naming_key_and_allowed_values() -> R {
+    assert_eq!(Config::default().ui.icons, "auto");
+    for value in ["auto", "ascii"] {
+        let config = parse(&with(&format!("[ui]\nicons = \"{value}\"")))?;
+        assert_eq!(config.ui.icons, value);
+    }
+    for bad in ["\"unicode\"", "\"emoji\"", "\"AUTO\"", "true", "1", "[]"] {
+        let error = refused(&with(&format!("[ui]\nicons = {bad}")));
+        assert_eq!(error.key.as_deref(), Some("ui.icons"), "{bad}: {error}");
+        assert!(error.line.is_some(), "{bad}: {error}");
+        assert!(
+            error.message.contains("auto") && error.message.contains("ascii"),
+            "error must name allowed values for {bad}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ui_keybindings_parses_inline_and_array_of_tables_and_refuses_invalid_entries() -> R {
+    assert!(Config::default().ui.keybindings.is_empty());
+
+    let empty = parse(&with("[ui]\nkeybindings = []"))?;
+    assert!(empty.ui.keybindings.is_empty());
+
+    let inline = parse(&with(
+        r#"
+[ui]
+keybindings = [
+  { action = "list.copy", scope = "list", key = "c" },
+  { action = "palette.open", scope = "global", key = "Ctrl+O" },
+  { action = "mode.cycle", scope = "editor", key = "Shift+Tab" },
+  { action = "keybindings.reset", scope = "dialog", key = "F2" },
+]
+"#,
+    ))?;
+    assert_eq!(
+        inline.ui.keybindings,
+        vec![
+            Keybinding {
+                action: "list.copy".to_owned(),
+                scope: "list".to_owned(),
+                key: "c".to_owned(),
+            },
+            Keybinding {
+                action: "palette.open".to_owned(),
+                scope: "global".to_owned(),
+                key: "Ctrl+O".to_owned(),
+            },
+            Keybinding {
+                action: "mode.cycle".to_owned(),
+                scope: "editor".to_owned(),
+                key: "Shift+Tab".to_owned(),
+            },
+            Keybinding {
+                action: "keybindings.reset".to_owned(),
+                scope: "dialog".to_owned(),
+                key: "F2".to_owned(),
+            },
+        ]
+    );
+
+    let aot = parse(&with(
+        r#"
+[[ui.keybindings]]
+action = "list.search"
+scope = "list"
+key = "Ctrl+F"
+
+[[ui.keybindings]]
+action = "palette.open"
+scope = "global"
+key = "Ctrl+O"
+"#,
+    ))?;
+    assert_eq!(
+        aot.ui.keybindings,
+        vec![
+            Keybinding {
+                action: "list.search".to_owned(),
+                scope: "list".to_owned(),
+                key: "Ctrl+F".to_owned(),
+            },
+            Keybinding {
+                action: "palette.open".to_owned(),
+                scope: "global".to_owned(),
+                key: "Ctrl+O".to_owned(),
+            },
+        ]
+    );
+
+    for (body, expected_key, expected_fragments) in [
+        (
+            "[ui]\nkeybindings = \"bad\"",
+            "ui.keybindings",
+            &["array"][..],
+        ),
+        (
+            "[ui]\nkeybindings = [\"bad\"]",
+            "ui.keybindings[0]",
+            &["table", "action", "scope", "key"][..],
+        ),
+        (
+            "[ui]\nkeybindings = [{ action = \"list.copy\", scope = \"window\", key = \"c\" }]",
+            "ui.keybindings[0].scope",
+            &["global", "editor", "list", "dialog"][..],
+        ),
+        (
+            "[ui]\nkeybindings = [{ action = \"list.copy\", scope = 1, key = \"c\" }]",
+            "ui.keybindings[0].scope",
+            &["global", "editor", "list", "dialog"][..],
+        ),
+        (
+            "[ui]\nkeybindings = [{ action = \"\", scope = \"list\", key = \"c\" }]",
+            "ui.keybindings[0].action",
+            &["action"][..],
+        ),
+        (
+            "[ui]\nkeybindings = [{ action = \"list.copy\", scope = \"list\", key = \"\" }]",
+            "ui.keybindings[0].key",
+            &["key"][..],
+        ),
+        (
+            "[ui]\nkeybindings = [{ scope = \"list\", key = \"c\" }]",
+            "ui.keybindings[0].action",
+            &["action"][..],
+        ),
+        (
+            "[ui]\nkeybindings = [{ action = \"list.copy\", key = \"c\" }]",
+            "ui.keybindings[0].scope",
+            &["global", "editor", "list", "dialog"][..],
+        ),
+        (
+            "[ui]\nkeybindings = [{ action = \"list.copy\", scope = \"list\" }]",
+            "ui.keybindings[0].key",
+            &["key"][..],
+        ),
+        (
+            "[ui]\nkeybindings = [{ action = \"list.copy\", scope = \"list\", key = \"c\", extra = true }]",
+            "ui.keybindings[0].extra",
+            &["unknown key"][..],
+        ),
+    ] {
+        let error = refused(&with(body));
+        assert_eq!(error.key.as_deref(), Some(expected_key), "{body}: {error}");
+        assert!(error.line.is_some(), "{body}: {error}");
+        for fragment in expected_fragments {
+            assert!(
+                error.message.contains(fragment),
+                "expected {fragment:?} in error for {body}: {error}"
+            );
+        }
     }
     Ok(())
 }
