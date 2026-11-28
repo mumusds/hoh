@@ -144,3 +144,36 @@ fn registered_statements_cache_compilation_and_count_each_execution() -> R {
     assert!(warm.vm_steps >= 500 * cold.vm_steps);
     Ok(())
 }
+
+#[test]
+fn s5_fix3_cached_statement_work_excludes_prior_unmeasured_helpers() -> R {
+    let mut measurements = Vec::new();
+    for unmeasured in [false, true] {
+        let conn = Connection::open_in_memory()?;
+        crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+        if unmeasured {
+            for _ in 0..20 {
+                assert!(!crate::persistence::ui::tail_hidden(&conn, "r", 0)?);
+            }
+        }
+        let mut stats = crate::persistence::pages::QueryStats::default();
+        let value: Option<i64> = stats.registered_row_optional(
+            &conn,
+            StmtId::TailKind,
+            params!["r", "run.incomplete", 0],
+            |r| r.get(0),
+        )?;
+        assert_eq!(value, None);
+        measurements.push(stats);
+    }
+    assert_eq!(measurements[1].statements, 1);
+    assert_eq!(
+        measurements[1].vm_steps, measurements[0].vm_steps,
+        "only this execution belongs to the page: {measurements:?}"
+    );
+    assert!(
+        measurements[1].compiled_statements <= measurements[0].compiled_statements,
+        "old automatic recompilations do not belong to this page: {measurements:?}"
+    );
+    Ok(())
+}
