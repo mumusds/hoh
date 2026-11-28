@@ -200,6 +200,10 @@ fn timeline_input_and_registered_helpers_have_no_inline_query_preparation() {
 #[test]
 fn registered_reader_helpers_have_no_inline_query_preparation() {
     let functions = [
+        (
+            include_str!("../evidence_page.rs"),
+            "reconstruct_candidate_state_at_h",
+        ),
         (include_str!("../input_page.rs"), "query_in_tx"),
         (include_str!("../evidence_page.rs"), "query_in_tx"),
         (include_str!("../evidence_page.rs"), "fetch_acceptance_rows"),
