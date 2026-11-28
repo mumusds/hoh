@@ -1282,4 +1282,126 @@ mod tests {
         );
         assert_eq!(out, "{\"a/null\":2,\"7\":1}");
     }
+
+    /// A database of its own (rollback journal) under a new directory of the temporary directory: one table `t` with
+    /// three rows. The directory goes on drop.
+    struct TempDb(std::path::PathBuf);
+
+    impl TempDb {
+        fn new(name: &str) -> TempDb {
+            let dir =
+                std::env::temp_dir().join(format!("m4-sqlite-test-{}-{name}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let db = TempDb(dir);
+            let conn = Db::open_with(
+                &db.path(),
+                &db.path(),
+                ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE,
+            )
+            .unwrap();
+            for sql in [
+                "CREATE TABLE t(a INTEGER, b TEXT)",
+                "INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'z')",
+            ] {
+                conn.query(sql, &[]).unwrap();
+            }
+            db
+        }
+
+        fn path(&self) -> String {
+            self.0.join("t.db").display().to_string()
+        }
+
+        /// Every file of the directory: nothing beside the database appears (no journal, WAL, or other file).
+        fn files(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// M4T03F1-101: `select` refuses all but one read-only statement, whichever check refuses it (the authorizer:
+    /// PRAGMA, ATTACH, BEGIN and the TEMP writes that SQLite itself reports read-only; `sqlite3_stmt_readonly`; the
+    /// tail; load_extension, which is off), plainly read-only and immutable alike; the database is unchanged.
+    #[test]
+    fn select_refuses_every_statement_but_one_read_only() {
+        let db = TempDb::new("refuse");
+        let refused = [
+            "PRAGMA user_version",
+            "PRAGMA user_version = 7",
+            "PRAGMA journal_mode = WAL",
+            "SELECT * FROM pragma_table_info('t')",
+            "ATTACH DATABASE ':memory:' AS other",
+            "DETACH DATABASE main",
+            "INSERT INTO t VALUES (4, 'w')",
+            "REPLACE INTO t VALUES (5, 'v')",
+            "UPDATE t SET a = 0",
+            "DELETE FROM t",
+            "WITH x(a) AS (SELECT 6) INSERT INTO t(a) SELECT a FROM x",
+            "WITH x(a) AS (SELECT 1) DELETE FROM t WHERE a IN (SELECT a FROM x) RETURNING a",
+            "SELECT load_extension('/nonexistent/m4-sqlite-test')",
+            "SELECT 1; SELECT 2",
+            "SELECT a FROM t; DELETE FROM t",
+            "SELECT 1; -- a second statement's comment",
+            "BEGIN",
+            "BEGIN IMMEDIATE",
+            "COMMIT",
+            "SAVEPOINT s",
+            "CREATE TEMP TABLE tt(a)",
+            "CREATE TEMP TABLE tt AS SELECT a FROM t",
+            "CREATE TEMP VIEW tv AS SELECT a FROM t",
+            "CREATE TABLE u(a)",
+            "ANALYZE",
+            "VACUUM",
+            "",
+        ];
+        for open in [Open::ReadOnly, Open::Immutable] {
+            let accepted: Vec<&str> = refused
+                .iter()
+                .copied()
+                .filter(|sql| select(open, &db.path(), sql).is_ok())
+                .collect();
+            assert!(accepted.is_empty(), "{open:?} accepted {accepted:?}");
+        }
+        assert_eq!(
+            select(Open::ReadOnly, &db.path(), "SELECT count(*), sum(a) FROM t").unwrap(),
+            r#"{"columns":["count(*)","sum(a)"],"rows":[[3,6]]}"#
+        );
+        assert_eq!(db.files(), ["t.db"]);
+    }
+
+    /// M4T03F1-101: what `select` is for: one SELECT, VALUES or recursive CTE, its columns and rows as JSON.
+    #[test]
+    fn select_returns_the_rows_of_one_read_only_statement() {
+        let db = TempDb::new("accept");
+        for open in [Open::ReadOnly, Open::Immutable] {
+            assert_eq!(
+                select(open, &db.path(), "SELECT a, b FROM t ORDER BY a").unwrap(),
+                r#"{"columns":["a","b"],"rows":[[1,"x"],[2,"y"],[3,"z"]]}"#
+            );
+            assert_eq!(
+                select(open, &db.path(), "VALUES (1, 'v'), (2, NULL);").unwrap(),
+                r#"{"columns":["column1","column2"],"rows":[[1,"v"],[2,null]]}"#
+            );
+            assert_eq!(
+                select(
+                    open,
+                    &db.path(),
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4) SELECT i FROM n"
+                )
+                .unwrap(),
+                r#"{"columns":["i"],"rows":[[1],[2],[3],[4]]}"#
+            );
+        }
+        assert_eq!(db.files(), ["t.db"]);
+    }
 }
