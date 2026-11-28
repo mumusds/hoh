@@ -85,6 +85,9 @@ def _evaluate(subscenario, samples, f):
             return result('FAIL', 'SLOW_STREAM')
         if f['max_pending_items'] > 500 or f['max_pending_bytes'] > 1048576 or f['oversized_events'] != 0:
             return result('FAIL', 'PENDING_BOUND')
+        # Same sample-seq obligation as sse_fast. p95 is not judged on the slow stream (ADR-042 decision 2).
+        if {s['seq'] for s in samples} - set(received):
+            return result('FAIL', 'SAMPLE_SEQ')
     elif subscenario == 'sse_reconnect':
         if f['last_seq'] != f['last_event_id'] or not 0 < f['marker_at_disconnect'] < 10000:
             return result('FAIL', 'RECONNECT')

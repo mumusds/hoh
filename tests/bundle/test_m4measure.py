@@ -1729,6 +1729,12 @@ class SampleEvaluation(unittest.TestCase):
         slow=dict(facts,paused_mono=10,resumed_mono=40,load_started_mono=0,eof=False,rst=False,
                   max_pending_items=500,max_pending_bytes=1048576,oversized_events=0)
         self.assertEqual(derive.evaluate('sse_slow',samples,slow)['status'],'PASS')
+        # M4T03R1-103: slow samples must be a subset of received_seqs, same as sse_fast SAMPLE_SEQ.
+        # Ordering and the pending bounds stay in force; p95 is not judged on the slow stream.
+        alien=[{**s,'seq':100000+s['seq']} for s in samples]
+        self.assertEqual(derive.evaluate('sse_slow',alien,slow),{'status':'FAIL','reason':'SAMPLE_SEQ'})
+        reversed_slow=dict(slow,received_seqs=list(reversed(slow['received_seqs'])))
+        self.assertEqual(derive.evaluate('sse_slow',samples,reversed_slow)['reason'],'SLOW_STREAM')
         self.assertEqual(derive.evaluate('sse_slow',samples,dict(slow,max_pending_items=501))['reason'],'PENDING_BOUND')
         self.assertEqual(derive.evaluate('sse_slow',samples,dict(slow,max_pending_bytes=1048577))['reason'],'PENDING_BOUND')
         self.assertEqual(derive.evaluate('sse_slow',samples,dict(slow,resumed_mono=39))['reason'],'SLOW_STREAM')
