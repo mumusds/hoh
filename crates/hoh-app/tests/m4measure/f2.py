@@ -26,6 +26,54 @@ import locks, prepare_wrap, reference  # noqa: E402
 SMALL = {'runs': 1, 'iterations': 2, 'events': 1000, 'objects': 10, 'object_bytes': 16384,
          'batch_rows': 500, 'batch_bytes': 1048576}
 DB = Path('project/.hoh/state.db')
+# M4T03F2-001: every negative names the mismatch its fault targets, by code and field, so that removing that one
+# check turns the case red even when a neighbouring check still fails. A pattern matches a field that names an id.
+SCALE = ('runs', 'iterations', 'events', 'max_seq', 'registered_object_scale', 'referenced_fixture_objects')
+FIELDS = {
+    'missing_manifest': [('FIXTURE_MISSING', 'manifest')],
+    'digest_mismatch': [('FIXTURE_DIGEST_MISMATCH', 'manifest.sha256')],
+    'wal_only_rewrite': [('FIXTURE_UNLISTED', f'{DB}-wal')],
+    'empty_shm': [('FIXTURE_UNLISTED', f'{DB}-shm')],
+    'empty_journal': [('FIXTURE_UNLISTED', f'{DB}-journal')],
+    'listed_sidecar': [('FIXTURE_UNLISTED', f'{DB}-shm')],
+    'test_disk': [('FIXTURE_COPY_FAILED', 'snapshot')],
+    'unlisted_file': [('FIXTURE_UNLISTED', 'unlisted')],
+    'symlink': [('FIXTURE_NOT_REGULAR', 'link')],
+    'source_rewritten_during_copy': [('FIXTURE_COPY_MISMATCH', str(DB))],
+    'copy_rewritten_before_clone': [('FIXTURE_COPY_CHANGED', str(DB))],
+    'root_changed_during_verify': [('FIXTURE_ROOT_CHANGED', 'listing')],
+    'small_self_consistent': [('FIXTURE_SCALE', f) for f in ('params', *SCALE)],
+    'params_claim_full': [('FIXTURE_SCALE', f) for f in SCALE],
+    'object_missing': [('FIXTURE_SHAPE', 'object_files_missing')],
+    'object_extra': [('FIXTURE_SHAPE', 'resource_bundle_files')],
+    'object_size': [('FIXTURE_SCALE', 'registered_object_scale')],
+    'object_hash': [('FIXTURE_SHAPE', 'object_files_mismatched')],
+    'dangling_reference': [('FIXTURE_SHAPE', 'dangling_references')],
+    'reference_attempt_missing': [('FIXTURE_SHAPE', 'object-registration')],
+    'iteration_open': [('FIXTURE_SHAPE', 'iteration_rows_unclosed')],
+    'attempt_unended': [('FIXTURE_SHAPE', 'attempts_by_state'), ('FIXTURE_SHAPE', re.compile(r'.+/attempt-[0-9]+\.end'))],
+    'run_not_terminal': [('FIXTURE_SHAPE', 'runs_by_state')],
+    'schedulable_task': [('FIXTURE_SHAPE', 'schedulable_tasks')],
+    'user_version': [('FIXTURE_SHAPE', 'user_version')],
+    'migration_003_object': [('FIXTURE_SHAPE', 'migration_003_objects')],
+    'batch_rows': [('FIXTURE_SHAPE', 'batch[0].row_bound')],
+    'batch_bytes': [('FIXTURE_SHAPE', re.compile(r'batch\[[0-9]+\]\.byte_bound'))],
+    'pragma': [('FIXTURE_SHAPE', 'writer_pragmas.synchronous')],
+    'batch_ranges_gap': [('FIXTURE_SHAPE', 'batch.coverage')],
+    'raw_log_missing': [('FIXTURE_MISSING_FILE', 'logs/fixture.stdout')],
+    'raw_log_hash': [('FIXTURE_HASH_MISMATCH', 'logs/fixture.stdout')],
+    'prepare_source_changed': [('FIXTURE_PROVENANCE', 'scripts/product/m4measure/fixture/prepare.py')],
+    'driver_source_changed': [('FIXTURE_PROVENANCE', 'scripts/product/m4measure/fixture/m4_fixture.rs')],
+    'helper_hash': [('FIXTURE_PROVENANCE', 'manifest.helper.sha256'), ('FIXTURE_PROVENANCE', 'build_record.helper.sha256')],
+    'cc_version': [('FIXTURE_PROVENANCE', 'cc')],
+    'toolchain_version': [('FIXTURE_PROVENANCE', 'pin_rustc')],
+}
+# Cases whose whole mismatch list is the targeted one: the fault breaks nothing else (a real contiguous batch).
+EXACT = {'batch_rows'}
+
+
+def matches(field, want):
+    return bool(want.fullmatch(field)) if isinstance(want, re.Pattern) else field == want
 
 
 def prepare(base):
@@ -190,7 +238,12 @@ def fault(name, base):
         elif name in ('batch_rows', 'batch_bytes', 'pragma', 'batch_ranges_gap'):
             lines = [json.loads(l) for l in (root / 'report/batches.jsonl').read_text().splitlines()]
             if name == 'batch_rows':
-                lines[0]['after'] = 501
+                # One real call over 500 rows: merge consecutive calls from the first, so coverage stays exact.
+                k = next(i for i, c in enumerate(lines) if c['after'] - lines[0]['before'] > SMALL['batch_rows'])
+                assert all('pragmas' not in c for c in lines[:k + 1])
+                lines[:k + 1] = [dict(lines[0], after=lines[k]['after'], call='merged',
+                                      fixture_rows=sum(c['fixture_rows'] for c in lines[:k + 1]),
+                                      fixture_bytes=sum(c['fixture_bytes'] for c in lines[:k + 1]))]
             elif name == 'batch_bytes':
                 mutate_db(root, "UPDATE events SET payload_json=json_set(payload_json,'$.oversized',?) WHERE seq=1", ('x' * 1048576,))
             elif name == 'pragma':
@@ -236,9 +289,15 @@ def fault(name, base):
                 result = fixture_verify.verify(ref, work, built, ev, expected=expected, step_callback=callback)
             record = json.loads((ev / 'm4/fixture/record.json').read_text())['record']
             codes = [m['code'] for m in record['mismatches']]
+            fields = [(m['code'], m['field']) for m in record['mismatches']]
             assert result['status'] == ('PASS' if code is None else 'FAIL'), result
             if code:
                 assert code in codes and code in result['detail'], (code, result, codes)
+                assert code in {c for c, _ in FIELDS[name]}, (name, code, FIELDS[name])
+                for want_code, want in FIELDS[name]:
+                    assert any(c == want_code and matches(f, want) for c, f in fields), (name, want_code, want, fields)
+                if name in EXACT:
+                    assert fields == FIELDS[name], (name, fields)
             else:
                 assert not codes, codes
                 assert len(record['clones']) == 2
