@@ -2189,7 +2189,7 @@ SEARCH ui_pending_runs USING INDEX sqlite_autoindex_ui_pending_runs_1 (generatio
 
 | ID | 写入与所有入口 | 同提交事件及确定值 |
 |---|---|---|
-| P52 | `evidence.rs:179/:252` record；writer job :826；Store record_check/record_attempt/record_recovery 共用 | `evidence.recorded` :290，evidence_id/outcome/deferred_acceptance；candidate_id/outcome 在不可变 evidence 权威行。完整 acceptance 数组按 §3.3 C=1，不能用 frozen spec 过滤 |
+| P52 | `evidence.rs:179/:252` record；writer job :826；app `verify/check.rs:1095/:1268/:1767` 的 check、attempt、pending-record recovery 三入口共用 `Store::record_evidence`（mod.rs:2040，WriterHandle 转发 :1084） | `evidence.recorded` :290，`evidence_id/record_id/attempt_id/check_id/outcome/deferred_rows/rows[]`；candidate_id/outcome 在不可变 evidence 权威行。完整 acceptance 数组按 §3.3 C=1，不能用 frozen spec 过滤 |
 | P53 | `closing.rs:537` deferred acceptance INSERT OR IGNORE；reconcile/reconcile_in（Host close、completion、control finish_cancel、recovery） | `verification.round_closed` :650 的 published[] 精确 evidence_id 各 publication 一行；同提交的 round verdict、candidate events 与 task endings 不改变 published 成员身份。晚到 evidence 在 record 时直接 publication，不再补旧 round |
 | P54 | `evidence.rs:43` amend | 特意触发 append-only guard 的被拒入口，无成功写入，不产生事实。不能视为第二个 publication producer |
 | P55 | 非复制列的写入 | tasks：draft_approval :147/:154、readiness :378、questions :988、retry :137/:249/:643/:699/:1174、rounds :416/:605、runner :917、completion :554/:827、closing :440/:778/:1278/:1672/:1719、verification :617/:946、join :345、spec/tasks :87/:109、attempts :498、decide :698；全部只更新 spec/revision/reason/retry/ranking-policy 字段，复制的 state 变化另在 P14–P51 |
