@@ -271,6 +271,32 @@ mod tests {
     }
 
     #[test]
+    fn a_body_that_lossy_decoding_lengthens_past_one_mib_is_dropped_whole() {
+        // Each 0xff byte becomes one U+FFFD of three bytes: a third of the limit of them is taken, one byte more is
+        // within the held bound as bytes but over the limit as text.
+        let mut p = Paste::default();
+        assert_eq!(p.feed(&vec![0xff; BODY_LIMIT / 3]), Step::More);
+        match p.feed(END_MARKER) {
+            Step::Done {
+                used: 6,
+                outcome: Outcome::Text(t),
+            } => {
+                assert_eq!(t.len(), 3 * (BODY_LIMIT / 3));
+                assert!(t.chars().all(|c| c == '\u{fffd}'));
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut p = Paste::default();
+        assert_eq!(p.feed(&vec![0xff; BODY_LIMIT / 3 + 1]), Step::More);
+        assert!(p.held() <= BODY_LIMIT);
+        assert_eq!(
+            p.feed(b"\x1b[201~k"),
+            done(6, Outcome::TooLarge(InputTooLarge))
+        );
+        assert_eq!(p.held(), 0);
+    }
+
+    #[test]
     fn an_unfinished_64_mib_paste_holds_at_most_the_limit_and_drops_its_tail_to_the_marker() {
         let mut p = Paste::default();
         // Every byte a command would be made of, were it not dropped.
