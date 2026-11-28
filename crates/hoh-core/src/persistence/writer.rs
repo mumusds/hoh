@@ -356,6 +356,9 @@ impl Ctx<'_> {
     pub(super) fn object_gc_artifact_scan(&self, rows: usize) {
         self.hooks.object_gc_artifact_scan(rows);
     }
+    pub(super) fn object_gc_tombstone(&self, sha: &str) {
+        self.hooks.object_gc_tombstone(sha);
+    }
 
     pub(super) fn public_available_bytes(&self) -> Option<u64> {
         self.hooks.public_available_bytes()

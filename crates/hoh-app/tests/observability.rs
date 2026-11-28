@@ -593,11 +593,35 @@ async fn test_064_03_startup_gc() -> R {
 struct KillAtGc {
     point: hoh_core::persistence::WritePoint,
     root: std::path::PathBuf,
+    sha: String,
+    started: std::time::Instant,
+    /// Set only when this sweep's open transaction inserts `sha`'s tombstone. Cleared at the next sweep.
+    armed: std::sync::atomic::AtomicBool,
 }
 impl hoh_core::persistence::FaultHooks for KillAtGc {
+    fn before_job(&self, job: &'static str) {
+        if job == "ObjectGcSweep" {
+            self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    fn object_gc_tombstone(&self, sha: &str) {
+        if sha == self.sha {
+            self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     fn at(&self, job: &'static str, point: hoh_core::persistence::WritePoint) {
-        if job == "ObjectGcSweep" && point == self.point {
-            let record = serde_json::json!({"pid":std::process::id(),"start":std::fs::read_to_string(format!("/proc/{}/stat",std::process::id())).ok(),"point":format!("{point:?}")});
+        if job == "ObjectGcSweep"
+            && point == self.point
+            && self.armed.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let record = serde_json::json!({
+                "pid": std::process::id(),
+                "start": std::fs::read_to_string(format!("/proc/{}/stat", std::process::id())).ok(),
+                "point": format!("{point:?}"),
+                "elapsed_ms": self.started.elapsed().as_millis(),
+                "sha": self.sha,
+                "armed": true,
+            });
             // Exact child-owned marker, flushed before the real process is killed.
             if std::fs::write(self.root.join("kill-marker.json"), record.to_string()).is_ok() {
                 let _ = rustix::process::kill_process(
@@ -709,13 +733,24 @@ async fn gc_kill_child() -> R {
     } else {
         hoh_core::persistence::WritePoint::Committed
     };
+    let sha = std::env::var("HOH_S4_GC_SHA")?;
+    let started = std::time::Instant::now();
     let mut config = host_config(&root);
     config.store.faults = std::sync::Arc::new(KillAtGc {
         point,
         root: root.clone(),
+        sha,
+        started,
+        armed: std::sync::atomic::AtomicBool::new(false),
     });
     let host = hoh_app::host::Host::start(config).await?;
-    host.store().collect_objects(&root, GRACE).await?;
+    // Startup GC and this call are two collectors. Only the sweep that inserts this tombstone
+    // is killed; if this call returns, that sweep is the startup one, which is still running.
+    let collect = host.store().collect_objects(&root, GRACE).await;
+    if collect.is_ok() {
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    }
+    drop(host);
     Err("child should have been killed".into())
 }
 
@@ -728,10 +763,12 @@ async fn test_064_03_tombstone_kill_reopen() -> R {
         let id = register(&first, dir.path(), format!("kill at {point}").as_bytes()).await?;
         aged(dir.path(), &id)?;
         assert!(first.shutdown().await);
+        let spawned_at = std::time::Instant::now();
         let mut child = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "gc_kill_child", "--nocapture"])
             .env("HOH_S4_GC_CHILD", dir.path())
             .env("HOH_S4_GC_POINT", point)
+            .env("HOH_S4_GC_SHA", &id[..64])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()?;
@@ -762,15 +799,26 @@ async fn test_064_03_tombstone_kill_reopen() -> R {
             hoh_core::objects::object_path(dir.path(), &id[..64])?.exists(),
             "unlink has not occurred at either kill point"
         );
+        let child_wait = spawned_at.elapsed();
         let mut options = host_config(dir.path()).store;
         options.clock = Some(hoh_core::persistence::StoreClock(std::sync::Arc::new(
             GcClock(std::sync::atomic::AtomicU64::new(GC_BIRTH + 49 * 3600)),
         )));
+        let read_at = std::time::Instant::now();
         let store = hoh_core::persistence::Store::open(&dir.path().join(".hoh/state.db"), options)?;
+        let collected = store.reader()?.artifact(&id)?.ok_or("artifact")?.collected;
+        let reopen_read = read_at.elapsed();
+        if std::env::var_os("HOH_S4_FLAKE_TRACE").is_some() {
+            eprintln!(
+                "kill-reopen iteration={point} left(collected)={collected} right(point==after)={} child_wait={child_wait:?} reopen_read={reopen_read:?} marker={marker}",
+                point == "after"
+            );
+        }
         assert_eq!(
-            store.reader()?.artifact(&id)?.ok_or("artifact")?.collected,
+            collected,
             point == "after",
-            "before commit rolls back; after commit retains tombstone"
+            "before commit rolls back; after commit retains tombstone; left(collected)={collected} right(point==\"after\")={} iteration={point} child_wait={child_wait:?} reopen_read={reopen_read:?} marker={marker}",
+            point == "after"
         );
         let ended = store.writer_ended();
         drop(store);
