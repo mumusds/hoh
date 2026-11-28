@@ -1,0 +1,993 @@
+//! Atomic, comment-preserving persistence for `ui.keybindings` in `<project>/.hoh/config.toml` (REQ-016, CR-028 §4,
+//! inventory §9.2, decisions Q7/Q8).
+//!
+//! # Save protocol
+//! 1. Read the file bytes (or absence) and compute SHA-256 digest `d0`; parse with `config::parse` and refuse any
+//!    invalid file before touching disk.
+//! 2. Edit only `ui.keybindings` via `toml_edit`, preserving every other byte, table, key and comment across inline
+//!    arrays, multi-line arrays and `[[ui.keybindings]]` array-of-tables forms (decision Q7).
+//! 3. Re-parse the edited text with `config::parse`, verify every field other than `ui.keybindings` equals the prior
+//!    configuration, verify `ui.keybindings` matches the intended bindings, and run the caller's keymap validator.
+//! 4. Write to a same-directory temp file (`config.toml.ui-save.<pid>-<rand>-<seq>.tmp`) inside `.hoh/` (ensuring
+//!    `.hoh/` via `state_dir::ensure`), apply the original file mode, `fsync` the temp file, re-read the target file's
+//!    digest and refuse on any mismatch with `d0` (removing the temp file and leaving the target unchanged), rename
+//!    atomically into place, `fsync` the `.hoh/` directory, and clean up stale temp files matching only our own naming.
+//!
+//! # Concurrency note (decision Q8)
+//! No inter-process lock is taken in S0. Because POSIX does not provide an atomic compare-and-rename, a narrow TOCTOU
+//! window exists between the pre-rename digest re-read and `rename(2)`: if two writers race inside that window, the
+//! later rename wins. Stale own temp files left by a crash are ignored by git (`.hoh/.gitignore` holds `*`) and cleaned
+//! on the next save; unrelated files are never removed.
+
+use super::{Config, ConfigError, FILE, Keybinding, VERSION, parse};
+use sha2::{Digest as _, Sha256};
+use std::fmt;
+use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Exact filename prefix for temporary files created by this module.
+pub const TEMP_PREFIX: &str = "config.toml.ui-save.";
+/// Exact filename suffix for temporary files created by this module.
+pub const TEMP_SUFFIX: &str = ".tmp";
+/// Default mode when creating `.hoh/config.toml` for the first time.
+const DEFAULT_NEW_FILE_MODE: u32 = 0o600;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of `.hoh/config.toml` captured before editing, used as the CAS precondition `d0`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigSnapshot {
+    /// Lowercase hex SHA-256 of the raw file bytes, or `None` if the file did not exist.
+    pub digest: Option<String>,
+    /// Raw UTF-8 bytes of the file as read, or `None` if the file did not exist.
+    pub raw_bytes: Option<Vec<u8>>,
+    /// Original Unix permission bits (`mode & 0o7777`), or `None` if the file did not exist.
+    pub mode: Option<u32>,
+    /// Parsed effective configuration at `d0`.
+    pub config: Config,
+}
+
+/// Result of a committed save or restore-defaults operation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SaveOutcome {
+    /// Lowercase hex SHA-256 of the file after the operation, or `None` if no file exists.
+    pub digest: Option<String>,
+    /// Effective configuration after the operation.
+    pub config: Config,
+    /// Paths of stale own temp files removed after the commit.
+    pub cleaned_temp_files: Vec<PathBuf>,
+}
+
+/// Errors returned by [`read_snapshot`], [`save_keybindings_cas`], [`update_keybindings`],
+/// [`restore_default_keybindings_cas`], and [`restore_default_keybindings`].
+#[derive(Debug)]
+pub enum UiSaveError<E = String> {
+    /// Target path exists but is not a regular file.
+    NotRegularFile(PathBuf),
+    /// Existing config file is not valid UTF-8.
+    InvalidUtf8(PathBuf),
+    /// Existing config file failed `config::parse` and cannot be safely edited.
+    InvalidConfig(Box<ConfigError>),
+    /// TOML lossless editor could not parse or update the document.
+    TomlEdit(String),
+    /// Re-parsed config differed on a field other than `ui.keybindings` or did not match intended bindings.
+    VerificationFailed(String),
+    /// Caller-supplied keymap validation refused the resulting bindings.
+    InvalidKeymap(E),
+    /// Target file changed on disk since `d0` was captured; target left untouched.
+    CasConflict {
+        expected: Option<String>,
+        actual: Option<String>,
+    },
+    /// Underlying filesystem I/O failure.
+    Io(std::io::Error),
+}
+
+impl<E: fmt::Display> fmt::Display for UiSaveError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRegularFile(path) => {
+                write!(f, "{} is not a regular file", path.display())
+            }
+            Self::InvalidUtf8(path) => write!(f, "{} is not valid UTF-8", path.display()),
+            Self::InvalidConfig(err) => write!(f, "invalid configuration: {err}"),
+            Self::TomlEdit(msg) => write!(f, "failed to edit TOML: {msg}"),
+            Self::VerificationFailed(msg) => {
+                write!(f, "post-edit verification failed: {msg}")
+            }
+            Self::InvalidKeymap(err) => write!(f, "invalid keymap: {err}"),
+            Self::CasConflict { expected, actual } => write!(
+                f,
+                "config changed concurrently (expected digest {expected:?}, found {actual:?})"
+            ),
+            Self::Io(err) => write!(f, "I/O error: {err}"),
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> std::error::Error for UiSaveError<E> {}
+
+/// Returns true iff `file_name` matches the exact naming pattern of temp files created by this module.
+pub fn is_own_temp_name(file_name: &str) -> bool {
+    file_name.starts_with(TEMP_PREFIX)
+        && file_name.ends_with(TEMP_SUFFIX)
+        && file_name.len() > TEMP_PREFIX.len() + TEMP_SUFFIX.len()
+}
+
+/// Read `<project_root>/.hoh/config.toml`, compute its SHA-256 digest `d0`, and parse it with `config::parse`.
+pub fn read_snapshot<E>(project_root: &Path) -> Result<ConfigSnapshot, UiSaveError<E>> {
+    let target = project_root.join(FILE);
+    let meta = match std::fs::metadata(&target) {
+        Ok(meta) => meta,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            // Refuse a dangling symlink rather than silently treating it as an absent file.
+            if std::fs::symlink_metadata(&target).is_ok() {
+                return Err(UiSaveError::NotRegularFile(target));
+            }
+            return Ok(ConfigSnapshot {
+                digest: None,
+                raw_bytes: None,
+                mode: None,
+                config: Config::default(),
+            });
+        }
+        Err(e) => return Err(UiSaveError::Io(e)),
+    };
+    if !meta.is_file() {
+        return Err(UiSaveError::NotRegularFile(target));
+    }
+    let mode = Some(meta.permissions().mode() & 0o7777);
+    let raw_bytes = std::fs::read(&target).map_err(UiSaveError::Io)?;
+    let text =
+        std::str::from_utf8(&raw_bytes).map_err(|_| UiSaveError::InvalidUtf8(target.clone()))?;
+    let digest = Some(sha256_hex(&raw_bytes));
+    let config = parse(text).map_err(|mut err| {
+        err.file = Some(target);
+        UiSaveError::InvalidConfig(Box::new(err))
+    })?;
+    Ok(ConfigSnapshot {
+        digest,
+        raw_bytes: Some(raw_bytes),
+        mode,
+        config,
+    })
+}
+
+/// Atomically save `bindings` into `ui.keybindings` using `expected` as the CAS precondition.
+pub fn save_keybindings_cas<E, F>(
+    project_root: &Path,
+    expected: &ConfigSnapshot,
+    bindings: &[Keybinding],
+    validate: F,
+) -> Result<SaveOutcome, UiSaveError<E>>
+where
+    F: FnOnce(&[Keybinding]) -> Result<(), E>,
+{
+    save_keybindings_with_hook(project_root, expected, bindings, validate, || {})
+}
+
+/// Read snapshot then atomically save `bindings` into `ui.keybindings`.
+pub fn update_keybindings<E, F>(
+    project_root: &Path,
+    bindings: &[Keybinding],
+    validate: F,
+) -> Result<SaveOutcome, UiSaveError<E>>
+where
+    F: FnOnce(&[Keybinding]) -> Result<(), E>,
+{
+    let snapshot = read_snapshot(project_root)?;
+    save_keybindings_cas(project_root, &snapshot, bindings, validate)
+}
+
+/// Atomically remove only the `ui.keybindings` override using `expected` as the CAS precondition.
+pub fn restore_default_keybindings_cas<E, F>(
+    project_root: &Path,
+    expected: &ConfigSnapshot,
+    validate: F,
+) -> Result<SaveOutcome, UiSaveError<E>>
+where
+    F: FnOnce(&[Keybinding]) -> Result<(), E>,
+{
+    restore_default_keybindings_with_hook(project_root, expected, validate, || {})
+}
+
+/// Read snapshot then atomically remove only the `ui.keybindings` override.
+pub fn restore_default_keybindings<E, F>(
+    project_root: &Path,
+    validate: F,
+) -> Result<SaveOutcome, UiSaveError<E>>
+where
+    F: FnOnce(&[Keybinding]) -> Result<(), E>,
+{
+    let snapshot = read_snapshot(project_root)?;
+    restore_default_keybindings_cas(project_root, &snapshot, validate)
+}
+
+fn save_keybindings_with_hook<E, F, H>(
+    project_root: &Path,
+    expected: &ConfigSnapshot,
+    bindings: &[Keybinding],
+    validate: F,
+    before_cas_check: H,
+) -> Result<SaveOutcome, UiSaveError<E>>
+where
+    F: FnOnce(&[Keybinding]) -> Result<(), E>,
+    H: FnOnce(),
+{
+    let raw_text = match &expected.raw_bytes {
+        Some(bytes) => Some(
+            std::str::from_utf8(bytes)
+                .map_err(|_| UiSaveError::InvalidUtf8(project_root.join(FILE)))?,
+        ),
+        None => None,
+    };
+    let new_text = edit_set_keybindings(raw_text, bindings).map_err(UiSaveError::TomlEdit)?;
+    let new_config = verify_edited_config(&new_text, expected, bindings, validate)?;
+    commit_atomic(
+        project_root,
+        expected,
+        &new_text,
+        new_config,
+        before_cas_check,
+    )
+}
+
+fn restore_default_keybindings_with_hook<E, F, H>(
+    project_root: &Path,
+    expected: &ConfigSnapshot,
+    validate: F,
+    before_cas_check: H,
+) -> Result<SaveOutcome, UiSaveError<E>>
+where
+    F: FnOnce(&[Keybinding]) -> Result<(), E>,
+    H: FnOnce(),
+{
+    let Some(bytes) = &expected.raw_bytes else {
+        // File was absent at d0: validate defaults, verify still absent, clean stale own temp files if .hoh exists.
+        validate(&[]).map_err(UiSaveError::InvalidKeymap)?;
+        before_cas_check();
+        let target = project_root.join(FILE);
+        let actual = current_digest(&target)?;
+        if actual != expected.digest {
+            return Err(UiSaveError::CasConflict {
+                expected: expected.digest.clone(),
+                actual,
+            });
+        }
+        let hoh_dir = project_root.join(".hoh");
+        let cleaned = if hoh_dir.is_dir() {
+            clean_stale_own_temps(&hoh_dir, None)
+        } else {
+            Vec::new()
+        };
+        return Ok(SaveOutcome {
+            digest: None,
+            config: Config::default(),
+            cleaned_temp_files: cleaned,
+        });
+    };
+
+    let raw_text = std::str::from_utf8(bytes)
+        .map_err(|_| UiSaveError::InvalidUtf8(project_root.join(FILE)))?;
+    let new_text = edit_remove_keybindings(raw_text).map_err(UiSaveError::TomlEdit)?;
+    let new_config = verify_edited_config(&new_text, expected, &[], validate)?;
+    commit_atomic(
+        project_root,
+        expected,
+        &new_text,
+        new_config,
+        before_cas_check,
+    )
+}
+
+fn verify_edited_config<E, F>(
+    new_text: &str,
+    expected: &ConfigSnapshot,
+    intended_bindings: &[Keybinding],
+    validate: F,
+) -> Result<Config, UiSaveError<E>>
+where
+    F: FnOnce(&[Keybinding]) -> Result<(), E>,
+{
+    let new_config = parse(new_text).map_err(|err| {
+        UiSaveError::VerificationFailed(format!("edited config failed to parse: {err}"))
+    })?;
+    if new_config.ui.keybindings != intended_bindings {
+        return Err(UiSaveError::VerificationFailed(
+            "edited ui.keybindings did not match intended bindings".to_owned(),
+        ));
+    }
+    let mut projected = new_config.clone();
+    projected.ui.keybindings = expected.config.ui.keybindings.clone();
+    if projected != expected.config {
+        return Err(UiSaveError::VerificationFailed(
+            "editing ui.keybindings altered another configuration field".to_owned(),
+        ));
+    }
+    validate(&new_config.ui.keybindings).map_err(UiSaveError::InvalidKeymap)?;
+    Ok(new_config)
+}
+
+fn commit_atomic<E, H>(
+    project_root: &Path,
+    expected: &ConfigSnapshot,
+    new_text: &str,
+    new_config: Config,
+    before_cas_check: H,
+) -> Result<SaveOutcome, UiSaveError<E>>
+where
+    H: FnOnce(),
+{
+    let hoh_dir = project_root.join(".hoh");
+    let target = project_root.join(FILE);
+    crate::state_dir::ensure(&hoh_dir).map_err(UiSaveError::Io)?;
+
+    let temp_path = unique_temp_path(&hoh_dir)?;
+    let mode = expected.mode.unwrap_or(DEFAULT_NEW_FILE_MODE);
+    let new_bytes = new_text.as_bytes();
+    let new_digest = sha256_hex(new_bytes);
+
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&temp_path)?;
+        file.write_all(new_bytes)?;
+        // Set permissions explicitly so process umask cannot strip bits from an existing file's mode.
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(UiSaveError::Io(err));
+    }
+
+    before_cas_check();
+
+    // Decision Q8: re-read target digest right before rename; refuse on any mismatch with original untouched.
+    let actual_digest = match current_digest(&target) {
+        Ok(digest) => digest,
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err);
+        }
+    };
+    if actual_digest != expected.digest {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(UiSaveError::CasConflict {
+            expected: expected.digest.clone(),
+            actual: actual_digest,
+        });
+    }
+
+    if let Err(err) = std::fs::rename(&temp_path, &target) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(UiSaveError::Io(err));
+    }
+    std::fs::File::open(&hoh_dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(UiSaveError::Io)?;
+
+    let cleaned = clean_stale_own_temps(&hoh_dir, Some(&temp_path));
+    Ok(SaveOutcome {
+        digest: Some(new_digest),
+        config: new_config,
+        cleaned_temp_files: cleaned,
+    })
+}
+
+fn current_digest<E>(target: &Path) -> Result<Option<String>, UiSaveError<E>> {
+    match std::fs::metadata(target) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(UiSaveError::NotRegularFile(target.to_path_buf()));
+            }
+            let bytes = std::fs::read(target).map_err(UiSaveError::Io)?;
+            Ok(Some(sha256_hex(&bytes)))
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(UiSaveError::Io(e)),
+    }
+}
+
+fn unique_temp_path<E>(dir: &Path) -> Result<PathBuf, UiSaveError<E>> {
+    let mut rand_bytes = [0u8; 8];
+    rustix::rand::getrandom(&mut rand_bytes, rustix::rand::GetRandomFlags::empty()).map_err(
+        |errno| UiSaveError::Io(std::io::Error::from_raw_os_error(errno.raw_os_error())),
+    )?;
+    let rand_val = u64::from_ne_bytes(rand_bytes);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!(
+        "{TEMP_PREFIX}{}-{rand_val:016x}-{seq}{TEMP_SUFFIX}",
+        std::process::id()
+    );
+    Ok(dir.join(name))
+}
+
+fn clean_stale_own_temps(dir: &Path, skip: Option<&Path>) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return removed;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if skip.is_some_and(|s| s == path) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_own_temp_name(&name) {
+            continue;
+        }
+        // Only remove regular files, never symlinks or directories.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_file() && std::fs::remove_file(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn build_keybindings_array(bindings: &[Keybinding], multiline: bool) -> toml_edit::Array {
+    let mut arr = toml_edit::Array::new();
+    for kb in bindings {
+        let mut tbl = toml_edit::InlineTable::new();
+        tbl.insert("action", toml_edit::Value::from(kb.action.as_str()));
+        tbl.insert("scope", toml_edit::Value::from(kb.scope.as_str()));
+        tbl.insert("key", toml_edit::Value::from(kb.key.as_str()));
+        tbl.fmt();
+        let mut val = toml_edit::Value::InlineTable(tbl);
+        if multiline {
+            val.decor_mut().set_prefix("\n    ");
+        }
+        arr.push_formatted(val);
+    }
+    if multiline && !bindings.is_empty() {
+        arr.set_trailing_comma(true);
+        arr.set_trailing("\n");
+    }
+    arr
+}
+
+fn edit_set_keybindings(raw_text: Option<&str>, bindings: &[Keybinding]) -> Result<String, String> {
+    let mut doc = match raw_text {
+        Some(text) => text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| e.to_string())?,
+        None => format!("config_version = \"{VERSION}\"\n\n[ui]\n")
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| e.to_string())?,
+    };
+
+    match doc.get_mut("ui") {
+        Some(toml_edit::Item::Table(ui_table)) => {
+            if ui_table.is_implicit() {
+                ui_table.set_implicit(false);
+            }
+            let existing_decor = ui_table
+                .get("keybindings")
+                .and_then(|item| item.as_value())
+                .map(|v| v.decor().clone());
+            let mut val = toml_edit::Value::Array(build_keybindings_array(bindings, true));
+            if let Some(decor) = existing_decor {
+                if let Some(prefix) = decor.prefix().and_then(|s| s.as_str()) {
+                    val.decor_mut().set_prefix(prefix);
+                }
+                if let Some(suffix) = decor.suffix().and_then(|s| s.as_str()) {
+                    val.decor_mut().set_suffix(suffix);
+                }
+            }
+            ui_table.insert("keybindings", toml_edit::Item::Value(val));
+        }
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
+            let arr = build_keybindings_array(bindings, false);
+            inline.insert("keybindings", toml_edit::Value::Array(arr));
+        }
+        None => {
+            let mut ui_table = toml_edit::Table::new();
+            let val = toml_edit::Value::Array(build_keybindings_array(bindings, true));
+            ui_table.insert("keybindings", toml_edit::Item::Value(val));
+            doc.insert("ui", toml_edit::Item::Table(ui_table));
+        }
+        Some(_) => return Err("ui entry is not a table".to_owned()),
+    }
+
+    Ok(doc.to_string())
+}
+
+fn edit_remove_keybindings(raw_text: &str) -> Result<String, String> {
+    let mut doc = raw_text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| e.to_string())?;
+    match doc.get_mut("ui") {
+        Some(toml_edit::Item::Table(ui_table)) => {
+            ui_table.remove("keybindings");
+        }
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
+            inline.remove("keybindings");
+        }
+        None => {}
+        Some(_) => return Err("ui entry is not a table".to_owned()),
+    }
+    Ok(doc.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn kb(action: &str, scope: &str, key: &str) -> Keybinding {
+        Keybinding {
+            action: action.to_owned(),
+            scope: scope.to_owned(),
+            key: key.to_owned(),
+        }
+    }
+
+    fn accept_all(_: &[Keybinding]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn write_config(root: &Path, content: &str) -> R<PathBuf> {
+        let dir = root.join(".hoh");
+        std::fs::create_dir_all(&dir)?;
+        let path = root.join(FILE);
+        std::fs::write(&path, content)?;
+        Ok(path)
+    }
+
+    #[test]
+    fn saves_keybindings_preserving_every_other_byte_comment_and_mode() -> R {
+        let dir = tempfile::tempdir()?;
+        let original = concat!(
+            "# Top header comment\n",
+            "config_version = \"1.0\"  # keep version comment\n",
+            "\n",
+            "# Team customization\n",
+            "[team.developer]\n",
+            "agent = \"codex\"  # developer agent comment\n",
+            "\n",
+            "[budget]\n",
+            "max_iterations = 42  # budget comment\n",
+            "\n",
+            "[ui]\n",
+            "# UI section comment\n",
+            "view = \"team\"  # view comment\n",
+            "mouse = false\n",
+            "icons = \"ascii\"\n",
+            "mode_cycle = [\"PLAN\", \"AUTO\"]  # keep cycle\n",
+            "keybindings = []  # inline keybindings comment\n",
+            "\n",
+            "# Footer comment\n",
+        );
+        let path = write_config(dir.path(), original)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))?;
+
+        let new_bindings = vec![
+            kb("list.copy", "list", "c"),
+            kb("palette.open", "global", "Ctrl+O"),
+        ];
+        let outcome = update_keybindings(dir.path(), &new_bindings, accept_all)?;
+
+        assert_eq!(outcome.config.ui.keybindings, new_bindings);
+        assert_eq!(outcome.config.ui.icons, "ascii");
+        assert_eq!(outcome.config.ui.view, "team");
+        assert!(!outcome.config.ui.mouse);
+        assert_eq!(outcome.config.ui.mode_cycle, vec!["PLAN", "AUTO"]);
+        assert_eq!(outcome.config.budget.max_iterations, 42);
+
+        let saved = std::fs::read_to_string(&path)?;
+        let before_prefix = original
+            .split("keybindings = []")
+            .next()
+            .ok_or("missing keybindings marker")?;
+        assert!(
+            saved.starts_with(before_prefix),
+            "bytes before ui.keybindings must remain byte-identical:\n{saved}"
+        );
+        assert!(
+            saved.ends_with("  # inline keybindings comment\n\n# Footer comment\n"),
+            "bytes after ui.keybindings (including inline and footer comments) must remain byte-identical:\n{saved}"
+        );
+        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640, "file mode must be preserved");
+        Ok(())
+    }
+
+    #[test]
+    fn lossless_editing_handles_array_of_tables_with_and_without_ui_header() -> R {
+        // Case 1: [[ui.keybindings]] with NO explicit [ui] header.
+        let dir1 = tempfile::tempdir()?;
+        let aot_only = concat!(
+            "# Keep me\n",
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[budget]\n",
+            "max_iterations = 15\n",
+            "\n",
+            "[[ui.keybindings]]\n",
+            "action = \"list.copy\"\n",
+            "scope = \"list\"\n",
+            "key = \"c\"\n",
+            "\n",
+            "# End comment\n",
+        );
+        let path1 = write_config(dir1.path(), aot_only)?;
+        let updated = vec![kb("palette.open", "global", "Ctrl+O")];
+        let out1 = update_keybindings(dir1.path(), &updated, accept_all)?;
+        assert_eq!(out1.config.ui.keybindings, updated);
+        assert_eq!(out1.config.budget.max_iterations, 15);
+        let text1 = std::fs::read_to_string(&path1)?;
+        assert!(text1.contains("# Keep me"), "{text1}");
+        assert!(text1.contains("# End comment"), "{text1}");
+        assert_eq!(parse(&text1)?.ui.keybindings, updated);
+
+        // Case 2: [[ui.keybindings]] WITH explicit [ui] header, then restore defaults.
+        let dir2 = tempfile::tempdir()?;
+        let aot_with_ui = concat!(
+            "config_version = \"1.0\"\n",
+            "[ui]\n",
+            "# ui comment\n",
+            "icons = \"ascii\"\n",
+            "mode_cycle = [\"BUILD\", \"AUTO\"]\n",
+            "\n",
+            "[[ui.keybindings]]\n",
+            "action = \"list.copy\"\n",
+            "scope = \"list\"\n",
+            "key = \"c\"\n",
+        );
+        let path2 = write_config(dir2.path(), aot_with_ui)?;
+        let restored = restore_default_keybindings(dir2.path(), accept_all)?;
+        assert!(restored.config.ui.keybindings.is_empty());
+        assert_eq!(restored.config.ui.icons, "ascii");
+        assert_eq!(restored.config.ui.mode_cycle, vec!["BUILD", "AUTO"]);
+        let text2 = std::fs::read_to_string(&path2)?;
+        assert!(text2.contains("# ui comment"), "{text2}");
+        assert!(!text2.contains("keybindings"), "{text2}");
+        Ok(())
+    }
+
+    #[test]
+    fn creates_minimal_config_and_gitignore_when_file_is_absent() -> R {
+        let dir = tempfile::tempdir()?;
+        let bindings = vec![kb("list.copy", "list", "c")];
+        let outcome = update_keybindings(dir.path(), &bindings, accept_all)?;
+        assert_eq!(outcome.config.ui.keybindings, bindings);
+        assert!(dir.path().join(".hoh/.gitignore").is_file());
+        let reloaded = super::super::load(dir.path())?;
+        assert_eq!(reloaded.ui.keybindings, bindings);
+        Ok(())
+    }
+
+    #[test]
+    fn cas_conflict_refuses_save_and_leaves_target_byte_identical_with_no_temp_residue() -> R {
+        let dir = tempfile::tempdir()?;
+        let initial = "config_version = \"1.0\"\n[ui]\nmouse = true\n";
+        let path = write_config(dir.path(), initial)?;
+        let snapshot = read_snapshot::<String>(dir.path())?;
+
+        // External concurrent edit changes the file on disk after snapshot d0 was read.
+        let concurrent = "config_version = \"1.0\"\n# external edit\n[ui]\nmouse = false\n";
+        std::fs::write(&path, concurrent)?;
+
+        let err = match save_keybindings_cas(
+            dir.path(),
+            &snapshot,
+            &[kb("list.copy", "list", "c")],
+            accept_all,
+        ) {
+            Ok(outcome) => panic!("expected CAS conflict, got {outcome:?}"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, UiSaveError::CasConflict { .. }), "{err:?}");
+        assert_eq!(
+            std::fs::read(&path)?,
+            concurrent.as_bytes(),
+            "CAS refusal must leave target byte-identical"
+        );
+        // No temp file left behind in .hoh/.
+        let left_temps: Vec<_> = std::fs::read_dir(dir.path().join(".hoh"))?
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_str().is_some_and(is_own_temp_name))
+            .collect();
+        assert!(left_temps.is_empty(), "temp file leaked: {left_temps:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn cas_conflict_detected_right_before_rename_leaves_concurrent_write_intact() -> R {
+        let dir = tempfile::tempdir()?;
+        let initial = "config_version = \"1.0\"\n[ui]\nmouse = true\n";
+        let path = write_config(dir.path(), initial)?;
+        let snapshot = read_snapshot::<String>(dir.path())?;
+        let concurrent =
+            "config_version = \"1.0\"\n# written right before rename\n[ui]\nmouse = false\n";
+
+        let path_clone = path.clone();
+        let err = match save_keybindings_with_hook(
+            dir.path(),
+            &snapshot,
+            &[kb("list.copy", "list", "c")],
+            accept_all,
+            || {
+                let _ = std::fs::write(&path_clone, concurrent);
+            },
+        ) {
+            Ok(outcome) => panic!("expected pre-rename CAS conflict, got {outcome:?}"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, UiSaveError::CasConflict { .. }), "{err:?}");
+        assert_eq!(std::fs::read(&path)?, concurrent.as_bytes());
+        let left_temps: Vec<_> = std::fs::read_dir(dir.path().join(".hoh"))?
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_str().is_some_and(is_own_temp_name))
+            .collect();
+        assert!(left_temps.is_empty(), "temp file leaked: {left_temps:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn cas_conflict_when_absent_file_appears_before_save_leaves_new_file_byte_identical() -> R {
+        let dir = tempfile::tempdir()?;
+        let snapshot = read_snapshot::<String>(dir.path())?;
+        assert_eq!(snapshot.digest, None);
+
+        let concurrent = "config_version = \"1.0\"\n# created concurrently\n";
+        let path = write_config(dir.path(), concurrent)?;
+
+        let err = match save_keybindings_cas(
+            dir.path(),
+            &snapshot,
+            &[kb("list.copy", "list", "c")],
+            accept_all,
+        ) {
+            Ok(outcome) => panic!("expected CAS conflict, got {outcome:?}"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err,
+            UiSaveError::CasConflict {
+                expected: None,
+                actual: Some(_)
+            }
+        ));
+        assert_eq!(std::fs::read(&path)?, concurrent.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_file_is_refused_and_left_byte_identical() -> R {
+        for bad in [
+            "config_version = \"1.0\"\n[ui]\nmouse = tru\n",
+            "config_version = \"2.0\"\n[ui]\nmouse = true\n",
+            "config_version = \"1.0\"\n[ui]\nicons = \"invalid\"\n",
+            "config_version = \"1.0\"\n[ui]\nunknown_key = 1\n",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = write_config(dir.path(), bad)?;
+            let err =
+                match update_keybindings(dir.path(), &[kb("list.copy", "list", "c")], accept_all) {
+                    Ok(outcome) => panic!("expected invalid file refusal for {bad:?}: {outcome:?}"),
+                    Err(e) => e,
+                };
+            assert!(matches!(err, UiSaveError::InvalidConfig(_)), "{err:?}");
+            assert_eq!(std::fs::read(&path)?, bad.as_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_keymap_validator_refusal_leaves_file_byte_identical() -> R {
+        let dir = tempfile::tempdir()?;
+        let original = "config_version = \"1.0\"\n# untouched\n[ui]\nmouse = true\n";
+        let path = write_config(dir.path(), original)?;
+
+        let err = match update_keybindings(dir.path(), &[kb("list.copy", "list", "Ctrl+C")], |_| {
+            Err("reserved key Ctrl+C".to_owned())
+        }) {
+            Ok(outcome) => panic!("expected keymap refusal, got {outcome:?}"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, UiSaveError::InvalidKeymap(ref msg) if msg == "reserved key Ctrl+C"),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read(&path)?, original.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn crash_residue_cleanup_removes_only_own_regular_temp_files() -> R {
+        let dir = tempfile::tempdir()?;
+        let original = "config_version = \"1.0\"\n[ui]\nmouse = true\n";
+        let _path = write_config(dir.path(), original)?;
+        let hoh = dir.path().join(".hoh");
+
+        let stale_own = hoh.join(format!(
+            "{TEMP_PREFIX}99999-deadbeef00000000-0{TEMP_SUFFIX}"
+        ));
+        let unrelated_tmp = hoh.join("config.toml.other.tmp");
+        let backup = hoh.join("config.toml.bak");
+        let target_for_link = hoh.join("keep-target.txt");
+        let own_named_symlink = hoh.join(format!("{TEMP_PREFIX}symlink{TEMP_SUFFIX}"));
+
+        std::fs::write(&stale_own, "partial crash output")?;
+        std::fs::write(&unrelated_tmp, "user temp")?;
+        std::fs::write(&backup, "user backup")?;
+        std::fs::write(&target_for_link, "do not delete")?;
+        std::os::unix::fs::symlink(&target_for_link, &own_named_symlink)?;
+
+        let outcome = update_keybindings(dir.path(), &[kb("list.copy", "list", "c")], accept_all)?;
+        assert!(!stale_own.exists(), "own stale temp file must be cleaned");
+        assert!(outcome.cleaned_temp_files.contains(&stale_own));
+        assert!(unrelated_tmp.exists(), "unrelated .tmp must be preserved");
+        assert!(backup.exists(), "unrelated .bak must be preserved");
+        assert!(
+            own_named_symlink.symlink_metadata().is_ok(),
+            "symlinks must not be removed by crash cleanup"
+        );
+        assert!(target_for_link.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn restore_defaults_removes_only_ui_keybindings_preserving_everything_else() -> R {
+        let dir = tempfile::tempdir()?;
+        let original = concat!(
+            "# Project header\n",
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[team.developer]\n",
+            "agent = \"codex\"\n",
+            "prompt = \".hoh/prompts/dev.md\"  # prompt comment\n",
+            "\n",
+            "[budget]\n",
+            "max_iterations = 55\n",
+            "\n",
+            "[ui]\n",
+            "# ui comments stay\n",
+            "view = \"focus\"\n",
+            "icons = \"ascii\"\n",
+            "mode_cycle = [\"PLAN\", \"AUTO\"]\n",
+            "keybindings = [\n",
+            "  { action = \"list.copy\", scope = \"list\", key = \"c\" },\n",
+            "  { action = \"palette.open\", scope = \"global\", key = \"Ctrl+O\" },\n",
+            "]\n",
+            "\n",
+            "# Trailing comment\n",
+        );
+        let path = write_config(dir.path(), original)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+
+        let outcome = restore_default_keybindings(dir.path(), accept_all)?;
+        assert!(outcome.config.ui.keybindings.is_empty());
+        assert_eq!(outcome.config.ui.icons, "ascii");
+        assert_eq!(outcome.config.ui.view, "focus");
+        assert_eq!(outcome.config.ui.mode_cycle, vec!["PLAN", "AUTO"]);
+        assert_eq!(outcome.config.budget.max_iterations, 55);
+        assert_eq!(
+            outcome.config.team["developer"].prompt.as_deref(),
+            Some(".hoh/prompts/dev.md")
+        );
+
+        let after = std::fs::read_to_string(&path)?;
+        assert!(!after.contains("keybindings"), "{after}");
+        for preserved in [
+            "# Project header",
+            "agent = \"codex\"",
+            "prompt = \".hoh/prompts/dev.md\"  # prompt comment",
+            "max_iterations = 55",
+            "# ui comments stay",
+            "view = \"focus\"",
+            "icons = \"ascii\"",
+            "mode_cycle = [\"PLAN\", \"AUTO\"]",
+            "# Trailing comment",
+        ] {
+            assert!(after.contains(preserved), "lost {preserved:?} in:\n{after}");
+        }
+        let mode = std::fs::metadata(&path)?.permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600);
+
+        // Restore on absent file is a no-op and does not create .hoh/config.toml.
+        let empty = tempfile::tempdir()?;
+        let empty_out = restore_default_keybindings(empty.path(), accept_all)?;
+        assert_eq!(empty_out.digest, None);
+        assert!(!empty.path().join(FILE).exists());
+
+        // Restore with stale CAS snapshot fails leaving target byte-identical.
+        let cas_dir = tempfile::tempdir()?;
+        let cas_path = write_config(
+            cas_dir.path(),
+            "config_version = \"1.0\"\n[ui]\nkeybindings = [{ action = \"list.copy\", scope = \"list\", key = \"c\" }]\n",
+        )?;
+        let snap = read_snapshot::<String>(cas_dir.path())?;
+        let concurrent = "config_version = \"1.0\"\n# changed\n[ui]\nmouse = false\n";
+        std::fs::write(&cas_path, concurrent)?;
+        let res = restore_default_keybindings_cas(cas_dir.path(), &snap, accept_all);
+        assert!(matches!(res, Err(UiSaveError::CasConflict { .. })));
+        assert_eq!(std::fs::read(&cas_path)?, concurrent.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn non_regular_file_and_invalid_utf8_are_refused_leaving_target_unchanged() -> R {
+        // Directory at .hoh/config.toml
+        let dir1 = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir1.path().join(FILE))?;
+        let res1 = update_keybindings(dir1.path(), &[kb("list.copy", "list", "c")], accept_all);
+        assert!(matches!(res1, Err(UiSaveError::NotRegularFile(_))));
+        assert!(dir1.path().join(FILE).is_dir());
+
+        // Invalid UTF-8 bytes at .hoh/config.toml
+        let dir2 = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir2.path().join(".hoh"))?;
+        let bad_bytes = vec![0xff, 0xfe, 0xfd, b'\n'];
+        std::fs::write(dir2.path().join(FILE), &bad_bytes)?;
+        let res2 = update_keybindings(dir2.path(), &[kb("list.copy", "list", "c")], accept_all);
+        assert!(matches!(res2, Err(UiSaveError::InvalidUtf8(_))));
+        assert_eq!(std::fs::read(dir2.path().join(FILE))?, bad_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn inline_ui_table_supports_save_and_restore_preserving_comments() -> R {
+        let dir = tempfile::tempdir()?;
+        let original = concat!(
+            "# header\n",
+            "config_version = \"1.0\"\n",
+            "ui = { mouse = false, icons = \"ascii\" } # inline ui comment\n",
+        );
+        let path = write_config(dir.path(), original)?;
+        let bindings = vec![kb("list.copy", "list", "c")];
+        let saved = update_keybindings(dir.path(), &bindings, accept_all)?;
+        assert_eq!(saved.config.ui.keybindings, bindings);
+        assert!(!saved.config.ui.mouse);
+        assert_eq!(saved.config.ui.icons, "ascii");
+        let after_save = std::fs::read_to_string(&path)?;
+        assert!(after_save.contains("# header"), "{after_save}");
+        assert!(after_save.contains("# inline ui comment"), "{after_save}");
+
+        let restored = restore_default_keybindings(dir.path(), accept_all)?;
+        assert!(restored.config.ui.keybindings.is_empty());
+        assert!(!restored.config.ui.mouse);
+        assert_eq!(restored.config.ui.icons, "ascii");
+        let after_restore = std::fs::read_to_string(&path)?;
+        assert!(after_restore.contains("# header"), "{after_restore}");
+        assert!(
+            after_restore.contains("# inline ui comment"),
+            "{after_restore}"
+        );
+        Ok(())
+    }
+}
