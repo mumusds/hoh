@@ -334,3 +334,27 @@ fn ui_task_in_runs_inside_caller_read_transaction_and_matches_wrapper() -> R {
     assert_eq!(via_reader_in_tx, inside_tx);
     Ok(())
 }
+
+#[test]
+fn ui_task_in_refuses_to_run_outside_read_transaction() -> R {
+    let conn = db()?;
+    add_task(&conn, "T1", "RUNNING", "developer", 1, 0)?;
+    add_attempt(&conn, "A1", "T1", "RUNNING", Some("2026-11-26T10:00:00Z"))?;
+    let h = add_event(&conn, "run.control", serde_json::json!({"note": "snap"}))?;
+
+    assert!(conn.is_autocommit(), "connection must start in autocommit");
+    assert!(
+        ui_task_in(&conn, "r1", h).is_err(),
+        "M4T03S5-402: ui_task_in must refuse to run outside an active read transaction"
+    );
+
+    let reader = crate::persistence::Reader {
+        conn,
+        resource_version: String::new(),
+    };
+    assert!(
+        reader.ui_task_in_tx("r1", h).is_err(),
+        "M4T03S5-402: Reader::ui_task_in_tx must refuse to run outside an active read transaction"
+    );
+    Ok(())
+}
