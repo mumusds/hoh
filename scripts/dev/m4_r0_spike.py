@@ -18,7 +18,7 @@ time is a CLOCK_MONOTONIC difference. The summary (JSON) and the build and run l
 `<--prefix>-<name>`; the root is removed at the end unless --keep. The fixtures fitted for the full estimate keep the
 full fixture's density per run (10,000 events and 100 objects of 16 KiB per run of 10 iterations):
 
-    python3 scripts/dev/m4_r0_spike.py --log-dir .hoh-dev/self-tests/m4t03 --tmp-parent /home/ai/dev --prefix r0b \\
+    python3 scripts/dev/m4_r0_spike.py --log-dir .hoh-dev/self-tests/m4t03 --tmp-parent "$(dirname "$PWD")" --prefix r0b \\
         --fixture minimal=1,2,1000,10 --fixture runs10=10,10,100000,1000 --fixture runs20=20,10,200000,2000 \\
         --fixture runs40=40,10,400000,4000
 """
