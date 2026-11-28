@@ -616,6 +616,41 @@ mod tests {
     }
 
     #[test]
+    fn a_standalone_zero_width_cluster_is_its_fallback_even_where_every_table_agrees_on_it() {
+        // CR-028 §4 rule 3: a standalone zero-width cluster is never presented safely, so it falls back even though
+        // every path of every platform measured it alike: a single code point and a sequence of two marks.
+        let marks = "\u{301}\u{302}";
+        let mut tables = all(&[A, B], &[(marks, Cells(0)), ("e\u{301}", Cells(1))]);
+        for t in &mut tables {
+            t.ranges.push(r(0x300, 0x36f, Cells(0)));
+            t.ranges.sort_by_key(|r| r.first);
+        }
+        let x = Intersection::of(&[A, B], &tables).unwrap();
+        for c in ['\u{300}', '\u{301}', '\u{36f}'] {
+            assert_eq!(x.cells(&c.to_string()), None, "U+{:04X}", u32::from(c));
+        }
+        assert_eq!(x.cells(marks), None, "a zero-width sequence");
+        assert_eq!(x.cells("e\u{301}"), Some(1), "a mark on a base is one cell");
+        assert_eq!(x.cells("~"), Some(1), "the ranges around it are kept");
+        assert_eq!(x.draw("\u{301}"), Drawn::Fallback("<U+0301>".to_owned()));
+        assert_eq!(x.draw(marks), Drawn::Fallback("<U+0301 U+0302>".to_owned()));
+        assert_eq!(x.columns(marks), "<U+0301 U+0302>".len());
+        // Laid out, it takes its fallback's cells: no head of no cells that would let the columns drift.
+        for (line, want) in [
+            (format!("{marks}b"), "<U+0301 U+0302>b"),
+            ("\u{300}".to_owned(), "<U+0300>"),
+        ] {
+            let rows = x.layout(&line, 40);
+            assert_eq!(rows.iter().map(|r| row_text(r)).collect::<Vec<_>>(), [want]);
+            assert!(
+                rows.iter()
+                    .flatten()
+                    .all(|p| !matches!(p.cell, Cell::Head { span: 0, .. }))
+            );
+        }
+    }
+
+    #[test]
     fn the_fallback_lists_every_code_point_in_upper_case_hex_of_four_digits_or_more() {
         assert_eq!(fallback("中"), "<U+4E2D>");
         assert_eq!(fallback("e\u{301}"), "<U+0065 U+0301>");
@@ -760,37 +795,203 @@ mod tests {
             .unwrap();
     }
 
+    /// What a table has for a point or a sequence: a measure, or no entry.
+    fn entry() -> impl Strategy<Value = Option<Measure>> {
+        proptest::option::weighted(0.85, measure())
+    }
+
+    /// The base every table starts from: runs of one entry across the domain, as a measurer's ranges are.
+    fn base_points() -> impl Strategy<Value = Vec<Option<Measure>>> {
+        proptest::collection::vec((1usize..10, entry()), DOMAIN.len()).prop_map(|runs| {
+            runs.into_iter()
+                .flat_map(|(n, m)| std::iter::repeat_n(m, n))
+                .take(DOMAIN.len())
+                .collect()
+        })
+    }
+
+    const SEQUENCES: &[&str] = &[
+        "e\u{301}",
+        "\u{301}\u{302}",
+        "👍🏽",
+        "✈\u{fe0f}",
+        "🇺🇸",
+        FAMILY,
+    ];
+
+    /// One table's own changes to the base: points and sequences it measured otherwise or not at all, and the
+    /// points where it cuts a range although the measure goes on (a measurer need not write the fewest ranges).
+    #[derive(Debug, Clone)]
+    struct Perturbation {
+        points: Vec<(usize, Option<Measure>)>,
+        sequences: Vec<(usize, Option<Measure>)>,
+        cuts: Vec<u32>,
+    }
+
+    fn perturbation() -> impl Strategy<Value = Perturbation> {
+        (
+            proptest::collection::vec((0..DOMAIN.len(), entry()), 0..4),
+            proptest::collection::vec((0..SEQUENCES.len(), entry()), 0..2),
+            proptest::collection::vec(DOMAIN, 0..4),
+        )
+            .prop_map(|(points, sequences, cuts)| Perturbation {
+                points,
+                sequences,
+                cuts,
+            })
+    }
+
+    /// `base` with each change applied.
+    fn perturbed(
+        base: &[Option<Measure>],
+        changes: &[(usize, Option<Measure>)],
+    ) -> Vec<Option<Measure>> {
+        let mut out = base.to_vec();
+        for &(i, m) in changes {
+            out[i] = m;
+        }
+        out
+    }
+
+    /// The ranges of the domain's `points`, cut at `cuts` inside a range.
+    fn ranges_cut(points: &[Option<Measure>], cuts: &[u32]) -> Vec<Range> {
+        let measured: Vec<(char, Measure)> = DOMAIN
+            .zip(points)
+            .filter_map(|(at, m)| Some((char::from_u32(at)?, (*m)?)))
+            .collect();
+        let mut ranges = compress(&measured).unwrap();
+        for &cut in cuts {
+            if let Some(i) = ranges.iter().position(|r| r.first < cut && cut <= r.last) {
+                let whole = ranges[i];
+                ranges[i].last = cut - 1;
+                ranges.insert(
+                    i + 1,
+                    Range {
+                        first: cut,
+                        ..whole
+                    },
+                );
+            }
+        }
+        assert_eq!(expand(&ranges).unwrap(), measured, "a cut changes no point");
+        ranges
+    }
+
+    /// How often the generated cases have what the intersection must get right.
+    #[derive(Debug, Default)]
+    struct Seen {
+        /// Some code point is drawn as itself.
+        drawn: usize,
+        /// A range of the intersection spans a cut of some table's ranges.
+        merged: usize,
+        /// A table's range of one cell or more is drawn as itself in part only.
+        split: usize,
+        /// Every table measured some code point as zero cells.
+        zero_agreed: usize,
+        /// Some sequence is drawn as itself.
+        sequence_drawn: usize,
+        /// Every table measured some sequence as zero cells.
+        sequence_zero_agreed: usize,
+    }
+
+    /// The single-entry intersection: drawn as itself only where every table has the same measure of a cell or more.
+    fn agreed(each: &[Option<Measure>]) -> Option<u16> {
+        match each[0] {
+            Some(Cells(n)) if n > 0 && each.iter().all(|m| *m == each[0]) => Some(n),
+            _ => None,
+        }
+    }
+
     #[test]
     fn the_range_intersection_is_the_intersection_of_every_code_point() {
-        let tables = proptest::collection::vec(points(), 8);
-        runner(b"hoh-m4t07-s0-width-intersect-001")
-            .run(&tables, |measured| {
-                let tables: Vec<PathTable> = measured
+        // Eight tables (two platforms, four paths) from one shared base, each with its own changes: most entries
+        // agree, so the intersection has ranges to merge, split and refuse, not only nothing in common.
+        let case = (
+            base_points(),
+            proptest::collection::vec(entry(), SEQUENCES.len()),
+            proptest::collection::vec(perturbation(), 8),
+        );
+        let seen = std::cell::RefCell::new(Seen::default());
+        runner(b"hoh-m4t07-s0-width-intersect-002")
+            .run(&case, |(base, base_sequences, changes)| {
+                let measured: Vec<Vec<Option<Measure>>> = changes
+                    .iter()
+                    .map(|c| perturbed(&base, &c.points))
+                    .collect();
+                let sequences: Vec<Vec<Option<Measure>>> = changes
+                    .iter()
+                    .map(|c| perturbed(&base_sequences, &c.sequences))
+                    .collect();
+                let tables: Vec<PathTable> = changes
                     .iter()
                     .enumerate()
-                    .map(|(i, points)| PathTable {
+                    .map(|(i, c)| PathTable {
                         platform: [A, B][i / 4].to_owned(),
                         path: PATHS[i % 4],
-                        ranges: compress(points).unwrap(),
-                        sequences: BTreeMap::new(),
+                        ranges: ranges_cut(&measured[i], &c.cuts),
+                        sequences: SEQUENCES
+                            .iter()
+                            .zip(&sequences[i])
+                            .filter_map(|(s, m)| Some(((*s).to_owned(), (*m)?)))
+                            .collect(),
                     })
                     .collect();
                 let x = Intersection::of(&[A, B], &tables).unwrap();
-                for at in DOMAIN {
+                let mut seen = seen.borrow_mut();
+                let mut zero_agreed = false;
+                for (k, at) in DOMAIN.enumerate() {
                     let c = char::from_u32(at).unwrap();
-                    let each: Vec<Option<Measure>> = measured
-                        .iter()
-                        .map(|p| p.iter().find(|(d, _)| *d == c).map(|(_, m)| *m))
-                        .collect();
-                    let want = match each[0] {
-                        Some(Cells(n)) if n > 0 && each.iter().all(|m| *m == each[0]) => Some(n),
-                        _ => None,
-                    };
+                    let each: Vec<Option<Measure>> = measured.iter().map(|m| m[k]).collect();
+                    let want = agreed(&each);
                     prop_assert_eq!(x.cells(&c.to_string()), want, "at U+{:04X}", at);
+                    zero_agreed |= each.iter().all(|m| *m == Some(Cells(0)));
                 }
+                let (mut sequence_drawn, mut sequence_zero_agreed) = (false, false);
+                for (k, s) in SEQUENCES.iter().enumerate() {
+                    let each: Vec<Option<Measure>> = sequences.iter().map(|m| m[k]).collect();
+                    let want = agreed(&each);
+                    prop_assert_eq!(x.cells(s), want, "sequence {:?}", s);
+                    sequence_drawn |= want.is_some();
+                    sequence_zero_agreed |= each.iter().all(|m| *m == Some(Cells(0)));
+                }
+                // The intersection's ranges are ascending, of a cell or more, and merged wherever they meet alike.
+                for pair in x.ranges.windows(2) {
+                    prop_assert!(pair[0].1 < pair[1].0);
+                    prop_assert!(pair[0].1 + 1 < pair[1].0 || pair[0].2 != pair[1].2);
+                }
+                prop_assert!(x.ranges.iter().all(|r| r.0 <= r.1 && r.2 > 0));
+                let drawn = |at: u32| x.cells(&char::from_u32(at).unwrap().to_string()).is_some();
+                seen.drawn += usize::from(!x.ranges.is_empty());
+                seen.merged += usize::from(x.ranges.iter().any(|o| {
+                    tables
+                        .iter()
+                        .flat_map(|t| &t.ranges)
+                        .any(|r| o.0 < r.first && r.first <= o.1)
+                }));
+                seen.split += usize::from(tables.iter().flat_map(|t| &t.ranges).any(|r| {
+                    let inside = (r.first..=r.last).filter(|at| drawn(*at)).count();
+                    matches!(r.measure, Cells(n) if n > 0)
+                        && inside > 0
+                        && inside <= (r.last - r.first) as usize
+                }));
+                seen.zero_agreed += usize::from(zero_agreed);
+                seen.sequence_drawn += usize::from(sequence_drawn);
+                seen.sequence_zero_agreed += usize::from(sequence_zero_agreed);
                 Ok(())
             })
             .unwrap();
+        // Each happened in a good share of the 512 cases, not by luck in one.
+        let seen = seen.into_inner();
+        for (what, n) in [
+            ("drawn", seen.drawn),
+            ("merged", seen.merged),
+            ("split", seen.split),
+            ("zero agreed", seen.zero_agreed),
+            ("sequence drawn", seen.sequence_drawn),
+            ("sequence zero agreed", seen.sequence_zero_agreed),
+        ] {
+            assert!(n >= 64, "{what} in only {n} cases: {seen:?}");
+        }
     }
 
     /// The code points a fallback names, read back.
