@@ -774,6 +774,27 @@ class Exclusive(unittest.TestCase):
         self.assertEqual(r.returncode,1,r.stderr);self.assertIn('phase_limits missing',r.stderr)
         self.assertFalse(marker.exists());self.assertNotIn('guardian',self.record())
         self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
+    def test_dry_run_success_never_becomes_measurement_evidence(self):
+        # M4T03F2-L02: real phase/guardian/wrapper, fixture locks, no fixture_verify PASS.
+        limits=json.dumps({p:5 for p in phases.PHASES})
+        script=(f'{sys.executable} {PKG} phase measure --dry-run-limits {limits!r} -- true; echo phase-exit=$?; '
+                f'{sys.executable} {PKG} teardown --group release; '
+                f'{sys.executable} {PKG} verdict --final; echo verdict-exit=$?; exit 0')
+        r=self.wrap('bash','-c',script)
+        self.assertEqual(r.returncode,78,r.stdout+r.stderr)
+        self.assertIn('phase-exit=0',r.stdout)
+        self.assertIn('verdict-exit=78',r.stdout)
+        rec=self.record()
+        self.assertEqual((rec['result'],rec['reason']),('SKIPPED','DRY_RUN_LIMITS'),rec)
+        self.assertTrue(rec['proof_ok']);self.assertIn('released',rec)
+        verdict=rec['cleanup']['verdict']
+        self.assertEqual(verdict['status'],'NON_MEASUREMENT')
+        self.assertEqual(verdict['dry_run_phases'],['measure'])
+        phase=self.record('m4/phases/measure.json')
+        self.assertEqual((phase['status'],phase['formal'],phase['dry_run']),('PASS',False,True))
+        final=self.record('m4/admission/record.json')['record']['verdict']
+        self.assertEqual(final,verdict)
+
     def test_a_phase_over_its_limit_is_phase_timeout_and_later_phases_are_refused(self):
         limits=json.dumps({'debug_integration':1,'release_build':1,'fixture_verify':1,'backfill':1,'measure':1})
         script=(f'{sys.executable} {PKG} phase measure --dry-run-limits {limits!r} -- sleep 30; echo first=$?; '
@@ -1022,6 +1043,17 @@ class FallbackVerdict(unittest.TestCase):
         self.write([window(1.0)]);(self.state/'noise-verdict.json').write_text(json.dumps({'status':'NOISE','classes':['observation_gap']}))
         v,src=self.w.fallback_verdict(self.state,'/g',{},1.5)
         self.assertEqual((v['status'],v['classes'],src),('NOISE',['observation_gap'],'guardian noise-verdict.json'))
+    def test_dry_run_survives_guardian_death_without_a_final_verdict(self):
+        # M4T03F2-L02: quiet samples alone cannot promote a diagnostic phase after guardian death.
+        self.write([window(1.0),window(2.0)])
+        manifest=self.state/'manifest.json';record=json.loads(manifest.read_text())
+        record['phases']={'measure':{'phase':'measure','dry_run':True,'status':'PASS'}}
+        manifest.write_text(json.dumps(record))
+        verdict,source=self.w.fallback_verdict(self.state,'/g',{},2.5)
+        self.assertEqual(source,'wrapper: noise-samples.jsonl')
+        self.assertEqual(verdict['status'],'NON_MEASUREMENT')
+        self.assertEqual(verdict['reason'],'DRY_RUN_LIMITS')
+        self.assertEqual(verdict['dry_run_phases'],['measure'])
     def test_without_it_the_samples_are_judged_with_the_hellos_allow_set(self):
         self.write([window(1.0,[JOURNAL,dict(OURS,cgroup='/g/x')]),window(2.0)])
         v,src=self.w.fallback_verdict(self.state,'/g',{'scopes':[],'cgroups':[]},2.5)
@@ -1409,6 +1441,33 @@ class ReleaseDerivation(unittest.TestCase):
 
     def reasons(self,rows):
         return [json.loads(r['detail'])['reason'] for r in rows if r.get('detail')]
+
+    def test_dry_run_limits_never_derive_measurement_pass(self):
+        # M4T03F2-L02: even otherwise complete, passing observations remain diagnostic.
+        for name in phases.PHASES:
+            for flags in ({'formal':False},{'dry_run':True}):
+                with self.subTest(phase=name,flags=flags):
+                    record={'phase':name,'status':'PASS',**flags}
+                    rows,code=self.derive(phases=[record])
+                    self.assertEqual(code,78)
+                    self.assertTrue(all(r['status']=='SKIPPED' for r in rows),rows)
+                    self.assertEqual(set(self.reasons(rows)),{'DRY_RUN_LIMITS'})
+                    rows,code=self.derive(release=[],phases=[record])
+                    self.assertEqual(code,78)
+                    self.assertNotIn('SUBSCENARIO_MISSING',self.reasons(rows))
+        admission_record={'ok':True,'verdict':{'status':'NON_MEASUREMENT','reason':'DRY_RUN_LIMITS',
+                                              'dry_run_phases':['measure']}}
+        rows,code=self.derive(admission_record=admission_record)
+        self.assertEqual(code,78);self.assertTrue(all(r['status']=='SKIPPED' for r in rows))
+        failed={'test_id':'TEST-064-05','subscenario':'sse_fast','path':'service','status':'FAIL','reason':'LATENCY'}
+        rows,code=self.derive(release=[failed],phases=[{'phase':'measure','status':'PASS','formal':False}])
+        self.assertEqual(code,1);self.assertIn('LATENCY',self.reasons(rows))
+        self.assertFalse(any(r['status']=='PASS' for r in rows))
+        rows,code=self.derive(phases=[{'phase':'measure','status':'PASS','formal':False}],teardown=None)
+        self.assertEqual(code,1);self.assertIn('CLEANUP_UNPROVEN',self.reasons(rows))
+        rows,code=self.derive(phases=[{'phase':'measure','status':'PASS','formal':False}],
+                              admission_record={'ok':True})
+        self.assertEqual(code,1);self.assertIn('ADMISSION_UNPROVEN',self.reasons(rows))
 
     def test_debug_and_release_are_both_required(self):
         rows,code=self.derive(debug=[])
@@ -2247,6 +2306,30 @@ class FixtureVerification(unittest.TestCase):
         helper_build.assert_called_once()
         self.assertEqual(set(result),{'candidate','helper'})
         self.assertNotIn('old',json.loads((ev/'m4/builds.json').read_text())['builds'])
+
+class DryRunAdmission(unittest.TestCase):
+    """M4T03F2-L02: synthetic quiet window, real guardian state transitions; not measurement evidence."""
+    def test_guardian_final_verdict_remembers_dry_run_after_phase_end(self):
+        import guardian
+        from unittest.mock import patch
+        d=tmpdir(self);state=d/'state';state.mkdir();g=guardian.Guardian(state,d/'sock')
+        now=time.monotonic()
+        g.hello={'exec_id':'f2pick-l02','declared_cgroups':[],'deadlines':{'work_mono':now+30}}
+        g.manifest=lifecycle.Manifest({});self.addCleanup(g.manifest.close);g.sample_start=now
+        self.assertTrue(g.handle({'op':'phase_start','phase':'measure','limit_seconds':5,
+                                  'started_mono':now,'dry_run':True},[])['ok'])
+        self.assertTrue(g.handle({'op':'phase_end','phase':'measure','status':'PASS','elapsed_s':1},[])['ok'])
+        g.teardown_proof={'ok':True}
+        with patch.object(guardian.admission,'evaluate',return_value={'status':'OK','classes':[]}):
+            reply=g.handle({'op':'verdict','final':True},[])
+        self.assertTrue(reply['ok'])
+        verdict=reply['verdict']
+        self.assertEqual(verdict['status'],'NON_MEASUREMENT')
+        self.assertEqual(verdict['reason'],'DRY_RUN_LIMITS')
+        self.assertEqual(verdict['dry_run_phases'],['measure'])
+        self.assertTrue(json.loads((state/'manifest.json').read_text())['phases']['measure']['dry_run'])
+        self.assertEqual(json.loads((state/'noise-verdict.json').read_text()),verdict)
+        self.assertEqual(g.handle({'op':'verdict','final':True},[])['verdict'],verdict)
 
 class PrepareReap(unittest.TestCase):
     """M4T03F1-003, fault injection (no process, scope or systemd call; `show` and `systemctl` are replaced): the

@@ -190,12 +190,13 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
     if wrapped and (not reference or reference.get('exit') == 1):
         for tid in REQUIRED:
             out.append(row(tid, 'm4_measure::reference', 'FAIL', (reference or {}).get('reason', 'REFERENCE_INCOMPLETE')))
-    skipped = verdict and verdict.get('status') in ('NOISE', 'MISMATCH')
+    verdict = admission.exclude_dry_runs(verdict, phases)
+    skipped = verdict and verdict.get('status') in ('NOISE', 'MISMATCH', 'NON_MEASUREMENT')
     unproven = []
     if wrapped:
         if not teardown or teardown.get('ok') is not True:
             unproven.append('CLEANUP_UNPROVEN')
-        if not admission_record or admission_record.get('ok') is not True or not verdict:
+        if not admission_record or admission_record.get('ok') is not True or not admission_record.get('verdict'):
             unproven.append('ADMISSION_UNPROVEN')
     for tid, req in REQUIRED.items():
         if req['release'] is None:

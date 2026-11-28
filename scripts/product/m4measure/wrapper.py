@@ -137,7 +137,8 @@ def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, 
             + persisted.get('retired_tree_cgroups', []),
             'declared_cgroups': hello.get('declared_cgroups', []), 'guardian_cgroup': guardian_cgroup,
             'runner_cgroup': cgroup_of(os.getpid())}
-    return admission.evaluate(windows, start, end, tree), 'wrapper: noise-samples.jsonl'
+    verdict = admission.evaluate(windows, start, end, tree)
+    return admission.exclude_dry_runs(verdict, persisted.get('phases', {}).values()), 'wrapper: noise-samples.jsonl'
 
 
 def inherited_lock_fds(ls) -> list[dict]:
@@ -466,6 +467,9 @@ class Run:
         if rec['cleanup'].get('timeouts'):
             code = code or 1
         verdict = rec['cleanup'].get('verdict') or {}
+        if code == 0 and verdict.get('status') == 'NON_MEASUREMENT':
+            self.say('DRY_RUN_LIMITS: caller-supplied phase limits produce diagnostic records only')
+            return finish(EXIT_SKIPPED, result='SKIPPED', reason='DRY_RUN_LIMITS', cleanup_reason=reason)
         if code == 0 and verdict.get('status') == 'NOISE':
             self.say(f'MEASUREMENT_NOISE: {verdict.get("classes")}: the measurement is skipped, not passed')
             return finish(EXIT_SKIPPED, result='SKIPPED', reason='MEASUREMENT_NOISE', cleanup_reason=reason)

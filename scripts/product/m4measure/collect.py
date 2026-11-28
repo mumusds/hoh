@@ -250,7 +250,7 @@ def derive_files(evidence: Path, say) -> int:
         if p.get('status') == 'FAIL' and (p['phase'] != 'debug_integration' or p.get('reason')):
             say(f'PHASE_FAILED phase={p["phase"]} reason={p.get("reason")}')
     reasons = {json.loads(r['detail']).get('reason') for r in rows if r.get('detail', '').startswith('{')}
-    for marker in ('MEASUREMENT_NOISE', 'REFERENCE_ENV_MISMATCH'):
+    for marker in ('MEASUREMENT_NOISE', 'REFERENCE_ENV_MISMATCH', 'DRY_RUN_LIMITS'):
         if marker in reasons:
             say(marker)
     # This is the one documented merge of the debug result file, before sealing. Originals remain in the cargo log.
