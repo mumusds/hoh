@@ -115,12 +115,10 @@ fn query_in_tx(
         return Err(QueryError::RunNotFound(run_id.to_owned()));
     }
 
-    let current_max: i64 = stats.query_row(
-        conn,
-        "SELECT coalesce(max(seq), 0) FROM events",
-        [],
-        |r| r.get(0),
-    )?;
+    let current_max: i64 =
+        stats.query_row(conn, "SELECT coalesce(max(seq), 0) FROM events", [], |r| {
+            r.get(0)
+        })?;
     let digest = query_digest(&json!({"limit": limit}));
 
     // Validate cursor binding, watermark upper bound (<= current_max), and position syntax BEFORE
@@ -223,7 +221,10 @@ fn query_in_tx(
     let mut selected: Vec<BirthEntry> = Vec::with_capacity(limit);
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut entries_visited: usize = 0;
-    let mut batch_k: usize = limit.saturating_mul(2).saturating_add(4).min(INPUT_WINDOW_ENTRIES);
+    let mut batch_k: usize = limit
+        .saturating_mul(2)
+        .saturating_add(4)
+        .min(INPUT_WINDOW_ENTRIES);
     let mut cursor_pos: Option<String> = None;
 
     const BIRTH_WINDOW_SQL: &str = "\
