@@ -53,6 +53,12 @@ fn statement(s: &mut Statement<'_>) {
     let _ = s.raw_query();
 }
 
+fn blob(c: &Connection, b: &mut rusqlite::blob::Blob<'_>) {
+    let _ = c.blob_open(rusqlite::MAIN_DB, "events", "payload_json", 1, false);
+    let _ = b.write_at(b"x", 0);
+    let _ = b.write_all_at(b"x", 0);
+}
+
 fn rows(
     a: &mut Rows<'_>,
     b: Rows<'_>,
