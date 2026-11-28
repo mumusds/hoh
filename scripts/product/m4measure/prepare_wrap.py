@@ -27,10 +27,11 @@ function, which takes any argv (the lifecycle tests run a stub through `componen
    at once. After a forward the command has FORWARD_GRACE to end.
 4. **Reaping.** Once the command ended (however: SIGKILL included) or the grace ran out: SIGTERM through each pidfd, then
    after KILL_GRACE `cgroup.kill` on the cgroup whose inode was checked, then a stop of the scope through the real
-   manager. The proof: every registered pidfd reports its end, the cgroup is empty or gone, and the unit is no longer
-   loaded. Only after the proof is the lock descriptor closed and `wrapper.json` rewritten (atomically) with
-   `proof_ok=true` and the release time; without it the lock stays, each failed pass is appended to `<W>/unproven.jsonl`
-   and the reaping is repeated.
+   manager. The proof: every registered pidfd reports its end, the cgroup is empty or gone, and `systemctl --user
+   show` answers that the unit is no longer loaded (or is loaded as another invocation); a failed or timed-out read
+   proves nothing. Only after the proof is the lock descriptor closed and `wrapper.json` rewritten (atomically) with
+   `proof_ok=true` and the release time; without it the lock stays, each failed pass is appended to
+   `<W>/unproven.jsonl` and the reaping is repeated.
 5. **This wrapper SIGKILLed.** The lock goes with its descriptor; the scope and its processes stay. `--reap <W>` reads
    `wrapper.json` and `descendants.jsonl`, stops the scope (inode checked before `cgroup.kill`), checks every recorded
    pid is gone or another process, and writes `<W>/reap.json`. `exclusive` refuses at once (MEASUREMENT_BUSY,
@@ -128,6 +129,20 @@ def not_loaded(state: dict) -> bool:
     return lifecycle.Manifest.not_loaded(state)
 
 
+def readable(state: dict) -> bool:
+    """Whether `systemctl --user show` answered: exit 0 with the unit's LoadState (not a failure or a timeout)."""
+    return state.get('exit') == 0 and bool(state.get('LoadState'))
+
+
+def not_ours(state: dict, invocation: str) -> bool:
+    """What a successful read proves (M4T03F1-003): the unit is not loaded, or is loaded as another invocation of the
+    name, which is not ours to stop. A failed or timed-out read, our invocation, or a loaded unit without one proves
+    neither."""
+    if not readable(state):
+        return False
+    return not_loaded(state) or (bool(state.get('InvocationID')) and state.get('InvocationID') != invocation)
+
+
 def ids(pid: int) -> dict:
     """The observed ppid, pgid and sid of a process (recorded only; None when it is gone)."""
     try:
@@ -211,7 +226,8 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     """One reaping pass of a scope: SIGTERM through every pidfd (and to every process of the checked cgroup), after
     `kill_grace` cgroup.kill, then the scope stopped through the real manager when it is still our invocation; the
     proof says ok only when every pidfd ended, the cgroup is empty or gone, and the unit is not loaded (or is another
-    invocation of that name, which is not ours to stop)."""
+    invocation of that name, which is not ours to stop), each shown by a successful read of the unit (`not_ours`,
+    M4T03F1-003): an unreadable unit leaves the pass unproven."""
     t0 = time.monotonic()
     steps: dict = {'started_mono': t0}
     t.scan()
@@ -233,8 +249,7 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     while True:
         t.update()
         state = show(unit, env)
-        ours = state.get('InvocationID') == invocation
-        settled = t.all_ended() and cgroup_empty() and (not_loaded(state) or not ours)
+        settled = t.all_ended() and cgroup_empty() and not_ours(state, invocation)
         if settled or time.monotonic() >= end:
             break
         time.sleep(0.05)
@@ -244,8 +259,11 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
     cg_state = lifecycle.cgroup_state(t.cgroup, t.ident)
     if cg_state == 'populated':
         problems.append(f'cgroup {t.cgroup} is still populated')
-    if not not_loaded(state) and state.get('InvocationID') == invocation:
-        problems.append(f'{unit} is still loaded: {state}')
+    if not readable(state):
+        problems.append(f'{unit}: its state is unproven, systemctl show did not answer: {state}')
+    elif not not_ours(state, invocation):
+        problems.append(f'{unit} is still loaded: {state}' if state.get('InvocationID') == invocation else
+                        f'{unit} is loaded without an invocation of its own: unproven: {state}')
     steps.update(cgroup=cg_state, unit=state, elapsed_s=round(time.monotonic() - t0, 3))
     return {'ok': not problems, 'problems': problems, 'steps': steps, 'processes': t.describe()}
 

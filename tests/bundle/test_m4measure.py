@@ -1860,4 +1860,56 @@ class FixtureVerification(unittest.TestCase):
         self.assertEqual(set(result),{'candidate','helper'})
         self.assertNotIn('old',json.loads((ev/'m4/builds.json').read_text())['builds'])
 
+class PrepareReap(unittest.TestCase):
+    """M4T03F1-003, fault injection (no process, scope or systemd call; `show` and `systemctl` are replaced): the
+    preparation wrapper's reaping proof takes "not ours to stop" only from a successful read of the unit, not loaded or
+    loaded as another invocation; a failed or timed-out `systemctl --user show` proves nothing, so the pass fails, the
+    lock stays and the wrapper reaps again."""
+    UNIT='hoh-m4-prepare-fxbundle-test.scope'
+    def setUp(self):
+        import prepare_wrap
+        self.pw=prepare_wrap
+    def tracked(self):
+        # A cgroup that does not exist: no process left, the cgroup gone.
+        return self.pw.Tracked('/hoh-m4-prepare-bundle-absent.scope',(1,2),None)
+    def state(self,load,invocation,**kw):
+        return {'exit':0,'Id':self.UNIT,'LoadState':load,'ActiveState':kw.get('active','active'),
+                'ControlGroup':kw.get('cgroup','/app.slice/x' if invocation else ''),'InvocationID':invocation}
+    def reap_pass(self,state):
+        from unittest import mock
+        with mock.patch.object(self.pw,'show',return_value=state),mock.patch.object(self.pw,'SETTLE_S',0.2), \
+                mock.patch.object(self.pw,'systemctl',return_value={'exit':0}) as stop:
+            return self.pw.reap_pass(self.tracked(),self.UNIT,'ours',{},0),stop
+    def test_an_unreadable_unit_is_unproven(self):
+        for state in ({'exit':None,'error':'timeout: systemctl show'},{'exit':1,'error':'Failed to connect to bus'},{'exit':0}):
+            with self.subTest(state=state):
+                proof,stop=self.reap_pass(state)
+                self.assertFalse(proof['ok'],proof);self.assertIn('unproven',' '.join(proof['problems']))
+                stop.assert_not_called()
+    def test_not_loaded_or_another_invocation_is_proven(self):
+        for state in (self.state('not-found','',active='inactive'),self.state('loaded','theirs')):
+            with self.subTest(state=state):
+                proof,stop=self.reap_pass(state)
+                self.assertTrue(proof['ok'],proof);stop.assert_not_called()
+    def test_our_invocation_or_a_loaded_unit_without_one_is_unproven(self):
+        proof,stop=self.reap_pass(self.state('loaded','ours'));self.assertFalse(proof['ok'],proof);stop.assert_called_once()
+        proof,stop=self.reap_pass(self.state('loaded','',active='inactive'))
+        self.assertFalse(proof['ok'],proof);stop.assert_not_called()
+    def test_the_wrapper_keeps_reaping_until_the_unit_reads_back(self):
+        # The first pass cannot read the unit: recorded in unproven.jsonl, the lock kept, a second pass; that one reads
+        # it not loaded and proves.
+        from unittest import mock
+        out=tmpdir(self);w=self.pw.Wrap(out,locks.LockSet.fixture(out/'locks'),['true'],None,lambda text:None)
+        passes=[];real=self.pw.reap_pass
+        def counting(*args,**kw):
+            passes.append(time.monotonic());return real(*args,**kw)
+        def show(unit,env):
+            return {'exit':None,'error':'timeout'} if len(passes)<2 else self.state('not-found','',active='inactive')
+        with mock.patch.object(self.pw,'reap_pass',side_effect=counting),mock.patch.object(self.pw,'show',side_effect=show), \
+                mock.patch.object(self.pw,'SETTLE_S',0.2),mock.patch.object(self.pw,'systemctl',return_value={'exit':0}):
+            proof=w.reap(self.tracked(),'ours')
+        self.assertTrue(proof['ok'],proof);self.assertEqual(proof['passes'],2)
+        rows=[json.loads(l) for l in (out/'unproven.jsonl').read_text().splitlines()]
+        self.assertEqual([(r['step'],r['pass']) for r in rows],[('reap',1)]);self.assertIn('unproven',' '.join(rows[0]['problems']))
+
 if __name__=='__main__':unittest.main()
