@@ -1685,6 +1685,39 @@ class FixtureVerification(unittest.TestCase):
                 self.assertIn('REFERENCE_INCOMPLETE',rec['detail'])
                 self.assertFalse(marker.exists())
 
+    def test_guardian_starts_backfill_and_measure_only_after_fixture_verify_passed(self):
+        # M4T03F2-004: fail closed. Unless fixture_verify ended PASS (it never ran, its runner died before phase_end,
+        # or it failed), the guardian refuses backfill and measure. A dry run (formal=false) carries its own limits.
+        import guardian
+        def make():
+            d=tmpdir(self);(d/'state').mkdir();g=guardian.Guardian(d/'state',d/'sock')
+            now=time.monotonic()
+            g.hello={'exec_id':'f2fix1','declared_cgroups':[],
+                     'deadlines':{'work_mono':now+30,'cleanup_mono':now+60,'segment_deadline_mono':now+50}}
+            g.manifest=lifecycle.Manifest({});g.sample_start=now;self.addCleanup(g.manifest.close)
+            return g
+        def start(g,phase,**extra):
+            return g.handle({'op':'phase_start','phase':phase,'limit_seconds':5,'started_mono':time.monotonic(),**extra},[])
+        def end(g,phase,status):
+            self.assertTrue(g.handle({'op':'phase_end','phase':phase,'status':status,'elapsed_s':1},[])['ok'])
+        for verified in (None,'runner died before phase_end','FAIL'):
+            for phase in ('backfill','measure'):
+                with self.subTest(fixture_verify=verified,phase=phase):
+                    g=make()
+                    if verified:
+                        self.assertTrue(start(g,'fixture_verify')['ok'])
+                        if verified=='FAIL':
+                            end(g,'fixture_verify','FAIL')
+                    reply=start(g,phase)
+                    self.assertFalse(reply['ok'],reply)
+                    self.assertIn('fixture_verify',reply['error'])
+                    self.assertNotIn(phase,g.phases)
+        g=make();self.assertTrue(start(g,'fixture_verify')['ok']);end(g,'fixture_verify','PASS')
+        self.assertTrue(start(g,'backfill')['ok'])
+        end(g,'backfill','FAIL')  # a non-timeout backfill failure does not suppress measure
+        self.assertTrue(start(g,'measure')['ok'])
+        self.assertTrue(start(make(),'measure',dry_run=True)['ok'])
+
     def test_scripts_pass_only_known_phase_keys(self):
         # M4T03F2-104: after a phase rename no script may still pass the old key (phases.validate refuses it at run
         # time). Python literals naming at least two phases, and shell `phase <name> --` / `for phase in` lists.
