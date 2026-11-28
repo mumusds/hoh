@@ -18,9 +18,9 @@ pub(super) struct QueryStats {
 impl QueryStats {
     #[inline]
     pub(super) fn record_stmt(&mut self, stmt: &Statement<'_>) {
-        self.vm_steps = self.vm_steps.saturating_add(
-            u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0),
-        );
+        self.vm_steps = self
+            .vm_steps
+            .saturating_add(u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0));
         self.fullscan_steps = self.fullscan_steps.saturating_add(
             u64::try_from(stmt.get_status(StatementStatus::FullscanStep)).unwrap_or(0),
         );
