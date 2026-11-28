@@ -198,6 +198,7 @@ pub struct Ui {
     pub statusline: String,
     pub mouse: bool,
     pub mode_cycle: Vec<String>,
+    pub clipboard: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -302,6 +303,7 @@ impl Default for Config {
                 statusline: "standard".to_owned(),
                 mouse: true,
                 mode_cycle: ["PLAN", "BUILD", "AUTO"].map(str::to_owned).to_vec(),
+                clipboard: "file".to_owned(),
             },
             web: Web {
                 host: "127.0.0.1".to_owned(),
@@ -990,6 +992,28 @@ impl Reader<'_> {
                         cycle.push(mode);
                     }
                     ui.mode_cycle = cycle;
+                }
+                // CR-028 §4: explicit plain-text export to file only; osc52 is deferred and refused as an invalid value.
+                "clipboard" => {
+                    let text = match &value.item {
+                        Item::Str(s) => s.as_str(),
+                        _ => {
+                            return Err(self.error(
+                                &path,
+                                value.at,
+                                "expected a string (allowed: file)",
+                            ));
+                        }
+                    };
+                    if text == "file" {
+                        ui.clipboard = text.to_owned();
+                    } else {
+                        return Err(self.error(
+                            &path,
+                            value.at,
+                            format!("\"{text}\" is not one of file"),
+                        ));
+                    }
                 }
                 _ => return Err(self.unknown(&path, *at)),
             }
