@@ -2356,6 +2356,69 @@ mod tests {
     }
 
     #[test]
+    fn preserves_file_mode_even_under_restrictive_umask() -> R {
+        const CHILD_ENV: &str = "HOH_TEST_UMASK_077_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe()?;
+            let output = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "umask 077 && exec \"$@\"",
+                    "--",
+                ])
+                .arg(&exe)
+                .args([
+                    "--exact",
+                    "config::ui_save::tests::preserves_file_mode_even_under_restrictive_umask",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "umask-077 child test failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        // Verify umask 077 actually strips group/other bits on freshly created files.
+        let probe = dir.path().join("umask-probe");
+        let _probe_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o640)
+            .open(&probe)?;
+        assert_eq!(
+            std::fs::metadata(&probe)?.permissions().mode() & 0o7777,
+            0o600,
+            "child process must run under umask 077"
+        );
+
+        let original = "config_version = \"1.0\"\n[ui]\nmouse = true\n";
+        let path = write_config(dir.path(), original)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))?;
+
+        update_keybindings(dir.path(), &[kb("list.copy", "list", "c")], accept_all)?;
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o7777,
+            0o640,
+            "save must preserve 0o640 even under umask 077"
+        );
+
+        restore_default_keybindings(dir.path(), accept_all)?;
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o7777,
+            0o640,
+            "restore must preserve 0o640 even under umask 077"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn inline_ui_table_supports_save_and_restore_preserving_comments() -> R {
         let dir = tempfile::tempdir()?;
         let original = concat!(
