@@ -637,6 +637,39 @@ fn build_keybindings_array(bindings: &[Keybinding], multiline: bool) -> toml_edi
     arr
 }
 
+fn detect_newline(raw_text: Option<&str>) -> &'static str {
+    let Some(text) = raw_text else {
+        return "\n";
+    };
+    let crlf = text.matches("\r\n").count();
+    let total_lf = text.bytes().filter(|&b| b == b'\n').count();
+    let bare_lf = total_lf.saturating_sub(crlf);
+    if crlf > 0 && crlf >= bare_lf {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn apply_newline_and_eof_style(rendered: String, raw_text: Option<&str>) -> String {
+    let newline = detect_newline(raw_text);
+    let mut out = if newline == "\r\n" {
+        rendered.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        rendered
+    };
+    if let Some(orig) = raw_text
+        && !orig.ends_with('\n')
+    {
+        if out.ends_with("\r\n") {
+            out.truncate(out.len() - 2);
+        } else if out.ends_with('\n') {
+            out.pop();
+        }
+    }
+    out
+}
+
 fn copy_decor(from: &toml_edit::Decor, to: &mut toml_edit::Decor) {
     if let Some(prefix) = from.prefix().and_then(|s| s.as_str()) {
         to.set_prefix(prefix);
@@ -733,7 +766,7 @@ fn edit_set_keybindings(raw_text: Option<&str>, bindings: &[Keybinding]) -> Resu
         Some(_) => return Err("ui entry is not a table".to_owned()),
     }
 
-    Ok(doc.to_string())
+    Ok(apply_newline_and_eof_style(doc.to_string(), raw_text))
 }
 
 fn find_next_table_pos(table: &toml_edit::Table, after_pos: isize, best: &mut Option<isize>) {
@@ -882,7 +915,7 @@ fn edit_remove_keybindings(raw_text: &str) -> Result<String, String> {
             doc.set_trailing(format!("{prefix}{cur}"));
         }
     }
-    Ok(doc.to_string())
+    Ok(apply_newline_and_eof_style(doc.to_string(), Some(raw_text)))
 }
 
 #[cfg(test)]
@@ -1792,6 +1825,107 @@ mod tests {
         let p5 = write_config(dir5.path(), restore_src)?;
         restore_default_keybindings(dir5.path(), accept_all)?;
         assert_eq!(std::fs::read_to_string(&p5)?, expected_restore);
+
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_crlf_newline_style_and_eof_without_trailing_newline() -> R {
+        let bindings = vec![kb("list.copy", "list", "c")];
+
+        // 1. CRLF file keeps \r\n everywhere, including newly inserted keybinding lines.
+        let dir1 = tempfile::tempdir()?;
+        let crlf_src = concat!(
+            "# Header\r\n",
+            "config_version = \"1.0\"\r\n",
+            "\r\n",
+            "[ui]\r\n",
+            "icons = \"ascii\"\r\n",
+            "# bindings comment\r\n",
+            "keybindings = []\r\n",
+            "\r\n",
+            "[web]\r\n",
+            "port = 8787\r\n",
+        );
+        let crlf_expected = concat!(
+            "# Header\r\n",
+            "config_version = \"1.0\"\r\n",
+            "\r\n",
+            "[ui]\r\n",
+            "icons = \"ascii\"\r\n",
+            "# bindings comment\r\n",
+            "keybindings = [\r\n",
+            "    { action = \"list.copy\", scope = \"list\", key = \"c\" },\r\n",
+            "]\r\n",
+            "\r\n",
+            "[web]\r\n",
+            "port = 8787\r\n",
+        );
+        let p1 = write_config(dir1.path(), crlf_src)?;
+        update_keybindings(dir1.path(), &bindings, accept_all)?;
+        assert_eq!(std::fs::read_to_string(&p1)?, crlf_expected);
+
+        // 2. LF file with no trailing newline at EOF (ending at keybindings and ending at [web]).
+        let dir2 = tempfile::tempdir()?;
+        let no_eof_nl_src = concat!(
+            "config_version = \"1.0\"\n",
+            "[ui]\n",
+            "# keep\n",
+            "keybindings = []",
+        );
+        let no_eof_nl_expected = concat!(
+            "config_version = \"1.0\"\n",
+            "[ui]\n",
+            "# keep\n",
+            "keybindings = [\n",
+            "    { action = \"list.copy\", scope = \"list\", key = \"c\" },\n",
+            "]",
+        );
+        let p2 = write_config(dir2.path(), no_eof_nl_src)?;
+        update_keybindings(dir2.path(), &bindings, accept_all)?;
+        assert_eq!(std::fs::read_to_string(&p2)?, no_eof_nl_expected);
+
+        // 3. CRLF file with no trailing newline at EOF (trailing [web] table) + restore defaults.
+        let dir3 = tempfile::tempdir()?;
+        let crlf_no_eof = concat!(
+            "config_version = \"1.0\"\r\n",
+            "[ui]\r\n",
+            "icons = \"ascii\"\r\n",
+            "# note\r\n",
+            "keybindings = [\r\n",
+            "    { action = \"list.copy\", scope = \"list\", key = \"c\" },\r\n",
+            "]\r\n",
+            "\r\n",
+            "[web]\r\n",
+            "port = 8787",
+        );
+        let crlf_no_eof_restored = concat!(
+            "config_version = \"1.0\"\r\n",
+            "[ui]\r\n",
+            "icons = \"ascii\"\r\n",
+            "# note\r\n",
+            "\r\n",
+            "[web]\r\n",
+            "port = 8787",
+        );
+        let p3 = write_config(dir3.path(), crlf_no_eof)?;
+        restore_default_keybindings(dir3.path(), accept_all)?;
+        assert_eq!(std::fs::read_to_string(&p3)?, crlf_no_eof_restored);
+
+        // 4. Adding keybindings to a [ui] table with no trailing newline keeps EOF without newline.
+        let dir4 = tempfile::tempdir()?;
+        let no_kb_no_eof = "config_version = \"1.0\"\n[ui]\nicons = \"ascii\"";
+        let expected_no_kb_no_eof = concat!(
+            "config_version = \"1.0\"\n",
+            "[ui]\n",
+            "icons = \"ascii\"\n",
+            "keybindings = [\n",
+            "    { action = \"list.copy\", scope = \"list\", key = \"c\" },\n",
+            "]",
+        );
+        let p4 = write_config(dir4.path(), no_kb_no_eof)?;
+        update_keybindings(dir4.path(), &bindings, accept_all)?;
+        assert_eq!(std::fs::read_to_string(&p4)?, expected_no_kb_no_eof);
 
         Ok(())
     }
