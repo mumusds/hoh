@@ -899,6 +899,56 @@ class PersistenceScan(unittest.TestCase):
             r=subprocess.run(argv,capture_output=True,text=True)
             return r.returncode,json.loads(r.stdout)
     def kinds(self,res):return sorted((h['path'],h['kind']) for h in res['hits'])
+    def test_cr044_blob_open_is_confined_to_the_read_only_helper(self):
+        helper='crates/hoh-core/src/persistence/ui_payload.rs'
+        safe='''use super::{PersistError, sqlite_error};
+use rusqlite::{Connection, MAIN_DB};
+use std::io::{self, Read, Seek, SeekFrom};
+pub(super) struct ReadEventPayload<'a> { blob: rusqlite::blob::Blob<'a> }
+pub(super) fn event_payload(conn: &Connection, seq: i64) -> Result<ReadEventPayload<'_>, PersistError> {
+    let blob = conn.blob_open(MAIN_DB, "events", "payload_json", seq, true).map_err(sqlite_error)?;
+    Ok(ReadEventPayload { blob })
+}
+impl Read for ReadEventPayload<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.blob.read(buf) }
+}
+impl Seek for ReadEventPayload<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> { self.blob.seek(pos) }
+}
+'''
+        # Test the new API rule independently from the existing feature allowlist.
+        rc,res=self.run_scan({helper:safe})
+        self.assertEqual((rc,res['hits']),(0,[]))
+        for label,text in {
+            'writable-open':safe.replace('seq, true','seq, false'),
+            'computed-readonly':safe.replace('seq, true','seq, 1 == 1'),
+            'write-call':safe.replace('self.blob.read(buf)','{ self.blob.write_at(b"x",0); self.blob.read(buf) }'),
+            'trait-write-call':safe.replace('self.blob.read(buf)','{ std::io::Write::write_all(&mut self.blob,b"x"); self.blob.read(buf) }'),
+            'raw-escape':safe.replace('struct ReadEventPayload','struct ReadEventPayload').replace('blob: rusqlite','pub(super) blob: rusqlite'),
+            'write-impl':safe+'impl std::io::Write for ReadEventPayload<\'_> {}',
+            'second-open':safe+"fn another(c:&Connection){let _=c.blob_open(MAIN_DB,\"events\",\"payload_json\",1,true);}",
+            'wrong-column':safe.replace('"payload_json"','"other"'),
+        }.items():
+            with self.subTest(label=label):
+                rc,res=self.run_scan({helper:text})
+                self.assertEqual(rc,1)
+                self.assertIn((helper,'blob-boundary'),self.kinds(res))
+        outside='crates/hoh-core/src/persistence/other.rs'
+        for text in ['fn f(c:&rusqlite::Connection){c.blob_open("main","events","payload_json",1,true);}',
+                     'fn f(b:&mut rusqlite::blob::Blob){b.write_all_at(b"x",0);}',
+                     'use rusqlite::blob::Blob as Writable;']:
+            with self.subTest(outside=text):
+                rc,res=self.run_scan({helper:safe,outside:text})
+                self.assertEqual(rc,1)
+                self.assertIn((outside,'blob-boundary'),self.kinds(res))
+        rc,res=self.run_scan({helper:safe,outside:'fn f(v:ValueRef){match v {ValueRef::Blob(blob) => consume(blob),_=>{}}}'})
+        self.assertEqual((rc,res['hits']),(0,[]))
+        # Enabling the feature requires exactly one complete read-only helper.
+        rc,res=self.run_scan({helper:safe},features=['bundled','default','blob'])
+        self.assertEqual((rc,res['hits']),(0,[]))
+        rc,res=self.run_scan({},features=['bundled','default','blob'])
+        self.assertEqual(rc,1)
+        self.assertIn((helper,'blob-boundary'),self.kinds(res))
     def test_the_persistence_module_may_use_sqlite_and_others_may_name_things_freely(self):
         rc,res=self.run_scan({'crates/hoh-core/src/persistence/mod.rs':'#![allow(clippy::disallowed_methods)]\nfn f(c:&rusqlite::Connection){c.execute("INSERT INTO t VALUES (1)",[]);}',
                               'crates/hoh-app/src/main.rs':'// INSERT INTO t is only a comment\n/* DELETE FROM t */ fn main(){let s="update the docs"; Command.execute(); tx.transaction();}\n#[allow(dead_code)] fn x(){}',
