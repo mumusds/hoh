@@ -846,6 +846,8 @@ struct Attached {
     events: u64,
     last: i64,
     degraded: std::collections::BTreeSet<String>,
+    /// `project_id` from an SSE event. The anchor uses this, not the directory name.
+    project_id: Option<String>,
     /// Committed events folded so far (AC-010-04). A projection refresh does not clear it.
     folded: super::fold::Projection,
 }
@@ -915,7 +917,7 @@ pub struct App {
     /// The status page (AC-011-04). Scroll is the first visible fact.
     status_page: bool,
     status_scroll: usize,
-    /// `event:<project>:<seq>:0` pinned on the first Ctrl+N, plus the grapheme offset.
+    /// Seq pinned on the first Ctrl+N. Its identity is the folded block id.
     anchor_seq: Option<i64>,
     anchor_offset: usize,
     /// The last frame's size. `(0, 0)` means nothing has been drawn yet, which is not a tiny frame.
@@ -1128,6 +1130,7 @@ impl App {
             events: 0,
             last: 0,
             degraded: std::collections::BTreeSet::new(),
+            project_id: None,
             folded: super::fold::Projection::default(),
         });
         self.messages.clear();
@@ -1377,6 +1380,9 @@ impl App {
                 return false;
             };
             // One event through the pure fold, then merged. A repeated seq keeps the first write.
+            if let Some(project_id) = event["project_id"].as_str().filter(|id| !id.is_empty()) {
+                run.project_id = Some(project_id.to_owned());
+            }
             run.folded
                 .merge(&super::fold::fold_events(std::slice::from_ref(event)));
             let Some(seq) = event["seq"].as_i64().filter(|seq| *seq > run.last) else {
@@ -2576,14 +2582,20 @@ impl App {
     }
 
     fn anchor_line(&self) -> Option<String> {
-        if self.anchor_offset == 0 || self.run.is_none() {
+        let run = self.run.as_ref()?;
+        if self.anchor_offset == 0 {
             return None;
         }
         let seq = self.anchor_seq.unwrap_or(0);
-        Some(format!(
-            "锚 event:{}:{seq}:0/{}",
-            self.project, self.anchor_offset
-        ))
+        let identity = run
+            .folded
+            .seqs
+            .get(&seq)
+            .map(|view| view.block_id.clone())
+            .unwrap_or_else(|| {
+                format!("event:{}:{seq}:0", run.project_id.as_deref().unwrap_or(""))
+            });
+        Some(format!("锚 {identity}/{}", self.anchor_offset))
     }
 
     fn bump_anchor(&mut self) {

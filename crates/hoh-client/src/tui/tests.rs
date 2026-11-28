@@ -1391,6 +1391,80 @@ fn the_status_bar_counts_each_event_of_the_attached_run_once_and_shows_the_lates
     );
 }
 
+/// AC-011-01. The anchor is `event:<project_id>:<seq>:0` from the SSE event, not the directory
+/// name. A public block uses `payload.block_id` (`<input_id>/public`, `<attempt_id>/public/...`).
+#[test]
+fn anchor_uses_the_event_project_id_and_a_public_block_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    app.projection(&serde_json::json!({
+        "state": "RUNNING",
+        "watermark": 3,
+        "projection": {"mode": "BUILD"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 3,
+        "project_id": "proj-9",
+        "kind": "run.paused",
+        "payload": {}
+    }));
+    app.key(ctrl('n'));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("锚 event:proj-9:3:0/1"),
+        "engineering anchor:\n{shown}"
+    );
+    assert!(
+        !shown.contains("event:demo:"),
+        "the directory name is not the anchor project:\n{shown}"
+    );
+
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    app.projection(&serde_json::json!({
+        "state": "RUNNING",
+        "watermark": 8,
+        "projection": {"mode": "BUILD"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 8,
+        "project_id": "proj-9",
+        "kind": "public.message",
+        "payload": {"text": "你好", "block_id": "input-9/public"}
+    }));
+    app.key(ctrl('n'));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("锚 input-9/public/1"),
+        "public block anchor:\n{shown}"
+    );
+    assert!(
+        !shown.contains("event:proj-9:8") && !shown.contains("event:demo:"),
+        "a public block does not use the event id:\n{shown}"
+    );
+
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    app.projection(&serde_json::json!({
+        "state": "RUNNING",
+        "watermark": 9,
+        "projection": {"mode": "BUILD"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 9,
+        "project_id": "proj-9",
+        "kind": "public.activity",
+        "payload": {"block_id": "attempt-1/public/activity/turn"}
+    }));
+    app.key(ctrl('n'));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("锚 attempt-1/public/activity/turn/1"),
+        "attempt public block:\n{shown}"
+    );
+}
+
 /// AC-010-04. An unknown kind's Workspace line shows `UI_UNKNOWN_EVENT`, the seq, the kind and the
 /// public summary. Inline `public.message` text is on that line; a message with no `text` is a
 /// block reference. A registered kind is not labelled unknown.
