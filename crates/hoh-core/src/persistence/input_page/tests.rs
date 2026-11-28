@@ -143,3 +143,232 @@ fn inputs_page_bounds_rows_and_deserializations_to_limit() -> R {
     );
     Ok(())
 }
+
+fn assert_bounded_16n(label: &str, small: QueryStats, big: QueryStats) {
+    assert!(
+        small.vm_steps > 0 && big.vm_steps > 0,
+        "{label}: expected non-zero VM steps (small={small:?}, big={big:?})"
+    );
+    let vm_limit = (small.vm_steps * 3) / 2 + 200;
+    assert!(
+        big.vm_steps <= vm_limit,
+        "{label}: 16N vm_steps={} exceeded 1.5x N vm_steps={} (limit={vm_limit}; small={small:?}, big={big:?})",
+        big.vm_steps,
+        small.vm_steps
+    );
+    let decode_limit = (small.payloads_decoded * 3) / 2 + 4;
+    assert!(
+        big.payloads_decoded <= decode_limit,
+        "{label}: 16N payloads_decoded={} exceeded 1.5x N payloads_decoded={} (limit={decode_limit})",
+        big.payloads_decoded,
+        small.payloads_decoded
+    );
+    assert_eq!(
+        big.fullscan_steps, 0,
+        "{label}: fullscan_steps must be 0 at 16N, got {}",
+        big.fullscan_steps
+    );
+}
+
+fn seed_inputs_scale(n_events: usize, scenario: &str) -> R<(Connection, i64)> {
+    let conn = seeded_db()?;
+    conn.execute_batch("BEGIN")?;
+    conn.execute(
+        "INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r2','p',NULL,'RUNNING','BUILD','2026-11-26T00:00:00Z')",
+        [],
+    )?;
+    let mut seq = 0i64;
+    let mut push = |event_id: &str, run_id: Option<&str>, kind: &str, payload: &str| -> R<i64> {
+        seq += 1;
+        conn.execute(
+            "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+             VALUES('p',?1,?2,?3,?4,'2026-11-26T00:00:00Z')",
+            params![event_id, run_id, kind, payload],
+        )?;
+        Ok(seq)
+    };
+    match scenario {
+        "dense_many_inputs" => {
+            for i in 0..n_events {
+                let id = format!("inp-{i:06}");
+                let eid = crate::ids::child_id(&id, "QUEUED");
+                let payload = format!(
+                    r#"{{"input_id":"{id}","kind":"STEER","target_role":"developer","role_epoch":1,"to":"QUEUED"}}"#
+                );
+                push(&eid, Some("r1"), "input.queued", &payload)?;
+            }
+        }
+        "repeated_transitions" => {
+            let eid = crate::ids::child_id("inp-loop", "QUEUED");
+            push(
+                &eid,
+                Some("r1"),
+                "input.queued",
+                r#"{"input_id":"inp-loop","kind":"STEER","target_role":"developer","role_epoch":2,"to":"QUEUED"}"#,
+            )?;
+            let pairs = n_events / 2;
+            for i in 0..pairs {
+                let att = format!("att-{i:06}");
+                let res_id = crate::ids::child_id("inp-loop", &format!("reserved/{att}"));
+                let rel_id = crate::ids::child_id("inp-loop", &format!("released/{att}"));
+                let res_p = format!(
+                    r#"{{"input_id":"inp-loop","attempt_id":"{att}","boundary":"next_attempt"}}"#
+                );
+                let rel_p = format!(
+                    r#"{{"input_id":"inp-loop","attempt_id":"{att}","reason":"attempt_not_started"}}"#
+                );
+                push(&res_id, Some("r1"), "input.reserved", &res_p)?;
+                push(&rel_id, Some("r1"), "input.released", &rel_p)?;
+            }
+        }
+        "no_match_other_run_records" => {
+            for i in 0..n_events {
+                let id = format!("other-{i:06}");
+                let eid = crate::ids::child_id(&id, "rejected");
+                let payload = format!(
+                    r#"{{"run_id":"r2","input_id":"{id}","from":"QUEUED","to":"REJECTED","reason":"STALE_ROLE_EPOCH"}}"#
+                );
+                push(&eid, None, "input.rejected", &payload)?;
+            }
+        }
+        "sparse_match_after_filler" => {
+            for i in 0..n_events {
+                let id = format!("other-{i:06}");
+                let eid = crate::ids::child_id(&id, "rejected");
+                let payload = format!(
+                    r#"{{"run_id":"r2","input_id":"{id}","from":"QUEUED","to":"REJECTED","reason":"STALE_ROLE_EPOCH"}}"#
+                );
+                push(&eid, None, "input.rejected", &payload)?;
+            }
+            let eid = crate::ids::child_id("inp-tail", "QUEUED");
+            push(
+                &eid,
+                Some("r1"),
+                "input.queued",
+                r#"{"input_id":"inp-tail","kind":"STEER","target_role":"qa","role_epoch":3,"to":"QUEUED"}"#,
+            )?;
+        }
+        _ => unreachable!(),
+    }
+    conn.execute(
+        "INSERT INTO ui_index_generations(generation,indexed_through,target_watermark,index_ready,active) \
+         VALUES(1,?1,?1,1,1)",
+        params![seq],
+    )?;
+    conn.execute_batch("COMMIT")?;
+    Ok((conn, seq))
+}
+
+#[test]
+fn inputs_page_measured_vm_step_budget_bounded_at_16n() -> R {
+    const N: usize = 1_000;
+    const N16: usize = 16 * N;
+    for scenario in [
+        "dense_many_inputs",
+        "repeated_transitions",
+        "no_match_other_run_records",
+        "sparse_match_after_filler",
+    ] {
+        let (conn_n, h_n) = seed_inputs_scale(N, scenario)?;
+        let (conn_16n, h_16n) = seed_inputs_scale(N16, scenario)?;
+        let (_page_n, stats_n) = query_with_stats(&conn_n, "r1", Some(h_n), 1, None).expect("N");
+        let (_page_16n, stats_16n) =
+            query_with_stats(&conn_16n, "r1", Some(h_16n), 1, None).expect("16N");
+        assert_bounded_16n(&format!("inputs/{scenario}"), stats_n, stats_16n);
+    }
+    Ok(())
+}
+
+#[test]
+fn inputs_page_window_continuation_across_boundaries_has_no_skips_or_repeats() -> R {
+    let conn = seeded_db()?;
+    conn.execute_batch("BEGIN")?;
+    conn.execute(
+        "INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r2','p',NULL,'RUNNING','BUILD','2026-11-26T00:00:00Z')",
+        [],
+    )?;
+    // Interleave r1 inputs after an >INPUT_WINDOW_ENTRIES (768) filler prefix and around exact
+    // 768-entry window boundaries amidst 1,800 r2 NULL-run filler rows, guaranteeing both an empty
+    // page with non-null next_cursor and non-empty window-end continuation cursors.
+    let target_indices: std::collections::BTreeSet<usize> = [
+        INPUT_WINDOW_ENTRIES + 32,
+        INPUT_WINDOW_ENTRIES + 33,
+        2 * INPUT_WINDOW_ENTRIES - 1,
+        2 * INPUT_WINDOW_ENTRIES,
+        2 * INPUT_WINDOW_ENTRIES + 1,
+        1799,
+    ]
+    .into_iter()
+    .collect();
+    let mut expected_ids = Vec::new();
+    let mut seq = 0i64;
+    for i in 0..1800usize {
+        seq += 1;
+        if target_indices.contains(&i) {
+            let id = format!("r1-inp-{i:04}");
+            let eid = crate::ids::child_id(&id, "QUEUED");
+            conn.execute(
+                "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                 VALUES('p',?1,'r1','input.queued',?2,'2026-11-26T00:00:00Z')",
+                params![
+                    eid,
+                    format!(r#"{{"input_id":"{id}","kind":"STEER","target_role":"developer","role_epoch":1,"to":"QUEUED"}}"#)
+                ],
+            )?;
+            expected_ids.push(id);
+        } else {
+            let id = format!("r2-fill-{i:04}");
+            let eid = crate::ids::child_id(&id, "rejected");
+            conn.execute(
+                "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                 VALUES('p',?1,NULL,'input.rejected',?2,'2026-11-26T00:00:00Z')",
+                params![
+                    eid,
+                    format!(r#"{{"run_id":"r2","input_id":"{id}","from":"QUEUED","to":"REJECTED","reason":"STALE_ROLE_EPOCH"}}"#)
+                ],
+            )?;
+        }
+    }
+    conn.execute(
+        "INSERT INTO ui_index_generations(generation,indexed_through,target_watermark,index_ready,active) \
+         VALUES(1,?1,?1,1,1)",
+        params![seq],
+    )?;
+    conn.execute_batch("COMMIT")?;
+
+    for limit in [1usize, 2, 5, 20] {
+        let mut collected = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut saw_empty_continuation = false;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            assert!(pages <= 30, "limit={limit}: cursor loop did not terminate");
+            let (page, stats) =
+                query_with_stats(&conn, "r1", Some(seq), limit, cursor.as_deref()).expect("page");
+            assert_eq!(stats.fullscan_steps, 0);
+            assert!(page.items.len() <= limit);
+            if page.items.is_empty() && page.next_cursor.is_some() {
+                saw_empty_continuation = true;
+            }
+            for item in page.items {
+                collected.push(item.input_id);
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            collected, expected_ids,
+            "limit={limit}: window-end continuation must neither skip nor repeat items"
+        );
+        if limit == 1 {
+            assert!(
+                saw_empty_continuation,
+                "expected at least one empty page with non-null next_cursor across 768-entry filler gap"
+            );
+        }
+    }
+    Ok(())
+}
