@@ -1,9 +1,76 @@
 //! Bound pagination cursors, shared query errors and `InputStatePageRef` (CR-028 §2, C3, Q12).
 
-use super::PersistError;
+use super::{PersistError, sqlite_error};
+use rusqlite::{Connection, OptionalExtension, Params, Row, Statement, StatementStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+/// Measured SQLite execution work and payload decode count for a single query page (DC-M4T03S5a).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct QueryStats {
+    pub(super) rows_read: usize,
+    pub(super) payloads_decoded: usize,
+    pub(super) vm_steps: u64,
+    pub(super) fullscan_steps: u64,
+}
+
+impl QueryStats {
+    #[inline]
+    pub(super) fn record_stmt(&mut self, stmt: &Statement<'_>) {
+        self.vm_steps = self.vm_steps.saturating_add(
+            u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0),
+        );
+        self.fullscan_steps = self.fullscan_steps.saturating_add(
+            u64::try_from(stmt.get_status(StatementStatus::FullscanStep)).unwrap_or(0),
+        );
+        stmt.reset_status(StatementStatus::VmStep);
+        stmt.reset_status(StatementStatus::FullscanStep);
+    }
+
+    pub(super) fn query_row<T, P, F>(
+        &mut self,
+        conn: &Connection,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<T, PersistError>
+    where
+        P: Params,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    {
+        let mut stmt = conn.prepare(sql).map_err(sqlite_error)?;
+        let res = stmt.query_row(params, f);
+        self.record_stmt(&stmt);
+        res.map_err(sqlite_error)
+    }
+
+    pub(super) fn query_row_optional<T, P, F>(
+        &mut self,
+        conn: &Connection,
+        sql: &str,
+        params: P,
+        f: F,
+    ) -> Result<Option<T>, PersistError>
+    where
+        P: Params,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    {
+        let mut stmt = conn.prepare(sql).map_err(sqlite_error)?;
+        let res = stmt.query_row(params, f).optional();
+        self.record_stmt(&stmt);
+        res.map_err(sqlite_error)
+    }
+}
+
+/// Optional measurement hook: zero `sqlite3_stmt_status` overhead when `None` (production),
+/// exact per-statement VM-step and fullscan-step accounting when `Some` (budget tests).
+#[inline]
+pub(super) fn record_stmt_opt(stats: Option<&mut QueryStats>, stmt: &Statement<'_>) {
+    if let Some(s) = stats {
+        s.record_stmt(stmt);
+    }
+}
 
 /// Opaque cursor bound to route, run, canonical query digest (including limit), watermark H,
 /// index generation, and route-specific seek position, protected by an unkeyed SHA-256 checksum (Q12).

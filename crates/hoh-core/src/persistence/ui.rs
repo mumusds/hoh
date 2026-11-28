@@ -146,6 +146,34 @@ pub struct UiIndexStatus {
 pub(super) fn status(conn: &Connection) -> Result<UiIndexStatus, PersistError> {
     conn.query_row("SELECT generation,indexed_through,target_watermark,index_ready FROM ui_index_generations ORDER BY generation DESC LIMIT 1",[],|r|Ok(UiIndexStatus{generation:r.get(0)?,indexed_through:r.get(1)?,target_watermark:r.get(2)?,index_ready:r.get(3)?})).optional().map_err(sqlite_error).map(|s|s.unwrap_or(UiIndexStatus{generation:0,indexed_through:0,target_watermark:0,index_ready:false}))
 }
+
+pub(super) fn status_counted(
+    conn: &Connection,
+    stats: &mut super::pages::QueryStats,
+) -> Result<UiIndexStatus, PersistError> {
+    stats
+        .query_row_optional(
+            conn,
+            "SELECT generation,indexed_through,target_watermark,index_ready FROM ui_index_generations ORDER BY generation DESC LIMIT 1",
+            [],
+            |r| {
+                Ok(UiIndexStatus {
+                    generation: r.get(0)?,
+                    indexed_through: r.get(1)?,
+                    target_watermark: r.get(2)?,
+                    index_ready: r.get(3)?,
+                })
+            },
+        )
+        .map(|s| {
+            s.unwrap_or(UiIndexStatus {
+                generation: 0,
+                indexed_through: 0,
+                target_watermark: 0,
+                index_ready: false,
+            })
+        })
+}
 pub(super) fn backfill(
     conn: &mut Connection,
     ctx: &super::writer::Ctx<'_>,
@@ -422,6 +450,15 @@ fn try_index(
     }
 }
 pub(super) fn tail_hidden(conn: &Connection, run: &str, h: i64) -> Result<bool, PersistError> {
+    tail_hidden_counted(conn, run, h, None)
+}
+
+pub(super) fn tail_hidden_counted(
+    conn: &Connection,
+    run: &str,
+    h: i64,
+    mut stats: Option<&mut super::pages::QueryStats>,
+) -> Result<bool, PersistError> {
     let mut hidden = false;
     let mut terminal = false;
     let mut resume = None;
@@ -430,6 +467,10 @@ pub(super) fn tail_hidden(conn: &Connection, run: &str, h: i64) -> Result<bool, 
     while let Some(row) = rows.next().map_err(sqlite_error)? {
         let kind: String = row.get(0).map_err(sqlite_error)?;
         let raw: String = row.get(1).map_err(sqlite_error)?;
+        if let Some(s) = stats.as_deref_mut() {
+            s.rows_read += 1;
+            s.payloads_decoded += 1;
+        }
         let p: Value = serde_json::from_str(&raw)
             .map_err(|_| PersistError::Busy("index_rebuilding: invalid lifecycle".into()))?;
         validate(&kind, &p)
@@ -470,5 +511,7 @@ pub(super) fn tail_hidden(conn: &Connection, run: &str, h: i64) -> Result<bool, 
             _ => {}
         }
     }
+    drop(rows);
+    super::pages::record_stmt_opt(stats, &stmt);
     Ok(hidden)
 }
