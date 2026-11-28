@@ -595,6 +595,9 @@ fn test_011_05_public_gap_events_have_one_builder() -> R {
     Ok(())
 }
 
+// Uses the debug-only object fixtures (artifact registration without roots, the reference index), like slice 4's
+// TEST-064-03 component tests; the release profile compiles without them.
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn test_064_03_public_bodies_from_the_public_path_are_object_roots() -> R {
     // M4-T03 slice 4 x M4-T09: bodies above the inline bound go through public::body (objects, artifacts,
