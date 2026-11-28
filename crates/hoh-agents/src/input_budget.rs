@@ -7,10 +7,15 @@
 //! backslashes (two bytes each) fits inline at 256 KiB. There is no rule on single characters: one control character
 //! costs its six bytes and nothing more.
 //!
-//! The frames are the adapters' own: codex's `turn/start` and `turn/steer` requests (the builders the App Server
-//! driver sends), pi's `prompt` command (the builder its driver sends), and for claude, whose prompt goes to stdin as
-//! plain text, the `user` frame its stream-json output carries for a user message (the shape of the recorded 2.1.318
-//! frames). Ids are taken at their longest, so the count is an upper bound of what is sent.
+//! The frames are the adapters' own, the worst echo included (CR-028 §4: "包装和最坏回显预算"): codex's `turn/start`
+//! and `turn/steer` requests (the builders the App Server driver sends) and the `item/started` and `item/completed`
+//! notifications of the `userMessage` item it echoes them in (the shape of the recorded 0.166.0 frames); pi's `prompt`
+//! command (the builder its driver sends) and the `message_start` and `message_end` of the `user` message it echoes
+//! (the shape of the recorded 1.6.0 frames); and for claude, whose prompt goes to stdin as plain text, the `user`
+//! frame its stream-json output carries for a user message (the shape of the recorded 2.1.318 frames). The readers
+//! skip none of these echoes. Ids and times are taken at their longest, so the count is an upper bound of what is
+//! sent and sent back. pi's `agent_end` carries the text too, with every other message of the run: its size is the
+//! run's, not this text's, and its reader skips it by its prefix when it is over the frame limit (CR-040).
 
 use hoh_core::config::Agent;
 use serde_json::{Value, json};
@@ -61,13 +66,51 @@ fn frames(agent: Agent, text: &str) -> Vec<Value> {
         Agent::Codex => vec![
             requests::turn_start(i64::MAX, Some(UUID), text),
             requests::turn_steer(i64::MAX, Some(UUID), Some(UUID), text),
+            codex_user_message(text, false),
+            codex_user_message(text, true),
         ],
         Agent::Claude => vec![claude_user_frame(text)],
-        Agent::Pi => vec![crate::pi::prompt_command(
-            &format!("hoh-prompt-{}", usize::MAX),
-            text,
-        )],
+        Agent::Pi => vec![
+            crate::pi::prompt_command(&format!("hoh-prompt-{}", usize::MAX), text),
+            pi_user_message("message_start", text),
+            pi_user_message("message_end", text),
+        ],
     }
+}
+
+/// A millisecond time at its longest.
+const MS: i64 = i64::MAX;
+
+/// codex's echo of a user message `text` in the App Server stream: the `userMessage` item's `item/started`, or its
+/// `item/completed` with the end time.
+fn codex_user_message(text: &str, completed: bool) -> Value {
+    let (method, time, end) = if completed {
+        ("item/completed", "completedAtMs", json!(MS))
+    } else {
+        ("item/started", "startedAtMs", Value::Null)
+    };
+    let mut params = json!({
+        "item": {
+            "type": "userMessage",
+            "id": UUID,
+            "clientId": null,
+            "content": [{"type": "text", "text": text, "text_elements": []}],
+            "startedAtMs": MS,
+            "completedAtMs": end,
+        },
+        "threadId": UUID,
+        "turnId": UUID,
+    });
+    params[time] = json!(MS);
+    json!({"method": method, "params": params, "emittedAtMs": MS})
+}
+
+/// pi's echo of a user message `text`: the `message_start` or `message_end` of its `user` message.
+fn pi_user_message(kind: &str, text: &str) -> Value {
+    json!({
+        "type": kind,
+        "message": {"role": "user", "content": [{"type": "text", "text": text}], "timestamp": MS},
+    })
 }
 
 /// The `user` frame of claude's stream-json output for a user message `text`, its ids at their full length.
@@ -207,15 +250,59 @@ mod tests {
     }
 
     #[test]
+    fn a_text_whose_request_fits_but_whose_echo_is_over_768_kib_goes_to_a_file() {
+        use crate::codex::app_server::requests;
+        // The longest request each adapter is sent for a text, and a text (NULs of six bytes, then plain bytes, well
+        // under 256 KiB) that makes it exactly the frame limit: the agent's echo of that text is longer still.
+        let sent: [(Agent, fn(&str) -> Value); 2] = [
+            (Agent::Codex, |t| {
+                requests::turn_steer(i64::MAX, Some(UUID), Some(UUID), t)
+            }),
+            (Agent::Pi, |t| {
+                crate::pi::prompt_command(&format!("hoh-prompt-{}", usize::MAX), t)
+            }),
+        ];
+        for (agent, request) in sent {
+            let empty = encoded_len(&request("")) + 1;
+            let nuls = (INLINE_FRAME_LIMIT - empty) / 6;
+            let text = format!(
+                "{}{}",
+                "\0".repeat(nuls),
+                "a".repeat(INLINE_FRAME_LIMIT - empty - 6 * nuls)
+            );
+            assert!(text.len() <= INLINE_TEXT_LIMIT);
+            assert_eq!(
+                encoded_len(&request(&text)) + 1,
+                INLINE_FRAME_LIMIT,
+                "{agent:?}: the request fits"
+            );
+            assert!(
+                frame_bytes(agent, &text) > INLINE_FRAME_LIMIT,
+                "{agent:?}: its echo does not"
+            );
+            assert_eq!(plan(agent, &text), Plan::File, "{agent:?}");
+        }
+    }
+
+    #[test]
     fn the_frames_are_the_adapters_own_builders_at_their_longest_ids() {
         use crate::codex::app_server::requests;
         let text = "甲\n\"乙\"\\\u{0}";
         let start = requests::turn_start(i64::MAX, Some(UUID), text).to_string();
         let steer = requests::turn_steer(i64::MAX, Some(UUID), Some(UUID), text).to_string();
+        // The requests and the echoes of the text: the largest of them all, newline included.
+        let started = codex_user_message(text, false).to_string();
+        let completed = codex_user_message(text, true).to_string();
         assert_eq!(
             frame_bytes(Agent::Codex, text),
-            start.len().max(steer.len()) + 1
+            [&start, &steer, &started, &completed]
+                .map(|f| f.len())
+                .into_iter()
+                .max()
+                .unwrap()
+                + 1
         );
+        assert!(frame_bytes(Agent::Codex, text) >= start.len().max(steer.len()) + 1);
         assert!(
             start.contains(r#""method":"turn/start""#)
                 && steer.contains(r#""method":"turn/steer""#)
@@ -229,7 +316,18 @@ mod tests {
         );
         let prompt =
             crate::pi::prompt_command(&format!("hoh-prompt-{}", usize::MAX), text).to_string();
-        assert_eq!(frame_bytes(Agent::Pi, text), prompt.len() + 1);
+        let echoes = ["message_start", "message_end"].map(|k| pi_user_message(k, text).to_string());
+        assert_eq!(
+            frame_bytes(Agent::Pi, text),
+            echoes
+                .iter()
+                .map(String::len)
+                .max()
+                .unwrap()
+                .max(prompt.len())
+                + 1
+        );
+        assert!(frame_bytes(Agent::Pi, text) >= prompt.len() + 1);
         assert!(prompt.contains(r#""type":"prompt""#));
         assert_eq!(
             frame_bytes(Agent::Claude, text),
@@ -265,6 +363,99 @@ mod tests {
                 recorded[id].as_str().map(str::len),
                 "{id}"
             );
+        }
+    }
+
+    /// `ours` has the keys of `recorded` at every depth, each value of the same JSON kind.
+    fn assert_shape(ours: &Value, recorded: &Value, at: &str) {
+        match (ours, recorded) {
+            (Value::Object(a), Value::Object(b)) => {
+                let mut have: Vec<&String> = a.keys().collect();
+                let mut want: Vec<&String> = b.keys().collect();
+                have.sort();
+                want.sort();
+                assert_eq!(have, want, "keys of {at}");
+                for (k, v) in a {
+                    assert_shape(v, &b[k], &format!("{at}.{k}"));
+                }
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                assert_eq!(a.len(), b.len(), "length of {at}");
+                for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_shape(x, y, &format!("{at}[{i}]"));
+                }
+            }
+            (Value::String(_), Value::String(_))
+            | (Value::Number(_), Value::Number(_))
+            | (Value::Bool(_), Value::Bool(_))
+            | (Value::Null, Value::Null) => {}
+            _ => panic!("{at}: {ours} is not of the kind of the recorded {recorded}"),
+        }
+    }
+
+    /// The recorded frames of `stdout` that `echo` says are the user text's echoes, as lines and parsed.
+    fn recorded_echoes(stdout: &str, echo: impl Fn(&Value) -> bool) -> Vec<(&str, Value)> {
+        stdout
+            .lines()
+            .map(|l| (l, serde_json::from_str::<Value>(l).unwrap()))
+            .filter(|(_, f)| echo(f))
+            .collect()
+    }
+
+    #[test]
+    fn the_codex_and_pi_echo_frames_have_the_recorded_frames_shape_and_bound_their_length() {
+        let codex = recorded_echoes(
+            include_str!(
+                "../../../tests/fixtures/protocol/codex/0.166.0/app-server-turn/stdout.jsonl"
+            ),
+            |f| f["params"]["item"]["type"] == "userMessage",
+        );
+        let pi = recorded_echoes(
+            include_str!("../../../tests/fixtures/protocol/pi/1.6.0/rpc-prompt/stdout.jsonl"),
+            |f| {
+                f["message"]["role"] == "user"
+                    && (f["type"] == "message_start" || f["type"] == "message_end")
+            },
+        );
+        let methods = |frames: &[(&str, Value)], key: &str| {
+            frames
+                .iter()
+                .map(|(_, f)| f[key].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            methods(&codex, "method"),
+            ["item/started", "item/completed"]
+        );
+        assert_eq!(methods(&pi, "type"), ["message_start", "message_end"]);
+        for (agent, echoes) in [(Agent::Codex, &codex), (Agent::Pi, &pi)] {
+            for (line, recorded) in echoes {
+                // Ours for the recorded text: the recorded shape, and at least the recorded length.
+                let text = match agent {
+                    Agent::Codex => &recorded["params"]["item"]["content"][0]["text"],
+                    _ => &recorded["message"]["content"][0]["text"],
+                }
+                .as_str()
+                .unwrap();
+                let ours = match agent {
+                    Agent::Codex => {
+                        codex_user_message(text, recorded["method"] == "item/completed")
+                    }
+                    _ => pi_user_message(recorded["type"].as_str().unwrap(), text),
+                };
+                assert_shape(&ours, recorded, &format!("{agent:?}"));
+                for key in ["method", "type"] {
+                    assert_eq!(ours.get(key), recorded.get(key), "{agent:?} {key}");
+                }
+                assert!(encoded_len(&ours) >= line.len(), "{agent:?}: {line}");
+                assert!(frames(agent, text).contains(&ours), "{agent:?}: budgeted");
+                assert!(frame_bytes(agent, text) > line.len(), "{agent:?}: {line}");
+            }
+        }
+        assert_eq!(codex[0].1["params"]["item"]["completedAtMs"], Value::Null);
+        assert!(codex[1].1["params"]["item"]["completedAtMs"].is_number());
+        for (_, f) in &pi {
+            assert_eq!(f["message"]["content"][0]["type"], "text");
         }
     }
 
