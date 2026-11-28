@@ -734,6 +734,29 @@ fn assert_invariants(state: &BlockState) {
             assert!(search.matches.is_empty());
         }
     }
+
+    // 5. Action layer stack has unique layers matching the current anchor's active layers.
+    let layers = state.action_layers();
+    for (i, layer) in layers.iter().enumerate() {
+        assert!(
+            !layers[i + 1..].contains(layer),
+            "duplicate action layer {layer:?} in {layers:?}"
+        );
+    }
+    assert_eq!(
+        layers.contains(&ActionLayer::Fullscreen),
+        state.fullscreen_block().is_some()
+    );
+    assert_eq!(
+        layers.contains(&ActionLayer::Search),
+        state.search().is_some()
+    );
+    assert_eq!(
+        layers.contains(&ActionLayer::Expand),
+        state
+            .anchor()
+            .is_some_and(|a| state.is_expanded(&a.block_id))
+    );
 }
 
 #[test]
@@ -1080,4 +1103,133 @@ fn filtered_unrecoverable_block_restores_nearest_same_run_predecessor_as_hidden_
             fallback_block_id: Some("hidden-next".to_owned()),
         }]
     );
+}
+
+#[test]
+fn return_leaves_last_entered_action_layer_for_both_search_and_fullscreen_orders() {
+    // M4T05S0-002: Return/Esc leaves exactly one layer, the last one entered.
+    // Order A: Expand -> Search -> Fullscreen -> Return leaves Fullscreen first, then Search, then Expand.
+    let mut a = BlockState::new();
+    a.apply(BlockAction::UpsertBlock(mk_block(
+        "K",
+        BlockKind::Message,
+        Some("R1"),
+        10,
+        "头部X 中间内容 尾部X",
+    )));
+    a.apply(BlockAction::Select("K".to_owned()));
+    a.apply(BlockAction::SetGraphemeOffset(3));
+    a.apply(BlockAction::Expand);
+    a.apply(BlockAction::Search("X".to_owned()));
+    a.apply(BlockAction::Fullscreen);
+    a.apply(BlockAction::SetGraphemeOffset(0));
+    assert_eq!(
+        a.action_layers(),
+        &[
+            ActionLayer::Expand,
+            ActionLayer::Search,
+            ActionLayer::Fullscreen
+        ]
+    );
+
+    a.apply(BlockAction::Return);
+    assert_eq!(a.fullscreen_block(), None);
+    assert!(a.search().is_some());
+    assert!(a.is_expanded("K"));
+    assert_eq!(
+        a.anchor(),
+        Some(&Anchor {
+            block_id: "K".to_owned(),
+            grapheme_offset: 3,
+        })
+    );
+
+    a.apply(BlockAction::Return);
+    assert!(a.search().is_none());
+    assert!(a.is_expanded("K"));
+
+    a.apply(BlockAction::Return);
+    assert!(!a.is_expanded("K"));
+    assert_eq!(
+        a.anchor(),
+        Some(&Anchor {
+            block_id: "K".to_owned(),
+            grapheme_offset: 3,
+        })
+    );
+    assert!(a.action_layers().is_empty());
+
+    // Order B: Expand -> Fullscreen -> Search -> Return leaves Search first (staying in Fullscreen),
+    // then Fullscreen (restoring parent anchor), then Expand.
+    let mut b = BlockState::new();
+    b.apply(BlockAction::UpsertBlock(mk_block(
+        "K",
+        BlockKind::Message,
+        Some("R1"),
+        10,
+        "头部X 中间内容 尾部X",
+    )));
+    b.apply(BlockAction::Select("K".to_owned()));
+    b.apply(BlockAction::SetGraphemeOffset(3));
+    b.apply(BlockAction::Expand);
+    b.apply(BlockAction::Fullscreen);
+    b.apply(BlockAction::SetGraphemeOffset(0));
+    b.apply(BlockAction::Search("X".to_owned()));
+    assert_eq!(
+        b.action_layers(),
+        &[
+            ActionLayer::Expand,
+            ActionLayer::Fullscreen,
+            ActionLayer::Search
+        ]
+    );
+
+    b.apply(BlockAction::Return);
+    assert_eq!(
+        b.fullscreen_block(),
+        Some("K"),
+        "Return must close the more recently entered Search layer while staying in Fullscreen"
+    );
+    assert!(b.search().is_none());
+    assert!(b.is_expanded("K"));
+    assert_eq!(b.anchor().map(|x| x.grapheme_offset), Some(0));
+
+    b.apply(BlockAction::Return);
+    assert_eq!(b.fullscreen_block(), None);
+    assert!(b.is_expanded("K"));
+    assert_eq!(
+        b.anchor(),
+        Some(&Anchor {
+            block_id: "K".to_owned(),
+            grapheme_offset: 3,
+        })
+    );
+
+    b.apply(BlockAction::Return);
+    assert!(!b.is_expanded("K"));
+    assert!(b.action_layers().is_empty());
+
+    // Re-opening Search inside Fullscreen raises Search above Fullscreen so Return closes Search first.
+    let mut c = BlockState::new();
+    c.apply(BlockAction::UpsertBlock(mk_block(
+        "K",
+        BlockKind::Message,
+        Some("R1"),
+        10,
+        "头部X 中间内容 尾部X",
+    )));
+    c.apply(BlockAction::Select("K".to_owned()));
+    c.apply(BlockAction::Search("X".to_owned()));
+    c.apply(BlockAction::Fullscreen);
+    c.apply(BlockAction::Search("中间".to_owned()));
+    assert_eq!(
+        c.action_layers(),
+        &[ActionLayer::Fullscreen, ActionLayer::Search]
+    );
+    c.apply(BlockAction::Return);
+    assert_eq!(c.fullscreen_block(), Some("K"));
+    assert!(c.search().is_none());
+    c.apply(BlockAction::Return);
+    assert_eq!(c.fullscreen_block(), None);
+    assert!(c.action_layers().is_empty());
 }
