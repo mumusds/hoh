@@ -534,3 +534,72 @@ async fn test_008_02_draft_phases_are_idempotent_and_discovery_has_no_effect() -
     );
     Ok(())
 }
+
+/// CR-044 P02/P17: genuine StartRun -> discovery -> draft birth -> draft lease; full per-commit oracle.
+#[tokio::test]
+async fn test_064_01_cr044_draft_birth_and_dispatch_are_equivalent() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-draft-equivalence-")
+        .tempdir()?;
+    let path = dir.path().join(".hoh/state.db");
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            faults: std::sync::Arc::new(crate::persistence::ui::audit::Enabled),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    exec(
+        &path,
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p1','/repo','now')",
+    )?;
+    store.submit_command(start("R")).await?;
+    let q = open_questions(&path, "R")?[0]["question_id"]
+        .as_str()
+        .ok_or("question")?
+        .to_owned();
+    let mut cmd = answer_adopt("draft-equivalence", "R", 1, &q);
+    cmd.target = RunTarget::Input(crate::persistence::Input::Answer {
+        question_id: q,
+        answer: "draft".into(),
+        choice_id: Some("draft".into()),
+    });
+    store.submit_command(cmd).await?;
+    assert!(store.draft_step("R", false).await?);
+    assert!(store.record_baseline("R",json!({"head":null,"tree":null,"dirty":[],"untracked":[],"build_commands":["unknown"],"test_commands":["unknown"],"docs":[]})).await?);
+    assert!(store.draft_step("R", true).await?);
+    exec(
+        &path,
+        "INSERT INTO sessions(session_id,agent,role,agent_version,capabilities_json) VALUES('s-cto','claude','cto','test','{}'); UPDATE role_bindings SET agent='claude',session_id='s-cto',state='ACTIVE',blocked_reason=NULL,missing_json='[]' WHERE run_id='R' AND role='cto';",
+    )?;
+    assert!(
+        store
+            .dispatch_draft(
+                "R",
+                crate::decision::Context {
+                    required_capabilities: [("cto".into(), Default::default())].into(),
+                    ..Default::default()
+                }
+            )
+            .await?
+    );
+    let conn = Connection::open(&path)?;
+    assert_eq!(
+        conn.query_row("SELECT state FROM tasks", [], |r| r.get::<_, String>(0))?,
+        "LEASED"
+    );
+    assert_eq!(
+        conn.query_row("SELECT state FROM attempts", [], |r| r.get::<_, String>(0))?,
+        "PREPARED"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM events WHERE kind='spec.draft_dispatched'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    Ok(())
+}

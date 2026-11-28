@@ -966,3 +966,77 @@ async fn test_031_04_a_review_task_is_dispatched_by_the_round_only() -> R {
     assert_eq!(round.dispatched.ok_or("not dispatched")?.task_id, task);
     Ok(())
 }
+
+/// CR-044 P04/P24/P25/P28: no seeded Task/Attempt lifecycle; compare every authority row at every commit.
+#[tokio::test]
+async fn test_064_01_cr044_review_producer_equivalence_from_birth_through_report_and_end() -> R {
+    use crate::persistence::{AttemptFacts, ui::audit::Enabled};
+    for report in [false, true] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t03-review-equivalence-")
+            .tempdir()?;
+        let (store, path) = world_with(dir.path(), std::sync::Arc::new(Enabled))?;
+        // WORLD's unrelated planned task has no history; this sequence owns only the actual review birth.
+        exec(&path, "DELETE FROM tasks WHERE task_id='TP'")?;
+        assert!(store.open_spec_review("R", "s1", COMMIT).await?);
+        let review = events(&path, "spec_review.opened")?[0]["review_id"]
+            .as_str()
+            .ok_or("review")?
+            .to_owned();
+        let d = store
+            .schedule_round("R", context())
+            .await?
+            .dispatched
+            .ok_or("review dispatch")?;
+        let notice = store
+            .runner_waiting("p1")
+            .await?
+            .dispatches
+            .into_iter()
+            .find(|n| n.attempt_id == d.attempt_id)
+            .ok_or("notice")?;
+        assert!(store.runner_received(notice, SystemTime::now()).await?);
+        assert!(
+            store
+                .runner_running(&d.attempt_id, AttemptFacts::default(), json!({}))
+                .await?
+        );
+        assert!(
+            store
+                .runner_effect(
+                    &d.attempt_id,
+                    &crate::reconcile::work_key(&d.attempt_id),
+                    crate::reconcile::EffectState::Started,
+                    crate::reconcile::EffectState::Observed,
+                    json!({"success":true})
+                )
+                .await?
+        );
+        let intake = if report {
+            let mut intake = bare_intake(&review, b"{}\n");
+            intake.attempt_id = d.attempt_id.clone();
+            intake.raw.path = format!(".hoh/attempts/{}/stdout.jsonl", d.attempt_id);
+            Some(intake)
+        } else {
+            None
+        };
+        store
+            .finish_spec_review(&d.attempt_id, ended(false), intake)
+            .await?;
+        assert_eq!(text(&path, "SELECT state FROM tasks")?, "ACCEPTED");
+        assert_eq!(text(&path, "SELECT state FROM attempts")?, "SETTLED");
+        assert_eq!(
+            events(
+                &path,
+                if report {
+                    "spec_review.reported"
+                } else {
+                    "spec_review.ended"
+                }
+            )?
+            .len(),
+            1
+        );
+    }
+    Ok(())
+}

@@ -519,6 +519,8 @@ pub(super) fn begin<'c>(
             )));
         }
     }
+    #[cfg(test)]
+    super::ui::audit::begin(&tx, ctx.hooks.ui_equivalence())?;
     ctx.at(WritePoint::Begun);
     Ok(tx)
 }
@@ -2436,5 +2438,6 @@ impl Drop for Claimed {
 #[cfg(test)]
 fn check_test_invariants(tx: &Transaction<'_>) -> Result<(), PersistError> {
     super::questions::check_invariants(tx)?;
+    super::ui::audit::verify(tx)?;
     Ok(())
 }

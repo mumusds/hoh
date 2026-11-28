@@ -73,7 +73,7 @@ Run 的任务分页由 `ui_task_facts` 的 birth index 提供固定 k≤500 的�
 
 排名严格保持 M4A-002 / AC-010-01：只有 **Task 在 H 是 RUNNING** 才参加；时间来自它在 H **唯一 RUNNING Attempt** 的 `attempts.started_at`，不是 RUNNING 转换事件时间、Task 创建时间或旧 retry 的时间。已结束 Attempt 从 heads 的 RUNNING 索引区间移出；retry 新 Attempt 未 RUNNING 前不借旧值；两个 RUNNING、零个、缺失或解析失败都为 unknown。按解析后的 UTC `(seconds,nanoseconds)` 降序；同时间按 task_id 的 BINARY 升序；known 优先于 unknown；写入 unknown 时必须把 started_sec/started_ns 都归零，不能留下旧 retry 的排序键；全 unknown 仍按 task_id 升序。不要按 RFC3339 原字符串排序；规范化不同 offset、不同小数位但相同 instant 的测试必须同序。
 
-**D-C/D-C1：Store 对每个调用者强制 started_at write-once。** `AttemptFacts.started_at=None` 继续表示“不更新”，不是清空；NULL→Some 允许首次赋值；非 NULL→相同字节值对该字段是 no-op，不绕过其它状态/租约检查；非 NULL→不同值，或绕过接口显式 UPDATE 为 NULL，均为内部不变量错误 `PersistError::IntegrityViolation`，整笔事务回滚。`attempts::move_attempt` 在状态 CAS 的同一事务检查旧值，并在每个 Store writer 连接安装 TEMP UPDATE backstop（`OLD.started_at IS NOT NULL AND NEW.started_at IS NOT OLD.started_at`），将拒绝统一映射为内部不变量错误。不能静默 COALESCE 掉错误输入。它是 Store 连接初始化与写入规则，不是另一次迁移回填；001–003 和 attempt.moved payload 均不改。
+**D-C/D-C1：Store 对每个调用者强制 started_at write-once。** `AttemptFacts.started_at=None` 继续表示“不更新”，不是清空；NULL→Some 允许首次赋值；非 NULL→相同字节值对该字段是 no-op，不绕过其它状态/租约检查；非 NULL→不同值，或绕过接口显式 UPDATE 为 NULL，均为内部不变量错误 `PersistError::IntegrityViolation`，整笔事务回滚。`attempts::move_attempt` 在状态 CAS 的同一事务检查旧值，并在每个 Store writer 连接安装 TEMP UPDATE backstop（`OLD.started_at IS NOT NULL AND NEW.started_at IS NOT OLD.started_at`），将拒绝统一映射为内部不变量错误。不能静默 COALESCE 掉错误输入。它是 Store 连接初始化与写入规则，不是另一次迁移回填；001–003 不改；DC-M4T03S5c 的 Task 决定字段加法见 E.5，started_at 仍取 write-once 源。
 
 下表列出两个版本的全部生产首次赋值源、调用链与 SQL sink。文件行号通过 git object 读取核实，见 `cr044rev2-writer-audit.log`、`cr044rev2-audit-and-proof-inputs.log`；adapter 的真实赋值不能因 doctor 使用 scratch Store 而排除。
 
@@ -92,7 +92,7 @@ Run 的任务分页由 `ui_task_facts` 的 birth index 提供固定 k≤500 的�
 
 实施轮须先红后绿覆盖两类真实入口：runner 接收派发，以及一个 standalone adapter 经 `adapter::step` 的 Store 路径；各自验证 NULL 的首次赋值成功、后续不同值被拒绝，同值不改变 start fact，并断言错误时状态/事件/lease 一并回滚。通过无外部模型的入口测试驱动 Store，不需为不变量测试启动真实 agent；其余两个 adapter 的公共 step 接线也须核对。另测原始 UPDATE backstop、缺失/不可解析时间与重放。
 
-live 与 backfill 共用 reducer，在处理 Attempt 状态事实时按 attempt PK 读取持久 started_at 为不可变 start fact；旧 H 的 query 只读该代历史事实。PREPARED 不提前借用未来首次赋值，只有 H 的状态表明该 Attempt 是唯一 RUNNING Attempt 时才参与排名。**attempt.moved 不增加 started_at 字段，撤回 producer 修改。** 旧库仅来自本仓库预发布版本；历史覆盖无法恢复，既不猜原值也不合成新时间；缺失/不可解析保持 M4A-002 的 unknown。上述所有实际非空赋值均在 PREPARED→STARTING，为历史兼容提供源码依据，不声称已执行 write-once 的生产测试。
+live 与 backfill 共用 reducer，在处理 Attempt 状态事实时按 attempt PK 读取持久 started_at 为不可变 start fact；旧 H 的 query 只读该代历史事实。PREPARED 不提前借用未来首次赋值，只有 H 的状态表明该 Attempt 是唯一 RUNNING Attempt 时才参与排名。**attempt.moved 不增加 started_at 字段；E.5 的 task_transition 仅说明同提交的 Task 转换。** 旧库仅来自本仓库预发布版本；历史覆盖无法恢复，既不猜原值也不合成新时间；缺失/不可解析保持 M4A-002 的 unknown。上述所有实际非空赋值均在 PREPARED→STARTING，为历史兼容提供源码依据，不声称已执行 write-once 的生产测试。
 
 Task 生存期 reducer 覆盖附录 E 的真实 producer，新增 `runner.refused{reason:"repair_refused"}`（LEASED|RUNNING→BLOCKED）及 `candidate_ready`（IMPLEMENTED→VERIFYING）。现有 ui_task unwind 的十个 kind 不是完整来源表。实施时从生产 state transition 入口共用 reducer，并以真实 Store replay 逐 H 比较；不允许只让实验 payload 的 task_state 充当产品 reducer。
 
@@ -2235,3 +2235,19 @@ CR044-105 要求不完整生命周期事件为空语义变化，并在原 genera
 | ProjectionInsert | 旧12个字段与参数不变，追加 effective=?13 | 单一 generation/source_seq PK；普通 INSERT |
 
 **验证义务**：repair hold=false/true 先红后绿且权威状态不变；损坏尾测试转绿；每个 E.4 P-row 至少被真实 Store 序列驱动一次，每次提交后比较 heads/facts 与权威行，不能把仅展示缺口的诊断算等价通过。完整源验证后才写语义子项、旧断言全部保留、回填与 live 原子性以及 §7 成本义务不变。SQL/迁移、注册计划和 scratch relock 随此次修订更新；分支不批准、不 relock。
+
+
+#### E.5.1 实施审计追加的决定字段（P11/P24/P25/P35/P40/P46）
+
+| P-row / producer | 加法字段 | 决定的复制值 |
+|---|---|---|
+| P11/P25 attempts::move_attempt / runner::finish_in | attempt.moved.task_transition 为 null 或 from/to；runner 使用同一 writer 的 move_attempt_with_task 传递本事务稍后实际执行的 Task CAS | 直接 Store/adapter 的 SETTLED 不改变 Task；成功 runner 的 RUNNING→IMPLEMENTED 及 draft retry→READY 可判定；Attempt state 始终只按 to |
+| P24 runner::running | attempt.tracking 追加明确 attempt_id、task_id、task_transition（LEASED→RUNNING 或 null） | 区分普通 Attempt RUNNING 与 runner 实际 Task CAS；不依赖调用者可为空的 tracking 对象 |
+| P35 completion::block | need_decision.task_transition（实际 from→BLOCKED） | 明确工作 refusal/reverification 决定的 Task CAS，既有 reason 不改义 |
+| P40 closing::reconcile_in | verification.round_closed.tasks={qa,reviewer} | 明确结束的 verifier 身份；旧事件以完整 round_id 的 opened event_id 点查，不解析 task_id 后缀 |
+| P48/P49 wakes::withdraw_turn / control::withdraw | supervisor.withdrawn / pause.withdrawn / blocked.withdrawn.task_transition（实际 from/to 或 null） | 明确已执行的 LEASED→READY/CANCELLED guard 结果，旧历史仍按已派生 head 与不可变角色应用共享 guard |
+| P46 spec/tasks::migrate | task.migrated.task_transition（BLOCKED→READY 或 null） | release guard 的结果在同提交决定，不从后来可变的问题/Task 状态猜原结果 |
+
+这些字段与 P32 使用同一个 reducer；旧 task.implemented 本身不能证明普通 Store::move_attempt 改过 Task。新增 registered `SourceEventById` 为 events(event_id) UNIQUE 的单行点查；`AttemptStartSource` 在既有 started_at 后追加不可变 task_id 列，仍为一个 attempt PK。每次生产者追加字段都保留旧字段及已有行为断言。
+
+E.5.1 的 `EffectiveEventAtH` 以完整 producer event_id（consult 的既有 child_id(task_id,"consult/finished")）定位 events UNIQUE，再按 generation/seq 定位 ui_event_index PK，要求 kind、seq≤H、effective=1，LIMIT1。取消不让错误的 consult_finished 尾行掩盖有效完成事实，也不以默认 kind=work 推断 consult 身份。

@@ -17,7 +17,7 @@ pub struct UiTask {
 }
 
 /// Exact UTC instant (seconds since UNIX epoch, nanoseconds 0..1_000_000_000) parsed from RFC 3339.
-fn parse_utc_instant(raw: &str) -> Option<(u64, u32)> {
+pub(super) fn parse_utc_instant(raw: &str) -> Option<(u64, u32)> {
     let whole = crate::time::parse_rfc3339(raw)?;
     let secs = whole.duration_since(UNIX_EPOCH).ok()?.as_secs();
     let nanos = raw

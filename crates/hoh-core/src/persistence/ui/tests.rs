@@ -1035,3 +1035,116 @@ fn test_064_01_cr044_effective_history_matches_backfill_and_legacy_is_diagnosed(
     assert!(!tail_hidden(&conn, "r", h)?);
     Ok(())
 }
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_01_cr044_live_cancel_uses_all_immutable_birth_sequences_and_replays() -> R {
+    use crate::persistence::{
+        Finished, Intent, NewEvent, Options, RunTarget, Store, SubmitCommand, selftest,
+    };
+    use crate::protocol::RunState;
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-live-cancel-")
+        .tempdir()?;
+    let path = dir.path().join("state.db");
+    let store = Store::open(
+        &path,
+        Options {
+            faults: std::sync::Arc::new(super::audit::Enabled),
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    let conn = Connection::open(&path)?;
+    conn.execute_batch("INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now');
+        INSERT INTO specs VALUES('s','p',printf('%064d',1),1);
+        INSERT INTO requirements VALUES('REQ-X','s','fixture',1,'required');
+        INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r','p','s','RUNNING','AUTO','now');")?;
+    for (start, end) in [(0, 300), (300, 601)] {
+        let tasks:Vec<_>=(start..end).map(|i|json!({"task_id":format!("t{i:04}"),"title":"fixture","role":"qa","writer":false,"depends_on":[],"requirement_ids":["REQ-X"]})).collect();
+        store.import_plan("r", json!({"tasks":tasks})).await?;
+    }
+    // A healthy generation continues to receive all live writes while a replacement is building.
+    let building = store.debug_rebuild_ui_index(false).await?;
+    let revision = conn.query_row("SELECT revision FROM runs WHERE run_id='r'", [], |r| {
+        r.get(0)
+    })?;
+    store
+        .submit_command(SubmitCommand {
+            command_id: "cancel".into(),
+            idempotency_key: "cancel".into(),
+            kind: "CancelRun".into(),
+            run_id: "r".into(),
+            expected_revision: revision,
+            payload: json!({"reason":"test"}),
+            payload_sha256: "1".repeat(64),
+            target: RunTarget::To(RunState::CancelRequested),
+            event: NewEvent {
+                intent: Intent::Progress,
+                project_id: "p".into(),
+                event_id: "cancel".into(),
+                run_id: Some("r".into()),
+                kind: crate::kinds::ProducedEventKind::RunCancelRequested,
+                payload: json!({"command_id":"cancel","state":"CANCEL_REQUESTED"}),
+            },
+            outbox: None,
+        })
+        .await?;
+    assert_eq!(
+        store
+            .finish_cancel(
+                "r",
+                json!({"workspace":"fixture"}),
+                Default::default(),
+                std::time::SystemTime::now()
+            )
+            .await?,
+        Finished::Cancelled
+    );
+    let seq: i64 = conn.query_row(
+        "SELECT seq FROM events WHERE kind='run.cancelled'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(conn.query_row("SELECT count(*) FROM ui_task_facts WHERE generation=1 AND seq=?1 AND state='CANCELLED'",[seq],|r|r.get::<_,i64>(0))?,601);
+    assert_eq!(conn.query_row("SELECT count(*) FROM ui_run_winner_facts WHERE generation=1 AND seq=?1 AND task_id IS NULL",[seq],|r|r.get::<_,i64>(0))?,1);
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM ui_task_facts WHERE generation=?1",
+            [building.generation],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    let mut state = store.ui_backfill().await?;
+    while !state.index_ready {
+        let old = state.progress_key();
+        state = store.ui_backfill().await?;
+        assert_ne!(old, state.progress_key());
+    }
+    assert_eq!(state.generation, building.generation);
+    for (table, columns, order) in [
+        (
+            "ui_task_facts",
+            "seq,task_id,run_id,birth,state,running_count,running_attempt_id,rank_known,started_sec,started_ns",
+            "task_id,seq",
+        ),
+        (
+            "ui_task_heads",
+            "task_id,run_id,state,known,started_sec,started_ns",
+            "task_id",
+        ),
+        ("ui_run_winner_facts", "run_id,seq,task_id", "run_id,seq"),
+    ] {
+        let read = |g| -> R<Vec<Vec<rusqlite::types::Value>>> {
+            let mut q = conn.prepare(&format!(
+                "SELECT {columns} FROM {table} WHERE generation=?1 ORDER BY {order}"
+            ))?;
+            let n = q.column_count();
+            Ok(q.query_map([g], |r| (0..n).map(|i| r.get(i)).collect())?
+                .collect::<Result<_, _>>()?)
+        };
+        assert_eq!(read(1)?, read(state.generation)?, "{table}");
+    }
+    Ok(())
+}

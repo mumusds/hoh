@@ -1125,6 +1125,14 @@ mod real {
         let (store, path) = world(dir.path())?;
         refused_by_the_gate(&store, &path).await?;
         let q = open(&Connection::open(&path)?, "R")?.remove(0);
+        // Corrupt the authoritative close as before; remove its rebuildable FK dependents first.
+        for table in [
+            "ui_task_facts",
+            "ui_run_winner_facts",
+            "ui_evidence_publications",
+        ] {
+            Connection::open(&path)?.execute(&format!("DELETE FROM {table} WHERE seq IN (SELECT seq FROM events WHERE kind='verification.round_closed')"),[])?;
+        }
         Connection::open(&path)?.execute("DELETE FROM ui_event_index WHERE seq IN (SELECT seq FROM events WHERE kind = 'verification.round_closed')", [])?;
         Connection::open(&path)?.execute(
             "DELETE FROM events WHERE kind = 'verification.round_closed'",

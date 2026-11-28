@@ -323,6 +323,10 @@ fn every_need_decision_is_written_here_and_read_only_where_listed() -> R {
         ("hoh-core/src/supervise.rs", 1),
         ("hoh-core/src/persistence/wakes.rs", 1),
         ("hoh-core/src/persistence/retry.rs", 1),
+        // CR-044 readers classify legacy repair ambiguity and replay determining Task facts;
+        // neither constructs a need_decision event. Keep exact per-file literal counts.
+        ("hoh-core/src/persistence/ui.rs", 1),
+        ("hoh-core/src/persistence/ui/reducer.rs", 1),
     ];
     let allowed_typed = [
         ("hoh-core/src/persistence/need.rs", 3),

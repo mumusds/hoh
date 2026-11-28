@@ -125,7 +125,8 @@ pub(super) fn migrate(
         commit.events.push(event(template,child_id(&template.event_id,&format!("task/{task}")),run,
             if deleted.is_empty() {crate::kinds::ProducedEventKind::TaskMigrated} else {crate::kinds::ProducedEventKind::TaskCancelled},
             json!({"task_id":task,"from_spec_id":old,"to_spec_id":spec_id,"spec_revision":spec_revision,
-                "reason":"spec_changed","question_id":question.map(|q| &q.question_id),"deleted_requirement_ids":deleted})));
+                "reason":"spec_changed","question_id":question.map(|q| &q.question_id),"deleted_requirement_ids":deleted,
+                "task_transition": release.then(||json!({"from":"BLOCKED","to":"READY"}))})));
     }
     if !cancelled.is_empty() {
         cancelled.sort_by(|a, b| (a.created_seq, &a.from).cmp(&(b.created_seq, &b.from)));

@@ -413,6 +413,15 @@ pub(super) fn move_attempt(
     m: &AttemptMove,
     ctx: &super::writer::Ctx<'_>,
 ) -> Result<(), PersistError> {
+    move_attempt_with_task(tx, m, ctx, None)
+}
+
+pub(super) fn move_attempt_with_task(
+    tx: &Transaction<'_>,
+    m: &AttemptMove,
+    ctx: &super::writer::Ctx<'_>,
+    task_transition: Option<(&str, &str)>,
+) -> Result<(), PersistError> {
     let row: Option<(String, String, Option<String>)> = tx
         .query_row(
             "SELECT state, task_id, started_at FROM attempts WHERE attempt_id = ?1",
@@ -547,6 +556,7 @@ pub(super) fn move_attempt(
             "from": m.from.as_str(),
             "to": m.to.as_str(),
             "failure_reason": f.failure_reason,
+            "task_transition": task_transition.map(|(from,to)| json!({"from":from,"to":to})),
         }),
     )?;
     if m.to == AttemptState::Settled {

@@ -1418,7 +1418,14 @@ fn running(
                     &run_id,
                     child_id(attempt_id, "tracking"),
                     crate::kinds::ProducedEventKind::AttemptTracking,
-                    tracking,
+                    {
+                        let mut tracking=tracking.clone();
+                        if !tracking.is_object() {tracking=json!({"detail":tracking});}
+                        tracking["attempt_id"]=json!(attempt_id);
+                        tracking["task_id"]=json!(task_of(&tx,attempt_id)?.0);
+                        tracking["task_transition"]=if task_state==TaskState::Leased {json!({"from":"LEASED","to":"RUNNING"})} else {Value::Null};
+                        tracking
+                    },
                 ),
             ])
             .collect(),
@@ -1674,7 +1681,7 @@ fn finish_in(
     } else {
         AttemptState::Failed
     };
-    attempts::move_attempt(
+    attempts::move_attempt_with_task(
         tx,
         &AttemptMove {
             attempt_id: attempt_id.to_owned(),
@@ -1691,6 +1698,17 @@ fn finish_in(
             },
         },
         ctx,
+        if success
+            && !unknown
+            && task_state == TaskState::Running
+            && !super::consult::is_child(tx, &task_id)?
+        {
+            Some((task_state.as_str(), "IMPLEMENTED"))
+        } else if retry_draft && !cancelled {
+            Some((task_state.as_str(), "READY"))
+        } else {
+            None
+        },
     )?;
     super::retry::accrue_wall(tx, &run_id, attempt_id, ending.at, None)?;
     // The prompt's source and what was sent (decision 11), from an executor that hands it with its end (a test's); the

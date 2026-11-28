@@ -5,6 +5,10 @@ use crate::ids::child_id;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
+#[cfg(test)]
+pub(super) mod audit;
+mod reducer;
+
 // The actor reads this only after the source transaction has rolled back. Keeping the
 // notification outside SQLite is necessary: a row written inside that transaction rolls back too.
 pub(super) type LiveIndexFailure = (Option<String>, String);
@@ -422,7 +426,7 @@ pub(super) fn backfill(
         state = status(&tx)?;
     }
     // Only identity/lifecycle fields cross the backfill boundary; legacy megabyte transcripts stay untouched.
-    let sql = "SELECT seq,run_id,kind,CASE WHEN json_valid(payload_json) THEN json_object('input_id',json_extract(payload_json,'$.input_id'),'task_id',json_extract(payload_json,'$.task_id'),'candidate_id',json_extract(payload_json,'$.candidate_id'),'iteration',json_extract(payload_json,'$.iteration'),'attempt_id',json_extract(payload_json,'$.attempt_id'),'role',json_extract(payload_json,'$.role'),'target_role',json_extract(payload_json,'$.target_role'),'role_epoch',json_extract(payload_json,'$.role_epoch'),'session_id',json_extract(payload_json,'$.session_id'),'state',json_extract(payload_json,'$.state'),'from',json_extract(payload_json,'$.from'),'to',json_extract(payload_json,'$.to'),'command_id',json_extract(payload_json,'$.command_id'),'reason',json_extract(payload_json,'$.reason'),'due',json_extract(payload_json,'$.due'),'stop',json_extract(payload_json,'$.stop'),'remaining',json_extract(payload_json,'$.remaining')) ELSE '{}' END,CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.task_transition') END,CASE WHEN json_valid(payload_json) THEN json_type(payload_json,'$.task_transition') END FROM events WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 500";
+    let sql = "SELECT seq,run_id,kind,payload_json FROM events WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 500";
     let mut source = tx.prepare(sql).map_err(sqlite_error)?;
     let mut rows = source
         .query(params![state.indexed_through, max])
@@ -438,20 +442,7 @@ pub(super) fn backfill(
         if bytes > 0 && bytes + size > 1 << 20 {
             break;
         }
-        let mut payload: Value =
-            serde_json::from_str(&raw).map_err(|e| PersistError::Storage(e.to_string()))?;
-        if row
-            .get::<_, Option<String>>(5)
-            .map_err(sqlite_error)?
-            .is_some()
-        {
-            let transition: Option<String> = row.get(4).map_err(sqlite_error)?;
-            payload["task_transition"] = transition
-                .map(|s| serde_json::from_str(&s))
-                .transpose()
-                .map_err(|e| PersistError::Storage(e.to_string()))?
-                .unwrap_or(Value::Null);
-        }
+        let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
         if let Some(reason) =
             try_index(&tx, state.generation, seq, run.as_deref(), &kind, &payload)?
         {
@@ -641,10 +632,23 @@ fn try_index(
     kind: &str,
     p: &Value,
 ) -> Result<Option<String>, PersistError> {
-    let diagnostic = if crate::kinds::ProducedEventKind::parse(kind).is_none() {
-        Some(format!("unclassified event kind: {kind}"))
+    let classified = if crate::kinds::ProducedEventKind::parse(kind).is_none() {
+        Err(format!("unclassified event kind: {kind}"))
+    } else if let Err(error) = validate(kind, p) {
+        Err(error.to_string())
     } else {
-        validate(kind, p).err().map(|error| error.to_string())
+        reducer::classify(kind, p, run)
+    };
+    let classified = match classified {
+        Ok(changes) => reducer::resolve(conn, changes)?,
+        Err(reason) => Err(reason),
+    };
+    let diagnostic = match classified {
+        Ok(changes) => {
+            reducer::apply(conn, generation, seq, &changes)?;
+            None
+        }
+        Err(reason) => Some(format!("{kind}: {reason}")),
     };
     index_base(conn, generation, seq, run, kind, p, diagnostic.is_none())?;
     Ok(diagnostic)
