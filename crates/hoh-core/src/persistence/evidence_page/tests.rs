@@ -1393,7 +1393,18 @@ fn cr044_evidence_cursor_stays_on_serving_generation_until_atomic_switch() -> R 
         query(&conn, "r1", None, None, 1, Some(&cursor)).expect("during"),
         before
     );
-    let ready = super::super::ui::backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    let mut ready = super::super::ui::backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    while !ready.index_ready {
+        // Classification diagnostics are source events too; the old generation remains serving
+        // until those newly appended rows have also been consumed.
+        assert_eq!(
+            query(&conn, "r1", None, None, 1, Some(&cursor)).expect("during diagnostic catch-up"),
+            before
+        );
+        let previous = ready.progress_key();
+        ready = super::super::ui::backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+        assert_ne!(previous, ready.progress_key());
+    }
     assert!(ready.index_ready);
     assert!(matches!(
         query(&conn, "r1", None, None, 1, Some(&cursor)),

@@ -1,0 +1,680 @@
+//! CR-044 shared event reducer. Authority reads here are immutable identity/start facts only.
+use super::super::{
+    PersistError,
+    query_sql::{StmtId, stmt},
+    sqlite_error,
+};
+use crate::lifecycle::{AttemptState, Lifecycle};
+use crate::protocol::TaskState;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+
+#[derive(Clone, Debug)]
+pub(super) enum Guard {
+    Always,
+    States(&'static [&'static str]),
+    Cancel,
+    Supervisor,
+}
+#[derive(Clone, Debug)]
+pub(super) enum Change {
+    Task {
+        id: String,
+        state: String,
+        birth: bool,
+        guard: Guard,
+    },
+    Attempt {
+        id: String,
+        task: Option<String>,
+        state: String,
+    },
+    ViaAttempt {
+        id: String,
+        state: String,
+        guard: Guard,
+    },
+    CancelRun(String),
+    CloseRound(String),
+    Publication(String),
+}
+fn text<'a>(p: &'a Value, key: &str) -> Result<&'a str, String> {
+    p[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("missing {key}"))
+}
+fn task(id: &str, state: &str, birth: bool, guard: Guard) -> Result<Change, String> {
+    if id.is_empty() || TaskState::parse(state).is_none() {
+        return Err("invalid task identity/state".into());
+    }
+    Ok(Change::Task {
+        id: id.into(),
+        state: state.into(),
+        birth,
+        guard,
+    })
+}
+fn transition(p: &Value, changes: &mut Vec<Change>) -> Result<bool, String> {
+    let Some(t) = p.get("task_transition") else {
+        return Ok(false);
+    };
+    if !t.is_null() {
+        let from = text(t, "from")?;
+        if TaskState::parse(from).is_none() {
+            return Err("invalid task_transition.from".into());
+        }
+        changes.push(task(
+            text(p, "task_id")?,
+            text(t, "to")?,
+            false,
+            Guard::Always,
+        )?);
+    }
+    Ok(true)
+}
+
+/// Decode the complete semantic input before any derived write. Empty/invalid is not a SQL error.
+pub(super) fn classify(kind: &str, p: &Value, run: Option<&str>) -> Result<Vec<Change>, String> {
+    let mut c = Vec::new();
+    match kind {
+        "plan.imported" => {
+            for t in p["tasks"].as_array().ok_or("missing tasks array")? {
+                c.push(task(
+                    text(t, "task_id")?,
+                    text(t, "state")?,
+                    true,
+                    Guard::Always,
+                )?);
+            }
+        }
+        "spec.drafting" | "spec_review.opened" | "task.consult" => {
+            one(&mut c, p, "READY", true, Guard::Always)?
+        }
+        "verification.round_opened" => {
+            let ts = p["tasks"].as_object().ok_or("missing verifier tasks")?;
+            for role in ["qa", "reviewer"] {
+                c.push(task(
+                    ts.get(role)
+                        .and_then(Value::as_str)
+                        .ok_or("missing verifier identity")?,
+                    "READY",
+                    true,
+                    Guard::Always,
+                )?);
+            }
+        }
+        "supervisor.allocated" => {
+            one(&mut c, p, "LEASED", true, Guard::Always)?;
+            c.push(Change::Attempt {
+                id: text(p, "attempt_id")?.into(),
+                task: Some(text(p, "task_id")?.into()),
+                state: "PREPARED".into(),
+            });
+        }
+        "attempt.created" | "attempt.moved" => {
+            let state = text(
+                p,
+                if kind == "attempt.created" {
+                    "state"
+                } else {
+                    "to"
+                },
+            )?;
+            if AttemptState::parse(state).is_none() {
+                return Err("invalid attempt state".into());
+            }
+            c.push(Change::Attempt {
+                id: text(p, "attempt_id")?.into(),
+                task: Some(text(p, "task_id")?.into()),
+                state: state.into(),
+            });
+            transition(p, &mut c)?;
+        }
+        "decision.applied" => {
+            if !p["task"].is_null() {
+                c.push(task(
+                    text(&p["task"], "task_id")?,
+                    text(&p["task"], "to")?,
+                    false,
+                    Guard::Always,
+                )?);
+            }
+            if let Some(id) = p["attempt_id"].as_str() {
+                c.push(Change::Attempt {
+                    id: id.into(),
+                    task: None,
+                    state: "PREPARED".into(),
+                });
+            }
+        }
+        "schedule.round" => {
+            for id in p["promoted"]
+                .as_array()
+                .ok_or("missing promoted identities")?
+            {
+                c.push(task(
+                    id.as_str().ok_or("invalid promoted identity")?,
+                    "READY",
+                    false,
+                    Guard::Always,
+                )?);
+            }
+            one_selected(p, &mut c)?;
+        }
+        "spec.draft_dispatched" => one_selected(p, &mut c)?,
+        "spec.draft_completed" => one(&mut c, p, "IMPLEMENTED", false, Guard::Always)?,
+        "spec.draft_note" => one(&mut c, p, "READY", false, Guard::Always)?,
+        "question.asked" if p["reason"] == "draft_question" => {
+            one(&mut c, p, "BLOCKED", false, Guard::Always)?
+        }
+        "question.answered" => {
+            let reason = p["reason"].as_str().unwrap_or_default();
+            let choice = p["choice_id"].as_str().unwrap_or_default();
+            if reason == "spec_approval" {
+                one(
+                    &mut c,
+                    p,
+                    if choice == "reject" {
+                        "READY"
+                    } else {
+                        "ACCEPTED"
+                    },
+                    false,
+                    Guard::Always,
+                )?;
+            } else if matches!(
+                p["subject"].as_str(),
+                Some("task" | "work" | "source" | "verifier")
+            ) {
+                let exit = p["exit"].as_str().ok_or("missing question exit")?;
+                let state = match (exit, choice) {
+                    ("cancel", _) | ("continue" | "rework", "cancel") => "CANCELLED",
+                    ("reverify", "rework") => "READY",
+                    ("reverify", _) => "VERIFYING",
+                    ("continue" | "rework" | "source_rework" | "redispatch", _) => "READY",
+                    _ => return Err(format!("unknown task question exit {exit}")),
+                };
+                one(&mut c, p, state, false, Guard::Always)?;
+            }
+        }
+        "runner.refused" if p["reason"] == "repair_refused" => one(
+            &mut c,
+            p,
+            "BLOCKED",
+            false,
+            Guard::States(&["LEASED", "RUNNING"]),
+        )?,
+        "attempt.tracking" => {
+            if !transition(p, &mut c)? {
+                c.push(Change::ViaAttempt {
+                    id: text(p, "attempt_id")?.into(),
+                    state: "RUNNING".into(),
+                    guard: Guard::States(&["LEASED"]),
+                });
+            }
+        }
+        // A direct adapter settle emits task.implemented without changing its Task. The runner
+        // records the actual transition on attempt.moved in that same transaction.
+        "task.implemented" => {
+            transition(p, &mut c)?;
+        }
+        "spec.draft_start_refused" => c.push(Change::ViaAttempt {
+            id: text(p, "attempt_id")?.into(),
+            state: "READY".into(),
+            guard: Guard::States(&["LEASED", "RUNNING"]),
+        }),
+        "candidate_ready" => one(&mut c, p, "VERIFYING", false, Guard::Always)?,
+        "spec_review.reported" => c.push(Change::ViaAttempt {
+            id: text(p, "attempt_id")?.into(),
+            state: "ACCEPTED".into(),
+            guard: Guard::States(&["IMPLEMENTED"]),
+        }),
+        "spec_review.ended" => one(
+            &mut c,
+            p,
+            "ACCEPTED",
+            false,
+            Guard::States(&["IMPLEMENTED"]),
+        )?,
+        "supervisor.turn_failed" | "task.cancelled" => {
+            one(&mut c, p, "CANCELLED", false, Guard::Always)?
+        }
+        "supervisor.withdrawn" => {
+            if !transition(p, &mut c)? {
+                one(&mut c, p, "CANCELLED", false, Guard::States(&["LEASED"]))?;
+            }
+        }
+        "task.retry_scheduled"
+        | "task.rework"
+        | "task.reverify"
+        | "task.protocol_correction"
+        | "task.superseded" => one(&mut c, p, "READY", false, Guard::Always)?,
+        "task.blocked" => one(&mut c, p, "BLOCKED", false, Guard::Always)?,
+        "task.unblocked" => one(
+            &mut c,
+            p,
+            p["to"].as_str().unwrap_or("READY"),
+            false,
+            Guard::Always,
+        )?,
+        "need_decision" if p["task_id"].is_string() => {
+            if !transition(p, &mut c)? {
+                if p["reason"] == "local_repairs_exhausted" {
+                    return Err("ambiguous legacy repair: missing task_transition".into());
+                }
+                one(
+                    &mut c,
+                    p,
+                    "BLOCKED",
+                    false,
+                    Guard::States(&[
+                        "PENDING",
+                        "READY",
+                        "LEASED",
+                        "RUNNING",
+                        "IMPLEMENTED",
+                        "VERIFYING",
+                    ]),
+                )?;
+            }
+        }
+        "verification.round_closed" => {
+            if let Some(ts) = p["tasks"].as_object() {
+                for role in ["qa", "reviewer"] {
+                    c.push(task(
+                        ts.get(role)
+                            .and_then(Value::as_str)
+                            .ok_or("missing closed verifier")?,
+                        "ACCEPTED",
+                        false,
+                        Guard::States(&["IMPLEMENTED"]),
+                    )?);
+                }
+            } else {
+                c.push(Change::CloseRound(text(p, "round_id")?.into()));
+            }
+            for id in p["published"]
+                .as_array()
+                .ok_or("missing published identities")?
+            {
+                c.push(Change::Publication(
+                    id.as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or("invalid published identity")?
+                        .into(),
+                ));
+            }
+        }
+        "task.accepted" => one(&mut c, p, "ACCEPTED", false, Guard::Always)?,
+        "task.migrated" => {
+            transition(p, &mut c)?;
+        }
+        "task.consult_finished" => {
+            if !matches!(
+                p["status"].as_str(),
+                Some("CANCELLED" | "COMPLETED" | "FAILED" | "BLOCKED" | "INCOMPLETE")
+            ) {
+                return Err("unknown consultation status".into());
+            }
+            one(
+                &mut c,
+                p,
+                if p["status"] == "CANCELLED" {
+                    "CANCELLED"
+                } else {
+                    "IMPLEMENTED"
+                },
+                false,
+                Guard::Always,
+            )?;
+        }
+        "supervisor.rearmed" if p["attempt_id"].is_string() => c.push(Change::ViaAttempt {
+            id: text(p, "attempt_id")?.into(),
+            state: "CANCELLED".into(),
+            guard: Guard::States(&[
+                "PENDING",
+                "READY",
+                "LEASED",
+                "RUNNING",
+                "VERIFYING",
+                "BLOCKED",
+            ]),
+        }),
+        "pause.withdrawn" | "blocked.withdrawn" => {
+            if !transition(p, &mut c)? {
+                one(&mut c, p, "READY", false, Guard::Supervisor)?;
+            }
+        }
+        "run.cancelled" => c.push(Change::CancelRun(
+            run.ok_or("missing cancelled Run")?.into(),
+        )),
+        "reconcile.attempt" if !p["task"]["to"].is_null() => {
+            one(&mut c, p, text(&p["task"], "to")?, false, Guard::Always)?
+        }
+        _ => {}
+    }
+    Ok(c)
+}
+fn one(
+    c: &mut Vec<Change>,
+    p: &Value,
+    state: &str,
+    birth: bool,
+    guard: Guard,
+) -> Result<(), String> {
+    c.push(task(text(p, "task_id")?, state, birth, guard)?);
+    Ok(())
+}
+
+fn one_selected(p: &Value, c: &mut Vec<Change>) -> Result<(), String> {
+    c.push(task(text(p, "task_id")?, "LEASED", false, Guard::Always)?);
+    c.push(Change::Attempt {
+        id: text(p, "attempt_id")?.into(),
+        task: Some(text(p, "task_id")?.into()),
+        state: "PREPARED".into(),
+    });
+    Ok(())
+}
+
+type Meta = (String, String, bool, String, i64);
+fn metadata(conn: &Connection, id: &str) -> Result<Option<Meta>, PersistError> {
+    stmt(conn, StmtId::ImmutableTaskMeta)?
+        .query_row([id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()
+        .map_err(sqlite_error)
+}
+fn attempt_source(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(Option<String>, String)>, PersistError> {
+    stmt(conn, StmtId::AttemptStartSource)?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(sqlite_error)
+}
+/// Resolve only immutable identities, and validate the whole change set before writing any member.
+pub(super) fn resolve(
+    conn: &Connection,
+    changes: Vec<Change>,
+) -> Result<Result<Vec<Change>, String>, PersistError> {
+    let mut out = Vec::new();
+    for change in changes {
+        match change {
+            Change::Task { ref id, .. } if metadata(conn, id)?.is_none() => {
+                return Ok(Err(format!("missing immutable Task {id}")));
+            }
+            Change::ViaAttempt { id, state, guard } => {
+                let Some((_, task)) = attempt_source(conn, &id)? else {
+                    return Ok(Err(format!("missing immutable Attempt {id}")));
+                };
+                out.push(Change::Task {
+                    id: task,
+                    state,
+                    birth: false,
+                    guard,
+                });
+                continue;
+            }
+            Change::Attempt {
+                ref id, ref task, ..
+            } => {
+                let Some((_, owner)) = attempt_source(conn, id)? else {
+                    return Ok(Err(format!("missing immutable Attempt {id}")));
+                };
+                if task.as_ref().is_some_and(|t| t != &owner) {
+                    return Ok(Err(format!("Attempt {id} belongs to another Task")));
+                }
+            }
+            Change::CloseRound(id) => {
+                let raw: Option<String> = stmt(conn, StmtId::SourceEventById)?
+                    .query_row([crate::ids::child_id(&id, "opened")], |r| r.get(0))
+                    .optional()
+                    .map_err(sqlite_error)?;
+                let Some(p) = raw.and_then(|r| serde_json::from_str::<Value>(&r).ok()) else {
+                    return Ok(Err(format!("missing round {id}")));
+                };
+                for role in ["qa", "reviewer"] {
+                    let Some(t) = p["tasks"][role].as_str() else {
+                        return Ok(Err(format!("missing {role} for round {id}")));
+                    };
+                    out.push(Change::Task {
+                        id: t.into(),
+                        state: "ACCEPTED".into(),
+                        birth: false,
+                        guard: Guard::States(&["IMPLEMENTED"]),
+                    });
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.push(change);
+    }
+    Ok(Ok(out))
+}
+
+pub(super) fn apply(
+    conn: &Connection,
+    g: i64,
+    seq: i64,
+    changes: &[Change],
+) -> Result<(), PersistError> {
+    for c in changes {
+        apply_one(conn, g, seq, c)?;
+    }
+    winners(conn, g, seq)?;
+    Ok(())
+}
+pub(super) fn apply_one(
+    conn: &Connection,
+    g: i64,
+    seq: i64,
+    c: &Change,
+) -> Result<(), PersistError> {
+    match c {
+        Change::Task {
+            id,
+            state,
+            birth,
+            guard,
+        } => {
+            let Some((run, role, _, _, _)) = metadata(conn, id)? else {
+                return Err(PersistError::IntegrityViolation(format!(
+                    "missing Task {id}"
+                )));
+            };
+            let old: Option<String> = stmt(conn, StmtId::TaskHeadGet)?
+                .query_row(params![g, id], |r| r.get(0))
+                .optional()
+                .map_err(sqlite_error)?;
+            let accepted = match guard {
+                Guard::Always => true,
+                Guard::States(states) => old.as_ref().is_some_and(|s| states.contains(&s.as_str())),
+                Guard::Cancel => {
+                    !matches!(old.as_deref(), Some("ACCEPTED" | "CANCELLED"))
+                        && !(old.as_deref() == Some("IMPLEMENTED")
+                            && stmt(conn, StmtId::EffectiveEventAtH)?
+                                .query_row(
+                                    params![
+                                        g,
+                                        crate::ids::child_id(id, "consult/finished"),
+                                        "task.consult_finished",
+                                        seq - 1
+                                    ],
+                                    |_| Ok(()),
+                                )
+                                .optional()
+                                .map_err(sqlite_error)?
+                                .is_some())
+                }
+                Guard::Supervisor => old.as_ref().is_some_and(|s| s == "LEASED"),
+            };
+            if accepted {
+                let state = if matches!(guard, Guard::Supervisor) && role == "commander" {
+                    "CANCELLED"
+                } else {
+                    state
+                };
+                snapshot(conn, g, seq, id, &run, state, *birth)?;
+            }
+        }
+        Change::Attempt { id, state, .. } => {
+            let Some((start, task)) = attempt_source(conn, id)? else {
+                return Err(PersistError::IntegrityViolation(format!(
+                    "missing Attempt {id}"
+                )));
+            };
+            let start = if state == "PREPARED" { None } else { start };
+            stmt(conn, StmtId::AttemptHeadUpsert)?
+                .execute(params![g, id, task, state, start])
+                .map_err(sqlite_error)?;
+            let state: Option<String> = stmt(conn, StmtId::TaskHeadGet)?
+                .query_row(params![g, task], |r| r.get(0))
+                .optional()
+                .map_err(sqlite_error)?;
+            if let Some(state) = state {
+                let meta = metadata(conn, &task)?.ok_or_else(|| {
+                    PersistError::IntegrityViolation("missing Attempt Task".into())
+                })?;
+                snapshot(conn, g, seq, &task, &meta.0, &state, false)?;
+            }
+        }
+        Change::CancelRun(run) => {
+            let mut key = (0, String::new());
+            loop {
+                let page = birth_page(conn, g, run, seq - 1, &key, 100)?;
+                if page.is_empty() {
+                    break;
+                }
+                for (birth, id) in page {
+                    apply_one(
+                        conn,
+                        g,
+                        seq,
+                        &Change::Task {
+                            id: id.clone(),
+                            state: "CANCELLED".into(),
+                            birth: false,
+                            guard: Guard::Cancel,
+                        },
+                    )?;
+                    key = (birth, id);
+                }
+            }
+        }
+        Change::Publication(id) => {
+            stmt(conn, StmtId::PublicationInsert)?
+                .execute(params![g, id, seq])
+                .map_err(sqlite_error)?;
+        }
+        Change::ViaAttempt { .. } | Change::CloseRound(_) => {
+            return Err(PersistError::IntegrityViolation(
+                "unresolved UI change".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+fn snapshot(
+    conn: &Connection,
+    g: i64,
+    seq: i64,
+    id: &str,
+    run: &str,
+    state: &str,
+    birth: bool,
+) -> Result<(), PersistError> {
+    let running: Vec<(String, Option<String>)> = stmt(conn, StmtId::RunningAttemptSummary)?
+        .query_map(params![g, id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(sqlite_error)?
+        .collect::<Result<_, _>>()
+        .map_err(sqlite_error)?;
+    let unique = if running.len() == 1 {
+        Some(&running[0])
+    } else {
+        None
+    };
+    let instant = unique
+        .and_then(|a| a.1.as_deref())
+        .and_then(super::super::ui_task::parse_utc_instant);
+    let (sec, ns) = instant.unwrap_or_default();
+    let sec = i64::try_from(sec)
+        .map_err(|_| PersistError::IntegrityViolation("start seconds overflow".into()))?;
+    stmt(conn, StmtId::TaskHeadUpsert)?
+        .execute(params![g, id, run, state, instant.is_some(), sec, ns])
+        .map_err(sqlite_error)?;
+    stmt(conn, StmtId::TaskFactUpsert)?
+        .execute(params![
+            g,
+            seq,
+            id,
+            run,
+            birth,
+            state,
+            running.len() as i64,
+            unique.map(|a| &a.0),
+            instant.is_some(),
+            sec,
+            ns
+        ])
+        .map_err(sqlite_error)?;
+    stmt(conn, StmtId::PendingRunInsert)?
+        .execute(params![g, seq, run])
+        .map_err(sqlite_error)?;
+    Ok(())
+}
+pub(super) fn birth_page(
+    conn: &Connection,
+    g: i64,
+    run: &str,
+    h: i64,
+    key: &(i64, String),
+    limit: i64,
+) -> Result<Vec<(i64, String)>, PersistError> {
+    let mut page: Vec<(i64, String)> = stmt(conn, StmtId::HistoricalTaskSameSeq)?
+        .query_map(params![g, run, key.0, key.1, h, limit], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<_, _>>()
+        .map_err(sqlite_error)?;
+    if page.len() < (limit as usize) {
+        let rest = stmt(conn, StmtId::HistoricalTaskPage)?
+            .query_map(params![g, run, key.0, h, limit - page.len() as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error)?;
+        page.extend(rest);
+    }
+    Ok(page)
+}
+pub(super) fn winners(conn: &Connection, g: i64, seq: i64) -> Result<(), PersistError> {
+    loop {
+        let runs: Vec<String> = stmt(conn, StmtId::PendingRunPage)?
+            .query_map(params![g, seq, "", 100], |r| r.get(0))
+            .map_err(sqlite_error)?
+            .collect::<Result<_, _>>()
+            .map_err(sqlite_error)?;
+        if runs.is_empty() {
+            break;
+        }
+        for run in runs {
+            let winner: Option<String> = stmt(conn, StmtId::TaskHeadWinner)?
+                .query_row(params![g, run], |r| r.get(0))
+                .optional()
+                .map_err(sqlite_error)?;
+            stmt(conn, StmtId::WinnerInsert)?
+                .execute(params![g, run, seq, winner])
+                .map_err(sqlite_error)?;
+            stmt(conn, StmtId::PendingRunDelete)?
+                .execute(params![g, seq, run])
+                .map_err(sqlite_error)?;
+        }
+    }
+    Ok(())
+}

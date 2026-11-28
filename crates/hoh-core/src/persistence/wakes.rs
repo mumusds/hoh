@@ -2218,7 +2218,7 @@ pub(super) fn withdraw_turn(
                 event_id: child_id(attempt_id, "withdrawn"),
                 run_id: Some(run_id),
                 kind: crate::kinds::ProducedEventKind::SupervisorWithdrawn,
-                payload: json!({"attempt_id": attempt_id, "task_id": task_id}),
+                payload: json!({"attempt_id": attempt_id, "task_id": task_id, "task_transition": (task_state=="LEASED").then(||json!({"from":"LEASED","to":"CANCELLED"}))}),
             }],
             ..Commit::default()
         },
