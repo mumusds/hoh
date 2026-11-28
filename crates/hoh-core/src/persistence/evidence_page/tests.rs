@@ -34,6 +34,28 @@ fn evidence_page_filters_by_candidate_and_test_and_classifies_diagnostics() -> R
          INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason) VALUES('AC-1','s2','c-cur','ev-2','PASS','ok');"
     ))?;
 
+    // CR-044 removes the mutable candidate-table fallback. Preserve all behavioral assertions
+    // with the immutable freeze/round facts that establish the fixture's stated lifecycle.
+    for (id, kind, payload) in [
+        (
+            "c-old/frozen",
+            "candidate.frozen",
+            json!({"candidate_id":"c-old"}),
+        ),
+        (
+            "c-cur/frozen",
+            "candidate.frozen",
+            json!({"candidate_id":"c-cur"}),
+        ),
+        (
+            "c-cur/round/1/opened",
+            "verification.round_opened",
+            json!({"candidate_id":"c-cur","round_id":"c-cur/round/1"}),
+        ),
+    ] {
+        conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r1',?2,?3,'now')",params![id,kind,payload.to_string()])?;
+    }
+
     for id in ["ev-1", "ev-2"] {
         conn.execute(
             "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
@@ -674,17 +696,10 @@ fn evidence_page_candidate_state_replay_matches_production_transitions() -> R {
         )?;
         let mut cache = HashMap::new();
         let mut stats = QueryStats::default();
-        let got = reconstruct_candidate_state_at_h(
-            &conn,
-            "r1",
-            &cid,
-            &live_state,
-            h,
-            &mut cache,
-            &mut stats,
-        )?;
+        let got = reconstruct_candidate_state_at_h(&conn, "r1", &cid, h, &mut cache, &mut stats)?;
         assert_eq!(
-            got, expected,
+            got.as_deref(),
+            Some(expected.as_str()),
             "replay mismatch for {cid} at H={h} (live={live_state})"
         );
         assert_eq!(stats.fullscan_steps, 0);
@@ -920,18 +935,20 @@ async fn s5_fix3_504_replay_observes_real_store_candidate_transitions() -> R {
             observe(&mut snapshots)?,
             if pass { "INVALID" } else { "REJECTED" }
         );
-        let live = snapshots.last().expect("snapshots").1.clone();
         for (h, expected) in snapshots {
             let state = reconstruct_candidate_state_at_h(
                 &conn,
                 "R",
                 &candidate,
-                &live,
                 h,
                 &mut HashMap::new(),
                 &mut QueryStats::default(),
             )?;
-            assert_eq!(state, expected, "Store replay pass={pass}, H={h}");
+            assert_eq!(
+                state.as_deref(),
+                Some(expected.as_str()),
+                "Store replay pass={pass}, H={h}"
+            );
         }
         drop(conn);
         drop(store);
@@ -987,6 +1004,212 @@ fn s5_fix3_601_evidence_budget_deep_cursor_and_limit_500_every_scenario() -> R {
         for (case, (small, big)) in sizes[0].iter().zip(&sizes[1]).enumerate() {
             assert_bounded_16n(&format!("evidence/{scenario}/case-{case}"), *small, *big);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn cr044_502_invalid_history_ignores_mutable_candidate_state() -> R {
+    let (conn, _, _) = seed_evidence_scale(1, "filler_events_dense")?;
+    conn.execute_batch("INSERT INTO evidence VALUES('inv','c1','a1','art-1','unit','check','INVALID','product','now');
+      INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+        VALUES('p','inv/evidence','r1','evidence.recorded','{\"evidence_id\":\"inv\",\"candidate_id\":\"c1\",\"outcome\":\"INVALID\"}','now');")?;
+    let h = conn.last_insert_rowid();
+    let mut stats = QueryStats::default();
+    assert_eq!(
+        reconstruct_candidate_state_at_h(&conn, "r1", "c1", h, &mut HashMap::new(), &mut stats)?
+            .as_deref(),
+        Some("INVALID")
+    );
+    let at_h = query(&conn, "r1", None, None, 500, None).expect("current page");
+    assert!(
+        at_h.items
+            .iter()
+            .all(|e| e.candidate_state.as_deref() == Some("INVALID"))
+    );
+    conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p','later','r1','run.control','{}','now')", [])?;
+    let cursor = Cursor {
+        route: ROUTE.into(),
+        run: Some("r1".into()),
+        query_digest: query_digest(&json!({"candidate_id":null,"test_id":null,"limit":500})),
+        h,
+        generation: 0,
+        position: "0".into(),
+    }
+    .encode();
+    assert_eq!(
+        at_h,
+        query(&conn, "r1", None, None, 500, Some(&cursor)).expect("historical page")
+    );
+    Ok(())
+}
+
+#[test]
+fn cr044_current_candidate_has_no_mutable_fixture_fallback() -> R {
+    let (conn, _, _) = seed_evidence_scale(1, "filler_events_dense")?;
+    // Legacy/incomplete fixture has current rows but no immutable freeze fact at any H.
+    conn.execute("DELETE FROM events WHERE event_id='c1/frozen'", [])?;
+    let h = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+    let mut stats = QueryStats::default();
+    assert_eq!(
+        current_candidate_at_h(&conn, "r1", h, Some(&"a".repeat(64)), &mut stats)?,
+        None
+    );
+    let page = query(&conn, "r1", None, None, 500, None).expect("missing-freeze page");
+    assert!(!page.items.is_empty());
+    assert!(
+        page.items.iter().all(|item| item.candidate_state.is_none()),
+        "CR044-204: a mutable row without an immutable freeze cannot supply historical state"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr044_201_deferred_late_and_retry_publish_each_evidence_once() -> R {
+    use crate::persistence::{
+        completion::tests as completion, issues::tests as issues, join::tests as join,
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-s5-acceptance-publication-")
+        .tempdir()?;
+    let (store, path) = completion::open(dir.path())?;
+    let db = Connection::open(&path)?;
+    let candidate = issues::freeze_d(&store, &path, 0, 'b').await?;
+    join::start_all(&store, &path).await?;
+    let round = child_id(&candidate, "round/1");
+    let (qa, reviewer) = join::attempts_of(&path, &round)?;
+    db.execute_batch("INSERT INTO specs SELECT 'same-bytes-Y',project_id,sha256,2 FROM specs WHERE spec_id='s1';
+        INSERT INTO requirements SELECT requirement_id,'same-bytes-Y',title,required_release,release_class FROM requirements WHERE spec_id='s1';
+        INSERT INTO acceptance_criteria SELECT ac_id,requirement_id,'same-bytes-Y',body,check_id FROM acceptance_criteria WHERE spec_id='s1';
+        UPDATE runs SET spec_id='same-bytes-Y' WHERE run_id='R';")?;
+    let mut first = crate::persistence::evidence::tests::recording("deferred-Y", &candidate, &qa);
+    first.rows[0].ac_id = "AC-1-01".into();
+    first.rows[0].spec_id = "same-bytes-Y".into();
+    store.record_evidence(first.clone()).await?;
+    store.record_evidence(first.clone()).await?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM acceptance_results WHERE evidence_id='deferred-Y'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    assert_eq!(
+        query(&db, "R", Some(&candidate), None, 500, None)
+            .expect("deferred page")
+            .items[0]
+            .results
+            .len(),
+        0
+    );
+    issues::settle(&store, &path, &qa, ("qa", "PASS"), &[], &[]).await?;
+    issues::settle(&store, &path, &reviewer, ("reviewer", "PASS"), &[], &[]).await?;
+    for _ in 0..3 {
+        issues::reconcile(&store).await?;
+    }
+    for _ in 0..3 {
+        store.record_evidence(first.clone()).await?;
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM acceptance_results WHERE evidence_id='deferred-Y'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    let closed = query(&db, "R", Some(&candidate), None, 500, None).expect("closed page");
+    let result = &closed
+        .items
+        .iter()
+        .find(|i| i.evidence_id == "deferred-Y")
+        .expect("evidence")
+        .results;
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].spec_id, "same-bytes-Y");
+    assert_eq!(result[0].spec_revision, 2);
+    let mut late = crate::persistence::evidence::tests::recording("late-Y", &candidate, &qa);
+    late.rows[0].ac_id = "AC-1-01".into();
+    late.rows[0].spec_id = "same-bytes-Y".into();
+    late.source = crate::persistence::RecordingSource::Recovery;
+    store.record_evidence(late.clone()).await?;
+    store.record_evidence(late).await?;
+    issues::reconcile(&store).await?;
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM acceptance_results WHERE evidence_id='late-Y'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM events WHERE kind='verification.round_closed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn cr044_502_invalid_tail_budget_first_deep_limit_1_500_and_all_h() -> R {
+    let mut measurements = Vec::new();
+    for n in [1000, 16000] {
+        let (conn, _, _) = seed_evidence_scale(n, "historical_h_replay")?;
+        let before: i64 = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+        conn.execute_batch("INSERT INTO evidence VALUES('invalid-tail','c1','a1','art-1','unit','check','INVALID','product','now');
+          UPDATE candidates SET state='INVALID' WHERE candidate_id='c1';
+          INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p','invalid-tail/evidence','r1','evidence.recorded','{\"evidence_id\":\"invalid-tail\",\"candidate_id\":\"c1\",\"outcome\":\"INVALID\",\"deferred_rows\":false}','now');")?;
+        let invalid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p','after-invalid','r1','run.control','{}','now')",[])?;
+        let current = conn.last_insert_rowid();
+        let mut cases = Vec::new();
+        for (name, h, expected) in [
+            ("before-invalid", before, "VERIFYING"),
+            ("after-invalid", invalid, "INVALID"),
+            ("current", current, "INVALID"),
+        ] {
+            for deep in [false, true] {
+                for limit in [1, 500] {
+                    let cursor = Cursor {
+                        route: ROUTE.into(),
+                        run: Some("r1".into()),
+                        query_digest: query_digest(
+                            &json!({"candidate_id":null,"test_id":null,"limit":limit}),
+                        ),
+                        h,
+                        generation: 0,
+                        position: if deep {
+                            (n / 2).to_string()
+                        } else {
+                            "0".into()
+                        },
+                    }
+                    .encode();
+                    let (page, stats) =
+                        query_with_stats(&conn, "r1", None, None, limit, Some(&cursor))
+                            .expect("budget page");
+                    assert_eq!(page.items.len(), limit);
+                    assert!(
+                        page.items
+                            .iter()
+                            .all(|r| r.candidate_state.as_deref() == Some(expected)),
+                        "{name}, deep={deep}, limit={limit}"
+                    );
+                    cases.push((format!("{name}/deep={deep}/limit={limit}"), stats));
+                }
+            }
+        }
+        measurements.push(cases);
+    }
+    for ((name, small), (other, big)) in measurements[0].iter().zip(&measurements[1]) {
+        assert_eq!(name, other);
+        println!("CR044_502_BUDGET {name}: N={small:?}; 16N={big:?}");
+        assert_bounded_16n(name, *small, *big);
     }
     Ok(())
 }

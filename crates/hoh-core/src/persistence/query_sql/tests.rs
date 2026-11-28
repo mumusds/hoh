@@ -17,7 +17,7 @@ fn registered_query_plans_use_declared_identity_and_range_searches() -> R {
          INSERT INTO artifacts VALUES('art',printf('%064d',0),'object',0,'application/json');",
     )?;
     conn.execute_batch(
-        "INSERT INTO ui_index_generations VALUES(1,1000,1000,1,1);
+        "UPDATE ui_index_generations SET indexed_through=1000,target_watermark=1000 WHERE generation=1;
         INSERT INTO ui_iteration_ranges VALUES(1,'r',1,'iteration',0,NULL);
         INSERT INTO sessions VALUES('session','codex','qa',NULL,NULL,'fixture','{}');",
     )?;
@@ -29,11 +29,45 @@ fn registered_query_plans_use_declared_identity_and_range_searches() -> R {
         )?;
         conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r','evidence.recorded',?2,'now')", params![crate::ids::child_id(&id,"evidence"),serde_json::json!({"evidence_id":id}).to_string()])?;
     }
-    conn.execute_batch("INSERT INTO ui_event_index(generation,seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id)
-        SELECT 1,seq,'r','iteration','a','qa',1,'session' FROM events;")?;
-    for path in REGISTER.iter() {
+    conn.execute_batch("INSERT INTO ui_event_index(generation,seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id,input_id,task_id,candidate_id,kind)
+        SELECT 1,seq,'r','iteration','a','qa',1,'session','input-'||seq,'task-'||seq,'c',kind FROM events;
+        INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) SELECT 'run-'||seq,'p','s','RUNNING','BUILD','now' FROM events;
+        INSERT INTO ui_pending_runs SELECT 1,1,'run-'||seq FROM events;
+        INSERT INTO ui_index_generations(generation,target_watermark) SELECT seq+1,1000 FROM events;")?;
+    for i in 0..1000 {
+        conn.execute(
+            "INSERT INTO ui_task_facts VALUES(1,?1,?2,'r',1,'RUNNING',1,'a',1,?1,0)",
+            params![i + 1, format!("task-{i}")],
+        )?;
+        conn.execute(
+            "INSERT INTO ui_task_heads VALUES(1,?1,'r','RUNNING',1,?2,0)",
+            params![format!("task-{i}"), i],
+        )?;
+        conn.execute(
+            "INSERT INTO ui_attempt_heads VALUES(1,?1,?2,'RUNNING','2026-11-28T00:00:00Z')",
+            params![format!("attempt-{i}"), format!("task-{i}")],
+        )?;
+        conn.execute(
+            "INSERT INTO ui_run_winner_facts VALUES(1,'r',?1,'t')",
+            [i + 1],
+        )?;
+        conn.execute(
+            "INSERT INTO ui_evidence_publications VALUES(1,?1,?2)",
+            params![format!("e-{i}"), i + 1],
+        )?;
+    }
+    for (i, path) in REGISTER.iter().enumerate() {
+        assert!(
+            !REGISTER[..i].iter().any(|p| p.id == path.id),
+            "duplicate {:?}",
+            path.id
+        );
         assert!(!path.purpose.is_empty() && !path.bound.is_empty());
-        assert!(!path.indexes.is_empty());
+        // A VALUES/UPSERT writer has no read-plan node; all other paths retain named SEARCHes.
+        assert!(
+            !path.indexes.is_empty()
+                || (path.sql.starts_with("INSERT INTO") && path.searches.is_empty())
+        );
         for index in path.indexes {
             assert!(path.searches.iter().any(|plan| plan.contains(index)));
         }
@@ -56,9 +90,21 @@ fn registered_query_plans_use_declared_identity_and_range_searches() -> R {
                 path.id
             );
         }
-        assert!(
-            !details.iter().any(|line| line.contains("TEMP B-TREE")),
-            "{:?}: {details:?}",
+        let sorts = details
+            .iter()
+            .filter(|line| line.contains("TEMP B-TREE"))
+            .count();
+        let bounded_sorts = match path.id {
+            StmtId::InputBirthWindow => 6, // Each separately LIMITED branch contains <=768 rows.
+            StmtId::InputLifecycle
+            | StmtId::InputAnswer
+            | StmtId::InputAttemptReservation
+            | StmtId::CandidateLifecycle => 1, // Fixed 8/2/2/4 full event ids.
+            _ => 0,
+        };
+        assert_eq!(
+            sorts, bounded_sorts,
+            "{:?}: unexpected unbounded sort: {details:?}",
             path.id
         );
         for table in [
@@ -70,6 +116,12 @@ fn registered_query_plans_use_declared_identity_and_range_searches() -> R {
             "ev",
             "e",
             "i",
+            "ui_task_facts",
+            "ui_task_heads",
+            "ui_attempt_heads",
+            "ui_run_winner_facts",
+            "ui_evidence_publications",
+            "ui_pending_runs",
         ] {
             assert!(
                 !details.iter().any(|line| line == &format!("SCAN {table}")
@@ -120,6 +172,41 @@ fn timeline_and_registered_helpers_have_no_inline_query_preparation() {
         "stats.query_row(conn, \"SELECT 1\", [], f)",
     ] {
         assert!(unregistered(bypass), "guard missed {bypass}");
+    }
+}
+
+/// Guard the completed reader slices explicitly. Deferred publication/input identity reconstruction
+/// and ui_task remain blocked on the shared reducer; this is not the four-route transitive guard.
+#[test]
+fn registered_reader_helpers_have_no_inline_query_preparation() {
+    let functions = [
+        (include_str!("../input_page.rs"), "query_in_tx"),
+        (include_str!("../evidence_page.rs"), "query_in_tx"),
+        (include_str!("../evidence_page.rs"), "fetch_acceptance_rows"),
+        (
+            include_str!("../evidence_page.rs"),
+            "evidence_visibility_at_h",
+        ),
+        (
+            include_str!("../evidence_page.rs"),
+            "lookup_candidate_frozen_seq",
+        ),
+        (include_str!("../evidence_page.rs"), "run_spec_at_h"),
+        (
+            include_str!("../evidence_page.rs"),
+            "current_candidate_at_h",
+        ),
+    ];
+    for (source, name) in functions {
+        let signature = format!("\nfn {name}(");
+        let body = source
+            .split(&signature)
+            .nth(1)
+            .expect("named helper")
+            .split("\nfn ")
+            .next()
+            .expect("helper end");
+        assert!(!unregistered(body), "{name}: use registered stmt()");
     }
 }
 
@@ -175,5 +262,175 @@ fn s5_fix3_cached_statement_work_excludes_prior_unmeasured_helpers() -> R {
         measurements[1].compiled_statements <= measurements[0].compiled_statements,
         "old automatic recompilations do not belong to this page: {measurements:?}"
     );
+    Ok(())
+}
+
+/// SQL contract components only. The Host/reducer must still check affected rows and own rollback.
+#[test]
+fn cr044_303_402_generation_cas_preserves_raw_checkpoint_and_atomic_activation() -> R {
+    let conn = Connection::open_in_memory()?;
+    crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+    conn.execute_batch("INSERT INTO projects VALUES('p','/repo',0,'now');
+        INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES('r','p','RUNNING','BUILD','now');
+        INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p','e','r','plan.imported','{}','now');")?;
+    assert_eq!(
+        stmt(&conn, StmtId::GenerationCreate)?.execute(params![2, 1, 0])?,
+        1
+    );
+    let raw = r#"{"phase":"tasks","task_id":"a","birth_seq":1}"#;
+    assert_eq!(
+        stmt(&conn, StmtId::GenerationAdvance)?.execute(params![
+            2,
+            0,
+            1,
+            1,
+            raw,
+            0,
+            None::<i64>,
+            None::<String>
+        ])?,
+        1
+    );
+    for key in ["{}", "null", r#"{"phase":"wrong"}"#, "broken"] {
+        assert!(
+            conn.execute(
+                "UPDATE ui_index_generations SET pending_key=?1 WHERE generation=2",
+                [key]
+            )
+            .is_err(),
+            "{key}"
+        );
+    }
+    assert!(
+        conn.execute(
+            "UPDATE ui_index_generations SET pending_key=NULL WHERE generation=2",
+            []
+        )
+        .is_err()
+    );
+    assert_eq!(
+        stmt(&conn, StmtId::GenerationReady)?.execute(params![2, 1])?,
+        0
+    );
+    let equivalent = r#"{ "birth_seq":1, "task_id":"a", "phase":"tasks" }"#;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(raw)?,
+        serde_json::from_str::<serde_json::Value>(equivalent)?
+    );
+    assert_eq!(
+        stmt(&conn, StmtId::GenerationAdvance)?.execute(params![
+            2,
+            1,
+            1,
+            None::<i64>,
+            None::<String>,
+            0,
+            1,
+            equivalent
+        ])?,
+        0
+    );
+    assert_eq!(
+        stmt(&conn, StmtId::GenerationAdvance)?.execute(params![
+            2,
+            1,
+            1,
+            None::<i64>,
+            None::<String>,
+            0,
+            1,
+            raw
+        ])?,
+        1
+    );
+    for (generation, w) in [(2, 0), (999, 1)] {
+        conn.execute_batch("BEGIN")?;
+        assert_eq!(stmt(&conn, StmtId::GenerationDeactivate)?.execute([])?, 1);
+        assert_eq!(
+            stmt(&conn, StmtId::GenerationReady)?.execute(params![generation, w])?,
+            0
+        );
+        conn.execute_batch("ROLLBACK")?;
+        assert_eq!(
+            stmt(&conn, StmtId::ServingGeneration)?.query_row([], |r| r.get::<_, i64>(0))?,
+            1
+        );
+    }
+    conn.execute_batch("BEGIN")?;
+    assert_eq!(stmt(&conn, StmtId::GenerationDeactivate)?.execute([])?, 1);
+    assert_eq!(
+        stmt(&conn, StmtId::GenerationReady)?.execute(params![2, 1])?,
+        1
+    );
+    conn.execute_batch("COMMIT")?;
+    assert_eq!(
+        stmt(&conn, StmtId::GenerationReady)?.execute(params![2, 1])?,
+        0,
+        "duplicate Ready is refused"
+    );
+    assert_eq!(
+        stmt(&conn, StmtId::LiveGenerationAdvance)?.execute(params![2, 1])?,
+        1
+    );
+    assert_eq!(
+        stmt(&conn, StmtId::LiveGenerationAdvance)?.execute(params![2, 0])?,
+        1
+    );
+    let through: i64 = stmt(&conn, StmtId::ServingGeneration)?.query_row([], |r| r.get(1))?;
+    assert_eq!(
+        through, 1,
+        "a nested older live seq cannot lower the frontier"
+    );
+    Ok(())
+}
+
+#[test]
+fn cr044_305_duplicate_publication_and_winner_abort_the_component_transaction() -> R {
+    let conn = Connection::open_in_memory()?;
+    crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+    conn.execute_batch("INSERT INTO projects VALUES('p','/repo',0,'now');
+        INSERT INTO specs VALUES('s','p',printf('%064d',0),1);
+        INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r','p','s','RUNNING','BUILD','now');
+        INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('t','r','s','RUNNING','developer',1,0);
+        INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p','e','r','plan.imported','{}','now');")?;
+    assert_eq!(
+        stmt(&conn, StmtId::WinnerInsert)?.execute(params![1, "r", 1, None::<String>])?,
+        1
+    );
+    assert_eq!(
+        stmt(&conn, StmtId::PublicationInsert)?.execute(params![1, "evidence", 1])?,
+        1
+    );
+    for winner in [None, Some("t")] {
+        conn.execute_batch("BEGIN")?;
+        stmt(&conn, StmtId::PendingRunInsert)?.execute(params![1, 1, "r"])?;
+        assert!(
+            stmt(&conn, StmtId::WinnerInsert)?
+                .execute(params![1, "r", 1, winner])
+                .is_err()
+        );
+        conn.execute_batch("ROLLBACK")?;
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM ui_pending_runs", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+    }
+    conn.execute_batch("BEGIN")?;
+    stmt(&conn, StmtId::PendingRunInsert)?.execute(params![1, 1, "r"])?;
+    assert!(
+        stmt(&conn, StmtId::PublicationInsert)?
+            .execute(params![1, "evidence", 1])
+            .is_err()
+    );
+    conn.execute_batch("ROLLBACK")?;
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM ui_pending_runs", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    let winner: Option<String> =
+        stmt(&conn, StmtId::TaskWinnerAtH)?.query_row(params![1, "r", 1], |r| r.get(0))?;
+    assert_eq!(winner, None, "an explicit NULL winner is a retained fact");
     Ok(())
 }

@@ -1,6 +1,7 @@
 //! Reconstructed input history pages at a fixed committed watermark H (CR-028 C3, Q10, DC-M4T03S5a).
 
 use super::pages::{Cursor, CursorError, QueryError, QueryStats, query_digest};
+use super::query_sql::{StmtId, stmt};
 use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
 use rusqlite::{Connection, params};
@@ -105,20 +106,13 @@ fn query_in_tx(
     cursor: Option<&str>,
 ) -> Result<(InputsPage, QueryStats), QueryError> {
     let mut stats = QueryStats::default();
-    let exists: bool = stats.query_row(
-        conn,
-        "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id = ?1)",
-        params![run_id],
-        |r| r.get(0),
-    )?;
+    let exists: bool =
+        stats.registered_row(conn, StmtId::RunExists, params![run_id], |r| r.get(0))?;
     if !exists {
         return Err(QueryError::RunNotFound(run_id.to_owned()));
     }
 
-    let current_max: i64 =
-        stats.query_row(conn, "SELECT coalesce(max(seq), 0) FROM events", [], |r| {
-            r.get(0)
-        })?;
+    let current_max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;
     let digest = query_digest(&json!({"limit": limit}));
 
     // Validate cursor binding, watermark upper bound (<= current_max), and position syntax BEFORE
@@ -230,46 +224,6 @@ fn query_in_tx(
     // Each birth kind (`input.accepted`, `input.queued`, `input.rejected`) is sought on both
     // `run_id = ?1` and `run_id IS NULL` (Q10 / ADR-031 project-scoped Records) through
     // `events_run_kind(run_id, kind, seq)`, with kind strings bound as parameters (?4, ?5, ?6).
-    const BIRTH_WINDOW_SQL: &str = "\
-        SELECT seq, event_id, run_id, kind, payload_json FROM ( \
-            SELECT seq, event_id, run_id, kind, payload_json FROM ( \
-                SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                WHERE run_id = ?1 AND kind = ?4 AND seq > ?2 AND seq <= ?3 \
-                ORDER BY seq ASC LIMIT ?7 \
-            ) \
-            UNION ALL \
-            SELECT seq, event_id, run_id, kind, payload_json FROM ( \
-                SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                WHERE run_id = ?1 AND kind = ?5 AND seq > ?2 AND seq <= ?3 \
-                ORDER BY seq ASC LIMIT ?7 \
-            ) \
-            UNION ALL \
-            SELECT seq, event_id, run_id, kind, payload_json FROM ( \
-                SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                WHERE run_id = ?1 AND kind = ?6 AND seq > ?2 AND seq <= ?3 \
-                ORDER BY seq ASC LIMIT ?7 \
-            ) \
-            UNION ALL \
-            SELECT seq, event_id, run_id, kind, payload_json FROM ( \
-                SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                WHERE run_id IS NULL AND kind = ?4 AND seq > ?2 AND seq <= ?3 \
-                ORDER BY seq ASC LIMIT ?7 \
-            ) \
-            UNION ALL \
-            SELECT seq, event_id, run_id, kind, payload_json FROM ( \
-                SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                WHERE run_id IS NULL AND kind = ?5 AND seq > ?2 AND seq <= ?3 \
-                ORDER BY seq ASC LIMIT ?7 \
-            ) \
-            UNION ALL \
-            SELECT seq, event_id, run_id, kind, payload_json FROM ( \
-                SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                WHERE run_id IS NULL AND kind = ?6 AND seq > ?2 AND seq <= ?3 \
-                ORDER BY seq ASC LIMIT ?7 \
-            ) \
-        ) \
-        ORDER BY seq ASC \
-        LIMIT ?7";
 
     while cursor_pos.is_none() && scan_after < h && entries_visited < INPUT_WINDOW_ENTRIES {
         let rem = INPUT_WINDOW_ENTRIES - entries_visited;
@@ -277,7 +231,7 @@ fn query_in_tx(
         let take_sql = i64::try_from(take).unwrap_or(INPUT_WINDOW_ENTRIES as i64);
 
         let batch: Vec<(i64, String, Option<String>, String, String)> = {
-            let mut stmt = conn.prepare(BIRTH_WINDOW_SQL).map_err(sqlite_error)?;
+            let mut stmt = stmt(conn, StmtId::InputBirthWindow)?;
             let out = stmt
                 .query_map(
                     params![
@@ -406,9 +360,9 @@ fn has_earlier_birth_event(
     if kind == "input.rejected" {
         // Canonical input.queued event id lookup via UNIQUE events(event_id).
         let q_id = child_id(input_id, "QUEUED");
-        let queued_before: Option<i64> = stats.query_row_optional(
+        let queued_before: Option<i64> = stats.registered_row_optional(
             conn,
-            "SELECT seq FROM events WHERE event_id = ?1 AND seq < ?2",
+            StmtId::InputQueuedBirth,
             params![q_id, cur_seq],
             |r| r.get(0),
         )?;
@@ -499,13 +453,7 @@ fn reconstruct_input_at_h(
     let id_pub_msg = child_id(&input_id, "public/message");
 
     {
-        let mut stmt = conn
-            .prepare(
-                "SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                 WHERE event_id IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) AND seq <= ?9 \
-                 ORDER BY seq ASC",
-            )
-            .map_err(sqlite_error)?;
+        let mut stmt = stmt(conn, StmtId::InputLifecycle)?;
         let rows = stmt
             .query_map(
                 params![
@@ -559,13 +507,7 @@ fn reconstruct_input_at_h(
     if let Some(cmd_id) = &birth_cmd_id {
         let qa_id = child_id(cmd_id, "answered");
         let draft_qa_id = child_id(cmd_id, "draft/answered");
-        let mut stmt = conn
-            .prepare(
-                "SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                 WHERE event_id IN (?1, ?2) AND kind = 'question.answered' AND seq <= ?3 \
-                 ORDER BY seq ASC",
-            )
-            .map_err(sqlite_error)?;
+        let mut stmt = stmt(conn, StmtId::InputAnswer)?;
         let rows = stmt
             .query_map(params![qa_id, draft_qa_id, h], |r| {
                 Ok((
@@ -648,9 +590,9 @@ fn reconstruct_input_at_h(
     //    non-canonical unit fixtures.
     let mut public_block_from_table: Option<String> = None;
     if !events.iter().any(|e| e.kind == "public.message") {
-        public_block_from_table = stats.query_row_optional(
+        public_block_from_table = stats.registered_row_optional(
             conn,
-            "SELECT block_id FROM public_input_blocks WHERE input_id = ?1 AND created_seq <= ?2",
+            StmtId::InputPublicIdentity,
             params![&input_id, h],
             |r| r.get(0),
         )?;
@@ -798,12 +740,7 @@ fn reconstruct_input_at_h(
         {
             let res_eid = child_id(&input_id, &format!("reserved/{att}"));
             let rel_eid = child_id(&input_id, &format!("released/{att}"));
-            let mut stmt = conn
-                .prepare(
-                    "SELECT seq, event_id, kind, payload_json FROM events \
-                     WHERE event_id IN (?1, ?2) AND seq <= ?3 ORDER BY seq ASC",
-                )
-                .map_err(sqlite_error)?;
+            let mut stmt = stmt(conn, StmtId::InputAttemptReservation)?;
             let rows = stmt
                 .query_map(params![res_eid, rel_eid, upper_bound], |r| {
                     Ok((
