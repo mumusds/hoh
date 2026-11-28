@@ -594,3 +594,152 @@ fn test_011_05_public_gap_events_have_one_builder() -> R {
     assert_eq!(builder, 1, "one gap builder in persistence/public.rs");
     Ok(())
 }
+
+#[tokio::test]
+async fn test_064_03_public_bodies_from_the_public_path_are_object_roots() -> R {
+    // M4-T03 slice 4 x M4-T09: bodies above the inline bound go through public::body (objects, artifacts,
+    // public_segments occurrences and the event's refs) for both a native part and an accepted input. The object
+    // GC must resolve both roots, keep the bodies past the grace period and index them, and still collect an
+    // unrooted registered object in the same collection.
+    use crate::persistence::{
+        ArtifactRow, CommandOutcome, Input, Intent, NewEvent, RunTarget, StoreClock, SubmitCommand,
+    };
+    use std::time::{Duration, SystemTime};
+    struct Later(SystemTime);
+    impl crate::delivery::Clock for Later {
+        fn now(&self) -> SystemTime {
+            self.0
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(".hoh/state.db");
+    let grace = Duration::from_secs(48 * 3600);
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            clock: Some(StoreClock(std::sync::Arc::new(Later(
+                SystemTime::now() + grace + Duration::from_secs(3600),
+            )))),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    Connection::open(&path)?.execute_batch(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now');
+         INSERT INTO specs VALUES('s','p',printf('%064d',1),1);
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r','p','s','RUNNING','AUTO','now');
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES('t','r','s','RUNNING','developer',1);
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a','t','RUNNING',1,1,1);",
+    )?;
+    store
+        .record_public("a", 1, part("native-body", 0, 0))
+        .await?;
+    let command_id = "cmd-large-input";
+    let input_id = crate::ids::child_id(command_id, "input");
+    let text = "accepted input body ".repeat(1000);
+    let accepted = store
+        .submit_command(SubmitCommand {
+            command_id: command_id.into(),
+            idempotency_key: command_id.into(),
+            kind: "SendInput".into(),
+            run_id: "r".into(),
+            expected_revision: 0,
+            payload: serde_json::json!({"text":text,"input_kind":"STEER","target_role":"developer"}),
+            payload_sha256: "b".repeat(64),
+            target: RunTarget::Input(Input::Send {
+                text: text.clone(),
+                target_role: Some("developer".into()),
+                input_kind: "STEER".into(),
+            }),
+            event: NewEvent {
+                intent: Intent::Progress,
+                project_id: "p".into(),
+                run_id: Some("r".into()),
+                event_id: command_id.into(),
+                kind: crate::kinds::ProducedEventKind::InputAccepted,
+                payload: serde_json::json!({"command_id": command_id}),
+            },
+            outbox: None,
+        })
+        .await?;
+    assert!(matches!(accepted, CommandOutcome::Accepted { .. }));
+    // A registered object no root names: the same collection must remove it.
+    let orphan = b"registered object without any root".to_vec();
+    let orphan_sha = crate::objects::put_checked(dir.path(), &orphan, 0, None)
+        .map_err(|e| e.to_string())?
+        .as_str()
+        .to_owned();
+    store
+        .debug_register_artifacts(vec![ArtifactRow {
+            path: crate::objects::relative_path(&orphan_sha),
+            sha256: orphan_sha.clone().into(),
+            bytes: orphan.len() as u64,
+            mime: "text/plain".into(),
+            kind: "fixture".into(),
+            name: "orphan".into(),
+        }])
+        .await?;
+    let segments: Vec<(String, String, String, Option<String>, Option<String>)> =
+        Connection::open(&path)?
+            .prepare("SELECT block_id,sha256,artifact_id,attempt_id,input_id FROM public_segments ORDER BY created_seq")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<Result<_, _>>()?;
+    assert!(
+        segments.iter().any(|s| s.3.as_deref() == Some("a"))
+            && segments
+                .iter()
+                .any(|s| s.4.as_deref() == Some(input_id.as_str())),
+        "both bodies are stored as public segment objects: {segments:?}"
+    );
+    for round in 0..2 {
+        let report = store.collect_objects(dir.path(), grace).await?;
+        assert_eq!(
+            report.collected,
+            if round == 0 {
+                vec![orphan_sha.clone()]
+            } else {
+                Vec::new()
+            },
+            "round {round}: only the unrooted object is collected: {report:?}"
+        );
+        assert!(
+            report.diagnostics.is_empty(),
+            "round {round}: every public root resolves: {:?}",
+            report.diagnostics
+        );
+        let reader = store.reader()?;
+        let references = reader.debug_object_references()?;
+        for (block, sha, artifact, ..) in &segments {
+            assert!(
+                dir.path()
+                    .join(crate::objects::relative_path(sha))
+                    .is_file(),
+                "round {round}: public body {sha} kept"
+            );
+            let info = reader
+                .artifact(artifact)?
+                .ok_or("public segment artifact")?;
+            assert!(!info.collected, "round {round}: {artifact} not tombstoned");
+            assert_eq!(info.text_kind.as_deref(), Some("text"));
+            assert!(
+                references
+                    .iter()
+                    .any(|(k, id, s)| k == "public_block" && id == block && s == sha),
+                "round {round}: {sha} indexed under its public block: {references:?}"
+            );
+            assert!(
+                references
+                    .iter()
+                    .any(|(k, _, s)| k == "public.message" && s == sha),
+                "round {round}: {sha} indexed under its public.message refs: {references:?}"
+            );
+        }
+        assert!(!references.iter().any(|(_, _, s)| *s == orphan_sha));
+    }
+    assert!(
+        !dir.path()
+            .join(crate::objects::relative_path(&orphan_sha))
+            .exists()
+    );
+    Ok(())
+}
