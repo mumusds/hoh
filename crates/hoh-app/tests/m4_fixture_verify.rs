@@ -392,4 +392,5 @@ fixture_faults!(
     m4_fixture_verify_manifest_not_object_fails,
     m4_fixture_verify_hard_link_fails,
     m4_fixture_verify_rewritten_after_copy_fails,
+    m4_fixture_verify_build_record_pin_fails,
 );

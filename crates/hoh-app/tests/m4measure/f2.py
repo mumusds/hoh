@@ -73,6 +73,7 @@ FIELDS = {
     'manifest_not_object': [('FIXTURE_PROVENANCE', 'manifest')],
     'hard_link': [('FIXTURE_NOT_REGULAR', str(DB))],
     'rewritten_after_copy': [('FIXTURE_ROOT_CHANGED', 'listing')],
+    'build_record_pin': [('FIXTURE_PROVENANCE', 'build_record.pin')],
 }
 # Cases whose whole mismatch list is the targeted one: the fault breaks nothing else (a real contiguous batch), or
 # verification stops at the step that found it (M4T03F2-103: no cascaded inventory or copy errors after step 1).
@@ -299,7 +300,8 @@ def fault(name, base):
                 p.unlink(); code = 'FIXTURE_MISSING_FILE'
             else:
                 data = p.read_bytes(); p.write_bytes(bytes([data[0] ^ 1]) + data[1:]); code = 'FIXTURE_HASH_MISMATCH'
-        elif name in ('prepare_source_changed', 'driver_source_changed', 'helper_hash', 'cc_version', 'toolchain_version'):
+        elif name in ('prepare_source_changed', 'driver_source_changed', 'helper_hash', 'cc_version', 'toolchain_version',
+                      'build_record_pin'):
             code, reseal = 'FIXTURE_PROVENANCE', True
             if name.endswith('source_changed'):
                 suffix = 'prepare.py' if name.startswith('prepare') else 'm4_fixture.rs'
@@ -309,6 +311,11 @@ def fault(name, base):
                 manifest['build_record']['builds']['helper']['sha256'] = 'a'*64
             elif name == 'cc_version':
                 manifest['build_record']['toolchain']['cc']['version'] = 'another cc\n'
+            elif name == 'build_record_pin':
+                # M4T03F2-003: the build record's own pin (tree and pinned file hashes) forged, manifest.pin intact.
+                recorded = manifest['build_record']['pin']
+                recorded['tree'] = '0' * 40
+                recorded['files'] = {path: 'b' * 64 for path in recorded['files']}
             else:
                 manifest['build_record']['toolchain']['pin_rustc'] = 'another rustc\n'
         else:

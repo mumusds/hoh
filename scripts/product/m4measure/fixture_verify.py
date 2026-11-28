@@ -27,6 +27,7 @@ REPO = Path(__file__).resolve().parents[3]
 EXPECT_FULL = {'runs': 100, 'iterations': 10, 'events': 1_000_000, 'objects': 10_000, 'object_bytes': 16384,
                'batch_rows': 500, 'batch_bytes': 1_048_576}
 IDENTITY_DIRS = ('scripts/product/m4measure/fixture', 'scripts/product/m4measure/sqlite-helper')
+PIN_FILES = {'contracts/sql/002_spec_drafting.sql': 'sql_002_sha256', 'Cargo.lock': 'cargo_lock_sha256'}
 DB = 'project/.hoh/state.db'
 TERMINAL = {'COMPLETED', 'FAILED', 'CANCELLED', 'INCOMPLETE'}
 ENDED = {'SETTLED', 'FAILED', 'CANCELLED'}
@@ -270,6 +271,13 @@ class Verifier:
             self.equal('FIXTURE_PROVENANCE', field, pin_now, value)
         recorded = manifest['build_record']
         self.equal('FIXTURE_PROVENANCE', 'build/record.json', recorded, json.loads(self.source.read('build/record.json')))
+        # M4T03F2-003: the build record's own pin (unpacked tree, pinned file hashes) is a recorded hash as well.
+        built, files = recorded['pin'], recorded['pin']['files']
+        self.equal('FIXTURE_PROVENANCE', 'build_record.pin.files', sorted(PIN_FILES), sorted(files))
+        built = {'commit': built['commit'], 'tree': built['tree'],
+                 **{key: files[path] if path in files else None for path, key in PIN_FILES.items()}}
+        for field, value in (('build_record.pin', pin_now), ('build_record.pin.manifest', manifest['pin'])):
+            self.equal('FIXTURE_PROVENANCE', field, value, built)
         head = self.git('rev-parse', 'HEAD', text=True).strip()
         current = {name: digest(body) for directory in IDENTITY_DIRS for name, body in build.blobs(self.repo, head, directory)}
         listed = {f['path']: f['sha256'] for f in recorded['self']['files']}
