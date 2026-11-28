@@ -1,0 +1,868 @@
+//! Scope-aware keymap validation and resolution (REQ-016, CR-028 §4, decisions Q10/Q11).
+//!
+//! Parametrised by the caller's known action list and palette-open action ID (the final canonical action IDs come
+//! from M4-T02 S5). Validates every binding whole before mutating any effective map:
+//! - Rejects unknown action, unknown scope, unknown/unproducible key, reserved keys (`Ctrl+C`, `Esc`, `Enter`,
+//!   `Ctrl+J`), and editor text punctuation (`/`, `?`, `.`, `,`) in `editor` or `global` scope.
+//! - Rejects same-scope same-key conflicts and any `global` binding overlapping an active scope (`editor`, `list`,
+//!   `dialog`), carrying `{ a: { action, scope, key }, b: { action, scope, key } }` details.
+//! - Allows the same key in mutually exclusive scopes (`editor`/`list`/`dialog`).
+//! - Requires the command palette action to keep a working `global` binding (allowing rebinding to a free global key
+//!   such as `Ctrl+O` and rejecting maps that leave the palette without a working global entry).
+//! - Any refused map leaves the effective map unchanged field by field.
+
+use crate::keys::KeySpec;
+use hoh_core::config::Keybinding;
+use ratatui::crossterm::event::KeyEvent;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+/// The scope in which a keybinding applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    Global,
+    Editor,
+    List,
+    Dialog,
+}
+
+impl Scope {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "global" => Some(Self::Global),
+            "editor" => Some(Self::Editor),
+            "list" => Some(Self::List),
+            "dialog" => Some(Self::Dialog),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Editor => "editor",
+            Self::List => "list",
+            Self::Dialog => "dialog",
+        }
+    }
+
+    /// Whether two scopes can be active at the same time (same scope, or either is `Global`).
+    pub const fn overlaps(self, other: Self) -> bool {
+        matches!((self, other), (Self::Global, _) | (_, Self::Global))
+            || (self as u8) == (other as u8)
+    }
+}
+
+impl fmt::Display for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A validated, normalised binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub action: String,
+    pub scope: Scope,
+    pub key: KeySpec,
+}
+
+/// One side of a binding conflict, carrying exact `action`, `scope`, and canonical `key`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingDetail {
+    pub action: String,
+    pub scope: String,
+    pub key: String,
+}
+
+/// Structured conflict details `{ a: { action, scope, key }, b: { action, scope, key } }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictDetails {
+    pub a: BindingDetail,
+    pub b: BindingDetail,
+}
+
+/// Why a keymap or override set was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeymapError {
+    UnknownScope {
+        action: String,
+        scope: String,
+        key: String,
+    },
+    UnknownAction {
+        action: String,
+        scope: String,
+        key: String,
+    },
+    UnknownKey {
+        action: String,
+        scope: String,
+        key: String,
+        reason: String,
+    },
+    ReservedKey {
+        action: String,
+        scope: String,
+        key: String,
+    },
+    ScopeDisallowedKey {
+        action: String,
+        scope: String,
+        key: String,
+        reason: String,
+    },
+    Conflict(Box<ConflictDetails>),
+    MissingPaletteGlobalKey {
+        action: String,
+    },
+}
+
+impl KeymapError {
+    /// Conflict details when this error is a binding conflict.
+    pub fn conflict_details(&self) -> Option<&ConflictDetails> {
+        match self {
+            Self::Conflict(details) => Some(details),
+            _ => None,
+        }
+    }
+
+    /// Structured JSON details for diagnostics and error reporting.
+    pub fn details_json(&self) -> serde_json::Value {
+        match self {
+            Self::UnknownScope { action, scope, key } => serde_json::json!({
+                "kind": "unknown_scope",
+                "action": action,
+                "scope": scope,
+                "key": key,
+                "allowed_scopes": hoh_core::config::KEYBINDING_SCOPES,
+            }),
+            Self::UnknownAction { action, scope, key } => serde_json::json!({
+                "kind": "unknown_action",
+                "action": action,
+                "scope": scope,
+                "key": key,
+            }),
+            Self::UnknownKey {
+                action,
+                scope,
+                key,
+                reason,
+            } => serde_json::json!({
+                "kind": "unknown_key",
+                "action": action,
+                "scope": scope,
+                "key": key,
+                "reason": reason,
+            }),
+            Self::ReservedKey { action, scope, key } => serde_json::json!({
+                "kind": "reserved_key",
+                "action": action,
+                "scope": scope,
+                "key": key,
+            }),
+            Self::ScopeDisallowedKey {
+                action,
+                scope,
+                key,
+                reason,
+            } => serde_json::json!({
+                "kind": "scope_disallowed_key",
+                "action": action,
+                "scope": scope,
+                "key": key,
+                "reason": reason,
+            }),
+            Self::Conflict(details) => serde_json::json!({
+                "a": {
+                    "action": details.a.action,
+                    "scope": details.a.scope,
+                    "key": details.a.key,
+                },
+                "b": {
+                    "action": details.b.action,
+                    "scope": details.b.scope,
+                    "key": details.b.key,
+                },
+            }),
+            Self::MissingPaletteGlobalKey { action } => serde_json::json!({
+                "kind": "missing_palette_global_key",
+                "action": action,
+                "scope": Scope::Global.as_str(),
+            }),
+        }
+    }
+}
+
+impl fmt::Display for KeymapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownScope { action, scope, key } => write!(
+                f,
+                "unknown scope \"{scope}\" for action \"{action}\" key \"{key}\" (allowed: global, editor, list, dialog)"
+            ),
+            Self::UnknownAction { action, scope, key } => {
+                write!(
+                    f,
+                    "unknown action \"{action}\" in scope \"{scope}\" key \"{key}\""
+                )
+            }
+            Self::UnknownKey {
+                action,
+                scope,
+                key,
+                reason,
+            } => write!(
+                f,
+                "unknown key \"{key}\" for action \"{action}\" in scope \"{scope}\": {reason}"
+            ),
+            Self::ReservedKey { action, scope, key } => write!(
+                f,
+                "reserved key \"{key}\" cannot be rebound (action \"{action}\", scope \"{scope}\")"
+            ),
+            Self::ScopeDisallowedKey {
+                action,
+                scope,
+                key,
+                reason,
+            } => write!(
+                f,
+                "key \"{key}\" is disallowed in scope \"{scope}\" for action \"{action}\": {reason}"
+            ),
+            Self::Conflict(details) => write!(
+                f,
+                "keybinding conflict: ({}, {}, {}) overlaps ({}, {}, {})",
+                details.a.action,
+                details.a.scope,
+                details.a.key,
+                details.b.action,
+                details.b.scope,
+                details.b.key
+            ),
+            Self::MissingPaletteGlobalKey { action } => write!(
+                f,
+                "command palette action \"{action}\" must keep a working global keybinding"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for KeymapError {}
+
+/// Parametrised schema of known actions, the command palette open action, and built-in default bindings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeymapSchema {
+    known_actions: Vec<String>,
+    palette_action: String,
+    defaults: Vec<Binding>,
+}
+
+impl KeymapSchema {
+    pub fn new<I, S>(
+        known_actions: I,
+        palette_action: impl Into<String>,
+        defaults: &[Keybinding],
+    ) -> Result<Self, KeymapError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut known = Vec::new();
+        let mut seen = HashSet::new();
+        for action in known_actions {
+            let action = action.into();
+            if seen.insert(action.clone()) {
+                known.push(action);
+            }
+        }
+        let palette_action = palette_action.into();
+        if !seen.contains(&palette_action) {
+            return Err(KeymapError::UnknownAction {
+                action: palette_action,
+                scope: Scope::Global.as_str().to_owned(),
+                key: String::new(),
+            });
+        }
+        let defaults = validate_complete_inner(&known, &palette_action, defaults)?;
+        Ok(Self {
+            known_actions: known,
+            palette_action,
+            defaults,
+        })
+    }
+
+    pub fn known_actions(&self) -> &[String] {
+        &self.known_actions
+    }
+
+    pub fn palette_action(&self) -> &str {
+        &self.palette_action
+    }
+
+    pub fn defaults(&self) -> &[Binding] {
+        &self.defaults
+    }
+}
+
+/// Validated effective keymap with atomic override application and `(scope, key)` lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keymap {
+    schema: KeymapSchema,
+    overrides: Vec<Binding>,
+    effective: Vec<Binding>,
+    index: HashMap<(Scope, KeySpec), String>,
+}
+
+impl Keymap {
+    pub fn from_schema(schema: KeymapSchema) -> Self {
+        let effective = schema.defaults.clone();
+        let index = build_index(&effective);
+        Self {
+            schema,
+            overrides: Vec::new(),
+            effective,
+            index,
+        }
+    }
+
+    pub fn from_schema_with_overrides(
+        schema: KeymapSchema,
+        overrides: &[Keybinding],
+    ) -> Result<Self, KeymapError> {
+        let mut map = Self::from_schema(schema);
+        map.apply_overrides(overrides)?;
+        Ok(map)
+    }
+
+    /// Validate `overrides` over the schema defaults; only replaces the effective map on `Ok`.
+    pub fn apply_overrides(&mut self, overrides: &[Keybinding]) -> Result<(), KeymapError> {
+        let known: HashSet<&str> = self
+            .schema
+            .known_actions
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut parsed_overrides = Vec::with_capacity(overrides.len());
+        for raw in overrides {
+            parsed_overrides.push(parse_binding(&known, raw)?);
+        }
+
+        let overridden_actions: HashSet<&str> =
+            parsed_overrides.iter().map(|b| b.action.as_str()).collect();
+        let mut candidate = Vec::with_capacity(self.schema.defaults.len() + parsed_overrides.len());
+        for default_binding in &self.schema.defaults {
+            if !overridden_actions.contains(default_binding.action.as_str()) {
+                candidate.push(default_binding.clone());
+            }
+        }
+        candidate.extend(parsed_overrides.iter().cloned());
+
+        validate_effective_bindings(&candidate, &self.schema.palette_action)?;
+        let index = build_index(&candidate);
+
+        self.overrides = parsed_overrides;
+        self.effective = candidate;
+        self.index = index;
+        Ok(())
+    }
+
+    /// Validate a complete list of bindings directly against a known action list and palette action.
+    pub fn validate_complete<I, S>(
+        known_actions: I,
+        palette_action: &str,
+        bindings: &[Keybinding],
+    ) -> Result<Vec<Binding>, KeymapError>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let known: Vec<String> = known_actions.into_iter().map(Into::into).collect();
+        validate_complete_inner(&known, palette_action, bindings)
+    }
+
+    /// Restore the effective map to the schema defaults (clearing all overrides).
+    pub fn reset_to_defaults(&mut self) {
+        self.overrides.clear();
+        self.effective = self.schema.defaults.clone();
+        self.index = build_index(&self.effective);
+    }
+
+    /// Look up the action bound to `key` in `scope`, falling back to `Scope::Global`.
+    pub fn resolve(&self, scope: Scope, key: KeySpec) -> Option<&str> {
+        if key.is_reserved() {
+            return None;
+        }
+        self.index
+            .get(&(scope, key))
+            .or_else(|| {
+                (scope != Scope::Global)
+                    .then(|| self.index.get(&(Scope::Global, key)))
+                    .flatten()
+            })
+            .map(String::as_str)
+    }
+
+    /// Convenience lookup from a decoded `KeyEvent`.
+    pub fn resolve_event(&self, scope: Scope, event: KeyEvent) -> Option<&str> {
+        let spec = KeySpec::from_key_event(event)?;
+        self.resolve(scope, spec)
+    }
+
+    pub fn effective_bindings(&self) -> &[Binding] {
+        &self.effective
+    }
+
+    pub fn overrides(&self) -> &[Binding] {
+        &self.overrides
+    }
+
+    pub fn known_actions(&self) -> &[String] {
+        self.schema.known_actions()
+    }
+
+    /// All active global keys currently bound to the command palette action.
+    pub fn palette_global_keys(&self) -> Vec<KeySpec> {
+        self.effective
+            .iter()
+            .filter(|b| b.action == self.schema.palette_action && b.scope == Scope::Global)
+            .map(|b| b.key)
+            .collect()
+    }
+}
+
+fn validate_complete_inner(
+    known_actions: &[String],
+    palette_action: &str,
+    bindings: &[Keybinding],
+) -> Result<Vec<Binding>, KeymapError> {
+    let known: HashSet<&str> = known_actions.iter().map(String::as_str).collect();
+    let mut parsed = Vec::with_capacity(bindings.len());
+    for raw in bindings {
+        parsed.push(parse_binding(&known, raw)?);
+    }
+    validate_effective_bindings(&parsed, palette_action)?;
+    Ok(parsed)
+}
+
+fn parse_binding(known_actions: &HashSet<&str>, raw: &Keybinding) -> Result<Binding, KeymapError> {
+    let Some(scope) = Scope::parse(&raw.scope) else {
+        return Err(KeymapError::UnknownScope {
+            action: raw.action.clone(),
+            scope: raw.scope.clone(),
+            key: raw.key.clone(),
+        });
+    };
+    if !known_actions.contains(raw.action.as_str()) {
+        return Err(KeymapError::UnknownAction {
+            action: raw.action.clone(),
+            scope: scope.as_str().to_owned(),
+            key: raw.key.clone(),
+        });
+    }
+    let key = KeySpec::parse(&raw.key).map_err(|err| KeymapError::UnknownKey {
+        action: raw.action.clone(),
+        scope: scope.as_str().to_owned(),
+        key: raw.key.clone(),
+        reason: err.reason,
+    })?;
+    if key.is_reserved() {
+        return Err(KeymapError::ReservedKey {
+            action: raw.action.clone(),
+            scope: scope.as_str().to_owned(),
+            key: key.canonical_name(),
+        });
+    }
+    if key.is_editor_text_punctuation() && matches!(scope, Scope::Editor | Scope::Global) {
+        return Err(KeymapError::ScopeDisallowedKey {
+            action: raw.action.clone(),
+            scope: scope.as_str().to_owned(),
+            key: key.canonical_name(),
+            reason: "editor text punctuation (/, ?, ., ,) is only allowed outside editor and global scopes"
+                .to_owned(),
+        });
+    }
+    Ok(Binding {
+        action: raw.action.clone(),
+        scope,
+        key,
+    })
+}
+
+fn validate_effective_bindings(
+    bindings: &[Binding],
+    palette_action: &str,
+) -> Result<(), KeymapError> {
+    for (i, a) in bindings.iter().enumerate() {
+        for b in &bindings[i + 1..] {
+            if a.key == b.key && a.scope.overlaps(b.scope) {
+                return Err(KeymapError::Conflict(Box::new(ConflictDetails {
+                    a: BindingDetail {
+                        action: a.action.clone(),
+                        scope: a.scope.as_str().to_owned(),
+                        key: a.key.canonical_name(),
+                    },
+                    b: BindingDetail {
+                        action: b.action.clone(),
+                        scope: b.scope.as_str().to_owned(),
+                        key: b.key.canonical_name(),
+                    },
+                })));
+            }
+        }
+    }
+    let has_palette_global = bindings
+        .iter()
+        .any(|b| b.action == palette_action && b.scope == Scope::Global);
+    if !has_palette_global {
+        return Err(KeymapError::MissingPaletteGlobalKey {
+            action: palette_action.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn build_index(effective: &[Binding]) -> HashMap<(Scope, KeySpec), String> {
+    effective
+        .iter()
+        .map(|b| ((b.scope, b.key), b.action.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const TEST_ACTIONS: [&str; 5] = [
+        "list.copy",
+        "list.search",
+        "mode.cycle",
+        "palette.open",
+        "keybindings.reset",
+    ];
+
+    fn kb(action: &str, scope: &str, key: &str) -> Keybinding {
+        Keybinding {
+            action: action.to_owned(),
+            scope: scope.to_owned(),
+            key: key.to_owned(),
+        }
+    }
+
+    fn test_schema() -> R<KeymapSchema> {
+        let defaults = [
+            kb("list.copy", "list", "y"),
+            kb("list.search", "list", "/"),
+            kb("mode.cycle", "global", "Shift+Tab"),
+            kb("palette.open", "global", "Ctrl+P"),
+        ];
+        Ok(KeymapSchema::new(TEST_ACTIONS, "palette.open", &defaults)?)
+    }
+
+    #[test]
+    fn defaults_resolve_in_their_scope_and_global_applies_to_all_active_scopes() -> R {
+        let map = Keymap::from_schema(test_schema()?);
+        let y = KeySpec::parse("y")?;
+        let slash = KeySpec::parse("/")?;
+        let ctrl_p = KeySpec::parse("Ctrl+P")?;
+        let shift_tab = KeySpec::parse("Shift+Tab")?;
+
+        assert_eq!(map.resolve(Scope::List, y), Some("list.copy"));
+        assert_eq!(map.resolve(Scope::Editor, y), None);
+        assert_eq!(map.resolve(Scope::Dialog, y), None);
+        assert_eq!(map.resolve(Scope::List, slash), Some("list.search"));
+        assert_eq!(map.resolve(Scope::Editor, slash), None);
+
+        for scope in [Scope::Global, Scope::Editor, Scope::List, Scope::Dialog] {
+            assert_eq!(map.resolve(scope, ctrl_p), Some("palette.open"));
+            assert_eq!(map.resolve(scope, shift_tab), Some("mode.cycle"));
+        }
+        assert_eq!(map.palette_global_keys(), vec![ctrl_p]);
+        assert_eq!(map.known_actions().len(), TEST_ACTIONS.len());
+        Ok(())
+    }
+
+    #[test]
+    fn rebinding_action_replaces_default_and_reset_restores_defaults() -> R {
+        let mut map = Keymap::from_schema(test_schema()?);
+        map.apply_overrides(&[kb("list.copy", "list", "c")])?;
+
+        assert_eq!(
+            map.resolve(Scope::List, KeySpec::parse("c")?),
+            Some("list.copy")
+        );
+        assert_eq!(map.resolve(Scope::List, KeySpec::parse("y")?), None);
+
+        map.reset_to_defaults();
+        assert_eq!(
+            map.resolve(Scope::List, KeySpec::parse("y")?),
+            Some("list.copy")
+        );
+        assert_eq!(map.resolve(Scope::List, KeySpec::parse("c")?), None);
+        Ok(())
+    }
+
+    #[test]
+    fn moving_palette_to_free_ctrl_o_is_allowed_and_frees_ctrl_p() -> R {
+        let mut map = Keymap::from_schema(test_schema()?);
+        map.apply_overrides(&[
+            kb("palette.open", "global", "Ctrl+O"),
+            kb("list.search", "list", "Ctrl+F"),
+        ])?;
+
+        let ctrl_o = KeySpec::parse("Ctrl+O")?;
+        let ctrl_p = KeySpec::parse("Ctrl+P")?;
+        let ctrl_f = KeySpec::parse("Ctrl+F")?;
+
+        assert_eq!(map.resolve(Scope::Global, ctrl_o), Some("palette.open"));
+        assert_eq!(map.resolve(Scope::Editor, ctrl_o), Some("palette.open"));
+        assert_eq!(map.resolve(Scope::Global, ctrl_p), None);
+        assert_eq!(map.resolve(Scope::List, ctrl_f), Some("list.search"));
+        assert_eq!(map.resolve(Scope::List, KeySpec::parse("/")?), None);
+        assert_eq!(map.palette_global_keys(), vec![ctrl_o]);
+
+        // Reusing now-freed Ctrl+P for another action is also valid.
+        map.apply_overrides(&[
+            kb("palette.open", "global", "Ctrl+O"),
+            kb("keybindings.reset", "dialog", "Ctrl+P"),
+        ])?;
+        assert_eq!(
+            map.resolve(Scope::Dialog, ctrl_p),
+            Some("keybindings.reset")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_key_in_mutually_exclusive_scopes_is_allowed() -> R {
+        let mut map = Keymap::from_schema(test_schema()?);
+        map.apply_overrides(&[
+            kb("list.copy", "list", "Ctrl+K"),
+            kb("list.search", "editor", "Ctrl+K"),
+            kb("keybindings.reset", "dialog", "Ctrl+K"),
+        ])?;
+
+        let ctrl_k = KeySpec::parse("Ctrl+K")?;
+        assert_eq!(map.resolve(Scope::List, ctrl_k), Some("list.copy"));
+        assert_eq!(map.resolve(Scope::Editor, ctrl_k), Some("list.search"));
+        assert_eq!(
+            map.resolve(Scope::Dialog, ctrl_k),
+            Some("keybindings.reset")
+        );
+        assert_eq!(map.resolve(Scope::Global, ctrl_k), None);
+        Ok(())
+    }
+
+    #[test]
+    fn same_scope_same_key_conflict_is_refused_with_exact_details_and_leaves_map_unchanged() -> R {
+        let mut map = Keymap::from_schema(test_schema()?);
+        // Apply a valid override first so we verify non-default state stays field-for-field identical.
+        map.apply_overrides(&[kb("list.copy", "list", "c")])?;
+        let before = map.clone();
+
+        let err = match map
+            .apply_overrides(&[kb("list.copy", "list", "c"), kb("list.search", "list", "c")])
+        {
+            Ok(()) => panic!("expected same-scope conflict to fail"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err.conflict_details(),
+            Some(&ConflictDetails {
+                a: BindingDetail {
+                    action: "list.copy".to_owned(),
+                    scope: "list".to_owned(),
+                    key: "c".to_owned(),
+                },
+                b: BindingDetail {
+                    action: "list.search".to_owned(),
+                    scope: "list".to_owned(),
+                    key: "c".to_owned(),
+                },
+            })
+        );
+        assert_eq!(
+            err.details_json(),
+            serde_json::json!({
+                "a": { "action": "list.copy", "scope": "list", "key": "c" },
+                "b": { "action": "list.search", "scope": "list", "key": "c" },
+            })
+        );
+        assert_eq!(
+            map, before,
+            "refused map must leave effective map unchanged"
+        );
+
+        // Normalised equivalent keys (Shift+n vs N) also collide in the same scope.
+        let norm_err = match map.apply_overrides(&[
+            kb("list.copy", "list", "Shift+n"),
+            kb("list.search", "list", "N"),
+        ]) {
+            Ok(()) => panic!("expected normalised Shift+n vs N conflict"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            norm_err.conflict_details(),
+            Some(&ConflictDetails {
+                a: BindingDetail {
+                    action: "list.copy".to_owned(),
+                    scope: "list".to_owned(),
+                    key: "N".to_owned(),
+                },
+                b: BindingDetail {
+                    action: "list.search".to_owned(),
+                    scope: "list".to_owned(),
+                    key: "N".to_owned(),
+                },
+            })
+        );
+        assert_eq!(map, before);
+        Ok(())
+    }
+
+    #[test]
+    fn global_overlapping_active_scope_is_refused_with_exact_details() -> R {
+        let mut map = Keymap::from_schema(test_schema()?);
+        let before = map.clone();
+
+        for active_scope in ["editor", "list", "dialog"] {
+            let err = match map.apply_overrides(&[kb("list.copy", active_scope, "Ctrl+P")]) {
+                Ok(()) => panic!("expected global/{active_scope} overlap to fail"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                err.conflict_details(),
+                Some(&ConflictDetails {
+                    a: BindingDetail {
+                        action: "palette.open".to_owned(),
+                        scope: "global".to_owned(),
+                        key: "Ctrl+P".to_owned(),
+                    },
+                    b: BindingDetail {
+                        action: "list.copy".to_owned(),
+                        scope: active_scope.to_owned(),
+                        key: "Ctrl+P".to_owned(),
+                    },
+                })
+            );
+            assert_eq!(map, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_key_action_scope_and_editor_punctuation_are_refused() -> R {
+        let mut map = Keymap::from_schema(test_schema()?);
+        let before = map.clone();
+
+        let bad_scope = map.apply_overrides(&[kb("list.copy", "sidebar", "c")]);
+        assert!(matches!(
+            bad_scope,
+            Err(KeymapError::UnknownScope { ref action, ref scope, ref key })
+                if action == "list.copy" && scope == "sidebar" && key == "c"
+        ));
+        assert_eq!(map, before);
+
+        let bad_action = map.apply_overrides(&[kb("unknown.action", "list", "c")]);
+        assert!(matches!(
+            bad_action,
+            Err(KeymapError::UnknownAction { ref action, ref scope, ref key })
+                if action == "unknown.action" && scope == "list" && key == "c"
+        ));
+        assert_eq!(map, before);
+
+        for bad_key in ["Ctrl+Shift+O", "Super+K", "Alt+Enter", "F5", "NotAKey"] {
+            let res = map.apply_overrides(&[kb("list.copy", "list", bad_key)]);
+            assert!(
+                matches!(
+                    res,
+                    Err(KeymapError::UnknownKey { ref action, ref scope, ref key, .. })
+                        if action == "list.copy" && scope == "list" && key == bad_key
+                ),
+                "expected UnknownKey for {bad_key}: {res:?}"
+            );
+            assert_eq!(map, before);
+        }
+
+        for punct in ["/", "?", ".", ","] {
+            for disallowed_scope in ["editor", "global"] {
+                let res = map.apply_overrides(&[kb("list.search", disallowed_scope, punct)]);
+                assert!(
+                    matches!(
+                        res,
+                        Err(KeymapError::ScopeDisallowedKey { ref action, ref scope, ref key, .. })
+                            if action == "list.search" && scope == disallowed_scope && key == punct
+                    ),
+                    "expected ScopeDisallowedKey for {punct} in {disallowed_scope}: {res:?}"
+                );
+                assert_eq!(map, before);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rebinding_reserved_keys_is_refused() -> R {
+        let mut map = Keymap::from_schema(test_schema()?);
+        let before = map.clone();
+
+        for (raw, canonical) in [
+            ("Ctrl+C", "Ctrl+C"),
+            ("ctrl+c", "Ctrl+C"),
+            ("Esc", "Esc"),
+            ("Enter", "Enter"),
+            ("Ctrl+J", "Ctrl+J"),
+        ] {
+            let res = map.apply_overrides(&[kb("list.copy", "list", raw)]);
+            assert_eq!(
+                res,
+                Err(KeymapError::ReservedKey {
+                    action: "list.copy".to_owned(),
+                    scope: "list".to_owned(),
+                    key: canonical.to_owned(),
+                })
+            );
+            assert_eq!(map, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn leaving_palette_without_working_global_key_is_refused() -> R {
+        let mut map = Keymap::from_schema(test_schema()?);
+        let before = map.clone();
+
+        // Moving palette.open out of global scope leaves no working global entry.
+        for non_global in ["editor", "list", "dialog"] {
+            let res = map.apply_overrides(&[kb("palette.open", non_global, "Ctrl+O")]);
+            assert_eq!(
+                res,
+                Err(KeymapError::MissingPaletteGlobalKey {
+                    action: "palette.open".to_owned(),
+                }),
+                "moving palette to {non_global} must be refused"
+            );
+            assert_eq!(map, before);
+        }
+
+        // Complete map with no palette.open entry at all is also refused.
+        let complete = Keymap::validate_complete(
+            TEST_ACTIONS,
+            "palette.open",
+            &[
+                kb("list.copy", "list", "y"),
+                kb("mode.cycle", "global", "Shift+Tab"),
+            ],
+        );
+        assert_eq!(
+            complete,
+            Err(KeymapError::MissingPaletteGlobalKey {
+                action: "palette.open".to_owned(),
+            })
+        );
+        Ok(())
+    }
+}
