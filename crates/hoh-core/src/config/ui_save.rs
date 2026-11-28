@@ -637,6 +637,15 @@ fn build_keybindings_array(bindings: &[Keybinding], multiline: bool) -> toml_edi
     arr
 }
 
+fn copy_decor(from: &toml_edit::Decor, to: &mut toml_edit::Decor) {
+    if let Some(prefix) = from.prefix().and_then(|s| s.as_str()) {
+        to.set_prefix(prefix);
+    }
+    if let Some(suffix) = from.suffix().and_then(|s| s.as_str()) {
+        to.set_suffix(suffix);
+    }
+}
+
 fn edit_set_keybindings(raw_text: Option<&str>, bindings: &[Keybinding]) -> Result<String, String> {
     let mut doc = match raw_text {
         Some(text) => text
@@ -649,27 +658,71 @@ fn edit_set_keybindings(raw_text: Option<&str>, bindings: &[Keybinding]) -> Resu
 
     match doc.get_mut("ui") {
         Some(toml_edit::Item::Table(ui_table)) => {
-            if ui_table.is_implicit() {
+            let was_implicit = ui_table.is_implicit();
+            if was_implicit {
                 ui_table.set_implicit(false);
             }
-            let existing_decor = ui_table
-                .get("keybindings")
-                .and_then(|item| item.as_value())
-                .map(|v| v.decor().clone());
-            let mut val = toml_edit::Value::Array(build_keybindings_array(bindings, true));
-            if let Some(decor) = existing_decor {
-                if let Some(prefix) = decor.prefix().and_then(|s| s.as_str()) {
-                    val.decor_mut().set_prefix(prefix);
+            let existing = ui_table
+                .get_key_value("keybindings")
+                .map(|(k, item)| (k.clone(), item));
+            match existing {
+                Some((old_key, toml_edit::Item::Value(old_val))) => {
+                    let existing_val_decor = old_val.decor().clone();
+                    let mut val = toml_edit::Value::Array(build_keybindings_array(bindings, true));
+                    copy_decor(&existing_val_decor, val.decor_mut());
+                    ui_table.insert_formatted(&old_key, toml_edit::Item::Value(val));
                 }
-                if let Some(suffix) = decor.suffix().and_then(|s| s.as_str()) {
-                    val.decor_mut().set_suffix(suffix);
+                Some((old_key, toml_edit::Item::ArrayOfTables(aot))) => {
+                    let first_prefix = aot
+                        .get(0)
+                        .and_then(|t| t.decor().prefix())
+                        .and_then(|s| s.as_str())
+                        .map(str::to_owned);
+                    let first_pos = aot.get(0).and_then(|t| t.position());
+                    if was_implicit {
+                        if first_pos.is_some() {
+                            ui_table.set_position(first_pos);
+                        }
+                        if let Some(prefix) = first_prefix.as_deref() {
+                            ui_table.decor_mut().set_prefix(prefix);
+                        }
+                    }
+                    let mut key = old_key;
+                    if was_implicit {
+                        key.leaf_decor_mut().set_prefix("");
+                    } else if let Some(prefix) = first_prefix.as_deref() {
+                        key.leaf_decor_mut().set_prefix(prefix);
+                    }
+                    if key
+                        .leaf_decor()
+                        .suffix()
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        key.leaf_decor_mut().set_suffix(" ");
+                    }
+                    let mut val = toml_edit::Value::Array(build_keybindings_array(bindings, true));
+                    val.decor_mut().set_prefix(" ");
+                    ui_table.insert_formatted(&key, toml_edit::Item::Value(val));
                 }
+                None => {
+                    let val = toml_edit::Value::Array(build_keybindings_array(bindings, true));
+                    ui_table.insert("keybindings", toml_edit::Item::Value(val));
+                }
+                Some(_) => return Err("ui.keybindings entry has unsupported TOML item type".to_owned()),
             }
-            ui_table.insert("keybindings", toml_edit::Item::Value(val));
         }
         Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
             let arr = build_keybindings_array(bindings, false);
-            inline.insert("keybindings", toml_edit::Value::Array(arr));
+            if let Some(existing_val) = inline.get_mut("keybindings") {
+                let existing_decor = existing_val.decor().clone();
+                let mut val = toml_edit::Value::Array(arr);
+                copy_decor(&existing_decor, val.decor_mut());
+                *existing_val = val;
+            } else {
+                inline.insert("keybindings", toml_edit::Value::Array(arr));
+            }
         }
         None => {
             let mut ui_table = toml_edit::Table::new();
@@ -683,19 +736,151 @@ fn edit_set_keybindings(raw_text: Option<&str>, bindings: &[Keybinding]) -> Resu
     Ok(doc.to_string())
 }
 
+fn find_next_table_pos(table: &toml_edit::Table, after_pos: isize, best: &mut Option<isize>) {
+    for (_, item) in table.iter() {
+        match item {
+            toml_edit::Item::Table(sub) => {
+                if !sub.is_implicit()
+                    && let Some(pos) = sub.position()
+                    && pos > after_pos
+                    && best.is_none_or(|b| pos < b)
+                {
+                    *best = Some(pos);
+                }
+                find_next_table_pos(sub, after_pos, best);
+            }
+            toml_edit::Item::ArrayOfTables(aot) => {
+                for sub in aot.iter() {
+                    if let Some(pos) = sub.position()
+                        && pos > after_pos
+                        && best.is_none_or(|b| pos < b)
+                    {
+                        *best = Some(pos);
+                    }
+                    find_next_table_pos(sub, after_pos, best);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn prepend_prefix_at_pos(table: &mut toml_edit::Table, target_pos: isize, prefix: &str) -> bool {
+    for (_, item) in table.iter_mut() {
+        match item {
+            toml_edit::Item::Table(sub) => {
+                if !sub.is_implicit() && sub.position() == Some(target_pos) {
+                    let cur = sub
+                        .decor()
+                        .prefix()
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    sub.decor_mut().set_prefix(format!("{prefix}{cur}"));
+                    return true;
+                }
+                if prepend_prefix_at_pos(sub, target_pos, prefix) {
+                    return true;
+                }
+            }
+            toml_edit::Item::ArrayOfTables(aot) => {
+                for sub in aot.iter_mut() {
+                    if sub.position() == Some(target_pos) {
+                        let cur = sub
+                            .decor()
+                            .prefix()
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        sub.decor_mut().set_prefix(format!("{prefix}{cur}"));
+                        return true;
+                    }
+                    if prepend_prefix_at_pos(sub, target_pos, prefix) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn edit_remove_keybindings(raw_text: &str) -> Result<String, String> {
     let mut doc = raw_text
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| e.to_string())?;
+    let mut orphan_comment_prefix: Option<(Option<isize>, String)> = None;
     match doc.get_mut("ui") {
         Some(toml_edit::Item::Table(ui_table)) => {
+            let mut next_key_name: Option<String> = None;
+            let mut saw_keybindings = false;
+            for (k, _) in ui_table.iter() {
+                if saw_keybindings {
+                    next_key_name = Some(k.to_owned());
+                    break;
+                }
+                if k == "keybindings" {
+                    saw_keybindings = true;
+                }
+            }
+            let (removed_prefix, anchor_pos) = match ui_table.get_key_value("keybindings") {
+                Some((key, toml_edit::Item::Value(_))) => (
+                    key.leaf_decor()
+                        .prefix()
+                        .and_then(|s| s.as_str())
+                        .map(str::to_owned),
+                    ui_table.position(),
+                ),
+                Some((_, toml_edit::Item::ArrayOfTables(aot))) => (
+                    aot.get(0)
+                        .and_then(|t| t.decor().prefix())
+                        .and_then(|s| s.as_str())
+                        .map(str::to_owned),
+                    aot.iter()
+                        .filter_map(|t| t.position())
+                        .max()
+                        .or_else(|| ui_table.position()),
+                ),
+                _ => (None, ui_table.position()),
+            };
             ui_table.remove("keybindings");
+
+            if let Some(prefix) = removed_prefix
+                && prefix.contains('#')
+            {
+                if let Some(next_name) = next_key_name
+                    && let Some(mut next_key) = ui_table.key_mut(&next_name)
+                {
+                    let cur = next_key
+                        .leaf_decor()
+                        .prefix()
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    next_key.leaf_decor_mut().set_prefix(format!("{prefix}{cur}"));
+                } else {
+                    orphan_comment_prefix = Some((anchor_pos, prefix));
+                }
+            }
         }
         Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
             inline.remove("keybindings");
         }
         None => {}
         Some(_) => return Err("ui entry is not a table".to_owned()),
+    }
+    if let Some((anchor_pos, prefix)) = orphan_comment_prefix {
+        let mut next_pos = None;
+        if let Some(pos) = anchor_pos {
+            find_next_table_pos(doc.as_table(), pos, &mut next_pos);
+        }
+        if let Some(target_pos) = next_pos {
+            let _ = prepend_prefix_at_pos(doc.as_table_mut(), target_pos, &prefix);
+        } else {
+            let cur = doc.trailing().as_str().unwrap_or("").to_owned();
+            doc.set_trailing(format!("{prefix}{cur}"));
+        }
     }
     Ok(doc.to_string())
 }
@@ -1429,6 +1614,185 @@ mod tests {
             other => panic!("expected CommittedDirSyncFailed (not plain Io), got {other:?}"),
         }
         assert_eq!(parse(&std::fs::read_to_string(&path)?)?.ui.keybindings, bindings);
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_comments_blank_lines_and_quoted_key_directly_above_keybindings() -> R {
+        let bindings = vec![kb("list.copy", "list", "c")];
+
+        // 1. Inline array with blank line + comments above + single-quoted key.
+        let dir1 = tempfile::tempdir()?;
+        let inline_quoted = concat!(
+            "# Header\n",
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "\n",
+            "# 键位说明\n",
+            "# keep line above keybindings\n",
+            "'keybindings' = []  # inline note\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let expected_inline_quoted = concat!(
+            "# Header\n",
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "\n",
+            "# 键位说明\n",
+            "# keep line above keybindings\n",
+            "'keybindings' = [\n",
+            "    { action = \"list.copy\", scope = \"list\", key = \"c\" },\n",
+            "]  # inline note\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let p1 = write_config(dir1.path(), inline_quoted)?;
+        update_keybindings(dir1.path(), &bindings, accept_all)?;
+        assert_eq!(std::fs::read_to_string(&p1)?, expected_inline_quoted);
+
+        // 2. Double-quoted key in multi-line array with blank line + comment above.
+        let dir2 = tempfile::tempdir()?;
+        let multiline_quoted = concat!(
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# before multi-line\n",
+            "\"keybindings\" = [\n",
+            "    { action = \"list.search\", scope = \"list\", key = \"/\" },\n",
+            "]\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let expected_multiline_quoted = concat!(
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# before multi-line\n",
+            "\"keybindings\" = [\n",
+            "    { action = \"list.copy\", scope = \"list\", key = \"c\" },\n",
+            "]\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let p2 = write_config(dir2.path(), multiline_quoted)?;
+        update_keybindings(dir2.path(), &bindings, accept_all)?;
+        assert_eq!(std::fs::read_to_string(&p2)?, expected_multiline_quoted);
+
+        // 3. [[ui.keybindings]] WITH explicit [ui] header and blank line + comment above first header.
+        let dir3 = tempfile::tempdir()?;
+        let aot_explicit = concat!(
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# bindings below\n",
+            "[[ui.keybindings]]\n",
+            "action = \"list.search\"\n",
+            "scope = \"list\"\n",
+            "key = \"/\"\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let expected_aot_explicit = concat!(
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# bindings below\n",
+            "keybindings = [\n",
+            "    { action = \"list.copy\", scope = \"list\", key = \"c\" },\n",
+            "]\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let p3 = write_config(dir3.path(), aot_explicit)?;
+        update_keybindings(dir3.path(), &bindings, accept_all)?;
+        assert_eq!(std::fs::read_to_string(&p3)?, expected_aot_explicit);
+
+        // 4. [[ui.keybindings]] WITHOUT explicit [ui] header and blank line + comment above first header.
+        let dir4 = tempfile::tempdir()?;
+        let aot_implicit = concat!(
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[budget]\n",
+            "max_iterations = 15\n",
+            "\n",
+            "# about bindings\n",
+            "[[ui.keybindings]]\n",
+            "action = \"list.search\"\n",
+            "scope = \"list\"\n",
+            "key = \"/\"\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let expected_aot_implicit = concat!(
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[budget]\n",
+            "max_iterations = 15\n",
+            "\n",
+            "# about bindings\n",
+            "[ui]\n",
+            "keybindings = [\n",
+            "    { action = \"list.copy\", scope = \"list\", key = \"c\" },\n",
+            "]\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let p4 = write_config(dir4.path(), aot_implicit)?;
+        update_keybindings(dir4.path(), &bindings, accept_all)?;
+        assert_eq!(std::fs::read_to_string(&p4)?, expected_aot_implicit);
+
+        // 5. Restore defaults preserves comments directly above keybindings and trailing [web] table.
+        let dir5 = tempfile::tempdir()?;
+        let restore_src = concat!(
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# keep comment above keybindings on restore\n",
+            "keybindings = [\n",
+            "    { action = \"list.copy\", scope = \"list\", key = \"c\" },\n",
+            "]\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let expected_restore = concat!(
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# keep comment above keybindings on restore\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let p5 = write_config(dir5.path(), restore_src)?;
+        restore_default_keybindings(dir5.path(), accept_all)?;
+        assert_eq!(std::fs::read_to_string(&p5)?, expected_restore);
+
         Ok(())
     }
 
