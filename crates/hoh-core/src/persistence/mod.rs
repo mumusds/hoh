@@ -1292,6 +1292,12 @@ impl Store {
             .await
     }
 
+    /// Subscribe before inspecting build status so a durable change cannot be missed.
+    pub fn ui_index_changes(&self) -> tokio::sync::watch::Receiver<Result<UiIndexStatus, String>> {
+        self.writer.ui_index_changes()
+    }
+
+    /// Run one transaction of the latest UI build, yielding the writer between batches.
     pub async fn ui_backfill(&self) -> Result<UiIndexStatus, PersistError> {
         self.writer.ui_backfill().await
     }
@@ -3140,9 +3146,24 @@ impl Reader {
         commands::events_after_bounded(&self.conn, after, max_items, max_bytes)
     }
 
-    /// Event identities at the specified committed watermark (CR-028 section 2.1).
+    /// Latest durable build progress, including any pending sub-checkpoint.
     pub fn ui_index_status(&self) -> Result<UiIndexStatus, PersistError> {
         ui::status(&self.conn)
+    }
+
+    /// Serving v4 status at H in one read snapshot. M4-T02 S3 uses the in-tx variant
+    /// together with ui_task_in_tx when assembling projection.ui in its existing snapshot.
+    pub fn ui_serving_index_status(&self, watermark: i64) -> Result<UiIndexStatus, PersistError> {
+        let tx = self.conn.unchecked_transaction().map_err(sqlite_error)?;
+        ui::serving_at(&tx, watermark)
+    }
+
+    /// The same lookup inside a caller-owned snapshot, with no nested transaction.
+    pub fn ui_serving_index_status_in_tx(
+        &self,
+        watermark: i64,
+    ) -> Result<UiIndexStatus, PersistError> {
+        ui::serving_at(&self.conn, watermark)
     }
 
     pub fn ui_identities(

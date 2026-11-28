@@ -662,36 +662,64 @@ impl Host {
         // Derived identities are built only after reconcile, one bounded writer request per turn.
         let indexing = shared.clone();
         let mut index_stop = stopped.clone();
-        begun
-            .clone()
-            .scope(async {
-                served.push(begun::spawn(async move {
-                let mut last: Option<(i64, i64)> = None;
+        begun.clone().scope(async {
+            served.push(begun::spawn(async move {
+                let mut changed = indexing.store.ui_index_changes();
+                let mut committed = indexing.store.watermark();
+                let mut first = true;
+                let mut last = None;
+                // Backfill errors back off and each distinct error is logged once (M4-T09).
                 let mut backoff = public_stream::BackfillBackoff::default();
                 loop {
                     if *index_stop.borrow() { break; }
-                    let wait = match indexing.store.ui_backfill().await {
-                        Ok(s) if s.index_ready => break,
-                        Ok(s) => {
-                            let progress = (s.generation, s.indexed_through);
-                            if last == Some(progress) { break; }
-                            last = Some(progress);
-                            backoff.on_ok()
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            let (delay, log) = backoff.on_err(&msg);
-                            if log {
-                                eprintln!("public identity backfill: {msg}");
+                    // Subscribe first, then read/mark the notification. A change during the
+                    // writer request remains pending, including the request's own final Ready.
+                    let observed = changed.borrow_and_update().clone();
+                    committed.borrow_and_update();
+                    let needs_work = first || observed.as_ref().map_or(true, |s| !s.index_ready);
+                    first = false;
+                    let mut progressing = false;
+                    let mut diagnostic = None;
+                    let mut retry = None;
+                    if needs_work {
+                        match indexing.store.ui_backfill().await {
+                            Ok(s) if s.index_ready => { last = None; backoff.on_ok(); }
+                            Ok(s) => {
+                                backoff.on_ok();
+                                let progress = s.progress_key();
+                                if last.as_ref() == Some(&progress) {
+                                    diagnostic = Some(format!("generation {} has no committed checkpoint progress; waiting for a durable change", s.generation));
+                                } else {
+                                    last = Some(progress);
+                                    progressing = true;
+                                }
                             }
-                            delay
+                            Err(error) => {
+                                let error = error.to_string();
+                                let (delay, log) = backoff.on_err(&error);
+                                if log { diagnostic = Some(error); }
+                                retry = Some(delay);
+                            }
                         }
-                    };
-                    tokio::select! { _=index_stop.changed()=>{}, _=tokio::time::sleep(wait)=>{} }
+                    }
+                    if let Some(error) = diagnostic { eprintln!("public identity backfill: {error}"); }
+                    if progressing {
+                        // Yield the single writer between batches for urgent control requests.
+                        tokio::select! { _=index_stop.changed()=>{}, _=tokio::time::sleep(std::time::Duration::from_millis(10))=>{} }
+                    } else if let Some(delay) = retry {
+                        tokio::select! { _=index_stop.changed()=>{}, _=tokio::time::sleep(delay)=>{} }
+                    } else {
+                        // Ready is a supervised wait, not the end of the worker. The registered
+                        // receiver also covers rebuilds with no new authoritative event seq.
+                        tokio::select! {
+                            _=index_stop.changed()=>{},
+                            result=changed.changed()=>{ if result.is_err() { break; } },
+                            result=committed.changed()=>{ if result.is_err() { break; } },
+                        }
+                    }
                 }
             }));
-            })
-            .await;
+        }).await;
         served.push(tokio::spawn(begun.clone().scope(object_gc::run(
             shared.clone(),
             std::time::Duration::from_secs(config.config.observability.orphan_grace_seconds),
