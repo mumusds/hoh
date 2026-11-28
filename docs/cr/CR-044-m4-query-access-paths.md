@@ -12,10 +12,11 @@ ID：CR-044
 
 同一类问题已出现三轮：101/102 是整段历史加载；300/301/400/401/403 把线性工作藏到 SQL 或 helper；500/600 是按 Run/kind 的末 16 条截断身份，501 是 session union 内扫描，502 是按 candidate 过滤 INVALID 时遍历 PASS evidence，503 是窗口终点未绑定 H。DC-S5a 要求测量整个请求的 VM steps；DC-S5b 进一步要求每条语句登记、精确 identity seek、固定 H、注册缓存及 plan assertion。fix round 3 在 `cc855cb9` 已处理 501/503/504 与计数器问题，500/502/600 和 ui_task 仍按 rule 2 停止。本稿不重新宣称那些历史自测为本轮结果。
 
-绑定的只读来源是 lead 的 `dc-m4t03s5a.md`、`dc-m4t03s5b.md`，两份 round-3 review、fix3 final，以及本工作区 `s5-fix3-design-blockers.md`。本次保存其读取输出于 `.hoh-dev/self-tests/m4t03/cr044-context-reviews.log`。未使用其它会话的实验作为本次测量。
+绑定的只读来源是 lead 的 `dc-m4t03s5a.md`、`dc-m4t03s5b.md`，两份 round-3 review、fix3 final，以及本工作区 `s5-fix3-design-blockers.md`。本轮读取记录为 `.hoh-dev/self-tests/m4t03/cr044rev2-binding-context.log`、`cr044rev2-corrections.log`，原稿来源记录为 `cr044-context-reviews.log`。历史测量仅按 §6 明示复用，不冒称本轮执行。
 
-**新发现的设计边界必须保留：** `evidence_page.rs:512` 按 evidence identity 读取全部 acceptance rows，没有固定数量上限；`EvidenceItem.results` 是整数组，TEST 过滤和 stale/orphan 计算也依赖整个数组。只加索引或偷偷 `LIMIT 500` 会遗漏结果。本文给出分页 SQL 的实际计划，但不把截断视为修复；完整 continuation、TEST membership 与诊断聚合的响应设计必须先由 CTO 确认。若改变既有 AC 的意义，则不是 CR-003 D1，必须停止应用并交所有者。本稿保持 DRAFT，不授权这项语义变化，也不授权带缺口的全路由实施。
+**本轮修订依据：** CTO 的只读 `cr044-cto-decisions.md`（2026-11-28，D-A…D-E 及 Addendum 1 的 D-B1/D-C1）已决定原稿的四项前置条件。D-B 保持完整 acceptance 数组，以 evidence 与候选冻结 spec 双等值键限定到 |AC(spec)|；D-C/D-C1 在 Store 对 runner 和所有 adapter 调用机械保证 started_at 一次赋值；D-D 采用独立的 Run winner fanout 表；D-E 与 D-B1 分别以具名修订明确 evidence 和 acceptance_results 二级索引的迁移例外。下文和附录同步落实，原先的 continuation、producer 新字段及 scalar winner 方案撤回。**设计无待决前置条件，状态仍为 DRAFT**，由 lead 在独立 Review 后批准；本轮不把设计完成等同生产实现或验收通过。
 
+本轮源码审计同时绑定 `cc855cb9b0717bdda8dfabdea9ae8f45028c534d` 与只经 git 读取的 main `50d8fd60984866c6ce1e03a283c2b295bfcb11bc`。`cr044rev2-*` 是本轮记录；`cr044rev-*` 是已中断修订的恢复材料，`cr044-*` 是 c55b0104 的历史记录。已按 Addendum 从 partial revision 恢复，并纠正其错误的 adapter 排除结论和未同步附录；§6 逐项标明复用与重测。
 ## 2. 登记边界与判定
 
 登记覆盖 `input_page::{query*,has_earlier_birth_event,reconstruct_input_at_h,latest_run_kind_for_input}`、`timeline::{query*,validate_cross_run,fetch_window}`、`evidence_page::{query*,fetch_acceptance_rows,evidence_visibility_at_h,lookup_candidate_frozen_seq,is_deferred_evidence_published_at_h,run_spec_at_h,current_candidate_at_h,reconstruct_candidate_state_at_h}`、`ui_task::{ui_task,ui_task_in,task_phase}` 以及以下传递 helper：
@@ -52,39 +53,74 @@ input 的 accepted/queued/public/rejected/reserved/released 都用同一 exact i
 
 ### 3.2 ui_task：有界任务页、历史状态与历史首选任务
 
-仅加 `(tasks.run_id,state,started_at)` 不能回答历史 H；依次遍历所有 task 再作 winner 比较也违反 DC。`plan.rs:245–312` 的 `plan.imported.tasks[]` 一事件可创建多 Task，`verification.rs:216–246` 同样一次生成多个 verifier Task；`tasks.created_seq` 是 Run 内顺序号，不能当成 `events.seq`。因此增加 **可删除重建的** `ui_task_facts` 子投影，并保留一事件一行的 `ui_event_index`，避免 timeline 重复。三个辅助表全部属于同一 generation，不新增权威真值：
+仅加 `(tasks.run_id,state,started_at)` 不能回答历史 H；依次遍历所有 task 再作 winner 比较也违反 DC。`plan.rs:245–312` 的 `plan.imported.tasks[]` 一事件可创建多 Task，`verification.rs:216–246` 同样一次生成多个 verifier Task；`tasks.created_seq` 是 Run 内顺序号，不能当成 `events.seq`。因此增加 **可删除重建的** `ui_task_facts` 子投影，并保留一事件一行的 `ui_event_index`，避免 timeline 重复。以下工作表与历史事实表全部属于同一 generation，不新增权威真值：
 
 1. `ui_task_facts(generation,task_id,seq,run_id,birth,state,running_count,running_attempt_id,rank_known,started_sec,started_ns)`：一个源事件影响多 Task 时每个 task 一行；同一事件同一 task 只写最终事实。`birth=1` 只出现在真实创建事件。`running_count=2` 明确定义为“至少 2”，只作唯一性判定。
 2. `ui_attempt_heads`：backfill frontier / live writer 的工作状态，主键 generation/attempt_id；索引 generation/task_id/state/attempt_id。每次修改一个 Attempt 后查询该 task 的 RUNNING attempts `LIMIT 2`，完整区分 0、1、≥2。不会拿截断集合选最新 Attempt。
 3. `ui_task_heads`：同一 frontier 的 task 状态与排名键；索引 generation/run_id/state/known DESC/started_sec DESC/started_ns DESC/task_id。这里只在 **writer/backfill** 中读首名，query route 永不读取 heads。
 
-每个涉及 task/attempt 状态或出生的源事件在同一事务更新 heads 和 task fact，然后将 Run 的首名（可为 NULL）写入该事件的 `ui_event_index.winner_fact=1,winner_task_id`。新增 `(generation,run_id,winner_fact,seq) WHERE winner_fact=1` 索引。查询 `ui.task` 在 H 下只读取最后一个 winner fact，再按 task identity 读一条 task fact、元数据、work_of/rework。没有 winner 是 null；有明确空 winner 也返回 null，不能回退到较早非空 winner。事件中的有效 Run identity 必须被解析；project-scope 多 Run effect 不能压成单行，应在实施前为其增加同 generation 的 fanout winner 子行或证明该 producer 不会改变多个 Run 的 task 排名，不能丢身份。 同时不得为 winner 改写 ui_event_index.run_id 的原事件 scope：若 project-scope 事件改变单个 Run 的排名，也需要单独的 winner_run_id 列/索引或同一 fanout winner 子投影。当前 scalar prototype 只证明 run-scoped lookup；完整 producer→有效 Run 映射尚未闭合，因此这项是实施前阻塞，不把 SQL 的恒定 VM 数当成语义完整性的证明。
+每个源事件由同一 reducer 生成 task/attempt 变化集合，更新 heads、task facts，再按变化身份映射到的 distinct Run 写入 **`ui_run_winner_facts(generation,run_id,seq,task_id NULL)`**，主键 `(generation,run_id,seq)`。一个源事件影响一个 Run 就一行，影响多个 Run 就各一行；多个 Task 属于同一 Run 时只写该 Run 的最终 winner。**ui_event_index 不增加 winner 列，原事件 run_id/scope 完全不改。** reducer 如何取得受影响 Run、真实生产者与无排名影响的项目级事件见附录 E。不是把 event.run_id 当受影响 Run 集合。
 
+查询 `ui.task` 在 H 下用主键前缀 `(generation,run_id)` 与 `seq<=H`，倒序 `LIMIT 1` 取得最后一行，再按 task identity 读 task fact、元数据、work_of/rework。该行 `task_id=NULL` 明确表示没有 winner，直接返回 null，绝不继续找较早的非空行；无历史行也返回 null。source event 为 project scope 时也走这条相同查询。
 Run 的任务分页由 `ui_task_facts` 的 birth index 提供固定 k≤500 的身份集合，然后每项 exact task/seq≤H 取最新事实。这是任务枚举与历史明细接口，不用它逐页扫完才计算 `ui.task`。同一创建事件内 task 数可能大，cursor 记录 `(birth_event_seq,task_id)`：先取 **seq 等于 cursor 且 task_id 大于 cursor** 的至多 k 项，再用剩余额度取 **seq 大于 cursor 且 seq≤H** 的项；各分支是独立的准确 seek，不用可能在同 seq 上跳过任意长前缀的 OR/row-value residual。两个窗口合并最多 k，按 event seq、task_id 排序。后续事件不改变旧页、旧 winner 或 next_cursor。cursor 同样绑定 Run/query/H/generation；已存在的 tasks 路由语义和属主不改变，本节定义的是 ui_task 内部可复用的历史身份页。
 
 排名严格保持 M4A-002 / AC-010-01：只有 **Task 在 H 是 RUNNING** 才参加；时间来自它在 H **唯一 RUNNING Attempt** 的 `attempts.started_at`，不是 RUNNING 转换事件时间、Task 创建时间或旧 retry 的时间。已结束 Attempt 从 heads 的 RUNNING 索引区间移出；retry 新 Attempt 未 RUNNING 前不借旧值；两个 RUNNING、零个、缺失或解析失败都为 unknown。按解析后的 UTC `(seconds,nanoseconds)` 降序；同时间按 task_id 的 BINARY 升序；known 优先于 unknown；写入 unknown 时必须把 started_sec/started_ns 都归零，不能留下旧 retry 的排序键；全 unknown 仍按 task_id 升序。不要按 RFC3339 原字符串排序；规范化不同 offset、不同小数位但相同 instant 的测试必须同序。
 
-`runner.rs:941–950` 是本次查到的生产 `started_at:Some` 来源，在 PREPARED→STARTING 写入；`attempts.rs:451` 的通用 COALESCE 更新却没有机械禁止后续替换，`attempt.moved` payload（:535–541）也不含 started_at。因此：新 writer 应把每次实际提交后的 started_at 加入相应 attempt.moved 身份事实的可选 producer 字段（显式 null 与旧记录未提供该字段有别），不通过禁止既有合法更新来改 API 语义；runner 既有单次赋值路径用 invariant test 固定，若未来 producer 更新该值，其新事件必须携带实际新值；旧库 backfill 只在已证明唯一 STARTING 的源事实处按 attempt PK 读取持久 started_at（它在既有生产路径是单次赋值），绝不在查询 H 时读取 mutable attempt row。允许的停机异常夹具在重建前播种这些值，保留 unknown 规则。若旧库实际存在有值被后续覆盖且无历史记录，旧值不可恢复；不得用当前值伪造，应报告完整性阻塞，不能把该兼容性缺口写成 AC 已通过。
+**D-C/D-C1：Store 对每个调用者强制 started_at write-once。** `AttemptFacts.started_at=None` 继续表示“不更新”，不是清空；NULL→Some 允许首次赋值；非 NULL→相同字节值对该字段是 no-op，不绕过其它状态/租约检查；非 NULL→不同值，或绕过接口显式 UPDATE 为 NULL，均为内部不变量错误 `PersistError::IntegrityViolation`，整笔事务回滚。`attempts::move_attempt` 在状态 CAS 的同一事务检查旧值，并在每个 Store writer 连接安装 TEMP UPDATE backstop（`OLD.started_at IS NOT NULL AND NEW.started_at IS NOT OLD.started_at`），将拒绝统一映射为内部不变量错误。不能静默 COALESCE 掉错误输入。它是 Store 连接初始化与写入规则，不是另一次迁移回填；001–003 和 attempt.moved payload 均不改。
+
+下表列出两个版本的全部生产首次赋值源、调用链与 SQL sink。文件行号通过 git object 读取核实，见 `cr044rev2-writer-audit.log`、`cr044rev2-audit-and-proof-inputs.log`；adapter 的真实赋值不能因 doctor 使用 scratch Store 而排除。
+
+| 写入职责 | cc855cb9 file:line | main 50d8fd60 file:line | 发现 |
+|---|---|---|---|
+| runtime runner PREPARED→STARTING | `crates/hoh-core/src/persistence/runner.rs:948`（调用 :941） | 同文件 :944（调用 :937） | `AttemptFacts.started_at=Some(now)` |
+| Claude standalone run() PREPARED→STARTING | `crates/hoh-agents/src/claude.rs:442`（step :435） | 同文件 :441（step :434） | `started_at: now()` |
+| Codex standalone run() PREPARED→STARTING | `crates/hoh-agents/src/codex.rs:542`（step :535） | 同文件 :542（step :535） | `started_at: now()` |
+| Pi standalone run() PREPARED→STARTING | `crates/hoh-agents/src/pi.rs:528`（step :521） | 同文件 :527（step :520） | `started_at: now()` |
+| adapter 时间与公共 Store 转发入口 | `crates/hoh-agents/src/adapter.rs:1051`、`:1055`、`:1063` | 同文件 :1039、:1043、:1051 | now 返回 Some；step→Store::move_attempt，不能绕过不变量 |
+| 三 adapter 的生产 doctor 调用者 | `crates/hoh-client/src/doctor/live.rs:148`、`:160`、`:171` | 同文件同行 | :1–5 明确独立 scratch Store；仍是生产路径，本轮未调用 agent CLI |
+| Store 唯一 started_at UPDATE sink | `crates/hoh-core/src/persistence/attempts.rs:450`、`:451`、`:461` | 同文件同行 | 现有 COALESCE 可覆盖；实施在此拒绝不同非空值 |
+| 新建 Attempt INSERT | `crates/hoh-core/src/persistence/attempts.rs:357` | 同文件 :357 | 不含 started_at，初始 NULL |
+
+源码全量搜索的其它命中为读取、AttemptRow/报告字段或测试播种；main `hoh-agents/src/public_stream.rs:385` 是公开流对象的时间，不写 attempts。reconcile/cancel/settle 向同一 sink 传 ended_at 等字段、started_at 留 None。**未发现生产路径需要故意改写已有非空 started_at。** 上轮“adapter 同名字段不写 attempts、runner 是唯一生产写入源”的结论错误，已由本表替换。D-C1 撤回“发现其它首次赋值源即停止”；只有后续发现确需改写非空值的生产语义才停止并交 CTO。
+
+实施轮须先红后绿覆盖两类真实入口：runner 接收派发，以及一个 standalone adapter 经 `adapter::step` 的 Store 路径；各自验证 NULL 的首次赋值成功、后续不同值被拒绝，同值不改变 start fact，并断言错误时状态/事件/lease 一并回滚。通过无外部模型的入口测试驱动 Store，不需为不变量测试启动真实 agent；其余两个 adapter 的公共 step 接线也须核对。另测原始 UPDATE backstop、缺失/不可解析时间与重放。
+
+live 与 backfill 共用 reducer，在处理 Attempt 状态事实时按 attempt PK 读取持久 started_at 为不可变 start fact；旧 H 的 query 只读该代历史事实。PREPARED 不提前借用未来首次赋值，只有 H 的状态表明该 Attempt 是唯一 RUNNING Attempt 时才参与排名。**attempt.moved 不增加 started_at 字段，撤回 producer 修改。** 旧库仅来自本仓库预发布版本；历史覆盖无法恢复，既不猜原值也不合成新时间；缺失/不可解析保持 M4A-002 的 unknown。上述所有实际非空赋值均在 PREPARED→STARTING，为历史兼容提供源码依据，不声称已执行 write-once 的生产测试。
 
 Task 生存期 reducer 必须覆盖真实 producer：plan.imported 的 tasks[]、spec.drafting、spec_review.opened、verification.round_opened 的 tasks map、task.consult、supervisor allocation；attempt.created/moved、reconcile.attempt；dispatch/decision.effects、scheduler promotions、task 实现/阻塞/取消/retry/rework/accepted/superseded、consult state/returned 等。现有 ui_task unwind 的十个 kind 不是完整来源表。实施时从生产 state transition 入口共用 reducer，并以真实 Store replay 逐 H 比较；不允许只让实验 payload 的 task_state 充当产品 reducer。fanout 事件的 identity rows 计入每批≤500行/1MiB；断点需持久化 `(source_seq,identity_offset)`，全部子身份完成才推进 indexed_through，winner 对同一源 seq 只发布完整结果，批间让出 urgent controls。
 
 **回填与 live 交错的顺序约束：** identity 四列是无状态字段，live event 仍在提交事件的同一事务写入。新 generation 尚未 ready 时，live writer 不把较新 Task/Attempt 转换提前应用到该代 heads；权威 event 留作同一升序回填的待处理项。backfill 从已提交 frontier 向前处理，目标随已提交上界扩展；只有该代 reducer 已消费到同事务所见的当前最大 seq、且没有 pending fanout，才原子置 ready/active。ready 后每个 live event 在自己的提交事务完成 heads→facts→winner。不能因 identity 行已被 live INSERT 而跳过 reducer，也不能先写错误的 future winner 再对外发布。崩溃恢复从持久子断点继续；同一事务提交 heads、facts、winner 与断点，重试不重复应用。implementation 必须加入回填批间真实 append/kill/reopen 的等价测试；本轮成本夹具在 rebuild 时没有并发 append，未验证这条行为。
 
-### 3.3 acceptance helper 的未决点
+### 3.3 D-B/D-B1：按 evidence 与候选冻结 spec 读取完整 acceptance
 
-附录中的 `AcceptancePageProposal` 使用已存在的 `acceptance_results_evidence(evidence_id)` 加隐含 rowid，严格 bounded；不需要新权威索引。但把它接到现有路由还需要：完整结果 continuation、H 内 deferred publication、TEST predicate 的精确 membership、跨全部结果的 stale/orphan 聚合以及子游标对顶层 limit 的计费。当前响应没有这套协议。不能把 `LIMIT k` 后剩余 rows 丢掉，也不能让客户端循环隐藏扫描后才获得一页。
+`AcceptanceForFrozenSpec` 同时以 `ar.evidence_id=?1`、`ar.spec_id=?2` **等值**查询，?2 必须是 evidence 所属 candidate 冻结时的 spec_id，不能用当前 runs.spec_id、页面 H 下的新规格或只有 spec_sha256 的非唯一猜测。先复用 Q25 的完整 candidate frozen event_id 取得 freeze_seq，再由附录 B 的 `CandidateFrozenSpec` 沿 `(run_id,'spec.changed',seq<=freeze_seq)` 取当时 spec_id，按 specs PK 复核其 sha256 等于候选冻结 hash（candidate PK 取不可变字段）。spec.rs:524–526 的批准与 :660–661 的 adopt 均写 spec_id；找不到一致冻结事实则沿既有 unknown/broken 诊断，不退回当前 Run。每页按 candidate 缓存这一结果，全部 SQL 纳入登记和总成本。
 
-这是本次完整登记发现的额外阻塞，提出给 CTO 的两条可审查路径是：在已允许的 evidence 补分页范围内设计 additive results PageRef + 精确 TEST/诊断投影，或另开专门 refinement CR。未选择前，此项仍 BLOCKED；本文的条件 SQL 不构成语义批准。若 CTO 判定任一方案会改变 AC 含义，按用户指令停止，不套用 D1。
+主键 `(ac_id,spec_id,candidate_id,evidence_id)` 结合下列生产写入的固定 candidate 规则，保证固定 evidence/spec 每个 AC 最多一行；AC 外键保证属于该 spec，所以 `rows <= |AC(spec)|`。这里不能只用主键四列就声称二列唯一：直接/晚到记录的行都使用 `record.candidate_id`，deferred 记录只由其 producer Task 所属的唯一 verification round 发布、所有行使用 `round.candidate`；两条写入分支互斥，同 evidence 重录在写行前幂等返回，round 重放不再新增同键行。生产 round 创建独立的 qa/reviewer Task（verification.rs:216–246），不是让同一 Task 加入多个 round。该证明依赖生产路径，不声称 schema 存在 acceptance/evidence 的复合 candidate 外键。它是冻结规格的常量界，与库中事件、证据、其它规格的历史数量无关。本次冻结 requirements 共 **246 AC**（SHA-256 同 §1）；不是把246写成未来规格的产品上限。保留完整 `EvidenceItem.results`、TEST membership、stale/orphan 聚合、H 内 deferred publication 和 Page 形状；没有子页 continuation、任意 LIMIT 或截断。
 
-## 4. 放置：推荐新 004，不改写 003
+**D-B1 采用“可多 spec”分支。** 对两个版本的全部 acceptance_results INSERT/UPDATE/DELETE 及 `record_evidence`/`AcceptanceRow` 调用者审计，Store 接口允许一个 evidence 在一次 Recording 中带多个 spec 的结果；这不是只凭 schema 推测。当前正常 app 构造器每次只生成单一 spec，但没有 Store 不变量保证“永远单一 spec”，因此不能采用 evidence-only 索引加残余过滤。原始证据见 `cr044rev2-acceptance-callers.log`、`cr044rev2-frozen-spec-and-entrypoints.log`、`cr044rev2-writer-audit.log`。
+
+| 写入路径 | cc855cb9 / main file:line | spec/candidate 绑定与 multi-spec 结论 |
+|---|---|---|
+| `evidence::record`（直接与晚到/恢复记录） | `crates/hoh-core/src/persistence/evidence.rs:252` / 同 :252；记录去重 :148–164 | 循环采用每行 row.spec_id，无同规格校验；一个 Recording 可提供多个 spec 的 AC。所有行的 candidate_id 固定为 record.candidate_id，与本次 evidence INSERT 一致；同 evidence 重录幂等，不另增 candidate |
+| `closing::reconcile_in`（发布 deferred rows） | `crates/hoh-core/src/persistence/closing.rs:537` / :536 | 逐行优先使用事件内 row.spec_id，缺省才取 run spec；可发布多 spec。按该 round 的 producer attempts 取 deferred evidence（:241），candidate 固定为 round.candidate；INSERT OR IGNORE 保持 PK 唯一。不是另一条可任意改 candidate 的重录入口 |
+| `evidence::amend` | `crates/hoh-core/src/persistence/evidence.rs:43` / 同 :43 | 只尝试 UPDATE status，append-only guard 拒绝且回滚，不产生新行或更改键；未找到其它生产 INSERT/REPLACE/UPDATE/DELETE 写入入口 |
+| app 的共同 Recording 构造器及其 run/attempt/recovery 调用 | `crates/hoh-app/src/verify/check.rs:1557`、`:1595`（main :1524/:1562）；调用 :1095/:1268/:1767（main :1066/:1235/:1732） | 标准构造器仅在 run spec hash 等于冻结 hash 时给所有行同一个 acceptance.spec_id；当前正常调用不生成 multi-spec。Store/EvidenceHandle→writer actor→evidence::record 是共同入口，没有另一个隐含 spec 校验；此事实不收窄 Store 可接受的行集合 |
+
+因此只在现有 `acceptance_results_evidence(evidence_id)` 上加残余 spec 过滤仍会遍历该 evidence 的其它规格，不满足 DC。004 **增加 `acceptance_results_evidence_spec(evidence_id,spec_id)`**，隐含 rowid 保留原数组顺序；不能在 range/排序前插入其它非等值列。依 D-B1，该索引单独命名为 **CR044-ACCEPTANCE-INDEX**，是 CR-028 §2 :135 的第二项窄修订；与 D-E 一样只建二级索引、不增权威数据，实际建索引成本纳入 §4 的首次 open 和 C5，不能藏在“空结构”里。附录 B 给出完整 SQL、等值 SEARCH 与 N/16N 成本；另外以同一 evidence 的其它 spec 行增长、不同 evidence、缺失 spec、完整246条 AC 验证上界。页面级 Store 回归在实施轮验证每个 evidence 的返回数≤其冻结 |AC(spec)|，并复核完整数组、TEST/stale/orphan 与原 Page 语义。
+## 4. 放置：D-A：新 004，不改写 003
 
 `persistence/mod.rs:794–803` 编译期列出 001/002/003；`:836–839` 按 `user_version` 跳过 target≤version 的 SQL；`:851–856` 在锁内再检查版本；`:858–869` 检查外键；`:907–915` 拒绝高版本。`schema_migrations` 只有 version/applied_at，没有 SQL checksum；仓库 baseline hash 与数据库迁移记录不是同一机制。原地改 003 后，已是 user_version=3 的库会直接跳过新增列/索引，无法靠 relock 补救。
 
-003 在本次核对的 main 上由 2894d6167d0451656a3a1af470f5c55af728df53 引入；本地 tags 只有 archive 类且没有 tag 包含该提交，当前工作树的数据库路径清单也为空。没有读取主 checkout 的未跟踪数据库、其它 worktree 或 ~/.hoh，因此用户/开发环境是否已有持久 003 库仍为 UNKNOWN，不能把“未找到发布 tag”写成“没有持久库”。M4-T09 已在 main 生产代码接入 003；本轮产品 Store 实验另行生成持久 003 夹具，其执行状态与实际行数以 §6 为准，不代替实际部署调查。采用保守兼容决定：没有足够证据支持“003 从未持久化，故可以原地修改”的前提。选择新 `004_ui_query_identities.sql`，纳入 MIGRATIONS、persistence whitelist 和 baseline 的后续批准应用；本次均不修改。
+原稿 c55b0104 的只读调查记录：003 在 main 由 2894d6167d0451656a3a1af470f5c55af728df53 引入；当时本地 tags 只有 archive 类且没有 tag 包含该提交，工作树数据库路径清单为空。本轮不据此推断当前部署状态；没有读取主 checkout 的未跟踪数据库、其它 worktree 或 ~/.hoh，用户/开发环境是否已有持久 003 库仍为 UNKNOWN。M4-T09 已在 main 生产代码接入 003；c55b0104 的历史产品 Store 实验另行生成持久 003 夹具，其执行状态与实际行数以 §6 为准。D-A 已决定新增 `004_ui_query_identities.sql`，兼容已有持久003；实施时纳入 MIGRATIONS、persistence whitelist 和 baseline 的批准应用，本轮均不修改。部署未知不再是本稿待决前提。
 
 004 对 rebuildable projection 采用空表换代：将旧 `ui_event_index` rename 成保留的 `ui_event_index_v3`，新建扩展的空 `ui_event_index`，旧的 5 个 named indexes 在旧表上保留，新表同形索引用 `ui4_` 名称，避免在迁移事务中 DROP 大表/重建满表。新增 identity indexes、task facts/heads 都建在空表上。旧 generations 标为旧 access version；开启新 generation 后同一 backfill 同时填旧身份、新身份、task facts 与 winner。索引 ready 之前返回既有 rebuilding 诊断；事务 rollback 保留完整旧结构；旧 binary 拒读 004；普通 reopen 不重复升级或新建 generation。旧投影只在后续明确的有界维护中回收，本稿不授权删除权威行。 当前分支对五个旧 named index 的显式引用仅在 timeline/tests.rs:46–66；本次核对的 main 在 crates/tools 没有这些名字的消费者。实施轮须将该计划测试的预期名称更新为新表的 ui4_ 索引，同时保留原 equality/range/cardinality 断言，不能删除断言来迁就迁移。实际 route 的 TimelineWindow 使用新表同名 automatic PK index，未依赖这五个旧名字。
 
-`evidence_candidate_outcome` 是唯一直接加在已有权威表的索引，SQLite CREATE INDEX 会读取该表；它不是事件回填，但确实例外于 CR-028 :135 的迁移只建空结构文字，不能声称原句未变。下表将这一窄例外单列为待批准条款；不允许在事务中 replay events 或填充投影。它不能隐藏成本，必须计入首次 open/迁移和 C5 的 host-ready≤30s、完整 backfill≤600s。scratch 单独测量建索引成本，最终规模仍需 gate 复验。若不能满足，回到 CTO 设计，不能加长原阈值。
+**CR-028 §2 :135（“迁移事务只建空结构”）的两项具名修订：**
+
+1. **CR044-EVIDENCE-INDEX（D-E）**：允许 004 在已有权威 `evidence` 上创建 `evidence_candidate_outcome(candidate_id,outcome)`。
+2. **CR044-ACCEPTANCE-INDEX（D-B1）**：因为上表确认同一 evidence 可有多 spec 结果，允许 004 在已有权威 `acceptance_results` 上创建 `acceptance_results_evidence_spec(evidence_id,spec_id)`；保留原 evidence-only 索引。
+
+这两个 CREATE INDEX 会读取非空权威表，不能称为只建空结构。例外仅限这两个二级索引，不新增/改写任何权威事实；迁移事务仍不 replay events、不填 projection。两者建索引、锁等待与其余迁移成本都从首次 open 起计入 **host-ready≤30s、C5**，完整 backfill≤600s 与总3600s（保留600s余量）不变。C5 按正式 fixture 规模测量两项成本；若超限交 CTO 重规划，阈值保持。它们补齐访问路径且不降 gate，按 D1 提交独立 Review；若 reviewer 认为任一例外越出 D1，则交所有者。本稿仍 DRAFT，不借 CTO 的设计决定自行批准整份 CR。
 
 这不违反 CR-028 :133 “不产生…第二次回填”：002→004 在进入 UI backfill 前连续执行 DDL，然后 **一个** event pass 同时产出全部身份；既有 003 升级则是 :135 已允许的 schema 索引版本变化的一次 generation rebuild，不能先构建 003 完整投影再为本 CR 单独扫描所有 events。class 仍查询时计算。多身份 fanout 的子断点是同一次 pass 的续跑，不是新扫一遍历史。
 
@@ -96,19 +132,21 @@ Task 生存期 reducer 必须覆盖真实 producer：plan.imported 的 tasks[]�
 
 | 文件/条款 | before | after（仅提案） |
 |---|---|---|
-| contracts/sql/001_initial.sql | 原字节、权威表定义和索引 | 原字节不变；新 outcome 索引由 004 增加 |
+| contracts/sql/001_initial.sql | 原字节、权威表定义和索引 | 原字节不变；两个权威二级索引由 004 增加 |
 | contracts/sql/002_spec_drafting.sql | 原字节 | 原字节不变 |
 | contracts/sql/003_ui_observability.sql | 原字节、8 列 event identity projection | 原字节不变；已有库用 004，不改其版本记录 |
 | 新 contracts/sql/004_ui_query_identities.sql | 不存在 | 下方完整 DDL；新增 generation access version/子断点、扩展投影与辅助索引；无权威事件改写 |
 | CR-028 §2 :133 的索引最小集合 | ui_event_index 的 Run/iteration/attempt/role/session identity；class 不持久化 | 保留并补 exact input/task/candidate/kind；多 task 事件用同 generation 子投影；class 仍不存 |
-| CR-028 §2 :135 的迁移范围 | 迁移事务只建空结构，不在事务中全量回填 | 投影仍只建空结构、禁止事务内 event replay；唯一例外是在现有权威 evidence 上创建 candidate/outcome 索引，扫描/锁等待计入原 host-ready≤30s 与 C5，不增加阈值。若独立 Review 认为此例外越出 D1，则不应用并交所有者；不得把索引工作冒称空结构 |
+| CR-028 §2 :135 的迁移范围 | 迁移事务只建空结构，不在事务中全量回填 | 投影仍只建空结构、禁止事务内 event replay；两个具名修订：CR044-EVIDENCE-INDEX（D-E）创建 evidence(candidate_id,outcome)，CR044-ACCEPTANCE-INDEX（D-B1）创建 acceptance_results(evidence_id,spec_id)，扫描/锁等待计入原 host-ready≤30s 与 C5，不增加阈值。若独立 Review 认为此例外越出 D1，则不应用并交所有者；不得把索引工作冒称空结构 |
 | CR-028 §2 :135 的断点 | indexed_through 表示已完成 event seq，≤500行/1MiB | 保留；fanout 时加 source_seq/identity_offset，源事件完成后才推进 indexed_through；阈值不变 |
 | DC-S5b rule 3 的 child_id range 建议（lead 文档只读） | 用 event_id 家族前缀范围找 reserved/released | 用 exact input_id/kind/generation + seq≤H；完整 deterministic event_id 点查仍允许；本稿不直接改 lead 文件 |
-| requirements / acceptance scenarios / OpenAPI / release-policy / checks / task owners | 既定 AC、TEST、门槛、规模和属主 | 全部不变；acceptance continuation 如需语义变更须另决，不能在这里默改 |
-| CR-028 M4A-002 / attempt 启动事实来源 | 排名仍取 H 下唯一 RUNNING Attempt 的 attempts.started_at；旧 attempt.moved 未携带该值 | AC/排序意义原文保留；producer 加可选的实际提交 started_at 字段供一次回填与 live 共用，旧数据兼容受 §3.2 的可恢复性审计约束，不能借当前 row 伪造 H |
+| requirements / acceptance scenarios / OpenAPI / release-policy / checks / task owners | 既定 AC、TEST、门槛、规模和属主 | 全部不变；完整 results 数组以候选冻结 spec 的 \|AC(spec)\| 为界，无 continuation 协议变更 |
+| CR-028 M4A-002 / attempt 启动事实来源 | 排名仍取 H 下唯一 RUNNING Attempt 的 attempts.started_at；旧 attempt.moved 未携带该值 | AC/排序意义原文保留；Store 对 runner/三个 adapter 等所有 caller 强制 NULL 首次可写、同值 no-op、非空不同值报内部不变量错误；live/backfill 共读；attempt.moved 无新字段，缺失/不可解析为 unknown |
+| ui_task 历史 winner | c55b0104 草案原型写 ui_event_index 的 winner 列，无法表达多 Run fanout | 独立 ui_run_winner_facts，PK(generation,run_id,seq)，每个受影响 Run 一行（含 NULL），保留事件 scope；附录 E 闭合映射 |
+| acceptance lookup / 004 | 按 evidence 取全部规格，无访问量界限 | evidence_id+冻结 spec_id 双等值索引；≤\|AC(spec)\|；不截断、不改变 Page/TEST/诊断聚合 |
 | baseline-lock.json 与 whitelist | 当前锁定集合 | 只有本稿获批后才添加 004 的 hash/白名单并 relock；本次保持原字节 |
 
-下方 schema 是提案，实验脚本在空 003 上用等价 ALTER 形式加列，未在工作树执行 migration。完整 replacement DDL 和逐条查询/计划由附录列出，避免审批仅凭散文。
+下方 schema 是本轮修订的完整 004 提案；本轮仅在登记的 scratch 003 库执行，未在产品工作树应用 migration。完整 replacement DDL 和逐条查询/计划由附录列出，避免审批仅凭散文。
 
 <!-- CR044_GENERATED_SCHEMA -->
 
@@ -137,19 +175,25 @@ CREATE INDEX ui4_events_iteration_seq ON ui_event_index(iteration_key,seq,genera
 CREATE INDEX ui4_events_attempt_seq ON ui_event_index(attempt_id,seq,generation);
 CREATE INDEX ui4_events_role_seq ON ui_event_index(role,seq,generation);
 CREATE INDEX ui4_events_session_seq ON ui_event_index(session_id,seq,generation);
--- Scratch-only schema prototype. Final 004 creates an empty replacement projection;
--- this ALTER form is applied to an empty 003 before the product writer starts.
+-- The replacement projection above is empty; add all identity columns before backfill.
 ALTER TABLE ui_event_index ADD COLUMN input_id TEXT;
 ALTER TABLE ui_event_index ADD COLUMN task_id TEXT;
 ALTER TABLE ui_event_index ADD COLUMN candidate_id TEXT;
 ALTER TABLE ui_event_index ADD COLUMN kind TEXT;
-ALTER TABLE ui_event_index ADD COLUMN winner_fact INTEGER NOT NULL DEFAULT 0 CHECK(winner_fact IN (0,1));
-ALTER TABLE ui_event_index ADD COLUMN winner_task_id TEXT;
 CREATE INDEX ui_events_input_kind_h ON ui_event_index(generation,input_id,kind,seq) WHERE input_id IS NOT NULL;
 CREATE INDEX ui_events_task_kind_h ON ui_event_index(generation,task_id,kind,seq) WHERE task_id IS NOT NULL;
 CREATE INDEX ui_events_candidate_kind_h ON ui_event_index(generation,candidate_id,kind,seq) WHERE candidate_id IS NOT NULL;
-CREATE INDEX ui_events_winner_h ON ui_event_index(generation,run_id,winner_fact,seq) WHERE winner_fact=1;
+-- CR044-EVIDENCE-INDEX and CR044-ACCEPTANCE-INDEX: amendments of CR-028 section 2, line 135.
+-- Both authoritative secondary-index builds count toward first-open and C5.
 CREATE INDEX evidence_candidate_outcome ON evidence(candidate_id,outcome);
+CREATE INDEX acceptance_results_evidence_spec ON acceptance_results(evidence_id,spec_id);
+CREATE TABLE ui_run_winner_facts(
+ generation INTEGER NOT NULL REFERENCES ui_index_generations(generation),
+ run_id TEXT NOT NULL REFERENCES runs(run_id),
+ seq INTEGER NOT NULL REFERENCES events(seq),
+ task_id TEXT REFERENCES tasks(task_id),
+ PRIMARY KEY(generation,run_id,seq)
+);
 CREATE TABLE ui_task_heads(
  generation INTEGER NOT NULL REFERENCES ui_index_generations(generation),
  task_id TEXT NOT NULL, run_id TEXT NOT NULL, state TEXT NOT NULL,
@@ -197,13 +241,13 @@ COMMIT;
 
 登记 **60 项，16 项 BLOCKED，3 项可用现有 schema 改写 watermark，其余 41 项（含 8 个事务控制点）访问路径可服务**。这不等于 route acceptance：未注册点仍需统一 stmt，恒定开销也可能读取错误的身份。
 
-实测 SQLite **3.54.1**，由本仓库锁定的 rusqlite/libsqlite3-sys 编译；不是拿系统 SQLite 的 EXPLAIN 冒充产品计划。SQL component 用同一锁定依赖独立解释原 REGISTER 和拟议 SQL；Store 成本探针仅添加到 `git archive cc855cb9` 的独立副本，tracked product source 没有编辑。`cr044-extract.py` 保存 inline SQL，Rust component 直接导出生产 REGISTER 的全部动态 SQL，`cr044-register.py` 逐项核对无遗漏。
+下列历史数据均**复用 c55b0104，未在本轮重跑**；其 SQLite **3.54.1** 由本仓库锁定的 rusqlite/libsqlite3-sys 编译；不是拿系统 SQLite 的 EXPLAIN 冒充产品计划。SQL component 用同一锁定依赖独立解释原 REGISTER 和拟议 SQL；Store 成本探针仅添加到 `git archive cc855cb9` 的独立副本，tracked product source 没有编辑。`cr044-extract.py` 保存 inline SQL，Rust component 直接导出生产 REGISTER 的全部动态 SQL，`cr044-register.py` 逐项核对无遗漏。
 
-成本使用 debug libtest 的真实 `Store::open` / `scratch_task` / `Store::commit` / `debug_rebuild_ui_index`→生产 backfill。每个版本写 100,000 个合成事件、每批500；每条都带 input/task/candidate identity，10% 带合成 rank 变化，同时更新一个合成 Attempt head、做 LIMIT 2 唯一性查询并写一个 publication member，使各新增辅助索引实际承担写入。不是真实 Run/Attempt 全生命周期，不是 live agent。baseline 和 proposed 顺序执行、没有统计置信区间。两个版本均带同一新增字段提取，以隔离 schema 写入开销；所以 delta 不含相对原始代码的 JSON 提取增量，proposed 总时长包含它。
+c55b0104 的 100k 成本使用 debug libtest 的真实 `Store::open` / `scratch_task` / `Store::commit` / `debug_rebuild_ui_index`→生产 backfill。每个版本写 100,000 个合成事件、每批500；每条都带 input/task/candidate identity，10% 带合成 rank 变化，同时更新一个合成 Attempt head、做 LIMIT 2 唯一性查询并写一个 publication member，使各新增辅助索引实际承担写入。不是真实 Run/Attempt 全生命周期，不是 live agent。baseline 和 proposed 顺序执行、没有统计置信区间。两个版本均带同一新增字段提取，以隔离 schema 写入开销；所以 delta 不含相对原始代码的 JSON 提取增量，proposed 总时长包含它。
 
 prototype 在既有 INSERT 后同事务 UPDATE 新 identity，再写 task heads/facts/winner；正式设计合并进原 INSERT，实验包含额外 UPDATE 成本，不能据此声称精确的最终 overhead。task_state/started_sec 是成本夹具字段，不是产品 reducer；它只含单 Attempt head、单 publication member 的代表性维护，复杂 fanout、多 Task/多 Attempt 状态转换与真实 producer reducer 尚未做完整成本建模。该限制不能被“上界”一词掩盖：额外 UPDATE 可能高估，未覆盖的工作又可能低估。
 
-| 100k product-writer 合成负载 | baseline | proposed | 差值 |
+| c55b0104 的 100k product-writer 合成负载（旧 winner 列原型） | baseline | proposed | 差值 |
 |---|---:|---:|---:|
 | live 写入总秒 | 24.116684 | 31.815700 | 7.699017 |
 | live µs/event | 241.167 | 318.157 | 76.990 |
@@ -212,9 +256,9 @@ prototype 在既有 INSERT 后同事务 UPDATE 新 identity，再写 task heads/
 | 按单克隆 1,000,000 event 线性外推秒 | 129.927 | 180.561 | 50.634 |
 | DB bytes（保留两代） | 56,942,592 | 91,561,984 | 34,619,392 |
 
-proposed 两克隆只按扫描部分线性相加为 **361.122s**，与 backfill 阶段 **≤600s** 比较；kill/reopen/reconcile、DDL、真实对象与 fanout、锁/噪声准入尚须同次 C5 测量。不能用这个外推判断 gate 通过。正式仍遵守 CR-042/CR-028 的 1,000,000 events、参考 profile、原时限和所有者决定。
+该旧原型 proposed 两克隆只按扫描部分线性相加为 **361.122s**，与 backfill 阶段 **≤600s** 比较；kill/reopen/reconcile、DDL、真实对象与 fanout、锁/噪声准入尚须同次 C5 测量。不能用这个外推判断 gate 通过。正式仍遵守 CR-042/CR-028 的 1,000,000 events、参考 profile、原时限和所有者决定。
 
-在产品 writer 生成的持久 003 库副本上实际执行完整拟议 004：生产 migrate 运行器（含 FK 检验）**0.164780s**；events 前后 **100,000** 行，旧投影保留，新投影0行，user_version=4，foreign_key_check 无行，运行器旧版本检查拒读4。本实验调用原生产 migrate，并验证 FK enforcement 恢复与同版本再次调用不增加 generation；未声称测过完整迁移故障矩阵或真实旧 binary 进程。
+c55b0104 在产品 writer 生成的持久 003 库副本上实际执行当时完整拟议 004（含旧 winner 列、不含 acceptance 复合索引；不是本稿的新 DDL）：生产 migrate 运行器（含 FK 检验）**0.164780s**；events 前后 **100,000** 行，旧投影保留，新投影0行，user_version=4，foreign_key_check 无行，运行器旧版本检查拒读4。本实验调用原生产 migrate，并验证 FK enforcement 恢复与同版本再次调用不增加 generation；未声称测过完整迁移故障矩阵或真实旧 binary 进程。
 
 | evidence(candidate_id,outcome) 独立 CREATE INDEX（component） | 1,001 evidence | 16,001 evidence |
 |---|---:|---:|
@@ -236,20 +280,20 @@ proposed 两克隆只按扫描部分线性相加为 **361.122s**，与 backfill 
 | HistoricalTaskDeep | 114 | 114 | 1.000 | 0/0 |
 | TaskStateAtH | 27 | 27 | 1.000 | 0/0 |
 | TaskStateOldH | 27 | 27 | 1.000 | 0/0 |
-| TaskWinnerAtH | 22 | 22 | 1.000 | 0/0 |
-| TaskWinnerOldH | 22 | 22 | 1.000 | 0/0 |
+| 旧 winner 列 TaskWinnerAtH（撤回，仅保留历史测量） | 22 | 22 | 1.000 | 0/0 |
+| 旧 winner 列 TaskWinnerOldH（撤回，仅保留历史测量） | 22 | 22 | 1.000 | 0/0 |
 | RunningAttemptSummary | 22 | 22 | 1.000 | 0/0 |
 | TaskHeadWinner | 17 | 17 | 1.000 | 0/0 |
 | EvidencePublishedAtH | 20 | 20 | 1.000 | 0/0 |
 | Baseline502 | 5027 | 80027 | 15.919 | 0/0 |
 
-全部 **31** 条 proposed lookup 的 N/16N VM-step 比率≤1.5，FULLSCAN_STEP=0，plan 无大表 SCAN/无 TEMP B-TREE；标量 watermark 的 `SCAN CONSTANT ROW` 是一个常量结果，不是表扫描。旧502的比率为 **15.919**，同时 FULLSCAN_STEP 仍为0，说明该计数独自不能证明有界。
+c55b0104 的 **31** 条旧 proposed lookup 的 N/16N VM-step 比率≤1.5，FULLSCAN_STEP=0，plan 无大表 SCAN/无 TEMP B-TREE；标量 watermark 的 `SCAN CONSTANT ROW` 是一个常量结果，不是表扫描。旧502的比率为 **15.919**，同时 FULLSCAN_STEP 仍为0，说明该计数独自不能证明有界。
 
-N 是规模参数，events 实际为 2N+1（2001/32001），其中 N 条重复 task 历史和一条 INVALID 事件是显式组成；PASS evidence 为 N 条。最终绑定参数见 cr044-component-real-h.log / component-proposed-plans.json，未把 i64::MAX 当作路由可接受的未来 H。初次全历史上界探针另存为 range-max.json。 这组 fixtures 把一个 input 的重复事实、一个 candidate 的 PASS evidence、一个 task 的重复历史和 Run task 数同时扩大；ui_task 含深游标及同一源 seq 中间的 task_id 续页。它证明 SQL 访问路径的 cardinality，不证明完整 route、状态 reducer、HTTP 或 UI 行为；后者必须在实施轮红先完成。
+上述旧实验中 N 是规模参数，events 实际为 2N+1（2001/32001），其中 N 条重复 task 历史和一条 INVALID 事件是显式组成；PASS evidence 为 N 条。最终绑定参数见 cr044-component-real-h.log / component-proposed-plans.json，未把 i64::MAX 当作路由可接受的未来 H。初次全历史上界探针另存为 range-max.json。 这组 fixtures 把一个 input 的重复事实、一个 candidate 的 PASS evidence、一个 task 的重复历史和 Run task 数同时扩大；ui_task 含深游标及同一源 seq 中间的 task_id 续页。它证明 SQL 访问路径的 cardinality，不证明完整 route、状态 reducer、HTTP 或 UI 行为；后者必须在实施轮红先完成。
 
 原始数据：`.hoh-dev/self-tests/m4t03/cr044-cost.json`、`cr044-component-baseline-plans.json`、`cr044-component-proposed-plans.json`、`cr044-migration-result.json`。脚本、源文件摘要、命令全文/退出码和日志均保存在同目录 `cr044-*`。下面附录把决定所需 SQL 与 plan 入库，ignored 日志是本地重跑材料，不是依赖其存在才可理解本稿。
 
-权威索引的插入维护另测：两个副本均来自同一个产品 writer baseline 库，唯一 schema 差别是 evidence_candidate_outcome。预置 component 元数据后，各写 20,000 条合成 evidence，500 条/事务、WAL、synchronous=FULL、FK=ON。这里直接执行 SQL 以隔离新增索引维护，不冒充 Store::record_evidence 的完整生命周期或 live agent；插入 EXPLAIN 无读取节点（单 VALUES）。
+权威 evidence 索引插入维护也复用 c55b0104 的历史测量：两个副本均来自同一个产品 writer baseline 库，唯一 schema 差别是 evidence_candidate_outcome。预置 component 元数据后，各写 20,000 条合成 evidence，500 条/事务、WAL、synchronous=FULL、FK=ON。这里直接执行 SQL 以隔离新增索引维护，不冒充 Store::record_evidence 的完整生命周期或 live agent；插入 EXPLAIN 无读取节点（单 VALUES）。
 
 | authority index 插入 component | baseline | proposed | 差值 |
 |---|---:|---:|---:|
@@ -258,13 +302,45 @@ N 是规模参数，events 实际为 2N+1（2001/32001），其中 N 条重复 t
 
 这是顺序单样本，缓存、分配和其它构建负载会影响差值；不把差值当保证或上界。原始数据 cr044-evidence-cost.json，两个源库保留 100k writer 数据；真实 record_evidence 全路径增量仍需实施轮与 C5/既有回归核对。
 
+### 本轮重测与复用边界（cr044rev2）
+
+本轮从恢复稿重新编译 scratch Rust component，链接仓库锁定的 rusqlite/libsqlite3-sys（SQLite 3.54.1），在新建隔离目录执行 **本稿完整 004**，并重新记录每条迁移 EQP（附录 D）。N=1000/16N=16000；当前冻结 requirements 的全部 **246 个 AC** 均各有一条目标结果。另给**同一个 evidence** 写 N 条其它 spec 结果、N 个其它 evidence，并给两个 Run、两个 generation 写 N 组 winner facts；合成源事件一半为 project scope。fixture 用直接 SQL 隔离访问路径，不冒称真实 Store reducer replay。所有计数为真实 SQLite VM_STEP/FULLSCAN_STEP。
+
+| 本轮查询 | N VM steps | 16N VM steps | 返回行 N/16N | FULLSCAN_STEP |
+|---|---:|---:|---|---|
+| TaskWinnerAtH | 21 | 21 | 1/1 | 0/0 |
+| TaskWinnerOldH | 21 | 21 | 1/1 | 0/0 |
+| TaskWinnerProjectScope | 21 | 21 | 1/1 | 0/0 |
+| TaskWinnerOtherRun | 21 | 21 | 1/1 | 0/0 |
+| AcceptanceForFrozenSpec | 5680 | 5680 | 246/246 | 0/0 |
+| AcceptanceAbsentSpec | 15 | 15 | 0/0 | 0/0 |
+| AcceptanceOtherEvidence | 45 | 45 | 1/1 | 0/0 |
+| CandidateFrozenSpec | 41 | 41 | 1/1 | 0/0 |
+| OldEvidenceOnlyIndexWithSpecFilter | 11171 | 86171 | 246/246 | 0/0 |
+
+winner 的当前 H 最后一行明确为 NULL，旧 H 保留旧 winner，另一 Run/另一代不串值；不存在“找较早非空”的 fallback。acceptance 检验完整246个 AC、其它 spec 不混入、每 evidence 行数≤冻结 |AC(spec)|、缺失 spec 空结果、其它 evidence 的隔离。当前 runs.spec_id 改成另一规格后，CandidateFrozenSpec 仍从 freeze_seq 的 spec.changed 取得冻结 spec。旧 evidence-only 索引的残余过滤对照明显线性，不能以 FULLSCAN_STEP=0 自称有界；它只是反例，不是保留的产品访问路径。
+
+本轮完整新 004 component 耗时 **0.020057s / 0.038629s**；这是2246/32246条 acceptance_results、1001/16001条 evidence 的小规模 DDL，包含两项权威索引。不是产品迁移运行器或 C5。附录 B 的未改28条 lookup SQL/计划/VM 数字沿用 c55b0104；2条 winner 和原 acceptance 方案被本轮结果替换，另增加 winner 的 project/other-run 两个边界变体、acceptance 两个边界变体和 CandidateFrozenSpec，共36条提案 lookup/边界变体。旧 AcceptancePageProposal 的449/449仅是撤回 continuation 方案的历史数字，不再是提案语句。
+
+| 新004中的单条 CREATE INDEX（本轮，事务内 component） | N 秒 | 16N 秒 |
+|---|---:|---:|
+| evidence_candidate_outcome | 0.000344 | 0.005597 |
+| acceptance_results_evidence_spec | 0.000779 | 0.012017 |
+
+这些单条计时不含整个事务的最终 COMMIT，不能与历史独立索引实验直接作差；首次 open 的完整成本仍须 C5。
+
+保留但**不作为新方案整体成本证明**的历史数据是：100k writer/backfill/DB大小与百万线性外推、旧004在生产迁移运行器的0.164780s、evidence 索引 CREATE INDEX 及20k INSERT 成本、附录 A 的60个旧执行点计划。改成 fanout 表及增加 acceptance 索引后的全路径 writer/backfill、Store write-once、逐事件 replay、C5 规模与首次打开门槛均为 **NOT_RUN（实施轮）**。原 600s/30s/3600s 限制完全保留。
+
+本轮原始材料：`cr044rev2-proof.rs`、`cr044rev2-build.py`、`cr044rev2-004-proposal.sql`、`cr044rev2-queries.json`、`cr044rev2-ac-count.json`、`cr044rev2-proof.json` 与 `cr044rev2-proof.log`。编译、命令、退出码及 SHA-256 清单保存在同目录 `cr044rev2-*`；本文已纳入决定所需 SQL、来源与实测值，不依赖 ignored 工件才可审阅。
+
 <!-- CR044_END_MEASUREMENTS -->
 
 ## 7. 资格、不变内容与实施验证
 
-身份字段、可重建投影、索引、准确 H 和访问路径登记属于补齐缺字段/修正规格与实现不一致的 **CR-003 D1 refinement 候选**；所有辅助投影均不成为验收权威，不改变 Rust modular monolith 或单 writer。只有独立 Review PASS 后 CTO 才能按 D1 批准；本 developer 不自签。acceptance 全数组的分页决定、无法恢复的旧 started_at、跨 Run fanout 的完整映射没有被证明时，不得声称“全稿已满足 D1 并可实施”。本稿将这些前提明确留给 CTO，停在 DRAFT。
+本稿按 **CR-003 D1 refinement** 提交：D-B/D-B1 用主键、AC 外键和生产 candidate 绑定证明完整数组的冻结 spec 上界；D-C/D-C1 对全部调用者固定已有启动事实，包含 runner 和 adapter；D-D 增加可重建的 Run fanout 身份，不改权威事件 scope；D-E 的 **CR044-EVIDENCE-INDEX** 和 D-B1 的 **CR044-ACCEPTANCE-INDEX** 分别具名修订 CR-028 §2 :135。两个非空权威表索引不添加权威数据，不放宽证据规则或门槛，不在迁移事务 replay/填投影；其构建成本全部计入首次 host-ready≤30s/C5，超限交 CTO 而不增阈值。它们是补齐缺失访问路径/修正不一致的窄例外；独立 Review 若认为任一例外越出 D1，则交所有者。本 developer 不自签批准。
 
-不删除需求/AC，不降 required，不改 release_targets，不调整 p95、VM-step 1.5×、W、500 描述、256KiB、600s/30s 或任何容量；不变更 owner，不修改既有检查计划、gate 或 baseline。实验 N=1000/16000、100k 只是本轮诊断规模，不替代百万 gate。
+四项原设计前提均已由 CTO D-B…D-E 及 Addendum 1（D-B1/D-C1）决定并在本稿闭合；D-A 放置决定及 exact identity / ui4_ / publications 的确认也已采用。**没有开放的设计问题；仍保持 DRAFT，只有独立 Review PASS 后 lead/CTO 才可批准。** 所有投影仍非验收权威，Rust modular monolith、单 writer 与同 generation 一次回填不变。
+不删除需求/AC，不降 required，不改 release_targets，不调整 p95、VM-step 1.5×、W、500 描述、256KiB、600s/30s 或任何容量；不变更 owner，不修改既有检查计划、gate 或 baseline。本轮 N=1000/16000 与复用的历史100k 均为诊断规模，不替代百万 gate。
 
 实施轮必须红先并保留原断言：
 
@@ -274,13 +350,15 @@ N 是规模参数，events 实际为 2N+1（2001/32001），其中 N 条重复 t
 4. 502：N/16N PASS evidence 后 INVALID，首条 INVALID 在 H 前/后两边，REJECTED 收到晚到 INVALID 保持 REJECTED；同 candidate 大量 evidence、旧 H 和深游标；计入两个 lookup 及所有 helper，不能只计解码或 FULLSCAN_STEP。
 5. ui_task：多 Task 单事件 birth 分页（包括同一 seq 中间续页）；Task state 与 Attempt state 分离；多次 retry、同 instant 不同字符串、同 timestamp task_id 决胜、0/2/>2 RUNNING、missing/invalid、全 unknown、无 RUNNING、晚到 rework/work_of、其它 Run 干扰。逐 H 用真实 Store writer replay 与历史 snapshot 比较，同 H rebuild 得相同事实与 winner。特别验证真实 plan/verification/consult/supervisor producer，禁止仅 SQL 修改当前表来证明重建正确。
 6. 成本回归同时计全部 SQL 的 VM_STEP、FULLSCAN_STEP、statement executions/compilations、payloads decoded；N/16N≤1.5×，首屏/深页/limit500；stmt 缓存命中与重新编译计数必须真实。全部执行经现有冻结计划，由 QA/Reviewer 独立判断。
-7. migration 001/002/003→004、持久 003 reopen、DDL 故障 rollback、旧 binary 拒读、fanout 中途 kill/reopen、普通重启不增 generation；新旧身份字段同次回填、live/backfill 完全相等；原权威表/事件/hash 不变。C5 按整合后的 CR-042/CR-028 重测，测量不是本稿的推算数字。
+7. acceptance：先红证实旧 Q23 在多 spec 干扰下越界/错误 membership，再以完整冻结规格（本次246 AC）在 N/16N、limit1/500、旧 H、TEST 命中/不命中、stale/orphan/deferred 路径验证每个 evidence 数组≤|AC(spec)|且完整；spec 取 candidate 冻结身份，跨 spec producer 的行不得混入。编译、解码及 lookup helper 全计费。
+8. started_at：从 runner 与一个 adapter::step 的真实生产入口分别做首次赋值成功、第二个不同值拒绝的红先测试；Store 同值 no-op、非空改变/显式清空报内部不变量错误，状态/事件/lease 同事务回滚；其余 adapter 共享入口，缺失/不可解析维持 unknown。真实 Store 的 run-scoped 与 project-scope/recovery/取消路径逐事件逐 H 与同一 reducer 比较（附录 E），包含多 Run fanout、最后一行 NULL、不回退、同 seq 重放无重复、live/backfill 一致。
+9. migration 001/002/003→004、持久 003 reopen、DDL 故障 rollback、旧 binary 拒读、fanout 中途 kill/reopen、普通重启不增 generation；新旧身份字段同次回填、live/backfill 完全相等；原权威表/事件/hash 不变。C5 按整合后的 CR-042/CR-028 重测，测量不是本稿的推算数字。
 
 ## 附录 A：完整旧语句登记（cc855cb9）
 
 <!-- CR044_GENERATED_REGISTER -->
 
-行号是 SQL literal 的起始行；`query_sql` 行号是 StmtId 定义。`schema服务`含身份正确性，不只看是否出现 SEARCH。所有 plan 为本次产品 SQLite 实测；见 `cr044-component-baseline-plans.json`。
+行号是 SQL literal 的起始行；`query_sql` 行号是 StmtId 定义。`schema服务`含身份正确性，不只看是否出现 SEARCH。本附录旧 SQL 的 plan 均复用 c55b0104 的产品 SQLite 实测；见 `cr044-component-baseline-plans.json`。
 
 | ID / file:line | 用途 | 等值 identity keys | DC 上限 | schema 001–003 服务 |
 |---|---|---|---|---|
@@ -306,7 +384,7 @@ N 是规模参数，events 实际为 2N+1（2001/32001），其中 N 条重复 t
 | Q20 `evidence_page:132` / `crates/hoh-core/src/persistence/evidence_page.rs:132` | Run项目与当前spec基础信息 | run_id→spec_id | 两次PK；1 | **可服务** |
 | Q21 `evidence_page:142` / `crates/hoh-core/src/persistence/evidence_page.rs:142` | 项目 watermark | 最大seq | MIN/MAX seek，1 | **改 SQL，已有 schema** |
 | Q22 `evidence_page:247` / `crates/hoh-core/src/persistence/evidence_page.rs:247` | evidence rowid窗口及关联元数据 | evidence.rowid；candidate/attempt/task/artifact PK | after<rowid≤H派生frontier；窗口W=512 | **可服务** |
-| Q23 `evidence_page:512` / `crates/hoh-core/src/persistence/evidence_page.rs:512` | evidence的acceptance结果/TEST/stale/orphan | evidence_id→spec_id/ac_id | 当前无界；要求结果子窗口/完整continuation | **BLOCKED** |
+| Q23 `evidence_page:512` / `crates/hoh-core/src/persistence/evidence_page.rs:512` | evidence的acceptance结果/TEST/stale/orphan | evidence_id + 候选冻结 spec_id，连接 ac_id/spec_id | 旧无 spec 等值界；提案完整 rows≤\|AC(spec)\|，无子页 | **BLOCKED** |
 | Q24 `evidence_page:553` / `crates/hoh-core/src/persistence/evidence_page.rs:553` | evidence recorded及deferred标记 | 完整event_id | 唯一行，Rust比较seq≤H | **可服务** |
 | Q25 `evidence_page:577` / `crates/hoh-core/src/persistence/evidence_page.rs:577` | candidate frozen seq | 完整event_id | 唯一行，调用方比较H | **可服务** |
 | Q26 `evidence_page:618` / `crates/hoh-core/src/persistence/evidence_page.rs:618` | deferred verification round publication | 当前round event_id；要求evidence_id membership | SQL单次唯一行；但调用方猜round1..4截身份 | **BLOCKED** |
@@ -691,7 +769,7 @@ SEARCH a USING INDEX sqlite_autoindex_artifacts_1 (artifact_id=?) LEFT-JOIN
 
 ### Q23 · evidence_page:512
 
-处置：索引存在但一条evidence可含任意多AC；AcceptancePageProposal仅条件SQL，响应语义待CTO。
+处置：旧 Q23 缺冻结 spec 等值键及复合索引。改 AcceptanceForFrozenSpec，完整数组≤|AC(候选冻结 spec)|；multi-spec producer 已审计，无 continuation。
 
 ```sql
 SELECT ar.ac_id, CASE WHEN json_valid(ac.body) THEN json_extract(ac.body, '$.test_id') END, ar.spec_id, s.revision, ar.status, ar.reason FROM acceptance_results ar JOIN specs s ON s.spec_id = ar.spec_id LEFT JOIN acceptance_criteria ac ON ac.ac_id = ar.ac_id AND ac.spec_id = ar.spec_id WHERE ar.evidence_id = ?1 ORDER BY ar.rowid ASC
@@ -1208,7 +1286,7 @@ SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND it
 
 <!-- CR044_GENERATED_PROPOSALS -->
 
-每条 SQL 都在 populated proposed schema 上用产品 SQLite 执行并测量。参数中的 generation 为 1，H 测试取真实当前 watermark 2001/32001 或固定100；实际调用必须绑定已校验的 cursor H。`InputEarlierBirth` 的上界传 birth_seq−1；其它 lifecycle 下界由源事实确定，不能照抄实验的0。
+本附录36条 lookup/边界变体中，28条未改语句的计划和测量复用 c55b0104；winner 的4个变体、acceptance 的3个变体及 CandidateFrozenSpec 为 cr044rev2 本轮重测。旧组参数 generation=1、当前 H=2001/32001 或固定100；新组 generation=2、当前 H=1002/16002、旧 H=100、project H=101，candidate freeze_seq=2。实际调用绑定已校验的 cursor H。`InputEarlierBirth` 的上界传 birth_seq−1；其它 lifecycle 下界由源事实确定，不能照抄实验的0。
 
 | ID | 替换旧执行点 | 指定索引 | 上限 | N / 16N VM steps |
 |---|---|---|---|---|
@@ -1232,17 +1310,22 @@ SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND it
 | HistoricalTaskDeep | 辅助/边界变体 | `ui_task_birth_h` | deep page after 700 event identities; k=16 | 114 / 114 |
 | TaskStateAtH | ui_task:124, ui_task:153 | `sqlite_autoindex_ui_task_facts_1` | one task; materialized historical running-attempt summary; k=1 | 27 / 27 |
 | TaskStateOldH | 辅助/边界变体 | `sqlite_autoindex_ui_task_facts_1` | fixed old H; later facts do not add query work | 27 / 27 |
-| TaskWinnerAtH | ui_task:105, ui_task:124, ui_task:153 | `ui_events_winner_h` | one run; historical argmax snapshot; k=1 including explicit null winner | 22 / 22 |
-| TaskWinnerOldH | 辅助/边界变体 | `ui_events_winner_h` | one run at fixed old H; k=1 | 22 / 22 |
+| TaskWinnerAtH | ui_task:105, ui_task:124, ui_task:153 | `sqlite_autoindex_ui_run_winner_facts_1` | one run; historical argmax snapshot; k=1 including explicit null winner | 21 / 21 |
+| TaskWinnerOldH | 辅助/边界变体 | `sqlite_autoindex_ui_run_winner_facts_1` | one run at fixed old H; k=1 | 21 / 21 |
 | TaskHeadWinner | 辅助/边界变体 | `ui_task_head_rank` | writer/backfill only; current generation frontier; k=1 | 17 / 17 |
 | TaskHeadGet | 辅助/边界变体 | `sqlite_autoindex_ui_task_heads_1` | writer/backfill exact key; k=1 | 19 / 19 |
 | AttemptHeadGet | 辅助/边界变体 | `sqlite_autoindex_ui_attempt_heads_1` | writer/backfill exact key; k=1 | 17 / 17 |
 | RunningAttemptSummary | 辅助/边界变体 | `ui_attempt_head_task` | writer/backfill; 0/1/>=2 is complete multiplicity classification; no best among truncated rows | 22 / 22 |
 | ImmutableTaskMeta | 辅助/边界变体 | `sqlite_autoindex_tasks_1` | immutable metadata by exact task_id | 17 / 17 |
-| AttemptStartSource | 辅助/边界变体 | `sqlite_autoindex_attempts_1` | legacy backfill only; start source restricted to proven single assignment | 13 / 13 |
+| AttemptStartSource | 辅助/边界变体 | `sqlite_autoindex_attempts_1` | shared live/backfill reducer only; immutable started_at under Store write-once invariant | 13 / 13 |
 | CurrentCandidateFact | evidence_page:736, evidence_page:747 | `events_run_kind` | no mutable/no-fact fallback; k=1; absent fact means absent at H | 15 / 15 |
 | WatermarkSeek | input_page:119, evidence_page:142, commands:899 | `INTEGER PRIMARY KEY` | max/min optimization made explicit; k=1 | 18 / 18 |
-| AcceptancePageProposal | evidence_page:512 | `acceptance_results_evidence` | conditional design only: exact evidence_id + rowid cursor; k<=500; response continuation decision outstanding | 449 / 449 |
+| TaskWinnerProjectScope | 辅助/边界变体 | `sqlite_autoindex_ui_run_winner_facts_1` | generation/run 等值、seq≤H；k=1，含NULL | 21 / 21 |
+| TaskWinnerOtherRun | 辅助/边界变体 | `sqlite_autoindex_ui_run_winner_facts_1` | generation/run 等值、seq≤H；k=1，含NULL | 21 / 21 |
+| AcceptanceForFrozenSpec | evidence_page:512 | `acceptance_results_evidence_spec` | evidence_id/冻结spec_id 双等值；完整 rows≤\|AC(spec)\| | 5680 / 5680 |
+| AcceptanceAbsentSpec | 辅助/边界变体 | `acceptance_results_evidence_spec` | evidence_id/冻结spec_id 双等值；完整 rows≤\|AC(spec)\| | 15 / 15 |
+| AcceptanceOtherEvidence | 辅助/边界变体 | `acceptance_results_evidence_spec` | evidence_id/冻结spec_id 双等值；完整 rows≤\|AC(spec)\| | 45 / 45 |
+| CandidateFrozenSpec | Q25/Q31 的冻结spec helper | `events_run_kind + sqlite_autoindex_specs_1` | run/kind 等值、seq≤freeze_seq；spec PK+冻结hash；k=1 | 41 / 41 |
 
 ### InputEarlierBirth
 
@@ -1478,24 +1561,42 @@ SEARCH ui_task_facts USING INDEX sqlite_autoindex_ui_task_facts_1 (generation=? 
 ### TaskWinnerAtH
 
 ```sql
-SELECT winner_task_id FROM ui_event_index INDEXED BY ui_events_winner_h WHERE generation=?1 AND run_id=?2 AND winner_fact=1 AND seq<=?3 ORDER BY seq DESC LIMIT 1
+SELECT task_id FROM ui_run_winner_facts WHERE generation=?1 AND run_id=?2 AND seq<=?3 ORDER BY seq DESC LIMIT 1
 ```
 
 ```text
-SEARCH ui_event_index USING INDEX ui_events_winner_h (generation=? AND run_id=? AND winner_fact=? AND seq<?)
+SEARCH ui_run_winner_facts USING INDEX sqlite_autoindex_ui_run_winner_facts_1 (generation=? AND run_id=? AND seq<?)
 ```
-
 
 ### TaskWinnerOldH
 
 ```sql
-SELECT winner_task_id FROM ui_event_index INDEXED BY ui_events_winner_h WHERE generation=?1 AND run_id=?2 AND winner_fact=1 AND seq<=?3 ORDER BY seq DESC LIMIT 1
+SELECT task_id FROM ui_run_winner_facts WHERE generation=?1 AND run_id=?2 AND seq<=?3 ORDER BY seq DESC LIMIT 1
 ```
 
 ```text
-SEARCH ui_event_index USING INDEX ui_events_winner_h (generation=? AND run_id=? AND winner_fact=? AND seq<?)
+SEARCH ui_run_winner_facts USING INDEX sqlite_autoindex_ui_run_winner_facts_1 (generation=? AND run_id=? AND seq<?)
 ```
 
+### TaskWinnerProjectScope
+
+```sql
+SELECT task_id FROM ui_run_winner_facts WHERE generation=?1 AND run_id=?2 AND seq<=?3 ORDER BY seq DESC LIMIT 1
+```
+
+```text
+SEARCH ui_run_winner_facts USING INDEX sqlite_autoindex_ui_run_winner_facts_1 (generation=? AND run_id=? AND seq<?)
+```
+
+### TaskWinnerOtherRun
+
+```sql
+SELECT task_id FROM ui_run_winner_facts WHERE generation=?1 AND run_id=?2 AND seq<=?3 ORDER BY seq DESC LIMIT 1
+```
+
+```text
+SEARCH ui_run_winner_facts USING INDEX sqlite_autoindex_ui_run_winner_facts_1 (generation=? AND run_id=? AND seq<?)
+```
 
 ### TaskHeadWinner
 
@@ -1587,32 +1688,67 @@ SEARCH events USING INTEGER PRIMARY KEY (rowid<?)
 ```
 
 
-### AcceptancePageProposal
+### AcceptanceForFrozenSpec
 
 ```sql
-SELECT ar.rowid,ar.ac_id,CASE WHEN json_valid(ac.body) THEN json_extract(ac.body,'$.test_id') END,ar.spec_id,s.revision,ar.status,ar.reason FROM acceptance_results ar INDEXED BY acceptance_results_evidence JOIN specs s ON s.spec_id=ar.spec_id LEFT JOIN acceptance_criteria ac ON ac.ac_id=ar.ac_id AND ac.spec_id=ar.spec_id WHERE ar.evidence_id=?1 AND ar.rowid>?2 ORDER BY ar.rowid LIMIT ?3
+SELECT ar.rowid,ar.ac_id,CASE WHEN json_valid(ac.body) THEN json_extract(ac.body,'$.test_id') END,ar.spec_id,s.revision,ar.status,ar.reason FROM acceptance_results ar INDEXED BY acceptance_results_evidence_spec JOIN specs s ON s.spec_id=ar.spec_id LEFT JOIN acceptance_criteria ac ON ac.ac_id=ar.ac_id AND ac.spec_id=ar.spec_id WHERE ar.evidence_id=?1 AND ar.spec_id=?2 ORDER BY ar.rowid
 ```
 
 ```text
-SEARCH ar USING INDEX acceptance_results_evidence (evidence_id=? AND rowid>?)
 SEARCH s USING INDEX sqlite_autoindex_specs_1 (spec_id=?)
+SEARCH ar USING INDEX acceptance_results_evidence_spec (evidence_id=? AND spec_id=?)
 SEARCH ac USING INDEX sqlite_autoindex_acceptance_criteria_1 (ac_id=? AND spec_id=?) LEFT-JOIN
 ```
 
+### AcceptanceAbsentSpec
+
+```sql
+SELECT ar.rowid,ar.ac_id,CASE WHEN json_valid(ac.body) THEN json_extract(ac.body,'$.test_id') END,ar.spec_id,s.revision,ar.status,ar.reason FROM acceptance_results ar INDEXED BY acceptance_results_evidence_spec JOIN specs s ON s.spec_id=ar.spec_id LEFT JOIN acceptance_criteria ac ON ac.ac_id=ar.ac_id AND ac.spec_id=ar.spec_id WHERE ar.evidence_id=?1 AND ar.spec_id=?2 ORDER BY ar.rowid
+```
+
+```text
+SEARCH s USING INDEX sqlite_autoindex_specs_1 (spec_id=?)
+SEARCH ar USING INDEX acceptance_results_evidence_spec (evidence_id=? AND spec_id=?)
+SEARCH ac USING INDEX sqlite_autoindex_acceptance_criteria_1 (ac_id=? AND spec_id=?) LEFT-JOIN
+```
+
+### AcceptanceOtherEvidence
+
+```sql
+SELECT ar.rowid,ar.ac_id,CASE WHEN json_valid(ac.body) THEN json_extract(ac.body,'$.test_id') END,ar.spec_id,s.revision,ar.status,ar.reason FROM acceptance_results ar INDEXED BY acceptance_results_evidence_spec JOIN specs s ON s.spec_id=ar.spec_id LEFT JOIN acceptance_criteria ac ON ac.ac_id=ar.ac_id AND ac.spec_id=ar.spec_id WHERE ar.evidence_id=?1 AND ar.spec_id=?2 ORDER BY ar.rowid
+```
+
+```text
+SEARCH s USING INDEX sqlite_autoindex_specs_1 (spec_id=?)
+SEARCH ar USING INDEX acceptance_results_evidence_spec (evidence_id=? AND spec_id=?)
+SEARCH ac USING INDEX sqlite_autoindex_acceptance_criteria_1 (ac_id=? AND spec_id=?) LEFT-JOIN
+```
+
+### CandidateFrozenSpec
+
+```sql
+SELECT s.spec_id,s.revision,s.sha256 FROM specs s WHERE s.spec_id=(SELECT json_extract(payload_json,'$.spec_id') FROM events WHERE run_id=?1 AND kind='spec.changed' AND seq<=?2 ORDER BY seq DESC LIMIT 1) AND s.sha256=?3
+```
+
+```text
+SEARCH s USING INDEX sqlite_autoindex_specs_1 (spec_id=?)
+SCALAR SUBQUERY 1
+SEARCH events USING INDEX events_run_kind (run_id=? AND kind=? AND seq<?)
+```
 
 <!-- CR044_END_PROPOSALS -->
 
 
 ## 附录 C：同事务投影维护 SQL 与计划
 
-这 10 条是拟议 writer/backfill 维护语句，不计入 baseline 的 60 项 route 登记，也不计入 31 条 read lookup 的 VM 对比。已在 populated scratch 库以同版 SQLite 3.54.1 执行 EXPLAIN QUERY PLAN；INSERT VALUES / UPSERT 没有 EQP 访问节点，如实写为无节点，不能伪造 SEARCH。它们每次给定完整主键、一个 VALUES 行；fanout 的调用次数仍受回填批次上限约束。UPDATE 都有准确键或唯一 active 键。只有计划诊断，未据此声称已实现完整 reducer、事务故障或幂等性。新增 generation 必须显式写 access_version=4，不能沿用迁移兼容旧行的 default 3。
+这 10 条是拟议 writer/backfill 维护语句，不计入 baseline 的 60 项 route 登记，也不计入36条 lookup/边界变体的 VM 对比。ProjectionInsert 和 WinnerInsert 已按本轮新表修订，其余8条 SQL 不变；全部10条已在新 schema 上重测 EQP（`cr044rev2-maintenance-plans.json`），不是 writer 成本重测。INSERT VALUES / UPSERT 没有 EQP 访问节点，如实写为无节点，不能伪造 SEARCH。它们每次给定完整主键、一个 VALUES 行；fanout 的调用次数仍受回填批次上限约束。UPDATE 都有准确键或唯一 active 键。只有计划诊断；WinnerInsert 重复同键写入另做了 component 检查，未据此声称已实现完整 reducer、事务故障或 Store 幂等性。新增 generation 必须显式写 access_version=4，不能沿用迁移兼容旧行的 default 3。
 
 ### ProjectionInsert
 
 one source event, same event transaction; unchanged existing identity extraction plus exact new fields。
 
 ```sql
-INSERT OR IGNORE INTO ui_event_index(generation,seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id,input_id,task_id,candidate_id,kind,winner_fact,winner_task_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0,NULL);
+INSERT OR IGNORE INTO ui_event_index(generation,seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id,input_id,task_id,candidate_id,kind) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12);
 ```
 
 ```text
@@ -1672,18 +1808,17 @@ INSERT OR IGNORE INTO ui_evidence_publications(generation,evidence_id,seq) VALUE
 ```
 
 
-### WinnerUpdate
+### WinnerInsert
 
-one completed source event; nullable winner retained as a real fact。
+同一 source_seq 的所有 Task/Attempt 子变化完成后，按受影响 Run 去重，每个 Run 一行；NULL 是明确的无 winner 事实。断点与事实同事务提交；已有同键只能是同一确定性重放结果，实施测试必须比较内容，不能让 DO NOTHING 掩盖冲突或部分结果。
 
 ```sql
-UPDATE ui_event_index SET winner_fact=1,winner_task_id=?3 WHERE generation=?1 AND seq=?2;
+INSERT INTO ui_run_winner_facts(generation,run_id,seq,task_id) VALUES(?1,?2,?3,?4) ON CONFLICT(generation,run_id,seq) DO NOTHING;
 ```
 
 ```text
-SEARCH ui_event_index USING INDEX sqlite_autoindex_ui_event_index_1 (generation=? AND seq=?)
+(no EQP rows: a single keyed VALUES/UPSERT operation)
 ```
-
 
 ### GenerationCreate
 
@@ -1738,9 +1873,9 @@ SEARCH ui_index_generations USING INTEGER PRIMARY KEY (rowid=?)
 
 ## 附录 D：004 的每条迁移语句计划
 
-为避免只解释 read SQL 而遗漏迁移 SQL，本次在产品 writer 的 100k events 库副本上再加入 20k component evidence，然后对 §5 完整 004 的每条语句逐条 EXPLAIN 并执行。SQLite 3.54.1；DDL/VALUES/事务的空 EQP 如实保留，不声称其中没有 schema/index 构建工作。CREATE INDEX 的权威表遍历是已列明的迁移例外，不是请求路径允许扫描。SQL 全文按 §5 顺序，原始记录 `cr044-migration-plans.json`。此补充没有重复 C5，也不是新一次 Store 成本试验。
+本轮在 §6 的两个 populated 003 scratch 库上，按 §5 完整 DDL 逐条 EXPLAIN 并执行；原始记录为 `cr044rev2-proof.json`。以下为 N=1000，16N 的计划相同。权威索引构建会读取已有数据，即使 EQP 没有节点也不能当作零成本；这是具名迁移例外，绝非请求路径允许扫描。旧 c55b0104 的 migration runner 结果单独在 §6 标注，未冒称本轮运行器/C5 结果。
 
-| ID | §5 语句起始 | observed EQP |
+| ID | §5 语句起始（完整语句见 §5） | observed EQP |
 |---|---|---|
 | M01 | `BEGIN;` | `(no EQP rows)` |
 | M02 | `ALTER TABLE ui_index_generations ADD COLUMN access_version INTEGER NOT NULL DEFAULT 3 CHECK(access_version IN (3,4));` | `(no EQP rows)` |
@@ -1757,22 +1892,80 @@ SEARCH ui_index_generations USING INTEGER PRIMARY KEY (rowid=?)
 | M13 | `ALTER TABLE ui_event_index ADD COLUMN task_id TEXT;` | `(no EQP rows)` |
 | M14 | `ALTER TABLE ui_event_index ADD COLUMN candidate_id TEXT;` | `(no EQP rows)` |
 | M15 | `ALTER TABLE ui_event_index ADD COLUMN kind TEXT;` | `(no EQP rows)` |
-| M16 | `ALTER TABLE ui_event_index ADD COLUMN winner_fact INTEGER NOT NULL DEFAULT 0 CHECK(winner_fact IN (0,1));` | `(no EQP rows)` |
-| M17 | `ALTER TABLE ui_event_index ADD COLUMN winner_task_id TEXT;` | `(no EQP rows)` |
-| M18 | `CREATE INDEX ui_events_input_kind_h ON ui_event_index(generation,input_id,kind,seq) WHERE input_id IS NOT NULL;` | `(no EQP rows)` |
-| M19 | `CREATE INDEX ui_events_task_kind_h ON ui_event_index(generation,task_id,kind,seq) WHERE task_id IS NOT NULL;` | `(no EQP rows)` |
-| M20 | `CREATE INDEX ui_events_candidate_kind_h ON ui_event_index(generation,candidate_id,kind,seq) WHERE candidate_id IS NOT NULL;` | `(no EQP rows)` |
-| M21 | `CREATE INDEX ui_events_winner_h ON ui_event_index(generation,run_id,winner_fact,seq) WHERE winner_fact=1;` | `(no EQP rows)` |
-| M22 | `CREATE INDEX evidence_candidate_outcome ON evidence(candidate_id,outcome);` | `(no EQP rows)` |
-| M23 | `CREATE TABLE ui_task_heads(` | `(no EQP rows)` |
-| M24 | `CREATE INDEX ui_task_head_rank ON ui_task_heads(generation,run_id,state,known DESC,started_sec DESC,started_ns DESC,task_id);` | `(no EQP rows)` |
-| M25 | `CREATE TABLE ui_attempt_heads(` | `(no EQP rows)` |
-| M26 | `CREATE INDEX ui_attempt_head_task ON ui_attempt_heads(generation,task_id,state,attempt_id);` | `(no EQP rows)` |
-| M27 | `CREATE TABLE ui_task_facts(` | `(no EQP rows)` |
-| M28 | `CREATE INDEX ui_task_birth_h ON ui_task_facts(generation,run_id,birth,seq,task_id) WHERE birth=1;` | `(no EQP rows)` |
-| M29 | `CREATE TABLE ui_evidence_publications(` | `(no EQP rows)` |
-| M30 | `UPDATE ui_index_generations SET active=0 WHERE active=1;` | `SEARCH ui_index_generations USING INDEX ui_one_active_generation (active=?)` |
-| M31 | `INSERT INTO ui_index_generations(generation,target_watermark,access_version)` | `SEARCH ui_index_generations<br>SCALAR SUBQUERY 1<br>SEARCH events<br>SEARCH ui_evidence_publications USING COVERING INDEX sqlite_autoindex_ui_evidence_publications_1 (generation=?)<br>SEARCH ui_task_facts USING COVERING INDEX sqlite_autoindex_ui_task_facts_1 (generation=?)<br>SEARCH ui_attempt_heads USING COVERING INDEX sqlite_autoindex_ui_attempt_heads_1 (generation=?)<br>SEARCH ui_task_heads USING COVERING INDEX sqlite_autoindex_ui_task_heads_1 (generation=?)<br>SEARCH ui_event_index USING COVERING INDEX sqlite_autoindex_ui_event_index_1 (generation=?)<br>SEARCH ui_event_index_v3 USING COVERING INDEX sqlite_autoindex_ui_event_index_v3_1 (generation=?)<br>SEARCH ui_iteration_ranges USING COVERING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=?)` |
-| M32 | `INSERT INTO schema_migrations VALUES(4,'2026-11-28T00:00:00Z');` | `(no EQP rows)` |
-| M33 | `PRAGMA user_version=4;` | `(no EQP rows)` |
-| M34 | `COMMIT;` | `(no EQP rows)` |
+| M16 | `CREATE INDEX ui_events_input_kind_h ON ui_event_index(generation,input_id,kind,seq) WHERE input_id IS NOT NULL;` | `(no EQP rows)` |
+| M17 | `CREATE INDEX ui_events_task_kind_h ON ui_event_index(generation,task_id,kind,seq) WHERE task_id IS NOT NULL;` | `(no EQP rows)` |
+| M18 | `CREATE INDEX ui_events_candidate_kind_h ON ui_event_index(generation,candidate_id,kind,seq) WHERE candidate_id IS NOT NULL;` | `(no EQP rows)` |
+| M19 | `CREATE INDEX evidence_candidate_outcome ON evidence(candidate_id,outcome);` | `(no EQP rows)` |
+| M20 | `CREATE INDEX acceptance_results_evidence_spec ON acceptance_results(evidence_id,spec_id);` | `(no EQP rows)` |
+| M21 | `CREATE TABLE ui_run_winner_facts(` | `(no EQP rows)` |
+| M22 | `CREATE TABLE ui_task_heads(` | `(no EQP rows)` |
+| M23 | `CREATE INDEX ui_task_head_rank ON ui_task_heads(generation,run_id,state,known DESC,started_sec DESC,started_ns DESC,task_id);` | `(no EQP rows)` |
+| M24 | `CREATE TABLE ui_attempt_heads(` | `(no EQP rows)` |
+| M25 | `CREATE INDEX ui_attempt_head_task ON ui_attempt_heads(generation,task_id,state,attempt_id);` | `(no EQP rows)` |
+| M26 | `CREATE TABLE ui_task_facts(` | `(no EQP rows)` |
+| M27 | `CREATE INDEX ui_task_birth_h ON ui_task_facts(generation,run_id,birth,seq,task_id) WHERE birth=1;` | `(no EQP rows)` |
+| M28 | `CREATE TABLE ui_evidence_publications(` | `(no EQP rows)` |
+| M29 | `UPDATE ui_index_generations SET active=0 WHERE active=1;` | `SEARCH ui_index_generations USING INDEX ui_one_active_generation (active=?)` |
+| M30 | `INSERT INTO ui_index_generations(generation,target_watermark,access_version)` | `SEARCH ui_index_generations<br>SCALAR SUBQUERY 1<br>SEARCH events<br>SEARCH ui_evidence_publications USING COVERING INDEX sqlite_autoindex_ui_evidence_publications_1 (generation=?)<br>SEARCH ui_task_facts USING COVERING INDEX sqlite_autoindex_ui_task_facts_1 (generation=?)<br>SEARCH ui_attempt_heads USING COVERING INDEX sqlite_autoindex_ui_attempt_heads_1 (generation=?)<br>SEARCH ui_task_heads USING COVERING INDEX sqlite_autoindex_ui_task_heads_1 (generation=?)<br>SEARCH ui_run_winner_facts USING COVERING INDEX sqlite_autoindex_ui_run_winner_facts_1 (generation=?)<br>SEARCH ui_event_index USING COVERING INDEX sqlite_autoindex_ui_event_index_1 (generation=?)<br>SEARCH ui_event_index_v3 USING COVERING INDEX sqlite_autoindex_ui_event_index_v3_1 (generation=?)<br>SEARCH ui_iteration_ranges USING COVERING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=?)` |
+| M31 | `INSERT INTO schema_migrations VALUES(4,'2026-11-28T00:00:00Z');` | `(no EQP rows)` |
+| M32 | `PRAGMA user_version=4;` | `(no EQP rows)` |
+| M33 | `COMMIT;` | `(no EQP rows)` |
+
+## 附录 E：D-D 的生产者 → 受影响 Run 映射与共享 reducer
+
+本表从 `cc855cb9` 的真实生产 INSERT、状态 CAS、`AttemptMove` 和源事件构造处反查；路径简写相对于 `crates/hoh-core/src/persistence/`。这定义实施轮共享 reducer 的输入闭包，**不声称本轮已经实现或执行该 reducer**。main `50d8fd60` 另经 git 核对 started_at、acceptance 和项目 scope 路径；本表其余行号仍固定属于 cc855cb9，不把两版行号混用。原始材料：`cr044rev2-producer-kinds.log`、`cr044rev2-mapping-core.log`、`cr044rev2-mapping-details.log`；附录 A 的60个计数仅是旧 read-model 执行点，以下是 writer/backfill 的输入映射。
+
+### E.1 如何取得受影响 Runs
+
+共享 reducer 以源事件、该 generation 在此事件前的 Task/Attempt 状态，以及不可变身份为输入，返回本事件实际改变的 Task/Attempt 集合及新事实。live 与 backfill 调用**同一个**转换/身份函数；生产 writer 的业务状态转移也共用它的规则。不能用交易结束时的可变 `tasks.state/attempts.state` 冒充某个历史事件的状态，不能将 `event.run_id` 直接当作输出集合。
+
+1. birth 从明确的 task_id、tasks[] 或 tasks map 取得；其它转换从明确 task_id、嵌套 task、promoted[]、attempt_id 和共享转换结果取得。Attempt→Task 使用该代 `AttemptHeadGet` 的不变 task_id；刚创建时用同一源事件的 task_id。仅凭 attempt_id 的真实消息，也可用已登记的 Q55/AttemptRun 沿 attempts PK→tasks PK 取得不变归属。Task→Run 复用 `ImmutableTaskMeta` 的 tasks PK 读取 run_id，或该代已有 head 的同一归属；不能从 child_id 前缀、当前 active Run 或 role 推断。
+2. 一个 event 改了多个 Task/Attempt 时，先归并为每 Task 最终事实，再对这些 Task 的 run_id 去重；同一 Run 的多个变化只发布一行 winner。birth/state、RUNNING Attempt 唯一性和其 start fact 属排名输入；只改 PID、日志、cancel_requested、诊断、outbox 或 candidate/evidence 状态不属于排名变化。实际值未变也不凭“payload 有 task_id”添加 winner 行。
+3. 对每个受影响 Run，完成本源事件的全部 heads/task facts 后调用 `TaskHeadWinner`，把所得 task_id 或明确 NULL 写为 `(generation,run_id,source_seq)`。即使 winner 与前一行相同，只要排名输入确实变化也保存该行；未受影响 Run 不写行。`ui_event_index` 继续只保留源事件自身 scope，一事件一行。
+4. 涉及整个 Run 或集合的转换在 writer/backfill 按共享业务 guard 枚举源事件前的 heads（例如 run.cancelled），不是在请求路径重放或扫描。引用先前 round 的事件由 reducer 已处理的 `verification.round_opened` 确定 verifier/source identities；scope 是核验线索，不是改写目标身份的捷径。身份不全/损坏时应明确诊断，不猜另一个 Run、不发布猜测 winner。
+5. `(source_seq,identity_offset)` 的稳定枚举涵盖 Task、Attempt、publication 和 distinct Run winner 子项，所有 fanout 写入计入每批≤500行/1MiB。持久断点与已处理子项同事务；源事件全部完成才推进 indexed_through，ready 前不能读取部分结果。恢复不能从已被部分更新的 heads 判断旧子项“无变化”而丢失受影响 Run：由源事件身份与该 seq 已提交的 task facts 恢复已处理集合，再完成余项，重放校验同键内容一致。不能为 winner 另扫一遍全量 events。大 fanout 的中途 kill/reopen、批间 urgent control 与 live 交错均在 §7 的实施测试中验证。
+
+### E.2 有排名输入或 Task 生存期变化的生产者
+
+表中“所属 Run”均按 E.1 的真实 Task/Attempt 归属解析；多数现有生产者为 Run scope，但算法对 project scope 使用同一解析，不过滤 run_id=NULL。
+
+| 真实生产者、事件与源码 | reducer 的变化身份/语义 | 受影响 Run 的取得与 scope |
+|---|---|---|
+| `plan.rs:258/:280/:311`，plan.imported | `tasks[]` 每个 task_id 的 birth/初始状态；同 seq 多 Task | 每个新 Task 的 run_id 去重；源 event 为 Run scope |
+| `drafting.rs:115/:121`、`drafting/revisions.rs:101/:118`，spec.drafting | 明确 task_id 的 READY birth；spec_draft 无 spec 时仍有 Run | 新 Task 所属 Run；Run scope；spec.draft_requested 通知不重复 birth |
+| `spec_review.rs:98/:112`，spec_review.opened | 明确 task_id 的 review Task birth | Task 所属 Run；Run scope |
+| `verification.rs:220/:238`，verification.round_opened | `tasks.qa/reviewer` 的 READY birth；保存该 round 的成员身份供后续关闭使用 | 两个 Task 的所属 Run 去重；Run scope；source_task_ids 仅关联，不冒充新 Task |
+| `consult/children.rs:97/:116`，task.consult | child task_id 的 READY birth；parent_task_id 不是新建目标 | child 所属 Run；Run scope |
+| `wakes.rs:1083/:1180`，supervisor.allocated；`attempts.rs:355` | task_id 的 LEASED birth 和 attempt_id 的 PREPARED birth；attempt 可由 insert_prepared 无独立 attempt.created 事件创建 | task/attempt 的所属 Run；Run scope；不能漏掉直接 insert_prepared 路径 |
+| `attempts.rs:405/:450/:534`，attempt.created / attempt.moved | 明确 attempt_id/task_id，state 或 from→to；STARTING 时读 Store write-once started_at。只改 Attempt 不擅自把 Task 置 RUNNING | Attempt→Task→Run；Run scope；adapter 与 runner 共用 sink |
+| `runner.rs:941/:1344/:1360/:1387`，启动时 attempt.moved、effect.started / attempt.tracking | Attempt STARTING→RUNNING 及 runner 对 LEASED Task→RUNNING 的共享规则；effect/跟踪本身不重复计为新的 Task transition | attempt_id→Task→Run；Run scope；按实际事件顺序更新，不读未来 Task state |
+| `decide.rs:539/:547/:576/:614`，decision.applied | `details.task={task_id,from,to}`；Dispatch 同时创建 PREPARED attempt_id；TransitionTask 改对应 Task，纯 Run/assumption 不改变任务排名 | 明确 task/attempt 归属去重；Run scope |
+| `rounds.rs:235/:344/:375/:395`，schedule.round | `promoted[]` PENDING→READY，选中 task_id→LEASED，attempt_id PREPARED birth；waited/rejected 是诊断而非状态转换 | promoted 与 selected 的所属 Run 去重；Run scope；无 selected 的纯 rejection round 不制造 winner |
+| `drafting.rs:247/:386`，spec.draft_dispatched / spec.draft_completed；`draft_approval.rs:134/:198` | task_id 的派发/完成/审批 exit，按共享 drafting 规则转换；派发含 attempt_id 的 PREPARED birth；question.answered 的 draft 分支选 approve/reject 后状态 | 明确 Task/Attempt 的 Run；Run scope |
+| `spec_review.rs:513/:501/:641`，spec_review.reported / spec_review.ended | 对已知 review task_id 执行 end_task 规则；报告本身与状态变化分开，重复报告不重复转换 | Task 所属 Run；Run scope |
+| `attempts.rs:565`，task.implemented；`runner.rs` settle 与 `completion.rs:428/:564/:754/:819` | 成功 settle 的 Task 完成；task.reverify / task.rework / task.protocol_correction 的 task_id→READY；need_decision 阻塞走共享规则；不能仅按 Attempt SETTLED 假定 Task 一定 IMPLEMENTED | 对应 Task 的 Run；Run scope；correction、blocked、consult 分支保留原例外 |
+| `retry.rs:100/:158/:237/:650/:706`；`readiness.rs:527/:556` | supervisor.turn_failed→CANCELLED；task.retry_scheduled→READY；task.blocked/unblocked 明确 task_id 的目标状态。只是 attempt_count/时间累计时不新增排名事实 | Task/Attempt 归属 Run；Run scope |
+| `need.rs` 的 task 级 need_decision，与 `verification.rs:625/:1002`、`closing.rs:788/:1679/:1748`、`completion.rs:835` | 仅共同调用链真实产生 Task→BLOCKED 的分支改变排名；纯 Run 级问题不改任何 Task | subject/task_id 的真实 Task 归属；Run scope，不因 kind 一律 BLOCKED |
+| `questions.rs:727/:977/:1014`，question.answered / decision.applied；`draft_approval.rs:198` | task_id、subject、exit 与 choice 驱动共享 question exit 表（continue/rework/reverify/redispatch/draft）；Run 级回答本身不推导 Task 转换 | 实际变化 Task 的 Run；Run scope |
+| `closing.rs:446/:650/:684/:1289/:1538` | task.cancelled、task.rework、task.superseded 的 task_id；verification.round_closed 经该 round 的 qa/reviewer 成员完成 IMPLEMENTED→VERIFYING→ACCEPTED；published[] 另为 publication fanout，不能当 task ids | 实际变化 Task 的 Run 去重；Run scope；不把 source_task_ids 一律标 ACCEPTED |
+| `join.rs:401`，task.accepted；`spec/tasks.rs:87/:126`，task.migrated / task.cancelled | 明确 task_id 的 ACCEPTED/CANCELLED，或共享 spec migration guard 确认的 unblock→READY；仅 spec_id/revision 更新不伪造排名状态变化 | Task 所属 Run；Run scope；task.replaced 是关联记录，不创建目标 Task |
+| `consult/state.rs:47`、`consult/returned.rs:214/:290` | consult 非终态 CAS 沿所属业务事件；task.consult_finished 的 child task_id 按共享规则结束为 IMPLEMENTED 或 CANCELLED，不能把父 Task 一同结束 | child 所属 Run；Run scope；project sweep 只是调度入口，每个 child 的事件仍用自身 Run |
+| `wakes.rs:479/:488/:2204/:2220`，supervisor.rearmed / supervisor.withdrawn | 明确或 attempt_id 间接指向旧 supervisor Task 的 CANCELLED；没有任务变化的 wake 记录不影响排名 | Attempt→Task→Run；Run scope；supervisor.closed/superseded/deferred 的纯 wake 状态不自动改变 Task |
+| `control.rs:196/:217/:230`，pause.withdrawn / blocked.withdrawn | PREPARED Attempt→CANCELLED；对应 LEASED Task→READY，supervision Task→CANCELLED | each attempt_id/task_id 的 Run 去重；Run scope |
+| `control.rs:413/:442`，cancel.reaped 与 attempt.moved；`:558/:581/:640`，run.cancelled | Attempt 的实际状态变更由 attempt.moved 承担；完成取消时按共同 guard 将本 Run 未终结 Task 置 CANCELLED，已完成 consult/ACCEPTED/CANCELLED 不再变更 | affected Task/Attempt 归属；当前取消命令与事件均为 Run scope，多个身份需 fanout；不是把 cancel.diagnostic 当状态事实 |
+| `reconcile.rs:454/:500/:536/:542`，reconcile.attempt（含 host-start） | 明确 attempt_id/task_id 与 `attempt.to`、`task.to`，NULL to 保持原状态；应用 retry/supervision/consult 例外；attempt.moved 已应用的变化不重复 | **实际为 `run_id=Some(row.run_id)`（:535），main 同为 Run scope**；全项目 reconcile 逐 Attempt 生成各自 Run 事件，不改写为 project scope |
+
+`writer::compare_and_set`（:1880 后；Task SQL :2004）是共同 CAS sink，不是额外源事件；直接 Task SQL 的 consult 路径已列入。`writer.rs:1391` 的 doctor `scratch_task` 是独立诊断 Store 的播种 helper，没有项目 task birth 事件，不拿它证明项目 reducer 完整性。实现轮用真实项目 Store 生产者逐 H replay，不能用这个 helper 或测试用裸 SQL 代替生产闭包。
+
+### E.3 项目 scope 的真实生产路径：不要伪造受影响 Runs
+
+| 项目级来源、源码 | 实际写入与 affected-Run 集合 |
+|---|---|
+| host-start 外层 reconcile.started/completed，`reconcile.rs:122/:138/:286/:300` | `run_id=None`；只记录 host epoch / reconcile 边界，不改变 Task/Attempt 排名，集合为空。实际 Attempt 变化由 E.2 的 Run-scoped reconcile.attempt 及 attempt.moved 表示。纠正 D-D 例示和上轮初步稿把 reconcile.attempt 本身当 project scope 的说法，不改变 D-D“按受影响身份 fanout”的决定 |
+| 停止 Run 的 recovery record：`recovery.rs:25` 的 candidate.reconcile_failed / candidate.reconcile_recovered / candidate.stale；`writer.rs:1810/:1832/:1853`、`hold.rs:38` | Record 经唯一 INSERT 的 project_scoped 转为 `run_id=NULL`，原 run_id 放入 payload。改变 candidate、issue、报告或 cancel_requested 的记录不改变 Task/Attempt 的 state/start 排名，集合为空；后续真实取消仍用其 Task/Attempt 事件。不能仅因 payload.run_id 存在就发布 winner |
+| evidence 恢复 `evidence.rs:137/:290` 及 integrity/issue 记录 | stopped Run 的 RecordingSource::Recovery 可成为 project scope；只是 evidence/candidate/issue 事实，排名集合为空。仍维护 evidence/publication 所需投影，但不是 Run winner 变化 |
+| 取消/恢复诊断 `control.rs:399/:435`、`reconcile.rs:570`；writer Record 重定域 | cancel.diagnostic / reconcile.diagnostic 可成为 project scope；不改变 Task/Attempt state，集合为空。源码没有一个项目级“把全部 Runs 的 Task 取消”的生产事件；不能凭措辞构造这种 producer |
+| 项目 consultation sweep，`consult/returned.rs:23/:43/:68` | sweep 可从项目遍历工作，但真实 task.consult_finished 根据 request 的 Run 发出；变化集合按 child 的归属，不按外层 sweep scope |
+| 其它 Record 公开输出、outbox 记账、supervisor.step_failed（`hold.rs:38` 的 RECORD_KINDS） | 可有 project scope，均无任务排名输入变化；空集合。未来若新增 project-scope 排名生产者，必须输出同一共享 reducer 的真实 changed identities，按 E.1 取 distinct Runs；不得给 ui_event_index 填假 run_id |
+
+两个版本的真实 rank-changing 事件以上述 Run-scoped 路径为主；目前未发现 project-scoped record 直接改变排名输入。这个审计结论不能成为 reducer 忽略 project-scope 的理由。实施 Store replay 测试须覆盖真实 host-start reconcile、取消、stopped Run recovery/diagnostic 的项目事件（对每个 Run 的 winner 不误增），以及真实 Run 变化在每个 H 与独立逐事件 replay 的一致性；跨 Run/project-scope fanout 算法另用明确标为 synthetic 的 reducer fixture 覆盖、不得称其为现有真实 producer。本轮 §6 的 project-scope SQL fixture 只证明新表能保留相同 source_seq 下多个 Run 的 winner，**不是这些 Store replay 测试的执行证据**。
