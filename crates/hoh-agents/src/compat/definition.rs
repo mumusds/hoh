@@ -103,6 +103,10 @@ pub(crate) const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../identity.rs") as &[u8],
     ),
     (
+        "crates/hoh-agents/src/input_budget.rs",
+        include_bytes!("../input_budget.rs") as &[u8],
+    ),
+    (
         "crates/hoh-agents/src/known.rs",
         include_bytes!("../known.rs") as &[u8],
     ),
