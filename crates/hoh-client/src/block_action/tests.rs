@@ -170,16 +170,16 @@ fn search_supports_chinese_combining_overlapping_and_wraparound() {
     let s = state.search().expect("search state");
     let offsets: Vec<usize> = s.matches.iter().map(|m| m.byte_offset).collect();
     assert_eq!(offsets, vec![0, 1]);
-    assert_eq!(s.current, Some(0));
+    assert_eq!(s.current_index(), Some(0));
     assert_eq!(s.next_cursor, None);
     state.apply(BlockAction::NextMatch);
-    assert_eq!(state.search().and_then(|s| s.current), Some(1));
+    assert_eq!(state.search().and_then(SearchState::current_index), Some(1));
     // Wrap forward.
     state.apply(BlockAction::NextMatch);
-    assert_eq!(state.search().and_then(|s| s.current), Some(0));
+    assert_eq!(state.search().and_then(SearchState::current_index), Some(0));
     // Wrap backward.
     state.apply(BlockAction::PrevMatch);
-    assert_eq!(state.search().and_then(|s| s.current), Some(1));
+    assert_eq!(state.search().and_then(SearchState::current_index), Some(1));
 
     // Combining character cluster search: "e\u{0301}文X".
     let needle = "e\u{0301}文X";
@@ -727,10 +727,40 @@ fn assert_invariants(state: &BlockState) {
             assert!(cursor.next_byte_offset <= body.len());
             assert!(body.is_char_boundary(cursor.next_byte_offset));
         }
-        if let Some(idx) = search.current {
+        if let Some(idx) = search.current_index() {
             assert!(idx < search.matches.len());
         } else {
             assert!(search.matches.is_empty());
+        }
+        // The window is a contiguous run of the full-text oracle containing the current match, its
+        // cursor names the first match after it, and the search is bound to the body's version.
+        assert_eq!(
+            Some(search.seq()),
+            state.descriptor(&search.block_id).map(|d| d.seq)
+        );
+        assert_eq!(search.current.is_some(), search.current_index().is_some());
+        let oracle = oracle_matches(body, &search.query);
+        let window: Vec<(usize, usize, usize)> = search
+            .matches
+            .iter()
+            .map(|m| (m.byte_offset, m.grapheme_offset, m.byte_in_grapheme))
+            .collect();
+        match window.first() {
+            None => {
+                assert!(oracle.is_empty(), "empty window while the text has matches");
+                assert_eq!(search.next_cursor, None);
+            }
+            Some(first) => {
+                let at = oracle
+                    .iter()
+                    .position(|m| m == first)
+                    .expect("window start is an oracle match");
+                assert_eq!(&oracle[at..at + window.len()], window.as_slice());
+                assert_eq!(
+                    search.next_cursor.map(|c| c.next_byte_offset),
+                    oracle.get(at + window.len()).map(|m| m.0)
+                );
+            }
         }
     }
 
@@ -888,10 +918,13 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
                 }
                 11 => {
                     // NextMatch followed by PrevMatch returns to the exact same match.
-                    let before = state.search().and_then(|s| s.current);
+                    let before = state.search().and_then(SearchState::current_match).cloned();
                     state.apply(BlockAction::NextMatch);
                     state.apply(BlockAction::PrevMatch);
-                    assert_eq!(state.search().and_then(|s| s.current), before);
+                    assert_eq!(
+                        state.search().and_then(SearchState::current_match),
+                        before.as_ref()
+                    );
                 }
                 12 => {
                     // SetGraphemeOffset with arbitrary offset (including past body).
@@ -1573,4 +1606,412 @@ fn replaying_older_or_equal_block_version_never_rewinds_body_or_anchor() {
             clamped: 0,
         }]
     );
+}
+
+/// Independent oracle for literal search: every match start (overlaps kept) in byte order as
+/// `(byte_offset, grapheme_offset, byte offset inside that grapheme cluster)`.
+fn oracle_matches(body: &str, query: &str) -> Vec<(usize, usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let starts: Vec<usize> = body.grapheme_indices(true).map(|(i, _)| i).collect();
+    body.char_indices()
+        .filter(|(i, _)| body[*i..].starts_with(query))
+        .map(|(i, _)| {
+            let g = starts.partition_point(|s| *s <= i) - 1;
+            (i, g, i - starts[g])
+        })
+        .collect()
+}
+
+fn current_byte(state: &BlockState) -> Option<usize> {
+    state
+        .search()
+        .and_then(SearchState::current_match)
+        .map(|m| m.byte_offset)
+}
+
+fn current_pos(state: &BlockState) -> Option<(usize, usize)> {
+    state
+        .search()
+        .and_then(SearchState::current_match)
+        .map(|m| (m.byte_offset, m.grapheme_offset))
+}
+
+fn searched_block(body: &str, query: &str) -> BlockState {
+    let mut state = BlockState::new();
+    state.apply(mk_upsert("b", BlockKind::Tool, Some("R1"), 10, body));
+    state.apply(BlockAction::Select("b".to_owned()));
+    state.apply(BlockAction::Search(query.to_owned()));
+    state
+}
+
+#[test]
+fn search_next_and_prev_cross_the_match_100_window_boundary() {
+    // M4T05S0-101 reproduction: "X " x 150 has 150 matches at bytes 0, 2, ..., 298, more than one
+    // bounded window of MAX_SEARCH_MATCHES.
+    let body = "X ".repeat(150);
+
+    // n from the 100th match (byte 198) reaches the 101st (byte 200); N returns to 198.
+    let mut state = searched_block(&body, "X");
+    for _ in 0..99 {
+        state.apply(BlockAction::NextMatch);
+    }
+    assert_eq!(current_byte(&state), Some(198));
+    state.apply(BlockAction::NextMatch);
+    assert_eq!(
+        current_byte(&state),
+        Some(200),
+        "n must reach the next match beyond the current window instead of wrapping inside it"
+    );
+    state.apply(BlockAction::PrevMatch);
+    assert_eq!(
+        current_byte(&state),
+        Some(198),
+        "N must return to the previous match across the window boundary"
+    );
+    assert_invariants(&state);
+
+    // Explicit ContinueSearch to the first match of the next window (byte 200), then N reaches
+    // byte 198 and n returns to byte 200.
+    let mut state = searched_block(&body, "X");
+    state.apply(BlockAction::ContinueSearch);
+    assert_eq!(current_byte(&state), Some(200));
+    state.apply(BlockAction::PrevMatch);
+    assert_eq!(
+        current_byte(&state),
+        Some(198),
+        "N after ContinueSearch must reach the preceding match, not wrap to the window end"
+    );
+    state.apply(BlockAction::NextMatch);
+    assert_eq!(current_byte(&state), Some(200));
+    assert!(state.search().expect("search").matches.len() <= MAX_SEARCH_MATCHES);
+    assert_invariants(&state);
+}
+
+/// Searches `query` in `body`, then checks that n visits every oracle match exactly once in
+/// full-text order and wraps only after the last one, and that N does the same backwards.
+fn assert_full_traversal_in_both_directions(body: &str, query: &str) {
+    let oracle = oracle_matches(body, query);
+    assert!(
+        oracle.len() > MAX_SEARCH_MATCHES,
+        "fixture for {query:?} must span more than one window ({} matches)",
+        oracle.len()
+    );
+    let expected: Vec<(usize, usize)> = oracle.iter().map(|(b, g, _)| (*b, *g)).collect();
+    let mut state = searched_block(body, query);
+    let step = |state: &mut BlockState, action: BlockAction| {
+        state.apply(action);
+        assert!(state.search().expect("search").matches.len() <= MAX_SEARCH_MATCHES);
+        current_pos(state).expect("current match")
+    };
+
+    // Forward: the search starts at the first match, then n x (len - 1) visits the rest in order.
+    let mut forward = vec![current_pos(&state).expect("first match")];
+    for _ in 1..expected.len() {
+        forward.push(step(&mut state, BlockAction::NextMatch));
+    }
+    assert_eq!(
+        forward, expected,
+        "n must visit every match once in full-text order for {query:?}"
+    );
+    // n after the confirmed last match wraps to the first.
+    assert_eq!(step(&mut state, BlockAction::NextMatch), expected[0]);
+
+    // Backward: N from the first match wraps to the confirmed last match, then N x (len - 1)
+    // visits every match once in reverse order and wraps again after the first.
+    let mut backward = vec![step(&mut state, BlockAction::PrevMatch)];
+    for _ in 1..expected.len() {
+        backward.push(step(&mut state, BlockAction::PrevMatch));
+    }
+    let mut reversed = expected.clone();
+    reversed.reverse();
+    assert_eq!(
+        backward, reversed,
+        "N must visit every match once in reverse full-text order for {query:?}"
+    );
+    assert_eq!(
+        step(&mut state, BlockAction::PrevMatch),
+        expected[expected.len() - 1]
+    );
+    assert_invariants(&state);
+}
+
+#[test]
+fn search_traversal_visits_every_match_once_in_order_then_wraps() {
+    assert_full_traversal_in_both_directions(&"X ".repeat(150), "X");
+}
+
+#[test]
+fn search_traversal_crosses_window_boundary_with_chinese_combining_and_zwj_text() {
+    let mixed = "中e\u{0301}X".repeat(150);
+    for query in ["X", "中", "e\u{0301}", "\u{0301}"] {
+        assert_full_traversal_in_both_directions(&mixed, query);
+    }
+    // Three matches start inside every grapheme cluster, so the window boundary (match 100 / 101)
+    // falls inside cluster 33.
+    assert_full_traversal_in_both_directions(&"e\u{0301}\u{0301}\u{0301}".repeat(50), "\u{0301}");
+    // ZWJ inside emoji clusters and overlapping matches.
+    assert_full_traversal_in_both_directions(&"👩\u{200d}🔬中".repeat(120), "\u{200d}");
+    assert_full_traversal_in_both_directions(&"aaaa".repeat(40), "aa");
+}
+
+#[test]
+fn search_refresh_keeps_current_match_after_append_and_same_version_reload() {
+    // M4T05S0-102 reproduction: the current match at byte 200 (second window) still exists after
+    // one more "X " is appended under a higher seq.
+    let mut state = searched_block(&"X ".repeat(150), "X");
+    state.apply(BlockAction::ContinueSearch);
+    assert_eq!(current_byte(&state), Some(200));
+    state.apply(mk_upsert(
+        "b",
+        BlockKind::Tool,
+        Some("R1"),
+        20,
+        &"X ".repeat(151),
+    ));
+    assert_eq!(
+        current_byte(&state),
+        Some(200),
+        "appending must keep the unchanged current match"
+    );
+    assert_invariants(&state);
+    state.apply(BlockAction::NextMatch);
+    assert_eq!(current_byte(&state), Some(202));
+    state.apply(BlockAction::PrevMatch);
+    state.apply(BlockAction::PrevMatch);
+    assert_eq!(current_byte(&state), Some(198));
+
+    // A match inside the first window survives an append, and n then crosses into the next window.
+    state.apply(mk_upsert(
+        "b",
+        BlockKind::Tool,
+        Some("R1"),
+        30,
+        &"X ".repeat(152),
+    ));
+    assert_eq!(current_byte(&state), Some(198));
+    state.apply(BlockAction::NextMatch);
+    assert_eq!(current_byte(&state), Some(200));
+
+    // Reloading the same version (same seq, same text) twice keeps the match.
+    for _ in 0..2 {
+        state.apply(BlockAction::LoadBody {
+            block_id: "b".to_owned(),
+            seq: 30,
+            text: "X ".repeat(152),
+        });
+        assert_eq!(current_byte(&state), Some(200));
+        assert_invariants(&state);
+    }
+
+    // At the last match, an append makes n continue to the new match instead of wrapping.
+    let mut short = searched_block("X X", "X");
+    short.apply(BlockAction::NextMatch);
+    assert_eq!(current_byte(&short), Some(2));
+    short.apply(mk_upsert("b", BlockKind::Tool, Some("R1"), 20, "X X X"));
+    assert_eq!(current_byte(&short), Some(2));
+    short.apply(BlockAction::NextMatch);
+    assert_eq!(current_byte(&short), Some(4));
+    short.apply(BlockAction::NextMatch);
+    assert_eq!(current_byte(&short), Some(0));
+
+    // A match that starts inside a grapheme cluster (second combining mark of cluster 33, oracle
+    // index 100, the first match of the second window) keeps its position across an append.
+    let marks = "e\u{0301}\u{0301}\u{0301}".repeat(50);
+    let oracle = oracle_matches(&marks, "\u{0301}");
+    let mut combining = searched_block(&marks, "\u{0301}");
+    for _ in 0..100 {
+        combining.apply(BlockAction::NextMatch);
+    }
+    let at = |k: usize| Some((oracle[k].0, oracle[k].1));
+    assert_eq!(current_pos(&combining), at(100));
+    assert_eq!(oracle[100].1, 33);
+    assert!(oracle[100].2 > 0);
+    combining.apply(mk_upsert(
+        "b",
+        BlockKind::Tool,
+        Some("R1"),
+        20,
+        &format!("{marks}e\u{0301}"),
+    ));
+    assert_eq!(current_pos(&combining), at(100));
+    combining.apply(BlockAction::PrevMatch);
+    assert_eq!(current_pos(&combining), at(99));
+    combining.apply(BlockAction::NextMatch);
+    combining.apply(BlockAction::NextMatch);
+    assert_eq!(current_pos(&combining), at(101));
+    assert_invariants(&combining);
+}
+
+#[test]
+fn search_refresh_without_current_match_uses_nearest_following_else_preceding_else_none() {
+    let body = "X ".repeat(150);
+    let mut state = searched_block(&body, "X");
+    state.apply(BlockAction::ContinueSearch);
+    assert_eq!(current_byte(&state), Some(200));
+
+    // The match at byte 200 disappears: the nearest following match (byte 202) becomes current,
+    // and navigation continues in full-text order around the removed match.
+    let mut gone = body.clone();
+    gone.replace_range(200..201, "Y");
+    state.apply(mk_upsert("b", BlockKind::Tool, Some("R1"), 20, &gone));
+    assert_eq!(
+        current_byte(&state),
+        Some(202),
+        "a vanished match must move to the nearest following match, not an old page index"
+    );
+    assert_invariants(&state);
+    state.apply(BlockAction::NextMatch);
+    assert_eq!(current_byte(&state), Some(204));
+    state.apply(BlockAction::PrevMatch);
+    state.apply(BlockAction::PrevMatch);
+    assert_eq!(current_byte(&state), Some(198));
+
+    // Move to the last match (byte 298), then remove it: no following match remains, so the nearest
+    // preceding match (byte 296) becomes current and n wraps to the first match.
+    let mut presses = 0;
+    while current_byte(&state) != Some(298) {
+        state.apply(BlockAction::NextMatch);
+        presses += 1;
+        assert!(presses <= 150, "never reached the last match");
+    }
+    let mut tail_gone = gone.clone();
+    tail_gone.replace_range(298..299, "Y");
+    state.apply(mk_upsert("b", BlockKind::Tool, Some("R1"), 30, &tail_gone));
+    assert_eq!(current_byte(&state), Some(296));
+    state.apply(BlockAction::NextMatch);
+    assert_eq!(current_byte(&state), Some(0));
+    assert_invariants(&state);
+
+    // No match remains: the search stays open with no current match and n/N are no-ops.
+    state.apply(mk_upsert(
+        "b",
+        BlockKind::Tool,
+        Some("R1"),
+        40,
+        &"Y ".repeat(150),
+    ));
+    let search = state.search().expect("search stays open");
+    assert!(search.matches.is_empty());
+    assert_eq!(search.next_cursor, None);
+    assert_eq!(current_byte(&state), None);
+    state.apply(BlockAction::NextMatch);
+    state.apply(BlockAction::PrevMatch);
+    assert_eq!(current_byte(&state), None);
+    assert_invariants(&state);
+
+    // Matches reappear: with no current match the window restarts at the first match.
+    state.apply(mk_upsert("b", BlockKind::Tool, Some("R1"), 50, &body));
+    assert_eq!(current_byte(&state), Some(0));
+    assert_invariants(&state);
+}
+
+#[test]
+fn search_navigation_and_refresh_follow_full_text_oracle_under_random_sequences() {
+    // Model-based check against the independent oracle: n/N move to the adjacent match in
+    // full-text order and wrap only at the ends; a refresh keeps the current match's stable
+    // position (grapheme offset, byte inside the cluster) or moves to the nearest following,
+    // else nearest preceding, else no match.
+    const PIECES: &[&str] = &[
+        "X",
+        "X",
+        " ",
+        "中",
+        "e\u{0301}",
+        "\u{0301}",
+        "aa",
+        "文X",
+        "👩\u{200d}🔬",
+        "\n",
+    ];
+    let queries = ["X", "a", "aa", "\u{0301}", "中", "X "];
+    let random_text = |rng: &mut Rng, pieces: usize| -> String {
+        (0..pieces)
+            .map(|_| PIECES[rng.usize(PIECES.len())])
+            .collect()
+    };
+    let mut multi_window_seeds = 0;
+    let mut refreshes = 0;
+    for seed in 1..=60u64 {
+        let mut rng = Rng(seed);
+        let query = queries[rng.usize(queries.len())];
+        let first_len = 50 + rng.usize(450);
+        let mut body = random_text(&mut rng, first_len);
+        let mut seq = 10;
+        let mut state = searched_block(&body, query);
+        let mut oracle = oracle_matches(&body, query);
+        let mut cur: Option<usize> = (!oracle.is_empty()).then_some(0);
+        if oracle.len() > MAX_SEARCH_MATCHES {
+            multi_window_seeds += 1;
+        }
+        for step in 0..150 {
+            match rng.usize(10) {
+                0..=3 => {
+                    state.apply(BlockAction::NextMatch);
+                    cur = cur.map(|k| (k + 1) % oracle.len());
+                }
+                4..=6 => {
+                    state.apply(BlockAction::PrevMatch);
+                    cur = cur.map(|k| (k + oracle.len() - 1) % oracle.len());
+                }
+                7 => {
+                    let cursor = state.search().expect("search").next_cursor;
+                    state.apply(BlockAction::ContinueSearch);
+                    if let Some(c) = cursor {
+                        cur = oracle.iter().position(|m| m.0 == c.next_byte_offset);
+                        assert!(cur.is_some(), "cursor must point at a match start");
+                    }
+                }
+                choice => {
+                    // 8: append; 9: same-version reload or rewrite from a random char boundary.
+                    let old_pos = cur.map(|k| (oracle[k].1, oracle[k].2));
+                    if choice == 8 {
+                        let extra = 1 + rng.usize(3);
+                        body.push_str(&random_text(&mut rng, extra));
+                    } else if rng.usize(3) == 0 {
+                        state.apply(BlockAction::LoadBody {
+                            block_id: "b".to_owned(),
+                            seq,
+                            text: body.clone(),
+                        });
+                    } else {
+                        let boundaries: Vec<usize> = body
+                            .char_indices()
+                            .map(|(i, _)| i)
+                            .chain([body.len()])
+                            .collect();
+                        let cut = boundaries[rng.usize(boundaries.len())];
+                        body.truncate(cut);
+                        let extra = rng.usize(200);
+                        body.push_str(&random_text(&mut rng, extra));
+                    }
+                    if choice == 8 || !state.loaded_body("b").is_some_and(|b| b == body) {
+                        seq += 1;
+                        state.apply(mk_upsert("b", BlockKind::Tool, Some("R1"), seq, &body));
+                    }
+                    oracle = oracle_matches(&body, query);
+                    cur = match old_pos {
+                        None => (!oracle.is_empty()).then_some(0),
+                        Some(pos) => oracle
+                            .iter()
+                            .position(|m| (m.1, m.2) >= pos)
+                            .or_else(|| oracle.len().checked_sub(1)),
+                    };
+                    refreshes += 1;
+                }
+            }
+            assert_eq!(
+                current_pos(&state),
+                cur.map(|k| (oracle[k].0, oracle[k].1)),
+                "seed {seed} step {step} query {query:?}: current match diverged from the oracle"
+            );
+            assert_invariants(&state);
+        }
+    }
+    assert!(
+        multi_window_seeds > 5,
+        "model test must cover multi-window bodies"
+    );
+    assert!(refreshes > 100, "model test must exercise refreshes");
 }
