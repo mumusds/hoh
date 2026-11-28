@@ -1898,9 +1898,39 @@ class GroupProof(unittest.TestCase):
 
 class IntegrationDispatch(unittest.TestCase):
     """Real cargo entry point and M4 components, synthetic cargo stdout; no nested cargo."""
+    def block_backed_root(self):
+        # M4T03R1-L01: tempfile's default directory is /tmp when TMPDIR is unset. On this VM /tmp is
+        # tmpfs, reference.observe() records backend_class null, and the wrapped run reports
+        # REFERENCE_INCOMPLETE. That product result stays. This fixture tree moves to the first of
+        # TMPDIR (when set) and the checkout parent whose observe() has a non-null backend_class.
+        import reference
+        candidates=[]
+        if os.environ.get('TMPDIR'):candidates.append(Path(os.environ['TMPDIR']))
+        candidates.append(ROOT.parent)
+        seen=set();rejected=[]
+        for parent in candidates:
+            try:resolved=parent.resolve()
+            except OSError as exc:
+                rejected.append(f'{parent}: {exc}');continue
+            if resolved in seen:continue
+            seen.add(resolved)
+            if not resolved.is_dir():
+                rejected.append(f'{resolved}: not a directory');continue
+            try:hard,_=reference.observe(ROOT,resolved)
+            except (OSError,ValueError) as exc:
+                rejected.append(f'{resolved}: {exc}');continue
+            if hard.get('backend_class') is None:
+                rejected.append(f'{resolved}: backend_class is null (fs_type={hard.get("fs_type")})');continue
+            d=tempfile.TemporaryDirectory(prefix='m4t03-r1-integ-',dir=resolved)
+            self.addCleanup(d.cleanup)
+            return Path(d.name)
+        detail='; '.join(rejected) if rejected else 'no candidates'
+        raise RuntimeError('IntegrationDispatch requires a block-backed directory whose reference.observe() '
+                           'backend_class is set; refusing to skip or to use tmpfs: '+detail)
+
     def fixture(self):
         import derive,reference
-        d=tmpdir(self);product=d/'repo/scripts/product';product.mkdir(parents=True)
+        d=self.block_backed_root();product=d/'repo/scripts/product';product.mkdir(parents=True)
         for name in ('cargo-tests.sh','test_results.py','m4shared.sh'):
             shutil.copy(ROOT/'scripts/product'/name,product/name)
         shutil.copytree(PKG,product/'m4measure',ignore=shutil.ignore_patterns('__pycache__'))
