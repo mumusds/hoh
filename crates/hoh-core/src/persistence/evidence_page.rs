@@ -1,11 +1,13 @@
-//! Read-only paginated evidence queries (CR-028 §2, OpenAPI `listEvidence`).
+//! Read-only paginated evidence queries (CR-028 §2, OpenAPI `listEvidence`, DC-M4T03S5a).
 
-use super::pages::{Cursor, QueryError, query_digest};
+use super::candidates::{CandidateTransition, apply_transition};
+use super::pages::{Cursor, QueryError, QueryStats, query_digest};
 use super::{PersistError, sqlite_error};
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::ids::child_id;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceArtifactRef {
@@ -54,6 +56,35 @@ pub struct EvidencePage {
 }
 
 const ROUTE: &str = "evidence";
+/// Maximum `evidence` index entries visited per page before returning a window-end continuation
+/// cursor (DC-M4T03S5a Rule 2, M4T03S5-401).
+const EVIDENCE_WINDOW_ENTRIES: usize = 512;
+
+struct RawEvidenceRow {
+    rowid: i64,
+    evidence_id: String,
+    candidate_id: String,
+    cand_run_id: Option<String>,
+    cand_state: Option<String>,
+    attempt_id: String,
+    task_id: Option<String>,
+    task_run_id: Option<String>,
+    check_id: String,
+    kind: String,
+    outcome: String,
+    mode: String,
+    created_at: String,
+    artifact: Option<EvidenceArtifactRef>,
+}
+
+struct RawAcceptanceRow {
+    ac_id: String,
+    test_id: Option<String>,
+    spec_id: String,
+    spec_revision: i64,
+    status: String,
+    reason: Option<String>,
+}
 
 pub(super) fn query(
     conn: &Connection,
@@ -63,6 +94,17 @@ pub(super) fn query(
     limit: usize,
     cursor: Option<&str>,
 ) -> Result<EvidencePage, QueryError> {
+    query_with_stats(conn, run_id, candidate_id, test_id, limit, cursor).map(|(p, _)| p)
+}
+
+pub(super) fn query_with_stats(
+    conn: &Connection,
+    run_id: &str,
+    candidate_id: Option<&str>,
+    test_id: Option<&str>,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<(EvidencePage, QueryStats), QueryError> {
     if !(1..=500).contains(&limit) {
         return Err(QueryError::Invalid {
             param: "limit",
@@ -82,21 +124,23 @@ fn query_in_tx(
     test_id: Option<&str>,
     limit: usize,
     cursor: Option<&str>,
-) -> Result<EvidencePage, QueryError> {
-    let run_spec: Option<(String, Option<i64>, Option<String>)> = conn
-        .query_row(
-            "SELECT r.project_id, s.revision, s.sha256 FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id \
-             WHERE r.run_id = ?1",
-            params![run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(sqlite_error)?;
+) -> Result<(EvidencePage, QueryStats), QueryError> {
+    let mut stats = QueryStats::default();
+    let run_spec: Option<(String, Option<i64>, Option<String>)> = stats.query_row_optional(
+        conn,
+        "SELECT r.project_id, s.revision, s.sha256 FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id \
+         WHERE r.run_id = ?1",
+        params![run_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
     let Some((project_id, live_revision, live_spec_sha)) = run_spec else {
         return Err(QueryError::RunNotFound(run_id.to_owned()));
     };
 
-    let current_max = super::commands::max_seq(conn)?;
+    let current_max: i64 =
+        stats.query_row(conn, "SELECT coalesce(max(seq), 0) FROM events", [], |r| {
+            r.get(0)
+        })?;
     let digest = query_digest(&json!({
         "candidate_id": candidate_id,
         "test_id": test_id,
@@ -149,140 +193,310 @@ fn query_in_tx(
         current_max,
         live_revision,
         live_spec_sha,
+        &mut stats,
     )?;
 
-    // Determine current candidate for this run AT watermark H (only candidates frozen at seq <= H).
-    let current_candidate: Option<String> = conn
-        .query_row(
-            "SELECT c.candidate_id, c.spec_sha256, \
-                    coalesce((SELECT min(e.seq) FROM events e WHERE e.run_id = c.run_id \
-                      AND e.kind = 'candidate.frozen' \
-                      AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) AS frozen \
-             FROM candidates c \
-             WHERE c.run_id = ?1 \
-               AND coalesce((SELECT min(e.seq) FROM events e WHERE e.run_id = c.run_id \
-                     AND e.kind = 'candidate.frozen' \
-                     AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) <= ?2 \
-             ORDER BY frozen DESC, c.rowid DESC LIMIT 1",
-            params![run_id, watermark],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()
-        .map_err(sqlite_error)?
-        .filter(|(_, sha)| current_spec_sha.as_deref() == Some(sha.as_str()))
-        .map(|(id, _)| id);
+    let current_candidate = current_candidate_at_h(
+        conn,
+        run_id,
+        watermark,
+        current_max,
+        current_spec_sha.as_deref(),
+        &mut stats,
+    )?;
 
-    let candidate_states = candidate_states_at_h(conn, run_id, watermark, current_max)?;
-
-    let fetch_limit = i64::try_from(limit).unwrap_or(500).saturating_add(1);
-    let mut stmt = conn
-        .prepare(
-            "SELECT e.rowid, e.evidence_id, e.candidate_id, c.state, e.attempt_id, e.check_id, \
-                    e.kind, e.outcome, e.mode, e.created_at, \
-                    a.artifact_id, a.sha256, a.path, a.bytes, a.mime \
-             FROM evidence e \
-             LEFT JOIN candidates c ON c.candidate_id = e.candidate_id \
-             LEFT JOIN attempts p ON p.attempt_id = e.attempt_id \
-             LEFT JOIN tasks t ON t.task_id = p.task_id \
-             LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id \
-             WHERE (c.run_id = ?1 OR (c.candidate_id IS NULL AND t.run_id = ?1)) \
-               AND e.rowid > ?2 \
-               AND (?3 IS NULL OR e.candidate_id = ?3) \
-               AND coalesce( \
-                    (SELECT min(ev.seq) FROM events ev \
-                     WHERE ev.kind = 'evidence.recorded' \
-                       AND (ev.event_id = e.evidence_id || '/evidence' \
-                            OR json_extract(ev.payload_json, '$.evidence_id') = e.evidence_id \
-                            OR json_extract(ev.payload_json, '$.record_id') = e.evidence_id)), \
-                    (SELECT min(cf.seq) FROM events cf \
-                     WHERE cf.run_id = ?1 AND cf.kind = 'candidate.frozen' \
-                       AND json_extract(cf.payload_json, '$.candidate_id') = e.candidate_id), \
-                    0 \
-               ) <= ?5 \
-               AND (?4 IS NULL OR EXISTS( \
-                    SELECT 1 FROM acceptance_results ar \
-                    JOIN acceptance_criteria ac ON ac.ac_id = ar.ac_id AND ac.spec_id = ar.spec_id \
-                    WHERE ar.evidence_id = e.evidence_id \
-                      AND json_valid(ac.body) \
-                      AND json_extract(ac.body, '$.test_id') = ?4 \
-                      AND ( \
-                        NOT EXISTS( \
-                          SELECT 1 FROM events ev \
-                          WHERE ev.kind = 'evidence.recorded' \
-                            AND (ev.event_id = ar.evidence_id || '/evidence' \
-                                 OR json_extract(ev.payload_json, '$.evidence_id') = ar.evidence_id \
-                                 OR json_extract(ev.payload_json, '$.record_id') = ar.evidence_id) \
-                            AND json_extract(ev.payload_json, '$.deferred_rows') = 1 \
-                        ) \
-                        OR EXISTS( \
-                          SELECT 1 FROM events rc, json_each(rc.payload_json, '$.published') pub \
-                          WHERE rc.kind = 'verification.round_closed' \
-                            AND rc.seq <= ?5 \
-                            AND pub.value = ar.evidence_id \
-                        ) \
-                      ) \
-               )) \
-             ORDER BY e.rowid ASC \
-             LIMIT ?6",
-        )
-        .map_err(sqlite_error)?;
-
-    let raw_rows: Vec<(i64, EvidenceItem)> = stmt
-        .query_map(
-            params![
-                run_id,
-                after_rowid,
-                candidate_id,
-                test_id,
+    let max_evidence_rowid: i64 = stats.query_row(
+        conn,
+        "SELECT coalesce(max(rowid), 0) FROM evidence",
+        [],
+        |r| r.get(0),
+    )?;
+    if after_rowid >= max_evidence_rowid {
+        return Ok((
+            EvidencePage {
+                items: Vec::new(),
+                next_cursor: None,
                 watermark,
-                fetch_limit
-            ],
-            |r| {
-                let rowid: i64 = r.get(0)?;
-                let cand_id: String = r.get(2)?;
-                let raw_cand_state: Option<String> = r.get(3)?;
-                let artifact_id: Option<String> = r.get(10)?;
-                let artifact = match artifact_id {
-                    Some(id) => Some(EvidenceArtifactRef {
-                        artifact_id: id,
-                        sha256: r.get(11)?,
-                        path: r.get(12)?,
-                        bytes: r.get(13)?,
-                        mime: r.get(14)?,
-                    }),
-                    None => None,
-                };
-                Ok((
-                    rowid,
-                    EvidenceItem {
-                        evidence_id: r.get(1)?,
-                        candidate_id: cand_id,
-                        candidate_state: raw_cand_state,
-                        attempt_id: r.get(4)?,
-                        check_id: r.get(5)?,
-                        kind: r.get(6)?,
-                        outcome: r.get(7)?,
-                        mode: r.get(8)?,
-                        created_at: r.get(9)?,
-                        spec_id: None,
-                        spec_revision: None,
-                        artifact,
-                        results: Vec::new(),
-                        diagnostic: String::new(),
-                    },
-                ))
             },
-        )
-        .map_err(sqlite_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(sqlite_error)?;
+            stats,
+        ));
+    }
 
-    let has_more = raw_rows.len() > limit;
-    let mut rows = raw_rows;
-    rows.truncate(limit);
+    // Bounded indexed seek window on `evidence.rowid` (INTEGER PRIMARY KEY range seek, zero
+    // fullscan steps, zero correlated subqueries over `events`).
+    let window_cap = EVIDENCE_WINDOW_ENTRIES.max(limit.saturating_add(1));
+    let mut selected: Vec<(i64, EvidenceItem)> = Vec::with_capacity(limit);
+    let mut scan_after = after_rowid;
+    let mut entries_visited: usize = 0;
+    let mut batch_win: usize = limit.saturating_add(1).min(window_cap);
+    let mut cursor_pos: Option<i64> = None;
 
-    let mut res_stmt = conn
-        .prepare(
+    // Per-page caches so repeated candidates / rounds never re-query the DB.
+    let mut frozen_seq_cache: HashMap<String, Option<i64>> = HashMap::new();
+    let mut cand_state_cache: HashMap<String, String> = HashMap::new();
+    let mut round_published_cache: HashMap<String, HashSet<String>> = HashMap::new();
+
+    const WINDOW_SQL: &str = "\
+        SELECT e.rowid, e.evidence_id, e.candidate_id, c.run_id, c.state, \
+               e.attempt_id, p.task_id, t.run_id, e.check_id, e.kind, e.outcome, e.mode, e.created_at, \
+               a.artifact_id, a.sha256, a.path, a.bytes, a.mime \
+        FROM evidence e \
+        LEFT JOIN candidates c ON c.candidate_id = e.candidate_id \
+        LEFT JOIN attempts p ON p.attempt_id = e.attempt_id \
+        LEFT JOIN tasks t ON t.task_id = p.task_id \
+        LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id \
+        WHERE e.rowid > ?1 \
+        ORDER BY e.rowid ASC \
+        LIMIT ?2";
+
+    while cursor_pos.is_none() && scan_after < max_evidence_rowid && entries_visited < window_cap {
+        let rem = window_cap - entries_visited;
+        let take = batch_win.min(rem);
+        let batch: Vec<RawEvidenceRow> = {
+            let mut stmt = conn.prepare_cached(WINDOW_SQL).map_err(sqlite_error)?;
+            let out = stmt
+                .query_map(
+                    params![scan_after, i64::try_from(take).unwrap_or(512)],
+                    |r| {
+                        let artifact_id: Option<String> = r.get(13)?;
+                        let artifact = match artifact_id {
+                            Some(id) => Some(EvidenceArtifactRef {
+                                artifact_id: id,
+                                sha256: r.get(14)?,
+                                path: r.get(15)?,
+                                bytes: r.get(16)?,
+                                mime: r.get(17)?,
+                            }),
+                            None => None,
+                        };
+                        Ok(RawEvidenceRow {
+                            rowid: r.get(0)?,
+                            evidence_id: r.get(1)?,
+                            candidate_id: r.get(2)?,
+                            cand_run_id: r.get(3)?,
+                            cand_state: r.get(4)?,
+                            attempt_id: r.get(5)?,
+                            task_id: r.get(6)?,
+                            task_run_id: r.get(7)?,
+                            check_id: r.get(8)?,
+                            kind: r.get(9)?,
+                            outcome: r.get(10)?,
+                            mode: r.get(11)?,
+                            created_at: r.get(12)?,
+                            artifact,
+                        })
+                    },
+                )
+                .map_err(sqlite_error)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(sqlite_error)?;
+            stats.record_stmt(&stmt);
+            out
+        };
+
+        let fetched = batch.len();
+        if fetched == 0 {
+            break;
+        }
+
+        let mut overflowed = false;
+        for row in batch {
+            entries_visited += 1;
+            scan_after = row.rowid;
+
+            // 1. Run & candidate_id filter (all from O(1) PK joins).
+            let belongs_to_run = row.cand_run_id.as_deref() == Some(run_id)
+                || (row.cand_state.is_none() && row.task_run_id.as_deref() == Some(run_id));
+            if !belongs_to_run {
+                continue;
+            }
+            if let Some(want_cand) = candidate_id
+                && row.candidate_id != want_cand
+            {
+                continue;
+            }
+
+            // 2. If test_id filter is active, fetch acceptance_results first (via
+            //    `acceptance_results_evidence` index) so non-matching rows skip event lookups.
+            let raw_acc = fetch_acceptance_rows(conn, &row.evidence_id, &mut stats)?;
+            if let Some(want_tid) = test_id
+                && !raw_acc
+                    .iter()
+                    .any(|ar| ar.test_id.as_deref() == Some(want_tid))
+            {
+                continue;
+            }
+
+            // 3. Watermark H visibility and deferred-row check via O(1) UNIQUE event_id lookup
+            //    (`child_id(evidence_id, "evidence")`, the sole production writer).
+            let (visible_at_h, deferred_rows) = evidence_visibility_at_h(
+                conn,
+                &row.evidence_id,
+                &row.candidate_id,
+                watermark,
+                &mut frozen_seq_cache,
+                &mut stats,
+            )?;
+            if !visible_at_h {
+                continue;
+            }
+
+            let rows_published_at_h = if !deferred_rows || raw_acc.is_empty() {
+                true
+            } else {
+                is_deferred_evidence_published_at_h(
+                    conn,
+                    &row.evidence_id,
+                    &row.candidate_id,
+                    row.task_id.as_deref(),
+                    watermark,
+                    &mut round_published_cache,
+                    &mut stats,
+                )?
+            };
+
+            if test_id.is_some() && !rows_published_at_h {
+                continue;
+            }
+
+            stats.rows_read += 1;
+            if selected.len() >= limit {
+                cursor_pos = selected.last().map(|(rid, _)| *rid);
+                overflowed = true;
+                break;
+            }
+
+            // 4. Per-candidate state at H (O(1) per distinct candidate on the returned page;
+            //    never scans full run history).
+            let resolved_state = match row.cand_state.as_deref() {
+                None => None,
+                Some(live_state) if watermark == current_max => Some(live_state.to_owned()),
+                Some(live_state) => {
+                    if let Some(cached) = cand_state_cache.get(&row.candidate_id) {
+                        Some(cached.clone())
+                    } else {
+                        let st = reconstruct_candidate_state_at_h(
+                            conn,
+                            run_id,
+                            &row.candidate_id,
+                            live_state,
+                            watermark,
+                            &mut frozen_seq_cache,
+                            &mut stats,
+                        )?;
+                        cand_state_cache.insert(row.candidate_id.clone(), st.clone());
+                        Some(st)
+                    }
+                }
+            };
+
+            let visible_acc = if rows_published_at_h {
+                raw_acc
+            } else {
+                Vec::new()
+            };
+            let results: Vec<EvidenceAcceptanceRow> = visible_acc
+                .into_iter()
+                .map(|ar| {
+                    let stale = Some(ar.spec_revision) != current_revision
+                        || resolved_state.as_deref() == Some("STALE");
+                    let orphan = matches!(ar.status.as_str(), "PASS" | "DEGRADED")
+                        && (current_candidate.as_deref() != Some(row.candidate_id.as_str())
+                            || Some(ar.spec_revision) != current_revision);
+                    EvidenceAcceptanceRow {
+                        ac_id: ar.ac_id,
+                        test_id: ar.test_id,
+                        spec_id: ar.spec_id,
+                        spec_revision: ar.spec_revision,
+                        status: ar.status,
+                        reason: ar.reason,
+                        stale,
+                        orphan,
+                    }
+                })
+                .collect();
+
+            let (spec_id, spec_revision) = match results.first() {
+                Some(first) => (Some(first.spec_id.clone()), Some(first.spec_revision)),
+                None => (None, None),
+            };
+            // Single deterministic diagnostic label (CR-028 AC-013-03 precedence: broken -> stale -> orphan -> current).
+            let diagnostic = if resolved_state.is_none() || row.artifact.is_none() {
+                "broken".to_owned()
+            } else if resolved_state.as_deref() == Some("STALE") || results.iter().any(|r| r.stale)
+            {
+                "stale".to_owned()
+            } else if current_candidate.as_deref() != Some(row.candidate_id.as_str())
+                || results.iter().any(|r| r.orphan)
+            {
+                "orphan".to_owned()
+            } else {
+                "current".to_owned()
+            };
+
+            selected.push((
+                row.rowid,
+                EvidenceItem {
+                    evidence_id: row.evidence_id,
+                    candidate_id: row.candidate_id,
+                    candidate_state: resolved_state,
+                    attempt_id: row.attempt_id,
+                    check_id: row.check_id,
+                    kind: row.kind,
+                    outcome: row.outcome,
+                    mode: row.mode,
+                    created_at: row.created_at,
+                    spec_id,
+                    spec_revision,
+                    artifact: row.artifact,
+                    results,
+                    diagnostic,
+                },
+            ));
+        }
+
+        if overflowed {
+            break;
+        }
+        if fetched < take {
+            break;
+        }
+        if entries_visited >= window_cap && scan_after < max_evidence_rowid {
+            cursor_pos = Some(scan_after);
+            break;
+        }
+        batch_win = (batch_win * 2).min(window_cap);
+    }
+
+    let next_cursor = cursor_pos.map(|rowid| {
+        Cursor {
+            route: ROUTE.to_owned(),
+            run: Some(run_id.to_owned()),
+            query_digest: digest,
+            h: watermark,
+            generation: 0,
+            position: rowid.to_string(),
+        }
+        .encode()
+    });
+
+    Ok((
+        EvidencePage {
+            items: selected.into_iter().map(|(_, item)| item).collect(),
+            next_cursor,
+            watermark,
+        },
+        stats,
+    ))
+}
+
+fn fetch_acceptance_rows(
+    conn: &Connection,
+    evidence_id: &str,
+    stats: &mut QueryStats,
+) -> Result<Vec<RawAcceptanceRow>, PersistError> {
+    let mut stmt = conn
+        .prepare_cached(
             "SELECT ar.ac_id, \
                     CASE WHEN json_valid(ac.body) THEN json_extract(ac.body, '$.test_id') END, \
                     ar.spec_id, s.revision, ar.status, ar.reason \
@@ -290,101 +504,135 @@ fn query_in_tx(
              JOIN specs s ON s.spec_id = ar.spec_id \
              LEFT JOIN acceptance_criteria ac ON ac.ac_id = ar.ac_id AND ac.spec_id = ar.spec_id \
              WHERE ar.evidence_id = ?1 \
-               AND ( \
-                 NOT EXISTS( \
-                   SELECT 1 FROM events ev \
-                   WHERE ev.kind = 'evidence.recorded' \
-                     AND (ev.event_id = ar.evidence_id || '/evidence' \
-                          OR json_extract(ev.payload_json, '$.evidence_id') = ar.evidence_id \
-                          OR json_extract(ev.payload_json, '$.record_id') = ar.evidence_id) \
-                     AND json_extract(ev.payload_json, '$.deferred_rows') = 1 \
-                 ) \
-                 OR EXISTS( \
-                   SELECT 1 FROM events rc, json_each(rc.payload_json, '$.published') pub \
-                   WHERE rc.kind = 'verification.round_closed' \
-                     AND rc.seq <= ?2 \
-                     AND pub.value = ar.evidence_id \
-                 ) \
-               ) \
              ORDER BY ar.rowid ASC",
         )
         .map_err(sqlite_error)?;
-
-    for (_, item) in &mut rows {
-        if item.candidate_state.is_some()
-            && let Some(state_at_h) = candidate_states.get(&item.candidate_id)
-        {
-            item.candidate_state = Some(state_at_h.clone());
-        }
-        let results: Vec<EvidenceAcceptanceRow> = res_stmt
-            .query_map(params![&item.evidence_id, watermark], |r| {
-                let spec_rev: i64 = r.get(3)?;
-                let status: String = r.get(4)?;
-                let stale = Some(spec_rev) != current_revision
-                    || item.candidate_state.as_deref() == Some("STALE");
-                let orphan = matches!(status.as_str(), "PASS" | "DEGRADED")
-                    && (current_candidate.as_deref() != Some(item.candidate_id.as_str())
-                        || Some(spec_rev) != current_revision);
-                Ok(EvidenceAcceptanceRow {
-                    ac_id: r.get(0)?,
-                    test_id: r.get(1)?,
-                    spec_id: r.get(2)?,
-                    spec_revision: spec_rev,
-                    status,
-                    reason: r.get(5)?,
-                    stale,
-                    orphan,
-                })
+    let rows = stmt
+        .query_map(params![evidence_id], |r| {
+            Ok(RawAcceptanceRow {
+                ac_id: r.get(0)?,
+                test_id: r.get(1)?,
+                spec_id: r.get(2)?,
+                spec_revision: r.get(3)?,
+                status: r.get(4)?,
+                reason: r.get(5)?,
             })
-            .map_err(sqlite_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?;
-
-        if let Some(first) = results.first() {
-            item.spec_id = Some(first.spec_id.clone());
-            item.spec_revision = Some(first.spec_revision);
-        }
-        // Single deterministic diagnostic label (CR-028 AC-013-03 precedence: broken -> stale -> orphan -> current).
-        item.diagnostic = if item.candidate_state.is_none() || item.artifact.is_none() {
-            "broken".to_owned()
-        } else if item.candidate_state.as_deref() == Some("STALE")
-            || results.iter().any(|r| r.stale)
-        {
-            "stale".to_owned()
-        } else if current_candidate.as_deref() != Some(item.candidate_id.as_str())
-            || results.iter().any(|r| r.orphan)
-        {
-            "orphan".to_owned()
-        } else {
-            "current".to_owned()
-        };
-        item.results = results;
-    }
-
-    let next_cursor = if has_more {
-        rows.last().map(|(rowid, _)| {
-            Cursor {
-                route: ROUTE.to_owned(),
-                run: Some(run_id.to_owned()),
-                query_digest: digest,
-                h: watermark,
-                generation: 0,
-                position: rowid.to_string(),
-            }
-            .encode()
         })
-    } else {
-        None
-    };
-
-    Ok(EvidencePage {
-        items: rows.into_iter().map(|(_, item)| item).collect(),
-        next_cursor,
-        watermark,
-    })
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    stats.record_stmt(&stmt);
+    Ok(rows)
 }
 
-/// Resolve the run's active spec `(revision, sha256)` at committed watermark `watermark`.
+/// O(1) UNIQUE `event_id` lookup for `evidence.recorded` (`child_id(evidence_id, "evidence")`),
+/// falling back to `child_id(candidate_id, "frozen")` when a fixture has no `evidence.recorded` row.
+fn evidence_visibility_at_h(
+    conn: &Connection,
+    evidence_id: &str,
+    candidate_id: &str,
+    watermark: i64,
+    frozen_seq_cache: &mut HashMap<String, Option<i64>>,
+    stats: &mut QueryStats,
+) -> Result<(bool, bool), PersistError> {
+    let ev_eid = child_id(evidence_id, "evidence");
+    let found: Option<(i64, bool)> = stats.query_row_optional(
+        conn,
+        "SELECT seq, coalesce(json_extract(payload_json, '$.deferred_rows') = 1, 0) \
+         FROM events WHERE event_id = ?1 AND kind = 'evidence.recorded'",
+        params![ev_eid],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if let Some((seq, deferred)) = found {
+        return Ok((seq <= watermark, deferred));
+    }
+    let frozen_seq = lookup_candidate_frozen_seq(conn, candidate_id, frozen_seq_cache, stats)?;
+    Ok((frozen_seq.unwrap_or(0) <= watermark, false))
+}
+
+fn lookup_candidate_frozen_seq(
+    conn: &Connection,
+    candidate_id: &str,
+    cache: &mut HashMap<String, Option<i64>>,
+    stats: &mut QueryStats,
+) -> Result<Option<i64>, PersistError> {
+    if let Some(&cached) = cache.get(candidate_id) {
+        return Ok(cached);
+    }
+    let eid = child_id(candidate_id, "frozen");
+    let seq: Option<i64> = stats.query_row_optional(
+        conn,
+        "SELECT seq FROM events WHERE event_id = ?1 AND kind = 'candidate.frozen'",
+        params![eid],
+        |r| r.get(0),
+    )?;
+    cache.insert(candidate_id.to_owned(), seq);
+    Ok(seq)
+}
+
+/// O(1) lookup of `verification.round_closed` at `seq <= watermark` via UNIQUE `event_id = child_id(round_id, "closed")`.
+fn is_deferred_evidence_published_at_h(
+    conn: &Connection,
+    evidence_id: &str,
+    candidate_id: &str,
+    task_id: Option<&str>,
+    watermark: i64,
+    cache: &mut HashMap<String, HashSet<String>>,
+    stats: &mut QueryStats,
+) -> Result<bool, PersistError> {
+    let mut candidate_rounds: Vec<String> = Vec::with_capacity(5);
+    if let Some(tid) = task_id
+        && let Some(rid) = tid
+            .strip_suffix("/task/qa")
+            .or_else(|| tid.strip_suffix("/task/reviewer"))
+    {
+        candidate_rounds.push(rid.to_owned());
+    }
+    if candidate_rounds.is_empty() {
+        for n in 1..=4 {
+            candidate_rounds.push(child_id(candidate_id, &format!("round/{n}")));
+        }
+    }
+    for round_id in candidate_rounds {
+        if let Some(published) = cache.get(&round_id) {
+            if published.contains(evidence_id) {
+                return Ok(true);
+            }
+            continue;
+        }
+        let closed_eid = child_id(&round_id, "closed");
+        let raw: Option<String> = stats.query_row_optional(
+            conn,
+            "SELECT payload_json FROM events \
+             WHERE event_id = ?1 AND kind = 'verification.round_closed' AND seq <= ?2",
+            params![closed_eid, watermark],
+            |r| r.get(0),
+        )?;
+        let mut set = HashSet::new();
+        if let Some(raw_json) = raw {
+            stats.payloads_decoded += 1;
+            if let Ok(p) = serde_json::from_str::<Value>(&raw_json)
+                && let Some(arr) = p["published"].as_array()
+            {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        set.insert(s.to_owned());
+                    }
+                }
+            }
+        }
+        let hit = set.contains(evidence_id);
+        cache.insert(round_id, set);
+        if hit {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Resolve the run's active spec `(revision, sha256)` at committed watermark `watermark` in O(1)
+/// indexed seeks via `events_run_kind(run_id, 'spec.changed', seq)`.
+#[allow(clippy::too_many_arguments)]
 fn run_spec_at_h(
     conn: &Connection,
     project_id: &str,
@@ -393,46 +641,41 @@ fn run_spec_at_h(
     current_max: i64,
     live_revision: Option<i64>,
     live_spec_sha: Option<String>,
+    stats: &mut QueryStats,
 ) -> Result<(Option<i64>, Option<String>), PersistError> {
     if watermark == current_max {
         return Ok((live_revision, live_spec_sha));
     }
-    let at_or_before: Option<(Option<i64>, Option<String>)> = conn
-        .query_row(
-            "SELECT json_extract(payload_json, '$.spec_revision'), json_extract(payload_json, '$.spec_sha256') \
-             FROM events \
-             WHERE run_id = ?1 AND kind = 'spec.changed' AND seq <= ?2 \
-             ORDER BY seq DESC LIMIT 1",
-            params![run_id, watermark],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(sqlite_error)?;
+    let at_or_before: Option<(Option<i64>, Option<String>)> = stats.query_row_optional(
+        conn,
+        "SELECT json_extract(payload_json, '$.spec_revision'), json_extract(payload_json, '$.spec_sha256') \
+         FROM events \
+         WHERE run_id = ?1 AND kind = 'spec.changed' AND seq <= ?2 \
+         ORDER BY seq DESC LIMIT 1",
+        params![run_id, watermark],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     if let Some((Some(rev), Some(sha))) = at_or_before {
         return Ok((Some(rev), Some(sha)));
     }
     // Check if the first spec.changed after H tells us what revision preceded it.
-    let first_after: Option<Option<i64>> = conn
-        .query_row(
-            "SELECT json_extract(payload_json, '$.from') \
-             FROM events \
-             WHERE run_id = ?1 AND kind = 'spec.changed' AND seq > ?2 \
-             ORDER BY seq ASC LIMIT 1",
-            params![run_id, watermark],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sqlite_error)?;
+    let first_after: Option<Option<i64>> = stats.query_row_optional(
+        conn,
+        "SELECT json_extract(payload_json, '$.from') \
+         FROM events \
+         WHERE run_id = ?1 AND kind = 'spec.changed' AND seq > ?2 \
+         ORDER BY seq ASC LIMIT 1",
+        params![run_id, watermark],
+        |r| r.get(0),
+    )?;
     match first_after {
         Some(Some(prev_rev)) => {
-            let prev_sha: Option<String> = conn
-                .query_row(
-                    "SELECT sha256 FROM specs WHERE project_id = ?1 AND revision = ?2",
-                    params![project_id, prev_rev],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_error)?;
+            let prev_sha: Option<String> = stats.query_row_optional(
+                conn,
+                "SELECT sha256 FROM specs WHERE project_id = ?1 AND revision = ?2",
+                params![project_id, prev_rev],
+                |r| r.get(0),
+            )?;
             Ok((Some(prev_rev), prev_sha))
         }
         Some(None) => Ok((None, None)),
@@ -440,128 +683,217 @@ fn run_spec_at_h(
     }
 }
 
-/// Reconstruct each candidate's state for `run_id` at committed watermark `watermark`.
-fn candidate_states_at_h(
+/// Resolve the run's current candidate at watermark `watermark` in O(1) indexed seeks via
+/// `events_run_kind(run_id, 'candidate.frozen', seq <= H) ORDER BY seq DESC LIMIT 1`.
+fn current_candidate_at_h(
     conn: &Connection,
     run_id: &str,
     watermark: i64,
     current_max: i64,
-) -> Result<HashMap<String, String>, PersistError> {
-    let mut live: HashMap<String, String> = conn
-        .prepare("SELECT candidate_id, state FROM candidates WHERE run_id = ?1")
-        .map_err(sqlite_error)?
-        .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(sqlite_error)?
-        .collect::<Result<HashMap<_, _>, _>>()
-        .map_err(sqlite_error)?;
-    if watermark == current_max {
-        return Ok(live);
-    }
-
-    let sql = format!(
-        "SELECT e.seq, e.kind, e.payload_json \
-         FROM events e \
-         WHERE {} \
-           AND e.seq <= ?2 \
-           AND e.kind IN ( \
-             'candidate.frozen', 'verification.round_opened', \
-             'candidate.accepted', 'candidate.rejected', 'evidence.recorded' \
-           ) \
-         ORDER BY e.seq ASC",
-        super::hold::of_run("e", "?1")
-    );
-    let mut stmt = conn.prepare(&sql).map_err(sqlite_error)?;
-    let mut rows = stmt
-        .query(params![run_id, watermark])
-        .map_err(sqlite_error)?;
-    let mut reconstructed: HashMap<String, (i64, String)> = HashMap::new();
-    while let Some(row) = rows.next().map_err(sqlite_error)? {
-        let seq: i64 = row.get(0).map_err(sqlite_error)?;
-        let kind: String = row.get(1).map_err(sqlite_error)?;
-        let raw: String = row.get(2).map_err(sqlite_error)?;
-        let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        match kind.as_str() {
-            "candidate.frozen" => {
-                if let Some(superseded) = payload["superseded"].as_array() {
-                    for s in superseded {
-                        if let Some(sid) = s.as_str()
-                            && matches!(
-                                reconstructed.get(sid).map(|(_, st)| st.as_str()),
-                                Some("FROZEN" | "VERIFYING" | "ACCEPTED")
-                            )
-                        {
-                            reconstructed.insert(sid.to_owned(), (seq, "STALE".to_owned()));
-                        }
-                    }
-                }
-                if let Some(cid) = payload["candidate_id"].as_str() {
-                    reconstructed.insert(cid.to_owned(), (seq, "FROZEN".to_owned()));
-                }
-            }
-            "verification.round_opened" => {
-                if let Some(cid) = payload["candidate_id"].as_str()
-                    && reconstructed.get(cid).map(|(_, st)| st.as_str()) == Some("FROZEN")
-                {
-                    reconstructed.insert(cid.to_owned(), (seq, "VERIFYING".to_owned()));
-                }
-            }
-            "candidate.accepted" => {
-                if let Some(cid) = payload["candidate_id"].as_str() {
-                    reconstructed.insert(cid.to_owned(), (seq, "ACCEPTED".to_owned()));
-                }
-            }
-            "candidate.rejected" => {
-                if let Some(cid) = payload["candidate_id"].as_str() {
-                    reconstructed.insert(cid.to_owned(), (seq, "REJECTED".to_owned()));
-                }
-            }
-            "evidence.recorded" if payload["outcome"].as_str() == Some("INVALID") => {
-                let cid = payload["candidate_id"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        let ev_id = payload["evidence_id"]
-                            .as_str()
-                            .or_else(|| payload["record_id"].as_str())?;
-                        conn.query_row(
-                            "SELECT candidate_id FROM evidence WHERE evidence_id = ?1",
-                            params![ev_id],
-                            |r| r.get(0),
-                        )
-                        .optional()
-                        .ok()
-                        .flatten()
-                    });
-                if let Some(cid) = cid {
-                    reconstructed.insert(cid, (seq, "INVALID".to_owned()));
-                }
-            }
-            _ => {}
-        }
-    }
-    drop(rows);
-    drop(stmt);
-
-    // Apply per-candidate stale judgments committed at seq <= watermark via recovery's id lookup.
-    for cid in live.keys() {
-        if let Some(stale_seq) = super::recovery::judgment_seq(conn, cid, run_id)?
-            && stale_seq <= watermark
+    current_spec_sha: Option<&str>,
+    stats: &mut QueryStats,
+) -> Result<Option<String>, PersistError> {
+    let latest_frozen_raw: Option<String> = stats.query_row_optional(
+        conn,
+        "SELECT payload_json FROM events \
+         WHERE run_id = ?1 AND kind = 'candidate.frozen' AND seq <= ?2 \
+         ORDER BY seq DESC LIMIT 1",
+        params![run_id, watermark],
+        |r| r.get(0),
+    )?;
+    if let Some(raw) = latest_frozen_raw {
+        stats.payloads_decoded += 1;
+        if let Ok(p) = serde_json::from_str::<Value>(&raw)
+            && let Some(cid) = p["candidate_id"].as_str()
         {
-            match reconstructed.get(cid) {
-                Some((_, st)) if st == "INVALID" => {}
-                Some((prev_seq, _)) if *prev_seq > stale_seq => {}
-                _ => {
-                    reconstructed.insert(cid.clone(), (stale_seq, "STALE".to_owned()));
+            let sha: Option<String> = stats.query_row_optional(
+                conn,
+                "SELECT spec_sha256 FROM candidates WHERE candidate_id = ?1",
+                params![cid],
+                |r| r.get(0),
+            )?;
+            return Ok(sha
+                .filter(|s| current_spec_sha == Some(s.as_str()))
+                .map(|_| cid.to_owned()));
+        }
+    }
+    // Fixture fallback when candidates exist without `candidate.frozen` events: O(1) seek on
+    // `candidates_run(run_id, created_at)`.
+    let latest_row: Option<(String, String)> = stats.query_row_optional(
+        conn,
+        "SELECT candidate_id, spec_sha256 FROM candidates \
+         WHERE run_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+        params![run_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let Some((cid, sha)) = latest_row else {
+        return Ok(None);
+    };
+    if watermark < current_max {
+        let frozen_seq: Option<i64> = stats.query_row_optional(
+            conn,
+            "SELECT seq FROM events WHERE event_id = ?1 AND kind = 'candidate.frozen'",
+            params![child_id(&cid, "frozen")],
+            |r| r.get(0),
+        )?;
+        if frozen_seq.is_some_and(|s| s > watermark) {
+            return Ok(None);
+        }
+    }
+    Ok((current_spec_sha == Some(sha.as_str())).then_some(cid))
+}
+
+/// Reconstruct ONE candidate's state at watermark `watermark` using ONLY bounded O(1) per-candidate
+/// indexed lookups and the shared production transition rule `candidates::apply_transition`
+/// (DC-M4T03S5a Rules 3 & 4, M4T03S5-302).
+fn reconstruct_candidate_state_at_h(
+    conn: &Connection,
+    run_id: &str,
+    candidate_id: &str,
+    live_state: &str,
+    watermark: i64,
+    frozen_seq_cache: &mut HashMap<String, Option<i64>>,
+    stats: &mut QueryStats,
+) -> Result<String, PersistError> {
+    let frozen_seq = lookup_candidate_frozen_seq(conn, candidate_id, frozen_seq_cache, stats)?;
+    let Some(frozen_seq) = frozen_seq.filter(|&s| s <= watermark) else {
+        return Ok(live_state.to_owned());
+    };
+
+    let mut transitions: Vec<(i64, CandidateTransition)> = Vec::with_capacity(8);
+    transitions.push((frozen_seq, CandidateTransition::Frozen));
+
+    // 1. Canonical per-candidate lifecycle events via UNIQUE `events(event_id)` index.
+    let round1_opened_eid = child_id(&child_id(candidate_id, "round/1"), "opened");
+    let accepted_eid = child_id(candidate_id, "accepted");
+    let rejected_eid = child_id(candidate_id, "rejected");
+    let (stale_eid, stale_kind) = super::recovery::judgment(candidate_id);
+
+    let mut found_round_open = false;
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT seq, event_id, kind, run_id, payload_json FROM events \
+                 WHERE event_id IN (?1, ?2, ?3, ?4) AND seq <= ?5 \
+                 ORDER BY seq ASC",
+            )
+            .map_err(sqlite_error)?;
+        let rows: Vec<(i64, String, String, Option<String>, String)> = stmt
+            .query_map(
+                params![
+                    round1_opened_eid,
+                    accepted_eid,
+                    rejected_eid,
+                    stale_eid,
+                    watermark
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .map_err(sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error)?;
+        stats.record_stmt(&stmt);
+        for (seq, eid, kind, ev_run, raw) in rows {
+            if eid == round1_opened_eid && kind == "verification.round_opened" {
+                found_round_open = true;
+                transitions.push((seq, CandidateTransition::RoundOpened));
+            } else if eid == accepted_eid && kind == "candidate.accepted" {
+                transitions.push((seq, CandidateTransition::Accepted));
+            } else if eid == rejected_eid && kind == "candidate.rejected" {
+                transitions.push((seq, CandidateTransition::Rejected));
+            } else if eid == stale_eid && kind == stale_kind.as_str() {
+                let belongs = match ev_run.as_deref() {
+                    Some(r) => r == run_id,
+                    None => {
+                        stats.payloads_decoded += 1;
+                        serde_json::from_str::<Value>(&raw)
+                            .ok()
+                            .and_then(|v| v["run_id"].as_str().map(|s| s == run_id))
+                            .unwrap_or(false)
+                    }
+                };
+                if belongs {
+                    transitions.push((seq, CandidateTransition::SupersededOrStale));
                 }
             }
         }
     }
-    for (cid, (_, state)) in reconstructed {
-        live.insert(cid, state);
+
+    // 2. Bounded O(1) fallback for synthetic fixtures with non-canonical `verification.round_opened`
+    //    event_id right after `candidate.frozen` (e.g. `round-1/open`).
+    if !found_round_open {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT seq, payload_json FROM events \
+                 WHERE run_id = ?1 AND kind = 'verification.round_opened' AND seq > ?2 AND seq <= ?3 \
+                 ORDER BY seq ASC LIMIT 4",
+            )
+            .map_err(sqlite_error)?;
+        let rows: Vec<(i64, String)> = stmt
+            .query_map(params![run_id, frozen_seq, watermark], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error)?;
+        stats.record_stmt(&stmt);
+        for (seq, raw) in rows {
+            stats.payloads_decoded += 1;
+            if let Ok(p) = serde_json::from_str::<Value>(&raw)
+                && p["candidate_id"].as_str() == Some(candidate_id)
+            {
+                transitions.push((seq, CandidateTransition::RoundOpened));
+                break;
+            }
+        }
     }
-    Ok(live)
+
+    // 3. Earliest newer `candidate.frozen` on the same run in `(frozen_seq, watermark]` supersedes
+    //    this candidate if it is still in `('FROZEN', 'VERIFYING', 'ACCEPTED')` (1 O(1) index seek).
+    let next_freeze_seq: Option<i64> = stats.query_row_optional(
+        conn,
+        "SELECT seq FROM events \
+         WHERE run_id = ?1 AND kind = 'candidate.frozen' AND seq > ?2 AND seq <= ?3 \
+         ORDER BY seq ASC LIMIT 1",
+        params![run_id, frozen_seq, watermark],
+        |r| r.get(0),
+    )?;
+    if let Some(sup_seq) = next_freeze_seq {
+        transitions.push((sup_seq, CandidateTransition::SupersededOrStale));
+    }
+
+    // 4. `INVALID` is a terminal state (`evidence.rs`): a candidate whose live state is not
+    //    `INVALID` was never `INVALID` at any `H <= current_max` (including a `REJECTED` candidate
+    //    that received late `INVALID` evidence, M4T03S5-302). Only when `live_state == "INVALID"`
+    //    do we look up its earliest `INVALID` evidence seq.
+    if live_state == "INVALID" {
+        let inv_ev_id: Option<String> = stats.query_row_optional(
+            conn,
+            "SELECT evidence_id FROM evidence \
+             WHERE candidate_id = ?1 AND outcome = 'INVALID' \
+             ORDER BY rowid ASC LIMIT 1",
+            params![candidate_id],
+            |r| r.get(0),
+        )?;
+        if let Some(ev_id) = inv_ev_id {
+            let inv_seq: Option<i64> = stats.query_row_optional(
+                conn,
+                "SELECT seq FROM events WHERE event_id = ?1 AND kind = 'evidence.recorded' AND seq <= ?2",
+                params![child_id(&ev_id, "evidence"), watermark],
+                |r| r.get(0),
+            )?;
+            if let Some(seq) = inv_seq {
+                transitions.push((seq, CandidateTransition::InvalidEvidence));
+            }
+        }
+    }
+
+    transitions.sort_by_key(|(seq, _)| *seq);
+    let mut state: Option<&'static str> = None;
+    for (_, ev) in transitions {
+        state = apply_transition(state, ev);
+    }
+    Ok(state.unwrap_or(live_state).to_owned())
 }
 
 #[cfg(test)]
