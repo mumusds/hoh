@@ -9,3 +9,49 @@ Codex、Claude Code、Pi及其模型服务不由本包再分发；安装与使�
 Pi三个扩展由安装脚本从其包源安装固定版本，保留各自许可证，兼容性需真实测试；npm依赖、Rust crate、Web资源由正式产品生成SBOM及第三方notice。不得把模型服务或上游项目Logo、商标、字体文件纳入本包。
 
 完整原始资料及核验边界见research/SOURCES.md。文中项目名用于识别研究对象，不代表官方背书。正式发布仍需检查HoH名称、crate和可执行文件的重名情况。
+
+## Unicode 字符数据（tests/fixtures/terminal-width/ucd/16.0.0/）
+
+终端宽度语料（CR-028 §4 第1条）由仓库内锁定的 Unicode 16.0.0 数据生成：`UnicodeData.txt`、`emoji-variation-sequences.txt` 与 `emoji-test.txt` 各自从 unicode.org 经 https 取回一次后逐字节提交，版本、来源 URL 与 sha256 记在 `tests/fixtures/terminal-width/manifest.json`。这些数据文件由 Unicode, Inc. 按 Unicode License v3 发布；下方许可文本取自 https://www.unicode.org/license.txt （与数据文件同次取回，原文照录，未取自数据文件头），其 sha256 同样记在该 manifest 中。
+
+```text unicode-license
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+```
