@@ -394,21 +394,27 @@ fn seed_timeline_scale(n_events: usize, scenario: &str) -> R<(Connection, i64)> 
     let conn = seeded_db()?;
     conn.execute_batch("BEGIN")?;
     let mut seq = 0i64;
-    let mut push =
-        |event_id: &str, run_id: Option<&str>, kind: &str, role: Option<&str>, epoch: Option<i64>, iter_key: Option<&str>, payload: &str| -> R<i64> {
-            seq += 1;
-            conn.execute(
-                "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+    let mut push = |event_id: &str,
+                    run_id: Option<&str>,
+                    kind: &str,
+                    role: Option<&str>,
+                    epoch: Option<i64>,
+                    iter_key: Option<&str>,
+                    payload: &str|
+     -> R<i64> {
+        seq += 1;
+        conn.execute(
+            "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
                  VALUES('p',?1,?2,?3,?4,'2026-11-26T00:00:00Z')",
-                params![event_id, run_id, kind, payload],
-            )?;
-            conn.execute(
+            params![event_id, run_id, kind, payload],
+        )?;
+        conn.execute(
                 "INSERT INTO ui_event_index(generation,seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id) \
                  VALUES(1,?1,?2,?3,NULL,?4,?5,NULL)",
                 params![seq, run_id, iter_key, role, epoch],
             )?;
-            Ok(seq)
-        };
+        Ok(seq)
+    };
 
     let iter_r1 = crate::ids::child_id("r1", "iteration/1");
     conn.execute(
@@ -420,22 +426,48 @@ fn seed_timeline_scale(n_events: usize, scenario: &str) -> R<(Connection, i64)> 
         "dense_match" => {
             for i in 0..n_events {
                 let eid = format!("ev/d/{i:06}");
-                let p = format!(r#"{{"block_id":"blk-{i}","role":"developer","role_epoch":1,"text":"msg {i}"}}"#);
-                push(&eid, Some("r1"), "public.message", Some("developer"), Some(1), Some(&iter_r1), &p)?;
+                let p = format!(
+                    r#"{{"block_id":"blk-{i}","role":"developer","role_epoch":1,"text":"msg {i}"}}"#
+                );
+                push(
+                    &eid,
+                    Some("r1"),
+                    "public.message",
+                    Some("developer"),
+                    Some(1),
+                    Some(&iter_r1),
+                    &p,
+                )?;
             }
         }
         "no_match" => {
             for i in 0..n_events {
                 let eid = format!("ev/nm/{i:06}");
                 let p = format!(r#"{{"input_id":"inp-{i}","role":"developer","role_epoch":1}}"#);
-                push(&eid, Some("r1"), "input.queued", Some("developer"), Some(1), Some(&iter_r1), &p)?;
+                push(
+                    &eid,
+                    Some("r1"),
+                    "input.queued",
+                    Some("developer"),
+                    Some(1),
+                    Some(&iter_r1),
+                    &p,
+                )?;
             }
         }
         "sparse_match" => {
             for i in 0..n_events {
                 let eid = format!("ev/sp/{i:06}");
                 let p = format!(r#"{{"input_id":"inp-{i}","role":"developer","role_epoch":1}}"#);
-                push(&eid, Some("r1"), "input.queued", Some("developer"), Some(1), Some(&iter_r1), &p)?;
+                push(
+                    &eid,
+                    Some("r1"),
+                    "input.queued",
+                    Some("developer"),
+                    Some(1),
+                    Some(&iter_r1),
+                    &p,
+                )?;
             }
             push(
                 "ev/sp/hit",
@@ -529,7 +561,12 @@ fn seed_timeline_scale(n_events: usize, scenario: &str) -> R<(Connection, i64)> 
 fn run_timeline_measured_vm_step_budget_bounded_at_16n() -> R {
     const N: usize = 1_000;
     const N16: usize = 16 * N;
-    for scenario in ["dense_match", "no_match", "sparse_match", "repeated_transitions"] {
+    for scenario in [
+        "dense_match",
+        "no_match",
+        "sparse_match",
+        "repeated_transitions",
+    ] {
         let (conn_n, h_n) = seed_timeline_scale(N, scenario)?;
         let (conn_16n, h_16n) = seed_timeline_scale(N16, scenario)?;
         let filter = |h| TimelineFilter {
