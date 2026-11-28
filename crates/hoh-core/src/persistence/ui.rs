@@ -453,65 +453,142 @@ pub(super) fn tail_hidden(conn: &Connection, run: &str, h: i64) -> Result<bool, 
     tail_hidden_counted(conn, run, h, None)
 }
 
+/// Determine whether `run`'s open tail iteration is hidden at watermark `h` (terminal or INCOMPLETE
+/// at `h`) via O(1) indexed seeks on `events_run_kind(run_id, kind, seq)` — never replaying full
+/// run lifecycle history (DC-M4T03S5a Rule 3, M4T03S5-301).
 pub(super) fn tail_hidden_counted(
     conn: &Connection,
     run: &str,
     h: i64,
     mut stats: Option<&mut super::pages::QueryStats>,
 ) -> Result<bool, PersistError> {
-    let mut hidden = false;
-    let mut terminal = false;
-    let mut resume = None;
-    let mut stmt=conn.prepare("SELECT kind,payload_json FROM events WHERE run_id=?1 AND seq<=?2 AND kind IN ('run.result','run.cancelled','run.incomplete','reconcile.run','run.resumed') ORDER BY seq").map_err(sqlite_error)?;
-    let mut rows = stmt.query(params![run, h]).map_err(sqlite_error)?;
-    while let Some(row) = rows.next().map_err(sqlite_error)? {
-        let kind: String = row.get(0).map_err(sqlite_error)?;
-        let raw: String = row.get(1).map_err(sqlite_error)?;
+    let parse_and_validate = |kind: &str,
+                              raw: &str,
+                              stats: &mut Option<&mut super::pages::QueryStats>|
+     -> Result<Value, PersistError> {
         if let Some(s) = stats.as_deref_mut() {
             s.rows_read += 1;
             s.payloads_decoded += 1;
         }
-        let p: Value = serde_json::from_str(&raw)
+        let p: Value = serde_json::from_str(raw)
             .map_err(|_| PersistError::Busy("index_rebuilding: invalid lifecycle".into()))?;
-        validate(&kind, &p)
+        validate(kind, &p)
             .map_err(|_| PersistError::Busy("index_rebuilding: invalid lifecycle".into()))?;
-        match kind.as_str() {
-            "run.result" => {
-                let state = p["state"].as_str().unwrap_or("");
-                terminal |= matches!(state, "COMPLETED" | "FAILED" | "CANCELLED");
-                hidden = terminal || state == "INCOMPLETE";
-            }
-            "run.cancelled" => {
-                terminal = true;
-                hidden = true;
-            }
-            "run.incomplete" => hidden = true,
-            "reconcile.run" if p["from"] == "INCOMPLETE" => {
-                resume = p["command_id"].as_str().map(str::to_owned)
-            }
-            "run.resumed"
-                if !terminal
-                    && ((resume.is_some() && p["command_id"].as_str() == resume.as_deref())
-                        || (p["from"] == "INCOMPLETE"
-                            && matches!(
-                                p["to"].as_str(),
-                                Some(
-                                    "RUNNING"
-                                        | "DISCOVERING"
-                                        | "SPECIFYING"
-                                        | "READY"
-                                        | "WAITING_EXTERNAL"
-                                        | "BLOCKED"
-                                )
-                            ))) =>
-            {
-                hidden = false;
-                resume = None;
-            }
-            _ => {}
+        Ok(p)
+    };
+
+    let latest_kind = |kind: &str,
+                       stats: &mut Option<&mut super::pages::QueryStats>|
+     -> Result<Option<(i64, String)>, PersistError> {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT seq, payload_json FROM events \
+                 WHERE run_id = ?1 AND kind = ?2 AND seq <= ?3 \
+                 ORDER BY seq DESC LIMIT 1",
+            )
+            .map_err(sqlite_error)?;
+        let found: Option<(i64, String)> = stmt
+            .query_row(params![run, kind, h], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(sqlite_error)?;
+        super::pages::record_stmt_opt(stats.as_deref_mut(), &stmt);
+        Ok(found)
+    };
+
+    // 1. Any `run.cancelled` at seq <= h is irreversible terminal -> hidden.
+    if let Some((_, raw)) = latest_kind("run.cancelled", &mut stats)? {
+        let _ = parse_and_validate("run.cancelled", &raw, &mut stats)?;
+        return Ok(true);
+    }
+
+    // 2. Latest `run.result` at seq <= h: terminal states are irreversibly hidden; INCOMPLETE hides
+    //    unless a later `run.resumed` leaves INCOMPLETE.
+    let mut last_hide_seq: i64 = 0;
+    if let Some((seq, raw)) = latest_kind("run.result", &mut stats)? {
+        let p = parse_and_validate("run.result", &raw, &mut stats)?;
+        let state = p["state"].as_str().unwrap_or("");
+        if matches!(state, "COMPLETED" | "FAILED" | "CANCELLED") {
+            return Ok(true);
+        }
+        if state == "INCOMPLETE" {
+            last_hide_seq = seq;
         }
     }
-    drop(rows);
-    super::pages::record_stmt_opt(stats, &stmt);
-    Ok(hidden)
+
+    // 3. Latest `run.incomplete` at seq <= h.
+    if let Some((seq, raw)) = latest_kind("run.incomplete", &mut stats)? {
+        let _ = parse_and_validate("run.incomplete", &raw, &mut stats)?;
+        last_hide_seq = last_hide_seq.max(seq);
+    }
+
+    if last_hide_seq == 0 {
+        return Ok(false);
+    }
+
+    // 4. Non-terminal INCOMPLETE at `last_hide_seq`: check the earliest `run.resumed` in
+    //    (last_hide_seq, h] (bounded to 4 via `events_run_kind`). While INCOMPLETE, a run cannot
+    //    enter PAUSED before resuming from INCOMPLETE, so the first resume after `last_hide_seq`
+    //    decides whether the tail unhid (including reconciled resumes paired with `reconcile.run`).
+    let resumed_rows: Vec<(i64, String)> = {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT seq, payload_json FROM events \
+                 WHERE run_id = ?1 AND kind = 'run.resumed' AND seq > ?2 AND seq <= ?3 \
+                 ORDER BY seq ASC LIMIT 4",
+            )
+            .map_err(sqlite_error)?;
+        let rows = stmt
+            .query_map(params![run, last_hide_seq, h], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error)?;
+        super::pages::record_stmt_opt(stats.as_deref_mut(), &stmt);
+        rows
+    };
+
+    for (res_seq, raw) in resumed_rows {
+        let p = parse_and_validate("run.resumed", &raw, &mut stats)?;
+        if p["from"] == "INCOMPLETE"
+            && matches!(
+                p["to"].as_str(),
+                Some(
+                    "RUNNING"
+                        | "DISCOVERING"
+                        | "SPECIFYING"
+                        | "READY"
+                        | "WAITING_EXTERNAL"
+                        | "BLOCKED"
+                )
+            )
+        {
+            return Ok(false);
+        }
+        if let Some(cmd_id) = p["command_id"].as_str().filter(|s| !s.is_empty()) {
+            let rec_raw: Option<String> = {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT payload_json FROM events \
+                         WHERE run_id = ?1 AND kind = 'reconcile.run' AND seq < ?2 \
+                         ORDER BY seq DESC LIMIT 1",
+                    )
+                    .map_err(sqlite_error)?;
+                let found: Option<String> = stmt
+                    .query_row(params![run, res_seq], |r| r.get(0))
+                    .optional()
+                    .map_err(sqlite_error)?;
+                super::pages::record_stmt_opt(stats.as_deref_mut(), &stmt);
+                found
+            };
+            if let Some(rec_raw) = rec_raw {
+                let rec = parse_and_validate("reconcile.run", &rec_raw, &mut stats)?;
+                if rec["from"] == "INCOMPLETE" && rec["command_id"].as_str() == Some(cmd_id) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    Ok(true)
 }

@@ -363,3 +363,318 @@ fn timeline_level_pushdown_matches_classification_including_tail_hidden_and_unkn
     );
     Ok(())
 }
+
+fn assert_bounded_16n(label: &str, small: QueryStats, big: QueryStats) {
+    assert!(
+        small.vm_steps > 0 && big.vm_steps > 0,
+        "{label}: expected non-zero VM steps (small={small:?}, big={big:?})"
+    );
+    let vm_limit = (small.vm_steps * 3) / 2 + 250;
+    assert!(
+        big.vm_steps <= vm_limit,
+        "{label}: 16N vm_steps={} exceeded 1.5x N vm_steps={} (limit={vm_limit}; small={small:?}, big={big:?})",
+        big.vm_steps,
+        small.vm_steps
+    );
+    let decode_limit = (small.payloads_decoded * 3) / 2 + 4;
+    assert!(
+        big.payloads_decoded <= decode_limit,
+        "{label}: 16N payloads_decoded={} exceeded 1.5x N payloads_decoded={} (limit={decode_limit})",
+        big.payloads_decoded,
+        small.payloads_decoded
+    );
+    assert_eq!(
+        big.fullscan_steps, 0,
+        "{label}: fullscan_steps must be 0 at 16N, got {}",
+        big.fullscan_steps
+    );
+}
+
+fn seed_timeline_scale(n_events: usize, scenario: &str) -> R<(Connection, i64)> {
+    let conn = seeded_db()?;
+    conn.execute_batch("BEGIN")?;
+    let mut seq = 0i64;
+    let mut push =
+        |event_id: &str, run_id: Option<&str>, kind: &str, role: Option<&str>, epoch: Option<i64>, iter_key: Option<&str>, payload: &str| -> R<i64> {
+            seq += 1;
+            conn.execute(
+                "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                 VALUES('p',?1,?2,?3,?4,'2026-11-26T00:00:00Z')",
+                params![event_id, run_id, kind, payload],
+            )?;
+            conn.execute(
+                "INSERT INTO ui_event_index(generation,seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id) \
+                 VALUES(1,?1,?2,?3,NULL,?4,?5,NULL)",
+                params![seq, run_id, iter_key, role, epoch],
+            )?;
+            Ok(seq)
+        };
+
+    let iter_r1 = crate::ids::child_id("r1", "iteration/1");
+    conn.execute(
+        "INSERT INTO ui_iteration_ranges(generation,run_id,number,iteration_key,start_seq) VALUES(1,'r1',1,?1,0)",
+        params![&iter_r1],
+    )?;
+
+    match scenario {
+        "dense_match" => {
+            for i in 0..n_events {
+                let eid = format!("ev/d/{i:06}");
+                let p = format!(r#"{{"block_id":"blk-{i}","role":"developer","role_epoch":1,"text":"msg {i}"}}"#);
+                push(&eid, Some("r1"), "public.message", Some("developer"), Some(1), Some(&iter_r1), &p)?;
+            }
+        }
+        "no_match" => {
+            for i in 0..n_events {
+                let eid = format!("ev/nm/{i:06}");
+                let p = format!(r#"{{"input_id":"inp-{i}","role":"developer","role_epoch":1}}"#);
+                push(&eid, Some("r1"), "input.queued", Some("developer"), Some(1), Some(&iter_r1), &p)?;
+            }
+        }
+        "sparse_match" => {
+            for i in 0..n_events {
+                let eid = format!("ev/sp/{i:06}");
+                let p = format!(r#"{{"input_id":"inp-{i}","role":"developer","role_epoch":1}}"#);
+                push(&eid, Some("r1"), "input.queued", Some("developer"), Some(1), Some(&iter_r1), &p)?;
+            }
+            push(
+                "ev/sp/hit",
+                Some("r1"),
+                "public.message",
+                Some("qa"),
+                Some(2),
+                Some(&iter_r1),
+                r#"{"block_id":"blk-hit","role":"qa","role_epoch":2,"text":"hit"}"#,
+            )?;
+        }
+        "repeated_transitions" => {
+            let pairs = n_events / 2;
+            for i in 0..pairs {
+                let eid_inc = format!("ev/inc/{i:06}");
+                let eid_res = format!("ev/res/{i:06}");
+                push(
+                    &eid_inc,
+                    Some("r1"),
+                    "run.incomplete",
+                    None,
+                    None,
+                    Some(&iter_r1),
+                    r#"{"stop":"budget","from":"RUNNING","remaining":[]}"#,
+                )?;
+                push(
+                    &eid_res,
+                    Some("r1"),
+                    "run.resumed",
+                    None,
+                    None,
+                    Some(&iter_r1),
+                    r#"{"from":"INCOMPLETE","to":"RUNNING","due":"user"}"#,
+                )?;
+            }
+            push(
+                "ev/trans/hit",
+                Some("r1"),
+                "public.message",
+                Some("developer"),
+                Some(1),
+                Some(&iter_r1),
+                r#"{"block_id":"blk-tr","role":"developer","role_epoch":1,"text":"after transitions"}"#,
+            )?;
+        }
+        "many_runs" => {
+            let num_runs = n_events / 2;
+            for i in 0..num_runs {
+                let run = format!("run-{i:06}");
+                let iter_k = crate::ids::child_id(&run, "iteration/1");
+                conn.execute(
+                    "INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES(?1,'p',NULL,'COMPLETED','BUILD','2026-11-26T00:00:00Z')",
+                    params![&run],
+                )?;
+                conn.execute(
+                    "INSERT INTO ui_iteration_ranges(generation,run_id,number,iteration_key,start_seq) VALUES(1,?1,1,?2,0)",
+                    params![&run, &iter_k],
+                )?;
+                push(
+                    &format!("ev/mr/msg/{i:06}"),
+                    Some(&run),
+                    "public.message",
+                    Some("developer"),
+                    Some(1),
+                    Some(&iter_k),
+                    r#"{"block_id":"blk","role":"developer","role_epoch":1,"text":"hi"}"#,
+                )?;
+                push(
+                    &format!("ev/mr/done/{i:06}"),
+                    Some(&run),
+                    "run.result",
+                    None,
+                    None,
+                    Some(&iter_k),
+                    r#"{"state":"COMPLETED"}"#,
+                )?;
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    conn.execute(
+        "UPDATE ui_index_generations SET indexed_through = ?1, target_watermark = ?1 WHERE generation = 1",
+        params![seq],
+    )?;
+    conn.execute_batch("COMMIT")?;
+    Ok((conn, seq))
+}
+
+#[test]
+fn run_timeline_measured_vm_step_budget_bounded_at_16n() -> R {
+    const N: usize = 1_000;
+    const N16: usize = 16 * N;
+    for scenario in ["dense_match", "no_match", "sparse_match", "repeated_transitions"] {
+        let (conn_n, h_n) = seed_timeline_scale(N, scenario)?;
+        let (conn_16n, h_16n) = seed_timeline_scale(N16, scenario)?;
+        let filter = |h| TimelineFilter {
+            run_id: Some("r1".to_owned()),
+            level: Some(Layer::Agent),
+            watermark: Some(h),
+            limit: 1,
+            ..TimelineFilter::default()
+        };
+        let (_p_n, stats_n) = query_with_stats(&conn_n, "run_timeline", &filter(h_n)).expect("N");
+        let (_p_16n, stats_16n) =
+            query_with_stats(&conn_16n, "run_timeline", &filter(h_16n)).expect("16N");
+        assert_bounded_16n(&format!("run_timeline/{scenario}"), stats_n, stats_16n);
+    }
+    Ok(())
+}
+
+#[test]
+fn project_timeline_measured_vm_step_budget_bounded_at_16n() -> R {
+    const N: usize = 1_000;
+    const N16: usize = 16 * N;
+    for scenario in [
+        "dense_match",
+        "no_match",
+        "sparse_match",
+        "repeated_transitions",
+        "many_runs",
+    ] {
+        let (conn_n, h_n) = seed_timeline_scale(N, scenario)?;
+        let (conn_16n, h_16n) = seed_timeline_scale(N16, scenario)?;
+        let filter = |h| TimelineFilter {
+            run_id: None,
+            level: Some(Layer::Agent),
+            watermark: Some(h),
+            limit: 1,
+            ..TimelineFilter::default()
+        };
+        let (_p_n, stats_n) =
+            query_with_stats(&conn_n, "project_timeline", &filter(h_n)).expect("N");
+        let (_p_16n, stats_16n) =
+            query_with_stats(&conn_16n, "project_timeline", &filter(h_16n)).expect("16N");
+        assert_bounded_16n(&format!("project_timeline/{scenario}"), stats_n, stats_16n);
+    }
+    Ok(())
+}
+
+#[test]
+fn timeline_window_continuation_across_boundaries_has_no_skips_or_repeats() -> R {
+    let conn = seeded_db()?;
+    conn.execute_batch("BEGIN")?;
+    let iter_r1 = crate::ids::child_id("r1", "iteration/1");
+    conn.execute(
+        "INSERT INTO ui_iteration_ranges(generation,run_id,number,iteration_key,start_seq) VALUES(1,'r1',1,?1,0)",
+        params![&iter_r1],
+    )?;
+    // Interleave Agent hits after a >TIMELINE_WINDOW_ENTRIES (768) non-agent prefix and on exact
+    // 768-entry boundaries across 1,800 events.
+    let target_indices: std::collections::BTreeSet<usize> = [
+        TIMELINE_WINDOW_ENTRIES + 24,
+        TIMELINE_WINDOW_ENTRIES + 25,
+        2 * TIMELINE_WINDOW_ENTRIES - 1,
+        2 * TIMELINE_WINDOW_ENTRIES,
+        2 * TIMELINE_WINDOW_ENTRIES + 1,
+        1799,
+    ]
+    .into_iter()
+    .collect();
+    let mut expected_seqs = Vec::new();
+    let mut seq = 0i64;
+    for i in 0..1800usize {
+        seq += 1;
+        if target_indices.contains(&i) {
+            let payload = format!(
+                r#"{{"block_id":"blk-{i}","role":"developer","role_epoch":1,"text":"hit {i}"}}"#
+            );
+            conn.execute(
+                "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                 VALUES('p',?1,'r1','public.message',?2,'2026-11-26T00:00:00Z')",
+                params![format!("ev/hit/{i:04}"), payload],
+            )?;
+            expected_seqs.push(seq);
+        } else {
+            let payload = format!(r#"{{"input_id":"inp-{i}","role":"developer","role_epoch":1}}"#);
+            conn.execute(
+                "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                 VALUES('p',?1,'r1','input.queued',?2,'2026-11-26T00:00:00Z')",
+                params![format!("ev/fill/{i:04}"), payload],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO ui_event_index(generation,seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id) \
+             VALUES(1,?1,'r1',?2,NULL,'developer',1,NULL)",
+            params![seq, &iter_r1],
+        )?;
+    }
+    conn.execute(
+        "UPDATE ui_index_generations SET indexed_through = ?1, target_watermark = ?1 WHERE generation = 1",
+        params![seq],
+    )?;
+    conn.execute_batch("COMMIT")?;
+
+    for (route, run_id) in [("run_timeline", Some("r1")), ("project_timeline", None)] {
+        for limit in [1usize, 2, 5] {
+            let mut found = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut saw_empty_continuation = false;
+            let mut pages = 0usize;
+            loop {
+                pages += 1;
+                assert!(pages <= 30, "{route}/limit={limit}: cursor loop stalled");
+                let (page, stats) = query_with_stats(
+                    &conn,
+                    route,
+                    &TimelineFilter {
+                        run_id: run_id.map(str::to_owned),
+                        level: Some(Layer::Agent),
+                        watermark: Some(seq),
+                        limit,
+                        cursor: cursor.clone(),
+                        ..TimelineFilter::default()
+                    },
+                )
+                .expect("page");
+                assert_eq!(stats.fullscan_steps, 0);
+                assert!(page.items.len() <= limit);
+                if page.items.is_empty() && page.next_cursor.is_some() {
+                    saw_empty_continuation = true;
+                }
+                for item in page.items {
+                    found.push(item.seq);
+                }
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(
+                found, expected_seqs,
+                "{route}/limit={limit}: window-end continuation must neither skip nor repeat rows"
+            );
+            assert!(
+                saw_empty_continuation,
+                "{route}/limit={limit}: expected empty page with non-null next_cursor across 768-entry prefix"
+            );
+        }
+    }
+    Ok(())
+}
