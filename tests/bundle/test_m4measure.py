@@ -1665,6 +1665,28 @@ class FixtureVerification(unittest.TestCase):
         with self.assertRaises(phases.LimitsError):
             phases.validate(dict(limits,fixture_verify=601))
 
+    def test_scripts_pass_only_known_phase_keys(self):
+        # M4T03F2-104: after a phase rename no script may still pass the old key (phases.validate refuses it at run
+        # time). Python literals naming at least two phases, and shell `phase <name> --` / `for phase in` lists.
+        import ast,re
+        known=set(phases.PHASES)
+        bad=[]
+        for rel in subprocess.check_output(['git','-C',str(ROOT),'ls-files','--','scripts','crates'],text=True).split():
+            path=ROOT/rel
+            if rel.endswith('.py'):
+                for node in ast.walk(ast.parse(path.read_text(),rel)):
+                    items=node.keys if isinstance(node,ast.Dict) else node.elts if isinstance(node,(ast.Tuple,ast.List,ast.Set)) else []
+                    names=[k.value for k in items if isinstance(k,ast.Constant) and isinstance(k.value,str)]
+                    if len(known.intersection(names))>=2:
+                        bad+=[f'{rel}:{node.lineno}: {n}' for n in names if n not in known]
+            elif rel.endswith('.sh'):
+                for n,line in enumerate(path.read_text().splitlines(),1):
+                    names=re.findall(r'\bphase\s+([a-z_]+)\s+--',line)
+                    for listed in re.findall(r'\bfor phase in ([a-z_ ]+);',line):
+                        names+=listed.split()
+                    bad+=[f'{rel}:{n}: {name}' for name in names if name not in known]
+        self.assertEqual(bad,[])
+
     def test_fixture_verify_constants_match_ac_064_01(self):
         import importlib
         self.assertTrue((PKG/'fixture_verify.py').is_file(),'the independent fixture verifier is missing')
