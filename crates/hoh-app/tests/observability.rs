@@ -2009,3 +2009,108 @@ async fn test_064_03_non_object_report_finding_keeps_orphans() -> R {
     }
     Ok(())
 }
+// M4T03S4-102/204: a legacy/deserialized registration has no text metadata; GET is still a read.
+#[tokio::test]
+async fn artifact_unclassified_get_survives_busy_and_full_metadata_writer() -> R {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    #[derive(Debug, Default)]
+    struct MetadataFailure {
+        mode: AtomicUsize,
+        calls: AtomicUsize,
+    }
+    impl hoh_core::persistence::FaultHooks for MetadataFailure {
+        fn before_commit(&self) -> Result<(), hoh_core::persistence::PersistError> {
+            match self.mode.load(Ordering::SeqCst) {
+                1 => {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    Err(hoh_core::persistence::PersistError::Busy(
+                        "metadata busy fault".into(),
+                    ))
+                }
+                2 => {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    Err(hoh_core::persistence::PersistError::Full(
+                        "metadata disk full fault".into(),
+                    ))
+                }
+                _ => Ok(()),
+            }
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let faults = Arc::new(MetadataFailure::default());
+    let mut config = host_config(dir.path());
+    config.store.faults = faults.clone();
+    let host = start(config).await?;
+    let bytes = b"committed bytes remain readable without a metadata write";
+    let sha = hoh_core::objects::put_checked(dir.path(), bytes, 0, None)?;
+    let path = hoh_core::objects::relative_path(&sha);
+    let id = format!("{sha}:{path}");
+    host.store()
+        .debug_register_artifacts(vec![hoh_core::persistence::ArtifactRow {
+            // Historic digests carry neither a publication reservation nor text classification.
+            sha256: sha.to_string().into(),
+            path,
+            bytes: bytes.len() as u64,
+            mime: "text/plain".into(),
+            kind: "fixture".into(),
+            name: "legacy".into(),
+        }])
+        .await?;
+    drop(sha);
+    assert_eq!(
+        host.store()
+            .reader()?
+            .artifact(&id)?
+            .ok_or("legacy row")?
+            .text_kind,
+        None
+    );
+    let mut results = Vec::new();
+    for mode in [1, 2] {
+        faults.mode.store(mode, Ordering::SeqCst);
+        results.push(get(&host, &id, "").await?);
+        assert_eq!(
+            host.store()
+                .reader()?
+                .artifact(&id)?
+                .ok_or("legacy row")?
+                .text_kind,
+            None
+        );
+    }
+    faults.mode.store(0, Ordering::SeqCst);
+    let retry = get(&host, &id, "").await?;
+    let text = host
+        .store()
+        .reader()?
+        .artifact(&id)?
+        .ok_or("legacy row")?
+        .text_kind;
+    assert!(host.shutdown().await);
+    assert_eq!(
+        faults.calls.load(Ordering::SeqCst),
+        2,
+        "both writer failures were exercised"
+    );
+    for (status, head, body) in results.into_iter().chain([retry]) {
+        assert_eq!(
+            status, 200,
+            "classification failure blocked GET: {head} {body:?}"
+        );
+        assert_eq!(body, bytes);
+        assert!(
+            head.to_ascii_lowercase()
+                .contains(&format!("etag: \"{}\"", &id[..64]))
+        );
+    }
+    assert_eq!(
+        text.as_deref(),
+        Some("text"),
+        "a later successful GET records classification"
+    );
+    Ok(())
+}
