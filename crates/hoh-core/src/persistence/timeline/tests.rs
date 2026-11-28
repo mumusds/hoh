@@ -365,6 +365,17 @@ fn timeline_level_pushdown_matches_classification_including_tail_hidden_and_unkn
 }
 
 fn assert_bounded_16n(label: &str, small: QueryStats, big: QueryStats) {
+    eprintln!("{label}: N={small:?}; 16N={big:?}");
+    assert!(small.statements > 0 && big.statements > 0);
+    assert!(
+        big.statements <= small.statements * 3 / 2 + 4,
+        "{label}: statement budget"
+    );
+    assert!(
+        big.compiled_statements <= small.compiled_statements * 3 / 2 + 4,
+        "{label}: compilation budget; N={small:?}; 16N={big:?}"
+    );
+    assert_eq!(small.fullscan_steps, 0, "{label}: fullscan at N");
     assert!(
         small.vm_steps > 0 && big.vm_steps > 0,
         "{label}: expected non-zero VM steps (small={small:?}, big={big:?})"
@@ -712,6 +723,181 @@ fn timeline_window_continuation_across_boundaries_has_no_skips_or_repeats() -> R
                 "{route}/limit={limit}: expected empty page with non-null next_cursor across 768-entry prefix"
             );
         }
+    }
+    Ok(())
+}
+
+fn s5_fix3_session_history(n: usize) -> R<(Connection, i64)> {
+    let conn = seeded_db()?;
+    conn.execute(
+        "INSERT INTO sessions VALUES('S1','codex','developer',NULL,NULL,'fixture','{}')",
+        [],
+    )?;
+    conn.execute_batch("BEGIN")?;
+    let mut h = 0;
+    for i in 0..n {
+        h = insert_indexed(
+            &conn,
+            &format!("s5-fix3/handoff/{i}"),
+            Some("r1"),
+            "handoff.delivered",
+            &json!({"role":"developer","role_epoch":1,"session_id":"S1","message_id":format!("m-{i}")}),
+        )?;
+    }
+    conn.execute_batch("COMMIT")?;
+    Ok((conn, h))
+}
+
+#[test]
+fn s5_fix3_501_session_union_budget_first_and_deep_limit_1_and_500() -> R {
+    let mut sizes = Vec::new();
+    for n in [1000, 16000] {
+        let (conn, h) = s5_fix3_session_history(n)?;
+        let mut measurements = Vec::new();
+        for limit in [1, 500] {
+            for deep in [false, true] {
+                let mut filter = TimelineFilter {
+                    run_id: Some("r1".into()),
+                    session_id: Some("S1".into()),
+                    limit,
+                    watermark: Some(h),
+                    ..Default::default()
+                };
+                if deep {
+                    filter.cursor = Some(
+                        Cursor {
+                            route: "run_timeline".into(),
+                            run: filter.run_id.clone(),
+                            query_digest: filter_digest(&filter),
+                            h,
+                            generation: 1,
+                            position: (h - 500).to_string(),
+                        }
+                        .encode(),
+                    );
+                }
+                let (p, stats) =
+                    query_with_stats(&conn, "run_timeline", &filter).expect("session page");
+                assert!(!p.items.is_empty());
+                eprintln!("M4T03S5-501 N={n} limit={limit} deep={deep} {stats:?}");
+                measurements.push(stats);
+            }
+        }
+        sizes.push(measurements);
+    }
+    for (i, (small, big)) in sizes[0].iter().zip(&sizes[1]).enumerate() {
+        assert_bounded_16n(&format!("M4T03S5-501 case {i}"), *small, *big);
+    }
+    Ok(())
+}
+
+#[test]
+fn s5_fix3_601_timeline_budget_deep_cursor_and_limit_500_every_scenario() -> R {
+    for (route, run) in [("run_timeline", Some("r1")), ("project_timeline", None)] {
+        for scenario in [
+            "dense_match",
+            "no_match",
+            "sparse_match",
+            "repeated_transitions",
+            "many_runs",
+        ] {
+            let mut sizes = Vec::new();
+            for n in [1_000, 16_000] {
+                let (conn, h) = seed_timeline_scale(n, scenario)?;
+                let mut measured = Vec::new();
+                for limit in [1, 500] {
+                    for deep in [false, true] {
+                        let mut filter = TimelineFilter {
+                            run_id: run.map(str::to_owned),
+                            level: Some(Layer::Agent),
+                            watermark: Some(h),
+                            limit,
+                            ..Default::default()
+                        };
+                        if deep {
+                            filter.cursor = Some(
+                                Cursor {
+                                    route: route.into(),
+                                    run: filter.run_id.clone(),
+                                    query_digest: filter_digest(&filter),
+                                    h,
+                                    generation: 1,
+                                    position: (h - 500).max(h / 2).to_string(),
+                                }
+                                .encode(),
+                            );
+                        }
+                        let (_, stats) = query_with_stats(&conn, route, &filter).expect("page");
+                        measured.push(stats);
+                    }
+                }
+                sizes.push(measured);
+            }
+            for (case, (small, big)) in sizes[0].iter().zip(&sizes[1]).enumerate() {
+                assert_bounded_16n(&format!("{route}/{scenario}/case-{case}"), *small, *big);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn s5_fix3_601_limit500_decodes_at_most500_descriptors() -> R {
+    let (conn, h) = s5_fix3_session_history(1000)?;
+    let filter = TimelineFilter {
+        run_id: Some("r1".into()),
+        session_id: Some("S1".into()),
+        watermark: Some(h),
+        limit: 500,
+        ..Default::default()
+    };
+    let (page, stats) = query_with_stats(&conn, "run_timeline", &filter).expect("page");
+    assert_eq!(page.items.len(), 500);
+    assert!(page.next_cursor.is_some());
+    assert!(stats.payloads_decoded <= 500, "descriptor bound: {stats:?}");
+    Ok(())
+}
+
+#[test]
+fn s5_fix3_501_session_window_preserves_the_exact_union() -> R {
+    let (conn, mut h) = s5_fix3_session_history(1600)?;
+    for i in 0..12 {
+        h = insert_indexed(
+            &conn,
+            &format!("s5-fix3/side/{i}"),
+            Some("r1"),
+            "handoff.prepared",
+            &json!({"role":"developer","role_epoch":1,"from":{"role_epoch":1,"session_id":"S1"},"to":{"role_epoch":2,"session_id":"unrelated"},"message_id":format!("side-{i}")}),
+        )?;
+    }
+    for limit in [1, 500] {
+        let mut filter = TimelineFilter {
+            run_id: Some("r1".into()),
+            session_id: Some("S1".into()),
+            watermark: Some(h),
+            limit,
+            ..Default::default()
+        };
+        let mut found = Vec::new();
+        for _ in 0..2000 {
+            let page = query(&conn, "run_timeline", &filter).expect("page");
+            assert_eq!(query(&conn, "run_timeline", &filter).expect("repeat"), page);
+            found.extend(page.items.iter().map(|item| item.seq));
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            let parsed = Cursor::decode(&cursor).expect("cursor");
+            assert!(
+                parsed.position.parse::<i64>().is_ok(),
+                "one window frontier"
+            );
+            filter.cursor = Some(cursor);
+        }
+        assert_eq!(
+            found,
+            (1..=h).collect::<Vec<_>>(),
+            "limit={limit}: exact union"
+        );
     }
     Ok(())
 }

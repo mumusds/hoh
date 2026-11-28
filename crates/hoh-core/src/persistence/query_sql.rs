@@ -1,0 +1,205 @@
+//! Declared query access paths (DC-M4T03S5b). Blocked paths are not registered as bounded.
+use super::{PersistError, sqlite_error};
+use crate::kinds::{Layer, ProducedEventKind};
+use rusqlite::{CachedStatement, Connection};
+use std::sync::{LazyLock, OnceLock};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StmtId {
+    EvidenceFrontier,
+    Watermark,
+    RunExists,
+    IterationRange,
+    IterationRun,
+    LegacyIterationRun,
+    AttemptRun,
+    IndexStatus,
+    TailKind,
+    TailResumed,
+    TailReconcile,
+    TimelineWindow,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct AccessPath {
+    pub id: StmtId,
+    pub sql: String,
+    pub purpose: &'static str,
+    pub indexes: &'static [&'static str],
+    pub equality_keys: &'static [&'static str],
+    pub searches: &'static [&'static str],
+    pub bound: &'static str,
+}
+
+pub(super) static REGISTER: LazyLock<Vec<AccessPath>> = LazyLock::new(|| {
+    let mut paths = vec![AccessPath {
+    id: StmtId::EvidenceFrontier,
+    sql: "SELECT ev.rowid FROM ( \
+            SELECT payload_json FROM events INDEXED BY events_run_kind \
+            WHERE run_id IS ?1 AND kind = 'evidence.recorded' AND seq <= ?2 \
+            ORDER BY seq DESC LIMIT 1 \
+          ) last_event \
+          JOIN evidence ev ON ev.evidence_id = json_extract(last_event.payload_json, '$.evidence_id')".to_owned(),
+    purpose: "Last committed evidence row for one run (or project-scoped records) at H",
+    indexes: &["events_run_kind", "sqlite_autoindex_evidence_1"],
+    equality_keys: &["run_id", "kind", "evidence_id"],
+    searches: &[
+        "SEARCH events USING INDEX events_run_kind (run_id=? AND kind=? AND seq<?)",
+        "SEARCH ev USING COVERING INDEX sqlite_autoindex_evidence_1 (evidence_id=?)",
+    ],
+    bound: "seq <= H; LIMIT 1 for one run/kind, then one UNIQUE evidence_id lookup",
+}];
+    paths.extend(fixed_paths());
+    paths.extend(timeline_paths());
+    paths
+});
+
+pub(super) fn stmt(conn: &Connection, id: StmtId) -> Result<CachedStatement<'_>, PersistError> {
+    let path = REGISTER
+        .iter()
+        .find(|entry| entry.id == id)
+        .ok_or_else(|| {
+            PersistError::Storage(format!("query statement {id:?} is not registered"))
+        })?;
+    conn.prepare_cached(&path.sql).map_err(sqlite_error)
+}
+
+/// Pre-formatted SQL kind lists derived directly from the central slice-2 [`ProducedEventKind`]
+/// classification registry (never hand-maintained).
+struct KindSqlSets {
+    all_known: String,
+    project: String,
+    iteration: String,
+    agent: String,
+    iteration_only: String,
+}
+
+fn kind_sql_sets() -> &'static KindSqlSets {
+    static SETS: OnceLock<KindSqlSets> = OnceLock::new();
+    SETS.get_or_init(|| {
+        let quote = |k: ProducedEventKind| format!("'{}'", k.as_str().replace('\'', "''"));
+        let join = |iter: Vec<String>| iter.join(",");
+        let all_known = join(ProducedEventKind::ALL.iter().copied().map(quote).collect());
+        let project = join(
+            ProducedEventKind::ALL
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    k != ProducedEventKind::SessionNative
+                        && k != ProducedEventKind::PublicDiagnostic
+                        && k.class().contains(&Layer::Project)
+                })
+                .map(quote)
+                .collect(),
+        );
+        let iteration = join(
+            ProducedEventKind::ALL
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    k != ProducedEventKind::SessionNative
+                        && k != ProducedEventKind::PublicDiagnostic
+                        && k.class().contains(&Layer::Iteration)
+                })
+                .map(quote)
+                .collect(),
+        );
+        let agent = join(
+            ProducedEventKind::ALL
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    k != ProducedEventKind::SessionNative
+                        && k != ProducedEventKind::PublicDiagnostic
+                        && k.class().contains(&Layer::Agent)
+                })
+                .map(quote)
+                .collect(),
+        );
+        let iteration_only = join(
+            ProducedEventKind::ALL
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    k != ProducedEventKind::SessionNative
+                        && k != ProducedEventKind::PublicDiagnostic
+                        && k.class() == [Layer::Iteration]
+                })
+                .map(quote)
+                .collect(),
+        );
+        KindSqlSets {
+            all_known,
+            project,
+            iteration,
+            agent,
+            iteration_only,
+        }
+    })
+}
+
+fn fixed_paths() -> Vec<AccessPath> {
+    vec![
+        AccessPath { id: StmtId::Watermark, sql: "SELECT coalesce((SELECT seq FROM events WHERE seq <= 9223372036854775807 ORDER BY seq DESC LIMIT 1),0)".into(), purpose: "Committed project watermark", indexes: &["INTEGER PRIMARY KEY"], equality_keys: &[], searches: &["SEARCH events USING INTEGER PRIMARY KEY (rowid<?)"], bound: "One last-row B-tree seek" },
+        AccessPath { id: StmtId::RunExists, sql: "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id=?1)".into(), purpose: "Run existence", indexes: &["sqlite_autoindex_runs_1"], equality_keys: &["run_id"], searches: &["SEARCH runs USING COVERING INDEX sqlite_autoindex_runs_1 (run_id=?)"], bound: "One unique run_id" },
+        AccessPath { id: StmtId::IterationRange, sql: "SELECT run_id,close_seq FROM ui_iteration_ranges WHERE generation=?1 AND iteration_key=?2".into(), purpose: "Iteration interval", indexes: &["sqlite_autoindex_ui_iteration_ranges_2"], equality_keys: &["generation", "iteration_key"], searches: &["SEARCH ui_iteration_ranges USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?)"], bound: "One unique generation/iteration_key" },
+        AccessPath { id: StmtId::IterationRun, sql: "SELECT run_id FROM ui_iteration_ranges WHERE generation=?1 AND iteration_key=?2 LIMIT 1".into(), purpose: "Iteration ownership", indexes: &["sqlite_autoindex_ui_iteration_ranges_2"], equality_keys: &["generation", "iteration_key"], searches: &["SEARCH ui_iteration_ranges USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?)"], bound: "One unique generation/iteration_key" },
+        AccessPath { id: StmtId::LegacyIterationRun, sql: "SELECT run_id FROM iterations WHERE iteration_id=?1 LIMIT 1".into(), purpose: "Legacy iteration ownership", indexes: &["sqlite_autoindex_iterations_1"], equality_keys: &["iteration_id"], searches: &["SEARCH iterations USING INDEX sqlite_autoindex_iterations_1 (iteration_id=?)"], bound: "One unique iteration_id" },
+        AccessPath { id: StmtId::AttemptRun, sql: "SELECT t.run_id FROM attempts a JOIN tasks t USING(task_id) WHERE a.attempt_id=?1 LIMIT 1".into(), purpose: "Attempt ownership", indexes: &["sqlite_autoindex_attempts_1", "sqlite_autoindex_tasks_1"], equality_keys: &["attempt_id", "task_id"], searches: &["SEARCH a USING INDEX sqlite_autoindex_attempts_1 (attempt_id=?)", "SEARCH t USING INDEX sqlite_autoindex_tasks_1 (task_id=?)"], bound: "One unique attempt_id and task_id" },
+        AccessPath { id: StmtId::IndexStatus, sql: "SELECT generation,indexed_through,target_watermark,index_ready FROM ui_index_generations WHERE generation <= 9223372036854775807 ORDER BY generation DESC LIMIT 1".into(), purpose: "Current generation", indexes: &["INTEGER PRIMARY KEY"], equality_keys: &[], searches: &["SEARCH ui_index_generations USING INTEGER PRIMARY KEY (rowid<?)"], bound: "One last-row B-tree seek" },
+        AccessPath { id: StmtId::TailKind, sql: "SELECT seq,payload_json FROM events INDEXED BY events_run_kind WHERE run_id=?1 AND kind=?2 AND seq<=?3 ORDER BY seq DESC LIMIT 1".into(), purpose: "Latest lifecycle fact for one run/kind", indexes: &["events_run_kind"], equality_keys: &["run_id", "kind"], searches: &["SEARCH events USING INDEX events_run_kind (run_id=? AND kind=? AND seq<?)"], bound: "seq <= H, LIMIT 1 for exact run/kind" },
+        AccessPath { id: StmtId::TailResumed, sql: "SELECT seq,payload_json FROM events INDEXED BY events_run_kind WHERE run_id=?1 AND kind='run.resumed' AND seq>?2 AND seq<=?3 ORDER BY seq ASC LIMIT 4".into(), purpose: "Run resume following incomplete", indexes: &["events_run_kind"], equality_keys: &["run_id", "kind"], searches: &["SEARCH events USING INDEX events_run_kind (run_id=? AND kind=? AND seq>? AND seq<?)"], bound: "incomplete < seq <= H, LIMIT 4 for exact run/kind" },
+        AccessPath { id: StmtId::TailReconcile, sql: "SELECT payload_json FROM events INDEXED BY events_run_kind WHERE run_id=?1 AND kind='reconcile.run' AND seq<?2 ORDER BY seq DESC LIMIT 1".into(), purpose: "Reconciled resume predecessor", indexes: &["events_run_kind"], equality_keys: &["run_id", "kind"], searches: &["SEARCH events USING INDEX events_run_kind (run_id=? AND kind=? AND seq<?)"], bound: "seq < resume <= H, LIMIT 1 for exact run/kind" },
+    ]
+}
+
+fn timeline_paths() -> Vec<AccessPath> {
+    let sets = kind_sql_sets();
+    let matches = format!(
+        "(?5 IS NULL OR i.run_id=?5) AND (?6 IS NULL OR i.attempt_id=?6) \
+        AND (?7 IS NULL OR i.iteration_key=?7) AND (?8 IS NULL OR i.role=?8) \
+        AND (?9 IS NULL OR i.role_epoch=?9 OR e.kind='handoff.prepared') \
+        AND (?10 IS NULL OR i.session_id=?10 OR e.kind IN ('handoff.prepared','handoff.delivered','handoff.undelivered','handoff.superseded','session.start')) \
+        AND (?11 IS NULL \
+         OR (?11='agent' AND (?12 IS NOT 1 OR NOT (i.iteration_key IS NOT NULL AND (r.close_seq IS NULL OR r.close_seq>?13))) \
+             AND (e.kind IN ({agent}) OR (e.kind='session.native' AND i.role IS NOT NULL AND i.role_epoch IS NOT NULL) OR (i.attempt_id IS NOT NULL AND (e.kind='public.diagnostic' OR e.kind NOT IN ({all}))))) \
+         OR (?11='iteration' AND (?12 IS NOT 1 OR NOT (i.iteration_key IS NOT NULL AND (r.close_seq IS NULL OR r.close_seq>?13))) \
+             AND i.run_id IS NOT NULL AND (e.kind IN ({iter}) OR e.kind='public.diagnostic' OR e.kind NOT IN ({all}))) \
+         OR (?11='project' AND (e.kind IN ({proj}) OR (e.kind='session.native' AND (i.role IS NULL OR i.role_epoch IS NULL)) \
+             OR (i.run_id IS NULL AND e.kind IN ({iter_only})) OR e.kind='public.diagnostic' OR e.kind NOT IN ({all}) \
+             OR (?12 IS NOT 0 AND i.iteration_key IS NOT NULL AND (r.close_seq IS NULL OR r.close_seq>?13)))))",
+        agent = sets.agent,
+        all = sets.all_known,
+        iter = sets.iteration,
+        proj = sets.project,
+        iter_only = sets.iteration_only
+    );
+    let columns = format!(
+        "i.seq,i.run_id,i.iteration_key,r.close_seq,i.attempt_id,i.role,i.role_epoch,i.session_id,e.project_id,e.kind,CASE WHEN ({matches}) THEN e.payload_json ELSE NULL END"
+    );
+    vec![AccessPath {
+        id: StmtId::TimelineWindow,
+        sql: format!(
+            "SELECT {columns} FROM ui_event_index i INDEXED BY sqlite_autoindex_ui_event_index_1 \
+            JOIN events e ON e.seq=i.seq \
+            LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+            WHERE i.generation=?1 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+        ),
+        purpose: "One generation/seq window for all timeline predicates, including H13; no union branch or duplicate progress",
+        indexes: &[
+            "sqlite_autoindex_ui_event_index_1",
+            "INTEGER PRIMARY KEY",
+            "sqlite_autoindex_ui_iteration_ranges_2",
+        ],
+        equality_keys: &["generation", "rowid", "iteration_key"],
+        searches: &[
+            "SEARCH i USING INDEX sqlite_autoindex_ui_event_index_1 (generation=? AND seq>? AND seq<?)",
+            "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+            "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+        ],
+        bound: "after < seq <= H; LIMIT <= TIMELINE_WINDOW_ENTRIES; filters only select payloads inside the window",
+    }]
+}
+
+#[cfg(test)]
+mod tests;

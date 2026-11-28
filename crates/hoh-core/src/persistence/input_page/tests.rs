@@ -145,6 +145,17 @@ fn inputs_page_bounds_rows_and_deserializations_to_limit() -> R {
 }
 
 fn assert_bounded_16n(label: &str, small: QueryStats, big: QueryStats) {
+    eprintln!("{label}: N={small:?}; 16N={big:?}");
+    assert!(small.statements > 0 && big.statements > 0);
+    assert!(
+        big.statements <= small.statements * 3 / 2 + 4,
+        "{label}: statement budget"
+    );
+    assert!(
+        big.compiled_statements <= small.compiled_statements * 3 / 2 + 4,
+        "{label}: compilation budget; N={small:?}; 16N={big:?}"
+    );
+    assert_eq!(small.fullscan_steps, 0, "{label}: fullscan at N");
     assert!(
         small.vm_steps > 0 && big.vm_steps > 0,
         "{label}: expected non-zero VM steps (small={small:?}, big={big:?})"
@@ -368,6 +379,46 @@ fn inputs_page_window_continuation_across_boundaries_has_no_skips_or_repeats() -
                 saw_empty_continuation,
                 "expected at least one empty page with non-null next_cursor across 768-entry filler gap"
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn s5_fix3_601_inputs_budget_deep_cursor_and_limit_500_every_scenario() -> R {
+    for scenario in [
+        "dense_many_inputs",
+        "repeated_transitions",
+        "no_match_other_run_records",
+        "sparse_match_after_filler",
+    ] {
+        let mut sizes = Vec::new();
+        for n in [1_000, 16_000] {
+            let (conn, h) = seed_inputs_scale(n, scenario)?;
+            let mut measured = Vec::new();
+            for limit in [1, 500] {
+                for deep in [false, true] {
+                    let cursor = deep.then(|| {
+                        Cursor {
+                            route: ROUTE.into(),
+                            run: Some("r1".into()),
+                            query_digest: query_digest(&json!({"limit":limit})),
+                            h,
+                            generation: 1,
+                            position: format!("{}:window", (h - 500).max(h / 2)),
+                        }
+                        .encode()
+                    });
+                    let (_, stats) =
+                        query_with_stats(&conn, "r1", Some(h), limit, cursor.as_deref())
+                            .expect("page");
+                    measured.push(stats);
+                }
+            }
+            sizes.push(measured);
+        }
+        for (case, (small, big)) in sizes[0].iter().zip(&sizes[1]).enumerate() {
+            assert_bounded_16n(&format!("inputs/{scenario}/case-{case}"), *small, *big);
         }
     }
     Ok(())
