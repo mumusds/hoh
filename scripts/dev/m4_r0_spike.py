@@ -2,6 +2,10 @@
 """M4-T03 slice R0, the pin spike (docs/adr/ADR-042.md decision 3, slice table row R0). Development only: never a
 release-phase record, never measurement evidence, never a candidate PASS.
 
+Superseded by the preparation command (scripts/product/m4measure/fixture/prepare.py, slice F1): it ran R0 and R0b
+against their driver and helper, whose command lines F1 changed (the driver's --batches report, the helper's
+immutable readback and backup), so it no longer runs as is; kept as the record of those runs and of their tests.
+
 Under a new `mktemp -d -p <--tmp-parent>` root (the project disk, never /tmp) it unpacks the old-schema producer with
 `git archive`, checks the tree and the sha256 of its 002 SQL and Cargo.lock, copies
 scripts/product/m4measure/fixture/m4_fixture.rs in as an example and builds, each in an `env -i` environment that keeps
