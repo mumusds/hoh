@@ -6,6 +6,9 @@ allow-expect-in-tests = true
 # generics, closures, macros). The list is REQUIRED in scripts/product/persistence_scan.py; scripts/product/static.sh
 # compiles crates/hoh-core/src/clippy_canary.rs, which calls each of them, and fails unless every call is refused.
 disallowed-methods = [
+  { path = "rusqlite::Connection::blob_open", reason = "Blob capability only through the registered read-only persistence helper (CR-044)" },
+  { path = "rusqlite::blob::Blob::write_at", reason = "Blob writes are not a product capability (CR-044)" },
+  { path = "rusqlite::blob::Blob::write_all_at", reason = "Blob writes are not a product capability (CR-044)" },
   { path = "fallible_iterator::FallibleIterator::all", reason = "SQLite only through hoh-core::persistence (AC-062-05)" },
   { path = "fallible_iterator::FallibleIterator::any", reason = "SQLite only through hoh-core::persistence (AC-062-05)" },
   { path = "fallible_iterator::FallibleIterator::by_ref", reason = "SQLite only through hoh-core::persistence (AC-062-05)" },

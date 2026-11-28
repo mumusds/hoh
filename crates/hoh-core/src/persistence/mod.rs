@@ -56,6 +56,8 @@ pub mod questions;
 mod readiness;
 mod timeline;
 mod ui;
+#[cfg_attr(not(test), allow(dead_code))] // CR-044 backfill consumer follows the producer audit.
+mod ui_payload;
 mod ui_task;
 pub use artifact_lookup::ArtifactRecord;
 pub use commands::{sse_event_bytes, sse_event_json};
