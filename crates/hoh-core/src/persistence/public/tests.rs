@@ -679,7 +679,9 @@ async fn test_064_03_public_bodies_from_the_public_path_are_object_roots() -> R 
             name: "orphan".into(),
         }])
         .await?;
-    let segments: Vec<(String, String, String, Option<String>, Option<String>)> =
+    // (block_id, sha256, artifact_id, attempt_id, input_id)
+    type Segment = (String, String, String, Option<String>, Option<String>);
+    let segments: Vec<Segment> =
         Connection::open(&path)?
             .prepare("SELECT block_id,sha256,artifact_id,attempt_id,input_id FROM public_segments ORDER BY created_seq")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
