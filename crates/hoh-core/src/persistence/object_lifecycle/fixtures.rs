@@ -1,5 +1,6 @@
 //! Debug fixture construction only; roots are actual authority rows and producer payload structures.
 use super::*;
+use crate::kinds::ProducedEventKind;
 use rusqlite::Transaction;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -37,9 +38,7 @@ impl Fixture<'_> {
         self.expected.push((label.into(), row.sha256.to_string()));
         Ok(row)
     }
-    fn event(&self, kind: &str, payload: Value) -> Result<i64, PersistError> {
-        let kind = crate::kinds::ProducedEventKind::parse(kind)
-            .ok_or_else(|| PersistError::Storage("fixture kind".into()))?;
+    fn event(&self, kind: ProducedEventKind, payload: Value) -> Result<i64, PersistError> {
         writer::insert_event(
             self.tx,
             &super::super::NewEvent {
@@ -103,7 +102,7 @@ pub(in crate::persistence) fn seed(
     tx.execute("INSERT INTO independent_reports(report_id,run_id,candidate_id,role,session_id,spec_sha256,status,state,reject_reason,attempt_id,report_artifact_id,raw_session_artifact_id,created_at) VALUES('gc-report','gc-run','gc-candidate','reviewer','gc-session',?1,'FAIL','REJECTED','fixture','gc-attempt',?2,?3,'2026-01-01T00:00:00Z')",params![input.sha256,aid(&report),aid(&raw)]).map_err(sqlite_error)?;
     tx.execute("INSERT INTO issues(issue_id,run_id,candidate_id,fingerprint,severity,state,description,report_id,finding_id) VALUES('gc-issue','gc-run','gc-candidate','gc-fingerprint','high','OPEN','fixture','gc-report','finding')",[]).map_err(sqlite_error)?;
     f.event(
-        "report.native_sessions",
+        ProducedEventKind::ReportNativeSessions,
         json!({"report_id":"gc-report","native_session_ids":["identity-not-a-file"]}),
     )?;
     let handoff_ref = f.put("handoff-reference", Value::Null, true)?;
@@ -138,22 +137,25 @@ pub(in crate::persistence) fn seed(
     .map_err(sqlite_error)?;
     let output = f.put("attempt-output", Value::Null, true)?;
     f.event(
-        "attempt.artifacts",
+        ProducedEventKind::AttemptArtifacts,
         json!({"attempt_id":"gc-attempt","items":[output.json()],"failed":[]}),
     )?;
     let effect = f.put("effect", Value::Null, true)?;
     tx.execute("INSERT INTO effects(effect_key,attempt_id,state,artifact_sha256) VALUES('gc-effect','gc-attempt','OBSERVED',?1)",[effect.sha256.as_str()]).map_err(sqlite_error)?;
     let public = f.put("public-segment", Value::Null, true)?;
     let seq = f.event(
-        "public.message",
+        ProducedEventKind::PublicMessage,
         json!({"block_id":"gc-block","attempt_id":"gc-attempt","refs":[public.json()]}),
     )?;
     tx.execute("INSERT INTO public_segments(artifact_id,attempt_id,block_id,stream,first_offset,bytes,sha256,sealed,created_seq) VALUES(?1,'gc-attempt','gc-block','stdout',0,?2,?3,1,?4)",params![aid(&public),public.bytes as i64,public.sha256,seq]).map_err(sqlite_error)?;
     let event_ref = f.put("public-event-only", Value::Null, true)?;
-    f.event("public.tool_completed", json!({"refs":[event_ref.json()]}))?;
+    f.event(
+        ProducedEventKind::PublicToolCompleted,
+        json!({"refs":[event_ref.json()]}),
+    )?;
     let resource = f.put("resource-without-registration", Value::Null, false)?;
     f.event(
-        "resource.pinned",
+        ProducedEventKind::ResourcePinned,
         json!({"bundle_sha256":resource.sha256,"resource_bundle_version":"fixture"}),
     )?;
     let prompt = f.put("prompt-history-parent", Value::Null, true)?;
@@ -180,7 +182,7 @@ pub(in crate::persistence) fn seed(
         json!({"estimator":"fixture","items":[rf(&entry)]}),
         true,
     )?;
-    f.event("context.packed",json!({"attempt_id":"gc-ended","manifest":manifest.sha256,"index":index.sha256,"inputs":[rf(&entry)],"sources":sources,"skills":[{"sha256":skill.sha256,"registry_sha256":registry.sha256}],"resource_drift":[rf(&drift)]}))?;
+    f.event(ProducedEventKind::ContextPacked,json!({"attempt_id":"gc-ended","manifest":manifest.sha256,"index":index.sha256,"inputs":[rf(&entry)],"sources":sources,"skills":[{"sha256":skill.sha256,"registry_sha256":registry.sha256}],"resource_drift":[rf(&drift)]}))?;
     let spec_raw = f.put("spec-review-raw", Value::Null, true)?;
     let spec_native = f.put("spec-review-native", Value::Null, true)?;
     let spec_evidence = f.put("spec-review-finding", Value::Null, true)?;
@@ -189,16 +191,19 @@ pub(in crate::persistence) fn seed(
         json!({"schema_version":"1.0","findings":[{"evidence":[rf(&spec_evidence)]}]}),
         true,
     )?;
-    f.event("spec_review.reported",json!({"report":rf(&spec_report),"raw_session":rf(&spec_raw),"native_attempt":rf(&spec_native),"raw_sha256":spec_raw.sha256}))?;
+    f.event(ProducedEventKind::SpecReviewReported,json!({"report":rf(&spec_report),"raw_session":rf(&spec_raw),"native_attempt":rf(&spec_native),"raw_sha256":spec_raw.sha256}))?;
     for (kind, label) in [
-        ("run.baseline_process", "baseline-start-log"),
-        ("run.baseline_process_ended", "baseline-ended-log"),
-        ("run.baseline_tests", "baseline-command-log"),
+        (ProducedEventKind::RunBaselineProcess, "baseline-start-log"),
+        (
+            ProducedEventKind::RunBaselineProcessEnded,
+            "baseline-ended-log",
+        ),
+        (ProducedEventKind::RunBaselineTests, "baseline-command-log"),
     ] {
         let log = f.put(label, Value::Null, true)?;
         f.event(
             kind,
-            if kind == "run.baseline_tests" {
+            if kind == ProducedEventKind::RunBaselineTests {
                 json!({"commands":[{"log":log.path}]})
             } else {
                 json!({"log":log.path})
@@ -207,28 +212,37 @@ pub(in crate::persistence) fn seed(
     }
     let result = f.put("task-result-evidence", Value::Null, true)?;
     f.event(
-        "candidate_ready",
+        ProducedEventKind::CandidateReady,
         json!({"task_result_json":json!({"evidence":[rf(&result)]}).to_string()}),
     )?;
     let probe = f.put("staffing-probe", Value::Null, true)?;
     f.event(
-        "team.binding_blocked",
+        ProducedEventKind::TeamBindingBlocked,
         json!({"probe_artifact_id":aid(&probe),"probe_sha256":probe.sha256}),
     )?;
     let drift_event = f.put("resource-drift-event", Value::Null, true)?;
-    f.event("resource.drift", json!({"reports":[rf(&drift_event)]}))?;
+    f.event(
+        ProducedEventKind::ResourceDrift,
+        json!({"reports":[rf(&drift_event)]}),
+    )?;
     let event_evidence = f.put("evidence-event", Value::Null, true)?;
     f.event(
-        "evidence.recorded",
+        ProducedEventKind::EvidenceRecorded,
         json!({"artifacts":[event_evidence.json()]}),
     )?;
     let bridge = f.put("bridge-rejection", Value::Null, true)?;
     f.event(
-        "bridge.rejected",
+        ProducedEventKind::BridgeRejected,
         json!({"evidence":bridge.path,"sha256":bridge.sha256}),
     )?;
-    f.event("report.rejected", json!({"report":rf(&report)}))?;
-    f.event("handoff.delivered", json!({"package":rf(&handoff)}))?;
+    f.event(
+        ProducedEventKind::ReportRejected,
+        json!({"report":rf(&report)}),
+    )?;
+    f.event(
+        ProducedEventKind::HandoffDelivered,
+        json!({"package":rf(&handoff)}),
+    )?;
     let release_diag = f.put("release-diagnostic", Value::Null, true)?;
     let observation = f.put("release-observation", Value::Null, true)?;
     let soak = f.put("release-soak", Value::Null, true)?;
