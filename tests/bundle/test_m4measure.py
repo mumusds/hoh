@@ -1665,6 +1665,26 @@ class FixtureVerification(unittest.TestCase):
         with self.assertRaises(phases.LimitsError):
             phases.validate(dict(limits,fixture_verify=601))
 
+    def test_feasibility_with_non_object_phase_limits_is_reference_incomplete(self):
+        # M4T03F2-101: a non-object m4_reference.phase_limits on the feasibility path is REFERENCE_INCOMPLETE with a
+        # phase record and nothing started, never an uncaught AttributeError.
+        from unittest.mock import patch
+        for bad in (None,[],'600',600):
+            with self.subTest(phase_limits=bad):
+                d=tmpdir(self);env=d/'environment.json';out=d/'out'
+                env.write_text(json.dumps({'m4_reference':{'phase_limits':bad}}))
+                marker=d/'started';said=[]
+                with patch.dict(os.environ,{'HOH_EVIDENCE_DIR':str(out),'HOH_M4_OUT':str(out),'HOH_M4_LOCKS':'component',
+                                           'HOH_M4_FEASIBILITY':'1','HOH_M4_WORK_MONO':str(time.monotonic()+60)}), \
+                     patch.object(phases.locks,'verify_inherited',return_value={'exec_id':'f2fix1','gate':False}):
+                    os.environ.pop('HOH_M4_EXEC_ID',None)
+                    rc=phases.run_phase('fixture_verify',['touch',str(marker)],env,None,said.append)
+                self.assertEqual(rc,1,said)
+                rec=json.loads((out/'m4/phases/fixture_verify.json').read_text())
+                self.assertEqual((rec['status'],rec['started']),('FAIL',None),rec)
+                self.assertIn('REFERENCE_INCOMPLETE',rec['detail'])
+                self.assertFalse(marker.exists())
+
     def test_scripts_pass_only_known_phase_keys(self):
         # M4T03F2-104: after a phase rename no script may still pass the old key (phases.validate refuses it at run
         # time). Python literals naming at least two phases, and shell `phase <name> --` / `for phase in` lists.
