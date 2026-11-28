@@ -1748,6 +1748,26 @@ class FixtureVerification(unittest.TestCase):
             p=subprocess.run(CLI+['release','fixture_verify',option,'{}'],capture_output=True,text=True)
             self.assertNotEqual(p.returncode,0)
 
+    def test_release_root_is_under_the_project_disk_parent_whatever_tmpdir(self):
+        # M4T03F2-102: the release root is always created under disk.DISK_PARENT. TMPDIR (a tmpfs, empty, or another
+        # on-disk directory) never chooses its parent, so it is never under /tmp or inside the candidate checkout.
+        import importlib
+        from unittest.mock import patch
+        release=importlib.import_module('release')
+        from fixture import disk
+        elsewhere=tmpdir(self)
+        for value in ('/tmp','',str(elsewhere)):
+            with self.subTest(TMPDIR=value):
+                ev=tmpdir(self)/'evidence'
+                with patch.dict(os.environ,{'TMPDIR':value}), \
+                     patch.object(release.client,'from_env',return_value={'ok':True}) as register:
+                    os.environ.pop('HOH_M4_EXEC_ID',None)
+                    path=release.root(ev)
+                self.addCleanup(path.rmdir)
+                self.assertEqual(path.parent,disk.DISK_PARENT)
+                self.assertTrue(path.name.startswith('m4-release-'),path)
+                self.assertEqual(register.call_args.args[0]['item'],{'kind':'root','path':str(path),'group':'release'})
+
     def test_release_build_builds_candidate_and_helper_without_an_old_build(self):
         import importlib
         from unittest.mock import patch
