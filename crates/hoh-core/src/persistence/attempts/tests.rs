@@ -58,6 +58,44 @@ fn step(from: AttemptState, to: AttemptState, facts: AttemptFacts) -> AttemptMov
     }
 }
 
+#[test]
+fn test_064_01_cr044_started_at_update_backstop() -> R {
+    let conn = Connection::open_in_memory()?;
+    crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+    // Install the very same writer-connection guards as Store::open_checked.
+    crate::persistence::guard_append_only(&conn)?;
+    conn.execute_batch("INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now');
+        INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES('r','p','RUNNING','AUTO','now');
+        INSERT INTO tasks(task_id,run_id,state,role,writer,kind,created_seq) VALUES('t','r','READY','cto',1,'spec_draft',1);
+        INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a','t','PREPARED',1,1,1);
+        UPDATE attempts SET started_at='2026-11-28T00:00:00Z' WHERE attempt_id='a';")?;
+    conn.execute(
+        "UPDATE attempts SET started_at='2026-11-28T00:00:00Z' WHERE attempt_id='a'",
+        [],
+    )?;
+    for value in [None, Some("2026-11-28T00:00:01Z")] {
+        let error = conn
+            .execute(
+                "UPDATE attempts SET state='STARTING', started_at=?1 WHERE attempt_id='a'",
+                [value],
+            )
+            .expect_err("raw update must preserve start");
+        assert!(matches!(
+            crate::persistence::sqlite_error(error),
+            PersistError::IntegrityViolation(_)
+        ));
+        assert_eq!(
+            conn.query_row(
+                "SELECT state,started_at FROM attempts WHERE attempt_id='a'",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            )?,
+            ("PREPARED".into(), "2026-11-28T00:00:00Z".into())
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_attempt_moves_along_the_table_with_its_facts_and_events() -> R {
     use AttemptState::*;
