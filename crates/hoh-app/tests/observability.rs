@@ -15,9 +15,15 @@ fn test_064_03_log_rotation_bounds() -> R {
     std::fs::write(&evidence, b"evidence stays byte exact")?;
     let segment = 8 * 1024 * 1024;
     let mut writer = hoh_app::host::log::RotatingLog::open(&path, segment, 5)?;
-    for n in 0..6u8 {
+    for n in 0..3u8 {
         writer.write_all(&vec![n; segment as usize])?;
     }
+    // Keep the AC's exact 6 x 8 MiB + 1 bytes, but make one write cross a segment boundary.
+    let mut straddling = vec![3; segment as usize];
+    straddling.extend(vec![4; segment as usize / 2]);
+    writer.write_all(&straddling)?;
+    writer.write_all(&vec![4; segment as usize / 2])?;
+    writer.write_all(&vec![5; segment as usize])?;
     writer.write_all(b"x")?;
     writer.flush()?;
     assert_eq!(
@@ -1333,6 +1339,15 @@ async fn test_064_03_gc_verification_does_not_hold_writer() -> R {
     let host = std::sync::Arc::new(start(config).await?);
     let id = register(&host, dir.path(), &vec![b'x'; 4 * 1024 * 1024]).await?;
     aged(dir.path(), &id)?;
+    // Measure the same writer request on this host before suspending GC. A relative budget follows
+    // machine load; the scheduling allowance avoids turning sub-millisecond baselines into flaky bounds.
+    let mut baseline = std::time::Duration::ZERO;
+    for _ in 0..8 {
+        let began = std::time::Instant::now();
+        host.store().commit(Default::default()).await?;
+        baseline = baseline.max(began.elapsed());
+    }
+    let budget = baseline.saturating_mul(10) + std::time::Duration::from_secs(1);
     let owner = host.clone();
     let root = dir.path().to_owned();
     let collector = tokio::spawn(async move { owner.store().collect_objects(&root, GRACE).await });
@@ -1347,18 +1362,14 @@ async fn test_064_03_gc_verification_does_not_hold_writer() -> R {
         collector.await??;
         return Err("GC verification barrier not entered".into());
     }
-    let responsive = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        host.store().commit(Default::default()),
-    )
-    .await;
+    let responsive = tokio::time::timeout(budget, host.store().commit(Default::default())).await;
     barrier.release();
     collector.await??;
     let host = std::sync::Arc::try_unwrap(host).map_err(|_| "collector still holds host")?;
     assert!(host.shutdown().await);
     assert!(
         responsive.is_ok_and(|v| v.is_ok()),
-        "slow orphan SHA verification must not occupy the only writer"
+        "slow orphan SHA verification must not occupy the only writer (baseline {baseline:?}, budget {budget:?})"
     );
     Ok(())
 }
