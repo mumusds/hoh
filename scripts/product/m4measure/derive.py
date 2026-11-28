@@ -137,6 +137,31 @@ def fixture_detail(mismatches, record=None):
         limit //= 2
 
 
+# Fixed phase order. A missing release row is PHASE_FAILED or PHASE_TIMEOUT only when an earlier
+# phase's timeout, or a failure that actually skips measure, caused the gap (ADR-042 decisions 3 and 5).
+# A non-timeout backfill failure does not skip measure. debug_integration counts only when it carries
+# a facility reason; a cargo failure is already in the debug rows.
+_PHASE_ORDER = ('debug_integration', 'release_build', 'fixture_verify', 'backfill', 'measure')
+_SKIP_MEASURE = {'release_build', 'fixture_verify'}
+
+
+def measure_blocker(phases):
+    """The earliest failure that skipped measure, or None when a gap is the measure's own."""
+    failed = {}
+    for ph in phases:
+        if ph.get('status') != 'FAIL':
+            continue
+        failed.setdefault(ph.get('phase', ph.get('name')), ph)
+    for name in _PHASE_ORDER:
+        ph = failed.get(name)
+        if not ph:
+            continue
+        reason = ph.get('reason')
+        if reason == 'PHASE_TIMEOUT' or (name == 'debug_integration' and reason) or name in _SKIP_MEASURE:
+            return ph
+    return None
+
+
 def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None, admission_record=None):
     out = [dict(r) for r in debug]
     for tid, req in REQUIRED.items():
@@ -182,10 +207,16 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
                 status = 'FAIL' if unproven else r['status']
                 out.append(row(tid, name, status, unproven[0] if unproven else r.get('reason')))
             elif not skipped:
-                cause = failed[0] if failed else None
-                reason = 'PHASE_TIMEOUT' if cause and cause.get('reason') == 'PHASE_TIMEOUT' else 'PHASE_FAILED' if cause else 'SUBSCENARIO_MISSING'
-                out.append(row(tid, name, 'FAIL', unproven[0] if unproven else reason,
-                               **({'phase': cause.get('phase', cause.get('name'))} if cause else {})))
+                cause = None if unproven else measure_blocker(phases)
+                if unproven:
+                    reason, extra = unproven[0], {}
+                elif cause is None:
+                    reason, extra = 'SUBSCENARIO_MISSING', {}
+                elif cause.get('reason') == 'PHASE_TIMEOUT':
+                    reason, extra = 'PHASE_TIMEOUT', {'phase': cause.get('phase', cause.get('name'))}
+                else:
+                    reason, extra = 'PHASE_FAILED', {'phase': cause.get('phase', cause.get('name'))}
+                out.append(row(tid, name, 'FAIL', reason, **extra))
         for reason in unproven:
             out.append(row(tid, 'm4_measure::' + reason.lower(), 'FAIL', reason))
     return admission.merge(out, list(REQUIRED), verdict=verdict)

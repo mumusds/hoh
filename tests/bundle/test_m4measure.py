@@ -1324,14 +1324,41 @@ class ReleaseDerivation(unittest.TestCase):
         self.assertEqual(code,1);self.assertIn('ADMISSION_UNPROVEN',self.reasons(rows))
 
     def test_phase_failure_is_not_hidden_by_not_delivered(self):
-        for phase,cause in [('backfill','BACKFILL_KILL_MISSED'),('release_build','BUILD_FAILED'),('measure','PHASE_TIMEOUT'),('debug_integration','InheritError')]:
+        # M4T03R1-101: the previous loop also asserted that a non-timeout backfill failure
+        # suppressed SUBSCENARIO_MISSING. That locked in the wrong attribution (derive.py blamed
+        # failed[0]). A backfill failure that does not time out does not skip measure, so an empty
+        # release stays SUBSCENARIO_MISSING. Failures that do skip measure still must not.
+        for phase,cause in [('release_build','BUILD_FAILED'),('measure','PHASE_TIMEOUT'),('debug_integration','InheritError')]:
             with self.subTest(phase=phase):
                 rows,code=self.derive(release=[],phases=[{'phase':phase,'status':'FAIL','reason':cause}])
                 self.assertEqual(code,1)
                 self.assertTrue(any(r['name']=='m4_measure::phase_'+phase and r['status']=='FAIL' for r in rows))
                 self.assertNotIn('SUBSCENARIO_MISSING',self.reasons(rows))
+        rows,code=self.derive(release=[],phases=[{'phase':'backfill','status':'FAIL','reason':'BACKFILL_KILL_MISSED'}])
+        self.assertEqual(code,1)
+        self.assertTrue(any(r['name']=='m4_measure::phase_backfill' and r['status']=='FAIL' for r in rows))
+        self.assertIn('SUBSCENARIO_MISSING',self.reasons(rows))
+        gap=next(r for r in rows if r['name'].endswith('sse_fast[service]'))
+        self.assertEqual(json.loads(gap['detail'])['reason'],'SUBSCENARIO_MISSING')
+        self.assertNotIn('phase',json.loads(gap['detail']))
+        rows,code=self.derive(release=[],phases=[{'phase':'backfill','status':'FAIL','reason':'PHASE_TIMEOUT'}])
+        self.assertEqual(code,1);self.assertNotIn('SUBSCENARIO_MISSING',self.reasons(rows));self.assertIn('PHASE_TIMEOUT',self.reasons(rows))
         rows,code=self.derive(debug=[],phases=[{'phase':'debug_integration','status':'FAIL','reason':'PHASE_REFUSED'}])
         self.assertEqual(code,1);self.assertIn('DEBUG_ROW_MISSING',self.reasons(rows))
+
+    def test_non_timeout_backfill_leaves_a_measure_gap_as_subscenario_missing(self):
+        # M4T03R1-101: backfill FAIL BACKFILL_KILL_MISSED, measure PASS, only sse_fast[service] absent.
+        release=[{'test_id':'TEST-064-05','subscenario':s,'path':p,'status':'PASS'}
+                 for s in ('sse_fast','sse_slow','sse_reconnect','sse_conflict') for p in ('service','scope')
+                 if not (s=='sse_fast' and p=='service')]
+        phases=[{'phase':'backfill','status':'FAIL','reason':'BACKFILL_KILL_MISSED'},{'phase':'measure','status':'PASS'}]
+        rows,code=self.derive(release=release,phases=phases)
+        self.assertEqual(code,1)
+        gap=next(r for r in rows if r['name'].endswith('sse_fast[service]'))
+        detail=json.loads(gap['detail'])
+        self.assertEqual(detail['reason'],'SUBSCENARIO_MISSING')
+        self.assertNotIn('phase',detail)
+        self.assertTrue(any(r['name']=='m4_measure::phase_backfill' and r['status']=='FAIL' for r in rows))
 
     def test_duplicate_release_rows_all_fail(self):
         row={'test_id':'TEST-064-05','subscenario':'sse_fast','path':'service','status':'PASS'}
