@@ -376,7 +376,11 @@ impl Resolver<'_> {
                     }
                 }
                 for finding in self.array(kind, id, v, "findings", true) {
-                    self.refs(kind, id, finding, "evidence", true)?;
+                    // Both locked report schemas make finding evidence optional. If present it must
+                    // still be an array; malformed evidence is not an empty reference set.
+                    if finding.get("evidence").is_some() {
+                        self.refs(kind, id, finding, "evidence", true)?;
+                    }
                 }
             }
             Parser::Handoff => {

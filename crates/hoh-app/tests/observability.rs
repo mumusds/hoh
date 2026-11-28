@@ -1526,3 +1526,85 @@ async fn test_064_03_low_space_in_place_publication_is_not_collected() -> R {
     assert!(host.shutdown().await);
     Ok(())
 }
+
+// M4T03S4-100: both locked report schemas allow findings without evidence.
+#[tokio::test]
+async fn test_064_03_optional_finding_evidence_does_not_block_gc() -> R {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let host = host(dir.path()).await?;
+    let raw = register(&host, dir.path(), b"optional finding raw session").await?;
+    let native = register(&host, dir.path(), b"optional finding native attempt").await?;
+    let finding = register(&host, dir.path(), b"optional finding real evidence").await?;
+    let reference = |id: &str| json!({"sha256":&id[..64],"path":&id[65..]});
+    let mut report = json!({
+        "schema_version":"1.1","role":"reviewer","session_id":"optional-findings",
+        "candidate_id":format!("CAND-{}", "a".repeat(64)),"spec_sha256":"b".repeat(64),
+        "status":"FAIL","scope":["fixture"],"raw_session":reference(&raw),
+        "native_attempt":reference(&native),"findings":[
+            {"id":"with-evidence","severity":"low","summary":"has a real ref","evidence":[reference(&finding)]},
+            {"id":"without-evidence","severity":"low","summary":"schema-valid optional evidence"}
+        ]
+    });
+    hoh_core::verification::report::conforms(&report)?;
+    let independent = register(&host, dir.path(), &serde_json::to_vec(&report)?).await?;
+    report["schema_version"] = json!("1.0");
+    report
+        .as_object_mut()
+        .ok_or("report object")?
+        .remove("candidate_id");
+    report["git_commit"] = json!("c".repeat(40));
+    report["spec_revision"] = json!(1);
+    let valid = hoh_core::schema::spec_review_report().validate(&report);
+    assert!(valid.is_ok(), "spec report must be schema-valid: {valid:?}");
+    let spec = register(&host, dir.path(), &serde_json::to_vec(&report)?).await?;
+    let orphan = register(&host, dir.path(), b"unrelated optional finding orphan").await?;
+    host.store()
+        .commit(hoh_core::persistence::Commit {
+            events: vec![
+                hoh_core::persistence::NewEvent {
+                    project_id: host.project_id.clone(),
+                    event_id: "optional-independent".into(),
+                    run_id: None,
+                    kind: hoh_core::kinds::ProducedEventKind::ReportRejected,
+                    payload: json!({"report":reference(&independent)}),
+                    intent: hoh_core::persistence::Intent::Progress,
+                },
+                hoh_core::persistence::NewEvent {
+                    project_id: host.project_id.clone(),
+                    event_id: "optional-spec".into(),
+                    run_id: None,
+                    kind: hoh_core::kinds::ProducedEventKind::SpecReviewReported,
+                    payload: json!({"report":reference(&spec)}),
+                    intent: hoh_core::persistence::Intent::Progress,
+                },
+            ],
+            ..Default::default()
+        })
+        .await?;
+    let protected = [&raw, &native, &finding, &independent, &spec];
+    for id in protected.into_iter().chain([&orphan]) {
+        aged(dir.path(), id)?;
+    }
+    let before = host.store().reader()?.debug_history_counts()?;
+    let gc = host.store().collect_objects(dir.path(), GRACE).await?;
+    let references = host.store().reader()?.debug_object_references()?;
+    let after = host.store().reader()?.debug_history_counts()?;
+    assert!(host.shutdown().await);
+    assert!(gc.diagnostics.is_empty(), "{gc:?}");
+    assert_eq!(gc.collected, vec![orphan[..64].to_owned()]);
+    assert!(!hoh_core::objects::object_path(dir.path(), &orphan[..64])?.exists());
+    for id in protected {
+        assert!(
+            references.iter().any(|(_, _, sha)| sha == &id[..64]),
+            "missing report ref: {id}"
+        );
+        assert_eq!(
+            hoh_core::objects::hash_file(&hoh_core::objects::object_path(dir.path(), &id[..64])?)?
+                .0,
+            id[..64]
+        );
+    }
+    assert_eq!(after, before, "events/evidence/acceptance deletions = 0");
+    Ok(())
+}
