@@ -386,4 +386,8 @@ fixture_faults!(
     m4_fixture_verify_helper_hash_fails,
     m4_fixture_verify_cc_version_fails,
     m4_fixture_verify_toolchain_version_fails,
+    m4_fixture_verify_root_symlink_fails,
+    m4_fixture_verify_manifest_symlink_fails,
+    m4_fixture_verify_manifest_not_json_fails,
+    m4_fixture_verify_manifest_not_object_fails,
 );

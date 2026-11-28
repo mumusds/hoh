@@ -157,7 +157,7 @@ class Verifier:
         try:
             if root.is_symlink():
                 self.bad('FIXTURE_NOT_REGULAR', 'root', 'directory, not a symlink', str(root))
-                return None
+                return False
             self.source = Source(root)
             body = self.source.read('manifest.json')
         except FileNotFoundError:
@@ -165,14 +165,21 @@ class Verifier:
             return False
         except (OSError, ValueError) as exc:
             self.bad('FIXTURE_NOT_REGULAR', 'manifest', 'regular file without links', f'{target}: {exc}')
-            return None
+            return False
         if digest(body) != self.ref['fixture']:
             self.bad('FIXTURE_DIGEST_MISMATCH', 'manifest.sha256', self.ref['fixture'], digest(body))
             return False
         (self.out / 'manifest.json').write_bytes(body)
-        self.manifest = json.loads(body)
-        if not isinstance(self.manifest, dict):
-            raise ValueError('manifest is not an object')
+        # M4T03F2-103: without a manifest object nothing later can be checked; stop with this one cause.
+        try:
+            manifest = json.loads(body)
+        except ValueError as exc:
+            self.bad('FIXTURE_PROVENANCE', 'manifest', 'a JSON object', f'{target}: {exc}')
+            return False
+        if not isinstance(manifest, dict):
+            self.bad('FIXTURE_PROVENANCE', 'manifest', 'a JSON object', f'{target}: {type(manifest).__name__}')
+            return False
+        self.manifest = manifest
         return True
 
     def inventory_step(self):
@@ -549,7 +556,7 @@ class Verifier:
                 except (OSError, ValueError, KeyError, TypeError, IndexError, build.BuildError, disk.DiskError,
                         subprocess.SubprocessError) as exc:
                     self.bad(code, name, 'step completes', str(exc))
-                    if name == 'snapshot':
+                    if name in ('manifest', 'snapshot'):
                         proceed = False
                 self.record['steps'].append({'step': name, 'status': 'PASS' if len(self.record['mismatches']) == before else 'FAIL',
                                              'elapsed_seconds': time.monotonic() - start})
