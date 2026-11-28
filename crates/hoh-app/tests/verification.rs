@@ -3037,3 +3037,199 @@ async fn test_052_04_a_gate_report_delivery_failure_is_still_recorded_started() 
     );
     Ok(())
 }
+
+/// CR044-201: production check/attempt/recovery judges keep a later revision of the same bytes.
+/// Revision Y is fixture metadata; all evidence construction and publication use product entry points.
+#[tokio::test]
+async fn cr044_201_same_bytes_revision_preserves_all_246_acceptance_rows() -> R {
+    for entry in ["check", "attempt", "recovery"] {
+        let hook = Arc::new(StopBeforeEvidence::default());
+        let f = Fixture::with(PLAN, QA_PASSES, hook.clone()).await?;
+        let requirements: Vec<Value> = (1..=246).map(|i| serde_json::json!({"id":format!("REQ-{i:03}"),"acceptance":[{"id":format!("AC-{i:03}-01")}]})).collect();
+        let spec = common::spec::write(
+            &f.root(),
+            &serde_json::json!({"requirements":requirements}),
+            "qa",
+        )?;
+        let mut qa =
+            "cat > \"$HOH_EVIDENCE_DIR/test-results.jsonl\" <<'CR044_RESULTS'\n".to_owned();
+        for i in 1..=246 {
+            qa.push_str(&format!("{{\"schema_version\":\"1.0\",\"test_id\":\"TEST-{i:03}-01\",\"name\":\"case\",\"status\":\"PASS\"}}\n"));
+        }
+        qa.push_str("CR044_RESULTS\n");
+        std::fs::write(f.root().join("qa.sh"), qa)?;
+        git(&f.root(), &["add", "docs/spec", "qa.sh"])?;
+        git(
+            &f.root(),
+            &["commit", "-q", "-m", "CR044 complete acceptance fixture"],
+        )?;
+        f.seed_attempts()?;
+        let (sha, _) = hoh_core::objects::hash_file(&f.root().join("docs/spec/index.json"))?;
+        let mut sql = format!(
+            "UPDATE specs SET sha256='{sha}' WHERE spec_id=(SELECT spec_id FROM runs WHERE run_id='R');\n"
+        );
+        for i in 1..=246 {
+            sql.push_str(&format!("INSERT INTO requirements(requirement_id,spec_id,title,required_release) SELECT 'REQ-{i:03}',spec_id,'fixture',1 FROM runs WHERE run_id='R';\nINSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id) SELECT 'AC-{i:03}-01','REQ-{i:03}',spec_id,'{{\"test_id\":\"TEST-{i:03}-01\"}}','qa' FROM runs WHERE run_id='R';\n"));
+        }
+        f.seed(&sql)?;
+        let candidate = new_id(f.freeze("R").await?)?;
+        let x = f
+            .store
+            .reader()?
+            .run_acceptance("R")?
+            .ok_or("spec X")?
+            .spec_id;
+        if entry == "recovery" {
+            hook.fail.store(true, Ordering::SeqCst);
+            assert!(f.run(&candidate, "qa", QA).await.is_err());
+            assert_eq!(pending_files(&f)?, 1);
+            hook.fail.store(false, Ordering::SeqCst);
+        }
+        f.seed("INSERT INTO specs SELECT 'cr044-Y',project_id,sha256,revision+1 FROM specs WHERE spec_id=(SELECT spec_id FROM runs WHERE run_id='R');
+            INSERT INTO requirements SELECT requirement_id,'cr044-Y',title,required_release,release_class FROM requirements WHERE spec_id=(SELECT spec_id FROM runs WHERE run_id='R');
+            INSERT INTO acceptance_criteria SELECT ac_id,requirement_id,'cr044-Y',body,check_id FROM acceptance_criteria WHERE spec_id=(SELECT spec_id FROM runs WHERE run_id='R');
+            UPDATE runs SET spec_id='cr044-Y' WHERE run_id='R';")?;
+        assert_eq!(
+            std::fs::read_to_string(f.root().join("docs/spec/index.json"))?,
+            spec
+        );
+        let ran_id = match entry {
+            "check" => {
+                f.run(&candidate, "qa", QA)
+                    .await
+                    .map_err(|e| format!("{e:?}"))?
+                    .record_id
+            }
+            "attempt" => {
+                hoh_app::verify::check::record_attempt_change(
+                    &f.store,
+                    &f.state(),
+                    &hoh_app::verify::check::AttemptChange {
+                        candidate_id: candidate.clone(),
+                        attempt_id: "Q/attempt-1".into(),
+                        check_id: "qa".into(),
+                        tree_before: serde_json::json!({"workspace_sha256":"before"}),
+                        tree_after: serde_json::json!({"workspace_sha256":"after"}),
+                        reasons: vec!["fixture changed".into()],
+                    },
+                )
+                .await
+                .map_err(|e| format!("{e:?}"))?
+                .record_id
+            }
+            _ => {
+                assert_eq!(super_reconcile(&f, &candidate).await?, 1);
+                assert_eq!(super_reconcile(&f, &candidate).await?, 0);
+                f.query("SELECT evidence_id FROM evidence")?
+                    .pop()
+                    .ok_or("recovered evidence")?
+            }
+        };
+        // The withdrawn frozen-X equality proposal loses every row: preserve this negative control.
+        assert_eq!(f.query(&format!("SELECT count(*) FROM acceptance_results WHERE evidence_id='{ran_id}' AND spec_id='{x}'"))?,["0"]);
+        let reader = f.store.reader()?;
+        let page = reader
+            .evidence_page("R", Some(&candidate), None, 500, None)
+            .map_err(|e| format!("{e:?}"))?;
+        let row = page
+            .items
+            .iter()
+            .find(|r| r.evidence_id == ran_id)
+            .ok_or("evidence page row")?;
+        assert_eq!(
+            row.results.len(),
+            246,
+            "{entry}: complete results, not frozen spec filtering"
+        );
+        for (i, result) in row.results.iter().enumerate() {
+            assert_eq!(result.ac_id, format!("AC-{:03}-01", i + 1));
+            assert_eq!(result.test_id, Some(format!("TEST-{:03}-01", i + 1)));
+            assert_eq!(result.spec_id, "cr044-Y");
+            assert_eq!(result.spec_revision, 2);
+            assert!(
+                !result.stale,
+                "{entry}: same bytes are the run's adopted revision"
+            );
+        }
+        assert_eq!(
+            f.query(&format!(
+                "SELECT count(*) FROM acceptance_results WHERE evidence_id='{ran_id}'"
+            ))?,
+            ["246"]
+        );
+        assert_eq!(super_reconcile(&f, &candidate).await?, 0);
+        assert_eq!(
+            f.query(&format!(
+                "SELECT count(*) FROM acceptance_results WHERE evidence_id='{ran_id}'"
+            ))?,
+            ["246"],
+            "retry must not republish"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cr044_201_acceptance_producer_closure_requires_review_for_new_callers() -> R {
+    fn sources(path: &Path, out: &mut Vec<PathBuf>) -> R {
+        for entry in std::fs::read_dir(path)? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .is_some_and(|n| n == "tests" || n == "tests.rs")
+            {
+                continue;
+            }
+            if path.is_dir() {
+                sources(&path, out)?;
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("crates")?;
+    let mut callers = Vec::new();
+    let mut publishers = Vec::new();
+    for name in ["hoh-app", "hoh-agents", "hoh-client", "hoh-core"] {
+        let mut files = Vec::new();
+        sources(&crates.join(name).join("src"), &mut files)?;
+        for path in files {
+            let raw = std::fs::read_to_string(&path)?;
+            let production = raw.split("#[cfg(test)]").next().ok_or("source")?;
+            let compact: String = production.chars().filter(|c| !c.is_whitespace()).collect();
+            let relative = path.strip_prefix(crates)?.to_string_lossy().into_owned();
+            if name != "hoh-core" {
+                let count = compact.matches(".record_evidence(").count();
+                if count > 0 {
+                    callers.push((relative.clone(), count));
+                }
+            }
+            let count = compact.matches("INTOacceptance_results(").count();
+            if count > 0 {
+                publishers.push((relative, count));
+            }
+        }
+    }
+    callers.sort();
+    publishers.sort();
+    assert_eq!(
+        callers,
+        [("hoh-app/src/verify/check.rs".into(), 3)],
+        "CR044-201: audit a new production caller before relying on C=1"
+    );
+    assert_eq!(
+        publishers,
+        [
+            ("hoh-core/src/persistence/closing.rs".into(), 1),
+            ("hoh-core/src/persistence/evidence.rs".into(), 1)
+        ],
+        "CR044-201: immediate/deferred publishers are the reviewed mutually exclusive pair"
+    );
+    let check = include_str!("../src/verify/check.rs");
+    assert_eq!(check.matches("rows_out.push(AcceptanceRow").count(), 1);
+    assert!(check.contains("spec_id: acceptance.spec_id.clone()"));
+    Ok(())
+}
