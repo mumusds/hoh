@@ -14,6 +14,7 @@ pub mod codex;
 pub mod compat;
 pub mod frame;
 pub mod identity;
+pub mod input_budget;
 pub mod known;
 pub mod launch;
 pub mod login;
