@@ -28,6 +28,14 @@
 //!   order. When the current match is the last / first of its window they fetch the next window
 //!   from the continuation / the window of matches before the current one, and wrap to the first /
 //!   last match of the text only at a confirmed end (no match after / before the current one).
+//! - The previous window is found by scanning backward from the current position in doubling
+//!   chunks. Each chunk's text extends `query.len() - 1` bytes past its right edge, so a match that
+//!   crosses the edge is neither lost nor counted in both chunks. The scan stops at
+//!   [`MAX_SEARCH_MATCHES`] matches or at the start of the text, so the bytes it resolves are
+//!   bounded by that region plus the query, not by the prefix before it (M4T05S0-201). Literal
+//!   search uses `memchr::memmem`. A confirmed match repeats every `period` bytes of the needle
+//!   (its smallest period) once the new `period` bytes match, so a repetitive query is not
+//!   re-compared in full at every position. The same searcher feeds the forward window.
 //! - [`BlockAction::ContinueSearch`] jumps to the first match of the next window when there is one.
 //! - A body refresh (a newer `UpsertBlock` or a `LoadBody`) rebuilds the window at the current
 //!   match's stable position. Only when no match starts there any more does the single rule apply:
@@ -47,9 +55,37 @@
 //! - Callers remain responsible for not re-inserting permanently unrecoverable blocks after
 //!   [`BlockAction::MarkUnrecoverable`] (no unbounded tombstone set is kept in S0).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::iter::Peekable;
-use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
+use unicode_segmentation::{GraphemeCursor, GraphemeIndices, UnicodeSegmentation};
+
+// Bytes the literal search resolves: a hit's offset plus one needle confirmation, the haystack
+// when there is no hit, each period-extension compare, and grapheme bytes walked while labeling a
+// backward window. Tests read this to bound work without a wall clock. Production builds do not
+// keep the counter.
+#[cfg(test)]
+thread_local! {
+    static SEARCH_BYTES_EXAMINED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn note_search_bytes(n: u64) {
+    #[cfg(test)]
+    if n > 0 {
+        SEARCH_BYTES_EXAMINED.with(|cell| cell.set(cell.get().saturating_add(n)));
+    }
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+#[cfg(test)]
+fn reset_search_bytes_examined() {
+    SEARCH_BYTES_EXAMINED.with(|cell| cell.set(0));
+}
+
+#[cfg(test)]
+fn search_bytes_examined() -> u64 {
+    SEARCH_BYTES_EXAMINED.with(|cell| cell.get())
+}
 
 /// CR-028 §1 client descriptor cache bound (informational; cache eviction lives in S2).
 pub const MAX_CACHED_DESCRIPTORS: usize = 1_000;
@@ -325,11 +361,26 @@ impl SearchState {
     /// Rebuilds the window at `position` (`None` = start of text): the match starting there, else
     /// the nearest following match, else the nearest preceding match, else no match.
     fn relocate(&mut self, body: &str, position: Option<(usize, usize)>) {
-        let start = position.map_or(0, |pos| byte_for_position(body, pos));
+        let (start, known) = match position {
+            None => (
+                0,
+                Some(GraphemeAnchor {
+                    cluster_start: 0,
+                    grapheme_offset: 0,
+                }),
+            ),
+            Some(pos) => anchored_byte(body, pos),
+        };
         let page = find_plain_text_matches_page(body, &self.query, start, MAX_SEARCH_MATCHES);
         if page.matches.is_empty() {
-            let before =
-                find_plain_text_matches_before(body, &self.query, start, MAX_SEARCH_MATCHES);
+            let before = match known {
+                Some(anchor) => {
+                    find_matches_before(body, &self.query, start, MAX_SEARCH_MATCHES, anchor)
+                }
+                None => {
+                    find_plain_text_matches_before(body, &self.query, start, MAX_SEARCH_MATCHES)
+                }
+            };
             self.set_window(before, None, false);
         } else {
             self.set_window(page.matches, page.next_cursor, true);
@@ -404,9 +455,18 @@ impl SearchState {
             self.set_window(page.matches, page.next_cursor, true);
         } else {
             // First match of the window: the window before it, or wrap when none precedes.
-            let window_start = self.matches.first().map_or(0, |m| m.byte_offset);
+            // The anchor is this match, so labeling the previous window walks graphemes only
+            // across that window and does not read the prefix.
+            let Some(first) = self.matches.first() else {
+                return;
+            };
+            let window_start = first.byte_offset;
+            let anchor = GraphemeAnchor {
+                cluster_start: first.byte_offset.saturating_sub(first.byte_in_grapheme),
+                grapheme_offset: first.grapheme_offset,
+            };
             let before =
-                find_plain_text_matches_before(body, &self.query, window_start, MAX_SEARCH_MATCHES);
+                find_matches_before(body, &self.query, window_start, MAX_SEARCH_MATCHES, anchor);
             if before.is_empty() {
                 let last = find_plain_text_matches_before(
                     body,
@@ -1147,12 +1207,163 @@ pub fn clamp_grapheme_offset(text: &str, requested: usize) -> (usize, bool) {
     }
 }
 
+/// First backward chunk, in bytes of match-start range. The range doubles until the window is
+/// full or the start of the text is reached.
+const BACKWARD_CHUNK_BYTES: usize = 64;
+
+/// Known grapheme cluster: `cluster_start` has absolute index `grapheme_offset`.
+/// A virtual anchor may sit on an exclusive end (`cluster_start` past every match) whose index is
+/// the number of clusters before that byte.
+struct GraphemeAnchor {
+    cluster_start: usize,
+    grapheme_offset: usize,
+}
+
+/// Literal search over one needle. Overlapping matches advance by the needle's smallest period
+/// when the new bytes continue it, which is one byte for a run of the same byte.
+struct LiteralSearch<'a> {
+    body: &'a str,
+    query: &'a str,
+    finder: memchr::memmem::Finder<'a>,
+    period: usize,
+}
+
+impl<'a> LiteralSearch<'a> {
+    fn new(body: &'a str, query: &'a str) -> Self {
+        Self {
+            body,
+            query,
+            finder: memchr::memmem::Finder::new(query.as_bytes()),
+            period: needle_period(query.as_bytes()),
+        }
+    }
+
+    /// Next match start in `[from, end)`. The haystack extends `query.len() - 1` bytes past `end`
+    /// so a match that starts in the range and crosses `end` is visible, then rejected if its
+    /// start is not in range.
+    fn find_in(&self, from: usize, end: usize) -> Option<usize> {
+        let qlen = self.query.len();
+        if qlen == 0 || from >= end || !self.body.is_char_boundary(from) {
+            return None;
+        }
+        let end = end.min(self.body.len());
+        let raw_text_end = end
+            .saturating_add(qlen.saturating_sub(1))
+            .min(self.body.len());
+        let text_end = ceil_char_boundary(self.body, raw_text_end);
+        if from >= text_end {
+            return None;
+        }
+        let hay = &self.body.as_bytes()[from..text_end];
+        match self.finder.find(hay) {
+            Some(rel) => {
+                let confirmed = qlen.min(hay.len().saturating_sub(rel));
+                note_search_bytes((rel + confirmed) as u64);
+                let abs = from + rel;
+                (abs < end).then_some(abs)
+            }
+            None => {
+                note_search_bytes(hay.len() as u64);
+                None
+            }
+        }
+    }
+
+    /// The match at `at + period`, if `at` is a confirmed match and the `period` new bytes
+    /// continue the needle. No match start exists strictly between them.
+    fn period_next(&self, at: usize, end: usize) -> Option<usize> {
+        let needle = self.query.as_bytes();
+        let n = needle.len();
+        let p = self.period;
+        if n == 0 || p == 0 || p > n {
+            return None;
+        }
+        let candidate = at.saturating_add(p);
+        if candidate >= end || candidate < at {
+            return None;
+        }
+        let bytes = self.body.as_bytes();
+        let tail = at.saturating_add(n);
+        if tail.saturating_add(p) > bytes.len() || candidate.saturating_add(n) > bytes.len() {
+            return None;
+        }
+        note_search_bytes(p as u64);
+        (bytes[tail..tail + p] == needle[n - p..n]).then_some(candidate)
+    }
+}
+
+/// Smallest period of `needle`: `n - π[n-1]` from the prefix table. The needle matches itself at
+/// this shift and at no smaller positive shift.
+fn needle_period(needle: &[u8]) -> usize {
+    let n = needle.len();
+    if n == 0 {
+        return 1;
+    }
+    let mut pi = vec![0usize; n];
+    let mut k = 0usize;
+    for i in 1..n {
+        while k > 0 && needle[i] != needle[k] {
+            k = pi[k - 1];
+        }
+        if needle[i] == needle[k] {
+            k += 1;
+            pi[i] = k;
+        }
+    }
+    n - pi[n - 1]
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+/// Match starts in `[from, end)`, overlaps kept, in increasing order.
+fn match_starts_in(search: &LiteralSearch<'_>, from: usize, end: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let Some(mut at) = search.find_in(from, end) else {
+        return out;
+    };
+    loop {
+        if at >= end {
+            break;
+        }
+        out.push(at);
+        if let Some(cand) = search.period_next(at, end) {
+            at = cand;
+            continue;
+        }
+        let ch_len = search.body[at..].chars().next().map_or(1, char::len_utf8);
+        match search.find_in(at + ch_len, end) {
+            Some(found) => at = found,
+            None => break,
+        }
+    }
+    out
+}
+
 /// Forward scanner over every literal match start (overlaps kept) at or after a byte offset,
 /// tracking each match's grapheme cluster with O(1) extra memory.
 struct MatchScanner<'a> {
-    body: &'a str,
-    query: &'a str,
+    search: Option<LiteralSearch<'a>>,
     pos: usize,
+    /// Match start already confirmed by [`LiteralSearch::period_next`].
+    pending: Option<usize>,
     done: bool,
     graphemes: Peekable<GraphemeIndices<'a>>,
     grapheme_offset: usize,
@@ -1161,11 +1372,12 @@ struct MatchScanner<'a> {
 
 impl<'a> MatchScanner<'a> {
     fn new(body: &'a str, query: &'a str, start_byte_offset: usize) -> Self {
+        let done = query.is_empty() || !body.is_char_boundary(start_byte_offset);
         Self {
-            body,
-            query,
+            search: (!query.is_empty()).then(|| LiteralSearch::new(body, query)),
             pos: start_byte_offset,
-            done: query.is_empty() || !body.is_char_boundary(start_byte_offset),
+            pending: None,
+            done,
             graphemes: body.grapheme_indices(true).peekable(),
             grapheme_offset: 0,
             cluster_start: None,
@@ -1180,15 +1392,21 @@ impl Iterator for MatchScanner<'_> {
         if self.done {
             return None;
         }
-        let Some(rel) = self
-            .body
-            .get(self.pos..)
-            .and_then(|rest| rest.find(self.query))
-        else {
+        let Some(search) = self.search.as_ref() else {
             self.done = true;
             return None;
         };
-        let byte_offset = self.pos + rel;
+        let byte_offset = if let Some(at) = self.pending.take() {
+            at
+        } else {
+            match search.find_in(self.pos, search.body.len()) {
+                Some(at) => at,
+                None => {
+                    self.done = true;
+                    return None;
+                }
+            }
+        };
         while let Some(&(g_start, _)) = self.graphemes.peek() {
             if g_start > byte_offset {
                 break;
@@ -1200,15 +1418,20 @@ impl Iterator for MatchScanner<'_> {
             self.cluster_start = Some(g_start);
         }
         let cluster_start = self.cluster_start.unwrap_or(0);
-        // Resume one character later so overlapping matches are kept.
-        let ch_len = self.body[byte_offset..]
-            .chars()
-            .next()
-            .map_or(1, char::len_utf8);
-        self.pos = byte_offset + ch_len;
+        let limit = search.body.len();
+        if let Some(cand) = search.period_next(byte_offset, limit) {
+            self.pending = Some(cand);
+            self.pos = cand;
+        } else {
+            let ch_len = search.body[byte_offset..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            self.pos = byte_offset + ch_len;
+        }
         Some(SearchMatch {
             byte_offset,
-            byte_len: self.query.len(),
+            byte_len: search.query.len(),
             grapheme_offset: self.grapheme_offset,
             byte_in_grapheme: byte_offset - cluster_start,
         })
@@ -1252,39 +1475,220 @@ pub fn find_plain_text_matches_page(
 }
 
 /// The last at most `limit.min(MAX_SEARCH_MATCHES)` matches starting strictly before
-/// `end_byte_offset`, in increasing `byte_offset` order (a bounded ring buffer over one forward
-/// scan; never an unbounded match list).
+/// `end_byte_offset`, in increasing `byte_offset` order. The scan walks backward in doubling
+/// chunks and does not enumerate the prefix.
 fn find_plain_text_matches_before(
     body: &str,
     query: &str,
     end_byte_offset: usize,
     limit: usize,
 ) -> Vec<SearchMatch> {
-    let cap = limit.min(MAX_SEARCH_MATCHES);
-    if cap == 0 {
-        return Vec::new();
-    }
-    let mut window = VecDeque::with_capacity(cap);
-    for found in MatchScanner::new(body, query, 0).take_while(|m| m.byte_offset < end_byte_offset) {
-        if window.len() == cap {
-            window.pop_front();
-        }
-        window.push_back(found);
-    }
-    window.into()
+    let end = end_byte_offset.min(body.len());
+    let anchor = grapheme_anchor_before(body, end);
+    find_matches_before(body, query, end, limit, anchor)
 }
 
-/// First byte offset in `body` at or after the stable position
-/// `(grapheme_offset, byte_in_grapheme)`: `body.len()` when the grapheme no longer exists.
-fn byte_for_position(body: &str, (grapheme_offset, byte_in_grapheme): (usize, usize)) -> usize {
+/// Same window as [`find_plain_text_matches_before`], labeling graphemes from `anchor` instead of
+/// counting clusters from the start of `body`. `anchor` is the cluster at `end` (or a virtual
+/// boundary on `end` when `end` itself starts a cluster).
+fn find_matches_before(
+    body: &str,
+    query: &str,
+    end_byte_offset: usize,
+    limit: usize,
+    anchor: GraphemeAnchor,
+) -> Vec<SearchMatch> {
+    let cap = limit.min(MAX_SEARCH_MATCHES);
+    if cap == 0 || query.is_empty() || end_byte_offset == 0 {
+        return Vec::new();
+    }
+    // `end` is exclusive over match *starts* and may sit inside a code unit. Flooring it would
+    // drop a match that starts on the character `end` cuts through.
+    let end = end_byte_offset.min(body.len());
+    if end == 0 {
+        return Vec::new();
+    }
+    let search = LiteralSearch::new(body, query);
+    let mut span = BACKWARD_CHUNK_BYTES;
+    let mut right = end;
+    let mut chunks: Vec<Vec<usize>> = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let lo = floor_char_boundary(body, end.saturating_sub(span));
+        if lo >= right {
+            break;
+        }
+        let found = match_starts_in(&search, lo, right);
+        total += found.len();
+        chunks.push(found);
+        if total >= cap || lo == 0 {
+            break;
+        }
+        right = lo;
+        let doubled = span.saturating_mul(2);
+        span = if doubled <= span {
+            end
+        } else {
+            doubled.min(end)
+        };
+    }
+    let mut starts = Vec::with_capacity(total.min(cap));
+    for chunk in chunks.iter().rev() {
+        starts.extend_from_slice(chunk);
+    }
+    if starts.len() > cap {
+        let drop_n = starts.len() - cap;
+        starts.drain(0..drop_n);
+    }
+    label_matches(body, query.len(), &starts, anchor)
+}
+
+/// Grapheme fields for `starts`, walking back from `anchor` only as far as the earliest start.
+fn label_matches(
+    body: &str,
+    byte_len: usize,
+    starts: &[usize],
+    anchor: GraphemeAnchor,
+) -> Vec<SearchMatch> {
+    if starts.is_empty() {
+        return Vec::new();
+    }
+    let earliest = starts[0];
+    let mut rev: Vec<(usize, usize)> = Vec::new();
+    if starts.iter().any(|start| *start >= anchor.cluster_start) {
+        rev.push((anchor.cluster_start, anchor.grapheme_offset));
+    }
+    let mut cursor = GraphemeCursor::new(anchor.cluster_start, body.len(), true);
+    let mut index = anchor.grapheme_offset;
+    let mut pos = anchor.cluster_start;
+    let mut guard = 0usize;
+    while pos > earliest {
+        match cursor.prev_boundary(body, 0) {
+            Ok(Some(boundary)) => {
+                note_search_bytes(pos.saturating_sub(boundary) as u64);
+                if index == 0 {
+                    break;
+                }
+                index -= 1;
+                rev.push((boundary, index));
+                pos = boundary;
+                if boundary <= earliest {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            // A full-string chunk does not ask for an earlier piece. Stop rather than guess.
+            Err(_) => break,
+        }
+        guard += 1;
+        if guard > body.len() {
+            break;
+        }
+    }
+    rev.reverse();
+    if rev.is_empty() {
+        return Vec::new();
+    }
+    let mut labeled = Vec::with_capacity(starts.len());
+    let mut bi = 0usize;
+    for &start in starts {
+        while bi + 1 < rev.len() && rev[bi + 1].0 <= start {
+            bi += 1;
+        }
+        let (cluster_start, grapheme_offset) = rev[bi];
+        if cluster_start > start {
+            continue;
+        }
+        labeled.push(SearchMatch {
+            byte_offset: start,
+            byte_len,
+            grapheme_offset,
+            byte_in_grapheme: start - cluster_start,
+        });
+    }
+    labeled
+}
+
+/// Virtual or real cluster boundary at `end`: matches strictly before `end` lie in earlier
+/// clusters. An all-ASCII prefix with no CR (and an ASCII byte at `end`, when the text continues)
+/// has one cluster per byte, so the index is `end` without a segmentation scan.
+fn grapheme_anchor_before(body: &str, end: usize) -> GraphemeAnchor {
+    let end = end.min(body.len());
+    if end == 0 {
+        return GraphemeAnchor {
+            cluster_start: 0,
+            grapheme_offset: 0,
+        };
+    }
+    if let Some(anchor) = ascii_exclusive_anchor(body, end) {
+        return anchor;
+    }
+    let mut clusters_before = 0usize;
+    let mut open_start = 0usize;
+    let mut boundary_at_end = end == body.len();
+    for (i, _) in body.grapheme_indices(true) {
+        if i > end {
+            break;
+        }
+        if i == end {
+            boundary_at_end = true;
+            break;
+        }
+        open_start = i;
+        clusters_before += 1;
+    }
+    if boundary_at_end {
+        return GraphemeAnchor {
+            cluster_start: end,
+            grapheme_offset: clusters_before,
+        };
+    }
+    GraphemeAnchor {
+        cluster_start: open_start,
+        grapheme_offset: clusters_before.saturating_sub(1),
+    }
+}
+
+fn ascii_exclusive_anchor(body: &str, end: usize) -> Option<GraphemeAnchor> {
+    let prefix = body.get(..end)?;
+    if prefix.is_empty() || !prefix.is_ascii() || prefix.as_bytes().contains(&b'\r') {
+        return None;
+    }
+    if end < body.len() {
+        let next = body[end..].chars().next()?;
+        if !next.is_ascii() {
+            return None;
+        }
+    }
+    Some(GraphemeAnchor {
+        cluster_start: end,
+        grapheme_offset: end,
+    })
+}
+
+/// Byte at or after the stable position, plus the cluster that contains it.
+/// `(body.len(), None)` when that grapheme no longer exists.
+fn anchored_byte(
+    body: &str,
+    (grapheme_offset, byte_in_grapheme): (usize, usize),
+) -> (usize, Option<GraphemeAnchor>) {
     let Some((start, cluster)) = body.grapheme_indices(true).nth(grapheme_offset) else {
-        return body.len();
+        return (body.len(), None);
     };
     let mut byte = start + byte_in_grapheme.min(cluster.len());
-    while !body.is_char_boundary(byte) {
+    while byte < body.len() && !body.is_char_boundary(byte) {
         byte += 1;
     }
-    byte
+    if byte > body.len() {
+        byte = body.len();
+    }
+    (
+        byte,
+        Some(GraphemeAnchor {
+            cluster_start: start,
+            grapheme_offset,
+        }),
+    )
 }
 
 #[cfg(test)]

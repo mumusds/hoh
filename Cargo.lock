@@ -568,6 +568,7 @@ dependencies = [
  "hoh-app",
  "hoh-core",
  "httparse",
+ "memchr",
  "proptest",
  "ratatui",
  "rustix",

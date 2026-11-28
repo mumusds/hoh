@@ -2015,3 +2015,202 @@ fn search_navigation_and_refresh_follow_full_text_oracle_under_random_sequences(
     );
     assert!(refreshes > 100, "model test must exercise refreshes");
 }
+
+/// Full enumeration of matches strictly before `end` (the pre-fix scan), keeping the last
+/// `limit` of them. The bounded backward window must agree with this on every fixture.
+fn oracle_before(body: &str, query: &str, end: usize, limit: usize) -> Vec<SearchMatch> {
+    let cap = limit.min(MAX_SEARCH_MATCHES);
+    if cap == 0 || query.is_empty() {
+        return Vec::new();
+    }
+    let all = oracle_matches(body, query);
+    let filtered: Vec<_> = all.into_iter().filter(|m| m.0 < end).collect();
+    let start = filtered.len().saturating_sub(cap);
+    filtered[start..]
+        .iter()
+        .map(
+            |(byte_offset, grapheme_offset, byte_in_grapheme)| SearchMatch {
+                byte_offset: *byte_offset,
+                byte_len: query.len(),
+                grapheme_offset: *grapheme_offset,
+                byte_in_grapheme: *byte_in_grapheme,
+            },
+        )
+        .collect()
+}
+
+#[test]
+fn backward_window_work_is_bounded_and_independent_of_prefix() {
+    // M4T05S0-201: a backward transition off the first match of a window whose prefix is N,
+    // and the same transition at prefix 16N, must examine the same number of bytes on a dense
+    // body. The amount is bounded by the window region, not by the prefix. The counter is the
+    // bytes the literal search resolves (not wall time).
+    let query = "X".repeat(64);
+    let n = 4_000; // multiple of the window size, and far past a single window
+    assert_eq!(n % MAX_SEARCH_MATCHES, 0);
+    let measure = |prefix: usize| -> u64 {
+        let body = "X".repeat(prefix + query.len());
+        let mut state = searched_block(&body, &query);
+        for _ in 0..prefix {
+            state.apply(BlockAction::NextMatch);
+        }
+        assert_eq!(current_byte(&state), Some(prefix));
+        assert_eq!(
+            state
+                .search()
+                .expect("search")
+                .window()
+                .first()
+                .map(|m| m.byte_offset),
+            Some(prefix),
+            "prefix {prefix} must be the first match of its window so PrevMatch fetches the previous one"
+        );
+        reset_search_bytes_examined();
+        state.apply(BlockAction::PrevMatch);
+        let examined = search_bytes_examined();
+        assert_eq!(
+            current_byte(&state),
+            Some(prefix - 1),
+            "PrevMatch must step to the preceding match"
+        );
+        assert!(state.search().expect("search").window().len() <= MAX_SEARCH_MATCHES);
+        assert_invariants(&state);
+        examined
+    };
+    let w_n = measure(n);
+    let w_16 = measure(16 * n);
+    assert_eq!(
+        w_n,
+        w_16,
+        "backward transition examined {w_n} bytes at prefix {n} and {w_16} at prefix {}",
+        16 * n
+    );
+    assert!(
+        w_n < n as u64,
+        "backward transition examined {w_n} bytes, which is not bounded below prefix {n}"
+    );
+}
+
+#[test]
+fn forward_window_work_does_not_scale_with_repetitive_query_length() {
+    // The forward window looks at a bounded number of matches. On a repetitive body a per-position
+    // cost linear in the query would make a 256-byte needle hundreds of times a 1-byte needle.
+    let body = "X".repeat(8_000);
+    let measure = |qlen: usize| -> u64 {
+        let query = "X".repeat(qlen);
+        reset_search_bytes_examined();
+        let page = find_plain_text_matches_page(&body, &query, 0, MAX_SEARCH_MATCHES);
+        assert_eq!(page.matches.len(), MAX_SEARCH_MATCHES);
+        assert!(page.next_cursor.is_some());
+        search_bytes_examined()
+    };
+    let w1 = measure(1);
+    let w256 = measure(256);
+    assert!(
+        w256 < w1.saturating_mul(32),
+        "forward window examined {w1} bytes for a 1-byte query and {w256} for a 256-byte query"
+    );
+}
+
+#[test]
+fn backward_window_matches_full_enumeration_on_generated_text() {
+    // The bounded backward window matches the old full enumeration: same starts, same order,
+    // same grapheme-boundary and overlap rules. Fixtures cover Chinese, combining marks, ZWJ,
+    // overlaps, and offsets that fall on window and chunk edges.
+    let assert_eq_before = |body: &str, query: &str, end: usize, limit: usize| {
+        assert_eq!(
+            find_plain_text_matches_before(body, query, end, limit),
+            oracle_before(body, query, end, limit),
+            "query {query:?} end {end} limit {limit} body {body:?}"
+        );
+    };
+
+    let fixtures: Vec<(String, String)> = vec![
+        (String::new(), "X".to_owned()),
+        ("XXXX".to_owned(), String::new()),
+        ("X".to_owned(), "XX".to_owned()),
+        ("X".repeat(250), "X".to_owned()),
+        ("X".repeat(250), "X".repeat(32)),
+        ("a".repeat(400), "aa".to_owned()),
+        ("中".repeat(180), "中".to_owned()),
+        ("中文".repeat(80), "文".to_owned()),
+        ("e\u{0301}".repeat(160), "\u{0301}".to_owned()),
+        ("e\u{0301}".repeat(160), "e\u{0301}".to_owned()),
+        (
+            "e\u{0301}\u{0301}\u{0301}".repeat(40),
+            "\u{0301}".to_owned(),
+        ),
+        ("👩\u{200d}🔬中".repeat(50), "\u{200d}".to_owned()),
+        ("👩\u{200d}🔬中".repeat(50), "🔬".to_owned()),
+        ("aaaX中e\u{0301}aaa".to_owned(), "aa".to_owned()),
+        ("abcabcabcabc".to_owned(), "abcab".to_owned()),
+        ("aaaaaa".to_owned(), "aaa".to_owned()),
+    ];
+    for (body, query) in &fixtures {
+        let mut ends = vec![0, 1, body.len() / 2, body.len(), body.len() + 3];
+        for (i, _) in body.char_indices() {
+            ends.push(i);
+            ends.push(i + 1); // one past the boundary, including mid-code-unit offsets
+        }
+        for end in ends {
+            for limit in [0usize, 1, 2, 7, 64, 100, 1_000] {
+                assert_eq_before(body, query, end, limit);
+            }
+        }
+    }
+
+    let pieces = [
+        "X",
+        "a",
+        "aa",
+        "中",
+        "文",
+        "e\u{0301}",
+        "\u{0301}",
+        "👩\u{200d}🔬",
+        "\n",
+        " ",
+        "ab",
+    ];
+    let queries = [
+        "X",
+        "a",
+        "aa",
+        "中",
+        "\u{0301}",
+        "e",
+        "e\u{0301}",
+        "\u{200d}",
+        "ab",
+        "X中",
+    ];
+    for seed in 1..=40u64 {
+        let mut rng = Rng(seed);
+        let mut body = String::new();
+        let count = rng.usize(120);
+        for _ in 0..count {
+            body.push_str(pieces[rng.usize(pieces.len())]);
+        }
+        // Repeat a slice so overlaps and chunk edges (powers of two from the end) both occur.
+        if !body.is_empty() && rng.usize(2) == 0 {
+            let extra = body.chars().take(8).collect::<String>();
+            body.push_str(&extra.repeat(rng.usize(6)));
+        }
+        let query = queries[rng.usize(queries.len())];
+        let mut ends = vec![0usize, body.len(), body.len() / 2, 64, 128, 256];
+        let chars: Vec<usize> = body.char_indices().map(|(i, _)| i).collect();
+        if !chars.is_empty() {
+            ends.push(chars[rng.usize(chars.len())]);
+            ends.push(chars[chars.len() / 2] + 1);
+        }
+        for &m in oracle_matches(&body, query).iter().step_by(3).take(8) {
+            ends.push(m.0);
+            ends.push(m.0 + 1);
+        }
+        for end in ends {
+            for limit in [1usize, 3, 100] {
+                assert_eq_before(&body, query, end, limit);
+            }
+        }
+    }
+}
