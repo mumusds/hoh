@@ -146,3 +146,623 @@ fn evidence_cursor_bounds_rows_and_diagnostics_to_h() -> R {
     assert!(fresh.next_cursor.is_none());
     Ok(())
 }
+
+#[test]
+fn evidence_page_rejected_candidate_stays_rejected_after_late_invalid_evidence_at_h() -> R {
+    let conn = Connection::open_in_memory()?;
+    crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+    let sha1 = "a".repeat(64);
+    let sha_art = "c".repeat(64);
+    let commit = "1".repeat(40);
+    conn.execute_batch(&format!(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','2026-11-26T00:00:00Z');
+         INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s1','p','{sha1}',1);
+         INSERT INTO requirements(requirement_id,spec_id,title,required_release,release_class) VALUES('REQ-1','s1','r1',1,'required');
+         INSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id) VALUES('AC-1','REQ-1','s1','{{\"test_id\":\"TEST-1\"}}','unit');
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r1','p','s1','RUNNING','BUILD','2026-11-26T00:00:00Z');
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('t1','r1','s1','RUNNING','qa',0,0);
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a1','t1','RUNNING',1,1,1);
+         INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at)
+           VALUES('c1','r1','{commit}','{commit}','{sha1}','{sha1}','{sha1}','/repo','FROZEN','2026-11-26T00:00:00Z');
+         INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime) VALUES('art-1','{sha_art}','.hoh/objects/sha256/cc/{sha_art}',42,'application/json');
+         INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+           VALUES('p','c1/frozen','r1','candidate.frozen','{{\"candidate_id\":\"c1\",\"superseded\":[]}}','2026-11-26T00:00:00Z');
+         UPDATE candidates SET state = 'VERIFYING' WHERE candidate_id = 'c1' AND state = 'FROZEN';
+         INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+           VALUES('p','c1/round/1/opened','r1','verification.round_opened','{{\"round_id\":\"c1/round/1\",\"candidate_id\":\"c1\"}}','2026-11-26T00:00:01Z');
+         INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at)
+           VALUES('ev-1','c1','a1','art-1','unit','check','FAIL','product','2026-11-26T00:00:02Z');
+         INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+           VALUES('p','ev-1/evidence','r1','evidence.recorded','{{\"evidence_id\":\"ev-1\",\"record_id\":\"ev-1\",\"candidate_id\":\"c1\",\"outcome\":\"FAIL\",\"deferred_rows\":false}}','2026-11-26T00:00:02Z');
+         UPDATE candidates SET state = 'REJECTED' WHERE candidate_id = 'c1' AND state = 'VERIFYING';
+         INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+           VALUES('p','c1/rejected','r1','candidate.rejected','{{\"candidate_id\":\"c1\",\"round_id\":\"c1/round/1\"}}','2026-11-26T00:00:03Z');
+         -- Late INVALID evidence arrives after REJECTED: production guard excludes REJECTED, so candidate stays REJECTED.
+         INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at)
+           VALUES('ev-2','c1','a1','art-1','unit','check','INVALID','product','2026-11-26T00:00:04Z');
+         UPDATE candidates SET state = 'INVALID' WHERE candidate_id = 'c1' AND state IN ('FROZEN','VERIFYING','ACCEPTED','STALE');
+         INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+           VALUES('p','ev-2/evidence','r1','evidence.recorded','{{\"evidence_id\":\"ev-2\",\"record_id\":\"ev-2\",\"candidate_id\":\"c1\",\"outcome\":\"INVALID\",\"deferred_rows\":false}}','2026-11-26T00:00:04Z');"
+    ))?;
+
+    let h: i64 = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+    let p1 = query(&conn, "r1", None, None, 1, None).expect("p1");
+    assert_eq!(p1.items[0].candidate_state.as_deref(), Some("REJECTED"));
+    let c1 = p1.next_cursor.clone().expect("c1");
+    let p2_before = query(&conn, "r1", None, None, 1, Some(&c1)).expect("p2_before");
+    assert_eq!(p2_before.items[0].evidence_id, "ev-2");
+    assert_eq!(
+        p2_before.items[0].candidate_state.as_deref(),
+        Some("REJECTED")
+    );
+
+    // Commit an unrelated event after H so watermark < current_max triggers historical reconstruction.
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+         VALUES('p','ctrl/after','r1','run.control','{\"note\":\"after\"}','2026-11-26T00:00:05Z')",
+        [],
+    )?;
+    let p2_after = query(&conn, "r1", None, None, 1, Some(&c1)).expect("p2_after");
+    assert_eq!(
+        p2_after, p2_before,
+        "M4T03S5-302: fixed-H evidence page must keep REJECTED (never flip to INVALID) after unrelated commit at seq > H={h}"
+    );
+    Ok(())
+}
+
+fn assert_bounded_16n(label: &str, small: QueryStats, big: QueryStats) {
+    assert!(
+        small.vm_steps > 0 && big.vm_steps > 0,
+        "{label}: expected non-zero VM steps (small={small:?}, big={big:?})"
+    );
+    let vm_limit = (small.vm_steps * 3) / 2 + 250;
+    assert!(
+        big.vm_steps <= vm_limit,
+        "{label}: 16N vm_steps={} exceeded 1.5x N vm_steps={} (limit={vm_limit}; small={small:?}, big={big:?})",
+        big.vm_steps,
+        small.vm_steps
+    );
+    let decode_limit = (small.payloads_decoded * 3) / 2 + 4;
+    assert!(
+        big.payloads_decoded <= decode_limit,
+        "{label}: 16N payloads_decoded={} exceeded 1.5x N payloads_decoded={} (limit={decode_limit})",
+        big.payloads_decoded,
+        small.payloads_decoded
+    );
+    assert_eq!(
+        big.fullscan_steps, 0,
+        "{label}: fullscan_steps must be 0 at 16N, got {}",
+        big.fullscan_steps
+    );
+}
+
+fn seed_evidence_scale(
+    n_events: usize,
+    scenario: &str,
+) -> R<(Connection, Option<String>, Option<String>)> {
+    let conn = Connection::open_in_memory()?;
+    crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+    let sha1 = "a".repeat(64);
+    let sha_art = "c".repeat(64);
+    let commit = "1".repeat(40);
+    conn.execute_batch("BEGIN")?;
+    conn.execute_batch(&format!(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','2026-11-26T00:00:00Z');
+         INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s1','p','{sha1}',1);
+         INSERT INTO requirements(requirement_id,spec_id,title,required_release,release_class) VALUES('REQ-1','s1','r1',1,'required');
+         INSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id) VALUES('AC-1','REQ-1','s1','{{\"test_id\":\"TEST-1\"}}','unit');
+         INSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id) VALUES('AC-2','REQ-1','s1','{{\"test_id\":\"TEST-2\"}}','unit');
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r1','p','s1','RUNNING','BUILD','2026-11-26T00:00:00Z');
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('t1','r1','s1','RUNNING','qa',0,0);
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a1','t1','RUNNING',1,1,1);
+         INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at)
+           VALUES('c1','r1','{commit}','{commit}','{sha1}','{sha1}','{sha1}','/repo','VERIFYING','2026-11-26T00:00:00Z');
+         INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime) VALUES('art-1','{sha_art}','.hoh/objects/sha256/cc/{sha_art}',42,'application/json');
+         INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+           VALUES('p','c1/frozen','r1','candidate.frozen','{{\"candidate_id\":\"c1\",\"superseded\":[]}}','2026-11-26T00:00:00Z');
+         INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+           VALUES('p','c1/round/1/opened','r1','verification.round_opened','{{\"round_id\":\"c1/round/1\",\"candidate_id\":\"c1\"}}','2026-11-26T00:00:00Z');"
+    ))?;
+
+    let mut test_filter: Option<String> = None;
+    let mut cursor_at_h: Option<String> = None;
+
+    match scenario {
+        "filler_events_dense" => {
+            for i in 0..n_events {
+                conn.execute(
+                    "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                     VALUES('p',?1,'r1','run.control','{\"note\":\"fill\"}','2026-11-26T00:00:00Z')",
+                    params![format!("fill/{i:06}")],
+                )?;
+            }
+            for i in 0..5 {
+                let ev = format!("ev-{i:04}");
+                conn.execute(
+                    "INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at) \
+                     VALUES(?1,'c1','a1','art-1','unit','check','PASS','product','2026-11-26T00:00:01Z')",
+                    params![&ev],
+                )?;
+                conn.execute(
+                    "INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason) VALUES('AC-1','s1','c1',?1,'PASS','ok')",
+                    params![&ev],
+                )?;
+                conn.execute(
+                    "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                     VALUES('p',?1,'r1','evidence.recorded',?2,'2026-11-26T00:00:01Z')",
+                    params![
+                        crate::ids::child_id(&ev, "evidence"),
+                        format!(r#"{{"evidence_id":"{ev}","record_id":"{ev}","candidate_id":"c1","outcome":"PASS","deferred_rows":false}}"#)
+                    ],
+                )?;
+            }
+        }
+        "historical_h_replay" => {
+            let mut h_snap = 0i64;
+            for i in 0..n_events {
+                let ev = format!("ev-{i:06}");
+                conn.execute(
+                    "INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at) \
+                     VALUES(?1,'c1','a1','art-1','unit','check','PASS','product','2026-11-26T00:00:01Z')",
+                    params![&ev],
+                )?;
+                conn.execute(
+                    "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                     VALUES('p',?1,'r1','evidence.recorded',?2,'2026-11-26T00:00:01Z')",
+                    params![
+                        crate::ids::child_id(&ev, "evidence"),
+                        format!(r#"{{"evidence_id":"{ev}","record_id":"{ev}","candidate_id":"c1","outcome":"PASS","deferred_rows":false}}"#)
+                    ],
+                )?;
+                h_snap = conn.last_insert_rowid();
+            }
+            conn.execute(
+                "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                 VALUES('p','after/h','r1','run.control','{\"note\":\"after\"}','2026-11-26T00:00:02Z')",
+                [],
+            )?;
+            let digest = query_digest(&json!({"candidate_id": null, "test_id": null, "limit": 1}));
+            cursor_at_h = Some(
+                Cursor {
+                    route: ROUTE.to_owned(),
+                    run: Some("r1".to_owned()),
+                    query_digest: digest,
+                    h: h_snap,
+                    generation: 0,
+                    position: "1".to_owned(),
+                }
+                .encode(),
+            );
+        }
+        "no_match_test_id" => {
+            test_filter = Some("TEST-MISSING".to_owned());
+            for i in 0..n_events {
+                let ev = format!("ev-{i:06}");
+                conn.execute(
+                    "INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at) \
+                     VALUES(?1,'c1','a1','art-1','unit','check','PASS','product','2026-11-26T00:00:01Z')",
+                    params![&ev],
+                )?;
+                conn.execute(
+                    "INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason) VALUES('AC-1','s1','c1',?1,'PASS','ok')",
+                    params![&ev],
+                )?;
+                conn.execute(
+                    "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                     VALUES('p',?1,'r1','evidence.recorded',?2,'2026-11-26T00:00:01Z')",
+                    params![
+                        crate::ids::child_id(&ev, "evidence"),
+                        format!(r#"{{"evidence_id":"{ev}","record_id":"{ev}","candidate_id":"c1","outcome":"PASS","deferred_rows":false}}"#)
+                    ],
+                )?;
+            }
+        }
+        "sparse_test_id" => {
+            test_filter = Some("TEST-2".to_owned());
+            for i in 0..n_events {
+                let ev = format!("ev-{i:06}");
+                conn.execute(
+                    "INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at) \
+                     VALUES(?1,'c1','a1','art-1','unit','check','PASS','product','2026-11-26T00:00:01Z')",
+                    params![&ev],
+                )?;
+                let ac = if i + 1 == n_events { "AC-2" } else { "AC-1" };
+                conn.execute(
+                    "INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason) VALUES(?1,'s1','c1',?2,'PASS','ok')",
+                    params![ac, &ev],
+                )?;
+                conn.execute(
+                    "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                     VALUES('p',?1,'r1','evidence.recorded',?2,'2026-11-26T00:00:01Z')",
+                    params![
+                        crate::ids::child_id(&ev, "evidence"),
+                        format!(r#"{{"evidence_id":"{ev}","record_id":"{ev}","candidate_id":"c1","outcome":"PASS","deferred_rows":false}}"#)
+                    ],
+                )?;
+            }
+        }
+        _ => unreachable!(),
+    }
+    conn.execute_batch("COMMIT")?;
+    Ok((conn, test_filter, cursor_at_h))
+}
+
+#[test]
+fn evidence_page_measured_vm_step_budget_bounded_at_16n() -> R {
+    const N: usize = 1_000;
+    const N16: usize = 16 * N;
+    for scenario in [
+        "filler_events_dense",
+        "historical_h_replay",
+        "no_match_test_id",
+        "sparse_test_id",
+    ] {
+        let (conn_n, test_n, cur_n) = seed_evidence_scale(N, scenario)?;
+        let (conn_16n, test_16n, cur_16n) = seed_evidence_scale(N16, scenario)?;
+        let (_p_n, stats_n) =
+            query_with_stats(&conn_n, "r1", None, test_n.as_deref(), 1, cur_n.as_deref())
+                .expect("N");
+        let (_p_16n, stats_16n) = query_with_stats(
+            &conn_16n,
+            "r1",
+            None,
+            test_16n.as_deref(),
+            1,
+            cur_16n.as_deref(),
+        )
+        .expect("16N");
+        assert_bounded_16n(&format!("evidence/{scenario}"), stats_n, stats_16n);
+    }
+    Ok(())
+}
+
+#[test]
+fn evidence_page_candidate_state_replay_matches_production_transitions() -> R {
+    // DC-M4T03S5a Rule 4 / M4T03S5-302: verify shared transition rule `apply_transition` matches
+    // the production SQL UPDATE guards at every single watermark H = 1..=max_seq across 3 paths:
+    //   c1: FROZEN -> VERIFYING -> REJECTED -> late INVALID evidence (MUST stay REJECTED)
+    //   c2: FROZEN -> VERIFYING -> ACCEPTED -> STALE (superseded by c3) -> INVALID evidence (-> INVALID)
+    //   c3: FROZEN -> VERIFYING -> INVALID evidence (-> INVALID) -> late candidate.rejected (MUST stay INVALID)
+    let conn = Connection::open_in_memory()?;
+    crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+    let sha1 = "a".repeat(64);
+    let sha_art = "c".repeat(64);
+    let commit = "1".repeat(40);
+    conn.execute_batch(&format!(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','2026-11-26T00:00:00Z');
+         INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s1','p','{sha1}',1);
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r1','p','s1','RUNNING','BUILD','2026-11-26T00:00:00Z');
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('t1','r1','s1','RUNNING','qa',0,0);
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a1','t1','RUNNING',1,1,1);
+         INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime) VALUES('art-1','{sha_art}','.hoh/objects/sha256/cc/{sha_art}',42,'application/json');"
+    ))?;
+
+    let mut expected_at_seq: Vec<(i64, String, String)> = Vec::new();
+    let record_live = |conn: &Connection, cid: &str, out: &mut Vec<(i64, String, String)>| -> R {
+        let seq: i64 = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+        let state: String = conn.query_row(
+            "SELECT state FROM candidates WHERE candidate_id = ?1",
+            params![cid],
+            |r| r.get(0),
+        )?;
+        out.push((seq, cid.to_owned(), state));
+        Ok(())
+    };
+
+    // Helper running exact production SQL guards:
+    // c1: FROZEN -> VERIFYING -> REJECTED -> late INVALID evidence
+    conn.execute(
+        "INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at) \
+         VALUES('c1','r1',?1,?1,?2,?2,?2,'/repo','FROZEN','2026-11-26T00:00:00Z')",
+        params![commit, sha1],
+    )?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+         VALUES('p','c1/frozen','r1','candidate.frozen','{\"candidate_id\":\"c1\",\"superseded\":[]}','2026-11-26T00:00:00Z')",
+        [],
+    )?;
+    record_live(&conn, "c1", &mut expected_at_seq)?;
+
+    conn.execute(
+        "UPDATE candidates SET state = 'VERIFYING' WHERE candidate_id = 'c1' AND state = 'FROZEN'",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+         VALUES('p','c1/round/1/opened','r1','verification.round_opened','{\"round_id\":\"c1/round/1\",\"candidate_id\":\"c1\"}','2026-11-26T00:00:01Z')",
+        [],
+    )?;
+    record_live(&conn, "c1", &mut expected_at_seq)?;
+
+    conn.execute(
+        "UPDATE candidates SET state = 'REJECTED' WHERE candidate_id = 'c1' AND state = 'VERIFYING'",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+         VALUES('p','c1/rejected','r1','candidate.rejected','{\"candidate_id\":\"c1\",\"round_id\":\"c1/round/1\"}','2026-11-26T00:00:02Z')",
+        [],
+    )?;
+    record_live(&conn, "c1", &mut expected_at_seq)?;
+
+    conn.execute(
+        "INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at) \
+         VALUES('ev-c1-inv','c1','a1','art-1','unit','check','INVALID','product','2026-11-26T00:00:03Z')",
+        [],
+    )?;
+    conn.execute(
+        &format!(
+            "UPDATE candidates SET state = 'INVALID' WHERE candidate_id = 'c1' AND state IN {}",
+            super::super::candidates::INVALIDATABLE_SQL
+        ),
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+         VALUES('p','ev-c1-inv/evidence','r1','evidence.recorded','{\"evidence_id\":\"ev-c1-inv\",\"candidate_id\":\"c1\",\"outcome\":\"INVALID\",\"deferred_rows\":false}','2026-11-26T00:00:03Z')",
+        [],
+    )?;
+    record_live(&conn, "c1", &mut expected_at_seq)?;
+    assert_eq!(expected_at_seq.last().expect("c1").2, "REJECTED");
+
+    // c2: FROZEN -> VERIFYING -> ACCEPTED -> STALE (superseded by c3) -> INVALID
+    conn.execute(
+        &format!(
+            "UPDATE candidates SET state = 'STALE' WHERE run_id = 'r1' AND state IN {}",
+            super::super::candidates::CURRENT
+        ),
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at) \
+         VALUES('c2','r1',?1,?1,?2,?2,?2,'/repo','FROZEN','2026-11-26T00:00:04Z')",
+        params![commit, sha1],
+    )?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+         VALUES('p','c2/frozen','r1','candidate.frozen','{\"candidate_id\":\"c2\",\"superseded\":[]}','2026-11-26T00:00:04Z')",
+        [],
+    )?;
+    record_live(&conn, "c2", &mut expected_at_seq)?;
+
+    conn.execute(
+        "UPDATE candidates SET state = 'VERIFYING' WHERE candidate_id = 'c2' AND state = 'FROZEN'",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+         VALUES('p','c2/round/1/opened','r1','verification.round_opened','{\"round_id\":\"c2/round/1\",\"candidate_id\":\"c2\"}','2026-11-26T00:00:05Z')",
+        [],
+    )?;
+    record_live(&conn, "c2", &mut expected_at_seq)?;
+
+    conn.execute(
+        "UPDATE candidates SET state = 'ACCEPTED' WHERE candidate_id = 'c2' AND state = 'VERIFYING'",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+         VALUES('p','c2/accepted','r1','candidate.accepted','{\"candidate_id\":\"c2\"}','2026-11-26T00:00:06Z')",
+        [],
+    )?;
+    record_live(&conn, "c2", &mut expected_at_seq)?;
+
+    // c3 freezes and supersedes c2 -> c2 becomes STALE
+    conn.execute(
+        &format!(
+            "UPDATE candidates SET state = 'STALE' WHERE run_id = 'r1' AND state IN {}",
+            super::super::candidates::CURRENT
+        ),
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at) \
+         VALUES('c3','r1',?1,?1,?2,?2,?2,'/repo','FROZEN','2026-11-26T00:00:07Z')",
+        params![commit, sha1],
+    )?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+         VALUES('p','c3/frozen','r1','candidate.frozen','{\"candidate_id\":\"c3\",\"superseded\":[\"c2\"]}','2026-11-26T00:00:07Z')",
+        [],
+    )?;
+    record_live(&conn, "c2", &mut expected_at_seq)?;
+    assert_eq!(expected_at_seq.last().expect("c2 stale").2, "STALE");
+    record_live(&conn, "c3", &mut expected_at_seq)?;
+
+    // c2 receives INVALID evidence while STALE -> becomes INVALID
+    conn.execute(
+        "INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at) \
+         VALUES('ev-c2-inv','c2','a1','art-1','unit','check','INVALID','product','2026-11-26T00:00:08Z')",
+        [],
+    )?;
+    conn.execute(
+        &format!(
+            "UPDATE candidates SET state = 'INVALID' WHERE candidate_id = 'c2' AND state IN {}",
+            super::super::candidates::INVALIDATABLE_SQL
+        ),
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+         VALUES('p','ev-c2-inv/evidence','r1','evidence.recorded','{\"evidence_id\":\"ev-c2-inv\",\"candidate_id\":\"c2\",\"outcome\":\"INVALID\",\"deferred_rows\":false}','2026-11-26T00:00:08Z')",
+        [],
+    )?;
+    record_live(&conn, "c2", &mut expected_at_seq)?;
+    assert_eq!(expected_at_seq.last().expect("c2 invalid").2, "INVALID");
+
+    // c3: VERIFYING -> INVALID -> late rejected (stays INVALID)
+    conn.execute(
+        "UPDATE candidates SET state = 'VERIFYING' WHERE candidate_id = 'c3' AND state = 'FROZEN'",
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+         VALUES('p','c3/round/1/opened','r1','verification.round_opened','{\"round_id\":\"c3/round/1\",\"candidate_id\":\"c3\"}','2026-11-26T00:00:09Z')",
+        [],
+    )?;
+    record_live(&conn, "c3", &mut expected_at_seq)?;
+
+    conn.execute(
+        "INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at) \
+         VALUES('ev-c3-inv','c3','a1','art-1','unit','check','INVALID','product','2026-11-26T00:00:10Z')",
+        [],
+    )?;
+    conn.execute(
+        &format!(
+            "UPDATE candidates SET state = 'INVALID' WHERE candidate_id = 'c3' AND state IN {}",
+            super::super::candidates::INVALIDATABLE_SQL
+        ),
+        [],
+    )?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+         VALUES('p','ev-c3-inv/evidence','r1','evidence.recorded','{\"evidence_id\":\"ev-c3-inv\",\"candidate_id\":\"c3\",\"outcome\":\"INVALID\",\"deferred_rows\":false}','2026-11-26T00:00:10Z')",
+        [],
+    )?;
+    record_live(&conn, "c3", &mut expected_at_seq)?;
+    assert_eq!(expected_at_seq.last().expect("c3 invalid").2, "INVALID");
+
+    // Replay every recorded (seq, cid) after all transitions have committed, and verify
+    // `reconstruct_candidate_state_at_h` reproduces the exact production state at every single H!
+    for (h, cid, expected) in expected_at_seq {
+        let live_state: String = conn.query_row(
+            "SELECT state FROM candidates WHERE candidate_id = ?1",
+            params![&cid],
+            |r| r.get(0),
+        )?;
+        let mut cache = HashMap::new();
+        let mut stats = QueryStats::default();
+        let got = reconstruct_candidate_state_at_h(
+            &conn,
+            "r1",
+            &cid,
+            &live_state,
+            h,
+            &mut cache,
+            &mut stats,
+        )?;
+        assert_eq!(
+            got, expected,
+            "replay mismatch for {cid} at H={h} (live={live_state})"
+        );
+        assert_eq!(stats.fullscan_steps, 0);
+    }
+
+    // Direct unit check on apply_transition guard for REJECTED + InvalidEvidence:
+    assert_eq!(
+        super::super::candidates::apply_transition(
+            Some("REJECTED"),
+            super::super::candidates::CandidateTransition::InvalidEvidence,
+        ),
+        Some("REJECTED")
+    );
+    assert_eq!(
+        super::super::candidates::apply_transition(
+            Some("INVALID"),
+            super::super::candidates::CandidateTransition::Rejected,
+        ),
+        Some("INVALID")
+    );
+    Ok(())
+}
+
+#[test]
+fn evidence_page_window_continuation_across_boundaries_has_no_skips_or_repeats() -> R {
+    let conn = Connection::open_in_memory()?;
+    crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+    let sha1 = "a".repeat(64);
+    let sha_art = "c".repeat(64);
+    let commit = "1".repeat(40);
+    conn.execute_batch("BEGIN")?;
+    conn.execute_batch(&format!(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','2026-11-26T00:00:00Z');
+         INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s1','p','{sha1}',1);
+         INSERT INTO requirements(requirement_id,spec_id,title,required_release,release_class) VALUES('REQ-1','s1','r1',1,'required');
+         INSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id) VALUES('AC-1','REQ-1','s1','{{\"test_id\":\"TEST-1\"}}','unit');
+         INSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id) VALUES('AC-2','REQ-1','s1','{{\"test_id\":\"TEST-2\"}}','unit');
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r1','p','s1','RUNNING','BUILD','2026-11-26T00:00:00Z');
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('t1','r1','s1','RUNNING','qa',0,0);
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a1','t1','RUNNING',1,1,1);
+         INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at)
+           VALUES('c1','r1','{commit}','{commit}','{sha1}','{sha1}','{sha1}','/repo','VERIFYING','2026-11-26T00:00:00Z');
+         INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime) VALUES('art-1','{sha_art}','.hoh/objects/sha256/cc/{sha_art}',42,'application/json');
+         INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+           VALUES('p','c1/frozen','r1','candidate.frozen','{{\"candidate_id\":\"c1\",\"superseded\":[]}}','2026-11-26T00:00:00Z');
+         INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+           VALUES('p','c1/round/1/opened','r1','verification.round_opened','{{\"round_id\":\"c1/round/1\",\"candidate_id\":\"c1\"}}','2026-11-26T00:00:00Z');"
+    ))?;
+
+    let target_indices: std::collections::BTreeSet<usize> = [
+        EVIDENCE_WINDOW_ENTRIES + 16,
+        EVIDENCE_WINDOW_ENTRIES + 17,
+        2 * EVIDENCE_WINDOW_ENTRIES - 1,
+        2 * EVIDENCE_WINDOW_ENTRIES,
+        2 * EVIDENCE_WINDOW_ENTRIES + 1,
+        1299,
+    ]
+    .into_iter()
+    .collect();
+    let mut expected_ids = Vec::new();
+    for i in 0..1300usize {
+        let ev = format!("ev-{i:04}");
+        let ac = if target_indices.contains(&i) {
+            expected_ids.push(ev.clone());
+            "AC-2"
+        } else {
+            "AC-1"
+        };
+        conn.execute(
+            "INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at) \
+             VALUES(?1,'c1','a1','art-1','unit','check','PASS','product','2026-11-26T00:00:01Z')",
+            params![&ev],
+        )?;
+        conn.execute(
+            "INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason) VALUES(?1,'s1','c1',?2,'PASS','ok')",
+            params![ac, &ev],
+        )?;
+        conn.execute(
+            "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+             VALUES('p',?1,'r1','evidence.recorded',?2,'2026-11-26T00:00:01Z')",
+            params![
+                crate::ids::child_id(&ev, "evidence"),
+                format!(r#"{{"evidence_id":"{ev}","record_id":"{ev}","candidate_id":"c1","outcome":"PASS","deferred_rows":false}}"#)
+            ],
+        )?;
+    }
+    conn.execute_batch("COMMIT")?;
+
+    for limit in [1usize, 2, 5] {
+        let mut found = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut saw_empty_continuation = false;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            assert!(pages <= 20, "limit={limit}: cursor loop stalled");
+            let (page, stats) =
+                query_with_stats(&conn, "r1", None, Some("TEST-2"), limit, cursor.as_deref())
+                    .expect("page");
+            assert_eq!(stats.fullscan_steps, 0);
+            assert!(page.items.len() <= limit);
+            if page.items.is_empty() && page.next_cursor.is_some() {
+                saw_empty_continuation = true;
+            }
+            for item in page.items {
+                found.push(item.evidence_id);
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            found, expected_ids,
+            "limit={limit}: window-end continuation must neither skip nor repeat evidence rows"
+        );
+        assert!(
+            saw_empty_continuation,
+            "limit={limit}: expected empty page with non-null next_cursor across 512-entry prefix"
+        );
+    }
+    Ok(())
+}

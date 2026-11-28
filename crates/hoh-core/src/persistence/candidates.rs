@@ -30,8 +30,72 @@ pub enum Frozen {
     Existing { candidate_id: String, state: String },
 }
 
-/// The states of a run's current candidate: a newer freeze makes them STALE.
-const CURRENT: &str = "('FROZEN', 'VERIFYING', 'ACCEPTED')";
+/// The states of a run's current candidate: a newer freeze or stale judgment makes them STALE.
+pub(super) const CURRENT: &str = "('FROZEN', 'VERIFYING', 'ACCEPTED')";
+
+/// The states from which a vetoed (`INVALID`) evidence record transitions a candidate to `INVALID`.
+/// Explicitly excludes `REJECTED` (terminal) and `INVALID` (already terminal) (ADR-028, M4T03S5-302).
+pub(super) const INVALIDATABLE_SQL: &str = "('FROZEN', 'VERIFYING', 'ACCEPTED', 'STALE')";
+
+/// Authoritative candidate lifecycle events driving `candidates.state` transitions (shared between
+/// production writers and fixed-H historical reconstruction in `evidence_page`, DC-M4T03S5a Rule 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CandidateTransition {
+    Frozen,
+    RoundOpened,
+    Accepted,
+    Rejected,
+    SupersededOrStale,
+    InvalidEvidence,
+}
+
+fn canonical_state(state: &str) -> Option<&'static str> {
+    match state {
+        "FROZEN" => Some("FROZEN"),
+        "VERIFYING" => Some("VERIFYING"),
+        "ACCEPTED" => Some("ACCEPTED"),
+        "REJECTED" => Some("REJECTED"),
+        "STALE" => Some("STALE"),
+        "INVALID" => Some("INVALID"),
+        _ => None,
+    }
+}
+
+/// Apply one candidate lifecycle transition using the exact same guards as the production SQL
+/// writers (`candidates.rs`, `results.rs`, `closing.rs`, `join.rs`, `recovery.rs`, `evidence.rs`).
+pub(super) fn apply_transition(
+    current: Option<&str>,
+    event: CandidateTransition,
+) -> Option<&'static str> {
+    match event {
+        CandidateTransition::Frozen => Some("FROZEN"),
+        CandidateTransition::RoundOpened => match current {
+            Some("FROZEN") => Some("VERIFYING"),
+            Some(other) => canonical_state(other),
+            None => None,
+        },
+        CandidateTransition::Accepted => match current {
+            Some("VERIFYING") => Some("ACCEPTED"),
+            Some(other) => canonical_state(other),
+            None => None,
+        },
+        CandidateTransition::Rejected => match current {
+            Some("VERIFYING") => Some("REJECTED"),
+            Some(other) => canonical_state(other),
+            None => None,
+        },
+        CandidateTransition::SupersededOrStale => match current {
+            Some("FROZEN" | "VERIFYING" | "ACCEPTED") => Some("STALE"),
+            Some(other) => canonical_state(other),
+            None => None,
+        },
+        CandidateTransition::InvalidEvidence => match current {
+            Some("FROZEN" | "VERIFYING" | "ACCEPTED" | "STALE") => Some("INVALID"),
+            Some(other) => canonical_state(other),
+            None => None,
+        },
+    }
+}
 
 /// Freeze `job` in one transaction: refused with nothing written when the run does not exist, the content belongs to
 /// another run, or the specification, environment or test plan bytes are not among the objects it registers.
