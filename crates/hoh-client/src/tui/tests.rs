@@ -2737,6 +2737,37 @@ fn test_dc_m4t02_draw_order_equals_key_order_for_every_layer_combination() {
         );
     }
 
+    // M4T02P-003. Question sits above Slash. With the menu open, Tab/Down/Enter
+    // answers the question. Placing Question under Slash makes Enter run SetMode.
+    let mut app = app_in(dir.path());
+    app.attach("R", "BLOCKED");
+    app.projection(&serde_json::json!({"state":"BLOCKED","projection":{"mode":"PLAN","questions":[{
+        "question_id":"Q","text":"请选择发布方式",
+        "choices":[{"choice_id":"first","label":"第一种方式"},{"choice_id":"second","label":"第二种方式"}]
+    }]}}));
+    typed(&mut app, "/");
+    let menu = shown(&app);
+    app.key(key(KeyCode::Tab));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    let requests = app.take_requests();
+    let answered = matches!(
+        requests.first(),
+        Some(Request::Answer { question_id, choice })
+            if question_id == "Q" && choice == "second"
+    );
+    let set_mode = requests
+        .iter()
+        .any(|item| matches!(item, Request::SetMode(_)));
+    if !menu.contains("命令 ·") || !answered || set_mode {
+        fail(
+            "question-above-slash",
+            format!(
+                "Tab/Down/Enter with the menu open did not answer\nmenu:\n{menu}\nrequests: {requests:?}"
+            ),
+        );
+    }
+
     assert!(
         failures.is_empty(),
         "draw order and key order disagree:\n{}",
