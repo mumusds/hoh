@@ -60,7 +60,7 @@ async fn test_064_01_cr044_runner_started_at_is_write_once_and_rolls_back() -> R
     use crate::persistence::{AttemptFacts, AttemptMove, PersistError};
     let dir = tempfile::Builder::new()
         .prefix("m4t03-start-runner-")
-        .tempdir_in("/home/ai/dev")?;
+        .tempdir()?;
     let (store, path) = open(&dir)?;
     Connection::open(&path)?.execute_batch(WORLD)?;
     let clock = at("2026-11-07T00:00:00Z")?;
