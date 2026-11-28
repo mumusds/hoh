@@ -171,6 +171,10 @@ pub(crate) const TIMINGS: &[Timing] = {
             writes: &[(0, b"\x1b"), (500, b"\r")],
             keys: &[Esc, Enter],
         },
+        // Exactly 30 ms is a race in the real loop (`tui.rs`): its 30 ms poll starts after a read and a draw and
+        // starts again when a SIGWINCH interrupts it, so the CR may come either side of the wait. The decoder test
+        // models the side where the wait has run out ([Esc, Enter]); the other side is Alt+Enter (the 29 ms row).
+        // The guard refuses both decodings, and the PTY test keeps its anchors off the edge: 10/20 ms, 50/100/500 ms.
         Timing {
             name: "Esc, Enter just as the 30 ms wait runs out",
             writes: &[(0, b"\x1b"), (30, b"\r")],
