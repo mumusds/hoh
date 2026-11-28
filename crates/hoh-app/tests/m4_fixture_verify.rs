@@ -188,23 +188,30 @@ fn root_requirements(
         .copied()
         .filter(|r| !listed.iter().any(|(p, _)| p == r))
         .collect();
-    let object_files = listed
+    let object_files: BTreeSet<&str> = listed
         .iter()
-        .filter(|(p, _)| p.starts_with("project/.hoh/objects/"))
-        .count();
+        .map(|(p, _)| p.as_str())
+        .filter(|p| p.starts_with("project/.hoh/objects/"))
+        .collect();
     let objects: Vec<Value> = std::fs::read_to_string(root.join("objects.jsonl"))?
         .lines()
         .map(serde_json::from_str)
         .collect::<Result<_, _>>()?;
-    let mut objects_hashed = objects.len() == 10;
+    // One line per object file of the store: the 10 registered objects of 16 KiB, the old store's other objects, and
+    // its resource bundle, the one file without an artifact row (prepare.py's check).
+    let (mut in_list, mut objects_hashed) = (BTreeSet::new(), true);
     for o in &objects {
-        let path = root
-            .join("project")
-            .join(o["path"].as_str().ok_or("object path")?);
-        objects_hashed &= o["bytes"] == 16384
-            && o["registered"] == true
+        let rel = format!("project/{}", o["path"].as_str().ok_or("object path")?);
+        let path = root.join(&rel);
+        objects_hashed &= o["bytes"] == std::fs::metadata(&path)?.len()
             && o["sha256"].as_str() == Some(sha256_file(&path)?.as_str());
+        in_list.insert(rel);
     }
+    let fixture_objects = objects
+        .iter()
+        .filter(|o| o["bytes"] == 16384 && o["registered"] == true)
+        .count();
+    let unregistered = objects.iter().filter(|o| o["registered"] != true).count();
     let record: Value = serde_json::from_slice(&std::fs::read(root.join("build/record.json"))?)?;
     let tracked: BTreeSet<String> = git(
         repo,
@@ -273,8 +280,9 @@ fn root_requirements(
     }
     Ok(json!({
         "required_artifacts_listed": missing.is_empty(),
-        "object_files_listed": object_files == 10,
-        "objects_jsonl_hashed": objects_hashed,
+        "object_files_listed": in_list.iter().map(String::as_str).collect::<BTreeSet<_>>() == object_files
+            && in_list.len() == objects.len(),
+        "objects_jsonl_hashed": objects_hashed && fixture_objects == 10 && unregistered == 1,
         "build_record_is_the_manifests": manifest["build_record"] == record,
         "record_self_is_head": record["self"]["commit"] == git(repo, &["rev-parse", "HEAD"])?,
         "record_identity_files": identity == tracked && identity_hashed
