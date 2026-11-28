@@ -54,6 +54,79 @@ fn at(text: &str) -> R<SystemTime> {
     parse_rfc3339(text).ok_or_else(|| format!("not a time: {text}").into())
 }
 
+// Addendum 4 producer audit diagnostic. This witnesses an information gap, not a reducer rule:
+// the public Store accepts both requests but does not record the bit that decides the task CAS.
+#[tokio::test]
+async fn cr044_producer_audit_repair_hold_is_not_recoverable_from_events() -> R {
+    use crate::persistence::{AttemptFacts, Repair, RepairRequest, RepairVerdict};
+    let mut observations = Vec::new();
+    for hold in [false, true] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t03-repair-audit-")
+            .tempdir()?;
+        let (store, path) = open(&dir)?;
+        // Only the existing project/spec/session fixture is seeded. The state under audit is
+        // reached and changed through the scheduler, runner and repair Store entry points.
+        Connection::open(&path)?.execute_batch(WORLD)?;
+        let clock = at("2026-11-07T00:00:00Z")?;
+        let dispatched = store
+            .schedule_round("R", context(clock))
+            .await?
+            .dispatched
+            .ok_or("no dispatch")?;
+        let notice = store
+            .runner_waiting("p1")
+            .await?
+            .dispatches
+            .into_iter()
+            .find(|d| d.attempt_id == dispatched.attempt_id)
+            .ok_or("no notice")?;
+        assert!(store.runner_received(notice, clock).await?);
+        assert!(
+            store
+                .runner_running(&dispatched.attempt_id, AttemptFacts::default(), json!({}))
+                .await?
+        );
+        let reader = store.reader()?;
+        let before = reader.events_after(0, 500)?.last().ok_or("no events")?.seq;
+        assert_eq!(
+            store
+                .request_repair(RepairRequest {
+                    run_id: "R".into(),
+                    task_id: "T1".into(),
+                    repair: Repair::Local {
+                        fingerprint: "F".into()
+                    },
+                    limit: 0,
+                    detail: "same audited request".into(),
+                    action_id: Some("same-action".into()),
+                    hold,
+                })
+                .await?,
+            RepairVerdict::Refused { count: 0 }
+        );
+        let events: Vec<_> = reader
+            .events_after(before, 500)?
+            .into_iter()
+            .map(|e| (e.event_id, e.run_id, e.kind, e.payload))
+            .collect();
+        let state: String = Connection::open(&path)?.query_row(
+            "SELECT state FROM tasks WHERE task_id='T1'",
+            [],
+            |r| r.get(0),
+        )?;
+        eprintln!("CR044 repair hold={hold}: state={state}, events={events:?}");
+        observations.push((state, events));
+    }
+    assert_eq!(observations[0].0, "BLOCKED");
+    assert_eq!(observations[1].0, "RUNNING");
+    assert_eq!(
+        observations[0].1, observations[1].1,
+        "same event facts cannot determine these different authoritative states"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_064_01_cr044_runner_started_at_is_write_once_and_rolls_back() -> R {
     use crate::lifecycle::AttemptState;
