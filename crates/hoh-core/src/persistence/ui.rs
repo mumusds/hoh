@@ -7,7 +7,9 @@ use serde_json::Value;
 
 #[cfg(test)]
 pub(super) mod audit;
+mod backfill;
 mod reducer;
+mod stream;
 
 // The actor reads this only after the source transaction has rolled back. Keeping the
 // notification outside SQLite is necessary: a row written inside that transaction rolls back too.
@@ -405,6 +407,7 @@ pub(super) fn backfill(
         }
     }
     let tx = super::writer::begin(conn, ctx)?;
+    let changes_before = tx.total_changes();
     let max: i64 = tx
         .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))
         .map_err(sqlite_error)?;
@@ -425,35 +428,13 @@ pub(super) fn backfill(
         begin_new_generation(&tx, state.generation, max)?;
         state = status(&tx)?;
     }
-    // Only identity/lifecycle fields cross the backfill boundary; legacy megabyte transcripts stay untouched.
-    let sql = "SELECT seq,run_id,kind,payload_json FROM events WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 500";
-    let mut source = tx.prepare(sql).map_err(sqlite_error)?;
-    let mut rows = source
-        .query(params![state.indexed_through, max])
-        .map_err(sqlite_error)?;
-    let mut bytes = 0usize;
-    let mut through = state.indexed_through;
-    while let Some(row) = rows.next().map_err(sqlite_error)? {
-        let seq: i64 = row.get(0).map_err(sqlite_error)?;
-        let run: Option<String> = row.get(1).map_err(sqlite_error)?;
-        let kind: String = row.get(2).map_err(sqlite_error)?;
-        let raw: String = row.get(3).map_err(sqlite_error)?;
-        let size = raw.len() + kind.len() + run.as_ref().map_or(0, String::len) + 8;
-        if bytes > 0 && bytes + size > 1 << 20 {
-            break;
-        }
-        let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        if let Some(reason) =
-            try_index(&tx, state.generation, seq, run.as_deref(), &kind, &payload)?
-        {
-            diagnose(&tx, state.generation, seq, &reason)?;
-        }
-        bytes += size;
-        through = seq;
-    }
-    drop(rows);
-    drop(source);
-    let boundaries = complete_boundaries(&tx, state.generation)?;
+    let batch = backfill::run(&tx, &state, max)?;
+    let through = batch.through;
+    let boundaries = if batch.pending_seq.is_none() && through == max {
+        complete_boundaries(&tx, state.generation)?
+    } else {
+        true
+    };
     // The boundary check and malformed-event diagnostic may have appended events in this batch.
     let watermark: i64 = stmt(&tx, StmtId::Watermark)?
         .query_row([], |r| r.get(0))
@@ -463,17 +444,29 @@ pub(super) fn backfill(
             state.generation,
             through,
             watermark,
-            state.pending_seq,
-            state.pending_key,
+            batch.pending_seq,
+            batch.pending_key,
             state.indexed_through,
             state.pending_seq,
             state.pending_key
         ])
         .map_err(sqlite_error)?;
     exact_one(changed, "GenerationAdvance")?;
-    if boundaries && through == watermark && state.pending_seq.is_none() {
+    if boundaries && through == watermark && batch.pending_seq.is_none() {
         activate(&tx, state.generation, watermark)?;
     }
+    if tx.total_changes() - changes_before > 500
+        || batch.stats.input + batch.stats.carried > 1 << 20
+    {
+        return Err(PersistError::IntegrityViolation(
+            "UI sub-batch exceeded row/input budget".into(),
+        ));
+    }
+    #[cfg(test)]
+    backfill::record_stats(backfill::Stats {
+        rows: tx.total_changes() - changes_before,
+        ..batch.stats
+    });
     super::writer::commit(tx, ctx)?;
     status(conn)
 }
@@ -622,6 +615,25 @@ fn validate(kind: &str, p: &Value) -> Result<(), PersistError> {
     }
     Ok(())
 }
+fn classification(
+    conn: &Connection,
+    generation: i64,
+    kind: &str,
+    p: &Value,
+    run: Option<&str>,
+) -> Result<Result<Vec<reducer::Change>, String>, PersistError> {
+    let classified = if crate::kinds::ProducedEventKind::parse(kind).is_none() {
+        Err(format!("unclassified event kind: {kind}"))
+    } else if let Err(error) = validate(kind, p) {
+        Err(error.to_string())
+    } else {
+        reducer::classify(kind, p, run)
+    };
+    Ok(match classified {
+        Ok(changes) => reducer::resolve(conn, generation, changes)?,
+        Err(reason) => Err(reason),
+    })
+}
 /// Classification failures have no state transition. SQL and authoritative-boundary errors
 /// from applying the base identity remain errors and roll back the source transaction.
 fn try_index(
@@ -632,17 +644,7 @@ fn try_index(
     kind: &str,
     p: &Value,
 ) -> Result<Option<String>, PersistError> {
-    let classified = if crate::kinds::ProducedEventKind::parse(kind).is_none() {
-        Err(format!("unclassified event kind: {kind}"))
-    } else if let Err(error) = validate(kind, p) {
-        Err(error.to_string())
-    } else {
-        reducer::classify(kind, p, run)
-    };
-    let classified = match classified {
-        Ok(changes) => reducer::resolve(conn, changes)?,
-        Err(reason) => Err(reason),
-    };
+    let classified = classification(conn, generation, kind, p, run)?;
     let diagnostic = match classified {
         Ok(changes) => {
             reducer::apply(conn, generation, seq, &changes)?;
