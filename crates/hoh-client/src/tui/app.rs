@@ -901,6 +901,24 @@ struct Attached {
     folded: super::fold::Projection,
 }
 
+/// A public block id is resolved. An event id is resolved only with a non-empty
+/// `project_id` (`event:{project}:{seq}:0`). `event::{seq}:0` is not.
+fn block_identity_resolved(block_id: &str) -> bool {
+    match block_id.strip_prefix("event:") {
+        Some(rest) => !rest.is_empty() && !rest.starts_with(':'),
+        None => !block_id.is_empty(),
+    }
+}
+
+/// Newest folded seq whose block identity is already resolved (for example `run.last`
+/// when that event has been folded). The snapshot watermark is not a candidate until
+/// that seq is in the folded document.
+fn newest_resolved_block(run: &Attached) -> Option<String> {
+    run.folded.seqs.iter().rev().find_map(|(_, view)| {
+        block_identity_resolved(&view.block_id).then(|| view.block_id.clone())
+    })
+}
+
 /// The built-in default mode (REQ-001; docs/adr/ADR-022.md decision 6).
 const DEFAULT_MODE: &str = "AUTO";
 
@@ -966,8 +984,12 @@ pub struct App {
     /// The status page (AC-011-04). Scroll is the first visible fact.
     status_page: bool,
     status_scroll: usize,
-    /// Seq pinned on the first Ctrl+N. Its identity is the folded block id.
-    anchor_seq: Option<i64>,
+    /// Block identity pinned on the first Ctrl+N, frozen from the newest folded seq
+    /// whose identity is already resolved. A snapshot watermark that is not folded
+    /// is not a pin. Later events do not rewrite it.
+    anchor_identity: Option<String>,
+    /// The first Ctrl+N has chosen a pin, even when nothing was resolved yet.
+    anchor_pinned: bool,
     anchor_offset: usize,
     /// The last frame's size. `(0, 0)` means nothing has been drawn yet, which is not a tiny frame.
     drawn: std::cell::Cell<(u16, u16)>,
@@ -1026,7 +1048,8 @@ impl App {
             palette: None,
             status_page: false,
             status_scroll: 0,
-            anchor_seq: None,
+            anchor_identity: None,
+            anchor_pinned: false,
             anchor_offset: 0,
             drawn: std::cell::Cell::new((0, 0)),
             diag_scroll: 0,
@@ -2631,28 +2654,25 @@ impl App {
     }
 
     fn anchor_line(&self) -> Option<String> {
-        let run = self.run.as_ref()?;
         if self.anchor_offset == 0 {
             return None;
         }
-        let seq = self.anchor_seq.unwrap_or(0);
-        let identity = run
-            .folded
-            .seqs
-            .get(&seq)
-            .map(|view| view.block_id.clone())
-            .unwrap_or_else(|| {
-                format!("event:{}:{seq}:0", run.project_id.as_deref().unwrap_or(""))
-            });
+        // The identity was resolved in the folded document at the pin. It is not
+        // recomputed from the snapshot watermark or from `project_id` that arrives later,
+        // so an event id with an empty project id is never shown.
+        let identity = self.anchor_identity.as_deref()?;
         Some(format!("锚 {identity}/{}", self.anchor_offset))
     }
 
     fn bump_anchor(&mut self) {
-        let Some(run) = &self.run else {
+        if self.run.is_none() {
             return;
-        };
-        if self.anchor_seq.is_none() {
-            self.anchor_seq = Some(run.snapshot["watermark"].as_i64().unwrap_or(run.last));
+        }
+        if !self.anchor_pinned {
+            self.anchor_pinned = true;
+            if let Some(identity) = self.run.as_ref().and_then(newest_resolved_block) {
+                self.anchor_identity = Some(identity);
+            }
         }
         self.anchor_offset = self.anchor_offset.saturating_add(1);
     }
