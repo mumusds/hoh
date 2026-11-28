@@ -371,12 +371,11 @@ fn accept(
         writer::write(tx, &commit, ctx)?;
         return Ok("refused");
     }
-    let changed = tx
-        .execute(
-            "UPDATE candidates SET state = 'ACCEPTED' WHERE candidate_id = ?1 AND state = 'VERIFYING'",
-            params![at.candidate],
-        )
-        .map_err(sqlite_error)?;
+    let changed = super::candidates::transition(
+        tx,
+        at.candidate,
+        super::candidates::CandidateTransition::Accepted,
+    )?;
     if changed != 1 {
         return at.skipped(tx, ctx);
     }
@@ -424,12 +423,11 @@ fn reject(
     ctx: &Ctx<'_>,
     done: &mut Reconciled,
 ) -> Result<&'static str, PersistError> {
-    let changed = tx
-        .execute(
-            "UPDATE candidates SET state = 'REJECTED' WHERE candidate_id = ?1 AND state = 'VERIFYING'",
-            params![at.candidate],
-        )
-        .map_err(sqlite_error)?;
+    let changed = super::candidates::transition(
+        tx,
+        at.candidate,
+        super::candidates::CandidateTransition::Rejected,
+    )?;
     if changed != 1 {
         return at.skipped(tx, ctx);
     }
