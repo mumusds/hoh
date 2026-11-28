@@ -83,6 +83,11 @@ pub(super) fn ui_task_in(
     run_id: &str,
     watermark: i64,
 ) -> Result<Option<UiTask>, PersistError> {
+    if conn.is_autocommit() {
+        return Err(PersistError::BadRequest(
+            "ui_task_in requires an active read transaction".to_owned(),
+        ));
+    }
     if watermark < 0 {
         return Err(PersistError::BadRequest(
             "watermark must be non-negative".to_owned(),
