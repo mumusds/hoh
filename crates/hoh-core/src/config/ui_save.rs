@@ -17,7 +17,9 @@
 //! No inter-process lock is taken in S0. Because POSIX does not provide an atomic compare-and-rename, a narrow TOCTOU
 //! window exists between the pre-rename digest re-read and `rename(2)`: if two writers race inside that window, the
 //! later rename wins. Stale own temp files left by a crash are ignored by git (`.hoh/.gitignore` holds `*`) and cleaned
-//! on the next save; unrelated files are never removed.
+//! on the next save only when they are regular files matching this module's exact `<pid>-<16hex>-<seq>` naming whose
+//! embedded PID is no longer alive (`kill(pid, 0) == ESRCH`) and whose mtime is at least [`STALE_TEMP_MIN_AGE`] old;
+//! temps belonging to a live PID and unrelated files are never removed.
 
 use super::{Config, ConfigError, FILE, Keybinding, VERSION, parse};
 use sha2::{Digest as _, Sha256};
@@ -31,6 +33,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const TEMP_PREFIX: &str = "config.toml.ui-save.";
 /// Exact filename suffix for temporary files created by this module.
 pub const TEMP_SUFFIX: &str = ".tmp";
+/// Minimum mtime age before a dead-PID temp file is eligible for stale-temp cleanup (guards against PID reuse).
+pub const STALE_TEMP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 /// Default mode when creating `.hoh/config.toml` for the first time.
 const DEFAULT_NEW_FILE_MODE: u32 = 0o600;
 
@@ -420,11 +424,57 @@ fn unique_temp_path<E>(dir: &Path) -> Result<PathBuf, UiSaveError<E>> {
     Ok(dir.join(name))
 }
 
+fn parse_own_temp_pid(file_name: &str) -> Option<u32> {
+    let body = file_name
+        .strip_prefix(TEMP_PREFIX)?
+        .strip_suffix(TEMP_SUFFIX)?;
+    let mut parts = body.split('-');
+    let pid_str = parts.next()?;
+    let rand_str = parts.next()?;
+    let seq_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if rand_str.len() != 16 || !rand_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if seq_str.is_empty() || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let _seq: u64 = seq_str.parse().ok()?;
+    let pid: u32 = pid_str.parse().ok()?;
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    Some(pid)
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return true;
+    };
+    let Some(pid_t) = rustix::process::Pid::from_raw(raw_pid) else {
+        return true;
+    };
+    match rustix::process::test_kill_process(pid_t) {
+        Ok(()) | Err(rustix::io::Errno::PERM) => true,
+        Err(rustix::io::Errno::SRCH) => false,
+        Err(_) => true,
+    }
+}
+
 fn clean_stale_own_temps(dir: &Path, skip: Option<&Path>) -> Vec<PathBuf> {
     let mut removed = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return removed;
     };
+    let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
         if skip.is_some_and(|s| s == path) {
@@ -433,14 +483,31 @@ fn clean_stale_own_temps(dir: &Path, skip: Option<&Path>) -> Vec<PathBuf> {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !is_own_temp_name(&name) {
+        let Some(pid) = parse_own_temp_pid(&name) else {
             continue;
-        }
+        };
         // Only remove regular files, never symlinks or directories.
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_file() && std::fs::remove_file(&path).is_ok() {
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        // Never remove a temp belonging to a live process, regardless of age.
+        if is_pid_alive(pid) {
+            continue;
+        }
+        // Against PID reuse and clock skew, only clean dead-PID residue at least STALE_TEMP_MIN_AGE old.
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < STALE_TEMP_MIN_AGE {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
             removed.push(path);
         }
     }
@@ -834,19 +901,43 @@ mod tests {
         let _path = write_config(dir.path(), original)?;
         let hoh = dir.path().join(".hoh");
 
+        let dead_pid = reap_dead_pid()?;
         let stale_own = hoh.join(format!(
-            "{TEMP_PREFIX}99999-deadbeef00000000-0{TEMP_SUFFIX}"
+            "{TEMP_PREFIX}{dead_pid}-deadbeef00000000-0{TEMP_SUFFIX}"
         ));
         let unrelated_tmp = hoh.join("config.toml.other.tmp");
         let backup = hoh.join("config.toml.bak");
         let target_for_link = hoh.join("keep-target.txt");
-        let own_named_symlink = hoh.join(format!("{TEMP_PREFIX}symlink{TEMP_SUFFIX}"));
+        let own_named_symlink = hoh.join(format!(
+            "{TEMP_PREFIX}{dead_pid}-deadbeef00000001-0{TEMP_SUFFIX}"
+        ));
 
         std::fs::write(&stale_own, "partial crash output")?;
+        set_file_mtime(
+            &stale_own,
+            std::time::SystemTime::now() - (STALE_TEMP_MIN_AGE + std::time::Duration::from_secs(60)),
+        )?;
         std::fs::write(&unrelated_tmp, "user temp")?;
         std::fs::write(&backup, "user backup")?;
         std::fs::write(&target_for_link, "do not delete")?;
         std::os::unix::fs::symlink(&target_for_link, &own_named_symlink)?;
+        // Backdate the symlink itself so the regular-file guard (not the age guard) is what keeps it.
+        let past = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .saturating_sub(STALE_TEMP_MIN_AGE + std::time::Duration::from_secs(60));
+        let ts = rustix::fs::Timespec {
+            tv_sec: i64::try_from(past.as_secs())?,
+            tv_nsec: i64::from(past.subsec_nanos()),
+        };
+        rustix::fs::utimensat(
+            rustix::fs::CWD,
+            &own_named_symlink,
+            &rustix::fs::Timestamps {
+                last_access: ts,
+                last_modification: ts,
+            },
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        )?;
 
         let outcome = update_keybindings(dir.path(), &[kb("list.copy", "list", "c")], accept_all)?;
         assert!(!stale_own.exists(), "own stale temp file must be cleaned");
@@ -858,6 +949,127 @@ mod tests {
             "symlinks must not be removed by crash cleanup"
         );
         assert!(target_for_link.exists());
+        Ok(())
+    }
+
+    struct ChildGuard(Option<std::process::Child>);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn set_file_mtime(path: &Path, time: std::time::SystemTime) -> R {
+        let file = std::fs::OpenOptions::new().write(true).open(path)?;
+        file.set_modified(time)?;
+        Ok(())
+    }
+
+    fn reap_dead_pid() -> R<u32> {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()?;
+        let pid = child.id();
+        let status = child.wait()?;
+        assert!(status.success());
+        Ok(pid)
+    }
+
+    #[test]
+    fn live_peer_temp_file_is_never_deleted_by_concurrent_save() -> R {
+        use std::io::BufRead as _;
+
+        let dir = tempfile::tempdir()?;
+        let original = "config_version = \"1.0\"\n[ui]\nmouse = true\n";
+        let _path = write_config(dir.path(), original)?;
+        let hoh = dir.path().join(".hoh");
+
+        // Spawn a real peer process that creates a temp file with its own PID and keeps it open.
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "f=\"$1/config.toml.ui-save.$$-0123456789abcdef-0.tmp\"; exec 3>\"$f\"; printf 'in-flight' >&3; printf '%s\\n' \"$f\"; read _ || true",
+                "--",
+            ])
+            .arg(&hoh)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        let child_pid = child.id();
+        let stdout = child.stdout.take().ok_or("missing child stdout")?;
+        let stdin = child.stdin.take().ok_or("missing child stdin")?;
+        let mut guard = ChildGuard(Some(child));
+
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let live_temp = PathBuf::from(line.trim());
+        assert!(live_temp.is_file(), "child must have created {live_temp:?}");
+
+        // Even an older temp file carrying the live peer's PID must never be deleted.
+        let aged_live_temp = hoh.join(format!(
+            "{TEMP_PREFIX}{child_pid}-fedcba9876543210-1{TEMP_SUFFIX}"
+        ));
+        std::fs::write(&aged_live_temp, "still-owned-by-live-pid")?;
+        set_file_mtime(
+            &aged_live_temp,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+        )?;
+
+        let outcome = update_keybindings(dir.path(), &[kb("list.copy", "list", "c")], accept_all)?;
+        assert!(
+            live_temp.exists(),
+            "in-flight temp held open by live peer must survive concurrent save"
+        );
+        assert!(
+            aged_live_temp.exists(),
+            "aged temp owned by live PID must never be deleted"
+        );
+        assert!(!outcome.cleaned_temp_files.contains(&live_temp));
+        assert!(!outcome.cleaned_temp_files.contains(&aged_live_temp));
+        assert_eq!(std::fs::read_to_string(&live_temp)?, "in-flight");
+
+        // Let the peer exit cleanly and reap it before tempdir drops.
+        drop(stdin);
+        if let Some(mut c) = guard.0.take() {
+            let _ = c.wait();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dead_pid_temp_file_is_cleaned_only_after_minimum_age() -> R {
+        let dir = tempfile::tempdir()?;
+        let original = "config_version = \"1.0\"\n[ui]\nmouse = true\n";
+        let _path = write_config(dir.path(), original)?;
+        let hoh = dir.path().join(".hoh");
+
+        let dead_pid = reap_dead_pid()?;
+        let fresh_dead = hoh.join(format!(
+            "{TEMP_PREFIX}{dead_pid}-1111222233334444-0{TEMP_SUFFIX}"
+        ));
+        let aged_dead = hoh.join(format!(
+            "{TEMP_PREFIX}{dead_pid}-5555666677778888-1{TEMP_SUFFIX}"
+        ));
+        std::fs::write(&fresh_dead, "recent dead-pid temp")?;
+        std::fs::write(&aged_dead, "aged dead-pid residue")?;
+        set_file_mtime(
+            &aged_dead,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(120),
+        )?;
+
+        let outcome = update_keybindings(dir.path(), &[kb("list.copy", "list", "c")], accept_all)?;
+        assert!(
+            fresh_dead.exists(),
+            "temp younger than minimum age must not be removed (protects against PID reuse)"
+        );
+        assert!(!outcome.cleaned_temp_files.contains(&fresh_dead));
+        assert!(!aged_dead.exists(), "aged dead-pid temp must be cleaned");
+        assert!(outcome.cleaned_temp_files.contains(&aged_dead));
         Ok(())
     }
 
