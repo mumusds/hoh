@@ -133,7 +133,8 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         return 1
     t0 = time.monotonic()
     try:
-        r = client.from_env({'op': 'phase_start', 'phase': name, 'limit_seconds': limit, 'started_mono': t0})
+        r = client.from_env({'op': 'phase_start', 'phase': name, 'limit_seconds': limit, 'started_mono': t0,
+                             'dry_run': dry_run_limits is not None})
     except client.GuardianError as exc:
         r = {'ok': False, 'error': str(exc)}
     if not r.get('ok'):

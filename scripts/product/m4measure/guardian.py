@@ -159,8 +159,11 @@ class Guardian:
             refuse = 'cleanup started'
         elif self.timeouts:
             refuse = f'an earlier PHASE_TIMEOUT ({self.timeouts[0]["phase"]}): later phases do not run'
-        elif name in ('backfill', 'measure') and self.phases.get('fixture_verify', {}).get('status') == 'FAIL':
-            refuse = 'PHASE_FAILED_EARLIER (fixture_verify): work goes directly to teardown'
+        elif name in ('backfill', 'measure') and not msg.get('dry_run') \
+                and self.phases.get('fixture_verify', {}).get('status') != 'PASS':
+            # Fail closed: a fixture_verify that never ran, or whose runner died before phase_end, is not a PASS.
+            verified = self.phases.get('fixture_verify', {}).get('status') or 'not ended with PASS'
+            refuse = f'PHASE_FAILED_EARLIER (fixture_verify {verified}): work goes directly to teardown'
         elif time.monotonic() >= self.hello['deadlines']['work_mono']:
             refuse = 'the work deadline has passed'
         elif name in self.phases:
