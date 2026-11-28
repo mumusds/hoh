@@ -16,6 +16,7 @@ use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
 use unicode_segmentation::UnicodeSegmentation as _;
 
 const ROUTE: &str = "artifact_search";
@@ -663,37 +664,38 @@ impl StreamingUtf8 {
 /// Extra padding bytes beyond `MAX_CONTEXT_BYTES` when reading context windows so any grapheme
 /// crossing a clipped window edge is guaranteed > `MAX_CONTEXT_BYTES` and can be safely excluded.
 const CONTEXT_READ_PAD: u64 = (MAX_CONTEXT_BYTES + 8) as u64;
+/// Maximum backward byte scan allowed to resolve pre-context-dependent UAX #29 grapheme
+/// boundaries (e.g. long Regional Indicator runs or ZWJ chains, M4T03S5-303). If a boundary
+/// cannot be proven within this budget, context conservatively returns empty rather than guessing.
+const MAX_PRECONTEXT_SCAN_BYTES: u64 = 64 * 1024;
+/// Chunk size for incremental backward pre-context reads when `GraphemeCursor` requests `PreContext`.
+const PRECONTEXT_CHUNK_BYTES: u64 = 4096;
 
-/// Extract valid UTF-8 context around `[match_offset .. match_offset + match_len)`,
-/// clipped at Unicode grapheme boundaries and at most 256 encoded bytes.
-fn extract_context(
+/// Read `file[start..end]` and trim at most 3 leading UTF-8 continuation bytes (when `start > 0`)
+/// and any incomplete trailing UTF-8 scalar, returning `(aligned_start, valid_utf8)`.
+fn read_utf8_window(
     file: &mut File,
-    file_size: u64,
-    match_offset: u64,
-    match_len: usize,
-) -> Result<String, SearchError> {
-    let raw_start = match_offset.saturating_sub(CONTEXT_READ_PAD);
-    let raw_end = match_offset
-        .saturating_add(match_len as u64)
-        .saturating_add(CONTEXT_READ_PAD)
-        .min(file_size);
-    let to_read = (raw_end - raw_start) as usize;
+    start: u64,
+    end: u64,
+    allow_trim_tail: bool,
+) -> Result<(u64, String), SearchError> {
+    let to_read = usize::try_from(end.saturating_sub(start)).map_err(|_| SearchError::NotText)?;
     let mut raw = vec![0u8; to_read];
-    file.seek(SeekFrom::Start(raw_start))
-        .map_err(map_open_err)?;
+    file.seek(SeekFrom::Start(start)).map_err(map_open_err)?;
     file.read_exact(&mut raw).map_err(map_open_err)?;
 
-    // Advance past any leading UTF-8 continuation bytes (at most 3).
     let mut lead = 0usize;
-    while lead < raw.len() && (raw[lead] & 0xC0) == 0x80 {
-        lead += 1;
+    if start > 0 {
+        while lead < raw.len() && lead < 3 && (raw[lead] & 0xC0) == 0x80 {
+            lead += 1;
+        }
     }
     let mut tail = raw.len();
-    let window_str = loop {
+    let valid = loop {
         match std::str::from_utf8(&raw[lead..tail]) {
-            Ok(s) => break s,
+            Ok(s) => break s.to_owned(),
             Err(e) => {
-                if e.error_len().is_none() {
+                if allow_trim_tail && e.error_len().is_none() {
                     tail = lead + e.valid_up_to();
                 } else {
                     return Err(SearchError::NotText);
@@ -701,18 +703,192 @@ fn extract_context(
             }
         }
     };
+    Ok((start + lead as u64, valid))
+}
 
-    let rel_start = (match_offset - raw_start) as usize - lead;
+/// Supply bounded backward pre-context to `cursor` whenever `GraphemeCursor` returns
+/// `GraphemeIncomplete::PreContext(offset)`. Returns `Ok(true)` if context was supplied,
+/// `Ok(false)` if the 64 KiB pre-context budget was exhausted before proving the boundary.
+fn provide_bounded_precontext(
+    file: &mut File,
+    cursor: &mut unicode_segmentation::GraphemeCursor,
+    win_start: u64,
+    req_end: usize,
+) -> Result<bool, SearchError> {
+    let req_end_u64 = req_end as u64;
+    let budget_floor = win_start.saturating_sub(MAX_PRECONTEXT_SCAN_BYTES);
+    if req_end_u64 == 0 || req_end_u64 <= budget_floor {
+        return Ok(false);
+    }
+    let req_start = req_end_u64
+        .saturating_sub(PRECONTEXT_CHUNK_BYTES)
+        .max(budget_floor);
+    let (actual_start, pre_str) = read_utf8_window(file, req_start, req_end_u64, false)?;
+    if pre_str.is_empty() {
+        return Ok(false);
+    }
+    cursor.provide_context(&pre_str, actual_start as usize);
+    Ok(true)
+}
+
+/// Extract valid UTF-8 context around `[match_offset .. match_offset + match_len)`,
+/// clipped at exact original-text Unicode extended grapheme boundaries (preserving long
+/// Regional Indicator parity and other pre-context-dependent UAX #29 rules via `GraphemeCursor`)
+/// and at most 256 encoded bytes. Conservatively returns empty if boundaries cannot be proven
+/// within the bounded pre-context scan budget.
+fn extract_context(
+    file: &mut File,
+    file_size: u64,
+    match_offset: u64,
+    match_len: usize,
+) -> Result<String, SearchError> {
+    let Ok(file_len_usize) = usize::try_from(file_size) else {
+        return Ok(String::new());
+    };
+    let raw_start = match_offset.saturating_sub(CONTEXT_READ_PAD);
+    let raw_end = match_offset
+        .saturating_add(match_len as u64)
+        .saturating_add(CONTEXT_READ_PAD)
+        .min(file_size);
+    let (win_start, window_str) = read_utf8_window(file, raw_start, raw_end, true)?;
+    let win_end = win_start + window_str.len() as u64;
+    if match_offset < win_start || match_offset.saturating_add(match_len as u64) > win_end {
+        return Ok(String::new());
+    }
+
+    let win_start_usize = win_start as usize;
+    let mut cursor =
+        unicode_segmentation::GraphemeCursor::new(win_start_usize, file_len_usize, true);
+
+    // 1. Prove whether `win_start` itself is an original-text grapheme boundary.
+    let start_is_boundary = loop {
+        match cursor.is_boundary(&window_str, win_start_usize) {
+            Ok(b) => break b,
+            Err(unicode_segmentation::GraphemeIncomplete::PreContext(n)) => {
+                if !provide_bounded_precontext(file, &mut cursor, win_start, n)? {
+                    return Ok(String::new());
+                }
+            }
+            Err(_) => return Ok(String::new()),
+        }
+    };
+
+    // 2. Collect every provably exact original-text grapheme boundary within `[win_start .. win_end]`.
+    let mut exact_boundaries: Vec<usize> = Vec::new();
+    if start_is_boundary {
+        exact_boundaries.push(0);
+    }
+    loop {
+        match cursor.next_boundary(&window_str, win_start_usize) {
+            Ok(Some(abs_b)) => {
+                let rel_b = abs_b - win_start_usize;
+                if abs_b < win_end as usize || win_end == file_size {
+                    exact_boundaries.push(rel_b);
+                }
+                if abs_b >= win_end as usize {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(unicode_segmentation::GraphemeIncomplete::PreContext(n)) => {
+                if !provide_bounded_precontext(file, &mut cursor, win_start, n)? {
+                    return Ok(String::new());
+                }
+            }
+            Err(unicode_segmentation::GraphemeIncomplete::NextChunk) => {
+                // Reached clipped right edge inside a grapheme that may extend beyond `win_end`.
+                break;
+            }
+            Err(_) => return Ok(String::new()),
+        }
+    }
+
+    if exact_boundaries.len() < 2 {
+        return Ok(String::new());
+    }
+    let graphemes: Vec<(usize, usize)> =
+        exact_boundaries.windows(2).map(|w| (w[0], w[1])).collect();
+    let rel_start = (match_offset - win_start) as usize;
     let rel_end = rel_start + match_len;
-    Ok(clip_grapheme_context(
-        window_str,
+    Ok(select_grapheme_context(
+        &window_str,
+        &graphemes,
         rel_start,
         rel_end,
-        raw_start + (lead as u64) > 0,
-        raw_start + (tail as u64) < file_size,
     ))
 }
 
+/// Select context from `window` using already-proven exact original-text grapheme spans `graphemes`.
+fn select_grapheme_context(
+    window: &str,
+    graphemes: &[(usize, usize)],
+    rel_start: usize,
+    rel_end: usize,
+) -> String {
+    if graphemes.is_empty() {
+        return String::new();
+    }
+    let safe_start_byte = graphemes[0].0;
+    let safe_end_byte = graphemes[graphemes.len() - 1].1;
+    let cover_left_clipped = rel_start < safe_start_byte;
+    let cover_right_clipped = rel_end > safe_end_byte;
+
+    // Find minimal exact-grapheme range intersecting `[rel_start .. rel_end)`.
+    let mut lo = graphemes
+        .iter()
+        .position(|&(_, e)| e > rel_start)
+        .unwrap_or(graphemes.len());
+    let mut hi = graphemes
+        .iter()
+        .rposition(|&(s, _)| s < rel_end)
+        .map_or(0, |i| i + 1);
+
+    let fits_whole_cover = !cover_left_clipped
+        && !cover_right_clipped
+        && lo < hi
+        && (graphemes[hi - 1].1 - graphemes[lo].0) <= MAX_CONTEXT_BYTES;
+    if !fits_whole_cover {
+        if lo >= hi {
+            return String::new();
+        }
+        let Some(start) =
+            (lo..hi).find(|&idx| (graphemes[idx].1 - graphemes[idx].0) <= MAX_CONTEXT_BYTES)
+        else {
+            return String::new();
+        };
+        let mut end = start + 1;
+        while end < hi && (graphemes[end].1 - graphemes[start].0) <= MAX_CONTEXT_BYTES {
+            end += 1;
+        }
+        return window[graphemes[start].0..graphemes[end - 1].1].to_owned();
+    }
+
+    // Expand symmetrically around the match within `graphemes` and `MAX_CONTEXT_BYTES`.
+    loop {
+        let mut grew = false;
+        if lo > 0 {
+            let cand_bytes = graphemes[hi - 1].1 - graphemes[lo - 1].0;
+            if cand_bytes <= MAX_CONTEXT_BYTES {
+                lo -= 1;
+                grew = true;
+            }
+        }
+        if hi < graphemes.len() {
+            let cand_bytes = graphemes[hi].1 - graphemes[lo].0;
+            if cand_bytes <= MAX_CONTEXT_BYTES {
+                hi += 1;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    window[graphemes[lo].0..graphemes[hi - 1].1].to_owned()
+}
+
+#[cfg(test)]
 fn clip_grapheme_context(
     window: &str,
     rel_start: usize,
@@ -727,72 +903,12 @@ fn clip_grapheme_context(
     if graphemes.is_empty() {
         return String::new();
     }
-
-    // Never return a potentially split edge grapheme when the read window was truncated.
     let safe_lo = usize::from(clipped_left);
     let safe_hi = graphemes.len().saturating_sub(usize::from(clipped_right));
     if safe_lo >= safe_hi {
         return String::new();
     }
-
-    // Find minimal original-text grapheme range covering [rel_start .. rel_end).
-    let mut lo = graphemes
-        .iter()
-        .rposition(|&(s, _)| s <= rel_start)
-        .unwrap_or(0);
-    let mut hi = graphemes
-        .iter()
-        .position(|&(_, e)| e >= rel_end)
-        .map_or(graphemes.len(), |i| i + 1);
-
-    // If the covering grapheme cluster(s) exceed 256 bytes or touch a clipped edge cluster,
-    // keep only complete original-text graphemes within [safe_lo .. safe_hi) that fit the budget;
-    // never re-segment the match slice or return a truncated fragment of an oversized grapheme.
-    let fits_whole_cover = lo >= safe_lo
-        && hi <= safe_hi
-        && lo < hi
-        && (graphemes[hi - 1].1 - graphemes[lo].0) <= MAX_CONTEXT_BYTES;
-    if !fits_whole_cover {
-        let clamped_lo = lo.max(safe_lo);
-        let clamped_hi = hi.min(safe_hi);
-        if clamped_lo >= clamped_hi {
-            return String::new();
-        }
-        let Some(start) = (clamped_lo..clamped_hi)
-            .find(|&idx| (graphemes[idx].1 - graphemes[idx].0) <= MAX_CONTEXT_BYTES)
-        else {
-            return String::new();
-        };
-        let mut end = start + 1;
-        while end < clamped_hi && (graphemes[end].1 - graphemes[start].0) <= MAX_CONTEXT_BYTES {
-            end += 1;
-        }
-        return window[graphemes[start].0..graphemes[end - 1].1].to_owned();
-    }
-
-    // Expand symmetrically around the match within [safe_lo .. safe_hi) and MAX_CONTEXT_BYTES.
-    loop {
-        let mut grew = false;
-        if lo > safe_lo {
-            let cand_bytes = graphemes[hi - 1].1 - graphemes[lo - 1].0;
-            if cand_bytes <= MAX_CONTEXT_BYTES {
-                lo -= 1;
-                grew = true;
-            }
-        }
-        if hi < safe_hi {
-            let cand_bytes = graphemes[hi].1 - graphemes[lo].0;
-            if cand_bytes <= MAX_CONTEXT_BYTES {
-                hi += 1;
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
-
-    window[graphemes[lo].0..graphemes[hi - 1].1].to_owned()
+    select_grapheme_context(window, &graphemes[safe_lo..safe_hi], rel_start, rel_end)
 }
 
 #[cfg(test)]
@@ -891,6 +1007,97 @@ mod tests {
         assert_eq!(
             ctx4, "",
             "window-clipped oversized grapheme must not be returned as a truncated fragment"
+        );
+    }
+
+    #[test]
+    fn grapheme_context_preserves_original_boundaries_across_400_regional_indicators() {
+        // 400 consecutive DISTINCT cycling Regional Indicator characters (U+1F1E6..=U+1F1FF,
+        // 4 bytes each = 1600 bytes). Original text graphemes are 200 pairs at byte offsets
+        // 0, 8, 16, ..., 1600. Match at byte offset 404 (len 4) is the second scalar of [400..408).
+        let ri_run = |n: usize| -> String {
+            (0..n)
+                .map(|i| char::from_u32(0x1F1E6 + (i as u32 % 26)).expect("RI scalar"))
+                .collect()
+        };
+        let text = ri_run(400);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ri400.txt");
+        std::fs::write(&path, text.as_bytes()).expect("write");
+        let mut f = File::open(&path).expect("open");
+        let ctx = extract_context(&mut f, text.len() as u64, 404, 4)
+            .ok()
+            .expect("extract");
+        assert!(ctx.len() <= MAX_CONTEXT_BYTES);
+        assert!(
+            !ctx.is_empty(),
+            "400-RI sequence (1600 bytes) is within scan budget and must produce valid context"
+        );
+        // Every grapheme boundary in the full original text:
+        let orig_boundaries: std::collections::BTreeSet<usize> = text
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        // Verify ctx aligns to an original-text slice covering [404..408) whose start and end
+        // are both exact original-text grapheme boundaries!
+        let aligned = orig_boundaries.iter().any(|&start| {
+            start.checked_add(ctx.len()).is_some_and(|end| {
+                end <= text.len()
+                    && orig_boundaries.contains(&end)
+                    && start <= 404
+                    && end >= 408
+                    && &text[start..end] == ctx
+            })
+        });
+        assert!(
+            aligned,
+            "M4T03S5-303: returned context ({} bytes) does not align to original-text grapheme boundaries covering [404..408)",
+            ctx.len()
+        );
+
+        // Also test odd prefix before 400 RIs so boundaries are at 1, 9, 17, ..., 1601:
+        let odd_text = format!("X{}", ri_run(400));
+        let odd_path = dir.path().join("ri400_odd.txt");
+        std::fs::write(&odd_path, odd_text.as_bytes()).expect("write");
+        let mut f_odd = File::open(&odd_path).expect("open");
+        let ctx_odd = extract_context(&mut f_odd, odd_text.len() as u64, 405, 4)
+            .ok()
+            .expect("extract");
+        assert!(ctx_odd.len() <= MAX_CONTEXT_BYTES);
+        assert!(!ctx_odd.is_empty());
+        let odd_boundaries: std::collections::BTreeSet<usize> = odd_text
+            .grapheme_indices(true)
+            .map(|(i, _)| i)
+            .chain(std::iter::once(odd_text.len()))
+            .collect();
+        let odd_aligned = odd_boundaries.iter().any(|&start| {
+            start.checked_add(ctx_odd.len()).is_some_and(|end| {
+                end <= odd_text.len()
+                    && odd_boundaries.contains(&end)
+                    && start <= 405
+                    && end >= 409
+                    && &odd_text[start..end] == ctx_odd
+            })
+        });
+        assert!(
+            odd_aligned,
+            "M4T03S5-303: odd-shifted RI context does not align to original-text grapheme boundaries"
+        );
+
+        // Adversarial >64 KiB uninterrupted RI run (20,000 RIs = 80,000 bytes): when boundary
+        // parity cannot be proven within the bounded pre-context budget, return empty rather than
+        // guessing and risking a split grapheme.
+        let huge_ri = ri_run(20_000);
+        let huge_path = dir.path().join("ri20000.txt");
+        std::fs::write(&huge_path, huge_ri.as_bytes()).expect("write");
+        let mut f_huge = File::open(&huge_path).expect("open");
+        let ctx_huge = extract_context(&mut f_huge, huge_ri.len() as u64, 70_004, 4)
+            .ok()
+            .expect("extract");
+        assert_eq!(
+            ctx_huge, "",
+            "unprovable RI parity beyond pre-context budget must conservatively return empty context"
         );
     }
 }
