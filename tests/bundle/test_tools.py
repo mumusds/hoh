@@ -936,12 +936,16 @@ impl Seek for ReadEventPayload<'_> {
         outside='crates/hoh-core/src/persistence/other.rs'
         for text in ['fn f(c:&rusqlite::Connection){c.blob_open("main","events","payload_json",1,true);}',
                      'fn f(b:&mut rusqlite::blob::Blob){b.write_all_at(b"x",0);}',
-                     'use rusqlite::blob::Blob as Writable;']:
+                     'use rusqlite::blob::Blob as Writable;',
+                     'impl std::io::Write for ui_payload::ReadEventPayload<\'_> {}',
+                     'type Writable = ui_payload::ReadEventPayload<\'static>; impl std::io::Write for Writable {}']:
             with self.subTest(outside=text):
                 rc,res=self.run_scan({helper:safe,outside:text})
                 self.assertEqual(rc,1)
                 self.assertIn((outside,'blob-boundary'),self.kinds(res))
         rc,res=self.run_scan({helper:safe,outside:'fn f(v:ValueRef){match v {ValueRef::Blob(blob) => consume(blob),_=>{}}}'})
+        self.assertEqual((rc,res['hits']),(0,[]))
+        rc,res=self.run_scan({helper:safe,outside:'fn f(c:&Connection){let mut reader=ui_payload::event_payload(c,1)?;reader.read(&mut [0;4])?;}'})
         self.assertEqual((rc,res['hits']),(0,[]))
         # Enabling the feature requires exactly one complete read-only helper.
         rc,res=self.run_scan({helper:safe},features=['bundled','default','blob'])
