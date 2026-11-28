@@ -100,7 +100,22 @@ pub(super) fn index_event(
     } else {
         None
     };
-    conn.execute("INSERT OR IGNORE INTO ui_event_index(generation,seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![generation,seq,run,iteration,attempt.filter(|_|facts.is_some()),role,epoch,session]).map_err(sqlite_error)?;
+    super::query_sql::stmt(conn, super::query_sql::StmtId::ProjectionInsert)?
+        .execute(params![
+            generation,
+            seq,
+            run,
+            iteration,
+            attempt.filter(|_| facts.is_some()),
+            role,
+            epoch,
+            session,
+            payload["input_id"].as_str().filter(|s| !s.is_empty()),
+            payload["task_id"].as_str().filter(|s| !s.is_empty()),
+            payload["candidate_id"].as_str().filter(|s| !s.is_empty()),
+            kind
+        ])
+        .map_err(sqlite_error)?;
     Ok(())
 }
 
@@ -212,7 +227,7 @@ pub(super) fn backfill(
     )
     .map_err(sqlite_error)?;
     // Only identity/lifecycle fields cross the backfill boundary; legacy megabyte transcripts stay untouched.
-    let sql = "SELECT seq,run_id,kind,CASE WHEN json_valid(payload_json) THEN json_object('iteration',json_extract(payload_json,'$.iteration'),'attempt_id',json_extract(payload_json,'$.attempt_id'),'role',json_extract(payload_json,'$.role'),'target_role',json_extract(payload_json,'$.target_role'),'role_epoch',json_extract(payload_json,'$.role_epoch'),'session_id',json_extract(payload_json,'$.session_id'),'state',json_extract(payload_json,'$.state'),'from',json_extract(payload_json,'$.from'),'to',json_extract(payload_json,'$.to'),'command_id',json_extract(payload_json,'$.command_id'),'reason',json_extract(payload_json,'$.reason'),'due',json_extract(payload_json,'$.due'),'stop',json_extract(payload_json,'$.stop'),'remaining',json_extract(payload_json,'$.remaining')) ELSE '{}' END FROM events WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 500";
+    let sql = "SELECT seq,run_id,kind,CASE WHEN json_valid(payload_json) THEN json_object('input_id',json_extract(payload_json,'$.input_id'),'task_id',json_extract(payload_json,'$.task_id'),'candidate_id',json_extract(payload_json,'$.candidate_id'),'iteration',json_extract(payload_json,'$.iteration'),'attempt_id',json_extract(payload_json,'$.attempt_id'),'role',json_extract(payload_json,'$.role'),'target_role',json_extract(payload_json,'$.target_role'),'role_epoch',json_extract(payload_json,'$.role_epoch'),'session_id',json_extract(payload_json,'$.session_id'),'state',json_extract(payload_json,'$.state'),'from',json_extract(payload_json,'$.from'),'to',json_extract(payload_json,'$.to'),'command_id',json_extract(payload_json,'$.command_id'),'reason',json_extract(payload_json,'$.reason'),'due',json_extract(payload_json,'$.due'),'stop',json_extract(payload_json,'$.stop'),'remaining',json_extract(payload_json,'$.remaining')) ELSE '{}' END FROM events WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 500";
     let mut stmt = tx.prepare(sql).map_err(sqlite_error)?;
     let mut rows = stmt
         .query(params![state.indexed_through, max])
