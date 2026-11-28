@@ -147,7 +147,8 @@ fn test_013_05_backfill_checkpoints_are_bounded_and_restart_keeps_generation() -
     crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
     crate::persistence::hold::install(&conn)?;
     let first = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
-    assert_eq!(first.indexed_through, 500);
+    assert!(first.indexed_through > 0 && first.indexed_through < 500);
+    assert!(backfill::stats().rows <= 500);
     assert!(!first.index_ready);
     assert!(
         matches!(at(&conn, "r", 1001), Err(PersistError::Busy(_))),
@@ -158,12 +159,13 @@ fn test_013_05_backfill_checkpoints_are_bounded_and_restart_keeps_generation() -
     crate::persistence::hold::install(&conn)?;
     let second = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
     assert_eq!(second.generation, first.generation);
-    assert_eq!(second.indexed_through, 1000);
-    // CR044-105 now records one diagnostic per unknown legacy kind. The original
-    // two 500-source checkpoints remain; Ready must also consume the appended diagnostics.
+    assert!(second.indexed_through > first.indexed_through && second.indexed_through < 1000);
+    assert!(backfill::stats().rows <= 500);
+    // CR044-401 bounds derived writes, including CR044-105 diagnostics and checkpoint,
+    // rather than 500 source events. Ready must consume all appended diagnostics.
     let mut final_state = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
     assert!(!final_state.index_ready);
-    for _ in 0..4 {
+    for _ in 0..100 {
         if final_state.index_ready {
             break;
         }
@@ -1145,6 +1147,160 @@ async fn test_064_01_cr044_live_cancel_uses_all_immutable_birth_sequences_and_re
                 .collect::<Result<_, _>>()?)
         };
         assert_eq!(read(1)?, read(state.generation)?, "{table}");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_backfill_budget_counts_fanout_rows_and_restarts_at_keys() -> R {
+    let mut conn = db()?;
+    conn.execute_batch("INSERT INTO specs VALUES('s','p',printf('%064d',1),1); UPDATE runs SET spec_id='s' WHERE run_id='r';")?;
+    let mut tasks = Vec::new();
+    for n in 0..601 {
+        let id = format!("task-{n:04}");
+        conn.execute("INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES(?1,'r','s','PENDING','qa',?2)",params![id,n])?;
+        tasks.push(json!({"task_id":id,"state":"PENDING","ignored":"x".repeat(4096)}));
+    }
+    let seq = append(&conn, "plan.imported", json!({"tasks":tasks}))?;
+    begin_new_generation(&conn, 1, seq)?;
+    let mut previous = None;
+    let mut commits = 0;
+    loop {
+        let before = conn.total_changes();
+        let state = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+        let delta = conn.total_changes() - before;
+        let stats = super::backfill::stats();
+        assert_eq!(stats.rows, delta);
+        assert!(stats.input + stats.carried <= 1 << 20, "{stats:?}");
+        assert!(
+            delta <= 500,
+            "one backfill commit wrote {delta} derived rows"
+        );
+        commits += 1;
+        if state.index_ready {
+            break;
+        }
+        assert_eq!(state.indexed_through, 0, "incomplete source became visible");
+        assert_eq!(state.pending_seq, Some(seq));
+        assert_ne!(previous, Some(state.progress_key()));
+        previous = Some(state.progress_key());
+        assert!(commits < 200, "sub-key did not converge");
+    }
+    assert!(
+        commits > 3,
+        "large event must yield at sub-batch boundaries"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM ui_task_facts WHERE birth=1 AND generation=2",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        601
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM ui_run_winner_facts WHERE generation=2",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_large_source_late_error_never_publishes_partial_facts() -> R {
+    for semantic in [false, true] {
+        let mut conn = db()?;
+        conn.execute_batch("INSERT INTO specs VALUES('s','p',printf('%064d',1),1);
+            INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('good','r','s','READY','qa',0,1)")?;
+        let payload = if semantic {
+            json!({"tasks":[{"task_id":"good","state":"READY","text":"x".repeat(2 << 20)},{"task_id":"absent","state":"READY"}]}).to_string()
+        } else {
+            format!(
+                "{{\"tasks\":[{{\"task_id\":\"good\",\"state\":\"READY\",\"text\":\"{}\"}}],\"bad\": [1,]}}",
+                "x".repeat(2 << 20)
+            )
+        };
+        // Deliberate on-disk corruption fixture: the normal writer rejects malformed JSON.
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON")?;
+        conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p','bad-source','r','plan.imported',?1,'now')", [payload])?;
+        conn.execute_batch("PRAGMA ignore_check_constraints=OFF")?;
+        begin_new_generation(&conn, 1, 1)?;
+        let generation = 2;
+        let mut batches = 0;
+        loop {
+            let state = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+            batches += 1;
+            assert_eq!(
+                conn.query_row(
+                    "SELECT count(*) FROM ui_task_facts WHERE generation=?1",
+                    [generation],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                0,
+                "even valid early members remain unpublished when the complete source is invalid"
+            );
+            let stats = backfill::stats();
+            assert!(
+                stats.rows <= 500 && stats.input + stats.carried <= 1 << 20,
+                "{stats:?}"
+            );
+            if state.index_ready {
+                break;
+            }
+            assert!(batches < 100);
+        }
+        assert!(batches > 2);
+        assert_eq!(
+            conn.query_row(
+                "SELECT effective FROM ui_event_index WHERE generation=?1 AND seq=1",
+                [generation],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM events WHERE kind='runner.diagnostic'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_checkpoint_refuses_contradictory_parser_and_phase() -> R {
+    for field in ["kind", "phase", "birth"] {
+        let mut conn = db()?;
+        let raw = json!({"text":"x".repeat(2 << 20)}).to_string();
+        conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p','large','r','adapter.item',?1,'now')", [raw])?;
+        begin_new_generation(&conn, 1, 1)?;
+        let state = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+        assert!(!state.index_ready);
+        let mut key: Value =
+            serde_json::from_str(state.pending_key.as_deref().ok_or("no checkpoint")?)?;
+        match field {
+            "kind" => key["parser"]["kind"] = json!("run.cancelled"),
+            "phase" => key["phase"] = json!("winners"),
+            _ => key["birth"] = json!(["wrong-run", -1, "skipped"]),
+        }
+        conn.execute(
+            "UPDATE ui_index_generations SET pending_key=?1 WHERE generation=2",
+            [key.to_string()],
+        )?;
+        assert!(
+            matches!(
+                backfill(&mut conn, &super::super::writer::Ctx::quiet()),
+                Err(PersistError::IntegrityViolation(_))
+            ),
+            "invalid {field} cursor was accepted"
+        );
+        assert_eq!(status(&conn)?.indexed_through, 0);
     }
     Ok(())
 }

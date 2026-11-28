@@ -79,13 +79,8 @@ pub(super) fn classify(kind: &str, p: &Value, run: Option<&str>) -> Result<Vec<C
     let mut c = Vec::new();
     match kind {
         "plan.imported" => {
-            for t in p["tasks"].as_array().ok_or("missing tasks array")? {
-                c.push(task(
-                    text(t, "task_id")?,
-                    text(t, "state")?,
-                    true,
-                    Guard::Always,
-                )?);
+            for member in p["tasks"].as_array().ok_or("missing tasks array")? {
+                c.extend(array_member(kind, "tasks", member)?);
             }
         }
         "spec.drafting" | "spec_review.opened" | "task.consult" => {
@@ -149,16 +144,11 @@ pub(super) fn classify(kind: &str, p: &Value, run: Option<&str>) -> Result<Vec<C
             }
         }
         "schedule.round" => {
-            for id in p["promoted"]
+            for member in p["promoted"]
                 .as_array()
                 .ok_or("missing promoted identities")?
             {
-                c.push(task(
-                    id.as_str().ok_or("invalid promoted identity")?,
-                    "READY",
-                    false,
-                    Guard::Always,
-                )?);
+                c.extend(array_member(kind, "promoted", member)?);
             }
             one_selected(p, &mut c)?;
         }
@@ -294,18 +284,17 @@ pub(super) fn classify(kind: &str, p: &Value, run: Option<&str>) -> Result<Vec<C
             } else {
                 c.push(Change::CloseRound(text(p, "round_id")?.into()));
             }
-            for id in p["published"]
+            for member in p["published"]
                 .as_array()
                 .ok_or("missing published identities")?
             {
-                c.push(Change::Publication(
-                    id.as_str()
-                        .filter(|s| !s.is_empty())
-                        .ok_or("invalid published identity")?
-                        .into(),
-                ));
+                c.extend(array_member(kind, "published", member)?);
             }
         }
+        "evidence.recorded" if p["deferred_rows"] == false => {
+            c.push(Change::Publication(text(p, "evidence_id")?.into()));
+        }
+
         "task.accepted" => one(&mut c, p, "ACCEPTED", false, Guard::Always)?,
         "task.migrated" => {
             transition(p, &mut c)?;
@@ -367,6 +356,32 @@ fn one(
     Ok(())
 }
 
+pub(super) fn array_member(kind: &str, field: &str, member: &Value) -> Result<Vec<Change>, String> {
+    let change = match (kind, field) {
+        ("plan.imported", "tasks") => task(
+            text(member, "task_id")?,
+            text(member, "state")?,
+            true,
+            Guard::Always,
+        )?,
+        ("schedule.round", "promoted") => task(
+            member.as_str().ok_or("invalid promoted identity")?,
+            "READY",
+            false,
+            Guard::Always,
+        )?,
+        ("verification.round_closed", "published") => Change::Publication(
+            member
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("invalid published identity")?
+                .into(),
+        ),
+        _ => return Ok(Vec::new()),
+    };
+    Ok(vec![change])
+}
+
 fn one_selected(p: &Value, c: &mut Vec<Change>) -> Result<(), String> {
     c.push(task(text(p, "task_id")?, "LEASED", false, Guard::Always)?);
     c.push(Change::Attempt {
@@ -398,6 +413,7 @@ fn attempt_source(
 /// Resolve only immutable identities, and validate the whole change set before writing any member.
 pub(super) fn resolve(
     conn: &Connection,
+    generation: i64,
     changes: Vec<Change>,
 ) -> Result<Result<Vec<Change>, String>, PersistError> {
     let mut out = Vec::new();
@@ -429,23 +445,47 @@ pub(super) fn resolve(
                 }
             }
             Change::CloseRound(id) => {
-                let raw: Option<String> = stmt(conn, StmtId::SourceEventById)?
-                    .query_row([crate::ids::child_id(&id, "opened")], |r| r.get(0))
-                    .optional()
-                    .map_err(sqlite_error)?;
-                let Some(p) = raw.and_then(|r| serde_json::from_str::<Value>(&r).ok()) else {
+                let source: Option<(i64, Option<String>, String)> =
+                    stmt(conn, StmtId::SourceEventById)?
+                        .query_row([crate::ids::child_id(&id, "opened")], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })
+                        .optional()
+                        .map_err(sqlite_error)?;
+                let Some((birth, Some(run), kind)) = source else {
                     return Ok(Err(format!("missing round {id}")));
                 };
-                for role in ["qa", "reviewer"] {
-                    let Some(t) = p["tasks"][role].as_str() else {
-                        return Ok(Err(format!("missing {role} for round {id}")));
+                if kind != "verification.round_opened" {
+                    return Ok(Err(format!("wrong source kind for round {id}")));
+                }
+                // The opened event has already projected exactly its two immutable births.
+                // Resolve their explicit identities, never a task-id suffix or the whole old payload.
+                let members = stmt(conn, StmtId::HistoricalTaskSameSeq)?
+                    .query_map(params![generation, run, birth, "", birth, 3], |r| {
+                        r.get::<_, String>(1)
+                    })
+                    .map_err(sqlite_error)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(sqlite_error)?;
+                if members.len() != 2 {
+                    return Ok(Err(format!("missing verifier birth set for round {id}")));
+                }
+                let mut roles = Vec::new();
+                for task_id in members {
+                    let Some((_, role, _, _, _)) = metadata(conn, &task_id)? else {
+                        return Ok(Err(format!("missing verifier {task_id}")));
                     };
+                    roles.push(role);
                     out.push(Change::Task {
-                        id: t.into(),
+                        id: task_id,
                         state: "ACCEPTED".into(),
                         birth: false,
                         guard: Guard::States(&["IMPLEMENTED"]),
                     });
+                }
+                roles.sort();
+                if roles != ["qa", "reviewer"] {
+                    return Ok(Err(format!("invalid verifier roles for round {id}")));
                 }
                 continue;
             }
@@ -664,17 +704,22 @@ pub(super) fn winners(conn: &Connection, g: i64, seq: i64) -> Result<(), Persist
             break;
         }
         for run in runs {
-            let winner: Option<String> = stmt(conn, StmtId::TaskHeadWinner)?
-                .query_row(params![g, run], |r| r.get(0))
-                .optional()
-                .map_err(sqlite_error)?;
-            stmt(conn, StmtId::WinnerInsert)?
-                .execute(params![g, run, seq, winner])
-                .map_err(sqlite_error)?;
-            stmt(conn, StmtId::PendingRunDelete)?
-                .execute(params![g, seq, run])
-                .map_err(sqlite_error)?;
+            winner(conn, g, seq, &run)?;
         }
     }
+    Ok(())
+}
+
+pub(super) fn winner(conn: &Connection, g: i64, seq: i64, run: &str) -> Result<(), PersistError> {
+    let winner: Option<String> = stmt(conn, StmtId::TaskHeadWinner)?
+        .query_row(params![g, run], |r| r.get(0))
+        .optional()
+        .map_err(sqlite_error)?;
+    stmt(conn, StmtId::WinnerInsert)?
+        .execute(params![g, run, seq, winner])
+        .map_err(sqlite_error)?;
+    stmt(conn, StmtId::PendingRunDelete)?
+        .execute(params![g, seq, run])
+        .map_err(sqlite_error)?;
     Ok(())
 }
