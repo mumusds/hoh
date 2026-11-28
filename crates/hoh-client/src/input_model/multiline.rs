@@ -527,6 +527,30 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_width_grapheme_after_a_full_row_begins_the_next_row_in_text_order() {
+        // "a" fills a row of one cell; the tab after it (no cells) begins the next row, so the cursor between them is
+        // at that row's start and the rows are in the order of the text.
+        let mut e = editor("a\t");
+        e.left();
+        assert_eq!(e.cursor(), 1);
+        let v = e.view(1, 4, drawn);
+        assert_eq!(v.rows, ["a", "\t"]);
+        assert_eq!((v.cursor_row, v.cursor_column), (1, 0));
+        let base = e.text().as_ptr() as usize;
+        let spans: Vec<(usize, usize)> = v
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r.as_ptr() as usize - base,
+                    r.as_ptr() as usize - base + r.len(),
+                )
+            })
+            .collect();
+        assert_eq!(spans, [(0, 1), (1, 2)]);
+    }
+
+    #[test]
     fn a_view_of_a_long_draft_wraps_only_the_rows_it_shows() {
         let calls = std::cell::Cell::new(0usize);
         let counting = |g: &str| {
