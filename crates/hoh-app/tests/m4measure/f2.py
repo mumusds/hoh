@@ -67,9 +67,18 @@ FIELDS = {
     'helper_hash': [('FIXTURE_PROVENANCE', 'manifest.helper.sha256'), ('FIXTURE_PROVENANCE', 'build_record.helper.sha256')],
     'cc_version': [('FIXTURE_PROVENANCE', 'cc')],
     'toolchain_version': [('FIXTURE_PROVENANCE', 'pin_rustc')],
+    'root_symlink': [('FIXTURE_NOT_REGULAR', 'root')],
+    'manifest_symlink': [('FIXTURE_NOT_REGULAR', 'manifest')],
+    'manifest_not_json': [('FIXTURE_PROVENANCE', 'manifest')],
+    'manifest_not_object': [('FIXTURE_PROVENANCE', 'manifest')],
 }
-# Cases whose whole mismatch list is the targeted one: the fault breaks nothing else (a real contiguous batch).
-EXACT = {'batch_rows'}
+# Cases whose whole mismatch list is the targeted one: the fault breaks nothing else (a real contiguous batch), or
+# verification stops at the step that found it (M4T03F2-103: no cascaded inventory or copy errors after step 1).
+EXACT = {'batch_rows', 'root_symlink', 'manifest_symlink', 'manifest_not_json', 'manifest_not_object'}
+# The step at which verification ends early; every other case runs through closing.
+STOP = {'missing_manifest': 'manifest', 'digest_mismatch': 'manifest', 'root_symlink': 'manifest',
+        'manifest_symlink': 'manifest', 'manifest_not_json': 'manifest', 'manifest_not_object': 'manifest',
+        'test_disk': 'snapshot'}
 
 
 def matches(field, want):
@@ -154,7 +163,7 @@ def fault(name, base):
             if path.is_file():
                 path.chmod(0o600)
         manifest = json.loads((root / 'manifest.json').read_text())
-        expected, callback, wal = dict(SMALL), None, None
+        expected, callback, wal, fixture_root = dict(SMALL), None, None, root
         code, reseal = 'FIXTURE_SHAPE', False
         obj = next(root / 'project' / json.loads(l)['path'] for l in (root / 'objects.jsonl').read_text().splitlines()
                    if json.loads(l)['bytes'] == SMALL['object_bytes'])
@@ -164,6 +173,16 @@ def fault(name, base):
             (root / 'manifest.json').unlink(); code = 'FIXTURE_MISSING'
         elif name == 'digest_mismatch':
             code = 'FIXTURE_DIGEST_MISMATCH'
+        elif name == 'root_symlink':
+            fixture_root = t / 'fixture-link'
+            fixture_root.symlink_to(root); code = 'FIXTURE_NOT_REGULAR'
+        elif name == 'manifest_symlink':
+            outside = t / 'manifest-outside.json'
+            (root / 'manifest.json').rename(outside)
+            (root / 'manifest.json').symlink_to(outside); code = 'FIXTURE_NOT_REGULAR'
+        elif name in ('manifest_not_json', 'manifest_not_object'):
+            (root / 'manifest.json').write_bytes(b'{"files": [\n' if name == 'manifest_not_json' else b'[]\n')
+            code = 'FIXTURE_PROVENANCE'
         elif name in ('empty_shm', 'empty_journal', 'unlisted_file'):
             path = Path(str(root / DB) + ('-shm' if name == 'empty_shm' else '-journal')) if name != 'unlisted_file' else root / 'unlisted'
             path.write_bytes(b''); code = 'FIXTURE_UNLISTED'
@@ -278,7 +297,7 @@ def fault(name, base):
         digest = build.sha256_file(root / 'manifest.json') if (root / 'manifest.json').exists() else 'a'*64
         if name == 'digest_mismatch':
             digest = 'f'*64
-        ref = {'fixture': digest, 'fixture_root': str(root), 'old_schema_producer': reference.pin_values(),
+        ref = {'fixture': digest, 'fixture_root': str(fixture_root), 'old_schema_producer': reference.pin_values(),
                'phase_limits': {'fixture_verify': 600}}
         ev, work = t / 'evidence', t / 'work'
         ev.mkdir(); work.mkdir()
@@ -312,8 +331,9 @@ def fault(name, base):
                 assert {m['code'] for m in full_record['mismatches']} == {'FIXTURE_SCALE'}, full_record['mismatches']
             if name == 'wal_only_rewrite':
                 assert json.loads((ev / 'm4/fixture/readback.stdout').read_text()) == manifest['readback']
-            if code not in ('FIXTURE_MISSING', 'FIXTURE_DIGEST_MISMATCH', 'FIXTURE_COPY_FAILED'):
-                assert record['steps'][-1]['step'] == 'closing', record['steps']
+            assert record['steps'][-1]['step'] == STOP.get(name, 'closing'), record['steps']
+            if STOP.get(name) == 'manifest':
+                assert [(s['step'], s['status']) for s in record['steps']] == [('manifest', 'FAIL')], record['steps']
             saved = os.environ.get('HOH_M4_F2_SELFTEST_OUT')
             if saved:
                 shutil.copytree(ev, Path(saved) / name)
