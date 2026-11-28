@@ -811,8 +811,9 @@ fn reconstruct_input_at_h(
         }
     }
 
-    if !found_reserved && upper_bound > accept_seq {
-        if let Some(ev) = latest_run_kind_for_input(
+    if !found_reserved
+        && upper_bound > accept_seq
+        && let Some(ev) = latest_run_kind_for_input(
             conn,
             run_id,
             "input.reserved",
@@ -820,12 +821,13 @@ fn reconstruct_input_at_h(
             upper_bound,
             &input_id,
             stats,
-        )? {
-            events.push(ev);
-        }
+        )?
+    {
+        events.push(ev);
     }
-    if !found_released && upper_bound > accept_seq {
-        if let Some(ev) = latest_run_kind_for_input(
+    if !found_released
+        && upper_bound > accept_seq
+        && let Some(ev) = latest_run_kind_for_input(
             conn,
             run_id,
             "input.released",
@@ -833,9 +835,9 @@ fn reconstruct_input_at_h(
             upper_bound,
             &input_id,
             stats,
-        )? {
-            events.push(ev);
-        }
+        )?
+    {
+        events.push(ev);
     }
 
     events.sort_by_key(|e| e.seq);
