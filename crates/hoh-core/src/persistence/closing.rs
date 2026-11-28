@@ -663,11 +663,11 @@ pub(super) fn reconcile_in(
             ));
         }
         if verdict == "repair" && candidate == "VERIFYING" {
-            tx.execute(
-                "UPDATE candidates SET state = 'REJECTED' WHERE candidate_id = ?1 AND state = 'VERIFYING'",
-                params![round.candidate],
-            )
-            .map_err(sqlite_error)?;
+            super::candidates::transition(
+                tx,
+                &round.candidate,
+                super::candidates::CandidateTransition::Rejected,
+            )?;
             events.push(event(
                 child_id(&round.candidate, "rejected"),
                 crate::kinds::ProducedEventKind::CandidateRejected,
@@ -1964,11 +1964,11 @@ pub(super) fn record_recovery(
                 ));
             }
             if judged && !superseded {
-                tx.execute(
-                    "UPDATE candidates SET state = 'STALE' WHERE candidate_id = ?1 AND state = 'VERIFYING'",
-                    params![candidate],
-                )
-                .map_err(sqlite_error)?;
+                super::candidates::transition(
+                    &tx,
+                    candidate,
+                    super::candidates::CandidateTransition::EvidenceUnrecoverable,
+                )?;
                 let (id, kind) = super::recovery::judgment(candidate);
                 events.push(event(
                     id,
