@@ -374,3 +374,71 @@ fn object_files(root: &std::path::Path) -> Result<Vec<String>, Box<dyn std::erro
     out.sort();
     Ok(out)
 }
+
+#[test]
+fn state_guard_names_exports_when_not_ignored_or_tracked() -> R {
+    // CR-028 §4, docs/adr/ADR-027.md: .hoh/exports and files beneath it are HoH state; a .hoh/.gitignore that
+    // exposes them, or a tracked export file, must be refused by name.
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let state = root.join(".hoh");
+    std::fs::create_dir_all(&state)?;
+    std::fs::write(state.join(".gitignore"), "*\n")?;
+    std::fs::write(root.join("README.md"), "repo\n")?;
+    for args in [
+        &["init", "-q"][..],
+        &["add", "README.md"],
+        &["commit", "-qm", "init"],
+    ] {
+        git(root, args)?;
+    }
+    assert!(
+        state_guard(root, &state, &[])?.is_empty(),
+        "default .hoh/.gitignore ignores exports cleanly"
+    );
+
+    // Un-ignoring exports/ and files beneath it must fail naming both the directory and a nested export sample.
+    std::fs::write(
+        state.join(".gitignore"),
+        "*\n!exports\n!exports/\n!exports/**\n",
+    )?;
+    let reasons = state_guard(root, &state, &[])?;
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains(".hoh/exports is not ignored by git")),
+        "expected .hoh/exports in reasons: {reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains(".hoh/exports/") && r.contains(".txt is not ignored by git")),
+        "expected nested .hoh/exports/*.txt sample in reasons: {reasons:?}"
+    );
+
+    // Re-including only nested .txt files under exports/ must still be caught by the nested sample.
+    std::fs::write(state.join(".gitignore"), "*\n!exports/\n!exports/*.txt\n")?;
+    let nested_reasons = state_guard(root, &state, &[])?;
+    assert!(
+        nested_reasons
+            .iter()
+            .any(|r| r.contains(".hoh/exports/") && r.contains(".txt is not ignored by git")),
+        "expected nested .hoh/exports/*.txt refusal: {nested_reasons:?}"
+    );
+
+    // Tracking a file under .hoh/exports/ must be refused by name even when .hoh/.gitignore is '*'.
+    std::fs::write(state.join(".gitignore"), "*\n")?;
+    let sample = "0000000000000000000000000000000000000000000000000000000000000000.txt";
+    std::fs::create_dir_all(state.join("exports"))?;
+    std::fs::write(state.join("exports").join(sample), "exported plain text\n")?;
+    git(root, &["add", "-f", &format!(".hoh/exports/{sample}")])?;
+    git(root, &["commit", "-qm", "tracked export"])?;
+    let tracked_reasons = state_guard(root, &state, &[])?;
+    assert!(
+        tracked_reasons
+            .iter()
+            .any(|r| r.contains(&format!(".hoh/exports/{sample}")) && r.contains("is tracked")),
+        "expected tracked export refusal: {tracked_reasons:?}"
+    );
+    Ok(())
+}

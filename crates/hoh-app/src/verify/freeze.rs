@@ -65,6 +65,8 @@ const STATE_PATHS: &[&str] = &[
     // A verification's writes (docs/adr/ADR-028.md decision 17).
     "environment.json",
     "self-tests",
+    // Explicit plain-text block exports (CR-028 §4, docs/adr/ADR-027.md).
+    "exports",
 ];
 
 /// What a freeze keeps before its one store transaction.
@@ -176,6 +178,7 @@ const NESTED: &[&str] = &[
     "sessions/SESSION/notes.md",
     "first-inputs/INPUT.json",
     "self-tests/ATTEMPT/report.txt",
+    "exports/0000000000000000000000000000000000000000000000000000000000000000.txt",
     "attempts/ATTEMPT/requests/1.json",
     "attempts/ATTEMPT/run-check",
     "attempts/ATTEMPT/ask",
