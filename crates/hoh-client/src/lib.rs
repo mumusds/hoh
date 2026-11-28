@@ -44,6 +44,7 @@ mod tui;
 /// slice that wires them in (S1) declares them from `tui.rs` instead.
 #[path = "tui"]
 pub mod input_model {
+    pub mod guard;
     pub mod multiline;
 }
 
