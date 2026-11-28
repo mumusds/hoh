@@ -13,7 +13,7 @@
 
 use crate::keys::KeySpec;
 use hoh_core::config::Keybinding;
-use ratatui::crossterm::event::KeyEvent;
+use ratatui::crossterm::event::{KeyEvent, KeyEventKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -420,8 +420,11 @@ impl Keymap {
             .map(String::as_str)
     }
 
-    /// Convenience lookup from a decoded `KeyEvent`.
+    /// Convenience lookup from a decoded `KeyEvent`; resolves `KeyEventKind::Press` only.
     pub fn resolve_event(&self, scope: Scope, event: KeyEvent) -> Option<&str> {
+        if event.kind != KeyEventKind::Press {
+            return None;
+        }
         let spec = KeySpec::from_key_event(event)?;
         self.resolve(scope, spec)
     }
@@ -1023,6 +1026,39 @@ mod tests {
             "live Keymap must remain unchanged when save fails with CasConflict after validation"
         );
         assert_eq!(std::fs::read_to_string(&path)?, concurrent);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_event_ignores_release_and_repeat_events_and_resolves_press_only() -> R {
+        use ratatui::crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+
+        let map = Keymap::from_schema(test_schema()?);
+
+        // Scope-local binding: y -> list.copy in Scope::List.
+        let y_press = KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Press);
+        let y_repeat = KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat);
+        let y_release = KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Release);
+        assert_eq!(map.resolve_event(Scope::List, y_press), Some("list.copy"));
+        assert_eq!(map.resolve_event(Scope::List, y_repeat), None);
+        assert_eq!(map.resolve_event(Scope::List, y_release), None);
+
+        // Global binding: Ctrl+P -> palette.open.
+        let ctrl_p_press =
+            KeyEvent::new_with_kind(KeyCode::Char('p'), KeyModifiers::CONTROL, KeyEventKind::Press);
+        let ctrl_p_repeat =
+            KeyEvent::new_with_kind(KeyCode::Char('p'), KeyModifiers::CONTROL, KeyEventKind::Repeat);
+        let ctrl_p_release = KeyEvent::new_with_kind(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        );
+        assert_eq!(
+            map.resolve_event(Scope::Editor, ctrl_p_press),
+            Some("palette.open")
+        );
+        assert_eq!(map.resolve_event(Scope::Editor, ctrl_p_repeat), None);
+        assert_eq!(map.resolve_event(Scope::Editor, ctrl_p_release), None);
         Ok(())
     }
 }
