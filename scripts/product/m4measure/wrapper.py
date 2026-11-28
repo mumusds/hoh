@@ -222,7 +222,7 @@ def exclusive(a, argv: list[str], say) -> int:
         return finish(64, result='FAIL', reason='INHERITED_LOCK_DESCRIPTOR', inherited=inherited)
     # Any loaded preparation scope (a running fixture preparation or its residue) refuses at once, before any lock
     # wait, the registry's included (docs/adr/ADR-042.md decision 3, M4T03R-705, M4T03F1-002): MEASUREMENT_BUSY, class
-    # prepare_residue.
+    # prepare_residue. It is asked again once both locks are held (M4T03F1-001).
     try:
         residue = prepare_wrap.loaded_scopes(ls)
     except prepare_wrap.PrepareError as exc:
@@ -258,6 +258,25 @@ def exclusive(a, argv: list[str], say) -> int:
                                        'load_started': 0})
         return finish(EXIT_SKIPPED, result='SKIPPED', reason='MEASUREMENT_BUSY', admission=busy.records,
                       waited_s=waited, load_started=0)
+    # A preparation that started while this wrapper waited, and whose wrapper died before the locks were free, left its
+    # scope (M4T03F1-001): asked again with both locks held, before the guardian or the workload. No preparation can
+    # start from here on: its wrapper takes the D4 lock shared before it starts its scope.
+    try:
+        late = prepare_wrap.loaded_scopes(ls)
+    except prepare_wrap.PrepareError as exc:
+        rec['released'] = held.close()  # nothing started: no workload, no guardian
+        say(f'FAIL: the preparation scopes cannot be read: {exc}')
+        return finish(1, result='FAIL', reason='PREPARE_SCOPES_UNREADABLE', detail=str(exc), admission=held.records)
+    if late:
+        rec['released'] = held.close()  # nothing started: no workload, no guardian
+        waited = round(registry_s + sum(r['waited_s'] for r in held.records), 3)
+        say(f'MEASUREMENT_BUSY: preparation scope(s) loaded once both locks were held: {late}; both released, nothing '
+            f'started')
+        write_json(out / 'busy.json', {'reason': 'MEASUREMENT_BUSY', 'classes': ['prepare_residue'], 'scopes': late,
+                                       'checked': 'both_locks_held', 'admission': held.records, 'waited_s': waited,
+                                       'load_started': 0})
+        return finish(EXIT_SKIPPED, result='SKIPPED', reason='MEASUREMENT_BUSY', classes=['prepare_residue'],
+                      scopes=late, admission=held.records, waited_s=waited, load_started=0)
     rec['admission'] = held.records
     rec['declared_cgroups'] = {'source': 'cli (component)' if a.declared_cgroup else None, 'cgroups': declared}
     write_json(path, rec)  # the locks are held: recorded now, should this wrapper be SIGKILLed (M4T03A-212)
