@@ -165,6 +165,9 @@ revision 3只读核对的 main 提交 `50d8fd60984866c6ce1e03a283c2b295bfcb11bc`
 | ui_task 历史 winner | c55b0104 草案原型写 ui_event_index 的 winner 列，无法表达多 Run fanout | 独立 ui_run_winner_facts，PK(generation,run_id,seq)，每个受影响 Run 一行（含 NULL），保留事件 scope；附录 E 闭合映射 |
 | acceptance lookup / 004 | Q23 evidence-only完整数组 | 保留SQL/索引/生产者；C=1生产调用证明≤\|AC(s_e)\|；撤回冻结spec过滤与acceptance索引 |
 | crates/hoh-core/Cargo.toml | rusqlite =0.41.0，features=["bundled"] | 实施时加 "blob"，使用Connection::blob_open只读分片；不升级版本。本轮不改Cargo文件（304） |
+| scripts/product/persistence_scan.py（Addendum 4 配套） | 未认可 blob feature；原 SQLite 边界全部保留 | 只有同时加入 blob 写入拒绝、唯一只读 helper 的位置/字面量 true/返回类型检查及负例后，才将 blob 纳入 KNOWN_RUSQLITE_FEATURES；禁止在其它产品代码打开或传出原始 Blob |
+| clippy.toml、crates/hoh-core/src/clippy_canary.rs（Addendum 4 配套） | 既有 disallowed-methods 及逐方法 canary | 保留原表，追加锁定 rusqlite 0.41.0 的 blob_open、write_at、write_all_at 禁用及调用 canary；标准 io::Write 路径由唯一只读类型边界及扫描负例封闭，不全局禁用普通文件 Write |
+| tests/bundle/test_tools.py（Addendum 4 配套） | 既有 persistence scan 拒绝测试 | 追加 false/computed read_only、helper 外 blob_open、blob 写调用、原始 Blob 泄漏、helper 返回可写类型及 suppression 负例；旧断言不删除、不抑制 |
 | Cargo.lock | 锁定rusqlite 0.41.0及现有依赖 | 实施时核对解析结果；本地0.41.0的blob=[]无新增依赖，预期lock字节不变，无版本/checksum改动；若解析实际有差异须随实现列明提交，不能声称本轮已修改（304） |
 | baseline-lock.json 与 whitelist | 当前锁定集合 | 只有本稿获批后才添加 004 的 hash/白名单并 relock；本次保持原字节 |
 
@@ -2112,3 +2115,88 @@ SEARCH ui_pending_runs USING INDEX sqlite_autoindex_ui_pending_runs_1 (generatio
 | 其它 Record 公开输出、outbox 记账、supervisor.step_failed（`hold.rs:38` 的 RECORD_KINDS） | 可有 project scope，均无任务排名输入变化；空集合。未来若新增 project-scope 排名生产者，必须输出同一共享 reducer 的真实 changed identities，按 E.1 取 distinct Runs；不得给 ui_event_index 填假 run_id |
 
 两个版本的真实 rank-changing 事件以上述 Run-scoped 路径为主；目前未发现 project-scoped record 直接改变排名输入。这个审计结论不能成为 reducer 忽略 project-scope 的理由。实施 Store replay 测试须覆盖真实 host-start reconcile、取消、stopped Run recovery/diagnostic 的项目事件（对每个 Run 的 winner 不误增），以及真实 Run 变化在每个 H 与独立逐事件 replay 的一致性；跨 Run/project-scope fanout 算法另用明确标为 synthetic 的 reducer fixture 覆盖、不得称其为现有真实 producer。历史revision 2 §6 的 project-scope SQL fixture 只证明新表能保留相同 source_seq 下多个 Run 的 winner，**不是这些 Store replay 测试的执行证据**。
+
+### E.4 Addendum 4：实施基线 444eec4e 的机械生产者审计
+
+本节覆盖前面 cc855cb9 表的增补和纠正；行号固定于 **444eec4e026b48c39dd7d1279f8fa6ca38206b25**，均相对于 `crates/hoh-core/src/persistence/`（另标全路径的除外）。检索先枚举 `INSERT/UPDATE tasks/attempts/evidence/acceptance_results`、所有 `Change::Task`、`move_task`、`move_attempt`、`insert_prepared`、`end_task`，再向上追到公共 Store job 和调用者；不能只从已知 event kind 反推。原始检索和逐段源码在本轮 `s5-impl2-003/006/007/008/009/010/011/012/013/014/018/021-*.log`；这些是诊断记录，下表本身给出可独立核查的位置与字段。
+
+审计值域：facts/heads 复制 Task 的 `task_id/run_id/state`、Attempt 的 `attempt_id/task_id/state/started_at`；排名计数与规范 UTC 键由这些值派生。`ImmutableTaskMeta` 只读取不可变 `run_id/role/writer/kind/created_seq`（`query_sql/identities.rs:21`）。Task 的 spec_id/revision/layer/attempt_count/blocked_reason/next_retry_at/wait_rounds/first_eligible_seq 不在 facts/heads 中，不得从它们的当前值重建历史状态。所有 run winner 都是派生值，无权威 winner UPDATE；每一项实际改变排名输入后按所属 Run 去重发布（E.1）。
+
+#### E.4.1 创建及共同写入出口
+
+| ID | SQL/共同出口与全部上游调用入口 | 同提交事件；决定值的字段/规则 |
+|---|---|---|
+| P01 | `plan.rs:258`，`import`→公共 import_plan | `plan.imported` :311，`tasks[].task_id/state`；Run 取事件明确 run_id；role/writer/created_seq 为创建后不变元数据 |
+| P02 | `drafting.rs:115`，draft step | `run.transitioned` 后 `spec.drafting` :121，`task_id`→READY；无 spec 不影响归属 |
+| P03 | `drafting/revisions.rs:101`，revision step | `spec.draft_requested` :111、`spec.drafting` :118；同一 `task_id` 仅后一事件记 READY birth |
+| P04 | `spec_review.rs:98`，open | `spec_review.opened` :112，`task_id`→READY；report/review 标识不替代 task 身份 |
+| P05 | `verification.rs:220`，open；results acceptance、verification::reverify（closing/questions 调用） | `verification.round_opened` :238，`tasks.qa/reviewer` 各 READY；`source_task_ids` 是既有来源任务，不能当 birth |
+| P06 | `consult/children.rs:97`，consult 路由 | `task.consult` :116，`task_id`→READY；parent_task_id 不变 |
+| P07 | `wakes.rs:1083`，allocate | `supervisor.allocated` :1180，`task_id`→LEASED、`attempt_id`→PREPARED；可先有 rearmed/probe 事件，不能重复 birth |
+| P08 | `attempts.rs:358`，insert_prepared；仅 `attempts::create` :400 与 `decide::lease_task` :676 直接调用 | create 发 `attempt.created` :405，`attempt_id/task_id/state=PREPARED`；lease_task 的调用者 decide dispatch、rounds、drafting dispatch、wakes allocation 分别用下表事件携带两个身份；start 初始 NULL |
+| P09 | `writer.rs:2004` compare_and_set，唯一普通 Task state SQL；`writer::write` :1458 是唯一直接调用者 | CAS 本身不发事件；全部 Change::Task 调用见 E.4.2，事件不可从 CAS 的事后 mutable row 合成。公开 Store::commit 也可传任意合法 CAS，是低层能力，未承诺自动补事件 |
+| P10 | `consult/state.rs:47`，由 writer::compare_and_set :2002 转入 | 非终态 CAS 沿原调用者事件；CANCELLED 改走 returned::end :45；不接受普通 IMPLEMENTED/VERIFYING/ACCEPTED，finished 后不再变化 |
+| P11 | `attempts.rs:459`，move_attempt | 始终 `attempt.moved` :540，`attempt_id/task_id/from/to`；仅 Attempt state 变化，不能无条件推导 Task RUNNING/IMPLEMENTED；write-once started_at 的全部入口见 §3.2 D-C1 |
+| P12 | P11 的全部直接调用 | `attempts::apply` :222（Store::move_attempt→adapter::step）、`attempts::end` :280（adapter end）、`control` :197/:453/:540、`runner` :889/:941/:1345/:1647、`reconcile` :455、`wakes` :2185；各自额外 Task 变化见 E.4.2，只有 P11 写 Attempt state |
+| P13 | `writer.rs:1391` scratch_task | doctor 隔离 Store 直接播种 LEASED/doctor，无产品 task birth；不是项目 reducer 完整性证据。三个 standalone adapter 的 started_at 仍受 Store 不变量约束 |
+
+#### E.4.2 所有 Task 状态调用点、同提交事件与条件
+
+| ID | CAS/SQL、调用者 | 同提交事件及决定字段（不把其它事务当作同提交） |
+|---|---|---|
+| P14 | `decide.rs:521/:567/:579`，decision apply 的 Dispatch/TransitionTask | `decision.applied` :614，`task.{task_id,from,to}`；Dispatch 另有 `attempt_id`，同事务 lease_task 创建 PREPARED |
+| P15 | `rounds.rs:239/:344`，schedule_round | `schedule.round` :375，`promoted[]`→READY，所选 `task_id`→LEASED、`attempt_id`→PREPARED；waited/rejected 不代表转换 |
+| P16 | `rounds.rs:627` hold_dirty，调用 :118 | `need_decision` 由 `need::task_event` :611 构造，`task_id/reason=dirty_workspace`→BLOCKED，paths 仅诊断 |
+| P17 | `drafting.rs:235` dispatch→lease_task | `spec.draft_dispatched` :247，`task_id`→LEASED、`attempt_id`→PREPARED |
+| P18 | `draft_approval.rs:165` move_task，调用 `drafting::completed` :387 | `spec.draft_completed` :386，`task_id`→IMPLEMENTED；随后 `question.asked{reason:spec_approval,task_id,attempt_id}` 不使 Task BLOCKED |
+| P19 | 同一 sink，`drafting::blocked` :446 | `question.asked`（`need.rs:501–507`）`reason=draft_question,task_id`→BLOCKED。可能先发 plan.write_violation/plan.write_observation_failed；这些诊断本身不再转换 |
+| P20 | P18/P19 全部调用者 | `completion.rs:136/:140/:163`；`runner.rs:1618`；`reconcile.rs:414`。drafting::ask :419–434 始终补 task_id/attempt_id；GAP-01 在该字段闭包上已解决 |
+| P21 | `draft_approval.rs:185/:187/:188` answered；spec.rs :225/:262/:467 调用 | `question.answered` :198，`reason=spec_approval,exit=draft,task_id,choice_id`；reject→READY，approve/approve_and_build→ACCEPTED（同事务中经 VERIFYING），不能套普通 run 回答规则 |
+| P22 | `draft_approval.rs:223` retry；`questions.rs:828` DraftQuestion 分支 | 同事务先 `question.answered{reason:draft_question,subject:run,exit:draft}`（其 task_id 可以 NULL），再 `spec.draft_note` :231–232 的明确 `task_id`→READY；不得由缺 task_id 的回答猜身份 |
+| P23 | `runner.rs:924` received repair refusal | `attempt.moved`→CANCELLED，随后 `runner.refused` :909 的 `task_id,reason=repair_refused`：仅旧 LEASED/RUNNING→BLOCKED |
+| P24 | `runner.rs:1359` running | `attempt.moved` STARTING→RUNNING、`effect.started`、`attempt.tracking` :1387；仅 runner 该路径把旧 LEASED Task→RUNNING。直接 Store::move_attempt 不改 Task；tracking 的 attempt_id 及不可变 Attempt→Task 区分此路径 |
+| P25 | `runner.rs:1789` finish_in；finished、completion、spec_review finish 共用 | 成功 settle 且旧 RUNNING、非 consult→IMPLEMENTED；普通 work 有 `task.implemented`（attempts.rs:572）但该事件在普通 move_attempt 中也可产生；不能单凭其名字宣称 Task 必改。commander 不发 task.implemented，须核对其 settle 来源和同提交事实 |
+| P26 | `runner.rs:1796` finish_in 的 draft gate retry；received :846 | `attempt.moved`→CANCELLED、`spec.draft_start_refused{attempt_id,proof:not_started,refusal}` :857；retry_draft 且未取消/非 unknown→READY |
+| P27 | `results.rs:323/:324` candidate acceptance | `candidate_ready` :332 的 `task_id`→VERIFYING，折叠同提交 RUNNING→IMPLEMENTED→VERIFYING，不能止于 task.implemented |
+| P28 | `spec_review.rs:536` end_task；record :495、ended_without_report :635 | `spec_review.reported` :501 的 attempt_id→Task，或 `spec_review.ended` :641 的 task_id；旧 IMPLEMENTED 才经 VERIFYING→ACCEPTED；重复报告无新转换 |
+| P29 | `retry.rs:108` fail_task，runner finish / reconcile 调用 | `supervisor.turn_failed` :100，task_id→CANCELLED；binding 诊断不另改变 Task |
+| P30 | `retry.rs:263` fail_task，runner finish / reconcile 调用 | `task.retry_scheduled` :158→READY；`task.blocked` :237→BLOCKED（可能同时 need_decision）；明确 task_id。consult exhausted 分支交由 consult terminal sink |
+| P31 | `retry.rs:650/:706` pace | `task.unblocked` :656→READY；`task.blocked` :712→BLOCKED；role/vacancy 等为原因，不以 role 猜身份 |
+| P32 | `retry.rs:1181` repair_in；公共 request_repair :1052；completion :419/:749；closing :1249/:1513/:1655 | 拒绝事件 `need_decision` :1144–1167 含 task_id/reason/action_id/count/limit，**不含 request.hold**。hold=false 且旧非 BLOCKED/ACCEPTED/CANCELLED→BLOCKED；hold=true 不改。公共 API 的两种合法输入产生同一事件却不同状态，见 E.4.4；此行不是已闭合 reducer 规则 |
+| P33 | `readiness.rs:527/:556` settle_tasks（settle 调用；runner job :511） | `task.blocked` :532→BLOCKED；`task.unblocked` :560 取明确 `to=PENDING/READY`，不能无条件 READY |
+| P34 | `completion.rs:428/:564/:754` verifier/rework/correct_attempt | 分别 `task.reverify` :435、`task.rework` :571、`task.protocol_correction` :761，明确 task_id→READY；repair 拒绝走 P32 |
+| P35 | `completion.rs:835` block；decide :788、refusal_holds :813 调用 | `need_decision` 明确 task_id 与 work reason 或 repair_refused→BLOCKED；纯 Run 的 need_decision 不转换 Task |
+| P36 | `verification.rs:625` unknown_effect；runner :1773、reconcile :519 | `need_decision{task_id,reason:verifier_unknown_effect,attempt_id}`→BLOCKED，仅 RUNNING verifier |
+| P37 | `verification.rs:1002` refuse；rounds dispatch 与 reports intake | 同提交 message.invalid/outbox、integrity.violation 及 `need_decision{task_id,reason}`；READY/RUNNING→BLOCKED，由 need_decision 唯一归约 |
+| P38 | `questions.rs:1000` move_task；task_exit :1036/:1046/:1050/:1053/:1102 与 reverify :1202 | 同提交先 `question.answered` :727；`task_id,subject,reason,exit,choice_id` 决定 Continue/Rework cancel→CANCELLED；continue/rework/redispatch→READY；reverify→VERIFYING 并开下一 round。run 级出口不改 Task（draft 例外见 P21/P22） |
+| P39 | `closing.rs:488` reconcile_in superseded verifier | `task.cancelled` :446 的 task_id→CANCELLED；同提交 outbox.dead_letter 不重复转换 |
+| P40 | `closing.rs:684/:689` reconcile_in round close | `verification.round_closed` :650，round_id/candidate_id 对应已存在 round 的 tasks.qa/reviewer；仅其旧 IMPLEMENTED→ACCEPTED，source_task_ids 不自动 accepted；published[] 单独见 P52 |
+| P41 | `closing.rs:788` standing refusal | `task.blocked` :794 的 task_id/from→BLOCKED，仅 READY/PENDING |
+| P42 | `closing.rs:1285` consume failure items | `task.rework` :1291 的 task_id→READY；旧 LEASED/RUNNING 仅 `verification.failures_attached{task_id,state,counts}`，repair hold=true，不在它运行中置 BLOCKED |
+| P43 | `closing.rs:1534` exits superseded | `task.superseded` :1540 的 task_id→READY；repair 拒绝走 P32 |
+| P44 | `closing.rs:1679/:1748` reverify_source / block_flaky；closing exits :1453/:1476 与 join :500/:563 调用 | `need_decision{task_id,reason:reverify_exhausted/flaky}`→BLOCKED；fields 含 round/join 身份，非来源 Task 不变 |
+| P45 | `join.rs:352/:397` join commit | gate refusal 的 `need_decision{task_id,reason:join_gate_refused}`→BLOCKED；成功的 `task.accepted` :401 明确 task_id→ACCEPTED；candidate.accepted 不能代替 Task 事实 |
+| P46 | `spec/tasks.rs:118/:120` migrate（spec adoption 调用） | `task.cancelled{task_id,reason:spec_changed,deleted_requirement_ids}`→CANCELLED；`task.migrated` :126 仅在旧 BLOCKED 且原问题为 work/spec_mismatch、writer、非 refusal 时→READY。question_id 可精确引用原问题，普通 spec_id/revision 更新不改状态 |
+| P47 | `consult/returned.rs:214` end；finish/recover/sweep 以及 consult/state::move_task :45 | `task.consult_finished` :290，task_id 为 child；actual result 存在→IMPLEMENTED，否则→CANCELLED；status/reason 区分真实结果与 Runtime cancelled。parent_task_id 不变 |
+| P48 | `wakes.rs:480/:2208` rearms / withdraw_turn | `supervisor.rearmed` :488 通过 attempt_id 的 Task，仅旧非 CANCELLED/IMPLEMENTED/ACCEPTED→CANCELLED；`supervisor.withdrawn` :2220 明确 task_id，仅旧 LEASED→CANCELLED |
+| P49 | `control.rs:228` withdraw（pause_step、blocked_step） | `pause.withdrawn/blocked.withdrawn` :232 与 attempt.moved→CANCELLED；旧 LEASED Task：supervision→CANCELLED，其它→READY |
+| P50 | `control.rs:581` finish_cancel | `run.cancelled{state:CANCELLED}` :640；枚举此前本 Run birth，旧非 ACCEPTED/CANCELLED 且非已完成 consult→CANCELLED；prepared attempts 各自 attempt.moved，consult 自己先发 task.consult_finished |
+| P51 | `reconcile.rs:514` apply，以及 retry/unknown-effect 替代 CAS | `reconcile.attempt` :536 的 `task_id,task.to`，非 NULL 时执行；attempt.to 由独立 attempt.moved 承担。supervision READY 先转为 CANCELLED 后入 payload。host-start 仍是每个真实 Run 的事件；外层 project reconcile.started/completed 不产生 Task winner |
+
+#### E.4.3 evidence、publication 和未复制列
+
+| ID | 写入与所有入口 | 同提交事件及确定值 |
+|---|---|---|
+| P52 | `evidence.rs:179/:252` record；writer job :826；Store record_check/record_attempt/record_recovery 共用 | `evidence.recorded` :290，evidence_id/outcome/deferred_acceptance；candidate_id/outcome 在不可变 evidence 权威行。完整 acceptance 数组按 §3.3 C=1，不能用 frozen spec 过滤 |
+| P53 | `closing.rs:537` deferred acceptance INSERT OR IGNORE；reconcile/reconcile_in（Host close、completion、control finish_cancel、recovery） | `verification.round_closed` :650 的 published[] 精确 evidence_id 各 publication 一行；同提交的 round verdict、candidate events 与 task endings 不改变 published 成员身份。晚到 evidence 在 record 时直接 publication，不再补旧 round |
+| P54 | `evidence.rs:43` amend | 特意触发 append-only guard 的被拒入口，无成功写入，不产生事实。不能视为第二个 publication producer |
+| P55 | 非复制列的写入 | tasks：draft_approval :147/:154、readiness :378、questions :988、retry :137/:249/:643/:699/:1174、rounds :416/:605、runner :917、completion :554/:827、closing :440/:778/:1278/:1672/:1719、verification :617/:946、join :345、spec/tasks :87/:109、attempts :498、decide :698；全部只更新 spec/revision/reason/retry/ranking-policy 字段，复制的 state 变化另在 P14–P51 |
+| P56 | Attempt 非复制列的写入 | cancel_requested：commands :471、questions :839、recovery :108、spec/tasks :96；resource_bundle_version：attempts :365；failure_reason：attempts :284；pid/boot/process：runner :1277；prompt/resource：runner :1484。这些不改变 Attempt state/start；不得据其当前值生成历史 winner |
+
+E.4.1 的新建行固定 run_id、role、writer、kind、created_seq；全量 UPDATE 检索没有这些 Task 字段的后续 writer。attempt_id/task_id 亦仅 INSERT 赋值。`started_at` 唯一 UPDATE 在 P11，§3.2 已列 runner 和三个 adapter 的源调用。E.3 的 project-scope 结论不变。直接公共 Store::commit 的调用者若只 CAS 而无可归约事件，与 P32 一样不属于“用 mutable rows 补历史”的许可。
+
+#### E.4.4 新缺口：CR044-IMPL2-GAP-01（等待 lead）
+
+生产 `Store::request_repair`→RunnerJob::Repair→retry::request_repair→repair_in 是持久化公共入口（mod.rs:1518、runner.rs:455、retry.rs:1046）。从同一真实 scheduler/runner 到达的 RUNNING Task，提交仅 hold 不同的两次请求：hold=false 后 Task=BLOCKED；hold=true 后 Task=RUNNING。两次都只新增同一个 `need_decision`，event_id/run_id/kind/payload 逐项相等：`{task_id:T1,reason:local_repairs_exhausted,fingerprint:F,action_id:same-action,count:0,limit:0,detail:same audited request,run_id:R}`。没有其它同提交事件可以决定新 state。
+
+复现 `retry::tests::cr044_producer_audit_repair_hold_is_not_recoverable_from_events`（本轮日志 `s5-impl2-017-repair-information-gap.log`，exit 0）使用真实 Store；WORLD 仅作既有项目/规格/会话夹具，LEASED/RUNNING 与被审计转换均走生产 API。该用例是信息缺口诊断，不是将错误行为固化为新需求或 reducer 等价 PASS。Addendum 4 明确规定此类情况需 lead 决定 producer payload 修订，因此 Task reducer 的这部分停止，不自行猜 hold、改 producer 或缩小 Store 的合法集合；独立部分继续。建议补明确 Task from/to（未改变则显式空变化），由 lead 决定其历史兼容规则。全生产者逐提交等价测试仍须在该缺口解决后执行，不能由上述诊断测试替代。
