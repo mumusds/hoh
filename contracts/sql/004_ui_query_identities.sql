@@ -36,6 +36,8 @@ ALTER TABLE ui_event_index ADD COLUMN input_id TEXT;
 ALTER TABLE ui_event_index ADD COLUMN task_id TEXT;
 ALTER TABLE ui_event_index ADD COLUMN candidate_id TEXT;
 ALTER TABLE ui_event_index ADD COLUMN kind TEXT;
+ALTER TABLE ui_event_index ADD COLUMN effective INTEGER NOT NULL DEFAULT 0 CHECK(effective IN (0,1));
+CREATE INDEX ui_events_effective_kind_h ON ui_event_index(run_id,kind,effective,seq);
 CREATE INDEX ui_events_input_kind_h ON ui_event_index(generation,input_id,kind,seq) WHERE input_id IS NOT NULL;
 CREATE INDEX ui_events_task_kind_h ON ui_event_index(generation,task_id,kind,seq) WHERE task_id IS NOT NULL;
 CREATE INDEX ui_events_candidate_kind_h ON ui_event_index(generation,candidate_id,kind,seq) WHERE candidate_id IS NOT NULL;
