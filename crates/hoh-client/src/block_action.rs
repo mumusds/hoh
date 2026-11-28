@@ -13,6 +13,19 @@
 //!   per page with a [`SearchContinuation`].
 //! - [`BlockAction::Copy`] emits a [`CopyRequest`] carrying block identity and grapheme range
 //!   rather than cloning the full body string.
+//!
+//! Version and replay precondition (M4T05S0-004):
+//! - Every [`BlockAction::UpsertBlock`] carries the block's committed event sequence number
+//!   (`descriptor.seq`) as its monotonic version. Each genuine committed update to a block MUST
+//!   carry a strictly greater `seq` than previously applied versions of that block.
+//! - [`BlockState::apply`] enforces this version barrier locally by ignoring any `UpsertBlock`
+//!   whose `descriptor.seq <= existing.seq`, so replaying historical or duplicate committed
+//!   events never rewinds a block's descriptor, body, search state, or scroll anchor.
+//! - Body cache loads and evictions for an already-applied version must go through
+//!   [`BlockAction::LoadBody`] (matched against the current `seq`) and [`BlockAction::EvictBody`]
+//!   rather than `UpsertBlock`.
+//! - Callers remain responsible for not re-inserting permanently unrecoverable blocks after
+//!   [`BlockAction::MarkUnrecoverable`] (no unbounded tombstone set is kept in S0).
 
 use std::collections::{BTreeMap, BTreeSet};
 use unicode_segmentation::UnicodeSegmentation;
@@ -91,7 +104,8 @@ pub struct BlockDescriptor {
     pub kind: BlockKind,
     /// Run scope of this block (`None` for project-level blocks without a Run).
     pub run_id: Option<String>,
-    /// Project-wide committed event sequence number.
+    /// Project-wide committed event sequence number that orders this block and acts as its
+    /// monotonic version barrier for [`BlockAction::UpsertBlock`].
     pub seq: u64,
 }
 
@@ -776,19 +790,16 @@ impl BlockState {
             .iter()
             .position(|d| d.block_id == descriptor.block_id)
         {
-            if self.descriptors[idx] == descriptor
-                && self.bodies.get(&descriptor.block_id) == Some(&body)
-            {
+            // Monotonic version barrier (M4T05S0-004): ignore older or equal event seq so
+            // replaying historical committed events never rewinds body text or clamps the anchor.
+            if descriptor.seq <= self.descriptors[idx].seq {
                 return;
             }
             let block_id = descriptor.block_id.clone();
-            let seq_changed = self.descriptors[idx].seq != descriptor.seq;
             self.descriptors[idx] = descriptor;
             self.bodies.insert(block_id.clone(), body);
-            if seq_changed {
-                self.descriptors
-                    .sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.block_id.cmp(&b.block_id)));
-            }
+            self.descriptors
+                .sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.block_id.cmp(&b.block_id)));
             if let Some(rp) = self.return_point.as_mut()
                 && rp.anchor.block_id == block_id
                 && let Some(updated) = self.descriptors.iter().find(|d| d.block_id == block_id)
