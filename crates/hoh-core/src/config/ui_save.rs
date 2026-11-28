@@ -1994,6 +1994,368 @@ mod tests {
     }
 
     #[test]
+    fn byte_exact_inline_form_lf_and_crlf_with_comment_above_and_trailing_web_table() -> R {
+        let bindings = vec![
+            kb("list.copy", "list", "c"),
+            kb("palette.open", "global", "Ctrl+O"),
+        ];
+        let lf_input = concat!(
+            "# Top header\n",
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[budget]\n",
+            "max_iterations = 42\n",
+            "\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# inline keybindings header comment\n",
+            "keybindings = []  # inline suffix\n",
+            "\n",
+            "[web]\n",
+            "# keep trailing web table\n",
+            "port = 8787\n",
+        );
+        let lf_expected = concat!(
+            "# Top header\n",
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[budget]\n",
+            "max_iterations = 42\n",
+            "\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# inline keybindings header comment\n",
+            "keybindings = [\n",
+            "    { action = \"list.copy\", scope = \"list\", key = \"c\" },\n",
+            "    { action = \"palette.open\", scope = \"global\", key = \"Ctrl+O\" },\n",
+            "]  # inline suffix\n",
+            "\n",
+            "[web]\n",
+            "# keep trailing web table\n",
+            "port = 8787\n",
+        );
+
+        for (label, input, expected) in [
+            ("lf", lf_input.to_owned(), lf_expected.to_owned()),
+            (
+                "crlf",
+                lf_input.replace('\n', "\r\n"),
+                lf_expected.replace('\n', "\r\n"),
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = write_config(dir.path(), &input)?;
+            let outcome = update_keybindings(dir.path(), &bindings, accept_all)?;
+            assert_eq!(outcome.config.web.port, 8787, "{label}");
+            assert!(!outcome.config.ui.mouse, "{label}");
+            assert_eq!(std::fs::read(&path)?, expected.as_bytes(), "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn byte_exact_multiline_form_lf_and_crlf_with_comment_above_and_trailing_web_table() -> R {
+        let bindings = vec![kb("palette.open", "global", "Ctrl+O")];
+        let lf_input = concat!(
+            "# Project config\n",
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# multi-line keybindings comment\n",
+            "keybindings = [\n",
+            "    { action = \"list.copy\", scope = \"list\", key = \"c\" },\n",
+            "    { action = \"list.search\", scope = \"list\", key = \"/\" },\n",
+            "]\n",
+            "\n",
+            "[web]\n",
+            "host = \"127.0.0.1\"\n",
+            "port = 8787\n",
+        );
+        let lf_expected = concat!(
+            "# Project config\n",
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# multi-line keybindings comment\n",
+            "keybindings = [\n",
+            "    { action = \"palette.open\", scope = \"global\", key = \"Ctrl+O\" },\n",
+            "]\n",
+            "\n",
+            "[web]\n",
+            "host = \"127.0.0.1\"\n",
+            "port = 8787\n",
+        );
+
+        for (label, input, expected) in [
+            ("lf", lf_input.to_owned(), lf_expected.to_owned()),
+            (
+                "crlf",
+                lf_input.replace('\n', "\r\n"),
+                lf_expected.replace('\n', "\r\n"),
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = write_config(dir.path(), &input)?;
+            let outcome = update_keybindings(dir.path(), &bindings, accept_all)?;
+            assert_eq!(outcome.config.web.port, 8787, "{label}");
+            assert!(!outcome.config.ui.mouse, "{label}");
+            assert_eq!(std::fs::read(&path)?, expected.as_bytes(), "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn byte_exact_array_of_tables_form_lf_and_crlf_with_comment_above_and_trailing_web_table() -> R
+    {
+        let bindings = vec![kb("palette.open", "global", "Ctrl+O")];
+
+        let explicit_lf_in = concat!(
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# AoT bindings comment\n",
+            "[[ui.keybindings]]\n",
+            "action = \"list.copy\"\n",
+            "scope = \"list\"\n",
+            "key = \"c\"\n",
+            "\n",
+            "[[ui.keybindings]]\n",
+            "action = \"list.search\"\n",
+            "scope = \"list\"\n",
+            "key = \"/\"\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let explicit_lf_out = concat!(
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# AoT bindings comment\n",
+            "keybindings = [\n",
+            "    { action = \"palette.open\", scope = \"global\", key = \"Ctrl+O\" },\n",
+            "]\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+
+        let implicit_lf_in = concat!(
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[budget]\n",
+            "max_iterations = 15\n",
+            "\n",
+            "# Implicit ui AoT comment\n",
+            "[[ui.keybindings]]\n",
+            "action = \"list.copy\"\n",
+            "scope = \"list\"\n",
+            "key = \"c\"\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let implicit_lf_out = concat!(
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[budget]\n",
+            "max_iterations = 15\n",
+            "\n",
+            "# Implicit ui AoT comment\n",
+            "[ui]\n",
+            "keybindings = [\n",
+            "    { action = \"palette.open\", scope = \"global\", key = \"Ctrl+O\" },\n",
+            "]\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+
+        for (label, input, expected) in [
+            (
+                "explicit-lf",
+                explicit_lf_in.to_owned(),
+                explicit_lf_out.to_owned(),
+            ),
+            (
+                "explicit-crlf",
+                explicit_lf_in.replace('\n', "\r\n"),
+                explicit_lf_out.replace('\n', "\r\n"),
+            ),
+            (
+                "implicit-lf",
+                implicit_lf_in.to_owned(),
+                implicit_lf_out.to_owned(),
+            ),
+            (
+                "implicit-crlf",
+                implicit_lf_in.replace('\n', "\r\n"),
+                implicit_lf_out.replace('\n', "\r\n"),
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = write_config(dir.path(), &input)?;
+            let outcome = update_keybindings(dir.path(), &bindings, accept_all)?;
+            assert_eq!(outcome.config.web.port, 8787, "{label}");
+            assert_eq!(std::fs::read(&path)?, expected.as_bytes(), "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn byte_exact_restore_defaults_lf_and_crlf_with_comment_above_and_trailing_web_table() -> R {
+        let ml_in = concat!(
+            "# Header\n",
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# comment above keybindings\n",
+            "keybindings = [\n",
+            "    { action = \"list.copy\", scope = \"list\", key = \"c\" },\n",
+            "]\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let ml_out = concat!(
+            "# Header\n",
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# comment above keybindings\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+
+        let aot_in = concat!(
+            "# Header\n",
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# comment above AoT\n",
+            "[[ui.keybindings]]\n",
+            "action = \"list.copy\"\n",
+            "scope = \"list\"\n",
+            "key = \"c\"\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let aot_out = concat!(
+            "# Header\n",
+            "config_version = \"1.0\"\n",
+            "\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "icons = \"ascii\"\n",
+            "\n",
+            "# comment above AoT\n",
+            "\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+
+        for (label, input, expected) in [
+            ("multiline-lf", ml_in.to_owned(), ml_out.to_owned()),
+            (
+                "multiline-crlf",
+                ml_in.replace('\n', "\r\n"),
+                ml_out.replace('\n', "\r\n"),
+            ),
+            ("aot-lf", aot_in.to_owned(), aot_out.to_owned()),
+            (
+                "aot-crlf",
+                aot_in.replace('\n', "\r\n"),
+                aot_out.replace('\n', "\r\n"),
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = write_config(dir.path(), &input)?;
+            let outcome = restore_default_keybindings(dir.path(), accept_all)?;
+            assert!(outcome.config.ui.keybindings.is_empty(), "{label}");
+            assert_eq!(outcome.config.web.port, 8787, "{label}");
+            assert!(!outcome.config.ui.mouse, "{label}");
+            assert_eq!(std::fs::read(&path)?, expected.as_bytes(), "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_edited_config_rejects_any_non_keybinding_field_change() -> R {
+        let dir = tempfile::tempdir()?;
+        let original = concat!(
+            "config_version = \"1.0\"\n",
+            "[budget]\n",
+            "max_iterations = 42\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "keybindings = []\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let _path = write_config(dir.path(), original)?;
+        let snapshot = read_snapshot::<String>(dir.path())?;
+        let intended = vec![kb("list.copy", "list", "c")];
+
+        let valid_edited = concat!(
+            "config_version = \"1.0\"\n",
+            "[budget]\n",
+            "max_iterations = 42\n",
+            "[ui]\n",
+            "mouse = false\n",
+            "keybindings = [{ action = \"list.copy\", scope = \"list\", key = \"c\" }]\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        assert!(verify_edited_config(valid_edited, &snapshot, &intended, accept_all).is_ok());
+
+        for (label, tampered) in [
+            ("trailing web.port altered", valid_edited.replace("port = 8787", "port = 1")),
+            (
+                "budget.max_iterations altered",
+                valid_edited.replace("max_iterations = 42", "max_iterations = 7"),
+            ),
+            (
+                "ui.mouse flipped",
+                valid_edited.replace("mouse = false", "mouse = true"),
+            ),
+        ] {
+            let res = verify_edited_config(&tampered, &snapshot, &intended, accept_all);
+            assert!(
+                matches!(res, Err(UiSaveError::VerificationFailed(_))),
+                "expected VerificationFailed when {label}, got {res:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn inline_ui_table_supports_save_and_restore_preserving_comments() -> R {
         let dir = tempfile::tempdir()?;
         let original = concat!(
