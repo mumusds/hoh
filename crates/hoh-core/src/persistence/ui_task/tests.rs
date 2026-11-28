@@ -3,6 +3,148 @@ use rusqlite::params;
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+#[test]
+fn cr044_ui_task_phase_does_not_read_future_work_or_rework() -> R {
+    let conn = db()?;
+    add_task(&conn, "T/phase/noncanonical", "RUNNING", "developer", 1, 0)?;
+    add_attempt(&conn, "A-phase", "T/phase/noncanonical", "RUNNING", None)?;
+    let rework = add_event(
+        &conn,
+        "task.rework",
+        serde_json::json!({"task_id":"T/phase/noncanonical"}),
+    )?;
+    let review = add_event(
+        &conn,
+        "spec_review.opened",
+        serde_json::json!({"task_id":"T/phase/noncanonical","review_id":"review",
+            "spec_revision":1,"spec_sha256":"sha","git_commit":"commit"}),
+    )?;
+    for (h, expected) in [(0, "implement"), (rework, "repair"), (review, "readiness")] {
+        assert_eq!(
+            ui_task(&conn, "r1", h)?.and_then(|task| task.phase),
+            Some(expected.to_owned()),
+            "phase uses only this task's facts at H={h}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cr044_task_phase_uses_serving_generation_and_refuses_missing_work_fields() -> R {
+    let conn = db()?;
+    let task = TaskMeta {
+        task_id: "task/phase".to_owned(),
+        state: "RUNNING".to_owned(),
+        role: "developer".to_owned(),
+        writer: true,
+        kind: "work".to_owned(),
+    };
+    let h = add_event(
+        &conn,
+        "task.rework",
+        serde_json::json!({"task_id":task.task_id}),
+    )?;
+    conn.execute_batch("INSERT INTO ui_index_generations(generation,target_watermark,access_version) VALUES(2,1,4)")?;
+    assert_eq!(task_phase(&conn, &task, h)?, Some("repair".to_owned()));
+    conn.execute(
+        "UPDATE ui_index_generations SET active=0 WHERE generation=1",
+        [],
+    )?;
+    assert!(matches!(
+        task_phase(&conn, &task, h),
+        Err(PersistError::Busy(_))
+    ));
+    conn.execute(
+        "UPDATE ui_index_generations SET active=1 WHERE generation=1",
+        [],
+    )?;
+    let damaged = add_event(
+        &conn,
+        "spec_review.opened",
+        serde_json::json!({"task_id":task.task_id}),
+    )?;
+    assert!(
+        matches!(
+            task_phase(&conn, &task, damaged),
+            Err(PersistError::IntegrityViolation(_))
+        ),
+        "missing authority work fields must not become a readiness phase"
+    );
+    assert_eq!(task_phase(&conn, &task, h)?, Some("repair".to_owned()));
+    Ok(())
+}
+
+#[test]
+fn cr044_task_phase_seeks_stay_bounded_at_n_and_16n() -> R {
+    let mut scales = Vec::new();
+    for n in [1000, 16000] {
+        let conn = db()?;
+        // Query-cost fixture: consistent raw events and identity rows, unrelated Task ids.
+        conn.execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<?1)
+            INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+            SELECT 'p','unrelated/'||x,'r1',CASE WHEN x%2=0 THEN 'task.rework' ELSE 'spec_review.opened' END,
+            json_object('task_id','unrelated/'||x),'now' FROM n", [n])?;
+        conn.execute_batch("INSERT INTO ui_event_index(generation,seq,run_id,task_id,kind)
+            SELECT 1,seq,run_id,json_extract(payload_json,'$.task_id'),kind FROM events;
+            UPDATE ui_index_generations SET indexed_through=(SELECT max(seq) FROM events),target_watermark=(SELECT max(seq) FROM events) WHERE generation=1")?;
+        let task = TaskMeta {
+            task_id: "noncanonical/phase".to_owned(),
+            state: "RUNNING".to_owned(),
+            role: "developer".to_owned(),
+            writer: true,
+            kind: "work".to_owned(),
+        };
+        let rework = add_event(
+            &conn,
+            "task.rework",
+            serde_json::json!({"task_id":task.task_id}),
+        )?;
+        let review = add_event(
+            &conn,
+            "spec_review.opened",
+            serde_json::json!({"task_id":task.task_id,
+            "review_id":"review","spec_revision":1,"spec_sha256":"sha","git_commit":"commit"}),
+        )?;
+        let mut observations = Vec::new();
+        conn.execute_batch("BEGIN")?;
+        for (h, expected) in [(0, "implement"), (rework, "repair"), (review, "readiness")] {
+            let mut stats = QueryStats::default();
+            assert_eq!(
+                task_phase_counted(&conn, &task, h, &mut stats)?,
+                Some(expected.to_owned())
+            );
+            assert_eq!(stats.fullscan_steps, 0, "{stats:?}");
+            assert!(
+                stats.vm_steps > 0 && stats.statements <= 3 && stats.rows_read <= 1,
+                "{stats:?}"
+            );
+            observations.push(stats);
+        }
+        conn.execute_batch("COMMIT")?;
+        scales.push(observations);
+    }
+    for (small, big) in scales[0].iter().zip(&scales[1]) {
+        for (metric, n, n16) in [
+            ("vm_steps", small.vm_steps, big.vm_steps),
+            ("statements", small.statements, big.statements),
+            (
+                "compilations",
+                small.compiled_statements,
+                big.compiled_statements,
+            ),
+            (
+                "payloads",
+                small.payloads_decoded as u64,
+                big.payloads_decoded as u64,
+            ),
+        ] {
+            assert!(n16 * 2 <= n * 3, "{metric}: N={small:?},16N={big:?}");
+        }
+        eprintln!("CR044_TASK_PHASE_BUDGET N={small:?} 16N={big:?}");
+    }
+    Ok(())
+}
+
 fn db() -> R<Connection> {
     let conn = Connection::open_in_memory()?;
     crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
@@ -44,6 +186,7 @@ fn add_event(conn: &Connection, kind: &str, payload: serde_json::Value) -> R<i64
         "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r1',?2,?3,'2026-11-26T00:00:00Z')",
         params![format!("ev/{seq}"), kind, payload.to_string()],
     )?;
+    super::super::ui::inserted(conn, seq, Some("r1"), kind, &payload)?;
     Ok(seq)
 }
 

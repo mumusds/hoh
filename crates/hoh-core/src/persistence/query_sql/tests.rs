@@ -195,8 +195,8 @@ fn timeline_input_and_registered_helpers_have_no_inline_query_preparation() {
     }
 }
 
-/// Guard the completed reader slices explicitly. Deferred publication/input identity reconstruction
-/// and ui_task remain blocked on the shared reducer; this is not the four-route transitive guard.
+/// Guard the completed reader slices explicitly. Deferred publication and the main ui_task winner
+/// query remain unfinished; this is not the four-route transitive guard.
 #[test]
 fn registered_reader_helpers_have_no_inline_query_preparation() {
     let functions = [
@@ -220,6 +220,8 @@ fn registered_reader_helpers_have_no_inline_query_preparation() {
             include_str!("../evidence_page.rs"),
             "current_candidate_at_h",
         ),
+        (include_str!("../ui_task.rs"), "task_phase"),
+        (include_str!("../ui_task.rs"), "task_phase_counted"),
     ];
     for (source, name) in functions {
         let signature = format!("\nfn {name}(");
