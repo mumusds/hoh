@@ -127,21 +127,15 @@ fn query_in_tx(
     cursor: Option<&str>,
 ) -> Result<(EvidencePage, QueryStats), QueryError> {
     let mut stats = QueryStats::default();
-    let run_spec: Option<(String, Option<i64>, Option<String>)> = stats.query_row_optional(
-        conn,
-        "SELECT r.project_id, s.revision, s.sha256 FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id \
-         WHERE r.run_id = ?1",
-        params![run_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
+    let run_spec: Option<(String, Option<i64>, Option<String>)> =
+        stats.registered_row_optional(conn, StmtId::RunSpec, params![run_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
     let Some((project_id, live_revision, live_spec_sha)) = run_spec else {
         return Err(QueryError::RunNotFound(run_id.to_owned()));
     };
 
-    let current_max: i64 =
-        stats.query_row(conn, "SELECT coalesce(max(seq), 0) FROM events", [], |r| {
-            r.get(0)
-        })?;
+    let current_max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;
     let digest = query_digest(&json!({
         "candidate_id": candidate_id,
         "test_id": test_id,
@@ -191,7 +185,6 @@ fn query_in_tx(
         &project_id,
         run_id,
         watermark,
-        current_max,
         live_revision,
         live_spec_sha,
         &mut stats,
@@ -201,7 +194,6 @@ fn query_in_tx(
         conn,
         run_id,
         watermark,
-        current_max,
         current_spec_sha.as_deref(),
         &mut stats,
     )?;
@@ -241,27 +233,14 @@ fn query_in_tx(
 
     // Per-page caches so repeated candidates / rounds never re-query the DB.
     let mut frozen_seq_cache: HashMap<String, Option<i64>> = HashMap::new();
-    let mut cand_state_cache: HashMap<String, String> = HashMap::new();
+    let mut cand_state_cache: HashMap<String, Option<String>> = HashMap::new();
     let mut round_published_cache: HashMap<String, HashSet<String>> = HashMap::new();
-
-    const WINDOW_SQL: &str = "\
-        SELECT e.rowid, e.evidence_id, e.candidate_id, c.run_id, c.state, \
-               e.attempt_id, p.task_id, t.run_id, e.check_id, e.kind, e.outcome, e.mode, e.created_at, \
-               a.artifact_id, a.sha256, a.path, a.bytes, a.mime \
-        FROM evidence e \
-        LEFT JOIN candidates c ON c.candidate_id = e.candidate_id \
-        LEFT JOIN attempts p ON p.attempt_id = e.attempt_id \
-        LEFT JOIN tasks t ON t.task_id = p.task_id \
-        LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id \
-        WHERE e.rowid > ?1 AND e.rowid <= ?3 \
-        ORDER BY e.rowid ASC \
-        LIMIT ?2";
 
     while cursor_pos.is_none() && scan_after < max_evidence_rowid && entries_visited < window_cap {
         let rem = window_cap - entries_visited;
         let take = batch_win.min(rem);
         let batch: Vec<RawEvidenceRow> = {
-            let mut stmt = conn.prepare_cached(WINDOW_SQL).map_err(sqlite_error)?;
+            let mut stmt = stmt(conn, StmtId::EvidenceWindow)?;
             let out = stmt
                 .query_map(
                     params![
@@ -382,22 +361,20 @@ fn query_in_tx(
             //    never scans full run history).
             let resolved_state = match row.cand_state.as_deref() {
                 None => None,
-                Some(live_state) if watermark == current_max => Some(live_state.to_owned()),
-                Some(live_state) => {
+                Some(_) => {
                     if let Some(cached) = cand_state_cache.get(&row.candidate_id) {
-                        Some(cached.clone())
+                        cached.clone()
                     } else {
                         let st = reconstruct_candidate_state_at_h(
                             conn,
                             run_id,
                             &row.candidate_id,
-                            live_state,
                             watermark,
                             &mut frozen_seq_cache,
                             &mut stats,
                         )?;
                         cand_state_cache.insert(row.candidate_id.clone(), st.clone());
-                        Some(st)
+                        st
                     }
                 }
             };
@@ -507,18 +484,7 @@ fn fetch_acceptance_rows(
     evidence_id: &str,
     stats: &mut QueryStats,
 ) -> Result<Vec<RawAcceptanceRow>, PersistError> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT ar.ac_id, \
-                    CASE WHEN json_valid(ac.body) THEN json_extract(ac.body, '$.test_id') END, \
-                    ar.spec_id, s.revision, ar.status, ar.reason \
-             FROM acceptance_results ar \
-             JOIN specs s ON s.spec_id = ar.spec_id \
-             LEFT JOIN acceptance_criteria ac ON ac.ac_id = ar.ac_id AND ac.spec_id = ar.spec_id \
-             WHERE ar.evidence_id = ?1 \
-             ORDER BY ar.rowid ASC",
-        )
-        .map_err(sqlite_error)?;
+    let mut stmt = stmt(conn, StmtId::AcceptanceForEvidence)?;
     let rows = stmt
         .query_map(params![evidence_id], |r| {
             Ok(RawAcceptanceRow {
@@ -548,13 +514,10 @@ fn evidence_visibility_at_h(
     stats: &mut QueryStats,
 ) -> Result<(bool, bool), PersistError> {
     let ev_eid = child_id(evidence_id, "evidence");
-    let found: Option<(i64, bool)> = stats.query_row_optional(
-        conn,
-        "SELECT seq, coalesce(json_extract(payload_json, '$.deferred_rows') = 1, 0) \
-         FROM events WHERE event_id = ?1 AND kind = 'evidence.recorded'",
-        params![ev_eid],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let found: Option<(i64, bool)> =
+        stats.registered_row_optional(conn, StmtId::EvidenceVisibility, params![ev_eid], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
     if let Some((seq, deferred)) = found {
         return Ok((seq <= watermark, deferred));
     }
@@ -572,12 +535,10 @@ fn lookup_candidate_frozen_seq(
         return Ok(cached);
     }
     let eid = child_id(candidate_id, "frozen");
-    let seq: Option<i64> = stats.query_row_optional(
-        conn,
-        "SELECT seq FROM events WHERE event_id = ?1 AND kind = 'candidate.frozen'",
-        params![eid],
-        |r| r.get(0),
-    )?;
+    let seq: Option<i64> =
+        stats.registered_row_optional(conn, StmtId::CandidateFrozenSeq, params![eid], |r| {
+            r.get(0)
+        })?;
     cache.insert(candidate_id.to_owned(), seq);
     Ok(seq)
 }
@@ -644,26 +605,18 @@ fn is_deferred_evidence_published_at_h(
 
 /// Resolve the run's active spec `(revision, sha256)` at committed watermark `watermark` in O(1)
 /// indexed seeks via `events_run_kind(run_id, 'spec.changed', seq)`.
-#[allow(clippy::too_many_arguments)]
 fn run_spec_at_h(
     conn: &Connection,
     project_id: &str,
     run_id: &str,
     watermark: i64,
-    current_max: i64,
     live_revision: Option<i64>,
     live_spec_sha: Option<String>,
     stats: &mut QueryStats,
 ) -> Result<(Option<i64>, Option<String>), PersistError> {
-    if watermark == current_max {
-        return Ok((live_revision, live_spec_sha));
-    }
-    let at_or_before: Option<(Option<i64>, Option<String>)> = stats.query_row_optional(
+    let at_or_before: Option<(Option<i64>, Option<String>)> = stats.registered_row_optional(
         conn,
-        "SELECT json_extract(payload_json, '$.spec_revision'), json_extract(payload_json, '$.spec_sha256') \
-         FROM events \
-         WHERE run_id = ?1 AND kind = 'spec.changed' AND seq <= ?2 \
-         ORDER BY seq DESC LIMIT 1",
+        StmtId::RunSpecAtH,
         params![run_id, watermark],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -671,20 +624,17 @@ fn run_spec_at_h(
         return Ok((Some(rev), Some(sha)));
     }
     // Check if the first spec.changed after H tells us what revision preceded it.
-    let first_after: Option<Option<i64>> = stats.query_row_optional(
+    let first_after: Option<Option<i64>> = stats.registered_row_optional(
         conn,
-        "SELECT json_extract(payload_json, '$.from') \
-         FROM events \
-         WHERE run_id = ?1 AND kind = 'spec.changed' AND seq > ?2 \
-         ORDER BY seq ASC LIMIT 1",
+        StmtId::RunSpecAfterH,
         params![run_id, watermark],
         |r| r.get(0),
     )?;
     match first_after {
         Some(Some(prev_rev)) => {
-            let prev_sha: Option<String> = stats.query_row_optional(
+            let prev_sha: Option<String> = stats.registered_row_optional(
                 conn,
-                "SELECT sha256 FROM specs WHERE project_id = ?1 AND revision = ?2",
+                StmtId::SpecSha,
                 params![project_id, prev_rev],
                 |r| r.get(0),
             )?;
@@ -701,15 +651,12 @@ fn current_candidate_at_h(
     conn: &Connection,
     run_id: &str,
     watermark: i64,
-    current_max: i64,
     current_spec_sha: Option<&str>,
     stats: &mut QueryStats,
 ) -> Result<Option<String>, PersistError> {
-    let latest_frozen_raw: Option<String> = stats.query_row_optional(
+    let latest_frozen_raw: Option<String> = stats.registered_row_optional(
         conn,
-        "SELECT payload_json FROM events \
-         WHERE run_id = ?1 AND kind = 'candidate.frozen' AND seq <= ?2 \
-         ORDER BY seq DESC LIMIT 1",
+        StmtId::CurrentCandidateFact,
         params![run_id, watermark],
         |r| r.get(0),
     )?;
@@ -718,41 +665,17 @@ fn current_candidate_at_h(
         if let Ok(p) = serde_json::from_str::<Value>(&raw)
             && let Some(cid) = p["candidate_id"].as_str()
         {
-            let sha: Option<String> = stats.query_row_optional(
-                conn,
-                "SELECT spec_sha256 FROM candidates WHERE candidate_id = ?1",
-                params![cid],
-                |r| r.get(0),
-            )?;
+            let sha: Option<String> =
+                stats.registered_row_optional(conn, StmtId::CandidateSpec, params![cid], |r| {
+                    r.get(0)
+                })?;
             return Ok(sha
                 .filter(|s| current_spec_sha == Some(s.as_str()))
                 .map(|_| cid.to_owned()));
         }
     }
-    // Fixture fallback when candidates exist without `candidate.frozen` events: O(1) seek on
-    // `candidates_run(run_id, created_at)`.
-    let latest_row: Option<(String, String)> = stats.query_row_optional(
-        conn,
-        "SELECT candidate_id, spec_sha256 FROM candidates \
-         WHERE run_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
-        params![run_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let Some((cid, sha)) = latest_row else {
-        return Ok(None);
-    };
-    if watermark < current_max {
-        let frozen_seq: Option<i64> = stats.query_row_optional(
-            conn,
-            "SELECT seq FROM events WHERE event_id = ?1 AND kind = 'candidate.frozen'",
-            params![child_id(&cid, "frozen")],
-            |r| r.get(0),
-        )?;
-        if frozen_seq.is_some_and(|s| s > watermark) {
-            return Ok(None);
-        }
-    }
-    Ok((current_spec_sha == Some(sha.as_str())).then_some(cid))
+    // A mutable candidate row alone is not a visible freeze fact at H.
+    Ok(None)
 }
 
 /// Reconstruct ONE candidate's state at watermark `watermark` using ONLY bounded O(1) per-candidate
@@ -762,14 +685,13 @@ fn reconstruct_candidate_state_at_h(
     conn: &Connection,
     run_id: &str,
     candidate_id: &str,
-    live_state: &str,
     watermark: i64,
     frozen_seq_cache: &mut HashMap<String, Option<i64>>,
     stats: &mut QueryStats,
-) -> Result<String, PersistError> {
+) -> Result<Option<String>, PersistError> {
     let frozen_seq = lookup_candidate_frozen_seq(conn, candidate_id, frozen_seq_cache, stats)?;
     let Some(frozen_seq) = frozen_seq.filter(|&s| s <= watermark) else {
-        return Ok(live_state.to_owned());
+        return Ok(None);
     };
 
     let mut transitions: Vec<(i64, CandidateTransition)> = Vec::with_capacity(8);
@@ -783,13 +705,7 @@ fn reconstruct_candidate_state_at_h(
 
     let mut found_round_open = false;
     {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT seq, event_id, kind, run_id, payload_json FROM events \
-                 WHERE event_id IN (?1, ?2, ?3, ?4) AND seq <= ?5 \
-                 ORDER BY seq ASC",
-            )
-            .map_err(sqlite_error)?;
+        let mut stmt = stmt(conn, StmtId::CandidateLifecycle)?;
         let rows: Vec<(i64, String, String, Option<String>, String)> = stmt
             .query_map(
                 params![
@@ -869,11 +785,9 @@ fn reconstruct_candidate_state_at_h(
 
     // 3. Earliest newer `candidate.frozen` on the same run in `(frozen_seq, watermark]` supersedes
     //    this candidate if it is still in `('FROZEN', 'VERIFYING', 'ACCEPTED')` (1 O(1) index seek).
-    let next_freeze_seq: Option<i64> = stats.query_row_optional(
+    let next_freeze_seq: Option<i64> = stats.registered_row_optional(
         conn,
-        "SELECT seq FROM events \
-         WHERE run_id = ?1 AND kind = 'candidate.frozen' AND seq > ?2 AND seq <= ?3 \
-         ORDER BY seq ASC LIMIT 1",
+        StmtId::CandidateNextFreeze,
         params![run_id, frozen_seq, watermark],
         |r| r.get(0),
     )?;
@@ -881,23 +795,19 @@ fn reconstruct_candidate_state_at_h(
         transitions.push((sup_seq, CandidateTransition::SupersededOrStale));
     }
 
-    // 4. `INVALID` is a terminal state (`evidence.rs`): a candidate whose live state is not
-    //    `INVALID` was never `INVALID` at any `H <= current_max` (including a `REJECTED` candidate
-    //    that received late `INVALID` evidence, M4T03S5-302). Only when `live_state == "INVALID"`
-    //    do we look up its earliest `INVALID` evidence seq.
-    if live_state == "INVALID" {
-        let inv_ev_id: Option<String> = stats.query_row_optional(
+    // 4. Every H uses the same candidate/outcome seek and complete event-id lookup.
+    // apply_transition preserves REJECTED after late INVALID evidence; mutable state is not a guard.
+    {
+        let inv_ev_id: Option<String> = stats.registered_row_optional(
             conn,
-            "SELECT evidence_id FROM evidence \
-             WHERE candidate_id = ?1 AND outcome = 'INVALID' \
-             ORDER BY rowid ASC LIMIT 1",
+            StmtId::InvalidEvidence,
             params![candidate_id],
             |r| r.get(0),
         )?;
         if let Some(ev_id) = inv_ev_id {
-            let inv_seq: Option<i64> = stats.query_row_optional(
+            let inv_seq: Option<i64> = stats.registered_row_optional(
                 conn,
-                "SELECT seq FROM events WHERE event_id = ?1 AND kind = 'evidence.recorded' AND seq <= ?2",
+                StmtId::InvalidEventAtH,
                 params![child_id(&ev_id, "evidence"), watermark],
                 |r| r.get(0),
             )?;
@@ -912,7 +822,7 @@ fn reconstruct_candidate_state_at_h(
     for (_, ev) in transitions {
         state = apply_transition(state, ev);
     }
-    Ok(state.unwrap_or(live_state).to_owned())
+    Ok(state.map(str::to_owned))
 }
 
 #[cfg(test)]

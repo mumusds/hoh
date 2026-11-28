@@ -6,6 +6,60 @@ use std::sync::{LazyLock, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StmtId {
+    InputBirthWindow,
+    InputQueuedBirth,
+    InputLifecycle,
+    InputAnswer,
+    InputPublicIdentity,
+    InputAttemptReservation,
+    RunSpec,
+    EvidenceWindow,
+    EvidenceVisibility,
+    CandidateFrozenSeq,
+    RunSpecAtH,
+    RunSpecAfterH,
+    SpecSha,
+    CandidateSpec,
+    CandidateLifecycle,
+    CandidateNextFreeze,
+
+    InputEarlierBirth,
+    InputReserved,
+    CandidateRound,
+    TaskRework,
+    TaskWorkOf,
+    InvalidEvidence,
+    InvalidEventAtH,
+    EvidencePublishedAtH,
+    HistoricalTaskPage,
+    HistoricalTaskSameSeq,
+    TaskStateAtH,
+    TaskWinnerAtH,
+    TaskHeadWinner,
+    TaskHeadGet,
+    AttemptHeadGet,
+    RunningAttemptSummary,
+    ImmutableTaskMeta,
+    AttemptStartSource,
+    CurrentCandidateFact,
+    AcceptanceForEvidence,
+    ServingGeneration,
+    BuildStatus,
+    PendingRunPage,
+    ProjectionInsert,
+    TaskHeadUpsert,
+    AttemptHeadUpsert,
+    TaskFactUpsert,
+    PublicationInsert,
+    WinnerInsert,
+    GenerationCreate,
+    GenerationAdvance,
+    LiveGenerationAdvance,
+    GenerationDeactivate,
+    GenerationReady,
+    PendingRunInsert,
+    PendingRunDelete,
+
     EvidenceFrontier,
     Watermark,
     RunExists,
@@ -49,6 +103,8 @@ pub(super) static REGISTER: LazyLock<Vec<AccessPath>> = LazyLock::new(|| {
     ],
     bound: "seq <= H; LIMIT 1 for one run/kind, then one UNIQUE evidence_id lookup",
 }];
+    paths.extend(identities::paths());
+    paths.extend(readers::paths());
     paths.extend(fixed_paths());
     paths.extend(timeline_paths());
     paths
@@ -210,6 +266,9 @@ fn timeline_paths() -> Vec<AccessPath> {
         bound: "after < seq <= H; LIMIT <= TIMELINE_WINDOW_ENTRIES; filters only select payloads inside the window",
     }]
 }
+
+mod identities;
+mod readers;
 
 #[cfg(test)]
 mod tests;

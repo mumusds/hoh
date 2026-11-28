@@ -69,23 +69,6 @@ impl QueryStats {
         result.map_err(sqlite_error)
     }
 
-    pub(super) fn query_row<T, P, F>(
-        &mut self,
-        conn: &Connection,
-        sql: &str,
-        params: P,
-        f: F,
-    ) -> Result<T, PersistError>
-    where
-        P: Params,
-        F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
-    {
-        let mut stmt = conn.prepare(sql).map_err(sqlite_error)?;
-        let res = stmt.query_row(params, f);
-        self.record_stmt(&stmt);
-        res.map_err(sqlite_error)
-    }
-
     pub(super) fn query_row_optional<T, P, F>(
         &mut self,
         conn: &Connection,
