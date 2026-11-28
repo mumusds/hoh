@@ -159,9 +159,26 @@ fn test_013_05_backfill_checkpoints_are_bounded_and_restart_keeps_generation() -
     let second = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
     assert_eq!(second.generation, first.generation);
     assert_eq!(second.indexed_through, 1000);
-    let final_state = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    // CR044-105 now records one diagnostic per unknown legacy kind. The original
+    // two 500-source checkpoints remain; Ready must also consume the appended diagnostics.
+    let mut final_state = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    assert!(!final_state.index_ready);
+    for _ in 0..4 {
+        if final_state.index_ready {
+            break;
+        }
+        final_state = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    }
     assert!(final_state.index_ready);
-    assert_eq!(final_state.indexed_through, 1001);
+    assert_eq!(final_state.indexed_through, 2002);
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM events WHERE kind='runner.diagnostic'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1001
+    );
     assert_eq!(at(&conn, "r", 1001)?.len(), 1001);
     assert_eq!(
         backfill(&mut conn, &super::super::writer::Ctx::quiet())?,
@@ -171,13 +188,14 @@ fn test_013_05_backfill_checkpoints_are_bounded_and_restart_keeps_generation() -
 }
 
 #[test]
-fn test_013_05_missing_resume_state_refuses_a_complete_index() -> R {
+fn test_013_05_missing_resume_state_has_empty_changes_and_a_diagnostic() -> R {
     let conn = db()?;
     append(&conn, "task.started", json!({}))?;
-    append(&conn, "run.resumed", json!({}))?;
+    let malformed = append(&conn, "run.resumed", json!({}))?;
+    assert_eq!(conn.query_row("SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.source_seq')=?1",[malformed],|r|r.get::<_,i64>(0))?,1);
     assert!(
-        !status(&conn)?.index_ready,
-        "missing resume fields are not inferred"
+        status(&conn)?.index_ready,
+        "CR044-105: missing resume fields cause a diagnostic, not generation invalidation"
     );
     Ok(())
 }
@@ -200,10 +218,11 @@ fn test_013_05_missing_close_event_refuses_complete_backfill() -> R {
 #[test]
 fn test_013_05_incomplete_missing_state_payload_is_not_guessed() -> R {
     let conn = db()?;
-    append(&conn, "run.incomplete", json!({}))?;
+    let malformed = append(&conn, "run.incomplete", json!({}))?;
+    assert_eq!(conn.query_row("SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.source_seq')=?1",[malformed],|r|r.get::<_,i64>(0))?,1);
     assert!(
-        !status(&conn)?.index_ready,
-        "run.incomplete requires its stop/from/remaining facts"
+        status(&conn)?.index_ready,
+        "CR044-105: run.incomplete missing stop/from/remaining has no semantic change"
     );
     Ok(())
 }
@@ -238,7 +257,10 @@ fn test_013_05_damaged_backfill_retry_is_idempotent_without_duplicate_diagnostic
         let first = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
         assert!(!first.index_ready);
         let second = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
-        assert!(!second.index_ready);
+        assert_eq!(
+            second.index_ready, !missing_close,
+            "CR044-105 distinguishes missing authoritative close from malformed source fields"
+        );
         assert_eq!(second.generation, first.generation);
         let third = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
         assert_eq!(third, second);
@@ -247,7 +269,7 @@ fn test_013_05_damaged_backfill_retry_is_idempotent_without_duplicate_diagnostic
             [],
             |r| r.get(0),
         )?;
-        assert_eq!(diagnostics, 1);
+        assert_eq!(diagnostics, if missing_close { 2 } else { 1 });
     }
     Ok(())
 }
@@ -510,6 +532,458 @@ fn s5_fix3_602_bounded_tail_matches_old_replay_on_generated_lifecycles() -> R {
                 "seed={seed}, H={h}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_build_status_and_serving_generation_are_separate() -> R {
+    let conn = db()?;
+    let h = append(
+        &conn,
+        "public.message",
+        json!({"block_id":"b","text":"visible"}),
+    )?;
+    begin_new_generation(&conn, 1, h)?;
+    let serving = status_counted(&conn, &mut crate::persistence::pages::QueryStats::default())?;
+    assert_eq!(
+        serving.generation, 1,
+        "a healthy active v4 generation serves while v4 rebuilds"
+    );
+    assert!(serving.index_ready);
+    assert_eq!(serving.indexed_through, h);
+    let key = r#"{"version":1,"phase":"tasks","after":null}"#;
+    conn.execute(
+        "UPDATE ui_index_generations SET pending_seq=?1,pending_key=?2 WHERE generation=2",
+        params![h, key],
+    )?;
+    let build = serde_json::to_value(status(&conn)?)?;
+    assert_eq!(build["generation"], 2);
+    assert_eq!(build["pending_seq"], h);
+    assert_eq!(
+        build["pending_key"], key,
+        "Host progress retains the exact persisted sub-key bytes"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_event_between_batches_matches_clean_rebuild() -> R {
+    let mut conn = db()?;
+    for n in 0..1001 {
+        append(
+            &conn,
+            "public.message",
+            json!({"block_id":format!("b{n}"),"input_id":format!("i{n}"),"text":"visible"}),
+        )?;
+    }
+    begin_new_generation(&conn, 1, 1001)?;
+    let first = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    assert!(!first.index_ready);
+    let late = append(
+        &conn,
+        "public.message",
+        json!({"block_id":"late","input_id":"late","text":"between batches"}),
+    )?;
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM ui_event_index WHERE generation=?1 AND seq=?2",
+            params![first.generation, late],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0,
+        "building generation accepts only ordered backfill"
+    );
+    while !backfill(&mut conn, &super::super::writer::Ctx::quiet())?.index_ready {}
+    let rebuilt = status(&conn)?.generation;
+    let columns = "seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id,input_id,task_id,candidate_id,kind";
+    let missing:i64=conn.query_row(&format!("SELECT count(*) FROM (SELECT {columns} FROM ui_event_index WHERE generation=1 EXCEPT SELECT {columns} FROM ui_event_index WHERE generation=?1)"),[rebuilt],|r|r.get(0))?;
+    let extra:i64=conn.query_row(&format!("SELECT count(*) FROM (SELECT {columns} FROM ui_event_index WHERE generation=?1 EXCEPT SELECT {columns} FROM ui_event_index WHERE generation=1)"),[rebuilt],|r|r.get(0))?;
+    assert_eq!((missing, extra), (0, 0));
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM ui_index_generations WHERE active=1",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+    assert_eq!(status(&conn)?.indexed_through, late);
+    Ok(())
+}
+
+/// CR-044-105 requires malformed source events to have no semantic effect. This isolates
+/// the existing tail reader from generation readiness and exercises the previous valid fact.
+#[test]
+fn test_064_01_cr044_malformed_tail_has_no_effect_on_the_previous_valid_lifecycle() -> R {
+    for terminal in [false, true] {
+        let conn = db()?;
+        if terminal {
+            append(&conn, "run.cancelled", json!({"state":"CANCELLED"}))?;
+        }
+        let h = append(&conn, "run.cancelled", json!({}))?;
+        assert_eq!(tail_hidden_counted(&conn, "r", h, None)?, terminal);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_no_serving_generation_is_explicit_even_at_empty_h() -> R {
+    let conn = db()?;
+    conn.execute("UPDATE ui_index_generations SET active=0,index_ready=0", [])?;
+    assert!(matches!(
+        super::super::input_page::query(&conn, "r", None, 1, None),
+        Err(super::super::QueryError::IndexRebuilding)
+    ));
+    let filter = super::super::TimelineFilter {
+        run_id: Some("r".into()),
+        limit: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        super::super::timeline::query(&conn, "timeline", &filter),
+        Err(super::super::QueryError::IndexRebuilding)
+    ));
+    let tx = conn.unchecked_transaction()?;
+    let serving = serving_at(&tx, 0)?;
+    assert!(!serving.index_ready);
+    assert_eq!(serving.generation, 0);
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_ready_zero_rows_rolls_back_the_real_activation_helper() -> R {
+    let conn = db()?;
+    let h = append(
+        &conn,
+        "public.message",
+        json!({"block_id":"b","text":"visible"}),
+    )?;
+    begin_new_generation(&conn, 1, h)?;
+    for (generation, watermark) in [(2, 0), (3, h)] {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE ui_index_generations SET indexed_through=?1 WHERE generation=2",
+            [h],
+        )?;
+        tx.execute("INSERT INTO ui_event_index(generation,seq,run_id,kind) VALUES(2,?1,'r','public.message')",[h])?;
+        assert!(activate(&tx, generation, watermark).is_err());
+        drop(tx);
+        assert_eq!(
+            status_counted(&conn, &mut super::super::pages::QueryStats::default())?.generation,
+            1
+        );
+        assert_eq!(status(&conn)?.indexed_through, 0);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM ui_event_index WHERE generation=2",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE ui_index_generations SET indexed_through=?1 WHERE generation=2",
+        [h],
+    )?;
+    activate(&tx, 2, h)?;
+    tx.commit()?;
+    let tx = conn.unchecked_transaction()?;
+    assert!(
+        activate(&tx, 2, h).is_err(),
+        "repeated Ready is not a successful activation"
+    );
+    drop(tx);
+    let serving = status_counted(&conn, &mut super::super::pages::QueryStats::default())?;
+    assert!(serving.index_ready);
+    assert_eq!(serving.generation, 2);
+    Ok(())
+}
+
+/// Synthetic adapter corpus; production Store migration/backfill cost, not live-agent acceptance.
+#[tokio::test]
+#[ignore = "CR-044 100k cost item; run explicitly in release mode under the shared test slot"]
+async fn cr044_cost_100k_events_through_the_production_store() -> R {
+    use crate::persistence::{Options, Store, selftest};
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-s5-cost100k-")
+        .tempdir()?;
+    let path = dir.path().join("state.db");
+    let conn = Connection::open(&path)?;
+    crate::persistence::migrate(&conn, &crate::persistence::MIGRATIONS[..2])?;
+    conn.execute_batch("INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now'); INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES('r','p','RUNNING','AUTO','now'); BEGIN")?;
+    let payload = json!({"text":"synthetic adapter output ".repeat(8)}).to_string();
+    {
+        let mut insert=conn.prepare("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r','adapter.item',?2,'now')")?;
+        for n in 0..100_000 {
+            insert.execute(params![format!("cost-{n}"), payload])?;
+        }
+    }
+    conn.execute_batch("COMMIT")?;
+    drop(conn);
+    let written = || -> Option<u64> {
+        std::fs::read_to_string("/proc/self/io")
+            .ok()?
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("write_bytes: ")
+                    .and_then(|s| s.trim().parse().ok())
+            })
+    };
+    let before_io = written();
+    let opened = std::time::Instant::now();
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    let open_ms = opened.elapsed().as_secs_f64() * 1000.;
+    let start = std::time::Instant::now();
+    let mut batches = Vec::new();
+    let mut previous = None;
+    let final_state = loop {
+        let started = std::time::Instant::now();
+        let state = store.ui_backfill().await?;
+        batches.push(started.elapsed().as_secs_f64() * 1000.);
+        if state.index_ready {
+            break state;
+        }
+        let key = state.progress_key();
+        assert_ne!(previous.as_ref(), Some(&key), "100k backfill stalled");
+        previous = Some(key);
+    };
+    let backfill_ms = start.elapsed().as_secs_f64() * 1000.;
+    assert_eq!(final_state.indexed_through, 100_000);
+    let conn = Connection::open(&path)?;
+    let rows: i64 = conn.query_row(
+        "SELECT count(*) FROM ui_event_index WHERE generation=?1",
+        [final_state.generation],
+        |r| r.get(0),
+    )?;
+    assert_eq!(rows, 100_000);
+    let physical_write_bytes = written()
+        .zip(before_io)
+        .map(|(after, before)| after.saturating_sub(before));
+    let mut sorted = batches.clone();
+    sorted.sort_by(f64::total_cmp);
+    let p95 = sorted[(sorted.len() * 95).div_ceil(100) - 1];
+    eprintln!(
+        "CR044_COST_100K {}",
+        json!({"corpus":"100000 synthetic adapter.item events; production Store open/backfill", "events":rows,"payload_bytes_each":payload.len(),"open_ms":open_ms,"backfill_ms":backfill_ms,"microseconds_per_event":backfill_ms*1000./100_000.,"batches":batches.len(),"batch_p95_ms":p95,"batch_max_ms":sorted.last(),"batch_ms":batches,"process_physical_write_bytes":physical_write_bytes,"scope":"identity-only workload; Task/publication fanout and Host delay are not measured; self-test, not acceptance"})
+    );
+    drop(conn);
+    drop(store);
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_01_cr044_live_sql_failure_rolls_back_source_and_arms_one_rebuild() -> R {
+    use crate::persistence::{Commit, Intent, NewEvent, Options, Store, selftest};
+    for already_building in [false, true] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t03-live-index-failure-")
+            .tempdir()?;
+        let path = dir.path().join("state.db");
+        let store = Store::open(
+            &path,
+            Options {
+                wal_probe: Some(selftest::test_probe(None)),
+                ..Options::new(crate::spawn::Direct::shared())
+            },
+        )?;
+        store.ensure_project("p", "/repo").await?;
+        let before = store.reader()?.ui_index_status()?;
+        assert!(before.index_ready);
+        if already_building {
+            assert!(!store.debug_rebuild_ui_index(false).await?.index_ready);
+        }
+        let db = Connection::open(&path)?;
+        db.execute_batch("CREATE TRIGGER test_cr044_live_projection_failure BEFORE INSERT ON ui_event_index WHEN EXISTS(SELECT 1 FROM events WHERE seq=NEW.seq AND event_id='projection-fails') BEGIN SELECT RAISE(ABORT,'injected projection write failure'); END;")?;
+        let result = store
+            .commit(Commit {
+                events: vec![NewEvent {
+                    project_id: "p".into(),
+                    event_id: "projection-fails".into(),
+                    run_id: None,
+                    kind: crate::kinds::ProducedEventKind::RunnerDiagnostic,
+                    payload: json!({"reason":"fixture"}),
+                    intent: Intent::Record,
+                }],
+                ..Commit::default()
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "a genuine SQL write error must reach the caller"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM events WHERE event_id='projection-fails'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        let damaged = store.reader()?.ui_index_status()?;
+        assert!(
+            !damaged.index_ready,
+            "the failure must durably arm the supervisor after rolling back the source"
+        );
+        assert_eq!(damaged.generation, before.generation + 1);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM ui_index_generations WHERE active=1",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        let ended = store.writer_ended();
+        drop(store);
+        assert!(ended.await);
+        let store = Store::open(
+            &path,
+            Options {
+                wal_probe: Some(selftest::test_probe(None)),
+                ..Options::new(crate::spawn::Direct::shared())
+            },
+        )?;
+        assert_eq!(
+            store.reader()?.ui_index_status()?.generation,
+            damaged.generation,
+            "reopen reuses the durable build"
+        );
+        let recovered = store.ui_backfill().await?;
+        assert!(recovered.index_ready);
+        assert_eq!(recovered.generation, damaged.generation);
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_01_cr044_store_commit_between_batches_equals_clean_generation() -> R {
+    use crate::persistence::{Commit, Intent, NewEvent, Options, Store, selftest};
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-store-interleave-")
+        .tempdir()?;
+    let path = dir.path().join("state.db");
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    let conn = Connection::open(&path)?;
+    conn.execute_batch("INSERT INTO projects VALUES('p','/repo',0,'now'); INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES('r','p','RUNNING','AUTO','now');")?;
+    // Metadata is a fixture; every source event and the interleaved append use the real single writer.
+    let events=(0..1001).map(|n| {
+        let (kind,payload)=match n {
+            100=>(crate::kinds::ProducedEventKind::IterationCompleted,json!({"iteration":1})),
+            700=>(crate::kinds::ProducedEventKind::IterationCompleted,json!({"iteration":2})),
+            _=>(crate::kinds::ProducedEventKind::RunnerDiagnostic,json!({"reason":"fixture","input_id":format!("i{n}"),"candidate_id":format!("c{n}")})),
+        };
+        NewEvent { project_id:"p".into(), event_id:format!("source-{n}"),run_id:Some("r".into()),kind,payload,intent: Intent::Progress }
+    }).collect();
+    store
+        .commit(Commit {
+            events,
+            ..Commit::default()
+        })
+        .await?;
+    let building = store.debug_rebuild_ui_index(false).await?;
+    let first = store.ui_backfill().await?;
+    assert!(!first.index_ready);
+    let appended=store.commit(Commit {events:vec![NewEvent { project_id:"p".into(),event_id:"interleaved".into(),run_id:Some("r".into()),kind:crate::kinds::ProducedEventKind::RunnerDiagnostic,payload:json!({"reason":"fixture","input_id":"late","candidate_id":"late-candidate","task_id":"late-task"}),intent: Intent::Progress }],..Commit::default() }).await?;
+    let late = appended.event_seqs[0];
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM ui_event_index WHERE generation=?1 AND seq=?2",
+            params![building.generation, late],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    let mut finished = first;
+    for _ in 0..8 {
+        if finished.index_ready {
+            break;
+        }
+        finished = store.ui_backfill().await?;
+    }
+    assert!(finished.index_ready);
+    assert_eq!(finished.indexed_through, late);
+    assert_eq!(
+        conn.query_row(
+            "SELECT iteration_key FROM ui_event_index WHERE generation=?1 AND seq=?2",
+            params![finished.generation, late],
+            |r| r.get::<_, String>(0)
+        )?,
+        child_id("r", "iteration/3")
+    );
+    let clean = store.debug_rebuild_ui_index(true).await?;
+    assert!(clean.index_ready);
+    for sql in [
+        "SELECT json_array(seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id,input_id,task_id,candidate_id,kind) FROM ui_event_index WHERE generation=?1 ORDER BY seq",
+        "SELECT json_array(run_id,number,iteration_key,start_seq,close_seq) FROM ui_iteration_ranges WHERE generation=?1 ORDER BY run_id,number",
+    ] {
+        let read = |g| -> R<Vec<String>> {
+            Ok(conn
+                .prepare(sql)?
+                .query_map([g], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        };
+        assert_eq!(read(finished.generation)?, read(clean.generation)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_live_nested_diagnostic_is_atomic_and_watermark_never_rewinds() -> R {
+    for kind in ["run.incomplete", "legacy.unclassified"] {
+        let conn = db()?;
+        let source = append(&conn, kind, json!({}))?;
+        let w = crate::persistence::commands::max_seq(&conn)?;
+        assert!(w > source);
+        let before = status(&conn)?;
+        assert!(before.index_ready);
+        assert_eq!(before.indexed_through, w);
+        assert_eq!(
+            conn.query_row(
+                "SELECT kind FROM ui_event_index WHERE generation=?1 AND seq=?2",
+                params![before.generation, source],
+                |r| r.get::<_, String>(0)
+            )?,
+            kind
+        );
+        assert_eq!(conn.query_row("SELECT count(*) FROM events e LEFT JOIN ui_event_index i ON i.seq=e.seq AND i.generation=?1 WHERE i.seq IS NULL",[before.generation],|r|r.get::<_,i64>(0))?,0);
+        assert_eq!(
+            stmt(&conn, StmtId::LiveGenerationAdvance)?
+                .execute(params![before.generation, source])?,
+            1
+        );
+        assert_eq!(
+            status(&conn)?,
+            before,
+            "an outer older seq must not undo nested diagnostic progress"
+        );
+        let later = append(&conn, "run.control", json!({"reason":"valid followup"}))?;
+        assert_eq!(status(&conn)?.indexed_through, later);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM events WHERE kind='runner.diagnostic'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1,
+            "a diagnostic never recursively diagnoses itself"
+        );
     }
     Ok(())
 }

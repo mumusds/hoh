@@ -135,13 +135,23 @@ fn registered_query_plans_use_declared_identity_and_range_searches() -> R {
 }
 
 fn unregistered(source: &str) -> bool {
-    let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact: String = source
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .replace("r#", "");
     compact.contains(".prepare(")
         || compact.contains(".prepare_cached(")
         || compact.contains(".query_row(\"")
         || compact.contains(".query_row(r#\"")
         || compact.contains(".query_row(conn,\"")
-        || compact.contains(".query_row_optional(conn,\"")
+        || compact.contains(".query_row_optional(conn,")
+        || compact.contains(".query_row(conn,")
+        || compact.contains("conn.query_row(")
+        || compact.contains("tx.query_row(")
+        || compact.contains("Connection::query_row(")
+        || compact.contains("::prepare(")
+        || compact.contains("::prepare_cached(")
 }
 
 #[test]
@@ -158,7 +168,7 @@ fn timeline_input_and_registered_helpers_have_no_inline_query_preparation() {
     assert!(!unregistered(timeline));
     let ui = include_str!("../ui.rs");
     let status = ui
-        .split("pub(super) fn status_counted")
+        .split("pub(super) fn status(")
         .nth(1)
         .expect("status")
         .split("pub(super) fn backfill")
@@ -171,6 +181,11 @@ fn timeline_input_and_registered_helpers_have_no_inline_query_preparation() {
     assert!(!unregistered(status));
     assert!(!unregistered(tail));
     for bypass in [
+        "conn.query_row(dynamic_sql, [], f)",
+        "stats.query_row_optional(conn, sql, [], f)",
+        "Connection::prepare(conn, sql)",
+        "Connection::prepare_cached(conn, sql)",
+        "r#conn.query_row(sql, [], f)",
         "conn.prepare (sql)",
         "conn.prepare_cached(\"SELECT 1\")",
         "conn.query_row(\"SELECT 1\", [], f)",

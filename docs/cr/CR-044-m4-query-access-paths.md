@@ -56,6 +56,8 @@ input 的 accepted/queued/public/rejected/reserved/released 都用同一 exact i
 
 完整 helper 核对还发现 `evidence_page.rs:595–605` 通过 task_id suffix 推导 round，失败时只猜 round 1..4；`:618` 虽然是唯一 event_id 点查，仍无法证明查到了该 evidence 的 round，且 `published[]` 的解码量随成员数增长。增加同 generation 的 `ui_evidence_publications(generation,evidence_id,seq)`，把 `verification.round_closed.published[]` 的每个 exact evidence_id 作为重建子身份；查询 exact evidence_id、seq≤H、LIMIT1。这是一个事件包含多个 evidence 的必要 fanout 投影，不在权威 evidence 行上制造 publication 真值。回填与 live 共用提取/转换规则；回填和 task fanout 使用同一个子断点机制，live 在事件事务内一次完成全部成员、不持久化 pending（401）。此项纳入阻塞登记，不能因主查询已有 UNIQUE index 而漏报。
 
+实施接口（slice 5 impl2，供 M4-T02 S3 消费）：`Reader::ui_serving_index_status_in_tx(H)` 要求调用者已经打开读事务，并在该快照验证H不超过Watermark；返回能服务该H的active/ready/v4状态。独立读取使用 `Reader::ui_serving_index_status(H)`，它自己持有读事务。`Reader::ui_index_status()` 返回最新构建状态（含pending），不能拿它替代getRun的服务状态。`Store::ui_index_changes()` 是writer提交后发布的构建通知，Host订阅后检查并在Ready后等待再次唤醒；它不是OpenAPI字段。T02按本节既定三字段marker映射服务状态，无服务代时映射null，不把内部pending游标序列化给客户端。本分支仅提供上述Rust接口及getRun HTTP200回归，不声称已有`projection.ui`渲染。
+
 ### 3.2 ui_task：有界任务页、历史状态与历史首选任务
 
 仅加 `(tasks.run_id,state,started_at)` 不能回答历史 H；依次遍历所有 task 再作 winner 比较也违反 DC。`plan.rs:245–312` 的 `plan.imported.tasks[]` 一事件可创建多 Task，`verification.rs:216–246` 同样一次生成多个 verifier Task；`tasks.created_seq` 是 Run 内顺序号，不能当成 `events.seq`。因此增加 **可删除重建的** `ui_task_facts` 子投影，并保留一事件一行的 `ui_event_index`，避免 timeline 重复。以下工作表与历史事实表全部属于同一 generation，不新增权威真值：
@@ -2200,3 +2202,9 @@ E.4.1 的新建行固定 run_id、role、writer、kind、created_seq；全量 UP
 生产 `Store::request_repair`→RunnerJob::Repair→retry::request_repair→repair_in 是持久化公共入口（mod.rs:1518、runner.rs:455、retry.rs:1046）。从同一真实 scheduler/runner 到达的 RUNNING Task，提交仅 hold 不同的两次请求：hold=false 后 Task=BLOCKED；hold=true 后 Task=RUNNING。两次都只新增同一个 `need_decision`，event_id/run_id/kind/payload 逐项相等：`{task_id:T1,reason:local_repairs_exhausted,fingerprint:F,action_id:same-action,count:0,limit:0,detail:same audited request,run_id:R}`。没有其它同提交事件可以决定新 state。
 
 复现 `retry::tests::cr044_producer_audit_repair_hold_is_not_recoverable_from_events`（本轮日志 `s5-impl2-017-repair-information-gap.log`，exit 0）使用真实 Store；WORLD 仅作既有项目/规格/会话夹具，LEASED/RUNNING 与被审计转换均走生产 API。该用例是信息缺口诊断，不是将错误行为固化为新需求或 reducer 等价 PASS。Addendum 4 明确规定此类情况需 lead 决定 producer payload 修订，因此 Task reducer 的这部分停止，不自行猜 hold、改 producer 或缩小 Store 的合法集合；独立部分继续。建议补明确 Task from/to（未改变则显式空变化），由 lead 决定其历史兼容规则。全生产者逐提交等价测试仍须在该缺口解决后执行，不能由上述诊断测试替代。
+
+#### E.4.5 新缺口：CR044-IMPL2-GAP-02（等待 lead）
+
+CR044-105 要求不完整生命周期事件为空语义变化，并在原 generation 追完诊断后可服务 H=W；附录 B 的 `TailKind` 却仍从原 `events` 的 `(run_id,kind,seq)` 索引取最新一条，`TailResumed` 固定取前4条。004 未存储生命周期有效性或有效事实的历史。若末尾 `run.cancelled {}` 无效，不能把它解释为取消；若此前有一个有效取消，也不能因为忽略最新条就说没有取消。按当前 SQL 取到无效条后返回503同样不满足105。直接向前逐条跳过可由任意长的无效前缀打破查询预算，新增 validity filter 而无对应索引也没有有界证明；把 `ui_event_index.kind` 改成伪 kind 违反§3.1原 kind不变的决定。
+
+新增红灯 `ui::tests::test_064_01_cr044_malformed_tail_has_no_effect_on_the_previous_valid_lifecycle` 用两个独立 SQLite 库分别覆盖“无前序有效取消”和“已有有效取消”，按生产 inserted 路径提交末尾损坏事件，期望保持原语义。`s5-impl2-065-malformed-tail-red.log` exit101，实际 `Busy("index_rebuilding: invalid lifecycle")`。这不是 Task producer GAP-01 的重复：即使源事件已经返回空变化集、基础身份/诊断和水位都正确完成，现有 TailKind 仍无法按获准登记得到最近有效历史值。需要 lead 指定获准的历史表示和有界 SQL/索引修订；本轮不自行增加004表/列/索引或改变原事件 kind。末批诊断的水位/Ready、真正SQL失败回滚、Host恢复等可以独立修复，不能用它们的PASS声称该历史读取缺口关闭。

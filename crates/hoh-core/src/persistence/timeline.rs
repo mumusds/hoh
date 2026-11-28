@@ -228,9 +228,7 @@ fn query_in_tx(
 
     // Check UI index readiness before reading derived tables.
     let idx = super::ui::status_counted(conn, &mut stats)?;
-    let index_rebuilding =
-        (idx.generation > 0 && !idx.index_ready) || (current_max > 0 && !idx.index_ready);
-    if index_rebuilding {
+    if !idx.index_ready {
         return Err(QueryError::IndexRebuilding);
     }
 
