@@ -1,0 +1,840 @@
+//! The pure functions of the measured width tables (REQ-015; CR-028 §4, 第 6 稿 1–5). Nothing here knows a measured
+//! number: the measurer of M4-T07 S4 produces the per-path tables, this module checks them, expands and compresses
+//! their single code point ranges losslessly, takes the intersection of every committed platform's every path, and
+//! lays a line out in cells with it.
+//!
+//! - A cluster is drawn as itself only when every table of every platform and path has it, all measured the same
+//!   number of cells and that number is at least one, and every layer was safe ([`Measure::Cells`]). Anything else
+//!   (missing anywhere, different anywhere, unsafe on some layer, zero cells) is drawn as the one fallback.
+//! - The fallback is the reversible ASCII string `<U+XXXX U+YYYY ...>` of the cluster's code points, upper-case hex,
+//!   at least four digits ([`fallback`]). Its ASCII must itself be one cell everywhere, else the paths are not
+//!   compatible ([`Intersection::check_fallback`]). A fallback may wrap at any of its characters; the cursor still
+//!   stops only at the cluster's boundaries, and the text itself is never changed.
+//! - A span may be wider than two: a cluster drawn as itself takes a head cell and `span - 1` continuation cells, all
+//!   in one row; one wider than a whole row is drawn as its fallback rather than cut ([`Intersection::layout`]).
+//! - There is no runtime path detection: the renderer always uses the intersection of the complete set of tables.
+
+use std::collections::BTreeMap;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// The terminal paths every platform is measured on (CR-028 §4 four-path table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TerminalPath {
+    Direct,
+    Ssh,
+    Tmux,
+    SshTmux,
+}
+
+pub const PATHS: [TerminalPath; 4] = [
+    TerminalPath::Direct,
+    TerminalPath::Ssh,
+    TerminalPath::Tmux,
+    TerminalPath::SshTmux,
+];
+
+/// What one path measured for a cluster: the cells every layer of the path took, or that some layer could not
+/// present it safely (a standalone zero-width cluster, cells that depend on their neighbours, layers that disagree).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Measure {
+    Cells(u16),
+    Unsafe,
+}
+
+/// A run of consecutive single code points `first..=last` that measured alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Range {
+    pub first: u32,
+    pub last: u32,
+    pub measure: Measure,
+}
+
+/// One path of one platform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathTable {
+    pub platform: String,
+    pub path: TerminalPath,
+    /// Single code points, in ascending order.
+    pub ranges: Vec<Range>,
+    /// Sequences of two code points or more.
+    pub sequences: BTreeMap<String, Measure>,
+}
+
+/// Why tables were refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableError {
+    /// A range whose last code point is before its first.
+    Reversed {
+        first: u32,
+        last: u32,
+    },
+    /// A range that does not start after the one before it, or code points not in ascending order.
+    Unordered {
+        at: u32,
+    },
+    /// A code point that is not a Unicode scalar value (a surrogate, or past U+10FFFF).
+    NotAScalar {
+        at: u32,
+    },
+    /// A sequence entry of fewer than two code points.
+    NotASequence(String),
+    /// No platform at all: an intersection of nothing would allow everything.
+    NoPlatforms,
+    MissingTable {
+        platform: String,
+        path: TerminalPath,
+    },
+    DuplicateTable {
+        platform: String,
+        path: TerminalPath,
+    },
+    UnlistedPlatform(String),
+}
+
+/// One entry per code point of `ranges`, in order, once they are checked.
+pub fn expand(ranges: &[Range]) -> Result<Vec<(char, Measure)>, TableError> {
+    check(ranges)?;
+    let mut out = Vec::new();
+    for r in ranges {
+        for at in r.first..=r.last {
+            let c = char::from_u32(at).ok_or(TableError::NotAScalar { at })?;
+            out.push((c, r.measure));
+        }
+    }
+    Ok(out)
+}
+
+/// The fewest ranges that expand to `points` (ascending, each code point once): consecutive code points that
+/// measured alike share a range.
+pub fn compress(points: &[(char, Measure)]) -> Result<Vec<Range>, TableError> {
+    let mut out: Vec<Range> = Vec::new();
+    for &(c, measure) in points {
+        let at = u32::from(c);
+        match out.last_mut() {
+            Some(r) if at <= r.last => return Err(TableError::Unordered { at }),
+            Some(r) if at == r.last + 1 && r.measure == measure => r.last = at,
+            _ => out.push(Range {
+                first: at,
+                last: at,
+                measure,
+            }),
+        }
+    }
+    Ok(out)
+}
+
+fn check(ranges: &[Range]) -> Result<(), TableError> {
+    let mut after: Option<u32> = None;
+    for r in ranges {
+        if r.last < r.first {
+            return Err(TableError::Reversed {
+                first: r.first,
+                last: r.last,
+            });
+        }
+        if after.is_some_and(|a| r.first <= a) {
+            return Err(TableError::Unordered { at: r.first });
+        }
+        for at in [r.first, r.last] {
+            if char::from_u32(at).is_none() {
+                return Err(TableError::NotAScalar { at });
+            }
+        }
+        // A range over the surrogates has scalar ends but not scalar insides.
+        if r.first < 0xd800 && r.last > 0xdfff {
+            return Err(TableError::NotAScalar { at: 0xd800 });
+        }
+        after = Some(r.last);
+    }
+    Ok(())
+}
+
+/// The fallback of a cluster: `<U+XXXX U+YYYY ...>`.
+pub fn fallback(cluster: &str) -> String {
+    let points: Vec<String> = cluster
+        .chars()
+        .map(|c| format!("U+{:04X}", u32::from(c)))
+        .collect();
+    format!("<{}>", points.join(" "))
+}
+
+/// The ASCII a fallback is written in.
+pub const FALLBACK_ASCII: &str = "<>U+ 0123456789ABCDEF";
+
+/// The intersection of every platform's every path table: what the renderer draws with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Intersection {
+    /// `(first, last, cells)`, ascending: single code points every table measured as `cells`, safely.
+    ranges: Vec<(u32, u32, u16)>,
+    sequences: BTreeMap<String, u16>,
+}
+
+/// What a cluster is drawn as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Drawn<'a> {
+    Itself { cluster: &'a str, span: u16 },
+    Fallback(String),
+}
+
+/// A cell of a laid-out row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cell<'a> {
+    /// The first cell of a cluster drawn as itself, which takes `span` cells: `span - 1` continuations follow it.
+    Head { cluster: &'a str, span: u16 },
+    /// A cell the wider cluster before it covers.
+    Continuation,
+    /// One ASCII character of a cluster's fallback.
+    Fallback(char),
+}
+
+/// A cell and the byte offset in the line of the cluster it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed<'a> {
+    pub at: usize,
+    pub cell: Cell<'a>,
+}
+
+impl Intersection {
+    /// The intersection of `tables`, which must be exactly one for each of the four paths of each of `platforms`.
+    pub fn of(platforms: &[&str], tables: &[PathTable]) -> Result<Self, TableError> {
+        if platforms.is_empty() {
+            return Err(TableError::NoPlatforms);
+        }
+        let mut seen: BTreeMap<(&str, TerminalPath), &PathTable> = BTreeMap::new();
+        for t in tables {
+            if !platforms.contains(&t.platform.as_str()) {
+                return Err(TableError::UnlistedPlatform(t.platform.clone()));
+            }
+            if seen.insert((t.platform.as_str(), t.path), t).is_some() {
+                return Err(TableError::DuplicateTable {
+                    platform: t.platform.clone(),
+                    path: t.path,
+                });
+            }
+            check(&t.ranges)?;
+            if let Some(s) = t.sequences.keys().find(|s| s.chars().count() < 2) {
+                return Err(TableError::NotASequence(s.clone()));
+            }
+        }
+        for &platform in platforms {
+            for path in PATHS {
+                if !seen.contains_key(&(platform, path)) {
+                    return Err(TableError::MissingTable {
+                        platform: platform.to_owned(),
+                        path,
+                    });
+                }
+            }
+        }
+        let tables: Vec<&PathTable> = seen.into_values().collect();
+        Ok(Self {
+            ranges: intersect_ranges(&tables),
+            sequences: intersect_sequences(&tables),
+        })
+    }
+
+    /// The cells `cluster` takes drawn as itself, or `None` when it is drawn as its fallback.
+    pub fn cells(&self, cluster: &str) -> Option<u16> {
+        let mut chars = cluster.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => {
+                let at = u32::from(c);
+                let i = self.ranges.partition_point(|r| r.1 < at);
+                self.ranges.get(i).filter(|r| r.0 <= at).map(|r| r.2)
+            }
+            (Some(_), Some(_)) => self.sequences.get(cluster).copied(),
+            (None, _) => None,
+        }
+    }
+
+    pub fn draw<'a>(&self, cluster: &'a str) -> Drawn<'a> {
+        match self.cells(cluster) {
+            Some(span) => Drawn::Itself { cluster, span },
+            None => Drawn::Fallback(fallback(cluster)),
+        }
+    }
+
+    /// The cells `cluster` takes as drawn: its own, or its fallback's (one per ASCII character).
+    pub fn columns(&self, cluster: &str) -> usize {
+        self.cells(cluster)
+            .map_or_else(|| fallback(cluster).len(), usize::from)
+    }
+
+    /// The fallback's characters that are not one cell everywhere; empty when the fallback is safe.
+    pub fn check_fallback(&self) -> Vec<char> {
+        let mut buf = [0u8; 4];
+        FALLBACK_ASCII
+            .chars()
+            .filter(|c| self.cells(c.encode_utf8(&mut buf)) != Some(1))
+            .collect()
+    }
+
+    /// `line` (no LF) in rows of `width` cells. A cluster drawn as itself is never split: its head and continuation
+    /// cells stay in one row, which ends early when they do not fit; one wider than `width` is drawn as its fallback.
+    /// A fallback wraps at any of its characters.
+    pub fn layout<'a>(&self, line: &'a str, width: usize) -> Vec<Vec<Placed<'a>>> {
+        let mut rows = Vec::new();
+        let mut row: Vec<Placed<'a>> = Vec::new();
+        if width == 0 {
+            return vec![row];
+        }
+        for (at, cluster) in line.grapheme_indices(true) {
+            let drawn = match self.draw(cluster) {
+                Drawn::Itself { span, .. } if usize::from(span) > width => {
+                    Drawn::Fallback(fallback(cluster))
+                }
+                d => d,
+            };
+            match drawn {
+                Drawn::Itself { cluster, span } => {
+                    if row.len() + usize::from(span) > width {
+                        rows.push(std::mem::take(&mut row));
+                    }
+                    row.push(Placed {
+                        at,
+                        cell: Cell::Head { cluster, span },
+                    });
+                    row.extend((1..span).map(|_| Placed {
+                        at,
+                        cell: Cell::Continuation,
+                    }));
+                }
+                Drawn::Fallback(text) => {
+                    for c in text.chars() {
+                        if row.len() == width {
+                            rows.push(std::mem::take(&mut row));
+                        }
+                        row.push(Placed {
+                            at,
+                            cell: Cell::Fallback(c),
+                        });
+                    }
+                }
+            }
+        }
+        rows.push(row);
+        rows
+    }
+}
+
+/// The single code point ranges every table measured alike as at least one cell, merged where they meet.
+fn intersect_ranges(tables: &[&PathTable]) -> Vec<(u32, u32, u16)> {
+    // Every point where some table's measure may change.
+    let mut cuts: Vec<u32> = tables
+        .iter()
+        .flat_map(|t| {
+            t.ranges
+                .iter()
+                .flat_map(|r| [r.first, r.last.saturating_add(1)])
+        })
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out: Vec<(u32, u32, u16)> = Vec::new();
+    for pair in cuts.windows(2) {
+        let (from, to) = (pair[0], pair[1] - 1);
+        // Within `from..=to` every table measures alike: what each measured there, if one cell or more, safely.
+        let mut each = tables.iter().map(|t| {
+            let i = t.ranges.partition_point(|r| r.last < from);
+            match t.ranges.get(i) {
+                Some(Range {
+                    first,
+                    measure: Measure::Cells(n),
+                    ..
+                }) if *first <= from && *n > 0 => Some(*n),
+                _ => None,
+            }
+        });
+        let first = each.next().flatten();
+        let common = first.filter(|n| each.all(|m| m == Some(*n)));
+        if let Some(cells) = common {
+            match out.last_mut() {
+                Some(last) if last.1 + 1 == from && last.2 == cells => last.1 = to,
+                _ => out.push((from, to, cells)),
+            }
+        }
+    }
+    out
+}
+
+/// The sequences every table measured alike as at least one cell.
+fn intersect_sequences(tables: &[&PathTable]) -> BTreeMap<String, u16> {
+    let Some((first, rest)) = tables.split_first() else {
+        return BTreeMap::new();
+    };
+    first
+        .sequences
+        .iter()
+        .filter_map(|(s, m)| match m {
+            Measure::Cells(n) if *n > 0 && rest.iter().all(|t| t.sequences.get(s) == Some(m)) => {
+                Some((s.clone(), *n))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+
+    const A: &str = "test-platform-a";
+    const B: &str = "test-platform-b";
+    const FAMILY: &str = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+
+    fn r(first: u32, last: u32, measure: Measure) -> Range {
+        Range {
+            first,
+            last,
+            measure,
+        }
+    }
+
+    use Measure::{Cells, Unsafe};
+
+    /// A synthetic table: printable ASCII one cell, CJK 0x4E00..=0x9FFF two, an emoji range two, and `sequences`.
+    fn table(
+        platform: &str,
+        path: TerminalPath,
+        extra: &[Range],
+        sequences: &[(&str, Measure)],
+    ) -> PathTable {
+        let mut ranges = vec![
+            r(0x20, 0x7e, Cells(1)),
+            r(0x4e00, 0x9fff, Cells(2)),
+            r(0x1f600, 0x1f64f, Cells(2)),
+        ];
+        ranges.extend_from_slice(extra);
+        ranges.sort_by_key(|r| r.first);
+        PathTable {
+            platform: platform.to_owned(),
+            path,
+            ranges,
+            sequences: sequences
+                .iter()
+                .map(|(s, m)| ((*s).to_owned(), *m))
+                .collect(),
+        }
+    }
+
+    fn all(platforms: &[&str], sequences: &[(&str, Measure)]) -> Vec<PathTable> {
+        platforms
+            .iter()
+            .flat_map(|p| {
+                PATHS
+                    .iter()
+                    .map(move |path| table(p, *path, &[], sequences))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ranges_expand_to_every_code_point_and_compress_back_to_the_fewest() {
+        let ranges = [
+            r(0x41, 0x43, Cells(1)),
+            r(0x44, 0x44, Cells(2)),
+            r(0x4e2d, 0x4e2e, Cells(2)),
+        ];
+        let points = expand(&ranges).unwrap();
+        assert_eq!(
+            points,
+            [
+                ('A', Cells(1)),
+                ('B', Cells(1)),
+                ('C', Cells(1)),
+                ('D', Cells(2)),
+                ('中', Cells(2)),
+                ('丮', Cells(2))
+            ]
+        );
+        assert_eq!(compress(&points).unwrap(), ranges);
+        // Alike and consecutive merge; a gap or a different measure does not.
+        let merged = compress(&[
+            ('a', Cells(1)),
+            ('b', Cells(1)),
+            ('d', Cells(1)),
+            ('e', Unsafe),
+        ])
+        .unwrap();
+        assert_eq!(
+            merged,
+            [
+                r(0x61, 0x62, Cells(1)),
+                r(0x64, 0x64, Cells(1)),
+                r(0x65, 0x65, Unsafe)
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_ranges_and_points_are_refused() {
+        assert_eq!(
+            expand(&[r(5, 4, Cells(1))]),
+            Err(TableError::Reversed { first: 5, last: 4 })
+        );
+        assert_eq!(
+            expand(&[r(0x41, 0x45, Cells(1)), r(0x45, 0x46, Cells(1))]),
+            Err(TableError::Unordered { at: 0x45 })
+        );
+        assert_eq!(
+            expand(&[r(0x50, 0x51, Cells(1)), r(0x41, 0x42, Cells(1))]),
+            Err(TableError::Unordered { at: 0x41 })
+        );
+        assert_eq!(
+            expand(&[r(0xd800, 0xd800, Cells(1))]),
+            Err(TableError::NotAScalar { at: 0xd800 })
+        );
+        assert_eq!(
+            expand(&[r(0xd000, 0xe000, Cells(1))]),
+            Err(TableError::NotAScalar { at: 0xd800 })
+        );
+        assert_eq!(
+            expand(&[r(0x10fffe, 0x110000, Cells(1))]),
+            Err(TableError::NotAScalar { at: 0x110000 })
+        );
+        assert_eq!(
+            compress(&[('b', Cells(1)), ('a', Cells(1))]),
+            Err(TableError::Unordered { at: 0x61 })
+        );
+        assert_eq!(
+            compress(&[('a', Cells(1)), ('a', Cells(1))]),
+            Err(TableError::Unordered { at: 0x61 })
+        );
+    }
+
+    #[test]
+    fn the_intersection_needs_one_table_for_every_path_of_every_platform() {
+        assert_eq!(Intersection::of(&[], &[]), Err(TableError::NoPlatforms));
+        let mut tables = all(&[A, B], &[]);
+        assert!(Intersection::of(&[A, B], &tables).is_ok());
+        let tmux_b = tables
+            .iter()
+            .position(|t| t.platform == B && t.path == TerminalPath::Tmux)
+            .unwrap();
+        let dropped = tables.remove(tmux_b);
+        assert_eq!(
+            Intersection::of(&[A, B], &tables),
+            Err(TableError::MissingTable {
+                platform: B.to_owned(),
+                path: TerminalPath::Tmux
+            })
+        );
+        tables.push(dropped.clone());
+        tables.push(dropped);
+        assert_eq!(
+            Intersection::of(&[A, B], &tables),
+            Err(TableError::DuplicateTable {
+                platform: B.to_owned(),
+                path: TerminalPath::Tmux
+            })
+        );
+        // A table of a platform the manifest does not list is not silently left out.
+        assert_eq!(
+            Intersection::of(&[A], &all(&[A, B], &[])),
+            Err(TableError::UnlistedPlatform(B.to_owned()))
+        );
+        let mut bad = all(&[A], &[("x", Cells(1))]);
+        assert!(Intersection::of(&[A], &bad).is_err());
+        bad[0].sequences.clear();
+        bad[0].ranges.push(r(0x41, 0x41, Cells(1)));
+        assert_eq!(
+            Intersection::of(&[A], &bad),
+            Err(TableError::Unordered { at: 0x41 })
+        );
+    }
+
+    #[test]
+    fn a_cluster_is_drawn_as_itself_only_where_every_table_agrees_safely() {
+        let seqs = [
+            (FAMILY, Cells(8)),
+            ("✈\u{fe0f}", Cells(2)),
+            ("👍🏽", Cells(4)),
+        ];
+        let mut tables = all(&[A, B], &seqs);
+        // Platform B's tmux measured U+4E2D one cell (a disagreement), its SSH path a sequence unsafe, its direct
+        // path never measured U+1F600 (a missing entry), and every path of A measured U+0301 as zero cells.
+        for t in &mut tables {
+            match (t.platform.as_str(), t.path) {
+                (B, TerminalPath::Tmux) => {
+                    t.ranges = vec![
+                        r(0x20, 0x7e, Cells(1)),
+                        r(0x4e00, 0x4e2c, Cells(2)),
+                        r(0x4e2d, 0x4e2d, Cells(1)),
+                        r(0x4e2e, 0x9fff, Cells(2)),
+                        r(0x1f600, 0x1f64f, Cells(2)),
+                    ];
+                }
+                (B, TerminalPath::Ssh) => {
+                    t.sequences.insert("👍🏽".to_owned(), Unsafe);
+                }
+                (B, TerminalPath::Direct) => {
+                    t.ranges.retain(|r| r.first != 0x1f600);
+                    t.ranges.push(r(0x1f601, 0x1f64f, Cells(2)));
+                }
+                (A, _) => t.ranges.push(r(0x301, 0x301, Cells(0))),
+                _ => {}
+            }
+            t.ranges.sort_by_key(|r| r.first);
+        }
+        let x = Intersection::of(&[A, B], &tables).unwrap();
+        assert_eq!(x.cells("a"), Some(1));
+        assert_eq!(x.cells("文"), Some(2));
+        assert_eq!(x.cells("中"), None, "one path disagrees");
+        assert_eq!(
+            x.cells("丮"),
+            Some(2),
+            "the range resumes after the disagreement"
+        );
+        assert_eq!(x.cells("😀"), None, "one path lacks it");
+        assert_eq!(x.cells("😁"), Some(2));
+        assert_eq!(
+            x.cells("\u{301}"),
+            None,
+            "zero cells, and not measured on B"
+        );
+        assert_eq!(x.cells(FAMILY), Some(8), "a span wider than two");
+        assert_eq!(x.cells("✈\u{fe0f}"), Some(2));
+        assert_eq!(x.cells("👍🏽"), None, "unsafe on one layer of one path");
+        assert_eq!(x.cells("e\u{301}"), None, "a sequence no table has");
+        assert_eq!(
+            x.cells("\t"),
+            None,
+            "a control character is not in the corpus"
+        );
+        assert_eq!(x.draw("中"), Drawn::Fallback("<U+4E2D>".to_owned()));
+        assert_eq!(
+            x.draw("文"),
+            Drawn::Itself {
+                cluster: "文",
+                span: 2
+            }
+        );
+        assert_eq!(x.columns("中"), "<U+4E2D>".len());
+        assert_eq!(x.columns(FAMILY), 8);
+    }
+
+    #[test]
+    fn the_fallback_lists_every_code_point_in_upper_case_hex_of_four_digits_or_more() {
+        assert_eq!(fallback("中"), "<U+4E2D>");
+        assert_eq!(fallback("e\u{301}"), "<U+0065 U+0301>");
+        assert_eq!(fallback("\u{1}"), "<U+0001>");
+        assert_eq!(fallback("👍🏽"), "<U+1F44D U+1F3FD>");
+        assert_eq!(fallback("\u{10ffff}"), "<U+10FFFF>");
+        assert_eq!(
+            fallback(FAMILY),
+            "<U+1F468 U+200D U+1F469 U+200D U+1F467 U+200D U+1F466>"
+        );
+        assert!(fallback(FAMILY).chars().all(|c| FALLBACK_ASCII.contains(c)));
+    }
+
+    #[test]
+    fn the_fallback_is_safe_only_when_its_ascii_is_one_cell_everywhere() {
+        let mut tables = all(&[A, B], &[]);
+        assert!(
+            Intersection::of(&[A, B], &tables)
+                .unwrap()
+                .check_fallback()
+                .is_empty()
+        );
+        let t = tables
+            .iter_mut()
+            .find(|t| t.platform == B && t.path == TerminalPath::SshTmux)
+            .unwrap();
+        t.ranges[0] = r(0x20, 0x2a, Cells(1));
+        t.ranges.insert(1, r(0x2b, 0x2b, Cells(2)));
+        t.ranges.insert(2, r(0x2c, 0x7e, Cells(1)));
+        assert_eq!(
+            Intersection::of(&[A, B], &tables).unwrap().check_fallback(),
+            ['+']
+        );
+    }
+
+    fn row_text(row: &[Placed<'_>]) -> String {
+        row.iter()
+            .map(|p| match &p.cell {
+                Cell::Head { cluster, .. } => (*cluster).to_owned(),
+                Cell::Continuation => String::new(),
+                Cell::Fallback(c) => c.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn layout_keeps_a_wide_cluster_and_its_continuations_in_one_row() {
+        let x = Intersection::of(&[A], &all(&[A], &[(FAMILY, Cells(8))])).unwrap();
+        let line = format!("ab{FAMILY}c");
+        let rows = x.layout(&line, 9);
+        assert_eq!(
+            rows.iter().map(|r| row_text(r)).collect::<Vec<_>>(),
+            ["ab", &format!("{FAMILY}c")]
+        );
+        assert_eq!(
+            rows[1][0].cell,
+            Cell::Head {
+                cluster: FAMILY,
+                span: 8
+            }
+        );
+        assert!(
+            rows[1][1..8]
+                .iter()
+                .all(|p| p.cell == Cell::Continuation && p.at == 2)
+        );
+        assert_eq!(
+            rows[1][8],
+            Placed {
+                at: 2 + FAMILY.len(),
+                cell: Cell::Head {
+                    cluster: "c",
+                    span: 1
+                }
+            }
+        );
+        // Wider than the row: its fallback, wrapped at its ASCII.
+        let rows = x.layout(FAMILY, 6);
+        let text: String = rows.iter().map(|r| row_text(r)).collect();
+        assert_eq!(text, fallback(FAMILY));
+        assert!(rows.iter().all(|r| r.len() <= 6));
+        assert!(rows.iter().flatten().all(|p| p.at == 0));
+    }
+
+    #[test]
+    fn layout_wraps_a_fallback_at_any_ascii_character_and_whole_wide_characters_between_rows() {
+        let x = Intersection::of(&[A], &all(&[A], &[])).unwrap();
+        // é (U+00E9) is not in the synthetic table: its fallback "<U+00E9>" is 8 cells.
+        let rows = x.layout("中é文文", 5);
+        let texts: Vec<String> = rows.iter().map(|r| row_text(r)).collect();
+        assert_eq!(texts, ["中<U+", "00E9>", "文文"]);
+        // Each fallback cell belongs to the cluster at byte 3; the next cluster starts after it.
+        assert!(rows[0][2..].iter().chain(&rows[1]).all(|p| p.at == 3));
+        assert_eq!(rows[2][0].at, 3 + "é".len());
+        // A wide character that would straddle the end of a row starts the next one.
+        let texts: Vec<String> = x.layout("abcd中", 5).iter().map(|r| row_text(r)).collect();
+        assert_eq!(texts, ["abcd", "中"]);
+        assert_eq!(x.layout("", 5), [Vec::<Placed<'_>>::new()]);
+    }
+
+    // Properties over synthetic tables of a small code point domain.
+
+    const DOMAIN: std::ops::Range<u32> = 0x20..0x60;
+
+    fn measure() -> impl Strategy<Value = Measure> {
+        prop_oneof![4 => (0u16..5).prop_map(Cells), 1 => Just(Unsafe)]
+    }
+
+    /// Points of the domain, each kept or left out, with a measure.
+    fn points() -> impl Strategy<Value = Vec<(char, Measure)>> {
+        proptest::collection::vec(proptest::option::weighted(0.8, measure()), DOMAIN.len())
+            .prop_map(|v| {
+                DOMAIN
+                    .zip(v)
+                    .filter_map(|(at, m)| Some((char::from_u32(at)?, m?)))
+                    .collect()
+            })
+    }
+
+    fn runner(seed: &[u8; 32]) -> TestRunner {
+        let config = Config {
+            cases: 512,
+            failure_persistence: None,
+            ..Config::default()
+        };
+        TestRunner::new_with_rng(config, TestRng::from_seed(RngAlgorithm::ChaCha, seed))
+    }
+
+    #[test]
+    fn compressing_is_lossless_and_leaves_no_two_ranges_that_could_merge() {
+        runner(b"hoh-m4t07-s0-width-compress-0001")
+            .run(&points(), |points| {
+                let ranges = compress(&points).unwrap();
+                prop_assert_eq!(expand(&ranges).unwrap(), points);
+                for pair in ranges.windows(2) {
+                    prop_assert!(
+                        pair[0].last + 1 < pair[1].first || pair[0].measure != pair[1].measure
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn the_range_intersection_is_the_intersection_of_every_code_point() {
+        let tables = proptest::collection::vec(points(), 8);
+        runner(b"hoh-m4t07-s0-width-intersect-001")
+            .run(&tables, |measured| {
+                let tables: Vec<PathTable> = measured
+                    .iter()
+                    .enumerate()
+                    .map(|(i, points)| PathTable {
+                        platform: [A, B][i / 4].to_owned(),
+                        path: PATHS[i % 4],
+                        ranges: compress(points).unwrap(),
+                        sequences: BTreeMap::new(),
+                    })
+                    .collect();
+                let x = Intersection::of(&[A, B], &tables).unwrap();
+                for at in DOMAIN {
+                    let c = char::from_u32(at).unwrap();
+                    let each: Vec<Option<Measure>> = measured
+                        .iter()
+                        .map(|p| p.iter().find(|(d, _)| *d == c).map(|(_, m)| *m))
+                        .collect();
+                    let want = match each[0] {
+                        Some(Cells(n)) if n > 0 && each.iter().all(|m| *m == each[0]) => Some(n),
+                        _ => None,
+                    };
+                    prop_assert_eq!(x.cells(&c.to_string()), want, "at U+{:04X}", at);
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// The code points a fallback names, read back.
+    fn read_back(text: &str) -> Option<String> {
+        text.strip_prefix('<')?
+            .strip_suffix('>')?
+            .split(' ')
+            .map(|p| {
+                let hex = p.strip_prefix("U+")?;
+                (hex.len() >= 4
+                    && hex
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase()))
+                .then(|| u32::from_str_radix(hex, 16).ok().and_then(char::from_u32))
+                .flatten()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_fallback_reads_back_to_its_cluster_and_lays_out_within_the_width() {
+        let clusters = proptest::collection::vec(any::<char>(), 1..6)
+            .prop_map(|c| c.into_iter().collect::<String>());
+        let x = Intersection::of(&[A], &all(&[A], &[])).unwrap();
+        runner(b"hoh-m4t07-s0-width-fallback-0001")
+            .run(&(clusters, 1usize..12), |(cluster, width)| {
+                let f = fallback(&cluster);
+                prop_assert_eq!(read_back(&f), Some(cluster.clone()));
+                prop_assert!(f.is_ascii());
+                // Laid out: rows of at most `width` cells that read back to each cluster as drawn, in order.
+                let rows = x.layout(&cluster, width);
+                prop_assert!(rows.iter().all(|r| r.len() <= width));
+                let drawn: String = cluster
+                    .graphemes(true)
+                    .map(|g| match x.draw(g) {
+                        Drawn::Itself { cluster, span } if usize::from(span) <= width => {
+                            cluster.to_owned()
+                        }
+                        _ => fallback(g),
+                    })
+                    .collect();
+                prop_assert_eq!(rows.iter().map(|r| row_text(r)).collect::<String>(), drawn);
+                Ok(())
+            })
+            .unwrap();
+    }
+}

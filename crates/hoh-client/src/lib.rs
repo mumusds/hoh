@@ -48,6 +48,7 @@ pub mod input_model {
     pub mod multiline;
     pub mod paste;
 }
+pub mod width;
 
 use cli::Invocation;
 use exit::{ClientEvent, Ending};
