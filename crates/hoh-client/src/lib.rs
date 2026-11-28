@@ -46,6 +46,7 @@ mod tui;
 pub mod input_model {
     pub mod guard;
     pub mod multiline;
+    pub mod paste;
 }
 
 use cli::Invocation;
