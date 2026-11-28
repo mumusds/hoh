@@ -85,6 +85,8 @@ M4-T03 slice 4 接入已登记对象的 `GET /v1/artifacts/{artifact_id}`：正�
 摘要/大小不符为 409 `ARTIFACT_INVALID`，权限/IO 失败为 503 `ARTIFACT_UNREADABLE`。
 低空间时原地登记的 Attempt 日志仍做完整校验与分类；GC 墓碑仅覆盖相应的 canonical 对象路径，
 不使同摘要但位于 Attempt 目录的独立工件不可读。原地登记不清除 canonical 墓碑，成功 put 才能复活该对象。
+旧登记缺少分类时，GET 校验正文后尝试补登分类；补登遇到 DB_BUSY/DB_FULL 等写入失败时记录诊断，
+仍返回已校验的正文，后续读取可再次尝试补登。
 
 同一单 writer 在启动 reconcile 之后和每小时发起对象回收。派生引用索引覆盖 CR-028 §5 和
 应用核对列出的历史根；解析不可靠时保留对象并记录诊断。仅无根、无读 pin/发布 reservation、
