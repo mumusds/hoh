@@ -1313,7 +1313,8 @@ impl Prep {
                 return Err(format!(
                     "the stub tree did not come up: {ev:?} {:?} {}",
                     self.descendants(),
-                    std::fs::read_to_string(self.t.path().join("wrapper.stderr")).unwrap_or_default()
+                    std::fs::read_to_string(self.t.path().join("wrapper.stderr"))
+                        .unwrap_or_default()
                 )
                 .into());
             }
@@ -1430,7 +1431,10 @@ fn children_of(pid: u32) -> Vec<i64> {
     if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
         for t in tasks.flatten() {
             if let Ok(text) = std::fs::read_to_string(t.path().join("children")) {
-                out.extend(text.split_whitespace().filter_map(|x| x.parse::<i64>().ok()));
+                out.extend(
+                    text.split_whitespace()
+                        .filter_map(|x| x.parse::<i64>().ok()),
+                );
             }
         }
     }
@@ -1510,7 +1514,11 @@ fn m4_fixture_prepare_lock_not_inherited() -> R {
     });
     prep.done = descendants_gone(&prep);
     assert_all(&checks, &format!("{tree} {end}"))?;
-    assert!(prep.done, "a descendant outlived the wrapper: {:?}", prep.descendants());
+    assert!(
+        prep.done,
+        "a descendant outlived the wrapper: {:?}",
+        prep.descendants()
+    );
     Ok(())
 }
 
