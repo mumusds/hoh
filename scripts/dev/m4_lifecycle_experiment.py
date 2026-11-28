@@ -65,7 +65,7 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
     import locks as lk
     lk.fixture_init(lk.LockSet.fixture(locks))
     limit = TIMEOUT_LIMIT if mode == 'timeout' else SETUP_LIMIT + 600
-    limits = {'debug_integration': 1, 'release_build': 1, 'fixture_build': 1, 'backfill': 1, 'measure': limit}
+    limits = {'debug_integration': 1, 'release_build': 1, 'fixture_verify': 1, 'backfill': 1, 'measure': limit}
     driver_mode = {'normal': 'normal', 'fail': 'fail', 'forkexit': 'forkexit', 'setsid': 'setsid'}.get(mode, 'hang')
     exec_id = time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + f'-{path[:2]}{mode[:2]}'
     wrapper_out = out / 'wrapper'
