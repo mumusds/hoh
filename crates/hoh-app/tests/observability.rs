@@ -1608,3 +1608,92 @@ async fn test_064_03_optional_finding_evidence_does_not_block_gc() -> R {
     assert_eq!(after, before, "events/evidence/acceptance deletions = 0");
     Ok(())
 }
+// M4T03S4-200 / Q5: acquiring a new reservation cannot cross the sweep's commit/unlink window.
+#[tokio::test]
+async fn test_064_03_put_waits_through_tombstone_commit_and_unlink() -> R {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    type Producer = std::thread::JoinHandle<Result<hoh_core::objects::ObjectHash, String>>;
+    #[derive(Debug)]
+    struct PutAtCommit {
+        armed: AtomicBool,
+        returned_in_sweep: AtomicBool,
+        producer: Mutex<Option<Producer>>,
+        root: std::path::PathBuf,
+        body: Vec<u8>,
+    }
+    impl hoh_core::persistence::FaultHooks for PutAtCommit {
+        fn at(&self, job: &'static str, point: hoh_core::persistence::WritePoint) {
+            if job != "ObjectGcSweep"
+                || point != hoh_core::persistence::WritePoint::Committed
+                || !self.armed.swap(false, Ordering::SeqCst)
+            {
+                return;
+            }
+            // Only the first Committed point: the tombstone is durable but unlink has not run.
+            // The writer-loop's second Committed point must not launch another producer.
+            let root = self.root.clone();
+            let body = self.body.clone();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let producer = std::thread::spawn(move || {
+                let _ = started_tx.send(());
+                let result = hoh_core::objects::put_checked(&root, &body, 0, None)
+                    .map_err(|e| e.to_string());
+                let _ = done_tx.send(result.as_ref().is_ok_and(|h| h.published_canonical()));
+                result
+            });
+            *self.producer.lock().unwrap_or_else(|e| e.into_inner()) = Some(producer);
+            // The handshake excludes an unstarted thread. A refusal is also safe; returning a canonical
+            // publication while GC still owns the unlink is not. Always leave the hook and join outside it.
+            if started_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok()
+                && done_rx.recv_timeout(std::time::Duration::from_secs(1)) == Ok(true)
+            {
+                self.returned_in_sweep.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let body = b"producer racing a committed GC tombstone";
+    let hook = Arc::new(PutAtCommit {
+        armed: AtomicBool::new(false),
+        returned_in_sweep: AtomicBool::new(false),
+        producer: Mutex::new(None),
+        root: dir.path().to_owned(),
+        body: body.to_vec(),
+    });
+    let mut config = host_config(dir.path());
+    config.store.faults = hook.clone();
+    let host = start(config).await?;
+    let id = register(&host, dir.path(), body).await?;
+    aged(dir.path(), &id)?;
+    let scan = host.store().object_gc_scan(dir.path(), GRACE).await?;
+    hook.armed.store(true, Ordering::SeqCst);
+    let swept = host.store().object_gc_sweep(scan).await;
+    let producer = hook
+        .producer
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let published = producer
+        .ok_or("in-sweep Committed hook did not start a producer")?
+        .join()
+        .map_err(|_| "producer panicked")?;
+    let report = swept?;
+    let premature = hook.returned_in_sweep.load(Ordering::SeqCst);
+    assert!(host.shutdown().await);
+    assert_eq!(report.collected, vec![id[..64].to_owned()]);
+    assert!(
+        !premature,
+        "put returned a canonical object before sweep completed its unlink"
+    );
+    let published = published?;
+    assert!(published.published_canonical());
+    assert_eq!(published.as_str(), &id[..64]);
+    assert_eq!(hoh_core::objects::get(dir.path(), &published)?, body);
+    Ok(())
+}
