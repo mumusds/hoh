@@ -131,12 +131,25 @@ def evaluate(windows: list[dict], start: float, end: float, tree: dict, max_gap:
             'counts': {c: len(found[c]) for c in CLASSES}}
 
 
+def exclude_dry_runs(verdict: dict | None, phases) -> dict | None:
+    """Caller-supplied phase limits are diagnostic, even in an otherwise quiet, admitted execution (F2-L02).
+    Keep noise observations for diagnosis. Older phase records carry only formal=false; C5 feasibility is separate.
+    """
+    names = sorted({p.get('phase', p.get('name')) for p in phases
+                    if p.get('dry_run') is True or (p.get('formal') is False and not p.get('feasibility'))} - {None})
+    if not names:
+        return verdict
+    return {**(verdict or {}), 'status': 'NON_MEASUREMENT', 'reason': 'DRY_RUN_LIMITS', 'dry_run_phases': names}
+
+
 def merge(rows: list[dict], affected: list[str], verdict: dict | None = None, busy: dict | None = None) -> tuple[list[dict], int]:
     """Apply a busy or noise verdict to test-result rows (contracts/test-result.schema.json)."""
     out = [dict(r) for r in rows]
     skip = None
     if busy is not None:
         skip = {'reason': 'MEASUREMENT_BUSY', **busy}
+    elif verdict is not None and verdict.get('status') == 'NON_MEASUREMENT':
+        skip = {'reason': 'DRY_RUN_LIMITS', 'phases': verdict.get('dry_run_phases', [])}
     elif verdict is not None and verdict.get('status') == 'NOISE':
         skip = {'reason': 'MEASUREMENT_NOISE', 'classes': verdict['classes']}
     elif verdict is not None and verdict.get('status') == 'MISMATCH':

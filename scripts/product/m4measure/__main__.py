@@ -16,7 +16,7 @@
                        RuntimeMaxSec=3600 and no later than the work scope's end, TimeoutStopSec=5), registered with the
                        guardian before it starts; without a valid bound it starts nothing (exit 1).
   register JSON        register one owned object (process/cgroup/unit/scope/root) with the guardian.
-  verdict              the guardian's noise verdict so far (exit 0 OK, 78 MEASUREMENT_NOISE), for the check's EXIT merge.
+  verdict              the guardian's verdict (exit 0 OK, 78 MEASUREMENT_NOISE or DRY_RUN_LIMITS), for the EXIT merge.
   admit                judge injected or recorded noise windows and merge the verdict into test-result rows.
   subrecord            write one subcase record ($HOH_EVIDENCE_DIR/m4/<name>/record.json) with its raw files' digests.
   collect              merge every subcase record into $HOH_EVIDENCE_DIR/m4-measurements.json, once.
@@ -229,7 +229,7 @@ def cmd_verdict(a) -> int:
         save_protocol_record('admission', r)
     if not r.get('ok'):
         return 1
-    return 78 if r['verdict']['status'] == 'NOISE' else 0
+    return 78 if r['verdict']['status'] in ('NOISE', 'NON_MEASUREMENT') else 0
 
 
 def evidence_path(a=None):

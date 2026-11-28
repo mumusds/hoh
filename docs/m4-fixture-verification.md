@@ -7,6 +7,14 @@
 绝对路径 `fixture_root` 和正整数 `phase_limits.fixture_verify`（至多 600 秒）。C5 feasibility 也要求这三项。
 阶段计入工作预算；缺项在启动工作前以 `REFERENCE_INCOMPLETE` 失败。
 
+guardian 只在 `fixture_verify` 已结束且为 PASS 时放行正式或 feasibility 的 backfill 与 measure。
+生命周期组件测试使用 `--dry-run-limits` 时可以直接启动阶段，但这种运行只产生诊断记录（M4T03F2-L02）：
+phase 记录含 `formal=false`、`dry_run=true`，guardian 在放行前持久保存 dry-run 标记；阶段结束不会清除它。
+最终裁决为 `NON_MEASUREMENT / DRY_RUN_LIMITS`，`verdict --final` 与原本成功的 wrapper 退出 78。
+派生器既核对阶段记录，也接收这一最终裁决，将受影响 TEST 的非 FAIL 行记为 SKIPPED；已有 FAIL、
+缺失的清理或准入证明仍为 FAIL/退出 1。guardian 死亡后的 wrapper 回退也读取持久阶段标记，不能仅凭安静的
+噪声样本恢复为测量通过。原始样本和阶段自身的命令 PASS 可供诊断，不能作为正式测量 PASS 或验收证据。
+
 本次组件测试执行的阶段入口是 `python3 scripts/product/m4measure release fixture_verify`，由 phase runner 调用。
 入口始终使用代码中的 `EXPECT_FULL`；没有修改规模或注入步骤回调的命令行选项。只有负例测试直接调用 `verify` 时，
 可以传 `expected` 与 `step_callback`。回调点为 `before_copy`、`after_copy`、`before_clone`、`before_closing`。

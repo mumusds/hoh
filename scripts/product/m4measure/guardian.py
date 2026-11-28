@@ -174,7 +174,7 @@ class Guardian:
             return {'ok': False, 'error': refuse}
         self.phases[name] = {'phase': name, 'limit_seconds': msg['limit_seconds'], 'started_mono': msg['started_mono'],
                              'deadline_mono': msg['started_mono'] + msg['limit_seconds'] + PHASE_GRACE,
-                             'started': now(), 'ended': None}
+                             'started': now(), 'ended': None, 'dry_run': bool(msg.get('dry_run'))}
         self.log('phase_start', phase=name, limit_seconds=msg['limit_seconds'])
         self.persist()
         return {'ok': True}
@@ -282,8 +282,9 @@ class Guardian:
     def verdict(self, end: float) -> dict:
         if self.final_verdict is not None:
             return self.final_verdict
-        return admission.evaluate([w for w in self.windows if not w.get('post_window') and w['mono'] <= end],
-                                  self.sample_start, end, self.tree())
+        verdict = admission.evaluate([w for w in self.windows if not w.get('post_window') and w['mono'] <= end],
+                                     self.sample_start, end, self.tree())
+        return admission.exclude_dry_runs(verdict, self.phases.values())
 
     # -- cleanup ----------------------------------------------------------------------------------------------------
     def start_cleanup(self, reason: str) -> None:

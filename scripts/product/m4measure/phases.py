@@ -85,7 +85,8 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     if name not in PHASES:
         say(f'unknown phase {name!r}; phases are {list(PHASES)}')
         return 64
-    rec = {'phase': name, 'argv': argv, 'formal': dry_run_limits is None, 'started': None, 'pid': os.getpid()}
+    rec = {'phase': name, 'argv': argv, 'formal': dry_run_limits is None, 'dry_run': dry_run_limits is not None,
+           'started': None, 'pid': os.getpid()}
     try:
         out = record_dir()
         collect.begin(out.parent.parent)
