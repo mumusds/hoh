@@ -108,7 +108,8 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
             if left <= 0:
                 raise LimitsError('no remaining work time')
             limits = {p: min(left, CAPPED.get(p, left)) for p in PHASES}
-            fixture_limit = reference(environment).get('phase_limits', {}).get('fixture_verify')
+            frozen = reference(environment).get('phase_limits')
+            fixture_limit = frozen.get('fixture_verify') if isinstance(frozen, dict) else None
             if type(fixture_limit) is not int or not 0 < fixture_limit <= CAPPED['fixture_verify']:
                 raise LimitsError('REFERENCE_INCOMPLETE: phase_limits.fixture_verify')
             limits['fixture_verify'] = min(left, fixture_limit)
