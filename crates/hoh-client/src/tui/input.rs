@@ -808,6 +808,59 @@ mod tests {
         assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
     }
 
+    /// The keys the submit guard's timing table names are the ones this decoder gives for its writes, the loop
+    /// waiting as it does: `ESC_WAIT` after a lone ESC, `SEQUENCE_WAIT` after a begun sequence, then settling.
+    #[test]
+    fn the_submit_guards_esc_enter_timings_decode_to_the_keys_its_table_names() {
+        use crate::input_model::guard::{Key, TIMINGS};
+        use std::time::Duration;
+        fn settle(d: &mut Decoder, mut gap: Duration, events: &mut Vec<Event>) {
+            for _ in 0..4 {
+                let limit = match d.pending() {
+                    Pending::Nothing => return,
+                    Pending::Esc => super::super::ESC_WAIT,
+                    Pending::Sequence => super::super::SEQUENCE_WAIT,
+                };
+                if gap < limit {
+                    return;
+                }
+                gap -= limit;
+                events.extend(std::iter::from_fn(|| d.next(true)));
+            }
+        }
+        for t in TIMINGS {
+            let mut d = Decoder::default();
+            let mut events = Vec::new();
+            for (i, (ms, bytes)) in t.writes.iter().enumerate() {
+                if i > 0 {
+                    settle(&mut d, Duration::from_millis(*ms), &mut events);
+                }
+                d.feed(bytes);
+                events.extend(std::iter::from_fn(|| d.next(false)));
+            }
+            settle(&mut d, Duration::MAX, &mut events);
+            let keys: Vec<Key> = events
+                .iter()
+                .map(|e| match e {
+                    Event::Key(k) if k.code == KeyCode::Esc && k.modifiers == N => Key::Esc,
+                    Event::Key(k) if k.code == KeyCode::Enter && k.modifiers == N => Key::Enter,
+                    Event::Key(k)
+                        if k.code == KeyCode::Enter && k.modifiers == KeyModifiers::ALT =>
+                    {
+                        Key::AltEnter
+                    }
+                    Event::Key(k)
+                        if k.code == KeyCode::Enter && k.modifiers == KeyModifiers::SHIFT =>
+                    {
+                        Key::ShiftEnter
+                    }
+                    other => panic!("{}: {other:?} is no key of the table", t.name),
+                })
+                .collect();
+            assert_eq!(keys, t.keys, "{}", t.name);
+        }
+    }
+
     #[test]
     fn a_burst_larger_than_any_read_is_decoded_in_full() {
         let burst = "x".repeat(5000) + "\r";
