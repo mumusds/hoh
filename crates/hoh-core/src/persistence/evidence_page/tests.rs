@@ -2,6 +2,47 @@ use super::*;
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+// These tests deliberately seed authoritative rows with SQL. Project those immutable source
+// events with the production extractor before measuring a reader; query timing excludes setup.
+// This is fixture setup, not evidence of the real Store producer equivalence contract.
+fn index_fixture_events(conn: &Connection) -> R {
+    let through: i64 = conn.query_row(
+        "SELECT indexed_through FROM ui_index_generations WHERE generation=1",
+        [],
+        |r| r.get(0),
+    )?;
+    let rows = conn
+        .prepare("SELECT seq,run_id,kind,payload_json FROM events WHERE seq>?1 ORDER BY seq")?
+        .query_map([through], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let tx = conn.unchecked_transaction()?;
+    let mut through = through;
+    for (seq, run, kind, raw) in rows {
+        super::super::ui::index_event(
+            &tx,
+            1,
+            seq,
+            run.as_deref(),
+            &kind,
+            &serde_json::from_str(&raw)?,
+        )?;
+        through = seq;
+    }
+    tx.execute(
+        "UPDATE ui_index_generations SET indexed_through=?1,target_watermark=?1 WHERE generation=1",
+        [through],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 #[test]
 fn evidence_page_filters_by_candidate_and_test_and_classifies_diagnostics() -> R {
     let conn = Connection::open_in_memory()?;
@@ -67,6 +108,7 @@ fn evidence_page_filters_by_candidate_and_test_and_classifies_diagnostics() -> R
         )?;
     }
 
+    index_fixture_events(&conn)?;
     let p1 = query(&conn, "r1", None, Some("TEST-1"), 1, None).expect("p1");
     assert_eq!(p1.items.len(), 1);
     assert_eq!(p1.items[0].evidence_id, "ev-1");
@@ -75,6 +117,7 @@ fn evidence_page_filters_by_candidate_and_test_and_classifies_diagnostics() -> R
     assert!(p1.items[0].artifact.is_some());
     let cursor = p1.next_cursor.as_deref().expect("next_cursor");
 
+    index_fixture_events(&conn)?;
     let p2 = query(&conn, "r1", None, Some("TEST-1"), 1, Some(cursor)).expect("p2");
     assert_eq!(p2.items.len(), 1);
     assert_eq!(p2.items[0].evidence_id, "ev-2");
@@ -82,6 +125,7 @@ fn evidence_page_filters_by_candidate_and_test_and_classifies_diagnostics() -> R
     assert_eq!(p2.items[0].spec_revision, Some(2));
     assert!(p2.next_cursor.is_none());
 
+    index_fixture_events(&conn)?;
     let only_cur = query(&conn, "r1", Some("c-cur"), None, 10, None).expect("only_cur");
     assert_eq!(only_cur.items.len(), 1);
     assert_eq!(only_cur.items[0].evidence_id, "ev-2");
@@ -129,6 +173,7 @@ fn evidence_cursor_bounds_rows_and_diagnostics_to_h() -> R {
     let h: i64 = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
     assert_eq!(h, 4);
 
+    index_fixture_events(&conn)?;
     let p1 = query(&conn, "r1", None, Some("TEST-1"), 1, None).expect("p1");
     assert_eq!(p1.watermark, h);
     assert_eq!(p1.items.len(), 1);
@@ -137,6 +182,7 @@ fn evidence_cursor_bounds_rows_and_diagnostics_to_h() -> R {
     assert_eq!(p1.items[0].candidate_state.as_deref(), Some("VERIFYING"));
     let c_p1 = p1.next_cursor.clone().expect("p1 next_cursor");
 
+    index_fixture_events(&conn)?;
     let p2 = query(&conn, "r1", None, Some("TEST-1"), 1, Some(&c_p1)).expect("p2");
     assert_eq!(p2.watermark, h);
     assert_eq!(p2.items.len(), 1);
@@ -163,6 +209,7 @@ fn evidence_cursor_bounds_rows_and_diagnostics_to_h() -> R {
     ))?;
 
     // Replaying the old cursor at H=4 must return the exact same final page (no ev-3, no drift).
+    index_fixture_events(&conn)?;
     let p2_replay = query(&conn, "r1", None, Some("TEST-1"), 1, Some(&c_p1)).expect("p2_replay");
     assert_eq!(
         p2_replay, p2,
@@ -171,6 +218,7 @@ fn evidence_cursor_bounds_rows_and_diagnostics_to_h() -> R {
 
     // Fresh query at the new watermark sees all 3 rows as stale under s2/c2.
     let h_new: i64 = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+    index_fixture_events(&conn)?;
     let fresh = query(&conn, "r1", None, Some("TEST-1"), 10, None).expect("fresh");
     assert_eq!(fresh.watermark, h_new);
     let fresh_ids: Vec<&str> = fresh.items.iter().map(|i| i.evidence_id.as_str()).collect();
@@ -219,9 +267,11 @@ fn evidence_page_rejected_candidate_stays_rejected_after_late_invalid_evidence_a
     ))?;
 
     let h: i64 = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+    index_fixture_events(&conn)?;
     let p1 = query(&conn, "r1", None, None, 1, None).expect("p1");
     assert_eq!(p1.items[0].candidate_state.as_deref(), Some("REJECTED"));
     let c1 = p1.next_cursor.clone().expect("c1");
+    index_fixture_events(&conn)?;
     let p2_before = query(&conn, "r1", None, None, 1, Some(&c1)).expect("p2_before");
     assert_eq!(p2_before.items[0].evidence_id, "ev-2");
     assert_eq!(
@@ -235,6 +285,7 @@ fn evidence_page_rejected_candidate_stays_rejected_after_late_invalid_evidence_a
          VALUES('p','ctrl/after','r1','run.control','{\"note\":\"after\"}','2026-11-26T00:00:05Z')",
         [],
     )?;
+    index_fixture_events(&conn)?;
     let p2_after = query(&conn, "r1", None, None, 1, Some(&c1)).expect("p2_after");
     assert_eq!(
         p2_after, p2_before,
@@ -392,7 +443,7 @@ fn seed_evidence_scale(
                     run: Some("r1".to_owned()),
                     query_digest: digest,
                     h: h_snap,
-                    generation: 0,
+                    generation: 1,
                     position: "1".to_owned(),
                 }
                 .encode(),
@@ -448,6 +499,7 @@ fn seed_evidence_scale(
         _ => unreachable!(),
     }
     conn.execute_batch("COMMIT")?;
+    index_fixture_events(&conn)?;
     Ok((conn, test_filter, cursor_at_h))
 }
 
@@ -688,6 +740,7 @@ fn evidence_page_candidate_state_replay_matches_production_transitions() -> R {
 
     // Replay every recorded (seq, cid) after all transitions have committed, and verify
     // `reconstruct_candidate_state_at_h` reproduces the exact production state at every single H!
+    index_fixture_events(&conn)?;
     for (h, cid, expected) in expected_at_seq {
         let live_state: String = conn.query_row(
             "SELECT state FROM candidates WHERE candidate_id = ?1",
@@ -696,7 +749,8 @@ fn evidence_page_candidate_state_replay_matches_production_transitions() -> R {
         )?;
         let mut cache = HashMap::new();
         let mut stats = QueryStats::default();
-        let got = reconstruct_candidate_state_at_h(&conn, "r1", &cid, h, &mut cache, &mut stats)?;
+        let got =
+            reconstruct_candidate_state_at_h(&conn, "r1", &cid, h, 1, &mut cache, &mut stats)?;
         assert_eq!(
             got.as_deref(),
             Some(expected.as_str()),
@@ -788,6 +842,7 @@ fn evidence_page_window_continuation_across_boundaries_has_no_skips_or_repeats()
     }
     conn.execute_batch("COMMIT")?;
 
+    index_fixture_events(&conn)?;
     for limit in [1usize, 2, 5] {
         let mut found = Vec::new();
         let mut cursor: Option<String> = None;
@@ -827,9 +882,11 @@ fn evidence_page_window_continuation_across_boundaries_has_no_skips_or_repeats()
 #[test]
 fn s5_fix3_503_last_page_stable_after_future_evidence_windows() -> R {
     let (conn, _, _) = seed_evidence_scale(1000, "filler_events_dense")?;
+    index_fixture_events(&conn)?;
     let first = query(&conn, "r1", None, None, 1, None).expect("first");
     let mut cursor = first.next_cursor.expect("cursor");
     let before = loop {
+        index_fixture_events(&conn)?;
         let p = query(&conn, "r1", None, None, 1, Some(&cursor)).expect("next");
         if let Some(next) = p.next_cursor {
             cursor = next;
@@ -843,6 +900,7 @@ fn s5_fix3_503_last_page_stable_after_future_evidence_windows() -> R {
         conn.execute("INSERT INTO evidence VALUES(?1,'c1','a1','art-1','unit','check','PASS','product','2026-11-28T00:00:00Z')",params![id])?;
         conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r1','evidence.recorded',?2,'2026-11-28T00:00:00Z')",params![child_id(&id,"evidence"),json!({"evidence_id":id,"outcome":"PASS"}).to_string()])?;
     }
+    index_fixture_events(&conn)?;
     let after = query(&conn, "r1", None, None, 1, Some(&cursor)).expect("replay");
     assert_eq!(
         after, before,
@@ -941,6 +999,7 @@ async fn s5_fix3_504_replay_observes_real_store_candidate_transitions() -> R {
                 "R",
                 &candidate,
                 h,
+                1,
                 &mut HashMap::new(),
                 &mut QueryStats::default(),
             )?;
@@ -983,7 +1042,7 @@ fn s5_fix3_601_evidence_budget_deep_cursor_and_limit_500_every_scenario() -> R {
                             &json!({"candidate_id":null,"test_id":test_filter,"limit":limit}),
                         ),
                         h,
-                        generation: 0,
+                        generation: 1,
                         position: after.to_string(),
                     }
                     .encode();
@@ -1017,10 +1076,11 @@ fn cr044_502_invalid_history_ignores_mutable_candidate_state() -> R {
     let h = conn.last_insert_rowid();
     let mut stats = QueryStats::default();
     assert_eq!(
-        reconstruct_candidate_state_at_h(&conn, "r1", "c1", h, &mut HashMap::new(), &mut stats)?
+        reconstruct_candidate_state_at_h(&conn, "r1", "c1", h, 1, &mut HashMap::new(), &mut stats)?
             .as_deref(),
         Some("INVALID")
     );
+    index_fixture_events(&conn)?;
     let at_h = query(&conn, "r1", None, None, 500, None).expect("current page");
     assert!(
         at_h.items
@@ -1033,7 +1093,7 @@ fn cr044_502_invalid_history_ignores_mutable_candidate_state() -> R {
         run: Some("r1".into()),
         query_digest: query_digest(&json!({"candidate_id":null,"test_id":null,"limit":500})),
         h,
-        generation: 0,
+        generation: 1,
         position: "0".into(),
     }
     .encode();
@@ -1048,6 +1108,10 @@ fn cr044_502_invalid_history_ignores_mutable_candidate_state() -> R {
 fn cr044_current_candidate_has_no_mutable_fixture_fallback() -> R {
     let (conn, _, _) = seed_evidence_scale(1, "filler_events_dense")?;
     // Legacy/incomplete fixture has current rows but no immutable freeze fact at any H.
+    conn.execute(
+        "DELETE FROM ui_event_index WHERE seq=(SELECT seq FROM events WHERE event_id='c1/frozen')",
+        [],
+    )?;
     conn.execute("DELETE FROM events WHERE event_id='c1/frozen'", [])?;
     let h = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
     let mut stats = QueryStats::default();
@@ -1055,6 +1119,7 @@ fn cr044_current_candidate_has_no_mutable_fixture_fallback() -> R {
         current_candidate_at_h(&conn, "r1", h, Some(&"a".repeat(64)), &mut stats)?,
         None
     );
+    index_fixture_events(&conn)?;
     let page = query(&conn, "r1", None, None, 500, None).expect("missing-freeze page");
     assert!(!page.items.is_empty());
     assert!(
@@ -1167,6 +1232,7 @@ fn cr044_502_invalid_tail_budget_first_deep_limit_1_500_and_all_h() -> R {
         let invalid = conn.last_insert_rowid();
         conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p','after-invalid','r1','run.control','{}','now')",[])?;
         let current = conn.last_insert_rowid();
+        index_fixture_events(&conn)?;
         let mut cases = Vec::new();
         for (name, h, expected) in [
             ("before-invalid", before, "VERIFYING"),
@@ -1182,7 +1248,7 @@ fn cr044_502_invalid_tail_budget_first_deep_limit_1_500_and_all_h() -> R {
                             &json!({"candidate_id":null,"test_id":null,"limit":limit}),
                         ),
                         h,
-                        generation: 0,
+                        generation: 1,
                         position: if deep {
                             (n / 2).to_string()
                         } else {
@@ -1211,5 +1277,127 @@ fn cr044_502_invalid_tail_budget_first_deep_limit_1_500_and_all_h() -> R {
         println!("CR044_502_BUDGET {name}: N={small:?}; 16N={big:?}");
         assert_bounded_16n(name, *small, *big);
     }
+    Ok(())
+}
+
+#[test]
+fn cr044_candidate_round_identity_survives_unrelated_rounds_and_noncanonical_ids() -> R {
+    let mut measured = Vec::new();
+    for unrelated in [20_i64, 1000, 16000] {
+        let conn = Connection::open_in_memory()?;
+        crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+        conn.execute_batch("INSERT INTO projects VALUES('p','/repo',0,'now'); INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES('r','p','RUNNING','AUTO','now');")?;
+        for n in 0..unrelated + 2 {
+            let (id, kind, candidate) = if n == 0 {
+                (
+                    "wanted/frozen".to_string(),
+                    "candidate.frozen",
+                    "wanted".to_string(),
+                )
+            } else if n == unrelated + 1 {
+                (
+                    "noncanonical-final-round".to_string(),
+                    "verification.round_opened",
+                    "wanted".to_string(),
+                )
+            } else {
+                (
+                    format!("unrelated-round-{n}"),
+                    "verification.round_opened",
+                    format!("other-{n}"),
+                )
+            };
+            let payload = json!({"candidate_id":candidate,"round_id":id});
+            conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r',?2,?3,'now')", params![id,kind,payload.to_string()])?;
+            super::super::ui::index_event(
+                &conn,
+                1,
+                conn.last_insert_rowid(),
+                Some("r"),
+                kind,
+                &payload,
+            )?;
+        }
+        conn.execute("UPDATE ui_index_generations SET indexed_through=?1,target_watermark=?1 WHERE generation=1",[unrelated+2])?;
+        let mut measurements = Vec::new();
+        for (h, expected) in [
+            (1, "FROZEN"),
+            (unrelated + 1, "FROZEN"),
+            (unrelated + 2, "VERIFYING"),
+        ] {
+            let mut stats = QueryStats::default();
+            let state = reconstruct_candidate_state_at_h(
+                &conn,
+                "r",
+                "wanted",
+                h,
+                1,
+                &mut HashMap::new(),
+                &mut stats,
+            )?;
+            assert_eq!(
+                state.as_deref(),
+                Some(expected),
+                "candidate identity at H={h}"
+            );
+            measurements.push(stats);
+        }
+        measured.push(measurements);
+    }
+    for (n, stats) in measured[1].iter().zip(&measured[2]) {
+        assert_bounded_16n("noncanonical candidate round", *n, *stats);
+    }
+    Ok(())
+}
+
+#[test]
+fn cr044_evidence_without_a_serving_generation_returns_rebuilding() -> R {
+    let (conn, _, _) = seed_evidence_scale(5, "filler_events_dense")?;
+    conn.execute_batch(
+        "UPDATE ui_index_generations SET active=0,index_ready=0 WHERE generation=1;",
+    )?;
+    assert!(matches!(
+        query(&conn, "r1", None, None, 1, None),
+        Err(QueryError::IndexRebuilding)
+    ));
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn cr044_evidence_cursor_stays_on_serving_generation_until_atomic_switch() -> R {
+    let (mut conn, _, _) = seed_evidence_scale(5, "filler_events_dense")?;
+    let first = query(&conn, "r1", None, None, 1, None).expect("first");
+    let cursor = first.next_cursor.expect("cursor");
+    assert_eq!(
+        Cursor::decode(&cursor)?.generation,
+        1,
+        "generation zero is no longer a valid evidence cursor"
+    );
+    let mut obsolete = Cursor::decode(&cursor)?;
+    obsolete.generation = 0;
+    assert!(
+        matches!(
+            query(&conn, "r1", None, None, 1, Some(&obsolete.encode())),
+            Err(QueryError::CursorExpired { .. })
+        ),
+        "generation-zero evidence cursors cannot silently bind a v4 snapshot"
+    );
+    index_fixture_events(&conn)?;
+    let before = query(&conn, "r1", None, None, 1, Some(&cursor)).expect("before");
+    super::super::hold::install(&conn)?;
+    let build =
+        super::super::ui::debug_rebuild(&mut conn, false, &super::super::writer::Ctx::quiet())?;
+    assert!(!build.index_ready);
+    assert_eq!(
+        query(&conn, "r1", None, None, 1, Some(&cursor)).expect("during"),
+        before
+    );
+    let ready = super::super::ui::backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    assert!(ready.index_ready);
+    assert!(matches!(
+        query(&conn, "r1", None, None, 1, Some(&cursor)),
+        Err(QueryError::CursorExpired { .. })
+    ));
     Ok(())
 }

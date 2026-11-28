@@ -1080,6 +1080,26 @@ async fn timeline_routes_generation_410_and_index_rebuilding_503() -> R {
     .await?;
     assert_eq!(old_still_serves.status, 200);
 
+    // Simulate the no-serving-v4 topology while the real Host is paused at its batch boundary.
+    // T02 owns projection.ui rendering; this slice proves the getRun/reader/page API boundary.
+    seed_sql(
+        &dir.path().join(".hoh/state.db"),
+        &format!(
+            "UPDATE ui_index_generations SET active=0 WHERE generation={};",
+            serving.generation
+        ),
+    )?;
+    assert!(!store.reader()?.ui_serving_index_status(h)?.index_ready);
+    assert_eq!(get(&host, &format!("/v1/runs/{r1}")).await?.status, 200);
+    for route in [
+        format!("/v1/timeline?run_id={r1}"),
+        format!("/v1/runs/{r1}/inputs"),
+        format!("/v1/runs/{r1}/evidence"),
+    ] {
+        let unavailable = get(&host, &route).await?;
+        assert_eq!(unavailable.status, 503, "{route}: {:?}", unavailable.json());
+        assert_eq!(unavailable.json()?["details"]["reason"], "index_rebuilding");
+    }
     drop(release_index);
 
     // Finish backfill -> generation switched -> old cursor gets 410 CURSOR_EXPIRED with top-level snapshot_watermark.
