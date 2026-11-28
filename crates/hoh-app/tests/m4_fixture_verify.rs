@@ -130,6 +130,173 @@ fn assert_all(checks: &Value, context: &str) {
     }
 }
 
+/// `git -C <repo> <args>`'s stdout, trimmed.
+fn git(repo: &Path, args: &[&str]) -> R<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+}
+
+/// The files CR-042 decision 1 requires in a fixture root besides the database's objects: the three binaries, the
+/// build record, the per-object list, the driver's batch report, and the raw logs (driver, readback, both builds, the
+/// helper's version, the toolchain and `cc`).
+const REQUIRED: &[&str] = &[
+    "bin/hoh",
+    "bin/m4_fixture",
+    "bin/m4-sqlite",
+    "build/record.json",
+    "objects.jsonl",
+    "project/.hoh/state.db",
+    "report/batches.jsonl",
+    "logs/fixture.stdout",
+    "logs/fixture.stderr",
+    "logs/readback.stdout",
+    "logs/readback.stderr",
+    "logs/build-old.stdout",
+    "logs/build-old.stderr",
+    "logs/build-helper.stdout",
+    "logs/build-helper.stderr",
+    "logs/helper-version.stdout",
+    "logs/toolchain-pin-rustc.stdout",
+    "logs/toolchain-pin-cargo.stdout",
+    "logs/toolchain-helper-rustc.stdout",
+    "logs/toolchain-helper-cargo.stdout",
+    "logs/toolchain-cc.stdout",
+];
+
+/// M4T03F1-102: what CR-042 decision 1 requires of a fixture root, beyond the manifest's agreement with the disk: each
+/// required artifact listed; the per-object list; the build record (the manifest's own copy) with the repository's
+/// HEAD and its identity files, the toolchain and `cc`, each build's `env -i` argv and variables, the driver's run and
+/// its hashed logs; the binaries' hashes; and the manifest written last (no file of the root modified, or its mode
+/// changed, after the manifest's bytes were written), every file 0444.
+fn root_requirements(
+    repo: &Path,
+    root: &Path,
+    manifest: &Value,
+    listed: &[(String, u64)],
+) -> R<Value> {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::MetadataExt as _;
+    let missing: Vec<&str> = REQUIRED
+        .iter()
+        .copied()
+        .filter(|r| !listed.iter().any(|(p, _)| p == r))
+        .collect();
+    let object_files = listed
+        .iter()
+        .filter(|(p, _)| p.starts_with("project/.hoh/objects/"))
+        .count();
+    let objects: Vec<Value> = std::fs::read_to_string(root.join("objects.jsonl"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let mut objects_hashed = objects.len() == 10;
+    for o in &objects {
+        let path = root
+            .join("project")
+            .join(o["path"].as_str().ok_or("object path")?);
+        objects_hashed &= o["bytes"] == 16384
+            && o["registered"] == true
+            && o["sha256"].as_str() == Some(sha256_file(&path)?.as_str());
+    }
+    let record: Value = serde_json::from_slice(&std::fs::read(root.join("build/record.json"))?)?;
+    let tracked: BTreeSet<String> = git(
+        repo,
+        &[
+            "ls-files",
+            "--",
+            "scripts/product/m4measure/fixture",
+            "scripts/product/m4measure/sqlite-helper",
+        ],
+    )?
+    .lines()
+    .map(str::to_owned)
+    .collect();
+    let (mut identity, mut identity_hashed) = (BTreeSet::new(), true);
+    for f in record["self"]["files"].as_array().ok_or("self files")? {
+        let path = f["path"].as_str().ok_or("self file path")?;
+        identity.insert(path.to_owned());
+        identity_hashed &= f["sha256"].as_str() == Some(sha256_file(&repo.join(path))?.as_str());
+    }
+    let kept: BTreeSet<&str> = [
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "HOME",
+        "PATH",
+        "RUSTUP_HOME",
+    ]
+    .into();
+    let env_i = |b: &Value| {
+        b["argv"]
+            .as_array()
+            .is_some_and(|a| a.first() == Some(&json!("cargo")))
+            && b["env"]
+                .as_object()
+                .is_some_and(|e| e.keys().map(String::as_str).collect::<BTreeSet<_>>() == kept)
+    };
+    let tool = |key: &str, prefix: &str| {
+        record["toolchain"][key]
+            .as_str()
+            .is_some_and(|v| v.starts_with(prefix))
+    };
+    let (mut logs, mut logs_hashed) = (BTreeSet::new(), true);
+    for l in record["logs"].as_array().ok_or("logs")? {
+        let path = l["path"].as_str().ok_or("log path")?;
+        logs.insert(path.to_owned());
+        logs_hashed &= l["sha256"].as_str() == Some(sha256_file(&root.join(path))?.as_str());
+    }
+    let logs_cover = REQUIRED
+        .iter()
+        .filter(|r| r.starts_with("logs/") || r.starts_with("report/"))
+        .all(|r| logs.contains(*r));
+    let mut binaries_hashed = true;
+    for name in ["hoh", "m4_fixture", "m4-sqlite"] {
+        let b = &manifest["binaries"][name];
+        binaries_hashed &= b["path"] == format!("bin/{name}")
+            && b["sha256"].as_str() == Some(sha256_file(&root.join("bin").join(name))?.as_str())
+            && b["argv"].as_array().is_some_and(|a| !a.is_empty());
+    }
+    let helper = &manifest["binaries"]["m4-sqlite"];
+    let written = std::fs::metadata(root.join("manifest.json"))?;
+    let at = (written.mtime(), written.mtime_nsec());
+    let (mut before, mut modes) = (true, written.mode() & 0o777 == 0o444);
+    for (path, _) in listed {
+        let m = std::fs::metadata(root.join(path))?;
+        before &= (m.mtime(), m.mtime_nsec()) <= at && (m.ctime(), m.ctime_nsec()) <= at;
+        modes &= m.mode() & 0o777 == 0o444;
+    }
+    Ok(json!({
+        "required_artifacts_listed": missing.is_empty(),
+        "object_files_listed": object_files == 10,
+        "objects_jsonl_hashed": objects_hashed,
+        "build_record_is_the_manifests": manifest["build_record"] == record,
+        "record_self_is_head": record["self"]["commit"] == git(repo, &["rev-parse", "HEAD"])?,
+        "record_identity_files": identity == tracked && identity_hashed
+            && identity.contains("scripts/product/m4measure/fixture/prepare.py")
+            && identity.contains("scripts/product/m4measure/fixture/m4_fixture.rs")
+            && identity.contains("scripts/product/m4measure/sqlite-helper/src/main.rs"),
+        "record_toolchain": tool("pin_rustc", "rustc ") && tool("helper_rustc", "rustc ")
+            && tool("pin_cargo", "cargo ") && tool("helper_cargo", "cargo ")
+            && record["toolchain"]["cc"]["realpath"].as_str().is_some_and(|p| p.starts_with('/'))
+            && record["toolchain"]["cc"]["version"].as_str().is_some_and(|v| !v.trim().is_empty()),
+        "record_builds_env_i": env_i(&record["builds"]["old"]) && env_i(&record["builds"]["helper"]),
+        "record_fixture_run": record["fixture"]["argv"].as_array().is_some_and(|a| a.contains(&json!("--batches")))
+            && record["fixture"]["env"]["PATH"].is_string(),
+        "record_logs_hashed": logs_cover && logs_hashed,
+        "binaries_hashed": binaries_hashed && helper["sqlite_version"] == "3.54.1"
+            && helper["sqlite_sourceid"].as_str().is_some_and(|s| !s.is_empty()),
+        "manifest_written_last": before,
+        "every_file_0444": modes,
+        "missing": missing,
+    }))
+}
+
 #[test]
 #[ignore = "builds the pin's old tree and the helper (minutes): run in the foreground on a frozen candidate"]
 fn m4_fixture_prepare_small_writes_manifest_last() -> R {
@@ -177,6 +344,12 @@ fn m4_fixture_prepare_small_writes_manifest_last() -> R {
         "manifest_digest_printed": String::from_utf8_lossy(&out.stdout).contains(
             &Sha256::digest(&manifest_bytes).iter().map(|b| format!("{b:02x}")).collect::<String>()),
     });
+    let mut required = root_requirements(&repo, &root, &manifest, &listed)?;
+    println!("root requirements (CR-042 decision 1): {required}");
+    let missing = required
+        .as_object_mut()
+        .and_then(|o| o.remove("missing"))
+        .unwrap_or(Value::Null);
     println!(
         "small fixture: {} files, batches {}, elapsed {} s",
         listed.len(),
@@ -189,6 +362,13 @@ fn m4_fixture_prepare_small_writes_manifest_last() -> R {
             "{}\n{}",
             String::from_utf8_lossy(&out.stderr),
             serde_json::to_string(&manifest["batches"])?
+        ),
+    );
+    assert_all(
+        &required,
+        &format!(
+            "missing {missing}; record {}",
+            std::fs::read_to_string(root.join("build/record.json")).unwrap_or_default()
         ),
     );
     Ok(())
