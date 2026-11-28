@@ -116,6 +116,30 @@ fn insert_live(
     // A building generation is never a live target, even while it is the newest generation.
     let active = status_counted(conn, &mut super::pages::QueryStats::default())?;
     if active.index_ready {
+        if kind == "iteration.completed"
+            && let Some(run) = run
+        {
+            let (expected, _) = iteration_bounds(conn, active.generation, run)?;
+            if payload["iteration"].as_i64() != Some(expected) {
+                // CR-028: a missing authoritative close is a distinct domain condition.
+                // Keep the engineering event, diagnose it and refuse a complete index.
+                // SQL errors in any of these operations still propagate and roll back.
+                let changed = conn
+                    .execute(
+                        "UPDATE ui_index_generations SET active=0,index_ready=0 WHERE generation=?1 AND active=1 AND index_ready=1",
+                        [active.generation],
+                    )
+                    .map_err(sqlite_error)?;
+                exact_one(changed, "invalidate iteration boundary")?;
+                diagnose(
+                    conn,
+                    active.generation,
+                    seq,
+                    &format!("UI iteration boundary at {seq}: expected {expected}"),
+                )?;
+                return Ok(());
+            }
+        }
         let diagnostic = try_index(conn, active.generation, seq, run, kind, payload)?;
         let changed = stmt(conn, StmtId::LiveGenerationAdvance)?
             .execute(params![active.generation, seq])
@@ -141,6 +165,14 @@ pub(super) fn index_event(
     index_base(conn, generation, seq, run, kind, payload)
 }
 
+fn iteration_bounds(
+    conn: &Connection,
+    generation: i64,
+    run: &str,
+) -> Result<(i64, i64), PersistError> {
+    conn.query_row("SELECT coalesce(max(number),0)+1,coalesce(max(close_seq),0) FROM ui_iteration_ranges WHERE generation=?1 AND run_id=?2 AND close_seq IS NOT NULL",params![generation,run],|r|Ok((r.get(0)?,r.get(1)?))).map_err(sqlite_error)
+}
+
 fn index_base(
     conn: &Connection,
     generation: i64,
@@ -150,7 +182,7 @@ fn index_base(
     payload: &Value,
 ) -> Result<(), PersistError> {
     let iteration = if let Some(run) = run {
-        let (number,start):(i64,i64)=conn.query_row("SELECT coalesce(max(number),0)+1,coalesce(max(close_seq),0) FROM ui_iteration_ranges WHERE generation=?1 AND run_id=?2 AND close_seq IS NOT NULL",params![generation,run],|r|Ok((r.get(0)?,r.get(1)?))).map_err(sqlite_error)?;
+        let (number, start) = iteration_bounds(conn, generation, run)?;
         let key = child_id(run, &format!("iteration/{number}"));
         conn.execute("INSERT OR IGNORE INTO ui_iteration_ranges(generation,run_id,number,iteration_key,start_seq) VALUES(?1,?2,?3,?4,?5)",params![generation,run,number,key,start]).map_err(sqlite_error)?;
         if kind == "iteration.completed" {

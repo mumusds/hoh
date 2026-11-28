@@ -746,7 +746,10 @@ impl Writer {
         let clock = options.clock.clone();
         let resource_bundle = options.resource_bundle.clone();
         let (end, ended) = watch::channel(false);
-        let (index_changed, index_progress) = watch::channel(Ok(super::ui::status(&conn)?));
+        // Derived readiness is observable error data, also when a migration test deliberately
+        // opens only an older schema. It must not prevent opening the authoritative store.
+        let (index_changed, index_progress) =
+            watch::channel(super::ui::status(&conn).map_err(|error| error.to_string()));
         std::thread::Builder::new()
             .name("hoh-db-writer".to_owned())
             .spawn(move || {
