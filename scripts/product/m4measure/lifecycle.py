@@ -540,6 +540,172 @@ class Manifest:
         return {'ok': not problems, 'problems': problems, 'steps': steps,
                 'elapsed_s': round(time.monotonic() - t0, 3)}
 
+    def group_teardown(self, deadline: float, cancel=None) -> dict:
+        """ADR-042 decision 4 step 2, for the release group only. The full cleanup above is unchanged.
+
+        Order: product cancel (attempt cgroups) -> stop host/client/driver units -> stop the outer
+        scope through the real manager and verify -> remove drop-ins, the slice and roots.
+        cgroup.kill is the product-cancel action and the fallback after the outer scope's manager
+        stop. It is not applied to a unit whose stop left the cgroup populated: that stop is
+        unproven, the group stays registered, and the later full cleanup finishes it.
+        """
+        t0 = time.monotonic()
+        self._cleanup_deadline = deadline
+        steps: dict = {'order': [], 'cgroups': [], 'units': [], 'scopes': [], 'processes': [], 'roots': []}
+        problems: list[str] = []
+
+        def interrupted():
+            return time.monotonic() >= deadline or (cancel is not None and cancel.is_set())
+
+        def aborted():
+            return {'ok': False, 'problems': problems + ['cleanup interrupted or deadline reached'], 'steps': steps,
+                    'elapsed_s': time.monotonic() - t0}
+
+        def stop_unit(u):
+            ident = (u['dev'], u['ino']) if u.get('cgroup') and u.get('ino') is not None else None
+            state = cgroup_state(u['cgroup'], ident) if ident else None
+            stopped = {'exit': 0, 'result': state} if state in ('removed', 'replaced') \
+                else self.systemctl(['stop', u['name']], u['runtime_dir'])
+            step = {'name': u['name'], 'role': u.get('role', ''), 'stopped_mono': time.monotonic(), **stopped}
+            if ident:
+                after = cgroup_state(u['cgroup'], ident)
+                step['cgroup_result'] = after
+                if after not in ('empty', 'removed', 'replaced'):
+                    problems.append(f'unit {u["name"]}: stop unproven ({after}, {step.get("stderr")})')
+            elif stopped.get('exit') != 0:
+                problems.append(f'unit {u["name"]}: stop unproven ({step.get("stderr")})')
+            steps['units'].append(step)
+
+        def stop_scope(s, fallback):
+            rt = self.real_env.get('XDG_RUNTIME_DIR', '')
+            if s.get('cgroup') and s.get('ino') is not None:
+                ident = (s['dev'], s['ino'])
+                state = cgroup_state(s['cgroup'], ident)
+                stopped = {'exit': 0, 'result': state} if state in ('removed', 'replaced') \
+                    else self.systemctl(['stop', s['name']], rt)
+                after = cgroup_state(s['cgroup'], ident)
+                row = {'name': s['name'], 'role': s.get('role', ''), 'path': s['cgroup'], 'stop': stopped,
+                       'stopped_mono': time.monotonic(), 'result': after, 'registered_id': [s['dev'], s['ino']]}
+                if after == 'populated' and fallback:
+                    row['fallback_cgroup_kill'] = cgroup_kill(s['cgroup'], ident)
+                    end = min(deadline, time.monotonic() + KILL_GRACE)
+                    while cgroup_state(s['cgroup'], ident) == 'populated' and time.monotonic() < end and not interrupted():
+                        time.sleep(0.05)
+                    after = cgroup_state(s['cgroup'], ident)
+                    row['result'] = after
+                if after == 'populated':
+                    problems.append(f'scope {s["name"]} cgroup {s["cgroup"]} is still populated')
+            else:
+                stopped = self.systemctl(['stop', s['name']], rt)
+                end = min(deadline, time.monotonic() + SCOPE_STOP_S)
+                state = self.scope_state(s['name'])
+                while not self.not_loaded(state) and time.monotonic() < end and not interrupted():
+                    time.sleep(0.1)
+                    state = self.scope_state(s['name'])
+                row = {'name': s['name'], 'role': s.get('role', ''), 'cgroup': None, 'stop': stopped,
+                       'show': state, 'stopped_mono': time.monotonic()}
+                if self.not_loaded(state):
+                    row['result'] = 'not_loaded'
+                else:
+                    row['result'] = 'unconfirmed'
+                    problems.append(f'scope {s["name"]} was registered without its cgroup and the manager does not '
+                                    f'confirm that no such unit is loaded: {state}')
+            steps['scopes'].append(row)
+
+        steps['order'].append('product_cancel')
+        attempt = [c for c in self.cgroups if c.get('role') in ('attempt', 'attempt-cgroup')]
+        attempt += [{'path': s['cgroup'], 'dev': s['dev'], 'ino': s['ino'], 'role': s.get('role'), 'name': s.get('name')}
+                    for s in (*self.units, *self.scopes)
+                    if s.get('role') in ('attempt', 'attempt-cgroup') and s.get('cgroup') and s.get('ino') is not None]
+        if not attempt:
+            steps['product_cancel'] = {'result': 'none'}
+        else:
+            actions = []
+            for c in attempt:
+                if interrupted():
+                    return aborted()
+                ident = (c['dev'], c['ino'])
+                state = cgroup_state(c['path'], ident)
+                action = {'path': c['path'], 'role': c.get('role'), 'before': state}
+                if state == 'populated':
+                    action['cgroup.kill'] = cgroup_kill(c['path'], ident)
+                    end = min(deadline, time.monotonic() + KILL_GRACE)
+                    while cgroup_state(c['path'], ident) == 'populated' and time.monotonic() < end and not interrupted():
+                        time.sleep(0.05)
+                    action['after'] = cgroup_state(c['path'], ident)
+                    if action['after'] == 'populated':
+                        problems.append(f'attempt cgroup {c["path"]} still populated after product cancel')
+                else:
+                    action['after'] = state
+                actions.append(action)
+            steps['product_cancel'] = {'result': 'done', 'cgroups': actions}
+
+        late = ('slice', 'drop-in', 'dropin')
+        host_scope_roles = {'host', 'client', 'driver', 'tui'}
+        early_units = [u for u in self.units if (u.get('role') or '') not in late]
+        late_units = [u for u in self.units if u not in early_units]
+        host_scopes = [s for s in self.scopes if s.get('role') in host_scope_roles]
+        late_scopes = [s for s in self.scopes if s.get('role') in late]
+        outer_scopes = [s for s in self.scopes if s not in host_scopes and s not in late_scopes]
+
+        steps['order'].append('stop_units')
+        for u in early_units:
+            if interrupted():
+                return aborted()
+            stop_unit(u)
+        for s in host_scopes:
+            if interrupted():
+                return aborted()
+            stop_scope(s, True)
+
+        steps['order'].append('stop_outer')
+        for s in outer_scopes:
+            if interrupted():
+                return aborted()
+            stop_scope(s, True)
+        for p in self.processes:
+            if interrupted():
+                return aborted()
+            fd, signals = p.get('fd'), []
+            if fd is not None and not ended(fd) and send(fd, signal.SIGKILL) == 'signalled':
+                signals.append('SIGKILL')
+            end = min(deadline, time.monotonic() + KILL_GRACE)
+            while fd is not None and not ended(fd) and time.monotonic() < end and not interrupted():
+                time.sleep(0.05)
+            done = fd is None or ended(fd)
+            row = {'pid': p['pid'], 'start': p['start'], 'role': p.get('role', ''), 'signals': signals,
+                   'result': 'ended' if fd is not None and done else ('alive' if not done else 'not_held')}
+            steps['processes'].append(row)
+            if not done:
+                problems.append(f'process {row["pid"]} ({row["role"]}) did not end')
+
+        if interrupted():
+            return aborted()
+        if problems:
+            steps['roots'] = [{'path': r['path'], 'result': 'kept_for_diagnosis'} for r in self.roots]
+        else:
+            steps['order'].append('remove')
+            for u in late_units:
+                if interrupted():
+                    return aborted()
+                stop_unit(u)
+            for s in late_scopes:
+                if interrupted():
+                    return aborted()
+                stop_scope(s, True)
+            if problems:
+                steps['roots'] = [{'path': r['path'], 'result': 'kept_for_diagnosis'} for r in self.roots]
+            else:
+                for r in self.roots:
+                    if interrupted():
+                        return aborted()
+                    removed = remove_root(Path(r['path']))
+                    steps['roots'].append({'path': r['path'], 'result': removed})
+                    if removed not in ('removed', 'absent'):
+                        problems.append(f'root {r["path"]}: {removed}')
+        return {'ok': not problems, 'problems': problems, 'steps': steps,
+                'elapsed_s': round(time.monotonic() - t0, 3)}
+
     @staticmethod
     def not_loaded(state: dict) -> bool:
         return state.get('exit') == 0 and state.get('LoadState') == 'not-found' and not state.get('ControlGroup') \

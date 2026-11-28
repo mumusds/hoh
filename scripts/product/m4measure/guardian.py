@@ -206,7 +206,7 @@ class Guardian:
 
     def teardown_worker(self, snapshot, group, deadline):
         try:
-            proof = snapshot.cleanup(min(deadline, time.monotonic()+30), cancel=self.teardown_cancel)
+            proof = snapshot.group_teardown(min(deadline, time.monotonic()+30), cancel=self.teardown_cancel)
         except Exception as exc:  # failure evidence, never a successful cleanup claim
             proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'steps': {}}
         finally:
