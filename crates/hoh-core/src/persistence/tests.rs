@@ -153,11 +153,11 @@ async fn reopening_keeps_the_schema_and_a_newer_one_is_refused() -> R {
         .with(|c| c.query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0)))?;
     assert_eq!(applied, 4, "each migration ran once");
     drop(store);
-    Connection::open(&path)?.pragma_update(None, "user_version", 4)?;
+    Connection::open(&path)?.pragma_update(None, "user_version", 5)?;
     match Store::open(&path, test_options()) {
         Err(PersistError::SchemaTooNew {
-            found: 4,
-            supported: 3,
+            found: 5,
+            supported: 4,
         }) => Ok(()),
         other => Err(format!("{other:?}").into()),
     }
