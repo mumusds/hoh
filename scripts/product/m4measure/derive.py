@@ -1,0 +1,158 @@
+"""ADR-042 decisions 2/5: tracked obligations and independent release result derivation.
+
+R2 writes m4/sse/<path>.json as {rows: [{subscenario, path, samples: {path, sha256}, facts: {...}}]}.
+`facts` contains observations (seq sets, input event seqs, clocks, auth, stream limits), never an accepted verdict.
+The collector verifies the files before calling evaluate(); derive() accepts only its evaluated rows. Future task
+owners extend REQUIRED in code; neither a driver's claim nor the frozen environment can reduce these obligations.
+"""
+from __future__ import annotations
+import json, math
+import admission
+
+PATHS = ('service', 'scope')
+SSE = ('sse_fast', 'sse_slow', 'sse_reconnect', 'sse_conflict')
+REQUIRED = {
+    'TEST-064-05': {'owner': 'M4-T03', 'debug': ['test_064_05_uncommitted_invisible',
+        'test_064_05_byte_bounded_batches', 'test_064_05_conflict_409', 'test_064_05_env_mismatch_skipped_78'],
+        'release': [[s, p] for s in SSE for p in PATHS]},
+    'TEST-012-01': {'owner': 'M4-T05', 'debug': [], 'release': None},
+    'TEST-015-03': {'owner': 'M4-T07', 'debug': [], 'release': None},
+    'TEST-015-05': {'owner': 'M4-T10', 'debug': [], 'release': None},
+    'TEST-064-01': {'owner': 'M4-T10', 'debug': ['test_064_01_busy', 'test_064_01_noise', 'test_064_01_cleanup'], 'release': None},
+    'TEST-064-02': {'owner': 'M4-T10', 'debug': [], 'release': None},
+}
+
+
+def result(status, reason=None, **detail):
+    return {'status': status, **({'reason': reason} if reason else {}), **detail}
+
+
+def evaluate(subscenario: str, samples: list[dict], facts: dict) -> dict:
+    """Decide from observations; a driver's PASS cannot hide a slow, incomplete or malformed run."""
+    try:
+        decision = _evaluate(subscenario, samples, facts)
+    except (KeyError, TypeError, ValueError, IndexError, OverflowError) as exc:
+        return result('FAIL', 'OBSERVATION_INVALID', error=str(exc)[:500])
+    if decision['status'] == 'PASS' and facts.get('status') != 'PASS':
+        return result('FAIL', 'SELF_REPORT_MISMATCH', collector=decision, driver=facts.get('status'))
+    return decision
+
+
+def _evaluate(subscenario, samples, f):
+    if subscenario not in SSE:
+        return result('FAIL', 'SUBSCENARIO_UNKNOWN')
+    if f['auth'] != {'valid': 200, 'missing': 403, 'wrong': 403, 'host': 403}:
+        return result('FAIL', 'AUTH_SHAPE')
+    if subscenario == 'sse_conflict':
+        return result('PASS') if f['after'] != f['last_event_id'] and f['http_status'] == 409 and f['code'] == 'CONFLICT' \
+            else result('FAIL', 'CONFLICT')
+    clock = f['clock']
+    if not clock['agent_boot_id'] or clock['agent_boot_id'] != clock['driver_boot_id'] \
+            or not clock['agent_time_ns'] or clock['agent_time_ns'] != clock['driver_time_ns']:
+        return result('FAIL', 'CLOCK_IDENTITY')
+    for s in samples:
+        if any(isinstance(s[k], bool) or not isinstance(s[k], int) for k in ('seq', 'marker', 'emit_mono_ns', 'receive_mono_ns', 'latency_ns')):
+            return result('FAIL', 'SAMPLE_INVALID')
+        if s['receive_mono_ns'] < s['emit_mono_ns']:
+            return result('FAIL', 'CLOCK_ORDER')
+        if s['latency_ns'] != s['receive_mono_ns'] - s['emit_mono_ns']:
+            return result('FAIL', 'LATENCY_INVALID')
+    if subscenario in ('sse_fast', 'sse_slow'):
+        if len(samples) < 1000 or len({s['marker'] for s in samples}) != 10000 or len(samples) != 10000:
+            return result('FAIL', 'SAMPLE_COUNT', count=len(samples))
+        if len({s['seq'] for s in samples}) != len(samples):
+            return result('FAIL', 'DUPLICATE_SEQ')
+    if subscenario == 'sse_fast':
+        p95 = sorted(s['latency_ns'] for s in samples)[math.ceil(len(samples) * .95) - 1]
+        if p95 > 500_000_000:
+            return result('FAIL', 'LATENCY', p95_ns=p95, count=len(samples))
+    committed, received = f['committed_seqs'], f['received_seqs']
+    if len(committed) < 10000 or len(set(committed)) != len(committed) or set(committed) != set(received):
+        return result('FAIL', 'INCOMPLETE_SEQS')
+    if len(received) != len(set(received)):
+        return result('FAIL', 'DUPLICATE_SEQ')
+    if subscenario == 'sse_fast':
+        if len(f['inputs']) != 100 or any(len({i[k] for i in f['inputs']}) != 100 for k in ('accepted_seq', 'queued_seq', 'rejected_seq')) or any(i[k] not in received for i in f['inputs']
+                                          for k in ('accepted_seq', 'queued_seq', 'rejected_seq')):
+            return result('FAIL', 'INPUT_EVENTS_MISSING')
+        if any(f['kinds'].get(k, 0) < 1 for k in ('tool', 'decision', 'acceptance')):
+            return result('FAIL', 'KIND_COVERAGE')
+        if {s['seq'] for s in samples} - set(received):
+            return result('FAIL', 'SAMPLE_SEQ')
+    elif subscenario == 'sse_slow':
+        if f['resumed_mono'] - f['paused_mono'] < 30 or f['paused_mono'] - f['load_started_mono'] < 10 \
+                or f['eof'] or f['rst'] or received != sorted(received):
+            return result('FAIL', 'SLOW_STREAM')
+        if f['max_pending_items'] > 500 or f['max_pending_bytes'] > 1048576 or f['oversized_events'] != 0:
+            return result('FAIL', 'PENDING_BOUND')
+    elif subscenario == 'sse_reconnect':
+        if f['last_seq'] != f['last_event_id'] or not 0 < f['marker_at_disconnect'] < 10000:
+            return result('FAIL', 'RECONNECT')
+    return result('PASS')
+
+
+def row(tid, name, status, reason=None, **detail):
+    out = {'schema_version': '1.0', 'test_id': tid, 'name': name, 'status': status}
+    if reason:
+        out['detail'] = json.dumps({'reason': reason, **detail}, separators=(',', ':'))
+        if len(out['detail']) > 4096:
+            raise ValueError('derivation detail exceeds 4096 characters')
+    return out
+
+
+def phase_owners(name):
+    if name in ('fixture_build', 'backfill'):
+        return ['TEST-064-01']
+    key = 'debug' if name == 'debug_integration' else 'release'
+    return [t for t, q in REQUIRED.items() if q[key]]
+
+
+def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None, admission_record=None):
+    out = [dict(r) for r in debug]
+    for tid, req in REQUIRED.items():
+        for name in req['debug']:
+            found = [r for r in debug if r['test_id'] == tid and r['name'].split('::')[-1] == name]
+            if not found or all(r['status'] == 'SKIPPED' for r in found):
+                out.append(row(tid, 'm4_measure::required_debug::' + name, 'FAIL', 'DEBUG_ROW_MISSING'))
+    failed = [p for p in phases if p.get('status') == 'FAIL']
+    for ph in failed:
+        name = ph.get('phase', ph.get('name'))
+        if name == 'debug_integration' and not ph.get('reason'):
+            continue  # cargo failures are already in the debug rows
+        for tid in phase_owners(name):
+            out.append(row(tid, 'm4_measure::phase_' + name, 'FAIL', 'PHASE_FAILED', phase=name, cause=ph.get('reason')))
+    verdict = (admission_record or {}).get('verdict')
+    if not wrapped:
+        verdict = {'status': 'NOISE', 'classes': ['lock_coverage_unverifiable']}
+    elif reference and reference.get('match') == 'mismatch':
+        verdict = {'status': 'MISMATCH', 'mismatches': reference.get('mismatches', [])}
+    if wrapped and (not reference or reference.get('exit') == 1):
+        for tid in REQUIRED:
+            out.append(row(tid, 'm4_measure::reference', 'FAIL', (reference or {}).get('reason', 'REFERENCE_INCOMPLETE')))
+    skipped = verdict and verdict.get('status') in ('NOISE', 'MISMATCH')
+    unproven = []
+    if wrapped:
+        if not teardown or teardown.get('ok') is not True:
+            unproven.append('CLEANUP_UNPROVEN')
+        if not admission_record or admission_record.get('ok') is not True or not verdict:
+            unproven.append('ADMISSION_UNPROVEN')
+    for tid, req in REQUIRED.items():
+        if req['release'] is None:
+            out.append(row(tid, 'm4_measure::not_delivered', 'SKIPPED', 'NOT_DELIVERED', owner=req['owner']))
+        for sub, path in req['release'] or []:
+            name = 'm4_measure::' + tid.lower().replace('-', '_') + '_' + sub + '[' + path + ']'
+            matches = [r for r in release if r.get('test_id') == tid and r.get('subscenario') == sub and r.get('path') == path]
+            if len(matches) > 1:
+                out.extend(row(tid, name, 'FAIL', 'DUPLICATE_ROW') for _ in matches)
+            elif matches:
+                r = matches[0]
+                status = 'FAIL' if unproven else r['status']
+                out.append(row(tid, name, status, unproven[0] if unproven else r.get('reason')))
+            elif not skipped:
+                cause = failed[0] if failed else None
+                reason = 'PHASE_TIMEOUT' if cause and cause.get('reason') == 'PHASE_TIMEOUT' else 'PHASE_FAILED' if cause else 'SUBSCENARIO_MISSING'
+                out.append(row(tid, name, 'FAIL', unproven[0] if unproven else reason,
+                               **({'phase': cause.get('phase', cause.get('name'))} if cause else {})))
+        for reason in unproven:
+            out.append(row(tid, 'm4_measure::' + reason.lower(), 'FAIL', reason))
+    return admission.merge(out, list(REQUIRED), verdict=verdict)

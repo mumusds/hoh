@@ -500,7 +500,7 @@ class CargoTestsScript(unittest.TestCase):
             return r,results
     def test_integration_reports_the_binaries_after_a_failing_one(self):
         r,results=self.run_check('integration')
-        self.assertEqual(r.returncode,101,r.stderr)
+        self.assertEqual(r.returncode,1,r.stderr)  # R1: FAIL outranks unwrapped admission's 78
         self.assertEqual(results,[('TEST-001-01','FAIL'),('TEST-002-01','PASS')])
         self.assertIn('test result: ok. 1 passed',r.stdout)
     def test_unit_reports_the_binaries_after_a_failing_one_and_its_doctests(self):
@@ -551,7 +551,7 @@ class TestLogStreams(unittest.TestCase):
         for script in self.SCRIPTS:
             with self.subTest(script=script):
                 r,results=self.run_script(script,*self.args(script))
-                self.assertEqual(r.returncode,0,r.stderr)
+                self.assertEqual(r.returncode,78 if script=='cargo-tests.sh' else 0,r.stderr)
                 runs=2 if script=='recovery.sh' else 1
                 self.assertEqual(results,[('TEST-001-01','PASS'),('TEST-002-01','PASS')]*runs)
                 # Both streams stay in the check's evidence: stdout.log and stderr.log under run_check.
@@ -562,7 +562,7 @@ class TestLogStreams(unittest.TestCase):
         for script in self.SCRIPTS:
             with self.subTest(script=script):
                 r,results=self.run_script(script,*self.args(script),env_extra={'HOH_FAKE_BUILD_ERROR':'1'})
-                self.assertEqual(r.returncode,101,r.stdout+r.stderr)
+                self.assertEqual(r.returncode,1 if script=='cargo-tests.sh' else 101,r.stdout+r.stderr)
                 self.assertEqual(results,[])
                 self.assertIn('error[E0425]: cannot find value `qa018` in this scope',r.stderr)
     def test_qa018_no_script_merges_stderr_into_a_parsed_log(self):

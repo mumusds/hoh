@@ -121,7 +121,8 @@ def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, 
     except (OSError, ValueError):
         pass
     try:
-        hello = json.loads((state / 'manifest.json').read_text()).get('hello')
+        persisted = json.loads((state / 'manifest.json').read_text())
+        hello = persisted.get('hello')
         events = [json.loads(line) for line in (state / 'guardian.jsonl').read_text().splitlines() if line.strip()]
         windows = [json.loads(line) for line in (state / 'noise-samples.jsonl').read_text().splitlines() if line.strip()]
     except (OSError, ValueError) as exc:
@@ -131,8 +132,9 @@ def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, 
         return unverifiable('no hello recorded'), 'wrapper: no hello'
     if not windows:
         return unverifiable('no noise sample recorded'), 'wrapper: no samples'
-    tree = {'tree_cgroups': [x['cgroup'] for x in described.get('scopes', []) if x.get('cgroup')]
-            + [x['path'] for x in described.get('cgroups', [])],
+    tree = {'tree_cgroups': [x['cgroup'] for x in described.get('scopes', []) + described.get('units', []) if x.get('cgroup')]
+            + [x['path'] for x in described.get('cgroups', [])]
+            + persisted.get('retired_tree_cgroups', []),
             'declared_cgroups': hello.get('declared_cgroups', []), 'guardian_cgroup': guardian_cgroup,
             'runner_cgroup': cgroup_of(os.getpid())}
     return admission.evaluate(windows, start, end, tree), 'wrapper: noise-samples.jsonl'
@@ -252,11 +254,31 @@ def exclusive(a, argv: list[str], say) -> int:
             say(f'FAIL: {exc}')
             rec['released'] = held.close()  # nothing started: no workload, no guardian
             return finish(1, result='FAIL', reason='PHASE_LIMITS', detail=str(exc))
+    reserve = PROOF_S  # C5/component bound only; formal runs require the measured value.
+    if a.formal or getattr(a, 'feasibility', False):
+        try:
+            ref = phases.reference(Path(a.environment))
+            if a.formal:
+                reserve = ref.get('wrapper_reserve_seconds')
+                if isinstance(reserve, bool) or not isinstance(reserve, int) or not 0 < reserve < CLEANUP_S-WORK_S:
+                    raise phases.LimitsError('REFERENCE_INCOMPLETE: wrapper_reserve_seconds must be a positive integer <300')
+            # Fixture identity and its verifier are delivered by F2. This check makes C5 fail closed beforehand.
+            if not isinstance(ref.get('fixture'), str) or len(ref['fixture']) != 64 or not ref.get('fixture_root'):
+                raise phases.LimitsError('REFERENCE_INCOMPLETE: fixture and fixture_root are required')
+        except phases.LimitsError as exc:
+            say(f'FAIL: {exc}')
+            rec['released'] = held.close()
+            return finish(1, result='FAIL', reason='REFERENCE_INCOMPLETE', detail=str(exc))
+    rec['feasibility'] = bool(getattr(a, 'feasibility', False))
+    rec['wrapper_reserve_seconds'] = reserve
     real_env = real_manager_env()
     sock = socket_path(exec_id, real_env, out)
     state = out / 'guardian'
     deadlines = {'work_mono': t_start + (a.work_s or WORK_S), 'cleanup_mono': t_start + (a.cleanup_s or CLEANUP_S),
                  'proof_s': a.proof_s or PROOF_S}
+    # Fixture deadlines may be much shorter; keep a positive interval for the teardown-segment test seam.
+    span = deadlines['cleanup_mono']-deadlines['work_mono']
+    deadlines['segment_deadline_mono'] = deadlines['cleanup_mono'] - min(reserve, max(0, span)/2) if not ls.gate else deadlines['cleanup_mono']-reserve
     try:
         rec['guardian'] = start_guardian(exec_id, state, sock, real_env)
         hello = {'op': 'hello', 'exec_id': exec_id, 'runner': {'pid': os.getpid(), 'start': rec['wrapper']['start']},
@@ -312,6 +334,11 @@ class Run:
         env = dict(os.environ, HOH_M4_EXEC_ID=self.exec_id, HOH_M4_GUARDIAN=str(self.sock), HOH_M4_OUT=str(self.out),
                    HOH_M4_LOCKS=locks.export_context(self.ls, self.held, self.exec_id,
                                                      guardian={'pid': g['pid'], 'start': g['start']}))
+        env['HOH_M4_ENVIRONMENT'] = str(Path(self.a.environment).resolve())
+        env['HOH_M4_WORK_MONO'] = str(self.deadlines['work_mono'])
+        env['HOH_M4_STARTED_MONO'] = str(rec['started']['mono'])
+        if getattr(self.a, 'feasibility', False):
+            env['HOH_M4_FEASIBILITY'] = '1'
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(s, self.cancel)
         # The workload's own transient scope, registered with its cgroup before the workload runs (DC-M4T03B): every
@@ -351,14 +378,15 @@ class Run:
                 pass
             if not self.guardian_alive():
                 trigger = 'guardian_died'
-            elif time.monotonic() >= self.deadlines['work_mono']:
-                trigger = 'work_deadline'
+            elif time.monotonic() >= self.work_deadline():
+                trigger = 'CLEANUP_UNPROVEN' if self.rec.get('teardown_ack') else 'work_deadline'
             elif self.stop['at'] is not None and not self.stop['killed'] and time.monotonic() - self.stop['at'] > CANCEL_GRACE:
                 lifecycle.send(self.child_fd, signal.SIGKILL)
                 self.stop['killed'] = True
         reason = trigger or ('cancel' if self.stop['signal'] else ('normal' if rc == 0 else 'workload_failed'))
         rec.setdefault('workload', {'pid': self.child.pid}).update(exit=rc, cancelled_by=self.stop['signal'],
                                                                  ended=now() if rc is not None else None)
+        cleanup_started = time.monotonic()
         done = self.guardian_cleanup(reason) if trigger != 'guardian_died' else None
         if done is None:
             proof = self.own_cleanup(reason)
@@ -377,6 +405,7 @@ class Run:
         if done is None and not self.guardian_alive():
             self.sock.unlink(missing_ok=True)  # the guardian unlinks its socket itself; a dead one cannot
         rec['proof_ok'] = bool(proof.get('ok'))
+        rec['wrapper_cleanup_seconds'] = time.monotonic()-cleanup_started
         if rc is None:
             rc = self.child.wait()
             rec['workload'].update(exit=rc, ended=now())
@@ -394,6 +423,20 @@ class Run:
             self.say(f'MEASUREMENT_NOISE: {verdict.get("classes")}: the measurement is skipped, not passed')
             return finish(EXIT_SKIPPED, result='SKIPPED', reason='MEASUREMENT_NOISE', cleanup_reason=reason)
         return finish(code, result='DONE' if not trigger else 'FAIL', reason=reason)
+
+    def work_deadline(self):
+        """Read the guardian's durable acknowledgement before comparing the work deadline (ADR-042 406)."""
+        try:
+            ack = json.loads((self.state / 'teardown-ack.json').read_text())
+            g = ack['guardian']
+            if (g['pid'], g['start']) == (self.guardian['pid'], self.guardian['start']) \
+                    and ack['exec_id'] == self.exec_id and ack['teardown_started_mono'] < self.deadlines['work_mono'] \
+                    and ack['segment_deadline_mono'] == self.deadlines['segment_deadline_mono']:
+                self.rec['teardown_ack'] = ack
+                return ack['segment_deadline_mono']
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return self.deadlines['work_mono']
 
     def guardian_cleanup(self, reason: str) -> dict | None:
         """The guardian's cleanup reply with a successful proof, or None when this wrapper must clean up itself: the

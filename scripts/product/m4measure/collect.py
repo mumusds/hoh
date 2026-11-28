@@ -7,7 +7,7 @@ every file; a file outside the evidence directory, a changed digest or an existi
 an import of another execution's results, never an overwrite).
 """
 from __future__ import annotations
-import json, os, re
+import json, os, re, secrets, time
 from pathlib import Path
 from proc import now, sha256_file, write_json
 
@@ -19,7 +19,10 @@ class CollectError(Exception):
 
 
 def relative(evidence: Path, path: Path) -> str:
-    ev, p = evidence.resolve(), Path(path).resolve()
+    ev, path = evidence.resolve(), Path(path).absolute()
+    if '..' in path.parts or any(p.is_symlink() for p in [path, *path.parents] if p != ev):
+        raise CollectError(f'{path}: symlink or parent traversal')
+    p = path.resolve()
     if os.path.islink(path) or not p.is_file():
         raise CollectError(f'{path} is not a regular file')
     try:
@@ -43,30 +46,203 @@ def subrecord(evidence: Path, name: str, record: dict, raw: list[Path]) -> Path:
     if not NAME.match(name):
         raise CollectError(f'bad subcase name {name!r}')
     check_mode(record)
+    run = begin(evidence)
     files = [{'path': relative(evidence, f), 'sha256': sha256_file(f)} for f in raw]
     out = Path(evidence) / 'm4' / name / 'record.json'
     if out.exists():
         raise CollectError(f'{out} exists: one record per subcase and execution')
-    write_json(out, {'subcase': name, 'at': now()['wall'], 'record': record, 'files': files})
+    write_json(out, {'subcase': name, 'at': now()['wall'], 'run': run, 'record': record, 'files': files})
     return out
 
 
-def collect(evidence: Path) -> dict:
+def begin(evidence: Path) -> dict:
+    """One execution identity shared by all writers; a copied record is never a record of this run."""
     evidence = Path(evidence)
-    target = evidence / 'm4-measurements.json'
-    if target.exists():
-        raise CollectError(f'{target} exists: the collector runs once per execution')
+    evidence.mkdir(parents=True, exist_ok=True)
+    marker = evidence / '.m4-run.json'
+    expected = os.environ.get('HOH_M4_EXEC_ID')
+    if marker.exists():
+        relative(evidence, marker)
+        run = json.loads(marker.read_text())
+        if expected and run['exec_id'] != expected:
+            raise CollectError('old execution identity in evidence directory')
+        return run
+    if any((evidence / 'm4').glob('*/record.json')) or any((evidence / 'm4/phases').glob('*.json')) or any((evidence / 'm4/sse').glob('*.json')):
+        raise CollectError('old run records without this execution identity')
+    run = {'exec_id': expected or secrets.token_hex(12), 'nonce': secrets.token_hex(16), 'started': now(),
+           'wrapper_started_mono': float(os.environ['HOH_M4_STARTED_MONO']) if 'HOH_M4_STARTED_MONO' in os.environ else None}
+    try:
+        with marker.open('x') as f:
+            json.dump(run, f)
+    except FileExistsError:
+        # Parallel debug subcases meet here. Their common integration parent normally initialized it already.
+        for _ in range(100):
+            try:
+                return begin(evidence)
+            except ValueError:
+                time.sleep(.01)
+        raise CollectError('execution marker was not completed') from None
+    return run
+
+
+def bound_json(evidence: Path, path: Path, data: dict) -> None:
+    write_json(path, dict(data, run=begin(evidence)))
+
+
+def read_bound(evidence: Path, path: Path) -> dict:
+    relative(evidence, path)
+    data = json.loads(path.read_text())
+    if data.get('run') != begin(evidence):
+        raise CollectError(f'{path}: old run identity')
+    return data
+
+
+def read_subcases(evidence: Path) -> dict:
     subcases = {}
     for rec_path in sorted((evidence / 'm4').glob('*/record.json')):
-        rec = json.loads(rec_path.read_text())
+        rec = read_bound(evidence, rec_path)
         check_mode(rec.get('record'))
+        if rec['subcase'] != rec_path.parent.name:
+            raise CollectError(f'{rec_path}: subcase name does not match path')
         for f in rec['files']:
-            p = evidence / f['path']
-            if relative(evidence, p) != f['path'] or sha256_file(p) != f['sha256']:
-                raise CollectError(f'{f["path"]}: sha256 or path differs from its subrecord {rec_path}')
-        rec['record_path'] = rec_path.relative_to(evidence).as_posix()
+            checked_file(evidence, f)
+        rec['record_path'] = relative(evidence, rec_path)
         rec['record_sha256'] = sha256_file(rec_path)
         subcases[rec['subcase']] = rec
-    merged = {'schema_version': '0.1', 'collected': now()['wall'], 'subcases': subcases}
-    write_json(target, merged)
+    return subcases
+
+
+def checked_file(evidence: Path, ref: dict) -> Path:
+    if not isinstance(ref.get('path'), str) or Path(ref['path']).is_absolute() or '..' in Path(ref['path']).parts:
+        raise CollectError('absolute or parent path in artifact reference')
+    p = evidence / ref['path']
+    if relative(evidence, p) != ref['path'] or sha256_file(p) != ref['sha256']:
+        raise CollectError(f'{ref["path"]}: sha256 or path differs from its subrecord')
+    return p
+
+
+def release_data(evidence: Path):
+    import derive
+    rows, descriptors, raw = [], [], {}
+    for path in derive.PATHS:
+        record = evidence / 'm4/sse' / (path + '.json')
+        if not record.exists():
+            continue
+        data = read_bound(evidence, record)
+        for r in data['rows']:
+            sub = r['subscenario']
+            if r['path'] != path or sub not in derive.SSE:
+                raise CollectError(f'{record}: unexpected release subscenario/path')
+            samples = []
+            ref = r.get('samples')
+            if ref:
+                p = checked_file(evidence, ref)
+                contents = p.read_bytes()
+                samples = [json.loads(line) for line in contents.splitlines() if line.strip()]
+                if any(s.get('subscenario') != sub or s.get('path') != path for s in samples):
+                    raise CollectError(f'{p}: sample belongs to another subscenario/path')
+                raw[ref['path']] = contents
+            decision = derive.evaluate(sub, samples, r['facts'])
+            rows.append(dict(decision, test_id='TEST-064-05', subscenario=sub, path=path))
+            descriptors.append({'subscenario': sub, 'path': path, 'file': ref['path'] if ref else relative(evidence, record),
+                'sha256': sha256_file(evidence / ref['path']) if ref else sha256_file(record),
+                'lines': len(samples), 'reason': decision.get('reason')})
+    for sub in derive.SSE:
+        for path in derive.PATHS:
+            if not any(d['subscenario'] == sub and d['path'] == path for d in descriptors):
+                descriptors.append({'subscenario': sub, 'path': path, 'file': None, 'sha256': None,
+                                    'lines': 0, 'reason': 'not_executed'})
+    return rows, descriptors, raw
+
+
+def inputs(evidence: Path):
+    run = begin(evidence)
+    subs = read_subcases(evidence)
+    phases = [read_bound(evidence, p) for p in sorted((evidence / 'm4/phases').glob('*.json'))]
+    import phases as phase_module
+    phases.sort(key=lambda p: phase_module.PHASES.index(p['phase']))
+    release, samples, raw = release_data(evidence)
+    return run, subs, phases, release, samples, raw
+
+
+def collect(evidence: Path) -> dict:
+    import derive, phases as phase_module
+    evidence = Path(evidence)
+    targets = [evidence / n for n in ('m4-measurements.json', 'm4-environment.json', 'm4-samples.jsonl')]
+    if any(t.exists() or t.is_symlink() for t in targets):
+        raise CollectError('a merged target exists: the collector runs once per execution')
+    run, subcases, phases, _release, samples, raw = inputs(evidence)
+    reference = subcases.get('reference', {}).get('record', {})
+    env = {'schema_version': '1', 'profile_id': None, 'match': 'not_compared', 'mismatches': [], 'hard': {},
+           'reference': {}, 'envelope': [], 'observed': {}, 'builds': {}, **reference}
+    for name in ('builds', 'envelope', 'fixture'):
+        source = evidence / 'm4' / (name + '.json')
+        if source.exists():
+            env[name] = read_bound(evidence, source).get(name)
+    env['observed'].setdefault('terminal', {'name': None, 'reason': "no TUI in this candidate's measure"})
+    failed = next((p for p in phases if p.get('status') == 'FAIL'), None)
+    for name in phase_module.PHASES:
+        if not any(p['phase'] == name for p in phases):
+            reason = ('PHASE_TIMEOUT_EARLIER' if failed.get('reason') == 'PHASE_TIMEOUT' else 'PHASE_FAILED_EARLIER') if failed else \
+                ('MEASUREMENT_NOISE' if 'HOH_M4_LOCKS' not in os.environ and name != 'debug_integration' else 'not_executed')
+            phases.append({'phase': name, 'status': 'not_measured' if os.environ.get('HOH_M4_FEASIBILITY') == '1' else 'not_executed', 'reason': reason,
+                           **({'cause_phase': failed['phase']} if failed else {}),
+                           **({'classes': ['lock_coverage_unverifiable']} if reason == 'MEASUREMENT_NOISE' else {})})
+    phases.sort(key=lambda p: phase_module.PHASES.index(p['phase']))
+    for p in phases:
+        p['name'] = p['phase']
+        p['started_mono'] = (p.get('started') or {}).get('mono')
+        p['ended_mono'] = (p.get('ended') or p.get('stopped') or {}).get('mono')
+    teardown = subcases.get('teardown', {}).get('record', {})
+    final = subcases.get('admission', {}).get('record', {})
+    derived = evidence / 'm4/derive.json'
+    timing = read_bound(evidence, derived) if derived.exists() else {}
+    phase_seconds = sum(p.get('elapsed_seconds', 0) for p in phases)
+    first = run.get('wrapper_started_mono')
+    if first is None:
+        first = min((p['started_mono'] for p in phases if p['started_mono'] is not None), default=None)
+    handoff = max(0, teardown['teardown_started_mono'] - first - phase_seconds) if first is not None and 'teardown_started_mono' in teardown else None
+    work = phase_seconds + handoff if handoff is not None else None
+    cleanup = max(0, time.monotonic() - teardown['teardown_started_mono']) if 'teardown_started_mono' in teardown else None
+    merged = {'schema_version': '0.1', 'collected': now()['wall'], 'subcases': subcases, 'phases': phases,
+        'required': derive.REQUIRED, 'samples': samples, 'post_seal': {'exec_id': run['exec_id']},
+        'totals': {'work_seconds': work, 'work_budget': 3000, 'margin_seconds': 3600-work if work is not None else None,
+            'handoff_seconds': handoff, 'teardown_seconds': teardown.get('elapsed_s'),
+            'derive_seconds': timing.get('elapsed_seconds'), 'cleanup_seconds': cleanup,
+            'schedule_margin_seconds': 3600-work-cleanup if work is not None and cleanup is not None else None},
+        'window_end_mono': final.get('window_end_mono')}
+    # All inputs are checked before any seal file is created. No synthetic sample is ever added.
+    with targets[2].open('xb') as f:
+        for data in raw.values():
+            f.write(data)
+            if data and not data.endswith(b'\n'):
+                f.write(b'\n')
+    write_json(targets[1], env)
+    write_json(targets[0], merged)
     return merged
+
+
+def derive_files(evidence: Path, say) -> int:
+    import derive
+    started = time.monotonic()
+    _run, subcases, phases, release, _samples, _raw = inputs(evidence)
+    path = evidence / 'test-results.jsonl'
+    debug = [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.exists() else []
+    if any(r['name'].startswith('m4_measure::') for r in debug):
+        raise CollectError('release results already derived: no rerun or imported results')
+    sub = lambda name: subcases.get(name, {}).get('record')
+    rows, code = derive.derive(debug, release, wrapped='HOH_M4_LOCKS' in os.environ, phases=phases,
+                              reference=sub('reference'), teardown=sub('teardown'), admission_record=sub('admission'))
+    for p in phases:
+        if p.get('status') == 'FAIL' and (p['phase'] != 'debug_integration' or p.get('reason')):
+            say(f'PHASE_FAILED phase={p["phase"]} reason={p.get("reason")}')
+    reasons = {json.loads(r['detail']).get('reason') for r in rows if r.get('detail', '').startswith('{')}
+    for marker in ('MEASUREMENT_NOISE', 'REFERENCE_ENV_MISMATCH'):
+        if marker in reasons:
+            say(marker)
+    # This is the one documented merge of the debug result file, before sealing. Originals remain in the cargo log.
+    with path.open('w') as f:
+        for r in rows:
+            f.write(json.dumps(r) + '\n')
+    bound_json(evidence, evidence / 'm4/derive.json', {'exit': code, 'elapsed_seconds': time.monotonic()-started})
+    return code

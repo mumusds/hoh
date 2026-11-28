@@ -14,7 +14,7 @@ cgroup.kill of its registered scope) and exits 1. The guardian enforces the same
 from __future__ import annotations
 import json, os, signal, subprocess, time
 from pathlib import Path
-import admission, client, lifecycle, locks
+import admission, client, lifecycle, locks, collect
 from proc import now, write_json
 
 PHASES = ('debug_integration', 'release_build', 'fixture_build', 'backfill', 'measure')
@@ -88,22 +88,33 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     rec = {'phase': name, 'argv': argv, 'formal': dry_run_limits is None, 'started': None, 'pid': os.getpid()}
     try:
         out = record_dir()
+        collect.begin(out.parent.parent)
+        if (out / f'{name}.json').exists():
+            raise LimitsError(f'{name}: phase already recorded; no retry in this execution')
     except LimitsError as exc:
         say(f'FAIL: {exc}')
         return 1
     if 'HOH_M4_LOCKS' not in os.environ:
         rec.update(status='SKIPPED', reason='MEASUREMENT_NOISE', classes=['lock_coverage_unverifiable'],
                    detail='no measurement wrapper above this phase')
-        write_json(out / f'{name}.json', rec)
+        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
         say('MEASUREMENT_NOISE: lock coverage unverifiable (no measurement wrapper); the phase does not run')
         return EXIT_SKIPPED
     try:
         ctx = locks.verify_inherited(os.environ)
         rec['context'] = {'exec_id': ctx['exec_id'], 'gate': ctx['gate']}
-        limits = validate(dry_run_limits) if dry_run_limits is not None else load_limits(environment)
+        if os.environ.get('HOH_M4_FEASIBILITY') == '1':
+            left = float(os.environ['HOH_M4_WORK_MONO']) - time.monotonic()
+            if left <= 0:
+                raise LimitsError('no remaining work time')
+            limits = {p: min(left, CAPPED.get(p, left)) for p in PHASES}
+            rec['formal'] = False
+            rec['feasibility'] = True
+        else:
+            limits = validate(dry_run_limits) if dry_run_limits is not None else load_limits(environment)
     except (locks.InheritError, LimitsError) as exc:
         rec.update(status='FAIL', reason=type(exc).__name__, detail=str(exc))
-        write_json(out / f'{name}.json', rec)
+        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
         say(f'FAIL: {exc}')
         return 1
     limit = limits[name]
@@ -112,7 +123,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         runtime_max = lifecycle.bounded(limit + SCOPE_SLACK)
     except lifecycle.BoundError as exc:  # the phase could outlive the work scope: it does not start (M4T03A-501)
         rec.update(status='FAIL', reason='WORK_SCOPE_END', detail=str(exc))
-        write_json(out / f'{name}.json', rec)
+        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
         say(f'FAIL: {exc}')
         return 1
     t0 = time.monotonic()
@@ -122,10 +133,11 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         r = {'ok': False, 'error': str(exc)}
     if not r.get('ok'):
         rec.update(status='FAIL', reason='PHASE_REFUSED', detail=r.get('error'))
-        write_json(out / f'{name}.json', rec)
+        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
         say(f'FAIL: phase {name} refused: {r.get("error")}')
         return 1
     rec['started'] = now()
+    rec['started']['mono'] = t0
     # The phase's own transient scope, registered with the guardian (by cgroup and inode) before the command runs: the
     # whole phase, however its processes fork, setsid or daemonize, is that cgroup (DC-M4T03B). The leader is signalled
     # through its pidfd, the rest through the registered cgroup's cgroup.kill: never by pid or PGID.
@@ -151,7 +163,8 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         gate.abort()
         os.close(leader)
         rec.update(status='FAIL', reason='PHASE_UNREGISTERED', detail=r.get('error'))
-        write_json(out / f'{name}.json', rec)
+        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
+        client.from_env({'op': 'phase_end', 'phase': name, 'status': 'FAIL', 'elapsed_s': time.monotonic()-t0})
         say(f'FAIL: phase {name} scope not registered with the guardian: {r.get("error")}')
         return 1
     ident = lifecycle.cgroup_id(gate.cgroup)
@@ -170,7 +183,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     if rc is None:
         timeout = {'reason': 'PHASE_TIMEOUT', 'phase': name, 'limit_seconds': limit, 'elapsed_seconds': round(elapsed, 3)}
         rec.update(status='FAIL', **timeout)
-        write_json(out / f'{name}.json', rec)
+        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
         say(f'PHASE_TIMEOUT: phase {name} exceeded its {limit} s limit; stopping it')
         try:
             client.from_env({'op': 'phase_timeout', **timeout})
@@ -194,7 +207,7 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
             pass
         os.close(leader)
         rec['stopped'] = now()
-        write_json(out / f'{name}.json', rec)
+        collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
         return 1
     for s, h in old.items():
         signal.signal(s, h)
@@ -205,5 +218,19 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         client.from_env({'op': 'phase_end', 'phase': name, 'status': rec['status'], 'elapsed_s': rec['elapsed_seconds']})
     except client.GuardianError as exc:
         say(f'warning: {exc}')
-    write_json(out / f'{name}.json', rec)
+    collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
     return rc if rc >= 0 else 128 - rc
+
+
+def not_executed(name: str, reason: str, cause_phase: str | None = None) -> int:
+    out = record_dir()
+    rec = {'phase': name, 'status': 'not_executed', 'reason': reason}
+    if cause_phase:
+        rec['cause_phase'] = cause_phase
+    if reason == 'MEASUREMENT_NOISE':
+        rec['classes'] = ['lock_coverage_unverifiable']
+    target = out / (name + '.json')
+    if target.exists():
+        raise LimitsError(f'{name}: refusing to overwrite an earlier phase')
+    collect.bound_json(out.parent.parent, target, rec)
+    return 0

@@ -242,6 +242,16 @@
       "sha256": "131b2f4a9949c4f7946d7adacb0aa4757fb4e5b6568b182cb5df05795bb0615b"
     },
     {
+      "path": "crates/hoh-app/tests/m4measure.rs",
+      "bytes": 50687,
+      "sha256": "b01541dce76f384b011f21982141e19e17094b587ef9497d11594fabf5a89cb7"
+    },
+    {
+      "path": "crates/hoh-app/tests/m4measure/r1.py",
+      "bytes": 7350,
+      "sha256": "86ba959818e8bad7a210f3b0018fbfd31d0c7030b738a6acbe599c3e02f3d7a9"
+    },
+    {
       "path": "crates/hoh-core/Cargo.toml",
       "bytes": 298,
       "sha256": "6687a57313e222ed67295162f314e5ed667d4c56b68f1ced6c80134c9b1c5ddb"
@@ -348,8 +358,8 @@
     },
     {
       "path": "docs/19-ai-development.md",
-      "bytes": 4763,
-      "sha256": "966f08475aeec61cdd42ace4132a08d0d92578267c99c0a1d8eb3607fcf76b95"
+      "bytes": 16400,
+      "sha256": "3a28285cd7dcd955347caf0d4bdb1fd519c94e358d04fd6c07492eeadfc63fb0"
     },
     {
       "path": "docs/20-review-report.md",
@@ -425,6 +435,11 @@
       "path": "docs/cr/CR-002-confirm-m1-m2-decisions.md",
       "bytes": 2585,
       "sha256": "0c6e1e0f55292f565dbe54410feac648391610688eb6cc8dd50a280f0b5d8316"
+    },
+    {
+      "path": "docs/delegated-brief-template.md",
+      "bytes": 805,
+      "sha256": "98d3b969556efffaa8671e40edff25ab2b7c574f9d8a335c490df56e6959ae1a"
     },
     {
       "path": "examples/README.md",
@@ -808,8 +823,58 @@
     },
     {
       "path": "scripts/product/cargo-tests.sh",
-      "bytes": 1047,
-      "sha256": "10eb4ca5b6905c27da0baebe98b510eab8c4e2f1520e1e04452fd2cecb904871"
+      "bytes": 4782,
+      "sha256": "55f8dfb8a360a233a786d38ae71ec340e9dce8d1b40007984a9d259659e786f7"
+    },
+    {
+      "path": "scripts/product/m4measure/__main__.py",
+      "bytes": 19371,
+      "sha256": "a6e6be0477161e52a1e109941b4301f99d1d4dd2e5daec9e6560ab6646a94fad"
+    },
+    {
+      "path": "scripts/product/m4measure/admission.py",
+      "bytes": 8506,
+      "sha256": "e42035c00f54311d9a0084059375fd212d3e061683536c25a493abe1be8962c6"
+    },
+    {
+      "path": "scripts/product/m4measure/collect.py",
+      "bytes": 13094,
+      "sha256": "0fa861ae623b447053d8534d53ff732c566118a9982f8f1ad41575f86638aaee"
+    },
+    {
+      "path": "scripts/product/m4measure/derive.py",
+      "bytes": 9164,
+      "sha256": "ba8df69dd18afbdc00d5e8173b09553047753f8e11c2037422bcdc6de8ae6d6f"
+    },
+    {
+      "path": "scripts/product/m4measure/fixture/pin.py",
+      "bytes": 273,
+      "sha256": "5d0093c16a6ae89bb2761a75eeec2f22643ffdbf87e9bc28ddcfff6e99777252"
+    },
+    {
+      "path": "scripts/product/m4measure/guardian.py",
+      "bytes": 21562,
+      "sha256": "6e85347a8413a6886a9908a9b076f6115f2941c3420e7f38bdf2604c6e3e3d37"
+    },
+    {
+      "path": "scripts/product/m4measure/lifecycle.py",
+      "bytes": 29638,
+      "sha256": "c86762afba98e89cffe8d72105d4c8609a7618b0f88875e4bfd3be1a47c1ce4a"
+    },
+    {
+      "path": "scripts/product/m4measure/phases.py",
+      "bytes": 11552,
+      "sha256": "00c16d0e595c30404182cd99de6b6c6b34a86170e5b08f6d9a3856742fc50b0d"
+    },
+    {
+      "path": "scripts/product/m4measure/reference.py",
+      "bytes": 6509,
+      "sha256": "609b09237dba5f0d541f59ee525cef5701c800443af61d7beccf2bcf06a69445"
+    },
+    {
+      "path": "scripts/product/m4measure/wrapper.py",
+      "bytes": 30768,
+      "sha256": "90894cb00700050301275a985d723e32965f658bf037e2af0e384a73112442cb"
     },
     {
       "path": "scripts/product/not-implemented.sh",
@@ -828,8 +893,8 @@
     },
     {
       "path": "tests/bundle/helpers.py",
-      "bytes": 11239,
-      "sha256": "adcda8fe9904000f7b3a26466ecc4f30f9c29cfccfea7e9fa35dd8af47e2f8e7"
+      "bytes": 15487,
+      "sha256": "8a0a6a99c55d476e24cbc6bd0354438dc50b0bedfff71c1ab2d043ca0de52744"
     },
     {
       "path": "tests/bundle/test_bundle.py",
@@ -840,6 +905,11 @@
       "path": "tests/bundle/test_gate.py",
       "bytes": 17240,
       "sha256": "d5ee9d15c2dc4605299dbb7e125d1fb9b5344b76e836725fb8e04c3c0ab67156"
+    },
+    {
+      "path": "tests/bundle/test_m4measure.py",
+      "bytes": 115124,
+      "sha256": "dffec4dc831438d26446d1d164725f1ca8e7e6184b8264fa5c02665e8b014c59"
     },
     {
       "path": "tests/bundle/test_reference.py",
@@ -853,8 +923,8 @@
     },
     {
       "path": "tests/bundle/test_tools.py",
-      "bytes": 19349,
-      "sha256": "dfa39505548251290b285ce18b45c2e13ee155d3851d006b40e49f0ad64113c9"
+      "bytes": 177169,
+      "sha256": "72bee5e739f76ddf686160df3dc0e20856337c8bc49f68a7e266cfeb5886ac34"
     },
     {
       "path": "tests/check-plan.json",

@@ -13,7 +13,7 @@ guardian die or overrun the cleanup deadline, performs the same cleanup itself b
 Protocol: one JSON object per connection and one reply. The first connection is `hello` with the two descriptors.
 """
 from __future__ import annotations
-import json, os, select, signal, socket, sys, time
+import json, os, select, signal, socket, sys, time, threading
 from pathlib import Path
 import admission, lifecycle
 from locks import holds_lock
@@ -41,6 +41,13 @@ class Guardian:
         self.proof: dict | None = None
         self.next_sample = 0.0
         self.final_verdict = None
+        self.window_end = None
+        self.retired_tree_cgroups = []
+        self.teardown_ack = None
+        self.teardown_proof = None
+        self.teardown_thread = None
+        self.teardown_cancel = threading.Event()
+        self.state_lock = threading.RLock()
         self.term = False
         # The locks go only when the execution is over: the wrapper asked for the cleanup, the runner died, or the
         # service is being stopped. A cleanup a phase timeout or the work deadline started keeps them until then.
@@ -69,6 +76,8 @@ class Guardian:
         if self.hello is None:
             return {'ok': False, 'error': 'no hello yet'}
         if op == 'register':
+            if self.teardown_ack:
+                return {'ok': False, 'error': 'teardown_started'}
             if self.trigger:
                 return {'ok': False, 'error': 'cleanup started: nothing more is registered'}
             try:
@@ -92,8 +101,21 @@ class Guardian:
             if msg['phase'] in self.phases:  # the phase runner stops its own scope; no second stop by the timer
                 self.phases[msg['phase']]['ended'] = now()
             return {'ok': True}
+        if op == 'teardown':
+            return self.on_teardown(msg)
+        if op == 'teardown_status':
+            with self.state_lock:
+                return {'ok': self.teardown_ack is not None, 'done': self.teardown_proof is not None,
+                        'proof': self.teardown_proof, 'ack': self.teardown_ack}
         if op == 'verdict':
-            return {'ok': True, 'verdict': self.verdict(time.monotonic()), 'timeouts': self.timeouts}
+            if msg.get('final') and self.window_end is None:
+                if self.teardown_proof is None:
+                    return {'ok': False, 'error': 'teardown_not_finished'}
+                self.window_end = time.monotonic()
+                self.final_verdict = self.verdict(self.window_end)
+                write_json(self.state / 'noise-verdict.json', self.final_verdict)
+            return {'ok': True, 'verdict': self.verdict(time.monotonic()), 'timeouts': self.timeouts,
+                    'window_end_mono': self.window_end}
         if op == 'cleanup':
             self.over = True
             self.start_cleanup(msg.get('reason', 'requested'))
@@ -129,6 +151,8 @@ class Guardian:
         return {'ok': True, 'guardian': me}
 
     def on_phase_start(self, msg: dict) -> dict:
+        if self.teardown_ack:
+            return {'ok': False, 'error': 'teardown_started'}
         name = msg['phase']
         refuse = None
         if self.trigger:
@@ -149,6 +173,57 @@ class Guardian:
         self.persist()
         return {'ok': True}
 
+    def on_teardown(self, msg):
+        if self.teardown_ack:
+            return {'ok': False, 'error': 'teardown_started'}
+        if self.trigger:
+            return {'ok': False, 'error': 'cleanup_started'}
+        started = time.monotonic()
+        if started >= self.hello['deadlines']['work_mono']:
+            return {'ok': False, 'error': 'teardown_after_work_deadline'}
+        group = msg.get('group')
+        if group != 'release':
+            return {'ok': False, 'error': 'unknown_teardown_group'}
+        if any(p['ended'] is None for p in self.phases.values()):
+            return {'ok': False, 'error': 'phase_still_running'}
+        deadline = self.hello['deadlines']['segment_deadline_mono']
+        try:
+            snapshot = self.manifest.group_snapshot(group)
+        except ValueError as exc:
+            return {'ok': False, 'error': str(exc)}
+        self.teardown_ack = {'teardown_started_mono': started, 'segment_deadline_mono': deadline,
+                             'guardian': identity(os.getpid()), 'group': group, 'exec_id': self.hello['exec_id']}
+        write_json(self.state / 'teardown-ack.json', self.teardown_ack)  # durable before the acknowledgement
+        self.teardown_thread = threading.Thread(target=self.teardown_worker, args=(snapshot, group, deadline),
+                                                name='m4-release-teardown')
+        self.teardown_thread.start()
+        return {'ok': True, **self.teardown_ack}
+
+    def teardown_worker(self, snapshot, group, deadline):
+        try:
+            proof = snapshot.cleanup(min(deadline, time.monotonic()+30), cancel=self.teardown_cancel)
+        except Exception as exc:  # failure evidence, never a successful cleanup claim
+            proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'steps': {}}
+        finally:
+            snapshot.close()
+        with self.state_lock:
+            if self.teardown_cancel.is_set():
+                proof.update(ok=False, reason=(self.trigger or {}).get('reason', 'cleanup_triggered'))
+            described = snapshot.describe()
+            objects = [dict(r, kind=k) for k, rows in described.items() if k != 'protected' for r in rows]
+            proof.update(self.teardown_ack, finished=now(), objects=objects, manifest=described,
+                         elapsed_s=time.monotonic()-self.teardown_ack['teardown_started_mono'])
+            try:
+                write_json(self.state / 'teardown.json', proof)
+            except OSError as exc:
+                proof.update(ok=False, reason='TEARDOWN_RECORD_FAILED', error=str(exc))
+            if proof['ok']:
+                self.retired_tree_cgroups.extend(c['path'] for c in snapshot.cgroups)
+                self.retired_tree_cgroups.extend(s['cgroup'] for s in snapshot.scopes + snapshot.units if s.get('cgroup'))
+                self.manifest.forget_group(group)
+                self.persist()
+            self.teardown_proof = proof
+
     def record_timeout(self, phase: str, limit: float, elapsed: float, by: str) -> None:
         if any(t['phase'] == phase for t in self.timeouts):
             return
@@ -161,8 +236,12 @@ class Guardian:
 
     # -- noise ------------------------------------------------------------------------------------------------------
     def tree(self) -> dict:
-        cgroups = [s['cgroup'] for s in self.manifest.scopes if s.get('cgroup')]
-        cgroups += [c['path'] for c in self.manifest.cgroups]
+        with self.state_lock:
+            return self._tree()
+
+    def _tree(self):
+        cgroups = [s['cgroup'] for s in self.manifest.scopes + self.manifest.units if s.get('cgroup')]
+        cgroups += [c['path'] for c in self.manifest.cgroups] + self.retired_tree_cgroups
         return {'tree_cgroups': cgroups, 'declared_cgroups': self.hello.get('declared_cgroups', []),
                 'guardian_cgroup': cgroup_of(os.getpid()), 'runner_cgroup': self.runner_cgroup}
 
@@ -171,11 +250,15 @@ class Guardian:
                                (self.hello['locks'][n]['dev'], self.hello['locks'][n]['ino'])) for n in ('slot', 'measure'))
         r = self.hello['runner']
         w = admission.sample(set(self.hello.get('cpus', [0, 1, 2, 3])), (int(r['pid']), str(r['start'])), cover)
+        w['post_window'] = self.window_end is not None
         self.windows.append(w)
         append_jsonl(self.state / 'noise-samples.jsonl', w)
 
     def verdict(self, end: float) -> dict:
-        return admission.evaluate(self.windows, self.sample_start, end, self.tree())
+        if self.final_verdict is not None:
+            return self.final_verdict
+        return admission.evaluate([w for w in self.windows if not w.get('post_window') and w['mono'] <= end],
+                                  self.sample_start, end, self.tree())
 
     # -- cleanup ----------------------------------------------------------------------------------------------------
     def start_cleanup(self, reason: str) -> None:
@@ -183,6 +266,16 @@ class Guardian:
             return
         self.trigger = {'reason': reason, **now()}
         self.log('cleanup_triggered', **self.trigger)
+        if self.teardown_thread is not None and self.teardown_thread.is_alive():
+            self.teardown_cancel.set()
+            self.teardown_thread.join(max(0, self.hello['deadlines']['cleanup_mono']-time.monotonic()))
+            # Each step is bounded by the segment deadline. Never run two cleanup passes concurrently.
+            if self.teardown_thread.is_alive():
+                self.log('teardown_join_overdue')
+                self.teardown_thread.join()
+            if self.teardown_proof is not None:
+                self.teardown_proof.update(ok=False, reason=reason)
+                write_json(self.state / 'teardown.json', self.teardown_proof)
         self.final_verdict = self.verdict(time.monotonic())
         write_json(self.state / 'noise-verdict.json', self.final_verdict)
         barrier = self.hello.get('barrier')
@@ -238,7 +331,7 @@ class Guardian:
 
     def persist(self) -> None:
         write_json(self.state / 'manifest.json', {'hello': self.hello, 'manifest': self.manifest.describe() if self.manifest else None,
-                                                  'phases': self.phases, 'timeouts': self.timeouts})
+                                                  'phases': self.phases, 'timeouts': self.timeouts, 'retired_tree_cgroups': self.retired_tree_cgroups})
 
     # -- loop -------------------------------------------------------------------------------------------------------
     def check_deadlines(self) -> None:
@@ -248,9 +341,12 @@ class Guardian:
                 self.record_timeout(name, ph['limit_seconds'], t - ph['started_mono'], by='guardian')
                 ph['ended'] = now()
                 self.start_cleanup('phase_timeout')  # its scope's cgroup ends with every other registered object
-        if self.hello and t >= self.hello['deadlines']['work_mono'] and not self.trigger:
-            self.log('work_deadline')
-            self.start_cleanup('work_deadline')
+        if self.hello and not self.trigger:
+            deadline = self.teardown_ack['segment_deadline_mono'] if self.teardown_ack else self.hello['deadlines']['work_mono']
+            if t >= deadline:
+                reason = 'CLEANUP_UNPROVEN' if self.teardown_ack else 'work_deadline'
+                self.log(reason)
+                self.start_cleanup(reason)
 
     def serve(self) -> int:
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

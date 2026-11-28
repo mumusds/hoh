@@ -84,3 +84,9 @@ python3 tools/taskboard.py set M1-T01 done --owner main-dev --note ".hoh-dev/evi
 单次桥默认添加 `HOH_DELEGATED_TASK` 信封。所有原生 Agent 读取根 AGENTS 时，先按这个信封进入局部执行，不能因为项目总目标而自动接管整个工程。指定的 role 不是装饰标签：输出必须保留 task/attempt/role 身份，QA 与 Review 不得转成开发。
 
 `contracts/` 下的需求、场景、policy 与 schema 受基线锁保护，不保存实现进度。实施进度写 `.hoh-dev` 台账与报告；产品上线后写 Runtime 投影。正式范围或验收修订走 CR 和新的基线锁。
+
+正式 integration 只经 `m4measure exclusive`（formal integration only through m4measure exclusive）。
+`cargo-tests.sh integration` 在未包装的开发运行中只执行 debug，随后把六个 release TEST 的非 FAIL 行记为
+`SKIPPED/MEASUREMENT_NOISE`，退出 78；已有失败退出 1。包装运行的 debug 也经过 `phase`；退出路径先证明
+release 组收尾，再冻结准入窗口、派生结果和收取三个工件。debug 成功但执行数为零时保留 `NO_TESTS` 的退出码 3；
+cargo 本身失败优先于零测试判定。三份工件与自测均不是独立验收。

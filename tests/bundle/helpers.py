@@ -17,9 +17,14 @@ def own_python(bin_dir: Path, rest: str) -> str:
 
 # A stand-in scripts/product/m4measure for copies of the cargo entry points: it records its arguments; `shared --held`
 # answers M4_HELD (default 0: the shared measurement lock is held, so the script runs on), `shared -- CMD` exits 0.
-STAND_IN_M4MEASURE=r"""import os, sys
+STAND_IN_M4MEASURE=r"""import json, os, sys
+from pathlib import Path
 if 'M4_CALLS' in os.environ:
     with open(os.environ['M4_CALLS'], 'a') as f: f.write(' '.join(sys.argv[1:]) + '\n')
+if sys.argv[1:2] == ['derive']:
+    path=Path(os.environ['HOH_EVIDENCE_DIR'])/'test-results.jsonl'
+    rows=[json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+    sys.exit(1 if any(r['status']=='FAIL' for r in rows) else 78)
 sys.exit(int(os.environ.get('M4_HELD', '0')) if '--held' in sys.argv else 0)
 """
 

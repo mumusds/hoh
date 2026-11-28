@@ -27,7 +27,7 @@ user manager end the workload (the lock files are then free, the workload bounde
 from __future__ import annotations
 import math, os, select, shutil, signal, subprocess, time
 from pathlib import Path
-from proc import Gated, alive_as, cgroup_of
+from proc import Gated, alive_as, cgroup_of, start_time
 
 CGROUP_ROOT = Path('/sys/fs/cgroup')
 KILL_GRACE = 5.0
@@ -219,8 +219,8 @@ def systemd_run_version() -> int:
 
 def scope_argv(unit: str, runtime_max_s: int, properties: list[str] | tuple = ()) -> list[str]:
     """systemd-run of a transient scope of the calling user's manager, bounded by RuntimeMaxSec and stopped with SIGKILL
-    after TimeoutStopSec (plus `properties`); the command runs in it with the same pid (systemd-run moves itself into
-    the scope, then execs). systemd 254 and later expand `$` in the command unless told not to; older ones never expand
+    after TimeoutStopSec (plus `properties`); systemd-run is the parent of the command and both run in the scope
+    (systemd-run(1)). systemd 254 and later expand `$` in the command unless told not to; older ones never expand
     a scope's command."""
     no_expansion = ['--expand-environment=no'] if systemd_run_version() >= 254 else []
     extra = [x for prop in properties for x in ('-p', prop)]
@@ -245,7 +245,7 @@ class Scoped(Gated):
             time.sleep(0.01)
 
     def abort(self, wait: float = 10.0) -> int | None:
-        """The gate exits 125 unrun; a systemd-run that has not exec'd it yet is ended through a pidfd (our child)."""
+        """The gate exits 125 unrun; a systemd-run that has not launched it yet is ended through a pidfd (our child)."""
         super().abort()
         try:
             return self.child.wait(timeout=wait)
@@ -304,6 +304,17 @@ class Manifest:
             self.cgroups.append(rec)
         elif kind == 'unit':
             rec = {'name': item['name'], 'runtime_dir': item['runtime_dir'], 'role': item.get('role', '')}
+            if item.get('group'):
+                state = self.scope_state(rec['name'], rec['runtime_dir'])
+                cg = state.get('ControlGroup')
+                ident = cgroup_id(cg) if cg else None
+                if not ident or not state.get('InvocationID'):
+                    raise ValueError(f'group unit {rec["name"]}: identity not readable')
+                rec.update(cgroup=self.check_containment(cg), dev=ident[0], ino=ident[1], invocation_id=state['InvocationID'])
+                pid = int(state.get('MainPID', '0'))
+                if pid > 0:
+                    self.register({'kind': 'process', 'pid': pid, 'start': start_time(pid),
+                                   'role': rec['role'], 'group': item['group']})
             self.units.append(rec)
         elif kind == 'scope':
             rec = {'name': item['name'], 'cgroup': item.get('cgroup'), 'dev': None, 'ino': None,
@@ -327,7 +338,41 @@ class Manifest:
             self.roots.append(rec)
         else:
             raise ValueError(f'unknown registration kind {kind!r}')
+        if 'group' in item:
+            if rec.get('group') not in (None, item['group']):
+                raise ValueError('an object cannot change its registered group')
+            rec['group'] = item['group']
         return {k: v for k, v in rec.items() if k != 'fd'}
+
+    def group_snapshot(self, group: str) -> 'Manifest':
+        """A frozen subset, with independent pidfds. Cleanup never visits objects outside this group."""
+        # A mistakenly grouped alias must not let this subset stop the work scope or its process/root.
+        def overlaps(a, b):
+            return a == b or Path(a) in Path(b).parents or Path(b) in Path(a).parents
+        for kind, key in (('processes', 'pid'), ('units', 'name'), ('scopes', 'name'), ('roots', 'path')):
+            inside = [r for r in getattr(self, kind) if r.get('group') == group]
+            outside = [r for r in getattr(self, kind) if r.get('group') != group]
+            if any((overlaps(a[key], b[key]) if kind == 'roots' else a[key] == b[key]) for a in inside for b in outside):
+                raise ValueError(f'{kind}: object also registered outside the group')
+        cgs = self.cgroups + [dict(s, path=s['cgroup']) for s in self.scopes + self.units if s.get('cgroup')]
+        if any(overlaps(a['path'], b['path']) for a in cgs if a.get('group') == group
+               for b in cgs if b.get('group') != group):
+            raise ValueError('cgroup overlaps an object outside the group')
+        m = Manifest(self.real_env, self.protected)
+        for kind in ('processes', 'cgroups', 'units', 'scopes', 'roots'):
+            rows = [dict(r) for r in getattr(self, kind) if r.get('group') == group]
+            for r in rows if kind == 'processes' else []:
+                r['fd'] = os.dup(r['fd']) if r.get('fd') is not None else None
+            setattr(m, kind, rows)
+        return m
+
+    def forget_group(self, group: str) -> None:
+        """Only after proof: the later whole cleanup owns facilities, not the already released group."""
+        for p in self.processes:
+            if p.get('group') == group and p.get('fd') is not None:
+                os.close(p['fd'])
+        for kind in ('processes', 'cgroups', 'units', 'scopes', 'roots'):
+            setattr(self, kind, [r for r in getattr(self, kind) if r.get('group') != group])
 
     def describe(self) -> dict:
         strip = lambda rows: [{k: v for k, v in r.items() if k != 'fd'} for r in rows]  # noqa: E731
@@ -351,17 +396,19 @@ class Manifest:
         env = {k: v for k, v in self.real_env.items() if k != 'DBUS_SESSION_BUS_ADDRESS'}
         env['XDG_RUNTIME_DIR'] = runtime_dir
         try:
-            r = subprocess.run(['systemctl', '--user', *args], env=env, capture_output=True, text=True, timeout=15)
+            r = subprocess.run(['systemctl', '--user', *args], env=env, capture_output=True, text=True, timeout=max(.01, min(15, getattr(self, '_cleanup_deadline', time.monotonic()+15)-time.monotonic())))
             return {'argv': args, 'exit': r.returncode, 'stderr': r.stderr.strip()[-2000:]}
         except subprocess.TimeoutExpired:
             return {'argv': args, 'exit': None, 'stderr': 'timeout'}
 
-    def scope_state(self, name: str) -> dict:
+    def scope_state(self, name: str, runtime_dir=None) -> dict:
         """What the real manager says about a unit: LoadState, ActiveState, ControlGroup, InvocationID (or why not)."""
         env = {k: v for k, v in self.real_env.items() if k != 'DBUS_SESSION_BUS_ADDRESS'}
+        if runtime_dir is not None:
+            env['XDG_RUNTIME_DIR'] = runtime_dir
         try:
-            r = subprocess.run(['systemctl', '--user', 'show', name, '-p', 'LoadState,ActiveState,ControlGroup,InvocationID'],
-                               env=env, capture_output=True, text=True, timeout=15)
+            r = subprocess.run(['systemctl', '--user', 'show', name, '-p', 'LoadState,ActiveState,ControlGroup,InvocationID,MainPID'],
+                               env=env, capture_output=True, text=True, timeout=max(.01, min(15, getattr(self, '_cleanup_deadline', time.monotonic()+15)-time.monotonic())))
         except subprocess.TimeoutExpired:
             return {'exit': None, 'error': 'timeout'}
         props = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
@@ -375,24 +422,41 @@ class Manifest:
                  for s in self.scopes if s.get('cgroup') and s.get('ino') is not None]
         return rows
 
-    def cleanup(self, deadline: float) -> dict:
+    def cleanup(self, deadline: float, cancel=None) -> dict:
         """Run the cleanup in the order above; the proof says ok only if every registered object is accounted for."""
         t0 = time.monotonic()
+        self._cleanup_deadline = deadline
+        def interrupted():
+            return cancel is not None and (time.monotonic() >= deadline or cancel.is_set())
+        def aborted():
+            return {'ok': False, 'problems': ['cleanup interrupted or deadline reached'], 'steps': steps,
+                    'elapsed_s': time.monotonic()-t0}
         steps: dict = {'cgroups': [], 'units': [], 'scopes': [], 'processes': [], 'roots': []}
         problems: list[str] = []
         procs = [{'row': p, 'signals': []} for p in self.processes]
         for t in procs:
+            if interrupted():
+                return aborted()
             if send(t['row'].get('fd'), signal.SIGTERM) == 'signalled':
                 t['signals'].append('SIGTERM')
         cgs = self.held_cgroups()
         for c in cgs:
+            if interrupted():
+                return aborted()
             # A registered cgroup is killed at once; a scope's processes get SIGTERM first (the work scope holds the
             # workload, which ends its own children), cgroup.kill after the grace.
             c['actions'] = [{'cgroup.kill': cgroup_kill(c['path'], c['id'])} if c['kind'] == 'cgroup'
                             else {'SIGTERM': cgroup_signal(c['path'], c['id'], signal.SIGTERM)}]
         for u in self.units:
-            steps['units'].append({'name': u['name'], 'role': u['role'],
-                                   **self.systemctl(['stop', u['name']], u['runtime_dir'])})
+            if interrupted():
+                return aborted()
+            state = cgroup_state(u['cgroup'], (u['dev'], u['ino'])) if u.get('cgroup') else None
+            if state in ('removed', 'replaced'):
+                stopped = {'exit': 0, 'result': state}  # never stop a new unit at the old name
+            else:
+                stopped = self.systemctl(['stop', u['name']], u['runtime_dir'])
+            steps['units'].append({'name': u['name'], 'role': u['role'], 'stopped_mono': time.monotonic(), **stopped})
+
         # A scope registered before it had a cgroup has only its name: the manager is asked to stop it by that name.
         rt = self.real_env.get('XDG_RUNTIME_DIR', '')
         stops = {s['name']: self.systemctl(['stop', '--no-block', s['name']], rt) for s in self.scopes
@@ -402,8 +466,10 @@ class Manifest:
             return all(t['row'].get('fd') is None or ended(t['row']['fd']) for t in procs) and \
                 all(cgroup_state(c['path'], c['id']) != 'populated' for c in cgs)
         grace = min(deadline, time.monotonic() + KILL_GRACE)
-        while not settled() and time.monotonic() < grace:
+        while not settled() and time.monotonic() < grace and not interrupted():
             time.sleep(0.05)
+        if interrupted():
+            return aborted()
         for t in procs:
             if t['row'].get('fd') is not None and not ended(t['row']['fd']):
                 if send(t['row']['fd'], signal.SIGKILL) == 'signalled':
@@ -411,7 +477,7 @@ class Manifest:
         for c in cgs:
             if cgroup_state(c['path'], c['id']) == 'populated':
                 c['actions'].append({'cgroup.kill': cgroup_kill(c['path'], c['id'])})
-        while not settled() and time.monotonic() < deadline:
+        while not settled() and time.monotonic() < deadline and not interrupted():
             time.sleep(0.05)
         for t in procs:
             r = t['row']
@@ -450,9 +516,25 @@ class Manifest:
                 problems.append(f'scope {s["name"]} was registered without its cgroup and the manager does not '
                                 f'confirm that no such unit is loaded: {state}')
             steps['scopes'].append(row)
+        for u, step in zip(self.units, steps['units']):
+            if not u.get('group'):
+                continue
+            cg = u.get('cgroup')
+            state = cgroup_state(cg, (u['dev'], u['ino'])) if cg else 'unknown'
+            step['cgroup_result'] = state
+            # A dead private manager cannot answer stop. The recorded cgroup's empty/removal proof still can.
+            if state not in ('empty', 'removed', 'replaced'):
+                problems.append(f'unit {u["name"]}: stop unproven ({state}, {step.get("stderr")})')
+        if interrupted():
+            return aborted()
         if not problems:
             for r in self.roots:
-                steps['roots'].append({'path': r['path'], 'result': remove_root(Path(r['path']))})
+                if interrupted():
+                    return aborted()
+                removed = remove_root(Path(r['path']))
+                steps['roots'].append({'path': r['path'], 'result': removed})
+                if removed not in ('removed', 'absent'):
+                    problems.append(f'root {r["path"]}: {removed}')
         else:
             steps['roots'] = [{'path': r['path'], 'result': 'kept_for_diagnosis'} for r in self.roots]
         return {'ok': not problems, 'problems': problems, 'steps': steps,
