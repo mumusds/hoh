@@ -373,7 +373,10 @@ pub(in crate::persistence) fn sweep(
             if let Some(sha) = &entry.sha {
                 // Off-writer verification sealed this exact dev/ino/size/mtime/ctime identity. Its final
                 // metadata and roots/pins were checked in this transaction; no body I/O holds the writer.
-                tx.execute("INSERT OR IGNORE INTO ui_object_tombstones(object_sha256,collected_at,reason) VALUES(?1,?2,'unreferenced_after_grace')",params![sha,crate::time::rfc3339_millis_utc(ctx.now())]).map_err(sqlite_error)?;
+                let inserted = tx.execute("INSERT OR IGNORE INTO ui_object_tombstones(object_sha256,collected_at,reason) VALUES(?1,?2,'unreferenced_after_grace')",params![sha,crate::time::rfc3339_millis_utc(ctx.now())]).map_err(sqlite_error)?;
+                if inserted > 0 {
+                    ctx.object_gc_tombstone(sha);
+                }
             }
             removing.push(entry);
         }

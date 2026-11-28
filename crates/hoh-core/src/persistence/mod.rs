@@ -204,6 +204,9 @@ pub trait FaultHooks: Send + Sync + std::fmt::Debug {
     /// Before streaming an orphan's digest (CR-006 deterministic GC/control concurrency observation).
     fn object_gc_verifying(&self, _path: &str) {}
 
+    /// This sweep's open transaction inserted a tombstone for `sha` (before `StateWritten`).
+    fn object_gc_tombstone(&self, _sha: &str) {}
+
     /// Override the public-object capacity probe in fault tests only.
     fn public_available_bytes(&self) -> Option<u64> {
         None
