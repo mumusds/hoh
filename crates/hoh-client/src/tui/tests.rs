@@ -1391,6 +1391,67 @@ fn the_status_bar_counts_each_event_of_the_attached_run_once_and_shows_the_lates
     );
 }
 
+/// AC-010-04. An unknown kind's Workspace line shows `UI_UNKNOWN_EVENT`, the seq, the kind and the
+/// public summary. Inline `public.message` text is on that line; a message with no `text` is a
+/// block reference. A registered kind is not labelled unknown.
+#[test]
+fn test_010_04_workspace_event_line_shows_unknown_code_and_inline_or_block_reference() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    app.event(&serde_json::json!({
+        "seq": 4,
+        "kind": "widget.frobnicate",
+        "payload": {"summary": "公开摘要\u{1b}[31m"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 5,
+        "kind": "public.tool_started",
+        "payload": {"summary": "tool"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 6,
+        "kind": "public.message",
+        "payload": {"text": "你好", "block_id": "in-1/public"}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 7,
+        "kind": "public.message",
+        "payload": {"block_id": "attempt-1/public/text/k", "refs": [{"sha256": "abc"}]}
+    }));
+    let shown = screen(&app, 120, 24).join("\n");
+    let unknown = shown
+        .lines()
+        .find(|line| line.contains("widget.frobnicate"))
+        .unwrap_or("");
+    assert!(
+        unknown.contains("#4")
+            && unknown.contains("UI_UNKNOWN_EVENT")
+            && unknown.contains("公开摘要<ESC>[31m")
+            && !unknown.contains('\u{1b}'),
+        "unknown event line:\n{shown}"
+    );
+    assert!(
+        shown.contains("#5 public.tool_started")
+            && !shown
+                .lines()
+                .any(|line| { line.contains("#5") && line.contains("UI_UNKNOWN_EVENT") }),
+        "a registered kind is not an unknown event:\n{shown}"
+    );
+    assert!(
+        shown.contains("#6 public.message 你好"),
+        "inline public text is shown:\n{shown}"
+    );
+    assert!(
+        shown.contains("#7 public.message 块引用 attempt-1/public/text/k"),
+        "an external body is a block reference:\n{shown}"
+    );
+    assert!(
+        !shown.contains("abc"),
+        "the artifact ref is not the body:\n{shown}"
+    );
+}
+
 #[test]
 fn the_acceptance_of_an_input_says_whether_it_answered_a_question() {
     // Decision 13 (Enter, attached): once the acceptance event of the client's SendInput comes (its payload names the
