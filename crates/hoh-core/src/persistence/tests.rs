@@ -116,6 +116,17 @@ async fn opening_creates_a_migrated_database_with_verified_settings() -> R {
     })?;
     assert_eq!(version, 4);
     assert!(tables >= 30, "{tables} tables");
+    // CR044-108: the real Store is ready immediately, without a Host or a backfill tick.
+    let status = reader.ui_index_status()?;
+    assert!(status.index_ready);
+    assert_eq!(
+        (
+            status.generation,
+            status.indexed_through,
+            status.target_watermark
+        ),
+        (1, 0, 0)
+    );
     // Readers cannot write.
     let refused = reader.with(|c| c.execute("INSERT INTO schema_migrations VALUES (9, 'x')", []));
     assert!(
