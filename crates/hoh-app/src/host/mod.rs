@@ -705,14 +705,14 @@ impl Host {
                     if let Some(error) = diagnostic { eprintln!("public identity backfill: {error}"); }
                     if progressing {
                         // Yield the single writer between batches for urgent control requests.
-                        tokio::select! { _=index_stop.changed()=>{}, _=tokio::time::sleep(std::time::Duration::from_millis(10))=>{} }
+                        tokio::select! { result=index_stop.changed()=>{ if result.is_err() { break; } }, _=tokio::time::sleep(std::time::Duration::from_millis(10))=>{} }
                     } else if let Some(delay) = retry {
-                        tokio::select! { _=index_stop.changed()=>{}, _=tokio::time::sleep(delay)=>{} }
+                        tokio::select! { result=index_stop.changed()=>{ if result.is_err() { break; } }, _=tokio::time::sleep(delay)=>{} }
                     } else {
                         // Ready is a supervised wait, not the end of the worker. The registered
                         // receiver also covers rebuilds with no new authoritative event seq.
                         tokio::select! {
-                            _=index_stop.changed()=>{},
+                            result=index_stop.changed()=>{ if result.is_err() { break; } },
                             result=changed.changed()=>{ if result.is_err() { break; } },
                             result=committed.changed()=>{ if result.is_err() { break; } },
                         }
