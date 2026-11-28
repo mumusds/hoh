@@ -265,8 +265,10 @@ pub(super) fn record(
     // A vetoed evidence vetoes its candidate (principle one, decision 5): INVALID is terminal.
     if job.outcome.status == Status::Invalid {
         tx.execute(
-            "UPDATE candidates SET state = 'INVALID' WHERE candidate_id = ?1 \
-             AND state IN ('FROZEN', 'VERIFYING', 'ACCEPTED', 'STALE')",
+            &format!(
+                "UPDATE candidates SET state = 'INVALID' WHERE candidate_id = ?1 AND state IN {}",
+                super::candidates::INVALIDATABLE_SQL
+            ),
             params![r.candidate_id],
         )
         .map_err(sqlite_error)?;
