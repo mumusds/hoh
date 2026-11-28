@@ -135,6 +135,7 @@ pub struct AttemptFacts {
     /// The boot the process runs in and its start time (with `pid`, what names it; REQ-041 b3, ADR-019 decision 4).
     pub boot_id: Option<String>,
     pub process_start_id: Option<String>,
+    /// Write-once start fact (CR-044 D-C1): None keeps it, equal bytes keep it, a different value is refused.
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
     pub raw_log_path: Option<String>,
@@ -412,11 +413,11 @@ pub(super) fn move_attempt(
     m: &AttemptMove,
     ctx: &super::writer::Ctx<'_>,
 ) -> Result<(), PersistError> {
-    let row: Option<(String, String)> = tx
+    let row: Option<(String, String, Option<String>)> = tx
         .query_row(
-            "SELECT state, task_id FROM attempts WHERE attempt_id = ?1",
+            "SELECT state, task_id, started_at FROM attempts WHERE attempt_id = ?1",
             params![m.attempt_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(sqlite_error)?;
@@ -426,11 +427,19 @@ pub(super) fn move_attempt(
         expected: m.from.as_str().to_owned(),
         actual,
     };
-    let Some((state, task_id)) = row else {
+    let Some((state, task_id, started_at)) = row else {
         return Err(stale(None));
     };
     if state != m.from.as_str() {
         return Err(stale(Some(state)));
+    }
+    if let (Some(old), Some(new)) = (&started_at, &m.facts.started_at)
+        && old != new
+    {
+        return Err(PersistError::IntegrityViolation(format!(
+            "attempt {}: started_at is write-once",
+            m.attempt_id
+        )));
     }
     lifecycle::check(m.from, m.to).map_err(|_| PersistError::IllegalTransition {
         entity: Entity::Attempt,
@@ -576,6 +585,18 @@ pub(super) fn move_attempt(
         }
     }
     Ok(())
+}
+
+/// Store-connection backstop, including raw UPDATE to NULL. The API check above reports the same
+/// invariant before any lifecycle side effects; this trigger protects other writer SQL sinks too.
+pub(super) fn guard_started_at(conn: &Connection) -> Result<(), PersistError> {
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER IF NOT EXISTS attempts_started_at_write_once
+         BEFORE UPDATE OF started_at ON main.attempts
+         WHEN OLD.started_at IS NOT NULL AND NEW.started_at IS NOT OLD.started_at
+         BEGIN SELECT RAISE(ABORT, 'attempt started_at is write-once'); END;",
+    )
+    .map_err(sqlite_error)
 }
 
 /// A time a caller gave, as the store's UTC form (leases compare them as text, so an offset or a fraction must not

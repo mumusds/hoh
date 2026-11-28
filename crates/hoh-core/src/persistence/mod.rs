@@ -760,7 +760,8 @@ fn configure(conn: &Connection, options: &Options, writer: bool) -> Result<(), P
 
 /// Install, on writer connection `conn`, the guard of the append-only tables (docs/adr/ADR-029.md decision 6, J1):
 /// TEMP triggers that refuse UPDATE and DELETE of `acceptance_results` and `evidence` (only in this connection, so the
-/// locked schema is unchanged), and recursive triggers so a REPLACE's delete is refused too.
+/// locked schema is unchanged), recursive triggers so a REPLACE's delete is refused too, and the
+/// CR-044 write-once attempt start guard.
 pub(crate) fn guard_append_only(conn: &Connection) -> Result<(), PersistError> {
     conn.pragma_update(None, "recursive_triggers", true)
         .map_err(sqlite_error)?;
@@ -783,7 +784,7 @@ pub(crate) fn guard_append_only(conn: &Connection) -> Result<(), PersistError> {
             .map_err(sqlite_error)?;
         }
     }
-    Ok(())
+    attempts::guard_started_at(conn)
 }
 
 /// The tables whose rows are never changed or removed (docs/adr/ADR-029.md decision 6).

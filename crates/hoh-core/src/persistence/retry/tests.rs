@@ -54,6 +54,84 @@ fn at(text: &str) -> R<SystemTime> {
     parse_rfc3339(text).ok_or_else(|| format!("not a time: {text}").into())
 }
 
+#[tokio::test]
+async fn test_064_01_cr044_runner_started_at_is_write_once_and_rolls_back() -> R {
+    use crate::lifecycle::AttemptState;
+    use crate::persistence::{AttemptFacts, AttemptMove, PersistError};
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-start-runner-")
+        .tempdir_in("/home/ai/dev")?;
+    let (store, path) = open(&dir)?;
+    Connection::open(&path)?.execute_batch(WORLD)?;
+    let clock = at("2026-11-07T00:00:00Z")?;
+    let dispatched = store
+        .schedule_round("R", context(clock))
+        .await?
+        .dispatched
+        .ok_or("no dispatch")?;
+    let notice = store
+        .runner_waiting("p1")
+        .await?
+        .dispatches
+        .into_iter()
+        .find(|d| d.attempt_id == dispatched.attempt_id)
+        .ok_or("no notice")?;
+    assert!(store.runner_received(notice, clock).await?);
+    let reader = store.reader()?;
+    let before = reader
+        .attempt(&dispatched.attempt_id)?
+        .ok_or("no attempt")?;
+    assert_eq!(before.started_at.as_deref(), Some("2026-11-07T00:00:00Z"));
+    let events = reader.events_after(0, 500)?;
+    let db = Connection::open(&path)?;
+    let snapshot = || -> rusqlite::Result<(String, i64, i64)> {
+        db.query_row("SELECT (SELECT state FROM tasks WHERE task_id='T1'), (SELECT count(*) FROM leases), (SELECT count(*) FROM effects)", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
+    };
+    let counts = snapshot()?;
+    let change = |start: &str| AttemptMove {
+        attempt_id: dispatched.attempt_id.clone(),
+        from: AttemptState::Starting,
+        to: AttemptState::Running,
+        facts: AttemptFacts {
+            started_at: Some(start.to_owned()),
+            pid: Some(4242),
+            ..Default::default()
+        },
+    };
+    let err = store
+        .runner_running(
+            &dispatched.attempt_id,
+            change("2026-11-07T00:00:01Z").facts,
+            json!({}),
+        )
+        .await
+        .expect_err("changing the immutable start must fail");
+    assert!(matches!(err, PersistError::IntegrityViolation(_)), "{err}");
+    assert_eq!(reader.attempt(&dispatched.attempt_id)?, Some(before));
+    assert_eq!(reader.events_after(0, 500)?, events);
+    assert_eq!(snapshot()?, counts);
+    assert!(
+        store
+            .runner_running(
+                &dispatched.attempt_id,
+                change("2026-11-07T00:00:00Z").facts,
+                json!({})
+            )
+            .await?
+    );
+    let after = reader
+        .attempt(&dispatched.attempt_id)?
+        .ok_or("no attempt")?;
+    assert_eq!(after.started_at.as_deref(), Some("2026-11-07T00:00:00Z"));
+    assert_eq!(after.state, AttemptState::Running);
+    // Equal bytes do not bypass the ordinary state CAS.
+    assert!(matches!(
+        store.move_attempt(change("2026-11-07T00:00:00Z")).await,
+        Err(PersistError::StaleState { .. })
+    ));
+    Ok(())
+}
+
 fn run_state(path: &Path) -> R<String> {
     Ok(
         Connection::open(path)?.query_row(

@@ -7,6 +7,111 @@ use crate::probe::Exec;
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+#[test]
+#[ignore = "helper process of the Store WAL self-test"]
+fn cr044_wal_probe_helper() {
+    if std::env::var_os(hoh_core::persistence::selftest::PROBE_DB_ENV).is_some() {
+        std::process::exit(hoh_core::persistence::selftest::probe_main());
+    }
+}
+
+#[tokio::test]
+async fn test_064_01_cr044_adapter_step_started_at_is_write_once() -> R {
+    use hoh_core::persistence::selftest::ProbeCommand;
+    use hoh_core::persistence::{NewAttempt, Options};
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-start-adapter-")
+        .tempdir_in("/home/ai/dev")?;
+    let store = Store::open(
+        &dir.path().join("state.db"),
+        Options {
+            wal_probe: Some(ProbeCommand {
+                program: std::env::current_exe()?,
+                args: [
+                    "adapter::tests::cr044_wal_probe_helper",
+                    "--exact",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ]
+                .map(std::ffi::OsString::from)
+                .to_vec(),
+                env: Vec::new(),
+                answer_timeout: std::time::Duration::from_secs(10),
+            }),
+            ..Options::new(hoh_core::spawn::Direct::shared())
+        },
+    )?;
+    store
+        .scratch_task("p", &dir.path().display().to_string(), "r", "t")
+        .await?;
+    store
+        .create_attempt(NewAttempt {
+            attempt_id: "a".into(),
+            task_id: "t".into(),
+            session_id: None,
+            role_epoch: 1,
+            host_epoch: 1,
+            config_revision: 1,
+            agent: Some("claude".into()),
+        })
+        .await?;
+    let attempt = AttemptRef {
+        attempt_id: "a".into(),
+        session_id: "s".into(),
+        role: "doctor".into(),
+        agent_version: "fixture".into(),
+    };
+    let facts = |start: &str| AttemptFacts {
+        started_at: Some(start.into()),
+        ..Default::default()
+    };
+    step(
+        &store,
+        &attempt,
+        AttemptState::Prepared,
+        AttemptState::Starting,
+        facts("2026-11-28T00:00:00Z"),
+    )
+    .await?;
+    let reader = store.reader()?;
+    let before = reader.attempt("a")?.ok_or("no attempt")?;
+    let events = reader.events_after(0, 500)?;
+    assert_eq!(before.started_at.as_deref(), Some("2026-11-28T00:00:00Z"));
+    let error = step(
+        &store,
+        &attempt,
+        AttemptState::Starting,
+        AttemptState::Running,
+        facts("2026-11-28T00:00:01Z"),
+    )
+    .await
+    .expect_err("all adapters share the immutable-start rule");
+    assert!(
+        matches!(error, PersistError::IntegrityViolation(_)),
+        "{error}"
+    );
+    assert_eq!(reader.attempt("a")?, Some(before));
+    assert_eq!(reader.events_after(0, 500)?, events);
+    step(
+        &store,
+        &attempt,
+        AttemptState::Starting,
+        AttemptState::Running,
+        facts("2026-11-28T00:00:00Z"),
+    )
+    .await?;
+    assert_eq!(
+        reader
+            .attempt("a")?
+            .ok_or("no attempt")?
+            .started_at
+            .as_deref(),
+        Some("2026-11-28T00:00:00Z")
+    );
+    Ok(())
+}
+
 const KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
