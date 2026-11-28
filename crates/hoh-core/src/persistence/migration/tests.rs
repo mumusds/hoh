@@ -7,6 +7,120 @@ use std::collections::BTreeMap;
 type R = Result<(), Box<dyn std::error::Error>>;
 const V2: &str = include_str!("../../../../../contracts/sql/002_spec_drafting.sql");
 
+// CR-044 §7.10: upgrades retain authoritative rows, retire v3 identities, and refuse old binaries.
+#[test]
+fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
+    for old in 1..=3 {
+        let conn = populated()?;
+        migrate(&conn, &MIGRATIONS[..old])?;
+        if old == 3 {
+            conn.execute_batch(
+                "INSERT INTO ui_index_generations VALUES(7,1,1,1,1);
+                INSERT INTO ui_event_index(generation,seq,run_id) VALUES(7,1,'r');",
+            )?;
+        }
+        let before = snapshot(&conn)?;
+        assert_eq!(migrate(&conn, MIGRATIONS)?, 4);
+        let after = snapshot(&conn)?;
+        for table in [
+            "events",
+            "attempts",
+            "runs",
+            "evidence",
+            "acceptance_results",
+        ] {
+            assert_eq!(after[table], before[table], "{old}: {table}");
+        }
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM ui_event_index", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        if old == 3 {
+            assert_eq!(
+                conn.query_row(
+                    "SELECT seq FROM ui_event_index_v3 WHERE generation=7",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+            assert_eq!(
+                conn.query_row(
+                    "SELECT access_version,active FROM ui_index_generations WHERE generation=7",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                )?,
+                (3, 0)
+            );
+        }
+        assert_eq!(conn.query_row("SELECT access_version,index_ready,active,target_watermark FROM ui_index_generations ORDER BY generation DESC LIMIT 1", [], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, i64>(3)?)))?, (4,0,0,1));
+        assert_eq!(migrate(&conn, MIGRATIONS)?, 4);
+        assert_eq!(
+            snapshot(&conn)?,
+            after,
+            "ordinary reopen must preserve generation"
+        );
+        assert!(matches!(
+            migrate(&conn, &MIGRATIONS[..3]),
+            Err(PersistError::SchemaTooNew {
+                found: 4,
+                supported: 3
+            })
+        ));
+        fk_on(&conn)?;
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+                .get::<_, i64>(
+                0
+            ))?,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_empty_database_ready_without_host() -> R {
+    let conn = Connection::open_in_memory()?;
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 4);
+    assert_eq!(conn.query_row("SELECT generation,access_version,indexed_through,target_watermark,index_ready,active FROM ui_index_generations", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?)))?, (1,4,0,0,1,1));
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_failed_004_restores_003_rows_schema_and_version() -> R {
+    assert_eq!(MIGRATIONS.last().unwrap().0, 4);
+    let conn = populated()?;
+    migrate(&conn, &MIGRATIONS[..3])?;
+    conn.execute_batch(
+        "INSERT INTO ui_index_generations VALUES(7,1,1,1,1);
+        INSERT INTO ui_event_index(generation,seq,run_id) VALUES(7,1,'r');",
+    )?;
+    let before = snapshot(&conn)?;
+    // Fail after the rename, new structures and version update, in the real migration runner.
+    let broken = format!(
+        "{}\nSELECT cr044_injected_missing_function();",
+        MIGRATIONS.last().unwrap().1
+    );
+    let migrations = [
+        MIGRATIONS[0],
+        MIGRATIONS[1],
+        MIGRATIONS[2],
+        (4, broken.as_str()),
+    ];
+    let err = migrate(&conn, &migrations).unwrap_err();
+    assert!(
+        err.to_string().contains("cr044_injected_missing_function"),
+        "{err}"
+    );
+    assert_eq!(user_version(&conn)?, 3);
+    assert_eq!(snapshot(&conn)?, before);
+    fk_on(&conn)?;
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 4);
+    Ok(())
+}
+
 #[test]
 fn test_008_02_existing_transaction_refusal_does_not_claim_or_perform_rollback() -> R {
     let conn = Connection::open_in_memory()?;
@@ -474,7 +588,7 @@ fn test_013_05_migration_001_002_003_reopen_empty_indexes_and_foreign_keys() -> 
         assert_eq!(user_version(&conn)?, 1);
         migrate(&conn, &MIGRATIONS[..2])?;
         assert_eq!(user_version(&conn)?, 2);
-        assert_eq!(migrate(&conn, MIGRATIONS)?, 3);
+        assert_eq!(migrate(&conn, &MIGRATIONS[..3])?, 3);
         for table in [
             "ui_index_generations",
             "ui_iteration_ranges",
@@ -492,7 +606,7 @@ fn test_013_05_migration_001_002_003_reopen_empty_indexes_and_foreign_keys() -> 
         fk_on(&conn)?;
     }
     let conn = Connection::open(&path)?;
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 3);
+    assert_eq!(migrate(&conn, &MIGRATIONS[..3])?, 3);
     assert_eq!(
         conn.query_row("SELECT count(*) FROM schema_migrations", [], |r| r
             .get::<_, i64>(0))?,
@@ -604,7 +718,7 @@ fn test_011_05_segment_occurrences_reuse_artifacts_and_replay_after_upgrade() ->
             INSERT INTO input_queue VALUES('i2','r','STEER','developer','QUEUED','{}');
             INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p','e','r','public.message','{}','now');
             INSERT INTO artifacts VALUES('object',printf('%064d',2),'objects/body',4,'text/plain');")?;
-        assert_eq!(migrate(&conn, MIGRATIONS)?, 3);
+        assert_eq!(migrate(&conn, &MIGRATIONS[..3])?, 3);
         for (block, input, offset) in [("b1", "i1", 0), ("b2", "i2", 0), ("b1", "i1", 4)] {
             conn.execute("INSERT INTO public_segments VALUES('object','a',?1,?2,'text',?3,4,printf('%064d',2),1,1)",rusqlite::params![input,block,offset])?;
         }
@@ -619,7 +733,7 @@ fn test_011_05_segment_occurrences_reuse_artifacts_and_replay_after_upgrade() ->
         )?;
     }
     let conn = Connection::open(&path)?;
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 3);
+    assert_eq!(migrate(&conn, &MIGRATIONS[..3])?, 3);
     assert_eq!(conn.execute("INSERT OR IGNORE INTO public_segments VALUES('object','a','i1','b1','text',0,4,printf('%064d',2),1,1)",[])?,0);
     assert_eq!(
         conn.execute(
