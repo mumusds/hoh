@@ -2427,3 +2427,254 @@ async fn the_deadlines_risk_reads_the_wall_clock_not_the_timers() -> R {
     }
     Ok(())
 }
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_01_cr044_real_store_task_attempt_reducer_equivalence() -> R {
+    use crate::persistence::{AttemptFacts, Repair, RepairRequest};
+    for hold in [false, true] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t03-reducer-equivalence-")
+            .tempdir()?;
+        let path = dir.path().join(".hoh/state.db");
+        let store = Store::open(
+            &path,
+            Options {
+                wal_probe: Some(selftest::test_probe(None)),
+                faults: std::sync::Arc::new(crate::persistence::ui::audit::Enabled),
+                ..Options::new(crate::spawn::Direct::shared())
+            },
+        )?;
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(WORLD.split("INSERT INTO tasks").next().ok_or("world")?)?;
+        conn.execute_batch(
+            "INSERT INTO requirements VALUES('REQ-X','s1','fixture',1,'required');
+            INSERT INTO acceptance_criteria VALUES('AC-X','REQ-X','s1',json_object('id','AC-X','given','g','when','w','then','t','test_id','TEST-X'),'unit');
+            INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p1','spec-pass','R','spec_review.reported',json_object('review_id','rv','spec_id','s1','spec_revision',1,'status','PASS','state','CURRENT','reasons',json_array(),'session_id','reviewer','findings',json_array()),'now');",
+        )?;
+        let verify = || -> R {
+            let tasks: i64 = conn.query_row("SELECT count(*) FROM tasks t LEFT JOIN ui_task_heads h ON h.generation=1 AND h.task_id=t.task_id WHERE h.task_id IS NULL OR t.state<>h.state OR t.run_id<>h.run_id",[],|r|r.get(0))?;
+            assert_eq!(tasks, 0, "task heads differ after a real Store commit");
+            let attempts: i64=conn.query_row("SELECT count(*) FROM attempts a LEFT JOIN ui_attempt_heads h ON h.generation=1 AND h.attempt_id=a.attempt_id WHERE h.attempt_id IS NULL OR a.state<>h.state OR a.task_id<>h.task_id OR a.started_at IS NOT h.started_at",[],|r|r.get(0))?;
+            assert_eq!(
+                attempts, 0,
+                "attempt heads differ after a real Store commit"
+            );
+            let facts:i64=conn.query_row("SELECT count(*) FROM ui_task_heads h WHERE h.generation=1 AND h.state IS NOT (SELECT f.state FROM ui_task_facts f WHERE f.generation=h.generation AND f.task_id=h.task_id ORDER BY seq DESC LIMIT 1)",[],|r|r.get(0))?;
+            assert_eq!(facts, 0, "latest facts differ from heads");
+            Ok(())
+        };
+        store.import_plan("R",json!({"tasks":[{"task_id":"T1","title":"fixture","role":"developer","writer":false,"depends_on":[],"requirement_ids":["REQ-X"]}]})).await?;
+        verify()?;
+        let now = at("2026-11-07T00:00:00Z")?;
+        let round = store.schedule_round("R", context(now)).await?;
+        eprintln!("equivalence round: {round:?}");
+        let d = round.dispatched.ok_or("dispatch")?;
+        verify()?;
+        let notice = store
+            .runner_waiting("p1")
+            .await?
+            .dispatches
+            .into_iter()
+            .find(|n| n.attempt_id == d.attempt_id)
+            .ok_or("notice")?;
+        verify()?;
+        assert!(store.runner_received(notice, now).await?);
+        verify()?;
+        assert!(
+            store
+                .runner_running(&d.attempt_id, AttemptFacts::default(), json!({}))
+                .await?
+        );
+        verify()?;
+        conn.execute_batch("INSERT INTO sessions(session_id,agent,role,agent_version,capabilities_json) VALUES('sr','pi','researcher','1','{}');
+            INSERT INTO role_bindings(run_id,role,agent,session_id,role_epoch,config_revision,bound_at) VALUES('R','researcher','pi','sr',1,1,'now');")?;
+        let revision: i64 =
+            conn.query_row("SELECT revision FROM tasks WHERE task_id='T1'", [], |r| {
+                r.get(0)
+            })?;
+        let request = serde_json::from_value(
+            json!({"schema_version":"1.0","message_id":"consult-equivalence","run_id":"R","task_id":"T1","attempt_id":d.attempt_id,"sender_role":"developer","recipient_role":"researcher","role_epoch":1,"correlation_id":"consult-equivalence","causation_id":null,"idempotency_key":"consult-equivalence","expected_revision":revision,"spec_sha256":format!("{:064}",1),"candidate_id":null,"kind":"query","payload":{"intent":"consult","question":"reducer producer audit","budget":{"wall_seconds":100},"deadline":"2099-01-01T00:00:00Z"}}),
+        )?;
+        let child = store
+            .consult_request(request)
+            .await?
+            .ok_or("consult reply")?;
+        let child = child["task_id"]
+            .as_str()
+            .ok_or_else(|| format!("consult refused: {child}"))?
+            .to_owned();
+        verify()?;
+        let cd = store
+            .schedule_round(
+                "R",
+                Context {
+                    now: Some(now),
+                    required_capabilities: [("researcher".into(), Default::default())].into(),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .dispatched
+            .ok_or("consult dispatch")?;
+        assert_eq!(cd.task_id, child);
+        verify()?;
+        let notice = store
+            .runner_waiting("p1")
+            .await?
+            .dispatches
+            .into_iter()
+            .find(|n| n.attempt_id == cd.attempt_id)
+            .ok_or("consult notice")?;
+        assert!(store.runner_received(notice, now).await?);
+        verify()?;
+        assert!(
+            store
+                .runner_running(&cd.attempt_id, AttemptFacts::default(), json!({}))
+                .await?
+        );
+        verify()?;
+        assert!(
+            store
+                .runner_effect(
+                    &cd.attempt_id,
+                    &crate::reconcile::work_key(&cd.attempt_id),
+                    crate::reconcile::EffectState::Started,
+                    crate::reconcile::EffectState::Observed,
+                    json!({"success":true})
+                )
+                .await?
+        );
+        let result = json!({"schema_version":"1.0","run_id":"R","task_id":child,"attempt_id":cd.attempt_id,"role":"researcher","role_epoch":1,"status":"COMPLETED","summary":"producer fixture","candidate_id":null,"evidence":[],"issues":[],"next_action":"return"});
+        store
+            .runner_finished(
+                &cd.attempt_id,
+                Ending {
+                    success: true,
+                    detail: "consult done".into(),
+                    at: now + Duration::from_secs(1),
+                    class: FailureClass::Capability,
+                    draw: 0,
+                    observed: crate::persistence::Observed {
+                        messages: vec![result.to_string()],
+                        ..Default::default()
+                    },
+                    unknown_effect: false,
+                },
+            )
+            .await?;
+        verify()?;
+        assert_eq!(
+            conn.query_row("SELECT state FROM tasks WHERE task_id=?1", [&child], |r| {
+                r.get::<_, String>(0)
+            })?,
+            "IMPLEMENTED"
+        );
+        store
+            .request_repair(RepairRequest {
+                run_id: "R".into(),
+                task_id: "T1".into(),
+                repair: Repair::Local {
+                    fingerprint: "F".into(),
+                },
+                limit: 0,
+                detail: "equivalence".into(),
+                action_id: Some("repair".into()),
+                hold,
+            })
+            .await?;
+        verify()?;
+        if hold {
+            assert!(
+                store
+                    .runner_effect(
+                        &d.attempt_id,
+                        &crate::reconcile::work_key(&d.attempt_id),
+                        crate::reconcile::EffectState::Started,
+                        crate::reconcile::EffectState::Observed,
+                        json!({"success":true})
+                    )
+                    .await?
+            );
+            verify()?;
+            store
+                .runner_finished(
+                    &d.attempt_id,
+                    Ending {
+                        success: true,
+                        detail: "done".into(),
+                        at: now + Duration::from_secs(2),
+                        class: FailureClass::Transient { retry_after: None },
+                        draw: 0,
+                        observed: Default::default(),
+                        unknown_effect: false,
+                    },
+                )
+                .await?;
+            verify()?;
+        }
+        if hold {
+            use crate::persistence::{Intent, NewEvent, RunTarget, SubmitCommand};
+            let revision =
+                conn.query_row("SELECT revision FROM runs WHERE run_id='R'", [], |r| {
+                    r.get(0)
+                })?;
+            store
+                .submit_command(SubmitCommand {
+                    command_id: "cancel-equivalence".into(),
+                    idempotency_key: "cancel-equivalence".into(),
+                    kind: "CancelRun".into(),
+                    run_id: "R".into(),
+                    expected_revision: revision,
+                    payload: json!({}),
+                    payload_sha256: "1".repeat(64),
+                    target: RunTarget::To(crate::protocol::RunState::CancelRequested),
+                    event: NewEvent {
+                        intent: Intent::Progress,
+                        project_id: "p1".into(),
+                        event_id: "cancel-equivalence".into(),
+                        run_id: Some("R".into()),
+                        kind: crate::kinds::ProducedEventKind::RunCancelRequested,
+                        payload: json!({"state":"CANCEL_REQUESTED"}),
+                    },
+                    outbox: None,
+                })
+                .await?;
+            verify()?;
+            assert_eq!(
+                store
+                    .finish_cancel(
+                        "R",
+                        json!({"workspace":"fixture"}),
+                        Default::default(),
+                        now + Duration::from_secs(3)
+                    )
+                    .await?,
+                crate::persistence::Finished::Cancelled
+            );
+            verify()?;
+            assert_eq!(
+                conn.query_row("SELECT state FROM tasks WHERE task_id=?1", [&child], |r| {
+                    r.get::<_, String>(0)
+                })?,
+                "IMPLEMENTED",
+                "completed consult is preserved by cancellation"
+            );
+        }
+        let old = store.reader()?.ui_index_status()?.generation;
+        let rebuilt = store.debug_rebuild_ui_index(true).await?;
+        assert!(rebuilt.index_ready);
+        for table in [
+            "ui_task_facts",
+            "ui_task_heads",
+            "ui_attempt_heads",
+            "ui_run_winner_facts",
+        ] {
+            let sql = format!("SELECT count(*) FROM (SELECT * FROM {table} WHERE generation=?1)");
+            let before: i64 = conn.query_row(&sql, [old], |r| r.get(0))?;
+            let after: i64 = conn.query_row(&sql, [rebuilt.generation], |r| r.get(0))?;
+            assert_eq!(before, after, "{table}");
+        }
+    }
+    Ok(())
+}

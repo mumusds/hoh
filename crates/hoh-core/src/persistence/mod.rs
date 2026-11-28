@@ -223,6 +223,11 @@ pub trait FaultHooks: Send + Sync + std::fmt::Debug {
     /// This sweep's open transaction inserted a tombstone for `sha` (before `StateWritten`).
     fn object_gc_tombstone(&self, _sha: &str) {}
 
+    #[cfg(test)]
+    fn ui_equivalence(&self) -> bool {
+        false
+    }
+
     /// Override the public-object capacity probe in fault tests only.
     fn public_available_bytes(&self) -> Option<u64> {
         None

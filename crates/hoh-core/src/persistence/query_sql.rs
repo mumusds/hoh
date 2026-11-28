@@ -41,6 +41,8 @@ pub(super) enum StmtId {
     RunningAttemptSummary,
     ImmutableTaskMeta,
     AttemptStartSource,
+    SourceEventById,
+    EffectiveEventAtH,
     CurrentCandidateFact,
     AcceptanceForEvidence,
     ServingGeneration,
