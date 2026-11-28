@@ -30,8 +30,10 @@ sys.dont_write_bytecode = True
 import argparse, hashlib, json, os, re, shutil, signal, stat, subprocess, time  # noqa: E402
 from pathlib import Path  # noqa: E402
 import build, disk  # noqa: E402
-from pin import PIN  # noqa: E402
+import pin  # noqa: E402
 
+PIN = {'commit': pin.COMMIT, 'tree': pin.TREE, 'sql_002_sha256': pin.SQL_002_SHA256,
+       'cargo_lock_sha256': pin.CARGO_LOCK_SHA256}
 REPO = disk.REPO
 IDENTITY_DIRS = ('scripts/product/m4measure/fixture', 'scripts/product/m4measure/sqlite-helper')
 DRIVER = 'scripts/product/m4measure/fixture/m4_fixture.rs'

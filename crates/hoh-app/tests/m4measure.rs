@@ -1678,3 +1678,46 @@ fn m4_fixture_prepare_wrapper_sigkill_residue_busy() -> R {
         ),
     )
 }
+
+/// ADR-042 R1 fixtures execute the production collector/phase/guardian components with isolated locks and units.
+fn r1_fixture(mode: &str) -> R {
+    let root = tempfile::Builder::new().prefix("m4t03-r1-").tempdir()?;
+    let out = Command::new("python3")
+        .arg(repository().join("crates/hoh-app/tests/m4measure/r1.py"))
+        .arg(mode)
+        .arg(root.path())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_remove("HOH_M4_LOCKS")
+        .env_remove("HOH_M4_GUARDIAN")
+        .env_remove("HOH_M4_EXEC_ID")
+        .env_remove("HOH_M4_OUT")
+        .env_remove("HOH_EVIDENCE_DIR")
+        .output()?;
+    assert!(
+        out.status.success(),
+        "R1 {mode}: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn m4_collector_early_failure_writes_empty_samples() -> R {
+    r1_fixture("collector")
+}
+
+#[test]
+fn m4_phase_timeout_stops_the_next_phase() -> R {
+    r1_fixture("phase")
+}
+
+#[test]
+fn m4_teardown_group_spares_the_work_scope() -> R {
+    r1_fixture("teardown")
+}
+
+#[test]
+fn test_064_05_env_mismatch_skipped_78() -> R {
+    r1_fixture("mismatch")
+}

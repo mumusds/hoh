@@ -140,6 +140,8 @@ def cmd_guardian(a) -> int:
 
 def cmd_phase(a) -> int:
     argv = command(a)
+    if a.not_executed:
+        return phases.not_executed(a.name, a.not_executed, a.cause_phase)
     if not argv:
         say('phase needs a command')
         return 64
@@ -181,7 +183,7 @@ def cmd_outer_scope(a) -> int:
         say(f'FAIL: {exc}')
         return 1
     try:
-        r = client.from_env({'op': 'register', 'item': {'kind': 'scope', 'name': unit, 'role': 'outer'}})
+        r = client.from_env({'op': 'register', 'item': {'kind': 'scope', 'name': unit, 'role': 'outer', **({'group': a.group} if a.group else {})}})
         if not r.get('ok'):
             raise client.GuardianError(r.get('error'))
     except client.GuardianError as exc:
@@ -203,7 +205,7 @@ def cmd_outer_scope(a) -> int:
     for item in ({'kind': 'scope', 'name': unit, 'cgroup': cg, 'role': 'outer'},
                  {'kind': 'process', 'pid': child.pid, 'start': start_time(child.pid), 'role': 'outer-scope-main'}):
         try:
-            r = client.from_env({'op': 'register', 'item': item})
+            r = client.from_env({'op': 'register', 'item': dict(item, **({'group': a.group} if a.group else {}))})
         except client.GuardianError as exc:
             r = {'ok': False, 'error': str(exc)}
         if not r.get('ok'):  # the guardian's cleanup stops the scope by its registered name and proves it gone
@@ -218,14 +220,96 @@ def cmd_outer_scope(a) -> int:
 
 def cmd_verdict(a) -> int:
     try:
-        r = client.from_env({'op': 'verdict'})
+        r = client.from_env({'op': 'verdict', 'final': a.final})
     except client.GuardianError as exc:
         say(f'FAIL: {exc}')
         return 1
     print(json.dumps(r))
+    if a.final:
+        save_protocol_record('admission', r)
     if not r.get('ok'):
         return 1
     return 78 if r['verdict']['status'] == 'NOISE' else 0
+
+
+def evidence_path(a=None):
+    ev = getattr(a, 'evidence', None) or os.environ.get('HOH_EVIDENCE_DIR') or os.environ.get('HOH_M4_OUT')
+    if not ev:
+        raise ValueError('HOH_EVIDENCE_DIR or HOH_M4_OUT is required')
+    return Path(ev)
+
+
+def save_protocol_record(name, data):
+    import collect
+    ctx = locks.verify_inherited(os.environ)
+    collect.subrecord(evidence_path(), name, dict(data, gate=ctx['gate'], mode='gate' if ctx['gate'] else 'component'), [])
+
+
+def cmd_teardown(a):
+    import time
+    try:
+        ack = client.from_env({'op': 'teardown', 'group': a.group})
+        if not ack.get('ok'):
+            say(f'CLEANUP_UNPROVEN: {ack.get("error")}')
+            return 1
+        while time.monotonic() < ack['segment_deadline_mono']:
+            r = client.from_env({'op': 'teardown_status'}, timeout=max(.01, min(5, ack['segment_deadline_mono']-time.monotonic())))
+            if r.get('done'):
+                proof = r['proof']
+                save_protocol_record('teardown', proof)
+                print(json.dumps(proof))
+                return 0 if proof['ok'] else 1
+            time.sleep(.2)
+        say('CLEANUP_UNPROVEN: segment deadline')
+        return 1
+    except (client.GuardianError, locks.InheritError, OSError, ValueError) as exc:
+        say(f'CLEANUP_UNPROVEN: {exc}')
+        return 1
+
+
+def cmd_derive(a):
+    import collect
+    try:
+        return collect.derive_files(evidence_path(a), say)
+    except (collect.CollectError, OSError, ValueError) as exc:
+        say(f'FAIL: {exc}')
+        return 1
+
+
+def cmd_reference(a):
+    import reference
+    try:
+        if a.merge:
+            reference.merge(Path(a.merge[0]), Path(a.merge[1]))
+            return 0
+        return reference.preflight(Path(a.environment), evidence_path(a), say)
+    except (OSError, ValueError, phases.LimitsError) as exc:
+        say(f'REFERENCE_INCOMPLETE: {exc}')
+        return 1
+
+
+def cmd_begin(a):
+    import collect
+    try:
+        collect.begin(evidence_path(a))
+        return 0
+    except (collect.CollectError, OSError, ValueError) as exc:
+        say(f'FAIL: {exc}')
+        return 1
+
+
+def cmd_debug_log(a):
+    import collect
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    import test_results
+    ev = evidence_path(a)
+    path = ev / 'm4/phases/debug_integration.json'
+    if path.exists():
+        record = collect.read_bound(ev, path)
+        names = [m['name'] for l in Path(a.log).read_text().splitlines() if (m := test_results.LINE.match(l))]
+        record.update(selector=['--test', '*'], tests={'names': names, 'count': len(names)})
+        collect.bound_json(ev, path, record)
+    return 0
 
 
 def cmd_admit(a) -> int:
@@ -310,8 +394,10 @@ def main(argv=None) -> int:
     s.add_argument('--barrier', help='fixture seam only: the guardian waits for this file before its cleanup')
     s.add_argument('--proof-s', type=float, help='fixture seam only: a lower bound of one cleanup pass than 30 s')
     s.add_argument('--scope-max-s', type=int, help='fixture seam only: a lower RuntimeMaxSec of the work scope than 3600 s')
-    s.add_argument('--formal', action='store_true', help='the formal measurement: frozen phase limits required (C5)')
-    s.add_argument('--environment', default=str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json'))
+    mode = s.add_mutually_exclusive_group()
+    mode.add_argument('--formal', action='store_true', help='the formal measurement: frozen phase limits required (C5)')
+    mode.add_argument('--feasibility', action='store_true', help='C5 observation only; CR caps, no frozen phase limits')
+    s.add_argument('--environment', default=os.environ.get('HOH_M4_ENVIRONMENT', str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json')))
     s.add_argument('--cpus', type=lambda v: [int(c) for c in v.split(',')], default=[0, 1, 2, 3])
     s.add_argument('--declared-cgroup', action='append',
                    help='component seam only (fixture locks, not --formal): one necessary service or scope cgroup of the '
@@ -323,11 +409,13 @@ def main(argv=None) -> int:
     s.set_defaults(func=cmd_guardian)
     s = sub.add_parser('phase')
     s.add_argument('name', choices=phases.PHASES)
-    s.add_argument('--environment', default=str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json'))
+    s.add_argument('--environment', default=os.environ.get('HOH_M4_ENVIRONMENT', str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json')))
     s.add_argument('--dry-run-limits', help='a dry run\'s own limits (JSON); its records say formal=false')
+    s.add_argument('--not-executed', help='record a phase the integration dispatcher did not start')
+    s.add_argument('--cause-phase')
     s.set_defaults(func=cmd_phase)
     s = sub.add_parser('limits')
-    s.add_argument('--environment', default=str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json'))
+    s.add_argument('--environment', default=os.environ.get('HOH_M4_ENVIRONMENT', str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json')))
     s.set_defaults(func=cmd_limits)
     s = sub.add_parser('register')
     s.add_argument('item')
@@ -335,9 +423,29 @@ def main(argv=None) -> int:
     s = sub.add_parser('outer-scope')
     s.add_argument('--name', required=True)
     s.add_argument('--ready')
+    s.add_argument('--group', choices=['release'])
     s.set_defaults(func=cmd_outer_scope)
     s = sub.add_parser('verdict')
+    s.add_argument('--final', action='store_true')
     s.set_defaults(func=cmd_verdict)
+    s = sub.add_parser('teardown')
+    s.add_argument('--group', choices=['release'], required=True)
+    s.set_defaults(func=cmd_teardown)
+    s = sub.add_parser('derive')
+    s.add_argument('--evidence')
+    s.set_defaults(func=cmd_derive)
+    s = sub.add_parser('begin')
+    s.add_argument('--evidence')
+    s.set_defaults(func=cmd_begin)
+    s = sub.add_parser('debug-log')
+    s.add_argument('--log', required=True)
+    s.add_argument('--evidence')
+    s.set_defaults(func=cmd_debug_log)
+    s = sub.add_parser('reference')
+    s.add_argument('--merge', nargs=2, metavar=('REFERENCE', 'ENVIRONMENT'))
+    s.add_argument('--environment', default=os.environ.get('HOH_M4_ENVIRONMENT', str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json')))
+    s.add_argument('--evidence')
+    s.set_defaults(func=cmd_reference)
     s = sub.add_parser('admit')
     s.add_argument('--windows', required=True)
     s.add_argument('--start', type=float, required=True)

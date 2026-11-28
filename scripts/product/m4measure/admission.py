@@ -139,6 +139,10 @@ def merge(rows: list[dict], affected: list[str], verdict: dict | None = None, bu
         skip = {'reason': 'MEASUREMENT_BUSY', **busy}
     elif verdict is not None and verdict.get('status') == 'NOISE':
         skip = {'reason': 'MEASUREMENT_NOISE', 'classes': verdict['classes']}
+    elif verdict is not None and verdict.get('status') == 'MISMATCH':
+        mismatches = verdict.get('mismatches', [])
+        skip = {'reason': 'REFERENCE_ENV_MISMATCH', 'mismatch_count': len(mismatches),
+                'keys': [str(m.get('key', 'envelope') if isinstance(m, dict) else m)[:80] for m in mismatches[:20]]}
     if skip:
         seen = set()
         for r in out:

@@ -1,0 +1,131 @@
+"""ADR-042 decision 6: preflight hard matching, observation-only software versions and reference merge.
+
+Runtime affinities and cgroup limits are required reference keys, compared by the runtime envelope sampler (R2).
+No unobserved backend class is guessed: a missing sysfs readback fails closed. C5 records it without comparing.
+"""
+from __future__ import annotations
+import json, os, platform, re, subprocess, tomllib
+from pathlib import Path
+from fixture import pin
+from proc import boot_id, write_json
+
+PREFLIGHT_KEYS = ('cpu_family', 'cpu_model', 'topology', 'physical_memory_bytes', 'mount_source', 'fs_type',
+                  'backend_class', 'build_profile', 'release_opt_level', 'release_lto')
+HARD_KEYS = (*PREFLIGHT_KEYS, 'allowed_cpus', 'memory_max', 'memory_swap_max', 'cpu_quota')
+
+
+def pin_values():
+    return {'commit': pin.COMMIT, 'tree': pin.TREE, 'sql_002_sha256': pin.SQL_002_SHA256,
+            'cargo_lock_sha256': pin.CARGO_LOCK_SHA256}
+
+
+def release_profile(repo: Path):
+    p = tomllib.loads((repo / 'Cargo.toml').read_text()).get('profile', {}).get('release', {})
+    return {'build_profile': 'release', 'release_opt_level': p.get('opt-level', 3), 'release_lto': p.get('lto', False)}
+
+
+def verify_helper_lock(repo: Path):
+    old = subprocess.run(['git', 'show', pin.COMMIT + ':Cargo.lock'], cwd=repo, capture_output=True, text=True, check=True)
+    packages = {p['name']: p for p in tomllib.loads(old.stdout)['package']}
+    helper = tomllib.loads((repo / 'scripts/product/m4measure/sqlite-helper/Cargo.lock').read_text())
+    return [p['name'] for p in helper['package'] if 'source' in p and
+            any(p.get(k) != packages.get(p['name'], {}).get(k) for k in ('version', 'checksum', 'source'))]
+
+
+def compare(reference: dict, hard: dict, *, feasibility=False):
+    out = {'reference': reference, 'hard': hard, 'profile_id': reference.get('profile_id'),
+           'match': 'not_compared', 'mismatches': [], 'feasibility': feasibility, 'exit': 0}
+    if feasibility:
+        return out
+    expected = reference.get('hard_match', {})
+    missing = [k for k in HARD_KEYS if expected.get(k) is None]
+    if reference.get('old_schema_producer') != pin_values():
+        missing.append('old_schema_producer (must equal fixture/pin.py)')
+    if missing:
+        return dict(out, reason='REFERENCE_INCOMPLETE', missing=missing, exit=1)
+    mismatches = [{'key': k, 'expected': expected[k], 'actual': hard.get(k)} for k in PREFLIGHT_KEYS if hard.get(k) != expected[k]]
+    return dict(out, match='mismatch' if mismatches else 'hard', mismatches=mismatches,
+                reason='REFERENCE_ENV_MISMATCH' if mismatches else None, exit=78 if mismatches else 0)
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return None
+
+
+def version(argv):
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+        return {'exit': p.returncode, 'text': (p.stdout or p.stderr).strip()[:1000]}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {'error': str(exc)}
+
+
+def mount(root):
+    root = root.resolve()
+    choices = []
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        before, after = line.split(' - ', 1)
+        fields, fs = before.split(), after.split()
+        unescape = lambda s: re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), s)
+        point = Path(unescape(fields[4]))
+        if root == point or point in root.parents:
+            choices.append((len(point.parts), unescape(fs[1]), fs[0], fields[2]))
+    if not choices:
+        raise ValueError(f'no mount readback for {root}')
+    _, source, fs_type, dev = max(choices)
+    block = Path('/sys/dev/block') / dev
+    block = block.resolve()
+    while block.parent != block and not (block / 'device').exists():
+        block = block.parent
+    backend = {k: read(block / 'device' / k) for k in ('vendor', 'model', 'type')}
+    return {'mount_source': source, 'fs_type': fs_type, 'backend_class': backend if any(v is not None for v in backend.values()) else None}, read(block / 'queue/rotational')
+
+
+def observe(repo: Path, root: Path):
+    cpu = {}
+    for line in Path('/proc/cpuinfo').read_text().split('\n\n')[0].splitlines():
+        if ':' in line:
+            k, v = line.split(':', 1)
+            cpu[k.strip()] = v.strip()
+    topology = []
+    for p in sorted(Path('/sys/devices/system/cpu').glob('cpu[0-9]*'), key=lambda p: int(p.name[3:])):
+        topology.append({'cpu': int(p.name[3:]), **{k: read(p / 'topology' / k)
+                        for k in ('physical_package_id', 'core_id', 'thread_siblings_list')}})
+    mem = re.search(r'^MemTotal:\s+(\d+) kB', Path('/proc/meminfo').read_text(), re.M)
+    disk, rotational = mount(root)
+    hard = {'cpu_family': cpu.get('cpu family'), 'cpu_model': cpu.get('model'), 'topology': topology,
+            'physical_memory_bytes': int(mem[1])*1024 if mem else None, **disk, **release_profile(repo)}
+    stat = os.statvfs(root)
+    observed = {'kernel': platform.release(), 'architecture': platform.machine(), 'rustc': version(['rustc', '--version']),
+                'locale': version(['locale']), 'tmux': version(['tmux', '-V']), 'ssh': version(['ssh', '-V']),
+                'os_patch': read('/etc/os-release'), 'boot_id': boot_id(), 'avail_bytes': stat.f_bavail*stat.f_frsize,
+                'rotational': rotational, 'terminal': {'name': None, 'reason': "no TUI in this candidate's measure"}}
+    return hard, observed
+
+
+def merge(source: Path, environment: Path):
+    reference = json.loads(source.read_text())
+    env = json.loads(environment.read_text())
+    env['m4_reference'] = reference.get('m4_reference', reference)
+    write_json(environment, env)
+
+
+def preflight(environment: Path, evidence: Path, say):
+    import collect, locks, phases
+    feasibility = os.environ.get('HOH_M4_FEASIBILITY') == '1'
+    ref = phases.reference(environment)
+    hard, observed = observe(Path(__file__).resolve().parents[3], evidence)
+    rec = compare(ref, hard, feasibility=feasibility)
+    rec['observed'] = observed
+    try:
+        ctx = locks.verify_inherited(os.environ)
+        rec.update(gate=ctx['gate'], mode='gate' if ctx['gate'] else 'component')
+    except locks.InheritError as exc:
+        rec.update(gate=False, mode='component', exit=1, reason='LOCK_INHERITANCE_FAILED', error=str(exc))
+    collect.subrecord(evidence, 'reference', rec, [])
+    if rec.get('reason'):
+        say(rec['reason'])
+    return rec['exit']

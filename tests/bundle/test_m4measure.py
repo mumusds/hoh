@@ -958,7 +958,7 @@ class OwnCleanup(unittest.TestCase):
         g.hello={'deadlines':{'proof_s':0.2,'cleanup_mono':time.monotonic()+60},'declared_cgroups':[]}
         passes=[]
         class M:
-            scopes=[];cgroups=[]
+            scopes=[];cgroups=[];units=[]
             def cleanup(self,deadline):
                 passes.append(1);return {'ok':len(passes)>=3,'problems':[] if len(passes)>=3 else ['still populated'],'steps':{}}
             def describe(self):return {}
@@ -1204,5 +1204,358 @@ class FixturePrepare(unittest.TestCase):
             self.assertTrue(values,f'{key}: not stated in the locked text')
             self.assertEqual(set(values),{prepare.DEFAULT[key]},key)
         self.assertEqual(set(prepare.DEFAULT),set(seen))
+
+class ReleaseDerivation(unittest.TestCase):
+    """ADR-042 R1: independent collector decisions, synthetic data, never live acceptance."""
+    def setUp(self):
+        self.ev=tmpdir(self)
+        self.env=dict(os.environ,HOH_EVIDENCE_DIR=str(self.ev),HOH_M4_EXEC_ID='r1-fixture')
+        self.env.pop('HOH_M4_LOCKS',None)
+
+    def test_early_failure_writes_all_three_artifacts(self):
+        r=subprocess.run(CLI+['collect','--evidence',str(self.ev)],env=self.env,capture_output=True,text=True)
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual((self.ev/'m4-samples.jsonl').read_bytes(),b'')
+        self.assertEqual(json.loads((self.ev/'m4-environment.json').read_text())['match'],'not_compared')
+        summary=json.loads((self.ev/'m4-measurements.json').read_text())
+        self.assertEqual(len(summary['samples']),8)
+        self.assertTrue(all(s['reason']=='not_executed' for s in summary['samples']))
+
+    def test_environment_mismatch_merge_preserves_failure(self):
+        rows=[{'schema_version':'1.0','test_id':'TEST-064-05','name':'debug','status':'PASS'}]
+        verdict={'status':'MISMATCH','reason':'REFERENCE_ENV_MISMATCH','mismatches':['cpu_model']}
+        merged,rc=admission.merge(rows,['TEST-064-05'],verdict=verdict)
+        self.assertEqual(rc,78);self.assertEqual(merged[0]['status'],'SKIPPED')
+        self.assertEqual(json.loads(merged[0]['detail'])['reason'],'REFERENCE_ENV_MISMATCH')
+        rows[0]['status']='FAIL'
+        merged,rc=admission.merge(rows,['TEST-064-05'],verdict=verdict)
+        self.assertEqual(rc,1);self.assertEqual(merged[0]['status'],'FAIL')
+
+    def derive(self,debug=None,release=None,**kw):
+        import importlib
+        self.assertTrue((PKG/'derive.py').is_file(),'the independent release derivation is missing')
+        d=importlib.import_module('derive')
+        if debug is None:
+            debug=[{'schema_version':'1.0','test_id':tid,'name':n,'status':'PASS'}
+                   for tid,req in d.REQUIRED.items() for n in req['debug']]
+        if release is None:
+            release=[{'test_id':'TEST-064-05','subscenario':s,'path':p,'status':'PASS'}
+                     for s in ('sse_fast','sse_slow','sse_reconnect','sse_conflict') for p in ('service','scope')]
+        opts={'wrapped':True,'reference':{'match':'hard'},'teardown':{'ok':True},'admission_record':{'ok':True,'verdict':{'status':'OK'}}}
+        opts.update(kw)
+        return d.derive(debug,release,**opts)
+
+    def reasons(self,rows):
+        return [json.loads(r['detail'])['reason'] for r in rows if r.get('detail')]
+
+    def test_debug_and_release_are_both_required(self):
+        rows,code=self.derive(debug=[])
+        self.assertEqual(code,1);self.assertIn('DEBUG_ROW_MISSING',self.reasons(rows))
+        rows,code=self.derive(release=[])
+        self.assertEqual(code,1);self.assertIn('SUBSCENARIO_MISSING',self.reasons(rows))
+        rows,code=self.derive()
+        self.assertEqual(code,0);self.assertIn('NOT_DELIVERED',self.reasons(rows))
+
+    def test_missing_or_ignored_required_debug_is_failure(self):
+        import importlib
+        self.assertTrue((PKG/'derive.py').is_file(),'the independent release derivation is missing')
+        d=importlib.import_module('derive')
+        debug=[{'schema_version':'1.0','test_id':t,'name':n,'status':'PASS'}
+               for t,q in d.REQUIRED.items() for n in q['debug']]
+        for variant in ('missing','ignored','infrastructure_only'):
+            rows=[dict(r) for r in debug]
+            if variant=='missing':rows=rows[1:]
+            elif variant=='ignored':rows[0]['status']='SKIPPED'
+            else:rows=[r for r in rows if r['test_id']=='TEST-064-01']
+            out,code=self.derive(debug=rows)
+            self.assertEqual(code,1);self.assertIn('DEBUG_ROW_MISSING',self.reasons(out))
+
+    def test_noise_precedes_missing_release_but_preserves_failures(self):
+        noise={'ok':True,'verdict':{'status':'NOISE','classes':['unregistered_workload']}}
+        rows,code=self.derive(release=[],admission_record=noise)
+        self.assertEqual(code,78);self.assertNotIn('SUBSCENARIO_MISSING',self.reasons(rows))
+        rows,code=self.derive(release=[{'test_id':'TEST-064-05','subscenario':'sse_fast','path':'service','status':'FAIL','reason':'LATENCY'}],admission_record=noise)
+        self.assertEqual(code,1);self.assertIn('LATENCY',self.reasons(rows))
+
+    def test_unwrapped_and_mismatch_subrecord_scope(self):
+        rows,code=self.derive(release=[],wrapped=False,teardown=None,admission_record=None)
+        self.assertEqual(code,78)
+        self.assertFalse({'CLEANUP_UNPROVEN','ADMISSION_UNPROVEN','SUBSCENARIO_MISSING'} & set(self.reasons(rows)))
+        ref={'match':'mismatch','mismatches':['cpu_model']}
+        rows,code=self.derive(release=[],reference=ref)
+        self.assertEqual(code,78);self.assertIn('REFERENCE_ENV_MISMATCH',self.reasons(rows))
+        rows,code=self.derive(release=[],reference=ref,teardown=None)
+        self.assertEqual(code,1);self.assertIn('CLEANUP_UNPROVEN',self.reasons(rows))
+        rows,code=self.derive(admission_record=None)
+        self.assertEqual(code,1);self.assertIn('ADMISSION_UNPROVEN',self.reasons(rows))
+
+    def test_phase_failure_is_not_hidden_by_not_delivered(self):
+        for phase,cause in [('backfill','BACKFILL_KILL_MISSED'),('release_build','BUILD_FAILED'),('measure','PHASE_TIMEOUT'),('debug_integration','InheritError')]:
+            with self.subTest(phase=phase):
+                rows,code=self.derive(release=[],phases=[{'phase':phase,'status':'FAIL','reason':cause}])
+                self.assertEqual(code,1)
+                self.assertTrue(any(r['name']=='m4_measure::phase_'+phase and r['status']=='FAIL' for r in rows))
+                self.assertNotIn('SUBSCENARIO_MISSING',self.reasons(rows))
+        rows,code=self.derive(debug=[],phases=[{'phase':'debug_integration','status':'FAIL','reason':'PHASE_REFUSED'}])
+        self.assertEqual(code,1);self.assertIn('DEBUG_ROW_MISSING',self.reasons(rows))
+
+    def test_duplicate_release_rows_all_fail(self):
+        row={'test_id':'TEST-064-05','subscenario':'sse_fast','path':'service','status':'PASS'}
+        rows,code=self.derive(release=[row,row])
+        self.assertEqual(code,1)
+        dup=[r for r in rows if 'sse_fast[service]' in r['name']]
+        self.assertEqual(len(dup),2)
+        self.assertTrue(all(r['status']=='FAIL' and json.loads(r['detail'])['reason']=='DUPLICATE_ROW' for r in dup))
+
+    def test_collector_evaluates_latency_and_clock_instead_of_driver_claim(self):
+        import importlib
+        self.assertTrue((PKG/'derive.py').is_file(),'the independent release derivation is missing')
+        d=importlib.import_module('derive')
+        samples=[{'seq':n,'marker':n,'emit_mono_ns':n*1000000000,'receive_mono_ns':n*1000000000+600000000,
+                  'latency_ns':600000000} for n in range(10000)]
+        facts={'status':'PASS','committed_seqs':list(range(10000)),'received_seqs':list(range(10000)),
+               'inputs':[{'accepted_seq':n,'queued_seq':n+100,'rejected_seq':n+200} for n in range(100)],
+               'kinds':{'tool':1,'decision':1,'acceptance':1},'clock':{'agent_boot_id':'boot','driver_boot_id':'boot',
+               'agent_time_ns':1,'driver_time_ns':1},'auth':{'valid':200,'missing':403,'wrong':403,'host':403}}
+        result=d.evaluate('sse_fast',samples,facts)
+        self.assertEqual(result['status'],'FAIL');self.assertEqual(result['reason'],'LATENCY')
+        samples[0]['receive_mono_ns']=-1
+        self.assertEqual(d.evaluate('sse_fast',samples,facts)['reason'],'CLOCK_ORDER')
+
+class ReferenceComparison(unittest.TestCase):
+    def module(self):
+        import importlib
+        self.assertTrue((PKG/'reference.py').is_file(),'reference comparison is missing')
+        return importlib.import_module('reference')
+
+    def test_null_is_incomplete_and_mismatch_is_78(self):
+        r=self.module()
+        hard={k:1 for k in r.HARD_KEYS}
+        ref={'hard_match':hard,'old_schema_producer':r.pin_values()}
+        observation={k:1 for k in r.PREFLIGHT_KEYS}
+        self.assertEqual(r.compare(ref,observation)['match'],'hard')
+        ref['hard_match']=dict(hard,cpu_model=None)
+        self.assertEqual(r.compare(ref,observation)['reason'],'REFERENCE_INCOMPLETE')
+        ref['hard_match']=dict(hard,cpu_model=2)
+        result=r.compare(ref,observation)
+        self.assertEqual(result['match'],'mismatch');self.assertEqual(result['exit'],78)
+        self.assertEqual(r.compare({},observation,feasibility=True)['match'],'not_compared')
+
+    def test_pin_and_cargo_defaults(self):
+        r=self.module();d=tmpdir(self);(d/'Cargo.toml').write_text('[workspace]\nmembers=[]\n')
+        self.assertEqual(r.release_profile(d),{'build_profile':'release','release_opt_level':3,'release_lto':False})
+        self.assertEqual(r.pin_values()['commit'],'cc2c2df6fb2d5dccfdefc0af5d4170093f2223c2')
+        self.assertEqual(r.verify_helper_lock(ROOT),[])
+
+    def test_merge_preserves_preflight_fields(self):
+        r=self.module();d=tmpdir(self);ref=d/'ref.json';env=d/'env.json'
+        ref.write_text(json.dumps({'hard_match':{'cpu_model':2}}));env.write_text('{"other":1}')
+        r.merge(ref,env)
+        self.assertEqual(json.loads(env.read_text()),{'other':1,'m4_reference':{'hard_match':{'cpu_model':2}}})
+
+class GroupTeardown(unittest.TestCase):
+    def guardian(self):
+        import guardian
+        d=tmpdir(self);(d/'state').mkdir();g=guardian.Guardian(d/'state',d/'sock')
+        g.hello={'exec_id':'r1','deadlines':{'work_mono':time.monotonic()+10,'cleanup_mono':time.monotonic()+30,
+                  'segment_deadline_mono':time.monotonic()+20},'declared_cgroups':[]}
+        g.manifest=lifecycle.Manifest({});g.sample_start=time.monotonic()
+        self.addCleanup(g.manifest.close)
+        return g
+
+    def test_ack_is_once_and_freezes_registration(self):
+        g=self.guardian();reply=g.handle({'op':'teardown','group':'release'},[])
+        self.assertTrue(reply['ok'],reply)
+        self.assertTrue((g.state/'teardown-ack.json').exists())
+        ack=json.loads((g.state/'teardown-ack.json').read_text())
+        self.assertEqual(ack['guardian']['pid'],os.getpid())
+        self.assertEqual(ack['segment_deadline_mono'],g.hello['deadlines']['segment_deadline_mono'])
+        self.assertFalse(g.handle({'op':'teardown','group':'release'},[])['ok'])
+        self.assertEqual(g.handle({'op':'register','item':{}},[])['error'],'teardown_started')
+        self.assertEqual(g.handle({'op':'phase_start','phase':'measure'},[])['error'],'teardown_started')
+        g.teardown_thread.join(5)
+        self.assertTrue(g.handle({'op':'teardown_status'},[])['proof']['ok'])
+        self.assertIsNone(g.trigger)
+
+    def test_late_request_cannot_extend_work_deadline(self):
+        g=self.guardian();g.hello['deadlines']['work_mono']=time.monotonic()-1
+        reply=g.handle({'op':'teardown','group':'release'},[])
+        self.assertEqual(reply.get('error'),'teardown_after_work_deadline')
+        self.assertFalse((g.state/'teardown-ack.json').exists())
+
+    def test_facility_cleanup_does_not_invalidate_finished_group_proof(self):
+        g=self.guardian();self.assertTrue(g.handle({'op':'teardown','group':'release'},[])['ok'])
+        g.teardown_thread.join(5)
+        self.assertTrue(g.teardown_proof['ok'])
+        g.start_cleanup('normal')
+        self.assertTrue(g.teardown_proof['ok'],'post-seal facilities must not invalidate the proven release group')
+
+    def test_final_verdict_freezes_window(self):
+        g=self.guardian();reply=g.handle({'op':'teardown','group':'release'},[])
+        self.assertTrue(reply['ok'],reply);g.teardown_thread.join(5)
+        first=g.handle({'op':'verdict','final':True},[])
+        self.assertTrue(first['ok']);self.assertIn('window_end_mono',first)
+        g.windows.append({'mono':time.monotonic()+100,'lock_coverage':False,'tasks':[]})
+        self.assertEqual(g.handle({'op':'verdict'},[])['verdict'],first['verdict'])
+
+class R1CollectionIntegrity(unittest.TestCase):
+    def test_old_run_and_symlinked_parent_are_rejected(self):
+        import collect
+        from unittest.mock import patch
+        old,new=tmpdir(self),tmpdir(self)
+        with patch.dict(os.environ,{'HOH_M4_EXEC_ID':'old'}):
+            record=collect.subrecord(old,'noise',{'gate':False,'mode':'component'},[])
+        with patch.dict(os.environ,{'HOH_M4_EXEC_ID':'new'}):
+            collect.begin(new)
+            dest=new/'m4/noise';dest.mkdir(parents=True)
+            shutil.copy(record,dest/'record.json')
+            with self.assertRaisesRegex(collect.CollectError,'old run'):collect.collect(new)
+        outside=tmpdir(self);(outside/'raw').write_text('x')
+        (new/'linked').symlink_to(outside,target_is_directory=True)
+        with self.assertRaisesRegex(collect.CollectError,'symlink'):collect.relative(new,new/'linked/raw')
+
+    def test_release_sample_sha_mismatch_and_duplicate_records_fail(self):
+        import collect
+        ev=tmpdir(self);collect.begin(ev);p=ev/'samples/fast.jsonl';p.parent.mkdir();p.write_text('{}\n')
+        from proc import sha256_file
+        record={'rows':[{'path':'service','subscenario':'sse_fast','samples':{'path':'samples/fast.jsonl','sha256':sha256_file(p)},'facts':{}}]}
+        collect.bound_json(ev,ev/'m4/sse/service.json',record)
+        p.write_text('changed')
+        with self.assertRaisesRegex(collect.CollectError,'sha256'):collect.collect(ev)
+        self.assertFalse((ev/'m4-measurements.json').exists())
+
+    def test_wrapper_ack_must_match_guardian_and_exec(self):
+        import wrapper
+        from unittest.mock import Mock
+        from proc import write_json
+        d=tmpdir(self)
+        r=object.__new__(wrapper.Run);r.state=d;r.guardian={'pid':12,'start':'34'};r.exec_id='current';r.rec={}
+        r.deadlines={'work_mono':10,'segment_deadline_mono':20}
+        ack={'guardian':r.guardian,'exec_id':'old','teardown_started_mono':9,'segment_deadline_mono':20}
+        write_json(d/'teardown-ack.json',ack);self.assertEqual(r.work_deadline(),10)
+        ack['exec_id']='current';write_json(d/'teardown-ack.json',ack);self.assertEqual(r.work_deadline(),20)
+        ack['teardown_started_mono']=10;write_json(d/'teardown-ack.json',ack);self.assertEqual(r.work_deadline(),10)
+
+    def test_feasibility_is_not_formal_and_missing_fixture_starts_nothing(self):
+        d=tmpdir(self);ls=locks.LockSet.fixture(d/'locks');locks.fixture_init(ls)
+        env=d/'environment.json';env.write_text('{}');marker=d/'started'
+        common=CLI+['exclusive','--fixture-locks',str(d/'locks'),'--environment',str(env)]
+        p=subprocess.run(common+['--out',str(d/'out'),'--feasibility','--','touch',str(marker)],capture_output=True,text=True)
+        self.assertEqual(p.returncode,1,p.stderr);self.assertIn('REFERENCE_INCOMPLETE',p.stderr);self.assertFalse(marker.exists())
+        p=subprocess.run(common+['--out',str(d/'other'),'--feasibility','--formal','--','true'],capture_output=True,text=True)
+        self.assertEqual(p.returncode,2);self.assertTrue(free(ls.slot) and free(ls.measure))
+
+class GroupProof(unittest.TestCase):
+    def test_failed_unit_stop_is_not_a_cleanup_proof(self):
+        from unittest.mock import patch
+        m=lifecycle.Manifest({});self.addCleanup(m.close)
+        m.units=[{'name':'owned.service','runtime_dir':'/missing','role':'host','group':'release'}]
+        with patch.object(m,'systemctl',return_value={'exit':1,'stderr':'manager unavailable'}):
+            proof=m.cleanup(time.monotonic()+5)
+        self.assertFalse(proof['ok'],'failed stop of a unit with no cgroup proof must fail closed')
+
+    def test_group_snapshot_refuses_an_identity_also_registered_as_work(self):
+        m=lifecycle.Manifest({});self.addCleanup(m.close)
+        m.register({'kind':'process','pid':os.getpid(),'start':locks.start_time(os.getpid()),'role':'workload'})
+        m.register({'kind':'process','pid':os.getpid(),'start':locks.start_time(os.getpid()),'group':'release'})
+        with self.assertRaisesRegex(ValueError,'outside the group'):
+            snapshot=m.group_snapshot('release')
+            snapshot.close()
+
+    def test_completed_group_keeps_its_sampling_history(self):
+        import guardian
+        g=guardian.Guardian(tmpdir(self),tmpdir(self)/'sock');g.hello={'declared_cgroups':[]}
+        g.manifest=lifecycle.Manifest({});g.retired_tree_cgroups=['/owned/release.scope']
+        sample={'mono':1,'lock_coverage':True,'tasks':[{'cgroup':'/owned/release.scope','runner_descendant':True}]}
+        self.assertEqual(admission.evaluate([sample],0,2,g.tree())['status'],'OK')
+
+class IntegrationDispatch(unittest.TestCase):
+    """Real cargo entry point and M4 components, synthetic cargo stdout; no nested cargo."""
+    def fixture(self):
+        import derive,reference
+        d=tmpdir(self);product=d/'repo/scripts/product';product.mkdir(parents=True)
+        for name in ('cargo-tests.sh','test_results.py','m4shared.sh'):
+            shutil.copy(ROOT/'scripts/product'/name,product/name)
+        shutil.copytree(PKG,product/'m4measure',ignore=shutil.ignore_patterns('__pycache__'))
+        (d/'repo/Cargo.toml').write_text('[workspace]\nmembers=[]\n')
+        bin_=d/'bin';bin_.mkdir()
+        names=[n for q in derive.REQUIRED.values() for n in q['debug']]
+        log='running '+str(len(names))+' tests\n'+''.join('test '+n+' ... ok\n' for n in names)
+        log+='test result: ok. '+str(len(names))+' passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s\n'
+        cargo=bin_/'cargo';cargo.write_text('#!'+sys.executable+'\nimport os,sys\nprint('+repr(log)+',end="")\nsys.exit(int(os.getenv("R1_CARGO_EXIT","0")))\n');cargo.chmod(0o755)
+        ev=d/'evidence';ev.mkdir()
+        env=dict(os.environ,PATH=str(bin_)+':'+os.environ['PATH'],HOH_EVIDENCE_DIR=str(ev),PYTHONDONTWRITEBYTECODE='1')
+        for k in ('HOH_M4_LOCKS','HOH_M4_EXEC_ID','HOH_M4_GUARDIAN'):env.pop(k,None)
+        # Unwrapped shared-lock guard uses this fixture host, never the machine lock.
+        guard=product/'m4shared.sh';guard.write_text(': # fixture host: no registered D4 lock\n')
+        hard,_=reference.observe(d/'repo',ev)
+        hard.update(allowed_cpus=[0,1,2,3],memory_max=8589934592,memory_swap_max=0,cpu_quota='400%')
+        ref={'hard_match':hard,'old_schema_producer':reference.pin_values(),'phase_limits':{p:10 for p in phases.PHASES}}
+        frozen=d/'environment.json';frozen.write_text(json.dumps({'m4_reference':ref}))
+        return d,product,ev,env,frozen,ref
+
+    def test_unwrapped_debug_only_is_78_and_failure_is_1(self):
+        for failure in (False,True):
+            with self.subTest(failure=failure):
+                d,product,ev,env,_f,_r=self.fixture()
+                if failure:env['R1_CARGO_EXIT']='101'
+                p=subprocess.run(['bash',str(product/'cargo-tests.sh'),'integration'],env=env,capture_output=True,text=True,timeout=30)
+                self.assertEqual(p.returncode,1 if failure else 78,p.stderr)
+                self.assertTrue((ev/'m4-environment.json').exists());self.assertEqual((ev/'m4-samples.jsonl').read_bytes(),b'')
+                summary=json.loads((ev/'m4-measurements.json').read_text())
+                self.assertTrue(all(p['status']=='not_executed' for p in summary['phases'][1:]))
+
+    def test_wrapped_mismatch_still_runs_debug_then_empty_group_teardown(self):
+        d,product,ev,env,frozen,ref=self.fixture()
+        ref['hard_match']['cpu_model']='different';frozen.write_text(json.dumps({'m4_reference':ref}))
+        ls=locks.LockSet.fixture(d/'locks');locks.fixture_init(ls)
+        p=subprocess.run(CLI+['exclusive','--fixture-locks',str(d/'locks'),'--out',str(d/'wrapper'),
+                         '--environment',str(frozen),'--','bash',str(product/'cargo-tests.sh'),'integration'],
+                         env=env,capture_output=True,text=True,timeout=45)
+        self.assertEqual(p.returncode,78,p.stdout+p.stderr)
+        summary=json.loads((ev/'m4-measurements.json').read_text())
+        self.assertEqual(summary['phases'][0]['status'],'PASS')
+        self.assertEqual(summary['phases'][0]['selector'],['--test','*'])
+        self.assertEqual(summary['phases'][0]['tests']['count'],7)
+        self.assertEqual(summary['subcases']['teardown']['record']['objects'],[])
+        self.assertTrue(summary['subcases']['admission']['record']['ok'])
+        self.assertEqual(json.loads((ev/'m4-environment.json').read_text())['match'],'mismatch')
+
+    def test_wrapped_release_build_failure_stops_later_phases_and_collects(self):
+        d,product,ev,env,frozen,_ref=self.fixture()
+        ls=locks.LockSet.fixture(d/'locks');locks.fixture_init(ls)
+        p=subprocess.run(CLI+['exclusive','--fixture-locks',str(d/'locks'),'--out',str(d/'wrapper'),
+                         '--environment',str(frozen),'--','bash',str(product/'cargo-tests.sh'),'integration'],
+                         env=env,capture_output=True,text=True,timeout=45)
+        self.assertEqual(p.returncode,1,p.stdout+p.stderr)
+        summary=json.loads((ev/'m4-measurements.json').read_text())
+        self.assertEqual(summary['phases'][1]['status'],'FAIL')
+        self.assertTrue(all(p['reason']=='PHASE_FAILED_EARLIER' for p in summary['phases'][2:]))
+        self.assertTrue(summary['subcases']['teardown']['record']['ok'])
+        self.assertIn('PHASE_FAILED phase=release_build',p.stderr)
+
+class SampleEvaluation(unittest.TestCase):
+    def test_thresholds_completeness_pending_and_self_report(self):
+        import copy,derive
+        samples=[{'seq':n,'marker':n,'emit_mono_ns':n*1000000000,'receive_mono_ns':n*1000000000+500000000,
+                  'latency_ns':500000000} for n in range(10000)]
+        facts={'status':'PASS','committed_seqs':list(range(10000)),'received_seqs':list(range(10000)),
+               'inputs':[{'accepted_seq':n,'queued_seq':n+100,'rejected_seq':n+200} for n in range(100)],
+               'kinds':{'tool':1,'decision':1,'acceptance':1},'clock':{'agent_boot_id':'boot','driver_boot_id':'boot',
+               'agent_time_ns':1,'driver_time_ns':1},'auth':{'valid':200,'missing':403,'wrong':403,'host':403}}
+        self.assertEqual(derive.evaluate('sse_fast',samples,facts)['status'],'PASS')
+        self.assertEqual(derive.evaluate('sse_fast',samples[:999],facts)['reason'],'SAMPLE_COUNT')
+        self.assertEqual(derive.evaluate('sse_fast',samples,dict(facts,status='FAIL'))['reason'],'SELF_REPORT_MISMATCH')
+        missing=copy.deepcopy(facts);missing['received_seqs'].pop()
+        self.assertEqual(derive.evaluate('sse_fast',samples,missing)['reason'],'INCOMPLETE_SEQS')
+        slow=dict(facts,paused_mono=10,resumed_mono=40,load_started_mono=0,eof=False,rst=False,
+                  max_pending_items=500,max_pending_bytes=1048576,oversized_events=0)
+        self.assertEqual(derive.evaluate('sse_slow',samples,slow)['status'],'PASS')
+        self.assertEqual(derive.evaluate('sse_slow',samples,dict(slow,max_pending_items=501))['reason'],'PENDING_BOUND')
+        self.assertEqual(derive.evaluate('sse_slow',samples,dict(slow,max_pending_bytes=1048577))['reason'],'PENDING_BOUND')
+        self.assertEqual(derive.evaluate('sse_slow',samples,dict(slow,resumed_mono=39))['reason'],'SLOW_STREAM')
+        conflict=dict(facts,after=1,last_event_id=2,http_status=409,code='CONFLICT')
+        self.assertEqual(derive.evaluate('sse_conflict',[],conflict)['status'],'PASS')
+        self.assertEqual(derive.evaluate('sse_conflict',[],dict(conflict,http_status=200))['status'],'FAIL')
 
 if __name__=='__main__':unittest.main()
