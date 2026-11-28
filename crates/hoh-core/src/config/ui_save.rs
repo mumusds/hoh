@@ -13,13 +13,21 @@
 //!    digest and refuse on any mismatch with `d0` (removing the temp file and leaving the target unchanged), rename
 //!    atomically into place, `fsync` the `.hoh/` directory, and clean up stale temp files matching only our own naming.
 //!
-//! # Concurrency note (decision Q8)
+//! # Concurrency and filesystem semantics (decision Q8)
 //! No inter-process lock is taken in S0. Because POSIX does not provide an atomic compare-and-rename, a narrow TOCTOU
 //! window exists between the pre-rename digest re-read and `rename(2)`: if two writers race inside that window, the
 //! later rename wins. Stale own temp files left by a crash are ignored by git (`.hoh/.gitignore` holds `*`) and cleaned
 //! on the next save only when they are regular files matching this module's exact `<pid>-<16hex>-<seq>` naming whose
 //! embedded PID is no longer alive (`kill(pid, 0) == ESRCH`) and whose mtime is at least [`STALE_TEMP_MIN_AGE`] old;
 //! temps belonging to a live PID and unrelated files are never removed.
+//!
+//! Because saving uses same-directory temp write + `rename(2)`:
+//! - A symlink at `.hoh` or `.hoh/config.toml` is refused with [`UiSaveError::SymlinkNotAllowed`] so neither the link
+//!   nor its target is modified or silently replaced.
+//! - A non-directory at `.hoh` is refused with [`UiSaveError::NotADirectory`].
+//! - A read-only regular `.hoh/config.toml` (e.g. mode `0o444`) inside a writable `.hoh/` directory is replaced by the
+//!   atomic rename (preserving the original mode on the new inode), and any existing hard links to `.hoh/config.toml`
+//!   are broken (they continue pointing at the old inode).
 
 use super::{Config, ConfigError, FILE, Keybinding, VERSION, parse};
 use sha2::{Digest as _, Sha256};
@@ -70,6 +78,10 @@ pub struct SaveOutcome {
 pub enum UiSaveError<E = String> {
     /// Target path exists but is not a regular file.
     NotRegularFile(PathBuf),
+    /// `.hoh` exists but is not a directory.
+    NotADirectory(PathBuf),
+    /// `.hoh` or `.hoh/config.toml` is a symlink, which save refuses to replace or follow.
+    SymlinkNotAllowed(PathBuf),
     /// Existing config file is not valid UTF-8.
     InvalidUtf8(PathBuf),
     /// Existing config file failed `config::parse` and cannot be safely edited.
@@ -94,6 +106,12 @@ impl<E: fmt::Display> fmt::Display for UiSaveError<E> {
         match self {
             Self::NotRegularFile(path) => {
                 write!(f, "{} is not a regular file", path.display())
+            }
+            Self::NotADirectory(path) => {
+                write!(f, "{} exists and is not a directory", path.display())
+            }
+            Self::SymlinkNotAllowed(path) => {
+                write!(f, "refusing to save through symlink {}", path.display())
             }
             Self::InvalidUtf8(path) => write!(f, "{} is not valid UTF-8", path.display()),
             Self::InvalidConfig(err) => write!(f, "invalid configuration: {err}"),
@@ -122,33 +140,24 @@ pub fn is_own_temp_name(file_name: &str) -> bool {
 
 /// Read `<project_root>/.hoh/config.toml`, compute its SHA-256 digest `d0`, and parse it with `config::parse`.
 pub fn read_snapshot<E>(project_root: &Path) -> Result<ConfigSnapshot, UiSaveError<E>> {
+    let hoh_dir = project_root.join(".hoh");
     let target = project_root.join(FILE);
-    let meta = match std::fs::metadata(&target) {
-        Ok(meta) => meta,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            // Refuse a dangling symlink rather than silently treating it as an absent file.
-            if std::fs::symlink_metadata(&target).is_ok() {
-                return Err(UiSaveError::NotRegularFile(target));
-            }
-            return Ok(ConfigSnapshot {
-                digest: None,
-                raw_bytes: None,
-                mode: None,
-                config: Config::default(),
-            });
-        }
-        Err(e) => return Err(UiSaveError::Io(e)),
-    };
-    if !meta.is_file() {
-        return Err(UiSaveError::NotRegularFile(target));
+    if !ensure_hoh_dir_kind(&hoh_dir)? {
+        return Ok(ConfigSnapshot {
+            digest: None,
+            raw_bytes: None,
+            mode: None,
+            config: Config::default(),
+        });
     }
-    let mode = Some(meta.permissions().mode() & 0o7777);
-    let raw_bytes = std::fs::read(&target).map_err(UiSaveError::Io)?;
+    let Some((raw_bytes, mode)) = read_target_no_follow(&target)? else {
+        return Ok(ConfigSnapshot {
+            digest: None,
+            raw_bytes: None,
+            mode: None,
+            config: Config::default(),
+        });
+    };
     let text =
         std::str::from_utf8(&raw_bytes).map_err(|_| UiSaveError::InvalidUtf8(target.clone()))?;
     let digest = Some(sha256_hex(&raw_bytes));
@@ -159,7 +168,7 @@ pub fn read_snapshot<E>(project_root: &Path) -> Result<ConfigSnapshot, UiSaveErr
     Ok(ConfigSnapshot {
         digest,
         raw_bytes: Some(raw_bytes),
-        mode,
+        mode: Some(mode),
         config,
     })
 }
@@ -266,7 +275,7 @@ where
             });
         }
         let hoh_dir = project_root.join(".hoh");
-        let cleaned = if hoh_dir.is_dir() {
+        let cleaned = if ensure_hoh_dir_kind(&hoh_dir)? {
             clean_stale_own_temps(&hoh_dir, None)
         } else {
             Vec::new()
@@ -331,6 +340,7 @@ where
 {
     let hoh_dir = project_root.join(".hoh");
     let target = project_root.join(FILE);
+    ensure_hoh_dir_kind(&hoh_dir)?;
     crate::state_dir::ensure(&hoh_dir).map_err(UiSaveError::Io)?;
 
     let temp_path = unique_temp_path(&hoh_dir)?;
@@ -389,25 +399,67 @@ where
     })
 }
 
-fn current_digest<E>(target: &Path) -> Result<Option<String>, UiSaveError<E>> {
-    match std::fs::metadata(target) {
+/// Checks `.hoh` via `symlink_metadata`: returns `Ok(true)` if it exists as a real directory, `Ok(false)` if absent,
+/// `SymlinkNotAllowed` if it is a symlink, and `NotADirectory` if it exists as any other non-directory type.
+fn ensure_hoh_dir_kind<E>(hoh_dir: &Path) -> Result<bool, UiSaveError<E>> {
+    match std::fs::symlink_metadata(hoh_dir) {
         Ok(meta) => {
-            if !meta.is_file() {
-                return Err(UiSaveError::NotRegularFile(target.to_path_buf()));
+            if meta.file_type().is_symlink() {
+                return Err(UiSaveError::SymlinkNotAllowed(hoh_dir.to_path_buf()));
             }
-            let bytes = std::fs::read(target).map_err(UiSaveError::Io)?;
-            Ok(Some(sha256_hex(&bytes)))
+            if !meta.file_type().is_dir() {
+                return Err(UiSaveError::NotADirectory(hoh_dir.to_path_buf()));
+            }
+            Ok(true)
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(None)
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(UiSaveError::Io(e)),
     }
+}
+
+/// Reads a regular target file without following symlinks, returning `(raw_bytes, mode & 0o7777)` or `None` if absent.
+fn read_target_no_follow<E>(target: &Path) -> Result<Option<(Vec<u8>, u32)>, UiSaveError<E>> {
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(UiSaveError::SymlinkNotAllowed(target.to_path_buf()));
+            }
+            if !meta.file_type().is_file() {
+                return Err(UiSaveError::NotRegularFile(target.to_path_buf()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(UiSaveError::Io(e)),
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(target)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                UiSaveError::SymlinkNotAllowed(target.to_path_buf())
+            } else {
+                UiSaveError::Io(e)
+            }
+        })?;
+    let meta = file.metadata().map_err(UiSaveError::Io)?;
+    if !meta.file_type().is_file() {
+        return Err(UiSaveError::NotRegularFile(target.to_path_buf()));
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(UiSaveError::Io)?;
+    Ok(Some((bytes, mode)))
+}
+
+fn current_digest<E>(target: &Path) -> Result<Option<String>, UiSaveError<E>> {
+    if let Some(hoh_dir) = target.parent()
+        && !ensure_hoh_dir_kind(hoh_dir)?
+    {
+        return Ok(None);
+    }
+    Ok(read_target_no_follow(target)?.map(|(bytes, _)| sha256_hex(&bytes)))
 }
 
 fn unique_temp_path<E>(dir: &Path) -> Result<PathBuf, UiSaveError<E>> {
@@ -1169,6 +1221,118 @@ mod tests {
         let res2 = update_keybindings(dir2.path(), &[kb("list.copy", "list", "c")], accept_all);
         assert!(matches!(res2, Err(UiSaveError::InvalidUtf8(_))));
         assert_eq!(std::fs::read(dir2.path().join(FILE))?, bad_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn symlinked_config_or_hoh_dir_is_refused_leaving_link_and_target_unchanged() -> R {
+        // Case 1: .hoh/config.toml is a symlink to a regular file.
+        let dir1 = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir1.path().join(".hoh"))?;
+        let real_target = dir1.path().join("real-config.toml");
+        let original = "config_version = \"1.0\"\n# real file\n[ui]\nmouse = true\n";
+        std::fs::write(&real_target, original)?;
+        let link_path = dir1.path().join(FILE);
+        std::os::unix::fs::symlink(&real_target, &link_path)?;
+
+        let res1 = update_keybindings(dir1.path(), &[kb("list.copy", "list", "c")], accept_all);
+        assert!(
+            matches!(res1, Err(UiSaveError::SymlinkNotAllowed(ref p)) if p == &link_path),
+            "expected SymlinkNotAllowed for symlinked config.toml, got {res1:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link_path)?
+                .file_type()
+                .is_symlink(),
+            "symlink at .hoh/config.toml must remain a symlink"
+        );
+        assert_eq!(std::fs::read_link(&link_path)?, real_target);
+        assert_eq!(std::fs::read_to_string(&real_target)?, original);
+
+        // Case 2: dangling symlink at .hoh/config.toml.
+        let dir2 = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir2.path().join(".hoh"))?;
+        let dangling = dir2.path().join(FILE);
+        std::os::unix::fs::symlink(dir2.path().join("missing.toml"), &dangling)?;
+        let res2 = update_keybindings(dir2.path(), &[kb("list.copy", "list", "c")], accept_all);
+        assert!(
+            matches!(res2, Err(UiSaveError::SymlinkNotAllowed(ref p)) if p == &dangling),
+            "expected SymlinkNotAllowed for dangling symlink, got {res2:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&dangling)?
+                .file_type()
+                .is_symlink()
+        );
+
+        // Case 3: .hoh itself is a symlink to a real directory containing config.toml.
+        let dir3 = tempfile::tempdir()?;
+        let real_hoh = dir3.path().join("real-hoh");
+        std::fs::create_dir_all(&real_hoh)?;
+        let real_cfg = real_hoh.join("config.toml");
+        std::fs::write(&real_cfg, original)?;
+        let hoh_link = dir3.path().join(".hoh");
+        std::os::unix::fs::symlink(&real_hoh, &hoh_link)?;
+
+        let res3 = update_keybindings(dir3.path(), &[kb("list.copy", "list", "c")], accept_all);
+        assert!(
+            matches!(res3, Err(UiSaveError::SymlinkNotAllowed(ref p)) if p == &hoh_link),
+            "expected SymlinkNotAllowed for symlinked .hoh, got {res3:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&hoh_link)?
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(&hoh_link)?, real_hoh);
+        assert_eq!(std::fs::read_to_string(&real_cfg)?, original);
+
+        // Case 4: symlink appears right before rename during CAS save.
+        let dir4 = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir4.path().join(".hoh"))?;
+        let snap4 = read_snapshot::<String>(dir4.path())?;
+        let ext_target = dir4.path().join("ext.toml");
+        std::fs::write(&ext_target, original)?;
+        let link4 = dir4.path().join(FILE);
+        let link4_clone = link4.clone();
+        let ext_clone = ext_target.clone();
+        let res4 = save_keybindings_with_hook(
+            dir4.path(),
+            &snap4,
+            &[kb("list.copy", "list", "c")],
+            accept_all,
+            || {
+                let _ = std::os::unix::fs::symlink(&ext_clone, &link4_clone);
+            },
+        );
+        assert!(
+            matches!(res4, Err(UiSaveError::SymlinkNotAllowed(ref p)) if p == &link4),
+            "expected SymlinkNotAllowed on concurrent symlink swap, got {res4:?}"
+        );
+        assert!(std::fs::symlink_metadata(&link4)?.file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&ext_target)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn regular_file_at_hoh_dir_is_refused_with_not_a_directory() -> R {
+        let dir = tempfile::tempdir()?;
+        let hoh_file = dir.path().join(".hoh");
+        let sentinel = "not a directory\n";
+        std::fs::write(&hoh_file, sentinel)?;
+
+        let res_save = update_keybindings(dir.path(), &[kb("list.copy", "list", "c")], accept_all);
+        assert!(
+            matches!(res_save, Err(UiSaveError::NotADirectory(ref p)) if p == &hoh_file),
+            "expected NotADirectory on save, got {res_save:?}"
+        );
+        let res_restore = restore_default_keybindings(dir.path(), accept_all);
+        assert!(
+            matches!(res_restore, Err(UiSaveError::NotADirectory(ref p)) if p == &hoh_file),
+            "expected NotADirectory on restore, got {res_restore:?}"
+        );
+        assert!(hoh_file.is_file());
+        assert_eq!(std::fs::read_to_string(&hoh_file)?, sentinel);
         Ok(())
     }
 
