@@ -10,10 +10,21 @@
 //!   by grapheme cluster. Home and End go to the start and end of the cursor's line.
 //! - Every edit says whether the draft's content changed: the submit-arming guard re-arms only on a change (`guard`).
 //! - [`view`] wraps the lines into rows of whole grapheme clusters with the width function the caller passes: the
-//!   cells ratatui draws today (`tui::editor::cells`), the measured spans of the width tables later (M4-T07 S4).
+//!   cells ratatui draws today (`tui::editor::cells`). It is not what the measured width tables draw with, and S4
+//!   does not just pass it their spans ([`Intersection::columns`]): a cluster drawn as its `<U+XXXX ...>` fallback
+//!   wraps at any of its ASCII characters ([`Intersection::layout`]), which rows of whole graphemes cannot show, and
+//!   the view wraps the cursor's line from its start and each line above the cursor's whole, so a 1 MiB line is
+//!   measured on every draw.
+//! - S4 entry requirement (M4-T07 S4, recorded as its entry condition; not met by this slice): a bounded,
+//!   viewport-windowed layout over [`Placed`] cells that wraps fallback strings at ASCII boundaries, keeps the cursor
+//!   on cluster boundaries, and never lays out a whole 1 MiB line in a draw. Today both this view and
+//!   [`Intersection::layout`] lay a whole line out.
 //!
 //! [`new_line`]: MultilineEditor::new_line
 //! [`view`]: MultilineEditor::view
+//! [`Intersection::columns`]: crate::width::Intersection::columns
+//! [`Intersection::layout`]: crate::width::Intersection::layout
+//! [`Placed`]: crate::width::Placed
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -200,8 +211,10 @@ impl MultilineEditor {
     /// At most `height` rows of at most `width` cells around the cursor, `cells` giving a grapheme's cells. Each line
     /// is wrapped into rows of whole graphemes; a grapheme wider than `width` has a row of its own. The cursor's column
     /// is always below `width`: when it is at the end of a full row, it begins a row of its own. Rows above the
-    /// cursor's are shown first, as many as fit, then rows below. A draw wraps only the lines it shows, and the
-    /// cursor's line and the one after it only as far as it shows them (M1T08R-31: not the whole text).
+    /// cursor's are shown first, as many as fit, then rows below. A draw wraps only the lines it shows (M1T08R-31: not
+    /// the whole text): each line after the cursor's only as far as it shows it, the cursor's line from its start to
+    /// the last row it shows, and each line above the cursor's whole. Its work is bounded by those lines, not by the
+    /// rows shown (the S4 entry requirement in the module docs).
     pub fn view(&self, width: usize, height: usize, cells: impl Fn(&str) -> usize) -> View<'_> {
         if width == 0 || height == 0 {
             return View {
