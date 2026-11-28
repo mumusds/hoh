@@ -147,27 +147,15 @@ pub fn fold_events(events: &[Value]) -> Projection {
     folded
 }
 
-const KNOWN: &[&str] = &[
-    "run.mode_changed",
-    "run.mode_change_pending",
-    "input.queued",
-    "input.delivered",
-    "input.applied",
-    "input.rejected",
-    "input.reserved",
-    "input.released",
-    "public.message",
-];
+/// One public event body stays in the payload only up to this size (CR-028). A longer body is an
+/// object; this fold shows a block reference and does not read it (that read is M4-T05).
+const INLINE_BYTES: usize = 16 * 1024;
 
 fn view_of(event: &Value) -> SeqView {
     let kind = event["kind"].as_str().unwrap_or("").to_owned();
     let payload = &event["payload"];
-    let body = payload["text"]
-        .as_str()
-        .or_else(|| payload["message"].as_str())
-        .or_else(|| payload["body"].as_str());
-    let text = body.map_or_else(|| kind.clone(), visible);
-    let known = KNOWN.contains(&kind.as_str());
+    let text = shown_text(&kind, payload);
+    let known = !hoh_core::kinds::EventKind::from_wire(&kind).is_unknown();
     // Reservation and release are routing activity. They are not QUEUED, DELIVERED,
     // APPLIED or REJECTED, even when the payload carries `to` or a release reason.
     let input_state = if matches!(kind.as_str(), "input.reserved" | "input.released") {
@@ -216,6 +204,45 @@ fn view_of(event: &Value) -> SeqView {
         kind,
         text,
     }
+}
+
+/// What the Workspace may show. `public.message` uses `text` when that field is present and at
+/// most [`INLINE_BYTES`]; otherwise the line names `block_id` and leaves the body for a later read.
+/// Any other kind prefers `summary`, then a short `text`/`message`/`body`.
+fn shown_text(kind: &str, payload: &Value) -> String {
+    if kind == "public.message" {
+        return message_line(payload);
+    }
+    if let Some(summary) = payload["summary"].as_str() {
+        return visible(summary);
+    }
+    if let Some(text) = payload_body(payload)
+        && text.len() <= INLINE_BYTES
+    {
+        return visible(text);
+    }
+    block_reference(payload).unwrap_or_else(|| kind.to_owned())
+}
+
+fn message_line(payload: &Value) -> String {
+    match payload["text"].as_str() {
+        Some(text) if text.len() <= INLINE_BYTES => visible(text),
+        _ => block_reference(payload).unwrap_or_else(|| "块引用 无".to_owned()),
+    }
+}
+
+fn payload_body(payload: &Value) -> Option<&str> {
+    payload["text"]
+        .as_str()
+        .or_else(|| payload["message"].as_str())
+        .or_else(|| payload["body"].as_str())
+}
+
+fn block_reference(payload: &Value) -> Option<String> {
+    payload["block_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("块引用 {}", visible(id)))
 }
 
 /// ESC, OSC (`ESC ]`) and other C0/DEL as visible tokens. The result holds no raw ESC.
@@ -439,5 +466,80 @@ mod tests {
         ]);
         assert_eq!(rejected.inputs["R"].path, ["QUEUED", "REJECTED"]);
         assert_eq!(rejected.inputs["R"].reason.as_deref(), Some("refused"));
+    }
+
+    /// AC-010-04. Unknown means the kind registry has no row. A hand list would mark every
+    /// registered kind outside those nine as `UI_UNKNOWN_EVENT`.
+    #[test]
+    fn test_010_04_registered_kinds_are_known_and_an_unregistered_kind_is_not() {
+        for kind in hoh_core::kinds::ProducedEventKind::ALL {
+            let folded = fold_events(&[ev(1, kind.as_str(), json!({}))]);
+            assert_eq!(
+                folded.seqs[&1].code,
+                None,
+                "{} is registered, so it is not UI_UNKNOWN_EVENT",
+                kind.as_str()
+            );
+        }
+        let unknown = fold_events(&[ev(
+            2,
+            "widget.frobnicate",
+            json!({"summary": "公开摘要\u{1b}[31m"}),
+        )]);
+        let view = &unknown.seqs[&2];
+        assert_eq!(view.kind, "widget.frobnicate");
+        assert_eq!(view.code, Some("UI_UNKNOWN_EVENT"));
+        assert_eq!(view.text, "公开摘要<ESC>[31m");
+        assert!(!view.text.contains('\u{1b}'));
+    }
+
+    /// AC-010-04. `public.message` shows `text` only while it is inline (≤16 KiB). A longer body,
+    /// or a payload with no `text`, is a block-reference line. Reading that body is T05.
+    #[test]
+    fn test_010_04_public_message_inline_text_or_block_reference() {
+        const INLINE: usize = 16 * 1024;
+        let exact: String = "a".repeat(INLINE);
+        let over: String = "b".repeat(INLINE + 1);
+        let inline = ev(
+            1,
+            "public.message",
+            json!({"text": exact, "block_id": "in-a/public"}),
+        );
+        let external = ev(
+            2,
+            "public.message",
+            json!({"text": over, "block_id": "in-b/public"}),
+        );
+        let missing = ev(
+            3,
+            "public.message",
+            json!({"block_id": "attempt-1/public/text/k", "refs": [{"sha256": "abc"}]}),
+        );
+        let events = vec![inline, external, missing];
+        let full = fold_events(&events);
+        assert_eq!(full.seqs[&1].text, exact, "16 KiB of text stays inline");
+        assert_eq!(full.seqs[&1].code, None);
+        assert_eq!(full.seqs[&2].text, "块引用 in-b/public");
+        assert!(
+            !full.seqs[&2].text.contains(&"b".repeat(32)),
+            "an external body is not copied into the projection: {}",
+            full.seqs[&2].text
+        );
+        assert_eq!(full.seqs[&3].text, "块引用 attempt-1/public/text/k");
+        assert_eq!(
+            full.seqs[&2].code, None,
+            "public.message stays a known kind"
+        );
+        let mut replay = events.clone();
+        replay.push(events[1].clone());
+        assert_eq!(
+            full,
+            fold_events(&replay),
+            "a repeated seq stays field-equal"
+        );
+        let mut split = Projection::default();
+        split.absorb_all(&events[..1]);
+        split.absorb_all(&events[1..]);
+        assert_eq!(full, split);
     }
 }

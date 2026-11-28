@@ -1400,16 +1400,28 @@ impl App {
             } else {
                 None
             };
-            let line = match payload["attempt_id"].as_str() {
+            let (summary, unknown) = match run.folded.seqs.get(&seq) {
+                Some(view) => (view.text.clone(), view.code == Some("UI_UNKNOWN_EVENT")),
+                None => (kind.to_owned(), false),
+            };
+            // Unknown kinds stay visible: the code, the seq, the kind and the public summary.
+            // A public message shows its inline text, or a block reference when the body is external.
+            let line = if unknown {
+                format!("#{seq} {kind} UI_UNKNOWN_EVENT {summary}")
+            } else if kind == "public.message" {
+                format!("#{seq} {kind} {summary}")
+            } else if let Some(attempt) = payload["attempt_id"].as_str()
+                && kind == "attempt.tracking"
+                && payload["tracking"] == "proc"
+            {
                 // An attempt tracked by the degraded /proc scan: said with which and why, and counted on the status bar.
-                Some(attempt) if kind == "attempt.tracking" && payload["tracking"] == "proc" => {
-                    run.degraded.insert(attempt.to_owned());
-                    format!(
-                        "#{seq} {kind}：{attempt} 的进程跟踪降级为 proc（{}）",
-                        payload["reason"].as_str().unwrap_or("原因未记录")
-                    )
-                }
-                _ => format!("#{seq} {kind}"),
+                run.degraded.insert(attempt.to_owned());
+                format!(
+                    "#{seq} {kind}：{attempt} 的进程跟踪降级为 proc（{}）",
+                    payload["reason"].as_str().unwrap_or("原因未记录")
+                )
+            } else {
+                format!("#{seq} {kind}")
             };
             (
                 kind.to_owned(),
