@@ -1,5 +1,7 @@
 //! Read model for `getRun.projection.ui.task` at snapshot H (CR-028 C3 / M4A-002 / M4A-502).
 
+use super::pages::QueryStats;
+use super::query_sql::{StmtId, stmt};
 use super::{PersistError, sqlite_error};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -93,7 +95,9 @@ pub(super) fn ui_task_in(
             "watermark must be non-negative".to_owned(),
         ));
     }
-    let current_max = super::commands::max_seq(conn)?;
+    let current_max: i64 = stmt(conn, StmtId::Watermark)?
+        .query_row([], |row| row.get(0))
+        .map_err(sqlite_error)?;
     if watermark > current_max {
         return Err(PersistError::BadRequest(format!(
             "watermark {watermark} exceeds committed watermark {current_max}"
@@ -291,22 +295,72 @@ fn task_phase(
     task: &TaskMeta,
     watermark: i64,
 ) -> Result<Option<String>, PersistError> {
-    if super::spec_review::work_of(conn, &task.task_id)?.is_some() {
+    task_phase_counted(conn, task, watermark, &mut QueryStats::default())
+}
+
+fn task_phase_counted(
+    conn: &Connection,
+    task: &TaskMeta,
+    watermark: i64,
+    stats: &mut QueryStats,
+) -> Result<Option<String>, PersistError> {
+    let serving = super::ui::status_counted(conn, stats)?;
+    if !serving.index_ready || serving.indexed_through < watermark {
+        return Err(PersistError::Busy("index_rebuilding".to_owned()));
+    }
+    let work: Option<String> = stats.registered_row_optional(
+        conn,
+        StmtId::TaskWorkOf,
+        params![
+            serving.generation,
+            task.task_id,
+            super::spec_review::OPENED,
+            0,
+            watermark
+        ],
+        |row| row.get(4),
+    )?;
+    if let Some(raw) = work {
+        stats.rows_read += 1;
+        stats.payloads_decoded += 1;
+        let work: Value = serde_json::from_str(&raw).map_err(|error| {
+            PersistError::IntegrityViolation(format!("invalid spec_review.opened: {error}"))
+        })?;
+        // Retain the authority helper's required fields: a damaged work record is not a
+        // valid readiness phase. The snapshot bounds and identity come from the registered seek.
+        if work["review_id"].as_str().is_none()
+            || work["spec_revision"].as_i64().is_none()
+            || work["spec_sha256"].as_str().is_none()
+            || work["git_commit"].as_str().is_none()
+        {
+            return Err(PersistError::IntegrityViolation(
+                "invalid spec_review.opened work fields".to_owned(),
+            ));
+        }
         return Ok(Some("readiness".to_owned()));
     }
-    let rework: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE kind = 'task.rework' AND seq <= ?1 \
-             AND json_extract(payload_json, '$.task_id') = ?2)",
-            params![watermark, task.task_id],
-            |r| r.get(0),
-        )
-        .map_err(sqlite_error)?;
+    let rework: Option<i64> = stats.registered_row_optional(
+        conn,
+        StmtId::TaskRework,
+        params![
+            serving.generation,
+            task.task_id,
+            "task.rework",
+            0,
+            watermark
+        ],
+        |row| row.get(0),
+    )?;
+    stats.rows_read += usize::from(rework.is_some());
     let supervision = task.role == super::wakes::COMMANDER;
-    Ok(
-        crate::skills::phase(&task.role, &task.kind, task.writer, supervision, rework)
-            .map(str::to_owned),
+    Ok(crate::skills::phase(
+        &task.role,
+        &task.kind,
+        task.writer,
+        supervision,
+        rework.is_some(),
     )
+    .map(str::to_owned))
 }
 
 #[cfg(test)]
