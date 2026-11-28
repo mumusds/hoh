@@ -1229,10 +1229,18 @@ struct Prep {
 
 impl Prep {
     fn start(name: &str, mode: &str, kill_grace: &str) -> R<Prep> {
+        Prep::launch(Prep::dir(name)?, mode, kill_grace)
+    }
+
+    /// `<T>` for a test that prepares `<T>/locks` or starts something else before the preparation.
+    fn dir(name: &str) -> R<tempfile::TempDir> {
         let disk = std::fs::canonicalize(repository())?;
-        let t = tempfile::Builder::new()
+        Ok(tempfile::Builder::new()
             .prefix(&format!("m4t03-f1-{name}-"))
-            .tempdir_in(disk.parent().ok_or("the repository has no parent")?)?;
+            .tempdir_in(disk.parent().ok_or("the repository has no parent")?)?)
+    }
+
+    fn launch(t: tempfile::TempDir, mode: &str, kill_grace: &str) -> R<Prep> {
         let (w, locks, stub, root) = (
             t.path().join("w"),
             t.path().join("locks"),
@@ -1780,6 +1788,115 @@ fn m4_fixture_verify_fail_ends_the_work() -> R {
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// Whether process `pid` has a descriptor open on `path`.
+fn has_open(pid: u32, path: &Path) -> bool {
+    std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+        fds.flatten()
+            .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|t| t == path))
+    })
+}
+
+/// M4T03F1-001: a preparation that starts while `exclusive` waits for the slot (its first residue check passed), and
+/// whose wrapper is SIGKILLed before the slot is free (its shared lock goes, its scope and command stay). Once
+/// `exclusive` holds both locks it finds the residue, closes the two locks it took and refuses: MEASUREMENT_BUSY,
+/// prepare_residue, its real wait; no guardian, no load.
+#[test]
+fn m4_fixture_prepare_residue_during_the_lock_wait_busy() -> R {
+    let t = Prep::dir("lockwait")?;
+    let locks = t.path().join("locks");
+    let init = Command::new("python3")
+        .args([
+            "-c",
+            "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import locks; \
+             locks.fixture_init(locks.LockSet.fixture(Path(sys.argv[2])))",
+        ])
+        .arg(package())
+        .arg(&locks)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()?;
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let (slot_path, measure_path) = (locks.join("slot.lock"), locks.join("measure.lock"));
+    let slot = std::fs::File::open(&slot_path)?;
+    rustix::fs::flock(&slot, rustix::fs::FlockOperation::LockExclusive)?;
+    let out = t.path().join("exclusive-lockwait");
+    let marker = t.path().join("exclusive-lockwait.started");
+    let mut ex = m4(&["exclusive", "--out"])
+        .arg(&out)
+        .arg("--fixture-locks")
+        .arg(&locks)
+        .args(["--wait-cap", "30", "--", "touch"])
+        .arg(&marker)
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(
+            t.path().join("exclusive-lockwait.stderr"),
+        )?)
+        .spawn()?;
+    let end = Instant::now() + Duration::from_secs(20);
+    while !has_open(ex.id(), &slot_path) {
+        assert!(
+            Instant::now() < end && ex.try_wait()?.is_none(),
+            "exclusive did not come to wait for the slot"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut prep = Prep::launch(t, "plain", "5")?;
+    prep.wait_up(&["command", "grandchild"], false)?;
+    let unit = prep.unit()?;
+    let rec = prep.record()?;
+    let leader = (
+        rec["leader"]["pid"].as_i64().ok_or("leader pid")?,
+        rec["leader"]["start"]
+            .as_str()
+            .ok_or("leader start")?
+            .to_owned(),
+    );
+    prep.child.kill()?;
+    prep.child.wait()?;
+    let waited_before_release = Instant::now();
+    drop(slot);
+    let status = wait_bounded(&mut ex, Duration::from_secs(60));
+    if status.is_err() {
+        let _ = ex.kill();
+        let _ = ex.wait();
+    }
+    let code = status?.code();
+    let held_s = waited_before_release.elapsed();
+    let ex_rec = read_json(&out.join("wrapper.json"))?;
+    let busy = read_json(&out.join("busy.json")).unwrap_or(Value::Null);
+    let residue_live = load_state(&unit)? == "loaded" && alive_as(leader.0, &leader.1);
+    let checks = json!({
+        "exclusive_busy_78": code == Some(78) && ex_rec["reason"] == "MEASUREMENT_BUSY",
+        "exclusive_prepare_residue": ex_rec["classes"] == json!(["prepare_residue"])
+            && busy["scopes"].as_array().is_some_and(|s| s.iter().any(|x| x.as_str() == Some(unit.as_str()))),
+        "found_with_both_locks_held": busy["checked"] == "both_locks_held"
+            && busy["admission"].as_array().is_some_and(|a| a.len() == 2),
+        "waited_s_is_the_real_wait": busy["waited_s"].as_f64().is_some_and(|w| w > 0.0)
+            && ex_rec["waited_s"] == busy["waited_s"],
+        "exclusive_load_not_started": !marker.exists(),
+        "no_guardian": ex_rec.get("guardian").is_none() && !out.join("guardian").exists(),
+        "locks_closed_again": ex_rec["released"].is_object() && exclusive_free(&slot_path)?
+            && exclusive_free(&measure_path)?,
+        "the_residue_was_live": residue_live,
+    });
+    let reap = m4(&["fixture-prepare", "--reap"]).arg(prep.w()).output()?;
+    let reaped = read_json(&prep.w().join("reap.json")).unwrap_or(Value::Null);
+    prep.done = reap.status.success() && descendants_gone(&prep);
+    assert_all(
+        &checks,
+        &format!("held {held_s:?} {ex_rec} {busy} {reaped}"),
+    )?;
+    assert!(
+        prep.done,
+        "--reap: {} {reaped}",
+        String::from_utf8_lossy(&reap.stderr)
     );
     Ok(())
 }

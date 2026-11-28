@@ -34,7 +34,8 @@ function, which takes any argv (the lifecycle tests run a stub through `componen
 5. **This wrapper SIGKILLed.** The lock goes with its descriptor; the scope and its processes stay. `--reap <W>` reads
    `wrapper.json` and `descendants.jsonl`, stops the scope (inode checked before `cgroup.kill`), checks every recorded
    pid is gone or another process, and writes `<W>/reap.json`. `exclusive` refuses at once (MEASUREMENT_BUSY,
-   prepare_residue) while the scope is loaded.
+   prepare_residue) while the scope is loaded, before any lock or registry wait, and asks again once it holds both
+   locks (a preparation that started while it waited).
 6. **Exit.** The command's exit (systemd-run's, which in scope mode runs it with the same pid and passes it back; the
    lifecycle tests check this); 128+N for a signal N. Exit 0 with no `<R>/manifest.json` is 1.
 
