@@ -888,6 +888,12 @@ pub(crate) fn session_matches(
         && (!launch.resume || opened.is_some_and(|o| noted.contains(o)))
 }
 
+/// The `prompt` command `id` that sends `message` as the turn's input: what the driver sends, and what the input frame
+/// budget encodes (`input_budget`).
+pub fn prompt_command(id: &str, message: &str) -> Value {
+    json!({"id": id, "type": "prompt", "message": message})
+}
+
 impl<'a> Rpc<'a> {
     fn new(
         turn: &'a Turn,
@@ -1159,9 +1165,7 @@ impl<'a> Rpc<'a> {
                         } else if self.lines.is_some() {
                             let prompt_id = self.command_id("prompt");
                             self.pending.insert(prompt_id.clone(), Pending::Prompt);
-                            self.send(
-                                json!({"id": prompt_id, "type": "prompt", "message": turn.prompt}),
-                            );
+                            self.send(prompt_command(&prompt_id, &turn.prompt));
                             self.prompt_sent = true;
                         }
                     }
