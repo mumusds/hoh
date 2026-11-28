@@ -13,11 +13,18 @@ pub(super) struct QueryStats {
     pub(super) payloads_decoded: usize,
     pub(super) vm_steps: u64,
     pub(super) fullscan_steps: u64,
+    pub(super) statements: u64,
+    pub(super) compiled_statements: u64,
 }
 
 impl QueryStats {
     #[inline]
     pub(super) fn record_stmt(&mut self, stmt: &Statement<'_>) {
+        self.statements += 1;
+        // Run survives cache reuse; the first execution belongs to a freshly compiled statement.
+        // Include automatic schema-driven recompilations, then reset only that delta counter.
+        self.compiled_statements += u64::from(stmt.get_status(StatementStatus::Run) == 1)
+            + u64::try_from(stmt.reset_status(StatementStatus::RePrepare)).unwrap_or(0);
         self.vm_steps = self
             .vm_steps
             .saturating_add(u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0));
@@ -26,6 +33,40 @@ impl QueryStats {
         );
         stmt.reset_status(StatementStatus::VmStep);
         stmt.reset_status(StatementStatus::FullscanStep);
+    }
+
+    pub(super) fn registered_row<T, P, F>(
+        &mut self,
+        conn: &Connection,
+        id: super::query_sql::StmtId,
+        params: P,
+        f: F,
+    ) -> Result<T, PersistError>
+    where
+        P: Params,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    {
+        let mut statement = super::query_sql::stmt(conn, id)?;
+        let result = statement.query_row(params, f);
+        self.record_stmt(&statement);
+        result.map_err(sqlite_error)
+    }
+
+    pub(super) fn registered_row_optional<T, P, F>(
+        &mut self,
+        conn: &Connection,
+        id: super::query_sql::StmtId,
+        params: P,
+        f: F,
+    ) -> Result<Option<T>, PersistError>
+    where
+        P: Params,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    {
+        let mut statement = super::query_sql::stmt(conn, id)?;
+        let result = statement.query_row(params, f).optional();
+        self.record_stmt(&statement);
+        result.map_err(sqlite_error)
     }
 
     pub(super) fn query_row<T, P, F>(

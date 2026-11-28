@@ -1,14 +1,14 @@
 //! Typed project and run Timeline queries with query-time kind classification (CR-028 §2, REQ-064, REQ-013).
 
 use super::pages::{Cursor, CursorError, QueryError, QueryStats, query_digest};
+use super::query_sql::{StmtId, stmt};
 use super::{PersistError, sqlite_error};
-use crate::kinds::{EventIdentity, EventKind, Layer, ProducedEventKind};
+use crate::kinds::{EventIdentity, EventKind, Layer};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::OnceLock;
 
 /// Maximum serialized JSON byte budget for `items` per TimelinePage (CR-028 §1 / OpenAPI `TimelinePage`).
 const MAX_PAGE_BODY_BYTES: usize = 256 << 10;
@@ -166,19 +166,12 @@ fn query_in_tx(
     filter: &TimelineFilter,
 ) -> Result<(TimelinePage, QueryStats), QueryError> {
     let mut stats = QueryStats::default();
-    let current_max: i64 =
-        stats.query_row(conn, "SELECT coalesce(max(seq), 0) FROM events", [], |r| {
-            r.get(0)
-        })?;
+    let current_max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;
 
     // Explicitly named Run must exist (404 RUN_NOT_FOUND).
     if let Some(run_id) = &filter.run_id {
-        let exists: bool = stats.query_row(
-            conn,
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id = ?1)",
-            params![run_id],
-            |r| r.get(0),
-        )?;
+        let exists: bool =
+            stats.registered_row(conn, StmtId::RunExists, params![run_id], |r| r.get(0))?;
         if !exists {
             return Err(QueryError::RunNotFound(run_id.clone()));
         }
@@ -303,9 +296,9 @@ fn query_in_tx(
         tail_hidden_cache.insert(run_id.clone(), hidden);
         // Fast path: filtering by an open iteration of a tail-hidden run matches nothing.
         if hidden && let Some(iter_key) = &filter.iteration_id {
-            let iter_info: Option<(String, Option<i64>)> = stats.query_row_optional(
+            let iter_info: Option<(String, Option<i64>)> = stats.registered_row_optional(
                 conn,
-                "SELECT run_id, close_seq FROM ui_iteration_ranges WHERE generation = ?1 AND iteration_key = ?2",
+                StmtId::IterationRange,
                 params![idx.generation, iter_key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
@@ -329,7 +322,8 @@ fn query_in_tx(
     };
 
     let window_cap = TIMELINE_WINDOW_ENTRIES.max(filter.limit.saturating_add(1));
-    let decode_cap = POST_DECODE_SCAN_CAP.max(filter.limit.saturating_add(1));
+    // The limit is at most 500; a continuation replaces decoding a 501st lookahead descriptor.
+    let decode_cap = POST_DECODE_SCAN_CAP.max(filter.limit);
     let mut items: Vec<BlockDescriptor> = Vec::new();
     let mut body_bytes: usize = 2; // "[]"
     let mut cursor_pos: Option<i64> = None;
@@ -486,17 +480,17 @@ fn validate_cross_run(
 ) -> Result<(), QueryError> {
     let iter_run: Option<String> = match &filter.iteration_id {
         Some(iter_key) => {
-            let from_ranges: Option<String> = stats.query_row_optional(
+            let from_ranges: Option<String> = stats.registered_row_optional(
                 conn,
-                "SELECT run_id FROM ui_iteration_ranges WHERE generation = ?1 AND iteration_key = ?2 LIMIT 1",
+                StmtId::IterationRun,
                 params![generation, iter_key],
                 |r| r.get(0),
             )?;
             match from_ranges {
                 Some(r) => Some(r),
-                None => stats.query_row_optional(
+                None => stats.registered_row_optional(
                     conn,
-                    "SELECT run_id FROM iterations WHERE iteration_id = ?1 LIMIT 1",
+                    StmtId::LegacyIterationRun,
                     params![iter_key],
                     |r| r.get(0),
                 )?,
@@ -506,12 +500,10 @@ fn validate_cross_run(
     };
 
     let att_run: Option<String> = match &filter.attempt_id {
-        Some(att_id) => stats.query_row_optional(
-            conn,
-            "SELECT t.run_id FROM attempts a JOIN tasks t USING(task_id) WHERE a.attempt_id = ?1 LIMIT 1",
-            params![att_id],
-            |r| r.get(0),
-        )?,
+        Some(att_id) => {
+            stats
+                .registered_row_optional(conn, StmtId::AttemptRun, params![att_id], |r| r.get(0))?
+        }
         None => None,
     };
 
@@ -540,204 +532,9 @@ fn validate_cross_run(
     Ok(())
 }
 
-/// Pre-formatted SQL kind lists derived directly from the central slice-2 [`ProducedEventKind`]
-/// classification registry (never hand-maintained).
-struct KindSqlSets {
-    all_known: String,
-    project: String,
-    iteration: String,
-    agent: String,
-    iteration_only: String,
-}
-
-fn kind_sql_sets() -> &'static KindSqlSets {
-    static SETS: OnceLock<KindSqlSets> = OnceLock::new();
-    SETS.get_or_init(|| {
-        let quote = |k: ProducedEventKind| format!("'{}'", k.as_str().replace('\'', "''"));
-        let join = |iter: Vec<String>| iter.join(",");
-        let all_known = join(ProducedEventKind::ALL.iter().copied().map(quote).collect());
-        let project = join(
-            ProducedEventKind::ALL
-                .iter()
-                .copied()
-                .filter(|&k| {
-                    k != ProducedEventKind::SessionNative
-                        && k != ProducedEventKind::PublicDiagnostic
-                        && k.class().contains(&Layer::Project)
-                })
-                .map(quote)
-                .collect(),
-        );
-        let iteration = join(
-            ProducedEventKind::ALL
-                .iter()
-                .copied()
-                .filter(|&k| {
-                    k != ProducedEventKind::SessionNative
-                        && k != ProducedEventKind::PublicDiagnostic
-                        && k.class().contains(&Layer::Iteration)
-                })
-                .map(quote)
-                .collect(),
-        );
-        let agent = join(
-            ProducedEventKind::ALL
-                .iter()
-                .copied()
-                .filter(|&k| {
-                    k != ProducedEventKind::SessionNative
-                        && k != ProducedEventKind::PublicDiagnostic
-                        && k.class().contains(&Layer::Agent)
-                })
-                .map(quote)
-                .collect(),
-        );
-        let iteration_only = join(
-            ProducedEventKind::ALL
-                .iter()
-                .copied()
-                .filter(|&k| {
-                    k != ProducedEventKind::SessionNative
-                        && k != ProducedEventKind::PublicDiagnostic
-                        && k.class() == [Layer::Iteration]
-                })
-                .map(quote)
-                .collect(),
-        );
-        KindSqlSets {
-            all_known,
-            project,
-            iteration,
-            agent,
-            iteration_only,
-        }
-    })
-}
-
-/// Build a boolean SQL expression (evaluated per row inside the bounded index window, never as a
-/// `WHERE` predicate that would cause SQLite to scan past `win_limit`) that determines whether
-/// `e.payload_json` should be returned to Rust for decoding. Zero `json_extract` on hot paths
-/// (DC-M4T03S5a Rules 2 & 5).
-fn build_payload_match_expr(
-    args: &mut Vec<SqlValue>,
-    filter: &TimelineFilter,
-    h: i64,
-    single_run_hidden: Option<bool>,
-    primary: &str,
-) -> String {
-    let mut conds: Vec<String> = Vec::new();
-    if primary != "run_id"
-        && let Some(run_id) = &filter.run_id
-    {
-        args.push(SqlValue::Text(run_id.clone()));
-        conds.push(format!("i.run_id = ?{}", args.len()));
-    }
-    if primary != "attempt_id"
-        && let Some(attempt_id) = &filter.attempt_id
-    {
-        args.push(SqlValue::Text(attempt_id.clone()));
-        conds.push(format!("i.attempt_id = ?{}", args.len()));
-    }
-    if primary != "iteration_id"
-        && let Some(iter_id) = &filter.iteration_id
-    {
-        args.push(SqlValue::Text(iter_id.clone()));
-        conds.push(format!("i.iteration_key = ?{}", args.len()));
-    }
-    if primary != "role"
-        && let Some(role) = &filter.role
-    {
-        args.push(SqlValue::Text(role.clone()));
-        conds.push(format!("i.role = ?{}", args.len()));
-    }
-    if let Some(epoch) = filter.role_epoch {
-        args.push(SqlValue::Integer(epoch));
-        let p = args.len();
-        conds.push(format!(
-            "(i.role_epoch = ?{p} OR e.kind = 'handoff.prepared')"
-        ));
-    }
-    if primary != "session_id"
-        && let Some(session_id) = &filter.session_id
-    {
-        args.push(SqlValue::Text(session_id.clone()));
-        let p = args.len();
-        conds.push(format!(
-            "(i.session_id = ?{p} OR e.kind IN ('handoff.prepared', 'handoff.delivered', 'handoff.undelivered', 'handoff.superseded', 'session.start'))"
-        ));
-    }
-
-    if let Some(level) = filter.level {
-        let sets = kind_sql_sets();
-        match level {
-            Layer::Agent => {
-                if single_run_hidden == Some(true) {
-                    args.push(SqlValue::Integer(h));
-                    let p_h = args.len();
-                    conds.push(format!(
-                        "NOT (i.iteration_key IS NOT NULL AND (r.close_seq IS NULL OR r.close_seq > ?{p_h}))"
-                    ));
-                }
-                conds.push(format!(
-                    "(e.kind IN ({agent}) \
-                      OR (e.kind = 'session.native' AND i.role IS NOT NULL AND i.role_epoch IS NOT NULL) \
-                      OR (i.attempt_id IS NOT NULL AND (e.kind = 'public.diagnostic' OR e.kind NOT IN ({all}))))",
-                    agent = sets.agent,
-                    all = sets.all_known,
-                ));
-            }
-            Layer::Iteration => {
-                if single_run_hidden == Some(true) {
-                    args.push(SqlValue::Integer(h));
-                    let p_h = args.len();
-                    conds.push(format!(
-                        "NOT (i.iteration_key IS NOT NULL AND (r.close_seq IS NULL OR r.close_seq > ?{p_h}))"
-                    ));
-                }
-                conds.push(format!(
-                    "i.run_id IS NOT NULL \
-                      AND (e.kind IN ({iter}) OR e.kind = 'public.diagnostic' OR e.kind NOT IN ({all}))",
-                    iter = sets.iteration,
-                    all = sets.all_known,
-                ));
-            }
-            Layer::Project => {
-                let open_tail_or = match single_run_hidden {
-                    Some(false) => String::new(),
-                    Some(true) | None => {
-                        args.push(SqlValue::Integer(h));
-                        let p_h = args.len();
-                        format!(
-                            " OR (i.iteration_key IS NOT NULL AND (r.close_seq IS NULL OR r.close_seq > ?{p_h}))"
-                        )
-                    }
-                };
-                conds.push(format!(
-                    "(e.kind IN ({proj}) \
-                      OR (e.kind = 'session.native' AND (i.role IS NULL OR i.role_epoch IS NULL)) \
-                      OR (i.run_id IS NULL AND e.kind IN ({iter_only})) \
-                      OR e.kind = 'public.diagnostic' \
-                      OR e.kind NOT IN ({all}){open_tail_or})",
-                    proj = sets.project,
-                    iter_only = sets.iteration_only,
-                    all = sets.all_known,
-                ));
-            }
-        }
-    }
-
-    if conds.is_empty() {
-        "1".to_owned()
-    } else {
-        conds.join(" AND ")
-    }
-}
-
-/// Fetch a strictly bounded indexed seek window of at most `win_limit` index entries from the most
-/// selective designated `ui_event_index` index (DC-M4T03S5a Rule 2).
-///
-/// Non-matching rows inside the window have `payload_json = NULL` via `CASE WHEN` so their JSON is
-/// never transferred or decoded while SQLite still stops strictly at `win_limit` index entries.
+/// A single generation/seq window serves every filter, including H13 session unions.
+/// Filtering is evaluated only in CASE, after selecting this bounded key range. Using the
+/// generation-leading primary key also prevents retained generations from expanding page work.
 #[allow(clippy::too_many_arguments)]
 fn fetch_window(
     conn: &Connection,
@@ -750,216 +547,46 @@ fn fetch_window(
     win_limit: i64,
     stats: &mut QueryStats,
 ) -> Result<Vec<RawIndexRow>, PersistError> {
-    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<RawIndexRow> {
-        Ok(RawIndexRow {
-            seq: row.get(0)?,
-            run_id: row.get(1)?,
-            raw_iteration_key: row.get(2)?,
-            close_seq: row.get(3)?,
-            attempt_id: row.get(4)?,
-            role: row.get(5)?,
-            role_epoch: row.get(6)?,
-            session_id: row.get(7)?,
-            project_id: row.get(8)?,
-            kind: row.get(9)?,
-            payload_json: row.get(10)?,
+    let args: Vec<SqlValue> = vec![
+        generation.into(),
+        after_seq.into(),
+        max_seq.into(),
+        generation.into(),
+        filter.run_id.clone().into(),
+        filter.attempt_id.clone().into(),
+        filter.iteration_id.clone().into(),
+        filter.role.clone().into(),
+        filter.role_epoch.into(),
+        filter.session_id.clone().into(),
+        filter.level.map(|level| level.as_str().to_owned()).into(),
+        single_run_hidden.map(i64::from).into(),
+        h.into(),
+        win_limit.into(),
+    ];
+    let mut statement = stmt(conn, StmtId::TimelineWindow)?;
+    let rows = statement
+        .query_map(params_from_iter(args.iter()), |row| {
+            Ok(RawIndexRow {
+                seq: row.get(0)?,
+                run_id: row.get(1)?,
+                raw_iteration_key: row.get(2)?,
+                close_seq: row.get(3)?,
+                attempt_id: row.get(4)?,
+                role: row.get(5)?,
+                role_epoch: row.get(6)?,
+                session_id: row.get(7)?,
+                project_id: row.get(8)?,
+                kind: row.get(9)?,
+                payload_json: row.get(10)?,
+            })
         })
-    };
-
-    let mut args: Vec<SqlValue> = Vec::with_capacity(14);
-    let mut sql = String::with_capacity(2048);
-
-    if let Some(attempt_id) = &filter.attempt_id {
-        // Uses ui_events_attempt_seq(attempt_id, seq, generation).
-        args.push(SqlValue::Text(attempt_id.clone()));
-        args.push(SqlValue::Integer(after_seq));
-        args.push(SqlValue::Integer(max_seq));
-        args.push(SqlValue::Integer(generation));
-        let match_expr =
-            build_payload_match_expr(&mut args, filter, h, single_run_hidden, "attempt_id");
-        args.push(SqlValue::Integer(win_limit));
-        let p_lim = args.len();
-        sql.push_str(&format!(
-            "SELECT i.seq, i.run_id, i.iteration_key, r.close_seq, i.attempt_id, i.role, i.role_epoch, \
-                    i.session_id, e.project_id, e.kind, CASE WHEN ({match_expr}) THEN e.payload_json ELSE NULL END \
-             FROM ui_event_index i \
-             JOIN events e ON e.seq = i.seq \
-             LEFT JOIN ui_iteration_ranges r ON r.generation = i.generation AND r.iteration_key = i.iteration_key \
-             WHERE i.attempt_id = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4 \
-             ORDER BY i.seq ASC LIMIT ?{p_lim}"
-        ));
-    } else if let Some(iteration_id) = &filter.iteration_id {
-        // Uses ui_events_iteration_seq(iteration_key, seq, generation).
-        args.push(SqlValue::Text(iteration_id.clone()));
-        args.push(SqlValue::Integer(after_seq));
-        args.push(SqlValue::Integer(max_seq));
-        args.push(SqlValue::Integer(generation));
-        let match_expr =
-            build_payload_match_expr(&mut args, filter, h, single_run_hidden, "iteration_id");
-        args.push(SqlValue::Integer(win_limit));
-        let p_lim = args.len();
-        sql.push_str(&format!(
-            "SELECT i.seq, i.run_id, i.iteration_key, r.close_seq, i.attempt_id, i.role, i.role_epoch, \
-                    i.session_id, e.project_id, e.kind, CASE WHEN ({match_expr}) THEN e.payload_json ELSE NULL END \
-             FROM ui_event_index i \
-             JOIN events e ON e.seq = i.seq \
-             LEFT JOIN ui_iteration_ranges r ON r.generation = i.generation AND r.iteration_key = i.iteration_key \
-             WHERE i.iteration_key = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4 \
-             ORDER BY i.seq ASC LIMIT ?{p_lim}"
-        ));
-    } else if let Some(role) = &filter.role {
-        // Uses ui_events_role_seq(role, seq, generation).
-        args.push(SqlValue::Text(role.clone()));
-        args.push(SqlValue::Integer(after_seq));
-        args.push(SqlValue::Integer(max_seq));
-        args.push(SqlValue::Integer(generation));
-        let match_expr = build_payload_match_expr(&mut args, filter, h, single_run_hidden, "role");
-        args.push(SqlValue::Integer(win_limit));
-        let p_lim = args.len();
-        sql.push_str(&format!(
-            "SELECT i.seq, i.run_id, i.iteration_key, r.close_seq, i.attempt_id, i.role, i.role_epoch, \
-                    i.session_id, e.project_id, e.kind, CASE WHEN ({match_expr}) THEN e.payload_json ELSE NULL END \
-             FROM ui_event_index i \
-             JOIN events e ON e.seq = i.seq \
-             LEFT JOIN ui_iteration_ranges r ON r.generation = i.generation AND r.iteration_key = i.iteration_key \
-             WHERE i.role = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4 \
-             ORDER BY i.seq ASC LIMIT ?{p_lim}"
-        ));
-    } else if let (Some(session_id), Some(run_id)) = (&filter.session_id, &filter.run_id) {
-        // Disjoint bounded index-seek union: ui_events_session_seq + 5 events_run_kind branches
-        // (for H13 handoff/session.start events whose session_id may not sit in ui_event_index),
-        // zero json_extract, zero fullscan steps.
-        args.push(SqlValue::Text(session_id.clone()));
-        args.push(SqlValue::Integer(after_seq));
-        args.push(SqlValue::Integer(max_seq));
-        args.push(SqlValue::Integer(generation));
-        args.push(SqlValue::Text(run_id.clone()));
-        args.push(SqlValue::Integer(win_limit));
-        let match_expr =
-            build_payload_match_expr(&mut args, filter, h, single_run_hidden, "session_id");
-        sql.push_str(&format!(
-            "SELECT seq, run_id, iteration_key, close_seq, attempt_id, role, role_epoch, \
-                    session_id, project_id, kind, payload_json \
-             FROM ( \
-                 SELECT * FROM ( \
-                     SELECT i.seq, i.run_id, i.iteration_key, r.close_seq, i.attempt_id, i.role, i.role_epoch, \
-                            i.session_id, e.project_id, e.kind, CASE WHEN ({match_expr}) THEN e.payload_json ELSE NULL END AS payload_json \
-                     FROM ui_event_index i \
-                     JOIN events e ON e.seq = i.seq \
-                     LEFT JOIN ui_iteration_ranges r ON r.generation = i.generation AND r.iteration_key = i.iteration_key \
-                     WHERE i.session_id = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4 \
-                     ORDER BY i.seq ASC LIMIT ?6 \
-                 ) \
-                 UNION ALL \
-                 SELECT * FROM ( \
-                     SELECT i.seq, i.run_id, i.iteration_key, r.close_seq, i.attempt_id, i.role, i.role_epoch, \
-                            i.session_id, e.project_id, e.kind, CASE WHEN ({match_expr}) THEN e.payload_json ELSE NULL END AS payload_json \
-                     FROM events e \
-                     JOIN ui_event_index i ON i.generation = ?4 AND i.seq = e.seq \
-                     LEFT JOIN ui_iteration_ranges r ON r.generation = i.generation AND r.iteration_key = i.iteration_key \
-                     WHERE e.run_id = ?5 AND e.kind = 'handoff.prepared' AND e.seq > ?2 AND e.seq <= ?3 \
-                       AND (i.session_id IS NULL OR i.session_id <> ?1) \
-                     ORDER BY e.seq ASC LIMIT ?6 \
-                 ) \
-                 UNION ALL \
-                 SELECT * FROM ( \
-                     SELECT i.seq, i.run_id, i.iteration_key, r.close_seq, i.attempt_id, i.role, i.role_epoch, \
-                            i.session_id, e.project_id, e.kind, CASE WHEN ({match_expr}) THEN e.payload_json ELSE NULL END AS payload_json \
-                     FROM events e \
-                     JOIN ui_event_index i ON i.generation = ?4 AND i.seq = e.seq \
-                     LEFT JOIN ui_iteration_ranges r ON r.generation = i.generation AND r.iteration_key = i.iteration_key \
-                     WHERE e.run_id = ?5 AND e.kind = 'handoff.delivered' AND e.seq > ?2 AND e.seq <= ?3 \
-                       AND (i.session_id IS NULL OR i.session_id <> ?1) \
-                     ORDER BY e.seq ASC LIMIT ?6 \
-                 ) \
-                 UNION ALL \
-                 SELECT * FROM ( \
-                     SELECT i.seq, i.run_id, i.iteration_key, r.close_seq, i.attempt_id, i.role, i.role_epoch, \
-                            i.session_id, e.project_id, e.kind, CASE WHEN ({match_expr}) THEN e.payload_json ELSE NULL END AS payload_json \
-                     FROM events e \
-                     JOIN ui_event_index i ON i.generation = ?4 AND i.seq = e.seq \
-                     LEFT JOIN ui_iteration_ranges r ON r.generation = i.generation AND r.iteration_key = i.iteration_key \
-                     WHERE e.run_id = ?5 AND e.kind = 'handoff.undelivered' AND e.seq > ?2 AND e.seq <= ?3 \
-                       AND (i.session_id IS NULL OR i.session_id <> ?1) \
-                     ORDER BY e.seq ASC LIMIT ?6 \
-                 ) \
-                 UNION ALL \
-                 SELECT * FROM ( \
-                     SELECT i.seq, i.run_id, i.iteration_key, r.close_seq, i.attempt_id, i.role, i.role_epoch, \
-                            i.session_id, e.project_id, e.kind, CASE WHEN ({match_expr}) THEN e.payload_json ELSE NULL END AS payload_json \
-                     FROM events e \
-                     JOIN ui_event_index i ON i.generation = ?4 AND i.seq = e.seq \
-                     LEFT JOIN ui_iteration_ranges r ON r.generation = i.generation AND r.iteration_key = i.iteration_key \
-                     WHERE e.run_id = ?5 AND e.kind = 'handoff.superseded' AND e.seq > ?2 AND e.seq <= ?3 \
-                       AND (i.session_id IS NULL OR i.session_id <> ?1) \
-                     ORDER BY e.seq ASC LIMIT ?6 \
-                 ) \
-                 UNION ALL \
-                 SELECT * FROM ( \
-                     SELECT i.seq, i.run_id, i.iteration_key, r.close_seq, i.attempt_id, i.role, i.role_epoch, \
-                            i.session_id, e.project_id, e.kind, CASE WHEN ({match_expr}) THEN e.payload_json ELSE NULL END AS payload_json \
-                     FROM events e \
-                     JOIN ui_event_index i ON i.generation = ?4 AND i.seq = e.seq \
-                     LEFT JOIN ui_iteration_ranges r ON r.generation = i.generation AND r.iteration_key = i.iteration_key \
-                     WHERE e.run_id = ?5 AND e.kind = 'session.start' AND e.seq > ?2 AND e.seq <= ?3 \
-                       AND (i.session_id IS NULL OR i.session_id <> ?1) \
-                     ORDER BY e.seq ASC LIMIT ?6 \
-                 ) \
-             ) \
-             ORDER BY seq ASC LIMIT ?6"
-        ));
-    } else if let Some(run_id) = &filter.run_id {
-        // Uses ui_events_run_seq(run_id, seq, generation).
-        args.push(SqlValue::Text(run_id.clone()));
-        args.push(SqlValue::Integer(after_seq));
-        args.push(SqlValue::Integer(max_seq));
-        args.push(SqlValue::Integer(generation));
-        let match_expr =
-            build_payload_match_expr(&mut args, filter, h, single_run_hidden, "run_id");
-        args.push(SqlValue::Integer(win_limit));
-        let p_lim = args.len();
-        sql.push_str(&format!(
-            "SELECT i.seq, i.run_id, i.iteration_key, r.close_seq, i.attempt_id, i.role, i.role_epoch, \
-                    i.session_id, e.project_id, e.kind, CASE WHEN ({match_expr}) THEN e.payload_json ELSE NULL END \
-             FROM ui_event_index i \
-             JOIN events e ON e.seq = i.seq \
-             LEFT JOIN ui_iteration_ranges r ON r.generation = i.generation AND r.iteration_key = i.iteration_key \
-             WHERE i.run_id = ?1 AND i.seq > ?2 AND i.seq <= ?3 AND i.generation = ?4 \
-             ORDER BY i.seq ASC LIMIT ?{p_lim}"
-        ));
-    } else {
-        // Project-wide bounded window: uses PRIMARY KEY(generation, seq).
-        args.push(SqlValue::Integer(generation));
-        args.push(SqlValue::Integer(after_seq));
-        args.push(SqlValue::Integer(max_seq));
-        let match_expr =
-            build_payload_match_expr(&mut args, filter, h, single_run_hidden, "project");
-        args.push(SqlValue::Integer(win_limit));
-        let p_lim = args.len();
-        sql.push_str(&format!(
-            "SELECT i.seq, i.run_id, i.iteration_key, r.close_seq, i.attempt_id, i.role, i.role_epoch, \
-                    i.session_id, e.project_id, e.kind, CASE WHEN ({match_expr}) THEN e.payload_json ELSE NULL END \
-             FROM ui_event_index i \
-             JOIN events e ON e.seq = i.seq \
-             LEFT JOIN ui_iteration_ranges r ON r.generation = i.generation AND r.iteration_key = i.iteration_key \
-             WHERE i.generation = ?1 AND i.seq > ?2 AND i.seq <= ?3 \
-             ORDER BY i.seq ASC LIMIT ?{p_lim}"
-        ));
-    }
-
-    let mut stmt = conn.prepare(&sql).map_err(sqlite_error)?;
-    let out = {
-        let rows = stmt
-            .query_map(params_from_iter(args.iter()), map_row)
-            .map_err(sqlite_error)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_error)
-    };
-    stats.record_stmt(&stmt);
-    out
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)?;
+    stats.record_stmt(&statement);
+    Ok(rows)
 }
 
-/// Fast pre-decode filter check after resolving `tail_hidden` lazily, avoiding JSON decoding for
-/// rows excluded by `iteration_id` or `level` after open-tail hiding.
 fn matches_cheap_filters(
     row: &RawIndexRow,
     effective_iter: Option<&str>,
