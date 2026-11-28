@@ -769,7 +769,7 @@ fn object_files(dir: &std::path::Path) -> Result<Vec<(String, u64, String)>, Str
 }
 
 /// The SQL queries of the readback, by name: each runs on the immutable fixture copy.
-const COUNTS: [(&str, &str); 9] = [
+const COUNTS: [(&str, &str); 10] = [
     (
         "events_by_kind",
         "SELECT kind, count(*) FROM events GROUP BY kind ORDER BY kind",
@@ -781,6 +781,11 @@ const COUNTS: [(&str, &str); 9] = [
     (
         "tasks_by_role_state",
         "SELECT role, state, count(*) FROM tasks GROUP BY role, state ORDER BY role, state",
+    ),
+    (
+        "tasks_by_run_state",
+        "SELECT r.state, t.state, count(*) FROM tasks t JOIN runs r ON r.run_id = t.run_id GROUP BY 1, 2 \
+         ORDER BY 1, 2",
     ),
     (
         "attempts_by_state",

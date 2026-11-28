@@ -11,7 +11,7 @@ children's complete stdout and stderr, never truncated.
 Standard library only (the preparation command imports nothing outside the standard library and this directory).
 """
 from __future__ import annotations
-import hashlib, json, os, re, shutil, signal, subprocess, time
+import hashlib, json, os, re, signal, subprocess, time
 from pathlib import Path
 
 KEPT_ENV = ('PATH', 'HOME', 'CARGO_HOME', 'RUSTUP_HOME', 'CARGO_TARGET_DIR')
@@ -139,32 +139,42 @@ def header_source_id(text: str) -> str:
     return found[0]
 
 
-def tracked(repo: Path, rel: str) -> list[str]:
-    """The tracked files under `rel` at the repository's index, sorted (what a build copies)."""
-    out = subprocess.run(['git', '-C', str(repo), 'ls-files', '-z', '--', rel], capture_output=True, check=True).stdout
-    return sorted(p.decode() for p in out.split(b'\0') if p)
+def blobs(repo: Path, commit: str, rel: str) -> list[tuple[str, bytes]]:
+    """The regular files under `rel` in commit `commit` (path, content), by path: what a build copies, read from the
+    repository's objects, so a later change to the working tree cannot reach the build."""
+    out = subprocess.run(['git', '-C', str(repo), 'ls-tree', '-r', '-z', commit, '--', rel], capture_output=True,
+                         check=True).stdout
+    files = []
+    for entry in out.split(b'\0'):
+        if not entry:
+            continue
+        meta, path = entry.split(b'\t', 1)
+        mode, kind, blob = meta.decode().split()
+        if kind != 'blob' or mode not in ('100644', '100755'):
+            raise BuildError(f'{path.decode()}: a {kind} of mode {mode}, not a regular file')
+        content = subprocess.run(['git', '-C', str(repo), 'cat-file', 'blob', blob], capture_output=True,
+                                 check=True).stdout
+        files.append((path.decode(), content))
+    return sorted(files)
 
 
-def build_helper(repo: Path, work: Path, logs: Path, pin_lock: str, children: Children,
+def build_helper(repo: Path, commit: str, work: Path, logs: Path, pin_lock: str, children: Children,
                  base_env: dict | None = None) -> dict:
-    """The m4-sqlite helper: its tracked files copied to <work>/helper (no target in the repository), its lock checked
-    against the pin's Cargo.lock entry by entry, built in the scrubbed environment with CARGO_TARGET_DIR
+    """The m4-sqlite helper: its files of commit `commit` copied to <work>/helper (no target in the repository), its
+    lock checked against the pin's Cargo.lock entry by entry, built in the scrubbed environment with CARGO_TARGET_DIR
     <work>/target-helper, then `m4-sqlite version` read back: SQLite 3.54.1 and the source id of the crate's own
     sqlite3.h. Logs go to <logs>/build-helper.* and <logs>/helper-version.*. A BuildError on any difference."""
     helper = work / 'helper'
     if helper.exists() or helper.is_symlink():
         raise BuildError(f'{helper} exists: every build copies into a new directory')
-    names = tracked(repo, HELPER_DIR)
-    if not names:
-        raise BuildError(f'no tracked file under {HELPER_DIR}')
+    files = blobs(repo, commit, HELPER_DIR)
+    if not files:
+        raise BuildError(f'no file under {HELPER_DIR} in {commit}')
     copied = []
-    for name in names:
-        src = repo / name
-        if src.is_symlink() or not src.is_file():
-            raise BuildError(f'{name}: not a regular file')
+    for name, content in files:
         dest = helper / Path(name).relative_to(HELPER_DIR)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dest)
+        dest.write_bytes(content)
         copied.append({'path': name, 'sha256': sha256_file(dest)})
     lock_checked = compare_locks((helper / 'Cargo.lock').read_text(), pin_lock)
     env = scrubbed_env(work / 'target-helper', base_env)
@@ -185,7 +195,7 @@ def build_helper(repo: Path, work: Path, logs: Path, pin_lock: str, children: Ch
     source_ids = {header_source_id(h.read_text(encoding='utf-8', errors='replace')) for h in headers}
     if version.get('libversion') != SQLITE_VERSION or len(source_ids) != 1 or {version.get('sourceid')} != source_ids:
         raise BuildError(f'm4-sqlite links {version}, not {SQLITE_VERSION} with {sorted(source_ids)}')
-    return {'argv': list(HELPER_ARGV), 'cwd': 'helper', 'env': env, 'copied': copied, 'lock_checked': lock_checked,
+    return {'argv': list(HELPER_ARGV), 'cwd': 'helper', 'commit': commit, 'env': env, 'copied': copied, 'lock_checked': lock_checked,
             'binary': str(binary), 'sha256': sha256_file(binary), 'sqlite_version': version['libversion'],
             'sqlite_sourceid': version['sourceid'], 'headers': [str(h) for h in headers],
             'elapsed_s': row['elapsed_s']}
