@@ -24,7 +24,7 @@
 | `m4/fixture/listing-1.jsonl`、`listing-2.jsonl` | 源根路径、类型、字节数与 mtime_ns；目录只遍历，链接不跟随 |
 | `m4/fixture.json` | 经 `collect.bound_json` 绑定本次执行的 fixture 描述；manifest 和 record 引用均为本证据目录相对路径与 sha256 |
 | `m4/builds.json` | 当前 candidate/helper 构建记录；核验器从 manifest 复制 `builds.old` 并标 `source=manifest` |
-| `release.root(evidence)` / `m4/release-root.json` | 本次 release 组的私有根；路径和 inode 绑定本次执行，由组 teardown 删除 |
+| `release.root(evidence)` / `m4/release-root.json` | 本次 release 组的私有根，总建在项目盘父目录 `disk.DISK_PARENT` 下，不随 `TMPDIR`；路径和 inode 绑定本次执行，由组 teardown 删除 |
 | `<root>/fixture/project` | immutable 核验快照；核验后仍须保持不变 |
 | `<root>/backfill-normal/project`、`<root>/backfill-kill/project` | 供 R3 使用的两个备份项目；克隆根亦记录在 fixture record 的 `clones` 中 |
 | `builds.candidate.binaries` | `hoh` 与 `m4_measure` 的路径和 sha256 |

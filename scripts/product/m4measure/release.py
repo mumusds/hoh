@@ -39,7 +39,8 @@ def root(evidence):
         if path.is_symlink() or not path.is_dir() or (st.st_dev, st.st_ino) != (rec['dev'], rec['ino']):
             raise ValueError('release root changed identity')
         return path
-    parent = Path(os.environ.get('TMPDIR', str(disk.DISK_PARENT)))
+    # Always the project disk parent (CR-028 §5.1, ADR-042 decision 3): never TMPDIR, /tmp or the candidate checkout.
+    parent = disk.DISK_PARENT
     disk.on_disk(parent)
     path = Path(tempfile.mkdtemp(prefix='m4-release-' + collect.begin(evidence)['exec_id'] + '-', dir=parent))
     st = path.stat()

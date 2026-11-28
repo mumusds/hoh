@@ -97,7 +97,8 @@ def fault(name, base):
     name = name.removeprefix('m4_fixture_verify_').removesuffix('_fails')
     built = json.loads((base / 'helper.json').read_text())
     binary = built['binary']
-    with tempfile.TemporaryDirectory(prefix='m4t03-f2-' + name + '-') as temp:
+    # On the project disk (the repository's parent), as F1's place(): never TMPDIR, which may be a tmpfs or /tmp.
+    with tempfile.TemporaryDirectory(prefix='m4t03-f2-' + name + '-', dir=REPO.parent) as temp:
         t = Path(temp)
         root = t / 'fixture-source'
         shutil.copytree(base / 'root', root)

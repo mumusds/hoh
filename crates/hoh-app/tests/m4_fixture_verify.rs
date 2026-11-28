@@ -293,10 +293,11 @@ fn f2_verify(name: &str) -> R {
         let fixture = if let Some(fixture) = weak.upgrade() {
             fixture
         } else {
+            // On the project disk, as place(): never TMPDIR, which may be a tmpfs or /tmp.
             let fixture = std::sync::Arc::new(
                 tempfile::Builder::new()
                     .prefix("m4t03-f2-small-")
-                    .tempdir()?,
+                    .tempdir_in(repo.parent().ok_or("the repository has no parent")?)?,
             );
             let out = Command::new("python3")
                 .arg(&script)
