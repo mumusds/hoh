@@ -264,14 +264,11 @@ pub(super) fn record(
     }
     // A vetoed evidence vetoes its candidate (principle one, decision 5): INVALID is terminal.
     if job.outcome.status == Status::Invalid {
-        tx.execute(
-            &format!(
-                "UPDATE candidates SET state = 'INVALID' WHERE candidate_id = ?1 AND state IN {}",
-                super::candidates::INVALIDATABLE_SQL
-            ),
-            params![r.candidate_id],
-        )
-        .map_err(sqlite_error)?;
+        super::candidates::transition(
+            &tx,
+            &r.candidate_id,
+            super::candidates::CandidateTransition::InvalidEvidence,
+        )?;
     }
     let event = |id: String, kind: crate::kinds::ProducedEventKind, payload: Value| {
         super::writer::insert_event(
@@ -318,4 +315,4 @@ pub(super) fn record(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

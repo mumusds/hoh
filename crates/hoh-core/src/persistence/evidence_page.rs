@@ -2,9 +2,10 @@
 
 use super::candidates::{CandidateTransition, apply_transition};
 use super::pages::{Cursor, QueryError, QueryStats, query_digest};
+use super::query_sql::{StmtId, stmt};
 use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -205,12 +206,19 @@ fn query_in_tx(
         &mut stats,
     )?;
 
-    let max_evidence_rowid: i64 = stats.query_row(
-        conn,
-        "SELECT coalesce(max(rowid), 0) FROM evidence",
-        [],
-        |r| r.get(0),
-    )?;
+    // Row order follows evidence.recorded commit order. The two producing scopes are the
+    // run and project-scoped recovery Records. Each frontier is an exact indexed seek at H;
+    // their maximum covers every visible row of this run without consulting future rows.
+    let mut max_evidence_rowid = 0;
+    for scope in [Some(run_id), None] {
+        let mut statement = stmt(conn, StmtId::EvidenceFrontier)?;
+        let rowid: Option<i64> = statement
+            .query_row(params![scope, watermark], |r| r.get(0))
+            .optional()
+            .map_err(sqlite_error)?;
+        stats.record_stmt(&statement);
+        max_evidence_rowid = max_evidence_rowid.max(rowid.unwrap_or(0));
+    }
     if after_rowid >= max_evidence_rowid {
         return Ok((
             EvidencePage {
@@ -245,7 +253,7 @@ fn query_in_tx(
         LEFT JOIN attempts p ON p.attempt_id = e.attempt_id \
         LEFT JOIN tasks t ON t.task_id = p.task_id \
         LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id \
-        WHERE e.rowid > ?1 \
+        WHERE e.rowid > ?1 AND e.rowid <= ?3 \
         ORDER BY e.rowid ASC \
         LIMIT ?2";
 
@@ -256,7 +264,11 @@ fn query_in_tx(
             let mut stmt = conn.prepare_cached(WINDOW_SQL).map_err(sqlite_error)?;
             let out = stmt
                 .query_map(
-                    params![scan_after, i64::try_from(take).unwrap_or(512)],
+                    params![
+                        scan_after,
+                        i64::try_from(take).unwrap_or(512),
+                        max_evidence_rowid
+                    ],
                     |r| {
                         let artifact_id: Option<String> = r.get(13)?;
                         let artifact = match artifact_id {
@@ -813,7 +825,14 @@ fn reconstruct_candidate_state_at_h(
                     }
                 };
                 if belongs {
-                    transitions.push((seq, CandidateTransition::SupersededOrStale));
+                    stats.payloads_decoded += 1;
+                    let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                    let transition = if payload["reason"] == "evidence_unrecoverable" {
+                        CandidateTransition::EvidenceUnrecoverable
+                    } else {
+                        CandidateTransition::SupersededOrStale
+                    };
+                    transitions.push((seq, transition));
                 }
             }
         }

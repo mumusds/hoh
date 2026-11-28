@@ -35,6 +35,7 @@ pub(super) const CURRENT: &str = "('FROZEN', 'VERIFYING', 'ACCEPTED')";
 
 /// The states from which a vetoed (`INVALID`) evidence record transitions a candidate to `INVALID`.
 /// Explicitly excludes `REJECTED` (terminal) and `INVALID` (already terminal) (ADR-028, M4T03S5-302).
+#[cfg(test)]
 pub(super) const INVALIDATABLE_SQL: &str = "('FROZEN', 'VERIFYING', 'ACCEPTED', 'STALE')";
 
 /// Authoritative candidate lifecycle events driving `candidates.state` transitions (shared between
@@ -46,6 +47,7 @@ pub(super) enum CandidateTransition {
     Accepted,
     Rejected,
     SupersededOrStale,
+    EvidenceUnrecoverable,
     InvalidEvidence,
 }
 
@@ -61,7 +63,7 @@ fn canonical_state(state: &str) -> Option<&'static str> {
     }
 }
 
-/// Apply one candidate lifecycle transition using the exact same guards as the production SQL
+/// The single candidate lifecycle rule used by historical replay and production
 /// writers (`candidates.rs`, `results.rs`, `closing.rs`, `join.rs`, `recovery.rs`, `evidence.rs`).
 pub(super) fn apply_transition(
     current: Option<&str>,
@@ -89,12 +91,47 @@ pub(super) fn apply_transition(
             Some(other) => canonical_state(other),
             None => None,
         },
+        CandidateTransition::EvidenceUnrecoverable => match current {
+            Some("VERIFYING") => Some("STALE"),
+            Some(other) => canonical_state(other),
+            None => None,
+        },
         CandidateTransition::InvalidEvidence => match current {
             Some("FROZEN" | "VERIFYING" | "ACCEPTED" | "STALE") => Some("INVALID"),
             Some(other) => canonical_state(other),
             None => None,
         },
     }
+}
+
+/// Apply the shared rule to the stored state in the caller's writer transaction.
+/// Return the changed-row count so callers retain their existing CAS/refusal behavior.
+/// Historical reconstruction uses `apply_transition` without writing.
+pub(super) fn transition(
+    conn: &Connection,
+    candidate: &str,
+    event: CandidateTransition,
+) -> Result<usize, PersistError> {
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT state FROM candidates WHERE candidate_id=?1",
+            params![candidate],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_error)?;
+    let next = apply_transition(current.as_deref(), event);
+    if next == current.as_deref() {
+        return Ok(0);
+    }
+    let Some(next) = next else {
+        return Ok(0);
+    };
+    conn.execute(
+        "UPDATE candidates SET state=?1 WHERE candidate_id=?2 AND state=?3",
+        params![next, candidate, current],
+    )
+    .map_err(sqlite_error)
 }
 
 /// Freeze `job` in one transaction: refused with nothing written when the run does not exist, the content belongs to
@@ -172,15 +209,13 @@ pub(super) fn freeze_in(tx: &Transaction<'_>, job: &Freeze) -> Result<Frozen, Pe
             .map_err(sqlite_error)?;
         rows.collect::<Result<_, _>>().map_err(sqlite_error)?
     };
-    tx.execute(
-        &format!("UPDATE candidates SET state = 'STALE' WHERE run_id = ?1 AND state IN {CURRENT}"),
-        params![job.run_id],
-    )
-    .map_err(sqlite_error)?;
+    for candidate in &superseded {
+        transition(tx, candidate, CandidateTransition::SupersededOrStale)?;
+    }
     let now = crate::time::now_rfc3339();
     tx.execute(
         "INSERT INTO candidates(candidate_id, run_id, git_commit, git_tree, spec_sha256, environment_sha256, \
-         test_plan_sha256, source_path, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'FROZEN', ?9)",
+         test_plan_sha256, source_path, state, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?10, ?9)",
         params![
             id,
             job.run_id,
@@ -190,7 +225,8 @@ pub(super) fn freeze_in(tx: &Transaction<'_>, job: &Freeze) -> Result<Frozen, Pe
             m.environment.sha256,
             m.test_plan.sha256,
             job.export.path,
-            now
+            now,
+            apply_transition(None, CandidateTransition::Frozen)
         ],
     )
     .map_err(sqlite_error)?;

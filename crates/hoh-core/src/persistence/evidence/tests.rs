@@ -82,7 +82,11 @@ async fn world(dir: &Path) -> R<(Store, PathBuf, String)> {
 }
 
 /// A unit check's record `record_id` on `candidate` by `producer`, that passed.
-fn recording(record_id: &str, candidate: &str, producer: &str) -> Recording {
+pub(in crate::persistence) fn recording(
+    record_id: &str,
+    candidate: &str,
+    producer: &str,
+) -> Recording {
     let dir = format!(".hoh/evidence/{candidate}/unit/{record_id}");
     let named = |name: &str, n: u8| {
         let o = object(n, "", "");
