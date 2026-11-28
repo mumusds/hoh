@@ -301,6 +301,28 @@ where
         .map_err(|_| UiSaveError::InvalidUtf8(project_root.join(FILE)))?;
     let new_text = edit_remove_keybindings(raw_text).map_err(UiSaveError::TomlEdit)?;
     let new_config = verify_edited_config(&new_text, expected, &[], validate)?;
+    if new_text == raw_text {
+        before_cas_check();
+        let target = project_root.join(FILE);
+        let actual = current_digest(&target)?;
+        if actual != expected.digest {
+            return Err(UiSaveError::CasConflict {
+                expected: expected.digest.clone(),
+                actual,
+            });
+        }
+        let hoh_dir = project_root.join(".hoh");
+        let cleaned = if ensure_hoh_dir_kind(&hoh_dir)? {
+            clean_stale_own_temps(&hoh_dir, None)
+        } else {
+            Vec::new()
+        };
+        return Ok(SaveOutcome {
+            digest: expected.digest.clone(),
+            config: new_config,
+            cleaned_temp_files: cleaned,
+        });
+    }
     commit_atomic(
         project_root,
         expected,
@@ -846,6 +868,9 @@ fn edit_remove_keybindings(raw_text: &str) -> Result<String, String> {
     let mut orphan_comment_prefix: Option<(Option<isize>, String)> = None;
     match doc.get_mut("ui") {
         Some(toml_edit::Item::Table(ui_table)) => {
+            if !ui_table.contains_key("keybindings") {
+                return Ok(raw_text.to_owned());
+            }
             let mut next_key_name: Option<String> = None;
             let mut saw_keybindings = false;
             for (k, _) in ui_table.iter() {
@@ -898,9 +923,12 @@ fn edit_remove_keybindings(raw_text: &str) -> Result<String, String> {
             }
         }
         Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
+            if !inline.contains_key("keybindings") {
+                return Ok(raw_text.to_owned());
+            }
             inline.remove("keybindings");
         }
-        None => {}
+        None => return Ok(raw_text.to_owned()),
         Some(_) => return Err("ui entry is not a table".to_owned()),
     }
     if let Some((anchor_pos, prefix)) = orphan_comment_prefix {
@@ -1927,6 +1955,41 @@ mod tests {
         update_keybindings(dir4.path(), &bindings, accept_all)?;
         assert_eq!(std::fs::read_to_string(&p4)?, expected_no_kb_no_eof);
 
+        Ok(())
+    }
+
+    #[test]
+    fn restore_defaults_is_noop_without_rewrite_when_ui_keybindings_is_absent() -> R {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let original = concat!(
+            "# untouched\n",
+            "config_version = \"1.0\"\n",
+            "[ui]\n",
+            "icons = \"ascii\"\n",
+            "[web]\n",
+            "port = 8787\n",
+        );
+        let path = write_config(dir.path(), original)?;
+        let before_ino = std::fs::metadata(&path)?.ino();
+        let before_snap = read_snapshot::<String>(dir.path())?;
+
+        let outcome = restore_default_keybindings(dir.path(), accept_all)?;
+        let after_ino = std::fs::metadata(&path)?.ino();
+        assert_eq!(
+            after_ino, before_ino,
+            "restore with absent ui.keybindings must not rewrite the file (inode changed)"
+        );
+        assert_eq!(outcome.digest, before_snap.digest);
+        assert_eq!(std::fs::read_to_string(&path)?, original);
+
+        // Even on the no-op path, a concurrent change must still be caught as a CAS conflict.
+        let concurrent = "config_version = \"1.0\"\n[ui]\nicons = \"unicode\"\n";
+        std::fs::write(&path, concurrent)?;
+        let err = restore_default_keybindings_cas(dir.path(), &before_snap, accept_all);
+        assert!(matches!(err, Err(UiSaveError::CasConflict { .. })));
+        assert_eq!(std::fs::read_to_string(&path)?, concurrent);
         Ok(())
     }
 
