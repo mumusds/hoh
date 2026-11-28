@@ -346,12 +346,11 @@ pub(super) fn accept_in(
         ctx,
     )?;
     if frozen {
-        let moved = tx
-            .execute(
-                "UPDATE candidates SET state = 'VERIFYING' WHERE candidate_id = ?1 AND state = 'FROZEN'",
-                params![candidate.id],
-            )
-            .map_err(sqlite_error)?;
+        let moved = super::candidates::transition(
+            tx,
+            &candidate.id,
+            super::candidates::CandidateTransition::RoundOpened,
+        )?;
         if moved != 1 {
             return Err(PersistError::IntegrityViolation(format!(
                 "candidate {} left FROZEN during the transaction",

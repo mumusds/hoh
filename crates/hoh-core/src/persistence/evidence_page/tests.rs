@@ -34,6 +34,17 @@ fn evidence_page_filters_by_candidate_and_test_and_classifies_diagnostics() -> R
          INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason) VALUES('AC-1','s2','c-cur','ev-2','PASS','ok');"
     ))?;
 
+    for id in ["ev-1", "ev-2"] {
+        conn.execute(
+            "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+             VALUES('p',?1,'r1','evidence.recorded',?2,'2026-11-26T00:00:01Z')",
+            params![
+                child_id(id, "evidence"),
+                json!({"evidence_id":id}).to_string()
+            ],
+        )?;
+    }
+
     let p1 = query(&conn, "r1", None, Some("TEST-1"), 1, None).expect("p1");
     assert_eq!(p1.items.len(), 1);
     assert_eq!(p1.items[0].evidence_id, "ev-1");
@@ -211,6 +222,17 @@ fn evidence_page_rejected_candidate_stays_rejected_after_late_invalid_evidence_a
 }
 
 fn assert_bounded_16n(label: &str, small: QueryStats, big: QueryStats) {
+    eprintln!("{label}: N={small:?}; 16N={big:?}");
+    assert!(small.statements > 0 && big.statements > 0);
+    assert!(
+        big.statements <= small.statements * 3 / 2 + 4,
+        "{label}: statement budget"
+    );
+    assert!(
+        big.compiled_statements <= small.compiled_statements * 3 / 2 + 4,
+        "{label}: compilation budget; N={small:?}; 16N={big:?}"
+    );
+    assert_eq!(small.fullscan_steps, 0, "{label}: fullscan at N");
     assert!(
         small.vm_steps > 0 && big.vm_steps > 0,
         "{label}: expected non-zero VM steps (small={small:?}, big={big:?})"
@@ -763,6 +785,188 @@ fn evidence_page_window_continuation_across_boundaries_has_no_skips_or_repeats()
             saw_empty_continuation,
             "limit={limit}: expected empty page with non-null next_cursor across 512-entry prefix"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn s5_fix3_503_last_page_stable_after_future_evidence_windows() -> R {
+    let (conn, _, _) = seed_evidence_scale(1000, "filler_events_dense")?;
+    let first = query(&conn, "r1", None, None, 1, None).expect("first");
+    let mut cursor = first.next_cursor.expect("cursor");
+    let before = loop {
+        let p = query(&conn, "r1", None, None, 1, Some(&cursor)).expect("next");
+        if let Some(next) = p.next_cursor {
+            cursor = next;
+        } else {
+            break p;
+        }
+    };
+    assert!(!before.items.is_empty());
+    for i in 0..2048 {
+        let id = format!("future-{i}");
+        conn.execute("INSERT INTO evidence VALUES(?1,'c1','a1','art-1','unit','check','PASS','product','2026-11-28T00:00:00Z')",params![id])?;
+        conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r1','evidence.recorded',?2,'2026-11-28T00:00:00Z')",params![child_id(&id,"evidence"),json!({"evidence_id":id,"outcome":"PASS"}).to_string()])?;
+    }
+    let after = query(&conn, "r1", None, None, 1, Some(&cursor)).expect("replay");
+    assert_eq!(
+        after, before,
+        "M4T03S5-503: a fixed-H final cursor stays final after several future windows"
+    );
+    Ok(())
+}
+
+#[test]
+fn s5_fix3_504_production_candidate_writers_share_transition_rule() {
+    // Structural part of DC rule 6: a hand-copied SQL guard is not a shared transition rule.
+    for (name, source) in [
+        ("evidence", include_str!("../evidence.rs")),
+        ("results", include_str!("../results.rs")),
+        ("join", include_str!("../join.rs")),
+        ("closing", include_str!("../closing.rs")),
+        ("recovery", include_str!("../recovery.rs")),
+    ] {
+        assert!(
+            source.contains("candidates::transition("),
+            "M4T03S5-504: {name} does not call the shared candidate transition writer"
+        );
+    }
+}
+
+#[tokio::test]
+async fn s5_fix3_504_replay_observes_real_store_candidate_transitions() -> R {
+    use crate::persistence::{
+        completion::tests as completion, issues::tests as issues, join::tests as join,
+    };
+    use crate::verification::Status;
+
+    for pass in [true, false] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t03-s5-fix3-replay-")
+            .tempdir()?;
+        let (store, path) = completion::open(dir.path())?;
+        let conn = Connection::open(&path)?;
+        let freeze = completion::freeze_of('b');
+        let candidate = freeze.sealed.candidate_id.clone();
+        let mut snapshots = Vec::new();
+        let observe = |snapshots: &mut Vec<(i64, String)>| -> R<String> {
+            let h = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+            let state: String = conn.query_row(
+                "SELECT state FROM candidates WHERE candidate_id=?1",
+                params![candidate],
+                |r| r.get(0),
+            )?;
+            snapshots.push((h, state.clone()));
+            Ok(state)
+        };
+        store.freeze_candidate(freeze).await?;
+        assert_eq!(observe(&mut snapshots)?, "FROZEN");
+        assert_eq!(issues::freeze_d(&store, &path, 0, 'b').await?, candidate);
+        assert_eq!(observe(&mut snapshots)?, "VERIFYING");
+        join::start_all(&store, &path).await?;
+        let round = child_id(&candidate, "round/1");
+        let (qa, reviewer) = join::attempts_of(&path, &round)?;
+        let mut record =
+            crate::persistence::evidence::tests::recording("replay-evidence", &candidate, &qa);
+        record.rows[0].ac_id = "AC-1-01".to_owned();
+        if !pass {
+            record.outcome.status = Status::Fail;
+            record.record.exit_code = 1;
+            record.observations[0]["status"] = json!("FAIL");
+            record.rows[0].status = "FAIL";
+            record.rows[0].reason = "TEST-001-01 case: FAIL".to_owned();
+            record.rows[0].failing = vec!["case".to_owned()];
+        }
+        store.record_evidence(record).await?;
+        assert_eq!(observe(&mut snapshots)?, "VERIFYING");
+        issues::settle(&store, &path, &qa, ("qa", "PASS"), &[], &[]).await?;
+        issues::settle(&store, &path, &reviewer, ("reviewer", "PASS"), &[], &[]).await?;
+        issues::reconcile(&store).await?;
+        assert_eq!(
+            observe(&mut snapshots)?,
+            if pass { "ACCEPTED" } else { "REJECTED" }
+        );
+        if pass {
+            store.freeze_candidate(completion::freeze_of('c')).await?;
+            assert_eq!(observe(&mut snapshots)?, "STALE");
+        }
+        let mut late =
+            crate::persistence::evidence::tests::recording("replay-invalid", &candidate, &qa);
+        late.outcome.status = Status::Invalid;
+        late.rows.clear();
+        late.source = crate::persistence::RecordingSource::Recovery;
+        store.record_evidence(late).await?;
+        assert_eq!(
+            observe(&mut snapshots)?,
+            if pass { "INVALID" } else { "REJECTED" }
+        );
+        let live = snapshots.last().expect("snapshots").1.clone();
+        for (h, expected) in snapshots {
+            let state = reconstruct_candidate_state_at_h(
+                &conn,
+                "R",
+                &candidate,
+                &live,
+                h,
+                &mut HashMap::new(),
+                &mut QueryStats::default(),
+            )?;
+            assert_eq!(state, expected, "Store replay pass={pass}, H={h}");
+        }
+        drop(conn);
+        drop(store);
+    }
+    Ok(())
+}
+
+#[test]
+fn s5_fix3_601_evidence_budget_deep_cursor_and_limit_500_every_scenario() -> R {
+    for scenario in [
+        "filler_events_dense",
+        "historical_h_replay",
+        "no_match_test_id",
+        "sparse_test_id",
+    ] {
+        let mut sizes = Vec::new();
+        for n in [1_000, 16_000] {
+            let (conn, test_filter, old_cursor) = seed_evidence_scale(n, scenario)?;
+            let h: i64 = match old_cursor {
+                Some(ref c) => Cursor::decode(c).expect("cursor").h,
+                None => conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?,
+            };
+            let rows: i64 = conn.query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))?;
+            let mut measured = Vec::new();
+            for limit in [1, 500] {
+                for deep in [false, true] {
+                    let after = if deep { (rows - 500).max(rows / 2) } else { 0 };
+                    let cursor = Cursor {
+                        route: ROUTE.into(),
+                        run: Some("r1".into()),
+                        query_digest: query_digest(
+                            &json!({"candidate_id":null,"test_id":test_filter,"limit":limit}),
+                        ),
+                        h,
+                        generation: 0,
+                        position: after.to_string(),
+                    }
+                    .encode();
+                    let (_, stats) = query_with_stats(
+                        &conn,
+                        "r1",
+                        None,
+                        test_filter.as_deref(),
+                        limit,
+                        Some(&cursor),
+                    )
+                    .expect("page");
+                    measured.push(stats);
+                }
+            }
+            sizes.push(measured);
+        }
+        for (case, (small, big)) in sizes[0].iter().zip(&sizes[1]).enumerate() {
+            assert_bounded_16n(&format!("evidence/{scenario}/case-{case}"), *small, *big);
+        }
     }
     Ok(())
 }

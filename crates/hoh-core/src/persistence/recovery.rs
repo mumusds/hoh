@@ -118,8 +118,11 @@ pub(super) fn spec_changed(
             "candidate_stale",
             "spec_changed",
         )?;
-        tx.execute("UPDATE candidates SET state='STALE' WHERE candidate_id=?1 AND state IN ('FROZEN','VERIFYING','ACCEPTED')", params![candidate])
-            .map_err(sqlite_error)?;
+        super::candidates::transition(
+            tx,
+            &candidate,
+            super::candidates::CandidateTransition::SupersededOrStale,
+        )?;
         let (id, kind) = judgment(&candidate);
         let exists: bool = tx
             .query_row(
