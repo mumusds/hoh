@@ -672,6 +672,27 @@ async fn test_008_02_completion_and_blocked_draft_are_idempotent_user_questions(
         assert_eq!(qs.len(), 1);
         assert_eq!(qs[0].default, None);
         if blocked {
+            assert_eq!(
+                db.query_row("SELECT state FROM tasks WHERE task_id='D'", [], |r| r
+                    .get::<_, String>(0))?,
+                "BLOCKED"
+            );
+            let events = db
+                .prepare("SELECT kind,payload_json FROM events ORDER BY seq")?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert!(events.iter().any(|(kind, raw)| {
+                kind == "question.asked"
+                    && serde_json::from_str::<serde_json::Value>(raw)
+                        .is_ok_and(|v| v["reason"] == "draft_question" && v["task_id"] == "D")
+            }));
+            assert!(!events.iter().any(|(kind, _)| matches!(
+                kind.as_str(),
+                "task.blocked" | "need_decision" | "task.implemented"
+            )));
+            println!(
+                "CR044 appendix E missing draft-question transition: Task D=BLOCKED; events={events:?}"
+            );
             assert_eq!(qs[0].text, "目标用户是谁？");
             let mut note = command;
             note.kind = "AnswerQuestion".into();

@@ -7,6 +7,67 @@ fn db() -> R<Connection> {
     conn.execute_batch("INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now'); INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES('r','p','RUNNING','AUTO','now');")?;
     Ok(conn)
 }
+
+#[tokio::test]
+async fn test_064_01_cr044_live_plan_fanout_has_all_births_and_one_null_winner() -> R {
+    use crate::persistence::{Options, Store, selftest};
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-live-plan-")
+        .tempdir()?;
+    let path = dir.path().join("state.db");
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    let conn = Connection::open(&path)?;
+    conn.execute_batch("INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now');
+        INSERT INTO specs VALUES('s','p',printf('%064d',1),1);
+        INSERT INTO requirements VALUES('REQ-X','s','fixture',1,'required');
+        INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r','p','s','RUNNING','AUTO','now');")?;
+    let tasks:Vec<_> = (0..601).map(|n|json!({"task_id":format!("t{n:04}"),"title":"fixture","role":"qa","writer":false,"depends_on":[],"requirement_ids":["REQ-X"]})).collect();
+    let imported = store.import_plan("r", json!({"tasks":tasks})).await?;
+    assert_eq!(imported.task_ids.len(), 601);
+    let n:i64 = conn.query_row("SELECT count(*) FROM ui_task_facts WHERE generation=1 AND seq=?1 AND birth=1 AND state='READY'", [imported.event_seq], |r|r.get(0))?;
+    assert_eq!(
+        n, 601,
+        "one atomic live event must project its complete fanout"
+    );
+    assert_eq!(conn.query_row("SELECT count(*) FROM ui_run_winner_facts WHERE generation=1 AND run_id='r' AND seq=?1 AND task_id IS NULL", [imported.event_seq], |r|r.get::<_,i64>(0))?,1);
+    assert_eq!(conn.query_row("SELECT indexed_through,pending_seq,pending_key FROM ui_index_generations WHERE generation=1", [], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<String>>(2)?)))?, (imported.event_seq,None,None));
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_last_batch_diagnostic_is_consumed_before_ready() -> R {
+    let mut conn = Connection::open_in_memory()?;
+    crate::persistence::migrate(&conn, &crate::persistence::MIGRATIONS[..2])?;
+    conn.execute_batch("INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now');
+        INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES('r','p','RUNNING','AUTO','now');
+        INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p','bad','r','run.incomplete','{}','now');")?;
+    crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+    crate::persistence::hold::install(&conn)?;
+    let first = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    assert!(!first.index_ready);
+    assert_eq!(
+        first.indexed_through, 1,
+        "a malformed event has an empty change set and a base identity"
+    );
+    let second = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    assert!(
+        second.index_ready,
+        "consume the diagnostic on the same generation"
+    );
+    assert_eq!(second.generation, first.generation);
+    assert_eq!(
+        second.indexed_through,
+        crate::persistence::commands::max_seq(&conn)?
+    );
+    assert_eq!(conn.query_row("SELECT count(*) FROM events e LEFT JOIN ui_event_index i ON i.seq=e.seq AND i.generation=?1 WHERE i.seq IS NULL",[first.generation],|r|r.get::<_,i64>(0))?,0);
+    Ok(())
+}
 fn append(conn: &Connection, kind: &str, payload: Value) -> R<i64> {
     let seq: i64 = conn.query_row("SELECT coalesce(max(seq),0)+1 FROM events", [], |r| {
         r.get(0)
