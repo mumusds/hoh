@@ -1388,20 +1388,41 @@ fn exclusive_free(path: &Path) -> R<bool> {
 
 /// `exclusive` on the fixture pair with a 3 s wait cap and a marker as its load: (exit, wrapper.json, elapsed, marker).
 fn exclusive_try(prep: &Prep, name: &str) -> R<(Option<i32>, Value, Duration, bool)> {
+    exclusive_within(prep, name, Duration::from_secs(120))
+}
+
+/// `exclusive_try` ended (SIGKILL) after `limit`: then no exit, and wrapper.json as far as it was written (or null).
+fn exclusive_within(
+    prep: &Prep,
+    name: &str,
+    limit: Duration,
+) -> R<(Option<i32>, Value, Duration, bool)> {
     let out = prep.t.path().join(format!("exclusive-{name}"));
     let marker = prep.t.path().join(format!("exclusive-{name}.started"));
     let t0 = Instant::now();
-    let r = m4(&["exclusive", "--out"])
+    let mut child = m4(&["exclusive", "--out"])
         .arg(&out)
         .arg("--fixture-locks")
         .arg(prep.locks())
         .args(["--wait-cap", "3", "--", "touch"])
         .arg(&marker)
-        .output()?;
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(
+            prep.t.path().join(format!("exclusive-{name}.stderr")),
+        )?)
+        .spawn()?;
+    let code = match wait_bounded(&mut child, limit) {
+        Ok(status) => status.code(),
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    };
     let elapsed = t0.elapsed();
     Ok((
-        r.status.code(),
-        read_json(&out.join("wrapper.json"))?,
+        code,
+        read_json(&out.join("wrapper.json")).unwrap_or(Value::Null),
         elapsed,
         marker.exists(),
     ))
@@ -1650,6 +1671,16 @@ fn m4_fixture_prepare_wrapper_sigkill_residue_busy() -> R {
     let lock_freed = exclusive_free(&lock)?;
     let loaded = load_state(&unit)? == "loaded";
     let (code, busy, elapsed, marker) = exclusive_try(&prep, "residue")?;
+    // M4T03F1-002: the residue check comes before any registry lock: with the fixture registry held by this test, the
+    // refusal is as immediate.
+    let registry = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(prep.locks().join("registry.jsonl"))?;
+    rustix::fs::flock(&registry, rustix::fs::FlockOperation::LockExclusive)?;
+    let (reg_code, reg_busy, reg_elapsed, reg_marker) =
+        exclusive_within(&prep, "residue-registry-held", Duration::from_secs(15))?;
+    drop(registry);
     let reap = m4(&["fixture-prepare", "--reap"]).arg(prep.w()).output()?;
     std::fs::write(prep.t.path().join("reap.stderr"), &reap.stderr)?;
     let reaped = read_json(&prep.w().join("reap.json"))?;
@@ -1662,6 +1693,10 @@ fn m4_fixture_prepare_wrapper_sigkill_residue_busy() -> R {
         "exclusive_prepare_residue": busy["classes"] == json!(["prepare_residue"]),
         "exclusive_waited_0": busy["waited_s"] == 0 && elapsed < Duration::from_secs(3),
         "exclusive_load_not_started": !marker,
+        "exclusive_busy_78_with_the_registry_held": reg_code == Some(78) && reg_busy["reason"] == "MEASUREMENT_BUSY"
+            && reg_busy["classes"] == json!(["prepare_residue"]),
+        "exclusive_waited_0_with_the_registry_held": reg_busy["waited_s"] == 0
+            && reg_elapsed < Duration::from_secs(3) && !reg_marker,
         "reap_exit_0": reap.status.success() && reaped["ok"] == true,
         "scope_unloaded_after_reap": load_state(&unit)? == "not-found",
         "recorded_descendants_gone": gone,
@@ -1673,7 +1708,7 @@ fn m4_fixture_prepare_wrapper_sigkill_residue_busy() -> R {
     assert_all(
         &checks,
         &format!(
-            "{busy} {reaped} {after} {}",
+            "{busy} {reg_busy} {reaped} {after} {}",
             String::from_utf8_lossy(&reap.stderr)
         ),
     )
