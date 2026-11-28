@@ -114,7 +114,7 @@ async fn opening_creates_a_migrated_database_with_verified_settings() -> R {
             )?,
         ))
     })?;
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     assert!(tables >= 30, "{tables} tables");
     // Readers cannot write.
     let refused = reader.with(|c| c.execute("INSERT INTO schema_migrations VALUES (9, 'x')", []));
@@ -140,7 +140,7 @@ async fn reopening_keeps_the_schema_and_a_newer_one_is_refused() -> R {
     let applied: i64 = store
         .reader()?
         .with(|c| c.query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0)))?;
-    assert_eq!(applied, 3, "each migration ran once");
+    assert_eq!(applied, 4, "each migration ran once");
     drop(store);
     Connection::open(&path)?.pragma_update(None, "user_version", 4)?;
     match Store::open(&path, test_options()) {
@@ -2178,5 +2178,50 @@ async fn test_013_05_invalid_close_preserves_authoritative_event_but_refuses_com
             .ui_identities("r1", store.reader()?.max_seq()?),
         Err(PersistError::Busy(_))
     ));
+    Ok(())
+}
+
+/// CR-044 §7: separate nonempty authority-index migration component, never C5 evidence.
+#[tokio::test]
+#[ignore = "explicit migration cost component; 20,000 synthetic authority rows"]
+async fn cr044_nonempty_evidence_first_open_component() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-s5-migration-cost-")
+        .tempdir()?;
+    let path = db_in(&dir);
+    std::fs::create_dir_all(path.parent().expect("fixture parent"))?;
+    let conn = Connection::open(&path)?;
+    configure(&conn, &test_options(), true)?;
+    migrate(&conn, &MIGRATIONS[..3])?;
+    conn.execute_batch("BEGIN;
+      INSERT INTO projects VALUES('p','/repo',0,'now');
+      INSERT INTO specs VALUES('s','p',printf('%064d',0),1);
+      INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r','p','s','RUNNING','BUILD','now');
+      INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('t','r','s','RUNNING','qa',0,0);
+      INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a','t','RUNNING',1,1,1);
+      INSERT INTO candidates VALUES('c','r',printf('%040d',0),printf('%040d',0),printf('%064d',0),printf('%064d',0),printf('%064d',0),'/repo','VERIFYING','now');
+      INSERT INTO artifacts VALUES('art',printf('%064d',0),'object',0,'application/json');")?;
+    for i in 0..20_000 {
+        conn.execute(
+            "INSERT INTO evidence VALUES(?1,'c','a','art','unit','check','PASS','product','now')",
+            [format!("e{i}")],
+        )?;
+    }
+    conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    drop(conn);
+    let before = std::fs::metadata(&path)?.len();
+    let started = Instant::now();
+    let store = Store::open(&path, test_options())?;
+    let elapsed = started.elapsed();
+    let reader = store.reader()?;
+    let (version, count, integrity):(i64,i64,String) = reader.with(|db| Ok((db.pragma_query_value(None,"user_version",|r|r.get(0))?,db.query_row("SELECT count(*) FROM evidence INDEXED BY evidence_candidate_outcome WHERE candidate_id='c' AND outcome='PASS'",[],|r|r.get(0))?,db.query_row("PRAGMA integrity_check",[],|r|r.get(0))?)))?;
+    assert_eq!((version, count, integrity.as_str()), (4, 20_000, "ok"));
+    println!(
+        "CR044_COMPONENT {{\"mode\":\"product\",\"fixture\":\"synthetic authority rows\",\"events\":0,\"evidence\":20000,\"store_open_seconds\":{},\"db_bytes_before\":{},\"db_bytes_after\":{},\"wal_bytes_after\":{}}}",
+        elapsed.as_secs_f64(),
+        before,
+        std::fs::metadata(&path)?.len(),
+        std::fs::metadata(path.with_extension("db-wal"))?.len()
+    );
     Ok(())
 }

@@ -43,27 +43,27 @@ fn timeline_queries_use_designated_ui_event_index_plans() -> R {
         (
             "run_id",
             "EXPLAIN QUERY PLAN SELECT i.seq FROM ui_event_index i WHERE i.run_id = 'r1' AND i.seq > 0 AND i.seq <= 100 AND i.generation = 1 ORDER BY i.seq ASC LIMIT 100",
-            "ui_events_run_seq",
+            "ui4_events_run_seq",
         ),
         (
             "iteration_id",
             "EXPLAIN QUERY PLAN SELECT i.seq FROM ui_event_index i WHERE i.iteration_key = 'k1' AND i.seq > 0 AND i.seq <= 100 AND i.generation = 1 ORDER BY i.seq ASC LIMIT 100",
-            "ui_events_iteration_seq",
+            "ui4_events_iteration_seq",
         ),
         (
             "attempt_id",
             "EXPLAIN QUERY PLAN SELECT i.seq FROM ui_event_index i WHERE i.attempt_id = 'a1' AND i.seq > 0 AND i.seq <= 100 AND i.generation = 1 ORDER BY i.seq ASC LIMIT 100",
-            "ui_events_attempt_seq",
+            "ui4_events_attempt_seq",
         ),
         (
             "role",
             "EXPLAIN QUERY PLAN SELECT i.seq FROM ui_event_index i WHERE i.role = 'developer' AND i.seq > 0 AND i.seq <= 100 AND i.generation = 1 ORDER BY i.seq ASC LIMIT 100",
-            "ui_events_role_seq",
+            "ui4_events_role_seq",
         ),
         (
             "session_id",
             "EXPLAIN QUERY PLAN SELECT i.seq FROM ui_event_index i WHERE i.session_id = 's1' AND i.seq > 0 AND i.seq <= 100 AND i.generation = 1 ORDER BY i.seq ASC LIMIT 100",
-            "ui_events_session_seq",
+            "ui4_events_session_seq",
         ),
     ];
     for (label, sql, expected_index) in plans {

@@ -21,7 +21,7 @@ async fn test_064_01_cr044_adapter_step_started_at_is_write_once() -> R {
     use hoh_core::persistence::{NewAttempt, Options};
     let dir = tempfile::Builder::new()
         .prefix("m4t03-start-adapter-")
-        .tempdir_in("/home/ai/dev")?;
+        .tempdir()?;
     let store = Store::open(
         &dir.path().join("state.db"),
         Options {
