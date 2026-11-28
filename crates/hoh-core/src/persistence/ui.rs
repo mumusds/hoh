@@ -152,19 +152,14 @@ pub(super) fn status_counted(
     stats: &mut super::pages::QueryStats,
 ) -> Result<UiIndexStatus, PersistError> {
     stats
-        .query_row_optional(
-            conn,
-            "SELECT generation,indexed_through,target_watermark,index_ready FROM ui_index_generations ORDER BY generation DESC LIMIT 1",
-            [],
-            |r| {
-                Ok(UiIndexStatus {
-                    generation: r.get(0)?,
-                    indexed_through: r.get(1)?,
-                    target_watermark: r.get(2)?,
-                    index_ready: r.get(3)?,
-                })
-            },
-        )
+        .registered_row_optional(conn, super::query_sql::StmtId::IndexStatus, [], |r| {
+            Ok(UiIndexStatus {
+                generation: r.get(0)?,
+                indexed_through: r.get(1)?,
+                target_watermark: r.get(2)?,
+                index_ready: r.get(3)?,
+            })
+        })
         .map(|s| {
             s.unwrap_or(UiIndexStatus {
                 generation: 0,
@@ -480,13 +475,7 @@ pub(super) fn tail_hidden_counted(
     let latest_kind = |kind: &str,
                        stats: &mut Option<&mut super::pages::QueryStats>|
      -> Result<Option<(i64, String)>, PersistError> {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT seq, payload_json FROM events \
-                 WHERE run_id = ?1 AND kind = ?2 AND seq <= ?3 \
-                 ORDER BY seq DESC LIMIT 1",
-            )
-            .map_err(sqlite_error)?;
+        let mut stmt = super::query_sql::stmt(conn, super::query_sql::StmtId::TailKind)?;
         let found: Option<(i64, String)> = stmt
             .query_row(params![run, kind, h], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
@@ -530,13 +519,7 @@ pub(super) fn tail_hidden_counted(
     //    enter PAUSED before resuming from INCOMPLETE, so the first resume after `last_hide_seq`
     //    decides whether the tail unhid (including reconciled resumes paired with `reconcile.run`).
     let resumed_rows: Vec<(i64, String)> = {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT seq, payload_json FROM events \
-                 WHERE run_id = ?1 AND kind = 'run.resumed' AND seq > ?2 AND seq <= ?3 \
-                 ORDER BY seq ASC LIMIT 4",
-            )
-            .map_err(sqlite_error)?;
+        let mut stmt = super::query_sql::stmt(conn, super::query_sql::StmtId::TailResumed)?;
         let rows = stmt
             .query_map(params![run, last_hide_seq, h], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -567,13 +550,8 @@ pub(super) fn tail_hidden_counted(
         }
         if let Some(cmd_id) = p["command_id"].as_str().filter(|s| !s.is_empty()) {
             let rec_raw: Option<String> = {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT payload_json FROM events \
-                         WHERE run_id = ?1 AND kind = 'reconcile.run' AND seq < ?2 \
-                         ORDER BY seq DESC LIMIT 1",
-                    )
-                    .map_err(sqlite_error)?;
+                let mut stmt =
+                    super::query_sql::stmt(conn, super::query_sql::StmtId::TailReconcile)?;
                 let found: Option<String> = stmt
                     .query_row(params![run, res_seq], |r| r.get(0))
                     .optional()

@@ -51,6 +51,7 @@ mod outputs;
 mod pages;
 mod plan;
 mod public;
+mod query_sql;
 pub mod questions;
 mod readiness;
 mod timeline;
