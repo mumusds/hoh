@@ -748,3 +748,167 @@ async fn test_064_03_public_bodies_from_the_public_path_are_object_roots() -> R 
     );
     Ok(())
 }
+
+#[cfg(debug_assertions)]
+struct LaterClock(std::time::SystemTime);
+#[cfg(debug_assertions)]
+impl crate::delivery::Clock for LaterClock {
+    fn now(&self) -> std::time::SystemTime {
+        self.0
+    }
+}
+
+#[cfg(debug_assertions)]
+fn open_aged_public_store(dir: &std::path::Path) -> R<(Store, std::time::Duration)> {
+    use std::time::{Duration, SystemTime};
+    let path = dir.join(".hoh/state.db");
+    let grace = Duration::from_secs(48 * 3600);
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            clock: Some(crate::persistence::StoreClock(std::sync::Arc::new(
+                LaterClock(SystemTime::now() + grace + Duration::from_secs(3600)),
+            ))),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    Connection::open(&path)?.execute_batch(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now');
+         INSERT INTO specs VALUES('s','p',printf('%064d',1),1);
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r','p','s','RUNNING','AUTO','now');
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES('t','r','s','RUNNING','developer',1);
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a','t','RUNNING',1,1,1);",
+    )?;
+    Ok((store, grace))
+}
+
+#[cfg(debug_assertions)]
+async fn register_unrooted(store: &Store, dir: &std::path::Path, bytes: &[u8]) -> R<String> {
+    let sha = {
+        let hash = crate::objects::put_checked(dir, bytes, 0, None).map_err(|e| e.to_string())?;
+        let sha = hash.as_str().to_owned();
+        drop(hash);
+        sha
+    };
+    store
+        .debug_register_artifacts(vec![crate::persistence::ArtifactRow {
+            path: crate::objects::relative_path(&sha),
+            sha256: sha.clone().into(),
+            bytes: bytes.len() as u64,
+            mime: "text/plain".into(),
+            kind: "fixture".into(),
+            name: "orphan".into(),
+        }])
+        .await?;
+    Ok(sha)
+}
+
+#[cfg(debug_assertions)]
+fn message_part(id: &str, text: String) -> PublicPart {
+    PublicPart {
+        native_stream: "claude".into(),
+        native_item_id: id.into(),
+        part: 0,
+        received_offset: 0,
+        block_key: id.into(),
+        stream: "text".into(),
+        first_offset: 0,
+        kind: PublicKind::Message,
+        speaker: Some("assistant".into()),
+        name: None,
+        text,
+        activity: None,
+        model: None,
+        usage: None,
+        redacted: false,
+        complete: false,
+        frame_kind: None,
+        count: None,
+        input_id: None,
+    }
+}
+
+// Mark first, then commit the same bytes through record_public. The sweep must refresh roots or the
+// already-aged body is collected with the control orphan.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_03_public_body_committed_after_mark_is_kept() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, grace) = open_aged_public_store(dir.path())?;
+    let late = "late public body ".repeat(1100);
+    let late_sha = register_unrooted(&store, dir.path(), late.as_bytes()).await?;
+    let control_sha =
+        register_unrooted(&store, dir.path(), b"control orphan with no later root").await?;
+    let scan = store.object_gc_scan(dir.path(), grace).await?;
+    store
+        .record_public("a", 1, message_part("late-body", late))
+        .await?;
+    let report = store.object_gc_sweep(scan).await?;
+    assert_eq!(
+        report.collected,
+        vec![control_sha],
+        "sweep refresh keeps the body committed after the mark: {report:?}"
+    );
+    assert!(
+        report.diagnostics.is_empty(),
+        "public root resolves: {:?}",
+        report.diagnostics
+    );
+    let path = crate::objects::relative_path(&late_sha);
+    assert!(
+        dir.path().join(&path).is_file(),
+        "late body {late_sha} kept"
+    );
+    let info = store
+        .reader()?
+        .artifact(&format!("{late_sha}:{path}"))?
+        .ok_or("late artifact")?;
+    assert!(!info.collected, "late body is not tombstoned");
+    Ok(())
+}
+
+// A collected body put again through record_public is a canonical publication: register clears the tombstone.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn test_064_03_collected_body_republished_clears_tombstone() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, grace) = open_aged_public_store(dir.path())?;
+    let text = "republished public body ".repeat(800);
+    let sha = register_unrooted(&store, dir.path(), text.as_bytes()).await?;
+    let path = crate::objects::relative_path(&sha);
+    let artifact = format!("{sha}:{path}");
+    let report = store.collect_objects(dir.path(), grace).await?;
+    assert_eq!(report.collected, vec![sha.clone()], "{report:?}");
+    assert!(
+        !dir.path().join(&path).exists(),
+        "collected body was unlinked"
+    );
+    assert!(
+        store
+            .reader()?
+            .artifact(&artifact)?
+            .ok_or("artifact")?
+            .collected
+    );
+    store
+        .record_public("a", 1, message_part("again", text))
+        .await?;
+    let info = store.reader()?.artifact(&artifact)?.ok_or("artifact")?;
+    assert!(
+        !info.collected,
+        "register clears the tombstone of a body republished through the public path"
+    );
+    assert_eq!(info.text_kind.as_deref(), Some("text"));
+    assert!(
+        dir.path().join(&path).is_file(),
+        "public put restores the collected object"
+    );
+    let again = store.collect_objects(dir.path(), grace).await?;
+    assert!(
+        again.collected.is_empty(),
+        "the republished body is a root: {again:?}"
+    );
+    assert!(dir.path().join(&path).is_file());
+    Ok(())
+}
