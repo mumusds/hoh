@@ -84,19 +84,6 @@ pub(super) fn judgment(candidate: &str) -> (String, ProducedEventKind) {
     (child_id(candidate, "stale"), KINDS[2])
 }
 
-/// The committed event seq of candidate `candidate`'s stale judgment for run `run`, if any, looked up
-/// directly by its unique event id.
-pub(super) fn judgment_seq(
-    conn: &Connection,
-    candidate: &str,
-    run: &str,
-) -> Result<Option<i64>, PersistError> {
-    let found = fact(conn, candidate, judgment(candidate), &mut Work::default())?;
-    Ok(found
-        .filter(|f| f.run.as_deref() == Some(run))
-        .map(|f| f.seq))
-}
-
 /// Invalidate every usable candidate of a run moving to a changed specification (ADR-033 Q4).
 /// The approval owns this transaction. An existing judgment is immutable; it does not prevent the state update.
 pub(super) fn spec_changed(
