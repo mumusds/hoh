@@ -336,6 +336,20 @@ class Exclusive(unittest.TestCase):
         rows={r['role']:r for r in cleanup['steps']['processes']}
         self.assertIn('SIGTERM',rows['setsid-descendant']['signals']);self.assertEqual(rows['workload']['result'],'ended')
         self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
+
+    def test_a_phase_leader_that_leaves_its_scope_populated_is_not_pass(self):
+        # M4T03R1-002: the leader exits 0 while a setsid descendant still occupies the phase scope.
+        exec_id=f'r1fix{os.getpid()}p'
+        limits=json.dumps({name:30 for name in phases.PHASES})
+        names=(f'hoh-m4-phase-{exec_id}-measure.scope',f'hoh-m4-work-{exec_id}.scope',f'hoh-m4-guardian-{exec_id}.service')
+        for name in names:
+            self.addCleanup(lambda name=name:subprocess.run(['systemctl','--user','stop',name],capture_output=True,text=True,timeout=20))
+        script=(f'{sys.executable} {PKG} phase measure --dry-run-limits {shlex.quote(limits)} -- '
+                f'bash -c {shlex.quote("setsid sleep 30 </dev/null >/dev/null 2>&1 & exit 0")}')
+        p=self.wrap('bash','-c',script,extra=['--exec-id',exec_id,'--scope-max-s','45'],timeout=40)
+        rec=json.loads((self.out/'m4/phases/measure.json').read_text())
+        self.assertEqual((rec.get('status'),rec.get('reason')),( 'FAIL','PHASE_RESIDUE'),(rec,p.returncode,p.stderr[-500:]))
+
     def ident_file(self,path):
         pid,start=path.read_text().split();return int(pid),start
     def test_a_child_forked_by_a_leader_that_exits_at_once_is_ended_before_the_release(self):
@@ -1594,6 +1608,28 @@ class GroupTeardown(unittest.TestCase):
         self.assertFalse(any(e[0]=='cgroup.kill' and e[1]==outer for e in events[:outer_stop]),events)
         self.assertLess(at(lambda e:e[0]=='cgroup.kill' and e[1]==attempt),host,events)
         self.assertGreater(at(lambda e:e[0]=='remove_root'),outer_stop,events)
+
+    def test_teardown_fails_while_a_phase_scope_is_populated(self):
+        # M4T03R1-002: a sealed teardown is not ok while any registered phase scope is still populated.
+        unit=f'hoh-m4-r1fix-phase-{os.getpid()}.scope'
+        started=subprocess.Popen(['systemd-run','--user','--scope','--quiet','--collect',f'--unit={unit}','--','sleep','30'])
+        self.addCleanup(started.wait)
+        self.addCleanup(lambda:started.poll() is None and started.kill())
+        self.addCleanup(lambda:subprocess.run(['systemctl','--user','stop',unit],capture_output=True,text=True,timeout=20))
+        cg=''
+        end=time.monotonic()+10
+        while not cg and time.monotonic()<end:
+            cg=subprocess.run(['systemctl','--user','show',unit,'-p','ControlGroup','--value'],capture_output=True,text=True,timeout=15).stdout.strip()
+            time.sleep(0.05)
+        ident=lifecycle.cgroup_id(cg)
+        self.assertTrue(cg and ident,(cg,ident))
+        g=self.guardian()
+        g.manifest.scopes.append({'name':unit,'cgroup':cg,'dev':ident[0],'ino':ident[1],'role':'phase','phase':'measure'})
+        self.assertTrue(g.handle({'op':'teardown','group':'release'},[])['ok'])
+        g.teardown_thread.join(5)
+        proof=g.teardown_proof
+        self.assertFalse(proof['ok'],proof)
+        self.assertEqual(proof.get('reason'),'PHASE_SCOPE_POPULATED',proof)
 
 class R1CollectionIntegrity(unittest.TestCase):
     def test_old_run_and_symlinked_parent_are_rejected(self):

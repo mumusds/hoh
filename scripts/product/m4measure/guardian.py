@@ -214,6 +214,15 @@ class Guardian:
         with self.state_lock:
             if self.teardown_cancel.is_set():
                 proof.update(ok=False, reason=(self.trigger or {}).get('reason', 'cleanup_triggered'))
+            populated = [s['name'] for s in self.manifest.scopes
+                         if s.get('role') == 'phase' and s.get('cgroup') and s.get('ino') is not None
+                         and lifecycle.cgroup_state(s['cgroup'], (s['dev'], s['ino'])) == 'populated']
+            if populated:
+                # Decision 4 step 5: phase scopes are empty at seal. A trigger reason already set wins.
+                proof['ok'] = False
+                proof.setdefault('problems', []).append('phase scope still populated: ' + ', '.join(populated))
+                proof['populated_phase_scopes'] = populated
+                proof.setdefault('reason', 'PHASE_SCOPE_POPULATED')
             described = snapshot.describe()
             objects = [dict(r, kind=k) for k, rows in described.items() if k != 'protected' for r in rows]
             proof.update(self.teardown_ack, finished=now(), objects=objects, manifest=described,
