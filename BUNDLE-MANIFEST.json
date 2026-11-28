@@ -882,6 +882,11 @@
       "sha256": "629fb1b80bba51d7be828c97b6e9566450407f037041f0d6ef0c281858ca0ccc"
     },
     {
+      "path": "scripts/product/persistence-whitelist.json",
+      "bytes": 7882,
+      "sha256": "3fd929de9c0bd6f09f7af4599e66e126c49a65c1dfbd3a583c7b2ca45e5878be"
+    },
+    {
       "path": "scripts/product/static.sh",
       "bytes": 235,
       "sha256": "ce56375c46570ca0f6070df28cbe0008a786ba37146f6e93eec923a26825e775"
