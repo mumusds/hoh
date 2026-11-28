@@ -1047,7 +1047,7 @@ mod tests {
                     && orig_boundaries.contains(&end)
                     && start <= 404
                     && end >= 408
-                    && &text[start..end] == ctx
+                    && text[start..end] == ctx
             })
         });
         assert!(
@@ -1077,7 +1077,7 @@ mod tests {
                     && odd_boundaries.contains(&end)
                     && start <= 405
                     && end >= 409
-                    && &odd_text[start..end] == ctx_odd
+                    && odd_text[start..end] == ctx_odd
             })
         });
         assert!(
