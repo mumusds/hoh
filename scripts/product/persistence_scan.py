@@ -908,9 +908,11 @@ def blob_boundary_checks(rel: str, code: str, literals: list, hits: list) -> Non
         product[a:b] = ' ' * (b - a)
     product = ''.join(product)
     if rel != BLOB_HELPER:
+        # The nominal adapter stays closed too: consumers use the inferred Read/Seek value.
+        # Naming it elsewhere could add a Write impl, including through an alias.
         capabilities = re.sub(r'\b(?:ValueRef|Value)\s*::\s*Blob\b', '', product)
-        if re.search(r'\b(?:blob_open|Blob)\b|\bblob\s*::|\buse\b[^;]*\bblob\b', capabilities):
-            hits.append({'path': rel, 'kind': 'blob-boundary', 'match': 'raw Blob capability outside the read-only helper'})
+        if re.search(r'\b(?:blob_open|Blob|ReadEventPayload)\b|\bblob\s*::|\buse\b[^;]*\bblob\b', capabilities):
+            hits.append({'path': rel, 'kind': 'blob-boundary', 'match': 'Blob capability or named adapter extension outside the read-only helper'})
         return
     def normalized(value):
         return re.sub(r',([})])', r'\1', re.sub(r'\s+', '', value))
