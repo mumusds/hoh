@@ -21,6 +21,8 @@ pub struct SeqView {
     pub role_epoch: Option<i64>,
     pub boundary: Option<String>,
     pub reason: Option<String>,
+    /// Public blocks keep `payload.block_id`. Every other kind is `event:<project_id>:<seq>:0`.
+    pub block_id: String,
 }
 
 /// One input accumulated across its events, in seq order.
@@ -201,9 +203,25 @@ fn view_of(event: &Value) -> SeqView {
         } else {
             None
         },
+        block_id: block_identity(event, &kind),
         kind,
         text,
     }
+}
+
+/// Anchor identity. A public block uses its payload id (`<input_id>/public`,
+/// `<attempt_id>/public/...`). Anything else is `event:<project_id>:<seq>:0` from the SSE event.
+fn block_identity(event: &Value, kind: &str) -> String {
+    let seq = event["seq"].as_i64().unwrap_or(0);
+    if kind.starts_with("public.")
+        && let Some(id) = event["payload"]["block_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+    {
+        return id.to_owned();
+    }
+    let project = event["project_id"].as_str().unwrap_or("");
+    format!("event:{project}:{seq}:0")
 }
 
 /// What the Workspace may show. `public.message` uses `text` when that field is present and at

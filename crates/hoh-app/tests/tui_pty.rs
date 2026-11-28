@@ -2443,7 +2443,9 @@ fn test_008_03_plan_question_is_shown_and_explicit_answer_restores_specifying() 
 /// AC-011-01. The Workspace starts with no role selected. Team then Focus lists every role of the same agent
 /// (cto and developer are both claude) with the session getRun reports, and waits for an explicit choice.
 /// Width below 100 is one pane, 100–159 is main plus one detail, and 160 or more is three columns only after
-/// the user picks 分屏. Draft text and the block anchor survive. Navigation posts nothing.
+/// the user picks 分屏. The anchor is `event:<project_id>:<seq>:0` from the SSE event, not the directory name.
+/// The focus picker shows each role's real `role_epoch` next to its session. Draft text and the block anchor
+/// survive. Navigation posts nothing.
 #[test]
 fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R {
     use serde_json::json;
@@ -2488,12 +2490,19 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         assert_eq!(cto["agent"], "claude");
         assert_eq!(developer["agent"], "claude");
         let watermark = snapshot["watermark"].as_i64().ok_or("watermark")?;
-        let project = world
+        let directory = world
             .project()
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or("project name")?
             .to_owned();
+        let project_id = world.query("SELECT project_id FROM projects")?;
+        assert_ne!(
+            project_id, directory,
+            "the anchor project is not the directory name"
+        );
+        let cto_epoch = cto["role_epoch"].as_i64().ok_or("cto epoch")?;
+        let developer_epoch = developer["role_epoch"].as_i64().ok_or("developer epoch")?;
         let rows = 32u16;
         let mut pty = Pty::new(rows, 120)?;
         let mut child = world.hoh_pty(&pty, &["attach", &run])?;
@@ -2513,8 +2522,12 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
         for _ in 0..12 {
             pty.send(&[0x0e])?;
         }
-        let anchor = format!("event:{project}:{watermark}:0/12");
-        pty::screen_until(&pty, rows, 120, WAIT, |s| s.contains(&anchor))?;
+        let anchor = format!("event:{project_id}:{watermark}:0/12");
+        let anchored = pty::screen_until(&pty, rows, 120, WAIT, |s| s.contains(&anchor))?;
+        assert!(
+            !anchored.contains(&format!("event:{directory}:")),
+            "the directory name is not the anchor project:\n{anchored}"
+        );
         // 工作区, 团队, 聚焦, 分屏, 状态 — Down once is 团队.
         pty.send(&[0x10])?;
         pty.send(b"\x1b[B")?;
@@ -2527,11 +2540,25 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
             s.contains("聚焦内容为空") && s.contains(&cto_session) && s.contains(&developer_session)
         })?;
         assert!(open.contains("选择聚焦"), "{open}");
+        assert!(
+            open.contains(&format!("epoch {cto_epoch} · session {cto_session}")),
+            "cto epoch next to its session: {open}"
+        );
+        assert!(
+            open.contains(&format!(
+                "epoch {developer_epoch} · session {developer_session}"
+            )),
+            "developer epoch next to its session: {open}"
+        );
         assert!(!open.contains("聚焦 developer"), "{open}");
         pty.send(b"\x1b[B")?;
         pty.send(b"\r")?;
         let chosen = pty::screen_until(&pty, rows, 120, WAIT, |s| s.contains("聚焦 developer"))?;
         assert!(chosen.contains(&developer_session), "{chosen}");
+        assert!(
+            chosen.contains(&format!("epoch {developer_epoch}")),
+            "chosen role shows its epoch next to the session: {chosen}"
+        );
         assert!(
             !chosen.contains(&cto_session),
             "cto stays unselected: {chosen}"
@@ -3203,7 +3230,8 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() {
 
 /// Small-terminal shell. A normal 80×24 shell has a draft and an anchor. 40×8 and 1×1 keep that
 /// draft, accept one more grapheme each without submitting, and a removed role stays marked.
-/// The four progress facts are not asserted here (M4A-1504).
+/// Ctrl+C at 40×8 and at 1×1 still reaches detach, and the status page scrolls. The four progress
+/// facts are not asserted here (M4A-1504).
 #[test]
 fn small_terminal_keeps_draft_and_shows_the_shell() -> R {
     use serde_json::json;
@@ -3298,6 +3326,11 @@ fn small_terminal_keeps_draft_and_shows_the_shell() -> R {
             )?;
             std::thread::sleep(Duration::from_millis(50));
         };
+        let project_id = world.query("SELECT project_id FROM projects")?;
+        assert_ne!(
+            project_id, "small-sh",
+            "the anchor project is not the directory name"
+        );
         let revision = world.query(&format!("SELECT revision FROM runs WHERE run_id = '{run}'"))?;
         let commands = world.query("SELECT count(*) FROM commands")?;
         let (rows, cols) = (24u16, 80u16);
@@ -3322,12 +3355,16 @@ fn small_terminal_keeps_draft_and_shows_the_shell() -> R {
         pty.send("稿".as_bytes())?;
         pty::screen_until(&pty, rows, cols, WAIT, |screen| screen.contains("稿"))?;
         pty.send(&[0x0e])?;
-        let anchored = pty::screen_until(&pty, rows, cols, WAIT, |screen| {
-            screen.contains("event:small-sh:")
-        })?;
+        let prefix = format!("event:{project_id}:");
+        let anchored =
+            pty::screen_until(&pty, rows, cols, WAIT, |screen| screen.contains(&prefix))?;
+        assert!(
+            !anchored.contains("event:small-sh:"),
+            "the directory name is not the anchor project:\n{anchored}"
+        );
         let anchor = anchored
             .split_whitespace()
-            .find(|word| word.starts_with("event:small-sh:"))
+            .find(|word| word.starts_with(&prefix))
             .ok_or("anchor")?
             .to_owned();
         pty.resize(8, 40)?;
@@ -3352,6 +3389,20 @@ fn small_terminal_keeps_draft_and_shows_the_shell() -> R {
             !status.contains("acceptance"),
             "n/m is not acceptance.accepted/total: {status}"
         );
+        // One Down drops the first fact. mode/phase/task are the scroll landmarks; the four
+        // progress facts stay unknown and are not a pass (M4A-1504).
+        pty.send(b"\x1b[B")?;
+        let scrolled = pty::screen_until(&pty, 8, 40, Duration::from_secs(20), |screen| {
+            !screen.contains("mode BUILD") && screen.contains(&format!("phase {state}"))
+        })?;
+        assert!(
+            scrolled.contains("task unknown"),
+            "scrolling keeps the task fact: {scrolled}"
+        );
+        pty.send(b"\x1b[A")?;
+        pty::screen_until(&pty, 8, 40, Duration::from_secs(20), |screen| {
+            screen.contains("mode BUILD") && screen.contains(&format!("phase {state}"))
+        })?;
         pty.send(b"\x1b")?;
         pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("窗口过小"))?;
         pty.resize(1, 1)?;
@@ -3415,22 +3466,33 @@ fn small_terminal_keeps_draft_and_shows_the_shell() -> R {
         })?;
         assert!(focused.contains(&anchor), "{focused}");
         assert!(focused.contains("稿aa"), "{focused}");
+        // Ctrl+C reaches detach at 40×8, not only after the frame is large again.
+        pty.resize(8, 40)?;
+        pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("窗口过小"))?;
         pty.send(&[0x03])?;
-        pty::screen_until(&pty, 32, 120, WAIT, |screen| !screen.contains("稿aa"))?;
+        pty::screen_until(&pty, 8, 40, WAIT, |screen| !screen.contains("稿aa"))?;
         pty.send(&[0x03])?;
-        pty::screen_until(&pty, 32, 120, WAIT, |screen| screen.contains("脱离"))?;
+        pty::screen_until(&pty, 8, 40, WAIT, |screen| screen.contains("脱离"))?;
+        pty.send(b"\x1b")?;
+        pty::screen_until(&pty, 8, 40, WAIT, |screen| {
+            screen.contains("窗口过小") && !screen.contains("脱离")
+        })?;
+        // 1×1 still shows only "!". Ctrl+C then Enter confirms detach.
+        pty.resize(1, 1)?;
+        pty::screen_until(&pty, 1, 1, WAIT, |screen| screen == "!")?;
+        pty.send(&[0x03])?;
+        pty.send(b"\r")?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(0));
         assert_eq!(
             world.query(&format!("SELECT revision FROM runs WHERE run_id = '{run}'"))?,
             revision,
-            "resize and the status page must not change the run revision"
+            "resize, status and detach must not change the run revision"
         );
         assert_eq!(
             world.query("SELECT count(*) FROM commands")?,
             commands,
-            "the shell posts nothing for resize, status or the removed role"
+            "the shell posts nothing for resize, status, the removed role or detach"
         );
-        signal(&child, Signal::TERM)?;
-        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
         pty.drained(WAIT)?;
         Ok(())
     })();
