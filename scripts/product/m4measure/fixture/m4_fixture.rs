@@ -8,10 +8,20 @@
 //! batch of events at most 500 rows and 1 MiB, the durability PRAGMAs as `Store::open` sets them. The calls and their
 //! places in the old tree are listed in scripts/product/m4measure/fixture/CALLS.md.
 //!
-//!     m4_fixture build --project DIR --hoh OLD_HOH --runs R --iterations K --events E --objects O --object-bytes B
+//!     m4_fixture build --project DIR --hoh OLD_HOH --runs R --iterations K --events E --objects O --object-bytes B \
+//!         --batches FILE
 //!
 //! makes `DIR/.hoh/state.db` and its objects, closes the store and prints one JSON line: the counts, the store's
 //! watermark, the time of each part and of each run (CLOCK_MONOTONIC differences, seconds).
+//!
+//! The batch report FILE (a new file; ADR-042 decision 3, Q-batch-ranges) has one JSON line per Store call that goes
+//! to the old writer, in call order: `{"call", "before", "after", "fixture_rows", "fixture_bytes"}`, where `before`
+//! and `after` are the store's watermark (the largest committed event seq, published by the writer after its COMMIT
+//! and before its answer) just before the call and just after it returns, so the call wrote the events of seq range
+//! `(before, after]`; `fixture_rows` and `fixture_bytes` are the driver's own `adapter.item` events the call carried
+//! and their bytes as the old writer stores them (the UTF-8 bytes of the event id, the kind and `payload_json`). The
+//! calls run one after another and nothing else writes, so the ranges follow each other from 0 to the final
+//! watermark. The last line is `{"pragmas": ...}`, the writer's `writer_pragmas` read back.
 //!
 //! The runs are made one after another, each ended (FAILED) before the next starts. The fixture's events are the
 //! codex adapter's `adapter.item` lines of each attempt, carried by the attempt's end (`Ending.observed.events`, the
@@ -53,11 +63,12 @@ struct Args {
     events: usize,
     objects: usize,
     object_bytes: usize,
+    batches: PathBuf,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let usage = "usage: m4_fixture build --project DIR --hoh OLD_HOH --runs R --iterations K --events E \
-                 --objects O --object-bytes B";
+                 --objects O --object-bytes B --batches FILE";
     let Some((first, rest)) = args.split_first() else {
         return Err(usage.into());
     };
@@ -93,8 +104,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
         events: count("--events")?,
         objects: count("--objects")?,
         object_bytes: count("--object-bytes")?,
+        batches: PathBuf::from(take("--batches")?),
     };
-    if seen.len() != 7 {
+    if seen.len() != 8 {
         return Err(usage.into());
     }
     Ok(parsed)
@@ -119,12 +131,7 @@ impl Quota {
     /// The fixture events of the next attempt's end: an even share of what the watermark still lacks, each the codex
     /// exec adapter's `adapter.item` of one item line (key `exec-item-N`, payload as exec.rs:234-238 builds it for an
     /// `agent_message` item of thread `thread`).
-    fn filler(
-        &mut self,
-        attempt: &str,
-        thread: &str,
-        watermark: i64,
-    ) -> R<Vec<(String, String, Value)>> {
+    fn filler(&mut self, attempt: &str, thread: &str, watermark: i64) -> R<Filler> {
         let have = usize::try_from(watermark.max(0))?;
         let lacking = self.events.saturating_sub(have);
         let n = lacking.div_ceil(self.attempts_left.max(1));
@@ -145,9 +152,13 @@ impl Quota {
                         "itemId": format!("item_{}", (i - 1) / 2), "itemType": "agent_message"}))
             })
             .collect();
+        // As the old writer stores each: event id `child_id(attempt, key)` (persistence/runner.rs:1731), kind, and
+        // `payload.to_string()` (persistence/writer.rs:1613).
         let bytes: usize = events
             .iter()
-            .map(|(k, kind, p)| k.len() + kind.len() + p.to_string().len())
+            .map(|(k, kind, p)| {
+                hoh_core::ids::child_id(attempt, k).len() + kind.len() + p.to_string().len()
+            })
             .sum();
         if bytes > BATCH_BYTES / 2 {
             return Err(format!("{attempt}: {bytes} bytes of fixture events in one end").into());
@@ -155,7 +166,11 @@ impl Quota {
         self.filler_made += n;
         self.max_filler = self.max_filler.max(n);
         self.max_filler_bytes = self.max_filler_bytes.max(bytes);
-        Ok(events)
+        Ok(Filler {
+            rows: n,
+            bytes,
+            events,
+        })
     }
 
     /// How many objects the next developer attempt keeps: an even share of those left.
@@ -168,19 +183,94 @@ impl Quota {
     }
 }
 
+/// The fixture events of one attempt's end, with their row count and bytes as the old writer stores them.
+struct Filler {
+    rows: usize,
+    bytes: usize,
+    events: Vec<(String, String, Value)>,
+}
+
 /// Each Store call's count and seconds, for the report (where the time of an iteration goes).
 static CALLS: std::sync::Mutex<std::collections::BTreeMap<&'static str, (u64, f64)>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-async fn timed<T>(name: &'static str, call: impl std::future::Future<Output = T>) -> T {
+/// The batch report (see the module documentation): its file, the largest range and the lines written.
+static BATCHES: std::sync::Mutex<Option<Batches>> = std::sync::Mutex::new(None);
+
+struct Batches {
+    out: std::io::BufWriter<std::fs::File>,
+    lines: u64,
+    max_rows: i64,
+    max_fixture_rows: usize,
+    max_fixture_bytes: usize,
+}
+
+/// No fixture event: what every call but an attempt's end carries.
+const NONE: (usize, usize) = (0, 0);
+
+/// One Store call that goes to the old writer: timed, and its line of the batch report written with the watermark
+/// before and after it and the fixture events it carried (`fixture`: rows, bytes).
+async fn write<T>(
+    store: &Store,
+    name: &'static str,
+    fixture: (usize, usize),
+    call: impl std::future::Future<Output = T>,
+) -> R<T> {
+    let before = *store.watermark().borrow();
     let t = Instant::now();
     let out = call.await;
-    if let Ok(mut calls) = CALLS.lock() {
-        let entry = calls.entry(name).or_default();
-        entry.0 += 1;
-        entry.1 += t.elapsed().as_secs_f64();
-    }
-    out
+    let after = *store.watermark().borrow();
+    record(name, t);
+    let mut guard = BATCHES
+        .lock()
+        .map_err(|_| "the batch report's lock is poisoned")?;
+    let batches = guard.as_mut().ok_or("the batch report is not open")?;
+    use std::io::Write as _;
+    writeln!(
+        batches.out,
+        "{}",
+        json!({"call": name, "before": before, "after": after, "fixture_rows": fixture.0,
+               "fixture_bytes": fixture.1})
+    )?;
+    batches.lines += 1;
+    batches.max_rows = batches.max_rows.max(after - before);
+    batches.max_fixture_rows = batches.max_fixture_rows.max(fixture.0);
+    batches.max_fixture_bytes = batches.max_fixture_bytes.max(fixture.1);
+    Ok(out)
+}
+
+/// Opens the batch report: a new file, never an existing one.
+fn open_batches(path: &Path) -> R {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("batch report {}: {e}", path.display()))?;
+    let mut guard = BATCHES
+        .lock()
+        .map_err(|_| "the batch report's lock is poisoned")?;
+    *guard = Some(Batches {
+        out: std::io::BufWriter::new(file),
+        lines: 0,
+        max_rows: 0,
+        max_fixture_rows: 0,
+        max_fixture_bytes: 0,
+    });
+    Ok(())
+}
+
+/// Writes the report's last line (`{"pragmas": ...}`), flushes and syncs it; its summary for the JSON report.
+fn close_batches(pragmas: &Value) -> R<Value> {
+    use std::io::Write as _;
+    let mut guard = BATCHES
+        .lock()
+        .map_err(|_| "the batch report's lock is poisoned")?;
+    let mut batches = guard.take().ok_or("the batch report is not open")?;
+    writeln!(batches.out, "{}", json!({"pragmas": pragmas}))?;
+    let file = batches.out.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    Ok(json!({"lines": batches.lines, "max_rows": batches.max_rows,
+              "max_fixture_rows": batches.max_fixture_rows, "max_fixture_bytes": batches.max_fixture_bytes}))
 }
 
 fn record(name: &'static str, t: Instant) {
@@ -365,6 +455,7 @@ async fn build(args: Args) -> R<Value> {
         )
         .into());
     }
+    open_batches(&args.batches)?;
     let t = Instant::now();
     let store = open(&db, &hoh)?;
     timings.add("fixed", t);
@@ -422,11 +513,13 @@ async fn build(args: Args) -> R<Value> {
                     .verify(&store, &project, &run, &candidate_id, role, k, &mut quota)
                     .await?;
             }
-            let reconciled = timed(
+            let reconciled = write(
+                &store,
                 "reconcile_verification",
+                NONE,
                 store.reconcile_verification(&run.run_id, Default::default()),
             )
-            .await?;
+            .await??;
             if !reconciled
                 .closed
                 .iter()
@@ -453,7 +546,10 @@ async fn build(args: Args) -> R<Value> {
     }
     timings.parts.insert("objects", times.objects_wait);
     let watermark = *store.watermark().borrow();
-    let pragmas = store.writer_pragmas().await?;
+    let pragmas = write(&store, "writer_pragmas", NONE, store.writer_pragmas()).await??;
+    let pragmas = json!({"journal_mode": pragmas.journal_mode, "synchronous": pragmas.synchronous,
+        "foreign_keys": pragmas.foreign_keys, "busy_timeout_ms": pragmas.busy_timeout_ms});
+    let batch_summary = close_batches(&pragmas)?;
     let t = Instant::now();
     let ended = store.writer_ended();
     drop(store);
@@ -464,12 +560,11 @@ async fn build(args: Args) -> R<Value> {
     Ok(json!({
         "db": db,
         "watermark": watermark,
-        "pragmas": {"journal_mode": pragmas.journal_mode, "synchronous": pragmas.synchronous,
-            "foreign_keys": pragmas.foreign_keys, "busy_timeout_ms": pragmas.busy_timeout_ms},
+        "pragmas": pragmas,
         "counts": {"runs": args.runs, "iterations": args.runs * args.iterations, "objects": quota.objects_made,
             "object_bytes": quota.object_bytes, "fixture_events": quota.filler_made},
         "batches": {"max_fixture_events_per_end": quota.max_filler, "max_fixture_event_bytes_per_end":
-            quota.max_filler_bytes, "rows_max": BATCH_ROWS, "bytes_max": BATCH_BYTES},
+            quota.max_filler_bytes, "rows_max": BATCH_ROWS, "bytes_max": BATCH_BYTES, "report": batch_summary},
         "register_s": times.register,
         "objects_work_s": times.objects_work,
         "per_run": per_run,
@@ -652,7 +747,7 @@ async fn configure_team(
         },
         outbox: None,
     };
-    match store.submit_command(submit).await? {
+    match write(store, "submit_command", NONE, store.submit_command(submit)).await?? {
         CommandOutcome::Accepted { .. } => Ok(config),
         other => Err(format!("ConfigureTeam: {other:?}").into()),
     }
@@ -673,7 +768,13 @@ fn ending(observed: Observed) -> Ending {
 impl World {
     async fn begin(store: &Store, project: &Path) -> R<World> {
         let repo = project.to_string_lossy().into_owned();
-        let start = store.begin_host(&uuid("m4-fixture/project"), &repo).await?;
+        let start = write(
+            store,
+            "begin_host",
+            NONE,
+            store.begin_host(&uuid("m4-fixture/project"), &repo),
+        )
+        .await??;
         let sources = vec![hoh_core::specindex::Source {
             path: SPEC_PATH.to_owned(),
             bytes: SPEC.as_bytes().to_vec(),
@@ -734,7 +835,7 @@ impl World {
 
     async fn submit(&self, store: &Store, command: SubmitCommand) -> R<i64> {
         let kind = command.kind.clone();
-        match store.submit_command(command).await? {
+        match write(store, "submit_command", NONE, store.submit_command(command)).await?? {
             CommandOutcome::Accepted { revision, .. } => Ok(revision),
             other => Err(format!("{kind}: {other:?}").into()),
         }
@@ -823,8 +924,11 @@ impl World {
                 .await?;
         }
         for (role, agent) in STAFFED {
-            let bound = store
-                .bind_session(SessionGrant {
+            let bound = write(
+                store,
+                "bind_session",
+                NONE,
+                store.bind_session(SessionGrant {
                     run_id: run_id.clone(),
                     role: role.to_owned(),
                     role_epoch: 1,
@@ -842,8 +946,9 @@ impl World {
                         implementation_path: format!("/m4-fixture/{agent}"),
                         implementation_sha256: sha256(agent.as_bytes()),
                     },
-                })
-                .await?;
+                }),
+            )
+            .await??;
             if !bound {
                 return Err(format!("{run_id}: {role}'s session not bound").into());
             }
@@ -851,7 +956,14 @@ impl World {
         let mut run = Run { run_id, revision };
         self.transition(store, &mut run, RunState::Discovering, "discover")
             .await?;
-        if !store.record_baseline(&run.run_id, json!({})).await? {
+        if !write(
+            store,
+            "record_baseline",
+            NONE,
+            store.record_baseline(&run.run_id, json!({})),
+        )
+        .await??
+        {
             return Err(format!("{}: baseline not recorded", run.run_id).into());
         }
         run.revision = self.revision(store, &run.run_id)?;
@@ -865,14 +977,24 @@ impl World {
     async fn review_spec(&self, store: &Store, project: &Path, run: &mut Run) -> R {
         let Some(due) = store.reader()?.spec_review_due(&run.run_id)? else {
             // The revision's review passed in an earlier run of the project.
-            store.settle_readiness(&run.run_id).await?;
+            write(
+                store,
+                "settle_readiness",
+                NONE,
+                store.settle_readiness(&run.run_id),
+            )
+            .await??;
             run.revision = self.revision(store, &run.run_id)?;
             return self.transition(store, run, RunState::Running, "run").await;
         };
         let commit = git_id(&format!("{}/spec-commit", run.run_id));
-        if !store
-            .open_spec_review(&run.run_id, &due.spec_id, &commit)
-            .await?
+        if !write(
+            store,
+            "open_spec_review",
+            NONE,
+            store.open_spec_review(&run.run_id, &due.spec_id, &commit),
+        )
+        .await??
         {
             return Err(format!("{}: specification review not opened", run.run_id).into());
         }
@@ -944,13 +1066,23 @@ impl World {
             artifacts: vec![raw],
             ..Observed::default()
         };
-        if !store
-            .finish_spec_review(&id, ending(observed), Some(intake))
-            .await?
+        if !write(
+            store,
+            "finish_spec_review",
+            NONE,
+            store.finish_spec_review(&id, ending(observed), Some(intake)),
+        )
+        .await??
         {
             return Err(format!("{id}: specification review end not applied").into());
         }
-        store.settle_readiness(&run.run_id).await?;
+        write(
+            store,
+            "settle_readiness",
+            NONE,
+            store.settle_readiness(&run.run_id),
+        )
+        .await??;
         run.revision = self.revision(store, &run.run_id)?;
         if self.state(store, &run.run_id)? != "READY" {
             return Err(format!(
@@ -968,7 +1100,13 @@ impl World {
         let task_id = uuid(&format!("{}/task", run.run_id));
         let plan = json!({"tasks": [{"task_id": task_id, "title": "M4 fixture task", "role": "developer",
             "writer": true, "depends_on": [], "requirement_ids": ["REQ-900"]}]});
-        let imported = store.import_plan(&run.run_id, plan).await?;
+        let imported = write(
+            store,
+            "import_plan",
+            NONE,
+            store.import_plan(&run.run_id, plan),
+        )
+        .await??;
         if imported.task_ids != [task_id.clone()] {
             return Err(format!("{}: imported {imported:?}", run.run_id).into());
         }
@@ -1057,11 +1195,13 @@ impl World {
             issues: Vec::new(),
             next_action: "verify".to_owned(),
         };
+        let filler = quota.filler(&id, &thread(&id), *store.watermark().borrow())?;
+        let carried = (filler.rows, filler.bytes);
         let completion = hoh_core::persistence::WriterCompletion {
             attempt_id: id.clone(),
             ending: ending(Observed {
                 artifacts: vec![raw],
-                events: quota.filler(&id, &thread(&id), *store.watermark().borrow())?,
+                events: filler.events,
                 native_session: Some(thread(&id)),
                 ..Observed::default()
             }),
@@ -1079,11 +1219,13 @@ impl World {
                 },
             },
         };
-        Ok(timed(
+        Ok(write(
+            store,
             "complete_writer_attempt",
+            carried,
             store.complete_writer_attempt(completion),
         )
-        .await?)
+        .await??)
     }
 
     /// Iteration `k`'s verifier of `role`: dispatched with its handoff delivered, its work observed, and completed with
@@ -1167,11 +1309,13 @@ impl World {
             native_status: checked.status,
             confirmations: Vec::new(),
         };
+        let filler = quota.filler(&id, &thread(&id), *store.watermark().borrow())?;
+        let carried = (filler.rows, filler.bytes);
         let completion = hoh_core::persistence::VerifierCompletion {
             attempt_id: id.clone(),
             ending: ending(Observed {
                 artifacts: vec![raw],
-                events: quota.filler(&id, &thread(&id), *store.watermark().borrow())?,
+                events: filler.events,
                 native_session: Some(thread(&id)),
                 ..Observed::default()
             }),
@@ -1179,11 +1323,13 @@ impl World {
                 report: Box::new(verdict),
             },
         };
-        match timed(
+        match write(
+            store,
             "complete_verifier_attempt",
+            carried,
             store.complete_verifier_attempt(completion),
         )
-        .await?
+        .await??
         {
             hoh_core::persistence::VerifierCompleted::Settled => Ok(()),
             other => Err(format!("{id}: {other:?}").into()),
@@ -1226,16 +1372,24 @@ impl World {
         role: &str,
         handoff: impl FnOnce(&DispatchNotice) -> R<Option<Box<(String, ArtifactRow)>>>,
     ) -> R<Running> {
-        let round = timed(
+        let round = write(
+            store,
             "schedule_round",
+            NONE,
             store.schedule_round(&run.run_id, self.context()),
         )
-        .await?;
+        .await??;
         let dispatched = round
             .dispatched
             .clone()
             .ok_or_else(|| format!("{}: no {role} task dispatched: {round:?}", run.run_id))?;
-        let waiting = timed("runner_waiting", store.runner_waiting(&self.project_id)).await?;
+        let waiting = write(
+            store,
+            "runner_waiting",
+            NONE,
+            store.runner_waiting(&self.project_id),
+        )
+        .await??;
         let notice = waiting
             .dispatches
             .into_iter()
@@ -1249,11 +1403,13 @@ impl World {
             .into());
         }
         let id = notice.attempt_id.clone();
-        if !timed(
+        if !write(
+            store,
             "runner_received",
+            NONE,
             store.runner_received(notice.clone(), std::time::SystemTime::now()),
         )
-        .await?
+        .await??
         {
             return Err(format!("{id}: not received").into());
         }
@@ -1266,11 +1422,13 @@ impl World {
             handoff_package: handoff(&notice)?,
             ..AttemptFacts::default()
         };
-        if !timed(
+        if !write(
+            store,
             "runner_running",
+            NONE,
             store.runner_running(&id, facts, json!({})),
         )
-        .await?
+        .await??
         {
             return Err(format!("{id}: not RUNNING").into());
         }
@@ -1283,8 +1441,10 @@ impl World {
         let detail = json!({"success": true, "detail": "SETTLED",
             "ended_at": hoh_core::time::rfc3339_utc(std::time::SystemTime::now()),
             "artifacts": artifacts.iter().map(ArtifactRow::json).collect::<Vec<_>>()});
-        if !timed(
+        if !write(
+            store,
             "runner_effect",
+            NONE,
             store.runner_effect(
                 attempt,
                 &key,
@@ -1293,12 +1453,14 @@ impl World {
                 detail,
             ),
         )
-        .await?
+        .await??
         {
             return Err(format!("{attempt}: work not OBSERVED").into());
         }
-        if !timed(
+        if !write(
+            store,
             "runner_effect",
+            NONE,
             store.runner_effect(
                 attempt,
                 &key,
@@ -1307,7 +1469,7 @@ impl World {
                 json!({}),
             ),
         )
-        .await?
+        .await??
         {
             return Err(format!("{attempt}: work not COMMITTED").into());
         }
@@ -1337,7 +1499,14 @@ impl World {
                 reason: Some(format!("m4 fixture: {name}")),
             },
         };
-        match store.decide(proposal, self.context()).await? {
+        match write(
+            store,
+            "decide",
+            NONE,
+            store.decide(proposal, self.context()),
+        )
+        .await??
+        {
             Decided::Applied { run_revision, .. } => {
                 run.revision = run_revision;
                 Ok(())
