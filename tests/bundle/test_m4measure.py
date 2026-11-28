@@ -1546,6 +1546,55 @@ class GroupTeardown(unittest.TestCase):
         g.windows.append({'mono':time.monotonic()+100,'lock_coverage':False,'tasks':[]})
         self.assertEqual(g.handle({'op':'verdict'},[])['verdict'],first['verdict'])
 
+    def test_group_teardown_follows_the_decision_4_order(self):
+        # M4T03R1-001: product cancel, then host/client/driver units, then the outer scope through
+        # the real manager, then drop-ins/slice/roots. cgroup.kill of the outer scope is a fallback
+        # after that stop. The private manager is not signalled before the host unit stops.
+        from unittest.mock import patch
+        events=[]
+        child=subprocess.Popen(['sleep','60']);self.addCleanup(lambda:child.poll() is None and child.kill());self.addCleanup(child.wait)
+        fd=os.pidfd_open(child.pid)
+        g=self.guardian();root=tmpdir(self)/'root';root.mkdir()
+        attempt,outer='/hoh-m4-attempt','/hoh-m4-outer.scope'
+        g.manifest.processes.append({'pid':child.pid,'start':locks.start_time(child.pid),'role':'outer-scope-main','fd':fd,'group':'release'})
+        g.manifest.cgroups.append({'path':attempt,'dev':1,'ino':1,'role':'attempt','group':'release'})
+        g.manifest.units.append({'name':'hoh-m4-host.service','runtime_dir':'/run/user/test','role':'host','group':'release',
+                                 'cgroup':'/hoh-m4-host.service','dev':1,'ino':2})
+        g.manifest.scopes.append({'name':'hoh-m4-manager-x.scope','cgroup':outer,'dev':1,'ino':3,'role':'outer','group':'release'})
+        g.manifest.roots.append({'path':str(root),'group':'release'})
+        killed=set()
+        def fake_send(pfd,sig):
+            events.append(('signal',signal.Signals(sig).name))
+            if sig==signal.SIGKILL and child.poll() is None:os.kill(child.pid,signal.SIGKILL)
+            return 'signalled'
+        def fake_state(path,ident):
+            return 'populated' if path==attempt and path not in killed else 'empty'
+        def fake_kill(path,ident):
+            events.append(('cgroup.kill',path));killed.add(path);return 'killed'
+        def fake_csignal(path,ident,sig):
+            events.append(('cgroup_signal',path,signal.Signals(sig).name));return {'signalled':0,'ended':0,'skipped':0}
+        def fake_systemctl(self,args,runtime_dir):
+            events.append(('systemctl',tuple(args)));return {'argv':list(args),'exit':0,'stderr':''}
+        def fake_remove(path):
+            events.append(('remove_root',str(path)));return 'removed'
+        with patch.object(lifecycle,'send',fake_send),patch.object(lifecycle,'cgroup_state',fake_state), \
+             patch.object(lifecycle,'cgroup_kill',fake_kill),patch.object(lifecycle,'cgroup_signal',fake_csignal), \
+             patch.object(lifecycle.Manifest,'systemctl',fake_systemctl),patch.object(lifecycle,'remove_root',fake_remove):
+            reply=g.handle({'op':'teardown','group':'release'},[])
+            self.assertTrue(reply['ok'],reply);g.teardown_thread.join(12)
+        self.assertFalse(g.teardown_thread.is_alive(),'group teardown did not finish')
+        proof=g.teardown_proof
+        self.assertEqual(proof['steps'].get('order'),['product_cancel','stop_units','stop_outer','remove'],events)
+        def at(pred):
+            return next(i for i,e in enumerate(events) if pred(e))
+        host=at(lambda e:e[0]=='systemctl' and 'hoh-m4-host.service' in e[1])
+        outer_stop=at(lambda e:e[0]=='systemctl' and 'hoh-m4-manager-x.scope' in e[1])
+        self.assertLess(host,outer_stop,events)
+        self.assertFalse(any(e[0]=='signal' for e in events[:host]),events)
+        self.assertFalse(any(e[0]=='cgroup.kill' and e[1]==outer for e in events[:outer_stop]),events)
+        self.assertLess(at(lambda e:e[0]=='cgroup.kill' and e[1]==attempt),host,events)
+        self.assertGreater(at(lambda e:e[0]=='remove_root'),outer_stop,events)
+
 class R1CollectionIntegrity(unittest.TestCase):
     def test_old_run_and_symlinked_parent_are_rejected(self):
         import collect
