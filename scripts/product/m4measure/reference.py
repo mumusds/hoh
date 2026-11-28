@@ -131,11 +131,24 @@ def merge(source: Path, environment: Path):
     write_json(environment, env)
 
 
+def identity_directory(evidence: Path) -> Path:
+    """Mount identity is the measurement root's parent (HOH_M4_OUT). The evidence directory is
+    that root only when it is HOH_M4_OUT; with no measurement root, read the evidence directory."""
+    evidence = Path(evidence).resolve()
+    out = os.environ.get('HOH_M4_OUT')
+    if not out:
+        return evidence
+    root = Path(out).resolve()
+    if evidence == root:
+        return evidence
+    return root.parent
+
+
 def preflight(environment: Path, evidence: Path, say):
     import collect, locks, phases
     feasibility = os.environ.get('HOH_M4_FEASIBILITY') == '1'
     ref = phases.reference(environment)
-    hard, observed = observe(Path(__file__).resolve().parents[3], evidence)
+    hard, observed = observe(Path(__file__).resolve().parents[3], identity_directory(evidence))
     rec = compare(ref, hard, feasibility=feasibility)
     rec['observed'] = observed
     try:
