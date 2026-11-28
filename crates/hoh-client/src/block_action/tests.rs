@@ -915,24 +915,15 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
                                     b.block_id != target.block_id && b.run_id == target.run_id
                                 })
                                 .collect();
-                            let visible_same_run: Vec<&Block> = same_run
-                                .iter()
-                                .copied()
-                                .filter(|b| state.filter().matches(b))
-                                .collect();
-                            let pool = if !visible_same_run.is_empty() {
-                                visible_same_run
-                            } else {
-                                same_run
-                            };
                             let target_key = (target.seq, target.block_id.as_str());
-                            let prev = pool
+                            let prev = same_run
                                 .iter()
                                 .copied()
                                 .filter(|b| (b.seq, b.block_id.as_str()) < target_key)
                                 .max_by_key(|b| (b.seq, b.block_id.as_str()));
                             prev.or_else(|| {
-                                pool.iter()
+                                same_run
+                                    .iter()
                                     .copied()
                                     .filter(|b| (b.seq, b.block_id.as_str()) > target_key)
                                     .min_by_key(|b| (b.seq, b.block_id.as_str()))
@@ -976,5 +967,117 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
     assert!(
         total_fallbacks > 10,
         "property test must exercise unrecoverable fallbacks"
+    );
+}
+
+#[test]
+fn filtered_unrecoverable_block_restores_nearest_same_run_predecessor_as_hidden_anchor() {
+    // M4T05S0-001: same Run has seq 10 Message, seq 20 Tool (lost), seq 30 Tool.
+    // Under a Tool filter, restore MUST pick seq 10 (nearest same-Run predecessor from the FULL
+    // same-Run set) and preserve it as a hidden anchor, never skipping ahead to visible seq 30.
+    let mut state = BlockState::new();
+    state.apply(BlockAction::UpsertBlock(mk_block(
+        "previous",
+        BlockKind::Message,
+        Some("R1"),
+        10,
+        "prev message",
+    )));
+    state.apply(BlockAction::UpsertBlock(mk_block(
+        "lost",
+        BlockKind::Tool,
+        Some("R1"),
+        20,
+        "lost tool",
+    )));
+    state.apply(BlockAction::UpsertBlock(mk_block(
+        "next",
+        BlockKind::Tool,
+        Some("R1"),
+        30,
+        "next tool",
+    )));
+    state.apply(BlockAction::Select("lost".to_owned()));
+    state.apply(BlockAction::SetFilter(BlockFilter {
+        kinds: Some(vec![BlockKind::Tool]),
+        run_id: None,
+        text_contains: None,
+    }));
+
+    let out = state.apply(BlockAction::MarkUnrecoverable("lost".to_owned()));
+    assert_eq!(
+        state.anchor(),
+        Some(&Anchor {
+            block_id: "previous".to_owned(),
+            grapheme_offset: 0,
+        })
+    );
+    assert!(state.is_anchor_hidden());
+    assert_eq!(state.visible_anchor(), None);
+    assert_eq!(
+        out.notices,
+        vec![Notice::AnchorUnrecoverable {
+            lost_block_id: "lost".to_owned(),
+            lost_run_id: Some("R1".to_owned()),
+            fallback_block_id: Some("previous".to_owned()),
+        }]
+    );
+
+    // Clearing the filter reveals the preserved anchor.
+    state.apply(BlockAction::ClearFilter);
+    assert!(!state.is_anchor_hidden());
+    assert_eq!(
+        state.visible_anchor(),
+        Some(&Anchor {
+            block_id: "previous".to_owned(),
+            grapheme_offset: 0,
+        })
+    );
+
+    // No predecessor exists: fall back to nearest same-Run successor even if filtered out.
+    let mut state2 = BlockState::new();
+    state2.apply(BlockAction::UpsertBlock(mk_block(
+        "lost-first",
+        BlockKind::Tool,
+        Some("R1"),
+        20,
+        "lost first",
+    )));
+    state2.apply(BlockAction::UpsertBlock(mk_block(
+        "hidden-next",
+        BlockKind::Message,
+        Some("R1"),
+        25,
+        "hidden closer successor",
+    )));
+    state2.apply(BlockAction::UpsertBlock(mk_block(
+        "visible-far",
+        BlockKind::Tool,
+        Some("R1"),
+        40,
+        "farther visible successor",
+    )));
+    state2.apply(BlockAction::Select("lost-first".to_owned()));
+    state2.apply(BlockAction::SetFilter(BlockFilter {
+        kinds: Some(vec![BlockKind::Tool]),
+        run_id: None,
+        text_contains: None,
+    }));
+    let out2 = state2.apply(BlockAction::MarkUnrecoverable("lost-first".to_owned()));
+    assert_eq!(
+        state2.anchor(),
+        Some(&Anchor {
+            block_id: "hidden-next".to_owned(),
+            grapheme_offset: 0,
+        })
+    );
+    assert!(state2.is_anchor_hidden());
+    assert_eq!(
+        out2.notices,
+        vec![Notice::AnchorUnrecoverable {
+            lost_block_id: "lost-first".to_owned(),
+            lost_run_id: Some("R1".to_owned()),
+            fallback_block_id: Some("hidden-next".to_owned()),
+        }]
     );
 }
