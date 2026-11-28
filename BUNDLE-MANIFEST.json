@@ -1527,6 +1527,11 @@
       "sha256": "14ed28e302dbd66d829afce7024407de533b1cc0ad9502bad0c0c47964a3344a"
     },
     {
+      "path": "crates/hoh-client/tests/ui_glyph_inventory.rs",
+      "bytes": 51164,
+      "sha256": "a7dcef90bd16dd6ce31cf63b75df3b588af73d35cbea6ac656fcae74d2f4eea8"
+    },
+    {
       "path": "crates/hoh-core/Cargo.toml",
       "bytes": 1024,
       "sha256": "b0357915aec3228b4740992188af2963dde8d60840b26af22fcda8f007c26917"
@@ -7350,6 +7355,11 @@
       "path": "tests/fixtures/terminal-width/ucd/16.0.0/emoji-variation-sequences.txt",
       "bytes": 38370,
       "sha256": "71d93ec015011371a027ba2bc0a63155d381c6e0b94a586c1a88a49400cd6864"
+    },
+    {
+      "path": "tests/fixtures/terminal-width/ui-glyphs.json",
+      "bytes": 33929,
+      "sha256": "a8ba5d136d5f40268b1e2ca5f69261a2a4b1707c6b3b3354b2d6fa7d60d4f435"
     },
     {
       "path": "tools/agent_task.py",
