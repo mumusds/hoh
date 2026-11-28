@@ -4,7 +4,7 @@ ID：CR-044
 状态：DRAFT
 批准人：待 CTO 按 Addendum 3 于实施落地、slice 5 round 4 通过后批准并 relock；本稿保持 DRAFT
 日期：2026-11-28
-关联：REQ-064 / AC-064-01，M4-T03；REQ-010 / AC-010-01 的 M4A-002；CR-028 §2、§5.1、C5；DC-M4T03S5a / DC-M4T03S5b
+关联：REQ-064 / AC-064-01，M4-T03；REQ-010 / AC-010-01 的 M4A-002；CR-028 §2、§5.1、C5；DC-M4T03S5a / DC-M4T03S5b / DC-M4T03S5c
 
 ## 1. 范围、来源与停止点
 
@@ -218,6 +218,8 @@ ALTER TABLE ui_event_index ADD COLUMN input_id TEXT;
 ALTER TABLE ui_event_index ADD COLUMN task_id TEXT;
 ALTER TABLE ui_event_index ADD COLUMN candidate_id TEXT;
 ALTER TABLE ui_event_index ADD COLUMN kind TEXT;
+ALTER TABLE ui_event_index ADD COLUMN effective INTEGER NOT NULL DEFAULT 0 CHECK(effective IN (0,1));
+CREATE INDEX ui_events_effective_kind_h ON ui_event_index(run_id,kind,effective,seq);
 CREATE INDEX ui_events_input_kind_h ON ui_event_index(generation,input_id,kind,seq) WHERE input_id IS NOT NULL;
 CREATE INDEX ui_events_task_kind_h ON ui_event_index(generation,task_id,kind,seq) WHERE task_id IS NOT NULL;
 CREATE INDEX ui_events_candidate_kind_h ON ui_event_index(generation,candidate_id,kind,seq) WHERE candidate_id IS NOT NULL;
@@ -2197,13 +2199,13 @@ SEARCH ui_pending_runs USING INDEX sqlite_autoindex_ui_pending_runs_1 (generatio
 
 E.4.1 的新建行固定 run_id、role、writer、kind、created_seq；全量 UPDATE 检索没有这些 Task 字段的后续 writer。attempt_id/task_id 亦仅 INSERT 赋值。`started_at` 唯一 UPDATE 在 P11，§3.2 已列 runner 和三个 adapter 的源调用。E.3 的 project-scope 结论不变。直接公共 Store::commit 的调用者若只 CAS 而无可归约事件，与 P32 一样不属于“用 mutable rows 补历史”的许可。
 
-#### E.4.4 新缺口：CR044-IMPL2-GAP-01（等待 lead）
+#### E.4.4 历史缺口：CR044-IMPL2-GAP-01（Addendum 5 已裁决，见 E.5）
 
 生产 `Store::request_repair`→RunnerJob::Repair→retry::request_repair→repair_in 是持久化公共入口（mod.rs:1518、runner.rs:455、retry.rs:1046）。从同一真实 scheduler/runner 到达的 RUNNING Task，提交仅 hold 不同的两次请求：hold=false 后 Task=BLOCKED；hold=true 后 Task=RUNNING。两次都只新增同一个 `need_decision`，event_id/run_id/kind/payload 逐项相等：`{task_id:T1,reason:local_repairs_exhausted,fingerprint:F,action_id:same-action,count:0,limit:0,detail:same audited request,run_id:R}`。没有其它同提交事件可以决定新 state。
 
 复现 `retry::tests::cr044_producer_audit_repair_hold_is_not_recoverable_from_events`（本轮日志 `s5-impl2-017-repair-information-gap.log`，exit 0）使用真实 Store；WORLD 仅作既有项目/规格/会话夹具，LEASED/RUNNING 与被审计转换均走生产 API。该用例是信息缺口诊断，不是将错误行为固化为新需求或 reducer 等价 PASS。Addendum 4 明确规定此类情况需 lead 决定 producer payload 修订，因此 Task reducer 的这部分停止，不自行猜 hold、改 producer 或缩小 Store 的合法集合；独立部分继续。建议补明确 Task from/to（未改变则显式空变化），由 lead 决定其历史兼容规则。全生产者逐提交等价测试仍须在该缺口解决后执行，不能由上述诊断测试替代。
 
-#### E.4.5 新缺口：CR044-IMPL2-GAP-02（等待 lead）
+#### E.4.5 历史缺口：CR044-IMPL2-GAP-02（Addendum 5 已裁决，见 E.5）
 
 CR044-105 要求不完整生命周期事件为空语义变化，并在原 generation 追完诊断后可服务 H=W；附录 B 的 `TailKind` 却仍从原 `events` 的 `(run_id,kind,seq)` 索引取最新一条，`TailResumed` 固定取前4条。004 未存储生命周期有效性或有效事实的历史。若末尾 `run.cancelled {}` 无效，不能把它解释为取消；若此前有一个有效取消，也不能因为忽略最新条就说没有取消。按当前 SQL 取到无效条后返回503同样不满足105。直接向前逐条跳过可由任意长的无效前缀打破查询预算，新增 validity filter 而无对应索引也没有有界证明；把 `ui_event_index.kind` 改成伪 kind 违反§3.1原 kind不变的决定。
 
@@ -2214,3 +2216,22 @@ CR044-105 要求不完整生命周期事件为空语义变化，并在原 genera
 `ui_task::task_phase` 的旧 `spec_review::work_of` 查询没有 H 上界，会让未来的 `spec_review.opened` 把历史 H=0 的 implement 改成 readiness。`s5-impl2-147-task-phase-red.log` exit101 复现；改用附录 B 已登记的 TaskWorkOf/TaskRework，经 ServingGeneration 选代并绑定完整 task_id 与 H，Watermark 亦通过 stmt()。保留 work 的必填字段检查，损坏行不能被解释为 readiness；未解决 E.4.5 所述的完整无效历史表示问题。健康旧代继续服务、缺服务代拒绝、旧 H 不读取未来 work/rework 的产品查询自测通过。N=1000/16000 的 phase helper VM-step 分别为63/63（旧 H）、70/70（deep rework）、48/48（deep readiness），全扫描步数均为0；这是 helper 的预算，不是整个 ui_task winner 查询的预算。
 
 证据 `s5-impl2-150-task-phase-and-guards.log` exit0（17项，含64条登记计划），`s5-impl2-151-task-phase-http.log` exit0（15项）。原 ui_task 七项业务断言保留，SQL夹具补调用生产 inserted 维护身份。登记总数仍64，新增两个 phase StmtId 的源码守卫后覆盖38个唯一ID。ui_task 的三条 Task/Attempt/历史回退 prepare 与 deferred publication helper 仍未改写，不能把该独立修复称为四路由闭合或 Task reducer 等价。自测，非验收；CR保持DRAFT。
+
+
+### E.5 DC-M4T03S5c / Addendum 5：可判定的生产事实与有效历史
+
+本节覆盖 E.4.4/E.4.5 的等待状态；此前复现与证据保留为历史。实施起点为 `15b8d1981aeec254e3bb1a90b78446b653b5f3c8`，CR 仍为 DRAFT。每个复制值由它自己的提交事件与不可变身份确定，不能通过当前 mutable 行补历史。审计发现缺字段时在生产者追加决定字段，不改变旧字段含义；只有加法字段无法确定值或本 CR 与代码矛盾才停止该部分，并继续独立部分。
+
+- **P32 repair**：`repair_in` 的拒绝 `need_decision` 追加 `task_transition`；实际改变 Task 时为 `{"from":"<旧状态>","to":"BLOCKED"}`，hold=true、已 BLOCKED 或终态时为 null。两种请求的既有字段与权威行为保持。共享 reducer 严格消费该字段，不能从 reason、当前 Task 或 hold 的默认值猜测。
+- **旧 repair 历史**：`reason=local_repairs_exhausted` 且缺 `task_transition` 走 CR044-105；空语义变化、诊断包含 source event 与 ambiguity，Task 保持此前派生状态直到下一决定事件。fixture 的 events_by_kind 无该 kind，不更改百万 C5 负载。
+- **其它决定字段**：对 E.4 任一 P-row，若相同已有 payload 允许不同复制值，在原生产事件追加明确 `task_transition`（单 Task）或 `task_transitions`（每项含 task_id/from/to），缺失身份时追加 task_id/attempt_id。写端在实际状态转换的同一事务构造这些事实，不让 reducer 从 mutable state 合成。涉及 Attempt started_at 时仍遵守 §3.2 的 write-once 源规则，不修改既有字段含义。具体补充与对应 P-row、真实 Store 红绿证据必须随实现列明。
+- **effective**：004 的 ui_event_index 新增 NOT NULL 0/1 `effective`（默认0）；原 kind 不变。同一 reducer pass 在 live/backfill 中先验证/分类，再写该位。损坏生命周期与不可分类事件为0；可解释生命周期为1。不得在查询时扫描无效前缀。
+- **查询登记替换**：TailKind/TailResumed 使用 `ui_events_effective_kind_h(run_id,kind,effective,seq)` 的 exact run/kind/effective=1 和 seq≤H seek，绑定调用者的 serving generation；分别 LIMIT1/LIMIT4，源 payload 经 events rowid 点取。TailResumed 保留既有 incomplete 之后的有界顺序语义。无效尾事件不遮住此前有效事实。以下新增登记覆盖附录 A 的旧 Q57/Q58；旧 SQL 保留为历史，不作实施批准。
+
+| StmtId | 身份与范围 | 索引 / 返回界 |
+|---|---|---|
+| TailKind | i.run_id=?1 AND i.kind=?2 AND i.effective=1 AND i.seq<=?3 AND i.generation=?4；JOIN events e ON e.seq=i.seq；ORDER BY i.seq DESC | ui_events_effective_kind_h；events INTEGER PRIMARY KEY；LIMIT1 |
+| TailResumed | i.run_id=?1 AND i.kind='run.resumed' AND i.effective=1 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4；JOIN events e ON e.seq=i.seq；ORDER BY i.seq ASC | ui_events_effective_kind_h；events INTEGER PRIMARY KEY；LIMIT4 |
+| ProjectionInsert | 旧12个字段与参数不变，追加 effective=?13 | 单一 generation/source_seq PK；普通 INSERT |
+
+**验证义务**：repair hold=false/true 先红后绿且权威状态不变；损坏尾测试转绿；每个 E.4 P-row 至少被真实 Store 序列驱动一次，每次提交后比较 heads/facts 与权威行，不能把仅展示缺口的诊断算等价通过。完整源验证后才写语义子项、旧断言全部保留、回填与 live 原子性以及 §7 成本义务不变。SQL/迁移、注册计划和 scratch relock 随此次修订更新；分支不批准、不 relock。
