@@ -21,7 +21,7 @@ pub struct ObjectScan {
     candidates: Vec<Entry>,
     diagnostics: Vec<String>,
     mark: Mark,
-    index_needed: bool,
+    checked: Option<(u64, i64)>,
 }
 #[derive(Debug, Default, Clone)]
 pub struct GcReport {
@@ -230,6 +230,7 @@ pub(in crate::persistence) struct Mark {
     closure: roots::Closure,
     watermark: i64,
     files: Discovery,
+    paths: roots::ArtifactPaths,
 }
 pub(super) fn mark(
     reader: Reader,
@@ -243,7 +244,9 @@ pub(super) fn mark(
     let watermark = tx
         .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))
         .map_err(sqlite_error)?;
-    let closure = roots::resolve_after(&tx, &root, 0, None)?;
+    let mut paths = roots::ArtifactPaths::default();
+    hooks.object_gc_artifact_scan(paths.refresh(&tx)?);
+    let closure = roots::resolve_after(&tx, &root, 0, None, &paths)?;
     let files = discover(&tx, &root, &closure, grace, now, hooks)?;
     // This is a read snapshot, not a writer transaction; ending it needs no commit or writer lifecycle hook.
     drop(tx);
@@ -251,24 +254,24 @@ pub(super) fn mark(
         closure,
         watermark,
         files,
+        paths,
     })
 }
 fn refresh(
     mark: &mut Mark,
     conn: &Connection,
     root: &Path,
-) -> Result<Vec<roots::Reference>, PersistError> {
-    let changed = roots::resolve_after(conn, root, mark.watermark, Some(&mark.closure))?;
-    let additions = changed
-        .refs
-        .difference(&mark.closure.refs)
-        .cloned()
-        .collect();
+    ctx: &writer::Ctx<'_>,
+) -> Result<(), PersistError> {
+    ctx.object_gc_refreshed();
+    ctx.object_gc_artifact_scan(mark.paths.refresh(conn)?);
+    let changed =
+        roots::resolve_after(conn, root, mark.watermark, Some(&mark.closure), &mark.paths)?;
     mark.closure.extend(changed);
     mark.watermark = conn
         .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))
         .map_err(sqlite_error)?;
-    Ok(additions)
+    Ok(())
 }
 
 pub(in crate::persistence) fn scan(
@@ -287,7 +290,7 @@ pub(in crate::persistence) fn scan(
         candidates: files.candidates,
         diagnostics: files.diagnostics,
         mark,
-        index_needed: true,
+        checked: None,
     };
     // Background maintenance is not the legacy command before_commit fault target. Keep the writer's
     // finish/invariant/error handling; GC has its own named transaction fault points below.
@@ -299,27 +302,44 @@ pub(in crate::persistence) fn sweep(
     conn: &mut Connection,
     mut scan: ObjectScan,
     ctx: &writer::Ctx<'_>,
-) -> Result<GcReport, PersistError> {
+) -> Result<(ObjectScan, GcReport), PersistError> {
     let project = same_project(conn, &scan.project)?;
     let pins = Pins::for_project(&project).map_err(io)?;
     let tx = writer::begin(conn, ctx)?;
-    // This lock also gates put reservations and read pins. Keep it through commit and unlink.
-    let counts = pins.lock();
-    let additions = refresh(&mut scan.mark, &tx, &project)?;
-    let closure = &scan.mark.closure;
-    if scan.index_needed {
-        index(&tx, closure)?;
-    } else {
-        index_rows(&tx, additions.iter())?;
-    }
+    // Reuse the refreshed closure only while no other database work has changed its snapshot. A write
+    // between batches defers the remaining candidates to a fresh collection, never authorizes a stale delete.
+    // total_changes covers this sole writer (including rolled-back work conservatively); data_version also
+    // detects commits on another connection. Both checks are constant work and run under BEGIN IMMEDIATE.
+    let version = (
+        tx.total_changes(),
+        tx.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+            .map_err(sqlite_error)?,
+    );
     let mut report = GcReport {
-        diagnostics: scan.diagnostics,
+        diagnostics: std::mem::take(&mut scan.diagnostics),
         ..Default::default()
     };
-    report.diagnostics.extend(closure.diagnostics.clone());
+    if scan.checked.is_some_and(|checked| checked != version) {
+        scan.candidates.clear();
+        report.diagnostics.push("object roots may have changed between GC batches; remaining objects retained for a fresh scan".into());
+        writer::commit_unhooked(tx, ctx)?;
+        return Ok((scan, report));
+    }
+    if scan.checked.is_none() {
+        refresh(&mut scan.mark, &tx, &project, ctx)?;
+        index(&tx, &scan.mark.closure)?;
+        report
+            .diagnostics
+            .extend(scan.mark.closure.diagnostics.clone());
+    }
+    let closure = &scan.mark.closure;
+    // Root queries, document stats and index rebuilding must precede the pin lock. Only bounded candidate
+    // rechecks remain under it; put reservations still wait through tombstone commit and the last unlink.
+    let counts = pins.lock();
     let mut removing = Vec::new();
     if closure.diagnostics.is_empty() {
-        for entry in scan.candidates {
+        let end = scan.candidates.len().min(32);
+        for entry in scan.candidates.drain(..end) {
             let key = entry
                 .sha
                 .clone()
@@ -358,8 +378,14 @@ pub(in crate::persistence) fn sweep(
             removing.push(entry);
         }
     }
+    if !closure.diagnostics.is_empty() {
+        scan.candidates.clear();
+    }
     ctx.at(super::super::WritePoint::StateWritten);
     writer::commit_unhooked(tx, ctx)?;
+    // Record our own writes, but keep the data_version observed inside the transaction: a concurrent
+    // connection committing after ours must invalidate the next batch too.
+    scan.checked = Some((conn.total_changes(), version.1));
     ctx.at(super::super::WritePoint::Committed);
     for entry in removing {
         match objects::remove_managed(&project, &entry.path, entry.dev, entry.ino) {
@@ -380,24 +406,10 @@ pub(in crate::persistence) fn sweep(
         }
     }
     drop(counts);
-    Ok(report)
+    Ok((scan, report))
 }
 
 impl ObjectScan {
-    pub(super) fn batch(&mut self) -> ObjectScan {
-        let rest = self.candidates.split_off(self.candidates.len().min(32));
-        let candidates = std::mem::replace(&mut self.candidates, rest);
-        let batch = ObjectScan {
-            project: self.project.clone(),
-            grace: self.grace,
-            candidates,
-            diagnostics: std::mem::take(&mut self.diagnostics),
-            mark: self.mark.clone(),
-            index_needed: self.index_needed,
-        };
-        self.index_needed = false;
-        batch
-    }
     pub(super) fn is_empty(&self) -> bool {
         self.candidates.is_empty()
     }

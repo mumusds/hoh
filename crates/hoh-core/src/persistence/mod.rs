@@ -197,6 +197,10 @@ impl Options {
 /// [`NoFaults`], does nothing; the implementations that make faults are test code, passed in process through
 /// [`Options::faults`]. No product entry point passes another, and no environment variable, argument or file does.
 pub trait FaultHooks: Send + Sync + std::fmt::Debug {
+    /// Observe root refreshes and actual artifact rows visited in GC complexity regression tests.
+    fn object_gc_refreshed(&self) {}
+    fn object_gc_artifact_scan(&self, _rows: usize) {}
+
     /// Before streaming an orphan's digest (CR-006 deterministic GC/control concurrency observation).
     fn object_gc_verifying(&self, _path: &str) {}
 

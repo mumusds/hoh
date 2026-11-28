@@ -152,7 +152,7 @@ enum Job {
     ),
     ObjectGcSweep(
         super::ObjectScan,
-        oneshot::Sender<Result<super::GcReport, PersistError>>,
+        oneshot::Sender<Result<(super::ObjectScan, super::GcReport), PersistError>>,
     ),
     ObjectLifecycle(
         super::object_lifecycle::Request,
@@ -350,6 +350,13 @@ struct LockWait {
 fn nothing() {}
 
 impl Ctx<'_> {
+    pub(super) fn object_gc_refreshed(&self) {
+        self.hooks.object_gc_refreshed();
+    }
+    pub(super) fn object_gc_artifact_scan(&self, rows: usize) {
+        self.hooks.object_gc_artifact_scan(rows);
+    }
+
     pub(super) fn public_available_bytes(&self) -> Option<u64> {
         self.hooks.public_available_bytes()
     }
@@ -1165,7 +1172,7 @@ impl Writer {
     pub(super) async fn object_gc_sweep(
         &self,
         scan: super::ObjectScan,
-    ) -> Result<super::GcReport, PersistError> {
+    ) -> Result<(super::ObjectScan, super::GcReport), PersistError> {
         self.submit(|reply| Job::ObjectGcSweep(scan, reply)).await
     }
     pub(super) async fn object_lifecycle(

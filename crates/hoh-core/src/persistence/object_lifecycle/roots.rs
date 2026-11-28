@@ -26,12 +26,41 @@ enum Parser {
     Context,
     Index,
 }
+/// Per-collection path lookup. Registration is append-only; refresh reads only its new rowid tail.
+/// The locked schema has no path-only index, so one scan replaces a scan for every path root.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ArtifactPaths {
+    rows: HashMap<String, Vec<(String, String)>>,
+    through: i64,
+}
+impl ArtifactPaths {
+    pub(super) fn refresh(&mut self, conn: &Connection) -> Result<usize, PersistError> {
+        let mut statement = conn
+            .prepare(
+                "SELECT rowid,path,sha256,artifact_id FROM artifacts WHERE rowid>?1 ORDER BY rowid",
+            )
+            .map_err(sqlite_error)?;
+        let mut rows = statement.query([self.through]).map_err(sqlite_error)?;
+        let mut visited = 0;
+        while let Some(row) = rows.next().map_err(sqlite_error)? {
+            let rowid = row.get(0).map_err(sqlite_error)?;
+            let path = row.get(1).map_err(sqlite_error)?;
+            let sha = row.get(2).map_err(sqlite_error)?;
+            let artifact = row.get(3).map_err(sqlite_error)?;
+            self.rows.entry(path).or_default().push((sha, artifact));
+            self.through = rowid;
+            visited += 1;
+        }
+        Ok(visited)
+    }
+}
 struct Resolver<'a> {
     conn: &'a Connection,
     root: &'a Path,
     closure: Closure,
     visited: HashSet<(String, String, String, Parser)>,
     known: Option<&'a Closure>,
+    paths: &'a ArtifactPaths,
 }
 impl Resolver<'_> {
     fn diagnostic(&mut self, kind: &str, id: &str, why: impl std::fmt::Display) {
@@ -103,11 +132,12 @@ impl Resolver<'_> {
         path: &str,
         parser: Option<Parser>,
     ) -> Result<(), PersistError> {
-        let rows = query(
-            self.conn,
-            "SELECT sha256,artifact_id FROM artifacts WHERE path=?1",
-            [path],
-        )?;
+        let rows = self
+            .paths
+            .rows
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         if rows.is_empty() {
             // A persisted path outside the managed tree is protected by the GC's path boundary.
             if let Some(sha) = path.rsplit('/').next()
@@ -123,9 +153,9 @@ impl Resolver<'_> {
             }
         }
         for (sha, artifact) in rows {
-            self.hash(kind, id, &sha, Some(artifact));
+            self.hash(kind, id, sha, Some(artifact.clone()));
             if let Some(parser) = parser {
-                self.object(kind, id, &sha, Some(path), parser);
+                self.object(kind, id, sha, Some(path), parser);
             }
         }
         Ok(())
@@ -376,6 +406,10 @@ impl Resolver<'_> {
                     }
                 }
                 for finding in self.array(kind, id, v, "findings", true) {
+                    if !finding.is_object() {
+                        self.diagnostic(kind, id, "malformed report finding");
+                        continue;
+                    }
                     // Both locked report schemas make finding evidence optional. If present it must
                     // still be an array; malformed evidence is not an empty reference set.
                     if finding.get("evidence").is_some() {
@@ -425,6 +459,7 @@ pub(super) fn resolve_after(
     root: &Path,
     after: i64,
     known: Option<&Closure>,
+    paths: &ArtifactPaths,
 ) -> Result<Closure, PersistError> {
     let mut r = Resolver {
         conn,
@@ -432,6 +467,7 @@ pub(super) fn resolve_after(
         closure: Closure::default(),
         visited: HashSet::new(),
         known,
+        paths,
     };
     for (kind, sql, parser) in [
         (
