@@ -1,0 +1,41 @@
+# M4 fixture 核验接口（ADR-042 F2）
+
+本页描述 `scripts/product/m4measure/fixture_verify.py` 与 release dispatcher。约束来自 CR-042 决定 3、4，
+以及 ADR-042 的七步核验与 M4T03R-600。这里的组件自测不是 AC-064-01 验收；全量准备、C5 与独立 QA/Review 由主会话执行。
+
+`cargo-tests.sh integration` 的第三阶段为 `fixture_verify`。冻结环境须含 manifest 摘要 `m4_reference.fixture`、
+绝对路径 `fixture_root` 和正整数 `phase_limits.fixture_verify`（至多 600 秒）。C5 feasibility 也要求这三项。
+阶段计入工作预算；缺项在启动工作前以 `REFERENCE_INCOMPLETE` 失败。
+
+本次组件测试执行的阶段入口是 `python3 scripts/product/m4measure release fixture_verify`，由 phase runner 调用。
+入口始终使用代码中的 `EXPECT_FULL`；没有修改规模或注入步骤回调的命令行选项。只有负例测试直接调用 `verify` 时，
+可以传 `expected` 与 `step_callback`。回调点为 `before_copy`、`after_copy`、`before_clone`、`before_closing`。
+
+核验依次读入并核对一次 manifest、无链接清点根、复制单一快照并核对所有 hash、核对来源与本次 helper/工具链、
+从 immutable 副本读回并独立检查规模与形状、用 helper 制作两个一致性备份并做 integrity_check、最终重算副本与重列源根。
+来源树只作为文件读取；它不被登记为待删除根，也不被当作数据库打开。fixture 的缺失和任何不符都为 FAIL。
+
+证据与兄弟切片接口：
+
+| 工件或函数 | 内容与用途 |
+| --- | --- |
+| `m4/fixture/manifest.json` | 已核对摘要的原始 manifest 字节。缺失或摘要不符时不生成此副本 |
+| `m4/fixture/record.json` | R1 `collect.subrecord` 格式；`record` 内含七步状态、每项 expected/actual、分类耗时、两个克隆和子进程记录 |
+| `m4/fixture/listing-1.jsonl`、`listing-2.jsonl` | 源根路径、类型、字节数与 mtime_ns；目录只遍历，链接不跟随 |
+| `m4/fixture.json` | 经 `collect.bound_json` 绑定本次执行的 fixture 描述；manifest 和 record 引用均为本证据目录相对路径与 sha256 |
+| `m4/builds.json` | 当前 candidate/helper 构建记录；核验器从 manifest 复制 `builds.old` 并标 `source=manifest` |
+| `release.root(evidence)` / `m4/release-root.json` | 本次 release 组的私有根；路径和 inode 绑定本次执行，由组 teardown 删除 |
+| `<root>/fixture/project` | immutable 核验快照；核验后仍须保持不变 |
+| `<root>/backfill-normal/project`、`<root>/backfill-kill/project` | 供 R3 使用的两个备份项目；克隆根亦记录在 fixture record 的 `clones` 中 |
+| `builds.candidate.binaries` | `hoh` 与 `m4_measure` 的路径和 sha256 |
+| `builds.helper` | `fixture/build.py` 的本次构建结果，包括 binary、sha256、SQLite 版本与 source id |
+
+`release_build` 只构建候选和 helper；候选使用 `--release --locked --offline`，helper 复用 F1 的构建函数。
+两者各有私有 target，并只保留 PATH、HOME、CARGO_HOME、RUSTUP_HOME、CARGO_TARGET_DIR。旧树只提供 pin 的 Git 元数据，
+本阶段不构建旧 writer。R2 提供 `m4_measure` example 与 measure dispatch，R3 提供 backfill dispatch 与克隆的实际使用；
+未合入对应实现时 dispatcher 明确失败，不生成替代工作负载。
+
+`fixture_verify` 失败后，后续 backfill 与 measure 记 `not_executed / PHASE_FAILED_EARLIER`，不向 guardian 发送它们的
+`phase_start`，也不建立它们的 phase scope。检查仍执行组 teardown、最终 admission verdict、派生与收取。
+最早错误保留在 fixture 阶段记录中；TEST-064-01 得到 `m4_measure::phase_fixture_verify` FAIL 行。
+detail 超过 4096 字符时按 code 保留计数与首例，并绑定完整 record。R3 的“派发通知为零”断言不属于 F2。

@@ -1,0 +1,274 @@
+"""ADR-042 F2 component/fault injection, never release measurement or acceptance.
+
+Prepare a small fixture through F1's shared-lock wrapper, then mutate a private copy for each case. SQL here is
+deliberately destructive test input, never a production fixture writer. Production verification owns every verdict.
+"""
+import copy
+from contextlib import nullcontext
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parents[4]
+PKG = REPO / 'scripts/product/m4measure'
+sys.path.insert(0, str(PKG))
+from fixture import build, pin  # noqa: E402
+import locks, prepare_wrap, reference  # noqa: E402
+
+SMALL = {'runs': 1, 'iterations': 2, 'events': 1000, 'objects': 10, 'object_bytes': 16384,
+         'batch_rows': 500, 'batch_bytes': 1048576}
+DB = Path('project/.hoh/state.db')
+
+
+def prepare(base):
+    w = base / 'w'
+    w.mkdir()
+    root = base / 'root'
+    argv = [sys.executable, str(PKG / 'fixture/prepare.py'), '--root', str(root), '--work', str(w / 'build'),
+            '--params', json.dumps({k: v for k, v in SMALL.items() if not k.startswith('batch_')})]
+    code = prepare_wrap.wrap(w, locks.LockSet.machine(), argv, root, lambda s: print(s, file=sys.stderr, flush=True))
+    assert code == 0, f'preparation exit {code}; {w}'
+    # This second build uses the same helper function as release_build, under the shared machine lock too.
+    subprocess.run([sys.executable, str(PKG), 'shared', '--', sys.executable, str(Path(__file__).resolve()),
+                    'helper', str(base)], check=True)
+
+
+def helper(base):
+    work, logs = base / 'current-helper', base / 'current-helper-logs'
+    work.mkdir(); logs.mkdir()
+    head = subprocess.check_output(['git', '-C', str(REPO), 'rev-parse', 'HEAD'], text=True).strip()
+    pin_lock = subprocess.check_output(['git', '-C', str(REPO), 'cat-file', 'blob', pin.COMMIT + ':Cargo.lock'], text=True)
+    result = build.build_helper(REPO, head, work, logs, pin_lock, build.Children())
+    (base / 'helper.json').write_text(json.dumps(result, indent=2) + '\n')
+
+
+def rb(binary, root):
+    return json.loads(subprocess.check_output([binary, 'readback', '--fixture', '--immutable', str(root / DB),
+        '--ranges', str(root / 'report/ranges.txt'), '--objects', str(root / 'project/.hoh/objects')], text=True))
+
+
+def mutate_db(root, sql, parameters=()):
+    with sqlite3.connect(root / DB) as conn:
+        # Append-only triggers are removed only in this private fault-injection copy, never in production.
+        for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
+            conn.execute('DROP TRIGGER "' + name.replace('"', '""') + '"')
+        conn.execute(sql, parameters)
+    conn.close()
+    assert not Path(str(root / DB) + '-wal').exists(), 'fault database did not close cleanly'
+
+
+def seal(root, manifest, binary, refresh=True):
+    # Use the production inventory functions. F1 writes its manifest inline; serialization is the same canonical
+    # JSON spelling. These are synthetic frozen digests of fault inputs, never a claim of a successful prepare.
+    sys.path.insert(0, str(PKG / 'fixture'))
+    import prepare as writer
+    sys.path.remove(str(PKG / 'fixture'))
+    if refresh:
+        calls = [json.loads(l) for l in (root / 'report/batches.jsonl').read_text().splitlines()]
+        (root / 'report/ranges.txt').write_text(''.join(f'{c["before"]} {c["after"]}\n' for c in calls if 'before' in c))
+        manifest['readback'] = rb(binary, root)
+        objects = writer.object_list(root)
+        unregistered = {r[0] for r in manifest['readback']['objects']['unregistered']}
+        (root / 'objects.jsonl').write_text(''.join(json.dumps(dict(o, registered=o['path'] not in unregistered))+'\n'
+                                                  for o in objects))
+        manifest['batches'] = {'max_rows': max(r[2] for r in manifest['readback']['ranges']),
+                              'max_bytes': max(r[3] for r in manifest['readback']['ranges']),
+                              'calls': len(calls)-1, 'pragmas': calls[-1]['pragmas']}
+    for log in manifest['build_record']['logs']:
+        path = root / log['path']
+        if path.exists():
+            log['sha256'] = build.sha256_file(path)
+    (root / 'build/record.json').write_text(json.dumps(manifest['build_record'], indent=1) + '\n')
+    manifest['files'] = writer.file_list(root)
+    (root / 'manifest.json').write_text(json.dumps(manifest, indent=1, sort_keys=True) + '\n')
+
+
+def fault(name, base):
+    assert (PKG / 'fixture_verify.py').is_file(), 'the production fixture verifier is missing'
+    import fixture_verify
+    name = name.removeprefix('m4_fixture_verify_').removesuffix('_fails')
+    built = json.loads((base / 'helper.json').read_text())
+    binary = built['binary']
+    with tempfile.TemporaryDirectory(prefix='m4t03-f2-' + name + '-') as temp:
+        t = Path(temp)
+        root = t / 'fixture-source'
+        shutil.copytree(base / 'root', root)
+        for path in root.rglob('*'):
+            if path.is_file():
+                path.chmod(0o600)
+        manifest = json.loads((root / 'manifest.json').read_text())
+        expected, callback, wal = dict(SMALL), None, None
+        code, reseal = 'FIXTURE_SHAPE', False
+        obj = next(root / 'project' / json.loads(l)['path'] for l in (root / 'objects.jsonl').read_text().splitlines()
+                   if json.loads(l)['bytes'] == SMALL['object_bytes'])
+        if name == 'small_control_passes':
+            code = None
+        elif name == 'missing_manifest':
+            (root / 'manifest.json').unlink(); code = 'FIXTURE_MISSING'
+        elif name == 'digest_mismatch':
+            code = 'FIXTURE_DIGEST_MISMATCH'
+        elif name in ('empty_shm', 'empty_journal', 'unlisted_file'):
+            path = Path(str(root / DB) + ('-shm' if name == 'empty_shm' else '-journal')) if name != 'unlisted_file' else root / 'unlisted'
+            path.write_bytes(b''); code = 'FIXTURE_UNLISTED'
+        elif name == 'listed_sidecar':
+            Path(str(root / DB) + '-shm').write_bytes(b'')
+            code, reseal = 'FIXTURE_UNLISTED', True
+        elif name == 'test_disk':
+            code = 'FIXTURE_COPY_FAILED'
+        elif name == 'symlink':
+            (root / 'link').symlink_to('manifest.json'); code = 'FIXTURE_NOT_REGULAR'
+        elif name == 'wal_only_rewrite':
+            original = build.sha256_file(root / DB)
+            wal = sqlite3.connect(root / DB)
+            wal.execute('PRAGMA wal_autocheckpoint=0')
+            for (trigger,) in wal.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall():
+                wal.execute('DROP TRIGGER "' + trigger.replace('"', '""') + '"')
+            counts = wal.execute('SELECT count(*),max(seq) FROM events').fetchone()
+            wal.execute("UPDATE events SET payload_json=json_set(payload_json,'$.wal_only','changed') WHERE seq=(SELECT min(seq) FROM events)")
+            wal.commit()
+            assert counts == wal.execute('SELECT count(*),max(seq) FROM events').fetchone()
+            assert original == build.sha256_file(root / DB)
+            assert Path(str(root / DB) + '-wal').stat().st_size > 0
+            code = 'FIXTURE_UNLISTED'
+        elif name in ('source_rewritten_during_copy', 'copy_rewritten_before_clone', 'root_changed_during_verify'):
+            point = {'source_rewritten_during_copy': 'before_copy', 'copy_rewritten_before_clone': 'before_clone',
+                     'root_changed_during_verify': 'before_closing'}[name]
+            code = {'source_rewritten_during_copy': 'FIXTURE_COPY_MISMATCH',
+                    'copy_rewritten_before_clone': 'FIXTURE_COPY_CHANGED', 'root_changed_during_verify': 'FIXTURE_ROOT_CHANGED'}[name]
+            def callback(step, context):
+                if step == point:
+                    p = context['snapshot'] / DB if name == 'copy_rewritten_before_clone' else root / DB if name == 'source_rewritten_during_copy' else root / 'logs/fixture.stdout'
+                    p.chmod(0o600)
+                    with p.open('ab') as f:
+                        f.write(b'changed')
+        elif name in ('small_self_consistent', 'params_claim_full'):
+            expected = dict(fixture_verify.EXPECT_FULL); code = 'FIXTURE_SCALE'
+            if name == 'params_claim_full':
+                manifest['params'] = expected; reseal = True
+        elif name.startswith('object_'):
+            reseal = True
+            if name == 'object_missing':
+                obj.unlink()
+            elif name == 'object_extra':
+                (root / 'project/.hoh/objects/extra').write_bytes(b'extra')
+            elif name == 'object_size':
+                obj.write_bytes(obj.read_bytes()[:-1]); code = 'FIXTURE_SCALE'
+                mutate_db(root, 'UPDATE artifacts SET bytes=bytes-1 WHERE path=?', (str(obj.relative_to(root / 'project')),))
+            elif name == 'object_hash':
+                obj.write_bytes(b'x' * SMALL['object_bytes'])
+            else:
+                raise AssertionError(name)
+        elif name == 'dangling_reference':
+            mutate_db(root, "UPDATE events SET payload_json=json_set(payload_json,'$.items[0].artifact_id','missing') WHERE seq=(SELECT min(seq) FROM events WHERE kind='attempt.artifacts')")
+            reseal = True
+        elif name == 'reference_attempt_missing':
+            mutate_db(root, "UPDATE events SET payload_json=json_set(payload_json,'$.attempt_id','missing-attempt') WHERE kind='attempt.artifacts'")
+            reseal = True
+        elif name == 'iteration_open':
+            mutate_db(root, "UPDATE events SET kind='fixture.open' WHERE seq=(SELECT min(seq) FROM events WHERE kind='iteration.completed')"); reseal = True
+        elif name == 'attempt_unended':
+            mutate_db(root, "UPDATE attempts SET state='RUNNING',ended_at=NULL WHERE attempt_id=(SELECT attempt_id FROM attempts LIMIT 1)"); reseal = True
+        elif name == 'run_not_terminal':
+            mutate_db(root, "UPDATE runs SET state='PAUSED'"); reseal = True
+        elif name == 'schedulable_task':
+            mutate_db(root, "UPDATE runs SET state='RUNNING'")
+            mutate_db(root, "UPDATE tasks SET state='READY'"); reseal = True
+        elif name == 'user_version':
+            mutate_db(root, 'PRAGMA user_version=3'); reseal = True
+        elif name == 'migration_003_object':
+            forbidden = re.search(r'CREATE TABLE (?:IF NOT EXISTS )?(\w+)', (REPO / 'contracts/sql/003_ui_observability.sql').read_text(), re.I)[1]
+            mutate_db(root, f'CREATE TABLE {forbidden}(fault INTEGER)'); reseal = True
+        elif name in ('batch_rows', 'batch_bytes', 'pragma', 'batch_ranges_gap'):
+            lines = [json.loads(l) for l in (root / 'report/batches.jsonl').read_text().splitlines()]
+            if name == 'batch_rows':
+                lines[0]['after'] = 501
+            elif name == 'batch_bytes':
+                mutate_db(root, "UPDATE events SET payload_json=json_set(payload_json,'$.oversized',?) WHERE seq=1", ('x' * 1048576,))
+            elif name == 'pragma':
+                lines[-1]['pragmas']['synchronous'] = 1
+            else:
+                # The first call can be 0..0 (begin_host wrote no event); removing it is not a gap.
+                index = next(i for i, line in enumerate(lines) if line.get('after', 0) > line.get('before', 0))
+                lines.pop(index)
+            (root / 'report/batches.jsonl').write_text(''.join(json.dumps(l)+'\n' for l in lines)); reseal = True
+        elif name in ('raw_log_missing', 'raw_log_hash'):
+            p = root / 'logs/fixture.stdout'
+            if name == 'raw_log_missing':
+                p.unlink(); code = 'FIXTURE_MISSING_FILE'
+            else:
+                data = p.read_bytes(); p.write_bytes(bytes([data[0] ^ 1]) + data[1:]); code = 'FIXTURE_HASH_MISMATCH'
+        elif name in ('prepare_source_changed', 'driver_source_changed', 'helper_hash', 'cc_version', 'toolchain_version'):
+            code, reseal = 'FIXTURE_PROVENANCE', True
+            if name.endswith('source_changed'):
+                suffix = 'prepare.py' if name.startswith('prepare') else 'm4_fixture.rs'
+                next(f for f in manifest['build_record']['self']['files'] if f['path'].endswith('/'+suffix))['sha256'] = 'a'*64
+            elif name == 'helper_hash':
+                manifest['binaries']['m4-sqlite']['sha256'] = 'a'*64
+                manifest['build_record']['builds']['helper']['sha256'] = 'a'*64
+            elif name == 'cc_version':
+                manifest['build_record']['toolchain']['cc']['version'] = 'another cc\n'
+            else:
+                manifest['build_record']['toolchain']['pin_rustc'] = 'another rustc\n'
+        else:
+            raise AssertionError('unknown fault: ' + name)
+        if reseal:
+            seal(root, manifest, binary)
+        digest = build.sha256_file(root / 'manifest.json') if (root / 'manifest.json').exists() else 'a'*64
+        if name == 'digest_mismatch':
+            digest = 'f'*64
+        ref = {'fixture': digest, 'fixture_root': str(root), 'old_schema_producer': reference.pin_values(),
+               'phase_limits': {'fixture_verify': 600}}
+        ev, work = t / 'evidence', t / 'work'
+        ev.mkdir(); work.mkdir()
+        try:
+            disk_failure = patch.object(fixture_verify.disk, 'on_disk', side_effect=fixture_verify.disk.DiskError('fault: wrong test disk')) \
+                if name == 'test_disk' else nullcontext()
+            with disk_failure:
+                result = fixture_verify.verify(ref, work, built, ev, expected=expected, step_callback=callback)
+            record = json.loads((ev / 'm4/fixture/record.json').read_text())['record']
+            codes = [m['code'] for m in record['mismatches']]
+            assert result['status'] == ('PASS' if code is None else 'FAIL'), result
+            if code:
+                assert code in codes and code in result['detail'], (code, result, codes)
+            else:
+                assert not codes, codes
+                assert len(record['clones']) == 2
+                assert all(c['integrity']['ok'] for c in record['clones'])
+                assert len(record['steps']) == 7
+                assert not list(root.rglob('*-wal')) and not list(root.rglob('*-shm'))
+                full_ev, full_work = t / 'full-evidence', t / 'full-work'
+                full_ev.mkdir(); full_work.mkdir()
+                full = fixture_verify.verify(ref, full_work, built, full_ev)
+                assert full['status'] == 'FAIL'
+                full_record = json.loads((full_ev / 'm4/fixture/record.json').read_text())['record']
+                assert {m['code'] for m in full_record['mismatches']} == {'FIXTURE_SCALE'}, full_record['mismatches']
+            if name == 'wal_only_rewrite':
+                assert json.loads((ev / 'm4/fixture/readback.stdout').read_text()) == manifest['readback']
+            if code not in ('FIXTURE_MISSING', 'FIXTURE_DIGEST_MISMATCH', 'FIXTURE_COPY_FAILED'):
+                assert record['steps'][-1]['step'] == 'closing', record['steps']
+            saved = os.environ.get('HOH_M4_F2_SELFTEST_OUT')
+            if saved:
+                shutil.copytree(ev, Path(saved) / name)
+            print(json.dumps({'case': name, 'status': result['status'], 'codes': codes, 'asserted': True,
+                              'mode': 'component/fault injection'}))
+        finally:
+            if wal is not None:
+                wal.close()
+
+
+if __name__ == '__main__':
+    operation, base = sys.argv[1], Path(sys.argv[2])
+    if operation == 'prepare':
+        prepare(base)
+    elif operation == 'helper':
+        helper(base)
+    else:
+        fault(operation, base)

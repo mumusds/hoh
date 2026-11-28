@@ -1,7 +1,7 @@
 """The five measured phases and their frozen limits (CR-028 §5.1 阶段时限与重测, CR28D-205; C5).
 
 The limits are positive integer seconds in the frozen environment, `.hoh-dev/environment.json` m4_reference.phase_limits:
-one per phase, sum <= 3000, fixture_build and backfill <= 600 each. They are not prefilled here (C5): until the stage
+one per phase, sum <= 3000, fixture_verify and backfill <= 600 each. They are not prefilled here (C5): until the stage
 durations are measured and recorded, the formal measurement refuses to start. A dry run passes its own limits and its
 records say formal=false.
 
@@ -17,9 +17,9 @@ from pathlib import Path
 import admission, client, lifecycle, locks, collect
 from proc import now, write_json
 
-PHASES = ('debug_integration', 'release_build', 'fixture_build', 'backfill', 'measure')
+PHASES = ('debug_integration', 'release_build', 'fixture_verify', 'backfill', 'measure')
 WORK_TOTAL = 3000
-CAPPED = {'fixture_build': 600, 'backfill': 600}
+CAPPED = {'fixture_verify': 600, 'backfill': 600}
 STOP_GRACE = 5.0
 SCOPE_SLACK = 60  # the phase scope's RuntimeMaxSec over its limit: a bound for when runner and guardian both died
 EXIT_SKIPPED = 78
@@ -108,6 +108,10 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
             if left <= 0:
                 raise LimitsError('no remaining work time')
             limits = {p: min(left, CAPPED.get(p, left)) for p in PHASES}
+            fixture_limit = reference(environment).get('phase_limits', {}).get('fixture_verify')
+            if type(fixture_limit) is not int or not 0 < fixture_limit <= CAPPED['fixture_verify']:
+                raise LimitsError('REFERENCE_INCOMPLETE: phase_limits.fixture_verify')
+            limits['fixture_verify'] = min(left, fixture_limit)
             rec['formal'] = False
             rec['feasibility'] = True
         else:
@@ -214,6 +218,19 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     os.close(leader)
     rec.update(status='PASS' if rc == 0 else 'FAIL', exit=rc, elapsed_seconds=round(elapsed, 3), ended=now(),
                cancelled_by=stop['signal'])
+    if name == 'fixture_verify':
+        path = out.parent / 'fixture/record.json'
+        try:
+            verified = collect.read_bound(out.parent.parent, path)['record']
+            rec['mismatches'] = verified['mismatches']
+            rec['fixture_record'] = {'path': collect.relative(out.parent.parent, path),
+                                     'sha256': collect.sha256_file(path)}
+            if verified['status'] != 'PASS' or rc != 0:
+                rec.update(status='FAIL', reason=verified.get('reason') or 'FIXTURE_PROCESS_FAILED')
+                rc = rc or 1
+        except (OSError, ValueError, KeyError, collect.CollectError) as exc:
+            rec.update(status='FAIL', reason='FIXTURE_RECORD_MISSING', detail=str(exc))
+            rc = rc or 1
     try:
         client.from_env({'op': 'phase_end', 'phase': name, 'status': rec['status'], 'elapsed_s': rec['elapsed_seconds']})
     except client.GuardianError as exc:

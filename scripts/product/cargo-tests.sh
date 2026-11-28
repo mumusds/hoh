@@ -81,7 +81,7 @@ if [[ "$1" == integration ]]; then
   earlier='' reason=''
   if [[ "$wrapped" == 0 ]]; then reason=MEASUREMENT_NOISE
   elif [[ "$reference_rc" == 78 ]]; then reason=REFERENCE_ENV_MISMATCH; fi
-  for phase in release_build fixture_build backfill measure; do
+  for phase in release_build fixture_verify backfill measure; do
     if [[ -n "$reason" ]]; then
       args=(phase "$phase" --not-executed "$reason")
       [[ -z "$earlier" ]] || args+=(--cause-phase "$earlier")

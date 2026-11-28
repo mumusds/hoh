@@ -245,6 +245,18 @@ def exclusive(a, argv: list[str], say) -> int:
     rec['admission'] = held.records
     rec['declared_cgroups'] = {'source': 'cli (component)' if a.declared_cgroup else None, 'cgroups': declared}
     write_json(path, rec)  # the locks are held: recorded now, should this wrapper be SIGKILLed (M4T03A-212)
+    if a.formal or getattr(a, 'feasibility', False):
+        import reference
+        try:
+            fixture_ref = phases.reference(Path(a.environment))
+            missing = reference.fixture_missing(fixture_ref)
+            if missing:
+                detail = '; phase_limits missing' if not isinstance(fixture_ref.get('phase_limits'), dict) else ''
+                raise phases.LimitsError('REFERENCE_INCOMPLETE: ' + ', '.join(missing) + detail)
+        except phases.LimitsError as exc:
+            say(f'FAIL: {exc}')
+            rec['released'] = held.close()
+            return finish(1, result='FAIL', reason='REFERENCE_INCOMPLETE', detail=str(exc))
     if a.formal:
         try:
             rec['phase_limits'] = phases.load_limits(Path(a.environment))

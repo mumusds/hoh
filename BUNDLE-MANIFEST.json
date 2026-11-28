@@ -247,6 +247,11 @@
       "sha256": "b01541dce76f384b011f21982141e19e17094b587ef9497d11594fabf5a89cb7"
     },
     {
+      "path": "crates/hoh-app/tests/m4measure/f2.py",
+      "bytes": 15803,
+      "sha256": "c89d437c8572b6728be4133673d53e3b24760035ad39fd1e2fd27226ba9db7a8"
+    },
+    {
       "path": "crates/hoh-app/tests/m4measure/r1.py",
       "bytes": 7350,
       "sha256": "86ba959818e8bad7a210f3b0018fbfd31d0c7030b738a6acbe599c3e02f3d7a9"
@@ -440,6 +445,11 @@
       "path": "docs/delegated-brief-template.md",
       "bytes": 805,
       "sha256": "98d3b969556efffaa8671e40edff25ab2b7c574f9d8a335c490df56e6959ae1a"
+    },
+    {
+      "path": "docs/m4-fixture-verification.md",
+      "bytes": 3917,
+      "sha256": "06027a760e28cea0c83ba6e979fc5470ff99b56e9b58e5ed76409497d045667e"
     },
     {
       "path": "examples/README.md",
@@ -852,6 +862,11 @@
       "sha256": "5d0093c16a6ae89bb2761a75eeec2f22643ffdbf87e9bc28ddcfff6e99777252"
     },
     {
+      "path": "scripts/product/m4measure/fixture_verify.py",
+      "bytes": 33219,
+      "sha256": "b84dcc0607e8bdbb98659bb9a3df8624d16c23845e604d23b353d8c79678800c"
+    },
+    {
       "path": "scripts/product/m4measure/guardian.py",
       "bytes": 21562,
       "sha256": "6e85347a8413a6886a9908a9b076f6115f2941c3420e7f38bdf2604c6e3e3d37"
@@ -870,6 +885,11 @@
       "path": "scripts/product/m4measure/reference.py",
       "bytes": 6509,
       "sha256": "609b09237dba5f0d541f59ee525cef5701c800443af61d7beccf2bcf06a69445"
+    },
+    {
+      "path": "scripts/product/m4measure/release.py",
+      "bytes": 5912,
+      "sha256": "9dd35b54ad4c83e6c0929e058d7b376f7dc7d4f0d672fbecb0d960d492f0445b"
     },
     {
       "path": "scripts/product/m4measure/wrapper.py",

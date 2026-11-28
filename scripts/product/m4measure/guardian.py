@@ -159,6 +159,8 @@ class Guardian:
             refuse = 'cleanup started'
         elif self.timeouts:
             refuse = f'an earlier PHASE_TIMEOUT ({self.timeouts[0]["phase"]}): later phases do not run'
+        elif name in ('backfill', 'measure') and self.phases.get('fixture_verify', {}).get('status') == 'FAIL':
+            refuse = 'PHASE_FAILED_EARLIER (fixture_verify): work goes directly to teardown'
         elif time.monotonic() >= self.hello['deadlines']['work_mono']:
             refuse = 'the work deadline has passed'
         elif name in self.phases:

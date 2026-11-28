@@ -514,7 +514,7 @@ class Exclusive(unittest.TestCase):
     def test_the_allow_set_is_declared_item_by_item(self):
         # M4T03A-004: formal takes it from the frozen environment only; the CLI seam is component-only and recorded so.
         env=self.dir/'environment.json';marker=self.dir/'started'
-        limits={'debug_integration':1,'release_build':1,'fixture_build':1,'backfill':1,'measure':1}
+        limits={'debug_integration':1,'release_build':1,'fixture_verify':1,'backfill':1,'measure':1}
         r=self.wrap('touch',str(marker),extra=['--formal','--environment',str(env),'--declared-cgroup','/system.slice/a.service'])
         self.assertEqual(r.returncode,64,r.stderr);self.assertFalse(marker.exists())
         r=subprocess.run(CLI+['exclusive','--out',str(self.dir/'o-machine'),'--declared-cgroup','/system.slice/a.service','--','touch',str(marker)],
@@ -524,12 +524,14 @@ class Exclusive(unittest.TestCase):
             with self.subTest(broad=broad):
                 r=self.wrap('touch',str(marker),extra=['--declared-cgroup',broad])
                 self.assertEqual(r.returncode,64,r.stderr);self.assertFalse(marker.exists())
-                env.write_text(json.dumps({'m4_reference':{'phase_limits':limits,'declared_cgroups':[broad]}}))
+                env.write_text(json.dumps({'m4_reference':{'phase_limits':limits,'declared_cgroups':[broad],
+                                                         'fixture':'a'*64,'fixture_root':str(self.dir/'fixture')}}))
                 r=self.wrap('touch',str(marker),extra=['--formal','--environment',str(env)])
                 self.assertEqual(r.returncode,1,r.stderr);self.assertIn('declared_cgroups',r.stderr)
                 self.assertFalse(marker.exists());self.assertNotIn('guardian',self.record())
                 import shutil;shutil.rmtree(self.out)
-        env.write_text(json.dumps({'m4_reference':{'phase_limits':limits}}))
+        env.write_text(json.dumps({'m4_reference':{'phase_limits':limits,'fixture':'a'*64,
+                                                 'fixture_root':str(self.dir/'fixture')}}))
         r=self.wrap('touch',str(marker),extra=['--formal','--environment',str(env)])
         self.assertEqual(r.returncode,1,r.stderr);self.assertIn('declared_cgroups missing',r.stderr);self.assertFalse(marker.exists())
         import shutil;shutil.rmtree(self.out)
@@ -613,7 +615,7 @@ class Exclusive(unittest.TestCase):
         self.assertFalse(marker.exists());self.assertNotIn('guardian',self.record())
         self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
     def test_a_phase_over_its_limit_is_phase_timeout_and_later_phases_are_refused(self):
-        limits=json.dumps({'debug_integration':1,'release_build':1,'fixture_build':1,'backfill':1,'measure':1})
+        limits=json.dumps({'debug_integration':1,'release_build':1,'fixture_verify':1,'backfill':1,'measure':1})
         script=(f'{sys.executable} {PKG} phase measure --dry-run-limits {limits!r} -- sleep 30; echo first=$?; '
                 f'{sys.executable} {PKG} phase backfill --dry-run-limits {limits!r} -- true; echo second=$?')
         t=time.monotonic();r=self.wrap('bash','-c',script,extra=['--scope-max-s','30'])
@@ -630,7 +632,7 @@ class Exclusive(unittest.TestCase):
         self.assertEqual(json.loads((self.out/'m4/phases/backfill.json').read_text())['reason'],'PHASE_REFUSED')
         self.assertNotEqual(r.returncode,0);self.assertTrue(self.record()['cleanup']['timeouts'])
     def test_the_guardian_enforces_the_limit_of_a_phase_whose_runner_died(self):
-        limits=json.dumps({'debug_integration':1,'release_build':1,'fixture_build':1,'backfill':1,'measure':1})
+        limits=json.dumps({'debug_integration':1,'release_build':1,'fixture_verify':1,'backfill':1,'measure':1})
         marker=self.dir/'sleeper'
         script=(f'{sys.executable} {PKG} phase measure --dry-run-limits {limits!r} -- bash -c "echo \\$\\$ > {marker}; exec sleep 60" & '
                 f'pr=$!; while [ ! -s {marker} ]; do sleep 0.05; done; sleep 0.3; kill -9 $pr; sleep 9; echo workload-done')
@@ -991,13 +993,13 @@ class GuardianHello(unittest.TestCase):
         self.assertEqual(g.serve(),1);self.assertFalse((d/'sock').exists())
 
 class Limits(unittest.TestCase):
-    """C5: five positive integer limits, sum <= 3000, fixture_build/backfill <= 600; nothing prefilled."""
-    ok={'debug_integration':900,'release_build':600,'fixture_build':600,'backfill':600,'measure':300}
+    """C5: five positive integer limits, sum <= 3000, fixture_verify/backfill <= 600; nothing prefilled."""
+    ok={'debug_integration':900,'release_build':600,'fixture_verify':600,'backfill':600,'measure':300}
     def test_valid_limits(self):self.assertEqual(phases.validate(dict(self.ok)),self.ok)
     def test_missing_extra_and_bad_values(self):
         for bad in (None,{},{**self.ok,'extra':1},{k:v for k,v in self.ok.items() if k!='measure'},
                     {**self.ok,'measure':0},{**self.ok,'measure':True},{**self.ok,'measure':1.5},
-                    {**self.ok,'backfill':601},{**self.ok,'fixture_build':601},{**self.ok,'debug_integration':901}):
+                    {**self.ok,'backfill':601},{**self.ok,'fixture_verify':601},{**self.ok,'debug_integration':901}):
             with self.assertRaises(phases.LimitsError,msg=bad):phases.validate(bad)
     def test_the_repository_environment_has_no_prefilled_limits(self):
         env=ROOT/'.hoh-dev/environment.json'
@@ -1307,6 +1309,46 @@ class ReleaseDerivation(unittest.TestCase):
         self.assertEqual(len(dup),2)
         self.assertTrue(all(r['status']=='FAIL' and json.loads(r['detail'])['reason']=='DUPLICATE_ROW' for r in dup))
 
+    def test_fixture_verify_failure_is_not_skipped_and_keeps_the_first_cause(self):
+        failed={'phase':'fixture_verify','status':'FAIL','reason':'FIXTURE_MISSING',
+                'mismatches':[{'code':'FIXTURE_MISSING','field':'manifest','expected':'regular file',
+                               'actual':'/missing/manifest.json'}]}
+        later=[{'phase':p,'status':'not_executed','reason':'PHASE_FAILED_EARLIER',
+                'cause_phase':'fixture_verify'} for p in ('backfill','measure')]
+        rows,code=self.derive(release=[],phases=[failed,*later])
+        self.assertEqual(code,1)
+        fixture=[r for r in rows if r['name']=='m4_measure::phase_fixture_verify']
+        self.assertEqual(len(fixture),1)
+        self.assertEqual((fixture[0]['test_id'],fixture[0]['status']),('TEST-064-01','FAIL'))
+        detail=json.loads(fixture[0]['detail'])
+        self.assertEqual(detail['cause'],'FIXTURE_MISSING')
+        self.assertIn('/missing/manifest.json',fixture[0]['detail'])
+        release=[r for r in rows if r['name'].startswith('m4_measure::test_064_05_')]
+        self.assertEqual(len(release),8)
+        for r in release:
+            self.assertEqual(r['status'],'FAIL')
+            self.assertEqual(json.loads(r['detail']),{'reason':'PHASE_FAILED','phase':'fixture_verify'})
+        self.assertEqual(failed['reason'],'FIXTURE_MISSING')
+        self.assertTrue(all(p['status']=='not_executed' and p['cause_phase']=='fixture_verify' for p in later))
+
+    def test_fixture_verify_detail_aggregates_every_code_and_binds_the_record(self):
+        ref={'path':'m4/fixture/record.json','sha256':'a'*64}
+        mismatches=[{'code':code,'field':f'files/{n}','expected':'expected-'+'x'*200,
+                     'actual':'actual-'+'y'*200} for n in range(100)
+                    for code in ('FIXTURE_HASH_MISMATCH','FIXTURE_SHAPE','FIXTURE_ROOT_CHANGED')]
+        rows,exit_code=self.derive(release=[],phases=[{'phase':'fixture_verify','status':'FAIL',
+            'reason':mismatches[0]['code'],'mismatches':mismatches,'fixture_record':ref}])
+        self.assertEqual(exit_code,1)
+        row=next(r for r in rows if r['name']=='m4_measure::phase_fixture_verify')
+        self.assertLessEqual(len(row['detail']),4096)
+        detail=json.loads(row['detail'])
+        self.assertIn('record',detail)
+        self.assertEqual(detail['record'],ref)
+        self.assertEqual([(c['code'],c['count']) for c in detail['counts']],
+                         [(c,100) for c in ('FIXTURE_HASH_MISMATCH','FIXTURE_SHAPE','FIXTURE_ROOT_CHANGED')])
+        self.assertTrue(all(c['first']['field']=='files/0' and 'expected' in c['first'] and 'actual' in c['first']
+                            for c in detail['counts']))
+
     def test_collector_evaluates_latency_and_clock_instead_of_driver_claim(self):
         import importlib
         self.assertTrue((PKG/'derive.py').is_file(),'the independent release derivation is missing')
@@ -1331,7 +1373,8 @@ class ReferenceComparison(unittest.TestCase):
     def test_null_is_incomplete_and_mismatch_is_78(self):
         r=self.module()
         hard={k:1 for k in r.HARD_KEYS}
-        ref={'hard_match':hard,'old_schema_producer':r.pin_values()}
+        ref={'hard_match':hard,'old_schema_producer':r.pin_values(),'fixture':'a'*64,
+             'fixture_root':str(tmpdir(self)),'phase_limits':{'fixture_verify':600}}
         observation={k:1 for k in r.PREFLIGHT_KEYS}
         self.assertEqual(r.compare(ref,observation)['match'],'hard')
         ref['hard_match']=dict(hard,cpu_model=None)
@@ -1339,7 +1382,7 @@ class ReferenceComparison(unittest.TestCase):
         ref['hard_match']=dict(hard,cpu_model=2)
         result=r.compare(ref,observation)
         self.assertEqual(result['match'],'mismatch');self.assertEqual(result['exit'],78)
-        self.assertEqual(r.compare({},observation,feasibility=True)['match'],'not_compared')
+        self.assertEqual(r.compare(ref,observation,feasibility=True)['match'],'not_compared')
 
     def test_pin_and_cargo_defaults(self):
         r=self.module();d=tmpdir(self);(d/'Cargo.toml').write_text('[workspace]\nmembers=[]\n')
@@ -1490,7 +1533,8 @@ class IntegrationDispatch(unittest.TestCase):
         guard=product/'m4shared.sh';guard.write_text(': # fixture host: no registered D4 lock\n')
         hard,_=reference.observe(d/'repo',ev)
         hard.update(allowed_cpus=[0,1,2,3],memory_max=8589934592,memory_swap_max=0,cpu_quota='400%')
-        ref={'hard_match':hard,'old_schema_producer':reference.pin_values(),'phase_limits':{p:10 for p in phases.PHASES}}
+        ref={'hard_match':hard,'old_schema_producer':reference.pin_values(),'phase_limits':{p:10 for p in phases.PHASES},
+             'fixture':'a'*64,'fixture_root':str(d/'missing-fixture')}
         frozen=d/'environment.json';frozen.write_text(json.dumps({'m4_reference':ref}))
         return d,product,ev,env,frozen,ref
 
@@ -1534,6 +1578,59 @@ class IntegrationDispatch(unittest.TestCase):
         self.assertTrue(summary['subcases']['teardown']['record']['ok'])
         self.assertIn('PHASE_FAILED phase=release_build',p.stderr)
 
+    def test_fixture_verify_fail_ends_the_work(self):
+        d,product,ev,env,frozen,_ref=self.fixture()
+        # Only the build and later workloads are stubs in this isolated checkout. The fixture phase, phase runner,
+        # dispatcher loop, guardian, teardown, final verdict, derivation and collection are the production code.
+        main=product/'m4measure/__main__.py'
+        source=main.read_text()
+        if 'def cmd_release(' in source:
+            stub='''
+_real_release = cmd_release
+def cmd_release(a):
+    if a.phase == 'release_build':
+        return 0
+    if a.phase in ('backfill', 'measure'):
+        Path(os.environ['HOH_EVIDENCE_DIR'], 'wrong-start-' + a.phase).write_text('started')
+        return 0
+    return _real_release(a)
+'''
+            source=source.replace("if __name__ == '__main__':",stub+"\nif __name__ == '__main__':")
+            main.write_text(source)
+        ls=locks.LockSet.fixture(d/'locks');locks.fixture_init(ls)
+        p=subprocess.run(CLI+['exclusive','--fixture-locks',str(d/'locks'),'--out',str(d/'wrapper'),
+                         '--environment',str(frozen),'--','bash',str(product/'cargo-tests.sh'),'integration'],
+                         env=env,capture_output=True,text=True,timeout=90)
+        self.assertEqual(p.returncode,1,p.stdout+p.stderr)
+        summary=json.loads((ev/'m4-measurements.json').read_text())
+        records={r['phase']:r for r in summary['phases']}
+        self.assertIn('fixture_verify',records,summary)
+        first=records['fixture_verify']
+        self.assertEqual((first['status'],first['reason']),('FAIL','FIXTURE_MISSING'),p.stderr)
+        for phase in ('backfill','measure'):
+            self.assertFalse((ev/('wrong-start-'+phase)).exists())
+            self.assertEqual((records[phase]['status'],records[phase]['reason'],records[phase]['cause_phase']),
+                             ('not_executed','PHASE_FAILED_EARLIER','fixture_verify'))
+        events=[json.loads(l) for l in (d/'wrapper/guardian/guardian.jsonl').read_text().splitlines()]
+        starts=[e['phase'] for e in events if e['event']=='phase_start']
+        self.assertNotIn('backfill',starts);self.assertNotIn('measure',starts)
+        registered=[e.get('item',{}) for e in events if e['event']=='register']
+        self.assertFalse(any(i.get('phase') in ('backfill','measure') for i in registered))
+        self.assertTrue(summary['subcases']['teardown']['record']['ok'])
+        self.assertTrue(summary['subcases']['admission']['record']['ok'])
+        self.assertTrue((ev/'m4/derive.json').is_file())
+        rows=[json.loads(l) for l in (ev/'test-results.jsonl').read_text().splitlines()]
+        fixture=next(r for r in rows if r['name']=='m4_measure::phase_fixture_verify')
+        self.assertEqual((fixture['status'],fixture['test_id']),('FAIL','TEST-064-01'))
+        self.assertIn('FIXTURE_MISSING',fixture['detail'])
+        wrapper=json.loads((d/'wrapper/wrapper.json').read_text())
+        self.assertTrue(wrapper['proof_ok']);self.assertTrue(wrapper['released'])
+        dest=os.environ.get('HOH_M4_F2_SELFTEST_OUT')
+        if dest:
+            shutil.copytree(ev,Path(dest)/'fail-ends-work')
+            (Path(dest)/'fail-ends-work/stdout').write_text(p.stdout)
+            (Path(dest)/'fail-ends-work/stderr').write_text(p.stderr)
+
 class SampleEvaluation(unittest.TestCase):
     def test_thresholds_completeness_pending_and_self_report(self):
         import copy,derive
@@ -1557,5 +1654,83 @@ class SampleEvaluation(unittest.TestCase):
         conflict=dict(facts,after=1,last_event_id=2,http_status=409,code='CONFLICT')
         self.assertEqual(derive.evaluate('sse_conflict',[],conflict)['status'],'PASS')
         self.assertEqual(derive.evaluate('sse_conflict',[],dict(conflict,http_status=200))['status'],'FAIL')
+
+class FixtureVerification(unittest.TestCase):
+    """F2 independent constants and entry contracts; component inputs, never release acceptance."""
+    def test_fixture_verify_replaces_the_budgeted_build_phase(self):
+        self.assertEqual(phases.PHASES,('debug_integration','release_build','fixture_verify','backfill','measure'))
+        self.assertEqual(phases.CAPPED,{'fixture_verify':600,'backfill':600})
+        limits={p:100 for p in phases.PHASES}
+        self.assertEqual(phases.validate(limits),limits)
+        with self.assertRaises(phases.LimitsError):
+            phases.validate(dict(limits,fixture_verify=601))
+
+    def test_fixture_verify_constants_match_ac_064_01(self):
+        import importlib
+        self.assertTrue((PKG/'fixture_verify.py').is_file(),'the independent fixture verifier is missing')
+        v=importlib.import_module('fixture_verify')
+        # The lead applies CR-042's locked AC separately. The pre-amendment AC gives the same scale through its
+        # referenced CR-028 paragraph; accept either adopted spelling, never the preparation command's defaults.
+        reqs=json.loads((ROOT/'contracts/requirements.json').read_text())['requirements']
+        ac=next(a for r in reqs for a in r['acceptance'] if a['id']=='AC-064-01')
+        text=ac['given']+'\n'+ac['then']
+        if '10,000' not in text:
+            text+='\n'+'\n'.join(l for l in (ROOT/'docs/cr/CR-028-m4-detailed-spec.md').read_text().splitlines()
+                                  if l.startswith('fixture_build') or l.startswith('| 百万事件夹具'))
+        self.assertRegex(text,r'100\s*Run\s*×\s*10\s*轮')
+        for pattern in (r'1,000,000',r'10,000\s*×\s*16\s*KiB',r'≤\s*500\s*行\s*/\s*1\s*MiB'):
+            self.assertRegex(text,pattern)
+        self.assertEqual(v.EXPECT_FULL,{'runs':100,'iterations':10,'events':1000000,'objects':10000,
+                                       'object_bytes':16384,'batch_rows':500,'batch_bytes':1048576})
+
+    def test_fixture_reference_is_required_even_for_feasibility(self):
+        import reference
+        hard={k:1 for k in reference.HARD_KEYS}
+        valid={'hard_match':hard,'old_schema_producer':reference.pin_values(),'fixture':'a'*64,
+               'fixture_root':'/fixture','phase_limits':{'fixture_verify':600}}
+        for feasibility in (False,True):
+            for key in ('fixture','fixture_root','phase_limits'):
+                ref={k:v for k,v in valid.items() if k!=key}
+                result=reference.compare(ref,hard,feasibility=feasibility)
+                self.assertEqual((result.get('reason'),result['exit']),('REFERENCE_INCOMPLETE',1),(key,result))
+            for bad in (0,601,True,None):
+                result=reference.compare(dict(valid,phase_limits={'fixture_verify':bad}),hard,feasibility=feasibility)
+                self.assertEqual(result['exit'],1,result)
+
+    def test_fixture_verify_cli_has_no_expect_override(self):
+        p=subprocess.run(CLI+['release','fixture_verify','--help'],capture_output=True,text=True)
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertNotIn('--expect',p.stdout)
+        self.assertNotIn('--step-callback',p.stdout)
+        for option in ('--expect','--expected','--params','--step-callback'):
+            p=subprocess.run(CLI+['release','fixture_verify',option,'{}'],capture_output=True,text=True)
+            self.assertNotEqual(p.returncode,0)
+
+    def test_release_build_builds_candidate_and_helper_without_an_old_build(self):
+        import importlib
+        from unittest.mock import patch
+        self.assertTrue((PKG/'release.py').is_file(),'the release dispatcher is missing')
+        release=importlib.import_module('release')
+        from fixture import build
+        root=tmpdir(self);work=root/'work';work.mkdir();ev=root/'evidence';ev.mkdir()
+        calls=[]
+        def run(_children,argv,**kw):
+            calls.append((list(argv),kw))
+            target=Path(kw['env']['CARGO_TARGET_DIR'])/'release'
+            (target/'examples').mkdir(parents=True)
+            (target/'hoh').write_bytes(b'component candidate binary')
+            (target/'examples/m4_measure').write_bytes(b'component measurement binary')
+            kw['stdout'].write_bytes(b'component build stdout');kw['stderr'].write_bytes(b'')
+            return {'exit':0,'elapsed_s':0.01}
+        helper={'binary':str(work/'helper-binary'),'sha256':'a'*64,'sqlite_version':'3.54.1','sqlite_sourceid':'source',
+                'argv':['cargo','build','--release','--locked','--offline']}
+        with patch.object(build.Children,'run',run),patch.object(build,'build_helper',return_value=helper) as helper_build:
+            result=release.build_release(ROOT,work,ev)
+        self.assertEqual(len(calls),1)
+        self.assertEqual(calls[0][0],['cargo','build','--release','--locked','--offline','-p','hoh-app','--bin','hoh','--example','m4_measure'])
+        self.assertEqual(set(calls[0][1]['env']),set(build.KEPT_ENV))
+        helper_build.assert_called_once()
+        self.assertEqual(set(result),{'candidate','helper'})
+        self.assertNotIn('old',json.loads((ev/'m4/builds.json').read_text())['builds'])
 
 if __name__=='__main__':unittest.main()

@@ -101,10 +101,40 @@ def row(tid, name, status, reason=None, **detail):
 
 
 def phase_owners(name):
-    if name in ('fixture_build', 'backfill'):
+    if name in ('fixture_verify', 'backfill'):
         return ['TEST-064-01']
     key = 'debug' if name == 'debug_integration' else 'release'
     return [t for t, q in REQUIRED.items() if q[key]]
+
+
+def fixture_detail(mismatches, record=None):
+    """ADR-042 Q-fixture-detail: keep every mismatch, or every code/count and its first example, within 4096."""
+    body = {'reason': 'PHASE_FAILED', 'phase': 'fixture_verify',
+            'cause': mismatches[0]['code'] if mismatches else 'FIXTURE_FAILED', 'mismatches': mismatches}
+    if record:
+        body['record'] = record
+    encode = lambda obj: json.dumps(obj, ensure_ascii=True, separators=(',', ':'))
+    if len(encode(body)) <= 4096:
+        return encode(body)
+    groups = {}
+    for mismatch in mismatches:
+        code = mismatch['code']
+        entry = groups.setdefault(code, {'code': code, 'count': 0, 'first': mismatch})
+        entry['count'] += 1
+    del body['mismatches']
+    limit = 512
+    while True:
+        def short(value):
+            text = value if isinstance(value, str) else encode(value)
+            return value if len(text) <= limit else text[:limit] + '...'
+        body['counts'] = [dict(g, first={k: short(v) for k, v in g['first'].items() if k != 'code'})
+                          for g in groups.values()]
+        text = encode(body)
+        if len(text) <= 4096:
+            return text
+        if limit == 0:
+            raise ValueError('too many distinct fixture mismatch codes for the detail contract')
+        limit //= 2
 
 
 def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None, admission_record=None):
@@ -120,7 +150,10 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
         if name == 'debug_integration' and not ph.get('reason'):
             continue  # cargo failures are already in the debug rows
         for tid in phase_owners(name):
-            out.append(row(tid, 'm4_measure::phase_' + name, 'FAIL', 'PHASE_FAILED', phase=name, cause=ph.get('reason')))
+            result = row(tid, 'm4_measure::phase_' + name, 'FAIL', 'PHASE_FAILED', phase=name, cause=ph.get('reason'))
+            if name == 'fixture_verify' and ph.get('mismatches'):
+                result['detail'] = fixture_detail(ph['mismatches'], ph.get('fixture_record'))
+            out.append(result)
     verdict = (admission_record or {}).get('verdict')
     if not wrapped:
         verdict = {'status': 'NOISE', 'classes': ['lock_coverage_unverifiable']}

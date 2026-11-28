@@ -1721,3 +1721,30 @@ fn m4_teardown_group_spares_the_work_scope() -> R {
 fn test_064_05_env_mismatch_skipped_78() -> R {
     r1_fixture("mismatch")
 }
+
+/// M4T03R-600: missing fixture ends work before either later workload starts; teardown still seals the failure.
+#[test]
+fn m4_fixture_verify_fail_ends_the_work() -> R {
+    let output = Command::new("python3")
+        .args([
+            "-m",
+            "unittest",
+            "-v",
+            "test_m4measure.IntegrationDispatch.test_fixture_verify_fail_ends_the_work",
+        ])
+        .env("PYTHONPATH", repository().join("tests/bundle"))
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_remove("HOH_M4_LOCKS")
+        .env_remove("HOH_M4_GUARDIAN")
+        .env_remove("HOH_M4_EXEC_ID")
+        .env_remove("HOH_M4_OUT")
+        .env_remove("HOH_EVIDENCE_DIR")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}

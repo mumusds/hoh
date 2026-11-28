@@ -159,6 +159,12 @@ def inputs(evidence: Path):
     run = begin(evidence)
     subs = read_subcases(evidence)
     phases = [read_bound(evidence, p) for p in sorted((evidence / 'm4/phases').glob('*.json'))]
+    for phase in phases:
+        if phase.get('fixture_record'):
+            checked_file(evidence, phase['fixture_record'])
+            actual = subs.get('fixture', {}).get('record', {}).get('mismatches')
+            if phase.get('mismatches') != actual:
+                raise CollectError('fixture phase mismatches differ from the verified record')
     import phases as phase_module
     phases.sort(key=lambda p: phase_module.PHASES.index(p['phase']))
     release, samples, raw = release_data(evidence)
@@ -179,6 +185,13 @@ def collect(evidence: Path) -> dict:
         source = evidence / 'm4' / (name + '.json')
         if source.exists():
             env[name] = read_bound(evidence, source).get(name)
+            if name == 'fixture':
+                for key in ('manifest', 'record'):
+                    if env[name].get(key):
+                        checked_file(evidence, env[name][key])
+    candidate = env.get('builds', {}).get('candidate', {})
+    if candidate:
+        env['release_binary_sha256'] = candidate['binaries']['hoh']['sha256']
     env['observed'].setdefault('terminal', {'name': None, 'reason': "no TUI in this candidate's measure"})
     failed = next((p for p in phases if p.get('status') == 'FAIL'), None)
     for name in phase_module.PHASES:
