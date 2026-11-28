@@ -2354,6 +2354,75 @@ fn page_up_reaches_a_wrapped_head_while_a_question_is_reserved() {
     );
 }
 
+/// M4T02P-001. A notice at least twice the body height must not spend the input-row
+/// budget. After it settles, the follow view at 120×24, 80×12 and 40×8 still shows
+/// an input state row. 6000 ASCII cells wrap past twice the body at each of those
+/// widths (50 / 75 / 150 lines against bodies of 21 / 9 / 5).
+#[test]
+fn a_notice_taller_than_two_body_pages_keeps_an_input_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    let queued = |seq: i64| {
+        serde_json::json!({
+            "seq": seq,
+            "kind": "input.queued",
+            "payload": {
+                "input_id": format!("input-{seq:02}"),
+                "to": "QUEUED",
+                "target_role": "commander",
+                "role_epoch": 1
+            }
+        })
+    };
+    for seq in 1..=30 {
+        app.event(&queued(seq));
+    }
+    typed(&mut app, "q");
+    app.key(key(KeyCode::Enter));
+    let bound = app.take_bound_requests();
+    app.outcome(
+        &bound[0].0,
+        Outcome::answer(format!("Commander：{}", "y".repeat(6000))),
+    );
+    typed(&mut app, "q2");
+    app.key(key(KeyCode::Enter));
+    let bound = app.take_bound_requests();
+    app.outcome(&bound[0].0, Outcome::answer("ok".to_owned()));
+    for seq in 31..=40 {
+        app.event(&queued(seq));
+    }
+    for (width, height) in [(120u16, 24u16), (80, 12), (40, 8)] {
+        let shown = screen(&app, width, height).join("\n");
+        assert!(
+            shown.contains("输入 input-"),
+            "{width}x{height}: the input state row left the follow view\n{shown}"
+        );
+    }
+    // The long notice is still inside the last two pages. A question that holds
+    // rows may shrink the input share, but not to zero.
+    app.projection(&serde_json::json!({"state":"RUNNING","projection":{"mode":"PLAN","questions":[{
+        "question_id":"Q","text":"发布方式",
+        "choices":[{"choice_id":"first","label":"第一种"},{"choice_id":"second","label":"第二种"}]
+    }]}}));
+    let with_question = screen(&app, 120, 24).join("\n");
+    assert!(
+        with_question.contains("输入 input-"),
+        "a reserved question dropped the input row\n{with_question}"
+    );
+    // Forty one-line notices push that answer above the two-page window. The
+    // cap must not keep using it, so the follow view shows more than the floor.
+    for n in 0..40 {
+        app.say(format!("later-{n:02}"));
+    }
+    let later = screen(&app, 120, 24).join("\n");
+    let inputs = later.matches("输入 input-").count();
+    assert!(
+        inputs >= 2,
+        "a notice outside the two-page window still left only {inputs} input row(s)\n{later}"
+    );
+}
+
 /// RejectNote owns Enter, including a note that starts with `/`. Slash must not take that key.
 #[test]
 fn reject_note_owns_enter_even_when_the_note_starts_with_a_slash() {
