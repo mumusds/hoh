@@ -261,9 +261,13 @@ class Exclusive(unittest.TestCase):
     def setUp(self):
         self.dir=tmpdir(self);self.locks=self.dir/'locks';self.ls=locks.LockSet.fixture(self.locks);locks.fixture_init(self.ls)
         self.out=self.dir/'out'
-    def wrap(self,*cmd,extra=(),timeout=120,wait=True):
+    def wrap(self,*cmd,extra=(),timeout=120,wait=True,log=None):
         argv=CLI+['exclusive','--fixture-locks',str(self.locks),'--wait-cap','2','--out',str(self.out),*extra,'--',*cmd]
-        if not wait:return subprocess.Popen(argv,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        if not wait:
+            sink=subprocess.DEVNULL
+            if log is not None:
+                sink=open(log,'w');self.addCleanup(sink.close)
+            return subprocess.Popen(argv,stdout=sink,stderr=subprocess.STDOUT,start_new_session=True)
         return subprocess.run(argv,capture_output=True,text=True,timeout=timeout)
     def record(self,name='wrapper.json'):return json.loads((self.out/name).read_text())
     def expected_exit(self,rec):
@@ -349,6 +353,116 @@ class Exclusive(unittest.TestCase):
         p=self.wrap('bash','-c',script,extra=['--exec-id',exec_id,'--scope-max-s','45'],timeout=40)
         rec=json.loads((self.out/'m4/phases/measure.json').read_text())
         self.assertEqual((rec.get('status'),rec.get('reason')),( 'FAIL','PHASE_RESIDUE'),(rec,p.returncode,p.stderr[-500:]))
+
+    def locks_free(self):
+        return free(self.ls.slot) and free(self.ls.measure)
+    def grouped(self,unit):
+        try:man=json.loads((self.out/'guardian/manifest.json').read_text())
+        except (OSError,ValueError):return False
+        return any(u.get('name')==unit and u.get('group')=='release' for u in man.get('manifest',{}).get('units',[]))
+    def records_text(self):
+        blob=''
+        for rel in ('guardian/guardian.jsonl','guardian/cleanup-failed.json','guardian/cleanup.json',
+                    'guardian/teardown.json','wrapper-cleanup-overdue.jsonl','wrapper-cleanup-failed.json','wrapper-cleanup.json'):
+            path=self.out/rel
+            if path.exists():blob+=path.read_text()
+        return blob
+    def slow_group(self,suffix,stop_s,timeout_stop_s,extra):
+        # A host unit whose ExecStop outlives one systemctl stop. The workload registers it in the release group and
+        # asks for the group teardown; it exits 0 so the wrapper's later full cleanup is the normal one.
+        exec_id=f'r1fix{os.getpid()}{suffix}'
+        unit=f'hoh-m4-{exec_id}.service'
+        for name in (unit,f'hoh-m4-work-{exec_id}.scope',f'hoh-m4-guardian-{exec_id}.service'):
+            self.addCleanup(lambda name=name:subprocess.run(['systemctl','--user','stop',name],capture_output=True,text=True,timeout=60))
+        arm,reg=self.dir/f'arm-{suffix}',self.dir/f'reg-{suffix}'
+        script=self.dir/f'slow-{suffix}.py'
+        script.write_text(
+            'import json,os,subprocess,sys\n'
+            f'unit={unit!r}\n'
+            'r=subprocess.run(["systemd-run","--user","--quiet","--collect",f"--unit={unit}",'
+            f'"-p","TimeoutStopSec={timeout_stop_s}","-p","ExecStop=/bin/sleep {stop_s}","--","sleep","120"],'
+            'capture_output=True,text=True)\n'
+            'if r.returncode!=0:\n    sys.stderr.write(r.stderr or "");sys.exit(1)\n'
+            'item=json.dumps({"kind":"unit","name":unit,"runtime_dir":os.environ["XDG_RUNTIME_DIR"],"role":"host","group":"release"})\n'
+            f'r=subprocess.run([{sys.executable!r},{str(PKG)!r},"register",item],capture_output=True,text=True)\n'
+            f'open({str(reg)!r},"w").write((r.stdout or "")+(r.stderr or ""))\n'
+            'if r.returncode!=0:sys.exit(2)\n'
+            f'open({str(arm)!r},"w").write("teardown")\n'
+            f'subprocess.run([{sys.executable!r},{str(PKG)!r},"teardown","--group","release"])\n'
+            'sys.exit(0)\n')
+        log=self.dir/f'wrap-{suffix}.log'
+        p=self.wrap(sys.executable,str(script),extra=['--exec-id',exec_id,*extra],log=log,wait=False)
+        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
+        return p,exec_id,unit,arm,reg,log
+    def wait_teardown_started(self,p,arm,reg,limit=20):
+        end=time.monotonic()+limit
+        while not arm.exists():
+            if p.poll() is not None:
+                detail=reg.read_text() if reg.exists() else ''
+                self.fail(f'workload ended ({p.returncode}) before teardown: {detail}')
+            self.assertLess(time.monotonic(),end,'the group teardown did not start');time.sleep(0.05)
+        wait_for(lambda:(self.out/'guardian/teardown-ack.json').exists(),limit,'teardown ack')
+    def test_a_failed_group_stop_keeps_the_group_and_the_locks_until_proven(self):
+        # M4T03R1-003 / M5: a group unit whose stop is still unproven stays in manifest.json, and the locks stay
+        # held while it is deactivating. The wrapper's later full cleanup is what stops it.
+        p,_exec,unit,arm,reg,_log=self.slow_group('a',stop_s=20,timeout_stop_s=45,extra=['--scope-max-s','90'])
+        self.wait_teardown_started(p,arm,reg)
+        checked=False;saw_stopping=False;released_early=None
+        end=time.monotonic()+70
+        while time.monotonic()<end:
+            state=unit_state(unit)
+            stopping=state in ('active','activating','deactivating')
+            if stopping:
+                saw_stopping=True
+                if self.locks_free() or (self.out/'guardian/released.json').exists():
+                    released_early=state;break
+            td=self.out/'guardian/teardown.json'
+            if td.exists() and not checked:
+                time.sleep(0.3);proof=json.loads(td.read_text())
+                self.assertFalse(proof['ok'],proof)
+                keep=time.monotonic()+1.0
+                while time.monotonic()<keep:
+                    self.assertTrue(self.grouped(unit),'the failed group stop dropped the unit from manifest.json')
+                    time.sleep(0.1)
+                checked=True
+            if p.poll() is not None and checked and not stopping:break
+            time.sleep(0.15)
+        self.assertIsNone(released_early,f'locks released while {unit} was {released_early}')
+        self.assertTrue(checked,'teardown.json was not written')
+        self.assertTrue(saw_stopping,f'{unit} never showed a stop in progress')
+        try:p.wait(timeout=40)
+        except subprocess.TimeoutExpired:self.fail(f'wrapper still running; log {(self.dir/"wrap-a.log").read_text()[-800:]}')
+        wait_for(self.locks_free,15,'locks free after the full cleanup')
+        self.assertNotIn(unit_state(unit),('active','activating','deactivating'),unit_state(unit))
+        self.assertNotIn('concurrent cleanup',self.records_text())
+    def _trigger_during_teardown(self,suffix,reason,extra):
+        p,exec_id,unit,arm,reg,log=self.slow_group(suffix,stop_s=18,timeout_stop_s=45,extra=extra)
+        self.wait_teardown_started(p,arm,reg)
+        time.sleep(2)  # inside the blocking systemctl stop, before its 15 s cap
+        if reason=='runner_died':
+            os.kill(p.pid,signal.SIGKILL)
+        elif reason=='guardian_sigterm':
+            killed=subprocess.run(['systemctl','--user','kill','-s','TERM',f'hoh-m4-guardian-{exec_id}.service'],capture_output=True,text=True,timeout=15)
+            self.assertEqual(killed.returncode,0,killed.stderr)
+        try:p.wait(timeout=50)
+        except subprocess.TimeoutExpired:self.fail(f'wrapper still running after {reason}; {log.read_text()[-800:]}')
+        wait_for(lambda:(self.out/'guardian/teardown.json').exists(),20,'teardown.json')
+        proof=json.loads((self.out/'guardian/teardown.json').read_text())
+        self.assertFalse(proof['ok'],proof)
+        self.assertEqual(proof.get('reason'),reason,(proof,self.records_text()[-1500:]))
+        wait_for(lambda:(self.out/'guardian/released.json').exists() or self.locks_free(),40,'locks released after the trigger')
+        wait_for(self.locks_free,15,'locks free')
+        self.assertNotIn(unit_state(unit),('active','activating','deactivating'))
+        self.assertNotIn('concurrent cleanup',self.records_text())
+    def test_runner_death_during_teardown_records_runner_died(self):
+        # M4T03R1-003 / M10: SIGKILL of the wrapper while the group stop is in systemctl.
+        self._trigger_during_teardown('rd','runner_died',['--scope-max-s','90'])
+    def test_guardian_sigterm_during_teardown_records_guardian_sigterm(self):
+        # M4T03R1-003 / M10: SIGTERM of the guardian unit, not systemctl stop.
+        self._trigger_during_teardown('term','guardian_sigterm',['--scope-max-s','90'])
+    def test_segment_deadline_during_teardown_records_cleanup_unproven(self):
+        # M4T03R1-003: work 8 s, cleanup 22 s → segment at +15 s. The group stop is still inside systemctl then.
+        self._trigger_during_teardown('dl','CLEANUP_UNPROVEN',['--work-s','8','--cleanup-s','22','--scope-max-s','60'])
 
     def ident_file(self,path):
         pid,start=path.read_text().split();return int(pid),start
@@ -1630,6 +1744,86 @@ class GroupTeardown(unittest.TestCase):
         proof=g.teardown_proof
         self.assertFalse(proof['ok'],proof)
         self.assertEqual(proof.get('reason'),'PHASE_SCOPE_POPULATED',proof)
+
+    def _host_unit(self,g):
+        g.manifest.units.append({'name':'hoh-m4-host.service','runtime_dir':'/run/user/test','role':'host','group':'release',
+                                 'cgroup':'/hoh-m4-host.service','dev':1,'ino':2})
+        g.persist()
+
+    def test_failed_group_stop_keeps_the_group_in_the_manifest(self):
+        # M4T03R1-003 / M5: forget_group runs only after a proof. A timed-out stop leaves the unit registered.
+        from unittest.mock import patch
+        g=self.guardian();self._host_unit(g)
+        def fake_state(path,ident):
+            return 'populated' if path=='/hoh-m4-host.service' else 'empty'
+        def fake_systemctl(self,args,runtime_dir):
+            return {'argv':list(args),'exit':None,'stderr':'timeout'}
+        with patch.object(lifecycle,'cgroup_state',fake_state),patch.object(lifecycle.Manifest,'systemctl',fake_systemctl):
+            self.assertTrue(g.handle({'op':'teardown','group':'release'},[])['ok'])
+            g.teardown_thread.join(5)
+        proof=g.teardown_proof
+        self.assertFalse(proof['ok'],proof)
+        self.assertTrue(any(u['name']=='hoh-m4-host.service' for u in g.manifest.units),g.manifest.units)
+        disk=json.loads((g.state/'manifest.json').read_text())
+        self.assertTrue(any(u['name']=='hoh-m4-host.service' for u in disk['manifest']['units']),disk['manifest']['units'])
+
+    def test_full_cleanup_names_the_trigger_and_does_not_overlap_the_group_stop(self):
+        # M4T03R1-003 / M10: the full cleanup joins the running group stop before its own pass, and names the trigger.
+        import threading
+        from unittest.mock import patch
+        g=self.guardian();self._host_unit(g)
+        entered,release=threading.Event(),threading.Event();spans=[];calls={'n':0}
+        def fake_systemctl(self,args,runtime_dir):
+            calls['n']+=1;n=calls['n'];spans.append((n,'start',time.monotonic()))
+            try:
+                if n==1:
+                    entered.set();release.wait(8)
+                    return {'argv':list(args),'exit':None,'stderr':'timeout'}
+                return {'argv':list(args),'exit':0,'stderr':''}
+            finally:
+                spans.append((n,'end',time.monotonic()))
+        def fake_state(path,ident):
+            return 'populated' if calls['n']<2 else 'empty'
+        th=None
+        try:
+            with patch.object(lifecycle,'cgroup_state',fake_state),patch.object(lifecycle.Manifest,'systemctl',fake_systemctl):
+                self.assertTrue(g.handle({'op':'teardown','group':'release'},[])['ok'])
+                self.assertTrue(entered.wait(5),'the group stop did not reach systemctl')
+                th=threading.Thread(target=lambda:g.start_cleanup('runner_died'),daemon=True);th.start()
+                time.sleep(0.3)
+                self.assertEqual([s[0] for s in spans if s[1]=='start'],[1],spans)
+                release.set();th.join(12)
+            self.assertFalse(th.is_alive(),'the full cleanup did not finish')
+            self.assertFalse(g.teardown_proof['ok'],g.teardown_proof)
+            self.assertEqual(g.teardown_proof.get('reason'),'runner_died',g.teardown_proof)
+            blob=(g.state/'guardian.jsonl').read_text()
+            for name in ('cleanup-failed.json','cleanup.json','teardown.json'):
+                path=g.state/name
+                if path.exists():blob+=path.read_text()
+            self.assertNotIn('concurrent cleanup',blob)
+            starts=[s for s in spans if s[1]=='start'];ends=[s for s in spans if s[1]=='end']
+            self.assertLessEqual(ends[0][2],starts[1][2],spans)
+        finally:
+            release.set()
+            if th is not None:th.join(12)
+
+    def test_failed_group_stop_at_the_segment_deadline_is_cleanup_unproven(self):
+        # M4T03R1-003: a group stop that fails as the segment deadline passes is CLEANUP_UNPROVEN, not an unnamed timeout.
+        from unittest.mock import patch
+        g=self.guardian()
+        g.hello['deadlines']['work_mono']=time.monotonic()+30
+        g.hello['deadlines']['segment_deadline_mono']=time.monotonic()+0.4
+        self._host_unit(g)
+        def fake_systemctl(self,args,runtime_dir):
+            time.sleep(0.5);return {'argv':list(args),'exit':None,'stderr':'timeout'}
+        def fake_state(path,ident):
+            return 'populated' if path=='/hoh-m4-host.service' else 'empty'
+        with patch.object(lifecycle,'cgroup_state',fake_state),patch.object(lifecycle.Manifest,'systemctl',fake_systemctl):
+            self.assertTrue(g.handle({'op':'teardown','group':'release'},[])['ok'])
+            g.teardown_thread.join(5)
+        proof=g.teardown_proof
+        self.assertFalse(proof['ok'],proof)
+        self.assertEqual(proof.get('reason'),'CLEANUP_UNPROVEN',proof)
 
 class R1CollectionIntegrity(unittest.TestCase):
     def test_old_run_and_symlinked_parent_are_rejected(self):

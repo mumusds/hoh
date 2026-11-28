@@ -47,6 +47,7 @@ class Guardian:
         self.teardown_proof = None
         self.teardown_thread = None
         self.teardown_cancel = threading.Event()
+        self.cleanup_gate = threading.Lock()  # one cleanup pass at a time (group teardown or the full cleanup)
         self.state_lock = threading.RLock()
         self.term = False
         # The locks go only when the execution is over: the wrapper asked for the cleanup, the runner died, or the
@@ -205,15 +206,25 @@ class Guardian:
         return {'ok': True, **self.teardown_ack}
 
     def teardown_worker(self, snapshot, group, deadline):
+        held = self.cleanup_gate.acquire(blocking=False)
         try:
-            proof = snapshot.group_teardown(min(deadline, time.monotonic()+30), cancel=self.teardown_cancel)
-        except Exception as exc:  # failure evidence, never a successful cleanup claim
-            proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'steps': {}}
+            if not held:
+                proof = {'ok': False, 'problems': ['concurrent cleanup'], 'steps': {}}
+            else:
+                try:
+                    proof = snapshot.group_teardown(min(deadline, time.monotonic()+30), cancel=self.teardown_cancel)
+                except Exception as exc:  # failure evidence, never a successful cleanup claim
+                    proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'steps': {}}
         finally:
             snapshot.close()
+            if held:
+                self.cleanup_gate.release()
         with self.state_lock:
             if self.teardown_cancel.is_set():
                 proof.update(ok=False, reason=(self.trigger or {}).get('reason', 'cleanup_triggered'))
+            elif proof.get('ok') is not True and time.monotonic() >= deadline - 1.0:
+                # A stop given this deadline can return a little early. That failed stop is the segment deadline.
+                proof.update(ok=False, reason='CLEANUP_UNPROVEN')
             populated = [s['name'] for s in self.manifest.scopes
                          if s.get('role') == 'phase' and s.get('cgroup') and s.get('ino') is not None
                          and lifecycle.cgroup_state(s['cgroup'], (s['dev'], s['ino'])) == 'populated']
@@ -290,6 +301,12 @@ class Guardian:
             if self.teardown_proof is not None:
                 self.teardown_proof.update(ok=False, reason=reason)
                 write_json(self.state / 'teardown.json', self.teardown_proof)
+        elif reason == 'guardian_sigterm' and self.teardown_proof is not None \
+                and self.teardown_proof.get('ok') is not True and not self.teardown_proof.get('reason'):
+            # SIGTERM to this service also kills the systemctl stop it is waiting on, so the worker can publish
+            # the failed stop and exit before this loop runs. The stop still belongs to that signal.
+            self.teardown_proof.update(ok=False, reason=reason)
+            write_json(self.state / 'teardown.json', self.teardown_proof)
         self.final_verdict = self.verdict(time.monotonic())
         write_json(self.state / 'noise-verdict.json', self.final_verdict)
         barrier = self.hello.get('barrier')
@@ -304,10 +321,18 @@ class Guardian:
         while True:
             passes += 1
             deadline = time.monotonic() + self.hello['deadlines'].get('proof_s', 30)
+            held = self.cleanup_gate.acquire(blocking=False)
             try:
-                result = self.manifest.cleanup(deadline)
-            except Exception as exc:  # noqa: BLE001 -- a pass that raises is a failed pass: recorded, retried
-                result = {'ok': False, 'problems': [f'the cleanup pass raised {type(exc).__name__}: {exc}'], 'steps': {}}
+                if not held:  # the group-stop worker is still in its pass: do not run a second one beside it
+                    result = {'ok': False, 'problems': ['concurrent cleanup'], 'steps': {}}
+                else:
+                    try:
+                        result = self.manifest.cleanup(deadline)
+                    except Exception as exc:  # noqa: BLE001 -- a pass that raises is a failed pass: recorded, retried
+                        result = {'ok': False, 'problems': [f'the cleanup pass raised {type(exc).__name__}: {exc}'], 'steps': {}}
+            finally:
+                if held:
+                    self.cleanup_gate.release()
             if result['ok']:
                 break
             # Every failed pass is logged (M4T03A-400); a record that cannot be written is reported, never raised (401).
