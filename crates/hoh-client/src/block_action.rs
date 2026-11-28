@@ -1,11 +1,34 @@
 //! Pure state machine for the eight public content block kinds and their local UI actions
 //! (REQ-012, CR-028 §1 & §4, docs/03-ux.md).
 //!
-//! No TUI, terminal, host, or filesystem I/O lives here: later slices wire this state machine
-//! into the TUI shell and on-demand artifact reader.
+//! No TUI, terminal, host, body cache, or filesystem I/O lives here: later slices wire this
+//! state machine into the TUI shell, bounded body cache, and on-demand artifact reader.
+//!
+//! Data boundaries follow CR-028 §1:
+//! - Block metadata ([`BlockDescriptor`]) and scroll [`Anchor`] live separately from body text
+//!   ([`BlockBody`]).
+//! - [`BlockBody`] distinguishes [`BlockBody::Loaded`] from [`BlockBody::NotLoaded`] and
+//!   [`BlockBody::Evicted`]; eviction never clamps the anchor.
+//! - Local search runs only over loaded text and returns at most [`MAX_SEARCH_MATCHES`] matches
+//!   per page with a [`SearchContinuation`].
+//! - [`BlockAction::Copy`] emits a [`CopyRequest`] carrying block identity and grapheme range
+//!   rather than cloning the full body string.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use unicode_segmentation::UnicodeSegmentation;
+
+/// CR-028 §1 client descriptor cache bound (informational; cache eviction lives in S2).
+pub const MAX_CACHED_DESCRIPTORS: usize = 1_000;
+/// CR-028 §1 client body cache bound in bytes (4 MiB; cache eviction lives in S2).
+pub const MAX_CACHED_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// CR-028 §1 maximum in-flight page requests (S2/S3).
+pub const MAX_IN_FLIGHT_PAGES: usize = 2;
+/// CR-028 §1 maximum page body size in bytes (256 KiB; S2/S3).
+pub const MAX_PAGE_BYTES: usize = 256 * 1024;
+/// CR-028 §1/§2 maximum search matches returned per page (default and max limit = 100).
+pub const MAX_SEARCH_MATCHES: usize = 100;
+/// CR-028 §2 maximum search query length in UTF-8 bytes.
+pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
 
 /// The eight public content block kinds (docs/03-ux.md, REQ-012).
 /// `public.gap` and `public.diagnostic` remain event lines rather than a ninth kind.
@@ -61,17 +84,49 @@ impl BlockKind {
     }
 }
 
-/// One public block tracked by the pure state machine.
+/// Metadata descriptor for one public block, stored separately from its body text (CR-028 §1).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Block {
+pub struct BlockDescriptor {
     pub block_id: String,
     pub kind: BlockKind,
     /// Run scope of this block (`None` for project-level blocks without a Run).
     pub run_id: Option<String>,
     /// Project-wide committed event sequence number.
     pub seq: u64,
-    /// Plain text of the block (no borders, ANSI escapes, or hidden fields).
-    pub body: String,
+}
+
+/// Availability state of a block's plain-text body, stored separately from [`BlockDescriptor`]
+/// and [`Anchor`] (CR-028 §1).
+///
+/// Only [`BlockBody::Loaded`] carries inspectable plain text that may clamp an anchor or be
+/// searched locally. [`BlockBody::NotLoaded`] and [`BlockBody::Evicted`] preserve anchor
+/// offsets untouched so cache eviction never mimics a body shrinking to empty.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum BlockBody {
+    /// Body has not been fetched into local state yet.
+    #[default]
+    NotLoaded,
+    /// Body was previously loaded and then evicted by a bounded cache.
+    Evicted,
+    /// Plain text is currently loaded (no borders, ANSI escapes, or hidden fields).
+    Loaded(String),
+}
+
+impl BlockBody {
+    pub fn as_loaded(&self) -> Option<&str> {
+        match self {
+            BlockBody::Loaded(text) => Some(text.as_str()),
+            BlockBody::NotLoaded | BlockBody::Evicted => None,
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        matches!(self, BlockBody::Loaded(_))
+    }
+
+    pub fn is_evicted(&self) -> bool {
+        matches!(self, BlockBody::Evicted)
+    }
 }
 
 /// Stable scroll/selection anchor `(block_id, grapheme_offset)` (CR-028 §1, AC-012-04).
@@ -111,19 +166,21 @@ impl BlockFilter {
         self.kinds.is_none() && self.run_id.is_none() && self.text_contains.is_none()
     }
 
-    pub fn matches(&self, block: &Block) -> bool {
+    pub fn matches(&self, descriptor: &BlockDescriptor, body: &BlockBody) -> bool {
         if let Some(kinds) = &self.kinds
-            && !kinds.contains(&block.kind)
+            && !kinds.contains(&descriptor.kind)
         {
             return false;
         }
         if let Some(run_id) = &self.run_id
-            && block.run_id.as_deref() != Some(run_id.as_str())
+            && descriptor.run_id.as_deref() != Some(run_id.as_str())
         {
             return false;
         }
         if let Some(text) = &self.text_contains
-            && !block.body.contains(text.as_str())
+            && !body
+                .as_loaded()
+                .is_some_and(|loaded| loaded.contains(text.as_str()))
         {
             return false;
         }
@@ -131,7 +188,7 @@ impl BlockFilter {
     }
 }
 
-/// One literal UTF-8 match within a block's plain text.
+/// One literal UTF-8 match within a block's loaded plain text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchMatch {
     pub byte_offset: usize,
@@ -140,19 +197,55 @@ pub struct SearchMatch {
     pub grapheme_offset: usize,
 }
 
-/// Active search state over a block's plain text.
+/// Continuation cursor for resuming a bounded plain-text search over loaded text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchContinuation {
+    /// Next UTF-8 byte offset (on a char boundary) from which to continue scanning.
+    pub next_byte_offset: usize,
+}
+
+/// One bounded page of literal UTF-8 matches over loaded plain text (CR-028 §1/§2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPage {
+    pub matches: Vec<SearchMatch>,
+    pub next_cursor: Option<SearchContinuation>,
+}
+
+/// Active bounded search state over a block's loaded plain text (CR-028 §1/§2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchState {
     pub block_id: String,
     pub query: String,
+    /// At most [`MAX_SEARCH_MATCHES`] matches for the current page.
     pub matches: Vec<SearchMatch>,
     pub current: Option<usize>,
+    /// Continuation cursor when additional matches remain in the loaded text.
+    pub next_cursor: Option<SearchContinuation>,
 }
 
 impl SearchState {
     pub fn current_match(&self) -> Option<&SearchMatch> {
         self.current.and_then(|i| self.matches.get(i))
     }
+}
+
+/// Grapheme range within a block's plain text requested for export/copy (CR-028 §1 & §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphemeRange {
+    /// Inclusive 0-based start grapheme index.
+    pub start: usize,
+    /// Exclusive end grapheme index (`None` means through the end of the full block body,
+    /// e.g. when the body is not loaded or evicted and the reader will stream it).
+    pub end: Option<usize>,
+}
+
+/// Pure copy request emitted by [`BlockAction::Copy`].
+/// Carries block identity and grapheme range rather than cloning the full body text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyRequest {
+    pub block_id: String,
+    pub kind: BlockKind,
+    pub grapheme_range: GraphemeRange,
 }
 
 /// Pure diagnostic notices emitted when clamping or falling back an anchor.
@@ -174,11 +267,7 @@ pub enum Notice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockEffect {
     None,
-    CopyPlainText {
-        block_id: String,
-        kind: BlockKind,
-        text: String,
-    },
+    RequestCopy(CopyRequest),
 }
 
 /// Outcome of applying one [`BlockAction`].
@@ -200,6 +289,7 @@ pub enum BlockAction {
     Fullscreen,
     Return,
     Search(String),
+    ContinueSearch,
     NextMatch,
     PrevMatch,
     Copy,
@@ -208,7 +298,16 @@ pub enum BlockAction {
     SetFilter(BlockFilter),
     ClearFilter,
     Resize(Viewport),
-    UpsertBlock(Block),
+    UpsertBlock {
+        descriptor: BlockDescriptor,
+        body: BlockBody,
+    },
+    LoadBody {
+        block_id: String,
+        seq: u64,
+        text: String,
+    },
+    EvictBody(String),
     MarkUnrecoverable(String),
 }
 
@@ -232,7 +331,8 @@ struct ReturnPoint {
 /// Pure state machine for public block actions, anchors, search, and filtering.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockState {
-    blocks: Vec<Block>,
+    descriptors: Vec<BlockDescriptor>,
+    bodies: BTreeMap<String, BlockBody>,
     anchor: Option<Anchor>,
     expanded: BTreeSet<String>,
     fullscreen: Option<String>,
@@ -287,10 +387,10 @@ impl BlockState {
             BlockAction::Fullscreen => {
                 if self.fullscreen.is_none()
                     && let Some(anchor) = self.visible_anchor().cloned()
-                    && let Some(block) = self.block(&anchor.block_id)
+                    && let Some(desc) = self.descriptor(&anchor.block_id)
                 {
-                    let run_id = block.run_id.clone();
-                    let seq = block.seq;
+                    let run_id = desc.run_id.clone();
+                    let seq = desc.seq;
                     self.fullscreen = Some(anchor.block_id.clone());
                     self.return_point = Some(ReturnPoint {
                         anchor,
@@ -310,7 +410,7 @@ impl BlockState {
                         ActionLayer::Fullscreen => {
                             self.fullscreen = None;
                             if let Some(rp) = self.return_point.take() {
-                                if self.block(&rp.anchor.block_id).is_some() {
+                                if self.descriptor(&rp.anchor.block_id).is_some() {
                                     self.anchor = Some(rp.anchor);
                                     self.clamp_anchor(&mut notices);
                                 } else {
@@ -336,18 +436,22 @@ impl BlockState {
             }
             BlockAction::Search(query) => {
                 if let Some(id) = self.visible_anchor().map(|a| a.block_id.clone())
-                    && let Some(block) = self.block(&id)
+                    && let Some(body) = self.loaded_body(&id)
                 {
-                    let matches = find_plain_text_matches(&block.body, &query);
-                    let current = (!matches.is_empty()).then_some(0);
+                    let page = find_plain_text_matches_page(body, &query, 0, MAX_SEARCH_MATCHES);
+                    let current = (!page.matches.is_empty()).then_some(0);
                     self.search = Some(SearchState {
                         block_id: id,
                         query,
-                        matches,
+                        matches: page.matches,
                         current,
+                        next_cursor: page.next_cursor,
                     });
                     self.raise_layer(ActionLayer::Search);
                 }
+            }
+            BlockAction::ContinueSearch => {
+                self.continue_search();
             }
             BlockAction::NextMatch => {
                 self.step_search(true);
@@ -357,13 +461,14 @@ impl BlockState {
             }
             BlockAction::Copy => {
                 if let Some(id) = self.visible_anchor().map(|a| a.block_id.clone())
-                    && let Some(block) = self.block(&id)
+                    && let Some(desc) = self.descriptor(&id)
                 {
-                    effect = BlockEffect::CopyPlainText {
-                        block_id: block.block_id.clone(),
-                        kind: block.kind,
-                        text: block.body.clone(),
-                    };
+                    let end = self.loaded_body(&id).map(grapheme_count);
+                    effect = BlockEffect::RequestCopy(CopyRequest {
+                        block_id: desc.block_id.clone(),
+                        kind: desc.kind,
+                        grapheme_range: GraphemeRange { start: 0, end },
+                    });
                 }
             }
             BlockAction::SetGraphemeOffset(requested) => {
@@ -391,8 +496,18 @@ impl BlockState {
             BlockAction::Resize(viewport) => {
                 self.viewport = viewport;
             }
-            BlockAction::UpsertBlock(block) => {
-                self.upsert_block(block, &mut notices);
+            BlockAction::UpsertBlock { descriptor, body } => {
+                self.upsert_block(descriptor, body, &mut notices);
+            }
+            BlockAction::LoadBody {
+                block_id,
+                seq,
+                text,
+            } => {
+                self.load_body(&block_id, seq, text, &mut notices);
+            }
+            BlockAction::EvictBody(block_id) => {
+                self.evict_body(&block_id);
             }
             BlockAction::MarkUnrecoverable(block_id) => {
                 self.mark_unrecoverable(&block_id, &mut notices);
@@ -408,15 +523,17 @@ impl BlockState {
 
     pub fn visible_anchor(&self) -> Option<&Anchor> {
         let anchor = self.anchor.as_ref()?;
-        let block = self.block(&anchor.block_id)?;
-        self.filter.matches(block).then_some(anchor)
+        let desc = self.descriptor(&anchor.block_id)?;
+        let body = self.body(&anchor.block_id)?;
+        self.filter.matches(desc, body).then_some(anchor)
     }
 
     pub fn is_anchor_hidden(&self) -> bool {
         match self.anchor.as_ref() {
             Some(anchor) => self
-                .block(&anchor.block_id)
-                .is_some_and(|block| !self.filter.matches(block)),
+                .descriptor(&anchor.block_id)
+                .zip(self.body(&anchor.block_id))
+                .is_some_and(|(desc, body)| !self.filter.matches(desc, body)),
             None => false,
         }
     }
@@ -445,19 +562,31 @@ impl BlockState {
         self.viewport
     }
 
-    pub fn blocks(&self) -> &[Block] {
-        &self.blocks
+    pub fn descriptors(&self) -> &[BlockDescriptor] {
+        &self.descriptors
     }
 
-    pub fn visible_blocks(&self) -> Vec<&Block> {
-        self.blocks
+    pub fn visible_descriptors(&self) -> Vec<&BlockDescriptor> {
+        self.descriptors
             .iter()
-            .filter(|b| self.filter.matches(b))
+            .filter(|desc| {
+                self.bodies
+                    .get(&desc.block_id)
+                    .is_some_and(|body| self.filter.matches(desc, body))
+            })
             .collect()
     }
 
-    pub fn block(&self, block_id: &str) -> Option<&Block> {
-        self.blocks.iter().find(|b| b.block_id == block_id)
+    pub fn descriptor(&self, block_id: &str) -> Option<&BlockDescriptor> {
+        self.descriptors.iter().find(|d| d.block_id == block_id)
+    }
+
+    pub fn body(&self, block_id: &str) -> Option<&BlockBody> {
+        self.bodies.get(block_id)
+    }
+
+    pub fn loaded_body(&self, block_id: &str) -> Option<&str> {
+        self.bodies.get(block_id).and_then(BlockBody::as_loaded)
     }
 
     fn push_layer(&mut self, layer: ActionLayer) {
@@ -491,7 +620,7 @@ impl BlockState {
     }
 
     fn select_id(&mut self, block_id: &str) {
-        if self.block(block_id).is_none() {
+        if self.descriptor(block_id).is_none() {
             return;
         }
         if self.anchor.as_ref().is_some_and(|a| a.block_id == block_id) {
@@ -510,7 +639,7 @@ impl BlockState {
     }
 
     fn select_adjacent(&mut self, forward: bool) {
-        let visible = self.visible_blocks();
+        let visible = self.visible_descriptors();
         if visible.is_empty() {
             return;
         }
@@ -523,19 +652,19 @@ impl BlockState {
                 }
             }
             Some(anchor) => {
-                if let Some(pos) = visible.iter().position(|b| b.block_id == anchor.block_id) {
+                if let Some(pos) = visible.iter().position(|d| d.block_id == anchor.block_id) {
                     let next_pos = if forward {
                         (pos + 1).min(visible.len() - 1)
                     } else {
                         pos.saturating_sub(1)
                     };
                     visible[next_pos].block_id.clone()
-                } else if let Some(hidden) = self.block(&anchor.block_id) {
+                } else if let Some(hidden) = self.descriptor(&anchor.block_id) {
                     let key = (hidden.seq, hidden.block_id.as_str());
                     if forward {
                         visible
                             .iter()
-                            .find(|b| (b.seq, b.block_id.as_str()) > key)
+                            .find(|d| (d.seq, d.block_id.as_str()) > key)
                             .unwrap_or(&visible[0])
                             .block_id
                             .clone()
@@ -543,7 +672,7 @@ impl BlockState {
                         visible
                             .iter()
                             .rev()
-                            .find(|b| (b.seq, b.block_id.as_str()) < key)
+                            .find(|d| (d.seq, d.block_id.as_str()) < key)
                             .unwrap_or(&visible[visible.len() - 1])
                             .block_id
                             .clone()
@@ -568,6 +697,28 @@ impl BlockState {
         }
     }
 
+    fn continue_search(&mut self) {
+        let visible_id = self.visible_anchor().map(|a| a.block_id.clone());
+        let Some((block_id, query, cursor)) = self.search.as_ref().and_then(|s| {
+            let cursor = s.next_cursor?;
+            (visible_id.as_deref() == Some(s.block_id.as_str()))
+                .then(|| (s.block_id.clone(), s.query.clone(), cursor))
+        }) else {
+            return;
+        };
+        let Some(body) = self.loaded_body(&block_id) else {
+            return;
+        };
+        let page =
+            find_plain_text_matches_page(body, &query, cursor.next_byte_offset, MAX_SEARCH_MATCHES);
+        let current = (!page.matches.is_empty()).then_some(0);
+        if let Some(search) = self.search.as_mut() {
+            search.matches = page.matches;
+            search.current = current;
+            search.next_cursor = page.next_cursor;
+        }
+    }
+
     fn step_search(&mut self, forward: bool) {
         let visible_id = self.visible_anchor().map(|a| a.block_id.clone());
         let Some(search) = self.search.as_mut() else {
@@ -584,25 +735,63 @@ impl BlockState {
         });
     }
 
-    fn upsert_block(&mut self, block: Block, notices: &mut Vec<Notice>) {
+    fn refresh_search_for_block(&mut self, block_id: &str) {
+        if !self.search.as_ref().is_some_and(|s| s.block_id == block_id) {
+            return;
+        }
+        let Some(updated_body) = self.loaded_body(block_id).map(str::to_owned) else {
+            self.search = None;
+            self.remove_layer(ActionLayer::Search);
+            return;
+        };
+        if let Some(search) = self.search.as_mut() {
+            let prev_offset = search.current_match().map(|m| m.byte_offset);
+            let page =
+                find_plain_text_matches_page(&updated_body, &search.query, 0, MAX_SEARCH_MATCHES);
+            search.matches = page.matches;
+            search.next_cursor = page.next_cursor;
+            search.current = if search.matches.is_empty() {
+                None
+            } else if let Some(offset) = prev_offset {
+                search
+                    .matches
+                    .iter()
+                    .position(|m| m.byte_offset == offset)
+                    .or_else(|| search.current.map(|i| i.min(search.matches.len() - 1)))
+                    .or(Some(0))
+            } else {
+                Some(0)
+            };
+        }
+    }
+
+    fn upsert_block(
+        &mut self,
+        descriptor: BlockDescriptor,
+        body: BlockBody,
+        notices: &mut Vec<Notice>,
+    ) {
         if let Some(idx) = self
-            .blocks
+            .descriptors
             .iter()
-            .position(|b| b.block_id == block.block_id)
+            .position(|d| d.block_id == descriptor.block_id)
         {
-            if self.blocks[idx] == block {
+            if self.descriptors[idx] == descriptor
+                && self.bodies.get(&descriptor.block_id) == Some(&body)
+            {
                 return;
             }
-            let block_id = block.block_id.clone();
-            let seq_changed = self.blocks[idx].seq != block.seq;
-            self.blocks[idx] = block;
+            let block_id = descriptor.block_id.clone();
+            let seq_changed = self.descriptors[idx].seq != descriptor.seq;
+            self.descriptors[idx] = descriptor;
+            self.bodies.insert(block_id.clone(), body);
             if seq_changed {
-                self.blocks
+                self.descriptors
                     .sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.block_id.cmp(&b.block_id)));
             }
             if let Some(rp) = self.return_point.as_mut()
                 && rp.anchor.block_id == block_id
-                && let Some(updated) = self.blocks.iter().find(|b| b.block_id == block_id)
+                && let Some(updated) = self.descriptors.iter().find(|d| d.block_id == block_id)
             {
                 rp.run_id = updated.run_id.clone();
                 rp.seq = updated.seq;
@@ -610,42 +799,50 @@ impl BlockState {
             if self.anchor.as_ref().is_some_and(|a| a.block_id == block_id) {
                 self.clamp_anchor(notices);
             }
-            if self.search.as_ref().is_some_and(|s| s.block_id == block_id)
-                && let Some(updated_body) = self
-                    .blocks
-                    .iter()
-                    .find(|b| b.block_id == block_id)
-                    .map(|b| b.body.clone())
-                && let Some(search) = self.search.as_mut()
-            {
-                let prev_offset = search.current_match().map(|m| m.byte_offset);
-                search.matches = find_plain_text_matches(&updated_body, &search.query);
-                search.current = if search.matches.is_empty() {
-                    None
-                } else if let Some(offset) = prev_offset {
-                    search
-                        .matches
-                        .iter()
-                        .position(|m| m.byte_offset == offset)
-                        .or_else(|| search.current.map(|i| i.min(search.matches.len() - 1)))
-                        .or(Some(0))
-                } else {
-                    Some(0)
-                };
-            }
+            self.refresh_search_for_block(&block_id);
             return;
         }
-        let pos = self.blocks.partition_point(|b| {
-            (b.seq, b.block_id.as_str()) < (block.seq, block.block_id.as_str())
+        let block_id = descriptor.block_id.clone();
+        let pos = self.descriptors.partition_point(|d| {
+            (d.seq, d.block_id.as_str()) < (descriptor.seq, descriptor.block_id.as_str())
         });
-        self.blocks.insert(pos, block);
+        self.descriptors.insert(pos, descriptor);
+        self.bodies.insert(block_id, body);
+    }
+
+    fn load_body(&mut self, block_id: &str, seq: u64, text: String, notices: &mut Vec<Notice>) {
+        let Some(desc) = self.descriptor(block_id) else {
+            return;
+        };
+        if desc.seq != seq {
+            return;
+        }
+        self.bodies
+            .insert(block_id.to_owned(), BlockBody::Loaded(text));
+        if self.anchor.as_ref().is_some_and(|a| a.block_id == block_id) {
+            self.clamp_anchor(notices);
+        }
+        self.refresh_search_for_block(block_id);
+    }
+
+    fn evict_body(&mut self, block_id: &str) {
+        if self.descriptor(block_id).is_none() {
+            return;
+        }
+        self.bodies.insert(block_id.to_owned(), BlockBody::Evicted);
+        // Never clamp the anchor on eviction; only drop local search over evicted text.
+        if self.search.as_ref().is_some_and(|s| s.block_id == block_id) {
+            self.search = None;
+            self.remove_layer(ActionLayer::Search);
+        }
     }
 
     fn mark_unrecoverable(&mut self, block_id: &str, notices: &mut Vec<Notice>) {
-        let Some(idx) = self.blocks.iter().position(|b| b.block_id == block_id) else {
+        let Some(idx) = self.descriptors.iter().position(|d| d.block_id == block_id) else {
             return;
         };
-        let lost = self.blocks.remove(idx);
+        let lost = self.descriptors.remove(idx);
+        self.bodies.remove(&lost.block_id);
         self.expanded.remove(&lost.block_id);
         if self
             .search
@@ -669,17 +866,13 @@ impl BlockState {
         }
     }
 
-    /// Single invariant gate for clamping `self.anchor.grapheme_offset` to the block's last grapheme.
+    /// Single invariant gate for clamping `self.anchor.grapheme_offset` to the block's last
+    /// grapheme when and only when its body is [`BlockBody::Loaded`].
     fn clamp_anchor(&mut self, notices: &mut Vec<Notice>) {
         let Some(anchor) = self.anchor.as_ref() else {
             return;
         };
-        let Some(body) = self
-            .blocks
-            .iter()
-            .find(|b| b.block_id == anchor.block_id)
-            .map(|b| b.body.as_str())
-        else {
+        let Some(body) = self.loaded_body(&anchor.block_id) else {
             return;
         };
         let requested = anchor.grapheme_offset;
@@ -708,25 +901,25 @@ impl BlockState {
         lost_seq: u64,
         notices: &mut Vec<Notice>,
     ) {
-        let same_run: Vec<&Block> = self
-            .blocks
+        let same_run: Vec<&BlockDescriptor> = self
+            .descriptors
             .iter()
-            .filter(|b| b.run_id == lost_run_id)
+            .filter(|d| d.run_id == lost_run_id)
             .collect();
         let lost_key = (lost_seq, lost_block_id);
         let chosen = same_run
             .iter()
             .copied()
-            .filter(|b| (b.seq, b.block_id.as_str()) < lost_key)
-            .max_by_key(|b| (b.seq, b.block_id.as_str()))
+            .filter(|d| (d.seq, d.block_id.as_str()) < lost_key)
+            .max_by_key(|d| (d.seq, d.block_id.as_str()))
             .or_else(|| {
                 same_run
                     .iter()
                     .copied()
-                    .filter(|b| (b.seq, b.block_id.as_str()) > lost_key)
-                    .min_by_key(|b| (b.seq, b.block_id.as_str()))
+                    .filter(|d| (d.seq, d.block_id.as_str()) > lost_key)
+                    .min_by_key(|d| (d.seq, d.block_id.as_str()))
             })
-            .map(|b| b.block_id.clone());
+            .map(|d| d.block_id.clone());
 
         self.anchor = chosen.as_ref().map(|id| Anchor {
             block_id: id.clone(),
@@ -781,35 +974,76 @@ pub fn clamp_grapheme_offset(text: &str, requested: usize) -> (usize, bool) {
     }
 }
 
-/// Literal UTF-8 search (no regex) over plain text, preserving overlapping matches in strictly
-/// increasing `byte_offset` order and snapping each match's `grapheme_offset` to the cluster start.
-pub fn find_plain_text_matches(body: &str, query: &str) -> Vec<SearchMatch> {
-    if query.is_empty() || body.len() < query.len() {
-        return Vec::new();
+/// Literal UTF-8 search (no regex) over loaded plain text, returning at most
+/// `limit.min(MAX_SEARCH_MATCHES)` matches starting at or after `start_byte_offset`, preserving
+/// overlapping matches in strictly increasing `byte_offset` order, snapping each match's
+/// `grapheme_offset` to its cluster start, and returning a [`SearchContinuation`] whenever
+/// additional matches remain.
+pub fn find_plain_text_matches_page(
+    body: &str,
+    query: &str,
+    start_byte_offset: usize,
+    limit: usize,
+) -> SearchPage {
+    let cap = limit.min(MAX_SEARCH_MATCHES);
+    if query.is_empty()
+        || cap == 0
+        || start_byte_offset >= body.len()
+        || !body.is_char_boundary(start_byte_offset)
+        || body.len() - start_byte_offset < query.len()
+    {
+        return SearchPage {
+            matches: Vec::new(),
+            next_cursor: None,
+        };
     }
-    let grapheme_starts: Vec<usize> = body.grapheme_indices(true).map(|(i, _)| i).collect();
+
+    let mut graphemes = body.grapheme_indices(true).peekable();
+    let mut current_grapheme: usize = 0;
+    let mut seen_any_grapheme = false;
+
     let mut matches = Vec::new();
-    let mut pos = 0;
+    let mut pos = start_byte_offset;
     while pos + query.len() <= body.len() {
         let Some(rel) = body[pos..].find(query) else {
             break;
         };
         let byte_offset = pos + rel;
-        let grapheme_offset = match grapheme_starts.binary_search(&byte_offset) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
+        if matches.len() == cap {
+            return SearchPage {
+                matches,
+                next_cursor: Some(SearchContinuation {
+                    next_byte_offset: byte_offset,
+                }),
+            };
+        }
+        while let Some(&(g_start, _)) = graphemes.peek() {
+            if g_start <= byte_offset {
+                graphemes.next();
+                if seen_any_grapheme {
+                    current_grapheme += 1;
+                } else {
+                    seen_any_grapheme = true;
+                }
+            } else {
+                break;
+            }
+        }
         matches.push(SearchMatch {
             byte_offset,
             byte_len: query.len(),
-            grapheme_offset,
+            grapheme_offset: current_grapheme,
         });
         let Some(ch) = body[byte_offset..].chars().next() else {
             break;
         };
         pos = byte_offset + ch.len_utf8();
     }
-    matches
+
+    SearchPage {
+        matches,
+        next_cursor: None,
+    }
 }
 
 #[cfg(test)]

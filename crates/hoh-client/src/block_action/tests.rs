@@ -1,13 +1,19 @@
 use super::*;
 use unicode_segmentation::UnicodeSegmentation;
 
-fn mk_block(id: &str, kind: BlockKind, run_id: Option<&str>, seq: u64, body: &str) -> Block {
-    Block {
+fn mk_desc(id: &str, kind: BlockKind, run_id: Option<&str>, seq: u64) -> BlockDescriptor {
+    BlockDescriptor {
         block_id: id.to_owned(),
         kind,
         run_id: run_id.map(str::to_owned),
         seq,
-        body: body.to_owned(),
+    }
+}
+
+fn mk_upsert(id: &str, kind: BlockKind, run_id: Option<&str>, seq: u64, body: &str) -> BlockAction {
+    BlockAction::UpsertBlock {
+        descriptor: mk_desc(id, kind, run_id, seq),
+        body: BlockBody::Loaded(body.to_owned()),
     }
 }
 
@@ -40,13 +46,13 @@ fn all_eight_kinds_support_expand_collapse_fullscreen_return_search_and_copy() {
     for (i, kind) in BlockKind::ALL.iter().enumerate() {
         let id = format!("blk-{}-{}", kind.as_str(), i);
         let body = format!("头部标记X 中间内容e\u{0301} ({}) 尾部标记X", kind.as_str());
-        state.apply(BlockAction::UpsertBlock(mk_block(
+        state.apply(mk_upsert(
             &id,
             *kind,
             Some("R1"),
             (i as u64 + 1) * 10,
             &body,
-        )));
+        ));
     }
 
     for (i, kind) in BlockKind::ALL.iter().enumerate() {
@@ -119,15 +125,19 @@ fn all_eight_kinds_support_expand_collapse_fullscreen_return_search_and_copy() {
             })
         );
 
-        // Copy emits pure plain text matching the block body and kind.
+        // Copy emits a pure CopyRequest (block identity + grapheme range) without cloning body text.
+        let expected_graphemes = grapheme_count(state.loaded_body(&id).expect("loaded body"));
         let copied = state.apply(BlockAction::Copy);
         assert_eq!(
             copied.effect,
-            BlockEffect::CopyPlainText {
+            BlockEffect::RequestCopy(CopyRequest {
                 block_id: id.clone(),
                 kind: *kind,
-                text: state.block(&id).expect("block exists").body.clone(),
-            }
+                grapheme_range: GraphemeRange {
+                    start: 0,
+                    end: Some(expected_graphemes),
+                },
+            })
         );
 
         // Return steps back through search, then collapses expanded block while keeping selection.
@@ -152,13 +162,7 @@ fn search_supports_chinese_combining_overlapping_and_wraparound() {
     // "aaa" has overlapping matches for "aa" at bytes 0 and 1.
     // "中e\u{0301}文X和e\u{0301}文X" tests multi-byte UTF-8 and combining marks.
     let body = "aaa 中e\u{0301}文X 和 e\u{0301}文X";
-    state.apply(BlockAction::UpsertBlock(mk_block(
-        "b1",
-        BlockKind::Tool,
-        Some("R1"),
-        1,
-        body,
-    )));
+    state.apply(mk_upsert("b1", BlockKind::Tool, Some("R1"), 1, body));
     state.apply(BlockAction::Select("b1".to_owned()));
 
     // Overlapping matches: "aa" at byte 0 and byte 1.
@@ -167,6 +171,7 @@ fn search_supports_chinese_combining_overlapping_and_wraparound() {
     let offsets: Vec<usize> = s.matches.iter().map(|m| m.byte_offset).collect();
     assert_eq!(offsets, vec![0, 1]);
     assert_eq!(s.current, Some(0));
+    assert_eq!(s.next_cursor, None);
     state.apply(BlockAction::NextMatch);
     assert_eq!(state.search().and_then(|s| s.current), Some(1));
     // Wrap forward.
@@ -219,13 +224,7 @@ fn anchor_clamps_to_last_grapheme_with_notice_on_chinese_and_combining_text() {
     assert_eq!(last_grapheme_offset(body), 3);
 
     let mut state = BlockState::new();
-    state.apply(BlockAction::UpsertBlock(mk_block(
-        "b1",
-        BlockKind::Message,
-        Some("R1"),
-        10,
-        body,
-    )));
+    state.apply(mk_upsert("b1", BlockKind::Message, Some("R1"), 10, body));
     state.apply(BlockAction::Select("b1".to_owned()));
 
     // Setting an offset past the body clamps to 3 (last grapheme) and emits AnchorClamped.
@@ -263,13 +262,7 @@ fn anchor_clamps_to_last_grapheme_with_notice_on_chinese_and_combining_text() {
     // Shrinking the body via UpsertBlock clamps existing anchor offset to new last grapheme with notice.
     let shorter = "中a\u{0300}\u{0323}"; // 2 graphemes: "中", "ạ̀" -> last offset = 1
     assert_eq!(grapheme_count(shorter), 2);
-    let out = state.apply(BlockAction::UpsertBlock(mk_block(
-        "b1",
-        BlockKind::Message,
-        Some("R1"),
-        10,
-        shorter,
-    )));
+    let out = state.apply(mk_upsert("b1", BlockKind::Message, Some("R1"), 11, shorter));
     assert_eq!(state.anchor().map(|a| a.grapheme_offset), Some(1));
     assert_eq!(
         out.notices,
@@ -285,13 +278,7 @@ fn anchor_clamps_to_last_grapheme_with_notice_on_chinese_and_combining_text() {
     );
 
     // Shrinking to empty clamps to 0 with notice; 0 on empty emits no notice.
-    let out = state.apply(BlockAction::UpsertBlock(mk_block(
-        "b1",
-        BlockKind::Message,
-        Some("R1"),
-        10,
-        "",
-    )));
+    let out = state.apply(mk_upsert("b1", BlockKind::Message, Some("R1"), 12, ""));
     assert_eq!(state.anchor().map(|a| a.grapheme_offset), Some(0));
     assert_eq!(
         out.notices,
@@ -310,13 +297,13 @@ fn anchor_does_not_drift_under_prepends_100_appends_10_resizes_and_duplicate_eve
     let mut state = BlockState::new();
     for (i, kind) in BlockKind::ALL.iter().enumerate() {
         let seq = 100 + i as u64;
-        state.apply(BlockAction::UpsertBlock(mk_block(
+        state.apply(mk_upsert(
             &format!("seed-{i}"),
             *kind,
             Some("R1"),
             seq,
             "中文前缀 e\u{0301} 组合字符 正文结尾",
-        )));
+        ));
     }
     // Focus on the third block ("seed-2", Tool) at grapheme offset 6.
     state.apply(BlockAction::Select("seed-2".to_owned()));
@@ -330,13 +317,13 @@ fn anchor_does_not_drift_under_prepends_100_appends_10_resizes_and_duplicate_eve
 
     // Prepend 20 older blocks (lower seq).
     for seq in 1..=20 {
-        let out = state.apply(BlockAction::UpsertBlock(mk_block(
+        let out = state.apply(mk_upsert(
             &format!("older-{seq}"),
             BlockKind::Message,
             Some("R1"),
             seq,
             "历史消息",
-        )));
+        ));
         assert!(out.notices.is_empty());
         assert_eq!(state.anchor(), Some(&expected));
     }
@@ -344,13 +331,13 @@ fn anchor_does_not_drift_under_prepends_100_appends_10_resizes_and_duplicate_eve
     // Append 100 newer blocks.
     for i in 0..100u64 {
         let kind = BlockKind::ALL[(i as usize) % BlockKind::ALL.len()];
-        let out = state.apply(BlockAction::UpsertBlock(mk_block(
+        let out = state.apply(mk_upsert(
             &format!("append-{i}"),
             kind,
             Some("R1"),
             200 + i,
             "新追加正文内容",
-        )));
+        ));
         assert!(out.notices.is_empty());
         assert_eq!(state.anchor(), Some(&expected));
     }
@@ -375,36 +362,29 @@ fn anchor_does_not_drift_under_prepends_100_appends_10_resizes_and_duplicate_eve
     }
 
     // Re-deliver duplicate committed events (including the anchored block itself).
-    let count_before = state.blocks().len();
+    let count_before = state.descriptors().len();
     for i in 0..BlockKind::ALL.len() {
-        let dup = state
-            .block(&format!("seed-{i}"))
-            .expect("seed exists")
-            .clone();
-        let out = state.apply(BlockAction::UpsertBlock(dup));
+        let id = format!("seed-{i}");
+        let descriptor = state.descriptor(&id).expect("seed exists").clone();
+        let body = state.body(&id).expect("seed body exists").clone();
+        let out = state.apply(BlockAction::UpsertBlock { descriptor, body });
         assert!(out.notices.is_empty());
         assert_eq!(state.anchor(), Some(&expected));
     }
-    assert_eq!(state.blocks().len(), count_before);
+    assert_eq!(state.descriptors().len(), count_before);
 }
 
 #[test]
 fn filter_keeps_hidden_anchor_and_unfiltering_restores_it() {
     let mut state = BlockState::new();
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    state.apply(mk_upsert(
         "m1",
         BlockKind::Message,
         Some("R1"),
         10,
         "中文消息正文",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
-        "t1",
-        BlockKind::Tool,
-        Some("R1"),
-        20,
-        "工具输出",
-    )));
+    ));
+    state.apply(mk_upsert("t1", BlockKind::Tool, Some("R1"), 20, "工具输出"));
     state.apply(BlockAction::Select("m1".to_owned()));
     state.apply(BlockAction::SetGraphemeOffset(4));
     let expected = Anchor {
@@ -422,8 +402,8 @@ fn filter_keeps_hidden_anchor_and_unfiltering_restores_it() {
     assert!(state.is_anchor_hidden());
     assert_eq!(state.anchor(), Some(&expected));
     assert_eq!(state.visible_anchor(), None);
-    assert_eq!(state.visible_blocks().len(), 1);
-    assert_eq!(state.visible_blocks()[0].block_id, "t1");
+    assert_eq!(state.visible_descriptors().len(), 1);
+    assert_eq!(state.visible_descriptors()[0].block_id, "t1");
 
     // Clearing the filter brings the exact same anchor back visibly.
     let out = state.apply(BlockAction::ClearFilter);
@@ -437,34 +417,34 @@ fn filter_keeps_hidden_anchor_and_unfiltering_restores_it() {
 fn unrecoverable_block_falls_back_to_prev_else_next_within_same_run_only() {
     // Case 1: previous block exists in same Run -> pick closest previous by seq, ignoring closer block from another Run.
     let mut state = BlockState::new();
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    state.apply(mk_upsert(
         "r1-10",
         BlockKind::Message,
         Some("R1"),
         10,
         "r1 prev",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state.apply(mk_upsert(
         "r2-19",
         BlockKind::Message,
         Some("R2"),
         19,
         "other run closer prev",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state.apply(mk_upsert(
         "r1-20",
         BlockKind::Evidence,
         Some("R1"),
         20,
         "r1 target",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state.apply(mk_upsert(
         "r1-30",
         BlockKind::Decision,
         Some("R1"),
         30,
         "r1 next",
-    )));
+    ));
     state.apply(BlockAction::Select("r1-20".to_owned()));
     state.apply(BlockAction::SetGraphemeOffset(3));
     let out = state.apply(BlockAction::MarkUnrecoverable("r1-20".to_owned()));
@@ -486,34 +466,34 @@ fn unrecoverable_block_falls_back_to_prev_else_next_within_same_run_only() {
 
     // Case 2: no previous block in same Run -> pick closest next by seq in same Run, ignoring R2 before/between.
     let mut state = BlockState::new();
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    state.apply(mk_upsert(
         "r2-5",
         BlockKind::Task,
         Some("R2"),
         5,
         "other run before",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state.apply(mk_upsert(
         "r1-10",
         BlockKind::Evidence,
         Some("R1"),
         10,
         "r1 first",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state.apply(mk_upsert(
         "r2-15",
         BlockKind::Task,
         Some("R2"),
         15,
         "other run between",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state.apply(mk_upsert(
         "r1-25",
         BlockKind::Handoff,
         Some("R1"),
         25,
         "r1 next",
-    )));
+    ));
     state.apply(BlockAction::Select("r1-10".to_owned()));
     let out = state.apply(BlockAction::MarkUnrecoverable("r1-10".to_owned()));
     assert_eq!(
@@ -534,27 +514,27 @@ fn unrecoverable_block_falls_back_to_prev_else_next_within_same_run_only() {
 
     // Case 3: no other block in same Run -> anchor becomes None, NEVER jumps to R2 or project-level (None).
     let mut state = BlockState::new();
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    state.apply(mk_upsert(
         "r2-9",
         BlockKind::Message,
         Some("R2"),
         9,
         "other run",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state.apply(mk_upsert(
         "proj-11",
         BlockKind::Message,
         None,
         11,
         "project level",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state.apply(mk_upsert(
         "r1-only",
         BlockKind::Test,
         Some("R1"),
         10,
         "only block in R1",
-    )));
+    ));
     state.apply(BlockAction::Select("r1-only".to_owned()));
     let out = state.apply(BlockAction::MarkUnrecoverable("r1-only".to_owned()));
     assert_eq!(state.anchor(), None);
@@ -571,27 +551,27 @@ fn unrecoverable_block_falls_back_to_prev_else_next_within_same_run_only() {
 #[test]
 fn return_from_fullscreen_handles_unrecoverable_parent_anchor_within_same_run() {
     let mut state = BlockState::new();
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    state.apply(mk_upsert(
         "r1-prev",
         BlockKind::Message,
         Some("R1"),
         10,
         "prev",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state.apply(mk_upsert(
         "r2-closer",
         BlockKind::Message,
         Some("R2"),
         19,
         "other run",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state.apply(mk_upsert(
         "r1-parent",
         BlockKind::Diff,
         Some("R1"),
         20,
         "parent body 中文",
-    )));
+    ));
     state.apply(BlockAction::Select("r1-parent".to_owned()));
     state.apply(BlockAction::SetGraphemeOffset(5));
     state.apply(BlockAction::Fullscreen);
@@ -649,50 +629,60 @@ const CORPUS: &[&str] = &[
 ];
 
 fn assert_invariants(state: &BlockState) {
-    // 1. Blocks are strictly sorted by (seq, block_id) with unique block_ids.
-    for pair in state.blocks().windows(2) {
+    // 1. Descriptors are strictly sorted by (seq, block_id) with unique block_ids and matching body slots.
+    for pair in state.descriptors().windows(2) {
         let a = &pair[0];
         let b = &pair[1];
         assert!(
             (a.seq, a.block_id.as_str()) < (b.seq, b.block_id.as_str()),
-            "blocks out of order or duplicated: {a:?} vs {b:?}"
+            "descriptors out of order or duplicated: {a:?} vs {b:?}"
         );
     }
     let mut ids = std::collections::BTreeSet::new();
-    for b in state.blocks() {
+    for d in state.descriptors() {
         assert!(
-            ids.insert(b.block_id.as_str()),
+            ids.insert(d.block_id.as_str()),
             "duplicate block_id {}",
-            b.block_id
+            d.block_id
+        );
+        assert!(
+            state.body(&d.block_id).is_some(),
+            "descriptor {} missing body state",
+            d.block_id
         );
     }
 
-    // 2. Anchor (if any) always refers to an existing block and valid grapheme boundary within bounds.
+    // 2. Anchor (if any) always refers to an existing descriptor; when body is Loaded, offset is clamped
+    // to a valid grapheme boundary.
     if let Some(anchor) = state.anchor() {
-        let block = state
-            .block(&anchor.block_id)
-            .expect("anchor must reference an existing block");
-        let max = last_grapheme_offset(&block.body);
-        assert!(
-            anchor.grapheme_offset <= max,
-            "anchor offset {} > max {} for body {:?}",
-            anchor.grapheme_offset,
-            max,
-            block.body
-        );
-        let byte = byte_offset_for_grapheme(&block.body, anchor.grapheme_offset);
-        assert!(block.body.is_char_boundary(byte));
-        if !block.body.is_empty() {
-            let valid_starts: Vec<usize> =
-                block.body.grapheme_indices(true).map(|(i, _)| i).collect();
+        let desc = state
+            .descriptor(&anchor.block_id)
+            .expect("anchor must reference an existing descriptor");
+        let body_state = state
+            .body(&anchor.block_id)
+            .expect("anchor must have body state");
+        if let Some(body) = body_state.as_loaded() {
+            let max = last_grapheme_offset(body);
             assert!(
-                valid_starts.contains(&byte),
-                "byte {byte} is not a grapheme boundary in {:?}",
-                block.body
+                anchor.grapheme_offset <= max,
+                "anchor offset {} > max {} for body {:?}",
+                anchor.grapheme_offset,
+                max,
+                body
             );
+            let byte = byte_offset_for_grapheme(body, anchor.grapheme_offset);
+            assert!(body.is_char_boundary(byte));
+            if !body.is_empty() {
+                let valid_starts: Vec<usize> =
+                    body.grapheme_indices(true).map(|(i, _)| i).collect();
+                assert!(
+                    valid_starts.contains(&byte),
+                    "byte {byte} is not a grapheme boundary in {body:?}"
+                );
+            }
         }
         // Hidden anchor consistency.
-        let matches = state.filter().matches(block);
+        let matches = state.filter().matches(desc, body_state);
         assert_eq!(state.is_anchor_hidden(), !matches);
         assert_eq!(state.visible_anchor().is_some(), matches);
     } else {
@@ -701,32 +691,41 @@ fn assert_invariants(state: &BlockState) {
         assert_eq!(state.fullscreen_block(), None);
     }
 
-    // 3. Fullscreen (if any) matches the current visible anchor.
+    // 3. Fullscreen (if any) matches the current anchor.
     if let Some(fs) = state.fullscreen_block() {
         assert_eq!(state.anchor().map(|a| a.block_id.as_str()), Some(fs));
     }
 
-    // 4. Search matches (if any) are strictly increasing valid UTF-8 matches on an existing block.
+    // 4. Search (if any) runs only over loaded text, is bounded by MAX_SEARCH_MATCHES, and has strictly
+    // increasing valid UTF-8 matches.
     if let Some(search) = state.search() {
-        let block = state
-            .block(&search.block_id)
-            .expect("search block must exist");
-        let mut prev_end_start: Option<usize> = None;
+        assert!(
+            search.matches.len() <= MAX_SEARCH_MATCHES,
+            "search page exceeded MAX_SEARCH_MATCHES"
+        );
+        let body = state
+            .loaded_body(&search.block_id)
+            .expect("search must only exist for a block with Loaded body");
+        let mut prev_start: Option<usize> = None;
         for m in &search.matches {
-            assert!(m.byte_offset + m.byte_len <= block.body.len());
+            assert!(m.byte_offset + m.byte_len <= body.len());
             assert_eq!(
-                &block.body[m.byte_offset..m.byte_offset + m.byte_len],
+                &body[m.byte_offset..m.byte_offset + m.byte_len],
                 search.query
             );
-            if let Some(prev) = prev_end_start {
+            if let Some(prev) = prev_start {
                 assert!(
                     m.byte_offset > prev,
                     "match byte_offsets must strictly increase"
                 );
             }
-            prev_end_start = Some(m.byte_offset);
-            let boundary = byte_offset_for_grapheme(&block.body, m.grapheme_offset);
+            prev_start = Some(m.byte_offset);
+            let boundary = byte_offset_for_grapheme(body, m.grapheme_offset);
             assert!(boundary <= m.byte_offset);
+        }
+        if let Some(cursor) = search.next_cursor {
+            assert!(cursor.next_byte_offset <= body.len());
+            assert!(body.is_char_boundary(cursor.next_byte_offset));
         }
         if let Some(idx) = search.current {
             assert!(idx < search.matches.len());
@@ -767,6 +766,7 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
     let mut total_inserts = 0usize;
     let mut total_clamps = 0usize;
     let mut total_fallbacks = 0usize;
+    let mut total_evictions = 0usize;
 
     for seed in 1..=200u64 {
         let mut rng = Rng(seed);
@@ -774,36 +774,35 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
         let mut next_id = 0u64;
 
         for _step in 0..80 {
-            let op = rng.usize(16);
+            let op = rng.usize(18);
             match op {
                 0..=2 => {
                     // Upsert new block (prepend, append, or middle seq) or update existing body.
-                    let update_existing = !state.blocks().is_empty() && rng.usize(3) == 0;
+                    let update_existing = !state.descriptors().is_empty() && rng.usize(3) == 0;
                     if update_existing {
-                        let idx = rng.usize(state.blocks().len());
-                        let mut blk = state.blocks()[idx].clone();
+                        let idx = rng.usize(state.descriptors().len());
+                        let mut desc = state.descriptors()[idx].clone();
+                        desc.seq = desc.seq.saturating_add(1);
                         let old_anchor = state.anchor().cloned();
                         let new_body = CORPUS[rng.usize(CORPUS.len())];
-                        let same_body = blk.body == new_body;
-                        blk.body = new_body.to_owned();
-                        let out = state.apply(BlockAction::UpsertBlock(blk.clone()));
+                        let out = state.apply(BlockAction::UpsertBlock {
+                            descriptor: desc.clone(),
+                            body: BlockBody::Loaded(new_body.to_owned()),
+                        });
                         if let Some(old) = old_anchor
-                            && old.block_id == blk.block_id
+                            && old.block_id == desc.block_id
                         {
                             let max = last_grapheme_offset(new_body);
                             if old.grapheme_offset > max {
                                 total_clamps += 1;
                                 assert_eq!(state.anchor().map(|a| a.grapheme_offset), Some(max));
                                 assert!(out.notices.contains(&Notice::AnchorClamped {
-                                    block_id: blk.block_id,
+                                    block_id: desc.block_id,
                                     requested: old.grapheme_offset,
                                     clamped: max,
                                 }));
                             } else {
                                 assert_eq!(state.anchor(), Some(&old));
-                                if same_body {
-                                    assert!(out.notices.is_empty());
-                                }
                             }
                         }
                     } else {
@@ -814,31 +813,36 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
                         let seq = (rng.next_u64() % 500) + 1;
                         let body = CORPUS[rng.usize(CORPUS.len())];
                         let before = state.anchor().cloned();
-                        let out = state.apply(BlockAction::UpsertBlock(mk_block(
-                            &id, kind, run_id, seq, body,
-                        )));
+                        let out = state.apply(mk_upsert(&id, kind, run_id, seq, body));
                         assert!(out.notices.is_empty());
-                        assert!(state.block(&id).is_some(), "inserted block must be present");
+                        assert!(
+                            state.descriptor(&id).is_some(),
+                            "inserted descriptor must be present"
+                        );
                         assert_eq!(state.anchor(), before.as_ref());
                         total_inserts += 1;
                     }
                 }
                 3 => {
                     // Duplicate committed event is strictly idempotent.
-                    if !state.blocks().is_empty() {
-                        let idx = rng.usize(state.blocks().len());
-                        let dup = state.blocks()[idx].clone();
+                    if !state.descriptors().is_empty() {
+                        let idx = rng.usize(state.descriptors().len());
+                        let desc = state.descriptors()[idx].clone();
+                        let body = state.body(&desc.block_id).expect("body exists").clone();
                         let before = state.clone();
-                        let out = state.apply(BlockAction::UpsertBlock(dup));
+                        let out = state.apply(BlockAction::UpsertBlock {
+                            descriptor: desc,
+                            body,
+                        });
                         assert!(out.notices.is_empty());
                         assert_eq!(state, before);
                     }
                 }
                 4 => {
                     // Select an existing block.
-                    if !state.blocks().is_empty() {
-                        let idx = rng.usize(state.blocks().len());
-                        let id = state.blocks()[idx].block_id.clone();
+                    if !state.descriptors().is_empty() {
+                        let idx = rng.usize(state.descriptors().len());
+                        let id = state.descriptors()[idx].block_id.clone();
                         state.apply(BlockAction::Select(id.clone()));
                         assert_eq!(
                             state.anchor().map(|a| a.block_id.as_str()),
@@ -880,19 +884,24 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
                     let before_anchor = state.anchor().cloned();
                     let out = state.apply(BlockAction::SetGraphemeOffset(req));
                     if let Some(a) = before_anchor {
-                        let body = &state.block(&a.block_id).expect("exists").body;
-                        let max = last_grapheme_offset(body);
-                        if req > max {
-                            assert_eq!(state.anchor().map(|x| x.grapheme_offset), Some(max));
-                            assert_eq!(
-                                out.notices,
-                                vec![Notice::AnchorClamped {
-                                    block_id: a.block_id,
-                                    requested: req,
-                                    clamped: max,
-                                }]
-                            );
+                        if let Some(body) = state.loaded_body(&a.block_id) {
+                            let max = last_grapheme_offset(body);
+                            if req > max {
+                                assert_eq!(state.anchor().map(|x| x.grapheme_offset), Some(max));
+                                assert_eq!(
+                                    out.notices,
+                                    vec![Notice::AnchorClamped {
+                                        block_id: a.block_id,
+                                        requested: req,
+                                        clamped: max,
+                                    }]
+                                );
+                            } else {
+                                assert_eq!(state.anchor().map(|x| x.grapheme_offset), Some(req));
+                                assert!(out.notices.is_empty());
+                            }
                         } else {
+                            // Unloaded or evicted body never clamps.
                             assert_eq!(state.anchor().map(|x| x.grapheme_offset), Some(req));
                             assert!(out.notices.is_empty());
                         }
@@ -922,36 +931,62 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
                     assert!(out.notices.is_empty());
                     assert_eq!(state.anchor(), before.as_ref());
                 }
+                15 => {
+                    // EvictBody never clamps anchor or emits notices.
+                    if !state.descriptors().is_empty() {
+                        let idx = rng.usize(state.descriptors().len());
+                        let id = state.descriptors()[idx].block_id.clone();
+                        let before_anchor = state.anchor().cloned();
+                        let out = state.apply(BlockAction::EvictBody(id));
+                        assert!(out.notices.is_empty());
+                        assert_eq!(state.anchor(), before_anchor.as_ref());
+                        total_evictions += 1;
+                    }
+                }
+                16 => {
+                    // LoadBody reloads an existing block at its current seq.
+                    if !state.descriptors().is_empty() {
+                        let idx = rng.usize(state.descriptors().len());
+                        let desc = state.descriptors()[idx].clone();
+                        let text = CORPUS[rng.usize(CORPUS.len())].to_owned();
+                        state.apply(BlockAction::LoadBody {
+                            block_id: desc.block_id,
+                            seq: desc.seq,
+                            text,
+                        });
+                    }
+                }
                 _ => {
-                    // MarkUnrecoverable on a random block; if it was the anchor, verify same-Run prev-else-next.
-                    if !state.blocks().is_empty() {
-                        let idx = rng.usize(state.blocks().len());
-                        let target = state.blocks()[idx].clone();
+                    // MarkUnrecoverable on a random block; if it was the anchor, verify same-Run prev-else-next
+                    // from the FULL same-Run set regardless of filter.
+                    if !state.descriptors().is_empty() {
+                        let idx = rng.usize(state.descriptors().len());
+                        let target = state.descriptors()[idx].clone();
                         let was_anchor = state
                             .anchor()
                             .is_some_and(|a| a.block_id == target.block_id);
                         let expected_fallback = if was_anchor {
-                            let same_run: Vec<&Block> = state
-                                .blocks()
+                            let same_run: Vec<&BlockDescriptor> = state
+                                .descriptors()
                                 .iter()
-                                .filter(|b| {
-                                    b.block_id != target.block_id && b.run_id == target.run_id
+                                .filter(|d| {
+                                    d.block_id != target.block_id && d.run_id == target.run_id
                                 })
                                 .collect();
                             let target_key = (target.seq, target.block_id.as_str());
                             let prev = same_run
                                 .iter()
                                 .copied()
-                                .filter(|b| (b.seq, b.block_id.as_str()) < target_key)
-                                .max_by_key(|b| (b.seq, b.block_id.as_str()));
+                                .filter(|d| (d.seq, d.block_id.as_str()) < target_key)
+                                .max_by_key(|d| (d.seq, d.block_id.as_str()));
                             prev.or_else(|| {
                                 same_run
                                     .iter()
                                     .copied()
-                                    .filter(|b| (b.seq, b.block_id.as_str()) > target_key)
-                                    .min_by_key(|b| (b.seq, b.block_id.as_str()))
+                                    .filter(|d| (d.seq, d.block_id.as_str()) > target_key)
+                                    .min_by_key(|d| (d.seq, d.block_id.as_str()))
                             })
-                            .map(|b| b.block_id.clone())
+                            .map(|d| d.block_id.clone())
                         } else {
                             None
                         };
@@ -964,9 +999,10 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
                                 expected_fallback
                             );
                             if let Some(fb) = state.anchor() {
-                                let fb_blk = state.block(&fb.block_id).expect("fallback exists");
+                                let fb_desc =
+                                    state.descriptor(&fb.block_id).expect("fallback exists");
                                 assert_eq!(
-                                    fb_blk.run_id, target.run_id,
+                                    fb_desc.run_id, target.run_id,
                                     "fallback must never jump to another Run"
                                 );
                             }
@@ -991,6 +1027,10 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
         total_fallbacks > 10,
         "property test must exercise unrecoverable fallbacks"
     );
+    assert!(
+        total_evictions > 10,
+        "property test must exercise body evictions"
+    );
 }
 
 #[test]
@@ -999,27 +1039,27 @@ fn filtered_unrecoverable_block_restores_nearest_same_run_predecessor_as_hidden_
     // Under a Tool filter, restore MUST pick seq 10 (nearest same-Run predecessor from the FULL
     // same-Run set) and preserve it as a hidden anchor, never skipping ahead to visible seq 30.
     let mut state = BlockState::new();
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    state.apply(mk_upsert(
         "previous",
         BlockKind::Message,
         Some("R1"),
         10,
         "prev message",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state.apply(mk_upsert(
         "lost",
         BlockKind::Tool,
         Some("R1"),
         20,
         "lost tool",
-    )));
-    state.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state.apply(mk_upsert(
         "next",
         BlockKind::Tool,
         Some("R1"),
         30,
         "next tool",
-    )));
+    ));
     state.apply(BlockAction::Select("lost".to_owned()));
     state.apply(BlockAction::SetFilter(BlockFilter {
         kinds: Some(vec![BlockKind::Tool]),
@@ -1059,27 +1099,27 @@ fn filtered_unrecoverable_block_restores_nearest_same_run_predecessor_as_hidden_
 
     // No predecessor exists: fall back to nearest same-Run successor even if filtered out.
     let mut state2 = BlockState::new();
-    state2.apply(BlockAction::UpsertBlock(mk_block(
+    state2.apply(mk_upsert(
         "lost-first",
         BlockKind::Tool,
         Some("R1"),
         20,
         "lost first",
-    )));
-    state2.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state2.apply(mk_upsert(
         "hidden-next",
         BlockKind::Message,
         Some("R1"),
         25,
         "hidden closer successor",
-    )));
-    state2.apply(BlockAction::UpsertBlock(mk_block(
+    ));
+    state2.apply(mk_upsert(
         "visible-far",
         BlockKind::Tool,
         Some("R1"),
         40,
         "farther visible successor",
-    )));
+    ));
     state2.apply(BlockAction::Select("lost-first".to_owned()));
     state2.apply(BlockAction::SetFilter(BlockFilter {
         kinds: Some(vec![BlockKind::Tool]),
@@ -1110,13 +1150,13 @@ fn return_leaves_last_entered_action_layer_for_both_search_and_fullscreen_orders
     // M4T05S0-002: Return/Esc leaves exactly one layer, the last one entered.
     // Order A: Expand -> Search -> Fullscreen -> Return leaves Fullscreen first, then Search, then Expand.
     let mut a = BlockState::new();
-    a.apply(BlockAction::UpsertBlock(mk_block(
+    a.apply(mk_upsert(
         "K",
         BlockKind::Message,
         Some("R1"),
         10,
         "头部X 中间内容 尾部X",
-    )));
+    ));
     a.apply(BlockAction::Select("K".to_owned()));
     a.apply(BlockAction::SetGraphemeOffset(3));
     a.apply(BlockAction::Expand);
@@ -1162,13 +1202,13 @@ fn return_leaves_last_entered_action_layer_for_both_search_and_fullscreen_orders
     // Order B: Expand -> Fullscreen -> Search -> Return leaves Search first (staying in Fullscreen),
     // then Fullscreen (restoring parent anchor), then Expand.
     let mut b = BlockState::new();
-    b.apply(BlockAction::UpsertBlock(mk_block(
+    b.apply(mk_upsert(
         "K",
         BlockKind::Message,
         Some("R1"),
         10,
         "头部X 中间内容 尾部X",
-    )));
+    ));
     b.apply(BlockAction::Select("K".to_owned()));
     b.apply(BlockAction::SetGraphemeOffset(3));
     b.apply(BlockAction::Expand);
@@ -1211,13 +1251,13 @@ fn return_leaves_last_entered_action_layer_for_both_search_and_fullscreen_orders
 
     // Re-opening Search inside Fullscreen raises Search above Fullscreen so Return closes Search first.
     let mut c = BlockState::new();
-    c.apply(BlockAction::UpsertBlock(mk_block(
+    c.apply(mk_upsert(
         "K",
         BlockKind::Message,
         Some("R1"),
         10,
         "头部X 中间内容 尾部X",
-    )));
+    ));
     c.apply(BlockAction::Select("K".to_owned()));
     c.apply(BlockAction::Search("X".to_owned()));
     c.apply(BlockAction::Fullscreen);
@@ -1232,4 +1272,185 @@ fn return_leaves_last_entered_action_layer_for_both_search_and_fullscreen_orders
     c.apply(BlockAction::Return);
     assert_eq!(c.fullscreen_block(), None);
     assert!(c.action_layers().is_empty());
+}
+
+#[test]
+fn bounded_search_eviction_and_copy_request_fit_cr028_bounds() {
+    // M4T05S0-003: descriptor/anchor separate from body; NotLoaded/Evicted never clamp anchor;
+    // search runs only over loaded text and returns <= MAX_SEARCH_MATCHES with continuation;
+    // copy returns a CopyRequest (block identity + grapheme range) without cloning the body.
+    let mut state = BlockState::new();
+
+    // 1. Insert descriptor with NotLoaded body; anchor offset 200 is preserved without clamping.
+    state.apply(BlockAction::UpsertBlock {
+        descriptor: mk_desc("large", BlockKind::Tool, Some("R1"), 10),
+        body: BlockBody::NotLoaded,
+    });
+    assert_eq!(state.body("large"), Some(&BlockBody::NotLoaded));
+    assert_eq!(state.loaded_body("large"), None);
+    state.apply(BlockAction::Select("large".to_owned()));
+    let out = state.apply(BlockAction::SetGraphemeOffset(200));
+    assert!(out.notices.is_empty());
+    assert_eq!(
+        state.anchor(),
+        Some(&Anchor {
+            block_id: "large".to_owned(),
+            grapheme_offset: 200,
+        })
+    );
+
+    // Search does not run over NotLoaded body.
+    state.apply(BlockAction::Search("X".to_owned()));
+    assert!(state.search().is_none());
+
+    // Copy on NotLoaded body emits CopyRequest with open end (reader streams full body).
+    let copy_unloaded = state.apply(BlockAction::Copy);
+    assert_eq!(
+        copy_unloaded.effect,
+        BlockEffect::RequestCopy(CopyRequest {
+            block_id: "large".to_owned(),
+            kind: BlockKind::Tool,
+            grapheme_range: GraphemeRange {
+                start: 0,
+                end: None,
+            },
+        })
+    );
+
+    // 2. Load 150 occurrences of "X " (300 graphemes): anchor at 200 stays intact without clamping.
+    let loaded_text = "X ".repeat(150);
+    let out = state.apply(BlockAction::LoadBody {
+        block_id: "large".to_owned(),
+        seq: 10,
+        text: loaded_text.clone(),
+    });
+    assert!(out.notices.is_empty());
+    assert_eq!(state.anchor().map(|a| a.grapheme_offset), Some(200));
+
+    // Stale LoadBody for another seq is ignored.
+    let stale_load = state.apply(BlockAction::LoadBody {
+        block_id: "large".to_owned(),
+        seq: 9,
+        text: "short".to_owned(),
+    });
+    assert!(stale_load.notices.is_empty());
+    assert_eq!(state.loaded_body("large"), Some(loaded_text.as_str()));
+    assert_eq!(state.anchor().map(|a| a.grapheme_offset), Some(200));
+
+    // Copy on loaded body returns exact grapheme range 0..300 without cloning the text.
+    let copy_loaded = state.apply(BlockAction::Copy);
+    assert_eq!(
+        copy_loaded.effect,
+        BlockEffect::RequestCopy(CopyRequest {
+            block_id: "large".to_owned(),
+            kind: BlockKind::Tool,
+            grapheme_range: GraphemeRange {
+                start: 0,
+                end: Some(300),
+            },
+        })
+    );
+
+    // 3. Bounded search: 150 matches returns page 1 of 100 + continuation, then page 2 of 50 + None.
+    state.apply(BlockAction::Search("X".to_owned()));
+    let page1 = state.search().expect("page 1 search state");
+    assert_eq!(page1.matches.len(), MAX_SEARCH_MATCHES);
+    assert_eq!(page1.matches.len(), 100);
+    assert_eq!(page1.matches[0].byte_offset, 0);
+    assert_eq!(page1.matches[99].byte_offset, 198);
+    assert_eq!(
+        page1.next_cursor,
+        Some(SearchContinuation {
+            next_byte_offset: 200
+        })
+    );
+
+    state.apply(BlockAction::ContinueSearch);
+    let page2 = state.search().expect("page 2 search state");
+    assert_eq!(page2.matches.len(), 50);
+    assert_eq!(page2.matches[0].byte_offset, 200);
+    assert_eq!(page2.matches[49].byte_offset, 298);
+    assert_eq!(page2.next_cursor, None);
+
+    // Exact bound: 100 matches produces 100 matches and no continuation cursor.
+    let exact_100 = "X ".repeat(100);
+    let exact_page = find_plain_text_matches_page(&exact_100, "X", 0, MAX_SEARCH_MATCHES);
+    assert_eq!(exact_page.matches.len(), 100);
+    assert_eq!(exact_page.next_cursor, None);
+
+    // Overlapping matches across page boundary (limit=1) preserve every overlap without skipping.
+    let mut offsets = Vec::new();
+    let mut cursor = Some(SearchContinuation {
+        next_byte_offset: 0,
+    });
+    while let Some(c) = cursor {
+        let p = find_plain_text_matches_page("aaaa", "aa", c.next_byte_offset, 1);
+        assert!(p.matches.len() <= 1);
+        offsets.extend(p.matches.iter().map(|m| m.byte_offset));
+        cursor = p.next_cursor;
+    }
+    assert_eq!(offsets, vec![0, 1, 2]);
+
+    // 4. EvictBody drops loaded text and active search, NEVER clamps anchor 200.
+    let evict_out = state.apply(BlockAction::EvictBody("large".to_owned()));
+    assert!(evict_out.notices.is_empty());
+    assert_eq!(state.body("large"), Some(&BlockBody::Evicted));
+    assert!(state.search().is_none());
+    assert_eq!(
+        state.anchor(),
+        Some(&Anchor {
+            block_id: "large".to_owned(),
+            grapheme_offset: 200,
+        })
+    );
+
+    // Search does not run on Evicted body.
+    state.apply(BlockAction::Search("X".to_owned()));
+    assert!(state.search().is_none());
+
+    // Copy on Evicted body still returns a CopyRequest with open end.
+    let copy_evicted = state.apply(BlockAction::Copy);
+    assert_eq!(
+        copy_evicted.effect,
+        BlockEffect::RequestCopy(CopyRequest {
+            block_id: "large".to_owned(),
+            kind: BlockKind::Tool,
+            grapheme_range: GraphemeRange {
+                start: 0,
+                end: None,
+            },
+        })
+    );
+
+    // 5. Loading a genuinely shorter body clamps anchor 200 -> 2 with AnchorClamped notice.
+    let short_out = state.apply(BlockAction::LoadBody {
+        block_id: "large".to_owned(),
+        seq: 10,
+        text: "你好e\u{0301}".to_owned(), // 3 graphemes -> last offset 2
+    });
+    assert_eq!(state.anchor().map(|a| a.grapheme_offset), Some(2));
+    assert_eq!(
+        short_out.notices,
+        vec![Notice::AnchorClamped {
+            block_id: "large".to_owned(),
+            requested: 200,
+            clamped: 2,
+        }]
+    );
+
+    // Loading a genuinely empty body clamps 2 -> 0 with notice (distinct from Evicted).
+    let empty_out = state.apply(BlockAction::LoadBody {
+        block_id: "large".to_owned(),
+        seq: 10,
+        text: String::new(),
+    });
+    assert_eq!(state.anchor().map(|a| a.grapheme_offset), Some(0));
+    assert_eq!(
+        empty_out.notices,
+        vec![Notice::AnchorClamped {
+            block_id: "large".to_owned(),
+            requested: 2,
+            clamped: 0,
+        }]
+    );
 }
