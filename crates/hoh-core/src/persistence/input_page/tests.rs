@@ -83,8 +83,7 @@ fn inputs_page_bounds_rows_and_deserializations_to_limit() -> R {
     )?;
 
     conn.execute(
-        "INSERT INTO ui_index_generations(generation,indexed_through,target_watermark,index_ready,active) \
-         VALUES(1,?1,?1,1,1)",
+        "UPDATE ui_index_generations SET indexed_through=?1,target_watermark=?1 WHERE generation=1",
         params![last_seq],
     )?;
     conn.execute_batch("COMMIT")?;
@@ -282,8 +281,7 @@ fn seed_inputs_scale(n_events: usize, scenario: &str) -> R<(Connection, i64)> {
         _ => unreachable!(),
     }
     conn.execute(
-        "INSERT INTO ui_index_generations(generation,indexed_through,target_watermark,index_ready,active) \
-         VALUES(1,?1,?1,1,1)",
+        "UPDATE ui_index_generations SET indexed_through=?1,target_watermark=?1 WHERE generation=1",
         params![seq],
     )?;
     conn.execute_batch("COMMIT")?;
@@ -361,8 +359,7 @@ fn inputs_page_window_continuation_across_boundaries_has_no_skips_or_repeats() -
         }
     }
     conn.execute(
-        "INSERT INTO ui_index_generations(generation,indexed_through,target_watermark,index_ready,active) \
-         VALUES(1,?1,?1,1,1)",
+        "UPDATE ui_index_generations SET indexed_through=?1,target_watermark=?1 WHERE generation=1",
         params![seq],
     )?;
     conn.execute_batch("COMMIT")?;
@@ -441,5 +438,131 @@ fn s5_fix3_601_inputs_budget_deep_cursor_and_limit_500_every_scenario() -> R {
             assert_bounded_16n(&format!("inputs/{scenario}/case-{case}"), *small, *big);
         }
     }
+    Ok(())
+}
+
+fn cr044_input_event(
+    conn: &Connection,
+    input: &str,
+    suffix: &str,
+    kind: &str,
+    extra: Value,
+) -> R<i64> {
+    let mut payload =
+        json!({"input_id":input,"kind":"STEER","target_role":"developer","role_epoch":1});
+    for (key, value) in extra.as_object().ok_or("object")? {
+        payload[key] = value.clone();
+    }
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r1',?2,?3,'2026-11-28T00:00:00Z')",
+        params![crate::ids::child_id(input,suffix),kind,payload.to_string()],
+    )?;
+    let seq = conn.last_insert_rowid();
+    super::super::ui::index_event(conn, 1, seq, Some("r1"), kind, &payload)?;
+    conn.execute(
+        "UPDATE ui_index_generations SET indexed_through=?1,target_watermark=?1 WHERE generation=1",
+        [seq],
+    )?;
+    Ok(seq)
+}
+
+/// Query regression fixture uses the exact identities/payloads of the reservation producer.
+/// It is not a replacement for Store replay or acceptance evidence.
+#[test]
+fn cr044_500_600_twenty_reservations_are_identical_before_and_after_unrelated_commit() -> R {
+    let conn = seeded_db()?;
+    for i in 0..40 {
+        let id = format!("reserved-{i:03}");
+        cr044_input_event(&conn, &id, "QUEUED", "input.queued", json!({"to":"QUEUED"}))?;
+        conn.execute(
+            "INSERT INTO input_queue VALUES(?1,'r1','STEER','developer','QUEUED',?2)",
+            params![
+                id,
+                json!({"attempt_id":"att","boundary":"next_attempt"}).to_string()
+            ],
+        )?;
+    }
+    let mut h = 0;
+    for i in 0..40 {
+        h = cr044_input_event(
+            &conn,
+            &format!("reserved-{i:03}"),
+            "reserved/att",
+            "input.reserved",
+            json!({"attempt_id":"att","boundary":"next_attempt"}),
+        )?;
+    }
+    let (before, _) =
+        query_with_stats(&conn, "r1", Some(h), 500, None).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(before.items.len(), 40);
+    assert!(
+        before
+            .items
+            .iter()
+            .all(|item| item.attempt_id.as_deref() == Some("att"))
+    );
+    cr044_input_event(
+        &conn,
+        "unrelated",
+        "message",
+        "public.message",
+        json!({"block_id":"unrelated","text":"after H"}),
+    )?;
+    let (after, _) =
+        query_with_stats(&conn, "r1", Some(h), 500, None).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        before, after,
+        "500/600: H does not change when max advances; 40 reservations exceed the last-16 probe"
+    );
+    Ok(())
+}
+
+#[test]
+fn cr044_500_600_release_preserves_boundary_after_twenty_other_reservations() -> R {
+    let conn = seeded_db()?;
+    cr044_input_event(
+        &conn,
+        "focus",
+        "QUEUED",
+        "input.queued",
+        json!({"to":"QUEUED"}),
+    )?;
+    conn.execute("INSERT INTO input_queue VALUES('focus','r1','STEER','developer','QUEUED','{\"boundary\":\"next_attempt\"}')",[])?;
+    cr044_input_event(
+        &conn,
+        "focus",
+        "reserved/att",
+        "input.reserved",
+        json!({"attempt_id":"att","boundary":"next_attempt"}),
+    )?;
+    let release = cr044_input_event(
+        &conn,
+        "focus",
+        "released/att",
+        "input.released",
+        json!({"attempt_id":"att","reason":"attempt_not_started"}),
+    )?;
+    for i in 0..20 {
+        cr044_input_event(
+            &conn,
+            &format!("other-{i:03}"),
+            "reserved/other",
+            "input.reserved",
+            json!({"attempt_id":"other","boundary":"next_attempt"}),
+        )?;
+    }
+    let (page, _) = query_with_stats(&conn, "r1", None, 500, None).map_err(|e| format!("{e:?}"))?;
+    let focus = page
+        .items
+        .iter()
+        .find(|item| item.input_id == "focus")
+        .ok_or("focus")?;
+    assert_eq!(focus.attempt_id, None);
+    assert_eq!(focus.last_seq, release);
+    assert_eq!(
+        focus.boundary.as_deref(),
+        Some("next_attempt"),
+        "600: release clears the reservation, not its committed boundary"
+    );
     Ok(())
 }
