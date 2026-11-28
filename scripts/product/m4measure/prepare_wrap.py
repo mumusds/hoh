@@ -1,0 +1,507 @@
+"""The wrapper of the fixture preparation command (docs/adr/ADR-042.md decision 3 "两层入口" and "锁、信号与回收";
+CR-042 decision 1 "锁" and "写出与中断", CR042-404).
+
+    python3 scripts/product/m4measure fixture-prepare --out <W> --root <R>
+    python3 scripts/product/m4measure fixture-prepare --reap <W>
+
+The CLI runs only the fixed preparation command (`fixture/prepare.py --root <R> --work <W>/build`); `wrap` is the core
+function, which takes any argv (the lifecycle tests run a stub through `component`, on a fixture lock pair).
+
+1. **Lock.** The host must register the D4 measurement lock (`locks.check_facility`; unregistered is a FAIL). Never
+   inside an HOH_M4_LOCKS context, and never the development test slot. The lock file is opened O_RDONLY|O_NOFOLLOW|
+   O_CLOEXEC, its dev/ino checked against the registration, then `flock(LOCK_SH)`, waiting while an exclusive
+   measurement holds it (the wait is recorded). The descriptor is never inheritable, and the command starts with
+   close_fds and only the start gate's pipe passed: no descendant holds it. So while the command runs, no exclusive
+   measurement can start.
+2. **Scope.** With any `hoh-m4-prepare-*.scope` loaded in the real user manager (another preparation, or one's residue)
+   the wrapper refuses. The command runs in the transient scope `hoh-m4-prepare-<exec>.scope` (no RuntimeMaxSec: the
+   preparation has no time limit) behind a start gate: `Popen` is systemd-run, a session leader (start_new_session);
+   once its pid is in the scope's cgroup and `systemctl --user show` agrees on the cgroup, the identity record
+   `<W>/wrapper.json` is written (exec id, this wrapper, the lock, the scope's name, InvocationID, cgroup and inode, and
+   the scope's first process), and only then the gate opens. Every second the scope's cgroup is read again: each new
+   process gets a pidfd (its start time checked after the open) and a line in `<W>/descendants.jsonl` (pid, start time,
+   and the observed ppid, pgid and sid, recorded only).
+3. **Signals.** SIGTERM, SIGINT or SIGHUP is forwarded as `systemctl --user kill --kill-whom=cgroup --signal=<sig>
+   <unit>` (every process of the scope's cgroup) once the unit's ControlGroup and InvocationID still equal the record;
+   otherwise, or should systemctl fail, nothing is sent, the reason goes to `<W>/unproven.jsonl` and the scope is reaped
+   at once. After a forward the command has FORWARD_GRACE to end.
+4. **Reaping.** Once the command ended (however: SIGKILL included) or the grace ran out: SIGTERM through each pidfd, then
+   after KILL_GRACE `cgroup.kill` on the cgroup whose inode was checked, then a stop of the scope through the real
+   manager. The proof: every registered pidfd reports its end, the cgroup is empty or gone, and the unit is no longer
+   loaded. Only after the proof is the lock descriptor closed and `wrapper.json` rewritten (atomically) with
+   `proof_ok=true` and the release time; without it the lock stays, each failed pass is appended to `<W>/unproven.jsonl`
+   and the reaping is repeated.
+5. **This wrapper SIGKILLed.** The lock goes with its descriptor; the scope and its processes stay. `--reap <W>` reads
+   `wrapper.json` and `descendants.jsonl`, stops the scope (inode checked before `cgroup.kill`), checks every recorded
+   pid is gone or another process, and writes `<W>/reap.json`. `exclusive` refuses at once (MEASUREMENT_BUSY,
+   prepare_residue) while the scope is loaded.
+6. **Exit.** The command's exit (systemd-run's, which in scope mode runs it with the same pid and passes it back; the
+   lifecycle tests check this); 128+N for a signal N. Exit 0 with no `<R>/manifest.json` is 1.
+
+A fixture lock pair (`component`, tests only) names its scopes `hoh-m4-prepare-fx<tag>-<exec>.scope`, the tag from the
+fixture lock directory, so `exclusive` on that pair sees exactly its own preparations; on the machine locks every
+`hoh-m4-prepare-*.scope` counts.
+"""
+from __future__ import annotations
+import argparse, fcntl, hashlib, json, os, signal, subprocess, sys, time
+from pathlib import Path
+import lifecycle, locks
+from proc import Gated, append_jsonl, cgroup_of, now, start_time, stat_fields, write_json
+
+PKG = Path(__file__).resolve().parent
+sys.path.append(str(PKG / 'fixture'))
+import disk  # noqa: E402
+
+COMMAND = PKG / 'fixture' / 'prepare.py'
+UNIT_PREFIX = 'hoh-m4-prepare-'
+EXEC_ENV = 'HOH_M4_PREPARE_EXEC_ID'
+OUT_ENV = 'HOH_M4_PREPARE_OUT'
+SCAN_EVERY = 1.0
+FORWARD_GRACE = 120.0
+KILL_GRACE = 10.0
+SETTLE_S = 30.0
+SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+class PrepareError(Exception):
+    pass
+
+
+def real_env() -> dict:
+    """The caller's environment as it reaches the real user manager (no HOH_M4_* of a measurement)."""
+    env = dict(os.environ)
+    env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+    for k in [k for k in env if k.startswith('HOH_M4_')]:
+        del env[k]
+    return env
+
+
+def tag(ls: locks.LockSet) -> str:
+    """The exec id prefix of a lock pair's preparations: none on the machine locks, `fx<12 hex>-` on a fixture pair."""
+    if ls.gate:
+        return ''
+    return 'fx' + hashlib.sha256(str(Path(ls.measure).parent.resolve()).encode()).hexdigest()[:12] + '-'
+
+
+def unit_name(exec_id: str) -> str:
+    return f'{UNIT_PREFIX}{exec_id}.scope'
+
+
+def loaded_scopes(ls: locks.LockSet, env: dict | None = None) -> list[str]:
+    """Every `hoh-m4-prepare-<tag>*.scope` the real user manager has loaded (any state); PrepareError when it cannot
+    be asked (fail closed)."""
+    pattern = f'{UNIT_PREFIX}{tag(ls)}*.scope'
+    try:
+        r = subprocess.run(['systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend', '--no-pager',
+                            '--type=scope', pattern], env=env or real_env(), capture_output=True, text=True,
+                           timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PrepareError(f'systemctl list-units {pattern}: {exc}') from None
+    if r.returncode != 0:
+        raise PrepareError(f'systemctl list-units {pattern}: exit {r.returncode}: {r.stderr.strip()[-500:]}')
+    prefix = f'{UNIT_PREFIX}{tag(ls)}'
+    names = [line.split()[0] for line in r.stdout.splitlines() if line.split()]
+    return sorted(n for n in names if n.startswith(prefix) and n.endswith('.scope'))
+
+
+def show(unit: str, env: dict) -> dict:
+    """Id, LoadState, ActiveState, ControlGroup and InvocationID of a unit of the real user manager."""
+    try:
+        r = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'Id,LoadState,ActiveState,ControlGroup,'
+                            'InvocationID'], env=env, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {'exit': None, 'error': str(exc)}
+    props = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
+    return {'exit': r.returncode, **props, **({'error': r.stderr.strip()[-500:]} if r.returncode else {})}
+
+
+def systemctl(args: list[str], env: dict) -> dict:
+    try:
+        r = subprocess.run(['systemctl', '--user', *args], env=env, capture_output=True, text=True, timeout=30)
+        return {'argv': ['systemctl', '--user', *args], 'exit': r.returncode, 'stderr': r.stderr.strip()[-500:]}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {'argv': ['systemctl', '--user', *args], 'exit': None, 'stderr': str(exc)}
+
+
+def not_loaded(state: dict) -> bool:
+    return lifecycle.Manifest.not_loaded(state)
+
+
+def ids(pid: int) -> dict:
+    """The observed ppid, pgid and sid of a process (recorded only; None when it is gone)."""
+    try:
+        f = stat_fields(pid)
+        return {'ppid': int(f[1]), 'pgid': int(f[2]), 'sid': int(f[3])}
+    except (OSError, IndexError, ValueError):
+        return {'ppid': None, 'pgid': None, 'sid': None}
+
+
+class Tracked:
+    """The processes of one scope's cgroup, each held by a pidfd from the first time it is seen."""
+
+    def __init__(self, cgroup: str, ident: tuple[int, int], out: Path | None):
+        self.cgroup, self.ident, self.out = lifecycle.cgroup_path(cgroup), tuple(ident), out
+        self.rows: dict[int, dict] = {}
+
+    def add(self, pid: int, start: str | None = None, role: str = 'descendant', record: bool = True) -> None:
+        if pid in self.rows:
+            return
+        try:
+            start = start or start_time(pid)
+        except (OSError, IndexError):
+            return
+        fd = lifecycle.pidfd_for(pid, start)
+        if fd is None:
+            return
+        prefix = self.cgroup.rstrip('/') + '/'
+        cg = cgroup_of(pid)
+        if record and not (cg == self.cgroup or cg.startswith(prefix)):
+            os.close(fd)
+            return
+        row = {'pid': pid, 'start': start, 'role': role, 'fd': fd, 'seen_mono': time.monotonic(), 'ended_mono': None,
+               'signals': [], **ids(pid)}
+        self.rows[pid] = row
+        if record and self.out is not None:
+            append_jsonl(self.out / 'descendants.jsonl', {k: v for k, v in row.items() if k not in ('fd', 'signals',
+                                                                                                   'ended_mono')})
+
+    def scan(self) -> None:
+        """Every process of the cgroup's subtree, read beneath the directory whose inode is the recorded one."""
+        if lifecycle.cgroup_id(self.cgroup) != self.ident:
+            self.update()
+            return
+        base = lifecycle.cgroup_dir(self.cgroup)
+        for dirpath, _dirs, files in os.walk(base):
+            if 'cgroup.procs' not in files:
+                continue
+            try:
+                pids = Path(dirpath, 'cgroup.procs').read_text().split()
+            except OSError:
+                continue
+            for pid in pids:
+                self.add(int(pid))
+        self.update()
+
+    def update(self) -> None:
+        for row in self.rows.values():
+            if row['ended_mono'] is None and lifecycle.ended(row['fd']):
+                row['ended_mono'] = time.monotonic()
+
+    def all_ended(self) -> bool:
+        self.update()
+        return all(r['ended_mono'] is not None for r in self.rows.values())
+
+    def signal(self, sig) -> None:
+        for row in self.rows.values():
+            if lifecycle.send(row['fd'], sig) == 'signalled':
+                row['signals'].append(signal.Signals(sig).name)
+
+    def describe(self) -> list[dict]:
+        return [{k: v for k, v in r.items() if k != 'fd'} for r in self.rows.values()]
+
+    def close(self) -> None:
+        for row in self.rows.values():
+            if row['fd'] is not None:
+                os.close(row['fd'])
+                row['fd'] = None
+
+
+def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: float) -> dict:
+    """One reaping pass of a scope: SIGTERM through every pidfd (and to every process of the checked cgroup), after
+    `kill_grace` cgroup.kill, then the scope stopped through the real manager when it is still our invocation; the
+    proof says ok only when every pidfd ended, the cgroup is empty or gone, and the unit is not loaded (or is another
+    invocation of that name, which is not ours to stop)."""
+    t0 = time.monotonic()
+    steps: dict = {'started_mono': t0}
+    t.scan()
+    t.signal(signal.SIGTERM)
+    steps['sigterm_cgroup'] = lifecycle.cgroup_signal(t.cgroup, t.ident, signal.SIGTERM)
+
+    def cgroup_empty() -> bool:
+        return lifecycle.cgroup_state(t.cgroup, t.ident) != 'populated'
+    end = time.monotonic() + kill_grace
+    while time.monotonic() < end and not (t.all_ended() and cgroup_empty()):
+        t.scan()
+        time.sleep(0.02)
+    if not cgroup_empty():
+        steps['cgroup.kill'] = lifecycle.cgroup_kill(t.cgroup, t.ident)
+    state = show(unit, env)
+    if state.get('InvocationID') == invocation and not not_loaded(state):
+        steps['stop'] = systemctl(['stop', unit], env)
+    end = time.monotonic() + SETTLE_S
+    while True:
+        t.update()
+        state = show(unit, env)
+        ours = state.get('InvocationID') == invocation
+        settled = t.all_ended() and cgroup_empty() and (not_loaded(state) or not ours)
+        if settled or time.monotonic() >= end:
+            break
+        time.sleep(0.05)
+    problems = []
+    if not t.all_ended():
+        problems += [f'process {r["pid"]} did not end' for r in t.rows.values() if r['ended_mono'] is None]
+    cg_state = lifecycle.cgroup_state(t.cgroup, t.ident)
+    if cg_state == 'populated':
+        problems.append(f'cgroup {t.cgroup} is still populated')
+    if not not_loaded(state) and state.get('InvocationID') == invocation:
+        problems.append(f'{unit} is still loaded: {state}')
+    steps.update(cgroup=cg_state, unit=state, elapsed_s=round(time.monotonic() - t0, 3))
+    return {'ok': not problems, 'problems': problems, 'steps': steps, 'processes': t.describe()}
+
+
+class Wrap:
+    def __init__(self, out: Path, ls: locks.LockSet, argv: list[str], root: Path | None, say,
+                 forward_grace: float = FORWARD_GRACE, kill_grace: float = KILL_GRACE):
+        self.out, self.ls, self.argv, self.root, self.say = out, ls, argv, root, say
+        self.forward_grace, self.kill_grace = forward_grace, kill_grace
+        self.env = real_env()
+        self.exec_id = tag(ls) + time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + '-' + os.urandom(3).hex()
+        self.unit = unit_name(self.exec_id)
+        self.pending: list[tuple[int, float]] = []
+        self.rec: dict = {'exec_id': self.exec_id, 'argv': sys.argv, 'command': argv, 'out': str(out),
+                          'root': str(root) if root else None, 'locks': ls.describe(), 'gate': ls.gate,
+                          'started': now(), 'wrapper': {'pid': os.getpid(), 'start': start_time(os.getpid())},
+                          'signals': []}
+        self.lock_fd = -1
+
+    def write(self) -> None:
+        write_json(self.out / 'wrapper.json', self.rec)
+
+    def finish(self, code: int, **data) -> int:
+        self.rec.update(data, exit=code, ended=now())
+        self.write()
+        return code
+
+    def on_signal(self, sig, _frame) -> None:
+        self.pending.append((sig, time.monotonic()))
+
+    def take_lock(self) -> None:
+        fac = locks.check_facility(self.ls)
+        self.rec['facility'] = fac
+        if not fac['registered']:
+            raise PrepareError(f'{fac["note"]}: the preparation runs only on a measurement host')
+        fd = os.open(self.ls.measure, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != (fac['lock']['dev'], fac['lock']['ino']):
+            os.close(fd)
+            raise PrepareError('the measurement lock changed between its registration check and its open')
+        t0 = time.monotonic()
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.say(f'waiting for the shared measurement lock {self.ls.measure} (an exclusive measurement holds it)')
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        self.lock_fd = fd
+        self.rec['lock'] = {'path': str(self.ls.measure), 'dev': st.st_dev, 'ino': st.st_ino, 'mode': 'LOCK_SH',
+                            'inheritable': os.get_inheritable(fd), 'requested_mono': t0,
+                            'acquired_mono': time.monotonic(), 'acquired_wall': time.time(),
+                            'waited_s': round(time.monotonic() - t0, 3)}
+
+    def scope_argv(self) -> list[str]:
+        no_expansion = ['--expand-environment=no'] if lifecycle.systemd_run_version() >= 254 else []
+        return ['systemd-run', '--user', '--scope', '--quiet', '--collect', *no_expansion, f'--unit={self.unit}',
+                '-p', f'TimeoutStopSec={lifecycle.SCOPE_STOP_S}', '--']
+
+    def run(self) -> int:
+        out = self.out
+        try:
+            if out.is_symlink() or not out.is_dir() or any(out.iterdir()):
+                self.say(f'--out {out}: an existing empty directory is required (every preparation writes a fresh one)')
+                return 64
+            self.rec['disk'] = disk.on_disk(out)
+        except (OSError, disk.DiskError) as exc:
+            self.say(f'FAIL: --out {out}: {exc}')
+            return 1
+        if 'HOH_M4_LOCKS' in os.environ:
+            self.say('FAIL: the preparation never runs inside a measurement (HOH_M4_LOCKS is set)')
+            return self.finish(1, result='FAIL', reason='NESTED_WRAPPER')
+        try:
+            residue = loaded_scopes(self.ls, self.env)
+            if residue:
+                self.say(f'FAIL: a preparation scope is loaded already: {residue} (a running preparation or a '
+                         f'residue: `fixture-prepare --reap <W>`)')
+                return self.finish(1, result='FAIL', reason='PREPARE_SCOPE_LOADED', scopes=residue)
+            self.take_lock()
+        except (PrepareError, locks.FacilityError, OSError) as exc:
+            self.say(f'FAIL: {exc}')
+            return self.finish(1, result='FAIL', reason='LOCK', detail=str(exc))
+        self.write()  # the lock is held: recorded now, should this wrapper be SIGKILLed
+        for s in SIGNALS:
+            signal.signal(s, self.on_signal)
+        env = dict(self.env, **{EXEC_ENV: self.exec_id, OUT_ENV: str(out)})
+        gate = Gated(self.argv, prefix=self.scope_argv(), env=env, start_new_session=True)
+        child = gate.child
+        cgroup, end = None, time.monotonic() + 10
+        while time.monotonic() < end and child.poll() is None:
+            cg = cgroup_of(child.pid)
+            if cg.endswith('/' + self.unit):
+                cgroup = cg
+                break
+            time.sleep(0.01)
+        state = show(self.unit, self.env) if cgroup else {}
+        ident = lifecycle.cgroup_id(cgroup) if cgroup else None
+        leader = {'pid': child.pid}
+        try:
+            leader.update(start=start_time(child.pid), pgid=os.getpgid(child.pid))
+        except (OSError, IndexError):
+            pass
+        self.rec['scope'] = {'name': self.unit, 'cgroup': cgroup, 'dev': ident and ident[0], 'ino': ident and ident[1],
+                             'invocation_id': state.get('InvocationID'), 'show': state}
+        self.rec['leader'] = leader
+        ok = bool(cgroup and ident and state.get('Id') == self.unit and state.get('ControlGroup') == cgroup
+                  and state.get('InvocationID') and leader.get('start'))
+        tracked = Tracked(cgroup or '/', ident or (0, 0), out)
+        if ok:
+            self.write()  # the identity record, before the command runs
+            gate.release()
+            self.rec['released_gate'] = now()
+            tracked.add(child.pid, leader['start'], role='leader')  # the command itself, once released
+        else:
+            self.say(f'FAIL: the command did not reach its scope {self.unit} ({state})')
+            gate.abort()
+            self.rec['scope_failed'] = True
+        rc, forwarded_at, next_scan = None, None, 0.0
+        while True:
+            while self.pending:
+                sig, at = self.pending.pop(0)
+                forwarded = self.forward(sig, at)
+                forwarded_at = forwarded_at or time.monotonic()
+                if not forwarded:
+                    break
+            if self.rec['signals'] and not self.rec['signals'][-1]['forwarded']:
+                break
+            try:
+                rc = child.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if ok and time.monotonic() >= next_scan:
+                tracked.scan()
+                next_scan = time.monotonic() + SCAN_EVERY
+            if forwarded_at is not None and time.monotonic() - forwarded_at > self.forward_grace:
+                self.rec['forward_grace_expired'] = now()
+                break
+        self.rec['command'] = {'exit': rc, 'ended': now() if rc is not None else None}
+        self.write()
+        proof = self.reap(tracked, state.get('InvocationID') or '')
+        if rc is None:
+            rc = child.wait()
+            self.rec['command'].update(exit=rc, ended=now())
+        os.close(self.lock_fd)
+        self.lock_fd = -1
+        self.rec['released'] = {'closed_mono': time.monotonic(), 'closed_wall': time.time(), 'pid': os.getpid()}
+        self.rec['proof_ok'] = proof['ok']
+        tracked.close()
+        code = rc if rc >= 0 else 128 - rc
+        if not ok:
+            code = code or 1
+        if code == 0 and self.root is not None and not (self.root / 'manifest.json').is_file():
+            self.say(f'FAIL: the command exited 0 without {self.root / "manifest.json"}')
+            return self.finish(1, result='FAIL', reason='NO_MANIFEST')
+        return self.finish(code, result='DONE' if code == 0 else 'FAIL')
+
+    def forward(self, sig: int, at: float) -> bool:
+        """`sig` to every process of the scope's cgroup, once the unit is still the recorded one; False otherwise."""
+        name = signal.Signals(sig).name
+        row = {'signal': name, 'received_mono': at, 'forwarded': False}
+        scope = self.rec.get('scope') or {}
+        state = show(self.unit, self.env)
+        if scope.get('cgroup') and state.get('ControlGroup') == scope['cgroup'] \
+                and state.get('InvocationID') == scope.get('invocation_id'):
+            r = systemctl(['kill', '--kill-whom=cgroup', f'--signal={name}', self.unit], self.env)
+            row.update(systemctl=r, forwarded=r['exit'] == 0, sent_mono=time.monotonic())
+        else:
+            row['why'] = f'the unit is not the recorded one: {state}'
+        if not row['forwarded']:
+            append_jsonl(self.out / 'unproven.jsonl', {'step': 'forward', **row, **now()})
+        self.rec['signals'].append(row)
+        self.write()
+        return row['forwarded']
+
+    def reap(self, tracked: Tracked, invocation: str) -> dict:
+        """Reaping passes until one proves the scope empty; the lock stays held until then."""
+        passes = 0
+        while True:
+            passes += 1
+            try:
+                proof = reap_pass(tracked, self.unit, invocation, self.env, self.kill_grace)
+            except Exception as exc:  # noqa: BLE001 -- a pass that raises is a failed pass; the lock stays
+                proof = {'ok': False, 'problems': [f'{type(exc).__name__}: {exc}'], 'processes': tracked.describe()}
+            if proof['ok']:
+                proof['passes'] = passes
+                self.rec['reap'] = proof
+                return proof
+            append_jsonl(self.out / 'unproven.jsonl', {'step': 'reap', 'pass': passes, 'problems': proof['problems'],
+                                                       **now()})
+            if passes == 1 or passes % 10 == 0:
+                self.say(f'the scope {self.unit} is not proven empty after {passes} pass(es): the lock stays held; '
+                         f'{proof["problems"][:3]} (records: {self.out})')
+            time.sleep(1.0)
+
+
+def wrap(out: Path, ls: locks.LockSet, argv: list[str], root: Path | None, say, **graces) -> int:
+    return Wrap(Path(out).resolve(), ls, argv, Path(root).resolve() if root else None, say, **graces).run()
+
+
+def reap(out: Path, say, kill_grace: float = KILL_GRACE) -> int:
+    """`fixture-prepare --reap <W>`: the scope of a preparation whose wrapper died, ended by its records."""
+    out = Path(out).resolve()
+    try:
+        rec = json.loads((out / 'wrapper.json').read_text())
+        scope, wrapper = rec['scope'], rec['wrapper']
+        unit, cgroup, ident = scope['name'], scope['cgroup'], (scope['dev'], scope['ino'])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        say(f'FAIL: {out / "wrapper.json"}: no scope record ({exc})')
+        return 1
+    if not unit.startswith(UNIT_PREFIX) or not cgroup or None in ident:
+        say(f'FAIL: {out / "wrapper.json"}: the scope record is incomplete')
+        return 1
+    alive = lifecycle.pidfd_for(int(wrapper['pid']), str(wrapper['start']))
+    if alive is not None:
+        os.close(alive)
+        say(f'FAIL: the wrapper {wrapper["pid"]} is still running: it reaps its scope itself')
+        return 1
+    env = real_env()
+    tracked = Tracked(cgroup, ident, None)
+    recorded = [rec.get('leader') or {}]
+    recorded += [json.loads(line) for line in (out / 'descendants.jsonl').read_text().splitlines() if line.strip()] \
+        if (out / 'descendants.jsonl').exists() else []
+    for r in recorded:
+        if r.get('pid') and r.get('start'):
+            tracked.add(int(r['pid']), str(r['start']), role=r.get('role', 'descendant'), record=False)
+    t0 = now()
+    proof = reap_pass(tracked, unit, scope.get('invocation_id') or '', env, kill_grace)
+    left = [r for r in recorded if r.get('pid') and r.get('start') and lifecycle.alive_as(int(r['pid']),
+                                                                                         str(r['start']))]
+    if left:
+        proof['ok'] = False
+        proof['problems'].append(f'recorded processes still alive: {[r["pid"] for r in left]}')
+    tracked.close()
+    result = {'exec_id': rec.get('exec_id'), 'unit': unit, 'started': t0, 'ended': now(), 'recorded': recorded,
+              'recorded_gone': not left, **proof}
+    write_json(out / 'reap.json', result)
+    if not proof['ok']:
+        say(f'FAIL: {unit} not proven empty: {proof["problems"]}')
+        return 1
+    say(f'{unit}: reaped; every recorded process is gone')
+    return 0
+
+
+def component(args: list[str]) -> int:
+    """The lifecycle tests' seam (never the CLI): `--out W --fixture-locks DIR [--root R] [--forward-grace S]
+    [--kill-grace S] -- ARGV...` on a fixture lock pair (initialized here, as test-infra does for the machine's)."""
+    head, tail = (args[:args.index('--')], args[args.index('--') + 1:]) if '--' in args else (args, [])
+    p = argparse.ArgumentParser(prog='prepare_wrap.component')
+    p.add_argument('--out', required=True)
+    p.add_argument('--fixture-locks', required=True)
+    p.add_argument('--root')
+    p.add_argument('--forward-grace', type=float, default=FORWARD_GRACE)
+    p.add_argument('--kill-grace', type=float, default=KILL_GRACE)
+    a = p.parse_args(head)
+    if not tail:
+        p.error('a command after --')
+    ls = locks.LockSet.fixture(Path(a.fixture_locks))
+    locks.fixture_init(ls)
+    return wrap(Path(a.out), ls, tail, Path(a.root) if a.root else None,
+                lambda text: print(f'prepare_wrap: {text}', file=sys.stderr, flush=True),
+                forward_grace=a.forward_grace, kill_grace=a.kill_grace)

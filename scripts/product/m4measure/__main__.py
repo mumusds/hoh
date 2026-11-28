@@ -20,6 +20,9 @@
   admit                judge injected or recorded noise windows and merge the verdict into test-result rows.
   subrecord            write one subcase record ($HOH_EVIDENCE_DIR/m4/<name>/record.json) with its raw files' digests.
   collect              merge every subcase record into $HOH_EVIDENCE_DIR/m4-measurements.json, once.
+  fixture-prepare --out W --root R   the fixture preparation command (fixture/prepare.py) under the shared D4 lock in
+                       its own transient scope, signals forwarded to the scope, its descendants reaped (ADR-042).
+  fixture-prepare --reap W           end the scope a SIGKILLed preparation wrapper left, by W's records.
 """
 from __future__ import annotations
 import argparse, fcntl, json, os, sys
@@ -266,6 +269,25 @@ def cmd_collect(a) -> int:
         return 1
 
 
+def cmd_fixture_prepare(a) -> int:
+    import prepare_wrap
+    if a.command:
+        say('fixture-prepare runs only the preparation command: no command after --')
+        return 64
+    if a.reap:
+        if a.out or a.root:
+            say('--reap takes only the work directory')
+            return 64
+        return prepare_wrap.reap(Path(a.reap), say)
+    if not (a.out and a.root):
+        say('fixture-prepare needs --out W and --root R (or --reap W)')
+        return 64
+    out = Path(a.out).resolve()
+    argv = [sys.executable, str(prepare_wrap.COMMAND), '--root', str(Path(a.root).resolve()), '--work',
+            str(out / 'build')]
+    return prepare_wrap.wrap(out, locks.LockSet.machine(), argv, Path(a.root), say)
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog='m4measure', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -333,6 +355,11 @@ def main(argv=None) -> int:
     s = sub.add_parser('collect')
     s.add_argument('--evidence', required=True)
     s.set_defaults(func=cmd_collect)
+    s = sub.add_parser('fixture-prepare')
+    s.add_argument('--out', help='the work directory W: an existing empty directory on the project disk')
+    s.add_argument('--root', help='the new fixture root R (it must not exist)')
+    s.add_argument('--reap', metavar='W', help='end the scope recorded in W/wrapper.json (its wrapper died)')
+    s.set_defaults(func=cmd_fixture_prepare)
     argv = list(sys.argv[1:] if argv is None else argv)
     head, tail = (argv[:argv.index('--')], argv[argv.index('--') + 1:]) if '--' in argv else (argv, [])
     a = p.parse_args(head)

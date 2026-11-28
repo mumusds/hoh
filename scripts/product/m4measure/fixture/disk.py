@@ -1,0 +1,70 @@
+"""The project disk of the M4 measurement (docs/adr/ADR-042.md decision 1 `<项目盘父目录>`, decision 3 "前置核对").
+
+The project disk's parent directory is the parent of this repository's checkout: test roots, the fixture root's parent
+and the preparation work directory must lie on the same mount source and file system type as it, never on a tmpfs
+and never under /tmp. Mounts are read from /proc/self/mountinfo: the mount of a path is the one with the path's device
+whose mount point is the longest prefix of the path's real path. Standard library only.
+"""
+from __future__ import annotations
+import os
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[4]
+DISK_PARENT = REPO.parent
+
+
+class DiskError(Exception):
+    """A path is not on the project disk."""
+
+
+def unescape(field: str) -> str:
+    """A mountinfo path field: octal escapes (\\040 for a space) decoded."""
+    out, i = [], 0
+    while i < len(field):
+        if field[i] == '\\' and len(field[i + 1:i + 4]) == 3 and field[i + 1:i + 4].isdigit():
+            out.append(chr(int(field[i + 1:i + 4], 8)))
+            i += 4
+        else:
+            out.append(field[i])
+            i += 1
+    return ''.join(out)
+
+
+def mount_of(path: Path) -> dict:
+    """{mount_point, source, fstype, device} of the mount holding `path` (which must exist)."""
+    real = os.path.realpath(path)
+    st = os.stat(real)
+    device = f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}'
+    best = None
+    with open('/proc/self/mountinfo', encoding='utf-8') as f:
+        for line in f:
+            fields = line.split()
+            if '-' not in fields:
+                continue
+            sep = fields.index('-')
+            point = unescape(fields[4])
+            if fields[2] != device:
+                continue
+            inside = real == point or real.startswith(point.rstrip('/') + '/')
+            if inside and (best is None or len(point) > len(best['mount_point'])):
+                best = {'mount_point': point, 'source': unescape(fields[sep + 2]), 'fstype': fields[sep + 1],
+                        'device': device}
+    if best is None:
+        raise DiskError(f'{real}: no mount of device {device} holds it in /proc/self/mountinfo')
+    return best
+
+
+def on_disk(path: Path, parent: Path = DISK_PARENT) -> dict:
+    """The mount of `path`, checked against the project disk's parent directory: the same mount source and file system
+    type, not a tmpfs, not under /tmp. A DiskError names what differs."""
+    real = os.path.realpath(path)
+    if real == '/tmp' or real.startswith('/tmp/'):
+        raise DiskError(f'{real}: under /tmp, not on the project disk')
+    mine, disk = mount_of(Path(real)), mount_of(parent)
+    for m in (mine, disk):
+        if m['fstype'] == 'tmpfs':
+            raise DiskError(f'{m["mount_point"]}: a tmpfs, not the project disk')
+    if (mine['source'], mine['fstype']) != (disk['source'], disk['fstype']):
+        raise DiskError(f'{real}: on {mine["source"]} ({mine["fstype"]}), the project disk parent {parent} on '
+                        f'{disk["source"]} ({disk["fstype"]})')
+    return {'path': real, 'mount': mine, 'disk_parent': str(parent), 'disk': disk}

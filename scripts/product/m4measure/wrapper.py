@@ -26,7 +26,7 @@ outside every registered tree cgroup), so a formal measurement it shares CPUs wi
 from __future__ import annotations
 import json, os, secrets, signal, subprocess, sys, time
 from pathlib import Path
-import admission, client, lifecycle, locks, phases
+import admission, client, lifecycle, locks, phases, prepare_wrap
 from proc import append_jsonl, cgroup_of, identity, now, write_json
 
 PKG = Path(__file__).resolve().parent
@@ -218,6 +218,19 @@ def exclusive(a, argv: list[str], say) -> int:
         say(f'FAIL: this wrapper inherited a descriptor of the {", ".join(sorted({x["lock"] for x in inherited}))} lock '
             f'(started under `flock`?): it takes both locks itself, so its request could only wait; run it outside')
         return finish(64, result='FAIL', reason='INHERITED_LOCK_DESCRIPTOR', inherited=inherited)
+    # Any loaded preparation scope (a running fixture preparation or its residue) refuses at once, before any lock
+    # wait (docs/adr/ADR-042.md decision 3, M4T03R-705): MEASUREMENT_BUSY, class prepare_residue.
+    try:
+        residue = prepare_wrap.loaded_scopes(ls)
+    except prepare_wrap.PrepareError as exc:
+        say(f'FAIL: the preparation scopes cannot be read: {exc}')
+        return finish(1, result='FAIL', reason='PREPARE_SCOPES_UNREADABLE', detail=str(exc))
+    if residue:
+        say(f'MEASUREMENT_BUSY: preparation scope(s) loaded: {residue}; nothing started')
+        write_json(out / 'busy.json', {'reason': 'MEASUREMENT_BUSY', 'classes': ['prepare_residue'], 'scopes': residue,
+                                       'waited_s': 0, 'load_started': 0})
+        return finish(EXIT_SKIPPED, result='SKIPPED', reason='MEASUREMENT_BUSY', classes=['prepare_residue'],
+                      scopes=residue, waited_s=0, load_started=0)
     try:
         held = locks.acquire_exclusive(ls, cap, expect=fac['lock'])
     except locks.Busy as busy:

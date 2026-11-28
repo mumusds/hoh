@@ -1138,4 +1138,71 @@ class Collect(unittest.TestCase):
         r=subprocess.run(CLI+['collect','--evidence',str(ev)],capture_output=True,text=True)
         self.assertEqual(r.returncode,1);self.assertIn('sha256',r.stderr)
 
+FIXTURE=PKG/'fixture'
+
+class FixturePrepare(unittest.TestCase):
+    """The preparation command of the prebuilt fixture (docs/adr/ADR-042.md decision 3 "准备命令", slice F1): pure
+    checks of its source, no build and no fixture."""
+    def test_fixture_prepare_imports_stay_in_fixture(self):
+        # Every module of fixture/ imports only the standard library and modules of fixture/ itself, and none reaches
+        # around that (no sys.path change, no importlib, no __import__).
+        import ast
+        own={p.stem for p in FIXTURE.glob('*.py')}
+        self.assertIn('prepare',own)
+        for path in sorted(FIXTURE.glob('*.py')):
+            tree=ast.parse(path.read_text(),str(path))
+            for node in ast.walk(tree):
+                if isinstance(node,ast.Import):names=[a.name for a in node.names]
+                elif isinstance(node,ast.ImportFrom):
+                    self.assertEqual(node.level,0,f'{path.name}: a relative import');names=[node.module or '']
+                else:
+                    if isinstance(node,ast.Attribute) and node.attr=='path' and isinstance(node.value,ast.Name) \
+                            and node.value.id=='sys':
+                        self.fail(f'{path.name}:{node.lineno}: sys.path')
+                    if isinstance(node,ast.Name) and node.id in ('__import__','importlib'):
+                        self.fail(f'{path.name}:{node.lineno}: {node.id}')
+                    continue
+                for name in names:
+                    top=name.split('.')[0]
+                    self.assertNotEqual(top,'importlib',f'{path.name}: importlib')
+                    self.assertTrue(top in sys.stdlib_module_names or top in own,
+                                    f'{path.name}:{node.lineno}: imports {name}, neither standard library nor fixture/')
+    def test_fixture_prepare_default_params_match_ac_064_01(self):
+        # The command's default parameters, against the locked scale: AC-064-01 (given/then) and the fixture paragraph
+        # and budget row of CR-028 §5.1 (both locked). Every number found must equal the default; each parameter must
+        # be found at least once.
+        import re
+        sys.path.insert(0,str(FIXTURE))
+        try:
+            import prepare
+        finally:
+            sys.path.remove(str(FIXTURE))
+        reqs=json.loads((ROOT/'contracts/requirements.json').read_text())
+        found=[]
+        def walk(o):
+            if isinstance(o,dict):
+                if o.get('id')=='AC-064-01':found.append(o['given']+'\n'+o['then'])
+                for v in o.values():walk(v)
+            elif isinstance(o,list):
+                for v in o:walk(v)
+        walk(reqs)
+        self.assertEqual(len(found),1)
+        cr=(ROOT/'docs/cr/CR-028-m4-detailed-spec.md').read_text()
+        lines=[l for l in cr.splitlines() if l.startswith('fixture_build') or l.startswith('| 百万事件夹具')]
+        self.assertEqual(len(lines),2,lines)
+        text=found[0]+'\n'+'\n'.join(lines)
+        num=lambda v:int(v.replace(',',''))  # noqa: E731
+        seen={k:[] for k in ('runs','iterations','events','objects','object_bytes','batch_rows','batch_bytes')}
+        for r,i in re.findall(r'(\d+)\s*Run\s*×\s*(\d+)\s*(?:轮|iteration)',text):
+            seen['runs'].append(int(r));seen['iterations'].append(int(i))
+        for e in re.findall(r'([\d,]{7,})\s*(?:条[^\d\n]{0,16})?事件',text):seen['events'].append(num(e))
+        for o,kib in re.findall(r'([\d,]{5,})\s*×\s*(\d+)\s*KiB',text):
+            seen['objects'].append(num(o));seen['object_bytes'].append(int(kib)*1024)
+        for rows,mib in re.findall(r'≤\s*(\d+)\s*行\s*/\s*(\d+)\s*MiB',text):
+            seen['batch_rows'].append(int(rows));seen['batch_bytes'].append(int(mib)*1048576)
+        for key,values in seen.items():
+            self.assertTrue(values,f'{key}: not stated in the locked text')
+            self.assertEqual(set(values),{prepare.DEFAULT[key]},key)
+        self.assertEqual(set(prepare.DEFAULT),set(seen))
+
 if __name__=='__main__':unittest.main()
