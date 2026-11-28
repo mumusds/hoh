@@ -2208,3 +2208,9 @@ E.4.1 的新建行固定 run_id、role、writer、kind、created_seq；全量 UP
 CR044-105 要求不完整生命周期事件为空语义变化，并在原 generation 追完诊断后可服务 H=W；附录 B 的 `TailKind` 却仍从原 `events` 的 `(run_id,kind,seq)` 索引取最新一条，`TailResumed` 固定取前4条。004 未存储生命周期有效性或有效事实的历史。若末尾 `run.cancelled {}` 无效，不能把它解释为取消；若此前有一个有效取消，也不能因为忽略最新条就说没有取消。按当前 SQL 取到无效条后返回503同样不满足105。直接向前逐条跳过可由任意长的无效前缀打破查询预算，新增 validity filter 而无对应索引也没有有界证明；把 `ui_event_index.kind` 改成伪 kind 违反§3.1原 kind不变的决定。
 
 新增红灯 `ui::tests::test_064_01_cr044_malformed_tail_has_no_effect_on_the_previous_valid_lifecycle` 用两个独立 SQLite 库分别覆盖“无前序有效取消”和“已有有效取消”，按生产 inserted 路径提交末尾损坏事件，期望保持原语义。`s5-impl2-065-malformed-tail-red.log` exit101，实际 `Busy("index_rebuilding: invalid lifecycle")`。这不是 Task producer GAP-01 的重复：即使源事件已经返回空变化集、基础身份/诊断和水位都正确完成，现有 TailKind 仍无法按获准登记得到最近有效历史值。需要 lead 指定获准的历史表示和有界 SQL/索引修订；本轮不自行增加004表/列/索引或改变原事件 kind。末批诊断的水位/Ready、真正SQL失败回滚、Host恢复等可以独立修复，不能用它们的PASS声称该历史读取缺口关闭。
+
+#### E.4.6 可独立完成的 Task phase 查询
+
+`ui_task::task_phase` 的旧 `spec_review::work_of` 查询没有 H 上界，会让未来的 `spec_review.opened` 把历史 H=0 的 implement 改成 readiness。`s5-impl2-147-task-phase-red.log` exit101 复现；改用附录 B 已登记的 TaskWorkOf/TaskRework，经 ServingGeneration 选代并绑定完整 task_id 与 H，Watermark 亦通过 stmt()。保留 work 的必填字段检查，损坏行不能被解释为 readiness；未解决 E.4.5 所述的完整无效历史表示问题。健康旧代继续服务、缺服务代拒绝、旧 H 不读取未来 work/rework 的产品查询自测通过。N=1000/16000 的 phase helper VM-step 分别为63/63（旧 H）、70/70（deep rework）、48/48（deep readiness），全扫描步数均为0；这是 helper 的预算，不是整个 ui_task winner 查询的预算。
+
+证据 `s5-impl2-150-task-phase-and-guards.log` exit0（17项，含64条登记计划），`s5-impl2-151-task-phase-http.log` exit0（15项）。原 ui_task 七项业务断言保留，SQL夹具补调用生产 inserted 维护身份。登记总数仍64，新增两个 phase StmtId 的源码守卫后覆盖38个唯一ID。ui_task 的三条 Task/Attempt/历史回退 prepare 与 deferred publication helper 仍未改写，不能把该独立修复称为四路由闭合或 Task reducer 等价。自测，非验收；CR保持DRAFT。
