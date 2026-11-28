@@ -1427,5 +1427,7 @@ fn role_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
+pub mod ui_save;
+
 #[cfg(test)]
 mod tests;

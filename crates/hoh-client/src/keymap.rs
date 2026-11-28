@@ -865,4 +865,95 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn keymap_validation_integrates_with_atomic_ui_save_and_refuses_conflicts_byte_identically() -> R
+    {
+        use hoh_core::config::{FILE, ui_save};
+
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join(".hoh"))?;
+        let initial = concat!(
+            "# keep header\n",
+            "config_version = \"1.0\"\n",
+            "[ui]\n",
+            "mode_cycle = [\"PLAN\", \"AUTO\"]\n",
+            "icons = \"ascii\"\n",
+        );
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, initial)?;
+
+        let schema = test_schema()?;
+        let mut map = Keymap::from_schema(schema.clone());
+
+        // Valid rebind persists atomically and reloads into the same effective map.
+        let valid_overrides = vec![
+            kb("list.copy", "list", "c"),
+            kb("palette.open", "global", "Ctrl+O"),
+        ];
+        let outcome = ui_save::update_keybindings(dir.path(), &valid_overrides, |kbs| {
+            map.apply_overrides(kbs)
+        })?;
+        assert_eq!(outcome.config.ui.keybindings, valid_overrides);
+        assert_eq!(
+            map.resolve(Scope::List, KeySpec::parse("c")?),
+            Some("list.copy")
+        );
+        assert_eq!(
+            map.resolve(Scope::Global, KeySpec::parse("Ctrl+O")?),
+            Some("palette.open")
+        );
+
+        let saved_bytes = std::fs::read(&path)?;
+        let map_before_conflict = map.clone();
+
+        // Conflicting save is refused with exact {a, b} details, leaving file and map unchanged.
+        let conflicting = vec![kb("list.copy", "list", "c"), kb("list.search", "list", "c")];
+        let err = match ui_save::update_keybindings(dir.path(), &conflicting, |kbs| {
+            map.apply_overrides(kbs)
+        }) {
+            Ok(out) => panic!("expected conflict refusal, got {out:?}"),
+            Err(e) => e,
+        };
+        match err {
+            ui_save::UiSaveError::InvalidKeymap(ref km_err) => {
+                assert_eq!(
+                    km_err.conflict_details(),
+                    Some(&ConflictDetails {
+                        a: BindingDetail {
+                            action: "list.copy".to_owned(),
+                            scope: "list".to_owned(),
+                            key: "c".to_owned(),
+                        },
+                        b: BindingDetail {
+                            action: "list.search".to_owned(),
+                            scope: "list".to_owned(),
+                            key: "c".to_owned(),
+                        },
+                    })
+                );
+            }
+            other => panic!("expected InvalidKeymap, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(&path)?, saved_bytes);
+        assert_eq!(map, map_before_conflict);
+
+        // Restore defaults clears only ui.keybindings, preserving mode_cycle/icons/comments.
+        let restored =
+            ui_save::restore_default_keybindings(dir.path(), |kbs| map.apply_overrides(kbs))?;
+        assert!(restored.config.ui.keybindings.is_empty());
+        assert_eq!(restored.config.ui.mode_cycle, vec!["PLAN", "AUTO"]);
+        assert_eq!(restored.config.ui.icons, "ascii");
+        assert_eq!(
+            map.resolve(Scope::Global, KeySpec::parse("Ctrl+P")?),
+            Some("palette.open")
+        );
+        assert_eq!(
+            map.resolve(Scope::List, KeySpec::parse("y")?),
+            Some("list.copy")
+        );
+        assert_eq!(map.resolve(Scope::List, KeySpec::parse("c")?), None);
+        assert!(std::fs::read_to_string(&path)?.contains("# keep header"));
+        Ok(())
+    }
 }
