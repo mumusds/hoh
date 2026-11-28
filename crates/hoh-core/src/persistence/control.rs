@@ -6,7 +6,7 @@ use super::writer::{self, Change, Commit, Ctx, Intent, NewEvent, StateCas};
 use super::{PersistError, sqlite_error};
 use crate::cancel::{PassEnd, Signal};
 use crate::ids::child_id;
-use crate::lifecycle::AttemptState;
+use crate::lifecycle::{AttemptState, Lifecycle};
 use crate::protocol::{RunState, TaskState};
 use crate::time::rfc3339_utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -214,6 +214,7 @@ pub(super) fn withdraw(
             params![attempt_id],
         )
         .map_err(sqlite_error)?;
+        let mut task_transition = Value::Null;
         if writer::parse::<TaskState>(&task_state)? == TaskState::Leased {
             // A withdrawn supervision turn's task is CANCELLED, never READY: its wake is rearmed instead
             // (docs/adr/ADR-025.md decision 3).
@@ -222,6 +223,7 @@ pub(super) fn withdraw(
             } else {
                 TaskState::Ready
             };
+            task_transition = json!({"from":task_state,"to":to.as_str()});
             cas.push(StateCas {
                 id: task_id.clone(),
                 expected_revision: task_revision,
@@ -234,7 +236,7 @@ pub(super) fn withdraw(
             event_id: child_id(&attempt_id, suffix),
             run_id: Some(run_id.to_owned()),
             kind,
-            payload: json!({"attempt_id": attempt_id, "task_id": task_id}),
+            payload: json!({"attempt_id": attempt_id, "task_id": task_id,"task_transition":task_transition}),
         });
     }
     Ok((cas, events))

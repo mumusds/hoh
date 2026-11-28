@@ -651,7 +651,7 @@ pub(super) fn reconcile_in(
             json!({"round_id": round.id, "candidate_id": round.candidate, "verdict": verdict,
                 "class": class.map(|c| format!("{c:?}").to_lowercase()), "inputs": inputs,
                 "source_task_ids": round.sources, "candidate_state": candidate, "result_status": results,
-                "published": published}),
+                "published": published, "tasks":{"qa":round.qa,"reviewer":round.reviewer}}),
         )];
         if !items.is_empty() {
             events.push(event(

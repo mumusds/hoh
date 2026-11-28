@@ -820,9 +820,17 @@ fn refusal_holds(
 fn block(
     tx: &Transaction<'_>,
     task: &Task,
-    event: NewEvent,
+    mut event: NewEvent,
     ctx: &super::writer::Ctx<'_>,
 ) -> Result<(), PersistError> {
+    let from: String = tx
+        .query_row(
+            "SELECT state FROM tasks WHERE task_id=?1",
+            [&task.task_id],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_error)?;
+    event.payload["task_transition"] = json!({"from":from,"to":"BLOCKED"});
     tx.execute(
         "UPDATE tasks SET blocked_reason = ?1, next_retry_at = NULL WHERE task_id = ?2",
         params![BlockedReason::NeedDecision.as_str(), task.task_id],
