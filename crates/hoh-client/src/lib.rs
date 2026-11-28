@@ -38,6 +38,7 @@ pub mod exit;
 mod follow;
 mod forward;
 mod help;
+pub mod keymap;
 pub mod keys;
 mod output;
 mod prompt;
