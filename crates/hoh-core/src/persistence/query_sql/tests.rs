@@ -273,7 +273,7 @@ fn s5_fix3_cached_statement_work_excludes_prior_unmeasured_helpers() -> R {
         let value: Option<i64> = stats.registered_row_optional(
             &conn,
             StmtId::TailKind,
-            params!["r", "run.incomplete", 0],
+            params!["r", "run.incomplete", 0, 1],
             |r| r.get(0),
         )?;
         assert_eq!(value, None);

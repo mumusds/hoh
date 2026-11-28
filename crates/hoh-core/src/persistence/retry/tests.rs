@@ -54,10 +54,9 @@ fn at(text: &str) -> R<SystemTime> {
     parse_rfc3339(text).ok_or_else(|| format!("not a time: {text}").into())
 }
 
-// Addendum 4 producer audit diagnostic. This witnesses an information gap, not a reducer rule:
-// the public Store accepts both requests but does not record the bit that decides the task CAS.
+// DC-M4T03S5c: the public repair producer must determine its actual Task transition.
 #[tokio::test]
-async fn cr044_producer_audit_repair_hold_is_not_recoverable_from_events() -> R {
+async fn cr044_repair_hold_is_determined_by_additive_event_facts() -> R {
     use crate::persistence::{AttemptFacts, Repair, RepairRequest, RepairVerdict};
     let mut observations = Vec::new();
     for hold in [false, true] {
@@ -120,10 +119,21 @@ async fn cr044_producer_audit_repair_hold_is_not_recoverable_from_events() -> R 
     }
     assert_eq!(observations[0].0, "BLOCKED");
     assert_eq!(observations[1].0, "RUNNING");
+    let changed = &observations[0].1[0].3;
+    let held = &observations[1].1[0].3;
     assert_eq!(
-        observations[0].1, observations[1].1,
-        "same event facts cannot determine these different authoritative states"
+        changed["task_transition"],
+        json!({"from":"RUNNING","to":"BLOCKED"})
     );
+    assert!(held.get("task_transition").is_some());
+    assert_eq!(held["task_transition"], Value::Null);
+    // Every previously equal field is still identical; only the additive fact distinguishes them.
+    for (_, _, _, p) in observations.iter_mut().flat_map(|o| &mut o.1) {
+        p.as_object_mut()
+            .ok_or("payload object")?
+            .remove("task_transition");
+    }
+    assert_eq!(observations[0].1, observations[1].1);
     Ok(())
 }
 

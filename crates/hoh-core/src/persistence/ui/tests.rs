@@ -987,3 +987,51 @@ fn test_064_01_cr044_live_nested_diagnostic_is_atomic_and_watermark_never_rewind
     }
     Ok(())
 }
+
+#[test]
+fn test_064_01_cr044_effective_history_matches_backfill_and_legacy_is_diagnosed() -> R {
+    let mut conn = db()?;
+    crate::persistence::hold::install(&conn)?;
+    append(
+        &conn,
+        "run.incomplete",
+        json!({"from":"RUNNING","stop":"budget","remaining":[]}),
+    )?;
+    append(
+        &conn,
+        "run.resumed",
+        json!({"from":"INCOMPLETE","to":"RUNNING","due":"user"}),
+    )?;
+    for _ in 0..40 {
+        append(&conn, "run.resumed", json!({}))?;
+    }
+    let legacy = append(
+        &conn,
+        "need_decision",
+        json!({"reason":"local_repairs_exhausted","task_id":"missing"}),
+    )?;
+    let h = crate::persistence::commands::max_seq(&conn)?;
+    assert!(!tail_hidden(&conn, "r", h)?);
+    assert_eq!(
+        conn.query_row(
+            "SELECT effective FROM ui_event_index WHERE generation=1 AND seq=?1",
+            [legacy],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+    assert_eq!(conn.query_row("SELECT count(*) FROM events WHERE json_extract(payload_json,'$.source_seq')=?1 AND json_extract(payload_json,'$.detail') LIKE '%ambiguous legacy repair%'",[legacy],|r|r.get::<_,i64>(0))?,1);
+    begin_new_generation(&conn, 1, h)?;
+    let mut state = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    while !state.index_ready {
+        let old = state.progress_key();
+        state = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+        assert_ne!(old, state.progress_key());
+    }
+    let rows = |g| -> R<Vec<(i64, String, i64)>> {
+        Ok(conn.prepare("SELECT seq,kind,effective FROM ui_event_index WHERE generation=?1 AND seq<=?2 ORDER BY seq")?.query_map(params![g,h], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<Result<_,_>>()?)
+    };
+    assert_eq!(rows(1)?, rows(state.generation)?);
+    assert!(!tail_hidden(&conn, "r", h)?);
+    Ok(())
+}
