@@ -97,6 +97,12 @@ pub enum UiSaveError<E = String> {
         expected: Option<String>,
         actual: Option<String>,
     },
+    /// Target file was atomically replaced on disk, but fsyncing `.hoh/` failed.
+    /// Callers must treat `outcome` as committed rather than retrying with the stale `d0`.
+    CommittedDirSyncFailed {
+        outcome: Box<SaveOutcome>,
+        source: std::io::Error,
+    },
     /// Underlying filesystem I/O failure.
     Io(std::io::Error),
 }
@@ -123,6 +129,10 @@ impl<E: fmt::Display> fmt::Display for UiSaveError<E> {
             Self::CasConflict { expected, actual } => write!(
                 f,
                 "config changed concurrently (expected digest {expected:?}, found {actual:?})"
+            ),
+            Self::CommittedDirSyncFailed { source, .. } => write!(
+                f,
+                "config committed (target replaced), but directory fsync failed: {source}"
             ),
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
@@ -338,6 +348,32 @@ fn commit_atomic<E, H>(
 where
     H: FnOnce(),
 {
+    commit_atomic_with_dir_sync(
+        project_root,
+        expected,
+        new_text,
+        new_config,
+        before_cas_check,
+        sync_directory,
+    )
+}
+
+fn sync_directory(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir).and_then(|d| d.sync_all())
+}
+
+fn commit_atomic_with_dir_sync<E, H, S>(
+    project_root: &Path,
+    expected: &ConfigSnapshot,
+    new_text: &str,
+    new_config: Config,
+    before_cas_check: H,
+    sync_dir: S,
+) -> Result<SaveOutcome, UiSaveError<E>>
+where
+    H: FnOnce(),
+    S: FnOnce(&Path) -> std::io::Result<()>,
+{
     let hoh_dir = project_root.join(".hoh");
     let target = project_root.join(FILE);
     ensure_hoh_dir_kind(&hoh_dir)?;
@@ -387,16 +423,20 @@ where
         let _ = std::fs::remove_file(&temp_path);
         return Err(UiSaveError::Io(err));
     }
-    std::fs::File::open(&hoh_dir)
-        .and_then(|dir| dir.sync_all())
-        .map_err(UiSaveError::Io)?;
-
+    let dir_sync_result = sync_dir(&hoh_dir);
     let cleaned = clean_stale_own_temps(&hoh_dir, Some(&temp_path));
-    Ok(SaveOutcome {
+    let outcome = SaveOutcome {
         digest: Some(new_digest),
         config: new_config,
         cleaned_temp_files: cleaned,
-    })
+    };
+    if let Err(source) = dir_sync_result {
+        return Err(UiSaveError::CommittedDirSyncFailed {
+            outcome: Box::new(outcome),
+            source,
+        });
+    }
+    Ok(outcome)
 }
 
 /// Checks `.hoh` via `symlink_metadata`: returns `Ok(true)` if it exists as a real directory, `Ok(false)` if absent,
@@ -1333,6 +1373,62 @@ mod tests {
         );
         assert!(hoh_file.is_file());
         assert_eq!(std::fs::read_to_string(&hoh_file)?, sentinel);
+        Ok(())
+    }
+
+    #[test]
+    fn dir_fsync_failure_after_rename_reports_committed_warning_and_still_cleans_temps() -> R {
+        let dir = tempfile::tempdir()?;
+        let original = "config_version = \"1.0\"\n[ui]\nmouse = true\n";
+        let path = write_config(dir.path(), original)?;
+        let hoh = dir.path().join(".hoh");
+
+        let dead_pid = reap_dead_pid()?;
+        let stale = hoh.join(format!(
+            "{TEMP_PREFIX}{dead_pid}-aabbccdd11223344-0{TEMP_SUFFIX}"
+        ));
+        std::fs::write(&stale, "stale crash residue")?;
+        set_file_mtime(
+            &stale,
+            std::time::SystemTime::now() - (STALE_TEMP_MIN_AGE + std::time::Duration::from_secs(60)),
+        )?;
+
+        let snapshot = read_snapshot::<String>(dir.path())?;
+        let bindings = vec![kb("list.copy", "list", "c")];
+        let raw_text = std::str::from_utf8(snapshot.raw_bytes.as_deref().ok_or("missing bytes")?)?;
+        let new_text = edit_set_keybindings(Some(raw_text), &bindings)?;
+        let new_config = verify_edited_config(&new_text, &snapshot, &bindings, accept_all)?;
+
+        let err = match commit_atomic_with_dir_sync::<String, _, _>(
+            dir.path(),
+            &snapshot,
+            &new_text,
+            new_config,
+            || {},
+            |_| Err(std::io::Error::other("simulated directory fsync error")),
+        ) {
+            Ok(out) => panic!("expected CommittedDirSyncFailed, got {out:?}"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("committed") && msg.contains("directory fsync failed"),
+            "warning message must state target is committed: {msg}"
+        );
+        match err {
+            UiSaveError::CommittedDirSyncFailed { outcome, source } => {
+                assert!(source.to_string().contains("simulated directory fsync error"));
+                assert_eq!(outcome.config.ui.keybindings, bindings);
+                assert_eq!(outcome.digest, Some(sha256_hex(&std::fs::read(&path)?)));
+                assert!(
+                    !stale.exists(),
+                    "stale-temp cleanup must still run after dir fsync failure"
+                );
+                assert!(outcome.cleaned_temp_files.contains(&stale));
+            }
+            other => panic!("expected CommittedDirSyncFailed (not plain Io), got {other:?}"),
+        }
+        assert_eq!(parse(&std::fs::read_to_string(&path)?)?.ui.keybindings, bindings);
         Ok(())
     }
 
