@@ -813,6 +813,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         3,
         include_str!("../../../../contracts/sql/003_ui_observability.sql"),
     ),
+    (
+        4,
+        include_str!("../../../../contracts/sql/004_ui_query_identities.sql"),
+    ),
 ];
 
 /// The values `CHECK(<column> IN (...))` allows for `table` in the schema this binary migrates to, in schema order;
