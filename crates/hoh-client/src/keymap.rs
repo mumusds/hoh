@@ -336,8 +336,29 @@ impl Keymap {
         Ok(map)
     }
 
+    /// Validate `overrides` over the schema defaults without mutating `self`.
+    /// Suitable for passing into `ui_save`'s validation callback before the atomic commit completes;
+    /// callers should call [`Self::apply_overrides`] only after the save returns `Ok`.
+    pub fn validate_overrides(&self, overrides: &[Keybinding]) -> Result<Vec<Binding>, KeymapError> {
+        let (_, effective) = self.compute_overrides(overrides)?;
+        Ok(effective)
+    }
+
     /// Validate `overrides` over the schema defaults; only replaces the effective map on `Ok`.
     pub fn apply_overrides(&mut self, overrides: &[Keybinding]) -> Result<(), KeymapError> {
+        let (parsed_overrides, candidate) = self.compute_overrides(overrides)?;
+        let index = build_index(&candidate);
+
+        self.overrides = parsed_overrides;
+        self.effective = candidate;
+        self.index = index;
+        Ok(())
+    }
+
+    fn compute_overrides(
+        &self,
+        overrides: &[Keybinding],
+    ) -> Result<(Vec<Binding>, Vec<Binding>), KeymapError> {
         let known: HashSet<&str> = self
             .schema
             .known_actions
@@ -360,12 +381,7 @@ impl Keymap {
         candidate.extend(parsed_overrides.iter().cloned());
 
         validate_effective_bindings(&candidate, &self.schema.palette_action)?;
-        let index = build_index(&candidate);
-
-        self.overrides = parsed_overrides;
-        self.effective = candidate;
-        self.index = index;
-        Ok(())
+        Ok((parsed_overrides, candidate))
     }
 
     /// Validate a complete list of bindings directly against a known action list and palette action.
@@ -886,14 +902,15 @@ mod tests {
         let schema = test_schema()?;
         let mut map = Keymap::from_schema(schema.clone());
 
-        // Valid rebind persists atomically and reloads into the same effective map.
+        // Valid rebind validates without mutating live map; apply overrides only after save returns Ok.
         let valid_overrides = vec![
             kb("list.copy", "list", "c"),
             kb("palette.open", "global", "Ctrl+O"),
         ];
         let outcome = ui_save::update_keybindings(dir.path(), &valid_overrides, |kbs| {
-            map.apply_overrides(kbs)
+            map.validate_overrides(kbs).map(|_| ())
         })?;
+        map.apply_overrides(&outcome.config.ui.keybindings)?;
         assert_eq!(outcome.config.ui.keybindings, valid_overrides);
         assert_eq!(
             map.resolve(Scope::List, KeySpec::parse("c")?),
@@ -910,7 +927,7 @@ mod tests {
         // Conflicting save is refused with exact {a, b} details, leaving file and map unchanged.
         let conflicting = vec![kb("list.copy", "list", "c"), kb("list.search", "list", "c")];
         let err = match ui_save::update_keybindings(dir.path(), &conflicting, |kbs| {
-            map.apply_overrides(kbs)
+            map.validate_overrides(kbs).map(|_| ())
         }) {
             Ok(out) => panic!("expected conflict refusal, got {out:?}"),
             Err(e) => e,
@@ -938,9 +955,12 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, saved_bytes);
         assert_eq!(map, map_before_conflict);
 
-        // Restore defaults clears only ui.keybindings, preserving mode_cycle/icons/comments.
-        let restored =
-            ui_save::restore_default_keybindings(dir.path(), |kbs| map.apply_overrides(kbs))?;
+        // Restore defaults clears only ui.keybindings, preserving mode_cycle/icons/comments;
+        // apply to live map only after restore returns Ok.
+        let restored = ui_save::restore_default_keybindings(dir.path(), |kbs| {
+            map.validate_overrides(kbs).map(|_| ())
+        })?;
+        map.apply_overrides(&restored.config.ui.keybindings)?;
         assert!(restored.config.ui.keybindings.is_empty());
         assert_eq!(restored.config.ui.mode_cycle, vec!["PLAN", "AUTO"]);
         assert_eq!(restored.config.ui.icons, "ascii");
@@ -954,6 +974,55 @@ mod tests {
         );
         assert_eq!(map.resolve(Scope::List, KeySpec::parse("c")?), None);
         assert!(std::fs::read_to_string(&path)?.contains("# keep header"));
+        Ok(())
+    }
+
+    #[test]
+    fn cas_conflict_after_validation_leaves_live_keymap_unchanged() -> R {
+        use hoh_core::config::{FILE, ui_save};
+
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join(".hoh"))?;
+        let initial = "config_version = \"1.0\"\n[ui]\nicons = \"ascii\"\n";
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, initial)?;
+
+        let snapshot = ui_save::read_snapshot::<KeymapError>(dir.path())?;
+        let mut map = Keymap::from_schema(test_schema()?);
+        let before = map.clone();
+
+        // Simulate concurrent disk edit after snapshot d0 was captured.
+        let concurrent = "config_version = \"1.0\"\n# external edit\n[ui]\nicons = \"unicode\"\n";
+        std::fs::write(&path, concurrent)?;
+
+        let valid_overrides = vec![
+            kb("list.copy", "list", "c"),
+            kb("palette.open", "global", "Ctrl+O"),
+        ];
+        let mut validated = false;
+        let res = ui_save::save_keybindings_cas(
+            dir.path(),
+            &snapshot,
+            &valid_overrides,
+            |kbs| {
+                map.validate_overrides(kbs)?;
+                validated = true;
+                Ok::<(), KeymapError>(())
+            },
+        );
+        if let Ok(outcome) = &res {
+            map.apply_overrides(&outcome.config.ui.keybindings)?;
+        }
+        assert!(validated, "validation callback must have succeeded before CAS check");
+        assert!(
+            matches!(res, Err(ui_save::UiSaveError::CasConflict { .. })),
+            "expected CasConflict, got {res:?}"
+        );
+        assert_eq!(
+            map, before,
+            "live Keymap must remain unchanged when save fails with CasConflict after validation"
+        );
+        assert_eq!(std::fs::read_to_string(&path)?, concurrent);
         Ok(())
     }
 }
