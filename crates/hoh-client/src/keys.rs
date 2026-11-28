@@ -130,7 +130,7 @@ impl KeySpec {
                 KeyModifiers::CONTROL if matches!(c, '4'..='7') => Some(Self { code, modifiers }),
                 _ => None,
             },
-            KeyCode::Char(c) if matches!(c, '/' | '?' | '.' | ',') => {
+            KeyCode::Char('/' | '?' | '.' | ',') => {
                 (modifiers == KeyModifiers::NONE).then_some(Self { code, modifiers })
             }
             KeyCode::Enter | KeyCode::Esc | KeyCode::Tab | KeyCode::Backspace => {

@@ -765,7 +765,9 @@ fn edit_set_keybindings(raw_text: Option<&str>, bindings: &[Keybinding]) -> Resu
                     let val = toml_edit::Value::Array(build_keybindings_array(bindings, true));
                     ui_table.insert("keybindings", toml_edit::Item::Value(val));
                 }
-                Some(_) => return Err("ui.keybindings entry has unsupported TOML item type".to_owned()),
+                Some(_) => {
+                    return Err("ui.keybindings entry has unsupported TOML item type".to_owned());
+                }
             }
         }
         Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
@@ -916,7 +918,9 @@ fn edit_remove_keybindings(raw_text: &str) -> Result<String, String> {
                         .and_then(|s| s.as_str())
                         .unwrap_or("")
                         .to_owned();
-                    next_key.leaf_decor_mut().set_prefix(format!("{prefix}{cur}"));
+                    next_key
+                        .leaf_decor_mut()
+                        .set_prefix(format!("{prefix}{cur}"));
                 } else {
                     orphan_comment_prefix = Some((anchor_pos, prefix));
                 }
@@ -1253,7 +1257,8 @@ mod tests {
         std::fs::write(&stale_own, "partial crash output")?;
         set_file_mtime(
             &stale_own,
-            std::time::SystemTime::now() - (STALE_TEMP_MIN_AGE + std::time::Duration::from_secs(60)),
+            std::time::SystemTime::now()
+                - (STALE_TEMP_MIN_AGE + std::time::Duration::from_secs(60)),
         )?;
         std::fs::write(&unrelated_tmp, "user temp")?;
         std::fs::write(&backup, "user backup")?;
@@ -1636,7 +1641,8 @@ mod tests {
         std::fs::write(&stale, "stale crash residue")?;
         set_file_mtime(
             &stale,
-            std::time::SystemTime::now() - (STALE_TEMP_MIN_AGE + std::time::Duration::from_secs(60)),
+            std::time::SystemTime::now()
+                - (STALE_TEMP_MIN_AGE + std::time::Duration::from_secs(60)),
         )?;
 
         let snapshot = read_snapshot::<String>(dir.path())?;
@@ -1663,7 +1669,11 @@ mod tests {
         );
         match err {
             UiSaveError::CommittedDirSyncFailed { outcome, source } => {
-                assert!(source.to_string().contains("simulated directory fsync error"));
+                assert!(
+                    source
+                        .to_string()
+                        .contains("simulated directory fsync error")
+                );
                 assert_eq!(outcome.config.ui.keybindings, bindings);
                 assert_eq!(outcome.digest, Some(sha256_hex(&std::fs::read(&path)?)));
                 assert!(
@@ -1674,7 +1684,10 @@ mod tests {
             }
             other => panic!("expected CommittedDirSyncFailed (not plain Io), got {other:?}"),
         }
-        assert_eq!(parse(&std::fs::read_to_string(&path)?)?.ui.keybindings, bindings);
+        assert_eq!(
+            parse(&std::fs::read_to_string(&path)?)?.ui.keybindings,
+            bindings
+        );
         Ok(())
     }
 
@@ -2336,7 +2349,10 @@ mod tests {
         assert!(verify_edited_config(valid_edited, &snapshot, &intended, accept_all).is_ok());
 
         for (label, tampered) in [
-            ("trailing web.port altered", valid_edited.replace("port = 8787", "port = 1")),
+            (
+                "trailing web.port altered",
+                valid_edited.replace("port = 8787", "port = 1"),
+            ),
             (
                 "budget.max_iterations altered",
                 valid_edited.replace("max_iterations = 42", "max_iterations = 7"),
@@ -2361,11 +2377,7 @@ mod tests {
         if std::env::var_os(CHILD_ENV).is_none() {
             let exe = std::env::current_exe()?;
             let output = std::process::Command::new("sh")
-                .args([
-                    "-c",
-                    "umask 077 && exec \"$@\"",
-                    "--",
-                ])
+                .args(["-c", "umask 077 && exec \"$@\"", "--"])
                 .arg(&exe)
                 .args([
                     "--exact",
