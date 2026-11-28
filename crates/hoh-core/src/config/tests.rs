@@ -60,6 +60,16 @@ fn test_018_01_no_config_and_the_example_give_the_same_effective_config() -> R {
     assert_eq!(a.budget.max_local_repairs, 3);
     assert_eq!(a.budget.max_protocol_repairs, 2);
     assert_eq!(a.budget.max_usd, None, "no USD default");
+    assert_eq!(a.ui.clipboard, "file");
+    assert_eq!(b.ui.clipboard, "file");
+    assert_eq!(
+        serde_json::to_value(&a)?["ui"]["clipboard"],
+        serde_json::json!("file")
+    );
+    assert_eq!(
+        serde_json::to_value(&b)?["ui"]["clipboard"],
+        serde_json::json!("file")
+    );
     assert_eq!(a, Config::default());
     // The scenario's observations (TEST-018-01): both effective configurations and the example's sha256 (M2T07R-56).
     if let Some(dir) = std::env::var_os("HOH_EVIDENCE_DIR") {
@@ -117,6 +127,7 @@ fn every_key_of_the_key_table_is_read_and_the_example_lists_them_all() -> R {
         "view",
         "statusline",
         "mouse",
+        "clipboard",
         "host",
         "port",
     ] {
@@ -163,6 +174,7 @@ deadline_at = "2026-12-31T00:00:00Z"
 view = "team"
 statusline = "standard"
 mouse = false
+clipboard = "file"
 [web]
 host = "::1"
 port = 9000
@@ -211,6 +223,7 @@ port = 9000
     );
     assert_eq!(config.ui.view, "team");
     assert!(!config.ui.mouse);
+    assert_eq!(config.ui.clipboard, "file");
     assert_eq!(config.web.host, "::1");
     assert_eq!(config.web.port, 9000);
     Ok(())
@@ -302,6 +315,7 @@ fn an_invalid_value_is_refused_with_its_key_path() {
         ("[budget]\ndeadline_at = \"tomorrow\"", "budget.deadline_at"),
         ("[ui]\nview = \"grid\"", "ui.view"),
         ("[ui]\nmouse = 1", "ui.mouse"),
+        ("[ui]\nclipboard = \"osc52\"", "ui.clipboard"),
         ("[web]\nhost = \"0.0.0.0\"", "web.host"),
         ("[web]\nport = 0", "web.port"),
         ("[web]\nport = 70000", "web.port"),
@@ -864,6 +878,48 @@ fn observability_section_is_validated_with_req_018_ranges_and_example_matches() 
             err.key.as_deref(),
             Some(&*format!("observability.{key}")),
             "{err}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ui_clipboard_defaults_to_file_and_refuses_osc52_and_other_values() -> R {
+    assert_eq!(Config::default().ui.clipboard, "file");
+    assert_eq!(
+        serde_json::to_value(Config::default())?["ui"]["clipboard"],
+        serde_json::json!("file")
+    );
+    let explicit = parse(&with("[ui]\nclipboard = \"file\""))?;
+    assert_eq!(explicit.ui.clipboard, "file");
+    assert_eq!(
+        serde_json::to_value(&explicit)?["ui"]["clipboard"],
+        serde_json::json!("file")
+    );
+    for raw in [
+        "\"osc52\"",
+        "\"OSC52\"",
+        "\"system\"",
+        "\"FILE\"",
+        "\"\"",
+        "1",
+        "true",
+        "[\"file\"]",
+    ] {
+        let error = refused(&with(&format!("[ui]\nclipboard = {raw}")));
+        assert_eq!(error.key.as_deref(), Some("ui.clipboard"), "{raw}: {error}");
+        assert_eq!(error.line, Some(3), "{raw}: {error}");
+        assert!(
+            !error.message.contains("unknown key"),
+            "{raw} must be refused as an invalid value of ui.clipboard, not an unknown key: {error}"
+        );
+        assert!(
+            error.to_string().contains("ui.clipboard"),
+            "{raw} error must name the key: {error}"
+        );
+        assert!(
+            error.message.contains("file"),
+            "{raw} error must name the allowed value 'file': {error}"
         );
     }
     Ok(())
