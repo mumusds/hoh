@@ -384,10 +384,10 @@ fn state_guard_names_exports_when_not_ignored_or_tracked() -> R {
     let state = root.join(".hoh");
     std::fs::create_dir_all(&state)?;
     std::fs::write(state.join(".gitignore"), "*\n")?;
-    std::fs::write(root.join("README.md"), "repo\n")?;
+    std::fs::write(root.join("tracked.txt"), "repo\n")?;
     for args in [
         &["init", "-q"][..],
-        &["add", "README.md"],
+        &["add", "tracked.txt"],
         &["commit", "-qm", "init"],
     ] {
         git(root, args)?;
