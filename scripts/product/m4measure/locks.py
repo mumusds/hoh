@@ -27,11 +27,21 @@ MACHINE_MEASURE = '/run/lock/hoh-m4-measure.lock'
 MACHINE_CONF = '/etc/tmpfiles.d/hoh-m4-measure.conf'
 TOPOLOGY = '# hoh-m4-locks '
 WAIT_CAP = 30.0
+REGISTRY_WAIT = WAIT_CAP  # the registry's LOCK_EX wait when the caller gives no deadline (M4T03F1-002)
 POLL = 0.05
 
 
 class FacilityError(Exception):
     """The registered measurement facility is not as registered: a FAIL, never a skip."""
+
+
+class RegistryBusy(FacilityError):
+    """The per-boot inode registry stayed locked past the caller's deadline (M4T03F1-002): nothing was registered.
+    `records` holds the registry's wait record (lock "registry", acquired_mono None, waited_s)."""
+
+    def __init__(self, record: dict):
+        super().__init__(f'the lock registry {record["path"]} was not free within {record["waited_s"]} s')
+        self.records = [record]
 
 
 class InheritError(Exception):
@@ -116,8 +126,18 @@ def policy(ls: LockSet) -> dict | None:
     raise FacilityError(f'{ls.conf} has no "f {ls.measure} ..." entry')
 
 
-def check_facility(ls: LockSet) -> dict:
-    """Registration state of the measurement lock; raises FacilityError when a registered facility is not compliant."""
+def check_facility(ls: LockSet, deadline: float | None = None) -> dict:
+    """Registration state of the measurement lock; raises FacilityError when a registered facility is not compliant,
+    RegistryBusy when the registry is not free by `deadline` (default: REGISTRY_WAIT from now)."""
+    fac = inspect_facility(ls)
+    if fac['registered']:
+        fac.update(register_inode(ls, fac['lock'], deadline))
+    return fac
+
+
+def inspect_facility(ls: LockSet) -> dict:
+    """The policy and the measurement lock file against it, without the registry (no lock taken); FacilityError when a
+    registered facility is not compliant."""
     rule = policy(ls)
     if rule is None:
         return {'registered': False, 'locks': ls.describe(),
@@ -134,11 +154,35 @@ def check_facility(ls: LockSet) -> dict:
         raise FacilityError(f'measurement lock {ls.measure} has mode {stat.S_IMODE(st.st_mode):o}, policy {rule["mode"]:o}')
     if st.st_uid != rule['uid'] or st.st_gid != rule['gid']:
         raise FacilityError(f'measurement lock {ls.measure} is owned by {st.st_uid}:{st.st_gid}, policy {rule["uid"]}:{rule["gid"]}')
-    boot = boot_id()
     lock = {'path': str(ls.measure), 'dev': st.st_dev, 'ino': st.st_ino, 'uid': st.st_uid, 'mode': f'{rule["mode"]:o}'}
+    return {'registered': True, 'locks': ls.describe(), 'policy': rule['line'], 'lock': lock}
+
+
+def _registry_lock(fd: int, path: Path, deadline: float) -> dict:
+    """LOCK_EX on the registry, polled until `deadline`: its wait record, or RegistryBusy."""
+    rec = {'lock': 'registry', 'path': str(path), 'requested_mono': time.monotonic(), 'acquired_mono': None,
+           'waited_s': 0.0}
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rec['acquired_mono'] = time.monotonic()
+            rec['waited_s'] = round(rec['acquired_mono'] - rec['requested_mono'], 3)
+            return rec
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                rec['waited_s'] = round(time.monotonic() - rec['requested_mono'], 3)
+                raise RegistryBusy(rec) from None
+            time.sleep(POLL)
+
+
+def register_inode(ls: LockSet, lock: dict, deadline: float | None = None) -> dict:
+    """The lock's inode against the first one registered under this boot_id (appended when there is none), under the
+    registry's LOCK_EX taken by `deadline` (default: REGISTRY_WAIT from now; RegistryBusy after it)."""
+    boot = boot_id()
+    deadline = time.monotonic() + REGISTRY_WAIT if deadline is None else deadline
     fd = os.open(ls.registry, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC, 0o644)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        wait = _registry_lock(fd, ls.registry, deadline)
         try:
             rows = [json.loads(line) for line in Path(ls.registry).read_text().splitlines() if line.strip()]
             first = next((r for r in rows if r['boot_id'] == boot and r['path'] == str(ls.measure)), None)
@@ -148,18 +192,17 @@ def check_facility(ls: LockSet) -> dict:
             raise FacilityError(f'the lock registry {ls.registry} is malformed ({type(exc).__name__}: {exc}); it is '
                                 f'never rewritten here') from None
         if first is None:
-            os.write(fd, (json.dumps({'boot_id': boot, 'path': str(ls.measure), 'dev': st.st_dev, 'ino': st.st_ino,
+            os.write(fd, (json.dumps({'boot_id': boot, 'path': str(ls.measure), 'dev': lock['dev'], 'ino': lock['ino'],
                                       'at': time.time(), 'by': os.getpid()}) + '\n').encode())
             state = 'new'
-        elif (first['dev'], first['ino']) != (st.st_dev, st.st_ino):
-            raise FacilityError(f'measurement lock {ls.measure} inode {st.st_dev}:{st.st_ino} differs from the first '
-                                f'registration {first["dev"]}:{first["ino"]} under boot {boot}')
+        elif (first['dev'], first['ino']) != (lock['dev'], lock['ino']):
+            raise FacilityError(f'measurement lock {ls.measure} inode {lock["dev"]}:{lock["ino"]} differs from the '
+                                f'first registration {first["dev"]}:{first["ino"]} under boot {boot}')
         else:
             state = 'match'
     finally:
         os.close(fd)
-    return {'registered': True, 'locks': ls.describe(), 'policy': rule['line'], 'boot_id': boot, 'lock': lock,
-            'registration': state}
+    return {'boot_id': boot, 'registration': state, 'registry': wait}
 
 
 def wait_cap(ls: LockSet, requested: float | None) -> float:
@@ -210,9 +253,12 @@ def _take(path: Path, flags: int, deadline: float, name: str, records: list) -> 
             time.sleep(POLL)
 
 
-def acquire_exclusive(ls: LockSet, cap: float | None = None, expect: dict | None = None) -> Held:
-    """Slot, then the D4 lock, exclusively, both within `cap` seconds in total; Busy if not."""
-    deadline = time.monotonic() + wait_cap(ls, cap)
+def acquire_exclusive(ls: LockSet, cap: float | None = None, expect: dict | None = None,
+                      deadline: float | None = None) -> Held:
+    """Slot, then the D4 lock, exclusively, both within `cap` seconds in total (and by `deadline`, the end of the
+    caller's admission budget, when given); Busy if not."""
+    limit = time.monotonic() + wait_cap(ls, cap)
+    deadline = limit if deadline is None else min(deadline, limit)
     records: list = []
     slot = _take(ls.slot, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, deadline, 'slot', records)
     if slot is None:

@@ -207,7 +207,7 @@ def exclusive(a, argv: list[str], say) -> int:
         say('FAIL: a measurement wrapper never runs inside another one (no upgrade, no second take)')
         return finish(1, result='FAIL', reason='NESTED_WRAPPER')
     try:
-        fac = locks.check_facility(ls)
+        fac = locks.inspect_facility(ls)  # the registry comes after the preparation-scope check (M4T03F1-002)
     except locks.FacilityError as exc:
         say(f'FAIL: measurement facility: {exc}')
         return finish(1, result='FAIL', reason='MEASUREMENT_FACILITY', detail=str(exc))
@@ -221,7 +221,8 @@ def exclusive(a, argv: list[str], say) -> int:
             f'(started under `flock`?): it takes both locks itself, so its request could only wait; run it outside')
         return finish(64, result='FAIL', reason='INHERITED_LOCK_DESCRIPTOR', inherited=inherited)
     # Any loaded preparation scope (a running fixture preparation or its residue) refuses at once, before any lock
-    # wait (docs/adr/ADR-042.md decision 3, M4T03R-705): MEASUREMENT_BUSY, class prepare_residue.
+    # wait, the registry's included (docs/adr/ADR-042.md decision 3, M4T03R-705, M4T03F1-002): MEASUREMENT_BUSY, class
+    # prepare_residue.
     try:
         residue = prepare_wrap.loaded_scopes(ls)
     except prepare_wrap.PrepareError as exc:
@@ -230,13 +231,28 @@ def exclusive(a, argv: list[str], say) -> int:
     if residue:
         say(f'MEASUREMENT_BUSY: preparation scope(s) loaded: {residue}; nothing started')
         write_json(out / 'busy.json', {'reason': 'MEASUREMENT_BUSY', 'classes': ['prepare_residue'], 'scopes': residue,
-                                       'waited_s': 0, 'load_started': 0})
+                                       'checked': 'before_any_lock', 'waited_s': 0, 'load_started': 0})
         return finish(EXIT_SKIPPED, result='SKIPPED', reason='MEASUREMENT_BUSY', classes=['prepare_residue'],
                       scopes=residue, waited_s=0, load_started=0)
+    # The registry's wait and the two locks' share one admission budget of `cap` seconds (M4T03F1-002).
+    deadline = time.monotonic() + cap
     try:
-        held = locks.acquire_exclusive(ls, cap, expect=fac['lock'])
+        fac.update(locks.register_inode(ls, fac['lock'], deadline))
+    except locks.RegistryBusy as busy:
+        waited = busy.records[0]['waited_s']
+        say(f'MEASUREMENT_BUSY: the lock registry was not free within {cap} s (waited {waited} s); nothing started')
+        write_json(out / 'busy.json', {'reason': 'MEASUREMENT_BUSY', 'admission': busy.records, 'waited_s': waited,
+                                       'load_started': 0})
+        return finish(EXIT_SKIPPED, result='SKIPPED', reason='MEASUREMENT_BUSY', admission=busy.records,
+                      waited_s=waited, load_started=0)
+    except locks.FacilityError as exc:
+        say(f'FAIL: measurement facility: {exc}')
+        return finish(1, result='FAIL', reason='MEASUREMENT_FACILITY', detail=str(exc))
+    registry_s = fac['registry']['waited_s']
+    try:
+        held = locks.acquire_exclusive(ls, cap, expect=fac['lock'], deadline=deadline)
     except locks.Busy as busy:
-        waited = round(sum(r['waited_s'] for r in busy.records), 3)
+        waited = round(registry_s + sum(r['waited_s'] for r in busy.records), 3)
         say(f'MEASUREMENT_BUSY: the two locks were not free within {cap} s (waited {waited} s); nothing started')
         write_json(out / 'busy.json', {'reason': 'MEASUREMENT_BUSY', 'admission': busy.records, 'waited_s': waited,
                                        'load_started': 0})

@@ -77,6 +77,26 @@ class Facility(unittest.TestCase):
     def test_the_fixture_seam_cannot_name_the_machine_locks(self):
         with self.assertRaises(ValueError):locks.LockSet.fixture(Path(locks.MACHINE_MEASURE).parent)
         self.assertTrue(locks.LockSet.machine().gate);self.assertFalse(self.ls.gate)
+    def test_a_held_registry_is_a_bounded_wait(self):
+        # M4T03F1-002: the registry's LOCK_EX wait ends at the caller's deadline, or REGISTRY_WAIT after the call, as a
+        # FacilityError (RegistryBusy) that records the real wait; nothing is registered.
+        from unittest import mock
+        fd=os.open(self.ls.registry,os.O_RDWR|os.O_CREAT|os.O_CLOEXEC,0o644);self.addCleanup(os.close,fd)
+        fcntl.flock(fd,fcntl.LOCK_EX)
+        t=time.monotonic()
+        with self.assertRaises(locks.RegistryBusy) as c:locks.check_facility(self.ls,deadline=time.monotonic()+0.3)
+        self.assertLess(time.monotonic()-t,2.0);self.assertIsInstance(c.exception,locks.FacilityError)
+        rec=c.exception.records[0];self.assertEqual((rec['lock'],rec['acquired_mono']),('registry',None))
+        self.assertGreaterEqual(rec['waited_s'],0.3)
+        with mock.patch.object(locks,'REGISTRY_WAIT',0.3):
+            t=time.monotonic()
+            with self.assertRaises(locks.RegistryBusy):locks.check_facility(self.ls)
+            self.assertLess(time.monotonic()-t,2.0)
+        self.assertEqual(self.ls.registry.read_text(),'')
+        fcntl.flock(fd,fcntl.LOCK_UN)
+        fac=locks.check_facility(self.ls,deadline=time.monotonic()+5)
+        self.assertEqual((fac['registration'],fac['registry']['lock']),('new','registry'))
+        self.assertLess(fac['registry']['waited_s'],5)
 
 class Admission(unittest.TestCase):
     """Slot first, then the D4 lock, both within one wait budget (C1); a busy pair is MEASUREMENT_BUSY."""
@@ -503,6 +523,18 @@ class Exclusive(unittest.TestCase):
         p.wait(timeout=60);rec=self.record()
         self.assertTrue(rec['proof_ok'],rec);self.assertEqual(rec['cleanup']['by'],'wrapper')
         wait_for(lambda:(self.out/'guardian/released.json').exists(),40,'the guardian proved and released too')
+        self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
+    def test_a_held_registry_is_busy_within_the_admission_budget(self):
+        # M4T03F1-002: the registry wait is part of the 2 s admission budget: with the registry held past it, exclusive
+        # ends MEASUREMENT_BUSY (78) while it is still held, waited_s the real wait, nothing started, no lock kept.
+        fd=os.open(self.ls.registry,os.O_RDWR|os.O_CREAT|os.O_CLOEXEC,0o644);self.addCleanup(os.close,fd)
+        fcntl.flock(fd,fcntl.LOCK_EX);marker=self.dir/'started';t=time.monotonic()
+        r=self.wrap('touch',str(marker),timeout=20)
+        elapsed=time.monotonic()-t;rec=self.record();busy=self.record('busy.json')
+        self.assertEqual((r.returncode,rec['reason']),(78,'MEASUREMENT_BUSY'),r.stderr)
+        self.assertLess(elapsed,10);self.assertGreaterEqual(busy['waited_s'],1.9);self.assertLess(busy['waited_s'],elapsed)
+        self.assertEqual([x['lock'] for x in busy['admission']],['registry'])
+        self.assertFalse(marker.exists());self.assertNotIn('guardian',rec);self.assertFalse((self.out/'guardian').exists())
         self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
     def test_an_unregistered_host_runs_nothing(self):
         # M4T03A-005 (Q4): without the lock policy `exclusive` is a FAIL: exit 1, no workload, no guardian.
