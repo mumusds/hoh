@@ -254,7 +254,8 @@ mod tests {
         use crate::codex::app_server::requests;
         // The longest request each adapter is sent for a text, and a text (NULs of six bytes, then plain bytes, well
         // under 256 KiB) that makes it exactly the frame limit: the agent's echo of that text is longer still.
-        let sent: [(Agent, fn(&str) -> Value); 2] = [
+        type Request = fn(&str) -> Value;
+        let sent: [(Agent, Request); 2] = [
             (Agent::Codex, |t| {
                 requests::turn_steer(i64::MAX, Some(UUID), Some(UUID), t)
             }),
@@ -302,7 +303,7 @@ mod tests {
                 .unwrap()
                 + 1
         );
-        assert!(frame_bytes(Agent::Codex, text) >= start.len().max(steer.len()) + 1);
+        assert!(frame_bytes(Agent::Codex, text) > start.len().max(steer.len()));
         assert!(
             start.contains(r#""method":"turn/start""#)
                 && steer.contains(r#""method":"turn/steer""#)
@@ -327,7 +328,7 @@ mod tests {
                 .max(prompt.len())
                 + 1
         );
-        assert!(frame_bytes(Agent::Pi, text) >= prompt.len() + 1);
+        assert!(frame_bytes(Agent::Pi, text) > prompt.len());
         assert!(prompt.contains(r#""type":"prompt""#));
         assert_eq!(
             frame_bytes(Agent::Claude, text),
