@@ -114,8 +114,22 @@ async fn test_013_05_upgrade_backfill_snapshot_boundaries_and_resume_keep_keys()
             store.reader()?.ui_identities("r", 4),
             Err(PersistError::Busy(_))
         ));
+        let first = store.ui_backfill().await?;
+        // CR044-105/301: the two unknown legacy task.started events append diagnostics.
+        // Ready must wait for those new facts, while every original H=4 assertion stays.
+        assert!(!first.index_ready);
+        assert_eq!(first.indexed_through, 4);
+        assert_eq!(
+            one(
+                &path,
+                "SELECT count(*) FROM events WHERE kind='runner.diagnostic'"
+            )?,
+            2
+        );
         let indexed = store.ui_backfill().await?;
         assert!(indexed.index_ready);
+        assert_eq!(indexed.generation, first.generation);
+        assert_eq!(indexed.indexed_through, 6);
         let h1 = store.reader()?.ui_identities("r", 4)?;
         assert_eq!(h1[0].iteration_key, Some(child_id("r", "iteration/1")));
         assert_eq!(h1[1].iteration_key, h1[0].iteration_key);
@@ -151,8 +165,10 @@ async fn test_013_05_upgrade_backfill_snapshot_boundaries_and_resume_keep_keys()
                     ..Default::default()
                 })
                 .await?;
+            let resumed_h = store.reader()?.max_seq()?;
+            assert_eq!(resumed_h, 8, "two resume facts follow the two diagnostics");
             assert_eq!(
-                store.reader()?.ui_identities("r", 6)?[2].iteration_key,
+                store.reader()?.ui_identities("r", resumed_h)?[2].iteration_key,
                 Some(child_id("r", "iteration/2"))
             );
             assert_eq!(store.reader()?.ui_identities("r", 4)?, h1);
@@ -245,12 +261,37 @@ async fn test_013_05_upgrade_backfill_resumes_a_durable_bounded_checkpoint() -> 
     assert_eq!(second.generation, first.generation);
     assert_eq!(second.indexed_through, 1000);
     assert!(!second.index_ready);
-    let last = store.ui_backfill().await?;
+    let mut last = store.ui_backfill().await?;
+    // The original 500/1000 durable checkpoints are unchanged. Unknown legacy
+    // kinds now also have one public diagnostic each, all consumed before Ready.
+    assert!(!last.index_ready);
+    assert_eq!(last.indexed_through, 1500);
+    for _ in 0..3 {
+        if last.index_ready {
+            break;
+        }
+        last = store.ui_backfill().await?;
+    }
     assert!(last.index_ready);
-    assert_eq!(last.indexed_through, 1001);
+    assert_eq!(last.generation, first.generation);
+    assert_eq!(last.indexed_through, 2002);
     assert_eq!(store.reader()?.ui_identities("r", 1001)?.len(), 1001);
     assert_eq!(store.ui_backfill().await?, last);
-    assert_eq!(one(&path, "SELECT count(*) FROM events")?, 1001);
+    assert_eq!(
+        one(
+            &path,
+            "SELECT count(*) FROM events WHERE kind='task.updated'"
+        )?,
+        1001
+    );
+    assert_eq!(
+        one(
+            &path,
+            "SELECT count(*) FROM events WHERE kind='runner.diagnostic'"
+        )?,
+        1001
+    );
+    assert_eq!(one(&path, "SELECT count(*) FROM events")?, 2002);
     Ok(())
 }
 
