@@ -8,8 +8,7 @@ fn seeded_db() -> R<Connection> {
     crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
     conn.execute_batch(
         "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','2026-11-26T00:00:00Z');
-         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r1','p',NULL,'RUNNING','BUILD','2026-11-26T00:00:00Z');
-         INSERT INTO ui_index_generations(generation,indexed_through,target_watermark,index_ready,active) VALUES(1,0,0,1,1);",
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r1','p',NULL,'RUNNING','BUILD','2026-11-26T00:00:00Z');",
     )?;
     Ok(conn)
 }
