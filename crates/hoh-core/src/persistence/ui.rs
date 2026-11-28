@@ -1,8 +1,68 @@
 //! Rebuildable event identities. The engineering iteration counter and Task ownership are never changed here.
+use super::query_sql::{StmtId, stmt};
 use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
+
+// The actor reads this only after the source transaction has rolled back. Keeping the
+// notification outside SQLite is necessary: a row written inside that transaction rolls back too.
+pub(super) type LiveIndexFailure = (Option<String>, String);
+
+thread_local! {
+    static LIVE_FAILURE: std::cell::RefCell<Option<LiveIndexFailure>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn take_live_failure() -> Option<LiveIndexFailure> {
+    LIVE_FAILURE.with(|failure| failure.borrow_mut().take())
+}
+
+pub(super) fn recover_live_failure(
+    conn: &mut Connection,
+    error: &LiveIndexFailure,
+    ctx: &super::writer::Ctx<'_>,
+) -> Result<UiIndexStatus, PersistError> {
+    let tx = super::writer::begin(conn, ctx)?;
+    let latest = status(&tx)?;
+    let active = status_counted(&tx, &mut super::pages::QueryStats::default())?;
+    if active.index_ready {
+        tx.execute(
+            "UPDATE ui_index_generations SET active=0,index_ready=0 WHERE generation=?1",
+            [active.generation],
+        )
+        .map_err(sqlite_error)?;
+    }
+    if latest.index_ready || latest.generation == 0 {
+        let max: i64 = stmt(&tx, StmtId::Watermark)?
+            .query_row([], |r| r.get(0))
+            .map_err(sqlite_error)?;
+        begin_new_generation(&tx, latest.generation, max)?;
+    }
+    let state = status(&tx)?;
+    let event_id = format!("ui-index/{}/live-failure", state.generation);
+    let recorded: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE event_id=?1)",
+            [&event_id],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_error)?;
+    if !recorded && let Some(project) = error.0.as_ref() {
+        super::writer::insert_event(
+            &tx,
+            &super::writer::NewEvent {
+                intent: super::writer::Intent::Record,
+                project_id: project.clone(),
+                run_id: None,
+                event_id,
+                kind: crate::kinds::ProducedEventKind::RunnerDiagnostic,
+                payload: serde_json::json!({"reason":"ui_live_projection_failed","generation":state.generation,"detail":error.1}),
+            },
+        )?;
+    }
+    super::writer::commit(tx, ctx)?;
+    status(conn)
+}
 
 pub(super) fn inserted(
     conn: &Connection,
@@ -11,7 +71,33 @@ pub(super) fn inserted(
     kind: &str,
     payload: &Value,
 ) -> Result<(), PersistError> {
-    // A migration test can deliberately open an older schema. Production always opens migration 003.
+    let result = insert_live(conn, seq, run, kind, payload);
+    if let Err(error) = &result {
+        let captured = conn
+            .query_row("SELECT project_id FROM events WHERE seq=?1", [seq], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional();
+        let (project, detail) = match captured {
+            Ok(project) => (project, error.to_string()),
+            Err(probe) => (
+                None,
+                format!("{error}; failed to capture source project: {probe}"),
+            ),
+        };
+        LIVE_FAILURE.with(|failure| *failure.borrow_mut() = Some((project, detail)));
+    }
+    result
+}
+
+fn insert_live(
+    conn: &Connection,
+    seq: i64,
+    run: Option<&str>,
+    kind: &str,
+    payload: &Value,
+) -> Result<(), PersistError> {
+    // A migration test can deliberately open an older schema. Production opens migration 004.
     let exists: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='ui_index_generations')",
@@ -22,24 +108,27 @@ pub(super) fn inserted(
     if !exists {
         return Ok(());
     }
-    conn.execute("INSERT INTO ui_index_generations(generation,target_watermark,index_ready,active) SELECT 1,?1,?2,?2 WHERE NOT EXISTS(SELECT 1 FROM ui_index_generations)",params![seq,i64::from(seq==1)]).map_err(sqlite_error)?;
-    let active: Option<i64> = conn
-        .query_row(
-            "SELECT generation FROM ui_index_generations WHERE active=1",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sqlite_error)?;
-    if let Some(generation) = active {
-        if !try_index(conn, generation, seq, run, kind, payload)? {
-            return Ok(());
+    if status(conn)?.generation == 0 {
+        stmt(conn, StmtId::GenerationCreate)?
+            .execute(params![1, seq, seq == 1])
+            .map_err(sqlite_error)?;
+    }
+    // A building generation is never a live target, even while it is the newest generation.
+    let active = status_counted(conn, &mut super::pages::QueryStats::default())?;
+    if active.index_ready {
+        let diagnostic = try_index(conn, active.generation, seq, run, kind, payload)?;
+        let changed = stmt(conn, StmtId::LiveGenerationAdvance)?
+            .execute(params![active.generation, seq])
+            .map_err(sqlite_error)?;
+        exact_one(changed, "LiveGenerationAdvance")?;
+        if let Some(reason) = diagnostic {
+            diagnose(conn, active.generation, seq, &reason)?;
         }
-        conn.execute("UPDATE ui_index_generations SET indexed_through=?1,target_watermark=?1 WHERE generation=?2",params![seq,generation]).map_err(sqlite_error)?;
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn index_event(
     conn: &Connection,
     generation: i64,
@@ -49,6 +138,17 @@ pub(super) fn index_event(
     payload: &Value,
 ) -> Result<(), PersistError> {
     validate(kind, payload)?;
+    index_base(conn, generation, seq, run, kind, payload)
+}
+
+fn index_base(
+    conn: &Connection,
+    generation: i64,
+    seq: i64,
+    run: Option<&str>,
+    kind: &str,
+    payload: &Value,
+) -> Result<(), PersistError> {
     let iteration = if let Some(run) = run {
         let (number,start):(i64,i64)=conn.query_row("SELECT coalesce(max(number),0)+1,coalesce(max(close_seq),0) FROM ui_iteration_ranges WHERE generation=?1 AND run_id=?2 AND close_seq IS NOT NULL",params![generation,run],|r|Ok((r.get(0)?,r.get(1)?))).map_err(sqlite_error)?;
         let key = child_id(run, &format!("iteration/{number}"));
@@ -136,7 +236,7 @@ pub(super) fn at(
     watermark: i64,
 ) -> Result<Vec<UiIdentity>, PersistError> {
     let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
-    let state = status(&tx)?;
+    let state = status_counted(&tx, &mut super::pages::QueryStats::default())?;
     if !state.index_ready || state.indexed_through < watermark {
         return Err(PersistError::Busy("index_rebuilding".into()));
     }
@@ -151,39 +251,102 @@ pub(super) fn at(
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UiIndexStatus {
     pub generation: i64,
     pub indexed_through: i64,
     pub target_watermark: i64,
     pub index_ready: bool,
+    pub pending_seq: Option<i64>,
+    pub pending_key: Option<String>,
 }
-pub(super) fn status(conn: &Connection) -> Result<UiIndexStatus, PersistError> {
-    conn.query_row("SELECT generation,indexed_through,target_watermark,index_ready FROM ui_index_generations ORDER BY generation DESC LIMIT 1",[],|r|Ok(UiIndexStatus{generation:r.get(0)?,indexed_through:r.get(1)?,target_watermark:r.get(2)?,index_ready:r.get(3)?})).optional().map_err(sqlite_error).map(|s|s.unwrap_or(UiIndexStatus{generation:0,indexed_through:0,target_watermark:0,index_ready:false}))
+impl UiIndexStatus {
+    /// Durable progress includes the exact sub-checkpoint bytes, not only the source-event seq.
+    pub fn progress_key(&self) -> (i64, i64, Option<i64>, Option<String>) {
+        (
+            self.generation,
+            self.indexed_through,
+            self.pending_seq,
+            self.pending_key.clone(),
+        )
+    }
 }
 
+/// The latest build, for the Host supervisor. It may differ from the serving generation.
+pub(super) fn status(conn: &Connection) -> Result<UiIndexStatus, PersistError> {
+    stmt(conn, StmtId::BuildStatus)?
+        .query_row([], |r| {
+            Ok(UiIndexStatus {
+                generation: r.get(0)?,
+                indexed_through: r.get(1)?,
+                target_watermark: r.get(2)?,
+                index_ready: r.get::<_, bool>(3)? && r.get::<_, i64>(4)? == 4,
+                pending_seq: r.get(5)?,
+                pending_key: r.get(6)?,
+            })
+        })
+        .optional()
+        .map_err(sqlite_error)
+        .map(Option::unwrap_or_default)
+}
+
+/// Only an active, ready v4 generation is a reader's snapshot source.
 pub(super) fn status_counted(
     conn: &Connection,
     stats: &mut super::pages::QueryStats,
 ) -> Result<UiIndexStatus, PersistError> {
     stats
-        .registered_row_optional(conn, super::query_sql::StmtId::IndexStatus, [], |r| {
+        .registered_row_optional(conn, StmtId::ServingGeneration, [], |r| {
             Ok(UiIndexStatus {
                 generation: r.get(0)?,
                 indexed_through: r.get(1)?,
                 target_watermark: r.get(2)?,
                 index_ready: r.get(3)?,
+                pending_seq: None,
+                pending_key: None,
             })
         })
-        .map(|s| {
-            s.unwrap_or(UiIndexStatus {
-                generation: 0,
-                indexed_through: 0,
-                target_watermark: 0,
-                index_ready: false,
-            })
-        })
+        .map(Option::unwrap_or_default)
 }
+
+pub(super) fn serving_at(conn: &Connection, h: i64) -> Result<UiIndexStatus, PersistError> {
+    if conn.is_autocommit() {
+        return Err(PersistError::IntegrityViolation(
+            "UI serving status requires the caller's read transaction".into(),
+        ));
+    }
+    let mut stats = super::pages::QueryStats::default();
+    let max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;
+    if h < 0 || h > max {
+        return Err(PersistError::IntegrityViolation(
+            "UI serving watermark is outside the read snapshot".into(),
+        ));
+    }
+    let mut serving = status_counted(conn, &mut stats)?;
+    serving.index_ready &= serving.indexed_through >= h;
+    Ok(serving)
+}
+
+fn exact_one(changed: usize, operation: &str) -> Result<(), PersistError> {
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(PersistError::IntegrityViolation(format!(
+            "UI {operation} affected {changed} rows, expected exactly one"
+        )))
+    }
+}
+
+fn activate(conn: &Connection, generation: i64, watermark: i64) -> Result<(), PersistError> {
+    stmt(conn, StmtId::GenerationDeactivate)?
+        .execute([])
+        .map_err(sqlite_error)?;
+    let changed = stmt(conn, StmtId::GenerationReady)?
+        .execute(params![generation, watermark])
+        .map_err(sqlite_error)?;
+    exact_one(changed, "GenerationReady")
+}
+
 pub(super) fn backfill(
     conn: &mut Connection,
     ctx: &super::writer::Ctx<'_>,
@@ -207,34 +370,31 @@ pub(super) fn backfill(
     let max: i64 = tx
         .query_row("SELECT coalesce(max(seq),0) FROM events", [], |r| r.get(0))
         .map_err(sqlite_error)?;
-    tx.execute("INSERT INTO ui_index_generations(generation,target_watermark) SELECT 1,?1 WHERE NOT EXISTS(SELECT 1 FROM ui_index_generations)",[max]).map_err(sqlite_error)?;
-    let mut state = status(&tx)?;
-    // A startup integrity check catches holes without changing a healthy generation on an ordinary reopen.
-    if state.index_ready {
-        let missing:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM events e LEFT JOIN ui_event_index i ON i.seq=e.seq AND i.generation=?1 WHERE e.seq<=?2 AND i.seq IS NULL)",params![state.generation,state.indexed_through],|r|r.get(0)).map_err(sqlite_error)?;
-        if missing {
-            begin_new_generation(&tx, state.generation, max)?;
-            state = status(&tx)?;
-        } else if state.indexed_through == max {
-            complete_boundaries(&tx, state.generation)?;
-            super::writer::commit(tx, ctx)?;
-            return status(conn);
-        }
+    if status(&tx)?.generation == 0 {
+        stmt(&tx, StmtId::GenerationCreate)?
+            .execute(params![1, max, false])
+            .map_err(sqlite_error)?;
     }
-    tx.execute(
-        "UPDATE ui_index_generations SET target_watermark=?1 WHERE generation=?2",
-        params![max, state.generation],
-    )
-    .map_err(sqlite_error)?;
+    let mut state = status(&tx)?;
+    // A damaged active generation must stop serving, whereas an explicitly requested
+    // later v4 rebuild retains its healthy predecessor until the final atomic switch.
+    if state.index_ready {
+        tx.execute(
+            "UPDATE ui_index_generations SET active=0,index_ready=0 WHERE generation=?1",
+            [state.generation],
+        )
+        .map_err(sqlite_error)?;
+        begin_new_generation(&tx, state.generation, max)?;
+        state = status(&tx)?;
+    }
     // Only identity/lifecycle fields cross the backfill boundary; legacy megabyte transcripts stay untouched.
     let sql = "SELECT seq,run_id,kind,CASE WHEN json_valid(payload_json) THEN json_object('input_id',json_extract(payload_json,'$.input_id'),'task_id',json_extract(payload_json,'$.task_id'),'candidate_id',json_extract(payload_json,'$.candidate_id'),'iteration',json_extract(payload_json,'$.iteration'),'attempt_id',json_extract(payload_json,'$.attempt_id'),'role',json_extract(payload_json,'$.role'),'target_role',json_extract(payload_json,'$.target_role'),'role_epoch',json_extract(payload_json,'$.role_epoch'),'session_id',json_extract(payload_json,'$.session_id'),'state',json_extract(payload_json,'$.state'),'from',json_extract(payload_json,'$.from'),'to',json_extract(payload_json,'$.to'),'command_id',json_extract(payload_json,'$.command_id'),'reason',json_extract(payload_json,'$.reason'),'due',json_extract(payload_json,'$.due'),'stop',json_extract(payload_json,'$.stop'),'remaining',json_extract(payload_json,'$.remaining')) ELSE '{}' END FROM events WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 500";
-    let mut stmt = tx.prepare(sql).map_err(sqlite_error)?;
-    let mut rows = stmt
+    let mut source = tx.prepare(sql).map_err(sqlite_error)?;
+    let mut rows = source
         .query(params![state.indexed_through, max])
         .map_err(sqlite_error)?;
     let mut bytes = 0usize;
     let mut through = state.indexed_through;
-    let mut valid = true;
     while let Some(row) = rows.next().map_err(sqlite_error)? {
         let seq: i64 = row.get(0).map_err(sqlite_error)?;
         let run: Option<String> = row.get(1).map_err(sqlite_error)?;
@@ -246,17 +406,37 @@ pub(super) fn backfill(
         }
         let payload: Value =
             serde_json::from_str(&raw).map_err(|e| PersistError::Storage(e.to_string()))?;
-        if !try_index(&tx, state.generation, seq, run.as_deref(), &kind, &payload)? {
-            valid = false;
-            break;
+        if let Some(reason) =
+            try_index(&tx, state.generation, seq, run.as_deref(), &kind, &payload)?
+        {
+            diagnose(&tx, state.generation, seq, &reason)?;
         }
         bytes += size;
         through = seq;
     }
     drop(rows);
-    drop(stmt);
-    let ready = valid && through == max && complete_boundaries(&tx, state.generation)?;
-    tx.execute("UPDATE ui_index_generations SET indexed_through=?1,index_ready=?2,active=?2 WHERE generation=?3",params![through,ready,state.generation]).map_err(sqlite_error)?;
+    drop(source);
+    let boundaries = complete_boundaries(&tx, state.generation)?;
+    // The boundary check and malformed-event diagnostic may have appended events in this batch.
+    let watermark: i64 = stmt(&tx, StmtId::Watermark)?
+        .query_row([], |r| r.get(0))
+        .map_err(sqlite_error)?;
+    let changed = stmt(&tx, StmtId::GenerationAdvance)?
+        .execute(params![
+            state.generation,
+            through,
+            watermark,
+            state.pending_seq,
+            state.pending_key,
+            state.indexed_through,
+            state.pending_seq,
+            state.pending_key
+        ])
+        .map_err(sqlite_error)?;
+    exact_one(changed, "GenerationAdvance")?;
+    if boundaries && through == watermark && state.pending_seq.is_none() {
+        activate(&tx, state.generation, watermark)?;
+    }
     super::writer::commit(tx, ctx)?;
     status(conn)
 }
@@ -264,16 +444,12 @@ pub(super) fn backfill(
 /// Start a fresh index generation in the caller's write transaction (shared by production hole repair
 /// and debug rebuild triggers, CR-028 §2).
 fn begin_new_generation(conn: &Connection, current_gen: i64, max: i64) -> Result<(), PersistError> {
-    conn.execute(
-        "UPDATE ui_index_generations SET active=0 WHERE active=1",
-        [],
-    )
-    .map_err(sqlite_error)?;
-    conn.execute(
-        "INSERT INTO ui_index_generations(generation,target_watermark) VALUES(?1,?2)",
-        params![current_gen + 1, max],
-    )
-    .map_err(sqlite_error)?;
+    let next = current_gen
+        .checked_add(1)
+        .ok_or_else(|| PersistError::IntegrityViolation("UI generation overflow".into()))?;
+    stmt(conn, StmtId::GenerationCreate)?
+        .execute(params![next, max, false])
+        .map_err(sqlite_error)?;
     Ok(())
 }
 
@@ -297,9 +473,9 @@ pub(super) fn debug_rebuild(
     }
     let mut state = backfill(conn, ctx)?;
     while !state.index_ready && state.indexed_through < state.target_watermark {
-        let prev = state.indexed_through;
+        let prev = state.progress_key();
         state = backfill(conn, ctx)?;
-        if state.indexed_through == prev {
+        if state.progress_key() == prev {
             break;
         }
     }
@@ -401,6 +577,8 @@ fn validate(kind: &str, p: &Value) -> Result<(), PersistError> {
     }
     Ok(())
 }
+/// Classification failures have no state transition. SQL and authoritative-boundary errors
+/// from applying the base identity remain errors and roll back the source transaction.
 fn try_index(
     conn: &Connection,
     generation: i64,
@@ -408,56 +586,49 @@ fn try_index(
     run: Option<&str>,
     kind: &str,
     p: &Value,
-) -> Result<bool, PersistError> {
-    conn.execute_batch("SAVEPOINT public_ui_identity")
+) -> Result<Option<String>, PersistError> {
+    let diagnostic = if crate::kinds::ProducedEventKind::parse(kind).is_none() {
+        Some(format!("unclassified event kind: {kind}"))
+    } else {
+        validate(kind, p).err().map(|error| error.to_string())
+    };
+    index_base(conn, generation, seq, run, kind, p)?;
+    Ok(diagnostic)
+}
+
+fn diagnose(
+    conn: &Connection,
+    generation: i64,
+    seq: i64,
+    reason: &str,
+) -> Result<(), PersistError> {
+    let event_id = format!("ui-index/{generation}/invalid/{seq}");
+    let recorded: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE event_id=?1)",
+            [&event_id],
+            |r| r.get(0),
+        )
         .map_err(sqlite_error)?;
-    match index_event(conn, generation, seq, run, kind, p) {
-        Ok(()) => {
-            conn.execute_batch("RELEASE public_ui_identity")
-                .map_err(sqlite_error)?;
-            Ok(true)
-        }
-        Err(e) => {
-            conn.execute_batch("ROLLBACK TO public_ui_identity; RELEASE public_ui_identity")
-                .map_err(sqlite_error)?;
-            if !matches!(e, PersistError::IntegrityViolation(_)) {
-                return Err(e);
-            }
-            conn.execute(
-                "UPDATE ui_index_generations SET active=0,index_ready=0 WHERE generation=?1",
-                [generation],
-            )
+    if !recorded {
+        let project: String = conn
+            .query_row("SELECT project_id FROM events WHERE seq=?1", [seq], |r| {
+                r.get(0)
+            })
             .map_err(sqlite_error)?;
-            // The diagnostic is independent of the source payload and cannot recursively rebuild this generation.
-            let event_id = format!("ui-index/{generation}/invalid/{seq}");
-            let recorded: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM events WHERE event_id=?1)",
-                    [&event_id],
-                    |r| r.get(0),
-                )
-                .map_err(sqlite_error)?;
-            if !recorded {
-                let project: String = conn
-                    .query_row("SELECT project_id FROM events WHERE seq=?1", [seq], |r| {
-                        r.get(0)
-                    })
-                    .map_err(sqlite_error)?;
-                super::writer::insert_event(
-                    conn,
-                    &super::writer::NewEvent {
-                        intent: super::writer::Intent::Record,
-                        project_id: project,
-                        run_id: None,
-                        event_id,
-                        kind: crate::kinds::ProducedEventKind::RunnerDiagnostic,
-                        payload: serde_json::json!({"reason":"ui_index_invalid","source_seq":seq,"generation":generation,"detail":e.to_string()}),
-                    },
-                )?;
-            }
-            Ok(false)
-        }
+        super::writer::insert_event(
+            conn,
+            &super::writer::NewEvent {
+                intent: super::writer::Intent::Record,
+                project_id: project,
+                run_id: None,
+                event_id,
+                kind: crate::kinds::ProducedEventKind::RunnerDiagnostic,
+                payload: serde_json::json!({"reason":"ui_index_invalid","source_seq":seq,"generation":generation,"detail":reason}),
+            },
+        )?;
     }
+    Ok(())
 }
 pub(super) fn tail_hidden(conn: &Connection, run: &str, h: i64) -> Result<bool, PersistError> {
     tail_hidden_counted(conn, run, h, None)
