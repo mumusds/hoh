@@ -71,10 +71,13 @@ FIELDS = {
     'manifest_symlink': [('FIXTURE_NOT_REGULAR', 'manifest')],
     'manifest_not_json': [('FIXTURE_PROVENANCE', 'manifest')],
     'manifest_not_object': [('FIXTURE_PROVENANCE', 'manifest')],
+    'hard_link': [('FIXTURE_NOT_REGULAR', str(DB))],
+    'rewritten_after_copy': [('FIXTURE_ROOT_CHANGED', 'listing')],
 }
 # Cases whose whole mismatch list is the targeted one: the fault breaks nothing else (a real contiguous batch), or
 # verification stops at the step that found it (M4T03F2-103: no cascaded inventory or copy errors after step 1).
-EXACT = {'batch_rows', 'root_symlink', 'manifest_symlink', 'manifest_not_json', 'manifest_not_object'}
+EXACT = {'batch_rows', 'root_symlink', 'manifest_symlink', 'manifest_not_json', 'manifest_not_object', 'hard_link',
+         'rewritten_after_copy'}
 # The step at which verification ends early; every other case runs through closing.
 STOP = {'missing_manifest': 'manifest', 'digest_mismatch': 'manifest', 'root_symlink': 'manifest',
         'manifest_symlink': 'manifest', 'manifest_not_json': 'manifest', 'manifest_not_object': 'manifest',
@@ -193,6 +196,24 @@ def fault(name, base):
             code = 'FIXTURE_COPY_FAILED'
         elif name == 'symlink':
             (root / 'link').symlink_to('manifest.json'); code = 'FIXTURE_NOT_REGULAR'
+        elif name == 'hard_link':
+            # M4T03F2-002: a second name outside the root could change the database behind the listings.
+            os.link(root / DB, t / 'outside-link'); code = 'FIXTURE_NOT_REGULAR'
+        elif name == 'rewritten_after_copy':
+            # Same size, mtime restored: only the inode change time tells listing-2 from listing-1.
+            code = 'FIXTURE_ROOT_CHANGED'
+            def callback(step, context):
+                if step == 'after_copy':
+                    p = root / DB
+                    before = p.stat()
+                    with p.open('r+b') as f:
+                        f.seek(before.st_size // 2)
+                        byte = f.read(1)
+                        f.seek(before.st_size // 2)
+                        f.write(bytes([byte[0] ^ 1]))
+                    os.utime(p, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    after = p.stat()
+                    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
         elif name == 'wal_only_rewrite':
             original = build.sha256_file(root / DB)
             wal = sqlite3.connect(root / DB)

@@ -93,7 +93,10 @@ class Source:
                         os.close(child)
                 else:
                     kind = 'file' if stat.S_ISREG(s.st_mode) else 'symlink' if stat.S_ISLNK(s.st_mode) else 'other'
-                    rows.append({'path': path, 'type': kind, 'bytes': s.st_size, 'mtime_ns': s.st_mtime_ns})
+                    # Inode, link count and change time too (M4T03F2-002): a same-size rewrite that restores the
+                    # mtime still changes st_ctime_ns, and a second name outside the root is refused.
+                    rows.append({'path': path, 'type': kind, 'bytes': s.st_size, 'mtime_ns': s.st_mtime_ns,
+                                 'ino': s.st_ino, 'nlink': s.st_nlink, 'ctime_ns': s.st_ctime_ns})
         walk(self.fd, '')
         return sorted(rows, key=lambda r: r['path'])
 
@@ -200,6 +203,8 @@ class Verifier:
         for name, row in seen.items():
             if row['type'] != 'file':
                 self.bad('FIXTURE_NOT_REGULAR', name, 'file', row['type'])
+            elif row['nlink'] != 1:
+                self.bad('FIXTURE_NOT_REGULAR', name, 'file with one link', row)
             if name == 'manifest.json':
                 continue
             if name not in self.files or name.endswith(('-wal', '-shm', '-journal')):
