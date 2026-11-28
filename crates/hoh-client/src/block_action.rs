@@ -629,8 +629,9 @@ impl BlockState {
     }
 
     /// Single invariant gate for resolving an unrecoverable anchored block:
-    /// closest previous block by sequence in the same Run, else closest next in the same Run,
-    /// never a block of another Run.
+    /// closest previous block by sequence in the full same-Run set, else closest next in the
+    /// full same-Run set, never a block of another Run. Any active filter only determines
+    /// whether the restored anchor is hidden, never which block is chosen.
     fn fallback_unrecoverable(
         &mut self,
         lost_block_id: &str,
@@ -643,24 +644,15 @@ impl BlockState {
             .iter()
             .filter(|b| b.run_id == lost_run_id)
             .collect();
-        let visible_same_run: Vec<&Block> = same_run
-            .iter()
-            .copied()
-            .filter(|b| self.filter.matches(b))
-            .collect();
-        let pool = if !visible_same_run.is_empty() {
-            visible_same_run
-        } else {
-            same_run
-        };
         let lost_key = (lost_seq, lost_block_id);
-        let chosen = pool
+        let chosen = same_run
             .iter()
             .copied()
             .filter(|b| (b.seq, b.block_id.as_str()) < lost_key)
             .max_by_key(|b| (b.seq, b.block_id.as_str()))
             .or_else(|| {
-                pool.iter()
+                same_run
+                    .iter()
                     .copied()
                     .filter(|b| (b.seq, b.block_id.as_str()) > lost_key)
                     .min_by_key(|b| (b.seq, b.block_id.as_str()))
