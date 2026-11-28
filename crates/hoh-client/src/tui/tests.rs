@@ -1561,6 +1561,107 @@ fn anchor_line_stays_when_the_pinned_seq_arrives_late() {
     assert!(!later.contains("event::"), "empty project_id:\n{later}");
 }
 
+/// M4T02P-106. One accepted user input is one body row. A `speaker=user`
+/// `public.message` whose `input_id` names a local exchange is that exchange's
+/// accepted fact and is not its own event row. The same text with another input
+/// id (another client, or history after reopen) is one user message block.
+/// Match is by input identity, not by the text.
+#[test]
+fn one_accepted_user_input_is_displayed_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    typed(&mut app, "local-echo");
+    app.key(key(KeyCode::Enter));
+    let id = app.take_bound_requests()[0].0.clone();
+    app.bind_command(&id, "cmd-local");
+    let input_id = hoh_core::ids::child_id("cmd-local", "input");
+    app.event(&serde_json::json!({
+        "seq": 1,
+        "project_id": "proj-9",
+        "kind": "public.message",
+        "payload": {
+            "text": "local-echo",
+            "block_id": format!("{input_id}/public"),
+            "input_id": input_id,
+            "speaker": "user"
+        }
+    }));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert_eq!(
+        shown.matches("local-echo").count(),
+        1,
+        "the accepted input is on more than one row:\n{shown}"
+    );
+    assert!(
+        shown.contains("已接受"),
+        "the echo was not folded into the exchange:\n{shown}"
+    );
+    assert!(
+        !shown.contains("public.message"),
+        "the user echo kept an event row:\n{shown}"
+    );
+    // A later payload for the same input id, with different text, is the same fact.
+    app.event(&serde_json::json!({
+        "seq": 2,
+        "kind": "public.message",
+        "payload": {
+            "text": "HOST-BODY",
+            "block_id": "cmd-local/input/public",
+            "input_id": hoh_core::ids::child_id("cmd-local", "input"),
+            "speaker": "user"
+        }
+    }));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert_eq!(shown.matches("local-echo").count(), 1, "{shown}");
+    assert!(
+        !shown.contains("HOST-BODY"),
+        "a different body was shown beside the exchange:\n{shown}"
+    );
+    assert_eq!(shown.matches("已接受").count(), 1, "{shown}");
+    // No local exchange: one user block, even when the text matches the exchange.
+    app.event(&serde_json::json!({
+        "seq": 3,
+        "kind": "public.message",
+        "payload": {
+            "text": "local-echo",
+            "block_id": "other-input/public",
+            "input_id": "other-input",
+            "speaker": "user"
+        }
+    }));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert_eq!(
+        shown.matches("local-echo").count(),
+        2,
+        "the other input was dropped or merged by text:\n{shown}"
+    );
+    assert!(
+        !shown.contains("#3 public.message"),
+        "history without a local exchange stayed an event row:\n{shown}"
+    );
+    assert_eq!(
+        shown.matches("已接受").count(),
+        1,
+        "the other input was folded into this exchange:\n{shown}"
+    );
+    // A non-user public message keeps its event row.
+    app.event(&serde_json::json!({
+        "seq": 4,
+        "kind": "public.message",
+        "payload": {
+            "text": "agent-says",
+            "block_id": "attempt-1/public/text/k",
+            "speaker": "assistant"
+        }
+    }));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("#4 public.message agent-says"),
+        "a non-user message lost its event row:\n{shown}"
+    );
+}
+
 /// AC-010-04. An unknown kind's Workspace line shows `UI_UNKNOWN_EVENT`, the seq, the kind and the
 /// public summary. Inline `public.message` text is on that line; a message with no `text` is a
 /// block reference. A registered kind is not labelled unknown.

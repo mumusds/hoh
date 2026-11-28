@@ -2613,6 +2613,71 @@ fn test_011_01_focus_waits_for_an_explicit_role_and_layout_follows_width() -> R 
     outcome
 }
 
+/// M4T02P-106. After one accepted SendInput, its text is on exactly one body row.
+/// The host's speaker=user `public.message` is not a second copy.
+#[test]
+fn one_accepted_input_appears_once_in_the_body() -> R {
+    use serde_json::json;
+    let world = world::World::named("once-input")?;
+    world.configure(&[], "")?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_plain_host(None))?;
+    let outcome = (|| -> R {
+        let body = json!({"schema_version":"1.0","command_id":"start-once","idempotency_key":"start-once",
+            "expected_revision":0,"kind":"StartRun","run_id":null,
+            "payload":{"goal":"once","mode":"BUILD","interactive":true}});
+        let (status, accepted) =
+            runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+        assert_eq!(status, 202, "{accepted}");
+        let run = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
+        world.staff(&run)?;
+        let text = "once-m4t02p-106";
+        let (rows, cols) = (32u16, 120u16);
+        let mut pty = Pty::new(rows, cols)?;
+        let mut child = world.hoh_pty(&pty, &["attach", &run])?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            screen.lines().next().is_some_and(|top| top.contains(&run))
+        })?;
+        pty.send(text.as_bytes())?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| screen.contains(text))?;
+        pty.send(b"\r")?;
+        let seq: i64 = {
+            let end = std::time::Instant::now() + WAIT;
+            loop {
+                let found = world.query(&format!(
+                    "SELECT coalesce(max(seq),0) FROM events WHERE run_id='{run}' AND kind='public.message' AND json_extract(payload_json,'$.text')='{text}'"
+                ))?;
+                let seq: i64 = found.parse()?;
+                if seq > 0 {
+                    break seq;
+                }
+                if std::time::Instant::now() > end {
+                    return Err("the accepted input wrote no public.message".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let shown = pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            status_seq(screen).is_some_and(|latest| latest >= seq)
+                && screen.contains(&format!("你：{text}"))
+        })?;
+        let copies = shown.lines().filter(|line| line.contains(text)).count();
+        assert_eq!(
+            copies, 1,
+            "the submitted text is on {copies} body rows:\n{shown}"
+        );
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
 /// The project's files outside `.git/`, `docs/` and `.hoh/` (its product sources) and their sha256.
 fn product_digests(root: &Path) -> R<std::collections::BTreeMap<String, String>> {
     let mut digests = std::collections::BTreeMap::new();

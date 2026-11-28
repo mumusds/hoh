@@ -1484,6 +1484,10 @@ impl App {
             };
             // Unknown kinds stay visible: the code, the seq, the kind and the public summary.
             // A public message shows its inline text, or a block reference when the body is external.
+            // A speaker=user message is the accepted input: folded below, not this event row.
+            let user_echo = (kind == "public.message"
+                && payload["speaker"].as_str() == Some("user"))
+            .then(|| format!("你：{summary}"));
             let line = if unknown {
                 format!("#{seq} {kind} UI_UNKNOWN_EVENT {summary}")
             } else if kind == "public.message" {
@@ -1504,6 +1508,7 @@ impl App {
             (
                 kind.to_owned(),
                 line,
+                user_echo,
                 payload["command_id"].as_str().map(str::to_owned),
                 payload["input_id"].as_str().map(str::to_owned),
                 payload["answer"].as_str().map(str::to_owned),
@@ -1512,11 +1517,16 @@ impl App {
                 pending_mode,
             )
         };
-        let (kind, line, command_id, input_id, answer, reason, question, pending_mode) = applied;
+        let (kind, line, user_echo, command_id, input_id, answer, reason, question, pending_mode) =
+            applied;
         if let Some(mode) = pending_mode {
             self.note(format!("模式 {mode} 待当前写任务结束后生效"));
         }
-        self.note(line);
+        if let Some(echo) = user_echo {
+            self.fold_user_public_message(&echo, input_id.as_deref());
+        } else {
+            self.note(line);
+        }
         if let (Some(command_id), Some(input_id)) = (command_id.as_deref(), input_id.as_deref()) {
             self.alias(command_id, input_id);
         }
@@ -1583,6 +1593,33 @@ impl App {
     pub fn relabel(&mut self, label: &str) {
         if let Some(run) = self.run.as_mut() {
             run.label = label.to_owned();
+        }
+    }
+
+    /// Fold one accepted user `public.message` (M4T02P-106).
+    ///
+    /// The host writes `speaker=user` for every accepted SendInput. When `input_id`
+    /// already names a local exchange, that message is the exchange's accepted fact
+    /// and gets no event row. The match is the input id, not the text; a second
+    /// delivery of the same id does not append `已接受` again. With no local exchange
+    /// (another client, or history loaded after reopen) the visible text is one user
+    /// message block, never `#seq public.message`.
+    fn fold_user_public_message(&mut self, echo: &str, input_id: Option<&str>) {
+        let Some(id) = input_id.filter(|id| !id.is_empty()) else {
+            self.note(echo.to_owned());
+            return;
+        };
+        let Some(index) = self.exchange_index(id) else {
+            self.note(echo.to_owned());
+            return;
+        };
+        let already = self.exchanges[index]
+            .answer
+            .as_deref()
+            .is_some_and(|answer| answer.split(" · ").any(|part| part == "已接受"));
+        if !already {
+            // Settled receipts stay on the exchange. Announcing would quote the user text again.
+            self.record_outcome(id, Outcome::answer("已接受"), false);
         }
     }
 
