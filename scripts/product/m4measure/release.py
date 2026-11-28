@@ -1,0 +1,128 @@
+"""ADR-042 F2 release_build and fixture_verify dispatch, inside the phase runner's registered scope.
+
+Sibling slices supply backfill and measure. One registered private root holds this execution's builds, snapshot and
+clones. It is removed by release-group teardown; the prebuilt fixture root is never registered. Build logs and the
+verified manifest/record are retained inside the evidence directory before that teardown.
+"""
+from __future__ import annotations
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+
+import client
+import collect
+from fixture import build, disk, pin
+import locks
+import phases
+import reference
+
+REPO = Path(__file__).resolve().parents[3]
+CANDIDATE_ARGV = ['cargo', 'build', '--release', '--locked', '--offline', '-p', 'hoh-app', '--bin', 'hoh',
+                  '--example', 'm4_measure']
+
+
+class Interrupted(BaseException):
+    def __init__(self, sig):
+        self.sig = sig
+
+
+def root(evidence):
+    """Return this execution's owned root, creating and registering it before any build or fixture copy."""
+    state = Path(evidence) / 'm4/release-root.json'
+    if state.exists():
+        rec = collect.read_bound(evidence, state)
+        path = Path(rec['path'])
+        st = os.lstat(path)
+        if path.is_symlink() or not path.is_dir() or (st.st_dev, st.st_ino) != (rec['dev'], rec['ino']):
+            raise ValueError('release root changed identity')
+        return path
+    parent = Path(os.environ.get('TMPDIR', str(disk.DISK_PARENT)))
+    disk.on_disk(parent)
+    path = Path(tempfile.mkdtemp(prefix='m4-release-' + collect.begin(evidence)['exec_id'] + '-', dir=parent))
+    st = path.stat()
+    try:
+        response = client.from_env({'op': 'register', 'item': {'kind': 'root', 'path': str(path), 'group': 'release'}})
+        if not response.get('ok'):
+            raise ValueError(f'release root registration refused: {response}')
+    except BaseException:
+        # Nothing was placed in this newly created root; delete only this exact inode, never a path pattern.
+        current = os.lstat(path)
+        if (current.st_dev, current.st_ino) == (st.st_dev, st.st_ino):
+            path.rmdir()
+        raise
+    collect.bound_json(evidence, state, {'path': str(path), 'dev': st.st_dev, 'ino': st.st_ino})
+    return path
+
+
+def build_release(repo, work, evidence):
+    """Two builds, candidate then helper. The pinned old writer is read only as Git metadata, never rebuilt."""
+    collect.begin(evidence)
+    logs = Path(evidence) / 'm4/build-logs'
+    logs.mkdir(parents=True)
+    head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+    tree = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', head + '^{tree}'], text=True).strip()
+    pin_lock = subprocess.check_output(['git', '-C', str(repo), 'cat-file', 'blob', pin.COMMIT + ':Cargo.lock'], text=True)
+    env = build.scrubbed_env(work / 'target-candidate')
+    children = build.Children()
+    try:
+        result = build.checked(children.run(CANDIDATE_ARGV, cwd=repo, env=env,
+                                             stdout=logs / 'candidate.stdout', stderr=logs / 'candidate.stderr'),
+                               'candidate release build')
+        binaries = {}
+        for name, suffix in (('hoh', 'hoh'), ('m4_measure', 'examples/m4_measure')):
+            path = Path(env['CARGO_TARGET_DIR']) / 'release' / suffix
+            if path.is_symlink() or not path.is_file():
+                raise build.BuildError(f'candidate build left no regular {path}')
+            binaries[name] = {'path': str(path), 'sha256': build.sha256_file(path)}
+        candidate = {'commit': head, 'tree': tree, 'argv': list(CANDIDATE_ARGV), 'env': env,
+                     'binaries': binaries, 'elapsed_s': result['elapsed_s']}
+        helper = build.build_helper(repo, head, work, logs, pin_lock, children)
+        helper['tree'] = tree
+        builds = {'candidate': candidate, 'helper': helper}
+        collect.bound_json(evidence, Path(evidence) / 'm4/builds.json', {'builds': builds})
+        return builds
+    finally:
+        children.stop_all()
+
+
+def run(phase, environment, evidence, say):
+    locks.verify_inherited(os.environ)
+    ref = phases.reference(environment)
+    missing = reference.fixture_missing(ref)
+    if missing:
+        say('REFERENCE_INCOMPLETE: ' + ', '.join(missing))
+        return 1
+    owned = root(evidence)
+    if phase == 'release_build':
+        build_release(REPO, owned, evidence)
+        return 0
+    if phase == 'fixture_verify':
+        import fixture_verify
+        source = Path(evidence) / 'm4/builds.json'
+        builds = collect.read_bound(evidence, source)['builds'] if source.exists() else {}
+        # Missing fixture is diagnosed even when there is no helper build: the manifest is step one.
+        result = fixture_verify.verify(ref, owned, builds.get('helper', {}), evidence)
+        say(result['detail'])
+        return 0 if result['status'] == 'PASS' else 1
+    raise ValueError(f'{phase}: release workload is not delivered by F2 (sibling slice required)')
+
+
+def entry(phase, environment, evidence, say):
+    def interrupted(sig, _frame):
+        raise Interrupted(sig)
+    previous = {s: signal.signal(s, interrupted) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    try:
+        return run(phase, environment, evidence, say)
+    except Interrupted as exc:
+        say(f'RELEASE_INTERRUPTED: {signal.Signals(exc.sig).name}; registered objects go to teardown')
+        return 128 + exc.sig
+    except (OSError, ValueError, KeyError, build.BuildError, disk.DiskError, collect.CollectError, client.GuardianError,
+            locks.InheritError, phases.LimitsError, subprocess.SubprocessError) as exc:
+        say(f'RELEASE_FAILED: {exc}')
+        return 1
+    finally:
+        for s, handler in previous.items():
+            signal.signal(s, handler)

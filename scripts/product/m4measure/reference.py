@@ -35,6 +35,9 @@ def verify_helper_lock(repo: Path):
 def compare(reference: dict, hard: dict, *, feasibility=False):
     out = {'reference': reference, 'hard': hard, 'profile_id': reference.get('profile_id'),
            'match': 'not_compared', 'mismatches': [], 'feasibility': feasibility, 'exit': 0}
+    missing = fixture_missing(reference)
+    if missing:
+        return dict(out, reason='REFERENCE_INCOMPLETE', missing=missing, exit=1)
     if feasibility:
         return out
     expected = reference.get('hard_match', {})
@@ -46,6 +49,21 @@ def compare(reference: dict, hard: dict, *, feasibility=False):
     mismatches = [{'key': k, 'expected': expected[k], 'actual': hard.get(k)} for k in PREFLIGHT_KEYS if hard.get(k) != expected[k]]
     return dict(out, match='mismatch' if mismatches else 'hard', mismatches=mismatches,
                 reason='REFERENCE_ENV_MISMATCH' if mismatches else None, exit=78 if mismatches else 0)
+
+
+def fixture_missing(reference):
+    """CR-042: C5 also needs a real fixture identity and a positive verifier limit, capped at 600 seconds."""
+    missing = []
+    if not isinstance(reference.get('fixture'), str) or not re.fullmatch('[0-9a-f]{64}', reference['fixture']):
+        missing.append('fixture')
+    root = reference.get('fixture_root')
+    if not isinstance(root, str) or not root or not Path(root).is_absolute():
+        missing.append('fixture_root')
+    limits = reference.get('phase_limits')
+    limit = limits.get('fixture_verify') if isinstance(limits, dict) else None
+    if type(limit) is not int or not 0 < limit <= 600:
+        missing.append('phase_limits.fixture_verify')
+    return missing
 
 
 def read(path):

@@ -288,6 +288,11 @@ def cmd_reference(a):
         return 1
 
 
+def cmd_release(a):
+    import release
+    return release.entry(a.phase, Path(a.environment), evidence_path(a), say)
+
+
 def cmd_begin(a):
     import collect
     try:
@@ -468,6 +473,11 @@ def main(argv=None) -> int:
     s.add_argument('--root', help='the new fixture root R (it must not exist)')
     s.add_argument('--reap', metavar='W', help='end the scope recorded in W/wrapper.json (its wrapper died)')
     s.set_defaults(func=cmd_fixture_prepare)
+    s = sub.add_parser('release', help='dispatch one release phase; fixture verification always uses full constants')
+    s.add_argument('phase', choices=phases.PHASES[1:])
+    s.add_argument('--environment', default=os.environ.get('HOH_M4_ENVIRONMENT', str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json')))
+    s.add_argument('--evidence')
+    s.set_defaults(func=cmd_release)
     argv = list(sys.argv[1:] if argv is None else argv)
     head, tail = (argv[:argv.index('--')], argv[argv.index('--') + 1:]) if '--' in argv else (argv, [])
     a = p.parse_args(head)

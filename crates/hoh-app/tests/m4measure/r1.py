@@ -36,7 +36,8 @@ def collector(root):
 
 def mismatch(root):
     hard = {k: 1 for k in reference.HARD_KEYS}
-    ref = {'hard_match': dict(hard, cpu_model=None), 'old_schema_producer': reference.pin_values()}
+    ref = {'hard_match': dict(hard, cpu_model=None), 'old_schema_producer': reference.pin_values(),
+           'fixture': 'a'*64, 'fixture_root': str(root/'fixture'), 'phase_limits': {'fixture_verify': 600}}
     assert reference.compare(ref, hard)['reason'] == 'REFERENCE_INCOMPLETE'
     ref['hard_match']['cpu_model'] = 2
     compared = reference.compare(ref, hard)
@@ -63,10 +64,10 @@ def mismatch(root):
 
 
 def phase_inner(root):
-    limits = json.dumps({p: 1 for p in ('debug_integration','release_build','fixture_build','backfill','measure')})
+    limits = json.dumps({p: 1 for p in ('debug_integration','release_build','fixture_verify','backfill','measure')})
     first = run('phase', 'release_build', '--dry-run-limits', limits, '--', 'sleep', '20')
     assert first.returncode == 1 and 'PHASE_TIMEOUT' in first.stderr
-    second = run('phase', 'fixture_build', '--dry-run-limits', limits, '--', 'touch', str(root/'wrong-start'))
+    second = run('phase', 'fixture_verify', '--dry-run-limits', limits, '--', 'touch', str(root/'wrong-start'))
     assert second.returncode == 1
     assert not (root/'wrong-start').exists()
     # Dispatchers record why later work was not started; this tests that record separately from refusal.
