@@ -1141,6 +1141,11 @@ pub(super) fn repair_in(
                 |r| r.get(0),
             )
             .map_err(sqlite_error)?;
+        let changes_task = !request.hold
+            && !matches!(
+                state,
+                TaskState::Blocked | TaskState::Accepted | TaskState::Cancelled
+            );
         // W3 to W7's refusal (docs/adr/ADR-031.md correction A).
         commit.events.push(need::task_event(
             tx,
@@ -1161,15 +1166,11 @@ pub(super) fn repair_in(
                 fields: json!({
                     field: key, "count": count, "limit": request.limit, "detail": request.detail,
                     "action_id": action,
+                    "task_transition": changes_task.then(|| json!({"from":state.as_str(),"to":"BLOCKED"})),
                 }),
             },
         )?);
-        if !request.hold
-            && !matches!(
-                state,
-                TaskState::Blocked | TaskState::Accepted | TaskState::Cancelled
-            )
-        {
+        if changes_task {
             tx.execute(
                 "UPDATE tasks SET blocked_reason = ?1, next_retry_at = NULL WHERE task_id = ?2",
                 params![BlockedReason::NeedDecision.as_str(), request.task_id],

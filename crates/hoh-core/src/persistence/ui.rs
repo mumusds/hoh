@@ -162,7 +162,7 @@ pub(super) fn index_event(
     payload: &Value,
 ) -> Result<(), PersistError> {
     validate(kind, payload)?;
-    index_base(conn, generation, seq, run, kind, payload)
+    index_base(conn, generation, seq, run, kind, payload, true)
 }
 
 fn iteration_bounds(
@@ -180,6 +180,7 @@ fn index_base(
     run: Option<&str>,
     kind: &str,
     payload: &Value,
+    effective: bool,
 ) -> Result<(), PersistError> {
     let iteration = if let Some(run) = run {
         let (number, start) = iteration_bounds(conn, generation, run)?;
@@ -245,7 +246,8 @@ fn index_base(
             payload["input_id"].as_str().filter(|s| !s.is_empty()),
             payload["task_id"].as_str().filter(|s| !s.is_empty()),
             payload["candidate_id"].as_str().filter(|s| !s.is_empty()),
-            kind
+            kind,
+            effective
         ])
         .map_err(sqlite_error)?;
     Ok(())
@@ -420,7 +422,7 @@ pub(super) fn backfill(
         state = status(&tx)?;
     }
     // Only identity/lifecycle fields cross the backfill boundary; legacy megabyte transcripts stay untouched.
-    let sql = "SELECT seq,run_id,kind,CASE WHEN json_valid(payload_json) THEN json_object('input_id',json_extract(payload_json,'$.input_id'),'task_id',json_extract(payload_json,'$.task_id'),'candidate_id',json_extract(payload_json,'$.candidate_id'),'iteration',json_extract(payload_json,'$.iteration'),'attempt_id',json_extract(payload_json,'$.attempt_id'),'role',json_extract(payload_json,'$.role'),'target_role',json_extract(payload_json,'$.target_role'),'role_epoch',json_extract(payload_json,'$.role_epoch'),'session_id',json_extract(payload_json,'$.session_id'),'state',json_extract(payload_json,'$.state'),'from',json_extract(payload_json,'$.from'),'to',json_extract(payload_json,'$.to'),'command_id',json_extract(payload_json,'$.command_id'),'reason',json_extract(payload_json,'$.reason'),'due',json_extract(payload_json,'$.due'),'stop',json_extract(payload_json,'$.stop'),'remaining',json_extract(payload_json,'$.remaining')) ELSE '{}' END FROM events WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 500";
+    let sql = "SELECT seq,run_id,kind,CASE WHEN json_valid(payload_json) THEN json_object('input_id',json_extract(payload_json,'$.input_id'),'task_id',json_extract(payload_json,'$.task_id'),'candidate_id',json_extract(payload_json,'$.candidate_id'),'iteration',json_extract(payload_json,'$.iteration'),'attempt_id',json_extract(payload_json,'$.attempt_id'),'role',json_extract(payload_json,'$.role'),'target_role',json_extract(payload_json,'$.target_role'),'role_epoch',json_extract(payload_json,'$.role_epoch'),'session_id',json_extract(payload_json,'$.session_id'),'state',json_extract(payload_json,'$.state'),'from',json_extract(payload_json,'$.from'),'to',json_extract(payload_json,'$.to'),'command_id',json_extract(payload_json,'$.command_id'),'reason',json_extract(payload_json,'$.reason'),'due',json_extract(payload_json,'$.due'),'stop',json_extract(payload_json,'$.stop'),'remaining',json_extract(payload_json,'$.remaining')) ELSE '{}' END,CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.task_transition') END,CASE WHEN json_valid(payload_json) THEN json_type(payload_json,'$.task_transition') END FROM events WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 500";
     let mut source = tx.prepare(sql).map_err(sqlite_error)?;
     let mut rows = source
         .query(params![state.indexed_through, max])
@@ -436,8 +438,20 @@ pub(super) fn backfill(
         if bytes > 0 && bytes + size > 1 << 20 {
             break;
         }
-        let payload: Value =
+        let mut payload: Value =
             serde_json::from_str(&raw).map_err(|e| PersistError::Storage(e.to_string()))?;
+        if row
+            .get::<_, Option<String>>(5)
+            .map_err(sqlite_error)?
+            .is_some()
+        {
+            let transition: Option<String> = row.get(4).map_err(sqlite_error)?;
+            payload["task_transition"] = transition
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|e| PersistError::Storage(e.to_string()))?
+                .unwrap_or(Value::Null);
+        }
         if let Some(reason) =
             try_index(&tx, state.generation, seq, run.as_deref(), &kind, &payload)?
         {
@@ -561,6 +575,14 @@ fn complete_boundaries(conn: &Connection, generation: i64) -> Result<bool, Persi
 }
 
 fn validate(kind: &str, p: &Value) -> Result<(), PersistError> {
+    if kind == "need_decision"
+        && p["reason"] == "local_repairs_exhausted"
+        && p.get("task_transition").is_none()
+    {
+        return Err(PersistError::IntegrityViolation(
+            "ambiguous legacy repair: missing task_transition".into(),
+        ));
+    }
     if kind == "run.result"
         && !matches!(
             p["state"].as_str(),
@@ -624,7 +646,7 @@ fn try_index(
     } else {
         validate(kind, p).err().map(|error| error.to_string())
     };
-    index_base(conn, generation, seq, run, kind, p)?;
+    index_base(conn, generation, seq, run, kind, p, diagnostic.is_none())?;
     Ok(diagnostic)
 }
 
@@ -675,6 +697,13 @@ pub(super) fn tail_hidden_counted(
     h: i64,
     mut stats: Option<&mut super::pages::QueryStats>,
 ) -> Result<bool, PersistError> {
+    let generation = status_counted(
+        conn,
+        stats
+            .as_deref_mut()
+            .unwrap_or(&mut super::pages::QueryStats::default()),
+    )?
+    .generation;
     let parse_and_validate = |kind: &str,
                               raw: &str,
                               stats: &mut Option<&mut super::pages::QueryStats>|
@@ -695,7 +724,9 @@ pub(super) fn tail_hidden_counted(
      -> Result<Option<(i64, String)>, PersistError> {
         let mut stmt = super::query_sql::stmt(conn, super::query_sql::StmtId::TailKind)?;
         let found: Option<(i64, String)> = stmt
-            .query_row(params![run, kind, h], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(params![run, kind, h, generation], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()
             .map_err(sqlite_error)?;
         super::pages::record_stmt_opt(stats.as_deref_mut(), &stmt);
@@ -739,7 +770,7 @@ pub(super) fn tail_hidden_counted(
     let resumed_rows: Vec<(i64, String)> = {
         let mut stmt = super::query_sql::stmt(conn, super::query_sql::StmtId::TailResumed)?;
         let rows = stmt
-            .query_map(params![run, last_hide_seq, h], |r| {
+            .query_map(params![run, last_hide_seq, h, generation], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .map_err(sqlite_error)?
