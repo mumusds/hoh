@@ -40,6 +40,13 @@ mod signals;
 mod stderr;
 mod tui;
 
+/// REQ-015's input models (M4-T07 S0), pure and not yet part of the Workspace: their files are in `tui/`, and the
+/// slice that wires them in (S1) declares them from `tui.rs` instead.
+#[path = "tui"]
+pub mod input_model {
+    pub mod multiline;
+}
+
 use cli::Invocation;
 use exit::{ClientEvent, Ending};
 use std::ffi::OsString;
