@@ -227,46 +227,49 @@ fn query_in_tx(
         .min(INPUT_WINDOW_ENTRIES);
     let mut cursor_pos: Option<String> = None;
 
+    // Each birth kind (`input.accepted`, `input.queued`, `input.rejected`) is sought on both
+    // `run_id = ?1` and `run_id IS NULL` (Q10 / ADR-031 project-scoped Records) through
+    // `events_run_kind(run_id, kind, seq)`, with kind strings bound as parameters (?4, ?5, ?6).
     const BIRTH_WINDOW_SQL: &str = "\
         SELECT seq, event_id, run_id, kind, payload_json FROM ( \
             SELECT seq, event_id, run_id, kind, payload_json FROM ( \
                 SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                WHERE run_id = ?1 AND kind = 'input.accepted' AND seq > ?2 AND seq <= ?3 \
-                ORDER BY seq ASC LIMIT ?4 \
+                WHERE run_id = ?1 AND kind = ?4 AND seq > ?2 AND seq <= ?3 \
+                ORDER BY seq ASC LIMIT ?7 \
             ) \
             UNION ALL \
             SELECT seq, event_id, run_id, kind, payload_json FROM ( \
                 SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                WHERE run_id = ?1 AND kind = 'input.queued' AND seq > ?2 AND seq <= ?3 \
-                ORDER BY seq ASC LIMIT ?4 \
+                WHERE run_id = ?1 AND kind = ?5 AND seq > ?2 AND seq <= ?3 \
+                ORDER BY seq ASC LIMIT ?7 \
             ) \
             UNION ALL \
             SELECT seq, event_id, run_id, kind, payload_json FROM ( \
                 SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                WHERE run_id = ?1 AND kind = 'input.rejected' AND seq > ?2 AND seq <= ?3 \
-                ORDER BY seq ASC LIMIT ?4 \
+                WHERE run_id = ?1 AND kind = ?6 AND seq > ?2 AND seq <= ?3 \
+                ORDER BY seq ASC LIMIT ?7 \
             ) \
             UNION ALL \
             SELECT seq, event_id, run_id, kind, payload_json FROM ( \
                 SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                WHERE run_id IS NULL AND kind = 'input.accepted' AND seq > ?2 AND seq <= ?3 \
-                ORDER BY seq ASC LIMIT ?4 \
+                WHERE run_id IS NULL AND kind = ?4 AND seq > ?2 AND seq <= ?3 \
+                ORDER BY seq ASC LIMIT ?7 \
             ) \
             UNION ALL \
             SELECT seq, event_id, run_id, kind, payload_json FROM ( \
                 SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                WHERE run_id IS NULL AND kind = 'input.queued' AND seq > ?2 AND seq <= ?3 \
-                ORDER BY seq ASC LIMIT ?4 \
+                WHERE run_id IS NULL AND kind = ?5 AND seq > ?2 AND seq <= ?3 \
+                ORDER BY seq ASC LIMIT ?7 \
             ) \
             UNION ALL \
             SELECT seq, event_id, run_id, kind, payload_json FROM ( \
                 SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                WHERE run_id IS NULL AND kind = 'input.rejected' AND seq > ?2 AND seq <= ?3 \
-                ORDER BY seq ASC LIMIT ?4 \
+                WHERE run_id IS NULL AND kind = ?6 AND seq > ?2 AND seq <= ?3 \
+                ORDER BY seq ASC LIMIT ?7 \
             ) \
         ) \
         ORDER BY seq ASC \
-        LIMIT ?4";
+        LIMIT ?7";
 
     while cursor_pos.is_none() && scan_after < h && entries_visited < INPUT_WINDOW_ENTRIES {
         let rem = INPUT_WINDOW_ENTRIES - entries_visited;
@@ -276,9 +279,18 @@ fn query_in_tx(
         let batch: Vec<(i64, String, Option<String>, String, String)> = {
             let mut stmt = conn.prepare(BIRTH_WINDOW_SQL).map_err(sqlite_error)?;
             let out = stmt
-                .query_map(params![run_id, scan_after, h, take_sql], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })
+                .query_map(
+                    params![
+                        run_id,
+                        scan_after,
+                        h,
+                        "input.accepted",
+                        "input.queued",
+                        "input.rejected",
+                        take_sql
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
                 .map_err(sqlite_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(sqlite_error)?;
@@ -646,31 +658,46 @@ fn reconstruct_input_at_h(
             let max_probe = h.min(accept_seq.saturating_add(16));
             let mut stmt = conn
                 .prepare(
-                    "SELECT seq, event_id, kind, payload_json FROM events \
-                     WHERE run_id = ?1 AND kind = 'public.message' AND seq >= ?2 AND seq <= ?3 \
+                    "SELECT seq, event_id, run_id, kind, payload_json FROM ( \
+                         SELECT seq, event_id, run_id, kind, payload_json FROM ( \
+                             SELECT seq, event_id, run_id, kind, payload_json FROM events \
+                             WHERE run_id = ?1 AND kind = ?4 AND seq >= ?2 AND seq <= ?3 \
+                             ORDER BY seq ASC LIMIT 4 \
+                         ) \
+                         UNION ALL \
+                         SELECT seq, event_id, run_id, kind, payload_json FROM ( \
+                             SELECT seq, event_id, run_id, kind, payload_json FROM events \
+                             WHERE run_id IS NULL AND kind = ?4 AND seq >= ?2 AND seq <= ?3 \
+                             ORDER BY seq ASC LIMIT 4 \
+                         ) \
+                     ) \
                      ORDER BY seq ASC LIMIT 4",
                 )
                 .map_err(sqlite_error)?;
             let rows = stmt
-                .query_map(params![run_id, accept_seq, max_probe], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
+                .query_map(
+                    params![run_id, accept_seq, max_probe, "public.message"],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    },
+                )
                 .map_err(sqlite_error)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(sqlite_error)?;
             stats.record_stmt(&stmt);
-            for (seq, event_id, kind, raw) in rows {
+            for (seq, event_id, ev_run, kind, raw) in rows {
                 stats.rows_read += 1;
                 stats.payloads_decoded += 1;
                 let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
                     continue;
                 };
-                if payload["input_id"].as_str() == Some(input_id.as_str()) {
+                if event_belongs_to_input(ev_run.as_deref(), run_id, &input_id, &payload) {
                     events.push(RawInputEvent {
                         seq,
                         event_id,
