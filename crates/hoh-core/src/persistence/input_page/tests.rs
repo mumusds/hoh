@@ -30,6 +30,7 @@ fn inputs_page_bounds_rows_and_deserializations_to_limit() -> R {
              VALUES('p',?1,?2,?3,?4,'2026-11-26T00:00:00Z')",
                 params![event_id, run_id, kind, payload.to_string()],
             )?;
+            super::super::ui::index_event(&conn, 1, seq, run_id, kind, &payload)?;
             Ok(seq)
         };
 
@@ -214,6 +215,14 @@ fn seed_inputs_scale(n_events: usize, scenario: &str) -> R<(Connection, i64)> {
             "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
              VALUES('p',?1,?2,?3,?4,'2026-11-26T00:00:00Z')",
             params![event_id, run_id, kind, payload],
+        )?;
+        super::super::ui::index_event(
+            &conn,
+            1,
+            seq,
+            run_id,
+            kind,
+            &serde_json::from_str::<Value>(payload)?,
         )?;
         Ok(seq)
     };
@@ -563,6 +572,151 @@ fn cr044_500_600_release_preserves_boundary_after_twenty_other_reservations() ->
         focus.boundary.as_deref(),
         Some("next_attempt"),
         "600: release clears the reservation, not its committed boundary"
+    );
+    Ok(())
+}
+
+#[test]
+fn cr044_noncanonical_input_identity_is_exact_across_distant_events_and_project_scope() -> R {
+    let conn = seeded_db()?;
+    let append = |id: &str, run: Option<&str>, kind: &str, payload: Value| -> R<i64> {
+        conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,?2,?3,?4,'now')",params![id,run,kind,payload.to_string()])?;
+        let seq = conn.last_insert_rowid();
+        super::super::ui::index_event(&conn, 1, seq, run, kind, &payload)?;
+        conn.execute("UPDATE ui_index_generations SET indexed_through=?1,target_watermark=?1 WHERE generation=1",[seq])?;
+        Ok(seq)
+    };
+    let born = append(
+        "unrelated-id-A",
+        Some("r1"),
+        "input.accepted",
+        json!({"input_id":"focus","command_id":"c"}),
+    )?;
+    for n in 0..40 {
+        append(
+            &format!("other-{n}"),
+            Some("r1"),
+            "input.accepted",
+            json!({"input_id":format!("other-{n}")}),
+        )?;
+    }
+    append(
+        "unrelated-id-B",
+        Some("r1"),
+        "input.queued",
+        json!({"input_id":"focus","to":"QUEUED"}),
+    )?;
+    append(
+        "unrelated-id-C",
+        None,
+        "public.message",
+        json!({"run_id":"r1","input_id":"focus","block_id":"block"}),
+    )?;
+    let rejected = append(
+        "unrelated-id-D",
+        Some("r1"),
+        "input.rejected",
+        json!({"input_id":"focus","to":"REJECTED","reason":"refused"}),
+    )?;
+    let (page, _) =
+        query_with_stats(&conn, "r1", Some(rejected), 500, None).map_err(|e| format!("{e:?}"))?;
+    let focus: Vec<_> = page
+        .items
+        .iter()
+        .filter(|i| i.input_id == "focus")
+        .collect();
+    assert_eq!(
+        focus.len(),
+        1,
+        "exact birth identity suppresses distant duplicate birth"
+    );
+    assert_eq!(focus[0].accept_seq, born);
+    assert_eq!(focus[0].state, "REJECTED");
+    assert_eq!(focus[0].last_seq, rejected);
+    assert_eq!(focus[0].public_block_id.as_deref(), Some("block"));
+    Ok(())
+}
+
+#[test]
+fn cr044_long_input_identity_terminal_bound_and_fixed_h_continuation() -> R {
+    let conn = seeded_db()?;
+    let focus = format!("{}focus", "long-identity-".repeat(20));
+    cr044_input_event(
+        &conn,
+        &focus,
+        "QUEUED",
+        "input.queued",
+        json!({"to":"QUEUED"}),
+    )?;
+    cr044_input_event(
+        &conn,
+        &focus,
+        "reserved/a",
+        "input.reserved",
+        json!({"attempt_id":"a","boundary":"next_attempt"}),
+    )?;
+    let terminal = cr044_input_event(
+        &conn,
+        &focus,
+        "DELIVERED",
+        "input.delivered",
+        json!({"to":"DELIVERED","attempt_id":"a"}),
+    )?;
+    // Even at current H a later reservation does not cross the original terminal boundary.
+    cr044_input_event(
+        &conn,
+        &focus,
+        "released/a",
+        "input.released",
+        json!({"attempt_id":"a"}),
+    )?;
+    cr044_input_event(
+        &conn,
+        &focus,
+        "reserved/b",
+        "input.reserved",
+        json!({"attempt_id":"b","boundary":"later"}),
+    )?;
+    let mut h = 0;
+    for n in 0..540 {
+        h = cr044_input_event(
+            &conn,
+            &format!("other-{n:04}"),
+            "QUEUED",
+            "input.queued",
+            json!({"to":"QUEUED"}),
+        )?;
+    }
+    let (first, _) =
+        query_with_stats(&conn, "r1", Some(h), 500, None).map_err(|e| format!("{e:?}"))?;
+    let item = &first.items[0];
+    assert_eq!(item.input_id, focus);
+    assert_eq!(item.state, "DELIVERED");
+    assert_eq!(item.last_seq, terminal);
+    assert_eq!(item.attempt_id.as_deref(), Some("a"));
+    assert_eq!(item.boundary.as_deref(), Some("next_attempt"));
+    let cursor = first.next_cursor.as_deref().ok_or("continuation")?;
+    let before = query_with_stats(&conn, "r1", Some(h), 500, Some(cursor))
+        .map_err(|e| format!("{e:?}"))?
+        .0;
+    cr044_input_event(
+        &conn,
+        "future",
+        "QUEUED",
+        "input.queued",
+        json!({"to":"QUEUED"}),
+    )?;
+    assert_eq!(
+        query_with_stats(&conn, "r1", Some(h), 500, None)
+            .map_err(|e| format!("{e:?}"))?
+            .0,
+        first
+    );
+    assert_eq!(
+        query_with_stats(&conn, "r1", Some(h), 500, Some(cursor))
+            .map_err(|e| format!("{e:?}"))?
+            .0,
+        before
     );
     Ok(())
 }

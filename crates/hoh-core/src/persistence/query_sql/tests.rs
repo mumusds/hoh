@@ -145,7 +145,12 @@ fn unregistered(source: &str) -> bool {
 }
 
 #[test]
-fn timeline_and_registered_helpers_have_no_inline_query_preparation() {
+fn timeline_input_and_registered_helpers_have_no_inline_query_preparation() {
+    let input = include_str!("../input_page.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .expect("production source");
+    assert!(!unregistered(input));
     let timeline = include_str!("../timeline.rs")
         .split("#[cfg(test)]")
         .next()
