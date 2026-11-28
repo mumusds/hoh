@@ -1,7 +1,7 @@
 //! Read-only paginated evidence queries (CR-028 §2, OpenAPI `listEvidence`, DC-M4T03S5a).
 
 use super::candidates::{CandidateTransition, apply_transition};
-use super::pages::{Cursor, QueryError, QueryStats, query_digest};
+use super::pages::{Cursor, CursorError, QueryError, QueryStats, query_digest};
 use super::query_sql::{StmtId, stmt};
 use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
@@ -142,13 +142,13 @@ fn query_in_tx(
         "limit": limit,
     }));
 
-    let (watermark, after_rowid) = if let Some(raw) = cursor {
+    let (watermark, after_rowid, parsed_cursor) = if let Some(raw) = cursor {
         let parsed = Cursor::decode(raw).map_err(|e| QueryError::Invalid {
             param: "cursor",
             message: e.to_string(),
         })?;
         parsed
-            .verify(ROUTE, Some(run_id), &digest, None, 0)
+            .verify_binding(ROUTE, Some(run_id), &digest, None)
             .map_err(|e| QueryError::Invalid {
                 param: "cursor",
                 message: e.to_string(),
@@ -175,10 +175,34 @@ fn query_in_tx(
                 message: "cursor position is negative".to_owned(),
             });
         }
-        (parsed.h, rowid)
+        (parsed.h, rowid, Some(parsed))
     } else {
-        (current_max, 0)
+        (current_max, 0, None)
     };
+    let index = super::ui::status_counted(conn, &mut stats)?;
+    if !index.index_ready {
+        return Err(QueryError::IndexRebuilding);
+    }
+    if let Some(parsed) = parsed_cursor {
+        match parsed.verify_generation(index.generation) {
+            Ok(()) => {}
+            Err(CursorError::GenerationExpired { .. }) => {
+                return Err(QueryError::CursorExpired {
+                    snapshot_watermark: current_max,
+                    message: "index generation changed; resnapshot from snapshot_watermark".into(),
+                });
+            }
+            Err(error) => {
+                return Err(QueryError::Invalid {
+                    param: "cursor",
+                    message: error.to_string(),
+                });
+            }
+        }
+    }
+    if index.indexed_through < watermark {
+        return Err(QueryError::IndexRebuilding);
+    }
 
     let (current_revision, current_spec_sha) = run_spec_at_h(
         conn,
@@ -370,6 +394,7 @@ fn query_in_tx(
                             run_id,
                             &row.candidate_id,
                             watermark,
+                            index.generation,
                             &mut frozen_seq_cache,
                             &mut stats,
                         )?;
@@ -463,7 +488,7 @@ fn query_in_tx(
             run: Some(run_id.to_owned()),
             query_digest: digest,
             h: watermark,
-            generation: 0,
+            generation: index.generation,
             position: rowid.to_string(),
         }
         .encode()
@@ -686,6 +711,7 @@ fn reconstruct_candidate_state_at_h(
     run_id: &str,
     candidate_id: &str,
     watermark: i64,
+    generation: i64,
     frozen_seq_cache: &mut HashMap<String, Option<i64>>,
     stats: &mut QueryStats,
 ) -> Result<Option<String>, PersistError> {
@@ -754,31 +780,29 @@ fn reconstruct_candidate_state_at_h(
         }
     }
 
-    // 2. Bounded O(1) fallback for synthetic fixtures with non-canonical `verification.round_opened`
-    //    event_id right after `candidate.frozen` (e.g. `round-1/open`).
+    // Noncanonical ids still use the candidate's exact immutable identity. Unrelated
+    // round history cannot crowd this fact out of a run/kind prefix window.
     if !found_round_open {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT seq, payload_json FROM events \
-                 WHERE run_id = ?1 AND kind = 'verification.round_opened' AND seq > ?2 AND seq <= ?3 \
-                 ORDER BY seq ASC LIMIT 4",
-            )
-            .map_err(sqlite_error)?;
-        let rows: Vec<(i64, String)> = stmt
-            .query_map(params![run_id, frozen_seq, watermark], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .map_err(sqlite_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?;
-        stats.record_stmt(&stmt);
-        for (seq, raw) in rows {
+        let found: Option<(i64, Option<String>, String)> = stats.registered_row_optional(
+            conn,
+            StmtId::CandidateRound,
+            params![
+                generation,
+                candidate_id,
+                "verification.round_opened",
+                frozen_seq,
+                watermark
+            ],
+            |r| Ok((r.get(0)?, r.get(2)?, r.get(4)?)),
+        )?;
+        if let Some((seq, scope, raw)) = found {
             stats.payloads_decoded += 1;
-            if let Ok(p) = serde_json::from_str::<Value>(&raw)
-                && p["candidate_id"].as_str() == Some(candidate_id)
+            if let Ok(payload) = serde_json::from_str::<Value>(&raw)
+                && payload["candidate_id"].as_str() == Some(candidate_id)
+                && (scope.as_deref() == Some(run_id)
+                    || (scope.is_none() && payload["run_id"].as_str() == Some(run_id)))
             {
                 transitions.push((seq, CandidateTransition::RoundOpened));
-                break;
             }
         }
     }
