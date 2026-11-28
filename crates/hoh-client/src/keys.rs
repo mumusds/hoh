@@ -7,12 +7,14 @@
 //!   `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `F1`..`F4`
 //! - `Shift+letter` normalises to the upper-case letter (`(Char('A'..'Z'), SHIFT)`), matching `input.rs`
 //! - `Ctrl+letter` (excluding `Ctrl+I`/`Ctrl+M`, which raw mode decodes as `Tab`/`Enter`)
+//! - `Ctrl+4`..`Ctrl+7` (produced by `tui/input.rs` from raw bytes `0x1c`..`0x1f`)
 //! - `Alt+letter` and `Alt+Shift+letter` / `Alt+UPPER`
 //! - `Ctrl+Alt+letter` (excluding `i`/`m`)
 //! - Cursor/navigation keys with optional `Ctrl` and/or `Shift`
 //!
-//! Refused: `Ctrl+Shift+letter`, `Ctrl+digit`, `Shift+digit`, `Alt+non-letter`, `Super`/`Hyper`/`Meta`,
-//! `F5`..`F12` (not produced by `tui/input.rs`), modified `F1`..`F4`, and unknown names.
+//! Refused: `Ctrl+Shift+letter`, `Ctrl+Shift+digit`, `Ctrl+0`..`Ctrl+3`, `Ctrl+8`..`Ctrl+9`, `Shift+digit`,
+//! `Alt+non-letter`, `Super`/`Hyper`/`Meta`, `F5`..`F12` (not produced by `tui/input.rs`), modified `F1`..`F4`, and
+//! unknown names.
 //!
 //! Reserved keys that cannot be rebound: `Ctrl+C`, `Esc`, `Enter`, `Ctrl+J`.
 //! Editor text punctuation (`/`, `?`, `.`, `,`) is only allowed outside the `editor` (and `global`) scope.
@@ -123,7 +125,12 @@ impl KeySpec {
                     })
                 }
             }
-            KeyCode::Char(c) if c.is_ascii_digit() || matches!(c, '/' | '?' | '.' | ',') => {
+            KeyCode::Char(c) if c.is_ascii_digit() => match modifiers {
+                KeyModifiers::NONE => Some(Self { code, modifiers }),
+                KeyModifiers::CONTROL if matches!(c, '4'..='7') => Some(Self { code, modifiers }),
+                _ => None,
+            },
+            KeyCode::Char(c) if matches!(c, '/' | '?' | '.' | ',') => {
                 (modifiers == KeyModifiers::NONE).then_some(Self { code, modifiers })
             }
             KeyCode::Enter | KeyCode::Esc | KeyCode::Tab | KeyCode::Backspace => {
@@ -278,15 +285,22 @@ fn parse_base(base: &str, mods: KeyModifiers) -> Result<KeySpec, String> {
             });
         }
         if c.is_ascii_digit() {
-            if mods != KeyModifiers::NONE {
-                return Err(
-                    "modifiers on digits (Ctrl/Shift/Alt+digit) are not supported".to_owned(),
-                );
+            if mods == KeyModifiers::NONE {
+                return Ok(KeySpec {
+                    code: KeyCode::Char(c),
+                    modifiers: KeyModifiers::NONE,
+                });
             }
-            return Ok(KeySpec {
-                code: KeyCode::Char(c),
-                modifiers: KeyModifiers::NONE,
-            });
+            if mods == KeyModifiers::CONTROL && matches!(c, '4'..='7') {
+                return Ok(KeySpec {
+                    code: KeyCode::Char(c),
+                    modifiers: KeyModifiers::CONTROL,
+                });
+            }
+            return Err(
+                "only plain digits and Ctrl+4..Ctrl+7 (0x1c..0x1f) are produced by the decoder"
+                    .to_owned(),
+            );
         }
         if matches!(c, '/' | '?' | '.' | ',') {
             if mods != KeyModifiers::NONE {
@@ -425,6 +439,10 @@ mod tests {
             ("Shift+N", KeyCode::Char('N'), S, "N"),
             ("0", KeyCode::Char('0'), N, "0"),
             ("9", KeyCode::Char('9'), N, "9"),
+            ("Ctrl+4", KeyCode::Char('4'), C, "Ctrl+4"),
+            ("ctrl+5", KeyCode::Char('5'), C, "Ctrl+5"),
+            ("Ctrl+6", KeyCode::Char('6'), C, "Ctrl+6"),
+            ("Ctrl+7", KeyCode::Char('7'), C, "Ctrl+7"),
             ("/", KeyCode::Char('/'), N, "/"),
             ("?", KeyCode::Char('?'), N, "?"),
             (".", KeyCode::Char('.'), N, "."),
@@ -568,9 +586,15 @@ mod tests {
             "Ctrl+Shift+1",
             "Ctrl+Alt+Shift+a",
             "Ctrl+0",
-            "Ctrl+5",
+            "Ctrl+3",
+            "Ctrl+8",
+            "Ctrl+9",
             "Shift+1",
+            "Shift+4",
             "Alt+1",
+            "Alt+4",
+            "Ctrl+Shift+4",
+            "Ctrl+Alt+4",
             "Alt+Enter",
             "Alt+Esc",
             "Alt+Tab",
@@ -657,6 +681,55 @@ mod tests {
             KeySpec::from_decoded(KeyCode::F(5), KeyModifiers::NONE),
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ctrl_4_through_7_match_input_decoder_0x1c_to_0x1f() -> R {
+        // tui/input.rs::single maps 0x1c..=0x1f to (KeyCode::Char('4'..='7'), KeyModifiers::CONTROL).
+        for digit in '4'..='7' {
+            let event = KeyEvent::new(KeyCode::Char(digit), KeyModifiers::CONTROL);
+            let canonical = format!("Ctrl+{digit}");
+            let lower = format!("ctrl+{digit}");
+            let parsed = KeySpec::parse(&canonical)?;
+            assert_eq!(KeySpec::parse(&lower)?, parsed);
+            assert_eq!(parsed.canonical_name(), canonical);
+            assert_eq!(parsed.code(), KeyCode::Char(digit));
+            assert_eq!(parsed.modifiers(), KeyModifiers::CONTROL);
+            assert_eq!(KeySpec::from_key_event(event), Some(parsed));
+        }
+
+        // Other modified digits remain refused in both parse and from_decoded.
+        for bad in [
+            "Ctrl+0",
+            "Ctrl+1",
+            "Ctrl+2",
+            "Ctrl+3",
+            "Ctrl+8",
+            "Ctrl+9",
+            "Shift+4",
+            "Alt+4",
+            "Ctrl+Shift+4",
+            "Ctrl+Alt+4",
+            "Ctrl+Alt+5",
+        ] {
+            assert!(KeySpec::parse(bad).is_err(), "expected {bad:?} refused");
+        }
+        for (c, mods) in [
+            ('0', KeyModifiers::CONTROL),
+            ('3', KeyModifiers::CONTROL),
+            ('8', KeyModifiers::CONTROL),
+            ('4', KeyModifiers::SHIFT),
+            ('4', KeyModifiers::ALT),
+            ('4', KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+            ('4', KeyModifiers::CONTROL | KeyModifiers::ALT),
+        ] {
+            assert_eq!(
+                KeySpec::from_decoded(KeyCode::Char(c), mods),
+                None,
+                "expected ({c:?}, {mods:?}) refused"
+            );
+        }
         Ok(())
     }
 }
