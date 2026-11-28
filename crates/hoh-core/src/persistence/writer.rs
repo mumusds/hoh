@@ -602,6 +602,7 @@ pub(super) struct Writer {
     /// kept dropped. Its sender also goes when the thread unwinds from a panic, and then what it kept is leaked
     /// (still held) instead ([`Kept`]).
     ended: watch::Receiver<bool>,
+    index_progress: watch::Receiver<Result<super::UiIndexStatus, String>>,
 }
 
 impl std::fmt::Debug for Job {
@@ -745,6 +746,7 @@ impl Writer {
         let clock = options.clock.clone();
         let resource_bundle = options.resource_bundle.clone();
         let (end, ended) = watch::channel(false);
+        let (index_changed, index_progress) = watch::channel(Ok(super::ui::status(&conn)?));
         std::thread::Builder::new()
             .name("hoh-db-writer".to_owned())
             .spawn(move || {
@@ -756,6 +758,7 @@ impl Writer {
                 let mut fence: Option<Fence> = None;
                 // When each of its transactions committed, by the store's clock (docs/adr/ADR-025.md decision 2).
                 let commits = std::cell::RefCell::new(super::supervise::CommitTimes::default());
+                let mut pending_index_failure: Option<super::ui::LiveIndexFailure> = None;
                 loop {
                     // The priority lane first; a queued request after it (ADR-021 decision 8a). When every handle is
                     // gone, what is left of the lane is still done.
@@ -1051,6 +1054,37 @@ impl Writer {
                             ));
                         }
                     }
+                    if let Some(error) = super::ui::take_live_failure() {
+                        pending_index_failure = Some(error);
+                    }
+                    // The original result is preserved. This separate recovery transaction only
+                    // invalidates the derived view and arms one durable build after source rollback.
+                    let mut recovery_error = None;
+                    if let Some(error) = pending_index_failure.as_ref() {
+                        let recovery_ctx = Ctx {
+                            resource_bundle: &resource_bundle,
+                            job: "UiRecovery",
+                            hooks: faults.as_ref(),
+                            fence: fence.as_ref(),
+                            after_events: &after_events,
+                            commits: &commits,
+                            clock: clock.as_ref(),
+                            lock_wait: Some(LockWait {
+                                deadline: submitted + busy_timeout,
+                                busy_timeout,
+                            }),
+                            min_free_bytes,
+                        };
+                        match super::ui::recover_live_failure(&mut conn, error, &recovery_ctx) {
+                            Ok(_) => {
+                                pending_index_failure = None;
+                            }
+                            Err(recovery) => {
+                                recovery_error =
+                                    Some(format!("{}; index recovery: {recovery}", error.1));
+                            }
+                        }
+                    }
                     // Only what has committed is visible to this connection's next read.
                     // Its commit instant: read after its COMMIT, before its answer, by the store's clock
                     // (docs/adr/ADR-025.md decision 2), whatever the request was.
@@ -1067,6 +1101,20 @@ impl Writer {
                             moved
                         });
                     }
+                    // Publish only the durable state visible after the request's transaction.
+                    // Errors are retained as data for the Host supervisor, never converted to ready.
+                    let index_state = match recovery_error {
+                        Some(error) => Err(error),
+                        None => super::ui::status(&conn).map_err(|error| error.to_string()),
+                    };
+                    index_changed.send_if_modified(|previous| {
+                        if *previous == index_state {
+                            false
+                        } else {
+                            *previous = index_state;
+                            true
+                        }
+                    });
                     if let Some(send) = deferred {
                         send();
                     }
@@ -1097,7 +1145,12 @@ impl Writer {
             urgent,
             busy_timeout: options.busy_timeout,
             ended,
+            index_progress,
         })
+    }
+
+    pub(super) fn ui_index_changes(&self) -> watch::Receiver<Result<super::UiIndexStatus, String>> {
+        self.index_progress.clone()
     }
 
     async fn submit<T>(

@@ -884,6 +884,15 @@ async fn timeline_routes_filter_classify_f13_h13_and_enforce_errors() -> R {
     let mut expected_proj = vec![seq_proj, seq_cand, seq_iter_close];
     if let Some(u) = seq_unknown {
         expected_proj.push(u);
+        // CR044-105 adds a public project-scoped diagnostic for this unknown source.
+        // Preserve every original classification assertion and verify the additional fact.
+        let diagnostics = store.reader()?.events_after(u, 10)?;
+        assert_eq!(diagnostics.len(), 1);
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.kind.as_str(), "runner.diagnostic");
+        assert_eq!(diagnostic.payload["reason"], "ui_index_invalid");
+        assert_eq!(diagnostic.payload["source_seq"], u);
+        expected_proj.push(diagnostic.seq);
     }
     assert_eq!(proj_seqs, expected_proj);
 
@@ -1013,7 +1022,10 @@ async fn timeline_routes_filter_classify_f13_h13_and_enforce_errors() -> R {
 #[tokio::test]
 async fn timeline_routes_generation_410_and_index_rebuilding_503() -> R {
     let dir = tempfile::tempdir()?;
-    let host = start_host(dir.path()).await?;
+    let index_gate = CommitBarrier::new();
+    let mut cfg = config(dir.path());
+    cfg.store.faults = std::sync::Arc::new(IndexBarrier(index_gate.clone()));
+    let host = Host::start(cfg).await?;
     let r1 = start_run_cmd(&host, "tl-gen", "gen & rebuild").await?;
     let store = host.store();
 
@@ -1045,15 +1057,30 @@ async fn timeline_routes_generation_410_and_index_rebuilding_503() -> R {
         .ok_or("expected next_cursor")?
         .to_owned();
 
-    // Start rebuild WITHOUT finishing -> 503 DB_BUSY with details.reason = index_rebuilding.
+    // CR-044 replaces the old "every rebuild is 503" assertion: an existing healthy
+    // active v4 generation remains a valid snapshot until the atomic replacement.
+    // The no-serving-generation 503 case is independently covered by the persistence routes.
+    index_gate.arm();
+    let release_index = ReleaseIndex(index_gate.clone());
     let building = store.debug_rebuild_ui_index(false).await?;
     assert!(!building.index_ready);
-    let busy = get(&host, &format!("/v1/timeline?run_id={r1}")).await?;
-    assert_eq!(busy.status, 503);
-    let bj = busy.json()?;
-    assert_eq!(bj["code"], json!("DB_BUSY"));
-    assert_eq!(bj["retryable"], json!(true));
-    assert_eq!(bj["details"]["reason"], json!("index_rebuilding"));
+    let serving = store.reader()?.ui_serving_index_status(h)?;
+    assert!(serving.index_ready);
+    assert_ne!(serving.generation, building.generation);
+    let available = get(&host, &format!("/v1/timeline?run_id={r1}")).await?;
+    assert_eq!(available.status, 200);
+    assert_eq!(get(&host, &format!("/v1/runs/{r1}")).await?.status, 200);
+    let old_still_serves = get(
+        &host,
+        &format!(
+            "/v1/timeline?run_id={r1}&watermark={h}&limit=1&cursor={}",
+            url_encode(&old_cursor)
+        ),
+    )
+    .await?;
+    assert_eq!(old_still_serves.status, 200);
+
+    drop(release_index);
 
     // Finish backfill -> generation switched -> old cursor gets 410 CURSOR_EXPIRED with top-level snapshot_watermark.
     let mut st = store.ui_backfill().await?;
@@ -2295,15 +2322,14 @@ async fn future_h_cursor_rejected_on_all_routes_before_index_readiness() -> R {
     )
     .await?;
 
-    // 2. While UI index is rebuilding, future-H cursor rejection MUST precede 503 index_rebuilding.
+    // 2. A later v4 rebuild keeps the healthy serving generation; future-H cursor
+    // rejection remains independent from either generation's readiness.
     #[cfg(debug_assertions)]
     {
         let building = store.debug_rebuild_ui_index(false).await?;
         assert!(!building.index_ready);
-        // Sanity check: ordinary query without cursor sees 503 index_rebuilding.
-        let busy = get(&host, &format!("/v1/timeline?run_id={r1}")).await?;
-        assert_eq!(busy.status, 503);
-        assert_eq!(busy.json()?["details"]["reason"], json!("index_rebuilding"));
+        let available = get(&host, &format!("/v1/timeline?run_id={r1}")).await?;
+        assert_eq!(available.status, 200);
 
         assert_all_rejected(
             &host,
@@ -2318,5 +2344,143 @@ async fn future_h_cursor_rejected_on_all_routes_before_index_readiness() -> R {
     }
 
     assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[derive(Debug, Default)]
+struct IndexJobs(std::sync::atomic::AtomicUsize);
+#[cfg(debug_assertions)]
+impl FaultHooks for IndexJobs {
+    fn before_job(&self, job: &'static str) {
+        if job == "UiBackfill" {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn cr044_host_index_worker_rearms_after_becoming_ready() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-index-rearm-")
+        .tempdir()?;
+    let observation = std::sync::Arc::new(IndexJobs::default());
+    let mut cfg = config(dir.path());
+    cfg.store.faults = observation.clone();
+    let host = Host::start(cfg).await?;
+    let run = start_run_cmd(&host, "index-rearm", "index worker rearm").await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while observation.0.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    // This completes behind the startup request on the same single writer.
+    let before = host.store().ui_backfill().await?;
+    assert!(before.index_ready);
+    let building = host.store().debug_rebuild_ui_index(false).await?;
+    assert!(!building.index_ready);
+    // The test does not call backfill again: the actual Host loop must observe and finish it.
+    let recovered = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = host.store().reader()?.ui_index_status()?;
+            if state.generation == building.generation && state.index_ready {
+                return Ok::<_, PersistError>(state);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let reply = get(&host, &format!("/v1/runs/{run}")).await?;
+    let stopped = host.shutdown().await;
+    assert!(stopped);
+    assert_eq!(reply.status, 200);
+    let recovered = recovered
+        .map_err(|_| "Host exited after its first ready generation and never resumed")??;
+    assert_eq!(recovered.pending_seq, None);
+    assert_eq!(recovered.pending_key, None);
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[derive(Debug)]
+struct IndexBarrier(std::sync::Arc<CommitBarrier>);
+#[cfg(debug_assertions)]
+impl FaultHooks for IndexBarrier {
+    fn before_job(&self, job: &'static str) {
+        if job == "UiBackfill" {
+            assert!(self.0.before_commit().is_ok());
+        }
+    }
+}
+#[cfg(debug_assertions)]
+#[derive(Debug)]
+struct ReleaseIndex(std::sync::Arc<CommitBarrier>);
+#[cfg(debug_assertions)]
+impl Drop for ReleaseIndex {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn cr044_host_recovers_a_live_projection_sql_failure_after_ready() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-host-live-index-failure-")
+        .tempdir()?;
+    let jobs = std::sync::Arc::new(IndexJobs::default());
+    let mut cfg = config(dir.path());
+    cfg.store.faults = jobs.clone();
+    let host = Host::start(cfg).await?;
+    let run = start_run_cmd(&host, "live-index-failure", "observe index recovery").await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while jobs.0.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let before = host.store().ui_backfill().await?;
+    assert!(before.index_ready);
+    seed_sql(
+        &dir.path().join(".hoh/state.db"),
+        "CREATE TRIGGER test_cr044_projection_failure BEFORE INSERT ON ui_event_index WHEN EXISTS(SELECT 1 FROM events WHERE seq=NEW.seq AND event_id='fault-source') BEGIN SELECT RAISE(ABORT,'injected projection write failure'); END;",
+    )?;
+    let failed = host
+        .store()
+        .commit(Commit {
+            events: vec![NewEvent {
+                project_id: host.project_id.clone(),
+                run_id: Some(run.clone()),
+                event_id: "fault-source".into(),
+                kind: ProducedEventKind::RunnerDiagnostic,
+                payload: json!({"reason":"fixture"}),
+                intent: Intent::Record,
+            }],
+            ..Commit::default()
+        })
+        .await;
+    assert!(failed.is_err());
+    let recovered = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = host.store().reader()?.ui_index_status()?;
+            if state.generation > before.generation && state.index_ready {
+                return Ok::<_, PersistError>(state);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let reply = get(&host, &format!("/v1/runs/{run}")).await?;
+    assert!(host.shutdown().await);
+    assert_eq!(reply.status, 200);
+    let ready = recovered
+        .map_err(|_| "a ready Host must wake after an actual live projection SQL failure")??;
+    assert_eq!(
+        ready.generation,
+        before.generation + 1,
+        "one failed transaction arms one reusable build"
+    );
     Ok(())
 }
