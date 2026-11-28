@@ -22,7 +22,7 @@
 | --- | --- |
 | `m4/fixture/manifest.json` | 已核对摘要的原始 manifest 字节。缺失或摘要不符时不生成此副本 |
 | `m4/fixture/record.json` | R1 `collect.subrecord` 格式；`record` 内含七步状态、每项 expected/actual、分类耗时、两个克隆和子进程记录 |
-| `m4/fixture/listing-1.jsonl`、`listing-2.jsonl` | 源根路径、类型、字节数与 mtime_ns；目录只遍历，链接不跟随 |
+| `m4/fixture/listing-1.jsonl`、`listing-2.jsonl` | 源根路径、类型、字节数、mtime_ns、inode、链接数与 ctime_ns；目录只遍历，链接不跟随；链接数不为 1 的文件为 `FIXTURE_NOT_REGULAR` |
 | `m4/fixture.json` | 经 `collect.bound_json` 绑定本次执行的 fixture 描述；manifest 和 record 引用均为本证据目录相对路径与 sha256 |
 | `m4/builds.json` | 当前 candidate/helper 构建记录；核验器从 manifest 复制 `builds.old` 并标 `source=manifest` |
 | `release.root(evidence)` / `m4/release-root.json` | 本次 release 组的私有根，总建在项目盘父目录 `disk.DISK_PARENT` 下，不随 `TMPDIR`；路径和 inode 绑定本次执行，由组 teardown 删除 |
