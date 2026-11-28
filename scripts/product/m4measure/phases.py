@@ -217,6 +217,30 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         return 1
     for s, h in old.items():
         signal.signal(s, h)
+    # A setsid or daemonized descendant stays in the phase scope after the leader exits. ADR-042
+    # decision 4 step 5: a sealed phase scope is empty. Wait out the stop grace, then cgroup.kill
+    # and record PHASE_RESIDUE. The scope emptying during the grace keeps the leader's status.
+    if lifecycle.cgroup_state(gate.cgroup, ident) == 'populated':
+        grace_end = time.monotonic() + STOP_GRACE
+        while lifecycle.cgroup_state(gate.cgroup, ident) == 'populated' and time.monotonic() < grace_end:
+            time.sleep(0.05)
+        if lifecycle.cgroup_state(gate.cgroup, ident) == 'populated':
+            rec['stop_signals'] = [{'signal': 'SIGKILL', 'sent': [
+                {'role': 'cgroup', 'path': gate.cgroup, 'result': lifecycle.cgroup_kill(gate.cgroup, ident)}]}]
+            end = time.monotonic() + STOP_GRACE
+            while lifecycle.cgroup_state(gate.cgroup, ident) == 'populated' and time.monotonic() < end:
+                time.sleep(0.05)
+            rec['scope']['result'] = lifecycle.cgroup_state(gate.cgroup, ident)
+            os.close(leader)
+            rec.update(status='FAIL', reason='PHASE_RESIDUE', exit=rc,
+                       elapsed_seconds=round(time.monotonic() - t0, 3), ended=now(), cancelled_by=stop['signal'])
+            try:
+                client.from_env({'op': 'phase_end', 'phase': name, 'status': 'FAIL', 'elapsed_s': rec['elapsed_seconds']})
+            except client.GuardianError as exc:
+                say(f'warning: {exc}')
+            collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
+            say(f'FAIL: phase {name} PHASE_RESIDUE: its scope was still populated after the leader exited')
+            return 1
     os.close(leader)
     rec.update(status='PASS' if rc == 0 else 'FAIL', exit=rc, elapsed_seconds=round(elapsed, 3), ended=now(),
                cancelled_by=stop['signal'])
