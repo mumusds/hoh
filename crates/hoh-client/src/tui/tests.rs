@@ -2423,6 +2423,79 @@ fn a_notice_taller_than_two_body_pages_keeps_an_input_row() {
     );
 }
 
+/// M4T02P-004. RejectNote owns Esc. Esc cancels the note, so the next Enter does not
+/// submit it.
+#[test]
+fn reject_note_owns_esc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "BLOCKED");
+    app.projection(&serde_json::json!({"state":"BLOCKED","projection":{"mode":"PLAN","questions":[{"question_id":"Q","reason":"spec_approval","text":"批准草稿","choices":[{"choice_id":"approve","label":"批准"},{"choice_id":"reject","label":"退回修改"}]}]}}));
+    app.key(key(KeyCode::Tab));
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Enter));
+    typed(&mut app, "不要");
+    app.key(key(KeyCode::Esc));
+    app.key(key(KeyCode::Enter));
+    let requests = app.take_requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|item| matches!(item, Request::RejectDraft { .. })),
+        "Esc must cancel the note before Enter, got {requests:?}"
+    );
+}
+
+/// M4T02P-004. `/status` writes the host trace into the exchange. Counting the trace
+/// value alone does not cover this wiring.
+#[test]
+fn status_command_wires_the_projection_trace() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    app.projection(&serde_json::json!({
+        "state": "RUNNING",
+        "revision": 4,
+        "projection": {
+            "mode": "AUTO",
+            "trace": {
+                "spec_revision": 2,
+                "broken": [{"node": "test"}],
+                "orphan": [{}, {}],
+                "stale": []
+            }
+        }
+    }));
+    typed(&mut app, "/status");
+    app.key(key(KeyCode::Enter));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("追踪 · 规格修订 2 · broken 1 · orphan 2 · stale 0"),
+        "{shown}"
+    );
+}
+
+/// M4T02P-004. A `question.*` event asks the loop to refresh the projection.
+/// A public message does not.
+#[test]
+fn a_question_event_asks_for_a_projection_refresh() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "BLOCKED");
+    let refresh = app.event(&serde_json::json!({
+        "seq": 1,
+        "kind": "question.asked",
+        "payload": {"question_id": "Q"}
+    }));
+    assert!(refresh, "question.asked must refresh the projection");
+    let quiet = app.event(&serde_json::json!({
+        "seq": 2,
+        "kind": "public.message",
+        "payload": {"text": "hello"}
+    }));
+    assert!(!quiet, "a public message is not a projection refresh");
+}
+
 /// RejectNote owns Enter, including a note that starts with `/`. Slash must not take that key.
 #[test]
 fn reject_note_owns_enter_even_when_the_note_starts_with_a_slash() {
