@@ -767,11 +767,13 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
     let mut total_clamps = 0usize;
     let mut total_fallbacks = 0usize;
     let mut total_evictions = 0usize;
+    let mut total_stale_replays = 0usize;
 
     for seed in 1..=200u64 {
         let mut rng = Rng(seed);
         let mut state = BlockState::new();
         let mut next_id = 0u64;
+        let mut history: Vec<(BlockDescriptor, BlockBody)> = Vec::new();
 
         for _step in 0..80 {
             let op = rng.usize(18);
@@ -785,9 +787,11 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
                         desc.seq = desc.seq.saturating_add(1);
                         let old_anchor = state.anchor().cloned();
                         let new_body = CORPUS[rng.usize(CORPUS.len())];
+                        let body_state = BlockBody::Loaded(new_body.to_owned());
+                        history.push((desc.clone(), body_state.clone()));
                         let out = state.apply(BlockAction::UpsertBlock {
                             descriptor: desc.clone(),
-                            body: BlockBody::Loaded(new_body.to_owned()),
+                            body: body_state,
                         });
                         if let Some(old) = old_anchor
                             && old.block_id == desc.block_id
@@ -812,8 +816,14 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
                         let run_id = runs[rng.usize(runs.len())];
                         let seq = (rng.next_u64() % 500) + 1;
                         let body = CORPUS[rng.usize(CORPUS.len())];
+                        let desc = mk_desc(&id, kind, run_id, seq);
+                        let body_state = BlockBody::Loaded(body.to_owned());
+                        history.push((desc.clone(), body_state.clone()));
                         let before = state.anchor().cloned();
-                        let out = state.apply(mk_upsert(&id, kind, run_id, seq, body));
+                        let out = state.apply(BlockAction::UpsertBlock {
+                            descriptor: desc,
+                            body: body_state,
+                        });
                         assert!(out.notices.is_empty());
                         assert!(
                             state.descriptor(&id).is_some(),
@@ -824,18 +834,23 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
                     }
                 }
                 3 => {
-                    // Duplicate committed event is strictly idempotent.
-                    if !state.descriptors().is_empty() {
-                        let idx = rng.usize(state.descriptors().len());
-                        let desc = state.descriptors()[idx].clone();
-                        let body = state.body(&desc.block_id).expect("body exists").clone();
-                        let before = state.clone();
-                        let out = state.apply(BlockAction::UpsertBlock {
-                            descriptor: desc,
-                            body,
-                        });
-                        assert!(out.notices.is_empty());
-                        assert_eq!(state, before);
+                    // Replaying an older or equal committed event for a live block is a strict no-op.
+                    if !history.is_empty() {
+                        let idx = rng.usize(history.len());
+                        let (desc, body) = history[idx].clone();
+                        if state
+                            .descriptor(&desc.block_id)
+                            .is_some_and(|cur| desc.seq <= cur.seq)
+                        {
+                            let before = state.clone();
+                            let out = state.apply(BlockAction::UpsertBlock {
+                                descriptor: desc,
+                                body,
+                            });
+                            assert!(out.notices.is_empty());
+                            assert_eq!(state, before);
+                            total_stale_replays += 1;
+                        }
                     }
                 }
                 4 => {
@@ -1030,6 +1045,10 @@ fn property_state_machine_invariants_hold_under_random_actions_and_mutations() {
     assert!(
         total_evictions > 10,
         "property test must exercise body evictions"
+    );
+    assert!(
+        total_stale_replays > 10,
+        "property test must exercise historical/duplicate replays"
     );
 }
 
@@ -1450,6 +1469,107 @@ fn bounded_search_eviction_and_copy_request_fit_cr028_bounds() {
         vec![Notice::AnchorClamped {
             block_id: "large".to_owned(),
             requested: 2,
+            clamped: 0,
+        }]
+    );
+}
+
+#[test]
+fn replaying_older_or_equal_block_version_never_rewinds_body_or_anchor() {
+    // M4T05S0-004: UpsertBlock uses event seq as monotonic version and ignores older or equal
+    // versions, so replaying a historical sequence never rewinds body text, search, or anchor.
+    let mut state = BlockState::new();
+    let v10 = mk_upsert("stream", BlockKind::Message, Some("R1"), 10, "中文");
+    let other = mk_upsert("other", BlockKind::Tool, Some("R1"), 15, "other block");
+    let v20 = mk_upsert(
+        "stream",
+        BlockKind::Message,
+        Some("R1"),
+        20,
+        "中文e\u{0301}中间内容",
+    );
+    let v30 = mk_upsert(
+        "stream",
+        BlockKind::Message,
+        Some("R1"),
+        30,
+        "中文e\u{0301}中间内容末尾X",
+    );
+
+    state.apply(v10.clone());
+    state.apply(other);
+    state.apply(BlockAction::Select("stream".to_owned()));
+    state.apply(v20.clone());
+    state.apply(v30.clone());
+    state.apply(BlockAction::SetGraphemeOffset(7));
+    state.apply(BlockAction::Search("X".to_owned()));
+
+    let expected = state.clone();
+    let v30_mutated = mk_upsert("stream", BlockKind::Message, Some("R1"), 30, "短");
+    let v20_evicted = BlockAction::UpsertBlock {
+        descriptor: mk_desc("stream", BlockKind::Message, Some("R1"), 20),
+        body: BlockBody::Evicted,
+    };
+    let v10_not_loaded = BlockAction::UpsertBlock {
+        descriptor: mk_desc("stream", BlockKind::Message, Some("R1"), 10),
+        body: BlockBody::NotLoaded,
+    };
+
+    // Replay a full historical sequence (oldest, middle, oldest again, equal, equal with different body,
+    // and stale unloaded/evicted variants).
+    for replayed in [
+        v10.clone(),
+        v20,
+        v10,
+        v30,
+        v30_mutated,
+        v20_evicted,
+        v10_not_loaded,
+    ] {
+        let out = state.apply(replayed);
+        assert!(out.notices.is_empty());
+        assert_eq!(
+            state, expected,
+            "replaying older or equal block version must be a strict no-op"
+        );
+    }
+
+    assert_eq!(state.descriptor("stream").map(|d| d.seq), Some(30));
+    assert_eq!(
+        state.loaded_body("stream"),
+        Some("中文e\u{0301}中间内容末尾X")
+    );
+    assert_eq!(
+        state.anchor(),
+        Some(&Anchor {
+            block_id: "stream".to_owned(),
+            grapheme_offset: 7,
+        })
+    );
+    assert_eq!(state.search().map(|s| s.matches.len()), Some(1));
+
+    // A genuinely newer version (seq 40 > 30) with a shorter loaded body DOES apply and clamps.
+    let newer_out = state.apply(mk_upsert(
+        "stream",
+        BlockKind::Message,
+        Some("R1"),
+        40,
+        "中",
+    ));
+    assert_eq!(state.descriptor("stream").map(|d| d.seq), Some(40));
+    assert_eq!(state.loaded_body("stream"), Some("中"));
+    assert_eq!(
+        state.anchor(),
+        Some(&Anchor {
+            block_id: "stream".to_owned(),
+            grapheme_offset: 0,
+        })
+    );
+    assert_eq!(
+        newer_out.notices,
+        vec![Notice::AnchorClamped {
+            block_id: "stream".to_owned(),
+            requested: 7,
             clamped: 0,
         }]
     );
