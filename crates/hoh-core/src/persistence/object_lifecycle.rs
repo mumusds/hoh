@@ -133,7 +133,9 @@ impl Store {
     pub async fn object_gc_sweep(&self, mut scan: ObjectScan) -> Result<GcReport, PersistError> {
         let mut total = GcReport::default();
         loop {
-            let report = self.writer.object_gc_sweep(scan.batch()).await?;
+            // Move the closure through the writer jobs: never clone all roots for each bounded batch.
+            let (remaining, report) = self.writer.object_gc_sweep(scan).await?;
+            scan = remaining;
             total.collected.extend(report.collected);
             total.removed_staged.extend(report.removed_staged);
             total.diagnostics.extend(report.diagnostics);

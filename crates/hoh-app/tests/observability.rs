@@ -1697,3 +1697,315 @@ async fn test_064_03_put_waits_through_tombstone_commit_and_unlink() -> R {
     assert_eq!(hoh_core::objects::get(dir.path(), &published)?, body);
     Ok(())
 }
+#[derive(Debug, Default)]
+struct GcRootWork {
+    refreshes: std::sync::atomic::AtomicUsize,
+    artifact_rows_scanned: std::sync::atomic::AtomicUsize,
+    batches: std::sync::atomic::AtomicUsize,
+}
+impl hoh_core::persistence::FaultHooks for GcRootWork {
+    fn object_gc_refreshed(&self) {
+        self.refreshes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn object_gc_artifact_scan(&self, rows: usize) {
+        self.artifact_rows_scanned
+            .fetch_add(rows, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn before_job(&self, job: &'static str) {
+        if job == "ObjectGcSweep" {
+            self.batches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+async fn gc_many_roots_and_batches() -> Result<(usize, usize, usize), Box<dyn std::error::Error>> {
+    use std::sync::{Arc, atomic::Ordering};
+    let dir = tempfile::tempdir()?;
+    let work = Arc::new(GcRootWork::default());
+    let mut config = host_config(dir.path());
+    config.store.faults = work.clone();
+    let host = start(config).await?;
+    let protected = seed_roots(&host, dir.path()).await?;
+    let mut orphans = Vec::new();
+    for n in 0..97 {
+        let id = register(
+            &host,
+            dir.path(),
+            format!("root scan cost orphan {n}").as_bytes(),
+        )
+        .await?;
+        aged(dir.path(), &id)?;
+        orphans.push(id[..64].to_owned());
+    }
+    for (_, sha) in &protected {
+        aged(dir.path(), sha)?;
+    }
+    work.refreshes.store(0, Ordering::SeqCst);
+    work.artifact_rows_scanned.store(0, Ordering::SeqCst);
+    work.batches.store(0, Ordering::SeqCst);
+    let report = host.store().collect_objects(dir.path(), GRACE).await?;
+    assert!(report.diagnostics.is_empty(), "{report:?}");
+    assert_eq!(
+        report
+            .collected
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        orphans.iter().collect()
+    );
+    for (_, sha) in &protected {
+        assert_eq!(
+            hoh_core::objects::hash_file(&hoh_core::objects::object_path(dir.path(), sha)?)?.0,
+            *sha
+        );
+    }
+    assert!(host.shutdown().await);
+    assert_eq!(
+        work.batches.load(Ordering::SeqCst),
+        4,
+        "deletion still yields every 32 candidates"
+    );
+    Ok((
+        work.refreshes.load(Ordering::SeqCst),
+        work.artifact_rows_scanned.load(Ordering::SeqCst),
+        protected.len() + orphans.len(),
+    ))
+}
+
+// M4T03S4-101: whole authority/document closure work belongs to the collection, not each deletion batch.
+#[tokio::test]
+async fn test_064_03_root_refresh_once_per_sweep() -> R {
+    let (refreshes, _, _) = gc_many_roots_and_batches().await?;
+    assert_eq!(
+        refreshes, 1,
+        "root refresh repeated for every 32 candidates"
+    );
+    Ok(())
+}
+
+// M4T03S4-201: count visited artifacts, including unindexed rows, rather than using a machine timing bound.
+#[tokio::test]
+async fn test_064_03_path_roots_scan_artifacts_once() -> R {
+    let (_, scanned, artifacts) = gc_many_roots_and_batches().await?;
+    assert!(
+        scanned <= artifacts,
+        "path roots rescanned artifacts: {scanned} visits for at most {artifacts} rows"
+    );
+    Ok(())
+}
+// M4T03S4-101/201: a reused closure must be invalidated if another writer job adds roots between batches.
+#[tokio::test]
+async fn test_064_03_roots_committed_between_batches_stay_protected() -> R {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    #[derive(Debug, Default)]
+    struct BetweenBatches {
+        armed: AtomicBool,
+        commits: AtomicUsize,
+        gate: GcVerifyBarrier,
+    }
+    impl hoh_core::persistence::FaultHooks for BetweenBatches {
+        fn at(&self, job: &'static str, point: hoh_core::persistence::WritePoint) {
+            if self.armed.load(Ordering::SeqCst)
+                && job == "ObjectGcSweep"
+                && point == hoh_core::persistence::WritePoint::Committed
+                && self.commits.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                // Writer-loop Committed, after the first batch has unlinked its 32 objects.
+                self.gate.object_gc_verifying("");
+            }
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let barrier = Arc::new(BetweenBatches::default());
+    let mut config = host_config(dir.path());
+    config.store.faults = barrier.clone();
+    let host = Arc::new(start(config).await?);
+    let mut objects = Vec::new();
+    for n in 0..65 {
+        let id = register(&host, dir.path(), format!("between batches {n}").as_bytes()).await?;
+        aged(dir.path(), &id)?;
+        objects.push(id);
+    }
+    barrier.armed.store(true, Ordering::SeqCst);
+    let owner = host.clone();
+    let root = dir.path().to_owned();
+    let collector = tokio::spawn(async move { owner.store().collect_objects(&root, GRACE).await });
+    if tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        barrier.gate.entered.notified(),
+    )
+    .await
+    .is_err()
+    {
+        barrier.gate.release();
+        collector.await??;
+        return Err("first batch did not finish".into());
+    }
+    let remaining = objects
+        .iter()
+        .filter(|id| dir.path().join(&id[65..]).exists())
+        .collect::<Vec<_>>();
+    let refs = remaining
+        .iter()
+        .map(|id| serde_json::json!({"sha256":&id[..64],"path":&id[65..]}))
+        .collect::<Vec<_>>();
+    let committed = {
+        let commit = host.store().commit(hoh_core::persistence::Commit {
+            events: vec![hoh_core::persistence::NewEvent {
+                project_id: host.project_id.clone(),
+                event_id: "between-batches-root".into(),
+                run_id: None,
+                kind: hoh_core::kinds::ProducedEventKind::AttemptArtifacts,
+                payload: serde_json::json!({"items":refs}),
+                intent: hoh_core::persistence::Intent::Progress,
+            }],
+            ..Default::default()
+        });
+        tokio::pin!(commit);
+        // Poll once to enqueue the commit while the previous sweep is still replying. The next sweep cannot
+        // be submitted yet, so this command is ahead of it in the sole writer's FIFO (no sleeps/scheduling guess).
+        let premature = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(commit.as_mut(), cx))
+        })
+        .await;
+        barrier.gate.release();
+        match premature {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => commit.await,
+        }
+    };
+    let report = collector.await??;
+    committed?;
+    assert_eq!(remaining.len(), 33);
+    assert_eq!(report.collected.len(), 32, "{report:?}");
+    for id in remaining {
+        assert_eq!(
+            hoh_core::objects::hash_file(&hoh_core::objects::object_path(dir.path(), &id[..64])?)?
+                .0,
+            id[..64]
+        );
+        assert!(
+            !host
+                .store()
+                .reader()?
+                .artifact(id)?
+                .ok_or("registered root")?
+                .collected
+        );
+    }
+    let host = Arc::try_unwrap(host).map_err(|_| "collector holds host")?;
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+// M4T03S4-201: the map's refresh must include path registrations committed after the mark snapshot.
+#[tokio::test]
+async fn test_064_03_path_root_registered_after_mark_is_protected() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = host(dir.path()).await?;
+    let body = b"path alias committed after the root map was built";
+    let id = register(&host, dir.path(), body).await?;
+    aged(dir.path(), &id)?;
+    let scan = host.store().object_gc_scan(dir.path(), GRACE).await?;
+    let alias = ".hoh/baseline-alias.log";
+    std::fs::write(dir.path().join(alias), body)?;
+    host.store()
+        .debug_register_artifacts(vec![hoh_core::persistence::ArtifactRow {
+            sha256: id[..64].into(),
+            path: alias.into(),
+            bytes: body.len() as u64,
+            mime: "text/plain".into(),
+            kind: "fixture".into(),
+            name: "path-alias".into(),
+        }])
+        .await?;
+    host.store()
+        .commit(hoh_core::persistence::Commit {
+            events: vec![hoh_core::persistence::NewEvent {
+                project_id: host.project_id.clone(),
+                event_id: "new-path-root".into(),
+                run_id: None,
+                kind: hoh_core::kinds::ProducedEventKind::RunBaselineTests,
+                payload: serde_json::json!({"commands":[{"log":alias}]}),
+                intent: hoh_core::persistence::Intent::Progress,
+            }],
+            ..Default::default()
+        })
+        .await?;
+    let report = host.store().object_gc_sweep(scan).await?;
+    let references = host.store().reader()?.debug_object_references()?;
+    let collected = host
+        .store()
+        .reader()?
+        .artifact(&id)?
+        .ok_or("registered object")?
+        .collected;
+    assert!(host.shutdown().await);
+    assert!(report.collected.is_empty(), "{report:?}");
+    assert!(report.diagnostics.is_empty(), "{report:?}");
+    assert!(!collected);
+    assert!(
+        references
+            .iter()
+            .any(|(kind, owner, sha)| kind == "run.baseline_tests"
+                && owner == "new-path-root"
+                && sha == &id[..64])
+    );
+    assert_eq!(hoh_core::objects::get(dir.path(), &id[..64])?, body);
+    Ok(())
+}
+
+// M4T03S4-100: optional evidence does not make a non-object finding a valid empty root set.
+#[tokio::test]
+async fn test_064_03_non_object_report_finding_keeps_orphans() -> R {
+    let dir = tempfile::tempdir()?;
+    let host = host(dir.path()).await?;
+    let raw = register(&host, dir.path(), b"malformed finding session").await?;
+    let reference = |id: &str| serde_json::json!({"sha256":&id[..64],"path":&id[65..]});
+    let report = serde_json::json!({
+        "schema_version":"1.1","role":"reviewer","session_id":"malformed-finding",
+        "candidate_id":format!("CAND-{}", "a".repeat(64)),"spec_sha256":"b".repeat(64),
+        "status":"FAIL","scope":["fixture"],"raw_session":reference(&raw),
+        "native_attempt":reference(&raw),"findings":[null]
+    });
+    assert!(hoh_core::verification::report::conforms(&report).is_err());
+    let report = register(&host, dir.path(), &serde_json::to_vec(&report)?).await?;
+    let orphan = register(&host, dir.path(), b"retain on malformed finding").await?;
+    host.store()
+        .commit(hoh_core::persistence::Commit {
+            events: vec![hoh_core::persistence::NewEvent {
+                project_id: host.project_id.clone(),
+                event_id: "non-object-finding".into(),
+                run_id: None,
+                kind: hoh_core::kinds::ProducedEventKind::ReportRejected,
+                payload: serde_json::json!({"report":reference(&report)}),
+                intent: hoh_core::persistence::Intent::Progress,
+            }],
+            ..Default::default()
+        })
+        .await?;
+    for id in [&raw, &report, &orphan] {
+        aged(dir.path(), id)?;
+    }
+    let gc = host.store().collect_objects(dir.path(), GRACE).await?;
+    assert!(host.shutdown().await);
+    assert!(
+        gc.collected.is_empty(),
+        "malformed report must retain objects: {gc:?}"
+    );
+    assert!(
+        gc.diagnostics.iter().any(|d| d.contains("finding")),
+        "{gc:?}"
+    );
+    for id in [&raw, &report, &orphan] {
+        assert_eq!(
+            hoh_core::objects::hash_file(&hoh_core::objects::object_path(dir.path(), &id[..64])?)?
+                .0,
+            id[..64]
+        );
+    }
+    Ok(())
+}
