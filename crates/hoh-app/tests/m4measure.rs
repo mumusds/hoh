@@ -1171,3 +1171,502 @@ fn m4_lifecycle_driver() -> R {
         },
     }
 }
+
+// ---- M4-T03 slice F1: the fixture preparation wrapper (docs/adr/ADR-042.md decision 3 "锁、信号与回收"). ----
+//
+// Component tests, no TEST id: the wrapper's core function (`prepare_wrap.component`, never the CLI, which runs only
+// the fixed preparation command) runs a stub command (a python process with a grandchild, and with `setsid` a session
+// leader that ignores SIGTERM) on a fixture lock pair of the test's own (never the machine's D4 lock) in a real
+// transient scope of the user manager. The scope names carry the fixture lock directory's tag, so `exclusive` on that
+// fixture pair sees exactly these scopes. Labelled component.
+
+/// The stub command: `stub.py <W> <mode> command|grandchild`. Each process appends its identity (pid, ppid, pgid, sid,
+/// cgroup, open descriptors) and every SIGTERM it receives to `<W>/stub-events.jsonl`. The command starts a grandchild
+/// (and with mode `setsid` a session of its own running `sleep` that ignores SIGTERM), waits for `<W>/go`, then exits
+/// 3 (mode `manifest`: writes `<R>/manifest.json` and exits 0).
+const PREPARE_STUB: &str = r#"import json, os, signal, subprocess, sys, time
+w, mode, role = sys.argv[1:4]
+def note(kind, **kw):
+    line = json.dumps({'kind': kind, 'role': role, 'pid': os.getpid(), 'mono': time.monotonic(), **kw})
+    fd = os.open(os.path.join(w, 'stub-events.jsonl'), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    os.write(fd, (line + '\n').encode())
+    os.close(fd)
+def term(sig, _frame):
+    note('signal', signal=signal.Signals(sig).name)
+    os._exit(143)
+signal.signal(signal.SIGTERM, term)
+fds = {}
+for fd in os.listdir('/proc/self/fd'):
+    try:
+        fds[fd] = os.readlink(f'/proc/self/fd/{fd}')
+    except OSError:
+        pass
+note('start', ppid=os.getppid(), pgid=os.getpgid(0), sid=os.getsid(0),
+     cgroup=open('/proc/self/cgroup').read().strip(), fds=fds)
+if role == 'command':
+    subprocess.Popen([sys.executable, __file__, w, mode, 'grandchild'])
+    if mode == 'setsid':
+        p = subprocess.Popen(['setsid', 'sh', '-c', 'trap "" TERM; exec sleep 1000'])
+        note('setsid', child=p.pid)
+    while not os.path.exists(os.path.join(w, 'go')):
+        time.sleep(0.05)
+    if mode == 'manifest':
+        open(os.path.join(sys.argv[4], 'manifest.json'), 'w').write('{}')
+        sys.exit(0)
+    sys.exit(3)
+while True:
+    time.sleep(1)
+"#;
+
+/// One preparation-wrapper run of the stub under a fixture lock pair: `<T>/w` (the wrapper's --out), `<T>/locks`,
+/// `<T>/stub.py`, `<T>/root` (never created by the stub unless mode `manifest`). `<T>` is on the project disk (the
+/// repository's parent directory), as the wrapper requires of its --out.
+struct Prep {
+    t: tempfile::TempDir,
+    child: std::process::Child,
+    done: bool,
+}
+
+impl Prep {
+    fn start(name: &str, mode: &str, kill_grace: &str) -> R<Prep> {
+        let disk = std::fs::canonicalize(repository())?;
+        let t = tempfile::Builder::new()
+            .prefix(&format!("m4t03-f1-{name}-"))
+            .tempdir_in(disk.parent().ok_or("the repository has no parent")?)?;
+        let (w, locks, stub, root) = (
+            t.path().join("w"),
+            t.path().join("locks"),
+            t.path().join("stub.py"),
+            t.path().join("root"),
+        );
+        std::fs::create_dir(&w)?;
+        std::fs::write(&stub, PREPARE_STUB)?;
+        if mode == "manifest" {
+            std::fs::create_dir(&root)?;
+        }
+        let code = "import os, sys; os.closerange(3, os.sysconf('SC_OPEN_MAX')); sys.path.insert(0, sys.argv[1]); \
+                    import prepare_wrap; sys.exit(prepare_wrap.component(sys.argv[2:]))";
+        let child = Command::new("python3")
+            .args(["-c", code])
+            .arg(package())
+            .arg("--out")
+            .arg(&w)
+            .arg("--fixture-locks")
+            .arg(&locks)
+            .arg("--root")
+            .arg(&root)
+            .args(["--forward-grace", "10", "--kill-grace", kill_grace, "--"])
+            .arg("python3")
+            .arg(&stub)
+            .arg(&w)
+            .args([mode, "command"])
+            .arg(&root)
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env_remove("HOH_M4_LOCKS")
+            .env_remove("HOH_M4_GUARDIAN")
+            .env_remove("HOH_M4_EXEC_ID")
+            .env_remove("HOH_M4_OUT")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(t.path().join("wrapper.stderr"))?)
+            .spawn()?;
+        Ok(Prep {
+            t,
+            child,
+            done: false,
+        })
+    }
+
+    fn w(&self) -> PathBuf {
+        self.t.path().join("w")
+    }
+
+    fn locks(&self) -> PathBuf {
+        self.t.path().join("locks")
+    }
+
+    fn record(&self) -> R<Value> {
+        read_json(&self.w().join("wrapper.json"))
+    }
+
+    fn events(&self) -> Vec<Value> {
+        jsonl(&self.w().join("stub-events.jsonl"))
+    }
+
+    fn descendants(&self) -> Vec<Value> {
+        jsonl(&self.w().join("descendants.jsonl"))
+    }
+
+    /// The stub's processes up (each `start` event of `roles`) and seen by the wrapper (descendants.jsonl), within 30 s.
+    fn wait_up(&self, roles: &[&str], setsid: bool) -> R {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let ev = self.events();
+            let started = roles
+                .iter()
+                .all(|r| ev.iter().any(|e| e["kind"] == "start" && e["role"] == *r));
+            let setsid_up = !setsid || ev.iter().any(|e| e["kind"] == "setsid");
+            let want = roles.len() + usize::from(setsid);
+            if started && setsid_up && self.descendants().len() >= want {
+                return Ok(());
+            }
+            if Instant::now() > end {
+                return Err(format!(
+                    "the stub tree did not come up: {ev:?} {:?} {}",
+                    self.descendants(),
+                    std::fs::read_to_string(self.t.path().join("wrapper.stderr")).unwrap_or_default()
+                )
+                .into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn pid_of(&self, role: &str) -> R<i64> {
+        self.events()
+            .iter()
+            .find(|e| e["kind"] == "start" && e["role"] == role)
+            .and_then(|e| e["pid"].as_i64())
+            .ok_or_else(|| format!("no {role} started").into())
+    }
+
+    fn signal(&self, pid: i64, sig: rustix::process::Signal) -> R {
+        let p = rustix::process::Pid::from_raw(i32::try_from(pid)?).ok_or("pid")?;
+        rustix::process::kill_process(p, sig)?;
+        Ok(())
+    }
+
+    fn wait(&mut self, limit: u64) -> R<std::process::ExitStatus> {
+        let status = wait_bounded(&mut self.child, Duration::from_secs(limit))?;
+        Ok(status)
+    }
+
+    fn unit(&self) -> R<String> {
+        Ok(self.record()?["scope"]["name"]
+            .as_str()
+            .ok_or("no scope name")?
+            .to_owned())
+    }
+}
+
+impl Drop for Prep {
+    /// A failed test leaves nothing running: the wrapper (our child) is killed, then `fixture-prepare --reap` ends
+    /// what its records name.
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let w = self.w();
+        if w.join("wrapper.json").exists() {
+            let _ = m4(&["fixture-prepare", "--reap"]).arg(&w).output();
+        }
+    }
+}
+
+fn jsonl(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
+/// Whether an exclusive flock on `path` is free now (taken and released at once).
+fn exclusive_free(path: &Path) -> R<bool> {
+    let f = std::fs::File::open(path)?;
+    match rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            rustix::fs::flock(&f, rustix::fs::FlockOperation::Unlock)?;
+            Ok(true)
+        }
+        Err(e) if e == rustix::io::Errno::WOULDBLOCK => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `exclusive` on the fixture pair with a 3 s wait cap and a marker as its load: (exit, wrapper.json, elapsed, marker).
+fn exclusive_try(prep: &Prep, name: &str) -> R<(Option<i32>, Value, Duration, bool)> {
+    let out = prep.t.path().join(format!("exclusive-{name}"));
+    let marker = prep.t.path().join(format!("exclusive-{name}.started"));
+    let t0 = Instant::now();
+    let r = m4(&["exclusive", "--out"])
+        .arg(&out)
+        .arg("--fixture-locks")
+        .arg(prep.locks())
+        .args(["--wait-cap", "3", "--", "touch"])
+        .arg(&marker)
+        .output()?;
+    let elapsed = t0.elapsed();
+    Ok((
+        r.status.code(),
+        read_json(&out.join("wrapper.json"))?,
+        elapsed,
+        marker.exists(),
+    ))
+}
+
+/// A unit's LoadState in the real user manager.
+fn load_state(unit: &str) -> R<String> {
+    let out = Command::new("systemctl")
+        .args(["--user", "show", unit, "-p", "LoadState", "--value"])
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Every recorded descendant (descendants.jsonl) is gone or another process now.
+fn descendants_gone(prep: &Prep) -> bool {
+    prep.descendants().iter().all(|d| {
+        let (Some(pid), Some(start)) = (d["pid"].as_i64(), d["start"].as_str()) else {
+            return false;
+        };
+        !alive_as(pid, start)
+    })
+}
+
+/// The children of `pid`, all its threads' (/proc/<pid>/task/*/children).
+fn children_of(pid: u32) -> Vec<i64> {
+    let mut out = Vec::new();
+    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        for t in tasks.flatten() {
+            if let Ok(text) = std::fs::read_to_string(t.path().join("children")) {
+                out.extend(text.split_whitespace().filter_map(|x| x.parse::<i64>().ok()));
+            }
+        }
+    }
+    out
+}
+
+fn assert_all(checks: &Value, context: &str) -> R {
+    for (name, ok) in checks.as_object().ok_or("checks")? {
+        assert_eq!(ok, &json!(true), "{name}: {context}");
+    }
+    Ok(())
+}
+
+#[test]
+fn m4_fixture_prepare_lock_not_inherited() -> R {
+    let mut prep = Prep::start("lock", "plain", "5")?;
+    prep.wait_up(&["command", "grandchild"], false)?;
+    let rec = prep.record()?;
+    let lock = PathBuf::from(rec["lock"]["path"].as_str().ok_or("lock path")?);
+    // Every descendant the wrapper saw, read here while it runs: no descriptor names the lock file.
+    let mut fds = Vec::new();
+    for d in prep.descendants() {
+        let pid = d["pid"].as_i64().ok_or("pid")?;
+        for fd in std::fs::read_dir(format!("/proc/{pid}/fd"))?.flatten() {
+            if let Ok(target) = std::fs::read_link(fd.path()) {
+                fds.push((pid, target));
+            }
+        }
+    }
+    let stub_fds: Vec<String> = prep
+        .events()
+        .iter()
+        .filter(|e| e["kind"] == "start")
+        .flat_map(|e| {
+            e["fds"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(_, v)| v.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let lock_text = lock.display().to_string();
+    let ex_refused = !exclusive_free(&lock)?;
+    let command = prep
+        .events()
+        .into_iter()
+        .find(|e| e["kind"] == "start" && e["role"] == "command")
+        .ok_or("command")?;
+    let cgroup = command["cgroup"]
+        .as_str()
+        .ok_or("cgroup")?
+        .trim_start_matches("0::")
+        .to_owned();
+    let ino = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(format!("/sys/fs/cgroup{cgroup}"))?.ino()
+    };
+    let leader = rec["leader"]["pid"].as_i64().ok_or("leader pid")?;
+    let tree = json!({"wrapper": prep.child.id(), "wrapper_children": children_of(prep.child.id()),
+        "leader": rec["leader"], "command": {"pid": command["pid"], "ppid": command["ppid"], "pgid": command["pgid"],
+        "sid": command["sid"], "cgroup": cgroup}});
+    std::fs::write(prep.w().join("../tree.json"), tree.to_string())?;
+    std::fs::write(prep.w().join("go"), b"")?;
+    let status = prep.wait(60)?;
+    let end = prep.record()?;
+    let checks = json!({
+        "no_descendant_fd_names_the_lock": fds.iter().all(|(_, t)| t != &lock),
+        "no_stub_fd_names_the_lock": stub_fds.iter().all(|t| t != &lock_text),
+        "exclusive_refused_while_running": ex_refused,
+        "command_in_the_registered_scope": cgroup == rec["scope"]["cgroup"].as_str().unwrap_or_default()
+            && json!(ino) == rec["scope"]["ino"],
+        "leader_is_the_wrappers_child": children_of_recorded(&tree, leader),
+        "exit_3_passed_through": status.code() == Some(3) && end["exit"] == 3,
+        "proof_ok": end["proof_ok"] == true,
+        "lock_free_after": exclusive_free(&lock)?,
+    });
+    prep.done = descendants_gone(&prep);
+    assert_all(&checks, &format!("{tree} {end}"))?;
+    assert!(prep.done, "a descendant outlived the wrapper: {:?}", prep.descendants());
+    Ok(())
+}
+
+/// Whether the recorded tree lists `leader` among the wrapper's children (Popen.pid is its child).
+fn children_of_recorded(tree: &Value, leader: i64) -> bool {
+    tree["wrapper_children"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|p| p.as_i64() == Some(leader)))
+}
+
+#[test]
+fn m4_fixture_prepare_wrapper_forwards_sigterm() -> R {
+    let mut prep = Prep::start("sigterm", "manifest", "5")?;
+    prep.wait_up(&["command", "grandchild"], false)?;
+    let rec = prep.record()?;
+    let lock = PathBuf::from(rec["lock"]["path"].as_str().ok_or("lock path")?);
+    let unit = prep.unit()?;
+    prep.signal(i64::from(prep.child.id()), rustix::process::Signal::TERM)?;
+    // Independently of the wrapper's records: whenever the lock is free, no recorded descendant is alive.
+    let end = Instant::now() + Duration::from_secs(60);
+    let mut free_while_alive = false;
+    while prep.child.try_wait()?.is_none() && Instant::now() < end {
+        if exclusive_free(&lock)? && !descendants_gone(&prep) {
+            free_while_alive = true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = prep.wait(5)?;
+    let rec = prep.record()?;
+    let ev = prep.events();
+    let termed = |role: &str| {
+        ev.iter()
+            .any(|e| e["kind"] == "signal" && e["role"] == role && e["signal"] == "SIGTERM")
+    };
+    let last_end = rec["reap"]["processes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["ended_mono"].as_f64())
+        .fold(f64::MIN, f64::max);
+    let last_signal = ev
+        .iter()
+        .filter(|e| e["kind"] == "signal")
+        .filter_map(|e| e["mono"].as_f64())
+        .fold(f64::MIN, f64::max);
+    let closed = rec["released"]["closed_mono"].as_f64().unwrap_or(f64::MIN);
+    let forwarded = rec["signals"].as_array().is_some_and(|s| {
+        s.iter()
+            .any(|x| x["signal"] == "SIGTERM" && x["forwarded"] == true)
+    });
+    let checks = json!({
+        "command_got_sigterm": termed("command"),
+        "grandchild_got_sigterm": termed("grandchild"),
+        "forwarded_by_cgroup": forwarded,
+        "no_manifest": !prep.t.path().join("root/manifest.json").exists(),
+        "wrapper_nonzero": status.code().is_some_and(|c| c != 0),
+        "proof_ok": rec["proof_ok"] == true,
+        "lock_closed_after_last_descendant": closed > last_end && closed > last_signal,
+        "never_free_while_a_descendant_lived": !free_while_alive,
+        "scope_unloaded": load_state(&unit)? == "not-found",
+        "descendants_gone": descendants_gone(&prep),
+    });
+    prep.done = descendants_gone(&prep);
+    assert_all(&checks, &rec.to_string())
+}
+
+#[test]
+fn m4_fixture_prepare_wrapper_reaps_after_command_sigkill() -> R {
+    let mut prep = Prep::start("cmdkill", "setsid", "6")?;
+    prep.wait_up(&["command", "grandchild"], true)?;
+    let rec = prep.record()?;
+    let lock = PathBuf::from(rec["lock"]["path"].as_str().ok_or("lock path")?);
+    let unit = prep.unit()?;
+    let command = prep.pid_of("command")?;
+    let setsid = prep
+        .events()
+        .iter()
+        .find(|e| e["kind"] == "setsid")
+        .and_then(|e| e["child"].as_i64())
+        .ok_or("setsid child")?;
+    let setsid_start = start_time(setsid).ok_or("setsid start")?;
+    prep.signal(command, rustix::process::Signal::KILL)?;
+    let end = Instant::now() + Duration::from_secs(10);
+    while start_time(command).is_some() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The wrapper now reaps: the session leader ignores SIGTERM, so it lives until the kill grace ends.
+    let still_alive = alive_as(setsid, &setsid_start);
+    let (code, busy, elapsed, marker) = exclusive_try(&prep, "during-reap")?;
+    let status = prep.wait(60)?;
+    let rec = prep.record()?;
+    let started = busy["started"]["mono"].as_f64().unwrap_or(f64::MAX);
+    let closed = rec["released"]["closed_mono"].as_f64().unwrap_or(f64::MIN);
+    let setsid_end = rec["reap"]["processes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["pid"].as_i64() == Some(setsid))
+        .and_then(|p| p["ended_mono"].as_f64())
+        .unwrap_or(f64::MAX);
+    let checks = json!({
+        "setsid_alive_when_exclusive_tried": still_alive,
+        "exclusive_busy_78": code == Some(78) && busy["reason"] == "MEASUREMENT_BUSY",
+        "exclusive_prepare_residue": busy["classes"] == json!(["prepare_residue"])
+            && busy["scopes"].as_array().is_some_and(|s| s.iter().any(|x| x.as_str() == Some(unit.as_str()))),
+        "exclusive_waited_0": busy["waited_s"] == 0 && elapsed < Duration::from_secs(3),
+        "exclusive_load_not_started": !marker,
+        "exclusive_before_release": started < closed,
+        "setsid_reaped": !alive_as(setsid, &setsid_start),
+        "released_after_setsid_end": closed > setsid_end,
+        "wrapper_nonzero": status.code().is_some_and(|c| c != 0),
+        "proof_ok": rec["proof_ok"] == true,
+        "lock_free_after": exclusive_free(&lock)?,
+        "scope_unloaded": load_state(&unit)? == "not-found",
+    });
+    prep.done = descendants_gone(&prep);
+    assert_all(&checks, &format!("{rec} {busy}"))
+}
+
+#[test]
+fn m4_fixture_prepare_wrapper_sigkill_residue_busy() -> R {
+    let mut prep = Prep::start("wrapkill", "setsid", "5")?;
+    prep.wait_up(&["command", "grandchild"], true)?;
+    let rec = prep.record()?;
+    let lock = PathBuf::from(rec["lock"]["path"].as_str().ok_or("lock path")?);
+    let unit = prep.unit()?;
+    prep.child.kill()?;
+    prep.child.wait()?;
+    let lock_freed = exclusive_free(&lock)?;
+    let loaded = load_state(&unit)? == "loaded";
+    let (code, busy, elapsed, marker) = exclusive_try(&prep, "residue")?;
+    let reap = m4(&["fixture-prepare", "--reap"]).arg(prep.w()).output()?;
+    std::fs::write(prep.t.path().join("reap.stderr"), &reap.stderr)?;
+    let reaped = read_json(&prep.w().join("reap.json"))?;
+    let gone = descendants_gone(&prep);
+    let (after_code, after, _, after_marker) = exclusive_try(&prep, "after-reap")?;
+    let checks = json!({
+        "lock_released_with_the_wrapper": lock_freed,
+        "scope_loaded_after_wrapper_sigkill": loaded,
+        "exclusive_busy_78": code == Some(78) && busy["reason"] == "MEASUREMENT_BUSY",
+        "exclusive_prepare_residue": busy["classes"] == json!(["prepare_residue"]),
+        "exclusive_waited_0": busy["waited_s"] == 0 && elapsed < Duration::from_secs(3),
+        "exclusive_load_not_started": !marker,
+        "reap_exit_0": reap.status.success() && reaped["ok"] == true,
+        "scope_unloaded_after_reap": load_state(&unit)? == "not-found",
+        "recorded_descendants_gone": gone,
+        // It starts: its load runs (on a busy VM its verdict may still be MEASUREMENT_NOISE, 78: a start, not a refusal).
+        "exclusive_starts_after_reap": after_marker && after["reason"] != "MEASUREMENT_BUSY"
+            && matches!(after_code, Some(0 | 78)),
+    });
+    prep.done = gone;
+    assert_all(
+        &checks,
+        &format!(
+            "{busy} {reaped} {after} {}",
+            String::from_utf8_lossy(&reap.stderr)
+        ),
+    )
+}
