@@ -136,7 +136,9 @@ REQUIRED = {f'rusqlite::{ty}::{m}' for ty, ms in {
     'Batch': ['new'],
     # Stepping a statement (M2T01R-22).
     'Rows': ['next', 'map', 'mapped', 'and_then'],
+    'blob::Blob': ['write_at', 'write_all_at'],
 }.items() for m in ms}
+REQUIRED.add('rusqlite::Connection::blob_open')
 # The canary calls each of these; the iterator-trait methods below are checked to resolve but not each called.
 CANARY_REQUIRED = REQUIRED | {'fallible_streaming_iterator::FallibleStreamingIterator::advance',
                               'fallible_streaming_iterator::FallibleStreamingIterator::next',
@@ -155,7 +157,26 @@ TRAIT_METHODS = {
         'skip_while', 'step_by', 'take', 'take_while', 'try_fold', 'unwrap', 'unzip', 'zip'],
 }
 REQUIRED = CANARY_REQUIRED | {f'{trait}::{m}' for trait, ms in TRAIT_METHODS.items() for m in ms}
-KNOWN_RUSQLITE_FEATURES = {'bundled', 'cache', 'default', 'modern_sqlite', 'ffi-sqlite-wasm-rs', 'hashlink'}
+KNOWN_RUSQLITE_FEATURES = {'bundled', 'cache', 'default', 'modern_sqlite', 'ffi-sqlite-wasm-rs', 'hashlink', 'blob'}
+BLOB_HELPER = PERSISTENCE + 'ui_payload.rs'
+# This intentionally small capability adapter is closed: no raw Blob escapes, no Write/Deref impl,
+# no extra method or import can widen it. Only comments, formatting and inline tests may differ.
+# In particular io::Write's trait methods cannot be disallowed globally: ordinary files need them.
+BLOB_READ_ADAPTER = '''use super::{PersistError, sqlite_error};
+use rusqlite::{Connection, MAIN_DB};
+use std::io::{self, Read, Seek, SeekFrom};
+pub(super) struct ReadEventPayload<'a> { blob: rusqlite::blob::Blob<'a> }
+pub(super) fn event_payload(conn: &Connection, seq: i64) -> Result<ReadEventPayload<'_>, PersistError> {
+    let blob = conn.blob_open(MAIN_DB, "events", "payload_json", seq, true).map_err(sqlite_error)?;
+    Ok(ReadEventPayload { blob })
+}
+impl Read for ReadEventPayload<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.blob.read(buf) }
+}
+impl Seek for ReadEventPayload<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> { self.blob.seek(pos) }
+}
+'''
 # Matched on attribute and Cargo lint text with whitespace removed and `-` read as `_` (M2T01R-23); `disallowed_method`
 # is the lint's former name, still accepted by clippy.
 SUPPRESSING = re.compile(r'(?<![\w:])(?:clippy::(?:disallowed_methods?|style|all)|warnings)(?![\w:])')
@@ -877,6 +898,28 @@ def rel_to(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix() if path.is_relative_to(root) else path.as_posix()
 
 
+def blob_boundary_checks(rel: str, code: str, literals: list, hits: list) -> None:
+    """CR-044 Addendum 4: only the registered, literal-read-only adapter may obtain a Blob."""
+    if rel == CANARY:
+        return  # Its actual compiler refusals are mandatory in static.sh, as for all old APIs.
+    tests = cfg_test_spans(code)
+    product = list(code)
+    for a, b in tests:
+        product[a:b] = ' ' * (b - a)
+    product = ''.join(product)
+    if rel != BLOB_HELPER:
+        capabilities = re.sub(r'\b(?:ValueRef|Value)\s*::\s*Blob\b', '', product)
+        if re.search(r'\b(?:blob_open|Blob)\b|\bblob\s*::|\buse\b[^;]*\bblob\b', capabilities):
+            hits.append({'path': rel, 'kind': 'blob-boundary', 'match': 'raw Blob capability outside the read-only helper'})
+        return
+    def normalized(value):
+        return re.sub(r',([})])', r'\1', re.sub(r'\s+', '', value))
+    allowed, allowed_literals = split_rust(BLOB_READ_ADAPTER)
+    actual_literals = [s for a, _, s in literals if not any(x <= a < y for x, y in tests)]
+    if normalized(product) != normalized(allowed) or actual_literals != [s for _, _, s in allowed_literals]:
+        hits.append({'path': rel, 'kind': 'blob-boundary', 'match': 'read-only adapter changed: require one literal true open and only Read/Seek, with no raw Blob escape'})
+
+
 def scan(root: Path, metadata: dict) -> dict:
     hits = []
     data = read_as_data(root)
@@ -886,6 +929,11 @@ def scan(root: Path, metadata: dict) -> dict:
     dev_uses = dependency_checks(metadata, hits)
     lint_configuration_checks(root, metadata, hits)
     files = rust_files(root, metadata)
+    blob_enabled = any('blob' in n.get('features', []) and next(
+        (p['name'] == 'rusqlite' for p in metadata['packages'] if p['id'] == n['id']), False)
+        for n in metadata['resolve']['nodes'])
+    if blob_enabled and not any(rel_to(p, root) == BLOB_HELPER for p in files):
+        hits.append({'path': BLOB_HELPER, 'kind': 'blob-boundary', 'match': 'blob feature requires the registered read-only helper'})
     forbid_checks(root, metadata, hits)
     for src in targets_outside_members(metadata):
         hits.append({'path': rel_to(Path(src), root), 'kind': 'target-outside-members',
@@ -897,6 +945,7 @@ def scan(root: Path, metadata: dict) -> dict:
         rel = rel_to(path, root)
         doc_comments: list = []
         code, literals = split_rust(path.read_text(encoding='utf-8', errors='replace'), doc_comments)
+        blob_boundary_checks(rel, code, literals, hits)
         # Whitespace removed and raw identifiers read as plain ones (M2T01R-23, -27).
         compact = [re.sub(r'\br#', '', re.sub(r'\s+', '', attr)) for attr in attributes(code)]
         if any(re.search(r'[\[(,]path=', attr) for attr in compact) or re.search(r'\binclude\s*!\s*[(\[{]', code):
