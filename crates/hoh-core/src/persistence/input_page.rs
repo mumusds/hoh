@@ -45,8 +45,6 @@ const ROUTE: &str = "inputs";
 /// Maximum birth-event index entries visited per inputs page before returning a window-end
 /// continuation cursor (DC-M4T03S5a Rule 2).
 const INPUT_WINDOW_ENTRIES: usize = 768;
-/// Bounded per-identity reverse/forward probe cap for reserve/release or fixture fallback lookups.
-const PER_INPUT_PROBE_CAP: i64 = 16;
 
 struct RawInputEvent {
     seq: i64,
@@ -92,10 +90,10 @@ pub(super) fn query_with_stats(
             message: "watermark must be non-negative".to_owned(),
         });
     }
-    conn.execute_batch("BEGIN").map_err(sqlite_error)?;
-    let res = query_in_tx(conn, run_id, watermark, limit, cursor);
-    let _ = conn.execute_batch("COMMIT");
-    res
+    let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+    let result = query_in_tx(&tx, run_id, watermark, limit, cursor);
+    drop(tx); // A read snapshot has no writer commit hooks.
+    result
 }
 
 fn query_in_tx(
@@ -279,7 +277,7 @@ fn query_in_tx(
             if seen_ids.contains(&input_id) {
                 continue;
             }
-            if has_earlier_birth_event(conn, run_id, &input_id, &kind, seq, &mut stats)? {
+            if has_earlier_birth_event(conn, idx.generation, run_id, &input_id, seq, &mut stats)? {
                 seen_ids.insert(input_id);
                 continue;
             }
@@ -318,7 +316,7 @@ fn query_in_tx(
     // (event_id = child_id(input_id, state) + bounded reserve/release seek); never replay run history.
     let mut items = Vec::with_capacity(selected.len());
     for birth in selected {
-        let item = reconstruct_input_at_h(conn, run_id, birth, h, current_max, &mut stats)?;
+        let item = reconstruct_input_at_h(conn, run_id, birth, h, idx.generation, &mut stats)?;
         items.push(item);
     }
 
@@ -344,68 +342,25 @@ fn query_in_tx(
     ))
 }
 
-/// Check in O(1) indexed lookups whether `input_id` already had an earlier birth event (`seq < cur_seq`),
-/// avoiding any duplicate item emission across page or window boundaries.
+/// Each birth kind has one exact identity seek, including non-canonical event ids.
 fn has_earlier_birth_event(
     conn: &Connection,
+    generation: i64,
     run_id: &str,
     input_id: &str,
-    kind: &str,
     cur_seq: i64,
     stats: &mut QueryStats,
 ) -> Result<bool, PersistError> {
-    if kind == "input.accepted" {
-        return Ok(false);
-    }
-    if kind == "input.rejected" {
-        // Canonical input.queued event id lookup via UNIQUE events(event_id).
-        let q_id = child_id(input_id, "QUEUED");
-        let queued_before: Option<i64> = stats.registered_row_optional(
+    for kind in ["input.accepted", "input.queued", "input.rejected"] {
+        if input_event(
             conn,
-            StmtId::InputQueuedBirth,
-            params![q_id, cur_seq],
-            |r| r.get(0),
-        )?;
-        if queued_before.is_some() {
-            return Ok(true);
-        }
-    }
-    // Canonical SendInput `input_id = child_id(command_id, "input")` writes `input.accepted` with
-    // `event_id = command_id` (or `child_id(command_id, "accepted")`). Check both via UNIQUE index.
-    if let Some(cmd_id) = input_id.strip_suffix("/input") {
-        let acc_child = child_id(cmd_id, "accepted");
-        let accepted_before: Option<i64> = stats.query_row_optional(
-            conn,
-            "SELECT seq FROM events \
-             WHERE event_id IN (?1, ?2) AND kind = 'input.accepted' AND seq < ?3 \
-             LIMIT 1",
-            params![cmd_id, acc_child, cur_seq],
-            |r| r.get(0),
-        )?;
-        if accepted_before.is_some() {
-            return Ok(true);
-        }
-    }
-    // Fallback for fixtures with non-canonical event_ids: tiny bounded backward window on
-    // `events_run_kind(run_id, 'input.accepted', seq < cur_seq)`.
-    let mut stmt = conn
-        .prepare(
-            "SELECT payload_json FROM events \
-             WHERE run_id = ?1 AND kind = 'input.accepted' AND seq < ?2 \
-             ORDER BY seq DESC LIMIT 4",
-        )
-        .map_err(sqlite_error)?;
-    let payloads: Vec<String> = stmt
-        .query_map(params![run_id, cur_seq], |r| r.get(0))
-        .map_err(sqlite_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(sqlite_error)?;
-    stats.record_stmt(&stmt);
-    for raw in payloads {
-        stats.rows_read += 1;
-        stats.payloads_decoded += 1;
-        if let Ok(p) = serde_json::from_str::<Value>(&raw)
-            && p["input_id"].as_str() == Some(input_id)
+            (generation, run_id, input_id),
+            kind,
+            (0, cur_seq - 1),
+            false,
+            stats,
+        )?
+        .is_some()
         {
             return Ok(true);
         }
@@ -419,7 +374,7 @@ fn reconstruct_input_at_h(
     run_id: &str,
     birth: BirthEntry,
     h: i64,
-    current_max: i64,
+    generation: i64,
     stats: &mut QueryStats,
 ) -> Result<InputStateItem, PersistError> {
     let input_id = birth.input_id;
@@ -503,7 +458,7 @@ fn reconstruct_input_at_h(
     }
 
     // 2. If born from `input.accepted`, also check canonical `question.answered` by command_id
-    //    and a tiny bounded probe for non-canonical test `input.queued` right after accept_seq.
+    //    through its two exact immutable event identities.
     if let Some(cmd_id) = &birth_cmd_id {
         let qa_id = child_id(cmd_id, "answered");
         let draft_qa_id = child_id(cmd_id, "draft/answered");
@@ -543,265 +498,70 @@ fn reconstruct_input_at_h(
                 });
             }
         }
-
-        if !events.iter().any(|e| e.kind == "input.queued") {
-            let max_probe = h.min(accept_seq.saturating_add(16));
-            let mut stmt = conn
-                .prepare(
-                    "SELECT seq, event_id, kind, payload_json FROM events \
-                     WHERE run_id = ?1 AND kind = 'input.queued' AND seq > ?2 AND seq <= ?3 \
-                     ORDER BY seq ASC LIMIT 4",
-                )
-                .map_err(sqlite_error)?;
-            let rows = stmt
-                .query_map(params![run_id, accept_seq, max_probe], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(sqlite_error)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sqlite_error)?;
-            stats.record_stmt(&stmt);
-            for (seq, event_id, kind, raw) in rows {
-                stats.rows_read += 1;
-                stats.payloads_decoded += 1;
-                let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
-                    continue;
-                };
-                if payload["input_id"].as_str() == Some(input_id.as_str()) {
-                    events.push(RawInputEvent {
-                        seq,
-                        event_id,
-                        kind,
-                        payload,
-                    });
-                    break;
-                }
-            }
-        }
     }
 
-    // 3. Public block lookup: PK lookup in `public_input_blocks` (created_seq <= H) if not already
-    //    found by `child_id(input_id, "public/message")`, plus tiny bounded neighbor probe for
-    //    non-canonical unit fixtures.
-    let mut public_block_from_table: Option<String> = None;
-    if !events.iter().any(|e| e.kind == "public.message") {
-        public_block_from_table = stats.registered_row_optional(
+    // Exact payload identities also cover legitimate non-canonical event ids and project scope.
+    // The first immutable occurrence of each lifecycle kind is enough; rejection uses the
+    // registered reverse seek. All work is independent of unrelated input history.
+    for kind in [
+        "input.queued",
+        "input.delivered",
+        "input.applied",
+        "input.rejected",
+        "public.message",
+    ] {
+        if !events.iter().any(|event| event.kind == kind)
+            && let Some(event) = input_event(
+                conn,
+                (generation, run_id, &input_id),
+                kind,
+                (accept_seq, h),
+                kind == "input.rejected",
+                stats,
+            )?
+        {
+            events.push(event);
+        }
+    }
+    let public_block_from_table = if events.iter().any(|event| event.kind == "public.message") {
+        None
+    } else {
+        stats.registered_row_optional(
             conn,
             StmtId::InputPublicIdentity,
             params![&input_id, h],
-            |r| r.get(0),
-        )?;
-        if public_block_from_table.is_none() {
-            let max_probe = h.min(accept_seq.saturating_add(16));
-            let mut stmt = conn
-                .prepare(
-                    "SELECT seq, event_id, run_id, kind, payload_json FROM ( \
-                         SELECT seq, event_id, run_id, kind, payload_json FROM ( \
-                             SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                             WHERE run_id = ?1 AND kind = ?4 AND seq >= ?2 AND seq <= ?3 \
-                             ORDER BY seq ASC LIMIT 4 \
-                         ) \
-                         UNION ALL \
-                         SELECT seq, event_id, run_id, kind, payload_json FROM ( \
-                             SELECT seq, event_id, run_id, kind, payload_json FROM events \
-                             WHERE run_id IS NULL AND kind = ?4 AND seq >= ?2 AND seq <= ?3 \
-                             ORDER BY seq ASC LIMIT 4 \
-                         ) \
-                     ) \
-                     ORDER BY seq ASC LIMIT 4",
-                )
-                .map_err(sqlite_error)?;
-            let rows = stmt
-                .query_map(
-                    params![run_id, accept_seq, max_probe, "public.message"],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, String>(4)?,
-                        ))
-                    },
-                )
-                .map_err(sqlite_error)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sqlite_error)?;
-            stats.record_stmt(&stmt);
-            for (seq, event_id, ev_run, kind, raw) in rows {
-                stats.rows_read += 1;
-                stats.payloads_decoded += 1;
-                let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
-                    continue;
-                };
-                if event_belongs_to_input(ev_run.as_deref(), run_id, &input_id, &payload) {
-                    events.push(RawInputEvent {
-                        seq,
-                        event_id,
-                        kind,
-                        payload,
-                    });
-                    break;
-                }
-            }
-        }
-    }
+            |row| row.get(0),
+        )?
+    };
 
-    // 4. Q10 bounded fallback for non-canonical run_id-NULL `input.rejected` records (when canonical
-    //    `child_id(input_id, "rejected")` was not present and no terminal state was found yet).
-    let has_terminal = events.iter().any(|e| {
-        matches!(
-            e.kind.as_str(),
-            "input.applied" | "input.rejected" | "question.answered"
-        ) || (e.kind == "input.moved"
-            && matches!(e.payload["to"].as_str(), Some("APPLIED" | "REJECTED")))
-    });
-    if !has_terminal {
-        let mut stmt = conn
-            .prepare(
-                "SELECT seq, event_id, kind, payload_json FROM events \
-                 WHERE run_id IS NULL AND kind = 'input.rejected' AND seq > ?1 AND seq <= ?2 \
-                 ORDER BY seq DESC LIMIT ?3",
-            )
-            .map_err(sqlite_error)?;
-        let rows = stmt
-            .query_map(params![accept_seq, h, PER_INPUT_PROBE_CAP], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })
-            .map_err(sqlite_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?;
-        stats.record_stmt(&stmt);
-        for (seq, event_id, kind, raw) in rows {
-            stats.rows_read += 1;
-            stats.payloads_decoded += 1;
-            let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            if payload["run_id"].as_str() == Some(run_id)
-                && payload["input_id"].as_str() == Some(input_id.as_str())
-            {
-                events.push(RawInputEvent {
-                    seq,
-                    event_id,
-                    kind,
-                    payload,
-                });
-                break;
-            }
-        }
-    }
-
-    // 5. Latest `input.reserved` and `input.released` at seq <= upper_bound in O(1) bounded work
-    //    (never replay all reserve/release pairs on a single input!).
+    // Reservation/release history never borrows today's mutable queue state.
     let upper_bound = events
         .iter()
-        .filter(|e| {
+        .filter(|event| {
             matches!(
-                e.kind.as_str(),
+                event.kind.as_str(),
                 "input.delivered" | "input.applied" | "input.rejected"
-            ) || (e.kind == "input.moved"
+            ) || (event.kind == "input.moved"
                 && matches!(
-                    e.payload["to"].as_str(),
+                    event.payload["to"].as_str(),
                     Some("DELIVERED" | "APPLIED" | "REJECTED")
                 ))
         })
-        .map(|e| e.seq)
+        .map(|event| event.seq)
         .min()
         .unwrap_or(h)
         .min(h);
-
-    let mut found_reserved = false;
-    let mut found_released = false;
-
-    // When H == current_max, check `input_queue` (1 PK seek) for exact active reservation attempt_id.
-    if h == current_max
-        && let Some(raw_q) = stats.query_row_optional(
+    for kind in ["input.reserved", "input.released"] {
+        if let Some(event) = input_event(
             conn,
-            "SELECT payload_json FROM input_queue WHERE input_id = ?1 AND run_id = ?2",
-            params![&input_id, run_id],
-            |r| r.get::<_, String>(0),
-        )?
-    {
-        stats.rows_read += 1;
-        stats.payloads_decoded += 1;
-        if let Ok(qp) = serde_json::from_str::<Value>(&raw_q)
-            && let Some(att) = qp["attempt_id"].as_str().filter(|s| !s.is_empty())
-        {
-            let res_eid = child_id(&input_id, &format!("reserved/{att}"));
-            let rel_eid = child_id(&input_id, &format!("released/{att}"));
-            let mut stmt = stmt(conn, StmtId::InputAttemptReservation)?;
-            let rows = stmt
-                .query_map(params![res_eid, rel_eid, upper_bound], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
-                .map_err(sqlite_error)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(sqlite_error)?;
-            stats.record_stmt(&stmt);
-            for (seq, event_id, kind, raw) in rows {
-                stats.rows_read += 1;
-                stats.payloads_decoded += 1;
-                let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
-                    continue;
-                };
-                if kind == "input.reserved" {
-                    found_reserved = true;
-                } else if kind == "input.released" {
-                    found_released = true;
-                }
-                events.push(RawInputEvent {
-                    seq,
-                    event_id,
-                    kind,
-                    payload,
-                });
-            }
+            (generation, run_id, &input_id),
+            kind,
+            (accept_seq, upper_bound),
+            true,
+            stats,
+        )? {
+            events.push(event);
         }
-    }
-
-    if !found_reserved
-        && upper_bound > accept_seq
-        && let Some(ev) = latest_run_kind_for_input(
-            conn,
-            run_id,
-            "input.reserved",
-            accept_seq,
-            upper_bound,
-            &input_id,
-            stats,
-        )?
-    {
-        events.push(ev);
-    }
-    if !found_released
-        && upper_bound > accept_seq
-        && let Some(ev) = latest_run_kind_for_input(
-            conn,
-            run_id,
-            "input.released",
-            accept_seq,
-            upper_bound,
-            &input_id,
-            stats,
-        )?
-    {
-        events.push(ev);
     }
 
     events.sort_by_key(|e| e.seq);
@@ -952,54 +712,55 @@ fn event_belongs_to_input(
     run_ok && payload["input_id"].as_str() == Some(input_id)
 }
 
-fn latest_run_kind_for_input(
+fn input_event(
     conn: &Connection,
-    run_id: &str,
+    identity: (i64, &str, &str),
     kind: &str,
-    after_seq: i64,
-    upper_seq: i64,
-    input_id: &str,
+    range: (i64, i64),
+    latest: bool,
     stats: &mut QueryStats,
 ) -> Result<Option<RawInputEvent>, PersistError> {
-    let mut stmt = conn
-        .prepare(
-            "SELECT seq, event_id, kind, payload_json FROM events \
-             WHERE run_id = ?1 AND kind = ?2 AND seq > ?3 AND seq <= ?4 \
-             ORDER BY seq DESC LIMIT ?5",
-        )
-        .map_err(sqlite_error)?;
-    let rows = stmt
-        .query_map(
-            params![run_id, kind, after_seq, upper_seq, PER_INPUT_PROBE_CAP],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            },
-        )
-        .map_err(sqlite_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(sqlite_error)?;
-    stats.record_stmt(&stmt);
-    for (seq, event_id, kind, raw) in rows {
-        stats.rows_read += 1;
-        stats.payloads_decoded += 1;
-        let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        if payload["input_id"].as_str() == Some(input_id) {
-            return Ok(Some(RawInputEvent {
-                seq,
-                event_id,
-                kind,
-                payload,
-            }));
-        }
+    let (generation, run, input) = identity;
+    let (after, upper) = range;
+    if after >= upper {
+        return Ok(None);
     }
-    Ok(None)
+    let id = if latest {
+        StmtId::InputReserved
+    } else {
+        StmtId::InputEarlierBirth
+    };
+    let row = stats.registered_row_optional(
+        conn,
+        id,
+        params![generation, input, kind, after, upper],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        },
+    )?;
+    let Some((seq, event_id, event_run, kind, raw)) = row else {
+        return Ok(None);
+    };
+    stats.rows_read += 1;
+    stats.payloads_decoded += 1;
+    let Ok(payload) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(None);
+    };
+    if !event_belongs_to_input(event_run.as_deref(), run, input, &payload) {
+        return Ok(None);
+    }
+    Ok(Some(RawInputEvent {
+        seq,
+        event_id,
+        kind,
+        payload,
+    }))
 }
 
 #[cfg(test)]
