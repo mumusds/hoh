@@ -331,7 +331,7 @@ def build(data: dict) -> dict:
     return {
         'schema_version': '1.0',
         'description': 'Terminal width corpus (CR-028 §4 rule 1), generated from the locked Unicode data by the '
-                       'generator below; items are raw code point sequences (UTF-8 derivable), never normalised, '
+                       'generator named in generator; items are raw code point sequences (UTF-8 derivable), never normalised, '
                        'and carry no width.',
         'generator': GENERATOR,
         'unicode_version': data['version'],

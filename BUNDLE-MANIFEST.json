@@ -1528,8 +1528,8 @@
     },
     {
       "path": "crates/hoh-client/tests/ui_glyph_inventory.rs",
-      "bytes": 51164,
-      "sha256": "a7dcef90bd16dd6ce31cf63b75df3b588af73d35cbea6ac656fcae74d2f4eea8"
+      "bytes": 51180,
+      "sha256": "e00ec5220dae9c6e2de38603e1d5707f7898554f51fd48689d002d506f3e91fd"
     },
     {
       "path": "crates/hoh-core/Cargo.toml",
@@ -7333,13 +7333,13 @@
     },
     {
       "path": "tests/fixtures/terminal-width/corpus.json",
-      "bytes": 353796,
-      "sha256": "1e3c381314a1f24941f2cbc905bdb87f92854db6c7fbd36beb8f9bb7b73c33fa"
+      "bytes": 353809,
+      "sha256": "0e77a1aa78c0d45973518ab75f44dfe716a3846a3f098197dd001cb6c2e09343"
     },
     {
       "path": "tests/fixtures/terminal-width/manifest.json",
       "bytes": 2403,
-      "sha256": "ffc81a9f60f34b19d2ac7088d7d4a51e8da412661c692c31c3d5844981326b8c"
+      "sha256": "7cbe6c7c26b542888df1d94cb0d9e366fe48de543f461a1ddcc198cc85708863"
     },
     {
       "path": "tests/fixtures/terminal-width/ucd/16.0.0/UnicodeData.txt",
@@ -7358,8 +7358,8 @@
     },
     {
       "path": "tests/fixtures/terminal-width/ui-glyphs.json",
-      "bytes": 33929,
-      "sha256": "a8ba5d136d5f40268b1e2ca5f69261a2a4b1707c6b3b3354b2d6fa7d60d4f435"
+      "bytes": 33945,
+      "sha256": "0afa9fad18b7c3eda9b0491b12fc2866068adf8c3c6230cb96947197ecfe1ec6"
     },
     {
       "path": "tools/agent_task.py",
@@ -7428,8 +7428,8 @@
     },
     {
       "path": "tools/terminal-width/gen_corpus.py",
-      "bytes": 21476,
-      "sha256": "5555d298d012026b00a695ef4040bbb22e444b4c3b805c5a2da447f9d5abbb34"
+      "bytes": 21489,
+      "sha256": "90fa99695a58002080b5993126623d0f83aa4be1f3de47d64e51a918a5734298"
     },
     {
       "path": "tools/test_bundle.py",
