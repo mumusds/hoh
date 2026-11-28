@@ -1408,6 +1408,28 @@ class ReleaseDerivation(unittest.TestCase):
         self.assertTrue(all(c['first']['field']=='files/0' and 'expected' in c['first'] and 'actual' in c['first']
                             for c in detail['counts']))
 
+    def test_duplicate_rows_are_not_failures_when_admission_skips(self):
+        # M4T03R1-102: DUPLICATE_ROW only when admission holds. NOISE and REFERENCE_ENV_MISMATCH
+        # keep existing release FAILs and let admission.merge skip the rest (exit 78 when none fail).
+        row={'test_id':'TEST-064-05','subscenario':'sse_fast','path':'service','status':'PASS'}
+        noise={'ok':True,'verdict':{'status':'NOISE','classes':['unregistered_workload']}}
+        rows,code=self.derive(release=[row,dict(row)],admission_record=noise)
+        self.assertEqual(code,78)
+        self.assertNotIn('DUPLICATE_ROW',self.reasons(rows))
+        dup=[r for r in rows if 'sse_fast[service]' in r['name']]
+        self.assertGreaterEqual(len(dup),1)
+        self.assertTrue(all(r['status']=='SKIPPED' for r in dup),dup)
+        fail=dict(row,status='FAIL',reason='LATENCY')
+        rows,code=self.derive(release=[fail,dict(row)],admission_record=noise)
+        self.assertEqual(code,1)
+        self.assertIn('LATENCY',self.reasons(rows))
+        self.assertNotIn('DUPLICATE_ROW',self.reasons(rows))
+        ref={'match':'mismatch','mismatches':['cpu_model']}
+        rows,code=self.derive(release=[row,dict(row)],reference=ref)
+        self.assertEqual(code,78)
+        self.assertNotIn('DUPLICATE_ROW',self.reasons(rows))
+        self.assertIn('REFERENCE_ENV_MISMATCH',self.reasons(rows))
+
     def test_collector_evaluates_latency_and_clock_instead_of_driver_claim(self):
         import importlib
         self.assertTrue((PKG/'derive.py').is_file(),'the independent release derivation is missing')

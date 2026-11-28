@@ -200,12 +200,14 @@ def derive(debug, release, *, wrapped, phases=(), reference=None, teardown=None,
         for sub, path in req['release'] or []:
             name = 'm4_measure::' + tid.lower().replace('-', '_') + '_' + sub + '[' + path + ']'
             matches = [r for r in release if r.get('test_id') == tid and r.get('subscenario') == sub and r.get('path') == path]
-            if len(matches) > 1:
+            if len(matches) > 1 and not skipped:
+                # Rule 4 applies only when admission holds. Under rule 3 the existing rows
+                # keep their status and admission.merge skips every non-FAIL.
                 out.extend(row(tid, name, 'FAIL', 'DUPLICATE_ROW') for _ in matches)
             elif matches:
-                r = matches[0]
-                status = 'FAIL' if unproven else r['status']
-                out.append(row(tid, name, status, unproven[0] if unproven else r.get('reason')))
+                for r in matches:
+                    status = 'FAIL' if unproven else r['status']
+                    out.append(row(tid, name, status, unproven[0] if unproven else r.get('reason')))
             elif not skipped:
                 cause = None if unproven else measure_blocker(phases)
                 if unproven:
