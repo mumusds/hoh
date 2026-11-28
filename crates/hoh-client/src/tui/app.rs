@@ -340,10 +340,22 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
         }
     }
     let exchange_wrapped = wrap_blocks(&exchange_text, width);
-    // Questions are protected in every size class that has rows: they take the tail first, and
-    // the exchange uses what remains. A 1×1 frame never reaches here (`height` is 0).
+    // Questions are protected in every size class that has rows. While an exchange
+    // exists they leave it one row (M4T02P-002); the rest of a taller question scrolls
+    // with PageUp, tail first so the choices and the hint stay in the follow view.
+    // A 1×1 frame never reaches here (`height` is 0).
     let question_rows = wrap_blocks(&questions, width);
-    let question_shown: Vec<String> = question_rows.into_iter().take(height).collect();
+    let exchange_present = exchange.is_some() && !exchange_wrapped.is_empty();
+    let question_limit = if exchange_present {
+        height.saturating_sub(1)
+    } else {
+        height
+    };
+    let question_overflow = question_rows.len().saturating_sub(question_limit);
+    let q_from_end = scroll_from_end.min(question_overflow);
+    let q_end = question_rows.len().saturating_sub(q_from_end);
+    let q_start = q_end.saturating_sub(question_limit);
+    let question_shown: Vec<String> = question_rows.get(q_start..q_end).unwrap_or(&[]).to_vec();
     let body_height = height - question_shown.len();
     // A body of two or more rows keeps one for the scrollable document. An exchange that would
     // take every row is summarised instead (M4A-204).
@@ -420,14 +432,16 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     }
     let max_from_end = scrollable.len().saturating_sub(room);
     let doc_len = scrollable.len();
-    // A page-up records rows above the tail of the document it saw. Lines that arrive afterwards
-    // are appended, so they must not pull that page back toward the new tail (M4A-150).
-    let growth = if scroll_from_end == 0 {
+    // Question overflow is consumed before the document. A page-up records rows
+    // above the tail of the document it saw. Lines that arrive afterwards are
+    // appended, so they must not pull that page back toward the new tail (M4A-150).
+    let doc_scroll = scroll_from_end.saturating_sub(question_overflow);
+    let growth = if doc_scroll == 0 {
         0
     } else {
         doc_len.saturating_sub(scroll_doc)
     };
-    let from_end = scroll_from_end.saturating_add(growth).min(max_from_end);
+    let from_end = doc_scroll.saturating_add(growth).min(max_from_end);
     let end = scrollable.len().saturating_sub(from_end);
     let start = end.saturating_sub(room);
     let mut visible: Vec<String> = scrollable
@@ -439,7 +453,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
     visible.extend(reserved);
     Laid {
         lines: visible.into_iter().map(Line::from).collect(),
-        scroll_max: max_from_end,
+        scroll_max: max_from_end.saturating_add(question_overflow),
         // The exchange stays on screen, so a page is only the rows above it. A longer step
         // would skip lines between pages (M4A-150, the wrapped head).
         page: room.max(1),

@@ -3583,6 +3583,10 @@ fn test_dc_m4t02b_body_and_stack_hold_for_every_branch() {
         probe_attach_keeps_exchange(&mut failures, width, height);
         probe_exact_fit(&mut failures, width, height);
     }
+    // M4T02P-002. Questions join the composition. A long question leaves the
+    // latest exchange on screen at 40×8, 80×5 and 80×12, and PageUp reaches
+    // the question head that the follow view does not show.
+    probe_question_leaves_an_exchange_row(&mut failures);
 
     let names: Vec<String> = failures
         .iter()
@@ -3600,6 +3604,85 @@ fn test_dc_m4t02b_body_and_stack_hold_for_every_branch() {
             .join("\n---\n"),
         names.join("\n")
     );
+}
+
+/// M4T02P-002. While an exchange exists, a question taller than the body still leaves that
+/// exchange on screen. The question head is not in the follow view; PageUp scrolls to it
+/// and the exchange stays.
+fn probe_question_leaves_an_exchange_row(failures: &mut Vec<String>) {
+    let text = format!("HEADMARK{}", "问".repeat(500));
+    let question = serde_json::json!({"state":"BLOCKED","projection":{"mode":"PLAN","questions":[{
+        "question_id":"Q-long","text": text,
+        "choices":[
+            {"choice_id":"adopt","label":"采用项目已批准的规格"},
+            {"choice_id":"draft","label":"由 Plan 起草规格并请我批准"}
+        ]
+    }]}});
+    for (width, height) in [(40u16, 8u16), (80, 5), (80, 12)] {
+        for kind in ["refusal", "command"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut app = app_in(dir.path());
+            app.attach("R", "BLOCKED");
+            app.projection(&question);
+            let marker = if kind == "refusal" {
+                app.key(key(KeyCode::Tab));
+                app.key(key(KeyCode::Enter));
+                let bound = app.take_bound_requests();
+                if bound.is_empty() {
+                    failures.push(format!(
+                        "questions/{kind}/{width}x{height}: Tab+Enter did not answer"
+                    ));
+                    continue;
+                }
+                app.outcome(
+                    &bound[0].0,
+                    Outcome::error(
+                        "答复未受理",
+                        "答复未受理：STALE_REVISION：run revision 3 != 2",
+                    ),
+                );
+                "答复未受理"
+            } else {
+                typed(&mut app, "/nope");
+                app.key(key(KeyCode::Enter));
+                let _ = app.take_requests();
+                "未知命令"
+            };
+            let name = format!("questions/{kind}/{width}x{height}");
+            let shown = screen(&app, width, height).join("\n");
+            if !shown.contains(marker) {
+                failures.push(format!(
+                    "{name}: the exchange row is not on screen\n{shown}"
+                ));
+                continue;
+            }
+            if shown.contains("HEADMARK") {
+                failures.push(format!(
+                    "{name}: the question head is pinned, so the block does not scroll\n{shown}"
+                ));
+                continue;
+            }
+            let mut reached = false;
+            for _ in 0..80 {
+                app.key(key(KeyCode::PageUp));
+                let page = screen(&app, width, height).join("\n");
+                if page.contains("HEADMARK") {
+                    reached = true;
+                    if !page.contains(marker) {
+                        failures.push(format!(
+                            "{name}: scrolling the question dropped the exchange\n{page}"
+                        ));
+                    }
+                    break;
+                }
+            }
+            if !reached {
+                failures.push(format!(
+                    "{name}: PageUp never reached the question head\n{shown}"
+                ));
+            }
+        }
+    }
 }
 
 /// DC-M4T02b point 3. Render helpers are only reached from the layout, and input handlers are
