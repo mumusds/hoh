@@ -1477,6 +1477,30 @@ class ReferenceComparison(unittest.TestCase):
         r.merge(ref,env)
         self.assertEqual(json.loads(env.read_text()),{'other':1,'m4_reference':{'hard_match':{'cpu_model':2}}})
 
+    def test_preflight_mounts_the_measurement_root_parent(self):
+        # M4T03R1-104: mount HOH_M4_OUT's parent. Fall back to the evidence directory only when
+        # that directory is the measurement root, or when no measurement root is set.
+        from unittest.mock import patch
+        r=self.module();d=tmpdir(self);out=d/'measure-root';out.mkdir()
+        env=d/'environment.json';env.write_text('{"m4_reference":{}}')
+        seen={}
+        def observe(repo, root):
+            seen['root']=Path(root).resolve();return {},{}
+        def once(evidence, updates):
+            evidence.mkdir()
+            seen.clear()
+            with patch.dict(os.environ,updates,clear=False):
+                r.preflight(env,evidence,lambda *_:None)
+            return seen['root']
+        with patch.object(r,'observe',observe):
+            self.assertEqual(once(d/'ev-parent',{'HOH_M4_OUT':str(out)}),out.resolve().parent)
+            ev=d/'ev-root'
+            self.assertEqual(once(ev,{'HOH_M4_OUT':str(ev)}),ev.resolve())
+            saved=os.environ.pop('HOH_M4_OUT',None)
+            try:self.assertEqual(once(d/'ev-unset',{}), (d/'ev-unset').resolve())
+            finally:
+                if saved is not None:os.environ['HOH_M4_OUT']=saved
+
 class GroupTeardown(unittest.TestCase):
     def guardian(self):
         import guardian
