@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "description": "Terminal width corpus (CR-028 §4 rule 1), generated from the locked Unicode data by the generator below; items are raw code point sequences (UTF-8 derivable), never normalised, and carry no width.",
+  "description": "Terminal width corpus (CR-028 §4 rule 1), generated from the locked Unicode data by the generator named in generator; items are raw code point sequences (UTF-8 derivable), never normalised, and carry no width.",
   "generator": "tools/terminal-width/gen_corpus.py",
   "unicode_version": "16.0.0",
   "emoji_version": "16.0",
