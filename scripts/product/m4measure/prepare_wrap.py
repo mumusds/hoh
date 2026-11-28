@@ -27,11 +27,11 @@ function, which takes any argv (the lifecycle tests run a stub through `componen
    at once. After a forward the command has FORWARD_GRACE to end.
 4. **Reaping.** Once the command ended (however: SIGKILL included) or the grace ran out: SIGTERM through each pidfd, then
    after KILL_GRACE `cgroup.kill` on the cgroup whose inode was checked, then a stop of the scope through the real
-   manager. The proof: every registered pidfd reports its end, the cgroup is empty or gone, and `systemctl --user
-   show` answers that the unit is no longer loaded (or is loaded as another invocation); a failed or timed-out read
-   proves nothing. Only after the proof is the lock descriptor closed and `wrapper.json` rewritten (atomically) with
-   `proof_ok=true` and the release time; without it the lock stays, each failed pass is appended to
-   `<W>/unproven.jsonl` and the reaping is repeated.
+   manager (the three steps and their times recorded in order: `reap.steps.order`). The proof: every registered pidfd
+   reports its end, the cgroup is empty or gone, and `systemctl --user show` answers that the unit is no longer loaded
+   (or is loaded as another invocation); a failed or timed-out read proves nothing. Only after the proof is the lock
+   descriptor closed and `wrapper.json` rewritten (atomically) with `proof_ok=true` and the release time; without it
+   the lock stays, each failed pass is appended to `<W>/unproven.jsonl` and the reaping is repeated.
 5. **This wrapper SIGKILLed.** The lock goes with its descriptor; the scope and its processes stay. `--reap <W>` reads
    `wrapper.json` and `descendants.jsonl`, stops the scope (inode checked before `cgroup.kill`), checks every recorded
    pid is gone or another process, and writes `<W>/reap.json`. `exclusive` refuses at once (MEASUREMENT_BUSY,
@@ -61,6 +61,7 @@ OUT_ENV = 'HOH_M4_PREPARE_OUT'
 SCAN_EVERY = 1.0
 FORWARD_GRACE = 120.0
 KILL_GRACE = 10.0
+DRAIN_S = 5.0
 SETTLE_S = 30.0
 SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
@@ -224,15 +225,19 @@ class Tracked:
 
 def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: float) -> dict:
     """One reaping pass of a scope: SIGTERM through every pidfd (and to every process of the checked cgroup), after
-    `kill_grace` cgroup.kill, then the scope stopped through the real manager when it is still our invocation; the
-    proof says ok only when every pidfd ended, the cgroup is empty or gone, and the unit is not loaded (or is another
-    invocation of that name, which is not ours to stop), each shown by a successful read of the unit (`not_ours`,
-    M4T03F1-003): an unreadable unit leaves the pass unproven."""
+    `kill_grace` cgroup.kill (beneath the inode-checked cgroup) and up to DRAIN_S for the cgroup to empty, then the
+    scope stopped through the real manager when it is still our invocation; `steps.order` records the three steps in
+    their order with their times (M4T03F1-004). The proof says ok only when every pidfd ended, the cgroup is empty or
+    gone, and a successful read of the unit shows it not loaded or loaded as another invocation of that name, which is
+    not ours to stop (`not_ours`, M4T03F1-003): an unreadable unit leaves the pass unproven."""
     t0 = time.monotonic()
-    steps: dict = {'started_mono': t0}
+    order: list = []
+    steps: dict = {'started_mono': t0, 'order': order}
     t.scan()
+    sigterm = {'step': 'sigterm', 'mono': time.monotonic()}
     t.signal(signal.SIGTERM)
-    steps['sigterm_cgroup'] = lifecycle.cgroup_signal(t.cgroup, t.ident, signal.SIGTERM)
+    sigterm['cgroup'] = steps['sigterm_cgroup'] = lifecycle.cgroup_signal(t.cgroup, t.ident, signal.SIGTERM)
+    order.append(sigterm)
 
     def cgroup_empty() -> bool:
         return lifecycle.cgroup_state(t.cgroup, t.ident) != 'populated'
@@ -241,10 +246,19 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
         t.scan()
         time.sleep(0.02)
     if not cgroup_empty():
-        steps['cgroup.kill'] = lifecycle.cgroup_kill(t.cgroup, t.ident)
+        kill = {'step': 'cgroup.kill', 'mono': time.monotonic(), 'cgroup': t.cgroup, 'ino': t.ident[1]}
+        kill['result'] = steps['cgroup.kill'] = lifecycle.cgroup_kill(t.cgroup, t.ident)
+        end = time.monotonic() + DRAIN_S
+        while time.monotonic() < end and not cgroup_empty():
+            time.sleep(0.02)
+        kill['drained'] = lifecycle.cgroup_state(t.cgroup, t.ident)
+        order.append(kill)
     state = show(unit, env)
+    stop = {'step': 'stop', 'mono': time.monotonic(), 'unit': state, 'issued': False}
     if state.get('InvocationID') == invocation and not not_loaded(state):
         steps['stop'] = systemctl(['stop', unit], env)
+        stop.update(issued=True, systemctl=steps['stop'])
+    order.append(stop)
     end = time.monotonic() + SETTLE_S
     while True:
         t.update()

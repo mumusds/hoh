@@ -1477,6 +1477,23 @@ fn assert_all(checks: &Value, context: &str) -> R {
     Ok(())
 }
 
+/// M4T03F1-004: a reaping pass's recorded steps (`steps.order`, each with its monotonic time): SIGTERM, then
+/// `cgroup.kill` written beneath the inode-checked cgroup ("killed", not "replaced" or "removed") and the cgroup drained
+/// by it, then the scope's stop through the manager (issued, or the unit read back already unloaded), in that order.
+fn reap_order(steps: &Value) -> bool {
+    let Some(order) = steps["order"].as_array() else {
+        return false;
+    };
+    let names: Vec<&str> = order.iter().filter_map(|s| s["step"].as_str()).collect();
+    let monos: Vec<f64> = order.iter().filter_map(|s| s["mono"].as_f64()).collect();
+    names == ["sigterm", "cgroup.kill", "stop"]
+        && monos.len() == 3
+        && monos.windows(2).all(|w| w[0] <= w[1])
+        && order[1]["result"] == "killed"
+        && matches!(order[1]["drained"].as_str(), Some("empty" | "removed"))
+        && (order[2]["issued"] == true || order[2]["unit"]["LoadState"] == "not-found")
+}
+
 #[test]
 fn m4_fixture_prepare_lock_not_inherited() -> R {
     let mut prep = Prep::start("lock", "plain", "5")?;
@@ -1657,6 +1674,7 @@ fn m4_fixture_prepare_wrapper_reaps_after_command_sigkill() -> R {
         "exclusive_load_not_started": !marker,
         "exclusive_before_release": started < closed,
         "setsid_reaped": !alive_as(setsid, &setsid_start),
+        "reaped_sigterm_then_cgroup_kill_then_stop": reap_order(&rec["reap"]["steps"]),
         "released_after_setsid_end": closed > setsid_end,
         "wrapper_nonzero": status.code().is_some_and(|c| c != 0),
         "proof_ok": rec["proof_ok"] == true,
@@ -1706,6 +1724,7 @@ fn m4_fixture_prepare_wrapper_sigkill_residue_busy() -> R {
         "exclusive_waited_0_with_the_registry_held": reg_busy["waited_s"] == 0
             && reg_elapsed < Duration::from_secs(3) && !reg_marker,
         "reap_exit_0": reap.status.success() && reaped["ok"] == true,
+        "reaped_sigterm_then_cgroup_kill_then_stop": reap_order(&reaped["steps"]),
         "scope_unloaded_after_reap": load_state(&unit)? == "not-found",
         "recorded_descendants_gone": gone,
         // It starts: its load runs (on a busy VM its verdict may still be MEASUREMENT_NOISE, 78: a start, not a refusal).
