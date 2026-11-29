@@ -1459,7 +1459,7 @@ Run/Iteration/Task/Attempt/Session以独立全局ID持久化，按单源迁移�
 - VERIFYING→RUNNING（候选失败后修复/下一增量）文档未显式列出，按工程循环选择为合法。
 - INCOMPLETE是否终态未定；本选择终态仅COMPLETED/CANCELLED/FAILED，INCOMPLETE/BLOCKED/WAITING_EXTERNAL/PAUSED可经ResumeRun回到resume_state：先reconcile；该停止状态自己的停止条件仍成立时拒绝（ILLEGAL_TRANSITION，说明是哪一项），不写任何行——INCOMPLETE为使它停下的预算或期限仍耗尽，WAITING_EXTERNAL为没有到期的Task且仍有Task在等待next_retry_at，BLOCKED为阻塞集合非空，PAUSED没有停止条件；否则回到resume_state，阻塞集合非空时回到BLOCKED（CR-023）。
 - attempts 已含 config_revision 列（CR-001 SQL）；SESSION_NOT_INDEPENDENT 为确认的错误码。
-- 故障注入点是产品代码中的空操作钩子（CR-006，项目所有者批准）：产品对每个钩子的实现什么也不做，制造故障的实现只在测试目标中，由测试在同一进程内传入；产品入口（main 及其调用的一切）只使用空实现，没有环境变量、命令行参数或配置文件能换掉它。产品二进制中没有能产生故障的代码；全部代码都在 AC-062-05 的受检构建中（成员不声明 Cargo 特性）。
+- 故障注入点是产品代码中的空操作钩子（CR-006，项目所有者批准）：产品对每个钩子的实现什么也不做，制造故障的实现只在测试目标中，由测试在同一进程内传入；产品入口（main 及其调用的一切）只使用空实现，没有环境变量、命令行参数或配置文件能换掉它。产品二进制中没有能产生故障的代码；全部代码都在 AC-062-05 的受检构建中（成员不声明 Cargo 特性，CR-045 的 hoh-app 空 tui-acceptance 特性除外；带与不带该特性的构建都受 clippy 检查）。
 
 ## REQ-037 · 单写者与并行验证
 

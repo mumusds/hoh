@@ -1,8 +1,8 @@
 # CR-045 · 持久化边界扫描：hoh-app 可以声明空的 tui-acceptance 特性
 
 ID：CR-045
-状态：DRAFT
-批准人：project owner (pending)
+状态：APPROVED
+批准人：project owner，2026-11-29 批准（选项 A）。独立审查两轮，见“审查记录”
 日期：2026-11-28
 修订：2026-11-29（审查第 1 轮 CR045-001..007；本分支仍不改受锁文件）
 基线：不改受锁文件，不改 `tests/check-plan.json`，不 relock。改 `scripts/product/persistence_scan.py`、`scripts/product/persistence-whitelist.json`、`scripts/product/static.sh`、`crates/hoh-app/Cargo.toml` 与 `docs/22-tooling.md`（均不在锁内）
@@ -84,3 +84,25 @@ CR-028（REQ-015，兼容矩阵 D10，CR28D-207）要求一个非默认 feature 
 - 不删除任何需求或 AC，不改 required/degradable，不改 CONTRACT 的架构与交互决定，不改受锁文件，不改 `tests/check-plan.json`，本分支不 relock。
 - REQ-036 的故障注入决定不变：产品钩子是空操作，制造故障的代码只在测试目标里，产品入口只用空实现，没有环境变量、命令行参数或配置文件能换掉它，产品二进制里没有能产生故障的代码（CR-006）。括号里的“成员不声明 Cargo 特性”在本 CR 落地后不再按字面成立；所有者批准提交按决定一节的原文替换 `decisions[3]` 并 relock。`tui-acceptance` 不承载故障注入。本分支不改这份受锁文件。
 - 工作区 clippy（不带该 feature 的 dev 与 release）保留。正式矩阵仍只在将来的 `tui-pty` 检查里运行，本 CR 不运行它，也不写 SKIPPED 占位。
+
+## 审查记录
+
+- 第 1 轮：Claude，会话 `f5cf86c7-fada-4a59-9643-31f4677b2dcf`（attempt `a97ad950`），finding CR045-001..099，候选 `81fefd78`。结论 **PASS**，无 critical/high。
+  - medium：
+    - 001：cfg 词法在转义、行续接和 `cfg![..$f]` 上放行；
+    - 002：`tests/` 里可经 `cfg_attr`/`cfg!` 写出占位；
+    - 003：成员可经依赖 features 打开该特性。
+  - low：004–007。
+  - 处理：全部在 `70be3a6b` 修复。手写 cfg 词法改为按 `feature` 标识符 token 失败即命中；`tests/` 只放行两个精确属性；`hoh-app` 的依赖 features 与 `required-features` 都是命中。
+- 第 2 轮：Pi，会话 `01a225ff-fb77-7467-a604-fef876fae9af`（attempt `9076da9c`），只审修复 diff，finding CR045-100..199。结论 **PASS**，无 critical/high/medium。
+  - 001–007 确认已修。审查者用 rustc 实测 16 种 `split_rust` 写法，没有可达的绕过。
+  - low：
+    - 101、104 已在 `811c43dd` 改正：批准步骤补上状态翻转，措辞改为“成员目录下任何 `.rs` 文件”；
+    - 102、103、105、106 交 M4 low 包。
+- 批准：项目所有者于 2026-11-29 选择 A。批准提交按“影响”一节的步骤 1–5 执行：
+  - 状态、批准人；
+  - REQ-036 `decisions[3]` 按“决定”一节的原文替换；
+  - `gen_spec_views`；
+  - relock 到基线第 35 版，即 CR-044 第 34 版之后；
+  - bundle。
+
