@@ -114,8 +114,13 @@ impl Cut {
         if last.as_ref() == Some(&key) {
             return Ok(());
         }
+        let first = last.is_none();
         *last = Some(key);
         self.trace(&state)?;
+        if first && self.root.file_name().is_some_and(|name| name == "control") {
+            // Fault-test coordination only: allow HTTP to enqueue behind this first sub-batch.
+            std::thread::sleep(Duration::from_millis(30));
+        }
         if !self.before
             && self.target > 0
             && self.count.fetch_add(1, Ordering::SeqCst) + 1 == self.target
@@ -157,10 +162,41 @@ async fn cr044_host_fanout_child() -> R {
     let mut cfg = config(&root);
     cfg.store.faults = cut.clone();
     let host = Host::start(cfg).await?;
+    let control_probe = root.file_name().is_some_and(|name| name == "control");
+    if control_probe {
+        seed_sql(
+            &root.join(".hoh/state.db"),
+            &format!(
+                "INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES('control-probe','{}','RUNNING','AUTO','2026-11-28T00:00:00Z');",
+                host.project_id
+            ),
+        )?;
+    }
     *cut.reader
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host.store().reader()?);
     cut.available.notify_all();
+    if control_probe {
+        while !root.join("trace.jsonl").exists() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let body = serde_json::to_vec(
+            &json!({"schema_version":"1.0","command_id":"pause-probe","idempotency_key":"pause-probe","expected_revision":0,"run_id":"control-probe","kind":"PauseRun","payload":{"reason":"between backfill batches"}}),
+        )?;
+        let started = std::time::Instant::now();
+        let reply = http_req(&host, "POST", "/v1/commands", &[], Some(&body)).await?;
+        assert_eq!(reply.status, 202, "{:?}", reply.json());
+        assert!(
+            !host.store().reader()?.ui_index_status()?.index_ready,
+            "urgent control must be answered before all backfill finishes"
+        );
+        std::fs::write(
+            root.join("control-evidence.json"),
+            serde_json::to_vec(
+                &json!({"status":202,"ack_while_building":true,"http_ack_ms":started.elapsed().as_secs_f64()*1000.}),
+            )?,
+        )?;
+    }
     let complete = tokio::time::timeout(Duration::from_secs(60), async {
         while !cut.ready.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -239,12 +275,77 @@ async fn test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302() -> R 
     )?;
     seed_sql(
         &path,
-        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/fixture','now'); INSERT INTO specs VALUES('s','p',printf('%064d',1),1); INSERT INTO requirements VALUES('REQ-X','s','fixture',1,'required'); INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('R','p','s','RUNNING','AUTO','now');",
+        "INSERT INTO projects(project_id,repo_path,host_epoch,created_at) VALUES('p','/fixture',1,'2026-11-28T00:00:00Z');",
     )?;
+    let world =
+        super::cr044_world::World::pending_round(&store, &path, "p", "R", 601, true).await?;
+    store
+        .reconcile_verification("R", Default::default())
+        .await?;
+    assert_eq!(
+        super::cr044_world::read(&path, "SELECT count(*) FROM tasks WHERE state='ACCEPTED'")?[0][0],
+        3
+    );
     for (start, end) in [(0, 120), (120, 360), (360, 601)] {
-        let tasks:Vec<_>=(start..end).map(|n|json!({"task_id":format!("task-{n:04}"),"title":"x".repeat(5000),"role":"qa","writer":false,"depends_on":[],"requirement_ids":["REQ-X"]})).collect();
+        let tasks:Vec<_>=(start..end).map(|n|json!({"task_id":format!("task-{n:04}"),"title":"x".repeat(5000),"role":"qa","writer":false,"depends_on":[],"requirement_ids":["REQ-1"]})).collect();
         store.import_plan("R", json!({"tasks":tasks})).await?;
     }
+    store
+        .request_repair(hoh_core::persistence::RepairRequest {
+            run_id: "R".into(),
+            task_id: "task-0600".into(),
+            repair: hoh_core::persistence::Repair::Local {
+                fingerprint: "terminal fixture".into(),
+            },
+            limit: 0,
+            detail: "cancel this task".into(),
+            action_id: Some("cancel-one".into()),
+            hold: false,
+        })
+        .await?;
+    let question=super::cr044_world::read(&path,"SELECT event_id FROM events WHERE kind='need_decision' AND json_extract(payload_json,'$.task_id')='task-0600' ORDER BY seq DESC LIMIT 1")?[0][0].as_str().ok_or("question")?.to_owned();
+    store
+        .submit_command(hoh_core::persistence::SubmitCommand {
+            command_id: "answer-one".into(),
+            idempotency_key: "answer-one".into(),
+            kind: "AnswerQuestion".into(),
+            run_id: "R".into(),
+            expected_revision: store.reader()?.snapshot("R")?.ok_or("run")?.0.revision,
+            payload: json!({}),
+            payload_sha256: "1".repeat(64),
+            target: hoh_core::persistence::RunTarget::Input(hoh_core::persistence::Input::Answer {
+                question_id: question,
+                answer: "cancel".into(),
+                choice_id: Some("cancel".into()),
+            }),
+            event: NewEvent {
+                project_id: "p".into(),
+                run_id: Some("R".into()),
+                event_id: "answer-one".into(),
+                kind: ProducedEventKind::QuestionAnswerAccepted,
+                payload: json!({}),
+                intent: Intent::Progress,
+            },
+            outbox: None,
+        })
+        .await?;
+    assert_eq!(
+        super::cr044_world::read(&path, "SELECT state FROM tasks WHERE task_id='task-0600'")?[0][0],
+        "CANCELLED"
+    );
+    // Real dispatch and runner start leave a RUNNING Task in the cancellation birth set.
+    let running = world.dispatch().await?;
+    world.start(&running).await?;
+    assert_eq!(
+        super::cr044_world::read(
+            &path,
+            &format!(
+                "SELECT state FROM tasks WHERE task_id='{}'",
+                running.task_id
+            )
+        )?[0][0],
+        "RUNNING"
+    );
     let revision = store.reader()?.snapshot("R")?.ok_or("run")?.0.revision;
     store
         .submit_command(hoh_core::persistence::SubmitCommand {
@@ -269,6 +370,19 @@ async fn test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302() -> R 
             outbox: None,
         })
         .await?;
+    let ending = hoh_core::persistence::Ending {
+        success: false,
+        detail: "cancelled fixture runner".into(),
+        class: hoh_core::retry::FailureClass::Transient { retry_after: None },
+        at: std::time::SystemTime::now(),
+        draw: 0,
+        observed: hoh_core::persistence::Observed {
+            workspace: Some(json!({"fixture":"workspace"})),
+            ..Default::default()
+        },
+        unknown_effect: false,
+    };
+    store.runner_finished(&running.attempt_id, ending).await?;
     store
         .finish_cancel(
             "R",
@@ -277,6 +391,18 @@ async fn test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302() -> R 
             std::time::SystemTime::now(),
         )
         .await?;
+    assert_eq!(
+        super::cr044_world::read(&path, "SELECT count(*) FROM tasks WHERE state='ACCEPTED'")?[0][0],
+        3
+    );
+    assert_eq!(
+        super::cr044_world::read(
+            &path,
+            "SELECT count(*) FROM tasks WHERE state='IMPLEMENTED'"
+        )?[0][0],
+        1,
+        "completed consultation is preserved"
+    );
     store.debug_rebuild_ui_index(false).await?;
     let ended = store.writer_ended();
     drop(store);
@@ -301,6 +427,34 @@ async fn test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302() -> R 
             .windows(2)
             .any(|p| p[0]["through"] == p[1]["through"] && p[0]["key"] != p[1]["key"]),
         "Host must continue when only the key advances"
+    );
+    eprintln!(
+        "CR044_HOST_BASELINE_TRACE {}",
+        serde_json::to_string(&traces)?
+    );
+    let births = super::cr044_world::read(
+        &baseline.join(".hoh/state.db"),
+        "SELECT birth_seq,max(task_id) FROM (SELECT seq AS birth_seq,task_id FROM ui_task_facts WHERE generation=(SELECT generation FROM ui_index_generations WHERE active=1) AND birth=1) GROUP BY birth_seq",
+    )?;
+    assert!(
+        traces.iter().any(|t| {
+            let key = &t["key"]["birth"];
+            key.is_array()
+                && births
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|r| r[0] == key[1] && r[1] == key[2]))
+        }),
+        "a committed cursor must land exactly at a birth-seq boundary"
+    );
+    assert!(
+        traces.iter().any(|t| t["key"]["phase"] == "publications"),
+        "publication member fanout has a durable sub-checkpoint"
+    );
+    let control = clone("control")?;
+    assert!(child(&control, 0, "after").await?.success());
+    eprintln!(
+        "CR044_BACKFILL_CONTROL {}",
+        std::fs::read_to_string(control.join("control-evidence.json"))?
     );
     for mode in ["before", "after"] {
         for target in 1..=traces.len() {
