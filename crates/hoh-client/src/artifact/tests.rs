@@ -1,12 +1,15 @@
 //! AC-012-02 unit coverage that is not the integration row: transport errors, the binary PTY
-//! view and per-segment checks (REQ-012). `test_012_02_range_assembly_search_cursor_and_binary_pty`
-//! lives in `crates/hoh-client/tests/artifact_012.rs` because TEST-012-02 is bound to
+//! view, Content-Range negatives and per-segment checks (REQ-012).
+//! `test_012_02_range_assembly_search_cursor_and_binary_pty` lives in
+//! `crates/hoh-client/tests/artifact_012.rs` because TEST-012-02 is bound to
 //! check_id=integration. Self-test, not acceptance.
 
-use super::{BinaryDownload, binary_download_view, get_range, io_failure_kind};
+use super::{BinaryDownload, binary_download_view, get_range, io_failure_kind, search_all};
 use crate::block_cache::ReaderErrorKind;
 use crate::client::HostInfo;
 use std::io::{Read as _, Write as _};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(debug_assertions)]
 use super::{ArtifactPageReader, BodySegment, search_page};
@@ -279,6 +282,194 @@ fn binary_download_view_keeps_control_bytes_out_of_a_pty() -> R {
         1,
         "the pty capture must see a raw marker"
     );
+    Ok(())
+}
+
+/// One scripted HTTP/1.1 answer on a Unix socket. `Content-Length` is the body length, so the
+/// client does not wait out its read timeout. Drop sets a flag and joins; it does not connect,
+/// so it cannot consume a scripted response.
+struct ScriptedHost {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ScriptedHost {
+    fn start(responses: Vec<Vec<u8>>) -> R<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t05-s3fix1-stub-")
+            .tempdir()?;
+        let path = dir.path().join("api.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut left = std::collections::VecDeque::from(responses);
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if let Some(response) = left.pop_front() {
+                            let _ = stream.write_all(&response);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            _dir: dir,
+            path,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn host(&self) -> HostInfo {
+        HostInfo {
+            pid: 1,
+            socket: self.path.clone(),
+            token: "token".to_owned(),
+        }
+    }
+}
+
+impl Drop for ScriptedHost {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn http_response(status: u16, reason: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+fn sha64() -> String {
+    "ab".repeat(32)
+}
+
+fn range_206(sha: &str, content_range: Option<&str>, body: &[u8]) -> Vec<u8> {
+    let etag = format!("\"{sha}\"");
+    let mut headers = vec![("ETag", etag.as_str())];
+    if let Some(content_range) = content_range {
+        headers.push(("Content-Range", content_range));
+    }
+    http_response(206, "Partial Content", &headers, body)
+}
+
+/// `bytes 0-3/3` matches the asked range and the body length, but end is not before the total.
+/// The header total is part of the range: a 3-byte object ends at index 2.
+#[test]
+fn content_range_end_must_be_before_total_length() -> R {
+    let sha = sha64();
+    let stub = ScriptedHost::start(vec![range_206(&sha, Some("bytes 0-3/3"), b"abcd")])?;
+    let err = get_range(&stub.host(), "obj", &sha, 0, 3)
+        .expect_err("Content-Range end is not before the total length");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    assert!(err.detail.contains("not before total length"), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn content_range_rejects_a_mismatched_start() -> R {
+    let sha = sha64();
+    // Asked 0-3 (4 bytes). The header starts at 1 and its total is still valid, so only the
+    // start/end check refuses it (M3).
+    let stub = ScriptedHost::start(vec![range_206(&sha, Some("bytes 1-4/100"), b"abcd")])?;
+    let err = get_range(&stub.host(), "obj", &sha, 0, 3).expect_err("mismatched start");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    assert!(err.detail.contains("Content-Range"), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn content_range_rejects_a_mismatched_end() -> R {
+    let sha = sha64();
+    let stub = ScriptedHost::start(vec![range_206(&sha, Some("bytes 0-5/100"), b"abcd")])?;
+    let err = get_range(&stub.host(), "obj", &sha, 0, 3).expect_err("mismatched end");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    assert!(err.detail.contains("Content-Range"), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn content_range_rejects_a_missing_header() -> R {
+    let sha = sha64();
+    let stub = ScriptedHost::start(vec![range_206(&sha, None, b"abcd")])?;
+    let err = get_range(&stub.host(), "obj", &sha, 0, 3).expect_err("missing Content-Range");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    assert!(err.detail.contains("without Content-Range"), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn content_range_rejects_a_short_body() -> R {
+    let sha = sha64();
+    let stub = ScriptedHost::start(vec![range_206(&sha, Some("bytes 0-3/100"), b"ab")])?;
+    let err = get_range(&stub.host(), "obj", &sha, 0, 3).expect_err("short body");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    assert!(err.detail.contains("206 body is"), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn content_range_rejects_a_non_206() -> R {
+    let sha = sha64();
+    let stub = ScriptedHost::start(vec![http_response(200, "OK", &[], b"abcd")])?;
+    let err = get_range(&stub.host(), "obj", &sha, 0, 3).expect_err("status 200");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    assert!(err.detail.contains("HTTP 200"), "{err:?}");
+    Ok(())
+}
+
+#[test]
+fn search_all_rejects_a_one_step_repeated_cursor() -> R {
+    let page = |offset: u64| {
+        let json = format!(
+            r#"{{"items":[{{"byte_offset":{offset},"length":1,"context":"a"}}],"next_cursor":"same"}}"#
+        );
+        http_response(200, "OK", &[], json.as_bytes())
+    };
+    let stub = ScriptedHost::start(vec![page(1), page(2)])?;
+    let err = search_all(&stub.host(), "obj", "q", 1).expect_err("repeated cursor");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    assert!(err.detail.contains("cursor"), "{err:?}");
     Ok(())
 }
 
