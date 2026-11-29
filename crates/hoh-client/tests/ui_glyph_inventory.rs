@@ -244,8 +244,8 @@ const NOT_DRAWN: &[(&str, &[&str], &str)] = &[(
     "the halfwidth sound marks cell_width compares a measured string's chars with; it writes no cell",
 )];
 
-/// The named sets of `symbols::border`; `the_ratatui_table_cites_the_locked_sources` checks the list against the
-/// locked source.
+/// The named sets of `symbols::border` (its `pub const NAME: Set`s; its single symbols are refused);
+/// `the_ratatui_table_cites_the_locked_sources` checks the list against the locked source.
 const NAMED_SETS: [&str; 18] = [
     "PLAIN",
     "ROUNDED",
@@ -2341,6 +2341,14 @@ fn what_the_scanner_cannot_classify_fails_instead_of_being_skipped() {
         )],
         "unknown border::WAVY",
     );
+    // symbols::border also holds single symbols (`QUADRANT_BLOCK`): they are no set the inventory enumerates.
+    refuse(
+        &[(
+            "k/src/lib.rs",
+            "use ratatui::symbols::border; const B: &str = border::QUADRANT_BLOCK;",
+        )],
+        "unknown border::QUADRANT_BLOCK",
+    );
     refuse(
         &[(
             "k/src/lib.rs",
@@ -2583,7 +2591,10 @@ fn the_ratatui_table_cites_the_locked_sources() {
         .items
         .iter()
         .filter_map(|i| match i {
-            syn::Item::Const(c) if matches!(c.vis, syn::Visibility::Public(_)) => {
+            syn::Item::Const(c)
+                if matches!(c.vis, syn::Visibility::Public(_))
+                    && matches!(&*c.ty, syn::Type::Path(t) if t.path.is_ident("Set")) =>
+            {
                 Some(c.ident.to_string())
             }
             _ => None,
@@ -2946,7 +2957,8 @@ fn literals_of_macros_attributes_and_included_rust_count_and_documentation_does_
 fn ratatui_is_reached_only_under_its_own_name() {
     // The table is looked up from paths starting at `ratatui`: a member depending on ratatui under another name, or
     // on one of its crates directly, would draw what no lookup sees.
-    let lib = "pub fn f() { let _ = tui::widgets::Tabs::default(); }";
+    // Paths no ratatui lookup and no alias-chain refusal reads (no `ratatui`, `widgets`, `symbols` or `prelude` in them).
+    let lib = "pub fn f() { let _ = (ratatui_widgets::tabs::Tabs::default(), tui::text::Line::raw(\"\")); }";
     for (dependency, why) in [
         (
             "tui = { package = \"ratatui\", version = \"0.30.2\" }",
