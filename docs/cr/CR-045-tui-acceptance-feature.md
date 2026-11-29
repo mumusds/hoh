@@ -31,7 +31,7 @@ CR-028（REQ-015，兼容矩阵 D10，CR28D-207）要求一个非默认 feature 
 - `load_metadata` 仍执行 `cargo metadata --format-version 1 --locked --all-features`。依赖特性检查（含 rusqlite 的已知特性集合）在该特性启用的解析结果上看。空列表不打开新的依赖特性；列表一旦非空，同一条 metadata 看得到。
 - 任一 workspace 成员的依赖项（普通、dev 或 build；每个成员的 `packages[].dependencies[]`）只要 `name` 是 `hoh-app` 且 `features` 列表非空，就是一条 `features` 命中，原文是 `<成员> <kind> dependency hoh-app features <列表>`（`kind` 缺省时记为 `normal`）。空列表不启用 `tui-acceptance`。名字不是 `hoh-app` 的依赖，其 `features` 列表不归这条规则。
 - 任一成员任一 target 上的 `required-features` 非空就是一条 `features` 命中，原文是 `<成员> target <名> kind <kind 列表> required-features <列表>`。唯一例外：`hoh-app` 里 kind 恰好是 `["test"]`、且 `required-features` 恰好是 `["tui-acceptance"]` 的 target。这是登记正式矩阵测试目标的允许方式：cargo 默认构建不含它，追加的 `--features tui-acceptance` clippy 才 lint 它。别的成员、别的 kind（含 `hoh` 二进制和额外的 `[[bin]]`）、或列表不是恰好这一项，都是命中。
-- 源码规则（失败即命中，kind 为 `tui-acceptance-cfg`）不再手写 cfg 词法。扫描用已有的 `split_rust`（注释与字面量换成等长空白；raw identifier 读成普通名字），再走标识符 token。没有其他 Cargo feature，所以任何 `.rs` 文件里、`crates/hoh-app/tests/` 之外的每一个 `feature` 标识符都是命中：别处的 `feature` cfg 要么是死代码，要么是这个特性的另一种写法。该测试目录内，每一个 `feature` token 必须落在一个属性里，该属性的原文去掉全部空白后恰好是 `#[cfg(feature="tui-acceptance")]` 或 `#![cfg(feature="tui-acceptance")]`（仅普通字符串字面量）。其余都是命中，包括 `cfg_attr`、`cfg!`、`any`/`all`/`not` 嵌套、转义（`\x`、`\u{}`）、行续接、raw 字符串、raw identifier、宏参数，以及不在属性里的 `feature` 标识符。对源码文本这是完备的：cfg 文法把 `feature` 读成标识符 token（ConfigurationOption 的 IDENTIFIER），源码里能构成该 cfg 的写法都会留下这个 token。依赖的过程宏在展开之后才发出的 cfg，源码里没有这个 token，仍不在本扫描能判定的范围内（M2T01R-53）。注释和字符串里的这几个字不是标识符，不算。
+- 源码规则（失败即命中，kind 为 `tui-acceptance-cfg`）不再手写 cfg 词法。扫描用已有的 `split_rust`（注释与字面量换成等长空白；raw identifier 读成普通名字），再走标识符 token。没有其他 Cargo feature，所以成员目录下任何 `.rs` 文件里、`crates/hoh-app/tests/` 之外的每一个 `feature` 标识符都是命中（扫描只读成员目录下的 `.rs`；成员外的 `.rs` 进不了产品 target，`#[path]` 与 `include!` 已被拒绝）：别处的 `feature` cfg 要么是死代码，要么是这个特性的另一种写法。该测试目录内，每一个 `feature` token 必须落在一个属性里，该属性的原文去掉全部空白后恰好是 `#[cfg(feature="tui-acceptance")]` 或 `#![cfg(feature="tui-acceptance")]`（仅普通字符串字面量）。其余都是命中，包括 `cfg_attr`、`cfg!`、`any`/`all`/`not` 嵌套、转义（`\x`、`\u{}`）、行续接、raw 字符串、raw identifier、宏参数，以及不在属性里的 `feature` 标识符。对源码文本这是完备的：cfg 文法把 `feature` 读成标识符 token（ConfigurationOption 的 IDENTIFIER），源码里能构成该 cfg 的写法都会留下这个 token。依赖的过程宏在展开之后才发出的 cfg，源码里没有这个 token，仍不在本扫描能判定的范围内（M2T01R-53）。注释和字符串里的这几个字不是标识符，不算。
 - 因此产品源码不能用该特性做条件编译。`crates/hoh-app/tests/` 里只放行上面那两个精确属性，是为了保住 CR-028：条件不满足的正式测试不得 `return ok`，也不得留下同 ID 的 SKIPPED 占位。`cfg_attr`、`cfg!` 和反条件都能把测试藏到带该特性的 clippy 看不见的地方，所以不再放行。
 - `scripts/product/static.sh` 在现有两次工作区 clippy 之后追加（debug，然后带 `--release`），工作区那两次不带该特性，保留：
 
@@ -54,10 +54,11 @@ CR-028（REQ-015，兼容矩阵 D10，CR28D-207）要求一个非默认 feature 
 - 特性背后将来只会出现在 `crates/hoh-app/tests/` 的代码，由追加的两次 clippy（`-D warnings`，dev 与 release）lint。这两次只编译和 lint，不运行带 TEST id 的矩阵，也不写正式 test-results。工作区那两次不含该特性的 clippy 保留。
 - 检查计划的 `static` argv 不变。metadata 命令仍是 `cargo metadata --format-version 1 --locked --all-features`。
 - 本 CR 放宽了一条门禁，不满足 CR-003 D1 第 3 条，须由项目所有者批准，不能由 CTO 依预授权批准（docs/21；先例 CR-019、CR-034）。批准提交要做、本分支不做的 relock：
-  1. 按上面的原文改 `contracts/requirements.json` 的 REQ-036 `decisions[3]`。
-  2. `python3 tools/gen_spec_views.py`（`docs/02-functional-spec.md` 是生成视图，随这一步更新）。
-  3. `python3 tools/baseline.py relock --cr docs/cr/CR-045-tui-acceptance-feature.md`。
-  4. `bash scripts/check.sh --bundle` 后提交。
+  1. 把本 CR 的 `状态：` 改为 APPROVED，`批准人：` 写所有者与批准日期（docs/21 机械步骤 1；`tools/baseline.py relock` 对非 APPROVED 的 CR 报错退出）。
+  2. 按上面的原文改 `contracts/requirements.json` 的 REQ-036 `decisions[3]`。
+  3. `python3 tools/gen_spec_views.py`（`docs/02-functional-spec.md` 是生成视图，随这一步更新）。
+  4. `python3 tools/baseline.py relock --cr docs/cr/CR-045-tui-acceptance-feature.md`。
+  5. `bash scripts/check.sh --bundle` 后提交。
 
 ## 验证
 
