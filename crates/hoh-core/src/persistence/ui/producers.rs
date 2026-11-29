@@ -589,6 +589,110 @@ async fn test_064_01_cr044_commander_decision_dispatch_equivalence() -> R {
 }
 
 #[tokio::test]
+async fn test_064_01_cr043_plan_decision_and_refused_proposal_equivalence_and_timeline_refs() -> R {
+    // CR-043 (main) on the CR-044 read models: a create_tasks decision with its basis imports its plan in the
+    // decision's transaction and its plan.imported names the decision; a refused dispatch publishes the proposal it
+    // refused. Every commit passes the reducer/authority equivalence (audit::Enabled), the imported Task is born
+    // READY in the derived heads, and the run timeline links the decision's import to it by id, while the import
+    // made without a decision (World::new's Store::import_plan) links none.
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-int2-cr043-equivalence-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    w.commander()?;
+    let decide = |id: &'static str, payload: serde_json::Value| {
+        let w = &w;
+        async move {
+            let revision: i64 = Connection::open(&w.path)?.query_row(
+                "SELECT revision FROM runs WHERE run_id='R'",
+                [],
+                |r| r.get(0),
+            )?;
+            let message: crate::protocol::Message = serde_json::from_value(
+                json!({"schema_version":"1.0","message_id":id,"run_id":"R","task_id":"-","attempt_id":"-","sender_role":"commander","recipient_role":"runtime","role_epoch":1,"correlation_id":"c","causation_id":null,"idempotency_key":id,"expected_revision":revision,"spec_sha256":"1".repeat(64),"candidate_id":null,"kind":"decision","payload":payload}),
+            )?;
+            Ok::<Decided, Box<dyn std::error::Error>>(
+                w.store
+                    .decide(
+                        crate::decision::Proposal::from_message(&message)?,
+                        w.context(),
+                    )
+                    .await?,
+            )
+        }
+    };
+    let basis = "REQ-1 has an AC no task covers yet";
+    let applied = decide(
+        "plan-decision",
+        json!({"kind":"create_tasks","basis":basis,"plan":{"tasks":[{"task_id":"P1","title":"P1","role":"developer","writer":true,"depends_on":[],"requirement_ids":["REQ-1"]}]}}),
+    )
+    .await?;
+    assert!(matches!(applied, Decided::Applied { .. }), "{applied:?}");
+    let refused = decide(
+        "refused-dispatch",
+        json!({"kind":"dispatch","task_id":"NO-SUCH-TASK","role":"developer","note":"a refused proposal"}),
+    )
+    .await?;
+    assert!(matches!(refused, Decided::Rejected { .. }), "{refused:?}");
+    assert_eq!(w.state("tasks", "P1")?, "READY");
+    let db = Connection::open(&w.path)?;
+    let head: String = db.query_row(
+        "SELECT state FROM ui_task_heads WHERE task_id='P1' AND generation=(SELECT generation FROM ui_index_generations WHERE active=1 AND index_ready=1)",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(head, "READY");
+    let (rejected_kind, rejected_note): (String, String) = db.query_row(
+        "SELECT json_extract(payload_json,'$.payload.kind'),json_extract(payload_json,'$.payload.note') FROM events WHERE kind='decision.rejected'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(
+        (rejected_kind.as_str(), rejected_note.as_str()),
+        ("dispatch", "a refused proposal")
+    );
+    let page = w
+        .store
+        .reader()?
+        .timeline_page(
+            "run_timeline",
+            &TimelineFilter {
+                run_id: Some("R".into()),
+                limit: 500,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(page.next_cursor.is_none(), "{page:?}");
+    let decisions = |item: &BlockDescriptor| {
+        item.refs
+            .iter()
+            .filter(|r| r.ref_type == "decision")
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let imports: Vec<_> = page
+        .items
+        .iter()
+        .filter(|i| i.kind == "plan.imported")
+        .map(decisions)
+        .collect();
+    assert_eq!(
+        imports,
+        [Vec::<String>::new(), vec!["plan-decision".to_owned()]],
+        "{page:?}"
+    );
+    let rejected: Vec<_> = page
+        .items
+        .iter()
+        .filter(|i| i.kind == "decision.rejected")
+        .map(decisions)
+        .collect();
+    assert_eq!(rejected, [vec!["refused-dispatch".to_owned()]]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_064_01_cr044_readiness_and_pace_equivalence() -> R {
     let dir = tempfile::Builder::new()
         .prefix("m4t03-readiness-equivalence-")
