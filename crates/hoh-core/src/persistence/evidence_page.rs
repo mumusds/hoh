@@ -8,7 +8,7 @@ use crate::ids::child_id;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceArtifactRef {
@@ -68,7 +68,6 @@ struct RawEvidenceRow {
     cand_run_id: Option<String>,
     cand_state: Option<String>,
     attempt_id: String,
-    task_id: Option<String>,
     task_run_id: Option<String>,
     check_id: String,
     kind: String,
@@ -258,7 +257,6 @@ fn query_in_tx(
     // Per-page caches so repeated candidates / rounds never re-query the DB.
     let mut frozen_seq_cache: HashMap<String, Option<i64>> = HashMap::new();
     let mut cand_state_cache: HashMap<String, Option<String>> = HashMap::new();
-    let mut round_published_cache: HashMap<String, HashSet<String>> = HashMap::new();
 
     while cursor_pos.is_none() && scan_after < max_evidence_rowid && entries_visited < window_cap {
         let rem = window_cap - entries_visited;
@@ -291,7 +289,6 @@ fn query_in_tx(
                             cand_run_id: r.get(3)?,
                             cand_state: r.get(4)?,
                             attempt_id: r.get(5)?,
-                            task_id: r.get(6)?,
                             task_run_id: r.get(7)?,
                             check_id: r.get(8)?,
                             kind: r.get(9)?,
@@ -362,10 +359,8 @@ fn query_in_tx(
                 is_deferred_evidence_published_at_h(
                     conn,
                     &row.evidence_id,
-                    &row.candidate_id,
-                    row.task_id.as_deref(),
+                    index.generation,
                     watermark,
-                    &mut round_published_cache,
                     &mut stats,
                 )?
             };
@@ -572,60 +567,18 @@ fn lookup_candidate_frozen_seq(
 fn is_deferred_evidence_published_at_h(
     conn: &Connection,
     evidence_id: &str,
-    candidate_id: &str,
-    task_id: Option<&str>,
+    generation: i64,
     watermark: i64,
-    cache: &mut HashMap<String, HashSet<String>>,
     stats: &mut QueryStats,
 ) -> Result<bool, PersistError> {
-    let mut candidate_rounds: Vec<String> = Vec::with_capacity(5);
-    if let Some(tid) = task_id
-        && let Some(rid) = tid
-            .strip_suffix("/task/qa")
-            .or_else(|| tid.strip_suffix("/task/reviewer"))
-    {
-        candidate_rounds.push(rid.to_owned());
-    }
-    if candidate_rounds.is_empty() {
-        for n in 1..=4 {
-            candidate_rounds.push(child_id(candidate_id, &format!("round/{n}")));
-        }
-    }
-    for round_id in candidate_rounds {
-        if let Some(published) = cache.get(&round_id) {
-            if published.contains(evidence_id) {
-                return Ok(true);
-            }
-            continue;
-        }
-        let closed_eid = child_id(&round_id, "closed");
-        let raw: Option<String> = stats.query_row_optional(
-            conn,
-            "SELECT payload_json FROM events \
-             WHERE event_id = ?1 AND kind = 'verification.round_closed' AND seq <= ?2",
-            params![closed_eid, watermark],
-            |r| r.get(0),
-        )?;
-        let mut set = HashSet::new();
-        if let Some(raw_json) = raw {
-            stats.payloads_decoded += 1;
-            if let Ok(p) = serde_json::from_str::<Value>(&raw_json)
-                && let Some(arr) = p["published"].as_array()
-            {
-                for v in arr {
-                    if let Some(s) = v.as_str() {
-                        set.insert(s.to_owned());
-                    }
-                }
-            }
-        }
-        let hit = set.contains(evidence_id);
-        cache.insert(round_id, set);
-        if hit {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let published: Option<i64> = stats.registered_row_optional(
+        conn,
+        StmtId::EvidencePublishedAtH,
+        params![generation, evidence_id, watermark],
+        |r| r.get(0),
+    )?;
+    stats.rows_read += usize::from(published.is_some());
+    Ok(published.is_some())
 }
 
 /// Resolve the run's active spec `(revision, sha256)` at committed watermark `watermark` in O(1)

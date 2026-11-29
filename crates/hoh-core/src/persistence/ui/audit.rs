@@ -229,3 +229,44 @@ pub(in super::super) fn verify(c: &Connection) -> Result<(), PersistError> {
     );
     Ok(())
 }
+
+/// Query-only fixtures start at H=0. Production birth/transition completeness is tested by Enabled
+/// Store sequences, while these fixtures retain the original ranking and phase assertions.
+pub(in crate::persistence) fn query_fixture(
+    c: &Connection,
+    id: &str,
+    attempt: bool,
+) -> Result<(), PersistError> {
+    let change = if attempt {
+        let (task, state): (String, String) = c
+            .query_row(
+                "SELECT task_id,state FROM attempts WHERE attempt_id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(sqlite_error)?;
+        super::reducer::Change::Attempt {
+            id: id.into(),
+            task: Some(task),
+            state,
+        }
+    } else {
+        let state: String = c
+            .query_row("SELECT state FROM tasks WHERE task_id=?1", [id], |r| {
+                r.get(0)
+            })
+            .map_err(sqlite_error)?;
+        super::reducer::Change::Task {
+            id: id.into(),
+            state,
+            birth: true,
+            guard: super::reducer::Guard::Always,
+        }
+    };
+    c.execute(
+        "DELETE FROM ui_run_winner_facts WHERE generation=1 AND seq=0",
+        [],
+    )
+    .map_err(sqlite_error)?;
+    super::reducer::apply(c, 1, 0, &[change])
+}
