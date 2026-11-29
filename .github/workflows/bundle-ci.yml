@@ -64,6 +64,13 @@ jobs:
           for _ in $(seq 1 100); do [ -S "$runtime/systemd/private" ] && break; sleep 0.1; done
           [ -S "$runtime/systemd/private" ]
           echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+      # TEST-064-04's real-ENOSPC test needs the user-writable loop ext4 mount (and the D4 lock policy) that
+      # test-infra.sh --m4-only provisions with sudo -n. Without it the test fails with FACILITY_MISSING; it never skips.
+      - name: M4 measurement facility (sudo -n)
+        run: |
+          bash scripts/dev/test-infra.sh --m4-only
+          mount="$(python3 -c 'import json; print(json.load(open(".hoh-dev/test-infra.json"))["m4"]["enospc"]["mount"])')"
+          echo "HOH_ENOSPC_MOUNT=$mount" >> "$GITHUB_ENV"
       # Keep HOH_TEST_ALLOW_MISSING_PREREQUISITES unset: this job provides linger and the user manager.
       - run: cargo test --workspace --locked
       # docs/09 fault matrix item 7 on file systems of the tests' own (a small tmpfs, an ext4 image that turns
