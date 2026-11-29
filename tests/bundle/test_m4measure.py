@@ -2884,6 +2884,14 @@ class R2Load(unittest.TestCase):
         log=subprocess.run(['git','-C',str(project),'log','--format=%s'],capture_output=True,text=True,check=True).stdout
         self.assertEqual(log.splitlines()[0],'m4 load work A1')
         self.assertEqual(subprocess.run(['git','-C',str(project),'status','--porcelain'],capture_output=True,text=True).stdout,'')
+    def test_a_spec_review_whose_role_prose_names_the_verified_task_is_no_verification(self):
+        d,state,project,stub=self.setup_dirs()
+        prompt='身份头给出被验证的任务（不是本Task）、被测候选的六项身份。\n'+self.ident(d,'reviewer')+'m4 load\n'
+        p=self.turn(state,project,stub,prompt,env=dict(os.environ,HOH_RUN_CHECK=str(d/'absent')))
+        self.assertEqual(p.returncode,0,p.stderr)
+        final=[json.loads(l) for l in p.stdout.splitlines()][-1]['result']
+        self.assertEqual(json.loads(final.split('```hoh-report\n',1)[1].split('\n```',1)[0])['scope'],['REQ-901'])
+        self.assertFalse((state/'checks.jsonl').exists())
     def test_a_verifier_runs_the_check_and_reports_pass_over_the_in_scope_acs(self):
         d,state,project,stub=self.setup_dirs()
         check=d/'run-check';check.write_text('#!/bin/sh\necho "$@" > "$0.argv"\nexit 0\n');check.chmod(0o755)
