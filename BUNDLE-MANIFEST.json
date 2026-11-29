@@ -1528,8 +1528,8 @@
     },
     {
       "path": "crates/hoh-client/tests/ui_glyph_inventory.rs",
-      "bytes": 51180,
-      "sha256": "e00ec5220dae9c6e2de38603e1d5707f7898554f51fd48689d002d506f3e91fd"
+      "bytes": 56895,
+      "sha256": "f2a6a0d8e93ee35b67193b735c49f420133532e368e10f5869eaf149f393a5e2"
     },
     {
       "path": "crates/hoh-core/Cargo.toml",

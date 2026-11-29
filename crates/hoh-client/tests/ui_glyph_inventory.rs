@@ -9,7 +9,9 @@
 //! `include_str!`; and the ratatui border sets the TUI uses: a `Borders`, `bordered` or `border!` reference draws the
 //! default `BorderType`, a `BorderType::X` or `border::X` reference that set, each read from the ratatui crate the
 //! client is built with, never typed here. Excluded: comments (doc comments too, they are not drawn), whatever a
-//! `#[cfg]` implying `test` applies to, and the module files such items declare (`#[cfg(test)] mod tests;`). A glyph
+//! `#[cfg]` implying `test` applies to, and the module files such items declare (`#[cfg(test)] mod tests;`); such an
+//! item ends where its kind ends: `const`, `static`, `let`, `type` and `use` at their own semicolon whatever blocks
+//! the initializer holds, `fn`, `impl`, `mod`, `struct`, `enum`, `trait` at their balanced body. A glyph
 //! is an extended grapheme cluster holding a non-ASCII code point; a cluster of whitespace or controls only (U+2028
 //! in a JSON escape, say) is listed apart as `not_glyphs`, compared the same way.
 //!
@@ -503,39 +505,68 @@ fn skip_element(t: &[Token], i: usize) -> Result<(usize, Option<String>), String
             j = close(t, j)? + 1;
         }
     }
+    // Qualifiers of a function, impl, trait or extern block (`const NAME` and `const _` are constants instead),
+    // taken only when an item or a block follows them.
+    let after_visibility = j;
+    loop {
+        match (ident(t, j), t.get(j + 1).map(|t| &t.kind)) {
+            (Some("async" | "unsafe" | "safe" | "move"), _) => j += 1,
+            (Some("const"), Some(Kind::Ident(w)))
+                if matches!(w.as_str(), "fn" | "async" | "unsafe" | "extern") =>
+            {
+                j += 1
+            }
+            (Some("extern"), Some(Kind::Literal(_))) => j += 2,
+            _ => break,
+        }
+    }
     const ITEMS: &[&str] = &[
-        "fn",
+        "const",
+        "static",
+        "let",
+        "type",
+        "use",
+        "extern",
         "mod",
+        "macro_rules",
+        "fn",
         "impl",
         "struct",
         "enum",
         "union",
         "trait",
-        "type",
-        "const",
-        "static",
-        "use",
-        "extern",
-        "macro_rules",
-        "let",
-        "async",
-        "unsafe",
     ];
-    if ident(t, j).is_some_and(|w| ITEMS.contains(&w)) {
-        if ident(t, j) == Some("mod") && punct(t, j + 2) == Some(';') {
+    match ident(t, j) {
+        // A statement-like item: its initializer may hold any number of blocks (`if .. {} else {}`, `{} + {}`,
+        // `let .. else {}`), so it ends at its own semicolon.
+        Some("const" | "static" | "let" | "type" | "use") => {
+            return Ok((semicolon(t, j)? + 1, None));
+        }
+        Some("extern") if ident(t, j + 1) == Some("crate") => {
+            return Ok((semicolon(t, j)? + 1, None));
+        }
+        Some("mod") if punct(t, j + 2) == Some(';') => {
             return Ok((j + 3, ident(t, j + 1).map(str::to_owned)));
         }
-        let mut k = j;
-        loop {
-            match t.get(k).map(|t| &t.kind) {
-                None => return Err(format!("line {}: unterminated item", line(t, i))),
-                Some(Kind::Punct(';')) => return Ok((k + 1, None)),
-                Some(Kind::Punct('{')) => return Ok((close(t, k)? + 1, None)),
-                Some(Kind::Punct('(' | '[')) => k = close(t, k)? + 1,
-                Some(Kind::Punct(')' | ']' | '}')) => return Err(unplaced()),
-                _ => k += 1,
-            }
+        Some("macro_rules") if punct(t, j + 1) == Some('!') => {
+            let open = j + 3;
+            return match punct(t, open) {
+                Some('{') => Ok((close(t, open)? + 1, None)),
+                Some('(' | '[') => {
+                    let end = close(t, open)? + 1;
+                    Ok((end + usize::from(punct(t, end) == Some(';')), None))
+                }
+                _ => Err(unplaced()),
+            };
         }
+        // An item with a body ends at its balanced body, the first brace outside its generics, or at the semicolon
+        // of a bodiless form (`struct S;`, `struct S(u8);`, `fn f();`).
+        Some(w) if ITEMS.contains(&w) => return Ok((body_end(t, j)?, None)),
+        _ if j > after_visibility && punct(t, j) == Some('{') => {
+            // `unsafe { .. }`, `async move { .. }`, `extern "C" { .. }`.
+            return Ok((close(t, j)? + 1, None));
+        }
+        _ => j = after_visibility,
     }
     let mut k = j;
     loop {
@@ -561,6 +592,57 @@ fn skip_element(t: &[Token], i: usize) -> Result<(usize, Option<String>), String
             Some(Kind::Punct(')' | ']' | '}')) => return Ok((k, None)),
             _ => k += 1,
         }
+    }
+}
+
+/// The semicolon ending a statement-like item that starts at `i`, every bracket on the way skipped whole.
+fn semicolon(t: &[Token], i: usize) -> Result<usize, String> {
+    let mut k = i;
+    loop {
+        match t.get(k).map(|t| &t.kind) {
+            None => return Err(format!("line {}: unterminated item", line(t, i))),
+            Some(Kind::Punct(';')) => return Ok(k),
+            Some(Kind::Punct('(' | '[' | '{')) => k = close(t, k)? + 1,
+            Some(Kind::Punct(')' | ']' | '}')) => {
+                return Err(format!(
+                    "line {}: an item without its semicolon",
+                    line(t, i)
+                ));
+            }
+            _ => k += 1,
+        }
+    }
+}
+
+/// The end of an item with a body that starts at `i`: past the first brace outside its generics (a brace inside
+/// `<..>` is a const generic default, an arrow `->` closes no generics), or past a semicolon met first.
+fn body_end(t: &[Token], i: usize) -> Result<usize, String> {
+    let mut k = i;
+    let mut angle = 0usize;
+    loop {
+        match t.get(k).map(|t| &t.kind) {
+            None => return Err(format!("line {}: unterminated item", line(t, i))),
+            Some(Kind::Punct('<')) => angle += 1,
+            Some(Kind::Punct('>')) => {
+                let arrow = k > 0
+                    && matches!(punct(t, k - 1), Some('-' | '='))
+                    && t[k - 1].end == t[k].start;
+                if !arrow {
+                    angle = angle.saturating_sub(1);
+                }
+            }
+            Some(Kind::Punct('{')) if angle == 0 => return Ok(close(t, k)? + 1),
+            Some(Kind::Punct(';')) if angle == 0 => return Ok(k + 1),
+            Some(Kind::Punct('(' | '[' | '{')) => {
+                k = close(t, k)? + 1;
+                continue;
+            }
+            Some(Kind::Punct(')' | ']' | '}')) => {
+                return Err(format!("line {}: an item without its body", line(t, i)));
+            }
+            _ => {}
+        }
+        k += 1;
     }
 }
 
@@ -1322,6 +1404,60 @@ fn test_only_items_and_modules_are_excluded_and_production_modules_are_scanned()
     assert_eq!(
         glyphs_of(&files).unwrap(),
         ["·", "…", "←", "↑", "→", "↓"].map(str::to_owned)
+    );
+}
+
+#[test]
+fn a_test_only_item_is_skipped_to_the_end_its_kind_gives_it() {
+    // const, static and let end at their semicolon however many blocks the initializer holds; fn, impl, struct,
+    // enum and the like at their balanced body, or at the semicolon of a bodiless form. The production items between
+    // and after them are scanned.
+    let lib = r#"
+        #[cfg(test)]
+        pub const REVIEW_201: &str = if true { "ascii" } else { "🦄" };
+        #[cfg(test)]
+        static CHAIN: &str = if cfg!(unix) { "①" } else if cfg!(windows) { "②" } else { "③" };
+        #[cfg(test)]
+        const SUM: usize = { "④".len() } + { "⑤".len() };
+        #[cfg(test)]
+        const fn constant() -> &'static str { "⑥" }
+        const BETWEEN: &str = "→";
+        #[cfg(test)]
+        struct Unit;
+        const NEXT: &str = "←";
+        #[cfg(test)]
+        struct Pair(&'static str, u8);
+        #[cfg(test)]
+        struct Gen<const N: usize = { 1 }> { x: [u8; { "⑦".len() }] }
+        #[cfg(test)]
+        impl<T: Fn() -> u8> Wrap<T> where T: Copy { fn f() -> &'static str { "⑧" } }
+        #[cfg(test)]
+        type Alias = [u8; { "⑨".len() }];
+        fn body() -> usize {
+            #[cfg(test)]
+            let picked = if true { "⑩" } else { "⑪" };
+            #[cfg(test)]
+            let Some(x) = Some("⑫") else { return { "⑬" }.len() };
+            match x {
+                #[cfg(test)]
+                "" => if true { "⑭" } else { "⑮" },
+                _ => "·".len(),
+            }
+        }
+        const AFTER: &str = "↑";
+    "#;
+    assert_eq!(
+        glyphs_of(&[("k/src/lib.rs", lib)]).unwrap(),
+        ["·", "←", "↑", "→"].map(str::to_owned)
+    );
+    let refuse = |src: &str, why: &str| {
+        let e = glyphs_of(&[("k/src/lib.rs", src)]).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    };
+    refuse("#[cfg(test)] const X: &str = \"①\"", "unterminated item");
+    refuse(
+        "fn f() { #[cfg(test)] let x = if true { 1 } else { 2 } }",
+        "an item without its semicolon",
     );
 }
 
