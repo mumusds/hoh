@@ -1,0 +1,1166 @@
+//! Real Store producer sequences; only project/spec/session metadata is seeded.
+use super::super::*;
+use rusqlite::Connection;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+struct World {
+    store: Store,
+    path: PathBuf,
+    now: SystemTime,
+}
+impl World {
+    async fn new(dir: &Path) -> R<Self> {
+        Self::with_review(dir, true).await
+    }
+    async fn with_review(dir: &Path, reviewed: bool) -> R<Self> {
+        Self::with_options(dir, reviewed, false).await
+    }
+    async fn with_options(dir: &Path, reviewed: bool, dirty: bool) -> R<Self> {
+        let path = dir.join(".hoh/state.db");
+        let store = Store::open(
+            &path,
+            Options {
+                faults: std::sync::Arc::new(super::audit::Enabled),
+                wal_probe: Some(selftest::test_probe(None)),
+                ..Options::new(crate::spawn::Direct::shared())
+            },
+        )?;
+        Connection::open(&path)?.execute_batch("INSERT INTO projects(project_id,repo_path,host_epoch,created_at) VALUES('p1','/repo',1,'2026-11-28T00:00:00Z');
+          INSERT INTO specs VALUES('s1','p1',printf('%.64c','1'),1);
+          INSERT INTO runs(run_id,project_id,spec_id,state,mode,revision,created_at) VALUES('R','p1','s1','RUNNING','AUTO',1,'2026-11-28T00:00:00Z');
+          INSERT INTO requirements VALUES('REQ-1','s1','r',1,'required');
+          INSERT INTO acceptance_criteria VALUES('AC-1-01','REQ-1','s1',json_object('id','AC-1-01','given','g','when','w','then','t','test_id','TEST-1'),'unit');
+          INSERT INTO sessions(session_id,agent,role,agent_version,capabilities_json) VALUES('sd','claude','developer','1','{}'),('sq','pi','qa','1','{}'),('sr','codex','reviewer','1','{}');
+          INSERT INTO role_bindings(run_id,role,agent,session_id,role_epoch,config_revision,bound_at) VALUES('R','developer','claude','sd',1,1,'2026-11-28T00:00:00Z'),('R','qa','pi','sq',1,1,'2026-11-28T00:00:00Z'),('R','reviewer','codex','sr',1,1,'2026-11-28T00:00:00Z');")?;
+        if dirty {
+            Connection::open(&path)?
+                .execute_batch("UPDATE runs SET state='DISCOVERING' WHERE run_id='R';")?;
+            assert!(store.record_baseline("R",json!({"head":null,"tree":null,"dirty":[{"path":"src/a"}],"untracked":[],"build_commands":[],"test_commands":[],"docs":[]})).await?);
+            Connection::open(&path)?
+                .execute_batch("UPDATE runs SET state='RUNNING' WHERE run_id='R';")?;
+        }
+        if reviewed {
+            store.commit(Commit {events:vec![NewEvent {project_id:"p1".into(),run_id:Some("R".into()),event_id:"review-fixture".into(),kind:crate::kinds::ProducedEventKind::SpecReviewReported,payload:json!({"review_id":"fixture","spec_id":"s1","spec_revision":1,"status":"PASS","state":"CURRENT","reasons":[],"session_id":"sr","findings":[]}),intent:Intent::Progress}],..Default::default()}).await?;
+        }
+        store.import_plan("R",json!({"tasks":[{"task_id":"D","title":"source","role":"developer","writer":true,"depends_on":[],"requirement_ids":["REQ-1"]}]})).await?;
+        Ok(Self {
+            store,
+            path,
+            now: SystemTime::now(),
+        })
+    }
+    async fn dispatch(&self) -> R<Dispatched> {
+        self.store
+            .schedule_round(
+                "R",
+                crate::decision::Context {
+                    now: Some(self.now),
+                    reader_slots: Some(8),
+                    required_capabilities: [
+                        ("developer".into(), Default::default()),
+                        ("qa".into(), Default::default()),
+                        ("reviewer".into(), Default::default()),
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .dispatched
+            .ok_or_else(|| "no dispatch".into())
+    }
+    async fn start(&self, d: &Dispatched) -> R {
+        self.start_attempt(&d.attempt_id).await
+    }
+    async fn start_attempt(&self, attempt: &str) -> R {
+        let task: String = Connection::open(&self.path)?.query_row(
+            "SELECT task_id FROM attempts WHERE attempt_id=?1",
+            [attempt],
+            |r| r.get(0),
+        )?;
+        let notice = self
+            .store
+            .runner_waiting("p1")
+            .await?
+            .dispatches
+            .into_iter()
+            .find(|n| n.attempt_id == attempt)
+            .ok_or("notice")?;
+        assert!(self.store.runner_received(notice, self.now).await?);
+        assert!(
+            self.store
+                .runner_running(
+                    attempt,
+                    AttemptFacts {
+                        started_at: Some(crate::time::rfc3339_utc(self.now)),
+                        ..Default::default()
+                    },
+                    json!({})
+                )
+                .await?
+        );
+        let db = Connection::open(&self.path)?;
+        let role: String =
+            db.query_row("SELECT role FROM tasks WHERE task_id=?1", [&task], |r| {
+                r.get(0)
+            })?;
+        if matches!(role.as_str(), "qa" | "reviewer") {
+            let assigned = team::assignment(&db, "p1", "R", &task, attempt, &role)?;
+            let ids = assigned
+                .context
+                .and_then(|c| c.confirm_ids)
+                .ok_or("confirm ids")?;
+            self.store
+                .commit(Commit {
+                    events: vec![NewEvent {
+                        project_id: "p1".into(),
+                        run_id: Some("R".into()),
+                        event_id: crate::ids::child_id(attempt, "context.packed"),
+                        kind: crate::kinds::ProducedEventKind::ContextPacked,
+                        payload: json!({"attempt_id":attempt,"confirm_ids":ids}),
+                        intent: Intent::Progress,
+                    }],
+                    ..Default::default()
+                })
+                .await?;
+        }
+        Ok(())
+    }
+    async fn observe(&self, attempt: &str) -> R {
+        assert!(
+            self.store
+                .runner_effect(
+                    attempt,
+                    &crate::reconcile::work_key(attempt),
+                    crate::reconcile::EffectState::Started,
+                    crate::reconcile::EffectState::Observed,
+                    json!({"success":true})
+                )
+                .await?
+        );
+        Ok(())
+    }
+    async fn freeze(&self, d: &Dispatched) -> R<String> {
+        self.observe(&d.attempt_id).await?;
+        let job = completion::tests::freeze_of('b');
+        let candidate = job.sealed.candidate_id.clone();
+        let mut result = completion::tests::result(None)?;
+        result.attempt_id = d.attempt_id.clone();
+        let done = self
+            .store
+            .complete_writer_attempt(WriterCompletion {
+                attempt_id: d.attempt_id.clone(),
+                ending: completion::tests::ending(),
+                outcome: completion::tests::freeze(job, result),
+            })
+            .await?;
+        assert!(
+            matches!(done, WriterCompleted::Verifying { .. }),
+            "{done:?}"
+        );
+        Ok(candidate)
+    }
+}
+#[tokio::test]
+async fn test_064_01_cr044_refused_repair_real_producer_equivalence_202() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-refused-repair-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    let d = w.dispatch().await?;
+    w.store
+        .request_repair(RepairRequest {
+            run_id: "R".into(),
+            task_id: "D".into(),
+            repair: Repair::Local {
+                fingerprint: "F".into(),
+            },
+            limit: 0,
+            detail: "exhausted".into(),
+            action_id: Some("refuse".into()),
+            hold: true,
+        })
+        .await?;
+    let notice = w
+        .store
+        .runner_waiting("p1")
+        .await?
+        .dispatches
+        .into_iter()
+        .find(|n| n.attempt_id == d.attempt_id)
+        .ok_or("notice")?;
+    assert!(!w.store.runner_received(notice, w.now).await?);
+    let db = Connection::open(&w.path)?;
+    assert_eq!(
+        db.query_row("SELECT state FROM tasks WHERE task_id='D'", [], |r| r
+            .get::<_, String>(0))?,
+        "BLOCKED"
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM attempts WHERE attempt_id=?1",
+            [&d.attempt_id],
+            |r| r.get::<_, String>(0)
+        )?,
+        "CANCELLED"
+    );
+    Ok(())
+}
+#[tokio::test]
+async fn test_064_01_cr044_round_publication_and_verifier_end_equivalence() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-round-equivalence-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    let d = w.dispatch().await?;
+    w.start(&d).await?;
+    let candidate = w.freeze(&d).await?;
+    let mut attempts = Vec::new();
+    for _ in 0..2 {
+        let v = w.dispatch().await?;
+        w.start(&v).await?;
+        attempts.push(v);
+    }
+    let db = Connection::open(&w.path)?;
+    let qa = attempts
+        .iter()
+        .find(|v| v.task_id.ends_with("/qa"))
+        .ok_or("qa")?;
+    let mut record = evidence::tests::recording("publication", &candidate, &qa.attempt_id);
+    record.rows[0].ac_id = "AC-1-01".into();
+    w.store.record_evidence(record).await?;
+    for v in &attempts {
+        w.observe(&v.attempt_id).await?;
+        let role: String = db.query_row(
+            "SELECT role FROM tasks WHERE task_id=?1",
+            [&v.task_id],
+            |r| r.get(0),
+        )?;
+        issues::tests::settle(&w.store, &w.path, &v.attempt_id, (&role, "PASS"), &[], &[]).await?;
+    }
+    for _ in 0..3 {
+        issues::tests::reconcile(&w.store).await?;
+    }
+    assert_eq!(db.query_row("SELECT count(*) FROM ui_evidence_publications WHERE generation=1 AND evidence_id='publication'",[],|r|r.get::<_,i64>(0))?,1);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM tasks WHERE state='ACCEPTED' AND role IN ('qa','reviewer')",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        2
+    );
+    let mut late = evidence::tests::recording("late-publication", &candidate, &qa.attempt_id);
+    late.rows[0].ac_id = "AC-1-01".into();
+    late.source = RecordingSource::Recovery;
+    w.store.record_evidence(late).await?;
+    assert_eq!(db.query_row("SELECT count(*) FROM ui_evidence_publications WHERE generation=1 AND evidence_id='late-publication'",[],|r|r.get::<_,i64>(0))?,1);
+    Ok(())
+}
+
+impl World {
+    fn context(&self) -> crate::decision::Context {
+        crate::decision::Context {
+            now: Some(self.now),
+            wall: Some(self.now),
+            reader_slots: Some(8),
+            required_capabilities: [
+                ("developer".into(), Default::default()),
+                ("qa".into(), Default::default()),
+                ("reviewer".into(), Default::default()),
+                ("commander".into(), Default::default()),
+            ]
+            .into(),
+            ..Default::default()
+        }
+    }
+    fn state(&self, table: &str, id: &str) -> R<String> {
+        let column = if table == "tasks" {
+            "task_id"
+        } else {
+            "attempt_id"
+        };
+        Ok(Connection::open(&self.path)?.query_row(
+            &format!("SELECT state FROM {table} WHERE {column}=?1"),
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+    fn command(
+        &self,
+        id: &str,
+        kind: &str,
+        target: RunTarget,
+        event: crate::kinds::ProducedEventKind,
+    ) -> R<SubmitCommand> {
+        let revision = Connection::open(&self.path)?.query_row(
+            "SELECT revision FROM runs WHERE run_id='R'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(SubmitCommand {
+            command_id: id.into(),
+            idempotency_key: id.into(),
+            kind: kind.into(),
+            run_id: "R".into(),
+            expected_revision: revision,
+            payload: json!({}),
+            payload_sha256: crate::context::sha256_hex(id.as_bytes()),
+            target,
+            event: NewEvent {
+                project_id: "p1".into(),
+                run_id: Some("R".into()),
+                event_id: format!("command/{id}"),
+                kind: event,
+                payload: json!({"command_id":id}),
+                intent: Intent::Progress,
+            },
+            outbox: None,
+        })
+    }
+    async fn answer(&self, choice: &str) -> R {
+        let q = questions::open(&Connection::open(&self.path)?, "R")?
+            .into_iter()
+            .last()
+            .ok_or("question")?
+            .question_id;
+        self.store
+            .submit_command(self.command(
+                "answer",
+                "AnswerQuestion",
+                RunTarget::Input(Input::Answer {
+                    question_id: q,
+                    answer: choice.into(),
+                    choice_id: Some(choice.into()),
+                }),
+                crate::kinds::ProducedEventKind::QuestionAnswerAccepted,
+            )?)
+            .await?;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_064_01_cr044_correction_decision_question_and_retry_equivalence() -> R {
+    for mode in ["correct", "continue", "cancel", "retry", "permanent"] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t03-completion-equivalence-")
+            .tempdir()?;
+        let w = World::new(dir.path()).await?;
+        let d = w.dispatch().await?;
+        w.start(&d).await?;
+        w.observe(&d.attempt_id).await?;
+        if mode == "retry" || mode == "permanent" {
+            let mut end = completion::tests::ending();
+            end.success = false;
+            end.at = w.now;
+            end.observed.workspace = Some(json!({"workspace_sha256":"fixture"}));
+            if mode == "permanent" {
+                end.class = crate::retry::FailureClass::Auth;
+            }
+            w.store.runner_finished(&d.attempt_id, end).await?;
+            assert_eq!(
+                w.state("tasks", "D")?,
+                if mode == "retry" { "READY" } else { "BLOCKED" }
+            );
+            w.store.pace_run("R", w.context()).await?;
+        } else {
+            let outcome = if mode == "correct" {
+                WriterOutcome::Correct {
+                    reasons: vec!["missing output".into()],
+                }
+            } else {
+                WriterOutcome::Decide {
+                    reason: need::WorkReason::AgentBlocked,
+                    detail: "external input needed".into(),
+                }
+            };
+            w.store
+                .complete_writer_attempt(WriterCompletion {
+                    attempt_id: d.attempt_id.clone(),
+                    ending: completion::tests::ending(),
+                    outcome,
+                })
+                .await?;
+            assert_eq!(
+                w.state("tasks", "D")?,
+                if mode == "correct" {
+                    "READY"
+                } else {
+                    "BLOCKED"
+                }
+            );
+            if mode != "correct" {
+                w.answer(mode).await?;
+                assert_eq!(
+                    w.state("tasks", "D")?,
+                    if mode == "cancel" {
+                        "CANCELLED"
+                    } else {
+                        "READY"
+                    }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_01_cr044_verifier_reverify_correction_unknown_equivalence() -> R {
+    for mode in ["reverify", "correct", "unknown"] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t03-verifier-equivalence-")
+            .tempdir()?;
+        let w = World::new(dir.path()).await?;
+        let d = w.dispatch().await?;
+        w.start(&d).await?;
+        w.freeze(&d).await?;
+        let v = w.dispatch().await?;
+        w.start(&v).await?;
+        if mode == "unknown" {
+            let mut end = completion::tests::ending();
+            end.success = false;
+            end.unknown_effect = true;
+            w.store.runner_finished(&v.attempt_id, end).await?;
+            assert_eq!(w.state("tasks", &v.task_id)?, "BLOCKED");
+        } else {
+            w.observe(&v.attempt_id).await?;
+            let outcome = if mode == "reverify" {
+                VerifierOutcome::Reverify {
+                    status: "FAILED".into(),
+                    reason: "temporary refusal".into(),
+                }
+            } else {
+                VerifierOutcome::Correct {
+                    reasons: vec!["missing result".into()],
+                }
+            };
+            w.store
+                .complete_verifier_attempt(VerifierCompletion {
+                    attempt_id: v.attempt_id.clone(),
+                    ending: completion::tests::ending(),
+                    outcome,
+                })
+                .await?;
+            assert_eq!(w.state("tasks", &v.task_id)?, "READY");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_01_cr044_pause_withdraw_and_direct_attempt_equivalence() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-control-equivalence-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    let d = w.dispatch().await?;
+    w.store
+        .submit_command(w.command(
+            "pause",
+            "PauseRun",
+            RunTarget::To(crate::protocol::RunState::PauseRequested),
+            crate::kinds::ProducedEventKind::RunPauseRequested,
+        )?)
+        .await?;
+    w.store.pause_step("R", w.now).await?;
+    assert_eq!(w.state("tasks", "D")?, "READY");
+    assert_eq!(w.state("attempts", &d.attempt_id)?, "CANCELLED");
+    w.store
+        .submit_command(w.command(
+            "resume",
+            "ResumeRun",
+            RunTarget::Resume,
+            crate::kinds::ProducedEventKind::RunResumed,
+        )?)
+        .await?;
+    let d = w.dispatch().await?;
+    use crate::lifecycle::AttemptState::*;
+    for (from, to) in [
+        (Prepared, Starting),
+        (Starting, Running),
+        (Running, Settled),
+    ] {
+        w.store
+            .move_attempt(AttemptMove {
+                attempt_id: d.attempt_id.clone(),
+                from,
+                to,
+                facts: AttemptFacts {
+                    started_at: (to == Running).then(|| crate::time::rfc3339_utc(w.now)),
+                    ..Default::default()
+                },
+            })
+            .await?;
+        assert_eq!(
+            w.state("tasks", "D")?,
+            "LEASED",
+            "adapter moves never invent a Task transition"
+        );
+    }
+    Ok(())
+}
+
+impl World {
+    fn commander(&self) -> R {
+        Connection::open(&self.path)?.execute_batch("INSERT INTO sessions(session_id,agent,role,agent_version,capabilities_json) VALUES('sc','codex','commander','test','{}'); INSERT INTO role_bindings(run_id,role,agent,session_id,role_epoch,config_revision,bound_at) VALUES('R','commander','codex','sc',1,1,'2026-11-28T00:00:00Z');")?;
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn test_064_01_cr044_supervisor_birth_failure_rearm_withdraw_equivalence() -> R {
+    for mode in ["withdraw", "failure", "success"] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t03-supervisor-equivalence-")
+            .tempdir()?;
+        let mut w = World::new(dir.path()).await?;
+        w.commander()?;
+        w.store
+            .request_repair(RepairRequest {
+                run_id: "R".into(),
+                task_id: "D".into(),
+                repair: Repair::Local {
+                    fingerprint: "F".into(),
+                },
+                limit: 0,
+                detail: "needs commander".into(),
+                action_id: Some("wake".into()),
+                hold: false,
+            })
+            .await?;
+        w.now += std::time::Duration::from_secs(3);
+        w.store.supervise("R", w.context()).await?;
+        let turn = w
+            .store
+            .allocate_supervision("p1", w.context())
+            .await?
+            .ok_or("no supervisor allocation")?;
+        if mode == "withdraw" {
+            assert!(w.store.withdraw_turn(&turn.attempt_id, w.now).await?);
+        } else {
+            w.start_attempt(&turn.attempt_id).await?;
+            w.observe(&turn.attempt_id).await?;
+            let mut end = completion::tests::ending();
+            end.at = w.now;
+            end.success = mode == "success";
+            w.store.runner_finished(&turn.attempt_id, end).await?;
+        }
+        assert_eq!(
+            w.state("tasks", &turn.task_id)?,
+            if mode == "success" {
+                "IMPLEMENTED"
+            } else {
+                "CANCELLED"
+            }
+        );
+        w.now += std::time::Duration::from_secs(3);
+        w.store.supervise("R", w.context()).await?;
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn test_064_01_cr044_commander_decision_dispatch_equivalence() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-decision-equivalence-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    w.commander()?;
+    let revision: i64 = Connection::open(&w.path)?.query_row(
+        "SELECT revision FROM runs WHERE run_id='R'",
+        [],
+        |r| r.get(0),
+    )?;
+    let message: crate::protocol::Message = serde_json::from_value(
+        json!({"schema_version":"1.0","message_id":"dispatch","run_id":"R","task_id":"-","attempt_id":"-","sender_role":"commander","recipient_role":"runtime","role_epoch":1,"correlation_id":"c","causation_id":null,"idempotency_key":"dispatch","expected_revision":revision,"spec_sha256":"1".repeat(64),"candidate_id":null,"kind":"decision","payload":{"kind":"dispatch","task_id":"D","role":"developer"}}),
+    )?;
+    let applied = w
+        .store
+        .decide(
+            crate::decision::Proposal::from_message(&message)?,
+            w.context(),
+        )
+        .await?;
+    assert!(matches!(applied, Decided::Applied { .. }), "{applied:?}");
+    assert_eq!(w.state("tasks", "D")?, "LEASED");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_01_cr044_readiness_and_pace_equivalence() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-readiness-equivalence-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    let db = Connection::open(&w.path)?;
+    db.execute_batch("INSERT INTO requirements VALUES('REQ-B','s1','unobservable',1,'required');")?;
+    w.store.import_plan("R",json!({"tasks":[{"task_id":"B","title":"needs AC","role":"developer","writer":false,"depends_on":["D"],"requirement_ids":["REQ-B"]}]})).await?;
+    assert!(w.store.settle_readiness("R").await?);
+    assert_eq!(w.state("tasks", "B")?, "BLOCKED");
+    db.execute_batch("INSERT INTO acceptance_criteria VALUES('AC-B-01','REQ-B','s1',json_object('given','g','when','w','then','t','test_id','TEST-B'),'unit');")?;
+    assert!(w.store.settle_readiness("R").await?);
+    assert_eq!(w.state("tasks", "B")?, "PENDING");
+    db.execute_batch("UPDATE role_bindings SET state='BLOCKED',blocked_reason='BLOCKED_AUTH' WHERE role='developer';")?;
+    w.store.pace_run("R", w.context()).await?;
+    assert_eq!(w.state("tasks", "D")?, "BLOCKED");
+    db.execute_batch(
+        "UPDATE role_bindings SET state='ACTIVE',blocked_reason=NULL WHERE role='developer';",
+    )?;
+    w.store.pace_run("R", w.context()).await?;
+    assert_eq!(w.state("tasks", "D")?, "READY");
+    Ok(())
+}
+#[tokio::test]
+async fn test_064_01_cr044_host_reconcile_actual_attempt_and_project_scope_equivalence() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-reconcile-equivalence-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    let d = w.dispatch().await?;
+    w.start(&d).await?;
+    let rows = w
+        .store
+        .reconcile_scan("p1", w.now + std::time::Duration::from_secs(3600))
+        .await?;
+    let mut row = rows
+        .into_iter()
+        .find(|r| r.attempt_id == d.attempt_id)
+        .ok_or("unfinished")?;
+    row.workspace = Some(json!({"workspace_sha256":"fixture"}));
+    w.store.reconcile_started("p1", 2, 1).await?;
+    w.store
+        .reconcile_apply(
+            row,
+            crate::reconcile::Disposition::Ended {
+                to: crate::lifecycle::AttemptState::Failed,
+                task_to: crate::protocol::TaskState::Ready,
+                effects: vec![],
+            },
+            crate::reconcile::Process::Gone {
+                basis: "process absent".into(),
+            },
+            "reconcile",
+            w.now,
+            0,
+        )
+        .await?;
+    w.store
+        .reconcile_completed("p1", 2, json!({"ended":1}))
+        .await?;
+    assert_eq!(w.state("tasks", "D")?, "READY");
+    assert_eq!(w.state("attempts", &d.attempt_id)?, "FAILED");
+    let db = Connection::open(&w.path)?;
+    assert_eq!(db.query_row("SELECT count(*) FROM ui_run_winner_facts w JOIN events e ON e.seq=w.seq WHERE e.run_id IS NULL",[],|r|r.get::<_,i64>(0))?,0);
+    Ok(())
+}
+#[tokio::test]
+async fn test_064_01_cr044_verifier_refusal_equivalence() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-verifier-refusal-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    let d = w.dispatch().await?;
+    w.start(&d).await?;
+    let candidate = w.freeze(&d).await?;
+    let round = crate::ids::child_id(&candidate, "round/1");
+    let qa = crate::ids::child_id(&round, "verify/qa");
+    Connection::open(&w.path)?.execute("UPDATE outbox SET payload_json=json_set(payload_json,'$.payload.acceptance_ids',json('[]')) WHERE message_id=?1",[qa])?;
+    w.store.schedule_round("R", w.context()).await?;
+    assert_eq!(
+        w.state("tasks", &crate::ids::child_id(&round, "task/qa"))?,
+        "BLOCKED"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_01_cr044_repair_protocol_and_reverify_hold_pairs_equivalence() -> R {
+    for reverify in [false, true] {
+        for hold in [false, true] {
+            let dir = tempfile::Builder::new()
+                .prefix("m4t03-repair-all-")
+                .tempdir()?;
+            let w = World::new(dir.path()).await?;
+            let d = w.dispatch().await?;
+            w.start(&d).await?;
+            let repair = if reverify {
+                let candidate = w.freeze(&d).await?;
+                Repair::Reverify {
+                    root: crate::ids::child_id(&candidate, "round/1"),
+                }
+            } else {
+                Repair::Protocol {
+                    attempt_id: d.attempt_id.clone(),
+                }
+            };
+            w.store
+                .request_repair(RepairRequest {
+                    run_id: "R".into(),
+                    task_id: "D".into(),
+                    repair,
+                    limit: 0,
+                    detail: "limit".into(),
+                    action_id: Some("repair".into()),
+                    hold,
+                })
+                .await?;
+            assert_eq!(
+                w.state("tasks", "D")?,
+                if !hold {
+                    "BLOCKED"
+                } else if reverify {
+                    "VERIFYING"
+                } else {
+                    "RUNNING"
+                }
+            );
+        }
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn test_064_01_cr044_standing_refusal_and_superseded_source_equivalence() -> R {
+    for mode in ["refusal", "superseded"] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t03-closing-exits-")
+            .tempdir()?;
+        let w = World::new(dir.path()).await?;
+        if mode == "refusal" {
+            w.store
+                .request_repair(RepairRequest {
+                    run_id: "R".into(),
+                    task_id: "D".into(),
+                    repair: Repair::Local {
+                        fingerprint: "F".into(),
+                    },
+                    limit: 0,
+                    detail: "standing".into(),
+                    action_id: Some("hold".into()),
+                    hold: true,
+                })
+                .await?;
+            assert_eq!(w.state("tasks", "D")?, "READY");
+            w.store
+                .reconcile_verification("R", Default::default())
+                .await?;
+            assert_eq!(w.state("tasks", "D")?, "BLOCKED");
+        } else {
+            let d = w.dispatch().await?;
+            w.start(&d).await?;
+            let candidate = w.freeze(&d).await?;
+            w.store
+                .freeze_candidate(completion::tests::freeze_of('c'))
+                .await?;
+            let done = w
+                .store
+                .reconcile_verification("R", Default::default())
+                .await?;
+            assert_eq!(done.cancelled.len(), 2);
+            assert_eq!(w.state("tasks", "D")?, "READY");
+            assert_eq!(
+                w.state(
+                    "tasks",
+                    &crate::ids::child_id(&candidate, "round/1/task/qa")
+                )?,
+                "CANCELLED"
+            );
+        }
+    }
+    Ok(())
+}
+impl World {
+    async fn verifier_pair(&self) -> R<Vec<Dispatched>> {
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            let d = self.dispatch().await?;
+            self.start(&d).await?;
+            out.push(d);
+        }
+        Ok(out)
+    }
+    async fn settle_pair(&self, pair: &[Dispatched], qa_status: &str) -> R {
+        for v in pair {
+            self.observe(&v.attempt_id).await?;
+            let role: String = Connection::open(&self.path)?.query_row(
+                "SELECT role FROM tasks WHERE task_id=?1",
+                [&v.task_id],
+                |r| r.get(0),
+            )?;
+            issues::tests::settle(
+                &self.store,
+                &self.path,
+                &v.attempt_id,
+                (&role, if role == "qa" { qa_status } else { "PASS" }),
+                &[],
+                &[],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn test_064_01_cr044_round_failure_flaky_and_reverify_exhaustion_equivalence() -> R {
+    for mode in ["fail", "flaky", "inconclusive"] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t03-round-exits-")
+            .tempdir()?;
+        let w = World::new(dir.path()).await?;
+        let d = w.dispatch().await?;
+        w.start(&d).await?;
+        let candidate = w.freeze(&d).await?;
+        for round in 1..=if mode == "inconclusive" { 3 } else { 1 } {
+            let pair = w.verifier_pair().await?;
+            if mode != "inconclusive" {
+                let qa = pair
+                    .iter()
+                    .find(|v| v.task_id.ends_with("/qa"))
+                    .ok_or("qa")?;
+                let mut record = evidence::tests::recording(
+                    &format!("round-{round}-check"),
+                    &candidate,
+                    &qa.attempt_id,
+                );
+                record.rows[0].ac_id = "AC-1-01".into();
+                if mode == "fail" {
+                    record.outcome.status = crate::verification::Status::Fail;
+                    record.record.exit_code = 1;
+                    record.rows[0].status = "FAIL";
+                }
+                w.store.record_evidence(record).await?;
+                if mode == "flaky" {
+                    let reviewer = pair
+                        .iter()
+                        .find(|v| v.task_id.ends_with("/reviewer"))
+                        .ok_or("reviewer")?;
+                    let mut record = evidence::tests::recording(
+                        "flaky-not-run",
+                        &candidate,
+                        &reviewer.attempt_id,
+                    );
+                    record.rows[0].ac_id = "AC-1-01".into();
+                    record.rows[0].status = "NOT_RUN";
+                    w.store.record_evidence(record).await?;
+                }
+            }
+            w.settle_pair(
+                &pair,
+                if mode == "fail" {
+                    "FAIL"
+                } else if mode == "inconclusive" {
+                    "UNKNOWN"
+                } else {
+                    "PASS"
+                },
+            )
+            .await?;
+            w.store
+                .reconcile_verification("R", Default::default())
+                .await?;
+        }
+        assert_eq!(
+            w.state("tasks", "D")?,
+            if mode == "fail" { "READY" } else { "BLOCKED" }
+        );
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn test_064_01_cr044_live_601_publications_rebuild_and_append_only_refusal() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-publication-fanout-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    let d = w.dispatch().await?;
+    w.start(&d).await?;
+    let candidate = w.freeze(&d).await?;
+    let pair = w.verifier_pair().await?;
+    let qa = pair
+        .iter()
+        .find(|v| v.task_id.ends_with("/qa"))
+        .ok_or("qa")?;
+    for n in 0..601 {
+        let mut record =
+            evidence::tests::recording(&format!("publication-{n:04}"), &candidate, &qa.attempt_id);
+        record.rows[0].ac_id = "AC-1-01".into();
+        w.store.record_evidence(record).await?;
+    }
+    w.settle_pair(&pair, "PASS").await?;
+    w.store
+        .reconcile_verification("R", Default::default())
+        .await?;
+    let db = Connection::open(&w.path)?;
+    let rows = |generation: i64| -> R<Vec<(String, i64)>> {
+        Ok(db.prepare("SELECT evidence_id,seq FROM ui_evidence_publications WHERE generation=?1 ORDER BY evidence_id,seq")?.query_map([generation],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_,_>>()?)
+    };
+    let before = rows(1)?;
+    assert_eq!(before.len(), 601);
+    assert!(
+        w.store
+            .update_acceptance_result(
+                AcceptanceKey {
+                    ac_id: "AC-1-01".into(),
+                    spec_id: "s1".into(),
+                    candidate_id: candidate,
+                    evidence_id: "publication-0000".into()
+                },
+                "FAIL"
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(rows(1)?, before);
+    #[cfg(debug_assertions)]
+    {
+        let build = w.store.debug_rebuild_ui_index(false).await?;
+        loop {
+            let ready = w.store.ui_backfill().await?;
+            if ready.index_ready {
+                assert_eq!(ready.generation, build.generation);
+                break;
+            }
+        }
+        assert_eq!(rows(build.generation)?, before);
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn test_064_01_cr044_direct_attempt_birth_and_dirty_workspace_hold_equivalence() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-direct-dirty-")
+        .tempdir()?;
+    let w = World::with_options(dir.path(), true, true).await?;
+    w.store
+        .create_attempt(NewAttempt {
+            attempt_id: "standalone".into(),
+            task_id: "D".into(),
+            session_id: Some("sd".into()),
+            role_epoch: 1,
+            host_epoch: 1,
+            config_revision: 1,
+            agent: Some("claude".into()),
+        })
+        .await?;
+    assert_eq!(w.state("tasks", "D")?, "READY");
+    w.store
+        .move_attempt(AttemptMove {
+            attempt_id: "standalone".into(),
+            from: crate::lifecycle::AttemptState::Prepared,
+            to: crate::lifecycle::AttemptState::Cancelled,
+            facts: Default::default(),
+        })
+        .await?;
+    w.store.import_plan("R",json!({"tasks":[{"task_id":"dirty","title":"path scope","role":"developer","writer":true,"paths":["src/a"],"depends_on":[],"requirement_ids":["REQ-1"]}]})).await?;
+    w.store.schedule_round("R", w.context()).await?;
+    assert_eq!(w.state("tasks", "dirty")?, "BLOCKED");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_01_cr044_spec_migration_release_cancel_and_revision_birth_equivalence() -> R {
+    for mode in ["release", "cancel", "draft"] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t03-spec-migrate-")
+            .tempdir()?;
+        let w = World::new(dir.path()).await?;
+        if mode == "draft" {
+            w.store
+                .submit_command(w.command(
+                    "mode",
+                    "SetMode",
+                    RunTarget::SetMode(crate::protocol::Mode::Plan),
+                    crate::kinds::ProducedEventKind::RunModeChanged,
+                )?)
+                .await?;
+            assert!(w.store.draft_step("R", true).await?);
+            assert_eq!(
+                Connection::open(&w.path)?.query_row(
+                    "SELECT count(*) FROM tasks WHERE kind='spec_draft' AND state='READY'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                1
+            );
+            continue;
+        }
+        if mode == "release" {
+            let d = w.dispatch().await?;
+            w.start(&d).await?;
+            w.observe(&d.attempt_id).await?;
+            w.store
+                .complete_writer_attempt(WriterCompletion {
+                    attempt_id: d.attempt_id,
+                    ending: completion::tests::ending(),
+                    outcome: WriterOutcome::Decide {
+                        reason: need::WorkReason::SpecMismatch,
+                        detail: "requires current spec".into(),
+                    },
+                })
+                .await?;
+        }
+        let req = if mode == "release" { "1" } else { "2" };
+        let sources=vec![crate::specindex::Source{path:"docs/spec/main.md".into(),bytes:format!("# 用户\n用户\n# 范围\n范围\n# 非目标\n无\n# 决策\n无\n# 开放问题\n无\n# 需求\n## REQ-{req} 标题\n### AC-{req}-01\ngiven: 前提\nwhen: 操作\nthen: 结果\ncheck: unit\n").into_bytes()}];
+        let index = crate::specindex::generate_index(&sources)?;
+        let files = SpecFiles {
+            sources,
+            existing_index: Some(index.bytes().into()),
+            tracked_index: Some(index.bytes().into()),
+        };
+        for propose in [true, false] {
+            let action = if propose {
+                SpecAction::Propose(crate::protocol::ProposeSpecChange {
+                    reason: "source amendment".into(),
+                    spec_sha256: index.sha256(),
+                })
+            } else {
+                SpecAction::Approve(crate::protocol::ApproveSpec {
+                    spec_sha256: index.sha256(),
+                    decision: crate::protocol::SpecDecision::ApproveOnly,
+                    note: None,
+                })
+            };
+            let target = RunTarget::Specification(Box::new(SpecRequest {
+                origin: crate::origin::Origin::User,
+                action,
+                files: Ok(files.clone()),
+            }));
+            w.store
+                .submit_command(w.command(
+                    if propose { "propose" } else { "approve" },
+                    if propose {
+                        "ProposeSpecChange"
+                    } else {
+                        "ApproveSpec"
+                    },
+                    target,
+                    crate::kinds::ProducedEventKind::SpecChanged,
+                )?)
+                .await?;
+        }
+        assert_eq!(
+            w.state("tasks", "D")?,
+            if mode == "release" {
+                "READY"
+            } else {
+                "CANCELLED"
+            }
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_064_01_cr044_spec_review_birth_report_and_no_report_equivalence() -> R {
+    for reported in [false, true] {
+        let dir = tempfile::Builder::new()
+            .prefix("m4t03-spec-review-equivalence-")
+            .tempdir()?;
+        let w = World::with_review(dir.path(), false).await?;
+        assert!(w.store.open_spec_review("R", "s1", &"c".repeat(40)).await?);
+        let d = w.dispatch().await?;
+        let work = w
+            .store
+            .reader()?
+            .spec_review_work(&d.task_id)?
+            .ok_or("review work")?;
+        let notice = w
+            .store
+            .runner_waiting("p1")
+            .await?
+            .dispatches
+            .into_iter()
+            .find(|n| n.attempt_id == d.attempt_id)
+            .ok_or("notice")?;
+        assert!(w.store.runner_received(notice, w.now).await?);
+        assert!(
+            w.store
+                .runner_running(
+                    &d.attempt_id,
+                    AttemptFacts {
+                        started_at: Some(crate::time::rfc3339_utc(w.now)),
+                        ..Default::default()
+                    },
+                    json!({})
+                )
+                .await?
+        );
+        w.observe(&d.attempt_id).await?;
+        let intake = if reported {
+            let bytes = b"review raw output";
+            let sha = crate::context::sha256_hex(bytes);
+            Some(SpecReviewIntake {
+                review_id: work.review_id,
+                attempt_id: d.attempt_id.clone(),
+                report: None,
+                native: None,
+                raw: ArtifactRow {
+                    path: format!(".hoh/runs/R/attempts/{}/stdout.jsonl", d.attempt_id),
+                    sha256: sha.clone(),
+                    bytes: bytes.len() as u64,
+                    mime: "application/jsonl".into(),
+                    kind: "raw_log".into(),
+                    name: "stdout.jsonl".into(),
+                },
+                raw_sha256: sha,
+            })
+        } else {
+            None
+        };
+        let mut ending = completion::tests::ending();
+        ending.at = w.now;
+        assert!(
+            w.store
+                .finish_spec_review(&d.attempt_id, ending, intake)
+                .await?
+        );
+        assert_eq!(w.state("tasks", &d.task_id)?, "ACCEPTED");
+        assert_eq!(w.state("attempts", &d.attempt_id)?, "SETTLED");
+    }
+    Ok(())
+}
+#[tokio::test]
+async fn test_064_01_cr044_live_mid_fanout_failure_rolls_back_every_source_member() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-mid-fanout-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    let db = Connection::open(&w.path)?;
+    db.execute_batch("CREATE TRIGGER cr044_fail_member BEFORE INSERT ON ui_task_facts WHEN NEW.task_id='extra-0300' BEGIN SELECT RAISE(ABORT,'member 300 failure'); END;")?;
+    let tasks:Vec<_>=(0..601).map(|n|json!({"task_id":format!("extra-{n:04}"),"title":"fanout","role":"qa","writer":false,"depends_on":[],"requirement_ids":["REQ-1"]})).collect();
+    let before = w.store.reader()?.snapshot("R")?.ok_or("run")?.0.revision;
+    assert!(
+        w.store
+            .import_plan("R", json!({"tasks":tasks}))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        w.store.reader()?.snapshot("R")?.ok_or("run")?.0.revision,
+        before
+    );
+    for sql in [
+        "SELECT count(*) FROM tasks WHERE task_id LIKE 'extra-%'",
+        "SELECT count(*) FROM ui_task_facts WHERE task_id LIKE 'extra-%'",
+        "SELECT count(*) FROM ui_task_heads WHERE task_id LIKE 'extra-%'",
+        "SELECT count(*) FROM events WHERE payload_json LIKE '%extra-0300%'",
+    ] {
+        assert_eq!(db.query_row(sql, [], |r| r.get::<_, i64>(0))?, 0);
+    }
+    db.execute_batch("DROP TRIGGER cr044_fail_member;")?;
+    loop {
+        if w.store.ui_backfill().await?.index_ready {
+            break;
+        }
+    }
+    assert_eq!(
+        w.store
+            .import_plan("R", json!({"tasks":tasks}))
+            .await?
+            .task_ids
+            .len(),
+        601
+    );
+    Ok(())
+}

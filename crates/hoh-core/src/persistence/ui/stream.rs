@@ -104,7 +104,7 @@ impl Parser {
             "attempt.moved" => matches!(key, "from" | "to" | "task_transition"),
             "decision.applied" | "reconcile.attempt" => key == "task",
             "schedule.round" => key == "promoted",
-            "need_decision" => matches!(key, "reason" | "task_transition"),
+            "need_decision" => matches!(key, "reason" | "task_transition" | "count" | "limit"),
             "attempt.tracking"
             | "task.implemented"
             | "task.migrated"
