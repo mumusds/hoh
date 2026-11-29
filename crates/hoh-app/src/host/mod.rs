@@ -95,6 +95,11 @@ pub struct HostConfig {
     /// The inactivity watchdog of the attempts its runner runs (docs/adr/ADR-022.md decision 19): a host constant,
     /// not a configuration key; tests shorten it.
     pub watchdog: Watchdog,
+    /// When the backfill may write its first `ui.backfill.*` line (docs/adr/ADR-042.md decision 3): [`run_ready`] sets it
+    /// and opens it once its ready callback has run, so the lines go to where that callback moved stderr (host.log);
+    /// `None`, a host [`Host::start`] alone started, writes them at once.
+    #[doc(hidden)]
+    pub backfill_after: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// The stop's bound unless another is configured: what is left to wait for is bounded work (file system, git with its
@@ -134,6 +139,7 @@ impl HostConfig {
             config: hoh_core::config::Config::default(),
             stop_bound: STOP_BOUND,
             watchdog: Watchdog::default(),
+            backfill_after: None,
         }
     }
 
@@ -667,9 +673,25 @@ impl Host {
         // Derived identities are built only after reconcile, one bounded writer request per turn.
         let indexing = shared.clone();
         let mut index_stop = stopped.clone();
+        let mut backfill_after = config.backfill_after.clone();
+        let backfill_log = BackfillLog::new();
         begun.clone().scope(async {
             served.push(begun::spawn(async move {
+                // Its first line only once stderr is where the ready callback put it (docs/adr/ADR-042.md decision 3).
+                if let Some(after) = backfill_after.as_mut() {
+                    while !*after.borrow_and_update() {
+                        tokio::select! {
+                            result=after.changed()=>{ if result.is_err() { break; } },
+                            result=index_stop.changed()=>{ if result.is_err() { return; } },
+                        }
+                        if *index_stop.borrow() { return; }
+                    }
+                }
+                if *index_stop.borrow() { return; }
                 let mut changed = indexing.store.ui_index_changes();
+                // The durable breakpoint this process starts from, before it commits any batch of its own.
+                let mut logged = changed.borrow().clone().ok();
+                if let Some(start) = &logged { backfill_log.write("begin", start); }
                 let mut committed = indexing.store.watermark();
                 let mut first = true;
                 // Backfill errors back off and each distinct error is logged once (M4-T09); the decisions live in
@@ -686,7 +708,12 @@ impl Host {
                     let mut wake = index_worker::Wake::Wait;
                     let mut diagnostic = None;
                     if needs_work {
-                        let (w, d) = worker.after(indexing.store.ui_backfill().await);
+                        let result = indexing.store.ui_backfill().await;
+                        if let Ok(s) = &result && logged.as_ref() != Some(s) {
+                            backfill_log.write("progress", s);
+                            logged = Some(s.clone());
+                        }
+                        let (w, d) = worker.after(result);
                         wake = w;
                         diagnostic = d;
                     }
@@ -917,6 +944,11 @@ pub async fn run_ready(config: HostConfig, ready: impl FnOnce()) -> u8 {
             }
         });
     }
+    let (announce, announced) = tokio::sync::watch::channel(false);
+    let config = HostConfig {
+        backfill_after: Some(announced),
+        ..config
+    };
     let host = match Host::start(config).await {
         Ok(host) => host,
         // On one line: a client that started it reads its reason from its last line (docs/09 fault matrix item 7).
@@ -928,6 +960,8 @@ pub async fn run_ready(config: HostConfig, ready: impl FnOnce()) -> u8 {
         }
     };
     ready();
+    // The backfill's lines may start now: stderr is where the callback put it (docs/adr/ADR-042.md decision 3).
+    let _ = announce.send(true);
     let signals = async {
         match stops {
             (Ok(mut term), Ok(mut int)) => {
@@ -963,6 +997,42 @@ pub async fn run_ready(config: HostConfig, ready: impl FnOnce()) -> u8 {
         return 1;
     }
     0
+}
+
+/// The `ui.backfill.begin` and `ui.backfill.progress` lines of a host (docs/adr/ADR-042.md decision 3, M4T03R-502): each
+/// carries the identity prefix read once at its start, its pid, its start time (field 22 of /proc/self/stat, clock ticks
+/// since boot) and the boot, then the UI build's generation, indexed_through, target_watermark and index_ready.
+struct BackfillLog {
+    prefix: String,
+}
+
+impl BackfillLog {
+    fn new() -> BackfillLog {
+        let pid = std::process::id();
+        let start = hoh_agents::identity::start_id(pid)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "unknown".to_owned());
+        let boot = hoh_agents::identity::boot_id().unwrap_or_else(|_| "unknown".to_owned());
+        BackfillLog {
+            prefix: format!("host_pid={pid} host_start_time={start} boot_id={boot}"),
+        }
+    }
+
+    /// One line, formatted into one buffer and written to fd 2 by one `write_all`: far below PIPE_BUF, so on the
+    /// diagnostic pipe no other writer's bytes come inside it.
+    fn write(&self, kind: &str, status: &persistence::UiIndexStatus) {
+        use std::io::Write as _;
+        let line = format!(
+            "ui.backfill.{kind} {} generation={} indexed_through={} target_watermark={} index_ready={}\n",
+            self.prefix,
+            status.generation,
+            status.indexed_through,
+            status.target_watermark,
+            status.index_ready
+        );
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+    }
 }
 
 /// The device and inode of `path`, not following a link.
