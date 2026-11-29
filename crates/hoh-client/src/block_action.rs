@@ -575,6 +575,10 @@ pub enum BlockAction {
         text: String,
     },
     EvictBody(String),
+    /// Drops a block's descriptor and body from local state to keep the bounded descriptor cache
+    /// (S2). Ignored for the anchored block. Not a tombstone: a later `UpsertBlock` inserts it
+    /// again, so no committed fact is lost.
+    EvictDescriptor(String),
     MarkUnrecoverable(String),
 }
 
@@ -772,6 +776,9 @@ impl BlockState {
             }
             BlockAction::EvictBody(block_id) => {
                 self.evict_body(&block_id);
+            }
+            BlockAction::EvictDescriptor(block_id) => {
+                self.evict_descriptor(&block_id);
             }
             BlockAction::MarkUnrecoverable(block_id) => {
                 self.mark_unrecoverable(&block_id, &mut notices);
@@ -1092,6 +1099,23 @@ impl BlockState {
             self.search = None;
             self.remove_layer(ActionLayer::Search);
         }
+    }
+
+    /// Drops a non-anchored block from local state. The anchored block also holds any
+    /// fullscreen, return point and search, so those never lose their block here.
+    fn evict_descriptor(&mut self, block_id: &str) {
+        if self.anchor.as_ref().is_some_and(|a| a.block_id == block_id)
+            || self.fullscreen.as_deref() == Some(block_id)
+            || self.search.as_ref().is_some_and(|s| s.block_id == block_id)
+        {
+            return;
+        }
+        let Some(idx) = self.descriptors.iter().position(|d| d.block_id == block_id) else {
+            return;
+        };
+        self.descriptors.remove(idx);
+        self.bodies.remove(block_id);
+        self.expanded.remove(block_id);
     }
 
     fn mark_unrecoverable(&mut self, block_id: &str, notices: &mut Vec<Notice>) {
