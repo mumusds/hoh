@@ -54,3 +54,16 @@ R3（CR042-401）在第 5 步加“派发通知为零”：按读回的 `outbox_
 （字段 `dispatch_notices`，逐项写出 kind/recipient/state 与计数）。未送达的 runtime 通知（Commander 的 `decision.applied`
 run.started，R0-4）不判失败，写入 record 的 `runtime_notices_undelivered`；候选 host 不据它们派发 Attempt，由 backfill
 在升级克隆上证明。负例为 `m4_fixture_verify_dispatch_notice_fails`。
+
+## backfill（R3）
+
+`backfill` 阶段串行使用第 6 步的两个克隆（`backfill-normal` 与 `backfill-kill`），共享该阶段的上限，记录分别写入
+`m4/backfill/<clone>.json`。编排者自己以 50 ms 轮询 `host.json` 与 `/healthz` 得到首次 ready；把 host.log 当作持有的段
+inode 读取（`scripts/product/m4measure/backfill_log.py`）；kill 克隆在第一行 `0 < indexed_through < target_watermark` 的
+`ui.backfill.progress` 时经 pidfd 对已核对身份的 host 发 SIGKILL，等待 systemd 重启，按断点判据核对重启后的第一行
+`ui.backfill.begin`；两个克隆在 host 停止后由 `candidate_readback.py` 经 helper 的 `select` 读回不变量与索引摘要。
+失败原因：`BACKFILL_FIRST_READY_BOUND`、`BACKFILL_READY_BOUND`、`BACKFILL_RECONCILE_BOUND`（各 30 s）、`BACKFILL_KILL_MISSED`、
+`BACKFILL_CHECKPOINT`、`BACKFILL_NOT_READY`、`BACKFILL_LOG_GAP`、`BACKFILL_LOG_REPLACED`、`BACKFILL_LOG_ORDER`、
+`BACKFILL_LOG_UNATTRIBUTED`、`BACKFILL_INVARIANT`、`FIXTURE_NOT_QUIESCENT`（升级克隆上出现派发）、`BACKFILL_CLIENT_FACILITY`
+（客户端 120 s 内不结束）与 `BACKFILL_FACILITY`。service 路径的客户端与 unit 读回来自 R2 的私有 manager
+（`private.backfill_launch`）；它不在时阶段明确失败，不启动替代负载。

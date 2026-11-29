@@ -313,3 +313,140 @@ fn m4_backfill_progress_lines() -> R {
     Ok(())
 }
 
+/// A Git project with one commit at `<root>/p` (the installer needs it to exist), as service.rs makes it.
+fn git_project(root: &Path) -> R<PathBuf> {
+    let at = root.join("p");
+    std::fs::create_dir_all(&at)?;
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&at)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root)
+            .status()?;
+        if !status.success() {
+            return Err(format!("git {args:?} failed").into());
+        }
+    }
+    Ok(std::fs::canonicalize(at)?)
+}
+
+/// Events of the resume fixture: a backfill of several seconds in a debug build, so the orchestrator's kill lands while
+/// it runs and a delayed signal still meets an unfinished backfill.
+const RESUME_EVENTS: usize = 60_000;
+
+/// ADR-042 decision 3 (M4T03R-306, -502, -601): backfill.subcase kills the installed host (its hoh-host@ unit under the
+/// test's private manager) through a pidfd at the first progress line with 0 < indexed_through < target, systemd restarts
+/// it, and the restarted host's first `ui.backfill.begin` resumes the same generation from the durable checkpoint.
+/// `variant` selects the timing (resume.py). Labelled component.
+fn resume(variant: &str) -> R {
+    let repo = std::fs::canonicalize(repository())?;
+    let manager = installed::Manager::start_with(installed::Options {
+        root_in: Some(
+            repo.parent()
+                .ok_or("the repository has no parent")?
+                .to_owned(),
+        ),
+        prefix: "hohsd.r3.",
+        ..installed::Options::default()
+    })?;
+    let project = git_project(manager.root())?;
+    let before = backfill_fixture(&project, RESUME_EVENTS)?;
+    if variant.contains("rotation") {
+        std::fs::write(
+            project.join(".hoh/config.toml"),
+            "config_version = \"1.0\"\n\n[observability]\nlog_segment_bytes = 1048576\nlog_segments = 2\n",
+        )?;
+    }
+    let bundle = installed::stage_bundle(&manager.root().join("bundle"), b"")?;
+    let out = manager.install(&bundle, &["--project", project.to_str().ok_or("path")?])?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "install.sh: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Room for the rotation variant's prefill between the kill and the restart (checked: no host runs meanwhile).
+    let dropins = manager
+        .home()
+        .join(".config/systemd/user/hoh-host@.service.d");
+    std::fs::create_dir_all(&dropins)?;
+    std::fs::write(dropins.join("r3.conf"), "[Service]\nRestartSec=4\n")?;
+    let reload = manager.systemctl(&["daemon-reload"])?;
+    assert!(reload.status.success(), "daemon-reload");
+    let unit = hoh_app::unit::unit_name(&hoh_app::unit::instance(&project));
+    let record = manager.root().join("record.json");
+    let run = manager
+        .command("python3")
+        .arg(repo.join("crates/hoh-app/tests/m4_backfill/resume.py"))
+        .arg(variant)
+        .arg(&project)
+        .arg(&unit)
+        .arg(&record)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .current_dir(&project)
+        .output()?;
+    let stopped = manager.systemctl(&["stop", &unit]);
+    if let Some(ev) = std::env::var_os("HOH_R3_SELFTEST_OUT") {
+        let dir = PathBuf::from(ev).join(variant);
+        std::fs::create_dir_all(&dir)?;
+        let _ = std::fs::copy(&record, dir.join("record.json"));
+        std::fs::write(dir.join("driver.stdout"), &run.stdout)?;
+        std::fs::write(dir.join("driver.stderr"), &run.stderr)?;
+        let _ = std::fs::copy(project.join(".hoh/host.log"), dir.join("host.log"));
+        std::fs::write(dir.join("manager.log"), manager.log())?;
+    }
+    stopped?;
+    assert!(
+        run.status.success(),
+        "{variant}: before {before}\n{}\n{}\nmanager: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+        manager
+            .log()
+            .lines()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn m4_backfill_resume_checkpoint() -> R {
+    resume("delayed_signal")
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn m4_backfill_resume_checkpoint_delayed_reread() -> R {
+    resume("delayed_reread")
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn m4_backfill_resume_checkpoint_rotation() -> R {
+    resume("rotation")
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn m4_backfill_resume_checkpoint_first_attach_after_rotation() -> R {
+    resume("first_attach_after_rotation")
+}
