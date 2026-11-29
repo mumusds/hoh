@@ -596,7 +596,16 @@ mod cr044 {
     impl StopAt {
         fn stop(&self, point: &str) {
             let pid = std::process::id();
-            std::fs::write(&self.marker, json!({"pid":pid,"start":start_time(pid).expect("own process"),"job":self.job,"point":point}).to_string()).expect("crash marker");
+            let text = json!({"pid":pid,"start":start_time(pid).expect("own process"),"job":self.job,"point":point}).to_string();
+            // FLK-21: the parent parses the marker as soon as it exists, so it appears whole: written under a
+            // temporary name, then renamed. The pause between create and write keeps a non-atomic write visible
+            // to the parent's 5 ms poll (an empty file), so this test fails again if the rename is dropped.
+            let partial = self.marker.with_extension("json.partial");
+            let mut file = std::fs::File::create(&partial).expect("crash marker");
+            std::thread::sleep(Duration::from_millis(50));
+            std::io::Write::write_all(&mut file, text.as_bytes()).expect("crash marker");
+            drop(file);
+            std::fs::rename(&partial, &self.marker).expect("crash marker");
             // The parent checks ownership, kills this exact child and reaps it. A missing parent is bounded.
             std::thread::sleep(Duration::from_secs(30));
             panic!("registered crash parent did not kill its child");
