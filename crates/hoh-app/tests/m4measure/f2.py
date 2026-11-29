@@ -74,11 +74,13 @@ FIELDS = {
     'hard_link': [('FIXTURE_NOT_REGULAR', str(DB))],
     'rewritten_after_copy': [('FIXTURE_ROOT_CHANGED', 'listing')],
     'build_record_pin': [('FIXTURE_PROVENANCE', 'build_record.pin')],
+    # R3 (CR042-401): a dispatch notice left to deliver.
+    'dispatch_notice': [('FIXTURE_NOT_QUIESCENT', 'dispatch_notices')],
 }
 # Cases whose whole mismatch list is the targeted one: the fault breaks nothing else (a real contiguous batch), or
 # verification stops at the step that found it (M4T03F2-103: no cascaded inventory or copy errors after step 1).
 EXACT = {'batch_rows', 'root_symlink', 'manifest_symlink', 'manifest_not_json', 'manifest_not_object', 'hard_link',
-         'rewritten_after_copy'}
+         'rewritten_after_copy', 'dispatch_notice'}
 # The step at which verification ends early; every other case runs through closing.
 STOP = {'missing_manifest': 'manifest', 'digest_mismatch': 'manifest', 'root_symlink': 'manifest',
         'manifest_symlink': 'manifest', 'manifest_not_json': 'manifest', 'manifest_not_object': 'manifest',
@@ -271,6 +273,12 @@ def fault(name, base):
         elif name == 'schedulable_task':
             mutate_db(root, "UPDATE runs SET state='RUNNING'")
             mutate_db(root, "UPDATE tasks SET state='READY'"); reseal = True
+        elif name == 'dispatch_notice':
+            # R3 (CR042-401): one acknowledged dispatch notice back to PENDING, the manifest resealed over it.
+            mutate_db(root, "UPDATE outbox SET state='PENDING' WHERE message_id=(SELECT o.message_id FROM outbox o "
+                            "JOIN events e ON e.seq=o.event_seq WHERE e.kind='schedule.round' AND o.state='ACKED' "
+                            "ORDER BY o.event_seq LIMIT 1)")
+            code, reseal = 'FIXTURE_NOT_QUIESCENT', True
         elif name == 'user_version':
             mutate_db(root, 'PRAGMA user_version=3'); reseal = True
         elif name == 'migration_003_object':
