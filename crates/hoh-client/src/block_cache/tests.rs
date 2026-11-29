@@ -827,12 +827,71 @@ fn loading_a_shorter_body_reports_the_anchor_clamp_and_apply_refuses_cache_actio
     // An empty body loads without a page request.
     add(&mut list, "empty", 2, Text::Literal(String::new()));
     let before = list.reader().started.len();
-    assert_eq!(list.request_body("empty"), BodyRequest::Loaded);
+    assert_eq!(
+        list.request_body("empty"),
+        BodyRequest::Loaded {
+            notices: Vec::new()
+        }
+    );
     assert_eq!(list.reader().started.len(), before);
     assert_eq!(list.state().loaded_body("empty"), Some(""));
     assert_eq!(
         list.request_body("missing"),
         BodyRequest::Refused(Refusal::UnknownBlock)
+    );
+}
+
+#[test]
+fn an_empty_new_version_reports_the_anchor_clamp_from_request_body() {
+    let mut list = BlockList::new(FakeReader::default());
+    add(&mut list, "c", 1, Text::Literal("abcdef".to_owned()));
+    select(&mut list, "c");
+    assert_eq!(list.request_body("c"), started(1, &[]));
+    assert_eq!(list.poll(), vec![loaded("c", 1)]);
+    list.apply(BlockAction::SetGraphemeOffset(5)).expect("UI");
+    let at = |offset| {
+        Some(Anchor {
+            block_id: "c".to_owned(),
+            grapheme_offset: offset,
+        })
+    };
+    assert_eq!(list.state().anchor().cloned(), at(5));
+
+    // The new version's body is empty: the upsert keeps the offset, and the load that
+    // request_body completes at once clamps it to 0 and says so.
+    assert_eq!(
+        add(&mut list, "c", 2, Text::Literal(String::new())),
+        UpsertOutcome::Updated
+    );
+    assert_eq!(list.state().anchor().cloned(), at(5));
+    assert_eq!(
+        list.request_body("c"),
+        BodyRequest::Loaded {
+            notices: vec![Notice::AnchorClamped {
+                block_id: "c".to_owned(),
+                requested: 5,
+                clamped: 0,
+            }],
+        }
+    );
+    assert_eq!(list.state().anchor().cloned(), at(0));
+    assert_eq!(list.state().loaded_body("c"), Some(""));
+    assert_eq!(list.body_load("c"), Some(BodyLoad::Loaded));
+    assert_eq!(list.body_bytes(), 0);
+    assert_eq!(
+        list.reader().started.len(),
+        1,
+        "an empty body needs no page"
+    );
+    assert!(list.in_flight().is_empty());
+    assert_eq!(list.poll(), vec![]);
+
+    // Asked again, the body is already loaded: nothing new to report.
+    assert_eq!(
+        list.request_body("c"),
+        BodyRequest::Loaded {
+            notices: Vec::new()
+        }
     );
 }
 
@@ -982,7 +1041,8 @@ fn property_bounds_hold_and_every_loaded_body_equals_the_fake_text() {
                                 };
                                 *totals.entry(key).or_default() += 1;
                             }
-                            BodyRequest::Loaded | BodyRequest::Loading { .. } => {}
+                            BodyRequest::Loaded { notices } => clamped |= !notices.is_empty(),
+                            BodyRequest::Loading { .. } => {}
                         }
                     }
                 }
