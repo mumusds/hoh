@@ -764,7 +764,16 @@ fn assert_invariants(state: &BlockState) {
         }
     }
 
-    // 5. Action layer stack has unique layers matching the current anchor's active layers.
+    // 5. Reclaimed blocks are remembered within the bound and none is present again.
+    assert!(state.tombstones.len() <= MAX_UNRECOVERABLE_TOMBSTONES);
+    for (id, _) in &state.tombstones {
+        assert!(
+            state.descriptor(id).is_none(),
+            "tombstoned block {id} is present"
+        );
+    }
+
+    // 6. Action layer stack has unique layers matching the current anchor's active layers.
     let layers = state.action_layers();
     for (i, layer) in layers.iter().enumerate() {
         assert!(
@@ -2213,4 +2222,143 @@ fn backward_window_matches_full_enumeration_on_generated_text() {
             }
         }
     }
+}
+
+#[test]
+fn reclaimed_block_stays_out_on_replayed_older_or_equal_event_and_returns_on_newer() {
+    let mut state = BlockState::new();
+    state.apply(mk_upsert(
+        "r1-10",
+        BlockKind::Message,
+        Some("R1"),
+        10,
+        "前驱",
+    ));
+    state.apply(mk_upsert(
+        "r1-20",
+        BlockKind::Tool,
+        Some("R1"),
+        20,
+        "被回收e\u{301}",
+    ));
+    state.apply(mk_upsert("r1-30", BlockKind::Diff, Some("R1"), 30, "后继"));
+    state.apply(BlockAction::Select("r1-20".to_owned()));
+    let out = state.apply(BlockAction::MarkUnrecoverable("r1-20".to_owned()));
+    assert_eq!(
+        out.notices,
+        vec![Notice::AnchorUnrecoverable {
+            lost_block_id: "r1-20".to_owned(),
+            lost_run_id: Some("R1".to_owned()),
+            fallback_block_id: Some("r1-10".to_owned()),
+        }]
+    );
+
+    // The same committed event, an older one, an unloaded variant and a body load for the reclaimed
+    // version never bring the block back.
+    let snapshot = state.clone();
+    for replayed in [
+        mk_upsert("r1-20", BlockKind::Tool, Some("R1"), 20, "被回收e\u{301}"),
+        BlockAction::UpsertBlock {
+            descriptor: mk_desc("r1-20", BlockKind::Tool, Some("R1"), 20),
+            body: BlockBody::NotLoaded,
+        },
+        mk_upsert("r1-20", BlockKind::Tool, Some("R1"), 12, "更早版本"),
+        BlockAction::LoadBody {
+            block_id: "r1-20".to_owned(),
+            seq: 20,
+            text: "被回收e\u{301}".to_owned(),
+        },
+    ] {
+        let out = state.apply(replayed);
+        assert!(out.notices.is_empty());
+        assert_eq!(state, snapshot, "a reclaimed block must not come back");
+    }
+    assert_eq!(state.descriptor("r1-20"), None);
+
+    // A strictly newer committed version is a new fact: it is inserted and the anchor stays.
+    let out = state.apply(mk_upsert(
+        "r1-20",
+        BlockKind::Tool,
+        Some("R1"),
+        21,
+        "新版本",
+    ));
+    assert!(out.notices.is_empty());
+    let ids: Vec<&str> = state
+        .descriptors()
+        .iter()
+        .map(|d| d.block_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["r1-10", "r1-20", "r1-30"]);
+    assert_eq!(state.loaded_body("r1-20"), Some("新版本"));
+    assert_eq!(
+        state.anchor(),
+        Some(&Anchor {
+            block_id: "r1-10".to_owned(),
+            grapheme_offset: 0,
+        })
+    );
+    assert!(state.tombstones.is_empty());
+}
+
+#[test]
+fn unrecoverable_tombstones_keep_at_most_1000_and_forget_the_earliest_first() {
+    assert_eq!(MAX_UNRECOVERABLE_TOMBSTONES, 1000);
+    let mut state = BlockState::new();
+    state.apply(mk_upsert(
+        "keep",
+        BlockKind::Message,
+        Some("R1"),
+        5000,
+        "锚点",
+    ));
+    state.apply(BlockAction::Select("keep".to_owned()));
+    for i in 0..1000u64 {
+        let id = format!("t-{i:04}");
+        state.apply(mk_upsert(&id, BlockKind::Tool, Some("R1"), i + 1, "正文"));
+        let out = state.apply(BlockAction::MarkUnrecoverable(id));
+        assert!(
+            out.notices.is_empty(),
+            "a non-anchored block emits no notice"
+        );
+    }
+    // At the limit: 1000 remembered, the first one still blocks its replay.
+    assert_eq!(state.tombstones.len(), 1000);
+    let mut at_limit = state.clone();
+    at_limit.apply(mk_upsert("t-0000", BlockKind::Tool, Some("R1"), 1, "正文"));
+    assert_eq!(at_limit.descriptor("t-0000"), None);
+
+    // Limit + 1: the earliest-marked block is forgotten, the rest still block their replays.
+    state.apply(mk_upsert(
+        "t-1000",
+        BlockKind::Tool,
+        Some("R1"),
+        1001,
+        "正文",
+    ));
+    state.apply(BlockAction::MarkUnrecoverable("t-1000".to_owned()));
+    assert_eq!(state.tombstones.len(), 1000);
+    state.apply(mk_upsert("t-0001", BlockKind::Tool, Some("R1"), 2, "正文"));
+    state.apply(mk_upsert(
+        "t-1000",
+        BlockKind::Tool,
+        Some("R1"),
+        1001,
+        "正文",
+    ));
+    assert_eq!(state.descriptor("t-0001"), None);
+    assert_eq!(state.descriptor("t-1000"), None);
+    state.apply(mk_upsert("t-0000", BlockKind::Tool, Some("R1"), 1, "正文"));
+    assert_eq!(
+        state.descriptor("t-0000").map(|d| d.seq),
+        Some(1),
+        "the forgotten tombstone no longer blocks its replay (documented bound)"
+    );
+    assert_eq!(
+        state.anchor(),
+        Some(&Anchor {
+            block_id: "keep".to_owned(),
+            grapheme_offset: 0,
+        })
+    );
 }

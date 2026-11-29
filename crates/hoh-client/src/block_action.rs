@@ -52,10 +52,18 @@
 //! - Body cache loads and evictions for an already-applied version must go through
 //!   [`BlockAction::LoadBody`] (matched against the current `seq`) and [`BlockAction::EvictBody`]
 //!   rather than `UpsertBlock`.
-//! - Callers remain responsible for not re-inserting permanently unrecoverable blocks after
-//!   [`BlockAction::MarkUnrecoverable`] (no unbounded tombstone set is kept in S0).
+//!
+//! Reclaimed blocks (S1, AC-012-04):
+//! - [`BlockAction::MarkUnrecoverable`] removes the block and remembers `(block_id, seq)` as a
+//!   tombstone, so replaying that committed event or an older one (a repeated event, a history
+//!   page fetched again) never brings the block back. A strictly newer `seq` is a new committed
+//!   fact: it is inserted and clears the tombstone.
+//! - At most [`MAX_UNRECOVERABLE_TOMBSTONES`] (1000, the descriptor bound) tombstones are kept;
+//!   marking one more forgets the earliest-marked. A replay of a forgotten block's event inserts
+//!   it again with its body not loaded; loading it fails again and the caller marks it again
+//!   (with a fresh notice when it is anchored).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::iter::Peekable;
 use unicode_segmentation::{GraphemeCursor, GraphemeIndices, UnicodeSegmentation};
 
@@ -99,6 +107,9 @@ pub const MAX_PAGE_BYTES: usize = 256 * 1024;
 pub const MAX_SEARCH_MATCHES: usize = 100;
 /// CR-028 §2 maximum search query length in UTF-8 bytes.
 pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
+/// Most reclaimed blocks remembered so a replayed older or equal committed event cannot bring
+/// them back (S1); the earliest-marked is forgotten first. Equal to the descriptor bound.
+pub const MAX_UNRECOVERABLE_TOMBSTONES: usize = MAX_CACHED_DESCRIPTORS;
 
 /// The eight public content block kinds (docs/03-ux.md, REQ-012).
 /// `public.gap` and `public.diagnostic` remain event lines rather than a ninth kind.
@@ -597,6 +608,9 @@ pub struct BlockState {
     viewport: Viewport,
     search: Option<SearchState>,
     layer_stack: Vec<ActionLayer>,
+    /// `(block_id, seq)` of reclaimed blocks in marking order, at most
+    /// [`MAX_UNRECOVERABLE_TOMBSTONES`].
+    tombstones: VecDeque<(String, u64)>,
 }
 
 impl BlockState {
@@ -1035,6 +1049,16 @@ impl BlockState {
             self.refresh_search_for_block(&block_id);
             return;
         }
+        if let Some(idx) = self
+            .tombstones
+            .iter()
+            .position(|(id, _)| *id == descriptor.block_id)
+        {
+            if descriptor.seq <= self.tombstones[idx].1 {
+                return;
+            }
+            self.tombstones.remove(idx);
+        }
         let block_id = descriptor.block_id.clone();
         let pos = self.descriptors.partition_point(|d| {
             (d.seq, d.block_id.as_str()) < (descriptor.seq, descriptor.block_id.as_str())
@@ -1075,6 +1099,10 @@ impl BlockState {
             return;
         };
         let lost = self.descriptors.remove(idx);
+        if self.tombstones.len() == MAX_UNRECOVERABLE_TOMBSTONES {
+            self.tombstones.pop_front();
+        }
+        self.tombstones.push_back((lost.block_id.clone(), lost.seq));
         self.bodies.remove(&lost.block_id);
         self.expanded.remove(&lost.block_id);
         if self
