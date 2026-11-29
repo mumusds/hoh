@@ -2362,3 +2362,388 @@ fn unrecoverable_tombstones_keep_at_most_1000_and_forget_the_earliest_first() {
         })
     );
 }
+
+fn anchor_at(block_id: &str, grapheme_offset: usize) -> Option<Anchor> {
+    Some(Anchor {
+        block_id: block_id.to_owned(),
+        grapheme_offset,
+    })
+}
+
+/// AC-012-04 given/when sequence driven against the pure [`BlockState`] (S1 pure part). The
+/// then-clause is only complete once S1 wires this to the TUI App state (M4-T02), so the name
+/// carries no TEST-012-04 number. Every expected value is written out by hand.
+#[test]
+fn ac_012_04_pure_sequence_eight_kinds_appends_resizes_filter_and_reclaim() {
+    // Third block body: 13 graphemes 工 具 输 出 ： é ạ̀ 中 文 X 结 束 X (last offset 12),
+    // 37 bytes; "X" at byte 29 (grapheme 9) and byte 36 (grapheme 12).
+    const TOOL_BODY: &str = "工具输出：e\u{301}a\u{300}\u{323}中文X结束X";
+    let seeds = [
+        ("blk-message", BlockKind::Message, 10),
+        ("blk-task", BlockKind::Task, 20),
+        ("blk-tool", BlockKind::Tool, 30),
+        ("blk-diff", BlockKind::Diff, 40),
+        ("blk-test", BlockKind::Test, 50),
+        ("blk-evidence", BlockKind::Evidence, 60),
+        ("blk-decision", BlockKind::Decision, 70),
+        ("blk-handoff", BlockKind::Handoff, 80),
+    ];
+    let seed_event = |id: &str, kind: BlockKind, seq: u64| {
+        let body = if id == "blk-tool" {
+            TOOL_BODY.to_owned()
+        } else {
+            format!("{id}正文中文e\u{301}")
+        };
+        mk_upsert(id, kind, Some("R1"), seq, &body)
+    };
+    let mut state = BlockState::new();
+    for (id, kind, seq) in seeds {
+        assert!(state.apply(seed_event(id, kind, seq)).notices.is_empty());
+    }
+
+    // Focus on the third block by keyboard selection from no selection.
+    for expected in ["blk-message", "blk-task", "blk-tool"] {
+        state.apply(BlockAction::SelectNext);
+        assert_eq!(state.anchor().cloned(), anchor_at(expected, 0));
+    }
+    assert!(
+        state
+            .apply(BlockAction::SetGraphemeOffset(9))
+            .notices
+            .is_empty()
+    );
+    state.apply(BlockAction::Expand);
+    assert!(state.is_expanded("blk-tool"));
+    assert_eq!(state.action_layers(), &[ActionLayer::Expand]);
+
+    // Prepends (smaller seq), project-level and other-Run blocks around the anchor, a lone Run R3,
+    // then 100 appends: the anchor never moves and no notice is emitted.
+    let others: [(&str, BlockKind, Option<&str>, u64); 10] = [
+        ("proj-01", BlockKind::Message, None, 1),
+        ("pre-02", BlockKind::Message, Some("R1"), 2),
+        ("r2-03", BlockKind::Test, Some("R2"), 3),
+        ("pre-04", BlockKind::Task, Some("R1"), 4),
+        ("pre-06", BlockKind::Tool, Some("R1"), 6),
+        ("pre-08", BlockKind::Diff, Some("R1"), 8),
+        ("r2-25", BlockKind::Evidence, Some("R2"), 25),
+        ("proj-28", BlockKind::Decision, None, 28),
+        ("r3-only", BlockKind::Handoff, Some("R3"), 300),
+        ("r2-301", BlockKind::Task, Some("R2"), 301),
+    ];
+    let other_event = |id: &str, kind: BlockKind, run: Option<&str>, seq: u64| {
+        mk_upsert(id, kind, run, seq, &format!("{id}中文a\u{300}\u{323}"))
+    };
+    for (id, kind, run, seq) in others {
+        let out = state.apply(other_event(id, kind, run, seq));
+        assert!(out.notices.is_empty(), "{id}");
+        assert_eq!(state.anchor().cloned(), anchor_at("blk-tool", 9), "{id}");
+    }
+    let append_event = |i: u64| {
+        mk_upsert(
+            &format!("app-{i:03}"),
+            BlockKind::ALL[(i % 8) as usize],
+            Some("R1"),
+            100 + i,
+            &format!("追加{i}中文e\u{301}"),
+        )
+    };
+    for i in 0..100u64 {
+        let out = state.apply(append_event(i));
+        assert!(out.notices.is_empty(), "append {i}");
+        assert_eq!(
+            state.anchor().cloned(),
+            anchor_at("blk-tool", 9),
+            "append {i}"
+        );
+    }
+    assert_eq!(state.descriptors().len(), 118);
+
+    // 10 resizes across the layout thresholds keep identity, offset and expansion.
+    for (cols, rows) in [
+        (80, 24),
+        (99, 24),
+        (100, 30),
+        (120, 40),
+        (159, 40),
+        (160, 45),
+        (180, 50),
+        (60, 15),
+        (40, 12),
+        (200, 60),
+    ] {
+        let out = state.apply(BlockAction::Resize(Viewport { cols, rows }));
+        assert!(out.notices.is_empty());
+        assert_eq!(state.viewport(), Viewport { cols, rows });
+        assert_eq!(state.anchor().cloned(), anchor_at("blk-tool", 9));
+        assert!(state.is_expanded("blk-tool"));
+    }
+
+    // Search X: x1 = byte 29 (grapheme 9), n -> x2 = byte 36 (grapheme 12), N -> x1.
+    state.apply(BlockAction::Search("X".to_owned()));
+    let x1 = SearchMatch {
+        byte_offset: 29,
+        byte_len: 1,
+        grapheme_offset: 9,
+        byte_in_grapheme: 0,
+    };
+    let x2 = SearchMatch {
+        byte_offset: 36,
+        byte_len: 1,
+        grapheme_offset: 12,
+        byte_in_grapheme: 0,
+    };
+    let search = state.search().expect("search is open");
+    assert_eq!(search.window(), &[x1.clone(), x2.clone()]);
+    assert_eq!(search.current_match(), Some(&x1));
+    assert_eq!(
+        state.action_layers(),
+        &[ActionLayer::Expand, ActionLayer::Search]
+    );
+    state.apply(BlockAction::NextMatch);
+    assert_eq!(
+        state.search().and_then(SearchState::current_match),
+        Some(&x2)
+    );
+    state.apply(BlockAction::PrevMatch);
+    assert_eq!(
+        state.search().and_then(SearchState::current_match),
+        Some(&x1)
+    );
+    assert_eq!(state.anchor().cloned(), anchor_at("blk-tool", 9));
+
+    // Fullscreen, scroll inside it, Return to the parent anchor.
+    state.apply(BlockAction::Fullscreen);
+    assert_eq!(state.fullscreen_block(), Some("blk-tool"));
+    assert_eq!(
+        state.action_layers(),
+        &[
+            ActionLayer::Expand,
+            ActionLayer::Search,
+            ActionLayer::Fullscreen
+        ]
+    );
+    assert!(
+        state
+            .apply(BlockAction::SetGraphemeOffset(12))
+            .notices
+            .is_empty()
+    );
+    assert_eq!(state.anchor().cloned(), anchor_at("blk-tool", 12));
+    assert!(state.apply(BlockAction::Return).notices.is_empty());
+    assert_eq!(state.fullscreen_block(), None);
+    assert_eq!(state.anchor().cloned(), anchor_at("blk-tool", 9));
+    assert_eq!(
+        state.action_layers(),
+        &[ActionLayer::Expand, ActionLayer::Search]
+    );
+
+    // The same committed events repeated (anchored block, a prepend, an append, another Run) are
+    // strict no-ops, search included.
+    let snapshot = state.clone();
+    for repeated in [
+        seed_event("blk-tool", BlockKind::Tool, 30),
+        other_event("pre-04", BlockKind::Task, Some("R1"), 4),
+        append_event(42),
+        other_event("r2-25", BlockKind::Evidence, Some("R2"), 25),
+    ] {
+        assert!(state.apply(repeated).notices.is_empty());
+        assert_eq!(state, snapshot);
+    }
+
+    // Return leaves search, then expansion; expand/collapse by key keeps the anchor.
+    state.apply(BlockAction::Return);
+    assert!(state.search().is_none());
+    assert_eq!(state.action_layers(), &[ActionLayer::Expand]);
+    state.apply(BlockAction::Return);
+    assert!(!state.is_expanded("blk-tool"));
+    assert_eq!(state.action_layers(), &[] as &[ActionLayer]);
+    state.apply(BlockAction::ToggleExpand);
+    assert_eq!(state.action_layers(), &[ActionLayer::Expand]);
+    state.apply(BlockAction::Collapse);
+    assert!(!state.is_expanded("blk-tool"));
+    assert_eq!(state.anchor().cloned(), anchor_at("blk-tool", 9));
+
+    // A newer, shorter body (工 具 é, last offset 2) clamps with a notice; the older event replayed
+    // afterwards does not rewind it; evict + reload of the same version keeps the clamped anchor.
+    let out = state.apply(mk_upsert(
+        "blk-tool",
+        BlockKind::Tool,
+        Some("R1"),
+        31,
+        "工具e\u{301}",
+    ));
+    assert_eq!(
+        out.notices,
+        vec![Notice::AnchorClamped {
+            block_id: "blk-tool".to_owned(),
+            requested: 9,
+            clamped: 2,
+        }]
+    );
+    assert_eq!(state.anchor().cloned(), anchor_at("blk-tool", 2));
+    assert!(
+        state
+            .apply(seed_event("blk-tool", BlockKind::Tool, 30))
+            .notices
+            .is_empty()
+    );
+    assert_eq!(state.loaded_body("blk-tool"), Some("工具e\u{301}"));
+    assert!(
+        state
+            .apply(BlockAction::EvictBody("blk-tool".to_owned()))
+            .notices
+            .is_empty()
+    );
+    assert_eq!(state.anchor().cloned(), anchor_at("blk-tool", 2));
+    let out = state.apply(BlockAction::LoadBody {
+        block_id: "blk-tool".to_owned(),
+        seq: 31,
+        text: "工具e\u{301}".to_owned(),
+    });
+    assert!(out.notices.is_empty());
+    assert_eq!(state.anchor().cloned(), anchor_at("blk-tool", 2));
+    let out = state.apply(BlockAction::SetGraphemeOffset(3));
+    assert_eq!(
+        out.notices,
+        vec![Notice::AnchorClamped {
+            block_id: "blk-tool".to_owned(),
+            requested: 3,
+            clamped: 2,
+        }]
+    );
+
+    // Filter to messages: the anchor stays as a hidden anchor, block actions do not reach it, a
+    // prepend and a repeated event under the filter do not move it, clearing the filter returns.
+    let messages_only = BlockFilter {
+        kinds: Some(vec![BlockKind::Message]),
+        run_id: None,
+        text_contains: None,
+    };
+    assert!(
+        state
+            .apply(BlockAction::SetFilter(messages_only.clone()))
+            .notices
+            .is_empty()
+    );
+    assert!(state.is_anchor_hidden());
+    assert_eq!(state.visible_anchor(), None);
+    assert_eq!(state.anchor().cloned(), anchor_at("blk-tool", 2));
+    let visible: Vec<&str> = state
+        .visible_descriptors()
+        .iter()
+        .map(|d| d.block_id.as_str())
+        .collect();
+    assert_eq!(visible.len(), 16);
+    assert_eq!(
+        &visible[..4],
+        &["proj-01", "pre-02", "blk-message", "app-000"]
+    );
+    assert_eq!(visible[15], "app-096");
+    state.apply(BlockAction::Expand);
+    state.apply(BlockAction::Search("X".to_owned()));
+    state.apply(BlockAction::Fullscreen);
+    assert_eq!(state.apply(BlockAction::Copy).effect, BlockEffect::None);
+    assert!(!state.is_expanded("blk-tool"));
+    assert!(state.search().is_none());
+    assert_eq!(state.fullscreen_block(), None);
+    let pre05 = || {
+        mk_upsert(
+            "pre-05",
+            BlockKind::Message,
+            Some("R1"),
+            5,
+            "前插五e\u{301}",
+        )
+    };
+    assert!(state.apply(pre05()).notices.is_empty());
+    let snapshot = state.clone();
+    assert!(state.apply(pre05()).notices.is_empty());
+    assert_eq!(state, snapshot);
+    assert_eq!(state.visible_descriptors().len(), 17);
+    assert_eq!(state.anchor().cloned(), anchor_at("blk-tool", 2));
+    assert!(state.apply(BlockAction::ClearFilter).notices.is_empty());
+    assert!(!state.is_anchor_hidden());
+    assert_eq!(state.visible_anchor().cloned(), anchor_at("blk-tool", 2));
+
+    // Reclaimed object: explicit notice, nearest same-Run predecessor by seq (blk-task 20), never
+    // the closer project-level proj-28 or Run R2 r2-25; replaying its events does not restore it.
+    let out = state.apply(BlockAction::MarkUnrecoverable("blk-tool".to_owned()));
+    assert_eq!(
+        out.notices,
+        vec![Notice::AnchorUnrecoverable {
+            lost_block_id: "blk-tool".to_owned(),
+            lost_run_id: Some("R1".to_owned()),
+            fallback_block_id: Some("blk-task".to_owned()),
+        }]
+    );
+    assert_eq!(state.anchor().cloned(), anchor_at("blk-task", 0));
+    for replayed in [
+        seed_event("blk-tool", BlockKind::Tool, 30),
+        mk_upsert("blk-tool", BlockKind::Tool, Some("R1"), 31, "工具e\u{301}"),
+    ] {
+        assert!(state.apply(replayed).notices.is_empty());
+        assert_eq!(state.descriptor("blk-tool"), None);
+        assert_eq!(state.anchor().cloned(), anchor_at("blk-task", 0));
+    }
+
+    // Selected block filtered AND reclaimed: the fallback comes from the full same-Run set and is a
+    // hidden anchor under the filter; clearing the filter returns to it.
+    state.apply(BlockAction::Select("blk-diff".to_owned()));
+    state.apply(BlockAction::SetFilter(messages_only));
+    assert!(state.is_anchor_hidden());
+    let out = state.apply(BlockAction::MarkUnrecoverable("blk-diff".to_owned()));
+    assert_eq!(
+        out.notices,
+        vec![Notice::AnchorUnrecoverable {
+            lost_block_id: "blk-diff".to_owned(),
+            lost_run_id: Some("R1".to_owned()),
+            fallback_block_id: Some("blk-task".to_owned()),
+        }]
+    );
+    assert_eq!(state.anchor().cloned(), anchor_at("blk-task", 0));
+    assert!(state.is_anchor_hidden());
+    state.apply(BlockAction::ClearFilter);
+    assert_eq!(state.visible_anchor().cloned(), anchor_at("blk-task", 0));
+
+    // No same-Run predecessor (proj-01 at seq 1 is project-level): the successor pre-04, never
+    // r2-03 at seq 3.
+    state.apply(BlockAction::Select("pre-02".to_owned()));
+    let out = state.apply(BlockAction::MarkUnrecoverable("pre-02".to_owned()));
+    assert_eq!(
+        out.notices,
+        vec![Notice::AnchorUnrecoverable {
+            lost_block_id: "pre-02".to_owned(),
+            lost_run_id: Some("R1".to_owned()),
+            fallback_block_id: Some("pre-04".to_owned()),
+        }]
+    );
+    assert_eq!(state.anchor().cloned(), anchor_at("pre-04", 0));
+
+    // The Run has no other block: explicit notice, no selection, never app-099 (R1) or r2-301 (R2).
+    state.apply(BlockAction::Select("r3-only".to_owned()));
+    state.apply(BlockAction::Expand);
+    let out = state.apply(BlockAction::MarkUnrecoverable("r3-only".to_owned()));
+    assert_eq!(
+        out.notices,
+        vec![Notice::AnchorUnrecoverable {
+            lost_block_id: "r3-only".to_owned(),
+            lost_run_id: Some("R3".to_owned()),
+            fallback_block_id: None,
+        }]
+    );
+    assert_eq!(state.anchor(), None);
+    assert_eq!(state.fullscreen_block(), None);
+    assert_eq!(state.action_layers(), &[] as &[ActionLayer]);
+    assert!(
+        state
+            .apply(other_event("r3-only", BlockKind::Handoff, Some("R3"), 300))
+            .notices
+            .is_empty()
+    );
+    assert_eq!(state.descriptor("r3-only"), None);
+    assert_eq!(state.anchor(), None);
+
+    // 118 + pre-05 - four reclaimed blocks.
+    assert_eq!(state.descriptors().len(), 115);
+    assert_invariants(&state);
+}
