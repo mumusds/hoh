@@ -690,7 +690,7 @@ fn test_013_05_kill_during_migration_003_rolls_back_to_version_2() -> R {
         conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?,
         "ok"
     );
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 3);
+    assert_eq!(migrate(&conn, &MIGRATIONS[..3])?, 3);
     fk_on(&conn)?;
     assert_eq!(
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
