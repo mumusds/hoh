@@ -229,12 +229,29 @@ fn a_closed_socket_and_a_missing_socket_are_transport() -> R {
     Ok(())
 }
 
+/// LF (0x0A) is the only C0 byte the view emits on purpose: each metadata field is one line.
+/// The view does not emit CR, ESC, BEL, NUL, DEL or any C1 byte. Raw mode does not translate
+/// LF, so any other control byte in the capture is a leak from a field (M5a BEL, M5c NUL).
+fn assert_no_leaked_controls(captured: &[u8]) {
+    for (index, byte) in captured.iter().copied().enumerate() {
+        let c0 = byte <= 0x1F && byte != b'\n';
+        let del = byte == 0x7F;
+        let c1 = (0x80..=0x9F).contains(&byte);
+        assert!(
+            !c0 && !del && !c1,
+            "captured byte {byte:#04x} at {index} is a C0 (other than LF), DEL or C1 control"
+        );
+    }
+}
+
 #[test]
 fn binary_download_view_keeps_control_bytes_out_of_a_pty() -> R {
+    let sha = "ab".repeat(32);
     let meta = BinaryDownload {
-        artifact_id: format!("id-{}", String::from_utf8_lossy(MARKER)),
-        sha256: "ab".repeat(32),
+        artifact_id: format!("id-\0{}\x7f", String::from_utf8_lossy(MARKER)),
+        sha256: sha.clone(),
         bytes: 42,
+        media_type: "application/octet-stream\u{009b}".to_owned(),
     };
     let view = binary_download_view(&meta);
     assert!(view.contains("action download"));
@@ -243,11 +260,19 @@ fn binary_download_view_keeps_control_bytes_out_of_a_pty() -> R {
     assert_eq!(occurrences(view.as_bytes(), MARKER).len(), 0);
     let captured = capture_pty(view.as_bytes())?;
     assert_eq!(occurrences(&captured, MARKER).len(), 0);
+    assert_no_leaked_controls(&captured);
+    let text = String::from_utf8_lossy(&captured);
     assert!(
-        captured
-            .windows(b"action download".len())
-            .any(|w| w == b"action download")
+        text.contains("artifact id-]9999;HOH_M4T05_B_MARKER\n"),
+        "{text}"
     );
+    assert!(text.contains(&format!("sha256 {sha}\n")), "{text}");
+    assert!(text.contains("bytes 42\n"), "{text}");
+    assert!(
+        text.contains("media application/octet-stream\n"),
+        "media type missing from PTY capture: {text}"
+    );
+    assert!(text.contains("action download\n"), "{text}");
     let raw = capture_pty(MARKER)?;
     assert_eq!(
         occurrences(&raw, MARKER).len(),
