@@ -2,23 +2,34 @@
 """M4-T03 lifecycle delivery experiment (CR-028 §5.1 检查进程生命周期; M4A-1502: infrastructure delivery evidence,
 never TEST-064-01 gate evidence). Development tool, not part of the product or of any check.
 
-For each launch path (service: the installed hoh and its hoh-host@ unit; scope: this build's hoh through
-client::delegated_scope) and each ending (normal, fail, timeout = the phase limit, cancel = SIGTERM to the runner,
-sigkill = SIGKILL to the runner (the wrapper) only, gkill = SIGKILL to the guardian service only, forkexit = the
-driver leaves an unregistered forked child and ends normally, setsid = an unregistered setsid child and SIGKILL to the
-runner, dkill = SIGKILL to both the runner and the guardian, the work scope bounded to DKILL_BOUND s), it runs the
-measurement wrapper (`m4measure exclusive`, on a fixture lock pair: the experiment is about lifecycle, not about the
-machine locks) around `m4measure phase measure -- <m4measure test binary> m4_lifecycle_driver`, and then checks from
-outside: the cleanup proof (the guardian's; the wrapper's own after gkill) within 30 s of the ending, measured for every
-ending (normal/fail: the phase's end; timeout: the moment the limit was reached; the others: the signal), the outer
-scope's, the phase scope's and the work scope's cgroups gone, every registered (and the unregistered) process ended, the
-test root removed and no unit of this execution left in the real manager. After a double death (dkill) there is no
-proof: it checks that no cleanup record appears, the lock files are free, and the scopes' bounds end the whole tree in
-time; the test root and the socket are left by design, recorded, then removed by the experiment. The experiment signals nothing but the runner or the guardian it is told to end.
+ADR-042 decision 10 (R2): the same facilities as the measure phase. The phase command is scripts/dev/
+m4_lifecycle_driver.py: the release hoh (--hoh), the private manager and the common slice (scripts/product/m4measure
+private.py), the scope path's systemd-run forwarder and the product preparation chain (setup.py, steps 1-13, no SQL
+seed), so the fixture Attempt runs with a setsid descendant in its Attempt cgroup inside the envelope.
+
+For each launch path (service: the installed hoh and its hoh-host@ unit; scope: the uninstalled release hoh through
+client::delegated_scope) and each ending of decision 10's table (normal, fail, timeout = the phase limit, cancel =
+SIGTERM to the runner, drvkill = SIGKILL to the driver process only, by its recorded identity, sigkill = SIGKILL to
+the runner (the wrapper) only, setsid = an unregistered setsid child and SIGKILL to the runner, gkill = SIGKILL to the
+guardian service only, forkexit = the driver leaves an unregistered forked child and ends normally, dkill = SIGKILL
+to both the runner and the guardian, the work scope bounded to DKILL_BOUND s), it runs the measurement wrapper
+(`m4measure exclusive`, on a fixture lock pair: the experiment is about lifecycle, not about the machine locks)
+around `m4measure phase measure -- <the driver>`, and then checks from outside: the cleanup proof (the guardian's;
+the wrapper's own after gkill) by lifecycle_checks' interval criteria from the ending (normal/fail/forkexit: the
+phase command's end; timeout: the moment the limit was reached; the others: the signal) and from the trigger, the
+outer scope's, the phase scope's and the work scope's cgroups gone, every registered (and the unregistered) process
+ended, the test root removed and no unit of this execution left in the real manager. After a double death (dkill)
+there is no proof: it checks that no cleanup record appears, the lock files are free, and the scopes' bounds end the
+whole tree in time; the test root and the socket are left by design, recorded, then removed by the experiment. The
+experiment signals nothing but the runner, the driver or the guardian it is told to end. rc_timeout, rc_cancel and
+rcgkill (a tools/run_check.py workload with an experiment-only frozen candidate) are listed in the matrix NOT_RUN.
+normal_delayed (not one of the 2x13) is the expected-failure negative: it passes only when exactly
+proof_within_30s_of_ending fails. Each cell records the real manager's units and the `__host` processes before and
+after it (observations: other sessions' units and hosts are not this experiment's).
 
 Usage (run under the development test slot): flock <the test slot> \
-  python3 scripts/dev/m4_lifecycle_experiment.py --binary <target/debug/deps/m4measure-*> --out <fresh dir> \
-  --root-parent <a directory on the project disk>
+  python3 scripts/dev/m4_lifecycle_experiment.py --hoh <target/release/hoh> --m4-measure <target/release/examples/
+  m4_measure> --helper <m4-sqlite> --out <fresh dir> --root-parent <a directory on the project disk>
 """
 from __future__ import annotations
 import argparse, json, os, signal, subprocess, sys, time
@@ -27,7 +38,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'scripts/product/m4measure'
 PATHS = ('service', 'scope')
-MODES = ('normal', 'fail', 'timeout', 'cancel', 'sigkill', 'gkill', 'forkexit', 'setsid', 'dkill')
+# ADR-042 decision 10's thirteen rows, in its order. rc_timeout, rc_cancel and rcgkill need tools/run_check.py with an
+# experiment-only frozen candidate as the workload; this experiment does not make one (recorded NOT_RUN, never PASS).
+ROWS = ('normal', 'fail', 'timeout', 'rc_timeout', 'rc_cancel', 'cancel', 'drvkill', 'sigkill', 'setsid', 'rcgkill',
+        'gkill', 'forkexit', 'dkill')
+RUN_CHECK_ROWS = ('rc_timeout', 'rc_cancel', 'rcgkill')
+MODES = tuple(m for m in ROWS if m not in RUN_CHECK_ROWS)
+DELAYED = 'normal_delayed'  # the expected-failure negative, outside the 2x13
+DRIVER = ROOT / 'scripts/dev/m4_lifecycle_driver.py'
 SETUP_LIMIT = 240
 TIMEOUT_LIMIT = 150
 DKILL_BOUND = 180  # dkill's work scope bound (--scope-max-s): every scope of the run must end by it (DC-M4T03B 4)
@@ -89,7 +107,29 @@ def units(exec_id: str) -> list[str]:
     return [line.split()[0] for line in r.stdout.splitlines() if line.strip()]
 
 
-def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> dict:
+def real_state() -> dict:
+    """The real manager's units and every process whose argv has `__host` (pid, start time): recorded before and
+    after each cell (decision 10). Other sessions on a shared machine run hosts and units of their own, so these are
+    observations, not assertions."""
+    r = subprocess.run(['systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend'], capture_output=True,
+                       text=True, timeout=30)
+    units = {}
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) >= 4:
+            units[f[0]] = f[2]
+    hosts = []
+    for d in Path('/proc').iterdir():
+        if d.name.isdigit():
+            try:
+                if b'__host' in (d / 'cmdline').read_bytes().split(b'\0'):
+                    hosts.append([int(d.name), (d / 'stat').read_text().rsplit(')', 1)[1].split()[19]])
+            except OSError:
+                pass
+    return {'units': units, 'hosts': hosts}
+
+
+def case(release: dict, path: str, mode: str, out: Path, root_parent: Path) -> dict:
     out.mkdir(parents=True)
     locks = out / 'locks'
     sys.path.insert(0, str(PKG))
@@ -97,15 +137,21 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
     lk.fixture_init(lk.LockSet.fixture(locks))
     limit = TIMEOUT_LIMIT if mode == 'timeout' else SETUP_LIMIT + 600
     limits = {'debug_integration': 1, 'release_build': 1, 'fixture_verify': 1, 'backfill': 1, 'measure': limit}
-    driver_mode = {'normal': 'normal', 'fail': 'fail', 'forkexit': 'forkexit', 'setsid': 'setsid'}.get(mode, 'hang')
+    driver_mode = {'normal': 'normal', DELAYED: 'normal', 'fail': 'fail', 'forkexit': 'forkexit',
+                   'setsid': 'setsid'}.get(mode, 'hang')
     exec_id = time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + f'-{path[:2]}{mode[:2]}'
     wrapper_out = out / 'wrapper'
     env = dict(os.environ, M4_ROOT_PARENT=str(root_parent), M4_DRIVER_PATH=path, M4_DRIVER_MODE=driver_mode, M4_DRIVER_OUT=str(out / 'driver'),
+               M4_HOH=str(release['hoh']), M4_MEASURE=str(release['m4_measure']), M4_HELPER=str(release['helper']),
                PYTHONDONTWRITEBYTECODE='1')
     bound = ['--scope-max-s', str(DKILL_BOUND)] if mode == 'dkill' else []
     argv = [sys.executable, str(PKG), 'exclusive', '--fixture-locks', str(locks), '--wait-cap', '5', '--exec-id', exec_id,
-            '--out', str(wrapper_out), *bound, '--', sys.executable, str(PKG), 'phase', 'measure', '--dry-run-limits',
-            json.dumps(limits), '--', str(binary), '--exact', 'm4_lifecycle_driver', '--ignored', '--nocapture']
+            '--out', str(wrapper_out), *bound, '--']
+    phase_argv = [sys.executable, str(PKG), 'phase', 'measure', '--dry-run-limits', json.dumps(limits), '--',
+                  sys.executable, str(DRIVER)]
+    # normal_delayed: the phase command ends at E, the workload about E+40, so the cleanup is triggered only then.
+    argv += (['sh', '-c', '"$@"; rc=$?; sleep 40; exit $rc', 'sh', *phase_argv] if mode == DELAYED else phase_argv)
+    before = real_state()
     t0 = time.monotonic()
     with open(out / 'wrapper.stdout', 'wb') as so, open(out / 'wrapper.stderr', 'wb') as se:
         p = subprocess.Popen(argv, env=env, stdout=so, stderr=se, start_new_session=True)
@@ -127,6 +173,17 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
                                capture_output=True, text=True, timeout=15)
             p.send_signal(signal.SIGKILL)
             (out / 'dkill.json').write_text(json.dumps({'exit': k.returncode, 'stderr': k.stderr}) + '\n')
+        elif got_ready and mode == 'drvkill':  # only the driver process, by its recorded identity, through a pidfd
+            drv = identities['driver']
+            fd = os.pidfd_open(drv['pid'])
+            try:
+                if not alive(drv['pid'], drv['start']):
+                    raise RuntimeError(f'the driver {drv} is not the recorded process')
+                ended_at = time.monotonic()
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            finally:
+                os.close(fd)
+            (out / 'drvkill.json').write_text(json.dumps({'victim': drv, 'signal_mono': ended_at}) + '\n')
         elif got_ready and mode == 'gkill':
             ended_at = time.monotonic()
             k = subprocess.run(['systemctl', '--user', 'kill', '-s', 'KILL', f'hoh-m4-guardian-{exec_id}.service'],
@@ -139,6 +196,7 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
         except subprocess.TimeoutExpired:
             p.kill()
             rc = p.wait()
+        wrapper_exit_mono = time.monotonic()  # an observation only, never an interval's endpoint (decision 10)
     released = wrapper_out / 'guardian/released.json'
     own = wrapper_out / 'wrapper-cleanup.json'
     deadline = time.monotonic() + 60
@@ -173,7 +231,7 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
     if (wrapper_out / 'm4/phases/measure.json').exists():
         phase = json.loads((wrapper_out / 'm4/phases/measure.json').read_text())
     # The ending, measured: normal/fail end when the phase's command ended; a timeout when the runner reached the limit.
-    if mode in ('normal', 'fail', 'forkexit'):
+    if mode in ('normal', 'fail', 'forkexit', DELAYED):
         ended_at = (phase.get('ended') or {}).get('mono')
     elif mode == 'timeout':
         start = (phase.get('started') or {}).get('mono')
@@ -215,7 +273,12 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
             subprocess.run(['chmod', '-R', 'u+rwx', r], capture_output=True)
             subprocess.run(['rm', '-rf', r], capture_output=True)
         socket.unlink(missing_ok=True)
-    result = {'path': path, 'mode': mode, 'exec_id': exec_id, 'argv': argv, 'wrapper_exit': rc,
+    after = real_state()
+    observed = {'before': before, 'after': after,
+                'other_units_changed': sorted(u for u in set(before['units']) & set(after['units'])
+                                              if exec_id not in u and before['units'][u] != after['units'][u])}
+    result = {'path': path, 'mode': mode, 'exec_id': exec_id, 'argv': argv, 'wrapper_exit': rc, 'real_manager': observed,
+              'wrapper_exit_mono': wrapper_exit_mono,
               'cleanup_trigger': cleanup.get('trigger'), 'proof_s': cleanup.get('proof_s'),
               'cleanup_by': by if cleanup else None, 'cleanup_path': str(cleanup_path), 'ended_at_mono': ended_at,
               'ending_to_proof_s': round(proof_mono - ended_at, 3) if None not in (proof_mono, ended_at) else None,
@@ -225,30 +288,48 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
               'still_alive': still, 'units_left': left, 'roots_left': roots_left, 'socket_left': socket_left,
               'unregistered_child': extra or None, 'dead_after_s': dead_after_s, 'checks': checks,
               'ok': all(checks.values())}
+    if mode == DELAYED:
+        # The negative passes only when exactly proof_within_30s_of_ending fails (decision 10).
+        others = {k: v for k, v in checks.items() if k not in intervals['checks']}
+        result['expected_failure'] = {'cell_ok': result['ok'], 'failed': intervals['failed']}
+        result['ok'] = delayed_negative(intervals, others)
     (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     return result
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--binary', type=Path, required=True)
+    ap.add_argument('--hoh', type=Path, required=True, help='the release hoh (cargo build --release ... --bin hoh)')
+    ap.add_argument('--m4-measure', type=Path, required=True, help='the release example m4_measure of the same build')
+    ap.add_argument('--helper', type=Path, required=True, help='the m4-sqlite helper (fixture/build.py)')
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--root-parent', type=Path, required=True,
                     help='where the private manager roots go: a directory on the project disk, never a tmpfs')
     ap.add_argument('--paths', default=','.join(PATHS))
-    ap.add_argument('--modes', default=','.join(MODES))
+    ap.add_argument('--modes', default=','.join(MODES + (DELAYED,)))
     a = ap.parse_args()
     if a.out.exists() and any(a.out.iterdir()):
         print(f'{a.out} is not empty', file=sys.stderr)
         return 64
+    a.out.mkdir(parents=True, exist_ok=True)
+    release = {'hoh': a.hoh.resolve(), 'm4_measure': a.m4_measure.resolve(), 'helper': a.helper.resolve()}
     results = []
     for path in a.paths.split(','):
         for mode in a.modes.split(','):
-            r = case(a.binary.resolve(), path, mode, a.out / f'{path}-{mode}', a.root_parent.resolve())
+            if mode in RUN_CHECK_ROWS:
+                raise SystemExit(f'{mode} needs tools/run_check.py with an experiment-only frozen candidate')
+            r = case(release, path, mode, a.out / f'{path}-{mode}', a.root_parent.resolve())
             results.append(r)
             print(f'{path:8} {mode:8} ok={r["ok"]} proof_s={r["proof_s"]} ending_to_proof_s={r["ending_to_proof_s"]} '
                   f'failed={[k for k, v in r["checks"].items() if not v]}', flush=True)
+    matrix = [{'row': i + 1, 'mode': m, 'path': path,
+               'status': ('NOT_RUN' if m in RUN_CHECK_ROWS else
+                          next(('PASS' if r['ok'] else 'FAIL' for r in results if r['mode'] == m and r['path'] == path),
+                               'NOT_RUN'))}
+              for path in PATHS for i, m in enumerate(ROWS)]
     summary = {'label': 'M4-T03 lifecycle delivery experiment (product+synthetic fixture agent; not live, not gate evidence)',
+               'release': {k: str(v) for k, v in release.items()}, 'matrix': matrix,
+               'not_run': {m: 'needs tools/run_check.py and an experiment-only frozen candidate' for m in RUN_CHECK_ROWS},
                'results': results, 'ok': all(r['ok'] for r in results)}
     (a.out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     return 0 if summary['ok'] else 1
