@@ -1,11 +1,11 @@
 {
   "schema_version": "1.1",
   "baseline_id": "HOH-BASELINE-1.1",
-  "revision": 34,
+  "revision": 35,
   "change_policy": "Formal CR + new baseline; never lower required gates to pass",
   "previous": {
     "baseline_id": "HOH-BASELINE-1.1",
-    "lock_sha256": "b210b8a1f8aeab934aee2125ea4abaa40c333ffdeb5e71f53fbc42d41fb386a9"
+    "lock_sha256": "7927efe0f232f8563b0596705687d033d1049007f7b5ca35b99f21a2ceac525d"
   },
   "change_requests": [
     {
@@ -172,6 +172,11 @@
       "id": "CR-044",
       "path": "docs/cr/CR-044-m4-query-access-paths.md",
       "sha256": "218b043526ad003ce52ef696a160955f26bb3ce9769a0b0fb9a2e1d62f8b4969"
+    },
+    {
+      "id": "CR-045",
+      "path": "docs/cr/CR-045-tui-acceptance-feature.md",
+      "sha256": "103339905a6022a7a4f8de2eb4dca3bce241bb28f154b25d24d77353dd0d539d"
     }
   ],
   "files": {
@@ -189,7 +194,7 @@
     "contracts/protocol.schema.json": "b26d86f5687bd9adf65c0121d3f3f8a4eaf0a183b0ec4bcc144371e4bfd37447",
     "contracts/release-policy.json": "e54581614356ad310351994a6cdb94bfe5a170f8c9d06d852d92c3e9bbb03204",
     "contracts/release.schema.json": "c482028ebde16055ed00c4e3c2d1a86b27114fae447669c3dab17d1a5eb43ab7",
-    "contracts/requirements.json": "ffea29417b79d76a0e387fc8aca22833758b8775930c1d54f6d45e817af15bfc",
+    "contracts/requirements.json": "edec43ad8fca961ab97f0314b6d47b41182372b226a211931e1f1ba245c843d4",
     "contracts/soak-event.schema.json": "87f1f9590bf2467308e38d9fe00d5a9395f06a887187e58ee4670ce586c25c6b",
     "contracts/spec-review-attempt.schema.json": "5fe268f583117e8fb8a45e15ba26f3ac947b693c737a3127c9f54721931d46de",
     "contracts/spec-review-report.schema.json": "c9945c39dffb13342748abdb31521b743ea4d045d2d2a024c117131e313ba352",
