@@ -20,8 +20,11 @@ import phases
 import reference
 
 REPO = Path(__file__).resolve().parents[3]
-CANDIDATE_ARGV = ['cargo', 'build', '--release', '--locked', '--offline', '-p', 'hoh-app', '--bin', 'hoh',
-                  '--example', 'm4_measure']
+# Lead decision D-R2-1 (ADR-042 decision 3): the measured hoh is built exactly as the delivered binary is, `--bin hoh`
+# in a cargo invocation of its own; the example follows in another, so its dev-dependency features are never unified
+# into hoh. The measured hoh's sha256 must still be the plain build's after the example's build.
+CANDIDATE_ARGV = ['cargo', 'build', '--release', '--locked', '--offline', '-p', 'hoh-app', '--bin', 'hoh']
+EXAMPLE_ARGV = ['cargo', 'build', '--release', '--locked', '--offline', '-p', 'hoh-app', '--example', 'm4_measure']
 
 
 class Interrupted(BaseException):
@@ -69,17 +72,25 @@ def build_release(repo, work, evidence):
     env = build.scrubbed_env(work / 'target-candidate')
     children = build.Children()
     try:
-        result = build.checked(children.run(CANDIDATE_ARGV, cwd=repo, env=env,
-                                             stdout=logs / 'candidate.stdout', stderr=logs / 'candidate.stderr'),
-                               'candidate release build')
-        binaries = {}
-        for name, suffix in (('hoh', 'hoh'), ('m4_measure', 'examples/m4_measure')):
+        def built(name, suffix):
             path = Path(env['CARGO_TARGET_DIR']) / 'release' / suffix
             if path.is_symlink() or not path.is_file():
                 raise build.BuildError(f'candidate build left no regular {path}')
-            binaries[name] = {'path': str(path), 'sha256': build.sha256_file(path)}
-        candidate = {'commit': head, 'tree': tree, 'argv': list(CANDIDATE_ARGV), 'env': env,
-                     'binaries': binaries, 'elapsed_s': result['elapsed_s']}
+            return {'path': str(path), 'sha256': build.sha256_file(path)}
+        result = build.checked(children.run(CANDIDATE_ARGV, cwd=repo, env=env,
+                                             stdout=logs / 'candidate.stdout', stderr=logs / 'candidate.stderr'),
+                               'candidate release build')
+        plain = built('hoh', 'hoh')['sha256']
+        example = build.checked(children.run(EXAMPLE_ARGV, cwd=repo, env=env,
+                                              stdout=logs / 'example.stdout', stderr=logs / 'example.stderr'),
+                                'measurement example release build')
+        binaries = {'hoh': built('hoh', 'hoh'), 'm4_measure': built('m4_measure', 'examples/m4_measure')}
+        if binaries['hoh']['sha256'] != plain:
+            raise build.BuildError(f'the measured hoh is no longer the plain --bin hoh build ({plain} -> '
+                                   f'{binaries["hoh"]["sha256"]}) after the example build')
+        candidate = {'commit': head, 'tree': tree, 'argv': list(CANDIDATE_ARGV), 'example_argv': list(EXAMPLE_ARGV),
+                     'env': env, 'binaries': binaries, 'plain_hoh_sha256': plain,
+                     'elapsed_s': result['elapsed_s'] + example['elapsed_s']}
         helper = build.build_helper(repo, head, work, logs, pin_lock, children)
         helper['tree'] = tree
         builds = {'candidate': candidate, 'helper': helper}
