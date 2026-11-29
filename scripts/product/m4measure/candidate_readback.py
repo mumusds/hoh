@@ -1,40 +1,287 @@
-"""Candidate-side readback of a measured project's database, outside the helper (ADR-042 decisions 1 and 3, M4T03R-706).
+"""Candidate-side readback outside the helper (ADR-042 decisions 1 and 3, lead ruling M4T03R-706, Q-helper-freeze).
 
-The queries and what is concluded from their rows live here; the rows come from the frozen helper's generic read-only
-subcommand `m4-sqlite select --readonly|--immutable <db> <sql>` (the candidate's own SQLite engine, one statement the
-authorizer allows). Nothing here opens the database itself, and no system sqlite3 is used.
+The helper of the fixture identity set only reads generically: `m4-sqlite select --immutable|--readonly <db> <sql>`
+returns the rows of one read-only statement. Every query and digest of the candidate side is here, outside the
+identity set, so changing it never invalidates a prepared fixture.
+
+- `fixture_fields`: the fields of the helper's `readback --fixture`, recomputed from rows with the same definitions,
+  restricted to the authoritative rows of the fixture (events and their references with seq <= the fixture's largest
+  seq). On an un-upgraded copy they must equal the manifest's readback (`m4_candidate_readback_matches_fixture_readback`);
+  if the two implementations ever disagree the comparison is unequal and FAILs (closed direction).
+- `invariants`: an upgraded clone against the manifest readback: the authoritative fields equal, the upgrade's own
+  events listed by kind apart from them, and no Attempt dispatched by the candidate (`FIXTURE_NOT_QUIESCENT`).
+- `index_digest`: the UI index tables' rows at one H (seq <= H where a table has a seq column), per table and overall,
+  with the no-omission and no-duplicate counts of `ui_event_index`.
+- `attempt_registrations` (R2, decision 1 identity readback): every committed `attempt.tracking` event of a measured
+  project, the Attempt and the cgroup the host registered.
+
+Nothing here opens the database itself, and no system sqlite3 is used: every row comes through `select`.
 """
 from __future__ import annotations
-import json, subprocess
+import hashlib
+import json
+import os
 from pathlib import Path
+import subprocess
 
+# The readback fields that are a reading of the file, not of authoritative rows: compared only on an un-upgraded
+# copy. `journal_mode_immutable` is recorded, never judged (CR042-402).
+FILE_FIELDS = ('header', 'user_version', 'schema', 'tables', 'events_sequence')
+NOT_JUDGED = ('journal_mode_immutable',)
+# State tables an upgrade must leave as they are; the Attempt tables also prove no dispatch.
+STATE_COUNTS = {
+    'runs_by_state': "SELECT state, count(*) FROM runs GROUP BY state ORDER BY state",
+    'tasks_by_role_state': "SELECT role, state, count(*) FROM tasks GROUP BY role, state ORDER BY role, state",
+    'tasks_by_run_state': "SELECT r.state, t.state, count(*) FROM tasks t JOIN runs r ON r.run_id = t.run_id "
+                          "GROUP BY 1, 2 ORDER BY 1, 2",
+    'attempts_by_state': "SELECT state, count(*) FROM attempts GROUP BY state ORDER BY state",
+    'effects_by_state': "SELECT state, count(*) FROM effects GROUP BY state ORDER BY state",
+    'candidates_by_state': "SELECT state, count(*) FROM candidates GROUP BY state ORDER BY state",
+    'reports_by_role_status_state': "SELECT role, status, state, count(*) FROM independent_reports "
+                                    "GROUP BY role, status, state ORDER BY role, status, state",
+    'artifacts_by_bytes': "SELECT bytes, count(*) FROM artifacts GROUP BY bytes ORDER BY bytes",
+}
 ATTEMPT_TRACKING = "SELECT seq, run_id, payload_json FROM events WHERE kind = 'attempt.tracking' ORDER BY seq"
+# Event kinds that mean the candidate dispatched or ran an Attempt.
+DISPATCH_KINDS = ('schedule.round', 'attempt.created', 'attempt.moved', 'candidate_ready', 'verification.attempt_started')
 
 
 class ReadbackError(Exception):
     pass
 
 
-def select(helper: Path, db: Path, sql: str, mode: str = '--readonly', timeout: float = 60) -> list[dict]:
-    """The rows of one read-only statement, as dicts by column name."""
-    r = subprocess.run([str(helper), 'select', mode, str(db), sql], capture_output=True, text=True, timeout=timeout)
-    if r.returncode != 0:
-        raise ReadbackError(f'm4-sqlite select ({r.returncode}): {r.stderr.strip()[-500:]}')
+def select(helper, db, sql, mode='--immutable', columns=False, timeout=None):
+    """The rows (lists) of one read-only statement through `m4-sqlite select`; (columns, rows) when `columns`."""
+    result = subprocess.run([str(helper), 'select', mode, str(db), sql], capture_output=True, text=True,
+                            timeout=timeout)
+    if result.returncode != 0:
+        raise ReadbackError(f'm4-sqlite select failed ({result.returncode}): {result.stderr.strip()[-500:]} [{sql}]')
     try:
-        out = json.loads(r.stdout)
-        return [dict(zip(out['columns'], row)) for row in out['rows']]
+        out = json.loads(result.stdout)
+        return (out['columns'], out['rows']) if columns else out['rows']
     except (ValueError, KeyError, TypeError) as exc:
-        raise ReadbackError(f'm4-sqlite select: unexpected output ({exc})') from None
+        raise ReadbackError(f'm4-sqlite select: unexpected output ({exc}) [{sql}]') from None
 
 
-def attempt_registrations(helper: Path, db: Path) -> list[dict]:
+def counts(rows):
+    """The helper's `json_counts`: the last column is the count, the others joined by '/' are the key."""
+    return {'/'.join(str(v) for v in r[:-1]): r[-1] for r in rows}
+
+
+def sha256_hex(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def header(db):
+    with open(db, 'rb') as f:
+        head = f.read(100)
+    return {'write_version': head[18], 'read_version': head[19]}, int.from_bytes(head[60:64], 'big')
+
+
+def object_files(objects):
+    """(relative path, bytes, sha256) of every regular file under `objects`, sorted; anything else is an error."""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(objects):
+        for name in dirnames:
+            if os.path.islink(os.path.join(dirpath, name)):
+                raise ReadbackError(f'{os.path.join(dirpath, name)}: not a regular file')
+        for name in filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink() or not path.is_file():
+                raise ReadbackError(f'{path}: not a regular file')
+            data = path.read_bytes()
+            out.append((str(path.relative_to(objects)), len(data), sha256_hex(data)))
+    return sorted(out)
+
+
+def fixture_fields(helper, db, objects, max_seq, ranges=None, mode='--immutable'):
+    """The readback fields from rows, authoritative rows only (seq <= `max_seq`)."""
+    m = int(max_seq)
+    q = lambda sql: select(helper, db, sql, mode)
+    out = {}
+    out['header'], out['user_version'] = header(db)
+    out['schema'] = q("SELECT type, name, tbl_name FROM sqlite_master ORDER BY type, name")
+    tables = [n for t, n, _ in out['schema'] if t == 'table' and not n.startswith('sqlite_')]
+    out['tables'] = {}
+    for name in tables:
+        quoted = name.replace('"', '""')
+        where = f' WHERE seq <= {m}' if name == 'events' else ''
+        out['tables'][name] = q(f'SELECT count(*) FROM "{quoted}"{where}')[0][0]
+    out['max_seq'] = q(f'SELECT max(seq) FROM events WHERE seq <= {m}')[0][0]
+    sequence = q("SELECT seq FROM sqlite_sequence WHERE name = 'events'")
+    out['events_sequence'] = sequence[0][0] if sequence else None
+    out['events_by_kind'] = counts(q(f'SELECT kind, count(*) FROM events WHERE seq <= {m} GROUP BY kind ORDER BY kind'))
+    for name, sql in STATE_COUNTS.items():
+        out[name] = counts(q(sql))
+    out['outbox_by_kind_recipient_state'] = counts(q(
+        "SELECT coalesce(e.kind, 'no-event'), o.recipient_role, o.state, count(*) FROM outbox o "
+        f"LEFT JOIN events e ON e.seq = o.event_seq WHERE o.event_seq <= {m} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"))
+    out['specs'] = q("SELECT spec_id, sha256, revision FROM specs ORDER BY revision")
+    out['spec_changes'] = q(f"SELECT seq, run_id, payload_json FROM events WHERE kind = 'spec.changed' AND seq <= {m} "
+                            "ORDER BY seq")
+    out['iterations'] = q(
+        "WITH closes AS (SELECT run_id, seq, json_extract(payload_json, '$.iteration') AS number, "
+        "json_extract(payload_json, '$.candidate_id') AS candidate, json_extract(payload_json, '$.verdict') AS verdict "
+        f"FROM events WHERE kind = 'iteration.completed' AND seq <= {m}) "
+        "SELECT c.run_id, c.number, c.candidate, c.verdict, "
+        "coalesce(lag(c.seq) OVER (PARTITION BY c.run_id ORDER BY c.seq), "
+        f"(SELECT min(p.seq) FROM events p WHERE p.run_id = c.run_id AND p.kind = 'plan.imported' AND p.seq <= {m})) "
+        "AS start_seq, c.seq AS close_seq, "
+        "(SELECT i.iteration_id FROM iterations i WHERE i.run_id = c.run_id AND i.number = c.number) AS iteration_id "
+        "FROM closes c ORDER BY c.run_id, c.seq")
+    out['iteration_rows_unclosed'] = q(
+        "SELECT i.iteration_id, i.run_id, i.number FROM iterations i WHERE NOT EXISTS (SELECT 1 FROM events e "
+        f"WHERE e.kind = 'iteration.completed' AND e.seq <= {m} AND e.run_id = i.run_id "
+        "AND json_extract(e.payload_json, '$.iteration') = i.number) ORDER BY i.run_id, i.number")
+    out['fixture_attempts'] = q(
+        "WITH f AS MATERIALIZED (SELECT json_extract(payload_json, '$.attempt_id') AS attempt_id, count(*) AS rows, "
+        "sum(octet_length(event_id) + octet_length(kind) + octet_length(payload_json)) AS bytes, min(seq) AS first_seq, "
+        f"max(seq) AS last_seq FROM events WHERE kind = 'adapter.item' AND seq <= {m} GROUP BY 1), "
+        "moved AS MATERIALIZED (SELECT json_extract(payload_json, '$.attempt_id') AS attempt_id, max(seq) AS seq "
+        f"FROM events WHERE kind = 'attempt.moved' AND seq <= {m} GROUP BY 1), "
+        "ready AS MATERIALIZED (SELECT json_extract(payload_json, '$.attempt_id') AS attempt_id, "
+        f"json_extract(payload_json, '$.candidate_id') AS candidate FROM events WHERE kind = 'candidate_ready' AND seq <= {m}) "
+        "SELECT f.attempt_id, t.role, t.run_id, a.state, f.rows, f.bytes, f.first_seq, f.last_seq, "
+        "mv.seq AS ended_seq, json_extract(e.payload_json, '$.to') AS ended_to, "
+        "coalesce(r.candidate_id, rd.candidate) AS candidate "
+        "FROM f LEFT JOIN attempts a ON a.attempt_id = f.attempt_id LEFT JOIN tasks t ON t.task_id = a.task_id "
+        "LEFT JOIN moved mv ON mv.attempt_id = f.attempt_id LEFT JOIN events e ON e.seq = mv.seq "
+        "LEFT JOIN ready rd ON rd.attempt_id = f.attempt_id "
+        "LEFT JOIN independent_reports r ON r.attempt_id = f.attempt_id ORDER BY f.first_seq")
+    artifacts = q("SELECT artifact_id, sha256, path, bytes, mime FROM artifacts ORDER BY artifact_id")
+    lines = sorted(f'{a} {s} {p} {b} {mi}\n' for a, s, p, b, mi in artifacts)
+    out['artifacts'] = {'rows': len(artifacts), 'bytes': sum(max(r[3], 0) for r in artifacts),
+                        'digest': sha256_hex(''.join(lines).encode())}
+    by_path = {p: (s, b) for _a, s, p, b, _m in artifacts}
+    files = object_files(objects)
+    listed, unregistered, mismatched, seen = [], [], [], set()
+    for rel, size, sha in files:
+        path = f'.hoh/objects/{rel}'
+        listed.append(f'{path} {size} {sha}\n')
+        if path in by_path:
+            seen.add(path)
+            if by_path[path] != (sha, size):
+                mismatched.append([path, size, sha])
+        else:
+            unregistered.append([path, size, sha])
+    out['objects'] = {'files': len(files), 'bytes': sum(f[1] for f in files),
+                      'digest': sha256_hex(''.join(listed).encode()), 'unregistered': unregistered,
+                      'mismatched': mismatched, 'missing': [[p] for p in sorted(by_path) if p not in seen]}
+    references = q("SELECT e.seq, json_extract(e.payload_json, '$.attempt_id'), json_extract(j.value, '$.artifact_id') "
+                   "FROM events e, json_each(e.payload_json, '$.items') j "
+                   f"WHERE e.kind = 'attempt.artifacts' AND e.seq <= {m} ORDER BY e.seq, j.key")
+    ids = {a[0] for a in artifacts}
+    named = {r[2] for r in references if r[2] is not None}
+    referenced, unreferenced = {}, {}
+    for a in artifacts:
+        side = referenced if a[0] in named else unreferenced
+        side[str(a[3])] = side.get(str(a[3]), 0) + 1
+    out['references'] = {'items': len(references), 'rows_named': len(named),
+                         'dangling': [r for r in references if r[2] is None or r[2] not in ids],
+                         'referenced_by_bytes': dict(sorted(referenced.items(), key=lambda kv: int(kv[0]))),
+                         'unreferenced_by_bytes': dict(sorted(unreferenced.items(), key=lambda kv: int(kv[0])))}
+    if ranges is not None:
+        rows = []
+        for before, after in ranges:
+            before, after = int(before), min(int(after), m)
+            got = q("SELECT count(*), coalesce(sum(octet_length(event_id) + octet_length(kind) + octet_length(payload_json)), 0), "
+                    "coalesce(sum(kind = 'adapter.item'), 0), coalesce(sum(CASE WHEN kind = 'adapter.item' THEN "
+                    "octet_length(event_id) + octet_length(kind) + octet_length(payload_json) ELSE 0 END), 0), "
+                    f"min(seq), max(seq) FROM events WHERE seq > {before} AND seq <= {after}")
+            rows.append([before, after, *got[0]])
+        out['ranges'] = rows
+    return out
+
+
+def compare(expected, actual, fields, field=''):
+    """[(field, expected, actual)] of every difference in `fields` (all keys of both when None), recursively."""
+    out = []
+    keys = sorted(set(expected) | set(actual)) if fields is None else fields
+    for key in keys:
+        a, b = expected.get(key), actual.get(key)
+        name = f'{field}.{key}' if field else key
+        if isinstance(a, dict) and isinstance(b, dict):
+            out += compare(a, b, None, name)
+        elif type(a) is not type(b) or a != b:
+            out.append((name, a, b))
+    return out
+
+
+def ranges_of(path):
+    return [tuple(int(v) for v in line.split()) for line in Path(path).read_text().splitlines() if line.strip()]
+
+
+def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable'):
+    """An upgraded clone against the fixture's readback: (mismatches [{code, field, expected, actual}], facts)."""
+    m = manifest_readback['max_seq']
+    now = fixture_fields(helper, db, objects, m, ranges, mode)
+    bad = []
+    authoritative = [k for k in manifest_readback if k not in FILE_FIELDS + NOT_JUDGED and k != 'objects']
+    for name, a, b in compare(manifest_readback, now, authoritative):
+        code = 'FIXTURE_NOT_QUIESCENT' if name.split('.')[0] in ('attempts_by_state', 'effects_by_state') else \
+            'BACKFILL_INVARIANT'
+        bad.append({'code': code, 'field': name, 'expected': a, 'actual': b})
+    # Object files: every fixture object unchanged; the upgrade's own files apart.
+    before = manifest_readback['objects']
+    for key in ('mismatched', 'missing'):
+        if now['objects'][key] != before[key]:
+            bad.append({'code': 'BACKFILL_INVARIANT', 'field': 'objects.' + key, 'expected': before[key],
+                        'actual': now['objects'][key]})
+    q = lambda sql: select(helper, db, sql, mode)
+    added = counts(q(f'SELECT kind, count(*) FROM events WHERE seq > {int(m)} GROUP BY kind ORDER BY kind'))
+    dispatched = {k: v for k, v in added.items() if k in DISPATCH_KINDS}
+    if dispatched:
+        bad.append({'code': 'FIXTURE_NOT_QUIESCENT', 'field': 'events_after_upgrade', 'expected': {},
+                    'actual': dispatched})
+    new_attempts = q(f"SELECT count(*) FROM attempts")[0][0] - sum(manifest_readback['attempts_by_state'].values())
+    if new_attempts:
+        bad.append({'code': 'FIXTURE_NOT_QUIESCENT', 'field': 'attempts', 'expected': 0, 'actual': new_attempts})
+    outbox_after = counts(q("SELECT coalesce(e.kind, 'no-event'), o.recipient_role, o.state, count(*) FROM outbox o "
+                            f"LEFT JOIN events e ON e.seq = o.event_seq WHERE o.event_seq > {int(m)} "
+                            "GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"))
+    facts = {'max_seq_before': m, 'events_after_upgrade_by_kind': added, 'outbox_after_upgrade': outbox_after,
+             'object_files_after': now['objects']['files'], 'object_files_before': before['files'],
+             'unregistered_after': now['objects']['unregistered']}
+    return bad, facts
+
+
+def index_digest(helper, db, h, mode='--immutable'):
+    """Digest of the UI index tables' rows at H, per table and overall, and ui_event_index's coverage of 1..H."""
+    q = lambda sql: select(helper, db, sql, mode)
+    h = int(h)
+    tables = [r[0] for r in q("SELECT name FROM sqlite_master WHERE type = 'table' AND (name LIKE 'ui\\_%' ESCAPE '\\' "
+                              "OR name LIKE 'public\\_%' ESCAPE '\\') ORDER BY name")]
+    per = {}
+    for name in tables:
+        if name == 'ui_index_generations':
+            continue
+        quoted = name.replace('"', '""')
+        columns, _ = select(helper, db, f'SELECT * FROM "{quoted}" LIMIT 0', mode, columns=True)
+        where = f' WHERE seq <= {h}' if 'seq' in columns else ''
+        rows = q(f'SELECT * FROM "{quoted}"{where}')
+        lines = sorted(json.dumps(r, separators=(',', ':')) + '\n' for r in rows)
+        per[name] = {'rows': len(rows), 'sha256': sha256_hex(''.join(lines).encode())}
+    generation = q("SELECT generation, indexed_through, target_watermark, index_ready, active FROM ui_index_generations "
+                   "WHERE active = 1")
+    events = q(f'SELECT count(*) FROM events WHERE seq <= {h}')[0][0]
+    indexed = q(f'SELECT count(*), count(DISTINCT seq) FROM ui_event_index WHERE seq <= {h} '
+                'AND generation = (SELECT generation FROM ui_index_generations WHERE active = 1)')[0]
+    overall = sha256_hex(json.dumps(per, sort_keys=True).encode())
+    return {'h': h, 'tables': per, 'digest': overall, 'active': generation, 'events': events,
+            'indexed': indexed[0], 'indexed_distinct': indexed[1],
+            'complete': bool(generation) and indexed[0] == indexed[1] == events}
+
+
+def attempt_registrations(helper, db, mode='--readonly', timeout=60):
     """Every committed `attempt.tracking` event: the Attempt, how it is tracked and the cgroup the host registered."""
-    rows = []
-    for r in select(helper, db, ATTEMPT_TRACKING):
+    names, rows = select(helper, db, ATTEMPT_TRACKING, mode, columns=True, timeout=timeout)
+    out = []
+    for row in rows:
+        r = dict(zip(names, row))
         payload = json.loads(r['payload_json'])
-        rows.append({'seq': r['seq'], 'run_id': r['run_id'], 'attempt_id': payload.get('attempt_id'),
-                     'tracking': payload.get('tracking'), 'cgroup': payload.get('cgroup'), 'payload': payload})
-    return rows
+        out.append({'seq': r['seq'], 'run_id': r['run_id'], 'attempt_id': payload.get('attempt_id'),
+                    'tracking': payload.get('tracking'), 'cgroup': payload.get('cgroup'), 'payload': payload})
+    return out
 
 
 def under(child: str, parent: str) -> bool:
