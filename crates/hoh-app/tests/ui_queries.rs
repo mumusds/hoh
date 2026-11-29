@@ -2505,10 +2505,10 @@ async fn cr044_host_recovers_a_live_projection_sql_failure_after_ready() -> R {
     Ok(())
 }
 
-#[cfg(debug_assertions)]
 mod ui_queries {
     use super::*;
     mod cr044_cost;
+    #[cfg(debug_assertions)]
     mod cr044_fanout;
     mod cr044_world;
 }
