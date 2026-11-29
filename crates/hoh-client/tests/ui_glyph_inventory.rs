@@ -3,55 +3,68 @@
 //! `tests/fixtures/terminal-width/ui-glyphs.json`. A glyph added to the code and not to the file fails, and so does one
 //! the file keeps after the code dropped it. The width slice checks each entry against the measured tables.
 //!
-//! Scanned: the production modules of every workspace member (the product crates hoh-core, hoh-agents, hoh-client
-//! and hoh-app: a fixed message of hoh-core reaches the TUI as a notice), each walked from its `src/lib.rs` and
-//! `src/main.rs` (`mod name;` is `name.rs` or `name/mod.rs` beside a `lib.rs`/`mod.rs`/`main.rs`, else in the
-//! module's own directory); every string, raw string, byte string, C string, char and byte literal in them, escapes
-//! decoded; the files they `include_str!` or `include_bytes!`; and the ratatui border sets the code selects, each
-//! read from the ratatui crate the client is built with, never typed here. This over-approximates what the TUI draws
-//! (CLI, log, prompt and protocol text is in it too): the width slice shows every entry safe or justifies leaving one
-//! out in review. Excluded: comments (doc comments too, they are not drawn), whatever a `#[cfg]` implying `test`
-//! applies to, and the module files declared in it (`#[cfg(test)] mod tests;`, `#[cfg(test)] mod m { mod tests; }`).
-//! That element ends where its kind ends: `const`, `static`, `let`, `type` and `use` at their own semicolon whatever
-//! blocks the initializer holds; `fn`, `impl`, `mod`, `struct`, `enum`, `trait` at their balanced body; an enum
-//! variant or a struct field (of a definition or a struct expression) at its comma or the closing brace; an
-//! expression statement at its semicolon, a block-like one (`if .. else ..`, `match`, loops) at its last block; a
-//! match arm at its comma or block. A glyph is an extended grapheme cluster holding a non-ASCII code point; a cluster
-//! of whitespace or controls only (U+2028 in a JSON escape, say) is listed apart as `not_glyphs`, compared the same
-//! way.
+//! Cargo decides the targets and a Rust parser reads the code (DC-M4T07S0b); every gap refuses the scan instead of
+//! skipping code:
+//! - Targets: `cargo metadata --no-deps --offline --locked`, run with the `CARGO` the test runs under, names every
+//!   workspace member (the product crates hoh-core, hoh-agents, hoh-client and hoh-app: a fixed message of hoh-core
+//!   reaches the TUI as a notice) and the roots of its lib, bin and proc-macro targets. Tests, benches, examples and
+//!   the build script are not UI sources. A failing command, an unexpected shape or target kind and a root outside
+//!   its package refuse the scan.
+//! - Modules: every file is parsed with syn, and `mod name;` is followed to `name.rs` or `name/mod.rs` in the module's
+//!   directory (a crate root's or a `mod.rs`'s own directory, else the file's stem; inline modules add theirs). A file
+//!   that does not parse, `#[path]`, a module file declared inside a block or an `include!`d file, a module with
+//!   neither or both files, and a `.rs` file under a root's directory that no declaration reaches (as production or
+//!   as test-only) refuse the scan.
+//! - Test-only: a node one of whose own attributes is `#[cfg(test)]`, or a `cfg(all(..))` holding `test`, is skipped
+//!   whole and not descended into; every other predicate (`any(test, ..)`, `not(test)`, features, targets) is
+//!   production. Every syn node type that carries attributes is classified (items, impl, trait and foreign items,
+//!   fields, variants, match arms, statements and locals, expressions, struct-expression and struct-pattern fields,
+//!   fn parameters, generic parameters, macro statements) except patterns: a closure parameter's attributes are on its
+//!   pattern. Guard: a classified node never lets its own test `cfg` reach the attribute visitor, so one that reaches
+//!   it is on a node the classification does not handle, and refuses the scan. The module files a test-only module or
+//!   file declares are test-only.
+//! - Collected from production code: the decoded string, raw string, byte string, C string and char literals; every
+//!   literal token of a macro invocation, a `macro_rules!` body and a non-doc attribute (a `#[cfg(test)]` inside a macro
+//!   body is not classified, so its literals count); the text of the files a literal `include_str!` or
+//!   `include_bytes!` names; the Rust of a literal `include!`, parsed in place. Doc comments and `#[doc]` are not
+//!   drawn. An include of anything but one string literal (`concat!`, `env!`), a byte literal or included file that is
+//!   not UTF-8 and a literal syn cannot read refuse the scan. A glyph is an extended grapheme cluster holding a
+//!   non-ASCII code point; a cluster of whitespace or controls only (U+2028 in a JSON escape, say) is listed apart as
+//!   `not_glyphs`, compared the same way.
+//! - What ratatui draws by itself: a path into `ratatui`, as written or through one `use ratatui::..` of the same file,
+//!   is looked up in `RATATUI`, the table of the items the product may use with what each draws by default, read from
+//!   the locked ratatui 0.30.2 sources and cited by file; an item missing from it refuses the scan. So that one-level
+//!   resolution is complete, the scan refuses, naming the file and line: a ratatui item renamed with `as` (or `extern
+//!   crate ratatui as ..`), a re-export of ratatui, an alias chain (a `use` through a name a ratatui import of the file
+//!   binds, a ratatui module reached by a path that does not start at `ratatui`), a rename of a selecting name
+//!   (`BorderType`, `Borders`, `border`, `symbols`, `widgets`) and a glob import from ratatui or of a selecting name.
+//! - Border sets, each read from the ratatui crate the client is built with: `Borders`, `bordered` and `border!` select
+//!   the default `BorderType`; a `BorderType::Variant` path selects that variant's set wherever the name came from;
+//!   any other `BorderType` (a type, an alias, a parsed or deserialised value, `BorderType::$v`) may be any of the 12,
+//!   so it selects every one, and so does a `border_type` call or method whose last argument is not a
+//!   `BorderType::Variant` path, or a `border_type` that is not called; `border::NAME` selects that named set, and a
+//!   `border_set` whose last argument is not a named `symbols::border` set selects every named set. An unknown variant
+//!   or set name and `merge_borders` refuse the scan.
 //!
-//! Border sets: a `Borders`, `bordered` or `border!` reference selects the default `BorderType`; a
-//! `BorderType::Variant` the variant's set, wherever the name `BorderType` came from (a glob of a local module, a
-//! `super::` path); a `BorderType` that names no variant (a type, a parsed or deserialised value, `BorderType::$v`)
-//! may be any, so it selects every one; a `border::NAME` path that set. So that every such reference is a path this
-//! scanner resolves, it refuses, naming the file and line: a ratatui item renamed with `as` (or `extern crate ratatui
-//! as ..`), a re-export of ratatui (`pub use ratatui::..`), an alias chain (a `use` through a name another `use
-//! ratatui::..` of the file binds, a ratatui module reached through another module's import or a glob), a rename of
-//! a selecting name (`BorderType`, `Borders`, `border`, `symbols`, `widgets`), and a glob import from ratatui or of
-//! a selecting name. A path through a module the file imports from ratatui (`use ratatui::symbols::border;`, then
-//! `border::DOUBLE`) is resolved one level, from that `use`.
-//!
-//! No Rust parser is a dependency (no syn), so a lexer finds the literals. It knows every token form a literal can
-//! hide behind or be mistaken for (nested block comments, raw strings with any number of `#`, char literals beside
-//! lifetimes and labels, raw identifiers, `\` line continuations), and it refuses what it cannot classify instead of
-//! skipping it: a `#[cfg(test)]` on anything but the elements above (a parameter, a tail expression), `#[path]`,
-//! `include!`, an include of anything but one literal or of a file that is not UTF-8, an out-of-line module inside a
-//! block, a byte literal that is not UTF-8, a source file the module walks do not reach, a `[lib]` or `[[bin]]`
-//! target elsewhere than `src/lib.rs`/`src/main.rs`, a glob workspace member, a ratatui widget or symbol set that
-//! draws glyphs of its own other than the border sets, and a border set it does not know. Its limits: a glyph made at
-//! run time (`char::from_u32`, code point arithmetic, `env!` values, a `border::Set` built from run-time strings) or
-//! by a macro from non-literal tokens is not a literal and is not seen; any cfg predicate that does not imply `test`
-//! (features, `debug_assertions`) counts as production.
+//! Limits: a glyph made at run time (`char::from_u32`, code point arithmetic, `env!` values, a `border::Set` built from
+//! run-time strings) or by a macro from non-literal tokens is not a literal and is not seen. The scan over-approximates
+//! what the TUI draws (CLI, log, prompt and protocol text is in it too): the width slice shows every entry safe or
+//! justifies leaving one out in review.
 
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::str::FromStr;
 
+use proc_macro2::{Delimiter, Spacing, Span, TokenStream, TokenTree};
 use ratatui::symbols::border;
 use ratatui::widgets::BorderType;
+use syn::punctuated::Punctuated;
+use syn::visit::{self, Visit};
+use syn::{Attribute, Expr, Lit, Meta, UseTree};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// The product crates (CR-028 §4 rule 6's production UI constants may come from any of them); the scan walks every
@@ -77,1255 +90,204 @@ const SELECTORS: &[&str] = &[
     "BorderType",
     "Borders",
 ];
-/// The ratatui widgets that draw no symbol of their own beyond a block's border set.
-const PLAIN_WIDGETS: &[&str] = &[
-    "self",
-    "Block",
-    "Borders",
-    "BorderType",
-    "Clear",
-    "Paragraph",
-    "Wrap",
-    "Padding",
-    "TitlePosition",
-    "Widget",
-    "StatefulWidget",
-    "WidgetRef",
-    "StatefulWidgetRef",
+
+// ---------------------------------------------------------------------------------------------------------------
+// What ratatui draws by itself
+
+/// What a ratatui item draws without the code handing it the text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Draws {
+    /// No glyph of its own: it lays out, styles or writes the cells and text the code gives it.
+    Nothing,
+    /// The default `BorderType`'s set, for a bordered block.
+    DefaultBorder,
+    /// A `BorderType`: what the border-set rules select (the variant a `use` names after it is that variant's set).
+    BorderType,
+    /// The module of the named border sets: the set named after it.
+    NamedSets,
+}
+
+/// The ratatui items the product may use, by their path under `ratatui` (a path going on into one, as
+/// `Block::bordered` or `Constraint::Length`, is that item), with what each draws by default and the files of the
+/// locked ratatui 0.30.2 sources that show it. An item missing here refuses the scan: read its source and add it.
+/// `the_ratatui_table_cites_the_locked_sources` checks that each file is in the locked package and that the files of
+/// an item drawing nothing hold no non-ASCII production literal.
+const RATATUI: &[(&[&str], Draws, &[&str])] = &[
+    (
+        &["Frame"],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/terminal/frame.rs"],
+    ),
+    (
+        &["Terminal"],
+        Draws::Nothing,
+        &[
+            "ratatui-core-0.1.2/src/terminal.rs",
+            "ratatui-core-0.1.2/src/terminal/render.rs",
+            "ratatui-core-0.1.2/src/terminal/buffers.rs",
+            "ratatui-core-0.1.2/src/terminal/cursor.rs",
+        ],
+    ),
+    (
+        &["backend", "CrosstermBackend"],
+        Draws::Nothing,
+        &["ratatui-crossterm-0.1.2/src/lib.rs"],
+    ),
+    (
+        &["buffer", "Buffer"],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/buffer/buffer.rs"],
+    ),
+    (
+        &["buffer", "CellWidth"],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/buffer/cell_width.rs"],
+    ),
+    // The crossterm crate ratatui re-exports: it writes what it is given.
+    (
+        &["crossterm"],
+        Draws::Nothing,
+        &["ratatui-crossterm-0.1.2/src/lib.rs"],
+    ),
+    (
+        &["layout", "Constraint"],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/layout/constraint.rs"],
+    ),
+    (
+        &["layout", "Layout"],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/layout/layout.rs"],
+    ),
+    (
+        &["layout", "Rect"],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/layout/rect.rs"],
+    ),
+    (
+        &["style", "Modifier"],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/style.rs"],
+    ),
+    (
+        &["style", "Style"],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/style.rs"],
+    ),
+    (
+        &["text", "Line"],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/text/line.rs"],
+    ),
+    (
+        &["text", "Span"],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/text/span.rs"],
+    ),
+    // A block draws its border set when bordered: the border-set rules select it.
+    (
+        &["widgets", "Block"],
+        Draws::Nothing,
+        &["ratatui-widgets-0.3.2/src/block.rs"],
+    ),
+    (
+        &["widgets", "BorderType"],
+        Draws::BorderType,
+        &["ratatui-widgets-0.3.2/src/borders.rs"],
+    ),
+    (
+        &["widgets", "Borders"],
+        Draws::DefaultBorder,
+        &["ratatui-widgets-0.3.2/src/borders.rs"],
+    ),
+    (
+        &["widgets", "Clear"],
+        Draws::Nothing,
+        &["ratatui-widgets-0.3.2/src/clear.rs"],
+    ),
+    (
+        &["widgets", "Paragraph"],
+        Draws::Nothing,
+        &[
+            "ratatui-widgets-0.3.2/src/paragraph.rs",
+            "ratatui-widgets-0.3.2/src/reflow.rs",
+        ],
+    ),
+    (
+        &["widgets", "Wrap"],
+        Draws::Nothing,
+        &["ratatui-widgets-0.3.2/src/paragraph.rs"],
+    ),
+    (
+        &["widgets", "Widget"],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/widgets/widget.rs"],
+    ),
+    (
+        &["symbols", "border"],
+        Draws::NamedSets,
+        &["ratatui-core-0.1.2/src/symbols/border.rs"],
+    ),
+    // The `border!` macro: it builds `Borders`.
+    (
+        &["border"],
+        Draws::DefaultBorder,
+        &["ratatui-widgets-0.3.2/src/borders.rs"],
+    ),
 ];
 
-// ---------------------------------------------------------------------------------------------------------------
-// Lexer
+/// The non-ASCII literals a cited file of an item drawing nothing holds without drawing them, and why.
+const NOT_DRAWN: &[(&str, &[&str], &str)] = &[(
+    "ratatui-core-0.1.2/src/buffer/cell_width.rs",
+    &["\u{FF9E}", "\u{FF9F}"],
+    "the halfwidth sound marks cell_width compares a measured string's chars with; it writes no cell",
+)];
 
-#[derive(Debug, Clone, PartialEq)]
-enum Kind {
-    Ident(String),
-    Punct(char),
-    /// A literal's decoded text.
-    Literal(String),
-    /// A byte literal whose bytes are not UTF-8: refused where it is production code.
-    NotUtf8,
-    Lifetime,
-    Number,
-}
+/// The named sets of `symbols::border`; `the_ratatui_table_cites_the_locked_sources` checks the list against the
+/// locked source.
+const NAMED_SETS: [&str; 18] = [
+    "PLAIN",
+    "ROUNDED",
+    "DOUBLE",
+    "THICK",
+    "LIGHT_DOUBLE_DASHED",
+    "HEAVY_DOUBLE_DASHED",
+    "LIGHT_TRIPLE_DASHED",
+    "HEAVY_TRIPLE_DASHED",
+    "LIGHT_QUADRUPLE_DASHED",
+    "HEAVY_QUADRUPLE_DASHED",
+    "QUADRANT_OUTSIDE",
+    "QUADRANT_INSIDE",
+    "ONE_EIGHTH_WIDE",
+    "ONE_EIGHTH_TALL",
+    "PROPORTIONAL_WIDE",
+    "PROPORTIONAL_TALL",
+    "FULL",
+    "EMPTY",
+];
 
-#[derive(Debug, Clone)]
-struct Token {
-    kind: Kind,
-    line: usize,
-    /// Byte offsets in the source: `=>` is two adjacent puncts.
-    start: usize,
-    end: usize,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Quote {
-    Str,
-    Bytes,
-    CStr,
-}
-
-struct Lexer {
-    chars: Vec<(usize, char)>,
-    at: usize,
-    line: usize,
-    len: usize,
-}
-
-impl Lexer {
-    fn peek(&self, k: usize) -> Option<char> {
-        self.chars.get(self.at + k).map(|&(_, c)| c)
-    }
-
-    fn offset(&self) -> usize {
-        self.chars.get(self.at).map_or(self.len, |&(o, _)| o)
-    }
-
-    fn bump(&mut self) -> Option<char> {
-        let c = self.peek(0)?;
-        self.at += 1;
-        if c == '\n' {
-            self.line += 1;
-        }
-        Some(c)
-    }
-
-    fn fail(&self, what: &str) -> String {
-        format!("line {}: {what}", self.line)
-    }
-
-    fn block_comment(&mut self) -> Result<(), String> {
-        let line = self.line;
-        self.at += 2;
-        let mut depth = 1;
-        while depth > 0 {
-            match (self.peek(0), self.peek(1)) {
-                (Some('/'), Some('*')) => {
-                    self.at += 2;
-                    depth += 1;
-                }
-                (Some('*'), Some('/')) => {
-                    self.at += 2;
-                    depth -= 1;
-                }
-                (Some(_), _) => {
-                    self.bump();
-                }
-                (None, _) => return Err(format!("line {line}: unterminated block comment")),
-            }
-        }
-        Ok(())
-    }
-
-    fn ident_chars(&mut self) -> String {
-        let mut s = String::new();
-        while let Some(c) = self.peek(0).filter(|&c| c == '_' || c.is_alphanumeric()) {
-            s.push(c);
-            self.bump();
-        }
-        s
-    }
-
-    fn hex(&mut self, digits: usize) -> Result<u32, String> {
-        let mut v = 0;
-        for _ in 0..digits {
-            let d = self
-                .bump()
-                .and_then(|c| c.to_digit(16))
-                .ok_or_else(|| self.fail("bad \\x escape"))?;
-            v = v * 16 + d;
-        }
-        Ok(v)
-    }
-
-    /// One escape after its backslash, appended to `out` as UTF-8 (or as a raw byte in byte and C strings).
-    fn escape(&mut self, quote: Quote, out: &mut Vec<u8>) -> Result<(), String> {
-        let c = self
-            .bump()
-            .ok_or_else(|| self.fail("unterminated escape"))?;
-        let simple = match c {
-            'n' => Some(b'\n'),
-            'r' => Some(b'\r'),
-            't' => Some(b'\t'),
-            '\\' => Some(b'\\'),
-            '0' => Some(0),
-            '\'' => Some(b'\''),
-            '"' => Some(b'"'),
-            _ => None,
-        };
-        if let Some(b) = simple {
-            out.push(b);
-            return Ok(());
-        }
-        match c {
-            'x' => {
-                let v = self.hex(2)?;
-                if quote == Quote::Str && v > 0x7f {
-                    return Err(self.fail("\\x escape above 0x7f in a string"));
-                }
-                out.push(v as u8);
-            }
-            'u' if quote != Quote::Bytes => {
-                if self.bump() != Some('{') {
-                    return Err(self.fail("bad \\u escape"));
-                }
-                let mut v = 0u32;
-                loop {
-                    match self.bump() {
-                        Some('}') => break,
-                        Some('_') => {}
-                        Some(d) if d.is_ascii_hexdigit() => {
-                            v = v * 16 + d.to_digit(16).unwrap_or(0)
-                        }
-                        _ => return Err(self.fail("bad \\u escape")),
-                    }
-                }
-                let ch = char::from_u32(v)
-                    .ok_or_else(|| self.fail("\\u escape is not a scalar value"))?;
-                out.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
-            }
-            '\n' => {
-                while self
-                    .peek(0)
-                    .is_some_and(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
-                {
-                    self.bump();
-                }
-            }
-            other => return Err(self.fail(&format!("unknown escape \\{other}"))),
-        }
-        Ok(())
-    }
-
-    fn text(bytes: Vec<u8>) -> Kind {
-        String::from_utf8(bytes).map_or(Kind::NotUtf8, Kind::Literal)
-    }
-
-    /// The rest of a quoted literal after its opening `"`.
-    fn quoted(&mut self, quote: Quote) -> Result<Kind, String> {
-        let mut out = Vec::new();
-        loop {
-            match self.bump() {
-                None => return Err(self.fail("unterminated string")),
-                Some('"') => return Ok(Self::text(out)),
-                Some('\\') => self.escape(quote, &mut out)?,
-                Some(c) => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
-            }
-        }
-    }
-
-    /// The rest of a raw literal after its `r`: `#`s, `"`, verbatim text, `"` and as many `#`s.
-    fn raw(&mut self) -> Result<Kind, String> {
-        let mut hashes = 0;
-        while self.peek(0) == Some('#') {
-            self.bump();
-            hashes += 1;
-        }
-        if self.bump() != Some('"') {
-            return Err(self.fail("bad raw string"));
-        }
-        let mut s = String::new();
-        loop {
-            match self.bump() {
-                None => return Err(self.fail("unterminated raw string")),
-                Some('"') if (0..hashes).all(|k| self.peek(k) == Some('#')) => {
-                    self.at += hashes;
-                    return Ok(Kind::Literal(s));
-                }
-                Some(c) => s.push(c),
-            }
-        }
-    }
-
-    /// A char literal or a lifetime/label, at its `'`.
-    fn quote_or_lifetime(&mut self, quote: Quote) -> Result<Kind, String> {
-        self.bump();
-        let mut out = Vec::new();
-        match (self.peek(0), self.peek(1)) {
-            (Some('\\'), _) => {
-                self.bump();
-                self.escape(quote, &mut out)?;
-            }
-            (Some(c), Some('\'')) => {
-                self.bump();
-                out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
-            }
-            (Some(c), _) if quote == Quote::Str && (c == '_' || c.is_alphabetic()) => {
-                self.ident_chars();
-                return Ok(Kind::Lifetime);
-            }
-            _ => return Err(self.fail("unreadable char literal")),
-        }
-        if self.bump() != Some('\'') {
-            return Err(self.fail("unterminated char literal"));
-        }
-        Ok(Self::text(out))
-    }
-
-    fn word(&mut self) -> Result<Kind, String> {
-        let s = self.ident_chars();
-        let next = self.peek(0);
-        Ok(match (s.as_str(), next) {
-            ("r", Some('#')) if self.peek(1).is_some_and(|c| c == '_' || c.is_alphabetic()) => {
-                self.bump();
-                Kind::Ident(self.ident_chars())
-            }
-            ("r" | "br" | "cr", Some('"' | '#')) => self.raw()?,
-            ("b", Some('"')) => {
-                self.bump();
-                self.quoted(Quote::Bytes)?
-            }
-            ("c", Some('"')) => {
-                self.bump();
-                self.quoted(Quote::CStr)?
-            }
-            ("b", Some('\'')) => self.quote_or_lifetime(Quote::Bytes)?,
-            _ => Kind::Ident(s),
-        })
-    }
-
-    fn number(&mut self) {
-        while let Some(c) = self.peek(0) {
-            if c == '_'
-                || c.is_ascii_alphanumeric()
-                || (c == '.' && self.peek(1).is_some_and(|d| d.is_ascii_digit()))
-            {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-    }
-}
-
-fn lex(src: &str) -> Result<Vec<Token>, String> {
-    let mut lx = Lexer {
-        chars: src.char_indices().collect(),
-        at: 0,
-        line: 1,
-        len: src.len(),
-    };
-    let mut out = Vec::new();
-    while let Some(c) = lx.peek(0) {
-        let (start, line) = (lx.offset(), lx.line);
-        let kind = if c.is_whitespace() {
-            lx.bump();
-            continue;
-        } else if c == '/' && lx.peek(1) == Some('/') {
-            while lx.peek(0).is_some_and(|c| c != '\n') {
-                lx.bump();
-            }
-            continue;
-        } else if c == '/' && lx.peek(1) == Some('*') {
-            lx.block_comment()?;
-            continue;
-        } else if c == '"' {
-            lx.bump();
-            lx.quoted(Quote::Str)?
-        } else if c == '\'' {
-            lx.quote_or_lifetime(Quote::Str)?
-        } else if c.is_ascii_digit() {
-            lx.number();
-            Kind::Number
-        } else if c == '_' || c.is_alphabetic() {
-            lx.word()?
-        } else {
-            lx.bump();
-            Kind::Punct(c)
-        };
-        out.push(Token {
-            kind,
-            line,
-            start,
-            end: lx.offset(),
-        });
-    }
-    Ok(out)
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// Items, attributes and cfg(test)
-
-fn punct(t: &[Token], i: usize) -> Option<char> {
-    match t.get(i).map(|t| &t.kind) {
-        Some(Kind::Punct(c)) => Some(*c),
-        _ => None,
-    }
-}
-
-fn ident(t: &[Token], i: usize) -> Option<&str> {
-    match t.get(i).map(|t| &t.kind) {
-        Some(Kind::Ident(s)) => Some(s),
-        _ => None,
-    }
-}
-
-fn line(t: &[Token], i: usize) -> usize {
-    t.get(i).or(t.last()).map_or(0, |t| t.line)
-}
-
-fn colons(t: &[Token], i: usize) -> bool {
-    punct(t, i) == Some(':') && punct(t, i + 1) == Some(':') && t[i].end == t[i + 1].start
-}
-
-fn arrow(t: &[Token], i: usize) -> bool {
-    punct(t, i) == Some('=') && punct(t, i + 1) == Some('>') && t[i].end == t[i + 1].start
-}
-
-/// The index of the bracket closing the one at `open`.
-fn close(t: &[Token], open: usize) -> Result<usize, String> {
-    let mut stack = Vec::new();
-    for (k, token) in t.iter().enumerate().skip(open) {
-        match token.kind {
-            Kind::Punct(c @ ('(' | '[' | '{')) => stack.push(c),
-            Kind::Punct(c @ (')' | ']' | '}')) => {
-                let expected = match stack.pop() {
-                    Some('(') => ')',
-                    Some('[') => ']',
-                    _ => '}',
-                };
-                if c != expected {
-                    return Err(format!("line {}: unbalanced {c}", token.line));
-                }
-                if stack.is_empty() {
-                    return Ok(k);
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(format!("line {}: unclosed bracket", line(t, open)))
-}
-
-/// The attribute at `i` (`#[...]` or `#![...]`): its end, whether it is inner, and its content.
-fn attribute(t: &[Token], i: usize) -> Option<(usize, bool, std::ops::Range<usize>)> {
-    if punct(t, i) != Some('#') {
-        return None;
-    }
-    let inner = punct(t, i + 1) == Some('!');
-    let open = i + 1 + usize::from(inner);
-    if punct(t, open) != Some('[') {
-        return None;
-    }
-    let end = close(t, open).ok()?;
-    Some((end + 1, inner, open + 1..end))
-}
-
-/// Whether a cfg predicate holds only under `test`.
-fn implies_test(p: &[Token]) -> Result<bool, String> {
-    let args = |p: &[Token]| -> Vec<Vec<Token>> {
-        let mut out = vec![Vec::new()];
-        let mut depth = 0;
-        for token in &p[2..p.len() - 1] {
-            match token.kind {
-                Kind::Punct('(') => depth += 1,
-                Kind::Punct(')') => depth -= 1,
-                Kind::Punct(',') if depth == 0 => {
-                    out.push(Vec::new());
-                    continue;
-                }
-                _ => {}
-            }
-            if let Some(last) = out.last_mut() {
-                last.push(token.clone());
-            }
-        }
-        out.into_iter().filter(|a| !a.is_empty()).collect()
-    };
-    let call = p.len() >= 3 && punct(p, 1) == Some('(') && punct(p, p.len() - 1) == Some(')');
-    match ident(p, 0) {
-        Some("test") if p.len() == 1 => Ok(true),
-        Some("all") if call => Ok(args(p)
-            .iter()
-            .map(|a| implies_test(a))
-            .collect::<Result<Vec<_>, _>>()?
-            .contains(&true)),
-        Some("any") if call => {
-            let each = args(p)
-                .iter()
-                .map(|a| implies_test(a))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(!each.is_empty() && each.iter().all(|&x| x))
-        }
-        Some("not") if call => Ok(false),
-        Some(_) if p.len() == 1 || (p.len() == 3 && punct(p, 1) == Some('=')) => Ok(false),
-        _ => Err(format!("line {}: unreadable cfg predicate", line(p, 0))),
-    }
-}
-
-/// Whether an attribute's content makes what follows test-only; `#[path]` is refused.
-fn attribute_is_test(t: &[Token], content: std::ops::Range<usize>) -> Result<bool, String> {
-    let c = &t[content];
-    if (0..c.len()).any(|k| ident(c, k) == Some("path") && punct(c, k + 1) == Some('=')) {
-        return Err(format!("line {}: #[path] is refused", line(c, 0)));
-    }
-    if ident(c, 0) == Some("cfg") && punct(c, 1) == Some('(') && punct(c, c.len() - 1) == Some(')')
-    {
-        return implies_test(&c[2..c.len() - 1]);
-    }
-    Ok(false)
-}
-
-/// The end of the element a test-only attribute applies to (`i` is its first token after the attributes), and the
-/// name of the module file it declares, if it is one.
-fn skip_element(t: &[Token], i: usize) -> Result<(usize, Option<String>), String> {
-    let unplaced = || {
-        format!(
-            "line {}: a #[cfg(test)] on something that is neither an item nor a match arm nor a statement ending in `;`",
-            line(t, i)
-        )
-    };
-    let mut j = i;
-    if ident(t, j) == Some("pub") {
-        j += 1;
-        if punct(t, j) == Some('(') {
-            j = close(t, j)? + 1;
-        }
-    }
-    // Qualifiers of a function, impl, trait or extern block (`const NAME` and `const _` are constants instead),
-    // taken only when an item or a block follows them.
-    let after_visibility = j;
-    loop {
-        match (ident(t, j), t.get(j + 1).map(|t| &t.kind)) {
-            (Some("async" | "unsafe" | "safe" | "move"), _) => j += 1,
-            (Some("const"), Some(Kind::Ident(w)))
-                if matches!(w.as_str(), "fn" | "async" | "unsafe" | "extern") =>
-            {
-                j += 1
-            }
-            (Some("extern"), Some(Kind::Literal(_))) => j += 2,
-            _ => break,
-        }
-    }
-    const ITEMS: &[&str] = &[
-        "const",
-        "static",
-        "let",
-        "type",
-        "use",
-        "extern",
-        "mod",
-        "macro_rules",
-        "fn",
-        "impl",
-        "struct",
-        "enum",
-        "union",
-        "trait",
-    ];
-    if ident(t, j) == Some("const") && punct(t, j + 1) == Some('{') {
-        // An inline const block, `const { .. }`.
-        return Ok((close(t, j + 1)? + 1, None));
-    }
-    match ident(t, j) {
-        // A statement-like item: its initializer may hold any number of blocks (`if .. {} else {}`, `{} + {}`,
-        // `let .. else {}`), so it ends at its own semicolon.
-        Some("const" | "static" | "let" | "type" | "use") => {
-            return Ok((semicolon(t, j)? + 1, None));
-        }
-        Some("extern") if ident(t, j + 1) == Some("crate") => {
-            return Ok((semicolon(t, j)? + 1, None));
-        }
-        Some("mod") if punct(t, j + 2) == Some(';') => {
-            return Ok((j + 3, ident(t, j + 1).map(str::to_owned)));
-        }
-        Some("macro_rules") if punct(t, j + 1) == Some('!') => {
-            let open = j + 3;
-            return match punct(t, open) {
-                Some('{') => Ok((close(t, open)? + 1, None)),
-                Some('(' | '[') => {
-                    let end = close(t, open)? + 1;
-                    Ok((end + usize::from(punct(t, end) == Some(';')), None))
-                }
-                _ => Err(unplaced()),
-            };
-        }
-        // An item with a body ends at its balanced body, the first brace outside its generics, or at the semicolon
-        // of a bodiless form (`struct S;`, `struct S(u8);`, `fn f();`).
-        Some(w) if ITEMS.contains(&w) => return Ok((body_end(t, j)?, None)),
-        _ if j > after_visibility && punct(t, j) == Some('{') => {
-            // `unsafe { .. }`, `async move { .. }`, `extern "C" { .. }`.
-            return Ok((close(t, j)? + 1, None));
-        }
-        _ => j = after_visibility,
-    }
-    // A macro invoked with braces (`thread_local! { .. }`, `::std::thread_local! { .. }`) ends at its brace; one with
-    // parentheses or brackets is a statement or a pattern like any other.
-    let mut m = j + 2 * usize::from(colons(t, j));
-    while ident(t, m).is_some() && colons(t, m + 1) {
-        m += 3;
-    }
-    if ident(t, m).is_some() && punct(t, m + 1) == Some('!') && punct(t, m + 2) == Some('{') {
-        return Ok((close(t, m + 2)? + 1, None));
-    }
-    if punct(t, j) == Some('{') {
-        // A block statement.
-        return Ok((close(t, j)? + 1, None));
-    }
-    // A block-like expression statement ends at its block (an `if` at the last block of its `else` chain) and needs
-    // no semicolon. Its header holds no brace outside brackets (no struct literal is allowed there); a brace that is
-    // one anyway ends the skip early, so what follows is scanned as production, never the other way.
-    let mut k = j;
-    if matches!(t.get(k).map(|t| &t.kind), Some(Kind::Lifetime)) && punct(t, k + 1) == Some(':') {
-        k += 2;
-    }
-    if let Some(keyword @ ("if" | "match" | "while" | "for" | "loop")) = ident(t, k) {
-        loop {
-            k = header_brace(t, k + 1)?;
-            k = close(t, k)? + 1;
-            if keyword != "if" || ident(t, k) != Some("else") {
-                return Ok((k, None));
-            }
-            // `else if ..` continues the chain at its `if`, `else { .. }` at the `else` before its block.
-            if ident(t, k + 1) == Some("if") {
-                k += 1;
-            }
-        }
-    }
-    if k != j {
-        // A labelled block, `'a: { .. }`.
-        return match punct(t, k) {
-            Some('{') => Ok((close(t, k)? + 1, None)),
-            _ => Err(unplaced()),
-        };
-    }
-    loop {
-        if arrow(t, k) {
-            break;
-        }
-        match t.get(k).map(|t| &t.kind) {
-            // An expression statement, `call(..);`.
-            Some(Kind::Punct(';')) if k > j => return Ok((k + 1, None)),
-            None | Some(Kind::Punct(',' | ';' | ')' | ']' | '}')) => return Err(unplaced()),
-            Some(Kind::Punct('(' | '[' | '{')) => k = close(t, k)? + 1,
-            _ => k += 1,
-        }
-    }
-    k += 2;
-    if punct(t, k) == Some('{') {
-        k = close(t, k)? + 1;
-        return Ok((k + usize::from(punct(t, k) == Some(',')), None));
-    }
-    loop {
-        match t.get(k).map(|t| &t.kind) {
-            None => return Err(format!("line {}: unterminated match arm", line(t, i))),
-            Some(Kind::Punct(',')) => return Ok((k + 1, None)),
-            Some(Kind::Punct('(' | '[' | '{')) => k = close(t, k)? + 1,
-            Some(Kind::Punct(')' | ']' | '}')) => return Ok((k, None)),
-            _ => k += 1,
-        }
-    }
-}
-
-/// The first brace from `i` outside brackets: the block of a block-like expression's header.
-fn header_brace(t: &[Token], i: usize) -> Result<usize, String> {
-    let mut k = i;
-    loop {
-        match t.get(k).map(|t| &t.kind) {
-            Some(Kind::Punct('{')) => return Ok(k),
-            Some(Kind::Punct('(' | '[')) => k = close(t, k)? + 1,
-            None | Some(Kind::Punct(';' | ')' | ']' | '}')) => {
-                return Err(format!(
-                    "line {}: a block-like statement without its block",
-                    line(t, i)
-                ));
-            }
-            _ => k += 1,
-        }
-    }
-}
-
-/// The end of an enum variant or a struct field that starts at `i`: past its comma, or at the brace closing the body.
-fn element_end(t: &[Token], i: usize) -> Result<usize, String> {
-    let mut k = i;
-    loop {
-        match t.get(k).map(|t| &t.kind) {
-            Some(Kind::Punct(',')) => return Ok(k + 1),
-            Some(Kind::Punct('}')) => return Ok(k),
-            Some(Kind::Punct('(' | '[' | '{')) => k = close(t, k)? + 1,
-            None | Some(Kind::Punct(';' | ')' | ']')) => {
-                return Err(format!(
-                    "line {}: a variant or field without its end",
-                    line(t, i)
-                ));
-            }
-            _ => k += 1,
-        }
-    }
-}
-
-/// The semicolon ending a statement-like item that starts at `i`, every bracket on the way skipped whole.
-fn semicolon(t: &[Token], i: usize) -> Result<usize, String> {
-    let mut k = i;
-    loop {
-        match t.get(k).map(|t| &t.kind) {
-            None => return Err(format!("line {}: unterminated item", line(t, i))),
-            Some(Kind::Punct(';')) => return Ok(k),
-            Some(Kind::Punct('(' | '[' | '{')) => k = close(t, k)? + 1,
-            Some(Kind::Punct(')' | ']' | '}')) => {
-                return Err(format!(
-                    "line {}: an item without its semicolon",
-                    line(t, i)
-                ));
-            }
-            _ => k += 1,
-        }
-    }
-}
-
-/// The end of an item with a body that starts at `i`: past its body, or past a semicolon met first.
-fn body_end(t: &[Token], i: usize) -> Result<usize, String> {
-    match body_brace(t, i)? {
-        Ok(open) => Ok(close(t, open)? + 1),
-        Err(semicolon) => Ok(semicolon + 1),
-    }
-}
-
-/// The body brace of an item that starts at `i`, the first brace outside its generics (a brace inside `<..>` is a
-/// const generic default, an arrow `->` closes no generics), or the semicolon of a bodiless form met first.
-fn body_brace(t: &[Token], i: usize) -> Result<Result<usize, usize>, String> {
-    let mut k = i;
-    let mut angle = 0usize;
-    loop {
-        match t.get(k).map(|t| &t.kind) {
-            None => return Err(format!("line {}: unterminated item", line(t, i))),
-            Some(Kind::Punct('<')) => angle += 1,
-            Some(Kind::Punct('>')) => {
-                let arrow = k > 0
-                    && matches!(punct(t, k - 1), Some('-' | '='))
-                    && t[k - 1].end == t[k].start;
-                if !arrow {
-                    angle = angle.saturating_sub(1);
-                }
-            }
-            Some(Kind::Punct('{')) if angle == 0 => return Ok(Ok(k)),
-            Some(Kind::Punct(';')) if angle == 0 => return Ok(Err(k)),
-            Some(Kind::Punct('(' | '[' | '{')) => {
-                k = close(t, k)? + 1;
-                continue;
-            }
-            Some(Kind::Punct(')' | ']' | '}')) => {
-                return Err(format!("line {}: an item without its body", line(t, i)));
-            }
-            _ => {}
-        }
-        k += 1;
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// One file
-
-/// A flattened `use` leaf (or `extern crate`): its path, the name it binds, whether `as` renamed it (`as _` binds no
-/// name), whether its declaration is a re-export (`pub`, `pub(..)`), and its line.
-struct Use {
-    path: Vec<String>,
-    bound: String,
-    renamed: bool,
-    public: bool,
-    line: usize,
-}
-
-/// An out-of-line module declaration (`mod name;`) and the inline modules it is declared in.
-struct Module {
-    inline: Vec<String>,
-    name: String,
-    test_only: bool,
-    line: usize,
-}
-
-/// The braces open before a token: how many, and which of them are inline module bodies.
-#[derive(Clone, Default)]
-struct Nesting {
-    depth: usize,
-    inline: Vec<(String, usize)>,
-    /// The token index of each open brace, innermost last.
-    opens: Vec<usize>,
-    /// Every open bracket, innermost last.
-    brackets: Vec<char>,
-}
-
-impl Nesting {
-    fn step(&mut self, t: &[Token], i: usize) -> Result<(), String> {
-        match punct(t, i) {
-            Some(c @ ('(' | '[')) => self.brackets.push(c),
-            Some(')' | ']') => {
-                self.brackets.pop();
-            }
-            _ => {}
-        }
-        match punct(t, i) {
-            Some('{') => {
-                self.depth += 1;
-                self.opens.push(i);
-                self.brackets.push('{');
-                if let (true, Some(name)) = (
-                    i >= 2 && ident(t, i - 2) == Some("mod"),
-                    i.checked_sub(1).and_then(|k| ident(t, k)),
-                ) {
-                    self.inline.push((name.to_owned(), self.depth));
-                }
-            }
-            Some('}') => {
-                if self.inline.last().is_some_and(|&(_, d)| d == self.depth) {
-                    self.inline.pop();
-                }
-                self.opens.pop();
-                self.brackets.pop();
-                self.depth = self
-                    .depth
-                    .checked_sub(1)
-                    .ok_or_else(|| format!("line {}: unbalanced }}", line(t, i)))?;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// A `mod name;` here, which only an inline module body or the file itself may hold.
-    fn module(&self, name: &str, test_only: bool, line: usize) -> Result<Module, String> {
-        if self.depth != self.inline.len() {
-            return Err(format!(
-                "line {line}: a module file declared inside a block"
-            ));
-        }
-        Ok(Module {
-            inline: self.inline.iter().map(|(n, _)| n.clone()).collect(),
-            name: name.to_owned(),
-            test_only,
-            line,
-        })
-    }
-}
-
-#[derive(Default)]
-struct Scan {
-    literals: Vec<(String, usize)>,
-    /// `include_str!`/`include_bytes!`, the path and its line.
-    includes: Vec<(String, String, usize)>,
-    modules: Vec<Module>,
-    /// Flattened `use` leaves, and every other path (`a::b::c`, `::a::b`) as written.
-    uses: Vec<Use>,
-    paths: Vec<(Vec<String>, usize)>,
-    /// Every identifier outside `use` declarations.
-    idents: Vec<(String, usize)>,
-    /// Every `BorderType` outside `use` declarations, with the variant it names (`BorderType::Double`), if any.
-    border_types: Vec<(Option<String>, usize)>,
-}
-
-/// Whether the item whose keyword is at `i` is declared `pub` or `pub(..)`.
-fn public_before(t: &[Token], i: usize) -> bool {
-    let Some(mut k) = i.checked_sub(1) else {
-        return false;
-    };
-    if punct(t, k) == Some(')') {
-        let mut depth = 0usize;
-        loop {
-            match punct(t, k) {
-                Some(')') => depth += 1,
-                Some('(') => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-            if depth == 0 {
-                break;
-            }
-            let Some(prev) = k.checked_sub(1) else {
-                return false;
-            };
-            k = prev;
-        }
-        let Some(prev) = k.checked_sub(1) else {
-            return false;
-        };
-        k = prev;
-    }
-    ident(t, k) == Some("pub")
-}
-
-/// A `use` tree at `*i`, flattened.
-fn use_tree(
-    t: &[Token],
-    i: &mut usize,
-    prefix: &[String],
-    public: bool,
-    out: &mut Vec<Use>,
-) -> Result<(), String> {
-    let mut path = prefix.to_vec();
-    loop {
-        if colons(t, *i) {
-            *i += 2;
-            continue;
-        }
-        match t.get(*i).map(|t| &t.kind) {
-            Some(Kind::Punct('{')) => {
-                *i += 1;
-                while punct(t, *i) != Some('}') {
-                    use_tree(t, i, &path, public, out)?;
-                    if punct(t, *i) == Some(',') {
-                        *i += 1;
-                    } else if punct(t, *i) != Some('}') {
-                        return Err(format!("line {}: unreadable use tree", line(t, *i)));
-                    }
-                }
-                *i += 1;
-                return Ok(());
-            }
-            Some(Kind::Punct('*')) => {
-                *i += 1;
-                path.push("*".to_owned());
-                out.push(Use {
-                    path,
-                    bound: "*".to_owned(),
-                    renamed: false,
-                    public,
-                    line: line(t, *i),
-                });
-                return Ok(());
-            }
-            Some(Kind::Ident(s)) => {
-                let at = line(t, *i);
-                *i += 1;
-                if colons(t, *i) {
-                    path.push(s.clone());
-                    continue;
-                }
-                // `self` binds the module the tree is in, under its own name.
-                let mut bound = if s == "self" {
-                    path.last().cloned().unwrap_or_default()
-                } else {
-                    s.clone()
-                };
-                if s != "self" {
-                    path.push(s.clone());
-                }
-                let mut renamed = false;
-                if ident(t, *i) == Some("as") {
-                    bound = ident(t, *i + 1).unwrap_or_default().to_owned();
-                    renamed = bound != "_";
-                    *i += 2;
-                }
-                out.push(Use {
-                    path,
-                    bound,
-                    renamed,
-                    public,
-                    line: at,
-                });
-                return Ok(());
-            }
-            _ => return Err(format!("line {}: unreadable use tree", line(t, *i))),
-        }
-    }
-}
-
-fn scan(t: &[Token]) -> Result<Scan, String> {
-    let mut s = Scan::default();
-    let mut i = 0;
-    // Inner attributes lead the file; one implying test makes the whole file test-only.
-    while let Some((end, true, content)) = attribute(t, i) {
-        if attribute_is_test(t, content)? {
-            s.modules = test_only_modules(t)?;
-            return Ok(s);
-        }
-        i = end;
-    }
-    let mut nesting = Nesting::default();
-    // The body braces of the production enums, structs and unions met so far: a test-only element directly inside
-    // one is a variant or a field.
-    let mut bodies = BTreeSet::new();
-    while i < t.len() {
-        if let Some((_, inner, _)) = attribute(t, i) {
-            let mut end = i;
-            let mut test = false;
-            while let Some((next, inner_here, content)) = attribute(t, end) {
-                if inner_here != inner {
-                    break;
-                }
-                test |= attribute_is_test(t, content)?;
-                end = next;
-            }
-            if test {
-                if inner {
-                    return Err(format!(
-                        "line {}: an inner #![cfg(test)] inside the file",
-                        t[i].line
-                    ));
-                }
-                // A variant or field of a definition, or a field of a struct expression (`name: ..`, shorthand
-                // `name`), directly inside braces.
-                let in_braces = nesting.brackets.last() == Some(&'{');
-                let field = ident(t, end).is_some()
-                    && ((punct(t, end + 1) == Some(':') && !colons(t, end + 1))
-                        || matches!(punct(t, end + 1), Some(',' | '}')));
-                let in_body = nesting.opens.last().is_some_and(|o| bodies.contains(o));
-                let after = if in_braces && (in_body || field) {
-                    element_end(t, end)?
-                } else {
-                    skip_element(t, end)?.0
-                };
-                // The module files it declares, itself (`mod tests;`) or inside it (`mod m { mod tests; }`), are
-                // test-only.
-                let mut inside = nesting.clone();
-                for k in end..after {
-                    inside.step(t, k)?;
-                    if let (Some("mod"), Some(name), Some(';')) =
-                        (ident(t, k), ident(t, k + 1), punct(t, k + 2))
-                    {
-                        s.modules.push(inside.module(name, true, t[k].line)?);
-                    }
-                }
-                i = after;
-                continue;
-            }
-        }
-        let token = &t[i];
-        nesting.step(t, i)?;
-        match &token.kind {
-            Kind::Literal(text) => s.literals.push((text.clone(), token.line)),
-            Kind::NotUtf8 => {
-                return Err(format!(
-                    "line {}: a byte literal that is not UTF-8",
-                    token.line
-                ));
-            }
-            Kind::Ident(w) => {
-                // `union` is a keyword only before a name and its body or generics (`union: &[u8]` is a binding).
-                let union = w == "union"
-                    && ident(t, i + 1).is_some()
-                    && matches!(punct(t, i + 2), Some('{' | '<'));
-                if (matches!(w.as_str(), "enum" | "struct") || union)
-                    && let Ok(open) = body_brace(t, i + 1)?
-                {
-                    bodies.insert(open);
-                }
-                if let (Some(name), "mod", Some(';')) =
-                    (ident(t, i + 1), w.as_str(), punct(t, i + 2))
-                {
-                    s.modules.push(nesting.module(name, false, token.line)?);
-                }
-                if matches!(w.as_str(), "include_str" | "include_bytes" | "include")
-                    && punct(t, i + 1) == Some('!')
-                {
-                    match (
-                        w.as_str(),
-                        punct(t, i + 2),
-                        t.get(i + 3).map(|t| &t.kind),
-                        punct(t, i + 4),
-                    ) {
-                        ("include", ..) => {
-                            return Err(format!("line {}: include! is refused", token.line));
-                        }
-                        (_, Some('('), Some(Kind::Literal(path)), Some(')')) => {
-                            s.includes.push((w.clone(), path.clone(), token.line))
-                        }
-                        _ => {
-                            return Err(format!(
-                                "line {}: {w}! of something other than one literal",
-                                token.line
-                            ));
-                        }
-                    }
-                }
-                if w == "use" {
-                    // A `use` declaration is read as its leaves only: none of its names counts as a use below.
-                    let mut k = i + 1;
-                    use_tree(t, &mut k, &[], public_before(t, i), &mut s.uses)?;
-                    i = k;
-                    continue;
-                }
-                if let ("extern", Some("crate"), Some(name)) =
-                    (w.as_str(), ident(t, i + 1), ident(t, i + 2))
-                {
-                    let alias = (ident(t, i + 3) == Some("as"))
-                        .then(|| ident(t, i + 4))
-                        .flatten();
-                    s.uses.push(Use {
-                        path: vec![name.to_owned()],
-                        bound: alias.unwrap_or(name).to_owned(),
-                        renamed: alias.is_some_and(|a| a != "_"),
-                        public: public_before(t, i),
-                        line: token.line,
-                    });
-                }
-                if w == "BorderType" {
-                    let variant = colons(t, i + 1).then(|| ident(t, i + 3)).flatten();
-                    s.border_types
-                        .push((variant.map(str::to_owned), token.line));
-                }
-                s.idents.push((w.clone(), token.line));
-                // A path starts at an identifier before `::` that no `name::` or `<..>::` leads to; one after a
-                // leading `::` (`::ratatui::widgets`) starts a global path.
-                let continued = i >= 3
-                    && colons(t, i - 2)
-                    && (ident(t, i - 3).is_some() || punct(t, i - 3) == Some('>'));
-                if colons(t, i + 1) && !continued {
-                    let mut path = vec![w.clone()];
-                    let mut k = i + 1;
-                    while colons(t, k) {
-                        match ident(t, k + 2) {
-                            Some(next) => path.push(next.to_owned()),
-                            None => break,
-                        }
-                        k += 3;
-                    }
-                    s.paths.push((path, token.line));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    Ok(s)
-}
-
-/// The module files a test-only file declares, all test-only.
-fn test_only_modules(t: &[Token]) -> Result<Vec<Module>, String> {
-    let mut nesting = Nesting::default();
-    let mut out = Vec::new();
-    for i in 0..t.len() {
-        nesting.step(t, i)?;
-        if let (Some("mod"), Some(name), Some(';')) =
-            (ident(t, i), ident(t, i + 1), punct(t, i + 2))
-        {
-            out.push(nesting.module(name, true, t[i].line)?);
-        }
-    }
-    Ok(out)
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// The crate
-
-/// Source files by repository-relative path.
-trait Tree {
-    fn read(&self, path: &Path) -> Option<String>;
-    /// Every `.rs` file under `dir`.
-    fn rust_files(&self, dir: &Path) -> Vec<PathBuf>;
-}
-
-struct Disk(PathBuf);
-
-impl Tree for Disk {
-    fn read(&self, path: &Path) -> Option<String> {
-        std::fs::read_to_string(self.0.join(path)).ok()
-    }
-
-    fn rust_files(&self, dir: &Path) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        let mut todo = vec![dir.to_path_buf()];
-        while let Some(d) = todo.pop() {
-            for entry in std::fs::read_dir(self.0.join(&d))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                let rel = d.join(entry.file_name());
-                if entry.file_type().is_ok_and(|f| f.is_dir()) {
-                    todo.push(rel);
-                } else if rel.extension().is_some_and(|e| e == "rs") {
-                    out.push(rel);
-                }
-            }
-        }
-        out
-    }
-}
-
-struct Memory(BTreeMap<PathBuf, String>);
-
-impl Tree for Memory {
-    fn read(&self, path: &Path) -> Option<String> {
-        self.0.get(path).cloned()
-    }
-
-    fn rust_files(&self, dir: &Path) -> Vec<PathBuf> {
-        self.0
-            .keys()
-            .filter(|p| p.starts_with(dir) && p.extension().is_some_and(|e| e == "rs"))
-            .cloned()
-            .collect()
-    }
-}
-
-/// `path` with `.` and `..` resolved lexically.
-fn normal(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in path.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-#[derive(Debug, Default, PartialEq)]
-struct Inventory {
-    /// Glyph -> its sources ("literal", "include_str:<path>", "border:<set>").
-    glyphs: BTreeMap<String, BTreeSet<String>>,
-    /// Clusters of whitespace or controls only, with their sources.
-    not_glyphs: BTreeMap<String, BTreeSet<String>>,
-    /// Where each was first seen, for messages.
-    places: BTreeMap<String, String>,
-}
-
-impl Inventory {
-    fn add(&mut self, text: &str, source: &str, place: &str) {
-        for g in text.graphemes(true).filter(|g| !g.is_ascii()) {
-            let list = if g.chars().all(|c| c.is_whitespace() || c.is_control()) {
-                &mut self.not_glyphs
-            } else {
-                &mut self.glyphs
-            };
-            list.entry(g.to_owned())
-                .or_default()
-                .insert(source.to_owned());
-            self.places
-                .entry(g.to_owned())
-                .or_insert_with(|| place.to_owned());
-        }
-    }
-}
-
-/// A path to check: a `use` leaf or a path of the code, and whether it starts at `ratatui` (as written or through
-/// one `use ratatui::..` of its file).
-struct Ref {
-    path: Vec<String>,
-    place: String,
-    rooted: bool,
-    in_use: bool,
-}
-
-/// The border sets the production code's paths select, and a refusal for what may draw glyphs the inventory does
-/// not enumerate: a widget or symbol set of ratatui other than the border sets, a glob of a selector.
-fn border_sets(refs: &[Ref]) -> Result<BTreeMap<String, border::Set<'static>>, String> {
-    let mut sets = BTreeMap::new();
-    for Ref {
-        path,
-        place,
-        rooted,
-        in_use,
-    } in refs
-    {
-        let glob = path.last().is_some_and(|p| p == "*");
-        if glob && (*rooted || path.iter().any(|p| SELECTORS.contains(&p.as_str()))) {
-            return Err(format!("{place}: a glob or prelude import from ratatui"));
-        }
-        if *in_use {
-            // A `use` leaf names a variant (`use ..::BorderType::Double`) or brings `Borders` in; the code's own
-            // `BorderType` and `Borders` mentions are read from its identifiers.
-            if let Some(k) = path.iter().position(|p| p == "BorderType")
-                && let Some(variant) = path.get(k + 1)
-            {
-                let set = BorderType::from_str(variant)
-                    .map_err(|_| format!("{place}: unknown BorderType::{variant}"))?;
-                sets.insert(variant.to_string(), set.to_border_set());
-            }
-            if path.iter().any(|p| p == "Borders" || p == "bordered") {
-                let default = BorderType::default();
-                sets.insert(default.to_string(), default.to_border_set());
-            }
-        }
-        if !*rooted {
-            continue;
-        }
-        let rest: Vec<&str> = path.iter().skip(1).map(String::as_str).collect();
-        match rest.as_slice() {
-            ["prelude", ..] => {
-                return Err(format!("{place}: a glob or prelude import from ratatui"));
-            }
-            ["border", ..] => {
-                let default = BorderType::default();
-                sets.insert(default.to_string(), default.to_border_set());
-            }
-            ["widgets", widget, ..] if !PLAIN_WIDGETS.contains(widget) => {
-                return Err(format!(
-                    "{place}: ratatui::widgets::{widget} may draw symbols of its own; extend the inventory"
-                ));
-            }
-            ["symbols"]
-            | ["symbols", "self"]
-            | ["symbols", "border"]
-            | ["symbols", "border", "self" | "Set"] => {}
-            ["symbols", "border", name, ..] => {
-                sets.insert(
-                    name.to_string(),
-                    named_set(name).ok_or_else(|| format!("{place}: unknown border::{name}"))?,
-                );
-            }
-            ["symbols", ..] => {
-                return Err(format!(
-                    "{place}: ratatui::{} draws symbols; extend the inventory",
-                    rest.join("::")
-                ));
-            }
-            _ => {}
-        }
-    }
-    Ok(sets)
+fn named_set(name: &str) -> Option<border::Set<'static>> {
+    Some(match name {
+        "PLAIN" => border::PLAIN,
+        "ROUNDED" => border::ROUNDED,
+        "DOUBLE" => border::DOUBLE,
+        "THICK" => border::THICK,
+        "LIGHT_DOUBLE_DASHED" => border::LIGHT_DOUBLE_DASHED,
+        "HEAVY_DOUBLE_DASHED" => border::HEAVY_DOUBLE_DASHED,
+        "LIGHT_TRIPLE_DASHED" => border::LIGHT_TRIPLE_DASHED,
+        "HEAVY_TRIPLE_DASHED" => border::HEAVY_TRIPLE_DASHED,
+        "LIGHT_QUADRUPLE_DASHED" => border::LIGHT_QUADRUPLE_DASHED,
+        "HEAVY_QUADRUPLE_DASHED" => border::HEAVY_QUADRUPLE_DASHED,
+        "QUADRANT_OUTSIDE" => border::QUADRANT_OUTSIDE,
+        "QUADRANT_INSIDE" => border::QUADRANT_INSIDE,
+        "ONE_EIGHTH_WIDE" => border::ONE_EIGHTH_WIDE,
+        "ONE_EIGHTH_TALL" => border::ONE_EIGHTH_TALL,
+        "PROPORTIONAL_WIDE" => border::PROPORTIONAL_WIDE,
+        "PROPORTIONAL_TALL" => border::PROPORTIONAL_TALL,
+        "FULL" => border::FULL,
+        "EMPTY" => border::EMPTY,
+        _ => return None,
+    })
 }
 
 /// Every `BorderType`. The match has no wildcard: a variant a newer ratatui adds fails to compile here.
@@ -1363,303 +325,1304 @@ fn every_border_type() -> Vec<BorderType> {
     all.to_vec()
 }
 
-fn named_set(name: &str) -> Option<border::Set<'static>> {
-    Some(match name {
-        "PLAIN" => border::PLAIN,
-        "ROUNDED" => border::ROUNDED,
-        "DOUBLE" => border::DOUBLE,
-        "THICK" => border::THICK,
-        "LIGHT_DOUBLE_DASHED" => border::LIGHT_DOUBLE_DASHED,
-        "HEAVY_DOUBLE_DASHED" => border::HEAVY_DOUBLE_DASHED,
-        "LIGHT_TRIPLE_DASHED" => border::LIGHT_TRIPLE_DASHED,
-        "HEAVY_TRIPLE_DASHED" => border::HEAVY_TRIPLE_DASHED,
-        "LIGHT_QUADRUPLE_DASHED" => border::LIGHT_QUADRUPLE_DASHED,
-        "HEAVY_QUADRUPLE_DASHED" => border::HEAVY_QUADRUPLE_DASHED,
-        "QUADRANT_OUTSIDE" => border::QUADRANT_OUTSIDE,
-        "QUADRANT_INSIDE" => border::QUADRANT_INSIDE,
-        "ONE_EIGHTH_WIDE" => border::ONE_EIGHTH_WIDE,
-        "ONE_EIGHTH_TALL" => border::ONE_EIGHTH_TALL,
-        "PROPORTIONAL_WIDE" => border::PROPORTIONAL_WIDE,
-        "PROPORTIONAL_TALL" => border::PROPORTIONAL_TALL,
-        "FULL" => border::FULL,
-        "EMPTY" => border::EMPTY,
-        _ => return None,
-    })
+/// What the production code selects border sets with.
+#[derive(Clone, Debug)]
+enum Selection {
+    Type(BorderType),
+    EveryType,
+    Named(String),
+    EveryNamed,
 }
 
-/// The roots of a crate's production targets: `src/lib.rs` and `src/main.rs`, whichever it has. A `[lib]` or `[[bin]]`
-/// target of its `Cargo.toml` at another path is refused, and so is a `src/bin/` target by the orphan check.
-fn crate_roots(tree: &dyn Tree, krate: &Path) -> Result<Vec<PathBuf>, String> {
-    let manifest = krate.join("Cargo.toml");
-    let mut section = String::new();
-    for (n, raw) in tree.read(&manifest).unwrap_or_default().lines().enumerate() {
-        let text = raw.trim();
-        if text.starts_with('[') {
-            section = text.to_owned();
-        } else if matches!(section.as_str(), "[lib]" | "[[bin]]")
-            && text.split('=').next().map(str::trim) == Some("path")
+impl Selection {
+    fn sets(&self) -> Vec<(String, border::Set<'static>)> {
+        match self {
+            Selection::Type(b) => vec![(b.to_string(), b.to_border_set())],
+            Selection::EveryType => every_border_type()
+                .into_iter()
+                .map(|b| (b.to_string(), b.to_border_set()))
+                .collect(),
+            Selection::Named(name) => named_set(name)
+                .map(|s| (name.clone(), s))
+                .into_iter()
+                .collect(),
+            Selection::EveryNamed => NAMED_SETS
+                .iter()
+                .filter_map(|n| Some(((*n).to_owned(), named_set(n)?)))
+                .collect(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Test-only code
+
+/// Whether one of the attributes is a test-only `cfg`, or why one cannot be read.
+fn test_only(attrs: &[Attribute]) -> Result<bool, (Span, String)> {
+    for a in attrs {
+        if is_test_cfg(a).map_err(|why| (a.pound_token.spans[0], why))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the attribute is a `cfg` whose predicate holds only under `test`.
+fn is_test_cfg(attr: &Attribute) -> Result<bool, String> {
+    if !attr.path().is_ident("cfg") {
+        return Ok(false);
+    }
+    let Meta::List(list) = &attr.meta else {
+        return Err("an unreadable #[cfg]".to_owned());
+    };
+    let predicate = list
+        .parse_args::<Meta>()
+        .map_err(|e| format!("an unreadable #[cfg]: {e}"))?;
+    implies_test(&predicate)
+}
+
+/// `test`, or `all(..)` holding a predicate that implies it; any other predicate is production.
+fn implies_test(predicate: &Meta) -> Result<bool, String> {
+    match predicate {
+        Meta::Path(p) => Ok(p.is_ident("test")),
+        Meta::List(list) if list.path.is_ident("all") => {
+            let args = list
+                .parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+                .map_err(|e| format!("an unreadable #[cfg]: {e}"))?;
+            let each = args
+                .iter()
+                .map(implies_test)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(each.contains(&true))
+        }
+        Meta::List(_) | Meta::NameValue(_) => Ok(false),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// One file
+
+/// A `mod name;` declaration: the inline modules around it, whether it is test-only, and where it is.
+struct ModDecl {
+    inline: Vec<String>,
+    name: String,
+    test_only: bool,
+    place: String,
+}
+
+/// A `use` leaf or an `extern crate`: the path it names, the name it binds, whether that is a rename (`as`, not
+/// `as _`), a re-export (`pub`, `pub(..)`) or a glob, and where it is.
+struct UseLeaf {
+    path: Vec<String>,
+    bound: String,
+    renamed: bool,
+    public: bool,
+    glob: bool,
+    place: String,
+}
+
+/// What the production code of one file holds.
+#[derive(Default)]
+struct Found {
+    /// Non-ASCII literal text and where it is.
+    literals: Vec<(String, String)>,
+    /// `include_str!`/`include_bytes!`, the file and where.
+    includes: Vec<(&'static str, PathBuf, String)>,
+    /// The Rust files an `include!` brought in.
+    reached: Vec<PathBuf>,
+    modules: Vec<ModDecl>,
+    uses: Vec<UseLeaf>,
+    /// Every path outside `use` items, of the syntax tree and of macro tokens, as written.
+    paths: Vec<(Vec<String>, String)>,
+    /// The last argument of each `border_set` when it is a path (none: another expression, or not called).
+    border_set_args: Vec<Option<Vec<String>>>,
+    /// What `Borders`, `bordered` and `border_type` select.
+    selected: Vec<Selection>,
+}
+
+/// A path's segments as written, without a leading `::`.
+fn segments(path: &syn::Path) -> Vec<String> {
+    path.segments.iter().map(|s| s.ident.to_string()).collect()
+}
+
+/// Whether the last two segments are `BorderType::Variant` of a variant ratatui has.
+fn direct_variant(path: &[String]) -> bool {
+    path.len() >= 2
+        && path[path.len() - 2] == "BorderType"
+        && BorderType::from_str(&path[path.len() - 1]).is_ok()
+}
+
+fn include_kind(name: &str) -> Option<&'static str> {
+    match name {
+        "include" => Some("include"),
+        "include_str" => Some("include_str"),
+        "include_bytes" => Some("include_bytes"),
+        _ => None,
+    }
+}
+
+fn punct(t: &[TokenTree], i: usize, c: char) -> bool {
+    matches!(t.get(i), Some(TokenTree::Punct(p)) if p.as_char() == c)
+}
+
+/// Whether `t[i..]` starts with `::`.
+fn colons(t: &[TokenTree], i: usize) -> bool {
+    matches!(t.get(i), Some(TokenTree::Punct(p)) if p.as_char() == ':' && p.spacing() == Spacing::Joint)
+        && punct(t, i + 1, ':')
+}
+
+/// The path of macro tokens starting at the identifier `t[i]` (a `$name` segment kept as written), and its end.
+fn token_path(t: &[TokenTree], i: usize) -> (Vec<String>, usize) {
+    let mut segs = vec![t[i].to_string()];
+    let mut k = i + 1;
+    while colons(t, k) {
+        match (t.get(k + 2), t.get(k + 3)) {
+            (Some(TokenTree::Ident(id)), _) => {
+                segs.push(id.to_string());
+                k += 3;
+            }
+            (Some(TokenTree::Punct(p)), Some(TokenTree::Ident(id))) if p.as_char() == '$' => {
+                segs.push(format!("${id}"));
+                k += 4;
+            }
+            _ => break,
+        }
+    }
+    (segs, k)
+}
+
+/// The last argument of a parenthesised macro-token group, when it is a plain path.
+fn last_token_arg(group: &proc_macro2::Group) -> Option<Vec<String>> {
+    let tokens: Vec<TokenTree> = group.stream().into_iter().collect();
+    let args: Vec<&[TokenTree]> = tokens
+        .split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
+        .filter(|a| !a.is_empty())
+        .collect();
+    let last = *args.last()?;
+    let start = if colons(last, 0) { 2 } else { 0 };
+    if !matches!(last.get(start), Some(TokenTree::Ident(_))) {
+        return None;
+    }
+    let (path, end) = token_path(last, start);
+    (end == last.len()).then_some(path)
+}
+
+/// The visitor of one file's production code.
+struct Scanner<'w> {
+    /// The directory paths are told relative to (the workspace root).
+    root: &'w Path,
+    /// The file being read; an `include!` switches it for the file it names.
+    file: PathBuf,
+    including: Vec<PathBuf>,
+    inline: Vec<String>,
+    blocks: usize,
+    /// Whether ratatui paths and border sets are read (the table check reads ratatui's own literals only).
+    ratatui: bool,
+    found: Found,
+    error: Option<String>,
+}
+
+impl<'w> Scanner<'w> {
+    fn new(root: &'w Path, file: PathBuf, ratatui: bool) -> Self {
+        Scanner {
+            root,
+            file,
+            including: Vec::new(),
+            inline: Vec::new(),
+            blocks: 0,
+            ratatui,
+            found: Found::default(),
+            error: None,
+        }
+    }
+
+    fn place(&self, span: Span) -> String {
+        format!("{}:{}", rel(self.root, &self.file), span.start().line)
+    }
+
+    fn fail(&mut self, span: Span, why: impl std::fmt::Display) {
+        if self.error.is_none() {
+            self.error = Some(format!("{}: {why}", self.place(span)));
+        }
+    }
+
+    /// Whether a node with these attributes is skipped: it is test-only, or the scan already failed.
+    fn skip(&mut self, attrs: &[Attribute]) -> bool {
+        if self.error.is_some() {
+            return true;
+        }
+        match test_only(attrs) {
+            Ok(test) => test,
+            Err((span, why)) => {
+                self.fail(span, why);
+                true
+            }
+        }
+    }
+
+    fn text(&mut self, text: String, span: Span) {
+        if !text.is_ascii() {
+            let place = self.place(span);
+            self.found.literals.push((text, place));
+        }
+    }
+
+    fn literal(&mut self, lit: &Lit) {
+        let span = lit.span();
+        match lit {
+            Lit::Str(s) => self.text(s.value(), span),
+            Lit::ByteStr(b) => match String::from_utf8(b.value()) {
+                Ok(text) => self.text(text, span),
+                Err(_) => self.fail(span, "a byte literal that is not UTF-8"),
+            },
+            Lit::CStr(c) => match c.value().into_string() {
+                Ok(text) => self.text(text, span),
+                Err(_) => self.fail(span, "a C string literal that is not UTF-8"),
+            },
+            Lit::Byte(b) => {
+                if !b.value().is_ascii() {
+                    self.fail(span, "a byte literal that is not UTF-8");
+                }
+            }
+            Lit::Char(c) => self.text(c.value().to_string(), span),
+            Lit::Int(_) | Lit::Float(_) | Lit::Bool(_) => {}
+            _ => self.fail(span, "a literal the scan cannot read"),
+        }
+    }
+
+    /// The literals of attribute arguments, which are not code.
+    fn attribute_literals(&mut self, stream: &TokenStream) {
+        for tree in stream.clone() {
+            match tree {
+                TokenTree::Group(g) => self.attribute_literals(&g.stream()),
+                TokenTree::Literal(l) => self.literal(&Lit::new(l)),
+                TokenTree::Ident(_) | TokenTree::Punct(_) => {}
+            }
+        }
+    }
+
+    fn ident(&mut self, name: &str, span: Span) {
+        if !self.ratatui {
+            return;
+        }
+        match name {
+            "Borders" | "bordered" => {
+                self.found
+                    .selected
+                    .push(Selection::Type(BorderType::default()));
+            }
+            "merge_borders" => {
+                self.fail(
+                    span,
+                    "merged borders draw junction glyphs; extend the inventory",
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// A `border_type` or `border_set` with its last argument as a path, if it is one (none: not called).
+    fn border_arg(&mut self, name: &str, arg: Option<Vec<String>>) {
+        if !self.ratatui {
+            return;
+        }
+        if name == "border_type" {
+            if !arg.as_deref().is_some_and(direct_variant) {
+                self.found.selected.push(Selection::EveryType);
+            }
+        } else {
+            self.found.border_set_args.push(arg);
+        }
+    }
+
+    fn border_call(&mut self, name: &str, last: Option<&Expr>) {
+        let arg = match last {
+            Some(Expr::Path(p)) if p.qself.is_none() && p.attrs.is_empty() => {
+                Some(segments(&p.path))
+            }
+            _ => None,
+        };
+        self.border_arg(name, arg);
+    }
+
+    fn path(&mut self, p: &syn::Path, called: bool) {
+        if self.error.is_some() {
+            return;
+        }
+        let segs = segments(p);
+        let span = p
+            .segments
+            .first()
+            .map_or_else(Span::call_site, |s| s.ident.span());
+        if self.ratatui {
+            if !called
+                && let Some(last) = segs.last()
+                && (last == "border_type" || last == "border_set")
+            {
+                let last = last.clone();
+                self.border_arg(&last, None);
+            }
+            let place = self.place(span);
+            self.found.paths.push((segs, place));
+        }
+        visit::visit_path(self, p);
+    }
+
+    fn include(&mut self, kind: &'static str, tokens: &TokenStream, span: Span) {
+        let Ok(lit) = syn::parse2::<syn::LitStr>(tokens.clone()) else {
+            return self.fail(span, format!("{kind}! of something other than one literal"));
+        };
+        let target = normal(&parent(&self.file).join(lit.value()));
+        if !target.starts_with(self.root) {
+            return self.fail(span, format!("{kind}! of a file outside the workspace"));
+        }
+        if kind != "include" {
+            let place = self.place(span);
+            self.found.includes.push((kind, target, place));
+            return;
+        }
+        if target == self.file || self.including.contains(&target) {
+            return self.fail(span, "include! of a file that includes it");
+        }
+        let Ok(text) = std::fs::read_to_string(&target) else {
+            return self.fail(span, "include! of a missing or non-UTF-8 file");
+        };
+        self.found.reached.push(target.clone());
+        let outer = std::mem::replace(&mut self.file, target);
+        self.including.push(outer.clone());
+        match syn::parse_file(&text) {
+            Ok(file) => self.visit_file(&file),
+            Err(items) => match syn::parse_str::<Expr>(&text) {
+                Ok(expr) => self.visit_expr(&expr),
+                Err(_) => self.fail(items.span(), format!("does not parse: {items}")),
+            },
+        }
+        self.including.pop();
+        self.file = outer;
+    }
+
+    /// Macro tokens: their literals, paths, identifiers and includes, unclassified.
+    fn tokens(&mut self, stream: &TokenStream) {
+        let t: Vec<TokenTree> = stream.clone().into_iter().collect();
+        let mut i = 0;
+        while i < t.len() && self.error.is_none() {
+            match &t[i] {
+                TokenTree::Group(g) => self.tokens(&g.stream()),
+                TokenTree::Literal(l) => self.literal(&Lit::new(l.clone())),
+                TokenTree::Punct(_) => {}
+                TokenTree::Ident(id) => {
+                    let name = id.to_string();
+                    let span = id.span();
+                    if let Some(kind) = include_kind(&name)
+                        && punct(&t, i + 1, '!')
+                        && let Some(TokenTree::Group(g)) = t.get(i + 2)
+                    {
+                        self.include(kind, &g.stream(), span);
+                        i += 3;
+                        continue;
+                    }
+                    self.ident(&name, span);
+                    // A path starts at an identifier no `name::` or `>::` leads to.
+                    let continued = i >= 3
+                        && colons(&t, i - 2)
+                        && (matches!(t[i - 3], TokenTree::Ident(_)) || punct(&t, i - 3, '>'));
+                    if self.ratatui && !continued {
+                        let (path, end) = token_path(&t, i);
+                        if let Some(last) = path.last()
+                            && (last == "border_type" || last == "border_set")
+                        {
+                            let arg = match t.get(end) {
+                                Some(TokenTree::Group(g))
+                                    if g.delimiter() == Delimiter::Parenthesis =>
+                                {
+                                    last_token_arg(g)
+                                }
+                                _ => None,
+                            };
+                            let last = last.clone();
+                            self.border_arg(&last, arg);
+                        }
+                        let place = self.place(span);
+                        self.found.paths.push((path, place));
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn use_tree(&mut self, tree: &UseTree, mut prefix: Vec<String>, public: bool) {
+        match tree {
+            UseTree::Path(p) => {
+                prefix.push(p.ident.to_string());
+                self.use_tree(&p.tree, prefix, public);
+            }
+            UseTree::Name(n) => self.use_leaf(prefix, &n.ident, None, public),
+            UseTree::Rename(r) => self.use_leaf(prefix, &r.ident, Some(&r.rename), public),
+            UseTree::Glob(g) => {
+                prefix.push("*".to_owned());
+                let place = self.place(g.star_token.spans[0]);
+                self.found.uses.push(UseLeaf {
+                    path: prefix,
+                    bound: "*".to_owned(),
+                    renamed: false,
+                    public,
+                    glob: true,
+                    place,
+                });
+            }
+            UseTree::Group(g) => {
+                for item in &g.items {
+                    self.use_tree(item, prefix.clone(), public);
+                }
+            }
+        }
+    }
+
+    fn use_leaf(
+        &mut self,
+        mut path: Vec<String>,
+        ident: &proc_macro2::Ident,
+        rename: Option<&proc_macro2::Ident>,
+        public: bool,
+    ) {
+        let name = ident.to_string();
+        // `self` binds the module the tree is in, under its own name.
+        let mut bound = if name == "self" {
+            path.last().cloned().unwrap_or_default()
+        } else {
+            name.clone()
+        };
+        if name != "self" {
+            path.push(name);
+        }
+        if let Some(r) = rename {
+            bound = r.to_string();
+        }
+        let place = self.place(ident.span());
+        self.found.uses.push(UseLeaf {
+            path,
+            bound,
+            renamed: rename.is_some_and(|r| r != "_"),
+            public,
+            glob: false,
+            place,
+        });
+    }
+}
+
+/// The node types that carry attributes and are classified by them: a test-only one is skipped whole.
+macro_rules! classified {
+    ($($visit:ident: $node:ty),* $(,)?) => {
+        $(
+            fn $visit(&mut self, node: &'ast $node) {
+                if !self.skip(&node.attrs) {
+                    visit::$visit(self, node);
+                }
+            }
+        )*
+    };
+}
+
+impl<'ast> Visit<'ast> for Scanner<'_> {
+    classified! {
+        visit_arm: syn::Arm,
+        visit_bare_fn_arg: syn::BareFnArg,
+        visit_bare_variadic: syn::BareVariadic,
+        visit_const_param: syn::ConstParam,
+        visit_expr_array: syn::ExprArray,
+        visit_expr_assign: syn::ExprAssign,
+        visit_expr_async: syn::ExprAsync,
+        visit_expr_await: syn::ExprAwait,
+        visit_expr_binary: syn::ExprBinary,
+        visit_expr_block: syn::ExprBlock,
+        visit_expr_break: syn::ExprBreak,
+        visit_expr_cast: syn::ExprCast,
+        visit_expr_closure: syn::ExprClosure,
+        visit_expr_const: syn::ExprConst,
+        visit_expr_continue: syn::ExprContinue,
+        visit_expr_field: syn::ExprField,
+        visit_expr_for_loop: syn::ExprForLoop,
+        visit_expr_group: syn::ExprGroup,
+        visit_expr_if: syn::ExprIf,
+        visit_expr_index: syn::ExprIndex,
+        visit_expr_infer: syn::ExprInfer,
+        visit_expr_let: syn::ExprLet,
+        visit_expr_lit: syn::ExprLit,
+        visit_expr_loop: syn::ExprLoop,
+        visit_expr_macro: syn::ExprMacro,
+        visit_expr_match: syn::ExprMatch,
+        visit_expr_paren: syn::ExprParen,
+        visit_expr_path: syn::ExprPath,
+        visit_expr_range: syn::ExprRange,
+        visit_expr_raw_addr: syn::ExprRawAddr,
+        visit_expr_reference: syn::ExprReference,
+        visit_expr_repeat: syn::ExprRepeat,
+        visit_expr_return: syn::ExprReturn,
+        visit_expr_struct: syn::ExprStruct,
+        visit_expr_try: syn::ExprTry,
+        visit_expr_try_block: syn::ExprTryBlock,
+        visit_expr_tuple: syn::ExprTuple,
+        visit_expr_unary: syn::ExprUnary,
+        visit_expr_unsafe: syn::ExprUnsafe,
+        visit_expr_while: syn::ExprWhile,
+        visit_expr_yield: syn::ExprYield,
+        visit_field: syn::Field,
+        visit_field_pat: syn::FieldPat,
+        visit_field_value: syn::FieldValue,
+        visit_foreign_item_fn: syn::ForeignItemFn,
+        visit_foreign_item_macro: syn::ForeignItemMacro,
+        visit_foreign_item_static: syn::ForeignItemStatic,
+        visit_foreign_item_type: syn::ForeignItemType,
+        visit_impl_item_const: syn::ImplItemConst,
+        visit_impl_item_fn: syn::ImplItemFn,
+        visit_impl_item_macro: syn::ImplItemMacro,
+        visit_impl_item_type: syn::ImplItemType,
+        visit_item_const: syn::ItemConst,
+        visit_item_enum: syn::ItemEnum,
+        visit_item_fn: syn::ItemFn,
+        visit_item_foreign_mod: syn::ItemForeignMod,
+        visit_item_impl: syn::ItemImpl,
+        visit_item_macro: syn::ItemMacro,
+        visit_item_static: syn::ItemStatic,
+        visit_item_struct: syn::ItemStruct,
+        visit_item_trait: syn::ItemTrait,
+        visit_item_trait_alias: syn::ItemTraitAlias,
+        visit_item_type: syn::ItemType,
+        visit_item_union: syn::ItemUnion,
+        visit_lifetime_param: syn::LifetimeParam,
+        visit_local: syn::Local,
+        visit_receiver: syn::Receiver,
+        visit_stmt_macro: syn::StmtMacro,
+        visit_trait_item_const: syn::TraitItemConst,
+        visit_trait_item_fn: syn::TraitItemFn,
+        visit_trait_item_macro: syn::TraitItemMacro,
+        visit_trait_item_type: syn::TraitItemType,
+        visit_type_param: syn::TypeParam,
+        visit_variadic: syn::Variadic,
+        visit_variant: syn::Variant,
+    }
+
+    /// A fn parameter's attributes are on its `PatType`; a closure parameter's pattern is not classified.
+    fn visit_fn_arg(&mut self, node: &'ast syn::FnArg) {
+        match node {
+            syn::FnArg::Receiver(r) => self.visit_receiver(r),
+            syn::FnArg::Typed(t) => {
+                if !self.skip(&t.attrs) {
+                    visit::visit_pat_type(self, t);
+                }
+            }
+        }
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if self.skip(&node.attrs) {
+            return;
+        }
+        if let Expr::Path(func) = &*node.func
+            && func.qself.is_none()
+            && let Some(last) = func.path.segments.last()
+            && (last.ident == "border_type" || last.ident == "border_set")
         {
-            let value = text.split_once('=').map_or("", |(_, v)| v.trim());
-            if !matches!(value, "\"src/lib.rs\"" | "\"src/main.rs\"") {
+            for a in node.attrs.iter().chain(&func.attrs) {
+                self.visit_attribute(a);
+            }
+            self.border_call(&last.ident.to_string(), node.args.last());
+            self.path(&func.path, true);
+            for arg in &node.args {
+                self.visit_expr(arg);
+            }
+            return;
+        }
+        visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if self.skip(&node.attrs) {
+            return;
+        }
+        if node.method == "border_type" || node.method == "border_set" {
+            self.border_call(&node.method.to_string(), node.args.last());
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if self.error.is_some() {
+            return;
+        }
+        let span = node.ident.span();
+        if node.attrs.iter().any(|a| a.path().is_ident("path")) {
+            return self.fail(span, "#[path] is refused");
+        }
+        let name = node.ident.to_string().trim_start_matches("r#").to_owned();
+        match test_only(&node.attrs) {
+            Err((s, why)) => return self.fail(s, why),
+            Ok(true) => {
+                let mut c = ModCollector {
+                    root: self.root,
+                    file: self.file.clone(),
+                    inline: self.inline.clone(),
+                    blocks: self.blocks,
+                    mods: Vec::new(),
+                    error: None,
+                };
+                c.module(node);
+                match c.error {
+                    Some(e) => self.error = Some(e),
+                    None => self.found.modules.extend(c.mods),
+                }
+                return;
+            }
+            Ok(false) => {}
+        }
+        for a in &node.attrs {
+            self.visit_attribute(a);
+        }
+        match &node.content {
+            None if self.blocks > 0 => self.fail(span, "a module file declared inside a block"),
+            None if !self.including.is_empty() => {
+                self.fail(span, "a module file declared in an include!d file");
+            }
+            None => {
+                let place = self.place(span);
+                self.found.modules.push(ModDecl {
+                    inline: self.inline.clone(),
+                    name,
+                    test_only: false,
+                    place,
+                });
+            }
+            Some((_, items)) => {
+                self.inline.push(name);
+                for item in items {
+                    self.visit_item(item);
+                }
+                self.inline.pop();
+            }
+        }
+    }
+
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        if self.skip(&node.attrs) {
+            return;
+        }
+        for a in &node.attrs {
+            self.visit_attribute(a);
+        }
+        if self.ratatui {
+            let public = !matches!(node.vis, syn::Visibility::Inherited);
+            self.use_tree(&node.tree, Vec::new(), public);
+        }
+    }
+
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        if self.skip(&node.attrs) {
+            return;
+        }
+        for a in &node.attrs {
+            self.visit_attribute(a);
+        }
+        if self.ratatui {
+            let name = node.ident.to_string();
+            let rename = node.rename.as_ref().map(|(_, r)| r);
+            let place = self.place(node.ident.span());
+            self.found.uses.push(UseLeaf {
+                path: vec![name.clone()],
+                bound: rename.map_or(name, ToString::to_string),
+                renamed: rename.is_some_and(|r| r != "_"),
+                public: !matches!(node.vis, syn::Visibility::Inherited),
+                glob: false,
+                place,
+            });
+        }
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        self.blocks += 1;
+        visit::visit_block(self, node);
+        self.blocks -= 1;
+    }
+
+    /// The completeness guard, and the literals of a non-doc attribute.
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        if self.error.is_some() {
+            return;
+        }
+        let span = attr.pound_token.spans[0];
+        match is_test_cfg(attr) {
+            Err(why) => return self.fail(span, why),
+            Ok(true) => {
+                return self.fail(
+                    span,
+                    "a #[cfg(test)] the scan does not classify: it is on a node of a kind the classification does not handle",
+                );
+            }
+            Ok(false) => {}
+        }
+        if attr.path().is_ident("doc") {
+            return;
+        }
+        if attr.path().is_ident("path") {
+            return self.fail(span, "#[path] is refused");
+        }
+        match &attr.meta {
+            Meta::Path(_) => {}
+            Meta::List(list) => self.attribute_literals(&list.tokens),
+            Meta::NameValue(nv) => self.visit_expr(&nv.value),
+        }
+    }
+
+    fn visit_lit(&mut self, node: &'ast Lit) {
+        self.literal(node);
+    }
+
+    fn visit_lit_str(&mut self, node: &'ast syn::LitStr) {
+        self.text(node.value(), node.span());
+    }
+
+    fn visit_ident(&mut self, node: &'ast proc_macro2::Ident) {
+        self.ident(&node.to_string(), node.span());
+    }
+
+    fn visit_path(&mut self, node: &'ast syn::Path) {
+        self.path(node, false);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Some(last) = node.path.segments.last()
+            && let Some(kind) = include_kind(&last.ident.to_string())
+        {
+            return self.include(kind, &node.tokens, last.ident.span());
+        }
+        visit::visit_macro(self, node);
+    }
+
+    fn visit_token_stream(&mut self, node: &'ast TokenStream) {
+        self.tokens(node);
+    }
+}
+
+/// The module files declared inside test-only code: every out-of-line `mod`, all test-only.
+struct ModCollector<'w> {
+    root: &'w Path,
+    file: PathBuf,
+    inline: Vec<String>,
+    blocks: usize,
+    mods: Vec<ModDecl>,
+    error: Option<String>,
+}
+
+impl ModCollector<'_> {
+    fn module(&mut self, node: &syn::ItemMod) {
+        if self.error.is_some() {
+            return;
+        }
+        let place = format!(
+            "{}:{}",
+            rel(self.root, &self.file),
+            node.ident.span().start().line
+        );
+        if node.attrs.iter().any(|a| a.path().is_ident("path")) {
+            self.error = Some(format!("{place}: #[path] is refused"));
+            return;
+        }
+        let name = node.ident.to_string().trim_start_matches("r#").to_owned();
+        match &node.content {
+            None if self.blocks > 0 => {
+                self.error = Some(format!("{place}: a module file declared inside a block"));
+            }
+            None => self.mods.push(ModDecl {
+                inline: self.inline.clone(),
+                name,
+                test_only: true,
+                place,
+            }),
+            Some((_, items)) => {
+                self.inline.push(name);
+                for item in items {
+                    self.visit_item(item);
+                }
+                self.inline.pop();
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for ModCollector<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        self.module(node);
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        self.blocks += 1;
+        visit::visit_block(self, node);
+        self.blocks -= 1;
+    }
+}
+
+/// The border sets one file's production code selects, or the refusal of what one-level resolution cannot follow.
+fn settle(found: &Found) -> Result<Vec<Selection>, String> {
+    let rooted = |p: &[String]| p.first().is_some_and(|s| s == "ratatui");
+    // A path through one of the ratatui modules that does not start at `ratatui`: another module's import, a glob or
+    // a re-export brought the module in, which the one-level resolution below does not follow.
+    let chain = |p: &[String]| {
+        !rooted(p)
+            && !matches!(
+                p.first().map(String::as_str),
+                Some("std" | "core" | "alloc")
+            )
+            && p.iter().any(|s| RATATUI_MODULES.contains(&s.as_str()))
+    };
+    // The names this file's own `use ratatui::..` leaves bind, each with the paths it stands for.
+    let mut from_ratatui: BTreeMap<&str, Vec<&Vec<String>>> = BTreeMap::new();
+    for u in found.uses.iter().filter(|u| rooted(&u.path) && !u.glob) {
+        from_ratatui
+            .entry(u.bound.as_str())
+            .or_default()
+            .push(&u.path);
+    }
+    let expand = |p: &[String]| -> Vec<Vec<String>> {
+        if rooted(p) {
+            return vec![p.to_vec()];
+        }
+        from_ratatui
+            .get(p[0].as_str())
+            .into_iter()
+            .flatten()
+            .map(|full| full.iter().chain(p.iter().skip(1)).cloned().collect())
+            .collect()
+    };
+    let mut out = found.selected.clone();
+    for u in &found.uses {
+        let place = &u.place;
+        if u.path.last().is_some_and(|l| include_kind(l).is_some()) {
+            return Err(format!("{place}: an imported include macro"));
+        }
+        if rooted(&u.path) {
+            if u.renamed {
                 return Err(format!(
-                    "{}:{}: a target path the inventory does not walk: {value}",
-                    manifest.display(),
-                    n + 1
+                    "{place}: a ratatui item renamed with `as`; import it under its own name"
+                ));
+            }
+            if u.public {
+                return Err(format!(
+                    "{place}: a re-export of ratatui; import ratatui items where they are used"
+                ));
+            }
+            if u.glob {
+                return Err(format!("{place}: a glob or prelude import from ratatui"));
+            }
+            lookup(&u.path[1..], place, true, &mut out)?;
+        } else {
+            if from_ratatui.contains_key(u.path[0].as_str()) {
+                return Err(format!(
+                    "{place}: an alias chain of a ratatui import; write the path from ratatui::"
+                ));
+            }
+            let selector = u.path.iter().any(|p| SELECTORS.contains(&p.as_str()));
+            if u.renamed && selector {
+                return Err(format!(
+                    "{place}: a ratatui name renamed with `as` hides the border set it selects"
+                ));
+            }
+            if u.glob && selector {
+                return Err(format!("{place}: a glob or prelude import from ratatui"));
+            }
+            if chain(&u.path) {
+                return Err(format!(
+                    "{place}: a ratatui module reached through an alias chain; write the path from ratatui::"
                 ));
             }
         }
     }
-    let roots: Vec<PathBuf> = ["lib.rs", "main.rs"]
-        .iter()
-        .map(|name| krate.join("src").join(name))
-        .filter(|p| tree.read(p).is_some())
-        .collect();
-    if roots.is_empty() {
-        return Err(format!(
-            "{}: neither src/lib.rs nor src/main.rs",
-            krate.display()
-        ));
-    }
-    Ok(roots)
-}
-
-/// The members of the workspace whose root `Cargo.toml` the tree holds, as written there (no globs).
-fn workspace_members(tree: &dyn Tree) -> Result<Vec<PathBuf>, String> {
-    let manifest = tree
-        .read(Path::new("Cargo.toml"))
-        .ok_or("Cargo.toml: missing")?;
-    let mut section = "";
-    let mut offset = 0;
-    let mut list = None;
-    for line in manifest.split_inclusive('\n') {
-        let text = line.trim();
-        if text.starts_with('[') {
-            section = text;
-        } else if section == "[workspace]"
-            && text.split('=').next().map(str::trim) == Some("members")
-        {
-            let from = &manifest[offset..];
-            list = from
-                .find('[')
-                .and_then(|open| Some(&from[open + 1..open + 1 + from[open + 1..].find(']')?]));
-            break;
-        }
-        offset += line.len();
-    }
-    let members: Vec<String> = list
-        .unwrap_or_default()
-        .split(',')
-        .map(|m| m.trim().trim_matches('"').to_owned())
-        .filter(|m| !m.is_empty())
-        .collect();
-    if let Some(glob) = members.iter().find(|m| m.contains(['*', '?', '['])) {
-        return Err(format!("Cargo.toml: a glob member {glob}"));
-    }
-    if members.is_empty() {
-        return Err("Cargo.toml: no workspace members".to_owned());
-    }
-    Ok(members.into_iter().map(PathBuf::from).collect())
-}
-
-/// The inventory of the crate at `krate` (repository-relative), walking its module tree from its roots.
-fn inventory(tree: &dyn Tree, krate: &Path) -> Result<Inventory, String> {
-    let src = krate.join("src");
-    let name = krate.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let literal = format!("literal:{name}");
-    let mut inv = Inventory::default();
-    let mut seen: BTreeMap<PathBuf, bool> = BTreeMap::new();
-    let mut todo: VecDeque<(PathBuf, bool)> = crate_roots(tree, krate)?
-        .into_iter()
-        .map(|root| (root, false))
-        .collect();
-    let mut ratatui_refs = Vec::new();
-    let mut selected = BTreeMap::new();
-    while let Some((file, test_only)) = todo.pop_front() {
-        if seen.insert(file.clone(), test_only).is_some() {
-            return Err(format!("{}: declared twice", file.display()));
-        }
-        let text = tree
-            .read(&file)
-            .ok_or_else(|| format!("{}: missing", file.display()))?;
-        let at = |line: usize| format!("{}:{line}", file.display());
-        let tokens = lex(&text).map_err(|e| format!("{}: {e}", file.display()))?;
-        let scanned = if test_only {
-            Scan {
-                modules: test_only_modules(&tokens)
-                    .map_err(|e| format!("{}: {e}", file.display()))?,
-                ..Scan::default()
-            }
-        } else {
-            scan(&tokens).map_err(|e| format!("{}: {e}", file.display()))?
-        };
-        for (text, line) in &scanned.literals {
-            inv.add(text, &literal, &at(*line));
-        }
-        for (with, target, line) in &scanned.includes {
-            let path = normal(&file.parent().unwrap_or(Path::new("")).join(target));
-            let body = tree
-                .read(&path)
-                .ok_or_else(|| format!("{}: {with}! of a missing or non-UTF-8 file", at(*line)))?;
-            inv.add(&body, &format!("{with}:{}", path.display()), &at(*line));
-        }
-        let rooted = |p: &[String]| p.first().is_some_and(|s| s == "ratatui");
-        // A path through one of the ratatui modules that does not start at `ratatui`: another module's import, a
-        // glob or a re-export brought the module in, which the one-level resolution below does not follow.
-        let chain = |p: &[String]| {
-            !rooted(p)
-                && !matches!(
-                    p.first().map(String::as_str),
-                    Some("std" | "core" | "alloc")
-                )
-                && p.iter().any(|s| RATATUI_MODULES.contains(&s.as_str()))
-        };
-        // The names this file's own `use ratatui::..` leaves bind, each with the paths it stands for.
-        let mut from_ratatui: BTreeMap<&str, Vec<&Vec<String>>> = BTreeMap::new();
-        for u in scanned.uses.iter().filter(|u| rooted(&u.path)) {
-            from_ratatui
-                .entry(u.bound.as_str())
-                .or_default()
-                .push(&u.path);
-        }
-        for u in &scanned.uses {
-            let place = at(u.line);
-            if ["include_str", "include_bytes", "include"]
-                .contains(&u.path.last().map_or("", String::as_str))
-            {
-                return Err(format!("{place}: an imported include macro"));
-            }
-            if rooted(&u.path) {
-                if u.renamed {
-                    return Err(format!(
-                        "{place}: a ratatui item renamed with `as`; import it under its own name"
-                    ));
-                }
-                if u.public {
-                    return Err(format!(
-                        "{place}: a re-export of ratatui; import ratatui items where they are used"
-                    ));
-                }
-            } else {
-                if from_ratatui.contains_key(u.path[0].as_str()) {
-                    return Err(format!(
-                        "{place}: an alias chain of a ratatui import; write the path from ratatui::"
-                    ));
-                }
-                if u.renamed && u.path.iter().any(|p| SELECTORS.contains(&p.as_str())) {
-                    return Err(format!(
-                        "{place}: a ratatui name renamed with `as` hides the border set it selects"
-                    ));
-                }
-                if chain(&u.path) {
-                    return Err(format!(
-                        "{place}: a ratatui module reached through an alias chain; write the path from ratatui::"
-                    ));
-                }
-            }
-            ratatui_refs.push(Ref {
-                path: u.path.clone(),
-                place,
-                rooted: rooted(&u.path),
-                in_use: true,
-            });
-        }
-        for (path, line) in &scanned.paths {
-            let place = at(*line);
-            match from_ratatui.get(path[0].as_str()) {
-                Some(fulls) => {
-                    for full in fulls {
-                        ratatui_refs.push(Ref {
-                            path: full.iter().chain(path.iter().skip(1)).cloned().collect(),
-                            place: place.clone(),
-                            rooted: true,
-                            in_use: false,
-                        });
-                    }
-                }
-                None if chain(path) => {
-                    return Err(format!(
-                        "{place}: a ratatui module reached through an alias chain; write the path from ratatui::"
-                    ));
-                }
-                None => ratatui_refs.push(Ref {
-                    path: path.clone(),
-                    place,
-                    rooted: rooted(path),
-                    in_use: false,
-                }),
-            }
-        }
-        // Border sets selected by name wherever the name came from (a glob of a local module, `super::`): a
-        // `BorderType::Variant`, `Borders` or `bordered`. A `BorderType` that names no variant (a type, a parsed or
-        // deserialised value, `BorderType::$v` in a macro) may be any of them, so it counts as every one.
-        for (variant, line) in &scanned.border_types {
-            let chosen = match variant.as_deref() {
-                Some("default") => vec![BorderType::default()],
-                Some(v) => vec![
-                    BorderType::from_str(v)
-                        .map_err(|_| format!("{}: unknown BorderType::{v}", at(*line)))?,
-                ],
-                None => every_border_type(),
-            };
-            for b in chosen {
-                selected.insert(b.to_string(), b.to_border_set());
-            }
-        }
-        if scanned
-            .idents
-            .iter()
-            .any(|(w, _)| w == "Borders" || w == "bordered")
-        {
-            let default = BorderType::default();
-            selected.insert(default.to_string(), default.to_border_set());
-        }
-        if let Some((_, line)) = scanned.idents.iter().find(|(w, _)| w == "merge_borders") {
+    for (path, place) in &found.paths {
+        let full = expand(path);
+        if full.is_empty() && chain(path) {
             return Err(format!(
-                "{}: merged borders draw junction glyphs; extend the inventory",
-                at(*line)
+                "{place}: a ratatui module reached through an alias chain; write the path from ratatui::"
             ));
         }
-        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let dir = if matches!(name, "lib.rs" | "mod.rs" | "main.rs") {
-            file.parent().unwrap_or(Path::new("")).to_path_buf()
-        } else {
-            file.with_extension("")
-        };
-        for m in scanned.modules {
-            let base = m.inline.iter().fold(dir.clone(), |d, n| d.join(n));
-            let name = &m.name;
-            let candidates: Vec<PathBuf> = [
-                base.join(format!("{name}.rs")),
-                base.join(name).join("mod.rs"),
-            ]
-            .into_iter()
-            .filter(|p| tree.read(p).is_some())
-            .collect();
-            match candidates.as_slice() {
-                [one] => todo.push_back((one.clone(), test_only || m.test_only)),
-                _ => {
-                    return Err(format!(
-                        "{}: mod {name}: not exactly one of {name}.rs and {name}/mod.rs",
-                        at(m.line)
-                    ));
+        for f in &full {
+            lookup(&f[1..], place, false, &mut out)?;
+        }
+        // A BorderType by its name, wherever the name came from (a glob of a local module, `super::`).
+        for k in (0..path.len()).filter(|&k| path[k] == "BorderType") {
+            match path.get(k + 1).map(|v| (v, BorderType::from_str(v))) {
+                Some((_, Ok(b))) => out.push(Selection::Type(b)),
+                Some((v, Err(_))) if v.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                    return Err(format!("{place}: unknown BorderType::{v}"));
                 }
+                _ => out.push(Selection::EveryType),
             }
         }
     }
-    let orphans: Vec<String> = tree
-        .rust_files(&src)
-        .into_iter()
-        .filter(|p| !seen.contains_key(p))
-        .map(|p| p.display().to_string())
+    for arg in &found.border_set_args {
+        let named = arg.as_ref().is_some_and(|a| {
+            expand(a).iter().any(|f| {
+                matches!(f.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
+                    ["ratatui", "symbols", "border", name] if named_set(name).is_some())
+            })
+        });
+        if !named {
+            out.push(Selection::EveryNamed);
+        }
+    }
+    Ok(out)
+}
+
+/// What the ratatui item at `rest` (its path under `ratatui`) draws, from `RATATUI`.
+fn lookup(
+    rest: &[String],
+    place: &str,
+    in_use: bool,
+    out: &mut Vec<Selection>,
+) -> Result<(), String> {
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let Some((key, draws, _)) = RATATUI.iter().find(|(key, ..)| rest.starts_with(key)) else {
+        // A module on the way to an item of the table.
+        if RATATUI.iter().any(|(key, ..)| key.starts_with(&rest)) {
+            return Ok(());
+        }
+        return Err(format!(
+            "{place}: ratatui::{} is not in the table of what ratatui draws by itself (RATATUI); read its source and add it",
+            rest.join("::")
+        ));
+    };
+    let next = rest.get(key.len()).copied();
+    match draws {
+        Draws::Nothing => {}
+        Draws::DefaultBorder => out.push(Selection::Type(BorderType::default())),
+        Draws::BorderType => {
+            if in_use && let Some(v) = next {
+                let b = BorderType::from_str(v)
+                    .map_err(|_| format!("{place}: unknown BorderType::{v}"))?;
+                out.push(Selection::Type(b));
+            }
+        }
+        Draws::NamedSets => match next {
+            None | Some("Set" | "self") => {}
+            Some(name) => {
+                named_set(name).ok_or_else(|| format!("{place}: unknown border::{name}"))?;
+                out.push(Selection::Named(name.to_owned()));
+            }
+        },
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The workspace
+
+/// `path` with `.` and `..` resolved lexically.
+fn normal(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn parent(path: &Path) -> PathBuf {
+    path.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+/// `path` relative to the workspace root, for messages and sources.
+fn rel(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .display()
+        .to_string()
+}
+
+/// A workspace member as `cargo metadata` gives it: its package name, its directory, the roots of its production
+/// targets (lib, bin, proc-macro) and of its others (tests, benches, examples, the build script).
+struct Member {
+    name: String,
+    dir: PathBuf,
+    roots: Vec<PathBuf>,
+    others: Vec<PathBuf>,
+}
+
+struct Workspace {
+    root: PathBuf,
+    members: Vec<Member>,
+}
+
+/// `cargo metadata` of the workspace at `root`, run with the cargo the test runs under.
+fn cargo_metadata(root: &Path, no_deps: bool) -> Result<serde_json::Value, String> {
+    let cargo =
+        std::env::var_os("CARGO").ok_or("CARGO is not set: the inventory runs under cargo test")?;
+    let mut command = Command::new(cargo);
+    command
+        .args(["metadata", "--format-version", "1", "--offline", "--locked"])
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"));
+    if no_deps {
+        command.arg("--no-deps");
+    }
+    let out = command
+        .output()
+        .map_err(|e| format!("cargo metadata: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo metadata of {} failed ({}): {}",
+            root.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: not JSON: {e}"))
+}
+
+/// The members of the workspace at `root` and their targets, as cargo has them.
+fn workspace(root: &Path) -> Result<Workspace, String> {
+    let meta = cargo_metadata(root, true)?;
+    let shape = |what: &str| format!("cargo metadata: an unexpected shape ({what})");
+    let ws_root = normal(Path::new(
+        meta["workspace_root"]
+            .as_str()
+            .ok_or_else(|| shape("workspace_root"))?,
+    ));
+    let packages = meta["packages"]
+        .as_array()
+        .ok_or_else(|| shape("packages"))?;
+    let ids = meta["workspace_members"]
+        .as_array()
+        .ok_or_else(|| shape("workspace_members"))?;
+    if ids.is_empty() {
+        return Err("cargo metadata: no workspace members".to_owned());
+    }
+    let mut members = Vec::new();
+    for id in ids {
+        let id = id.as_str().ok_or_else(|| shape("a member id"))?;
+        let p = packages
+            .iter()
+            .find(|p| p["id"].as_str() == Some(id))
+            .ok_or_else(|| shape("a member without its package"))?;
+        let name = p["name"]
+            .as_str()
+            .ok_or_else(|| shape("a package name"))?
+            .to_owned();
+        let manifest = normal(Path::new(
+            p["manifest_path"]
+                .as_str()
+                .ok_or_else(|| shape("a manifest path"))?,
+        ));
+        let dir = parent(&manifest);
+        let (mut roots, mut others) = (Vec::new(), Vec::new());
+        for t in p["targets"].as_array().ok_or_else(|| shape("targets"))? {
+            let src = normal(Path::new(
+                t["src_path"]
+                    .as_str()
+                    .ok_or_else(|| shape("a target path"))?,
+            ));
+            let kinds = t["kind"]
+                .as_array()
+                .filter(|k| !k.is_empty())
+                .ok_or_else(|| shape("a target kind"))?;
+            let mut production = None;
+            for k in kinds {
+                let this = match k.as_str().ok_or_else(|| shape("a target kind"))? {
+                    "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro" | "bin" => {
+                        true
+                    }
+                    "test" | "bench" | "example" | "custom-build" => false,
+                    other => {
+                        return Err(format!(
+                            "cargo metadata: {name}: a target kind the inventory does not know: {other}"
+                        ));
+                    }
+                };
+                if production
+                    .replace(this)
+                    .is_some_and(|before| before != this)
+                {
+                    return Err(shape("a target of production and other kinds"));
+                }
+            }
+            if production == Some(true) {
+                if !src.starts_with(&dir) {
+                    return Err(format!(
+                        "{name}: the target root {} is outside its package {}",
+                        src.display(),
+                        dir.display()
+                    ));
+                }
+                roots.push(src);
+            } else {
+                others.push(src);
+            }
+        }
+        if roots.is_empty() {
+            return Err(format!("{name}: no lib, bin or proc-macro target"));
+        }
+        members.push(Member {
+            name,
+            dir,
+            roots,
+            others,
+        });
+    }
+    Ok(Workspace {
+        root: ws_root,
+        members,
+    })
+}
+
+/// The file a `mod name;` names, and the directory of its own modules.
+fn module_file(dir: &Path, d: &ModDecl) -> Result<(PathBuf, PathBuf), String> {
+    let base = d.inline.iter().fold(dir.to_path_buf(), |b, n| b.join(n));
+    let flat = base.join(format!("{}.rs", d.name));
+    let nested = base.join(&d.name).join("mod.rs");
+    match (flat.is_file(), nested.is_file()) {
+        (true, false) => Ok((flat, base.join(&d.name))),
+        (false, true) => Ok((nested, base.join(&d.name))),
+        _ => Err(format!(
+            "{}: mod {}: not exactly one of {}.rs and {}/mod.rs",
+            d.place, d.name, d.name, d.name
+        )),
+    }
+}
+
+/// Every `.rs` file under `dir`, not entering the directories in `skipped` or following links.
+fn rust_files(dir: &Path, skipped: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() && !skipped.contains(&path) => todo.push(path),
+                Ok(kind) if kind.is_file() && path.extension().is_some_and(|e| e == "rs") => {
+                    out.push(path);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Inventory {
+    /// Glyph -> its sources ("literal:<crate>", "include_str:<path>", "border:<set>").
+    glyphs: BTreeMap<String, BTreeSet<String>>,
+    /// Clusters of whitespace or controls only, with their sources.
+    not_glyphs: BTreeMap<String, BTreeSet<String>>,
+    /// Where each was first seen, for messages.
+    places: BTreeMap<String, String>,
+}
+
+impl Inventory {
+    fn add(&mut self, text: &str, source: &str, place: &str) {
+        for g in text.graphemes(true).filter(|g| !g.is_ascii()) {
+            let list = if g.chars().all(|c| c.is_whitespace() || c.is_control()) {
+                &mut self.not_glyphs
+            } else {
+                &mut self.glyphs
+            };
+            list.entry(g.to_owned())
+                .or_default()
+                .insert(source.to_owned());
+            self.places
+                .entry(g.to_owned())
+                .or_insert_with(|| place.to_owned());
+        }
+    }
+}
+
+/// Adds the production glyphs of one member, walking the module tree of each of its roots.
+fn member_inventory(ws: &Workspace, m: &Member, inv: &mut Inventory) -> Result<(), String> {
+    let literal = format!("literal:{}", m.name);
+    let mut reached: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut selected = Vec::new();
+    for root in &m.roots {
+        let mut seen = BTreeSet::new();
+        let mut todo = VecDeque::from([(root.clone(), parent(root), false)]);
+        while let Some((file, dir, test_only_unit)) = todo.pop_front() {
+            let name = rel(&ws.root, &file);
+            if !seen.insert(file.clone()) {
+                return Err(format!("{name}: declared twice"));
+            }
+            reached.insert(file.clone());
+            let text = std::fs::read_to_string(&file).map_err(|e| format!("{name}: {e}"))?;
+            let ast = syn::parse_file(&text)
+                .map_err(|e| format!("{name}:{}: does not parse: {e}", e.span().start().line))?;
+            let whole_file = test_only(&ast.attrs)
+                .map_err(|(span, why)| format!("{name}:{}: {why}", span.start().line))?;
+            let modules = if test_only_unit || whole_file {
+                let mut c = ModCollector {
+                    root: &ws.root,
+                    file: file.clone(),
+                    inline: Vec::new(),
+                    blocks: 0,
+                    mods: Vec::new(),
+                    error: None,
+                };
+                c.visit_file(&ast);
+                if let Some(e) = c.error {
+                    return Err(e);
+                }
+                c.mods
+            } else {
+                let mut s = Scanner::new(&ws.root, file.clone(), true);
+                s.visit_file(&ast);
+                if let Some(e) = s.error {
+                    return Err(e);
+                }
+                let found = s.found;
+                for (text, place) in &found.literals {
+                    inv.add(text, &literal, place);
+                }
+                for (kind, target, place) in &found.includes {
+                    let body = std::fs::read_to_string(target)
+                        .map_err(|_| format!("{place}: {kind}! of a missing or non-UTF-8 file"))?;
+                    inv.add(&body, &format!("{kind}:{}", rel(&ws.root, target)), place);
+                    reached.insert(target.clone());
+                }
+                reached.extend(found.reached.iter().cloned());
+                selected.extend(settle(&found)?);
+                found.modules
+            };
+            for d in &modules {
+                let (f, sub) = module_file(&dir, d)?;
+                todo.push_back((f, sub, test_only_unit || whole_file || d.test_only));
+            }
+        }
+    }
+    // The source trees: the directory of each production root. A directory inside one that holds another target's
+    // root (tests/ beside a root at the package's top) is that target's.
+    let trees: BTreeSet<PathBuf> = m.roots.iter().map(|r| parent(r)).collect();
+    let skipped: Vec<PathBuf> = m
+        .others
+        .iter()
+        .map(|o| parent(o))
+        .filter(|d| trees.iter().any(|t| d != t && d.starts_with(t)))
+        .collect();
+    let orphans: BTreeSet<String> = trees
+        .iter()
+        .flat_map(|t| rust_files(t, &skipped))
+        .filter(|f| !reached.contains(f) && !m.others.contains(f))
+        .map(|f| rel(&ws.root, &f))
         .collect();
     if !orphans.is_empty() {
         return Err(format!(
             "source files outside the module tree: {}",
-            orphans.join(", ")
+            orphans.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
-    let mut sets = border_sets(&ratatui_refs)?;
-    sets.extend(selected);
+    let sets: BTreeMap<String, border::Set<'static>> =
+        selected.iter().flat_map(Selection::sets).collect();
     for (name, set) in sets {
         let source = format!("border:{name}");
         for glyph in [
@@ -1675,27 +1638,17 @@ fn inventory(tree: &dyn Tree, krate: &Path) -> Result<Inventory, String> {
             inv.add(glyph, &source, "ratatui");
         }
     }
-    Ok(inv)
+    Ok(())
 }
 
-/// The inventory of every member of the workspace whose root `Cargo.toml` the tree holds: the product crates.
-fn workspace_inventory(tree: &dyn Tree) -> Result<Inventory, String> {
-    let mut all = Inventory::default();
-    for krate in workspace_members(tree)? {
-        let one = inventory(tree, &krate)?;
-        for (mine, theirs) in [
-            (&mut all.glyphs, one.glyphs),
-            (&mut all.not_glyphs, one.not_glyphs),
-        ] {
-            for (g, sources) in theirs {
-                mine.entry(g).or_default().extend(sources);
-            }
-        }
-        for (g, place) in one.places {
-            all.places.entry(g).or_insert(place);
-        }
+/// The inventory of every member of the workspace at `root`: the product crates.
+fn workspace_inventory(root: &Path) -> Result<Inventory, String> {
+    let ws = workspace(root)?;
+    let mut inv = Inventory::default();
+    for m in &ws.members {
+        member_inventory(&ws, m, &mut inv)?;
     }
-    Ok(all)
+    Ok(inv)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1801,12 +1754,16 @@ fn repository() -> PathBuf {
 #[test]
 fn the_ui_glyph_inventory_is_every_non_ascii_glyph_of_the_production_code_and_its_border_sets() {
     let root = repository();
-    let members = workspace_members(&Disk(root.clone())).unwrap();
+    let ws = workspace(&root).unwrap();
+    let members: Vec<String> = ws.members.iter().map(|m| rel(&ws.root, &m.dir)).collect();
     for krate in PRODUCT_CRATES {
-        assert!(members.contains(&PathBuf::from(krate)), "{krate}");
+        assert!(
+            members.contains(&(*krate).to_owned()),
+            "{krate}: {members:?}"
+        );
     }
-    let inv = workspace_inventory(&Disk(root.clone())).unwrap();
-    // The plain border set the dialogs draw (`Borders::ALL`) and the arrows of the interface are in it.
+    let inv = workspace_inventory(&root).unwrap();
+    // The plain border set the dialogs draw (`Borders::ALL`) is in it.
     for g in ["┌", "┐", "└", "┘", "─", "│"] {
         assert!(inv.glyphs[g].contains("border:Plain"), "{g}");
     }
@@ -1823,17 +1780,99 @@ fn the_ui_glyph_inventory_is_every_non_ascii_glyph_of_the_production_code_and_it
     }
 }
 
-fn memory(files: &[(&str, &str)]) -> Memory {
-    Memory(
-        files
-            .iter()
-            .map(|(p, s)| (PathBuf::from(p), (*s).to_owned()))
-            .collect(),
-    )
+/// `files` written into a workspace of their own under the test's tmp dir (removed when dropped): unless given, a root
+/// `Cargo.toml` naming as members the directories that hold a `src/` or a `Cargo.toml`, and a package `Cargo.toml`
+/// for each, named after its directory.
+fn scratch(files: &[(&str, &str)]) -> Result<tempfile::TempDir, String> {
+    let io = |e: std::io::Error| e.to_string();
+    let dir = tempfile::Builder::new()
+        .prefix("ui-glyph-inventory-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .map_err(io)?;
+    let mut members = BTreeSet::new();
+    for (path, text) in files {
+        let at = dir.path().join(path);
+        std::fs::create_dir_all(parent(&at)).map_err(io)?;
+        std::fs::write(&at, text).map_err(io)?;
+        if let Some((member, _)) = path.split_once("/src/") {
+            members.insert(member.to_owned());
+        }
+        if let Some(member) = path.strip_suffix("/Cargo.toml") {
+            members.insert(member.to_owned());
+        }
+    }
+    let given = |p: &str| files.iter().any(|(f, _)| *f == p);
+    if !given("Cargo.toml") {
+        let manifest = format!(
+            "[workspace]\nresolver = \"3\"\nmembers = {}\n",
+            json(&members)
+        );
+        std::fs::write(dir.path().join("Cargo.toml"), manifest).map_err(io)?;
+    }
+    for m in &members {
+        let manifest = format!("{m}/Cargo.toml");
+        if !given(&manifest) {
+            let name = m.rsplit('/').next().unwrap_or(m);
+            let text =
+                format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n");
+            std::fs::write(dir.path().join(manifest), text).map_err(io)?;
+        }
+    }
+    Ok(dir)
+}
+
+fn workspace_of(files: &[(&str, &str)]) -> Result<Inventory, String> {
+    let dir = scratch(files)?;
+    workspace_inventory(dir.path())
+}
+
+fn inventory_of(files: &[(&str, &str)]) -> Result<Inventory, String> {
+    workspace_of(files)
 }
 
 fn glyphs_of(files: &[(&str, &str)]) -> Result<Vec<String>, String> {
-    inventory(&memory(files), Path::new("k")).map(|inv| inv.glyphs.into_keys().collect())
+    inventory_of(files).map(|inv| inv.glyphs.into_keys().collect())
+}
+
+/// The border sets an inventory holds glyphs of, by the name its sources give them.
+fn border_sources(inv: &Inventory) -> BTreeSet<String> {
+    inv.glyphs
+        .values()
+        .flatten()
+        .filter_map(|s| s.strip_prefix("border:"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn every_border_type_name() -> BTreeSet<String> {
+    every_border_type().iter().map(|b| b.to_string()).collect()
+}
+
+/// The named sets of `symbols::border` that hold a non-ASCII glyph (EMPTY is spaces only).
+fn every_named_set_name() -> BTreeSet<String> {
+    Selection::EveryNamed
+        .sets()
+        .into_iter()
+        .filter(|(_, s)| {
+            [
+                s.top_left,
+                s.top_right,
+                s.bottom_left,
+                s.bottom_right,
+                s.vertical_left,
+                s.vertical_right,
+                s.horizontal_top,
+                s.horizontal_bottom,
+            ]
+            .iter()
+            .any(|g| !g.is_ascii())
+        })
+        .map(|(n, _)| n)
+        .collect()
+}
+
+fn names(list: &[&str]) -> BTreeSet<String> {
+    list.iter().map(|s| (*s).to_owned()).collect()
 }
 
 #[test]
@@ -1846,7 +1885,7 @@ fn a_fixed_message_of_another_crate_that_the_tui_draws_is_in_the_inventory() {
             .unwrap_err();
     let message = format!("恢复失败：{error}");
     assert!(message.contains("约定路径"), "{message}");
-    let inv = workspace_inventory(&Disk(repository())).unwrap();
+    let inv = workspace_inventory(&repository()).unwrap();
     let missing: Vec<&str> = message
         .graphemes(true)
         .filter(|g| !g.is_ascii() && !inv.glyphs.contains_key(*g))
@@ -1880,9 +1919,10 @@ fn every_workspace_member_is_scanned_and_a_glyph_keeps_the_crate_it_comes_from()
         ("crates/client/src/main.rs", "mod cli; fn main() {}"),
         ("crates/client/src/cli.rs", "const C: &str = \"↓\";"),
         ("crates/client/tests/it.rs", "const I: &str = \"②\";"),
-        ("crates/other/src/lib.rs", "const O: &str = \"③\";"),
+        ("crates/client/build.rs", "fn main() { let _ = \"③\"; }"),
+        ("crates/other/src/lib.rs", "const O: &str = \"④\";"),
     ];
-    let inv = workspace_inventory(&memory(&files)).unwrap();
+    let inv = workspace_of(&files).unwrap();
     assert_eq!(
         inv.glyphs.keys().collect::<Vec<_>>(),
         ["↑", "↓", "定", "径", "约", "路"]
@@ -1891,35 +1931,54 @@ fn every_workspace_member_is_scanned_and_a_glyph_keeps_the_crate_it_comes_from()
     assert_eq!(sources("↑"), ["literal:client", "literal:core"]);
     assert_eq!(sources("路"), ["literal:core"]);
     assert_eq!(sources("↓"), ["literal:client"]);
+    // A glob member is cargo's to expand: every crate it matches is scanned.
+    let inv = workspace_of(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n",
+        ),
+        ("crates/a/src/lib.rs", "const A: &str = \"↑\";"),
+        ("crates/b/src/main.rs", "fn main() { let _ = \"↓\"; }"),
+    ])
+    .unwrap();
+    assert_eq!(inv.glyphs.keys().collect::<Vec<_>>(), ["↑", "↓"]);
     let refuse = |files: &[(&str, &str)], why: &str| {
-        let e = workspace_inventory(&memory(files)).unwrap_err();
+        let e = workspace_of(files).unwrap_err();
         assert!(e.contains(why), "{e}");
     };
-    refuse(
-        &[("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n")],
-        "a glob member",
-    );
     refuse(
         &[("Cargo.toml", "[workspace]\nresolver = \"3\"\n")],
         "no workspace members",
     );
+    // A member with no target at all: cargo refuses it, and so does the scan.
     refuse(
         &[
-            ("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n"),
-            ("crates/a/src/other.rs", "const X: u8 = 0;"),
-        ],
-        "neither src/lib.rs nor src/main.rs",
-    );
-    refuse(
-        &[
-            ("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n"),
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/a\"]\n",
+            ),
             (
                 "crates/a/Cargo.toml",
-                "[package]\nname = \"a\"\n\n[[bin]]\nname = \"x\"\npath = \"tools/x.rs\"\n",
+                "[package]\nname = \"a\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
             ),
-            ("crates/a/src/lib.rs", "const X: u8 = 0;"),
+            ("crates/a/lib/other.rs", "const X: u8 = 0;"),
         ],
-        "a target path the inventory does not walk",
+        "cargo metadata of",
+    );
+    // A member with targets but none of them production.
+    refuse(
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/a\"]\n",
+            ),
+            (
+                "crates/a/Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[[test]]\nname = \"t\"\npath = \"t.rs\"\n",
+            ),
+            ("crates/a/t.rs", "const X: u8 = 0;"),
+        ],
+        "no lib, bin or proc-macro target",
     );
 }
 
@@ -1999,13 +2058,23 @@ fn test_only_items_and_modules_are_excluded_and_production_modules_are_scanned()
         glyphs_of(&files).unwrap(),
         ["·", "…", "←", "↑", "→", "↓"].map(str::to_owned)
     );
+    // A file whose inner attribute makes it test-only, and the modules it declares.
+    let files = [
+        ("k/src/lib.rs", "mod helpers; pub const P: &str = \"↑\";"),
+        (
+            "k/src/helpers.rs",
+            "#![cfg(test)]\nconst T: &str = \"①\"; mod more;",
+        ),
+        ("k/src/helpers/more.rs", "const M: &str = \"②\";"),
+    ];
+    assert_eq!(glyphs_of(&files).unwrap(), ["↑"]);
 }
 
 #[test]
-fn a_test_only_item_is_skipped_to_the_end_its_kind_gives_it() {
-    // const, static and let end at their semicolon however many blocks the initializer holds; fn, impl, struct,
-    // enum and the like at their balanced body, or at the semicolon of a bodiless form. The production items between
-    // and after them are scanned.
+fn a_test_only_item_is_skipped_whole_whatever_its_kind() {
+    // const, static and let however many blocks the initializer holds; fn, impl, struct, enum and the like with
+    // their bodies; statements, tail expressions, fields, variants and arms. The production code between and after
+    // them is scanned.
     let lib = r#"
         #[cfg(test)]
         pub const REVIEW_201: &str = if true { "ascii" } else { "🦄" };
@@ -2091,24 +2160,24 @@ fn a_test_only_item_is_skipped_to_the_end_its_kind_gives_it() {
             Last = { let _ = "㉜"; 3 }
         }
         const END: &str = "β";
+        fn tail() -> &'static str { let _ = "ε"; #[cfg(test)] "㊱" }
     "#;
     assert_eq!(
         glyphs_of(&[("k/src/lib.rs", lib)]).unwrap(),
-        ["·", "α", "β", "γ", "δ", "…", "←", "↑", "→", "★", "✓"].map(str::to_owned)
+        ["·", "α", "β", "γ", "δ", "ε", "…", "←", "↑", "→", "★", "✓"].map(str::to_owned)
     );
     let refuse = |src: &str, why: &str| {
         let e = glyphs_of(&[("k/src/lib.rs", src)]).unwrap_err();
         assert!(e.contains(why), "{e}");
     };
-    refuse("#[cfg(test)] const X: &str = \"①\"", "unterminated item");
+    // Code that does not parse is refused with its file and line.
+    refuse(
+        "#[cfg(test)] const X: &str = \"①\"",
+        "k/src/lib.rs:1: does not parse",
+    );
     refuse(
         "fn f() { #[cfg(test)] let x = if true { 1 } else { 2 } }",
-        "an item without its semicolon",
-    );
-    // A tail expression has no end of its own to skip to.
-    refuse(
-        "fn f() -> u8 { #[cfg(test)] g() }",
-        "neither an item nor a match arm",
+        "k/src/lib.rs:1: does not parse",
     );
 }
 
@@ -2135,6 +2204,17 @@ fn modules_declared_inside_an_inline_module_are_found_in_its_directory() {
         ("k/src/migration/deep/more.rs", "const M: &str = \"②\";"),
     ];
     assert_eq!(glyphs_of(&files).unwrap(), ["↑"]);
+    // A crate root of any name keeps its modules beside it, and so does a mod.rs.
+    let files = [
+        (
+            "k/Cargo.toml",
+            "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/root.rs\"\n",
+        ),
+        ("k/src/root.rs", "mod part;"),
+        ("k/src/part/mod.rs", "mod leaf;"),
+        ("k/src/part/leaf.rs", "const L: &str = \"↑\";"),
+    ];
+    assert_eq!(glyphs_of(&files).unwrap(), ["↑"]);
 }
 
 #[test]
@@ -2143,20 +2223,17 @@ fn what_the_scanner_cannot_classify_fails_instead_of_being_skipped() {
         let e = glyphs_of(files).unwrap_err();
         assert!(e.contains(why), "{e}");
     };
-    // Round 1 refused a test-only struct field here; the product crates hold some (hoh-app's host/processes.rs),
-    // so fields are classified now (a_test_only_item_is_skipped_to_the_end_its_kind_gives_it) and a parameter is
-    // the element nothing classifies.
-    refuse(
-        &[("k/src/lib.rs", "fn f(#[cfg(test)] x: u8, y: u8) {}")],
-        "neither an item nor a match arm",
-    );
     refuse(
         &[("k/src/lib.rs", "#[path = \"x.rs\"] mod y;")],
         "#[path] is refused",
     );
     refuse(
-        &[("k/src/lib.rs", "const X: &str = include!(\"x\");")],
-        "include! is refused",
+        &[("k/src/lib.rs", "#[cfg(test)] #[path = \"x.rs\"] mod y;")],
+        "#[path] is refused",
+    );
+    refuse(
+        &[("k/src/lib.rs", "const X: &str = include!(\"missing.rs\");")],
+        "include! of a missing or non-UTF-8 file",
     );
     refuse(
         &[(
@@ -2166,8 +2243,31 @@ fn what_the_scanner_cannot_classify_fails_instead_of_being_skipped() {
         "other than one literal",
     );
     refuse(
+        &[(
+            "k/src/lib.rs",
+            "const X: &str = include_str!(env!(\"OUT_DIR\"));",
+        )],
+        "other than one literal",
+    );
+    refuse(
+        &[("k/src/lib.rs", "use std::include_str as inc;")],
+        "an imported include macro",
+    );
+    refuse(
         &[("k/src/lib.rs", "fn f() { mod b; }")],
         "a module file declared inside a block",
+    );
+    refuse(
+        &[("k/src/lib.rs", "mod b;")],
+        "mod b: not exactly one of b.rs and b/mod.rs",
+    );
+    refuse(
+        &[
+            ("k/src/lib.rs", "mod b;"),
+            ("k/src/b.rs", ""),
+            ("k/src/b/mod.rs", ""),
+        ],
+        "mod b: not exactly one of b.rs and b/mod.rs",
     );
     refuse(
         &[("k/src/lib.rs", "const X: &[u8] = b\"\\xff\";")],
@@ -2181,8 +2281,12 @@ fn what_the_scanner_cannot_classify_fails_instead_of_being_skipped() {
         "outside the module tree",
     );
     refuse(
+        &[("k/src/lib.rs", "#[cfg(test ing)] const X: u8 = 0;")],
+        "an unreadable #[cfg]",
+    );
+    refuse(
         &[("k/src/lib.rs", "use ratatui::widgets::Tabs;")],
-        "Tabs may draw symbols",
+        "ratatui::widgets::Tabs is not in the table",
     );
     refuse(
         &[("k/src/lib.rs", "use ratatui::widgets::*;")],
@@ -2190,7 +2294,14 @@ fn what_the_scanner_cannot_classify_fails_instead_of_being_skipped() {
     );
     refuse(
         &[("k/src/lib.rs", "use ratatui::symbols::scrollbar;")],
-        "draws symbols",
+        "ratatui::symbols::scrollbar is not in the table",
+    );
+    refuse(
+        &[(
+            "k/src/lib.rs",
+            "fn f() { let _ = ratatui::prelude::Block::new(); }",
+        )],
+        "ratatui::prelude::Block::new is not in the table",
     );
     refuse(
         &[(
@@ -2198,6 +2309,20 @@ fn what_the_scanner_cannot_classify_fails_instead_of_being_skipped() {
             "use ratatui::widgets::BorderType; const B: BorderType = BorderType::Wavy;",
         )],
         "unknown BorderType::Wavy",
+    );
+    refuse(
+        &[(
+            "k/src/lib.rs",
+            "use ratatui::symbols::border; const B: border::Set = border::WAVY;",
+        )],
+        "unknown border::WAVY",
+    );
+    refuse(
+        &[(
+            "k/src/lib.rs",
+            "fn f(b: ratatui::widgets::Block<'static>) -> ratatui::widgets::Block<'static> { b.merge_borders(m()) }",
+        )],
+        "merged borders",
     );
 }
 
@@ -2220,6 +2345,21 @@ fn border_sets_come_from_ratatui_by_the_name_the_code_uses() {
         )])
         .unwrap(),
         Vec::<String>::new()
+    );
+    let sets = |src: &str| border_sources(&inventory_of(&[("k/src/lib.rs", src)]).unwrap());
+    assert_eq!(
+        sets(
+            "use ratatui::widgets::Block; fn b() -> Block<'static> { let _ = ratatui::border!(TOP, LEFT); Block::default() }"
+        ),
+        names(&["Plain"])
+    );
+    assert_eq!(
+        sets("use ratatui::widgets::BorderType::{self, Thick}; fn b() -> BorderType { Thick }"),
+        every_border_type_name()
+    );
+    assert_eq!(
+        sets("use ratatui::widgets::BorderType::Thick; fn b() -> u8 { let _ = Thick; 0 }"),
+        names(&["Thick"])
     );
 }
 
@@ -2290,15 +2430,8 @@ fn a_border_set_is_named_by_a_direct_ratatui_path_or_the_scan_refuses_the_alias(
     // A BorderType the code does not name by its variant (an alias, a macro's `$v`, a parsed value) may be any:
     // every BorderType set is in the inventory.
     let every = |src: &str| {
-        let inv = inventory(&memory(&[("k/src/lib.rs", src)]), Path::new("k")).unwrap();
-        let sets: BTreeSet<&str> = inv
-            .glyphs
-            .values()
-            .flatten()
-            .filter_map(|s| s.strip_prefix("border:"))
-            .collect();
-        let all: Vec<String> = every_border_type().iter().map(|b| b.to_string()).collect();
-        assert_eq!(sets, all.iter().map(String::as_str).collect(), "{src}");
+        let inv = inventory_of(&[("k/src/lib.rs", src)]).unwrap();
+        assert_eq!(border_sources(&inv), every_border_type_name(), "{src}");
     };
     every("type B = ratatui::widgets::BorderType;\nfn b() { let _ = B::Double; }");
     every("macro_rules! b { ($v:ident) => { ratatui::widgets::BorderType::$v } }");
@@ -2308,7 +2441,10 @@ fn a_border_set_is_named_by_a_direct_ratatui_path_or_the_scan_refuses_the_alias(
     // Through a glob of a local module, a `super::` path or a global `::ratatui` path the set is still named by
     // the variant, and found.
     let thick = glyphs_of(&[
-        ("k/src/lib.rs", "mod ui;\nuse ratatui::widgets::{Block, BorderType};"),
+        (
+            "k/src/lib.rs",
+            "mod ui;\nuse ratatui::widgets::{Block, BorderType};",
+        ),
         (
             "k/src/ui.rs",
             "use super::*;\nfn b() -> Block<'static> { Block::bordered().border_type(BorderType::Thick) }",
@@ -2335,21 +2471,14 @@ fn a_border_set_is_named_by_a_direct_ratatui_path_or_the_scan_refuses_the_alias(
 
 #[test]
 fn a_glyph_new_to_the_code_or_gone_from_it_is_a_difference_from_the_inventory() {
-    let before = inventory(
-        &memory(&[("k/src/lib.rs", "const A: &str = \"↑\u{2028}\";")]),
-        Path::new("k"),
-    )
-    .unwrap();
+    let before = inventory_of(&[("k/src/lib.rs", "const A: &str = \"↑\u{2028}\";")]).unwrap();
     let file = render(&before);
     assert_eq!(differences(&before, &file), Vec::<String>::new());
     assert_eq!(before.not_glyphs.keys().collect::<Vec<_>>(), ["\u{2028}"]);
-    let added = inventory(
-        &memory(&[(
-            "k/src/lib.rs",
-            "const A: &str = \"↑\u{2028}\"; const B: char = '↓';",
-        )]),
-        Path::new("k"),
-    )
+    let added = inventory_of(&[(
+        "k/src/lib.rs",
+        "const A: &str = \"↑\u{2028}\"; const B: char = '↓';",
+    )])
     .unwrap();
     let problems = differences(&added, &file);
     assert_eq!(problems.len(), 1, "{problems:?}");
@@ -2357,11 +2486,7 @@ fn a_glyph_new_to_the_code_or_gone_from_it_is_a_difference_from_the_inventory() 
         problems[0].contains("\"↓\" (2193) from k/src/lib.rs:1 is not in"),
         "{problems:?}"
     );
-    let dropped = inventory(
-        &memory(&[("k/src/lib.rs", "const A: &str = \"\u{2028}\";")]),
-        Path::new("k"),
-    )
-    .unwrap();
+    let dropped = inventory_of(&[("k/src/lib.rs", "const A: &str = \"\u{2028}\";")]).unwrap();
     let problems = differences(&dropped, &file);
     assert_eq!(
         problems,
@@ -2369,4 +2494,426 @@ fn a_glyph_new_to_the_code_or_gone_from_it_is_a_difference_from_the_inventory() 
             "glyphs: \"↑\" is in {INVENTORY} but the code no longer holds it"
         )]
     );
+}
+
+#[test]
+fn the_ratatui_table_cites_the_locked_sources() {
+    // Each cited file is in the locked package, and the files of an item drawing nothing hold no non-ASCII
+    // production literal. The named border sets and the BorderType variants are those of the locked sources.
+    let meta = cargo_metadata(&repository(), false).unwrap();
+    let packages: BTreeMap<String, PathBuf> = meta["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                format!(
+                    "{}-{}",
+                    p["name"].as_str().unwrap(),
+                    p["version"].as_str().unwrap()
+                ),
+                parent(Path::new(p["manifest_path"].as_str().unwrap())),
+            )
+        })
+        .collect();
+    let read = |cited: &str| -> (PathBuf, PathBuf, syn::File) {
+        let (package, file) = cited.split_once('/').unwrap();
+        let dir = packages
+            .get(package)
+            .unwrap_or_else(|| panic!("{cited}: {package} is not locked"))
+            .clone();
+        let path = dir.join(file);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{cited}: {e}"));
+        let ast = syn::parse_file(&text).unwrap_or_else(|e| panic!("{cited}: {e}"));
+        (dir, path, ast)
+    };
+    let mut problems = Vec::new();
+    for (key, draws, files) in RATATUI {
+        if files.is_empty() {
+            problems.push(format!("{key:?} cites no source"));
+        }
+        for cited in *files {
+            let (dir, path, ast) = read(cited);
+            if *draws == Draws::Nothing {
+                let mut s = Scanner::new(&dir, path, false);
+                s.visit_file(&ast);
+                if let Some(e) = s.error {
+                    problems.push(format!("{cited}: {e}"));
+                }
+                let held: Vec<&str> = s.found.literals.iter().map(|(t, _)| t.as_str()).collect();
+                let measured = NOT_DRAWN
+                    .iter()
+                    .find(|(file, ..)| file == cited)
+                    .map_or(&[][..], |(_, literals, _)| *literals);
+                if held != measured {
+                    problems.push(format!(
+                        "{key:?} draws nothing, but {cited} holds the non-ASCII literals {held:?} (declared not drawn: {measured:?})"
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(problems, Vec::<String>::new());
+    let (_, _, border_rs) = read("ratatui-core-0.1.2/src/symbols/border.rs");
+    let consts: Vec<String> = border_rs
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            syn::Item::Const(c) if matches!(c.vis, syn::Visibility::Public(_)) => {
+                Some(c.ident.to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(consts, NAMED_SETS);
+    let (_, _, borders_rs) = read("ratatui-widgets-0.3.2/src/borders.rs");
+    let variants: BTreeSet<String> = borders_rs
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            syn::Item::Enum(e) if e.ident == "BorderType" => {
+                Some(e.variants.iter().map(|v| v.ident.to_string()))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(variants, every_border_type_name());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// DC-M4T07S0b regressions: the reproductions of the S0b reviews (rounds 1 and 2), red on 2fc156fa.
+
+#[test]
+fn a_production_arm_after_a_comma_less_test_only_arm_is_scanned() {
+    // M4T07S0-301: a block-like arm needs no comma; the production arm after it was skipped with it.
+    for src in [
+        r#"pub fn f(x: u8) -> &'static str { match x { #[cfg(test)] 0 => if true { "🦄" } else { "🦄" } _ => "🦀", } }"#,
+        r#"pub fn f(x: u8) -> &'static str { match x { #[cfg(test)] 0 => match x { _ => "🦄" } _ => "🦀" } }"#,
+        r#"pub fn f(x: u8) -> &'static str { match x { #[cfg(test)] 0 => loop { break "🦄"; } _ => "🦀" } }"#,
+        r#"pub fn f(x: u8) -> &'static str { match x { #[cfg(test)] 0 => unsafe { "🦄" } 1 => { "🦀" } _ => "🦀" } }"#,
+        r#"pub fn f(x: u8) -> &'static str { match x { #[cfg(test)] 0 if "🦄".is_empty() => { "🦄" } _ => "🦀" } }"#,
+    ] {
+        assert_eq!(
+            glyphs_of(&[("k/src/lib.rs", src)]),
+            Ok(names(&["🦀"]).into_iter().collect()),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_test_only_field_with_a_generic_comma_is_skipped_whole() {
+    // M4T07S0-304: the comma of a generic argument list ended the test-only field early.
+    for src in [
+        r#"pub struct S { #[cfg(test)] pub t: Result<(), [u8; "🦄".len()]>, pub p: [u8; "🦀".len()] }"#,
+        r#"pub struct S { #[cfg(test)] t: std::collections::BTreeMap<u8, [u8; "🦄".len()]>, p: [u8; "🦀".len()] }"#,
+        r#"pub enum E { #[cfg(test)] T(Result<u8, [u8; "🦄".len()]>), P([u8; "🦀".len()]) }"#,
+        r#"pub fn f() { let _ = S::<u8, u16> { #[cfg(test)] t: g::<u8, [u8; "🦄".len()]>(), p: "🦀" }; }"#,
+    ] {
+        assert_eq!(
+            glyphs_of(&[("k/src/lib.rs", src)]),
+            Ok(vec!["🦀".to_owned()]),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_border_type_chosen_by_inference_or_a_variable_counts_as_every_border_set() {
+    // M4T07S0-302: the reviewer's call rendered a double border and the scan only listed the plain set.
+    let every = every_border_type_name();
+    for src in [
+        r#"use ratatui::widgets::Block; pub fn f() -> Block<'static> { Block::bordered().border_type("Double".parse().unwrap()) }"#,
+        "use ratatui::widgets::Block; pub fn f(b: Block<'static>, t: u8) -> Block<'static> { b.border_type(pick(t)) }",
+        "use ratatui::widgets::Block; pub fn f(b: Block<'static>) -> Block<'static> { Block::border_type(b, Default::default()) }",
+        "macro_rules! framed { ($t:expr) => { ratatui::widgets::Block::bordered().border_type($t) } }",
+    ] {
+        let inv = inventory_of(&[("k/src/lib.rs", src)]).unwrap();
+        assert_eq!(border_sources(&inv), every, "{src}");
+    }
+    // A direct variant selects that set (and the bordered block's default plain one).
+    let inv = inventory_of(&[(
+        "k/src/lib.rs",
+        "use ratatui::widgets::{Block, BorderType}; pub fn f() -> Block<'static> { Block::bordered().border_type(BorderType::Double) }",
+    )])
+    .unwrap();
+    assert_eq!(border_sources(&inv), names(&["Double", "Plain"]));
+    // A border_set of anything but a named set may be any of them; a named one selects that one.
+    let inv = inventory_of(&[(
+        "k/src/lib.rs",
+        "use ratatui::widgets::Block; pub fn f(b: Block<'static>, s: ratatui::symbols::border::Set<'static>) -> Block<'static> { b.border_set(s) }",
+    )])
+    .unwrap();
+    assert_eq!(border_sources(&inv), every_named_set_name());
+    let inv = inventory_of(&[(
+        "k/src/lib.rs",
+        "use ratatui::symbols::border; use ratatui::widgets::Block; pub fn f(b: Block<'static>) -> Block<'static> { b.border_set(border::DOUBLE) }",
+    )])
+    .unwrap();
+    assert_eq!(border_sources(&inv), names(&["DOUBLE"]));
+}
+
+#[test]
+fn cargo_decides_the_target_roots_whatever_the_manifest_text() {
+    // M4T07S0-303: a comment after `[lib]` hid the path cargo builds; the stale src/lib.rs was scanned instead.
+    let manifest = "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib] # ordinary TOML comment\npath = \"actual.rs\"\n";
+    let got = glyphs_of(&[
+        ("k/Cargo.toml", manifest),
+        ("k/src/lib.rs", "pub const OLD: &str = \"ascii\";"),
+        ("k/actual.rs", "pub const GLYPH: &str = \"🦀\";"),
+    ]);
+    assert!(
+        got.as_ref().is_err_and(|e| e.contains("k/src/lib.rs")) || got == Ok(vec!["🦀".to_owned()]),
+        "{got:?}"
+    );
+    // Without the stale file the root cargo names is the one scanned, with the modules beside it.
+    let manifest = "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib] # ordinary TOML comment\npath = \"src/actual.rs\"\n\n[[bin]] # a tool\nname = \"tool\"\npath = \"tools/tool.rs\"\n";
+    assert_eq!(
+        glyphs_of(&[
+            ("k/Cargo.toml", manifest),
+            (
+                "k/src/actual.rs",
+                "mod part; pub const GLYPH: &str = \"🦀\";"
+            ),
+            ("k/src/part.rs", "pub const PART: &str = \"↑\";"),
+            ("k/tools/tool.rs", "fn main() { let _ = \"↓\"; }"),
+        ]),
+        Ok(["↑", "↓", "🦀"].map(str::to_owned).to_vec())
+    );
+    // A root outside its package is refused.
+    let manifest = "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"../shared/lib.rs\"\n";
+    let e = glyphs_of(&[
+        ("k/Cargo.toml", manifest),
+        ("shared/lib.rs", "pub const GLYPH: &str = \"🦀\";"),
+    ])
+    .unwrap_err();
+    assert!(e.contains("outside its package"), "{e}");
+}
+
+#[test]
+fn the_round_2_alias_forms_are_refused_or_resolved() {
+    // The reviewer's round-2 alias probes: each is refused, or resolved to the sets it selects.
+    for (name, src) in [
+        (
+            "round1",
+            "use ratatui::widgets as review_widgets; use review_widgets::{Block as ReviewBlock, BorderType as ReviewBorder}; pub fn review_201() -> ReviewBlock<'static> { ReviewBlock::bordered().border_type(ReviewBorder::Double) }",
+        ),
+        (
+            "nested",
+            "use ratatui::{widgets::{BorderType as B}}; fn f() { let _ = B::Double; }",
+        ),
+        (
+            "module_alias",
+            "use ratatui::widgets as w; fn f() { let _ = w::BorderType::Double; }",
+        ),
+        (
+            "self_rebinding",
+            "use ratatui::widgets::BorderType; use self::BorderType as B; fn f() { let _ = B::Double; }",
+        ),
+        (
+            "crate_rebinding",
+            "use ratatui::widgets::BorderType; mod x { use crate::BorderType as B; fn f() { let _ = B::Double; } }",
+        ),
+        (
+            "pub_submodule",
+            "mod x { pub use ratatui::widgets::BorderType; } fn f() { let _ = x::BorderType::Double; }",
+        ),
+        (
+            "extern_alias",
+            "extern crate ratatui as r; fn f() { let _ = r::widgets::BorderType::Double; }",
+        ),
+        (
+            "glob",
+            "use ratatui::widgets::*; fn f() { let _ = BorderType::Double; }",
+        ),
+    ] {
+        assert!(glyphs_of(&[("k/src/lib.rs", src)]).is_err(), "{name}");
+    }
+    let sets = |src: &str| border_sources(&inventory_of(&[("k/src/lib.rs", src)]).unwrap());
+    assert_eq!(
+        sets(
+            "macro_rules! b { () => { ratatui::widgets::BorderType::Double } } fn f() { let _ = b!(); }"
+        ),
+        names(&["Double"])
+    );
+    let every = every_border_type_name();
+    assert_eq!(
+        sets(
+            "macro_rules! b { ($v:ident) => { ratatui::widgets::BorderType::$v } } fn f() { let _ = b!(Double); }"
+        ),
+        every
+    );
+    assert_eq!(
+        sets("type B = ratatui::widgets::BorderType; fn f() { let _ = B::Double; }"),
+        every
+    );
+    let e = glyphs_of(&[(
+        "k/src/lib.rs",
+        "fn f() { let _ = ratatui::widgets::BorderType::NewUnknownVariant; }",
+    )])
+    .unwrap_err();
+    assert!(e.contains("unknown BorderType::NewUnknownVariant"), "{e}");
+}
+
+#[test]
+fn the_round_2_workspace_and_module_siblings_are_scanned() {
+    let files = [
+        (
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/hoh-core\", \"crates/hoh-agents\", \"crates/hoh-client\", \"crates/hoh-app\"]\n",
+        ),
+        (
+            "crates/hoh-core/src/lib.rs",
+            "mod real; #[cfg(test)] mod tests;",
+        ),
+        (
+            "crates/hoh-core/src/real.rs",
+            r#"pub const C: &str = "路🦀";"#,
+        ),
+        (
+            "crates/hoh-core/src/tests.rs",
+            r#"const T: &str = "🦄"; mod child;"#,
+        ),
+        (
+            "crates/hoh-core/src/tests/child.rs",
+            r#"const T: &str = "🦄";"#,
+        ),
+        (
+            "crates/hoh-agents/src/lib.rs",
+            "#[cfg(test)] mod tests { mod child; } mod sibling { mod production; }",
+        ),
+        (
+            "crates/hoh-agents/src/tests/child.rs",
+            r#"const T: &str = "🦄";"#,
+        ),
+        (
+            "crates/hoh-agents/src/sibling/production.rs",
+            r#"pub const A: &str = "径🐙";"#,
+        ),
+        ("crates/hoh-client/src/lib.rs", ""),
+        (
+            "crates/hoh-app/src/lib.rs",
+            r#"pub const LIB: &str = "🦑";"#,
+        ),
+        ("crates/hoh-app/src/main.rs", "mod app; fn main() {}"),
+        (
+            "crates/hoh-app/src/app.rs",
+            r#"pub const APP: &str = "🦞";"#,
+        ),
+    ];
+    let inv = workspace_of(&files).unwrap();
+    assert_eq!(
+        inv.glyphs.keys().cloned().collect::<BTreeSet<_>>(),
+        names(&["径", "路", "🐙", "🦀", "🦑", "🦞"])
+    );
+}
+
+#[test]
+fn the_neighbours_of_a_test_only_node_stay_production_code() {
+    // The reviewer's round-2 neighbour probes: the production glyph is in, the test-only one out.
+    for (name, src) in [
+        (
+            "const_if",
+            r#"#[cfg(test)] const T: &str = if true { "🦄" } else { "🦄" }; const P: &str = "🦀";"#,
+        ),
+        (
+            "statements",
+            r#"fn f() { #[cfg(test)] let _ = if true { "🦄" } else { "🦄" }; let _ = "🦀"; #[cfg(test)] call("🦄"); let _ = "🦀"; }"#,
+        ),
+        (
+            "if_else",
+            r#"fn f() { #[cfg(test)] if true { call("🦄") } else { call("🦄") } let _ = "🦀"; }"#,
+        ),
+        (
+            "match_statement",
+            r#"fn f() { #[cfg(test)] match 0 { _ => call("🦄") } let _ = "🦀"; }"#,
+        ),
+        (
+            "loops",
+            r#"fn f() { #[cfg(test)] for x in [] { call("🦄"); } #[cfg(test)] while true { call("🦄"); } #[cfg(test)] loop { call("🦄"); break; } let _ = "🦀"; }"#,
+        ),
+        (
+            "thread_local",
+            r#"#[cfg(test)] thread_local! { static T: &str = "🦄"; } const P: &str = "🦀";"#,
+        ),
+        (
+            "inline_const",
+            r#"fn f() { #[cfg(test)] const { let _ = "🦄"; } let _ = "🦀"; }"#,
+        ),
+        (
+            "variants",
+            r#"enum E { #[cfg(test)] T = { "🦄".len() }, P = { "🦀".len() } }"#,
+        ),
+        (
+            "fields",
+            r#"struct S { #[cfg(test)] t: [u8; "🦄".len()], p: [u8; "🦀".len()] }"#,
+        ),
+        (
+            "literal_fields",
+            r#"fn f() { let _ = S { #[cfg(test)] t: "🦄", p: "🦀" }; }"#,
+        ),
+        (
+            "match_arm_comma",
+            r#"fn f(x: u8) -> &'static str { match x { #[cfg(test)] 0 => if true { "🦄" } else { "🦄" }, _ => "🦀", } }"#,
+        ),
+        (
+            "params",
+            r#"fn f(#[cfg(test)] t: [u8; "🦄".len()], p: [u8; "🦀".len()]) {}"#,
+        ),
+        (
+            "generic_params",
+            r#"struct G<#[cfg(test)] const T: usize = { "🦄".len() }, const P: usize = { "🦀".len() }>;"#,
+        ),
+    ] {
+        assert_eq!(
+            glyphs_of(&[("k/src/lib.rs", src)]),
+            Ok(vec!["🦀".to_owned()]),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_test_cfg_on_a_node_the_classification_does_not_handle_fails_the_scan() {
+    // A closure parameter's attributes are on its pattern, a node the classification does not handle: the
+    // completeness guard refuses the scan instead of counting the parameter as production or test code.
+    let e = glyphs_of(&[(
+        "k/src/lib.rs",
+        r#"pub fn f() -> usize { let g = |#[cfg(test)] t: [u8; "🦄".len()], p: u8| p; g(0) }"#,
+    )])
+    .unwrap_err();
+    assert!(
+        e.contains("k/src/lib.rs:1") && e.contains("a #[cfg(test)] the scan does not classify"),
+        "{e}"
+    );
+}
+
+#[test]
+fn literals_of_macros_attributes_and_included_rust_count_and_documentation_does_not() {
+    let lib = r#"
+        //! ① inner doc comment
+        #![doc = "② inner doc attribute"]
+        /// ③ outer doc comment
+        #[doc = "④ outer doc attribute"]
+        #[derive(Debug)]
+        #[error("↑ {0}")]
+        pub struct E(u8);
+        macro_rules! m { () => { "↓" }; ($t:tt) => { #[cfg(test)] const X: &str = "→"; } }
+        pub fn f() -> String { format!("{}{}", m!(), concat!("←", 'x')) }
+        include!("part.rs");
+    "#;
+    let files = [
+        ("k/src/lib.rs", lib),
+        (
+            "k/src/part.rs",
+            "pub const PART: &str = \"★\"; #[cfg(test)] const T: &str = \"⑤\";",
+        ),
+    ];
+    assert_eq!(
+        glyphs_of(&files),
+        Ok(["←", "↑", "→", "↓", "★"].map(str::to_owned).to_vec())
+    );
+    let e = glyphs_of(&[("k/src/lib.rs", "include!(concat!(\"pa\", \"rt.rs\"));")]).unwrap_err();
+    assert!(e.contains("other than one literal"), "{e}");
 }
