@@ -1,5 +1,5 @@
 use super::*;
-use crate::block_action::{Anchor, BlockKind};
+use crate::block_action::{Anchor, BlockKind, MAX_UNRECOVERABLE_TOMBSTONES};
 use std::collections::VecDeque;
 
 const MIB: usize = 1024 * 1024;
@@ -27,11 +27,13 @@ impl Rng {
     }
 }
 
-/// A fake body: literal text, or `unit` repeated and cut at a code point boundary to `len` bytes.
+/// A fake body: literal text, `unit` repeated and cut at a code point boundary to `len` bytes, or
+/// raw bytes that need not be UTF-8.
 #[derive(Debug, Clone)]
 enum Text {
     Literal(String),
     Pattern { unit: String, len: usize },
+    Raw(Vec<u8>),
 }
 
 impl Text {
@@ -50,6 +52,7 @@ impl Text {
         match self {
             Text::Literal(text) => text.len(),
             Text::Pattern { len, .. } => *len,
+            Text::Raw(bytes) => bytes.len(),
         }
     }
 
@@ -61,6 +64,7 @@ impl Text {
         }
         match self {
             Text::Literal(text) => text.as_bytes()[offset..end].to_vec(),
+            Text::Raw(bytes) => bytes[offset..end].to_vec(),
             Text::Pattern { unit, .. } => {
                 let unit = unit.as_bytes();
                 let mut out = Vec::with_capacity(end - offset);
@@ -110,6 +114,10 @@ struct FakeReader {
     pending: BTreeMap<RequestId, Pending>,
     started: Vec<PageRequest>,
     random: Option<Rng>,
+    /// Every answer given, in order: the request id and the page length or the error.
+    answers: Vec<(RequestId, Result<usize, ReaderError>)>,
+    /// Polls of an id that was never started or is already answered.
+    stray_polls: usize,
 }
 
 impl FakeReader {
@@ -125,10 +133,13 @@ impl FakeReader {
     }
 
     fn full(&self, block_id: &str, seq: u64) -> String {
+        self.text_of(block_id, seq).full()
+    }
+
+    fn text_of(&self, block_id: &str, seq: u64) -> &Text {
         self.texts
             .get(&(block_id.to_owned(), seq))
             .expect("fake text registered")
-            .full()
     }
 
     /// `(block_id, offset, len)` of every started request, in order.
@@ -145,7 +156,8 @@ impl FakeReader {
             3..=4 if len >= 2 => Behavior::Short(len / 2),
             5..=6 => Behavior::Extra(1),
             7 => Behavior::Extra(MAX_PAGE_BYTES),
-            8..=19 => Behavior::Exact { delay: 3 },
+            8..=9 => Behavior::Exact { delay: 15 },
+            10..=19 => Behavior::Exact { delay: 3 },
             _ => Behavior::Exact {
                 delay: rng.usize(3) as u32,
             },
@@ -181,7 +193,10 @@ impl PageReader for FakeReader {
     }
 
     fn poll(&mut self, id: RequestId) -> Option<Result<Vec<u8>, ReaderError>> {
-        let pending = self.pending.get_mut(&id)?;
+        let Some(pending) = self.pending.get_mut(&id) else {
+            self.stray_polls += 1;
+            return None;
+        };
         if pending.polls_left > 0 {
             pending.polls_left -= 1;
             return None;
@@ -189,22 +204,25 @@ impl PageReader for FakeReader {
         let Pending {
             request, behavior, ..
         } = self.pending.remove(&id)?;
-        let Some(text) = self.texts.get(&(request.block_id.clone(), request.seq)) else {
-            return Some(Err(ReaderError {
+        let answer = match self.texts.get(&(request.block_id.clone(), request.seq)) {
+            None => Err(ReaderError {
                 kind: ReaderErrorKind::NotFound,
                 detail: "no such fake text".to_owned(),
-            }));
+            }),
+            Some(text) => match behavior {
+                Behavior::Exact { .. } => Ok(text.bytes(request.offset, request.len)),
+                Behavior::Fail(kind) => Err(fake_failure(kind)),
+                Behavior::Short(n) => Ok(text.bytes(request.offset, n)),
+                Behavior::Extra(n) => {
+                    let mut page = text.bytes(request.offset, request.len);
+                    page.extend(std::iter::repeat_n(b'x', n));
+                    Ok(page)
+                }
+            },
         };
-        Some(match behavior {
-            Behavior::Exact { .. } => Ok(text.bytes(request.offset, request.len)),
-            Behavior::Fail(kind) => Err(fake_failure(kind)),
-            Behavior::Short(n) => Ok(text.bytes(request.offset, n)),
-            Behavior::Extra(n) => {
-                let mut page = text.bytes(request.offset, request.len);
-                page.extend(std::iter::repeat_n(b'x', n));
-                Ok(page)
-            }
-        })
+        self.answers
+            .push((id, answer.as_ref().map(Vec::len).map_err(Clone::clone)));
+        Some(answer)
     }
 }
 
@@ -862,6 +880,236 @@ fn a_stale_answer_keeps_its_slot_until_it_arrives_and_is_discarded() {
     assert_eq!(list.body_bytes(), "新版本e\u{301}".len());
 }
 
+fn request(id: RequestId, block_id: &str, seq: u64, offset: usize, len: usize) -> PageRequest {
+    PageRequest {
+        id,
+        block_id: block_id.to_owned(),
+        seq,
+        offset,
+        len,
+    }
+}
+
+#[test]
+fn an_old_version_answer_after_the_new_load_started_is_discarded_and_keeps_the_new_load() {
+    let mut list = BlockList::new(FakeReader::default());
+    add(&mut list, "v", 1, Text::Literal("旧版本".to_owned()));
+    // The old page answers on the second poll, the new version's first page on the third.
+    list.reader_mut().rule("v", 0, Behavior::Exact { delay: 1 });
+    list.reader_mut().rule("v", 0, Behavior::Exact { delay: 2 });
+    assert_eq!(list.request_body("v"), started(1, &[]));
+    assert_eq!(list.body_bytes(), 9);
+
+    // 262142 + 4 + 3 = 262149 bytes; the page edge at 262144 cuts the emoji after 2 bytes.
+    let mut new_text = "a".repeat(262_142);
+    new_text.push_str("\u{1F600}尾");
+    assert_eq!(
+        add(&mut list, "v", 2, Text::Literal(new_text.clone())),
+        UpsertOutcome::Updated
+    );
+    assert_eq!(list.body_bytes(), 0);
+    assert_eq!(list.request_body("v"), started(2, &[]));
+    assert_eq!(
+        list.in_flight(),
+        &[request(1, "v", 1, 0, 9), request(2, "v", 2, 0, 262_144)]
+    );
+    assert_eq!(list.body_bytes(), 262_149);
+    assert_eq!(list.poll(), vec![]);
+
+    // The old answer arrives first: dropped, and the new load keeps its request, state and
+    // whole reservation.
+    assert_eq!(
+        list.poll(),
+        vec![LoadEvent::Discarded {
+            block_id: "v".to_owned(),
+            seq: 1,
+            request: 1,
+        }]
+    );
+    assert_eq!(list.in_flight(), &[request(2, "v", 2, 0, 262_144)]);
+    assert_eq!(
+        list.body_load("v"),
+        Some(BodyLoad::Loading {
+            received: 0,
+            carry: 0
+        })
+    );
+    assert_eq!(list.body_bytes(), 262_149);
+    assert_eq!(list.request_body("v"), BodyRequest::Loading { request: 2 });
+    assert_eq!(list.state().body("v"), Some(&BlockBody::NotLoaded));
+
+    // The new body then completes byte-exact across the cut emoji.
+    assert_eq!(list.poll(), vec![]);
+    assert_eq!(list.in_flight(), &[request(3, "v", 2, 262_144, 5)]);
+    assert_eq!(
+        list.body_load("v"),
+        Some(BodyLoad::Loading {
+            received: 262_144,
+            carry: 2
+        })
+    );
+    assert_eq!(list.body_bytes(), 262_149);
+    assert_eq!(list.poll(), vec![loaded("v", 2)]);
+    assert!(list.state().loaded_body("v") == Some(new_text.as_str()));
+    assert_eq!(list.body_load("v"), Some(BodyLoad::Loaded));
+    assert_eq!(list.body_bytes(), 262_149);
+    assert!(list.in_flight().is_empty());
+}
+
+#[test]
+fn a_reload_after_the_descriptor_drop_matches_answers_by_request_id_not_by_range() {
+    let mut list = BlockList::new(FakeReader::default());
+    for i in 0..1000u64 {
+        add(
+            &mut list,
+            &format!("d-{i:04}"),
+            i + 1,
+            Text::Literal("正文".to_owned()),
+        );
+    }
+    list.reader_mut()
+        .rule("d-0000", 0, Behavior::Exact { delay: 1 });
+    list.reader_mut()
+        .rule("d-0000", 0, Behavior::Exact { delay: 2 });
+    assert_eq!(list.request_body("d-0000"), started(1, &[]));
+    assert_eq!(list.body_bytes(), 6);
+
+    // At the bound the loading d-0000 is the farthest from the anchor: its descriptor goes,
+    // its reservation is released and its request keeps the slot.
+    select(&mut list, "d-0999");
+    list.set_viewport((990..1000).map(|i| format!("d-{i:04}")));
+    assert_eq!(
+        add(&mut list, "d-1000", 1001, Text::Literal("新".to_owned())),
+        UpsertOutcome::Inserted {
+            evicted: Some("d-0000".to_owned())
+        }
+    );
+    assert_eq!(list.body_load("d-0000"), None);
+    assert_eq!(list.body_bytes(), 0);
+    assert_eq!(list.in_flight(), &[request(1, "d-0000", 1, 0, 6)]);
+
+    // Back near the anchor, the same version comes back and is requested again: the same
+    // (block_id, seq, offset, len) is outstanding under two request ids.
+    select(&mut list, "d-0001");
+    list.set_viewport((1..11).map(|i| format!("d-{i:04}")));
+    assert_eq!(
+        add(&mut list, "d-0000", 1, Text::Literal("正文".to_owned())),
+        UpsertOutcome::Inserted {
+            evicted: Some("d-1000".to_owned())
+        }
+    );
+    assert_eq!(list.request_body("d-0000"), started(2, &[]));
+    assert_eq!(
+        list.in_flight(),
+        &[request(1, "d-0000", 1, 0, 6), request(2, "d-0000", 1, 0, 6)]
+    );
+    assert_eq!(list.body_bytes(), 6);
+    assert_eq!(list.poll(), vec![]);
+
+    // Request 1's answer has the right bytes but is not the request the load waits on.
+    assert_eq!(
+        list.poll(),
+        vec![LoadEvent::Discarded {
+            block_id: "d-0000".to_owned(),
+            seq: 1,
+            request: 1,
+        }]
+    );
+    assert_eq!(list.in_flight(), &[request(2, "d-0000", 1, 0, 6)]);
+    assert_eq!(
+        list.body_load("d-0000"),
+        Some(BodyLoad::Loading {
+            received: 0,
+            carry: 0
+        })
+    );
+    assert_eq!(list.body_bytes(), 6);
+    assert_eq!(list.state().body("d-0000"), Some(&BlockBody::NotLoaded));
+    assert_eq!(
+        list.request_body("d-0000"),
+        BodyRequest::Loading { request: 2 }
+    );
+
+    assert_eq!(list.poll(), vec![loaded("d-0000", 1)]);
+    assert_eq!(list.state().loaded_body("d-0000"), Some("正文"));
+    assert_eq!(list.body_bytes(), 6);
+    assert!(list.in_flight().is_empty());
+}
+
+#[test]
+fn invalid_or_truncated_utf8_from_the_reader_fails_the_load_and_frees_slot_and_reservation() {
+    let a = |n: usize| vec![b'a'; n];
+    let cat = |parts: &[&[u8]]| parts.concat();
+    // (body, carry after a first full page if the body has two pages, error)
+    let cases: Vec<(Vec<u8>, Option<usize>, LoadError)> = vec![
+        (
+            b"ok\xFFzz".to_vec(),
+            None,
+            LoadError::InvalidUtf8 { offset: 2 },
+        ),
+        (
+            cat(&[&a(262_144), &[0xFF, b'b']]),
+            Some(0),
+            LoadError::InvalidUtf8 { offset: 262_144 },
+        ),
+        // A 3-byte lead at the end of page 1 followed by ASCII on page 2.
+        (
+            cat(&[&a(262_143), &[0xE4], b"AB"]),
+            Some(1),
+            LoadError::InvalidUtf8 { offset: 262_143 },
+        ),
+        (
+            b"ab\xE4\xB8".to_vec(),
+            None,
+            LoadError::TruncatedUtf8 { offset: 2 },
+        ),
+        // The body ends after 3 of the emoji's 4 bytes, across the page edge.
+        (
+            cat(&[&a(262_143), &[0xF0], &[0x9F, 0x98]]),
+            Some(1),
+            LoadError::TruncatedUtf8 { offset: 262_143 },
+        ),
+    ];
+    for (body, carry, error) in cases {
+        let len = body.len();
+        let mut list = BlockList::new(FakeReader::default());
+        add(&mut list, "u", 1, Text::Raw(body));
+        add(&mut list, "ok", 2, Text::Literal("好".to_owned()));
+        assert_eq!(list.request_body("u"), started(1, &[]));
+        assert_eq!(list.body_bytes(), len, "{error:?}");
+        if let Some(carry) = carry {
+            assert_eq!(list.poll(), vec![]);
+            assert_eq!(
+                list.body_load("u"),
+                Some(BodyLoad::Loading {
+                    received: 262_144,
+                    carry
+                }),
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            list.poll(),
+            vec![LoadEvent::Failed {
+                block_id: "u".to_owned(),
+                seq: 1,
+                error: error.clone(),
+            }]
+        );
+        assert_eq!(list.body_load("u"), Some(BodyLoad::Failed(error.clone())));
+        assert_eq!(list.state().body("u"), Some(&BlockBody::NotLoaded));
+        assert_eq!(list.state().loaded_body("u"), None);
+        assert_eq!(list.body_bytes(), 0, "{error:?}");
+        assert!(list.in_flight().is_empty(), "{error:?}");
+
+        // Both slots and the whole bound are free again.
+        let next = if carry.is_some() { 3 } else { 2 };
+        assert_eq!(list.request_body("ok"), started(next, &[]));
+        assert_eq!(list.poll(), vec![loaded("ok", 2)]);
+        assert_eq!(list.body_bytes(), 3);
+    }
+}
+
 #[test]
 fn loading_a_shorter_body_reports_the_anchor_clamp_and_apply_refuses_cache_actions() {
     let mut list = BlockList::new(FakeReader::default());
@@ -1016,6 +1264,466 @@ fn assert_loaded_bodies_equal_the_fake(list: &BlockList<FakeReader>) {
     }
 }
 
+/// Expected body lifecycle of a cached block in [`Model`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Life {
+    Idle,
+    Loading { request: RequestId, received: usize },
+    Loaded,
+    Failed(LoadError),
+}
+
+#[derive(Debug, Clone)]
+struct ModelBlock {
+    descriptor: BlockDescriptor,
+    len: usize,
+    life: Life,
+}
+
+/// Reference model for the property test, computed only from the test's own inputs (the
+/// descriptors it upserts, the viewport it sets, the bodies it requests, the blocks it reclaims)
+/// and the fake's answers, never from the list's accounting. Where the list chooses (the
+/// descriptor dropped at the bound, the bodies evicted for room) the model takes the list's
+/// choice but checks it against every rule it can decide on its own.
+#[derive(Debug)]
+struct Model {
+    blocks: BTreeMap<String, ModelBlock>,
+    viewport: BTreeSet<String>,
+    /// Outstanding requests by id.
+    in_flight: BTreeMap<RequestId, PageRequest>,
+    next_request: RequestId,
+    /// Descriptors dropped at the bound or not cached; they may come back.
+    dropped: Vec<(BlockDescriptor, usize)>,
+    /// Reclaimed descriptors; a replay of the same version is ignored.
+    reclaimed: Vec<(BlockDescriptor, usize)>,
+}
+
+impl Model {
+    fn new() -> Self {
+        Self {
+            blocks: BTreeMap::new(),
+            viewport: BTreeSet::new(),
+            in_flight: BTreeMap::new(),
+            next_request: 1,
+            dropped: Vec::new(),
+            reclaimed: Vec::new(),
+        }
+    }
+
+    /// Loaded bodies plus the whole length of every body being loaded.
+    fn reservation(&self) -> usize {
+        self.blocks
+            .values()
+            .filter(|b| matches!(b.life, Life::Loading { .. } | Life::Loaded))
+            .map(|b| b.len)
+            .sum()
+    }
+
+    /// Eviction class: 0 off-screen, 1 viewport, 2 anchor.
+    fn class(&self, block_id: &str, anchor: Option<&Anchor>) -> u8 {
+        if anchor.is_some_and(|a| a.block_id == block_id) {
+            2
+        } else if self.viewport.contains(block_id) {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn upsert(
+        &mut self,
+        descriptor: &BlockDescriptor,
+        len: usize,
+        actual: &UpsertOutcome,
+        anchor: Option<&Anchor>,
+    ) {
+        let id = descriptor.block_id.as_str();
+        let seq = descriptor.seq;
+        if self
+            .reclaimed
+            .iter()
+            .any(|(d, _)| d.block_id == id && seq <= d.seq)
+        {
+            assert_eq!(*actual, UpsertOutcome::Ignored, "replay of reclaimed {id}");
+            return;
+        }
+        if let Some(block) = self.blocks.get_mut(id) {
+            if seq <= block.descriptor.seq {
+                assert_eq!(*actual, UpsertOutcome::Ignored, "{id} at {seq}");
+            } else {
+                assert_eq!(*actual, UpsertOutcome::Updated, "{id} at {seq}");
+                *block = ModelBlock {
+                    descriptor: descriptor.clone(),
+                    len,
+                    life: Life::Idle,
+                };
+            }
+            return;
+        }
+        // A newer version of a reclaimed block clears its tombstone.
+        self.reclaimed.retain(|(d, _)| d.block_id != id);
+        self.dropped.retain(|(d, _)| d.block_id != id);
+        let fresh = ModelBlock {
+            descriptor: descriptor.clone(),
+            len,
+            life: Life::Idle,
+        };
+        if self.blocks.len() < MAX_CACHED_DESCRIPTORS {
+            assert_eq!(*actual, UpsertOutcome::Inserted { evicted: None }, "{id}");
+            self.blocks.insert(id.to_owned(), fresh);
+            return;
+        }
+        match actual {
+            UpsertOutcome::Inserted {
+                evicted: Some(victim),
+            } => {
+                assert_ne!(victim, id);
+                assert!(
+                    self.class(victim, anchor) == 0,
+                    "{victim} is the anchor or in the viewport"
+                );
+                let gone = self.blocks.remove(victim).expect("the victim was cached");
+                self.dropped.push((gone.descriptor, gone.len));
+                self.blocks.insert(id.to_owned(), fresh);
+            }
+            UpsertOutcome::NotCached => self.dropped.push((descriptor.clone(), len)),
+            other => panic!("{id} at the bound: {other:?}"),
+        }
+    }
+
+    fn request_body(&mut self, id: &str, actual: &BodyRequest, anchor: Option<&Anchor>) {
+        let block = self
+            .blocks
+            .get(id)
+            .expect("requests pick cached blocks")
+            .clone();
+        match block.life {
+            Life::Loaded => {
+                assert_eq!(
+                    *actual,
+                    BodyRequest::Loaded {
+                        notices: Vec::new()
+                    },
+                    "{id}"
+                );
+                return;
+            }
+            Life::Loading { request, .. } => {
+                assert_eq!(*actual, BodyRequest::Loading { request }, "{id}");
+                return;
+            }
+            Life::Idle | Life::Failed(_) => {}
+        }
+        if block.len > MAX_CACHED_BODY_BYTES {
+            assert_eq!(
+                *actual,
+                BodyRequest::Refused(Refusal::BodyTooLarge {
+                    body_len: block.len
+                })
+            );
+            return;
+        }
+        if block.len == 0 {
+            let notices = match anchor {
+                Some(a) if a.block_id == id && a.grapheme_offset > 0 => {
+                    vec![Notice::AnchorClamped {
+                        block_id: id.to_owned(),
+                        requested: a.grapheme_offset,
+                        clamped: 0,
+                    }]
+                }
+                _ => Vec::new(),
+            };
+            assert_eq!(*actual, BodyRequest::Loaded { notices }, "{id}");
+            self.blocks.get_mut(id).expect("cached").life = Life::Loaded;
+            return;
+        }
+        if self.in_flight.len() >= MAX_IN_FLIGHT_PAGES {
+            assert_eq!(
+                *actual,
+                BodyRequest::Refused(Refusal::InFlightLimit),
+                "{id}"
+            );
+            return;
+        }
+        let free = MAX_CACHED_BODY_BYTES - self.reservation();
+        let own = self.class(id, anchor);
+        let loaded_bytes = |accept: &dyn Fn(u8) -> bool| -> usize {
+            self.blocks
+                .iter()
+                .filter(|(b, m)| {
+                    b.as_str() != id && m.life == Life::Loaded && accept(self.class(b, anchor))
+                })
+                .map(|(_, m)| m.len)
+                .sum()
+        };
+        // Bodies of an earlier class can always be evicted, of a later class never.
+        let surely = free + loaded_bytes(&|c| c < own);
+        let at_most = free + loaded_bytes(&|c| c <= own);
+        match actual {
+            BodyRequest::Started { request, evicted } => {
+                assert_eq!(*request, self.next_request, "{id}");
+                assert!(at_most >= block.len, "{id} started without room");
+                let mut freed = free;
+                for victim in evicted {
+                    assert!(freed < block.len, "{id} evicted {victim} after it fit");
+                    assert_ne!(victim, id);
+                    assert!(self.class(victim, anchor) <= own, "{victim} outranks {id}");
+                    let v = self.blocks.get_mut(victim).expect("the victim is cached");
+                    assert_eq!(v.life, Life::Loaded, "{victim} was not loaded");
+                    v.life = Life::Idle;
+                    freed += v.len;
+                }
+                assert!(freed >= block.len, "{id} started without room");
+                self.blocks.get_mut(id).expect("cached").life = Life::Loading {
+                    request: *request,
+                    received: 0,
+                };
+                self.in_flight.insert(
+                    *request,
+                    PageRequest {
+                        id: *request,
+                        block_id: id.to_owned(),
+                        seq: block.descriptor.seq,
+                        offset: 0,
+                        len: block.len.min(MAX_PAGE_BYTES),
+                    },
+                );
+                self.next_request += 1;
+            }
+            BodyRequest::Refused(Refusal::NoRoom { needed, available }) => {
+                assert_eq!(*needed, block.len);
+                assert!(surely < block.len, "{id} refused although it fits");
+                assert!((surely..=at_most).contains(available), "{id}: {available}");
+                assert!(*available < block.len);
+            }
+            other => panic!("{id}: {other:?}, expected Started or NoRoom"),
+        }
+    }
+
+    /// The events the fake's `answers` must produce, in order; applies them.
+    fn poll(
+        &mut self,
+        answers: Vec<(RequestId, Result<usize, ReaderError>)>,
+        totals: &mut BTreeMap<&str, usize>,
+    ) -> Vec<LoadEvent> {
+        let mut events = Vec::new();
+        for (id, answer) in answers {
+            let request = self
+                .in_flight
+                .remove(&id)
+                .unwrap_or_else(|| panic!("answer for {id}, which is not outstanding"));
+            let current = self.blocks.get_mut(&request.block_id).filter(|b| {
+                b.descriptor.seq == request.seq
+                    && matches!(b.life, Life::Loading { request: r, .. } if r == id)
+            });
+            let Some(block) = current else {
+                if let Some(b) = self.blocks.get(&request.block_id)
+                    && matches!(b.life, Life::Loading { .. })
+                {
+                    // Another load of the same block is waiting on its own request.
+                    *totals.entry("discarded_overlap").or_default() += 1;
+                    if b.descriptor.seq == request.seq {
+                        *totals.entry("discarded_same_version").or_default() += 1;
+                    }
+                }
+                events.push(LoadEvent::Discarded {
+                    block_id: request.block_id,
+                    seq: request.seq,
+                    request: id,
+                });
+                continue;
+            };
+            let Life::Loading { received, .. } = block.life else {
+                unreachable!("filtered above");
+            };
+            let requested = request.len;
+            let outcome = match answer {
+                Err(error) => Err(LoadError::Reader(error)),
+                Ok(got) if got > MAX_PAGE_BYTES => Err(LoadError::PageTooLarge { got }),
+                Ok(got) if got > requested => {
+                    Err(LoadError::PageLongerThanRequested { got, requested })
+                }
+                Ok(got) if got < requested => Err(LoadError::ShortPage { got, requested }),
+                Ok(got) => Ok(received + got),
+            };
+            match outcome {
+                Err(error) => {
+                    block.life = Life::Failed(error.clone());
+                    events.push(LoadEvent::Failed {
+                        block_id: request.block_id,
+                        seq: request.seq,
+                        error,
+                    });
+                }
+                Ok(total) if total == block.len => {
+                    block.life = Life::Loaded;
+                    events.push(loaded(&request.block_id, request.seq));
+                }
+                Ok(total) => {
+                    let next = PageRequest {
+                        id: self.next_request,
+                        block_id: request.block_id,
+                        seq: request.seq,
+                        offset: total,
+                        len: (block.len - total).min(MAX_PAGE_BYTES),
+                    };
+                    block.life = Life::Loading {
+                        request: next.id,
+                        received: total,
+                    };
+                    self.next_request += 1;
+                    self.in_flight.insert(next.id, next);
+                }
+            }
+        }
+        events
+    }
+
+    fn reclaim(&mut self, id: &str) {
+        let gone = self.blocks.remove(id).expect("reclaims pick cached blocks");
+        self.viewport.remove(id);
+        self.reclaimed.push((gone.descriptor, gone.len));
+        assert!(
+            self.reclaimed.len() <= MAX_UNRECOVERABLE_TOMBSTONES,
+            "the model never forgets a tombstone"
+        );
+    }
+
+    fn set_viewport(&mut self, ids: &[String]) {
+        self.viewport = ids
+            .iter()
+            .filter(|id| self.blocks.contains_key(*id))
+            .cloned()
+            .collect();
+    }
+}
+
+/// Bytes of an incomplete code point a decoder holds after `text[..at]`.
+fn carry_at(text: &Text, at: usize) -> usize {
+    if at == 0 || at >= text.len() {
+        return 0;
+    }
+    let start = at.saturating_sub(MAX_UTF8_CARRY_BYTES);
+    let window = text.bytes(start, at + 1 - start);
+    let continuation = |b: &u8| b & 0xC0 == 0x80;
+    let (next, before) = window.split_last().expect("at < len");
+    if !continuation(next) {
+        return 0;
+    }
+    before.iter().rev().take_while(|b| continuation(b)).count() + 1
+}
+
+/// Compares the list with the model: descriptors, per-block lifecycle, outstanding requests
+/// by id (in the list and at the reader), the exact reservation and the viewport.
+fn assert_matches_model(list: &BlockList<FakeReader>, model: &Model) {
+    let state = list.state();
+    let seqs: BTreeMap<&str, u64> = state
+        .descriptors()
+        .iter()
+        .map(|d| (d.block_id.as_str(), d.seq))
+        .collect();
+    let expected: BTreeMap<&str, u64> = model
+        .blocks
+        .iter()
+        .map(|(id, b)| (id.as_str(), b.descriptor.seq))
+        .collect();
+    assert_eq!(seqs, expected, "cached descriptors");
+    assert_eq!(list.descriptor_count(), model.blocks.len());
+    for (id, block) in &model.blocks {
+        assert_eq!(list.body_len(id), Some(block.len), "{id}");
+        let load = match &block.life {
+            Life::Idle => BodyLoad::Idle,
+            Life::Loading { received, .. } => BodyLoad::Loading {
+                received: *received,
+                carry: carry_at(list.reader().text_of(id, block.descriptor.seq), *received),
+            },
+            Life::Loaded => BodyLoad::Loaded,
+            Life::Failed(error) => BodyLoad::Failed(error.clone()),
+        };
+        assert_eq!(list.body_load(id), Some(load), "{id}");
+        if block.life == Life::Loaded {
+            assert_eq!(state.loaded_body(id).map(str::len), Some(block.len), "{id}");
+        } else {
+            assert_eq!(state.loaded_body(id), None, "{id}");
+        }
+    }
+    let in_flight: BTreeMap<RequestId, PageRequest> =
+        list.in_flight().iter().map(|r| (r.id, r.clone())).collect();
+    assert_eq!(
+        in_flight.len(),
+        list.in_flight().len(),
+        "request ids repeat"
+    );
+    assert_eq!(in_flight, model.in_flight, "outstanding requests");
+    assert!(
+        list.reader().pending.keys().eq(model.in_flight.keys()),
+        "the reader holds exactly the outstanding requests"
+    );
+    assert_eq!(
+        list.body_bytes(),
+        model.reservation(),
+        "reserved body bytes"
+    );
+    assert!(model.reservation() <= MAX_CACHED_BODY_BYTES);
+    assert_eq!(list.viewport(), &model.viewport);
+}
+
+/// Requests `id`'s body, checks the outcome against the model and applies it; true if the load
+/// clamped the anchor (an empty body).
+fn property_request(
+    list: &mut BlockList<FakeReader>,
+    model: &mut Model,
+    id: &str,
+    totals: &mut BTreeMap<&str, usize>,
+) -> bool {
+    let bytes_before = list.body_bytes();
+    let anchor = list.state().anchor().cloned();
+    let outcome = list.request_body(id);
+    let mut clamped = false;
+    match &outcome {
+        BodyRequest::Started { evicted, .. } => {
+            *totals.entry("started").or_default() += 1;
+            *totals.entry("body_evictions").or_default() += evicted.len();
+        }
+        BodyRequest::Refused(refusal) => {
+            assert_eq!(list.body_bytes(), bytes_before, "a refusal evicts nothing");
+            let key = match refusal {
+                Refusal::InFlightLimit => "refused_in_flight",
+                Refusal::NoRoom { .. } => "refused_no_room",
+                Refusal::BodyTooLarge { .. } => "refused_too_large",
+                Refusal::UnknownBlock => panic!("{id} is cached"),
+            };
+            *totals.entry(key).or_default() += 1;
+        }
+        BodyRequest::Loaded { notices } => clamped = !notices.is_empty(),
+        BodyRequest::Loading { .. } => {}
+    }
+    model.request_body(id, &outcome, anchor.as_ref());
+    clamped
+}
+
+/// Polls once and checks the events against the model's for the same answers.
+fn property_poll(
+    list: &mut BlockList<FakeReader>,
+    model: &mut Model,
+    totals: &mut BTreeMap<&str, usize>,
+) -> Vec<LoadEvent> {
+    let events = list.poll();
+    let answers = std::mem::take(&mut list.reader_mut().answers);
+    let expected = model.poll(answers, totals);
+    // The model does not count graphemes: Loaded notices are checked by the caller.
+    let observed: Vec<LoadEvent> = events
+        .iter()
+        .map(|e| match e {
+            LoadEvent::Loaded { block_id, seq, .. } => loaded(block_id, *seq),
+            other => other.clone(),
+        })
+        .collect();
+    assert_eq!(observed, expected, "events differ from the model");
+    events
+}
+
 #[test]
 fn property_bounds_hold_and_every_loaded_body_equals_the_fake_text() {
     const UNITS: [&str; 5] = [
@@ -1034,7 +1742,25 @@ fn property_bounds_hold_and_every_loaded_body_equals_the_fake_text() {
             ..FakeReader::default()
         };
         let mut list = BlockList::new(reader);
+        let mut model = Model::new();
+        // The block last updated or re-added; requests favour it so new and old loads overlap.
+        let mut hot: Option<String> = None;
         let mut next_id = 0u64;
+        // Seeds 3 and 4 start near the descriptor bound, so descriptors (loading ones too) are
+        // dropped and come back for the whole run.
+        if seed >= 3 {
+            for i in 0..990 {
+                let id = format!("p{i}");
+                let text = Text::pattern(UNITS[rng.usize(UNITS.len())], rng.usize(64));
+                let len = text.len();
+                let seq = 1 + rng.next_u64() % 100_000;
+                list.reader_mut().text(&id, seq, text);
+                let d = desc(&id, runs[rng.usize(runs.len())], seq);
+                let outcome = list.upsert(d.clone(), len);
+                model.upsert(&d, len, &outcome, None);
+            }
+            assert_matches_model(&list, &model);
+        }
         for step in 0..4000usize {
             let ids: Vec<String> = list
                 .state()
@@ -1047,7 +1773,7 @@ fn property_bounds_hold_and_every_loaded_body_equals_the_fake_text() {
             let mut cache_only = true;
             let mut clamped = false;
             match rng.usize(100) {
-                0..=39 => {
+                0..=35 => {
                     next_id += 1;
                     let id = format!("b{next_id}");
                     let target = match rng.usize(100) {
@@ -1062,7 +1788,9 @@ fn property_bounds_hold_and_every_loaded_body_equals_the_fake_text() {
                     let seq = 1 + rng.next_u64() % 100_000;
                     list.reader_mut().text(&id, seq, text);
                     let run = runs[rng.usize(runs.len())];
-                    match list.upsert(desc(&id, run, seq), len) {
+                    let d = desc(&id, run, seq);
+                    let outcome = list.upsert(d.clone(), len);
+                    match &outcome {
                         UpsertOutcome::Inserted { evicted: Some(_) } => {
                             *totals.entry("descriptor_drops").or_default() += 1;
                         }
@@ -1070,19 +1798,77 @@ fn property_bounds_hold_and_every_loaded_body_equals_the_fake_text() {
                         UpsertOutcome::Inserted { evicted: None } => {}
                         other => panic!("fresh id {id}: {other:?}"),
                     }
+                    model.upsert(&d, len, &outcome, anchor_before.as_ref());
+                }
+                36..=39 => {
+                    if !model.reclaimed.is_empty() && rng.usize(4) == 0 {
+                        // A replay of a reclaimed version stays out.
+                        let (d, len) = model.reclaimed[rng.usize(model.reclaimed.len())].clone();
+                        let outcome = list.upsert(d.clone(), len);
+                        assert_eq!(outcome, UpsertOutcome::Ignored);
+                        model.upsert(&d, len, &outcome, anchor_before.as_ref());
+                        *totals.entry("replayed_reclaimed").or_default() += 1;
+                    } else if !model.dropped.is_empty() {
+                        // A dropped descriptor comes back at the same version, preferably while
+                        // its old request is still outstanding.
+                        let stale: Vec<usize> = (0..model.dropped.len())
+                            .filter(|&i| {
+                                let d = &model.dropped[i].0;
+                                model
+                                    .in_flight
+                                    .values()
+                                    .any(|r| r.block_id == d.block_id && r.seq == d.seq)
+                            })
+                            .collect();
+                        let i = if stale.is_empty() {
+                            rng.usize(model.dropped.len())
+                        } else {
+                            stale[rng.usize(stale.len())]
+                        };
+                        let (d, len) = model.dropped[i].clone();
+                        let outcome = list.upsert(d.clone(), len);
+                        model.upsert(&d, len, &outcome, anchor_before.as_ref());
+                        if matches!(outcome, UpsertOutcome::Inserted { .. }) {
+                            *totals.entry("readded").or_default() += 1;
+                            hot = Some(d.block_id.clone());
+                            if !stale.is_empty() || rng.usize(2) == 0 {
+                                clamped |= property_request(
+                                    &mut list,
+                                    &mut model,
+                                    &d.block_id,
+                                    &mut totals,
+                                );
+                            }
+                        }
+                    }
                 }
                 40..=43 => {
-                    if let Some(id) = pick(&mut rng) {
+                    let loading: Vec<String> = model
+                        .blocks
+                        .iter()
+                        .filter(|(_, b)| matches!(b.life, Life::Loading { .. }))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    let target = if !loading.is_empty() && rng.usize(2) == 0 {
+                        Some(loading[rng.usize(loading.len())].clone())
+                    } else {
+                        pick(&mut rng)
+                    };
+                    if let Some(id) = target {
                         let seq = list.state().descriptor(&id).map_or(0, |d| d.seq);
                         let text =
                             Text::pattern(UNITS[rng.usize(UNITS.len())], rng.usize(300 * KIB));
                         let len = text.len();
                         list.reader_mut().text(&id, seq + 1, text);
                         let run = list.state().descriptor(&id).and_then(|d| d.run_id.clone());
-                        assert_eq!(
-                            list.upsert(desc(&id, run.as_deref(), seq + 1), len),
-                            UpsertOutcome::Updated
-                        );
+                        let d = desc(&id, run.as_deref(), seq + 1);
+                        let outcome = list.upsert(d.clone(), len);
+                        assert_eq!(outcome, UpsertOutcome::Updated);
+                        model.upsert(&d, len, &outcome, anchor_before.as_ref());
+                        hot = Some(id.clone());
+                        if rng.usize(2) == 0 {
+                            clamped |= property_request(&mut list, &mut model, &id, &mut totals);
+                        }
                     }
                 }
                 44..=46 => {
@@ -1090,39 +1876,25 @@ fn property_bounds_hold_and_every_loaded_body_equals_the_fake_text() {
                         let d = list.state().descriptor(&id).cloned().expect("present");
                         let len = list.body_len(&id).expect("cached");
                         let load = list.body_load(&id);
-                        assert_eq!(list.upsert(d, len), UpsertOutcome::Ignored);
+                        let outcome = list.upsert(d.clone(), len);
+                        assert_eq!(outcome, UpsertOutcome::Ignored);
                         assert_eq!(list.body_load(&id), load);
+                        model.upsert(&d, len, &outcome, anchor_before.as_ref());
                     }
                 }
                 47..=66 => {
-                    if let Some(id) = pick(&mut rng) {
-                        let bytes_before = list.body_bytes();
-                        match list.request_body(&id) {
-                            BodyRequest::Started { evicted, .. } => {
-                                *totals.entry("started").or_default() += 1;
-                                *totals.entry("body_evictions").or_default() += evicted.len();
-                            }
-                            BodyRequest::Refused(refusal) => {
-                                assert_eq!(
-                                    list.body_bytes(),
-                                    bytes_before,
-                                    "a refusal evicts nothing"
-                                );
-                                let key = match refusal {
-                                    Refusal::InFlightLimit => "refused_in_flight",
-                                    Refusal::NoRoom { .. } => "refused_no_room",
-                                    Refusal::BodyTooLarge { .. } => "refused_too_large",
-                                    Refusal::UnknownBlock => panic!("{id} is cached"),
-                                };
-                                *totals.entry(key).or_default() += 1;
-                            }
-                            BodyRequest::Loaded { notices } => clamped |= !notices.is_empty(),
-                            BodyRequest::Loading { .. } => {}
-                        }
+                    let favoured = match rng.usize(10) {
+                        0..=2 => hot.clone().filter(|h| model.blocks.contains_key(h)),
+                        3 => ids.first().cloned(),
+                        4 => ids.last().cloned(),
+                        _ => None,
+                    };
+                    if let Some(id) = favoured.or_else(|| pick(&mut rng)) {
+                        clamped |= property_request(&mut list, &mut model, &id, &mut totals);
                     }
                 }
                 67..=86 => {
-                    for event in list.poll() {
+                    for event in property_poll(&mut list, &mut model, &mut totals) {
                         match event {
                             LoadEvent::Loaded {
                                 block_id,
@@ -1167,6 +1939,7 @@ fn property_bounds_hold_and_every_loaded_body_equals_the_fake_text() {
                         let start = rng.usize(ids.len());
                         let end = (start + 1 + rng.usize(6)).min(ids.len());
                         list.set_viewport(ids[start..end].iter().cloned());
+                        model.set_viewport(&ids[start..end]);
                     }
                 }
                 93..=97 => {
@@ -1183,6 +1956,7 @@ fn property_bounds_hold_and_every_loaded_body_equals_the_fake_text() {
                         list.apply(BlockAction::MarkUnrecoverable(id.clone()))
                             .expect("UI");
                         assert_eq!(list.body_load(&id), None);
+                        model.reclaim(&id);
                     }
                 }
             }
@@ -1198,14 +1972,32 @@ fn property_bounds_hold_and_every_loaded_body_equals_the_fake_text() {
                 }
             }
             assert_cache_invariants(&list);
+            assert_matches_model(&list, &model);
             if step % 250 == 0 {
                 assert_loaded_bodies_equal_the_fake(&list);
             }
         }
-        drain(&mut list);
+        // Drain, still against the model.
+        for _ in 0..10_000 {
+            if list.in_flight().is_empty() {
+                break;
+            }
+            property_poll(&mut list, &mut model, &mut totals);
+        }
+        assert!(
+            list.in_flight().is_empty(),
+            "requests still outstanding after 10000 polls"
+        );
         assert_cache_invariants(&list);
+        assert_matches_model(&list, &model);
         assert_loaded_bodies_equal_the_fake(&list);
+        assert_eq!(
+            list.reader().stray_polls,
+            0,
+            "only outstanding ids are polled"
+        );
     }
+    eprintln!("property coverage: {totals:?}");
     for key in [
         "descriptor_drops",
         "not_cached",
@@ -1219,6 +2011,10 @@ fn property_bounds_hold_and_every_loaded_body_equals_the_fake_text() {
         "failed_too_large",
         "failed_longer",
         "discarded",
+        "discarded_overlap",
+        "discarded_same_version",
+        "readded",
+        "replayed_reclaimed",
     ] {
         assert!(
             totals.get(key).copied().unwrap_or(0) > 0,
