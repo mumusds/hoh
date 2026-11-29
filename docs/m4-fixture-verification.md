@@ -63,7 +63,7 @@ inode 读取（`scripts/product/m4measure/backfill_log.py`）；kill 克隆在�
 `ui.backfill.progress` 时经 pidfd 对已核对身份的 host 发 SIGKILL，等待 systemd 重启，按断点判据核对重启后的第一行
 `ui.backfill.begin`；两个克隆在 host 停止后由 `candidate_readback.py` 经 helper 的 `select` 读回不变量与索引摘要。
 失败原因：`BACKFILL_FIRST_READY_BOUND`、`BACKFILL_READY_BOUND`、`BACKFILL_RECONCILE_BOUND`（各 30 s）、`BACKFILL_KILL_MISSED`、
-`BACKFILL_CHECKPOINT`、`BACKFILL_NOT_READY`、`BACKFILL_LOG_GAP`、`BACKFILL_LOG_REPLACED`、`BACKFILL_LOG_ORDER`、
+`BACKFILL_CHECKPOINT`、`BACKFILL_NOT_READY`、`BACKFILL_IDENTITY`（unit 的 MainPID 不是 host.json 的 pid）、`BACKFILL_LOG_GAP`、`BACKFILL_LOG_REPLACED`、`BACKFILL_LOG_ORDER`、
 `BACKFILL_LOG_UNATTRIBUTED`、`BACKFILL_INVARIANT`、`FIXTURE_NOT_QUIESCENT`（升级克隆上出现派发）、`BACKFILL_CLIENT_FACILITY`
 （客户端 120 s 内不结束）与 `BACKFILL_FACILITY`。service 路径的客户端与 unit 读回来自 R2 的私有 manager
 （`private.backfill_launch`）；它不在时阶段明确失败，不启动替代负载。
