@@ -11,7 +11,10 @@
 //! [`binary_download_view`] is what a terminal may show for a binary object: metadata and a
 //! download action, never the object's bytes.
 
-#[cfg(test)]
+// These tests register objects through `debug_register_artifacts`, which exists only while debug
+// assertions are on (the same gate as `crates/hoh-app/tests/observability.rs`). `scripts/product/static.sh`
+// clippy-checks `--all-targets --release`, so the module is not part of that build.
+#[cfg(all(test, debug_assertions))]
 mod tests;
 
 use crate::block_cache::{PageReader, PageRequest, ReaderError, ReaderErrorKind, RequestId};
