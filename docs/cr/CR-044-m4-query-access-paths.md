@@ -2315,3 +2315,26 @@ P09 的原 information-gap diagnostic 替换为 `test_064_01_cr044_p09_public_ta
 覆盖统计仍逐项绑定实际执行：P01–P56 的既有真实 producer oracle 保留，P13 继续明确排除项目外 doctor scratch；P09 只有上述拒绝测试与相关 producer 回归通过后才计为闭合。登记语句和四路由 SQL 本轮不变；注册、守卫、计划测试数量由最终执行工件报告。自测，非验收。
 
 本轮 `011` 为真实拒绝红灯，`027`/`033` 为 debug/release 拒绝绿灯，`029` 的69项 writer/producer/register 回归及 `030` 的5项 consult 回归通过。P09 据此计为公开入口拒绝闭合，不计作一个成功写入的 producer；最终全工作区回归与逐 P-row 覆盖绑定本轮提交后的工件。注册68、四读取路由守卫使用39个不同 StmtId、执行计划实测68（`029`）。这些都是开发自测，不是独立验收。
+
+### E.6.1 COST-01：601 publication 的既有 round-close 成本归因
+
+Addendum 6 要求先归因再决定是否修改。本轮从 `cef13f30` 创建未提交的 measurement-only scratch，在同一 release harness、同一 ext4 TMPDIR 上比较 live UI 开启和仅 `VerificationReconcile` 的 `ui::inserted` 调用关闭；源事务、权威写入、事件、601 publication 成员及全部原断言不变。scratch 的 rusqlite trace/profile 逐 SQL 计时不进入产品构建。每组20个时长样本，随后一个带计数 trigger 的样本只计写行、不混入时长。真实 Store/Host 执行，项目描述和结果工件为合成夹具；未启动 live agent。
+
+`013`/`014` 两组 profile 均退出0。以下为20个 round-close 的逐语句累积时间（SQLite profile 毫秒精度），不是 p95：
+
+| 语句 / 既有调用处 | 调用次数 | UI 开启 ms | UI 关闭 ms |
+|---|---:|---:|---:|
+| `closing::ac_rows`：acceptance_results 每行相关子查询遍历 `verification.round_closed` 的 `json_each($.published)`；由 classify_round 与 join 调用 | 40 | 95869 | 98747 |
+| Task consult 存在性 SELECT | 100 | 382 | 394 |
+| 带 consult NOT EXISTS guard 的 Task UPDATE | 100 | 377 | 385 |
+| COMMIT | 20 | 164 | 150 |
+| verifier handoff UPDATE（含历史 reissued 查询） | 40 | 155 | 160 |
+| check evidence SELECT（含源事件 payload 点查） | 40 | 73 | 78 |
+| 全部 SQL | — | 97166 | 100043 |
+| writer job wall time | 20 | 97296.613 | 100172.960 |
+
+`ac_rows` 分别占 SQL 时间98.665%和98.705%。同组带 profile 的 round BEGIN→COMMIT p95 为9763.181/9620.604 ms，PauseRun writer submission→持久回复 p95 为9768.503/9628.490 ms；关闭 UI 没有移除主耗时。该 SQL 在基线 `43a582ef` 与 `cef13f30` 的对应源码片段 SHA-256 相同：`a84b6e803704d75c97c2677a45fe7a0131e02cf42dd380a9800940910129e2a7`（`017`）。601结果的相关 publication 数组查询在每次关闭中执行两遍，随 harness 累积历史增长。归因为既有 round-close 路径，按本轮授权只记录 medium 成本发现，不修改 `closing.rs`、其调用者或 reducer，不宣称 UI 优化收益。无 profiler 的同文件系统配对与最终 HEAD release 成本另绑定 `s5-impl4-cost-attribution.json` 及最终成本工件；最初使用 tmpfs 的基线复现不充作严格配对差值。
+
+两组 profile 各42次 PauseRun 均为202，未观察到503，包括等待超过默认5000 ms `busy_timeout` 的样本。既有 writer 的 send_timeout 限制队列满时的入场等待，SQLite deadline 限制锁等待；已进入 urgent 队列的请求随后等待完成回复，并不因前一长事务占用 writer 超过 busy_timeout 自动503。`DB_BUSY` 仍映射可重试503，队列满/数据库锁测试照旧保留；本结果仅说明本负载实际走到的路径，不能替代 REQ-062 验收或宣称任意负载永不503。
+
+CR044-401 的 live 同事务原子性、无成员上限、不得套用回填限额均保持。没有新增性能阈值，没有放宽现有成本断言；独立 QA/Review 和 lead 的百万事件 C5 仍分别执行。
