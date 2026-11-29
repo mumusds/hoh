@@ -275,7 +275,8 @@ fn walk(
         match page.next_cursor {
             Some(next) => cursor = Some(next),
             None => {
-                return Ok((all, pages, first_continue.expect("a first page")));
+                let first = first_continue.ok_or("a first page")?;
+                return Ok((all, pages, first));
             }
         }
     }
