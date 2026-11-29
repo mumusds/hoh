@@ -6,8 +6,8 @@
 //! and reworks its owners, verifies each chain again, or waits for a decision on a flaky criterion.
 
 use super::closing::{
-    self, Inputs, Item, Reconciled, Round, Scoped, ac_rows, candidate_state, current, exists,
-    run_of, task_criteria, task_state,
+    self, Inputs, Item, Reconciled, Round, Scoped, ac_rows_without_seq, candidate_state, current,
+    exists, run_of, task_criteria, task_state,
 };
 use super::verification::Source;
 use super::writer::{self, Change, Commit, Ctx, Intent, NewEvent, StateCas};
@@ -106,7 +106,7 @@ pub(super) fn join(
         .collect();
     let mut scoped = Vec::new();
     for ac in &scope {
-        let rows = ac_rows(tx, candidate, ac, Some(&spec_id))?;
+        let rows = ac_rows_without_seq(tx, candidate, ac, Some(&spec_id))?;
         scoped.push(Scoped {
             ac: ac.clone(),
             degradable: rows.iter().any(|r| r.degradable),
