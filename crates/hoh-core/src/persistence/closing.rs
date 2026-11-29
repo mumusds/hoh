@@ -23,9 +23,6 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(test)]
-pub(super) mod tests;
-
 /// The outcome reasons a FAIL is no conclusion with (decision 11's inconclusive set).
 /// What one reconcile did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2115,3 +2112,6 @@ pub(super) fn record_recovery(
     )?;
     super::writer::commit(tx, ctx)
 }
+
+#[cfg(test)]
+pub(super) mod tests;
