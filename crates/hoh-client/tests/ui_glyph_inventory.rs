@@ -1391,7 +1391,7 @@ fn settle(found: &Found, imports: &Imports) -> Result<Vec<Selection>, String> {
     // A path through one of the ratatui modules that does not start at `ratatui`: another module's import, a glob or
     // a re-export brought the module in, which the one-level resolution below does not follow.
     let chain = |p: &[String]| {
-        !rooted(p)
+        !rooted(canonical(p))
             && !matches!(
                 p.first().map(String::as_str),
                 Some("std" | "core" | "alloc")
@@ -1668,6 +1668,8 @@ fn workspace(root: &Path) -> Result<Workspace, String> {
         return Err("cargo metadata: no workspace members".to_owned());
     }
     let mut members = Vec::new();
+    // The normal and build dependencies of the members, by package name.
+    let mut used: BTreeSet<String> = BTreeSet::new();
     for id in ids {
         let id = id.as_str().ok_or_else(|| shape("a member id"))?;
         let p = packages
@@ -1693,7 +1695,11 @@ fn workspace(root: &Path) -> Result<Workspace, String> {
             let dep = d["name"]
                 .as_str()
                 .ok_or_else(|| shape("a dependency name"))?;
-            if d["kind"].as_str() == Some("dev") || !dep.starts_with("ratatui") {
+            if d["kind"].as_str() == Some("dev") {
+                continue;
+            }
+            used.insert(dep.to_owned());
+            if !dep.starts_with("ratatui") {
                 continue;
             }
             if dep != "ratatui" {
@@ -1761,10 +1767,86 @@ fn workspace(root: &Path) -> Result<Workspace, String> {
             others,
         });
     }
+    let names: BTreeSet<&str> = members.iter().map(|m| m.name.as_str()).collect();
+    if used
+        .iter()
+        .any(|d| !names.contains(d.as_str()) && !d.starts_with("ratatui"))
+    {
+        ratatui_through_another_crate(root, &names)?;
+    }
     Ok(Workspace {
         root: ws_root,
         members,
     })
+}
+
+/// A member's normal or build dependency that is neither a member nor ratatui itself but depends, at any depth, on a
+/// `ratatui*` crate could hand ratatui's items to the member under its own name (`dep::Gauge`), which no lookup
+/// reads: it refuses the scan. A member's own re-export of ratatui is refused where it is written (`settle`).
+fn ratatui_through_another_crate(root: &Path, members: &BTreeSet<&str>) -> Result<(), String> {
+    let meta = cargo_metadata(root, false)?;
+    let shape = |what: &str| format!("cargo metadata: an unexpected shape ({what})");
+    let mut names: BTreeMap<&str, &str> = BTreeMap::new();
+    for p in meta["packages"]
+        .as_array()
+        .ok_or_else(|| shape("packages"))?
+    {
+        let id = p["id"].as_str().ok_or_else(|| shape("a package id"))?;
+        let name = p["name"].as_str().ok_or_else(|| shape("a package name"))?;
+        names.insert(id, name);
+    }
+    let mut deps: BTreeMap<&str, Vec<(&str, bool)>> = BTreeMap::new();
+    for n in meta["resolve"]["nodes"]
+        .as_array()
+        .ok_or_else(|| shape("resolve nodes"))?
+    {
+        let id = n["id"].as_str().ok_or_else(|| shape("a node id"))?;
+        let mut of = Vec::new();
+        for d in n["deps"].as_array().ok_or_else(|| shape("node deps"))? {
+            let pkg = d["pkg"].as_str().ok_or_else(|| shape("a dependency id"))?;
+            let kinds = d["dep_kinds"]
+                .as_array()
+                .ok_or_else(|| shape("dependency kinds"))?;
+            let built = kinds.iter().any(|k| k["kind"].as_str() != Some("dev"));
+            of.push((pkg, built));
+        }
+        deps.insert(id, of);
+    }
+    let name = |id: &str| {
+        names
+            .get(id)
+            .copied()
+            .ok_or_else(|| shape("a node without its package"))
+    };
+    for id in meta["workspace_members"]
+        .as_array()
+        .ok_or_else(|| shape("workspace_members"))?
+    {
+        let id = id.as_str().ok_or_else(|| shape("a member id"))?;
+        let member = name(id)?;
+        for &(pkg, built) in deps.get(id).into_iter().flatten() {
+            let dep = name(pkg)?;
+            if !built || members.contains(dep) || dep.starts_with("ratatui") {
+                continue;
+            }
+            let mut seen = BTreeSet::from([pkg]);
+            let mut todo = vec![pkg];
+            while let Some(p) = todo.pop() {
+                for &(next, _) in deps.get(p).into_iter().flatten() {
+                    let reached = name(next)?;
+                    if reached.starts_with("ratatui") {
+                        return Err(format!(
+                            "{member}: depends on {dep}, which depends on {reached}: the inventory reads ratatui through the ratatui crate only"
+                        ));
+                    }
+                    if seen.insert(next) {
+                        todo.push(next);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The file a `mod name;` names, and the directory of its own modules.
@@ -3718,4 +3800,69 @@ fn the_round_3_neighbour_guard_and_border_probes_hold() {
         let inv = inventory_of(&[("k/src/lib.rs", src)]).unwrap();
         assert_eq!(border_sources(&inv), every_border_type_name(), "{name}");
     }
+}
+
+#[test]
+fn a_path_from_ratatui_after_crate_or_self_is_read_from_ratatui() {
+    // `extern crate ratatui;` binds ratatui in the crate root: `crate::ratatui::..` is a ratatui path, looked up and
+    // resolved, not an alias chain.
+    let inv = inventory_of(&[(
+        "k/src/lib.rs",
+        "extern crate ratatui;\npub fn f() -> crate::ratatui::widgets::Block<'static> { self::ratatui::widgets::Block::bordered().border_type(crate::ratatui::widgets::BorderType::Thick) }",
+    )]);
+    assert_eq!(
+        inv.map(|inv| border_sources(&inv)),
+        Ok(names(&["Plain", "Thick"]))
+    );
+}
+
+#[test]
+fn a_dependency_that_reaches_ratatui_refuses_the_scan() {
+    // A crate other than ratatui that depends on a ratatui crate could hand ratatui's items to the member under its
+    // own name (`shim::ratatui::Gauge`), which no lookup reads.
+    let with = |shim_dependencies: &str| {
+        let shim = format!(
+            "[package]\nname = \"shim\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\n{shim_dependencies}"
+        );
+        let files = [
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"k\"]\nexclude = [\"shim\", \"ratatui-fake\"]\n",
+            ),
+            (
+                "k/Cargo.toml",
+                "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nshim = { path = \"../shim\" }\n",
+            ),
+            (
+                "k/src/lib.rs",
+                "pub fn f() { let _ = shim::ratatui::Gauge; }",
+            ),
+            ("shim/Cargo.toml", shim.as_str()),
+            ("shim/src/lib.rs", "pub mod ratatui { pub struct Gauge; }"),
+            (
+                "ratatui-fake/Cargo.toml",
+                "[package]\nname = \"ratatui-fake\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+            ),
+            ("ratatui-fake/src/lib.rs", "pub struct Gauge;"),
+        ];
+        let dir = scratch(&files)?;
+        let cargo = std::env::var_os("CARGO").ok_or("CARGO is not set")?;
+        let lock = Command::new(cargo)
+            .args(["generate-lockfile", "--offline", "--manifest-path"])
+            .arg(dir.path().join("Cargo.toml"))
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !lock.status.success() {
+            return Err(String::from_utf8_lossy(&lock.stderr).into_owned());
+        }
+        workspace_inventory(dir.path()).map(|inv| inv.glyphs.into_keys().collect::<Vec<_>>())
+    };
+    let got = with("ratatui-fake = { path = \"../ratatui-fake\" }\n");
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.contains("k: depends on shim, which depends on ratatui-fake")),
+        "{got:?}"
+    );
+    // A dependency that reaches no ratatui crate is read as any other crate.
+    assert_eq!(with(""), Ok(Vec::new()));
 }
