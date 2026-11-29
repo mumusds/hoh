@@ -2129,7 +2129,7 @@ fn read_mir(path: &Path, r: &mut Reader<'_>) -> Result<(), String> {
     if !missing.is_empty() {
         return Err(format!(
             "{}: constants refer to allocations the MIR dump does not hold ({missing:?}): their bytes cannot be read, \
-             so the completeness guard refuses the scan (make such a constant a static, or use it in a function)",
+             so the completeness guard refuses the scan (make such a constant a static, or inline the literal inside a function)",
             path.display()
         ));
     }
@@ -4883,6 +4883,36 @@ fn restricted_ratatui_reexports_remain_private_round_five() {
             };
             if !correct {
                 failures.push(format!("{profile:?} {vis}: {got:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn cstr_const_diagnostic_offers_working_replacements_round_five() {
+    let mut failures = Vec::new();
+    for profile in [&["dev"][..], &["release"][..]] {
+        let got = scan_of(
+            &[(
+                "k/src/lib.rs",
+                "pub const C: &core::ffi::CStr = c\"ascii\"; pub fn f() -> &'static core::ffi::CStr { C }",
+            )],
+            &scratch_options(profile),
+        );
+        if !got.as_ref().is_err_and(|e| {
+            e.contains("make such a constant a static, or inline the literal inside a function")
+        }) {
+            failures.push(format!("{profile:?}: {got:?}"));
+        }
+        for code in [
+            "pub static C: &core::ffi::CStr = c\"é\"; pub fn f() -> &'static core::ffi::CStr { C }",
+            "pub fn f() -> &'static core::ffi::CStr { c\"é\" }",
+        ] {
+            let got = scan_of(&[("k/src/lib.rs", code)], &scratch_options(profile))
+                .map(|s| s.inv.glyphs.into_keys().collect::<Vec<_>>());
+            if got != Ok(vec!["é".to_owned()]) {
+                failures.push(format!("{profile:?}: {code}: {got:?}"));
             }
         }
     }
