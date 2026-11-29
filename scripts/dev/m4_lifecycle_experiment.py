@@ -29,7 +29,7 @@ after it (observations: other sessions' units and hosts are not this experiment'
 
 Usage (run under the development test slot): flock <the test slot> \
   python3 scripts/dev/m4_lifecycle_experiment.py --hoh <target/release/hoh> --m4-measure <target/release/examples/
-  m4_measure> --helper <m4-sqlite> --out <fresh dir> --root-parent <a directory on the project disk>
+  m4_measure> --helper <the release helper> --out <fresh dir> --root-parent <a directory on the project disk>
 """
 from __future__ import annotations
 import argparse, json, os, signal, subprocess, sys, time
@@ -301,7 +301,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--hoh', type=Path, required=True, help='the release hoh (cargo build --release ... --bin hoh)')
     ap.add_argument('--m4-measure', type=Path, required=True, help='the release example m4_measure of the same build')
-    ap.add_argument('--helper', type=Path, required=True, help='the m4-sqlite helper (fixture/build.py)')
+    ap.add_argument('--helper', type=Path, required=True, help='the release measurement helper built by fixture/build.py')
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--root-parent', type=Path, required=True,
                     help='where the private manager roots go: a directory on the project disk, never a tmpfs')
