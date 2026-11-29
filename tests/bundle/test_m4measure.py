@@ -2623,4 +2623,48 @@ class PrepareReap(unittest.TestCase):
         rows=[json.loads(l) for l in (out/'unproven.jsonl').read_text().splitlines()]
         self.assertEqual([(r['step'],r['pass']) for r in rows],[('reap',1)]);self.assertIn('unproven',' '.join(rows[0]['problems']))
 
+
+# ---- ADR-042 R2 (decision 10): the lifecycle experiment's interval criteria, pure data. ----
+class LifecycleChecks(unittest.TestCase):
+    """lifecycle_checks: proof within 30 s of the ending and of the trigger, the trigger not before the ending; a
+    negative difference is LIFECYCLE_ORDER, never clamped. normal_delayed is the expected-failure negative."""
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0,str(ROOT/'scripts/dev'))
+        import m4_lifecycle_experiment as experiment
+        cls.x=experiment
+    def test_within_both_bounds_passes(self):
+        r=self.x.lifecycle_checks(ending_mono=100.0,trigger_mono=101.0,proof_mono=110.0)
+        self.assertEqual(r['status'],'PASS',r);self.assertEqual(r['failed'],[]);self.assertIsNone(r['reason'])
+        self.assertTrue(r['checks']['proof_within_30s_of_ending'] and r['checks']['proof_within_30s_of_trigger'])
+    def test_a_late_trigger_fails_only_the_ending_bound(self):
+        # proof - ending = 45 while proof - trigger = 5: the old upper-bound check of the trigger alone would pass.
+        r=self.x.lifecycle_checks(ending_mono=100.0,trigger_mono=140.0,proof_mono=145.0)
+        self.assertEqual(r['status'],'FAIL',r);self.assertEqual(r['failed'],['proof_within_30s_of_ending'])
+        self.assertTrue(r['checks']['proof_within_30s_of_trigger'])
+        self.assertEqual(r['differences']['proof_minus_ending_s'],45.0)
+    def test_a_proof_before_the_ending_is_lifecycle_order(self):
+        r=self.x.lifecycle_checks(ending_mono=100.0,trigger_mono=95.0,proof_mono=99.0)
+        self.assertEqual(r['status'],'FAIL');self.assertEqual(r['reason'],'LIFECYCLE_ORDER',r)
+        self.assertFalse(r['checks']['proof_within_30s_of_ending'])
+        # Never clamped to zero: the negative difference is kept as observed.
+        self.assertEqual(r['differences']['proof_minus_ending_s'],-1.0)
+    def test_a_trigger_before_the_ending_is_lifecycle_order(self):
+        r=self.x.lifecycle_checks(ending_mono=100.0,trigger_mono=98.0,proof_mono=105.0)
+        self.assertEqual(r['reason'],'LIFECYCLE_ORDER',r);self.assertFalse(r['checks']['proof_within_30s_of_trigger'])
+    def test_an_unmeasured_endpoint_fails(self):
+        for missing in ('ending_mono','trigger_mono','proof_mono'):
+            args={'ending_mono':1.0,'trigger_mono':2.0,'proof_mono':3.0};args[missing]=None
+            r=self.x.lifecycle_checks(**args)
+            self.assertEqual(r['status'],'FAIL',missing);self.assertEqual(r['reason'],'LIFECYCLE_UNMEASURED')
+    def test_normal_delayed_passes_only_when_exactly_the_ending_bound_fails(self):
+        late=self.x.lifecycle_checks(ending_mono=100.0,trigger_mono=140.0,proof_mono=145.0)
+        self.assertTrue(self.x.delayed_negative(late,{'cleanup_proof_ok':True}))
+        on_time=self.x.lifecycle_checks(ending_mono=100.0,trigger_mono=101.0,proof_mono=105.0)
+        self.assertFalse(self.x.delayed_negative(on_time,{'cleanup_proof_ok':True}))
+        both=self.x.lifecycle_checks(ending_mono=100.0,trigger_mono=101.0,proof_mono=145.0)
+        self.assertFalse(self.x.delayed_negative(both,{'cleanup_proof_ok':True}))
+        # Another failing check (no proof at all) is not the expected failure either.
+        self.assertFalse(self.x.delayed_negative(late,{'cleanup_proof_ok':False}))
+
 if __name__=='__main__':unittest.main()
