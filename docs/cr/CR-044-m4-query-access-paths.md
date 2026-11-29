@@ -2138,7 +2138,7 @@ SEARCH ui_pending_runs USING INDEX sqlite_autoindex_ui_pending_runs_1 (generatio
 | P06 | `consult/children.rs:97`，consult 路由 | `task.consult` :116，`task_id`→READY；parent_task_id 不变 |
 | P07 | `wakes.rs:1083`，allocate | `supervisor.allocated` :1180，`task_id`→LEASED、`attempt_id`→PREPARED；可先有 rearmed/probe 事件，不能重复 birth |
 | P08 | `attempts.rs:358`，insert_prepared；仅 `attempts::create` :400 与 `decide::lease_task` :676 直接调用 | create 发 `attempt.created` :405，`attempt_id/task_id/state=PREPARED`；lease_task 的调用者 decide dispatch、rounds、drafting dispatch、wakes allocation 分别用下表事件携带两个身份；start 初始 NULL |
-| P09 | `writer.rs:2004` compare_and_set，唯一普通 Task state SQL；`writer::write` :1458 是唯一直接调用者 | CAS 本身不发事件；全部 Change::Task 调用见 E.4.2，事件不可从 CAS 的事后 mutable row 合成。公开 Store::commit 也可传任意合法 CAS，是低层能力，未承诺自动补事件 |
+| P09 | `writer::compare_and_set` 是普通 Task state SQL sink；`writer::write` 是内部调用者，生产 Task CAS 来自 E.4.2 已审计 producer | Addendum 6 收紧公开 `Store::commit`：含 `Change::Task` 的整个 Commit 在提交 writer 前以 `PersistError::UnauditedStateChange { id, change }` 拒绝，即使同时带事件；seq、权威行、派生 heads/facts、outbox 均不变。`Change` 用无兜底分支的穷尽 match 分类；Run/Unblock/Touch 的理由见 E.6。内部 producer 仍走原 writer 路径，以同提交事件决定复制值，不从事后 mutable row 合成 |
 | P10 | `consult/state.rs:47`，由 writer::compare_and_set :2002 转入 | 非终态 CAS 沿原调用者事件；CANCELLED 改走 returned::end :45；不接受普通 IMPLEMENTED/VERIFYING/ACCEPTED，finished 后不再变化 |
 | P11 | `attempts.rs:459`，move_attempt | 始终 `attempt.moved` :540，`attempt_id/task_id/from/to`；仅 Attempt state 变化，不能无条件推导 Task RUNNING/IMPLEMENTED；write-once started_at 的全部入口见 §3.2 D-C1 |
 | P12 | P11 的全部直接调用 | `attempts::apply` :222（Store::move_attempt→adapter::step）、`attempts::end` :280（adapter end）、`control` :197/:453/:540、`runner` :889/:941/:1345/:1647、`reconcile` :455、`wakes` :2185；各自额外 Task 变化见 E.4.2，只有 P11 写 Attempt state |
@@ -2280,12 +2280,38 @@ repair_in 的 Local、Protocol、Reverify 都接受 hold；缺决定字段时不
 
 `ui::audit::Enabled` 仅在测试启用，在每个实际 Store 提交的原子状态上比较权威 Task/Attempt 和派生 heads、最新 facts、唯一 RUNNING Attempt/时间排名及 Run winner。项目/规格/会话、输入结果工件是显式测试夹具；Task/Attempt 的出生、调度、runner、repair、draft、question、review、verification、consult、supervisor、reconcile 和 spec migration 经生产入口执行。doctor 的隔离 scratch 仍按 P13 排除，不能称为项目 producer 等价证据。
 
-覆盖入口的测试分布：P01/P03/P05/P07/P08/P11/P14–P17/P23–P27/P29–P46/P48–P56 主要在 `ui/producers.rs`；P02/P18–P22/P26 在 `adoption/tests.rs`；P04/P28 在 `spec_review/open/tests.rs` 与 `ui/producers.rs`；P06/P10/P47 在 `retry/tests.rs` 的真实 consult 序列。共同 P09/P12 sink 被这些入口调用。逐提交 oracle 不用手写 mutable Task/Attempt SQL 制造成功路径。下面的公开 P09 反例使**全生产者 gate 尚不闭合**；不能把其诊断测试的正常退出当等价 PASS。
+覆盖入口的测试分布：P01/P03/P05/P07/P08/P11/P14–P17/P23–P27/P29–P46/P48–P56 主要在 `ui/producers.rs`；P02/P18–P22/P26 在 `adoption/tests.rs`；P04/P28 在 `spec_review/open/tests.rs` 与 `ui/producers.rs`；P06/P10/P47 在 `retry/tests.rs` 的真实 consult 序列。共同 P09/P12 sink 被这些入口调用。逐提交 oracle 不用手写 mutable Task/Attempt SQL 制造成功路径。下面记录的是 round 3 的公开 P09 反例，**当时全生产者 gate 尚不闭合**；诊断正常退出不算等价 PASS。Addendum 6 已裁决收紧入口，round 4 的拒绝测试与覆盖条件见 E.6。
 
-**CR044-IMPL3-GAP-01（P09，待 lead）：** `Store::commit(Commit { cas: [Task READY→BLOCKED], events: [], … })` 是 E.4 P09 明确保留的合法低层能力。实际诊断：先真实 import_plan，seq=1；公开 CAS 成功后 seq 仍1，权威 Task=BLOCKED、derived head=READY。该提交没有 payload 可追加决定字段。自动产生一个新的状态事件，或拒绝既有合法 Commit，均涉及当前事件/入口语义，而不是给现有事件添加字段；DC-M4T03S5c rule1 与 E.4 P09 在此冲突。依 rule5 只停止这个入口的等价闭合，交 lead 决定，其余实现继续。没有增加 mutable-row fallback、伪造事件或缩小 Store 合法集合。诊断日志 `s5-impl3-139-p09-evidence.log`；诊断测试明确命名 information_gap，不充当验收证据。
+**CR044-IMPL3-GAP-01（P09，round 3 历史；Addendum 6 已裁决）：** `Store::commit(Commit { cas: [Task READY→BLOCKED], events: [], … })` 是 E.4 P09 明确保留的合法低层能力。实际诊断：先真实 import_plan，seq=1；公开 CAS 成功后 seq 仍1，权威 Task=BLOCKED、derived head=READY。该提交没有 payload 可追加决定字段。自动产生一个新的状态事件，或拒绝既有合法 Commit，均涉及当前事件/入口语义，而不是给现有事件添加字段；DC-M4T03S5c rule1 与 E.4 P09 在此冲突。依 rule5 只停止这个入口的等价闭合，交 lead 决定，其余实现继续。没有增加 mutable-row fallback、伪造事件或缩小 Store 合法集合。诊断日志 `s5-impl3-139-p09-evidence.log`；诊断测试明确命名 information_gap，不充当验收证据。
 
 Host 故障夹具的 plan、consult、candidate、verifier、publication、单 Task question-cancel 和 Run cancel 均通过实际 Store 入口生成。它含三个大 plan（120/240/241 Task，标题5000字节）、601 deferred publication、ACCEPTED/CANCELLED 成员、完成的 consult、RUNNING Task。回填按不可变 birth group 也可提前让出一个子批（仍受500派生行/1MiB上界约束），持久键停在最后已处理成员，下一批由 SameSeq/Page 精确恢复。覆盖 publication phase、同 birth_seq 中间及 birth_seq 切换；真实 Host 每个子批提交前后 SIGKILL，并逐表与不中断结果比较。独立协调子例在回填尚未 ready 时提交 Pause，要求持久202；协调延迟仅在测试 fault hook 中，不作为性能样本。
 
 成本探针区分真实产品 Store/Host 与合成的项目、Task 描述及结果工件，未启动 live agent。事务 BEGIN→COMMIT、COMMIT→快 SSE、HTTP 控制回复与 writer submission→持久回复分别采样；后者包括排队及执行，不含 HTTP 序列化。`FaultHooks::answered` 默认空实现，只给测试观察既有 writer 提交时间戳与回复时长，不能改变结果。逻辑写行在独立额外样本通过 SQLite triggers 实测，不混入20个时长样本；Linux write_bytes 仅是同进程（含控制与 Host 背景）总写入，不能宣称隔离的物理归因。最终 release 日志、100k 与 reducer-heavy 回填样本及明确剩余事项写入本轮恢复工件；本节不预先声明成本达标或 v1 验收。
 
 四路由源码守卫追加 Connection 的参数/别名/transaction 传递闭包：未登记的外部 helper、函数指针、任意 execute/execute_batch 均拒绝，保留已登记 statement 执行与既有 BEGIN/COMMIT/ROLLBACK。151 为外部 helper 漏检的真实红灯，163 的9项登记/守卫测试通过（68条计划）。成本另有仅一个 Store 源事务、无 Host/background/并发控制的独立触发器计数，按表记录派生写行与同事务源事件数；它不提供时长结论。
+
+
+### E.6 Addendum 6：公开 CAS 边界与 P09 闭合条件
+
+本节按 lead 对 `cef13f30` 的裁决覆盖 E.4 P09 的旧低层能力描述；CR 保持 DRAFT，不修改协议、AC、门槛或分支 baseline。
+
+| `Change` | 公开 `Store::commit` | Appendix E 分类依据 |
+|---|---|---|
+| `Task(to)` | 整个 Commit 在进入 writer 前返回类型化 `UnauditedStateChange { id, change }`，有无事件均拒绝 | 改变 P09/P14–P51 的 Task state；这是 `ui_task_heads`/`ui_task_facts` 和 Run winner 的决定输入，必须由已审计 producer 携带决定事件 |
+| `Run(to)` | 保留原有合法性检查与写入行为 | 只改 runs 的 state/revision/resume_state，附录 E 不复制这些字段；winner 由 Task/Attempt 事实决定。其既有 finish/supervision 副作用仍走原内部 producer 与同事务事件 |
+| `Unblock(to)` | 保留原有合法性检查与写入行为 | 只改 Run state/revision/resume_state 及 blocker 字段，不改变附录 E 的复制值；不等同于 Task 解阻塞 |
+| `Touch(entity)` | 保留原有合法性检查与写入行为 | 只增长 revision；附录 E 不复制 Run/Task revision，Attempt/Input 无 revision 的既有拒绝仍保留。`Touch(Task)` 不改变 Task state 或排名 |
+
+入口直接穷尽匹配全部 `Change` variant，无 `_` 兜底；新增 variant 必须重新分类。Task CAS 的拒绝先于队列提交，整个 Commit 不得先执行前面的合法 Touch、事件或 outbox。没有 `cfg(test)`、debug/release 例外，没有新增测试专用放行入口。E.4 的已审计生产者仍直接调用原内部 `writer::write` 等路径，本轮不改其生产状态机。
+
+P09 的原 information-gap diagnostic 替换为 `test_064_01_cr044_p09_public_task_cas_refused_without_writes`。真实 `Store::import_plan` 产生 READY Task 后，对每个目标 Task state 分别提交纯 CAS 和带前置 Run Touch/事件/outbox 的混合 Commit；检查类型化错误、writer 事务开始次数为零、seq 及完整权威行/派生 heads/facts/outbox 不变。再验证 `Touch(Task)` 仍只增长 revision。基线 `cef13f30` 的红灯是原实现接受 Task CAS 并返回 `Committed { revisions:[1], event_seqs:[] }`，不是编译或夹具失败。
+
+全工作区 src/tests 的公开 `Store::commit` 调用审计和逐调用处置保存在本轮 `s5-impl4-caller-audit.md`。生产调用均为 events-only，无需新增 Store 方法。测试迁移保留原行为断言：
+
+- `m3t10_fixes/r7::test_023_01_m3k602_real_task_cancellation_still_ends_consult` 改经真实 `Store::decide(TransitionTask::Cancelled)`，保留 consult 恰好关闭一次、取消原因、预算释放、wait/anchor 断言。
+- `m3t10_fixes/dc4::test_023_01_dc4_m3k502_finished_child_rejects_commander_and_direct_moves` 对原来三个目标状态逐一经真实 decision producer 验证 `IllegalTransition`，另验证公开 CAS 的新类型化拒绝；原完成状态、重新调度与 closure 断言保留。
+- `persistence::tests::an_illegal_transition_is_refused_and_writes_nothing` 的两处 Task 调用，以及 `blockers_survive_a_pause_and_hold_back_work` 的两处 Task 调用，直接调用已有内部 `store.writer.commit`。它们验证 writer 自身的 Task transition/blocker 和 revision 规则，并非通过公开 CAS 播种下游测试；必须保留非法转换的具体拒绝及允许转换成功断言，不能以入口的一律拒绝代替。这没有新增任何测试专用 API 或绕过分支。
+
+覆盖统计仍逐项绑定实际执行：P01–P56 的既有真实 producer oracle 保留，P13 继续明确排除项目外 doctor scratch；P09 只有上述拒绝测试与相关 producer 回归通过后才计为闭合。登记语句和四路由 SQL 本轮不变；注册、守卫、计划测试数量由最终执行工件报告。自测，非验收。
+
+本轮 `011` 为真实拒绝红灯，`027`/`033` 为 debug/release 拒绝绿灯，`029` 的69项 writer/producer/register 回归及 `030` 的5项 consult 回归通过。P09 据此计为公开入口拒绝闭合，不计作一个成功写入的 producer；最终全工作区回归与逐 P-row 覆盖绑定本轮提交后的工件。注册68、四读取路由守卫使用39个不同 StmtId、执行计划实测68（`029`）。这些都是开发自测，不是独立验收。

@@ -494,16 +494,36 @@ async fn test_023_01_m3k602_real_task_cancellation_still_ends_consult() -> R {
                 .runner_finished("C", child_ending(Value::Null))
                 .await?;
         } else {
-            store
-                .commit(Commit {
-                    cas: vec![StateCas {
-                        id: child.clone(),
-                        expected_revision: 0,
-                        change: Change::Task(hoh_core::protocol::TaskState::Cancelled),
-                    }],
-                    ..Default::default()
-                })
+            let revision = sql(
+                dir.path(),
+                "SELECT revision FROM runs WHERE run_id='R'",
+                true,
+            )?[0]["revision"]
+                .as_u64()
+                .ok_or("revision")?;
+            let cancelled = store
+                .decide(
+                    hoh_core::decision::Proposal {
+                        decision_id: "cancel-consult-task".into(),
+                        run_id: "R".into(),
+                        role_epoch: 1,
+                        expected_revision: revision,
+                        spec_sha256: format!("{:064}", 1),
+                        candidate_id: None,
+                        causation_id: None,
+                        payload: hoh_core::protocol::DecisionPayload::TransitionTask {
+                            task_id: child.clone(),
+                            to_state: hoh_core::protocol::TaskState::Cancelled,
+                            reason: Some("cancel consult task".into()),
+                        },
+                    },
+                    context(),
+                )
                 .await?;
+            assert!(
+                matches!(cancelled, Decided::Applied { .. }),
+                "{cancelled:?}"
+            );
         }
         store.settle_ended_inputs(&project).await?;
         assert_eq!(events(dir.path(), "task.consult_finished")?.len(), 1);
