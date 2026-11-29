@@ -32,5 +32,8 @@ workspace = true
 hoh-app = { path = "../hoh-app" }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "event", "fs", "process", "pty", "termios"] }
+# The UI glyph inventory test parses the product's Rust with syn, lines from proc-macro2 (DC-M4T07S0b).
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 tempfile = "3.27.0"
 unicode-width = "0.2.3"
