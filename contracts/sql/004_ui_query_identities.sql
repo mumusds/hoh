@@ -26,11 +26,23 @@ CREATE TABLE ui_event_index(
     FOREIGN KEY(generation,iteration_key) REFERENCES ui_iteration_ranges(generation,iteration_key),
     CHECK(iteration_key IS NULL OR run_id IS NOT NULL)
 );
-CREATE INDEX ui4_events_run_seq ON ui_event_index(run_id,seq,generation);
-CREATE INDEX ui4_events_iteration_seq ON ui_event_index(iteration_key,seq,generation);
-CREATE INDEX ui4_events_attempt_seq ON ui_event_index(attempt_id,seq,generation);
-CREATE INDEX ui4_events_role_seq ON ui_event_index(role,seq,generation);
-CREATE INDEX ui4_events_session_seq ON ui_event_index(session_id,seq,generation);
+CREATE INDEX ui4_events_run_seq ON ui_event_index(generation,run_id,seq);
+CREATE INDEX ui4_events_iteration_seq ON ui_event_index(generation,iteration_key,seq);
+CREATE INDEX ui4_events_attempt_seq ON ui_event_index(generation,attempt_id,seq);
+CREATE INDEX ui4_events_role_seq ON ui_event_index(generation,role,seq);
+CREATE INDEX ui4_events_session_seq ON ui_event_index(generation,session_id,seq);
+-- DC-S5d: exact H13 member keys; no class and no inferred Attempt membership.
+ALTER TABLE ui_event_index ADD COLUMN h13_session_id TEXT;
+ALTER TABLE ui_event_index ADD COLUMN h13_from_session_id TEXT;
+ALTER TABLE ui_event_index ADD COLUMN h13_to_session_id TEXT;
+ALTER TABLE ui_event_index ADD COLUMN h13_from_role_epoch INTEGER;
+ALTER TABLE ui_event_index ADD COLUMN h13_to_role_epoch INTEGER;
+CREATE INDEX ui4_events_epoch_seq ON ui_event_index(generation,role_epoch,seq);
+CREATE INDEX ui4_events_h13_session_seq ON ui_event_index(generation,h13_session_id,seq) WHERE h13_session_id IS NOT NULL;
+CREATE INDEX ui4_events_h13_from_session_seq ON ui_event_index(generation,h13_from_session_id,seq) WHERE h13_from_session_id IS NOT NULL;
+CREATE INDEX ui4_events_h13_to_session_seq ON ui_event_index(generation,h13_to_session_id,seq) WHERE h13_to_session_id IS NOT NULL;
+CREATE INDEX ui4_events_h13_from_epoch_seq ON ui_event_index(generation,h13_from_role_epoch,seq) WHERE h13_from_role_epoch IS NOT NULL;
+CREATE INDEX ui4_events_h13_to_epoch_seq ON ui_event_index(generation,h13_to_role_epoch,seq) WHERE h13_to_role_epoch IS NOT NULL;
 -- The replacement projection above is empty; add all identity columns before backfill.
 ALTER TABLE ui_event_index ADD COLUMN input_id TEXT;
 ALTER TABLE ui_event_index ADD COLUMN task_id TEXT;

@@ -8,7 +8,7 @@ ID：CR-044
 
 ## 1. 范围、来源与停止点
 
-本稿只设计访问路径，不实现路由、不修改锁定文件、不冻结 candidate、不提交验收记录。查询登记严格绑定 `cc855cb9b0717bdda8dfabdea9ae8f45028c534d`、branch `task/M4-T03-queries`，该提交 `contracts/requirements.json` 的 SHA-256 为 `2b2bc4195223510207b4e68711fe1b8df6e76b3446051a53b26dcec4a7eff700`。文中的文件行号均属于这个提交，另标 `main` 或 revision 4 审计版本者除外。全部实验是 **自测，非验收**。
+本稿的原设计登记及历史实验如下；DC-S5d 实施修订绑定 09156c11 起点，允许实施本稿 §5 的锁定编辑，CR 保持 DRAFT、不在分支 relock。本文和本轮日志均不构成验收。查询登记严格绑定 `cc855cb9b0717bdda8dfabdea9ae8f45028c534d`、branch `task/M4-T03-queries`，该提交 `contracts/requirements.json` 的 SHA-256 为 `2b2bc4195223510207b4e68711fe1b8df6e76b3446051a53b26dcec4a7eff700`。文中的文件行号均属于这个提交，另标 `main` 或 revision 4 审计版本者除外。全部实验是 **自测，非验收**。
 
 同一类问题已出现三轮：101/102 是整段历史加载；300/301/400/401/403 把线性工作藏到 SQL 或 helper；500/600 是按 Run/kind 的末 16 条截断身份，501 是 session union 内扫描，502 是按 candidate 过滤 INVALID 时遍历 PASS evidence，503 是窗口终点未绑定 H。DC-S5a 要求测量整个请求的 VM steps；DC-S5b 进一步要求每条语句登记、精确 identity seek、固定 H、注册缓存及 plan assertion。fix round 3 在 `cc855cb9` 已处理 501/503/504 与计数器问题，500/502/600 和 ui_task 仍按 rule 2 停止。本稿不重新宣称那些历史自测为本轮结果。
 
@@ -175,7 +175,7 @@ revision 3只读核对的 main 提交 `50d8fd60984866c6ce1e03a283c2b295bfcb11bc`
 
 304已核对锁定的本地rusqlite 0.41.0源码：Cargo.toml:77的 `blob=[]`、src/lib.rs:120–121的feature gate，以及src/blob/mod.rs:218的Connection::blob_open。因此E.1的incremental blob方案需要显式开启blob；bundled不会自动提供这个API。Cargo.lock:1172–1184保留版本和依赖集合；本轮只列出未来依赖编辑，不改Cargo.toml/Cargo.lock。
 
-下方 schema 是本轮修订的完整 004 提案；仅在隔离scratch库执行诊断，不在产品工作树应用 migration。完整 replacement DDL 和逐条查询/计划由附录列出，避免审批仅凭散文。
+下方 schema 是本轮修订的完整 DRAFT 004；实施通过 MIGRATIONS 运行在产品库/测试库，不在开发仓库创建产品数据库。批准与 relock 仍仅在最终隔离 scratch 中证明，由 lead 另行决定合入。完整 replacement DDL 和逐条查询/计划由附录列出，避免审批仅凭散文。
 
 <!-- CR044_GENERATED_SCHEMA -->
 
@@ -208,11 +208,23 @@ CREATE TABLE ui_event_index(
     FOREIGN KEY(generation,iteration_key) REFERENCES ui_iteration_ranges(generation,iteration_key),
     CHECK(iteration_key IS NULL OR run_id IS NOT NULL)
 );
-CREATE INDEX ui4_events_run_seq ON ui_event_index(run_id,seq,generation);
-CREATE INDEX ui4_events_iteration_seq ON ui_event_index(iteration_key,seq,generation);
-CREATE INDEX ui4_events_attempt_seq ON ui_event_index(attempt_id,seq,generation);
-CREATE INDEX ui4_events_role_seq ON ui_event_index(role,seq,generation);
-CREATE INDEX ui4_events_session_seq ON ui_event_index(session_id,seq,generation);
+CREATE INDEX ui4_events_run_seq ON ui_event_index(generation,run_id,seq);
+CREATE INDEX ui4_events_iteration_seq ON ui_event_index(generation,iteration_key,seq);
+CREATE INDEX ui4_events_attempt_seq ON ui_event_index(generation,attempt_id,seq);
+CREATE INDEX ui4_events_role_seq ON ui_event_index(generation,role,seq);
+CREATE INDEX ui4_events_session_seq ON ui_event_index(generation,session_id,seq);
+-- DC-S5d: exact H13 member keys; no class and no inferred Attempt membership.
+ALTER TABLE ui_event_index ADD COLUMN h13_session_id TEXT;
+ALTER TABLE ui_event_index ADD COLUMN h13_from_session_id TEXT;
+ALTER TABLE ui_event_index ADD COLUMN h13_to_session_id TEXT;
+ALTER TABLE ui_event_index ADD COLUMN h13_from_role_epoch INTEGER;
+ALTER TABLE ui_event_index ADD COLUMN h13_to_role_epoch INTEGER;
+CREATE INDEX ui4_events_epoch_seq ON ui_event_index(generation,role_epoch,seq);
+CREATE INDEX ui4_events_h13_session_seq ON ui_event_index(generation,h13_session_id,seq) WHERE h13_session_id IS NOT NULL;
+CREATE INDEX ui4_events_h13_from_session_seq ON ui_event_index(generation,h13_from_session_id,seq) WHERE h13_from_session_id IS NOT NULL;
+CREATE INDEX ui4_events_h13_to_session_seq ON ui_event_index(generation,h13_to_session_id,seq) WHERE h13_to_session_id IS NOT NULL;
+CREATE INDEX ui4_events_h13_from_epoch_seq ON ui_event_index(generation,h13_from_role_epoch,seq) WHERE h13_from_role_epoch IS NOT NULL;
+CREATE INDEX ui4_events_h13_to_epoch_seq ON ui_event_index(generation,h13_to_role_epoch,seq) WHERE h13_to_role_epoch IS NOT NULL;
 -- The replacement projection above is empty; add all identity columns before backfill.
 ALTER TABLE ui_event_index ADD COLUMN input_id TEXT;
 ALTER TABLE ui_event_index ADD COLUMN task_id TEXT;
@@ -474,7 +486,7 @@ AC→证据：AC-064-01的查询界/索引重建对应1–4、7–12，AC-064-05
 | Q03 `input_page:110` / `crates/hoh-core/src/persistence/input_page.rs:110` | Run 存在性 | run_id | PK，1 | **可服务** |
 | Q04 `input_page:119` / `crates/hoh-core/src/persistence/input_page.rs:119` | 项目 watermark | 最大 seq | MIN/MAX seek，1 | **改 SQL，已有 schema** |
 | Q05 `input_page:233` / `crates/hoh-core/src/persistence/input_page.rs:233` | 三个 birth kind × run/NULL 两 scope 的 seek window | run_id/NULL + kind | 每分支 LIMIT W；cursor<seq≤H；外层合并≤6W；W=768 | **可服务** |
-| Q06 `InputQueuedBirth`（退役） / `crates/hoh-core/src/persistence/input_page.rs:411` | queued birth 去重 | 完整 event_id | 唯一行；seq<birth≤H | **可服务** |
+| Q06 `InputQueuedBirth`（退役） / `crates/hoh-core/src/persistence/input_page.rs:411` | queued birth 去重 | 完整 event_id | 唯一行；seq<birth≤H | **已退役；只保留历史 SQL** |
 | Q07 `input_page:425` / `crates/hoh-core/src/persistence/input_page.rs:425` | accepted birth 去重 | 两个完整 event_id | 最多2；seq<birth≤H；LIMIT1 | **可服务** |
 | Q08 `input_page:439` / `crates/hoh-core/src/persistence/input_page.rs:439` | accepted fallback | 现为run/kind；要求input_id | 要求 exact input/kind；seq<birth≤H；k=1 | **BLOCKED** |
 | Q09 `input_page:504` / `crates/hoh-core/src/persistence/input_page.rs:504` | canonical input lifecycle | 8个完整 event_id | 最多8；seq≤H；排序≤8 | **可服务** |
@@ -484,7 +496,7 @@ AC→证据：AC-064-01的查询界/索引重建对应1–4、7–12，AC-064-05
 | Q13 `input_page:661` / `crates/hoh-core/src/persistence/input_page.rs:661` | public message neighbor fallback | 现run/NULL+kind；要求input_id | 要求exact input/kind；seq≤H；k=1 | **BLOCKED** |
 | Q14 `input_page:725` / `crates/hoh-core/src/persistence/input_page.rs:725` | Q10 rejected fallback | 现NULL run/kind；要求input_id | 要求exact input/kind；seq≤H；k=1 | **BLOCKED** |
 | Q15 `input_page:789` / `crates/hoh-core/src/persistence/input_page.rs:789` | 当前H reservation shortcut | input_id+run_id | 现PK1；要求所有H一致 | **BLOCKED** |
-| Q16 `InputAttemptReservation`（退役） / `crates/hoh-core/src/persistence/input_page.rs:803` | 已知 Attempt 的 reserved/released | 2个完整 event_id | 最多2；seq≤terminal/H；排序≤2 | **可服务** |
+| Q16 `InputAttemptReservation`（退役） / `crates/hoh-core/src/persistence/input_page.rs:803` | 已知 Attempt 的 reserved/released | 2个完整 event_id | 最多2；seq≤terminal/H；排序≤2 | **已退役；只保留历史 SQL** |
 | Q17 `input_page:1029` / `crates/hoh-core/src/persistence/input_page.rs:1029` | latest_run_kind_for_input | 现run_id/kind；要求input_id | 要求exact input/kind；accept<seq≤terminal/H；k=1 | **BLOCKED** |
 | Q18 `evidence_page:115` / `crates/hoh-core/src/persistence/evidence_page.rs:115` | 同一读事务 BEGIN | 连接事务 | 无行访问 | **N/A** |
 | Q19 `evidence_page:117` / `crates/hoh-core/src/persistence/evidence_page.rs:117` | 同一读事务 COMMIT | 连接事务 | 无行访问 | **N/A** |
@@ -524,11 +536,11 @@ AC→证据：AC-064-01的查询界/索引重建对应1–4、7–12，AC-064-05
 | Q53 `IterationRun` / `crates/hoh-core/src/persistence/query_sql.rs:156` | Iteration ownership | generation, iteration_key | One unique generation/iteration_key | **可服务** |
 | Q54 `LegacyIterationRun` / `crates/hoh-core/src/persistence/query_sql.rs:157` | Legacy iteration ownership | iteration_id | One unique iteration_id | **可服务** |
 | Q55 `AttemptRun` / `crates/hoh-core/src/persistence/query_sql.rs:158` | Attempt ownership | attempt_id, task_id | One unique attempt_id and task_id | **可服务** |
-| Q56 `IndexStatus`（退役） / `crates/hoh-core/src/persistence/query_sql.rs:159` | 旧Current generation；实施拆ServingGeneration/BuildStatus（附录B，live writer复用前者） | rowid frontier | One last-row B-tree seek | **可服务** |
+| Q56 `IndexStatus`（退役） / `crates/hoh-core/src/persistence/query_sql.rs:159` | 旧Current generation；实施拆ServingGeneration/BuildStatus（附录B，live writer复用前者） | rowid frontier | One last-row B-tree seek | **已退役；只保留历史 SQL** |
 | Q57 `TailKind` / `crates/hoh-core/src/persistence/query_sql.rs:160` | Latest lifecycle fact for one run/kind | run_id, kind | seq <= H, LIMIT 1 for exact run/kind | **可服务** |
 | Q58 `TailResumed` / `crates/hoh-core/src/persistence/query_sql.rs:161` | Run resume following incomplete | run_id, kind | incomplete < seq <= H, LIMIT 4 for exact run/kind | **可服务** |
 | Q59 `TailReconcile` / `crates/hoh-core/src/persistence/query_sql.rs:162` | Reconciled resume predecessor | run_id, kind | seq < resume <= H, LIMIT 1 for exact run/kind | **可服务** |
-| Q60 `TimelineWindow`（退役；由下方64组合表替代） / `crates/hoh-core/src/persistence/query_sql.rs:191` | One generation/seq window for all timeline predicates, including H13; no union branch or duplicate progress | generation, rowid, iteration_key | after < seq <= H; LIMIT <= TIMELINE_WINDOW_ENTRIES; filters only select payloads inside the window | **可服务** |
+| Q60 | DC-S5d 下方64种组合及12条注册窗口语句替代 TimelineWindow | generation + 选中身份 | 每分支≤768，合并后消费≤768 | **旧语句退役；新访问路径按组合表** |
 
 ### Q01 · input_page:94
 
@@ -1459,6 +1471,47 @@ T09 `index_base` 的普通身份：role来自payload/Attempt，session_id只保�
 
 每行的四种level、两种合法路由均由 `s5_impl5_700_every_combination_progress_at_n_and_16n` 实测请求数；另有同身份残余前缀、跨分支去重、固定H和generation回归。它是产品查询代码的组件自测，非验收。
 
+#### DC-S5d 实际路由语句登记
+
+全部定义在 `query_sql::timeline_paths`，全部生产选择在 `timeline::fetch_window`。共同SQL投影、CASE残余表达式由 `kind_sql_sets` 的集中注册表生成，沿用旧Q60的公开描述与过滤语义。每条独立注册的查询形状为：
+
+```sql
+SELECT i.seq,i.run_id,i.iteration_key,r.close_seq,i.attempt_id,i.role,i.role_epoch,
+       i.session_id,e.project_id,e.kind,CASE WHEN (残余过滤表达式) THEN e.payload_json ELSE NULL END
+FROM ui_event_index i INDEXED BY <下表索引>
+JOIN events e ON e.seq=i.seq
+LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key
+WHERE i.generation=?1 AND <下表身份等式> AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4
+ORDER BY i.seq LIMIT ?14;
+```
+
+共同计划必须包含 `SEARCH e USING INTEGER PRIMARY KEY (rowid=?)` 和
+`SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN`。
+主查询计划均为 `SEARCH i USING INDEX <index> (generation=? AND <身份列>=? AND seq>? AND seq<?)`；项目PK省略身份项。参数5..13为run/attempt/iteration/role/epoch/session/level/tail_hidden/H；14≤768。
+
+| StmtId | 索引 | 精确身份等式 | 分支选择 |
+|---|---|---|---|
+| TimelineProject | sqlite_autoindex_ui_event_index_1 | 1=1 | 无身份的项目路由 |
+| TimelineAttempt | ui4_events_attempt_seq | i.attempt_id=?6 | A |
+| TimelineIteration | ui4_events_iteration_seq | i.iteration_key=?7 | 无A，有I |
+| TimelineRun | ui4_events_run_seq | i.run_id=?5 | 无A/I，有R |
+| TimelineSession | ui4_events_session_seq | i.session_id=?10 | 无A/I/R，有S |
+| TimelineH13Session | ui4_events_h13_session_seq | i.h13_session_id=?10 | 同S，有界分支 |
+| TimelineH13FromSession | ui4_events_h13_from_session_seq | i.h13_from_session_id=?10 | 同S，有界分支 |
+| TimelineH13ToSession | ui4_events_h13_to_session_seq | i.h13_to_session_id=?10 | 同S，有界分支 |
+| TimelineRole | ui4_events_role_seq | i.role=?8 | 无A/I/R/S，有O |
+| TimelineEpoch | ui4_events_epoch_seq | i.role_epoch=?9 | 仅E |
+| TimelineH13FromEpoch | ui4_events_h13_from_epoch_seq | i.h13_from_role_epoch=?9 | 同E，有界分支 |
+| TimelineH13ToEpoch | ui4_events_h13_to_epoch_seq | i.h13_to_role_epoch=?9 | 同E，有界分支 |
+
+**703/704/701：** InputQueuedBirth、InputAttemptReservation、AttemptHeadGet、IndexStatus 和旧 TimelineWindow 从枚举和 REGISTER 移除。保留的每个 StmtId 必须有生产引用，且枚举与登记集合相等；每条在填充库上 EXPLAIN，不接受真实表SCAN或无界排序。每个生产Connection的statement cache容量为128；inputs/evidence、run/project timeline各身份路径的第二页，以及无分页的ui.task第二次读取，断言 compiled_statements=0。源码守卫对 Connection 绑定及别名只允许 is_autocommit、unchecked_transaction、execute_batch 的 BEGIN/COMMIT/ROLLBACK；拒绝 query_one、prepare_with_flags、pragma、pragma_query、pragma_query_value、pragma_update 及其它未允许方法。检查参数之前剥离 &、*、mut、括号、.deref() 和 as &Connection，保留旧拒绝与四个审查canary。
+
+DC-M4T03S5d 缓存补充：连接容量 128 之外，生产连接启用 SQLite QPSG，防止缓存语句
+在 clear/rebind 后因参数值优化触发自动 reprepare。`compiled_statements` 仍如实累计
+初次 prepare 与 SQLite `RePrepare`，不屏蔽计数。注册计划同时在默认配置与 QPSG 配置
+逐条 EXPLAIN；四类 route 的热第二页（ui_task 为第二次读取）断言编译数为 0。
+
+
 ## 附录 B：新增/替换语句、索引与实测计划
 
 <!-- CR044_GENERATED_PROPOSALS -->
@@ -1932,7 +1985,7 @@ SEARCH ui_pending_runs USING COVERING INDEX sqlite_autoindex_ui_pending_runs_1 (
 一源事件恰一次：live只写active/ready/v4代，backfill只在完成该源事件的事务写building代；重复键是错误，不用IGNORE跳过。
 
 ```sql
-INSERT INTO ui_event_index(generation,seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id,input_id,task_id,candidate_id,kind) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12);
+INSERT INTO ui_event_index(generation,seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id,input_id,task_id,candidate_id,kind,effective,h13_session_id,h13_from_session_id,h13_to_session_id,h13_from_role_epoch,h13_to_role_epoch) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18);
 ```
 
 ```text
@@ -2055,6 +2108,17 @@ SEARCH ui_index_generations USING INDEX ui_one_active_generation (active=?)
 ```
 
 
+### DC-S5d / 800：recover_live_failure
+
+恢复事务在源事务回滚后执行，继续使用独立的无效化语义（同时 active=0/index_ready=0），不改为只切换active的GenerationDeactivate。
+
+| StmtId | SQL | 精确键 / 计划 | 上界 |
+|---|---|---|---|
+| GenerationInvalidate | `UPDATE ui_index_generations SET active=0,index_ready=0 WHERE generation=?1` | `SEARCH ui_index_generations USING INTEGER PRIMARY KEY (rowid=?)` | 一个generation |
+| SourceEventById（复用） | `SELECT seq,run_id,kind FROM events WHERE event_id=?1` | `SEARCH events USING INDEX sqlite_autoindex_events_1 (event_id=?)` | 一个完整event_id；optional().is_some()判断已记诊断 |
+
+恢复仍为同事务、幂等诊断、Host重启回填，保留原SQL失败回滚/恢复测试；两条语句均由统一登记plan测试覆盖。
+
 ### GenerationReady
 
 目标必须是building/v4且无pending，?2=W是同事务批内最后一次可能追加events的写入之后重读的最大seq（301）。indexed_through与target_watermark均须等于W。调用者要求affected_rows==1；0行（stale W/错误generation/未完成/重复Ready）或执行错误都回滚整个切代事务、保留原健康active代（303），不能把0行视为幂等成功。
@@ -2089,9 +2153,11 @@ DELETE FROM ui_pending_runs WHERE generation=?1 AND source_seq=?2 AND run_id=?3;
 SEARCH ui_pending_runs USING INDEX sqlite_autoindex_ui_pending_runs_1 (generation=? AND source_seq=? AND run_id=?)
 ```
 
-## 附录 D：004 的每条迁移语句计划
+## 附录 D：历史 revision 3 的逐条迁移计划（当前完整DDL见§5）
 
-§5完整34条DDL在revision 3的populated/empty 003 scratch执行；revision 4只添加backfill/live/Ready约束的SQL注释，无新DDL语句或结构变化。revision 3仅6条改变或新增的语句重测EQP，其余28条相同SQL计划按revision 2复用，完整SQL始终以§5为准。新pending_key CHECK验证的是小的代元数据表，旧行access_version UPDATE也仅扫描代元数据，二者不是请求热路径。TaskHead删除phase的DDL另在空scratch补测EQP；其读取已测N/16N。保留权威evidence索引建非空数据仍有成本，EQP无节点不等于零工作；无acceptance索引。运行器/rollback/旧binary的历史review实验见§4/§7，本轮不冒称重跑。
+以下34项仅记录历史revision 3。DC-S5d另增加5个H13成员列、6个精确身份索引，并把5个ui4索引的generation移到等值前缀；其完整DDL在§5，读路径真实计划在Q60及REGISTER测试中逐条断言，不复用下面的旧索引形状作为新证据。
+
+历史34条DDL在revision 3的populated/empty 003 scratch执行；revision 4只添加backfill/live/Ready约束的SQL注释，无新DDL语句或结构变化。revision 3仅6条改变或新增的语句重测EQP，其余28条相同SQL计划按revision 2复用，完整SQL始终以§5为准。新pending_key CHECK验证的是小的代元数据表，旧行access_version UPDATE也仅扫描代元数据，二者不是请求热路径。TaskHead删除phase的DDL另在空scratch补测EQP；其读取已测N/16N。保留权威evidence索引建非空数据仍有成本，EQP无节点不等于零工作；无acceptance索引。运行器/rollback/旧binary的历史review实验见§4/§7，本轮不冒称重跑。
 
 | ID | §5语句（长句缩写） | observed EQP | 来源 |
 |---|---|---|---|

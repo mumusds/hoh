@@ -56,79 +56,84 @@ fn registered_query_plans_use_declared_identity_and_range_searches() -> R {
             params![format!("e-{i}"), i + 1],
         )?;
     }
-    for (i, path) in REGISTER.iter().enumerate() {
-        assert!(
-            !REGISTER[..i].iter().any(|p| p.id == path.id),
-            "duplicate {:?}",
-            path.id
-        );
-        assert!(!path.purpose.is_empty() && !path.bound.is_empty());
-        // A VALUES/UPSERT writer has no read-plan node; all other paths retain named SEARCHes.
-        assert!(
-            !path.indexes.is_empty()
-                || (path.sql.starts_with("INSERT INTO") && path.searches.is_empty())
-        );
-        for index in path.indexes {
-            assert!(path.searches.iter().any(|plan| plan.contains(index)));
-        }
-        for key in path.equality_keys {
+    // Keep the original default-planner assertions and also prove every registered plan
+    // with the production connection's query planner stability guarantee enabled.
+    for qpsg in [false, true] {
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+            qpsg,
+        )?;
+        for (i, path) in REGISTER.iter().enumerate() {
             assert!(
-                path.searches
-                    .iter()
-                    .any(|plan| plan.contains(&format!("{key}=?")))
-            );
-        }
-        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", path.sql))?;
-        let args = vec![rusqlite::types::Value::Null; plan.parameter_count()];
-        let details = plan
-            .query_map(params_from_iter(args), |r| r.get::<_, String>(3))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for expected in path.searches {
-            assert!(
-                details.iter().any(|line| line == expected),
-                "{:?}: missing {expected}; {details:?}",
+                !REGISTER[..i].iter().any(|p| p.id == path.id),
+                "duplicate {:?}",
                 path.id
             );
-        }
-        let sorts = details
-            .iter()
-            .filter(|line| line.contains("TEMP B-TREE"))
-            .count();
-        let bounded_sorts = match path.id {
-            StmtId::InputBirthWindow => 6, // Each separately LIMITED branch contains <=768 rows.
-            StmtId::InputLifecycle
-            | StmtId::InputAnswer
-            | StmtId::InputAttemptReservation
-            | StmtId::CandidateLifecycle => 1, // Fixed 8/2/2/4 full event ids.
-            _ => 0,
-        };
-        assert_eq!(
-            sorts, bounded_sorts,
-            "{:?}: unexpected unbounded sort: {details:?}",
-            path.id
-        );
-        for table in [
-            "events",
-            "evidence",
-            "input_queue",
-            "ui_event_index",
-            "candidates",
-            "ev",
-            "e",
-            "i",
-            "ui_task_facts",
-            "ui_task_heads",
-            "ui_attempt_heads",
-            "ui_run_winner_facts",
-            "ui_evidence_publications",
-            "ui_pending_runs",
-        ] {
+            assert!(!path.purpose.is_empty() && !path.bound.is_empty());
+            // A VALUES/UPSERT writer has no read-plan node; all other paths retain named SEARCHes.
             assert!(
-                !details.iter().any(|line| line == &format!("SCAN {table}")
-                    || line.starts_with(&format!("SCAN {table} "))),
-                "{:?}: {details:?}",
+                !path.indexes.is_empty()
+                    || (path.sql.starts_with("INSERT INTO") && path.searches.is_empty())
+            );
+            for index in path.indexes {
+                assert!(path.searches.iter().any(|plan| plan.contains(index)));
+            }
+            for key in path.equality_keys {
+                assert!(
+                    path.searches
+                        .iter()
+                        .any(|plan| plan.contains(&format!("{key}=?")))
+                );
+            }
+            let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", path.sql))?;
+            let args = vec![rusqlite::types::Value::Null; plan.parameter_count()];
+            let details = plan
+                .query_map(params_from_iter(args), |r| r.get::<_, String>(3))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for expected in path.searches {
+                assert!(
+                    details.iter().any(|line| line == expected),
+                    "{:?}: missing {expected}; {details:?}",
+                    path.id
+                );
+            }
+            let sorts = details
+                .iter()
+                .filter(|line| line.contains("TEMP B-TREE"))
+                .count();
+            let bounded_sorts = match path.id {
+                StmtId::InputBirthWindow => 6, // Each separately LIMITED branch contains <=768 rows.
+                StmtId::InputLifecycle | StmtId::InputAnswer | StmtId::CandidateLifecycle => 1, // Fixed 8/2/2/4 full event ids.
+                _ => 0,
+            };
+            assert_eq!(
+                sorts, bounded_sorts,
+                "{:?}: unexpected unbounded sort: {details:?}",
                 path.id
             );
+            for table in [
+                "events",
+                "evidence",
+                "input_queue",
+                "ui_event_index",
+                "candidates",
+                "ev",
+                "e",
+                "i",
+                "ui_task_facts",
+                "ui_task_heads",
+                "ui_attempt_heads",
+                "ui_run_winner_facts",
+                "ui_evidence_publications",
+                "ui_pending_runs",
+            ] {
+                assert!(
+                    !details.iter().any(|line| line == &format!("SCAN {table}")
+                        || line.starts_with(&format!("SCAN {table} "))),
+                    "{:?}: {details:?}",
+                    path.id
+                );
+            }
         }
     }
     eprintln!(
@@ -141,34 +146,108 @@ fn registered_query_plans_use_declared_identity_and_range_searches() -> R {
 
 // A reader may pass a Connection only into the audited closure. Local helper bodies are
 // scanned in full; the two external UI helpers and the statement factory are scanned below.
-fn connection_escapes(source: &str) -> bool {
-    use std::collections::BTreeSet;
+// Normalise reborrows/casts before deciding whether an argument escapes the audited closure.
+fn connection_expression(raw: &str) -> String {
+    let deref = regex::Regex::new(r"\.\s*deref\s*\(\s*\)").unwrap();
+    let cast = regex::Regex::new(r"\bas\s*&\s*(?:mut\s+)?(?:rusqlite::)?Connection\b").unwrap();
+    let raw = deref.replace_all(raw, "");
+    let raw = cast.replace_all(&raw, "");
+    let mut value = raw.trim();
+    loop {
+        let previous = value;
+        value = value.trim_start_matches(['&', '*']).trim_start();
+        if let Some(rest) = value.strip_prefix("mut ") {
+            value = rest.trim_start();
+        }
+        if value.starts_with('(') && value.ends_with(')') {
+            let mut depth = 0;
+            let wraps = value.char_indices().all(|(i, c)| {
+                if c == '(' {
+                    depth += 1;
+                }
+                if c == ')' {
+                    depth -= 1;
+                }
+                depth != 0 || i == value.len() - 1
+            });
+            if wraps {
+                value = value[1..value.len() - 1].trim();
+            }
+        }
+        if value == previous {
+            return value.replace("r#", "");
+        }
+    }
+}
+
+fn connection_bindings(source: &str) -> std::collections::BTreeSet<String> {
     let parameters =
         regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&(?:mut\s+)?(?:rusqlite::)?Connection")
             .unwrap();
-    let mut connections: BTreeSet<String> = parameters
+    let mut connections: std::collections::BTreeSet<String> = parameters
         .captures_iter(source)
         .map(|c| c[1].to_owned())
         .collect();
-    let aliases = regex::Regex::new(
-        r"let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*&?([A-Za-z_][A-Za-z0-9_]*)",
-    )
-    .unwrap();
+    let aliases =
+        regex::Regex::new(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);").unwrap();
     loop {
-        let previous = connections.len();
+        let before = connections.len();
         for c in aliases.captures_iter(source) {
-            let tail = source[c.get(0).unwrap().end()..].trim_start();
-            if c[1] != *"_"
-                && connections.contains(&c[2])
-                && (tail.starts_with(';') || tail.starts_with(".unchecked_transaction("))
-            {
+            let raw = c[2].split(".unchecked_transaction(").next().unwrap();
+            if c[1] != *"_" && connections.contains(&connection_expression(raw)) {
                 connections.insert(c[1].to_owned());
             }
         }
-        if previous == connections.len() {
-            break;
+        if connections.len() == before {
+            return connections;
         }
     }
+}
+
+fn forbidden_connection_method(source: &str) -> bool {
+    let connections = connection_bindings(source);
+    let deref = regex::Regex::new(r"\.\s*deref\s*\(\s*\)").unwrap();
+    let source = deref.replace_all(source, "");
+    let methods = regex::Regex::new(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
+    for c in methods.captures_iter(&source) {
+        let prefix = source[..c.get(0).unwrap().start()].trim_end();
+        let start = if prefix.ends_with(')') {
+            let mut depth = 0;
+            prefix
+                .char_indices()
+                .rev()
+                .find_map(|(i, ch)| {
+                    if ch == ')' {
+                        depth += 1;
+                    }
+                    if ch == '(' {
+                        depth -= 1;
+                    }
+                    (depth == 0).then_some(i)
+                })
+                .unwrap_or(0)
+        } else {
+            prefix
+                .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '#')
+                .map_or(0, |i| i + 1)
+        };
+        let receiver = connection_expression(&prefix[start..]);
+        if connections.contains(&receiver)
+            && !matches!(
+                &c[1],
+                "is_autocommit" | "unchecked_transaction" | "execute_batch"
+            )
+        {
+            eprintln!("Connection method is not allowlisted: {receiver}.{}", &c[1]);
+            return true;
+        }
+    }
+    false
+}
+
+fn connection_escapes(source: &str) -> bool {
+    use std::collections::BTreeSet;
+    let connections = connection_bindings(source);
     let definitions = regex::Regex::new(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(<]").unwrap();
     let local: BTreeSet<String> = [
         source,
@@ -221,9 +300,9 @@ fn connection_escapes(source: &str) -> bool {
                 _ => {}
             }
         }
-        let passes = args.iter().any(|a| {
-            connections.contains(a.trim_start_matches('&').trim_start_matches("mut ").trim())
-        });
+        let passes = args
+            .iter()
+            .any(|a| connections.contains(&connection_expression(a)));
         if !passes {
             continue;
         }
@@ -247,7 +326,7 @@ fn connection_escapes(source: &str) -> bool {
 }
 
 fn unregistered(source: &str) -> bool {
-    if connection_escapes(source) {
+    if forbidden_connection_method(source) || connection_escapes(source) {
         return true;
     }
     let compact: String = source
@@ -300,7 +379,18 @@ fn unregistered(source: &str) -> bool {
             }
         }
     }
-    compact.contains(".prepare(")
+    [
+        "query_one",
+        "prepare_with_flags",
+        "pragma",
+        "pragma_query",
+        "pragma_query_value",
+        "pragma_update",
+    ]
+    .iter()
+    .any(|method| {
+        compact.contains(&format!(".{method}(")) || compact.contains(&format!("::{method}("))
+    }) || compact.contains(".prepare(")
         || compact.contains(".prepare_cached(")
         || compact.contains(".query_row(\"")
         || compact.contains(".query_row(r#\"")
