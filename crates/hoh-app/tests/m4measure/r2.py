@@ -131,7 +131,7 @@ def setup_release_paths(root):
     assert rec['proof_ok'] and rec['released'], rec
 
 
-MEASURE_LIMITS = dict(SETUP_LIMITS, measure=2400)
+MEASURE_LIMITS = dict(SETUP_LIMITS, release_build=1000, measure=1900)  # sum <= the 3000 s work budget
 
 
 def measure_inner(root):
