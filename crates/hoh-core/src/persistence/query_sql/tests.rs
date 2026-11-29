@@ -131,6 +131,7 @@ fn registered_query_plans_use_declared_identity_and_range_searches() -> R {
             );
         }
     }
+    eprintln!("CR044_REGISTER registered={} plan_tested={}",REGISTER.len(),REGISTER.len());
     Ok(())
 }
 
@@ -140,6 +141,42 @@ fn unregistered(source: &str) -> bool {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .replace("r#", "");
+    for method in [
+        "query_row",
+        "query_map",
+        "query",
+        "query_and_then",
+        "query_row_and_then",
+    ] {
+        for (at, _) in compact.match_indices(&format!(".{method}(")) {
+            let before = &compact[..at];
+            let receiver = before
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("");
+            if !matches!(receiver, "stmt" | "statement") {
+                // Direct registered factory chains are also valid (stmt(conn, id)?.query_row).
+                let direct = before.rsplit_once("stmt(").is_some_and(|(_, args)| {
+                    args.ends_with(")?") && !args.contains([';', '{', '}'])
+                });
+                if direct {
+                    continue;
+                }
+                return true;
+            }
+            let binding = format!("letmut{receiver}=");
+            let Some(value) = before
+                .rsplit(&binding)
+                .next()
+                .filter(|_| before.contains(&binding))
+            else {
+                return true;
+            };
+            if !(value.starts_with("stmt(") || value.starts_with("super::query_sql::stmt(")) {
+                return true;
+            }
+        }
+    }
     compact.contains(".prepare(")
         || compact.contains(".prepare_cached(")
         || compact.contains(".query_row(\"")
@@ -181,6 +218,10 @@ fn timeline_input_and_registered_helpers_have_no_inline_query_preparation() {
     assert!(!unregistered(status));
     assert!(!unregistered(tail));
     for bypass in [
+        "renamed_connection.query_row(dynamic_sql, [], f)",
+        "let mut statement = connection; statement.query_row(sql, [], f)",
+        "fn bypass(stmt: &Connection) { stmt.query_row(sql, [], f) }",
+        "connection.query_row_and_then(sql, [], f)",
         "conn.query_row(dynamic_sql, [], f)",
         "stats.query_row_optional(conn, sql, [], f)",
         "Connection::prepare(conn, sql)",
@@ -195,8 +236,7 @@ fn timeline_input_and_registered_helpers_have_no_inline_query_preparation() {
     }
 }
 
-/// Guard the completed reader slices explicitly. Deferred publication and the main ui_task winner
-/// query remain unfinished; this is not the four-route transitive guard.
+/// Retain the individually named helper guards as well as the complete transitive guard below.
 #[test]
 fn registered_reader_helpers_have_no_inline_query_preparation() {
     let functions = [
@@ -459,4 +499,45 @@ fn cr044_305_duplicate_publication_and_winner_abort_the_component_transaction() 
         stmt(&conn, StmtId::TaskWinnerAtH)?.query_row(params![1, "r", 1], |r| r.get(0))?;
     assert_eq!(winner, None, "an explicit NULL winner is a retained fact");
     Ok(())
+}
+
+#[test]
+fn cr044_all_four_reader_routes_and_transitive_helpers_are_registered() {
+    for (name, source) in [
+        ("input_page", include_str!("../input_page.rs")),
+        ("timeline", include_str!("../timeline.rs")),
+        ("evidence_page", include_str!("../evidence_page.rs")),
+        ("ui_task", include_str!("../ui_task.rs")),
+        ("pages", include_str!("../pages.rs")),
+    ] {
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(
+            !unregistered(production),
+            "{name}: route and every local helper must use registered SQL"
+        );
+    }
+    // These are the only SQL-carrying callees outside the five complete modules above.
+    let ui = include_str!("../ui.rs");
+    for (begin, end) in [
+        ("pub(super) fn status_counted(", "pub(super) fn serving_at("),
+        ("pub(super) fn tail_hidden_counted", "\n#[cfg(test)]"),
+    ] {
+        let body = ui
+            .split(begin)
+            .nth(1)
+            .expect("transitive helper")
+            .split(end)
+            .next()
+            .expect("helper body");
+        assert!(!unregistered(body), "{begin}: transitive helper bypass");
+    }
+    let facade = include_str!("../query_sql.rs");
+    assert_eq!(facade.matches(".prepare_cached(").count(), 1);
+    assert!(facade.contains("conn.prepare_cached(&path.sql)"));
+    assert!(!facade.contains(".prepare("));
+    assert!(facade.contains("let path = REGISTER"));
+    assert!(include_str!("../pages.rs").contains("id: super::query_sql::StmtId"));
 }

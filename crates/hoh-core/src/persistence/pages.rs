@@ -68,23 +68,6 @@ impl QueryStats {
         self.record_stmt(&statement);
         result.map_err(sqlite_error)
     }
-
-    pub(super) fn query_row_optional<T, P, F>(
-        &mut self,
-        conn: &Connection,
-        sql: &str,
-        params: P,
-        f: F,
-    ) -> Result<Option<T>, PersistError>
-    where
-        P: Params,
-        F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
-    {
-        let mut stmt = conn.prepare(sql).map_err(sqlite_error)?;
-        let res = stmt.query_row(params, f).optional();
-        self.record_stmt(&stmt);
-        res.map_err(sqlite_error)
-    }
 }
 
 /// Optional measurement hook: zero `sqlite3_stmt_status` overhead when `None` (production),

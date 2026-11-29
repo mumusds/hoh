@@ -150,6 +150,7 @@ fn db() -> R<Connection> {
     crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
     conn.execute_batch(
         "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','2026-11-26T00:00:00Z');
+         INSERT INTO events(seq,project_id,event_id,kind,payload_json,created_at) VALUES(0,'p','query-fixture','runner.diagnostic','{}','now');
          INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s1','p',printf('%064d',1),1);
          INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r1','p','s1','RUNNING','BUILD','2026-11-26T00:00:00Z');",
     )?;
@@ -161,6 +162,7 @@ fn add_task(conn: &Connection, task_id: &str, state: &str, role: &str, writer: i
         "INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES(?1,'r1','s1',?2,?3,?4,?5)",
         params![task_id, state, role, writer, seq],
     )?;
+    super::super::ui::audit::query_fixture(conn, task_id, false)?;
     Ok(())
 }
 
@@ -175,10 +177,16 @@ fn add_attempt(
         "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,started_at) VALUES(?1,?2,?3,1,1,1,?4)",
         params![attempt_id, task_id, state, started_at],
     )?;
+    if crate::persistence::commands::max_seq(conn)? == 0 {
+        super::super::ui::audit::query_fixture(conn, attempt_id, true)?;
+    }
     Ok(())
 }
 
-fn add_event(conn: &Connection, kind: &str, payload: serde_json::Value) -> R<i64> {
+fn add_event(conn: &Connection, kind: &str, mut payload: serde_json::Value) -> R<i64> {
+    if kind == "attempt.created" {
+        payload["state"] = serde_json::json!("PREPARED");
+    }
     let seq: i64 = conn.query_row("SELECT coalesce(max(seq),0)+1 FROM events", [], |r| {
         r.get(0)
     })?;
@@ -186,7 +194,14 @@ fn add_event(conn: &Connection, kind: &str, payload: serde_json::Value) -> R<i64
         "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r1',?2,?3,'2026-11-26T00:00:00Z')",
         params![format!("ev/{seq}"), kind, payload.to_string()],
     )?;
-    super::super::ui::inserted(conn, seq, Some("r1"), kind, &payload)?;
+    if matches!(kind, "task.rework" | "spec_review.opened") {
+        // This fixture changes phase metadata only. Genuine Store task transitions are covered
+        // independently by the per-commit full-authority oracle.
+        super::super::ui::index_event(conn, 1, seq, Some("r1"), kind, &payload)?;
+        conn.execute("UPDATE ui_index_generations SET indexed_through=?1,target_watermark=?1 WHERE generation=1",[seq])?;
+    } else {
+        super::super::ui::inserted(conn, seq, Some("r1"), kind, &payload)?;
+    }
     Ok(seq)
 }
 
@@ -499,5 +514,85 @@ fn ui_task_in_refuses_to_run_outside_read_transaction() -> R {
         reader.ui_task_in_tx("r1", h).is_err(),
         "M4T03S5-402: Reader::ui_task_in_tx must refuse to run outside an active read transaction"
     );
+    Ok(())
+}
+
+#[test]
+fn cr044_entire_ui_task_query_cost_is_bounded_at_old_deep_and_current_h() -> R {
+    let mut measurements = Vec::new();
+    for n in [1000, 16000] {
+        let conn = db()?;
+        add_task(&conn, "target", "RUNNING", "developer", 1, 0)?;
+        add_attempt(
+            &conn,
+            "target-attempt",
+            "target",
+            "RUNNING",
+            Some("2026-11-28T00:00:00Z"),
+        )?;
+        // Query-cost fixture: many unrelated Tasks/Attempts in the same Run, and a deep
+        // immutable history for the winner. No Store-producer claim is made for this setup.
+        conn.execute(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<?1)
+            INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+            SELECT 'p','cost-'||x,'r1','runner.diagnostic','{}','now' FROM n",
+            [n],
+        )?;
+        conn.execute_batch("INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq)
+            SELECT 'irrelevant-'||seq,'r1','s1','READY','qa',seq FROM events WHERE seq>0;
+            INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision)
+            SELECT 'attempt-'||seq,'irrelevant-'||seq,'SETTLED',1,1,1 FROM events WHERE seq>0;
+            INSERT INTO ui_event_index(generation,seq,run_id,kind) SELECT 1,seq,run_id,kind FROM events;
+            INSERT INTO ui_task_facts SELECT 1,seq,'target','r1',0,'RUNNING',1,'target-attempt',1,1795824000,0 FROM events WHERE seq>0;
+            INSERT INTO ui_run_winner_facts SELECT 1,'r1',seq,'target' FROM events WHERE seq>0;
+            UPDATE ui_index_generations SET indexed_through=(SELECT max(seq) FROM events),target_watermark=(SELECT max(seq) FROM events) WHERE generation=1;")?;
+        conn.execute_batch("BEGIN")?;
+        let mut values = Vec::new();
+        for h in [0, n / 2, n] {
+            let mut stats = QueryStats::default();
+            assert_eq!(
+                ui_task_in_counted(&conn, "r1", h, &mut stats)?.map(|t| t.task_id),
+                Some("target".into())
+            );
+            assert_eq!(stats.fullscan_steps, 0, "{stats:?}");
+            assert!(
+                stats.vm_steps > 0 && stats.statements <= 8 && stats.rows_read <= 6,
+                "{stats:?}"
+            );
+            values.push(stats);
+        }
+        conn.execute_batch("COMMIT")?;
+        conn.execute(
+            "UPDATE tasks SET state='BLOCKED' WHERE task_id='target'",
+            [],
+        )?;
+        let later = add_event(
+            &conn,
+            "task.blocked",
+            serde_json::json!({"task_id":"target"}),
+        )?;
+        assert_eq!(
+            ui_task(&conn, "r1", later)?,
+            None,
+            "explicit NULL winner replaces an old nonempty winner"
+        );
+        for h in [0, n / 2, n] {
+            assert_eq!(
+                ui_task(&conn, "r1", h)?.map(|t| t.task_id),
+                Some("target".into())
+            );
+        }
+        measurements.push(values);
+    }
+    for (small, big) in measurements[0].iter().zip(&measurements[1]) {
+        assert!(
+            big.vm_steps * 2 <= small.vm_steps * 3,
+            "N={small:?} 16N={big:?}"
+        );
+        assert!(big.statements * 2 <= small.statements * 3);
+        assert!(big.compiled_statements * 2 <= small.compiled_statements * 3);
+        assert!(big.payloads_decoded * 2 <= small.payloads_decoded * 3);
+        eprintln!("CR044_ENTIRE_UI_TASK N={small:?} 16N={big:?}");
+    }
     Ok(())
 }

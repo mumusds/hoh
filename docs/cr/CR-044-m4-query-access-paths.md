@@ -2260,3 +2260,12 @@ E.5.1 的 `EffectiveEventAtH` 以完整 producer event_id（consult 的既有 ch
 旧 round_closed 无 additive tasks 时，`SourceEventById` 只取完整 opened event_id 对应的 seq/run/kind，再由 `HistoricalTaskSameSeq` 精确读取该源的两个 birth（LIMIT 3 用于拒绝非二元集合），核对不可变角色 qa/reviewer。其语义仍来自同一个 opened 源的 tasks；不重读可能很大的 opened payload、不猜 task 后缀、不读取可变状态。新的 round_closed 直接携带明确 tasks。
 
 backfill 每批实际 SQLite 派生写入（含 pending/checkpoint/诊断）不超过500、读取与携带字节不超过1MiB；live不使用这些停止条件。旧回填测试的500源事件检查点改为派生写入预算，保留不服务半成品、重开同代续跑、全部历史/诊断最终可见的原行为断言。
+
+
+### E.5.3 四路由登记读取接线（本轮自测，非验收）
+
+ui_task_in 在调用者读事务内以 ServingGeneration 和固定 H 取 TaskWinnerAtH（含明确 NULL），随后 TaskStateAtH 与 ImmutableTaskMeta 各一次 identity seek，再运行已有的 TaskWorkOf/TaskRework phase 查询。删除三条按 Run 全量加载 Task、Attempt 与未来历史的 SQL。真实 Store repair 后旧 H winner 丢失的红灯转绿；现有重试、并列、未知时间、stray Attempt、phase、事务共享断言保留，查询夹具在 H=0 显式播种派生起始事实，与真实生产者等价测试分开。
+
+Deferred publication 直接使用 EvidencePublishedAtH（generation/evidence_id/seq≤H），不再猜 round1–4 或 task 后缀、不解码整份 published 数组。非标准 round ID 的 publication 红灯转绿；同 H 在发布前后保持一致。删除不再使用的任意 SQL QueryStats 包装入口。四个完整路由源文件、pages 包装层、status_counted/tail_hidden_counted 以及唯一登记 prepare_cached 门面受守卫覆盖；重命名 Connection、动态 SQL、UFCS/prepare_cached 等旧拒绝样本保留。
+
+本轮 098-four-route-green 日志的38项通过。完整 ui_task（非仅 phase）在同 Run N=1000/16N=16000 的旧、深、当前 H 分别均为151/151 VM steps、8/8 statements、0 fullscan；后续 NULL winner 与旧 H 不变均有断言。登记为68个唯一 StmtId，四读取路由守卫涉及39个唯一 StmtId，其余包含 writer/checkpoint 辅助项；不同于旧附录A的60个执行点。后续全回归、Host kill 和正式成本以最终 HEAD 的新记录为准。
