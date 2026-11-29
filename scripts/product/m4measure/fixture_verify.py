@@ -31,6 +31,9 @@ PIN_FILES = {'contracts/sql/002_spec_drafting.sql': 'sql_002_sha256', 'Cargo.loc
 DB = 'project/.hoh/state.db'
 TERMINAL = {'COMPLETED', 'FAILED', 'CANCELLED', 'INCOMPLETE'}
 ENDED = {'SETTLED', 'FAILED', 'CANCELLED'}
+# R3 (CR042-401): outbox states a consumer can still deliver; the host's own runtime notices are not dispatches.
+UNDELIVERED = {'PENDING', 'DELIVERING'}
+RUNTIME = 'runtime'
 
 
 def digest(data):
@@ -396,6 +399,16 @@ class Verifier:
              'schedulable_tasks', 'all tasks belong to terminal runs', rb['tasks_by_run_state'])
         need(set(rb['attempts_by_state']) <= ENDED, 'attempts_by_state', sorted(ENDED), rb['attempts_by_state'])
         need(set(rb['effects_by_state']) <= {'COMMITTED'}, 'effects_by_state', ['COMMITTED'], rb['effects_by_state'])
+        # R3 (CR042-401), by outbox kind, recipient and state: no dispatch notice left to deliver, i.e. no undelivered
+        # message to a role and no undelivered schedule.round. Undelivered runtime notices (the Commander's
+        # decision.applied run.started, R0-4) are recorded; the backfill proves on an upgraded clone that the candidate
+        # host dispatches no Attempt from them.
+        undelivered = {k: v for k, v in rb['outbox_by_kind_recipient_state'].items()
+                       if k.rsplit('/', 2)[-1] in UNDELIVERED}
+        dispatch = {k: v for k, v in undelivered.items()
+                    if k.rsplit('/', 2)[1] != RUNTIME or k.rsplit('/', 2)[0] == 'schedule.round'}
+        need(not dispatch, 'dispatch_notices', 'no undelivered dispatch notice', dispatch, 'FIXTURE_NOT_QUIESCENT')
+        self.record['runtime_notices_undelivered'] = {k: v for k, v in undelivered.items() if k not in dispatch}
         equal('effects_per_attempt', tables['attempts'], tables['effects'])
         equal('receipts_per_attempt', tables['attempts'], tables['receipts'])
         kinds = rb['events_by_kind']
