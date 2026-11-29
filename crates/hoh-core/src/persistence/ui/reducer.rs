@@ -250,7 +250,13 @@ pub(super) fn classify(kind: &str, p: &Value, run: Option<&str>) -> Result<Vec<C
         )?,
         "need_decision" if p["task_id"].is_string() => {
             if !transition(p, &mut c)? {
-                if p["reason"] == "local_repairs_exhausted" {
+                if matches!(
+                    p["reason"].as_str(),
+                    Some("local_repairs_exhausted" | "protocol_repairs_exhausted")
+                ) || (p["reason"] == "reverify_exhausted"
+                    && p.get("count").is_some()
+                    && p.get("limit").is_some())
+                {
                     return Err("ambiguous legacy repair: missing task_transition".into());
                 }
                 one(
@@ -674,24 +680,49 @@ pub(super) fn birth_page(
     key: &(i64, String),
     limit: i64,
 ) -> Result<Vec<(i64, String)>, PersistError> {
-    let mut page: Vec<(i64, String)> = stmt(conn, StmtId::HistoricalTaskSameSeq)?
-        .query_map(params![g, run, key.0, key.1, h, limit], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+    birth_page_counted(conn, g, run, h, key, limit, None)
+}
+fn birth_page_counted(
+    conn: &Connection,
+    g: i64,
+    run: &str,
+    h: i64,
+    key: &(i64, String),
+    limit: i64,
+    mut stats: Option<&mut super::super::pages::QueryStats>,
+) -> Result<Vec<(i64, String)>, PersistError> {
+    if !(1..=500).contains(&limit) {
+        return Err(PersistError::IntegrityViolation(
+            "birth page limit must be 1..=500".into(),
+        ));
+    }
+    let mut page = Vec::new();
+    for id in [StmtId::HistoricalTaskSameSeq, StmtId::HistoricalTaskPage] {
+        let mut statement = stmt(conn, id)?;
+        let rows = if id == StmtId::HistoricalTaskSameSeq {
+            statement.query_map(params![g, run, key.0, key.1, h, limit], birth_row)
+        } else {
+            statement.query_map(
+                params![g, run, key.0, h, limit - page.len() as i64],
+                birth_row,
+            )
+        }
         .map_err(sqlite_error)?
-        .collect::<Result<_, _>>()
+        .collect::<Result<Vec<_>, _>>()
         .map_err(sqlite_error)?;
-    if page.len() < (limit as usize) {
-        let rest = stmt(conn, StmtId::HistoricalTaskPage)?
-            .query_map(params![g, run, key.0, h, limit - page.len() as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .map_err(sqlite_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?;
-        page.extend(rest);
+        if let Some(s) = stats.as_deref_mut() {
+            s.rows_read += rows.len();
+            s.record_stmt(&statement);
+        }
+        page.extend(rows);
+        if page.len() == limit as usize {
+            break;
+        }
     }
     Ok(page)
+}
+fn birth_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, String)> {
+    Ok((r.get(0)?, r.get(1)?))
 }
 pub(super) fn winners(conn: &Connection, g: i64, seq: i64) -> Result<(), PersistError> {
     loop {
@@ -722,4 +753,71 @@ pub(super) fn winner(conn: &Connection, g: i64, seq: i64, run: &str) -> Result<(
         .execute(params![g, seq, run])
         .map_err(sqlite_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    #[test]
+    fn test_064_01_cr044_immutable_birth_deep_cursor_limit_500_n16()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut measured = Vec::new();
+        for n in [1000, 16000] {
+            let conn = super::super::tests::db()?;
+            conn.execute_batch("BEGIN; INSERT INTO events(seq,project_id,event_id,run_id,kind,payload_json,created_at) VALUES(1,'p','birth1','r','plan.imported','{}','now'),(2,'p','birth2','r','plan.imported','{}','now');")?;
+            for i in 0..n {
+                let id = format!("t{i:06}");
+                let seq = if i < n / 2 { 1 } else { 2 };
+                conn.execute(
+                    "INSERT INTO ui_task_facts VALUES(1,?1,?2,'r',1,'READY',0,NULL,0,0,0)",
+                    params![seq, id],
+                )?;
+                conn.execute(
+                    "INSERT INTO ui_task_heads VALUES(1,?1,'r','CANCELLED',0,0,0)",
+                    [id],
+                )?;
+            }
+            conn.execute_batch("COMMIT")?;
+            let mut costs = Vec::new();
+            for limit in [1, 500] {
+                for (seq, after, h) in [
+                    (0, String::new(), 2),
+                    (1, format!("t{:06}", n / 2 - 501), 2),
+                    (1, format!("t{:06}", n / 2 - 1), 2),
+                    (2, format!("t{:06}", n - 501), 2),
+                    (2, String::new(), 1),
+                ] {
+                    let mut stats = super::super::super::pages::QueryStats::default();
+                    let page = birth_page_counted(
+                        &conn,
+                        1,
+                        "r",
+                        h,
+                        &(seq, after.clone()),
+                        limit,
+                        Some(&mut stats),
+                    )?;
+                    assert_eq!(page.len(), if h == 1 { 0 } else { limit as usize });
+                    assert!(
+                        page.iter()
+                            .all(|(s, id)| *s <= h && (*s > seq || id > &after))
+                    );
+                    assert!(
+                        stats.statements <= 2
+                            && stats.rows_read <= limit as usize
+                            && stats.fullscan_steps == 0
+                    );
+                    eprintln!(
+                        "CR044_BIRTH_BUDGET n={n} limit={limit} key={seq}/{after} h={h} stats={stats:?}"
+                    );
+                    costs.push(stats);
+                }
+            }
+            measured.push(costs);
+        }
+        for (a, b) in measured[0].iter().zip(&measured[1]) {
+            assert!(b.vm_steps * 2 <= a.vm_steps * 3, "N={a:?} 16N={b:?}");
+        }
+        Ok(())
+    }
 }

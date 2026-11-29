@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::json;
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
-fn db() -> R<Connection> {
+pub(super) fn db() -> R<Connection> {
     let conn = Connection::open_in_memory()?;
     crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
     conn.execute_batch("INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now'); INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES('r','p','RUNNING','AUTO','now');")?;
@@ -1301,6 +1301,34 @@ fn test_064_01_cr044_checkpoint_refuses_contradictory_parser_and_phase() -> R {
             "invalid {field} cursor was accepted"
         );
         assert_eq!(status(&conn)?.indexed_through, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_birth_cursor_refuses_unbounded_limit() -> R {
+    let conn = db()?;
+    for limit in [-1, 0, 501] {
+        assert!(
+            reducer::birth_page(&conn, 1, "r", 0, &(0, String::new()), limit).is_err(),
+            "invalid limit {limit}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_064_01_cr044_all_legacy_repair_payloads_are_ambiguous() -> R {
+    for reason in [
+        "local_repairs_exhausted",
+        "protocol_repairs_exhausted",
+        "reverify_exhausted",
+    ] {
+        let payload = json!({"task_id":"D","reason":reason,"count":0,"limit":0,"attempt_id":"A","round_root":"round","fingerprint":"f"});
+        assert!(
+            reducer::classify("need_decision", &payload, Some("r")).is_err(),
+            "legacy {reason} must not guess hold=false"
+        );
     }
     Ok(())
 }
