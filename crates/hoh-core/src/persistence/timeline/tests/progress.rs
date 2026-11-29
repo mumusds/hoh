@@ -445,6 +445,132 @@ fn s5_impl5_h13_union_boundaries_and_work_at_n_and_16n() -> R {
 }
 
 #[test]
+fn s5_impl5_union_consumes_only_to_saturated_branch_frontier() -> R {
+    let conn = seeded_db()?;
+    conn.execute(
+        "INSERT INTO sessions VALUES('S','codex','developer',NULL,NULL,'fixture','{}')",
+        [],
+    )?;
+    // M4T03S5-900 / AC-064-01: the session branch saturates on two
+    // residual misses before a3. Later from-session hits must not skip a3.
+    let mut expected = Vec::new();
+    for (id, epoch) in [("a1", 3), ("a2", 3), ("a3", 7)] {
+        let seq = insert_indexed(
+            &conn,
+            id,
+            Some("r1"),
+            "future.progress",
+            &json!({"role":"developer","role_epoch":epoch,"session_id":"S"}),
+        )?;
+        if id == "a3" {
+            expected.push(seq);
+        }
+    }
+    for id in ["b0", "b1", "b2"] {
+        expected.push(insert_indexed(
+            &conn,
+            id,
+            Some("r1"),
+            "handoff.prepared",
+            &json!({"role":"developer","role_epoch":9,
+                "from":{"role_epoch":7,"session_id":"S"},
+                "to":{"role_epoch":9,"session_id":"elsewhere"}}),
+        )?);
+    }
+    assert_saturated_branch_union(
+        &conn,
+        TimelineFilter {
+            session_id: Some("S".into()),
+            role_epoch: Some(7),
+            ..Default::default()
+        },
+        &expected,
+    );
+    Ok(())
+}
+
+#[test]
+fn s5_impl5_epoch_union_consumes_only_to_saturated_branch_frontier() -> R {
+    let conn = seeded_db()?;
+    // The epoch-only three-branch mirror: the first two ordinary epoch
+    // entries are Agent-only, so the Iteration residual rejects them.
+    let mut expected = Vec::new();
+    for (id, kind) in [
+        ("a1", "public.message"),
+        ("a2", "public.message"),
+        ("a3", "future.progress"),
+    ] {
+        let seq = insert_indexed(
+            &conn,
+            id,
+            Some("r1"),
+            kind,
+            &json!({"role":"developer","role_epoch":7}),
+        )?;
+        if id == "a3" {
+            expected.push(seq);
+        }
+    }
+    for id in ["b0", "b1", "b2"] {
+        expected.push(insert_indexed(
+            &conn,
+            id,
+            Some("r1"),
+            "handoff.prepared",
+            &json!({"role":"developer","role_epoch":9,
+                "from":{"role_epoch":7,"session_id":"S"},
+                "to":{"role_epoch":9,"session_id":"elsewhere"}}),
+        )?);
+    }
+    assert_saturated_branch_union(
+        &conn,
+        TimelineFilter {
+            role_epoch: Some(7),
+            level: Some(Layer::Iteration),
+            ..Default::default()
+        },
+        &expected,
+    );
+    Ok(())
+}
+
+fn assert_saturated_branch_union(conn: &Connection, filter: TimelineFilter, expected: &[i64]) {
+    let h = *expected.last().unwrap();
+    let mut unions = Vec::new();
+    for limit in [1, 2] {
+        let mut f = TimelineFilter {
+            limit,
+            watermark: Some(h),
+            ..filter.clone()
+        };
+        let mut found = Vec::new();
+        let mut requests = 0;
+        loop {
+            requests += 1;
+            assert!(requests <= 10, "union cursor must advance: {f:?}");
+            let page = query(conn, "project_timeline", &f).expect("union page");
+            assert!(page.items.len() <= limit);
+            assert_eq!(page.watermark, h);
+            // Preserve page order and duplicates so the equality below checks both.
+            found.extend(page.items.iter().map(|item| item.seq));
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            f.cursor = Some(cursor);
+        }
+        eprintln!(
+            "S5_FRONTIER filter={filter:?} limit={limit} requests={requests} found={found:?} expected={expected:?}"
+        );
+        unions.push((limit, found));
+    }
+    assert_eq!(
+        unions,
+        vec![(1, expected.to_vec()), (2, expected.to_vec())],
+        "each page union must contain a3, b0, b1, b2 in seq order with no repeat"
+    );
+}
+
+#[test]
 fn s5_impl5_union_cursor_generation_and_rebuilding_binding() -> R {
     for mask in [1, 4] {
         let (conn, h, _, _) = history(1000)?;
