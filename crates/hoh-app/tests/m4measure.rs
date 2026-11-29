@@ -1753,3 +1753,15 @@ fn m4_driver_self_report_fails_closed() {
     );
     assert_eq!(parts::p95(&(1..=20).collect::<Vec<i64>>()), Some(19));
 }
+
+/// ADR-042 decisions 1-3 (R2): the release form of the load. Under the measurement wrapper on a fixture lock pair, the
+/// production `release_build` (D-R2-1: hoh alone, then the example), then the measure phase's load on the service and
+/// the scope path (driver in its literal scope, the four SSE subscenarios, 100 STEER inputs and their fate), group
+/// teardown, the final verdict, derive and collect: one derived row `m4_measure::test_064_05_sse_*[path]` per
+/// subscenario and path. Their statuses are this machine's outcome, recorded and not asserted (component evidence,
+/// dry-run limits: never a measurement). Needs `sudo -n`; ignored because it builds release and runs ~10 minutes.
+#[test]
+#[ignore = "R2 release form of the load: builds release, needs sudo -n, ~10 minutes; run explicitly"]
+fn m4_measure_release_paths() -> R {
+    r2_fixture("measure-release-paths")
+}
