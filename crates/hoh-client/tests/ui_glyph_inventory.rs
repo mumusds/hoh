@@ -8,8 +8,9 @@
 //! - Targets: `cargo metadata --no-deps --offline --locked`, run with the `CARGO` the test runs under, names every
 //!   workspace member (the product crates hoh-core, hoh-agents, hoh-client and hoh-app: a fixed message of hoh-core
 //!   reaches the TUI as a notice) and the roots of its lib, bin and proc-macro targets. Tests, benches, examples and
-//!   the build script are not UI sources. A failing command, an unexpected shape or target kind and a root outside
-//!   its package refuse the scan.
+//!   the build script are not UI sources. A failing command, an unexpected shape or target kind, a root outside its
+//!   package and a normal or build dependency on a `ratatui*` crate other than `ratatui` itself, or on ratatui under
+//!   another name, refuse the scan.
 //! - Modules: every file is parsed with syn, and `mod name;` is followed to `name.rs` or `name/mod.rs` in the module's
 //!   directory (a crate root's or a `mod.rs`'s own directory, else the file's stem; inline modules add theirs). A file
 //!   that does not parse, `#[path]`, a module file declared inside a block or an `include!`d file, a module with
@@ -1419,6 +1420,29 @@ fn workspace(root: &Path) -> Result<Workspace, String> {
                 .ok_or_else(|| shape("a manifest path"))?,
         ));
         let dir = parent(&manifest);
+        // The table is looked up from paths starting at `ratatui`: ratatui under another name, or one of its crates
+        // (or a crate of ratatui widgets) depended on directly, would draw what no lookup sees.
+        for d in p["dependencies"]
+            .as_array()
+            .ok_or_else(|| shape("dependencies"))?
+        {
+            let dep = d["name"]
+                .as_str()
+                .ok_or_else(|| shape("a dependency name"))?;
+            if d["kind"].as_str() == Some("dev") || !dep.starts_with("ratatui") {
+                continue;
+            }
+            if dep != "ratatui" {
+                return Err(format!(
+                    "{name}: depends on {dep}: the inventory reads ratatui through the ratatui crate only"
+                ));
+            }
+            if let Some(alias) = d["rename"].as_str() {
+                return Err(format!(
+                    "{name}: depends on ratatui as {alias}: depend on it under its own name"
+                ));
+            }
+        }
         let (mut roots, mut others) = (Vec::new(), Vec::new());
         for t in p["targets"].as_array().ok_or_else(|| shape("targets"))? {
             let src = normal(Path::new(
@@ -2916,4 +2940,33 @@ fn literals_of_macros_attributes_and_included_rust_count_and_documentation_does_
     );
     let e = glyphs_of(&[("k/src/lib.rs", "include!(concat!(\"pa\", \"rt.rs\"));")]).unwrap_err();
     assert!(e.contains("other than one literal"), "{e}");
+}
+
+#[test]
+fn ratatui_is_reached_only_under_its_own_name() {
+    // The table is looked up from paths starting at `ratatui`: a member depending on ratatui under another name, or
+    // on one of its crates directly, would draw what no lookup sees.
+    let lib = "pub fn f() { let _ = tui::widgets::Tabs::default(); }";
+    for (dependency, why) in [
+        (
+            "tui = { package = \"ratatui\", version = \"0.30.2\" }",
+            "depends on ratatui as tui",
+        ),
+        ("ratatui-widgets = \"0.3.2\"", "depends on ratatui-widgets"),
+        ("ratatui-core = \"0.1.2\"", "depends on ratatui-core"),
+    ] {
+        for section in ["dependencies", "build-dependencies"] {
+            let manifest = format!(
+                "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[{section}]\n{dependency}\n"
+            );
+            let e = glyphs_of(&[("k/Cargo.toml", &manifest), ("k/src/lib.rs", lib)]).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+    }
+    // A dev-dependency is only its tests', and ratatui under its own name is what the table reads.
+    let manifest = "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nratatui = \"0.30.2\"\n\n[dev-dependencies]\nratatui-core = \"0.1.2\"\n";
+    assert_eq!(
+        glyphs_of(&[("k/Cargo.toml", manifest), ("k/src/lib.rs", "")]),
+        Ok(Vec::new())
+    );
 }
