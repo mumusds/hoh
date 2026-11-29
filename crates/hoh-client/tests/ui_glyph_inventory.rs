@@ -1,5 +1,5 @@
-//! The UI glyph inventory (CR-028 §4 rules 4 and 6): every non-ASCII glyph the product's production code can put on
-//! the screen, enumerated by this scan rather than a hand-picked list, must equal the committed
+//! The UI glyph inventory (CR-028 §4 rules 4 and 6): the non-ASCII glyphs read from compiler-visible production
+//! constants and selected ratatui borders, enumerated by this scan rather than hand-picked, must equal the committed
 //! `tests/fixtures/terminal-width/ui-glyphs.json`. A glyph added to the code and not to the file fails, and so does one
 //! the file keeps after the code dropped it. The width slice checks each entry against the measured tables.
 //!
@@ -48,7 +48,9 @@
 //!   G;` makes member b print `a::G::<'_>::ratio` (and `pub use ratatui::symbols::DOT as D` `const a::DOT`), even when
 //!   b depends on ratatui itself; `extern crate tui as tt;` prints `tt::widgets::Gauge`, and `pub extern crate tui as
 //!   reexp;` makes b print `a::ratatui::widgets::Gauge`. A dependency renamed in the manifest (`tui = { package =
-//!   "ratatui" }`) prints `ratatui::widgets::Gauge`, and a private `use .. as` changes nothing.
+//!   "ratatui" }`) alone prints `ratatui::widgets::Gauge`; adding `extern crate tui;` or `extern crate tui as tui;`
+//!   instead prints `tui::widgets::Gauge`. Cargo renames are therefore refused outright. A private `use .. as`
+//!   changes nothing.
 //! - The HIR tree. `-Zunpretty=hir-tree` prints each `use` item with its resolution (`DefId(64:2298 ~
 //!   ratatui_widgets[bf28]::gauge::Gauge)`) and its visibility span (`vis_span: a/src/lib.rs:2:1: 2:4 (#0)` for `pub`,
 //!   an empty span or `no-location` for a private one), and `extern crate tui as tt;` as `ExternCrate(Some("tui"),
@@ -59,11 +61,11 @@
 //!   Those are the callee crates' code, read by the table (ratatui) or holding no UI text (std): with
 //!   `-Zinline-mir=no` each body is the one its own crate was compiled from, and each crate's constants are in its own
 //!   MIR.
-//! - Wall time on this VM (12 cores): the product scan takes 71 s in dev and 155 s in release with the dependencies
-//!   built in its own target directory (`target/tmp/ui-glyph-mir-product`); from an empty one the five targets took
-//!   about 2 min in dev and 4 min in release. The whole test file takes 3 min 47 s on 4 test threads, the synthetic
-//!   workspaces (`target/tmp/ui-glyph-mir-scratch`, dev only but one test) beside the product scan. It runs in `cargo
-//!   test --workspace` (`scripts/check.sh --product`, the workspace step of scripts/dev/pre-pr.sh).
+//! - Wall time: the dev/release product builds dominate this test. The inventory test prints per-profile and total
+//!   product-scan times; libtest reports the whole file's wall time. Synthetic workspaces share their own target
+//!   directory and run serially under SCRATCH, beside the product scan. The file also runs in `cargo test --workspace`
+//!   (`scripts/check.sh --product` and scripts/dev/pre-pr.sh); reported self-test timings distinguish test execution
+//!   from waiting for the machine-wide test slot.
 //!
 //! Template grammar: the pinned rustc 1.99.1 source (commit 58cf8f9c35b355199727627d07ae34a4e2846d67),
 //! `library/core/src/fmt/mod.rs:642-711`, describes length-prefixed UTF-8 pieces (1..=0x7f, or 0x80 then u16 LE),
@@ -89,8 +91,8 @@
 //!   refers to is dumped in the file. Anything else refuses the scan, naming the file and line; the classified forms
 //!   are counted (`Scan::guard`, printed by the inventory test).
 //! - Collected: the decoded text of every string, char and C-string constant on every line of every body, the UTF-8
-//!   runs of non-template byte strings and alignment-1 allocations, and each template's pieces and non-ASCII fills. A glyph is an extended grapheme cluster holding a
-//!   non-ASCII code point; a cluster of whitespace or controls only (U+2028) is listed apart as `not_glyphs`.
+//!   runs of non-template byte strings and alignment-1 allocations, and each template's pieces and non-ASCII fills.
+//!   A glyph is an extended grapheme cluster holding a non-ASCII code point; a cluster of whitespace or controls only (U+2028) is listed apart as `not_glyphs`.
 //! - What ratatui draws by itself: every path of a MIR line whose head is a ratatui crate (every package named
 //!   `ratatui*`) is looked up in `RATATUI`, the table of the items the product may use under every path rustc prints
 //!   for them, with what each draws by default, cited from the locked ratatui 0.30.2 sources; an item missing refuses
@@ -102,7 +104,9 @@
 //!   `use` items with a ratatui resolution and unrestricted `pub` visibility (written or from a macro), and its
 //!   `extern crate` items of a ratatui crate that rename it or are visible refuse the scan. Cargo dependency renames
 //!   of any ratatui-family package in any member are refused too; an extern targeting a noncanonical ratatui name
-//!   is refused even without `as`. The path lookup also checks every potential extern spelling.
+//!   is refused even without `as`. The path lookup also checks every potential extern spelling. Only source text
+//!   exactly `pub` is unrestricted; `pub(crate)`, `pub(super)` and `pub(in ..)` are allowed. An unreadable or
+//!   unclassified relevant visibility span refuses the scan.
 //! - Border sets, read from the ratatui crate the client is built with, on MIR operands: a `border_type` call whose
 //!   last argument is a `BorderType::Variant` constant (`const ..::BorderType::Variant`, or a local assigned once from
 //!   one) selects that variant's set; any other `border_type` argument and any other use of `BorderType` (a type, a
@@ -110,25 +114,43 @@
 //!   constant selects that named set, and a `border_set` call whose argument is no such constant every named set.
 //!   `Borders` and `Block::bordered` select the default (Plain). An unknown variant or set name and `merge_borders`
 //!   refuse the scan.
-//! - Run-time chars (DC-M4T07S0d rule 5): a call of `char::from_u32`, `char::from_u32_unchecked`, `char::from_digit`,
-//!   `char::from(u8)` or `char::try_from(u32)` and a cast to `char` in product MIR refuse the scan unless the body is
-//!   listed in `COMPUTED_CHARS` with what it makes; an entry no site matches refuses it too.
+//! - Run-time chars (DC-M4T07S0d rule 5): casts to char, char::from_u32/from_u32_unchecked/from_digit,
+//!   From/TryFrom to char (including generic Self that could be instantiated with char), Into/TryInto<char>,
+//!   Range/RangeInclusive/RangeFrom<char> used as an iterator, char as Step, and char/str case mapping all require
+//!   a COMPUTED_CHARS body entry and reason. Taking the conversion/iterator method as a function pointer counts
+//!   too. An unlisted site or stale entry refuses the scan. Five hoh-core case-mapping entries account for all six current
+//!   str::to_lowercase calls, including both choice-ID and choice-label comparisons in one closure.
+//! - Computed constants: a const item or inline const body that computes a potentially text-bearing value via a
+//!   call or byte indexing is refused with a request to make it a static or a literal. This includes unknown aggregate
+//!   result types, which can hide text. Numeric scalar/function-pointer results, selection of already-read str/char
+//!   literals, transparent standard wrappers and known numeric constructors do not create text. CTFE MIR does not
+//!   contain the evaluated text. Statics and their promoted initializers are allowed: references carry evaluated allocations,
+//!   whose alignment-1 byte data is read. A one-line CStr const with a missing allocation is refused too, even when
+//!   used in a function; making it static or inlining the literal in a function exposes its bytes.
+//! - External constants: every qualified const-path operand and every `(static: path)` allocation header is checked.
+//!   Paths of members (including their local definitions/types), the ratatui family, or EXTERNAL_CONSTS are allowed;
+//!   other paths refuse the scan. Metadata identifies member/dependency crate names and aliases; the per-file
+//!   prepass identifies member-local paths, which rustc prints without their own crate prefix. EXTERNAL_CONSTS lists
+//!   today's non-UI prefixes and reasons, component-wise like RATATUI. Every listed prefix must occur in the full
+//!   locked dev/release scan, or it is stale and refuses. Static headers also go through the ratatui path rule.
 //!
-//! Why this is complete: rustc prints every constant it keeps in a body, and a constant whose type holds text prints
-//! as one of the text tokens or as an allocation the dump holds (C strings, promoted and indirect data); the scan
-//! reads every token of every line, and the guard refuses a line or a constant form it does not know, so a new
-//! printing of text cannot pass unread. Every member is scanned, so the body of a named constant of a member is read
-//! where it is defined. Every item a body names prints as a path, and the closures above leave a ratatui item no path
-//! that does not start at a ratatui crate.
+//! Completeness within these boundaries: every member's production target is compiled in both shipped profiles;
+//! every retained MIR text token, format template and alignment-1 byte allocation is read, with member constant
+//! bodies read at their definition. The guard refuses unknown line/constant forms, missing allocations, computed
+//! CTFE text, unregistered computed-char sites and external paths. Cargo/HIR restrictions keep ratatui names within
+//! the audited path table. This establishes coverage of those supported compiler-visible forms, not of every string
+//! arbitrary code can calculate or obtain at run time.
 //!
-//! Limits: a glyph made at run time from data that is no constant (a computed char, listed by rule 5; a string read
-//! from a file or the network; `char::decode_utf16` or `str::from_utf8` of computed data) is not seen, nor is the
-//! value of a named constant of a dependency other than ratatui (`some_crate::ARROW` prints by its path; no product
-//! UI text comes from one today), nor text written as integers (`[0xc3, 0xa9]`). Text joined at run time (`format!`,
-//! `push_str`) is seen as its constant parts: a combining mark kept apart from its base is its own entry. The
-//! targets are built with their default features, as the product ships, for the host target.
-//! The scan over-approximates what the TUI draws (CLI, log, prompt and protocol text is in it too): the width slice
-//! shows every entry safe or justifies leaving one out in review.
+//! Known limits: glyphs computed from run-time data are not enumerated: the registered char conversions, char-range
+//! steps and case mappings; user/Agent text, files or network input; char::decode_utf16/str::from_utf8 of computed
+//! data. A non-member dependency function's returned text (even fixed text in its body) is not in member MIR. The
+//! named values of explicitly permitted external prefixes are not followed into their defining crate: their reasons
+//! must remain valid when dependencies or uses change. Member re-exports of non-ratatui dependency values are still
+//! member paths under this rule, so they do not expose the dependency's definition. Text written as integer bytes
+//! (`[0xc3, 0xa9]`) is not generally decoded from scalar operands. Text joined at run time (format!, push_str) is
+//! seen as its constant parts; a combining mark kept apart from its base is its own entry. Only the default shipped
+//! features and host target are built. The scan over-approximates what the TUI draws (CLI, log, prompt and protocol
+//! text is included too); the later width slice must show each entry safe or justify an exclusion in review.
 
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
@@ -474,10 +496,6 @@ impl Selection {
     }
 }
 
-/// The product sites that make a char at run time (DC-M4T07S0d rule 5): a call of `char::from_u32`,
-/// `char::from_u32_unchecked`, `char::from_digit`, `char::from(u8)` or `char::try_from(u32)`, or a cast to `char`, by
-/// package and the MIR body it is in, with what it can make. A site the scan finds and this list does not hold refuses
-/// the scan, and so does an entry no site matches.
 /// External constant paths whose locked definitions carry no UI glyphs. Prefixes are component-wise, as in
 /// RATATUI. A new external prefix is refused; a full locked scan also refuses every prefix no longer encountered.
 const EXTERNAL_CONSTS: &[(&[&str], &str)] = &[
@@ -587,6 +605,9 @@ const EXTERNAL_CONSTS: &[(&[&str], &str)] = &[
     (&["std", "time"], "durations and timestamps; no text"),
 ];
 
+/// The product's computed-char/conversion/range/case-mapping sites, by package and MIR body, with reasons.
+/// Generic From/TryFrom bodies are conservatively included because their Self may be instantiated with char.
+/// Every site must be listed, and an entry no site matches is stale. One body entry can describe multiple sites.
 const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
     (
         "hoh-core",
