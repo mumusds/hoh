@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""The transparent systemd-run forwarder of the scope path (ADR-042 decision 1, CR item 2).
+
+Placed first on the scope path's test PATH as `systemd-run` (a two-line launcher naming its configuration). Every
+call is executed by the real tool with exec, so the pid, the environment and every other argument stay as they were.
+Only the real host start of this execution's project, `systemd-run --user --scope ... -- <release hoh> __host <p>`,
+gets `--unit=hoh-m4-host-<exec>-<n>`, `--slice=hoh-m4-<exec>.slice` and the envelope's Memory/CPU properties, and its
+command becomes `taskset -c 0-3 <the original command>`; `--user`, `--scope`, `Delegate=yes` and the rest are kept.
+Probes (`--version`) and `--help` go to the real tool unchanged. Each call's argv before and after and the real tool's
+path and sha256 are appended to the configured forward.jsonl. systemctl is never replaced.
+
+Usage: systemd-run-forward <config.json> <systemd-run arguments...>
+config: {"real": "/usr/bin/systemd-run", "taskset": "/usr/bin/taskset", "hoh": <release hoh>, "project": <p>,
+         "exec_id": ..., "slice": "hoh-m4-<exec>.slice", "log": <forward.jsonl>}
+"""
+import hashlib
+import json
+import os
+import sys
+
+ENVELOPE = ['-p', 'MemoryMax=8589934592', '-p', 'MemorySwapMax=0', '-p', 'CPUQuota=400%']
+
+
+def sha256(path):
+    with open(path, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def same_file(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def is_host_start(args, cfg):
+    """A real host start of this project: --user and --scope before `--`, then `<release hoh> __host <project>`."""
+    if '--' not in args:
+        return False
+    cut = args.index('--')
+    head, command = args[:cut], args[cut + 1:]
+    return '--user' in head and '--scope' in head and len(command) == 3 and command[1] == '__host' \
+        and same_file(command[0], cfg['hoh']) and same_file(command[2], cfg['project'])
+
+
+def rewrite(args, cfg, n):
+    """The forwarded argv (without argv[0]) for one call; `n` numbers this execution's host starts from 1."""
+    if not is_host_start(args, cfg):
+        return list(args), False
+    cut = args.index('--')
+    head, command = args[:cut], args[cut + 1:]
+    unit = f'hoh-m4-host-{cfg["exec_id"]}-{n}'
+    return [*head, f'--unit={unit}', f'--slice={cfg["slice"]}', *ENVELOPE, '--', cfg['taskset'], '-c', '0-3',
+            *command], True
+
+
+def starts_so_far(log):
+    try:
+        with open(log) as f:
+            return sum(1 for line in f if json.loads(line).get('host_start'))
+    except FileNotFoundError:
+        return 0
+
+
+def main(argv):
+    with open(argv[1]) as f:
+        cfg = json.load(f)
+    args = argv[2:]
+    n = starts_so_far(cfg['log']) + 1
+    out, host = rewrite(args, cfg, n)
+    row = {'argv_in': args, 'argv_out': out, 'host_start': host, 'n': n if host else None, 'pid': os.getpid(),
+           'real': cfg['real'], 'real_sha256': sha256(cfg['real'])}
+    with open(cfg['log'], 'a') as f:
+        f.write(json.dumps(row) + '\n')
+    os.execv(cfg['real'], [cfg['real'], *out])
+
+
+if __name__ == '__main__':
+    main(sys.argv)

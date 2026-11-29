@@ -1919,3 +1919,51 @@ fn m4_fixture_prepare_residue_during_the_lock_wait_busy() -> R {
     );
     Ok(())
 }
+
+// ---- M4-T03 slice R2 (docs/adr/ADR-042.md decision 1): the private manager, slice and barrier client. ----
+//
+// Component tests, no TEST id: the production private.py starts a private manager in an outer scope of the real user
+// manager under this test's TempDir; nothing of the measurement locks or the guardian is involved.
+
+/// ADR-042 R2 fixtures execute the production private manager components with their own units and roots.
+fn r2_fixture(mode: &str) -> R {
+    let root = tempfile::Builder::new().prefix("m4t03-r2-").tempdir()?;
+    let out = Command::new("python3")
+        .arg(repository().join("crates/hoh-app/tests/m4measure/r2.py"))
+        .arg(mode)
+        .arg(root.path())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_remove("HOH_M4_LOCKS")
+        .env_remove("HOH_M4_GUARDIAN")
+        .env_remove("HOH_M4_EXEC_ID")
+        .env_remove("HOH_M4_OUT")
+        .env_remove("HOH_EVIDENCE_DIR")
+        .output()?;
+    // The fixture's readbacks, for a run with --nocapture (the test's record).
+    println!("{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        out.status.success(),
+        "R2 {mode}: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+/// ADR-042 decision 1 (M4T03R-307): a client that exits at once, observed only 2 s after its release, still reads back
+/// the identity its start barrier recorded and ExecMainStatus=0 (RemainAfterExit=yes, no --collect).
+#[test]
+fn m4_client_identity_read_before_release() -> R {
+    r2_fixture("client-identity")
+}
+
+/// ADR-042 decision 1 (R2): the release form of the product preparation chain. Under the measurement wrapper on a
+/// fixture lock pair, the production `release_build` builds the release candidate and the helper, then the measure
+/// phase takes the service path and the scope path each through steps 1-13 (release `hoh`, private manager, test
+/// installation, slice, barrier clients, step 8 at the sudo boundary), cancels L without load, and decision 4's group
+/// teardown proves every object gone. Needs `sudo -n` like the debug approval tests; ignored because it builds release.
+#[test]
+#[ignore = "R2 release form: builds the release candidate and helper and needs sudo -n; run explicitly"]
+fn m4_setup_release_paths() -> R {
+    r2_fixture("setup-release-paths")
+}
