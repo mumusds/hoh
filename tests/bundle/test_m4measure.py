@@ -2318,6 +2318,46 @@ def cmd_release(a):
             (Path(dest)/'fail-ends-work/stdout').write_text(p.stdout)
             (Path(dest)/'fail-ends-work/stderr').write_text(p.stderr)
 
+    def test_backfill_fail_names_its_cause_in_the_test_064_01_row(self):
+        # R3-002: a backfill FAIL carries its cause from m4/backfill/phase.json into the phase record and the
+        # TEST-064-01 row (cause was null). The build and fixture_verify are stubs (fixture_verify writes a PASS
+        # record and nothing else); backfill is the production phase, which then has no recorded fixture.
+        d,product,ev,env,frozen,_ref=self.fixture()
+        main=product/'m4measure/__main__.py'
+        source=main.read_text()
+        self.assertIn('def cmd_release(',source)
+        stub='''
+_real_release = cmd_release
+def cmd_release(a):
+    if a.phase == 'release_build':
+        return 0
+    if a.phase == 'fixture_verify':
+        import collect
+        ev = Path(os.environ['HOH_EVIDENCE_DIR'])
+        collect.subrecord(ev, 'fixture', {'status': 'PASS', 'mismatches': [], 'gate': False, 'mode': 'component'}, [])
+        return 0
+    if a.phase == 'measure':
+        return 0
+    return _real_release(a)
+'''
+        main.write_text(source.replace("if __name__ == '__main__':",stub+"\nif __name__ == '__main__':"))
+        ls=locks.LockSet.fixture(d/'locks');locks.fixture_init(ls)
+        p=subprocess.run(CLI+['exclusive','--fixture-locks',str(d/'locks'),'--out',str(d/'wrapper'),
+                         '--environment',str(frozen),'--','bash',str(product/'cargo-tests.sh'),'integration'],
+                         env=env,capture_output=True,text=True,timeout=90)
+        self.assertEqual(p.returncode,1,p.stdout+p.stderr)
+        self.assertTrue((ev/'m4-measurements.json').is_file(),p.stdout+p.stderr)
+        records={r['phase']:r for r in json.loads((ev/'m4-measurements.json').read_text())['phases']}
+        self.assertEqual(records['fixture_verify']['status'],'PASS',records)
+        backfill=records['backfill']
+        self.assertEqual((backfill['status'],backfill['reason']),('FAIL','BACKFILL_FACILITY'),backfill)
+        self.assertIn('m4/fixture.json',backfill['detail'])
+        rows=[json.loads(l) for l in (ev/'test-results.jsonl').read_text().splitlines()]
+        row=next(r for r in rows if r['name']=='m4_measure::phase_backfill')
+        self.assertEqual((row['status'],row['test_id']),('FAIL','TEST-064-01'))
+        detail=json.loads(row['detail'])
+        self.assertEqual((detail['reason'],detail['phase'],detail['cause']),('PHASE_FAILED','backfill','BACKFILL_FACILITY'))
+
 class SampleEvaluation(unittest.TestCase):
     def test_thresholds_completeness_pending_and_self_report(self):
         import copy,derive
@@ -2837,21 +2877,59 @@ class BackfillRelease(unittest.TestCase):
         manifest=put('m4/fixture/manifest.json',{'readback':{'iterations':[['run-1',1,'c',
             'repair',1,2,'i']],'max_seq':2}})
         collect.bound_json(ev,ev/'m4/fixture.json',{'fixture':{'record':record,'manifest':manifest}})
-        collect.bound_json(ev,ev/'m4/builds.json',{'builds':{'helper':{'binary':str(ev/'no-helper')}}})
+        collect.bound_json(ev,ev/'m4/builds.json',{'builds':{'helper':{'binary':str(ev/'no-helper')},
+            'candidate':{'binaries':{'hoh':{'path':str(ev/'no-hoh')}}}}})
         (ev/'m4/fixture/ranges.txt').write_text('0 2\n')
         return ev
-    def test_without_the_private_manager_path_the_phase_fails_and_starts_nothing(self):
-        import backfill
+    @staticmethod
+    def service(started=None,fail_start=None):
+        """A stand-in for private.Backfill: the release phase's service path without a manager (synthetic)."""
+        class Service:
+            def __init__(self,parent,exec_id,hoh,projects):
+                self.args=(parent,exec_id,hoh,[str(p) for p in projects]);self.records={'fake':True}
+                if started is not None:started.append(self)
+            def start(self):
+                if fail_start:raise fail_start
+            def launch(self,name,project,run):return ('launch',name,str(project),run)
+        return Service
+    def phase_summary(self,ev):
+        import collect
+        return collect.read_bound(ev,ev/'m4/backfill/phase.json')['backfill_phase']
+    def test_a_failed_clone_names_its_cause_in_the_phase_summary(self):
+        # R3-002: the phase record (and the TEST-064-01 row) take the first failing clone's cause, never null.
+        import backfill,collect,types
         from unittest import mock
         ev=self.evidence()
-        with mock.patch.dict(sys.modules,{'private':None}),mock.patch.object(backfill,'subcase') as sub:
-            with self.assertRaisesRegex(ValueError,'slice R2'):backfill.release_phase(ev,600,lambda t:None)
-        sub.assert_not_called();self.assertFalse((ev/'m4/backfill').exists())
+        fake=types.SimpleNamespace(Backfill=self.service())
+        def sub(name,project,launch,**kw):
+            bad=name=='backfill-kill'
+            return {'clone':name,'status':'FAIL' if bad else 'PASS','reason':'BACKFILL_KILL_MISSED' if bad else None,
+                    'failures':[{'code':'BACKFILL_KILL_MISSED'}] if bad else [],'index':{'digest':'d'}}
+        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
+            self.assertEqual(backfill.release_phase(ev,500,lambda t:None),1)
+        summary=self.phase_summary(ev)
+        self.assertEqual((summary['status'],summary['reason']),('FAIL','BACKFILL_KILL_MISSED'))
+        self.assertEqual([(c['clone'],c['status'],c['reason']) for c in summary['clones']],
+                         [('backfill-normal','PASS',None),('backfill-kill','FAIL','BACKFILL_KILL_MISSED')])
+        for c in summary['clones']:
+            self.assertEqual(c['record']['sha256'],collect.sha256_file(ev/c['record']['path']))
+    def test_a_failure_before_any_clone_names_its_cause(self):
+        import backfill,types
+        from unittest import mock
+        ev=self.evidence()
+        error=ValueError('the private manager did not answer');error.reason='ENVELOPE_SETUP'
+        fake=types.SimpleNamespace(Backfill=self.service(fail_start=error))
+        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase') as sub:
+            with self.assertRaises(ValueError):backfill.release_phase(ev,500,lambda t:None)
+        sub.assert_not_called()
+        summary=self.phase_summary(ev)
+        self.assertEqual((summary['status'],summary['reason']),('FAIL','ENVELOPE_SETUP'))
+        self.assertIn('did not answer',summary['detail']);self.assertEqual(summary['clones'],[])
     def test_both_clones_run_in_series_on_one_budget_and_are_bound(self):
         import backfill,collect,types
         from unittest import mock
-        ev=self.evidence();calls=[]
-        fake=types.SimpleNamespace(backfill_launch=lambda e,name,project,run:('launch',name,str(project),run))
+        ev=self.evidence();calls=[];started=[]
+        fake=types.SimpleNamespace(Backfill=self.service(started))
         def sub(name,project,launch,**kw):
             calls.append((name,launch,kw['kill_it'],kw['deadline']))
             return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'}}
@@ -2859,17 +2937,23 @@ class BackfillRelease(unittest.TestCase):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
         self.assertEqual([(c[0],c[2]) for c in calls],[('backfill-normal',False),('backfill-kill',True)])
         self.assertEqual(calls[0][3],calls[1][3]);self.assertEqual(calls[0][1][3],'run-1')
+        # One service (one private manager round) for both clones: the measured release hoh, both clone projects.
+        self.assertEqual(len(started),1)
+        self.assertEqual(started[0].args[2:],(str(ev/'no-hoh'),[str(ev/'clones'/n/'project') for n in ('backfill-normal','backfill-kill')]))
         for n in ('backfill-normal','backfill-kill'):
             self.assertEqual(collect.read_bound(ev,ev/'m4/backfill'/f'{n}.json')['backfill']['status'],'PASS')
+        self.assertEqual(collect.read_bound(ev,ev/'m4/backfill/private.json')['private'],{'fake':True})
+        self.assertEqual((self.phase_summary(ev)['status'],self.phase_summary(ev)['reason']),('PASS',None))
     def test_unequal_index_digests_fail_the_phase(self):
         import backfill,types
         from unittest import mock
         ev=self.evidence();digests=iter(['a','b'])
-        fake=types.SimpleNamespace(backfill_launch=lambda *a:None)
+        fake=types.SimpleNamespace(Backfill=self.service())
         def sub(name,project,launch,**kw):
             return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':next(digests)}}
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),1)
+        self.assertEqual(self.phase_summary(ev)['reason'],'BACKFILL_INVARIANT')
 
     def test_a_unit_whose_main_pid_is_not_the_announced_host_fails_the_identity(self):
         import backfill
