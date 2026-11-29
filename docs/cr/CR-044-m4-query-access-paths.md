@@ -1,8 +1,8 @@
 # CR-044 · M4 查询路由的 identity access paths
 
 ID：CR-044
-状态：DRAFT
-批准人：待 CTO 按 Addendum 3 于实施落地、slice 5 round 4 通过后批准并 relock；本稿保持 DRAFT
+状态：APPROVED
+批准人：CTO 按 CR-003 D1 于 2026-11-29 批准。设计审查两轮；slice 5 实施审查五轮，其中第 4 轮为上限轮，第 5 轮为全新会话最终轮且两侧 PASS。详见“审查记录”
 日期：2026-11-28
 关联：REQ-064 / AC-064-01，M4-T03；REQ-010 / AC-010-01 的 M4A-002；CR-028 §2、§5.1、C5；DC-M4T03S5a / DC-M4T03S5b / DC-M4T03S5c / DC-M4T03S5d
 
@@ -2476,3 +2476,18 @@ Addendum 6 要求先归因再决定是否修改。本轮从 `cef13f30` 创建未
 两组 profile 各42次 PauseRun 均为202，未观察到503，包括等待超过默认5000 ms `busy_timeout` 的样本。既有 writer 的 send_timeout 限制队列满时的入场等待，SQLite deadline 限制锁等待；已进入 urgent 队列的请求随后等待完成回复，并不因前一长事务占用 writer 超过 busy_timeout 自动503。`DB_BUSY` 仍映射可重试503，队列满/数据库锁测试照旧保留；本结果仅说明本负载实际走到的路径，不能替代 REQ-062 验收或宣称任意负载永不503。
 
 CR044-401 的 live 同事务原子性、无成员上限、不得套用回填限额均保持。没有新增性能阈值，没有放宽现有成本断言；独立 QA/Review 和 lead 的百万事件 C5 仍分别执行。
+
+## 审查记录
+
+完整记录在 `reports/reviews/M4.md` 的 “CR-044 and M4-T03 slice 5” 一节，包括每轮的审查者、会话、finding 编号与处置。
+
+- **设计审查**
+  - 第 1 轮：Claude FAIL（high CR044-101）；Pi PASS。
+  - 第 2 轮：Claude、Pi 均 PASS，各有一项 medium（CR044-301、401），由 revision 4 修复并经 lead 核对。
+- **slice 5 实施审查**
+  - 第 1–3 轮发现同一类问题：单页工作量随历史增长。由 DC-M4T03S5a、DC-M4T03S5b 处理，后者引出本 CR。
+  - 第 4 轮为上限轮。读侧 high M4T03S5-700：身份过滤的请求次数随其他身份的历史增长。lead 写根因设计修正 DC-M4T03S5d，即本稿 Q60 的组合表，再由全新会话进行最终一轮。
+  - 第 5 轮两侧 PASS，无 critical/high。唯一的 medium 900 是测试缺口，已先红后绿补测并经 lead 核对。
+- **延后处理**
+  - low 项交 M4 low 包，其中 956（UI checkpoint 的 `Cursor.version` 升级）必须在发布前完成。
+  - 903 进入 backlog：多身份组合的进度上界为所选身份自身的历史。若 C5 或 M4-T07 Focus 实测需要，以后续 CR 增加组合索引。
