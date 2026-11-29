@@ -1,5 +1,7 @@
-//! AC-012-02 client Range assembly, search cursors and binary PTY view (REQ-012).
-//! Self-test against the host's OpenAPI routes. Not acceptance.
+//! AC-012-02 unit coverage that is not the integration row: transport errors, the binary PTY
+//! view and per-segment checks (REQ-012). `test_012_02_range_assembly_search_cursor_and_binary_pty`
+//! lives in `crates/hoh-client/tests/artifact_012.rs` because TEST-012-02 is bound to
+//! check_id=integration. Self-test, not acceptance.
 
 use super::{BinaryDownload, binary_download_view, get_range, io_failure_kind};
 use crate::block_cache::ReaderErrorKind;
@@ -7,12 +9,9 @@ use crate::client::HostInfo;
 use std::io::{Read as _, Write as _};
 
 #[cfg(debug_assertions)]
-use super::{
-    ArtifactMatch, ArtifactPageReader, ArtifactSearchPage, BodySegment, assemble_ranges,
-    search_all, search_page,
-};
+use super::{ArtifactPageReader, BodySegment, search_page};
 #[cfg(debug_assertions)]
-use crate::block_action::{BlockDescriptor, BlockKind, MAX_PAGE_BYTES};
+use crate::block_action::{BlockDescriptor, BlockKind};
 #[cfg(debug_assertions)]
 use crate::block_cache::{BlockList, LoadEvent, PageReader};
 #[cfg(debug_assertions)]
@@ -21,32 +20,6 @@ use std::time::{Duration, Instant};
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const MARKER: &[u8] = b"\x1b]9999;HOH_M4T05_B_MARKER\x07";
-
-#[cfg(debug_assertions)]
-const EIGHT_MIB: usize = 8 * 1024 * 1024;
-#[cfg(debug_assertions)]
-const TOTAL: usize = 20 * 1024 * 1024 + 17;
-#[cfg(debug_assertions)]
-const CJK: &str = "中文X";
-#[cfg(debug_assertions)]
-const EMPTY_QUERY: &str = "NO_SUCH_M4T05_NEEDLE";
-
-#[cfg(debug_assertions)]
-fn assert_same_bytes(got: &[u8], want: &[u8], what: &str) {
-    if got == want {
-        return;
-    }
-    let at = got
-        .iter()
-        .zip(want.iter())
-        .position(|(a, b)| a != b)
-        .unwrap_or(got.len().min(want.len()));
-    panic!(
-        "{what}: got {} bytes, want {} bytes, first difference at {at}",
-        got.len(),
-        want.len()
-    );
-}
 
 fn occurrences(hay: &[u8], needle: &[u8]) -> Vec<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
@@ -57,20 +30,6 @@ fn occurrences(hay: &[u8], needle: &[u8]) -> Vec<usize> {
         .filter(|(_, window)| *window == needle)
         .map(|(index, _)| index)
         .collect()
-}
-
-#[cfg(debug_assertions)]
-fn text_fixture() -> (Vec<u8>, usize, usize, usize) {
-    let mut buf = vec![b'z'; TOTAL];
-    buf[..3].copy_from_slice(b"aaa");
-    let cjk = CJK.as_bytes();
-    let at_page = MAX_PAGE_BYTES - 3;
-    let at_eight = EIGHT_MIB - 3;
-    let at_end = TOTAL - cjk.len();
-    buf[at_page..at_page + cjk.len()].copy_from_slice(cjk);
-    buf[at_eight..at_eight + cjk.len()].copy_from_slice(cjk);
-    buf[at_end..].copy_from_slice(cjk);
-    (buf, at_page, at_eight, at_end)
 }
 
 #[cfg(debug_assertions)]
@@ -173,51 +132,6 @@ impl Running {
 
     fn shutdown(self) {
         assert!(self.runtime.block_on(self.host.shutdown()));
-    }
-}
-
-#[cfg(debug_assertions)]
-fn assert_context(matches: &[ArtifactMatch], query: &str) {
-    for item in matches {
-        assert!(
-            item.context.len() <= 256,
-            "context is {} bytes",
-            item.context.len()
-        );
-        assert!(item.context.is_char_boundary(item.context.len()));
-        assert!(
-            item.context.contains(query),
-            "context {:?} does not contain {query}",
-            item.context
-        );
-        assert_eq!(item.length, query.len() as u64);
-    }
-}
-
-#[cfg(debug_assertions)]
-fn walk(
-    host: &HostInfo,
-    artifact_id: &str,
-    query: &str,
-) -> R<(Vec<ArtifactMatch>, usize, ArtifactSearchPage)> {
-    let mut cursor = None;
-    let mut all = Vec::new();
-    let mut pages = 0usize;
-    let mut first_continue = None;
-    loop {
-        pages += 1;
-        assert!(pages < 20, "search did not end");
-        let page = search_page(host, artifact_id, query, 1, cursor.as_deref())?;
-        if pages == 1 && first_continue.is_none() {
-            first_continue = Some(page.clone());
-        }
-        all.extend(page.items.iter().cloned());
-        match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => {
-                return Ok((all, pages, first_continue.expect("a first page")));
-            }
-        }
     }
 }
 
@@ -340,124 +254,6 @@ fn binary_download_view_keeps_control_bytes_out_of_a_pty() -> R {
         1,
         "the pty capture must see a raw marker"
     );
-    Ok(())
-}
-
-#[cfg(debug_assertions)]
-#[test]
-fn test_012_02_range_assembly_search_cursor_and_binary_pty() -> R {
-    let (text, at_page, at_eight, at_end) = text_fixture();
-    let cjk = CJK.as_bytes();
-    assert_eq!(occurrences(&text, cjk), vec![at_page, at_eight, at_end]);
-    assert_eq!(occurrences(&text, b"aa"), vec![0, 1]);
-    assert!(at_page < MAX_PAGE_BYTES && at_page + cjk.len() > MAX_PAGE_BYTES);
-    assert!(at_eight < EIGHT_MIB && at_eight + cjk.len() > EIGHT_MIB);
-    assert_eq!(&text[at_end..], cjk);
-    assert_eq!(text.len(), TOTAL);
-
-    let binary = binary_fixture();
-    assert!(binary.contains(&0));
-    assert!(binary.contains(&0xFF));
-    assert_eq!(occurrences(&binary, MARKER).len(), 1);
-
-    let running = Running::start()?;
-    let host = running.info();
-    let (text_id, text_sha) = running.register(&text)?;
-    let (binary_id, binary_sha) = running.register(&binary)?;
-
-    let assembled = assemble_ranges(
-        &host,
-        &text_id,
-        &text_sha,
-        text.len() as u64,
-        MAX_PAGE_BYTES,
-    )?;
-    assert_same_bytes(
-        &assembled,
-        &text,
-        "range assembly dropped or duplicated bytes",
-    );
-    assert_eq!(&assembled[at_page..at_page + cjk.len()], cjk);
-    assert_eq!(&assembled[at_eight..at_eight + cjk.len()], cjk);
-    assert_eq!(&assembled[at_end..], cjk);
-
-    let (cjk_hits, _, first) = walk(&host, &text_id, CJK)?;
-    assert_eq!(
-        cjk_hits
-            .iter()
-            .map(|item| item.byte_offset as usize)
-            .collect::<Vec<_>>(),
-        vec![at_page, at_eight, at_end]
-    );
-    assert_context(&cjk_hits, CJK);
-    let cursor = first
-        .next_cursor
-        .clone()
-        .ok_or("the first search page must continue")?;
-    let replay = search_page(&host, &text_id, CJK, 1, Some(&cursor))?;
-    let replay_again = search_page(&host, &text_id, CJK, 1, Some(&cursor))?;
-    assert_eq!(
-        replay, replay_again,
-        "the same cursor must return the same page"
-    );
-    let via_helper = search_all(&host, &text_id, CJK, 1)?;
-    assert_eq!(via_helper, cjk_hits);
-
-    let (aa_hits, _, _) = walk(&host, &text_id, "aa")?;
-    assert_eq!(
-        aa_hits
-            .iter()
-            .map(|item| item.byte_offset)
-            .collect::<Vec<_>>(),
-        vec![0, 1]
-    );
-    assert_context(&aa_hits, "aa");
-
-    let (empty_hits, empty_pages, empty_first) = walk(&host, &text_id, EMPTY_QUERY)?;
-    assert!(empty_hits.is_empty());
-    assert!(
-        empty_pages >= 2,
-        "an empty match still walks windows until next_cursor is null, pages={empty_pages}"
-    );
-    assert!(empty_first.items.is_empty());
-    assert!(empty_first.next_cursor.is_some());
-    assert!(search_all(&host, &text_id, EMPTY_QUERY, 1)?.is_empty());
-
-    let refused = search_all(&host, &binary_id, "prefix", 1).expect_err("binary search");
-    assert_eq!(refused.status, Some(422), "{refused:?}");
-    assert_eq!(refused.code, "ARTIFACT_NOT_TEXT");
-    assert_eq!(refused.kind, ReaderErrorKind::NotText);
-
-    let marker_at = occurrences(&binary, MARKER)[0];
-    let got = get_range(
-        &host,
-        &binary_id,
-        &binary_sha,
-        marker_at as u64,
-        (marker_at + MARKER.len() - 1) as u64,
-    )?;
-    assert_eq!(
-        got, MARKER,
-        "Range GET of a binary object returns the bytes and is not 422"
-    );
-
-    let view = binary_download_view(&BinaryDownload {
-        artifact_id: binary_id,
-        sha256: binary_sha,
-        bytes: binary.len() as u64,
-    });
-    assert!(view.contains("action download"));
-    assert!(view.contains(&format!("bytes {}\n", binary.len())));
-    assert!(!view.contains('\u{1b}'));
-    let captured = capture_pty(view.as_bytes())?;
-    assert_eq!(occurrences(&captured, MARKER).len(), 0);
-    assert!(
-        captured
-            .windows(b"action download".len())
-            .any(|w| w == b"action download")
-    );
-
-    running.shutdown();
     Ok(())
 }
 
