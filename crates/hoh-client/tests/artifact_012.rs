@@ -337,6 +337,11 @@ fn test_012_02_range_assembly_search_cursor_and_binary_pty() -> R {
         replay, replay_again,
         "the same cursor must return the same page"
     );
+    assert_eq!(replay.items.len(), 1, "replayed cursor page: {replay:?}");
+    assert_eq!(
+        replay.items[0].byte_offset, at_eight as u64,
+        "replayed cursor must be the second CJK match: {replay:?}"
+    );
     let via_helper = search_all(&host, &text_id, CJK, 1)?;
     assert_eq!(via_helper, cjk_hits);
 
