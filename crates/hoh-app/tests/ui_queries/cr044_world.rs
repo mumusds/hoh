@@ -17,7 +17,7 @@ fn object(id: &str, kind: &str) -> ArtifactRow {
     let sha256 = sha256(id.as_bytes());
     ArtifactRow {
         path: hoh_core::objects::relative_path(&sha256),
-        sha256,
+        sha256: sha256.into(),
         bytes: 10,
         mime: "application/json".into(),
         kind: kind.into(),
@@ -28,7 +28,7 @@ fn numbered(n: char, kind: &str) -> ArtifactRow {
     let sha256 = n.to_string().repeat(64);
     ArtifactRow {
         path: hoh_core::objects::relative_path(&sha256),
-        sha256,
+        sha256: sha256.into(),
         bytes: 10,
         mime: "application/json".into(),
         kind: kind.into(),
@@ -105,7 +105,7 @@ impl<'a> World<'a> {
         let plan = numbered('3', "test_plan");
         let file = |path: &str, o: &ArtifactRow| FileRef {
             path: path.into(),
-            sha256: o.sha256.clone(),
+            sha256: o.sha256.to_string(),
         };
         let sealed = Manifest {
             git_commit: "a".repeat(40),
@@ -176,7 +176,7 @@ impl<'a> World<'a> {
             let raw_session = object(&format!("{run}/{role}/raw"), "raw_log");
             let rf = |o: &ArtifactRow| hoh_core::verification::report::ObjectRef {
                 path: o.path.clone(),
-                sha256: o.sha256.clone(),
+                sha256: o.sha256.to_string(),
             };
             let report_json = hoh_core::verification::report::build(
                 &json!({"status":"PASS","scope":["AC-1-01"],"findings":[]}),
@@ -324,7 +324,7 @@ impl<'a> World<'a> {
                 stderr: named("stderr.log", '6'),
                 candidate_manifest: FileRef {
                     path: object(&self.run, "candidate").path,
-                    sha256: object(&self.run, "candidate").sha256,
+                    sha256: object(&self.run, "candidate").sha256.to_string(),
                 },
                 source_unchanged: true,
                 environment_sha256: "2".repeat(64),
