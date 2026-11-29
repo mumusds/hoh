@@ -3220,11 +3220,18 @@ fn cr044_201_acceptance_producer_closure_requires_review_for_new_callers() -> R 
         [("hoh-app/src/verify/check.rs".into(), 3)],
         "CR044-201: audit a new production caller before relying on C=1"
     );
+    // Besides that pair, the one other writer is slice 4's GC root fixture (object_lifecycle/fixtures.rs): compiled
+    // only under debug_assertions (`#[cfg(debug_assertions)] mod fixtures`), reached only through
+    // Store::debug_seed_object_roots, and absent from release builds; it is no production publisher.
     assert_eq!(
         publishers,
         [
             ("hoh-core/src/persistence/closing.rs".into(), 1),
-            ("hoh-core/src/persistence/evidence.rs".into(), 1)
+            ("hoh-core/src/persistence/evidence.rs".into(), 1),
+            (
+                "hoh-core/src/persistence/object_lifecycle/fixtures.rs".into(),
+                1
+            )
         ],
         "CR044-201: immediate/deferred publishers are the reviewed mutually exclusive pair"
     );
