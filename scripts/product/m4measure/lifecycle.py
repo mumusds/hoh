@@ -25,7 +25,7 @@ gets no pidfd and no signal. Should the wrapper and the guardian both die, the w
 user manager end the workload (the lock files are then free, the workload bounded by its scope).
 """
 from __future__ import annotations
-import math, os, select, shutil, signal, subprocess, time
+import errno, math, os, select, shutil, signal, subprocess, time
 from pathlib import Path
 from proc import Gated, alive_as, cgroup_of, start_time
 
@@ -87,6 +87,10 @@ def populated(path: str) -> bool | None:
                 return line.split()[1] == '1'
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        if exc.errno == errno.ENODEV:  # removed after the open (FLK-19)
+            return None
+        raise
     return None
 
 
@@ -106,6 +110,10 @@ def cgroup_state(path: str, ident: tuple[int, int]) -> str:
             return 'removed'
         try:
             text = os.read(fd, 4096).decode()
+        except OSError as exc:
+            if exc.errno == errno.ENODEV:  # cgroupfs: the cgroup was removed after the open (FLK-19)
+                return 'removed'
+            raise
         finally:
             os.close(fd)
         pop = next((line.split()[1] for line in text.splitlines() if line.startswith('populated ')), '0')

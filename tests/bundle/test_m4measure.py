@@ -8,7 +8,7 @@ from helpers import ROOT
 
 PKG=ROOT/'scripts/product/m4measure'
 sys.path.insert(0,str(PKG))
-import admission, lifecycle, locks, phases  # noqa: E402
+import admission, lifecycle, locks, phases, proc  # noqa: E402
 
 CLI=[sys.executable,str(PKG)]
 
@@ -883,7 +883,10 @@ class Exclusive(unittest.TestCase):
         self.assertFalse(Path('/sys/fs/cgroup',scope['cgroup'].lstrip('/')).exists())
 
 def alive(pid,start):
-    try:return locks.start_time(pid)==start
+    # FLK-20: a zombie has ended (it cannot run and holds no cgroup membership); reaping it is its parent's or the
+    # subreaper's job, which under load can lag the cleanup's proof by a moment. Only a running process is alive.
+    try:
+        f=proc.stat_fields(pid);return f[19]==start and f[0]!='Z'
     except (OSError,IndexError):return False
 
 def wait_for(cond,limit,what):
@@ -947,6 +950,21 @@ class Cleanup(unittest.TestCase):
             with self.subTest(scope=path),self.assertRaisesRegex(ValueError,'contains'):
                 own.register({'kind':'scope','name':'x.scope','cgroup':path,'role':'x'})
         self.assertEqual((own.cgroups,own.scopes),([],[]))
+    def test_a_cgroup_removed_between_open_and_read_is_removed_not_an_error(self):
+        # FLK-19: cgroupfs answers ENODEV for a file of a cgroup that was removed after the file was opened; the bundle
+        # once failed in cleanup's settled() with that OSError while a scope's last process exited. A removed cgroup
+        # is 'removed' (populated: None), whichever of the two answers the kernel gives.
+        import errno
+        from unittest import mock
+        mine=lifecycle.cgroup_of(os.getpid());st=os.stat(lifecycle.cgroup_dir(mine))
+        gone=OSError(errno.ENODEV,'No such device')
+        with mock.patch.object(lifecycle.os,'read',side_effect=gone):
+            self.assertEqual(lifecycle.cgroup_state(mine,(st.st_dev,st.st_ino)),'removed')
+        with mock.patch.object(lifecycle.Path,'read_text',side_effect=gone):
+            self.assertIsNone(lifecycle.populated(mine))
+        other=OSError(errno.EIO,'Input/output error')
+        with mock.patch.object(lifecycle.os,'read',side_effect=other),self.assertRaises(OSError):
+            lifecycle.cgroup_state(mine,(st.st_dev,st.st_ino))
     def test_a_cgroup_is_recorded_by_device_and_inode_and_another_device_is_another_object(self):
         # M4T03A-504 (ADR-021): the identity is the pair; the same inode number on another device is not the cgroup.
         mine=lifecycle.cgroup_of(os.getpid());st=os.stat(lifecycle.cgroup_dir(mine))
