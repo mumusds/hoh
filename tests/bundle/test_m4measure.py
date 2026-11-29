@@ -2667,4 +2667,153 @@ class LifecycleChecks(unittest.TestCase):
         # Another failing check (no proof at all) is not the expected failure either.
         self.assertFalse(self.x.delayed_negative(late,{'cleanup_proof_ok':False}))
 
+
+# ---- ADR-042 R2 (decision 1): pure parts of the private manager and the scope path's systemd-run forwarder. ----
+class R2Barrier(unittest.TestCase):
+    """private.check_barrier: a readback with any item missing is CLIENT_IDENTITY_UNREAD, outside the slice too; an
+    affinity wider than 0-3 is REFERENCE_ENV_MISMATCH (category envelope); the client is then never released."""
+    @classmethod
+    def setUpClass(cls):
+        import private
+        cls.p=private
+    def read(self,**kw):
+        r={'Id':'hoh-m4-client-x-1.service','MainPID':42,'ControlGroup':'/a/s.slice/c.service','InvocationID':'f'*32,
+           'Slice':'s.slice','start_time':'7','cgroup':'/a/s.slice/c.service','Cpus_allowed_list':'0-3'}
+        r.update(kw);return r
+    def test_a_complete_readback_inside_the_slice_passes(self):
+        self.p.check_barrier(self.read(),'/a/s.slice')
+        self.p.check_barrier(self.read(Cpus_allowed_list='1,2'),'/a/s.slice')
+    def test_an_unread_item_is_client_identity_unread(self):
+        for key in ('MainPID','InvocationID','start_time','Cpus_allowed_list'):
+            with self.assertRaises(self.p.SetupError) as c:self.p.check_barrier(self.read(**{key:''}),'/a/s.slice')
+            self.assertEqual(c.exception.reason,'CLIENT_IDENTITY_UNREAD',key)
+    def test_outside_the_slice_is_client_identity_unread(self):
+        with self.assertRaises(self.p.SetupError) as c:
+            self.p.check_barrier(self.read(cgroup='/a/other.service',ControlGroup='/a/other.service'),'/a/s.slice')
+        self.assertEqual(c.exception.reason,'CLIENT_IDENTITY_UNREAD')
+    def test_a_wider_affinity_is_an_envelope_mismatch(self):
+        with self.assertRaises(self.p.SetupError) as c:self.p.check_barrier(self.read(Cpus_allowed_list='0-4'),'/a/s.slice')
+        self.assertEqual((c.exception.reason,c.exception.category),('REFERENCE_ENV_MISMATCH','envelope'))
+    def test_cpu_lists_and_the_unit_instance(self):
+        self.assertEqual(self.p.cpu_list('0-3'),{0,1,2,3});self.assertEqual(self.p.cpu_list('0,2-3,7'),{0,2,3,7})
+        with self.assertRaises(ValueError):self.p.cpu_list('x')
+        d=tmpdir(self)
+        # hoh_core::unit::instance: SHA-256 of the canonical path, first 8 bytes in hex.
+        import hashlib
+        self.assertEqual(self.p.instance(d),hashlib.sha256(os.fsencode(str(d.resolve()))).digest()[:8].hex())
+
+class R2Forwarder(unittest.TestCase):
+    """systemd-run-forward: only this project's real host start is placed in the slice under taskset; every other call,
+    probes included, reaches the real tool unchanged; each call is recorded with the real tool's hash."""
+    @classmethod
+    def setUpClass(cls):
+        import importlib.machinery,importlib.util
+        loader=importlib.machinery.SourceFileLoader('systemd_run_forward',str(PKG/'systemd-run-forward'))
+        spec=importlib.util.spec_from_loader('systemd_run_forward',loader)
+        cls.f=importlib.util.module_from_spec(spec);loader.exec_module(cls.f)
+    def setUp(self):
+        self.d=tmpdir(self);(self.d/'p').mkdir();self.hoh=self.d/'hoh';self.hoh.write_text('');self.real=self.d/'real'
+        self.real.write_text('#!/bin/sh\nprintf "%s\\n" "$$" "$@" > "$OUT"\n');self.real.chmod(0o755)
+        self.cfg={'real':str(self.real),'taskset':'/usr/bin/taskset','hoh':str(self.hoh),'project':str(self.d/'p'),
+                  'exec_id':'E1','slice':'hoh-m4-E1.slice','log':str(self.d/'forward.jsonl')}
+        (self.d/'cfg.json').write_text(json.dumps(self.cfg))
+    def host(self):
+        return ['--user','--scope','-p','Delegate=yes','--quiet','--collect','--expand-environment=no','--',
+                str(self.hoh),'__host',str(self.d/'p')]
+    def test_the_host_start_is_placed_in_the_slice_under_taskset(self):
+        out,host=self.f.rewrite(self.host(),self.cfg,2)
+        self.assertTrue(host)
+        self.assertEqual(out,['--user','--scope','-p','Delegate=yes','--quiet','--collect','--expand-environment=no',
+                              '--unit=hoh-m4-host-E1-2','--slice=hoh-m4-E1.slice','-p','MemoryMax=8589934592','-p',
+                              'MemorySwapMax=0','-p','CPUQuota=400%','--','/usr/bin/taskset','-c','0-3',str(self.hoh),
+                              '__host',str(self.d/'p')])
+    def test_probes_help_and_other_commands_are_unchanged(self):
+        other=self.d/'q';other.mkdir()
+        for args in (['--version'],['--help'],['--user','--scope','--',str(self.hoh),'__host',str(other)],
+                     ['--user','--scope','--','/bin/true','__host',str(self.d/'p')],
+                     ['--user','--',str(self.hoh),'__host',str(self.d/'p')]):
+            self.assertEqual(self.f.rewrite(args,self.cfg,1),(args,False),args)
+    def test_the_real_tool_is_execed_and_each_call_recorded(self):
+        out=self.d/'out.txt'
+        for args in (['--version'],self.host(),self.host()):
+            p=subprocess.Popen([sys.executable,str(PKG/'systemd-run-forward'),str(self.d/'cfg.json'),*args],
+                               env=dict(os.environ,OUT=str(out)))
+            self.assertEqual(p.wait(),0)
+            said=out.read_text().splitlines()
+            # exec: the real tool runs as the very process that was started (pid continuity).
+            self.assertEqual(int(said[0]),p.pid)
+        rows=[json.loads(l) for l in (self.d/'forward.jsonl').read_text().splitlines()]
+        self.assertEqual([r['host_start'] for r in rows],[False,True,True])
+        self.assertEqual([r['n'] for r in rows],[None,1,2])
+        self.assertEqual(rows[0]['argv_out'],['--version'])
+        self.assertIn('--unit=hoh-m4-host-E1-2',rows[2]['argv_out'])
+        import hashlib
+        self.assertTrue(all(r['real_sha256']==hashlib.sha256(self.real.read_bytes()).hexdigest() for r in rows))
+
+
+# ---- ADR-042 R2 (decision 1): the guardian's envelope sampling of the common slice. ----
+class R2Envelope(unittest.TestCase):
+    """envelope.judge on synthetic scans: a PID wider than the allowed CPUs, a cgroup whose effective limits are wider
+    than the envelope, a child cgroup of the slice that stays unregistered over two samples, and a process seen in the
+    slice that is later alive outside it are each REFERENCE_ENV_MISMATCH (envelope); nothing is exempt."""
+    ENV={'allowed_cpus':[0,1,2,3],'memory_max':8589934592,'memory_swap_max':0,'cpu_quota':'400%'}
+    S='/u/hoh-m4-x.slice'
+    @classmethod
+    def setUpClass(cls):
+        import envelope
+        cls.e=envelope
+    def scan(self,pids=(),children=('host',),limits=None):
+        top={'cgroup':self.S,'limits':{'memory.max':'8589934592','memory.swap.max':'0','cpu.max':'400000 100000'}}
+        cgs=[top]+[{'cgroup':f'{self.S}/{c}','limits':(limits or {}).get(c,{'memory.max':'max','memory.swap.max':'max','cpu.max':'max 100000'})} for c in children]
+        return {'cgroups':cgs,'pids':[dict(pid=p,start=str(p),cgroup=f'{self.S}/{c}',cpus=cpus) for p,c,cpus in pids]}
+    def state(self):
+        return {'seen':{},'pending':{}}
+    def test_a_quiet_registered_slice_has_no_violation(self):
+        st=self.state()
+        for _ in range(3):
+            v=self.e.judge(self.ENV,self.S,self.scan(pids=[(10,'host','0-3'),(11,'host','2')]),{f'{self.S}/host'},st,alive=lambda p,s:True,cgroup_of=lambda p:f'{self.S}/host')
+            self.assertEqual(v,[])
+    def test_a_wider_affinity_is_a_violation(self):
+        v=self.e.judge(self.ENV,self.S,self.scan(pids=[(10,'host','0-4')]),{f'{self.S}/host'},self.state())
+        self.assertEqual([x['kind'] for x in v],['affinity']);self.assertEqual(v[0]['cpus'],'0-4')
+    def test_a_wider_effective_limit_is_a_violation(self):
+        scan=self.scan();scan['cgroups'][0]['limits']['memory.max']='max'
+        v=self.e.judge(self.ENV,self.S,scan,{f'{self.S}/host'},self.state())
+        self.assertIn('limit',[x['kind'] for x in v])
+    def test_an_unregistered_child_is_a_violation_after_its_grace(self):
+        st=self.state();scan=self.scan(children=('host','stray.service'));reg={f'{self.S}/host'}
+        self.assertEqual(self.e.judge(self.ENV,self.S,scan,reg,st,mono=100.0),[])
+        self.assertEqual(self.e.judge(self.ENV,self.S,scan,reg,st,mono=101.0),[])
+        v=self.e.judge(self.ENV,self.S,scan,reg,st,mono=102.0)
+        self.assertEqual([(x['kind'],x['cgroup']) for x in v],[('unregistered_cgroup',f'{self.S}/stray.service')])
+        # Registered within the grace (a unit between its start and its registration): no violation.
+        st=self.state();self.e.judge(self.ENV,self.S,scan,reg,st,mono=100.0)
+        self.assertEqual(self.e.judge(self.ENV,self.S,scan,reg|{f'{self.S}/stray.service'},st,mono=103.0),[])
+    def test_a_process_that_left_the_slice_is_an_escape(self):
+        st=self.state()
+        self.e.judge(self.ENV,self.S,self.scan(pids=[(10,'host','0-3')]),{f'{self.S}/host'},st)
+        v=self.e.judge(self.ENV,self.S,self.scan(),{f'{self.S}/host'},st,alive=lambda p,s:True,cgroup_of=lambda p:'/elsewhere')
+        self.assertEqual([(x['kind'],x['pid']) for x in v],[('escape',10)])
+        # Ended processes did not escape.
+        st=self.state();self.e.judge(self.ENV,self.S,self.scan(pids=[(10,'host','0-3')]),{f'{self.S}/host'},st)
+        self.assertEqual(self.e.judge(self.ENV,self.S,self.scan(),{f'{self.S}/host'},st,alive=lambda p,s:False,cgroup_of=lambda p:''),[])
+    def test_the_guardian_verdict_is_an_envelope_mismatch(self):
+        import guardian
+        d=tmpdir(self);g=guardian.Guardian(d,d/'sock')
+        g.hello={'declared_cgroups':[],'cpus':[0,1,2,3]};g.sample_start=time.monotonic()-1;g.runner_cgroup='/r'
+        g.manifest=lifecycle.Manifest({},[])
+        reply=g.register_envelope({'kind':'slice','cgroup':self.S,'envelope':self.ENV,'group':'release'})
+        self.assertTrue(reply['ok'],reply)
+        self.assertEqual(g.verdict(time.monotonic())['status'],'OK')
+        g.envelope_violations.append({'kind':'affinity','pid':1,'cpus':'0-11','mono':time.monotonic()})
+        v=g.verdict(time.monotonic())
+        self.assertEqual((v['status'],v['reason'],v['category']),('MISMATCH','REFERENCE_ENV_MISMATCH','envelope'))
+        merged,code=admission.merge([{'schema_version':'1.0','test_id':'TEST-064-05','name':'x','status':'PASS'}],['TEST-064-05'],verdict=v)
+        self.assertEqual((merged[0]['status'],code),('SKIPPED',78));self.assertIn('REFERENCE_ENV_MISMATCH',merged[0]['detail'])
+    def test_an_invalid_slice_registration_is_refused(self):
+        import guardian
+        d=tmpdir(self);g=guardian.Guardian(d,d/'sock');g.manifest=lifecycle.Manifest({},[])
+        self.assertFalse(g.register_envelope({'kind':'slice','cgroup':'relative','envelope':self.ENV})['ok'])
+        self.assertFalse(g.register_envelope({'kind':'slice','cgroup':self.S,'envelope':{}})['ok'])
+
 if __name__=='__main__':unittest.main()

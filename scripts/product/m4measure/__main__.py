@@ -229,7 +229,7 @@ def cmd_verdict(a) -> int:
         save_protocol_record('admission', r)
     if not r.get('ok'):
         return 1
-    return 78 if r['verdict']['status'] in ('NOISE', 'NON_MEASUREMENT') else 0
+    return 78 if r['verdict']['status'] in ('NOISE', 'NON_MEASUREMENT', 'MISMATCH') else 0
 
 
 def evidence_path(a=None):
@@ -290,7 +290,10 @@ def cmd_reference(a):
 
 def cmd_release(a):
     import release
-    return release.entry(a.phase, Path(a.environment), evidence_path(a), say)
+    if a.setup_only and a.phase != 'measure':
+        say('--setup-only is a measure option')
+        return 64
+    return release.entry(a.phase, Path(a.environment), evidence_path(a), say, a.setup_only)
 
 
 def cmd_begin(a):
@@ -477,6 +480,8 @@ def main(argv=None) -> int:
     s.add_argument('phase', choices=phases.PHASES[1:])
     s.add_argument('--environment', default=os.environ.get('HOH_M4_ENVIRONMENT', str(Path(__file__).resolve().parents[3] / '.hoh-dev/environment.json')))
     s.add_argument('--evidence')
+    s.add_argument('--setup-only', action='store_true',
+                   help='measure: the preparation chain of both paths (steps 1-13) without load (m4_setup_release_paths)')
     s.set_defaults(func=cmd_release)
     argv = list(sys.argv[1:] if argv is None else argv)
     head, tail = (argv[:argv.index('--')], argv[argv.index('--') + 1:]) if '--' in argv else (argv, [])
