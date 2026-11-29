@@ -1494,6 +1494,8 @@ fn m4_fixture_prepare_residue_during_the_lock_wait_busy() -> R {
 }
 
 // ---- M4-T03 slice R3: backfill lines and resume checkpoint (docs/adr/ADR-042.md decision 3 `backfill`). ----
+// Its fixture starts a UI rebuild through the debug-only production rebuild path: debug builds only.
+#[cfg(debug_assertions)]
 mod m4_backfill;
 
 // ---- M4-T03 slice R2 (docs/adr/ADR-042.md decision 1): the private manager, slice and barrier client. ----
