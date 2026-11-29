@@ -258,6 +258,20 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         except (OSError, ValueError, KeyError, collect.CollectError) as exc:
             rec.update(status='FAIL', reason='FIXTURE_RECORD_MISSING', detail=str(exc))
             rc = rc or 1
+    if name == 'backfill':  # R3: the phase's cause from its summary (backfill.release_phase), never null
+        path = out.parent / 'backfill/phase.json'
+        try:
+            summary = collect.read_bound(out.parent.parent, path)['backfill_phase']
+            rec['backfill_record'] = {'path': collect.relative(out.parent.parent, path), 'sha256': collect.sha256_file(path),
+                                      'clones': summary['clones']}
+            if summary['status'] != 'PASS' or rc != 0:
+                rec.update(status='FAIL', reason=summary.get('reason') or 'BACKFILL_PROCESS_FAILED')
+                if summary.get('detail'):
+                    rec['detail'] = summary['detail']
+                rc = rc or 1
+        except (OSError, ValueError, KeyError, collect.CollectError) as exc:
+            rec.update(status='FAIL', reason='BACKFILL_RECORD_MISSING', detail=str(exc))
+            rc = rc or 1
     try:
         client.from_env({'op': 'phase_end', 'phase': name, 'status': rec['status'], 'elapsed_s': rec['elapsed_seconds']})
     except client.GuardianError as exc:

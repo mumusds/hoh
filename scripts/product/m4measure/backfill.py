@@ -367,40 +367,61 @@ def client_result(client, t0):
 
 def release_phase(evidence, limit_s, say):
     """The release `backfill` phase: both clones of fixture_verify step 6, in series, sharing one budget of `limit_s`
-    (<= 600 s); each record bound into m4/backfill/<clone>.json. The service path is the private manager's (decision 1,
-    slice R2: `private.backfill_launch`); without it this phase fails and starts no substitute workload."""
+    (<= 600 s); each record bound into m4/backfill/<clone>.json. The service path is one round of the private manager
+    (decision 1; `private.Backfill`): its records go to m4/backfill/private.json.
+
+    m4/backfill/phase.json is always written: status, reason (the first failing clone's, or the error that ended the
+    phase before or between its clones) and each clone's record by path and sha256. The phase runner takes the
+    phase record's reason from it, and with it the TEST-064-01 row's cause."""
     import collect
     evidence = Path(evidence)
-    fixture = collect.read_bound(evidence, evidence / 'm4/fixture.json')['fixture']
-    record = json.loads(collect.checked_file(evidence, fixture['record']).read_text())['record']
-    if record.get('status') != 'PASS':
-        raise ValueError('fixture_verify did not pass: no clone may be used')
-    manifest = json.loads(collect.checked_file(evidence, fixture['manifest']).read_text())
-    helper = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']['helper']['binary']
-    ranges = candidate_readback.ranges_of(evidence / 'm4/fixture/ranges.txt')
+    summary = {'status': 'FAIL', 'reason': 'BACKFILL_FACILITY', 'detail': None, 'clones': []}
     try:
+        fixture = collect.read_bound(evidence, evidence / 'm4/fixture.json')['fixture']
+        record = json.loads(collect.checked_file(evidence, fixture['record']).read_text())['record']
+        if record.get('status') != 'PASS':
+            raise ValueError('fixture_verify did not pass: no clone may be used')
+        manifest = json.loads(collect.checked_file(evidence, fixture['manifest']).read_text())
+        builds = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']
+        helper, hoh = builds['helper']['binary'], builds['candidate']['binaries']['hoh']['path']
+        ranges = candidate_readback.ranges_of(evidence / 'm4/fixture/ranges.txt')
         import private
-        launcher = private.backfill_launch
-    except (ImportError, AttributeError):
-        raise ValueError('backfill needs the private manager service path of slice R2 (private.backfill_launch)') \
-            from None
-    run_id = manifest['readback']['iterations'][0][0]
-    deadline = mono() + min(limit_s, BACKFILL_S)
-    results = []
-    for clone in record['clones']:
-        project = Path(clone['root']) / 'project'
-        rec = subcase(clone['name'], project, launcher(evidence, clone['name'], project, run_id),
-                      kill_it=clone['name'] == 'backfill-kill', out=None, helper=helper,
-                      fixture_readback=manifest['readback'], ranges=ranges, deadline=deadline)
-        collect.bound_json(evidence, evidence / 'm4/backfill' / f'{clone["name"]}.json', {'backfill': rec})
-        results.append(rec)
-    index = [r.get('index', {}).get('digest') for r in results]
-    if len(index) == 2 and index[0] != index[1]:
-        results[-1]['failures'].append({'code': 'BACKFILL_INVARIANT', 'detail': f'index digests differ: {index}'})
-        results[-1]['status'], results[-1]['reason'] = 'FAIL', results[-1]['reason'] or 'BACKFILL_INVARIANT'
-        collect.bound_json(evidence, evidence / 'm4/backfill' / f'{results[-1]["clone"]}.json',
-                           {'backfill': results[-1]})
-    failed = [r for r in results if r['status'] != 'PASS']
-    say(json.dumps({'status': 'FAIL' if failed else 'PASS',
-                    'clones': {r['clone']: {'status': r['status'], 'reason': r['reason']} for r in results}}))
-    return 1 if failed else 0
+        from fixture import disk
+        run_id = manifest['readback']['iterations'][0][0]
+        clones = [(c['name'], Path(c['root']) / 'project') for c in record['clones']]
+        deadline = mono() + min(limit_s, BACKFILL_S)
+        service = private.Backfill(disk.DISK_PARENT, collect.begin(evidence)['exec_id'], hoh, [p for _n, p in clones])
+        results = []
+        try:
+            service.start()
+            for name, project in clones:
+                rec = subcase(name, project, service.launch(name, project, run_id), kill_it=name == 'backfill-kill',
+                              out=None, helper=helper, fixture_readback=manifest['readback'], ranges=ranges,
+                              deadline=deadline)
+                collect.bound_json(evidence, evidence / 'm4/backfill' / f'{name}.json', {'backfill': rec})
+                results.append(rec)
+        finally:
+            collect.bound_json(evidence, evidence / 'm4/backfill/private.json', {'private': service.records})
+        index = [r.get('index', {}).get('digest') for r in results]
+        if len(index) == 2 and index[0] != index[1]:
+            results[-1]['failures'].append({'code': 'BACKFILL_INVARIANT', 'detail': f'index digests differ: {index}'})
+            results[-1]['status'], results[-1]['reason'] = 'FAIL', results[-1]['reason'] or 'BACKFILL_INVARIANT'
+            collect.bound_json(evidence, evidence / 'm4/backfill' / f'{results[-1]["clone"]}.json',
+                               {'backfill': results[-1]})
+        for r in results:
+            path = evidence / 'm4/backfill' / f'{r["clone"]}.json'
+            summary['clones'].append({'clone': r['clone'], 'status': r['status'], 'reason': r['reason'],
+                                      'record': {'path': collect.relative(evidence, path),
+                                                 'sha256': collect.sha256_file(path)}})
+        failed = [r for r in results if r['status'] != 'PASS']
+        summary.update(status='FAIL' if failed else 'PASS', reason=failed[0]['reason'] if failed else None)
+        say(json.dumps({'status': summary['status'],
+                        'clones': {r['clone']: {'status': r['status'], 'reason': r['reason']} for r in results}}))
+        return 1 if failed else 0
+    except BaseException as exc:
+        summary['reason'] = ('RELEASE_INTERRUPTED' if getattr(exc, 'sig', None) else
+                             getattr(exc, 'reason', None) or getattr(exc, 'code', None) or 'BACKFILL_FACILITY')
+        summary['detail'] = f'{type(exc).__name__}: {exc}'[-2000:]
+        raise
+    finally:
+        collect.bound_json(evidence, evidence / 'm4/backfill/phase.json', {'backfill_phase': summary})
