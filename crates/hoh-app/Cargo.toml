@@ -20,6 +20,11 @@ path = "src/main.rs"
 # so it enables no dependency feature. No product source cfgs on it (M4-T07 S3 will).
 tui-acceptance = []
 
+# The M4 release measurement's tool (docs/adr/ADR-042.md decision 2): its unit tests run with `cargo test --workspace`.
+[[example]]
+name = "m4_measure"
+test = true
+
 [dependencies]
 hoh-core = { path = "../hoh-core" }
 hoh-agents = { path = "../hoh-agents" }

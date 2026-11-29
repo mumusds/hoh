@@ -1,8 +1,8 @@
 //! The pure parts of the M4 release measurement's load (docs/adr/ADR-042.md decision 2): the `m4_measure agent`'s
 //! native Claude stream-json lines and their marker, the absolute-time pacing on CLOCK_MONOTONIC, the driver's HTTP/1.1
 //! chunked and SSE decoding, the host.log `sse.stream_ended` lines and the driver's self-report. The example
-//! `m4_measure` uses it as a module; crates/hoh-app/tests/m4measure.rs includes the same file by path, so its tests
-//! run in the integration target.
+//! `m4_measure` uses it as a module; its tests run with the example's (`[[example]] test = true` in hoh-app's
+//! Cargo.toml, so `cargo test --workspace` runs them).
 
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -139,6 +139,7 @@ pub fn emit_load(
     Ok(emitted)
 }
 
+#[cfg(test)]
 /// The public text the product publishes of a load line (hoh-agents public_stream, Claude mode): a tool call's
 /// `command: <command>`, a tool result's content, an assistant text block.
 pub fn public_text(line: &Value) -> Option<String> {
@@ -398,4 +399,217 @@ pub fn self_verdict(
         _ => return fail("SUBSCENARIO_UNKNOWN"),
     }
     ("PASS", None)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use serde_json::{Value, json};
+
+    type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// ADR-042 decision 1 负载生产者 and decision 2: line k cycles tool call, tool result (of line k-1's call) and
+    /// assistant text in native stream-json; its public text is exactly 8192 bytes with `m4s:<k>:<emit>` in its first 64.
+    #[test]
+    fn m4_agent_lines_carry_the_marker_in_8192_public_bytes() -> R {
+        let mut calls = Vec::new();
+        for k in 1..=6u64 {
+            let emit = 1_000_000_000_000 + i64::try_from(k)? * 10_000_000;
+            let line: Value = serde_json::from_str(&super::agent_line(k, emit, 8192, "sess-1"))?;
+            assert_eq!(line["session_id"], "sess-1");
+            let text = super::public_text(&line).ok_or("no public text")?;
+            assert_eq!(text.len(), 8192, "line {k}");
+            assert!(
+                !text.contains('\n'),
+                "one line, so no line-wise redaction can cut it"
+            );
+            assert_eq!(super::parse_marker(&text), Some((k, emit)), "line {k}");
+            let kind = line["message"]["content"][0]["type"]
+                .as_str()
+                .ok_or("type")?
+                .to_owned();
+            if kind == "tool_use" {
+                calls.push(line["message"]["content"][0]["id"].clone());
+            }
+            if kind == "tool_result" {
+                assert_eq!(
+                    Some(&line["message"]["content"][0]["tool_use_id"]),
+                    calls.last()
+                );
+            }
+            assert_eq!(
+                kind,
+                ["tool_use", "tool_result", "text"][usize::try_from((k - 1) % 3)?]
+            );
+        }
+        // A marker cut by the window is no marker; text without one has none.
+        assert_eq!(
+            super::parse_marker(&format!("{}m4s:7:123", "x".repeat(60))),
+            None
+        );
+        assert_eq!(super::parse_marker("nothing here"), None);
+        Ok(())
+    }
+
+    /// ADR-042 decision 2 (节拍): absolute CLOCK_MONOTONIC deadlines, every 10 ms at 100/s; each emit time is read after its
+    /// deadline and before its line, so the schedule does not drift and no line is skipped.
+    #[test]
+    fn m4_agent_paces_on_absolute_monotonic_deadlines() -> R {
+        let mut out = Vec::new();
+        let before = super::mono_ns();
+        let emitted = super::emit_load(&mut out, 100, 30, 256, "sess-2")?;
+        let after = super::mono_ns();
+        let lines: Vec<&str> = std::str::from_utf8(&out)?.lines().collect();
+        assert_eq!(lines.len(), 30);
+        let start = emitted[0].deadline_ns - 10_000_000;
+        assert!(start >= before);
+        for (i, e) in emitted.iter().enumerate() {
+            assert_eq!(e.k, u64::try_from(i)? + 1);
+            assert_eq!(
+                e.deadline_ns,
+                start + i64::try_from(e.k)? * 10_000_000,
+                "absolute, not relative, deadlines"
+            );
+            assert!(
+                e.emit_ns >= e.deadline_ns,
+                "line {} emitted before its deadline",
+                e.k
+            );
+            let line: Value = serde_json::from_str(lines[i])?;
+            let text = super::public_text(&line).ok_or("text")?;
+            assert_eq!(super::parse_marker(&text), Some((e.k, e.emit_ns)));
+        }
+        // 30 lines at 100/s take 300 ms from the start, not 30 x (10 ms + the work of a line).
+        assert!(
+            after - start >= 300_000_000 && after - start < 600_000_000,
+            "{} ns",
+            after - start
+        );
+        Ok(())
+    }
+
+    /// The driver's transport (ADR-042 decision 2 传输): chunked transfer decoding and text/event-stream frames, fed in
+    /// pieces of any size; keep-alive comments are no frames.
+    #[test]
+    fn m4_driver_decodes_chunked_sse_in_any_pieces() -> R {
+        let body = "id: 5\ndata: {\"seq\":5}\n\n: keep-alive\n\nid: 6\ndata: {\"seq\":6}\n\n";
+        let mut wire = Vec::new();
+        for piece in body.as_bytes().chunks(7) {
+            wire.extend_from_slice(format!("{:x};ext=1\r\n", piece.len()).as_bytes());
+            wire.extend_from_slice(piece);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        for split in [1, 3, 64, wire.len()] {
+            let (mut chunked, mut sse, mut frames) = (
+                super::Chunked::default(),
+                super::SseParser::default(),
+                Vec::new(),
+            );
+            for piece in wire.chunks(split) {
+                let mut decoded = Vec::new();
+                chunked.feed(piece, &mut decoded)?;
+                frames.extend(sse.feed(&decoded)?);
+            }
+            assert!(chunked.done, "split {split}");
+            let got: Vec<(Option<&str>, &str)> = frames
+                .iter()
+                .map(|f| (f.id.as_deref(), f.data.as_str()))
+                .collect();
+            assert_eq!(
+                got,
+                [(Some("5"), "{\"seq\":5}"), (Some("6"), "{\"seq\":6}")],
+                "split {split}"
+            );
+        }
+        assert!(
+            super::Chunked::default()
+                .feed(b"zz\r\n", &mut Vec::new())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// ADR-042 decision 2 (sse_slow): the host.log line of one ended stream is read whole; other lines are none.
+    #[test]
+    fn m4_driver_reads_stream_ended_lines() {
+        let line = "2026-11-29T10:00:00Z hoh host: sse.stream_ended max_pending_items=500 max_pending_bytes=1048576 \
+                    events_sent=10234 oversized_events=0";
+        assert_eq!(
+            super::stream_ended(line),
+            Some(
+                json!({"max_pending_items": 500, "max_pending_bytes": 1_048_576, "events_sent": 10234,
+                        "oversized_events": 0})
+            )
+        );
+        assert_eq!(
+            super::stream_ended("sse.stream_ended max_pending_items=1"),
+            None
+        );
+        assert_eq!(super::stream_ended("host started"), None);
+    }
+
+    fn sse_facts(n: i64) -> (Value, Vec<Value>) {
+        let seqs: Vec<i64> = (101..=100 + n).collect();
+        let samples: Vec<Value> = (1..=10_000i64)
+            .map(|k| json!({"seq": 100 + k, "marker": k, "emit_mono_ns": k * 10, "receive_mono_ns": k * 10 + 400_000_000}))
+            .collect();
+        let inputs: Vec<Value> = (0..100i64)
+            .map(|i| json!({"accepted_seq": 20_000 + 3 * i, "queued_seq": 20_001 + 3 * i, "rejected_seq": 20_002 + 3 * i}))
+            .collect();
+        let facts = json!({"auth": {"valid": 200, "missing": 403, "wrong": 403, "host": 403},
+            "clock": {"agent_boot_id": "b", "driver_boot_id": "b", "agent_time_ns": "time:[1]", "driver_time_ns": "time:[1]"},
+            "committed_seqs": seqs, "received_seqs": seqs, "inputs": inputs,
+            "kinds": {"tool": 10_000, "decision": 3, "acceptance": 1}});
+        (facts, samples)
+    }
+
+    /// The driver's self-report (ADR-042 decision 2, M4T03R-209) never passes what the collector fails: the latency
+    /// bound, completeness against the replay, the inputs' three events, the kinds, the clock and the auth shape.
+    #[test]
+    fn m4_driver_self_report_fails_closed() {
+        let (facts, samples) = sse_facts(20_300);
+        assert_eq!(
+            super::self_verdict("sse_fast", &facts, &samples),
+            ("PASS", None)
+        );
+        let fail =
+            |facts: &Value, samples: &[Value]| super::self_verdict("sse_fast", facts, samples).1;
+        let mut slow = samples.clone();
+        for s in slow.iter_mut().take(600) {
+            s["receive_mono_ns"] = json!(s["emit_mono_ns"].as_i64().unwrap_or(0) + 600_000_000);
+        }
+        assert_eq!(fail(&facts, &slow).as_deref(), Some("LATENCY"));
+        let mut order = samples.clone();
+        order[0]["receive_mono_ns"] = json!(0);
+        assert_eq!(fail(&facts, &order).as_deref(), Some("CLOCK_ORDER"));
+        let mut gap = facts.clone();
+        gap["received_seqs"].as_array_mut().map(Vec::pop);
+        assert_eq!(fail(&gap, &samples).as_deref(), Some("INCOMPLETE_SEQS"));
+        let mut lost = facts.clone();
+        lost["inputs"][7]["rejected_seq"] = Value::Null;
+        assert_eq!(
+            fail(&lost, &samples).as_deref(),
+            Some("INPUT_EVENTS_MISSING")
+        );
+        let mut kinds = facts.clone();
+        kinds["kinds"]["acceptance"] = json!(0);
+        assert_eq!(fail(&kinds, &samples).as_deref(), Some("KIND_COVERAGE"));
+        let mut clock = facts.clone();
+        clock["clock"]["agent_time_ns"] = json!("time:[2]");
+        assert_eq!(fail(&clock, &samples).as_deref(), Some("CLOCK_IDENTITY"));
+        let mut auth = facts.clone();
+        auth["auth"]["host"] = json!(200);
+        assert_eq!(fail(&auth, &samples).as_deref(), Some("AUTH_SHAPE"));
+        assert_eq!(
+            fail(&facts, &samples[..9_999]).as_deref(),
+            Some("SAMPLE_COUNT")
+        );
+        let conflict = json!({"auth": facts["auth"], "after": 7, "last_event_id": 9, "http_status": 409, "code": "CONFLICT"});
+        assert_eq!(
+            super::self_verdict("sse_conflict", &conflict, &[]),
+            ("PASS", None)
+        );
+        assert_eq!(super::p95(&(1..=20).collect::<Vec<i64>>()), Some(19));
+    }
 }
