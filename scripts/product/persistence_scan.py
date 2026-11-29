@@ -1213,8 +1213,11 @@ def named_repository_files(root: Path, path: Path,
                            literals: list[tuple[int, int, str]]) -> list[tuple[str, str, str, Path]]:
     """(literal, the file relative to the repository, contents, the path as written joined to its base) for every
     string literal that names an existing file of the repository, relative to the repository, the source's directory
-    or its member's directory."""
+    or its member's directory. A file under the root's .git directory is part of no candidate (repository_files leaves
+    it out too), so a literal naming one (a test's own ".git/index") names no file: otherwise the result would depend
+    on whether the checkout's .git is a directory or a linked worktree's file (M4T03REL-200)."""
     out = []
+    vcs = root.resolve() / '.git'
     bases = [root, path.parent] + [p for p in path.parents if (p / 'Cargo.toml').is_file()][:1]
     for _, _, value in literals:
         if not value or len(value) > 255 or '\n' in value or '\0' in value:
@@ -1224,7 +1227,7 @@ def named_repository_files(root: Path, path: Path,
             # Python 3.14 Path.is_file raises ENAMETOOLONG instead of answering False.
             try:
                 candidate = (base / value).resolve()
-                named = candidate.is_relative_to(root) and candidate.is_file()
+                named = candidate.is_relative_to(root) and not candidate.is_relative_to(vcs) and candidate.is_file()
             except OSError:
                 named = False
             if named:

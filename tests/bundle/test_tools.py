@@ -908,10 +908,11 @@ def clippy_toml(skip=()):
 class PersistenceScan(unittest.TestCase):
     """scripts/product/persistence_scan.py: AC-062-05, SQLite only through the Persistence module."""
     def run_scan(self,files,graph=BASE_GRAPH,out=None,dirs=None,features=None,clippy=None,targets=None,member_features=None,path_deps=(),
-                 whitelist=None,symlinks=None,git=None,target_dir=None,modes=None,dependencies=None,members=None):
+                 whitelist=None,symlinks=None,git=None,target_dir=None,modes=None,dependencies=None,members=None,git_add=False):
         """whitelist: the files of scripts/product/persistence-whitelist.json; None lists every fixture file the
         content rule would flag (so a test of another rule sees only that rule), False writes no whitelist.
-        git: a .gitignore text to make the root a git work tree with. modes: file -> permission bits to set."""
+        git: a .gitignore text to make the root a git work tree with; git_add: also stage every file, so the work tree
+        has a real .git/index as a full clone does. modes: file -> permission bits to set."""
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)/'repo';root.mkdir()
             files={'clippy.toml':clippy_toml() if clippy is None else clippy,**files}
@@ -935,6 +936,8 @@ class PersistenceScan(unittest.TestCase):
             if git is not None:
                 (root/'.gitignore').write_text(git)
                 subprocess.run(['git','init','-q',str(root)],check=True)
+                if git_add:
+                    subprocess.run(['git','-C',str(root),'add','-A'],check=True)
             meta=Path(d)/'metadata.json';meta.write_text(json.dumps(scan_metadata(root,graph,dirs,features,targets,member_features,path_deps,target_dir,dependencies,members)))
             argv=[sys.executable,str(ROOT/'scripts/product/persistence_scan.py'),'--root',str(root),'--metadata',str(meta)]
             if out:argv+=['--out',str(out)]
@@ -1542,6 +1545,19 @@ impl Seek for ReadEventPayload<'_> {
         long='只读'*60
         rc,res=self.run_scan({'crates/hoh-app/src/main.rs':F+'fn main(){ let _ = ("'+long+'", "'+long+'/x"); }'})
         self.assertEqual((rc,res['status'],res['hits']),(0,'PASS',[]),res)
+    def test_a_literal_naming_a_file_under_the_git_directory_is_no_named_file(self):
+        # M4T03REL-200: tests name ".git/index" of their own temporary repositories. In a full clone (.git a directory)
+        # the literal also resolved to the checkout's real index, which lists every tracked path, so the scan's result
+        # depended on the checkout's layout (a linked worktree's .git is a file). The VCS directory is part of no
+        # candidate (repository_files leaves it out too), so a literal naming a file in it is no named file; a literal
+        # naming a candidate file still is.
+        F='#![forbid(clippy::disallowed_methods)]\n#![forbid(unsafe_code)]\n'
+        files={'crates/hoh-app/src/main.rs':F+'fn main(){ let _ = (".git/index", "scripts/db.sh"); }',
+               'scripts/product/m4measure/sqlite-helper/src/main.rs':'fn main(){}','scripts/db.sh':'sqlite3 x.db'}
+        rc,res=self.run_scan(files,git='',git_add=True)
+        self.assertEqual(rc,1)
+        self.assertEqual(sorted((h['path'].rsplit('/',1)[-1],h['kind'],h['match']) for h in res['hits']),
+                         [('main.rs','named-file','scripts/db.sh: mentions SQLite or holds a SQL write')])
     def test_a_listed_data_file_read_as_data_is_no_named_file_hit_and_nothing_else_is(self):
         # CR-019: a member literal may name a file of the whitelist's read_as_data list, a JSON or Markdown file that
         # mentions SQLite in prose and holds no SQL write (the specification the freeze reads); a listed file holding a
