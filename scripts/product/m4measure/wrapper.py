@@ -9,11 +9,12 @@ HOH_M4_LOCKS/HOH_M4_GUARDIAN set, the scope (by cgroup and inode) and the proces
 it runs anything (DC-M4T03B); forwards a cancel to the workload by pidfd; and asks the guardian for the one cleanup and
 its proof. From the handoff on it keeps its own copies of the descriptors and its own work (3000 s) and cleanup (3300 s)
 deadlines: should the guardian die or a deadline pass without a proof, it performs the same cleanup itself from the
-guardian's persisted manifest. It closes its copies only after a successful proof, never on an error. Should this
-wrapper and the guardian both die, no holder is left: the lock files are free again, and the workload is bounded by its
-work scope's RuntimeMaxSec (3600 s; its user manager stops the scope, SIGKILL after TimeoutStopSec), which the
-guardian's manifest.json records with the scope's cgroup and inode. A NOISE verdict
-exits 78 (MEASUREMENT_NOISE) unless the run already failed. Every record goes to --out.
+guardian's persisted manifest. It closes its copies only after a successful proof, never on an error; the guardian
+closed its own before answering with its proof, so that close frees both locks and a return follows the guardian's
+release record (FLK-18). Should this wrapper and the guardian both die, no holder is left: the lock files are free
+again, and the workload is bounded by its work scope's RuntimeMaxSec (3600 s; its user manager stops the scope,
+SIGKILL after TimeoutStopSec), which the guardian's manifest.json records with the scope's cgroup and inode. A NOISE
+verdict exits 78 (MEASUREMENT_NOISE) unless the run already failed. Every record goes to --out.
 
 Residuals of the same user (ADR-021; no privilege can prevent them, so they are detected, not contained): a workload
 process can leave the work scope without the cleanup reaching it, either through a systemd-run --user unit it starts
@@ -448,7 +449,8 @@ class Run:
         while not proof.get('ok'):  # neither path returns an unproven cleanup; should one, the locks still stay
             proof = self.own_cleanup(reason)
             rec['cleanup'].update(by='wrapper', ok=proof['ok'])
-        # Only here, after a successful proof, do this wrapper's copies of the lock descriptors go.
+        # Only here, after a successful proof, do this wrapper's copies of the lock descriptors go. After the guardian's
+        # proof they are the last ones: the guardian closed its copies before it answered (FLK-18).
         rec['released'] = self.held.close()
         if done is None and not self.guardian_alive():
             self.sock.unlink(missing_ok=True)  # the guardian unlinks its socket itself; a dead one cannot
