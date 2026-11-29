@@ -1,0 +1,360 @@
+//! DC-S5d / AC-064-01: count requests as well as work within a request.
+use super::*;
+
+// A/I/R/S/O/E bits enumerate every optional identity combination in the OpenAPI.
+fn filter(mask: u8, level: Option<Layer>, h: i64) -> TimelineFilter {
+    TimelineFilter {
+        attempt_id: (mask & 32 != 0).then(|| "target-attempt".into()),
+        iteration_id: (mask & 16 != 0).then(|| crate::ids::child_id("r1", "iteration/1")),
+        run_id: (mask & 8 != 0).then(|| "r1".into()),
+        session_id: (mask & 4 != 0).then(|| "target-session".into()),
+        role: (mask & 2 != 0).then(|| "developer".into()),
+        role_epoch: (mask & 1 != 0).then_some(7),
+        level,
+        watermark: Some(h),
+        limit: 100,
+        ..Default::default()
+    }
+}
+
+fn history(n: usize) -> R<(Connection, i64, Vec<i64>, Vec<i64>)> {
+    let conn = seeded_db()?;
+    conn.execute_batch("BEGIN;
+        INSERT INTO specs VALUES('s','p',printf('%064d',0),1);
+        INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('other','p','s','RUNNING','BUILD','now');
+        INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('t','r1','s','RUNNING','developer',1,0);
+        INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,session_id) VALUES('target-attempt','t','RUNNING',7,1,1,NULL);
+        INSERT INTO sessions VALUES('target-session','codex','developer',NULL,NULL,'fixture','{}');")?;
+    for i in 0..n {
+        insert_indexed(
+            &conn,
+            &format!("other/{i}"),
+            Some("other"),
+            "public.message",
+            &json!({"role":"qa","role_epoch":2,"text":"other identity"}),
+        )?;
+    }
+    let mut ordinary = Vec::new();
+    for i in 0..10 {
+        // Unknown explicit-Attempt kinds belong to all three layers, by CR-028.
+        ordinary.push(insert_indexed(&conn, &format!("target/{i}"), Some("r1"), "future.progress",
+            &json!({"attempt_id":"target-attempt","role":"developer","role_epoch":7,"session_id":"target-session"}))?);
+    }
+    let mut handoffs = Vec::new();
+    for (id, payload) in [
+        (
+            "from",
+            json!({"role":"developer","role_epoch":9,"from":{"role_epoch":7,"session_id":"target-session"},"to":{"role_epoch":9,"session_id":"elsewhere"}}),
+        ),
+        (
+            "to",
+            json!({"role":"developer","role_epoch":7,"from":{"role_epoch":9,"session_id":"elsewhere"},"to":{"role_epoch":7,"session_id":"target-session"}}),
+        ),
+        (
+            "both",
+            json!({"role":"developer","role_epoch":7,"from":{"role_epoch":7,"session_id":"target-session"},"to":{"role_epoch":7,"session_id":"target-session"}}),
+        ),
+    ] {
+        handoffs.push(insert_indexed(
+            &conn,
+            id,
+            Some("r1"),
+            "handoff.prepared",
+            &payload,
+        )?);
+    }
+    for kind in [
+        "handoff.delivered",
+        "handoff.undelivered",
+        "handoff.superseded",
+    ] {
+        handoffs.push(insert_indexed(
+            &conn,
+            kind,
+            Some("r1"),
+            kind,
+            &json!({"role":"developer","role_epoch":7,"session_id":"target-session"}),
+        )?);
+    }
+    let h = *handoffs.last().unwrap();
+    conn.execute_batch("COMMIT")?;
+    Ok((conn, h, ordinary, handoffs))
+}
+
+fn first_match(
+    conn: &Connection,
+    route: &str,
+    mut f: TimelineFilter,
+) -> R<(usize, TimelinePage, u64)> {
+    let mut requests = 0;
+    let mut steps = 0;
+    loop {
+        requests += 1;
+        assert!(requests < 100, "no progress: {f:?}");
+        let (page, stats) = query_with_stats(conn, route, &f).expect("query page");
+        steps += stats.vm_steps;
+        if !page.items.is_empty() || page.next_cursor.is_none() {
+            return Ok((requests, page, steps));
+        }
+        f.cursor = page.next_cursor;
+    }
+}
+
+#[test]
+fn s5_impl5_700_first_page_identity_probe_and_h13_members() -> R {
+    let mut failures = Vec::new();
+    for n in [1000, 16000] {
+        let (conn, h, ordinary, handoffs) = history(n)?;
+        for (label, mask) in [
+            ("run", 8),
+            ("iteration", 16),
+            ("attempt", 32),
+            ("role", 2),
+            ("session", 4),
+            ("epoch", 1),
+        ] {
+            let route = if mask == 8 {
+                "run_timeline"
+            } else {
+                "project_timeline"
+            };
+            let (requests, page, steps) = first_match(&conn, route, filter(mask, None, h))?;
+            eprintln!(
+                "S5D_PROBE identity={label} N={n} requests={requests} items={} vm_steps={steps}",
+                page.items.len()
+            );
+            let mut expected = ordinary.clone();
+            if mask != 32 {
+                expected.extend(&handoffs);
+            }
+            if requests != 1 || page.items.iter().map(|i| i.seq).collect::<Vec<_>>() != expected {
+                failures.push(format!(
+                    "{label} N={n} requests={requests} items={:?}",
+                    page.items.iter().map(|i| i.seq).collect::<Vec<_>>()
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "first request must return the scope's items: {failures:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn s5_impl5_700_every_combination_progress_at_n_and_16n() -> R {
+    let small = history(1000)?;
+    let large = history(16000)?;
+    let mut failures = Vec::new();
+    for mask in 0..64 {
+        for level in [
+            None,
+            Some(Layer::Project),
+            Some(Layer::Iteration),
+            Some(Layer::Agent),
+        ] {
+            // run_id is legal on both routes; without it only the project route is legal.
+            for route in ["project_timeline", "run_timeline"] {
+                if route == "run_timeline" && mask & 8 == 0 {
+                    continue;
+                }
+                let (a, pa, _) = first_match(&small.0, route, filter(mask, level, small.1))?;
+                let (b, pb, _) = first_match(&large.0, route, filter(mask, level, large.1))?;
+                eprintln!(
+                    "S5D_COMBINATION mask={mask:02} level={level:?} route={route} N_requests={a} N16_requests={b}"
+                );
+                assert!(!pa.items.is_empty() && !pb.items.is_empty());
+                // Without an identity, all of this is the project's own history.
+                // public.message is Agent-only; Project/Iteration are residual misses.
+                let expected =
+                    if mask == 0 && matches!(level, Some(Layer::Project | Layer::Iteration)) {
+                        (2, 21)
+                    } else {
+                        (1, 1)
+                    };
+                if (a, b) != expected {
+                    failures.push((mask, level, route, a, b));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "other identities must not add requests: {failures:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn s5_impl5_registered_route_plans_name_identity_indexes() -> R {
+    let mut missing = Vec::new();
+    for (column, index) in [
+        ("attempt_id", "ui4_events_attempt_seq"),
+        ("iteration_key", "ui4_events_iteration_seq"),
+        ("run_id", "ui4_events_run_seq"),
+        ("role", "ui4_events_role_seq"),
+        ("session_id", "ui4_events_session_seq"),
+    ] {
+        if !super::super::super::query_sql::REGISTER.iter().any(|p| {
+            p.sql.contains("e.project_id,e.kind,CASE WHEN")
+                && p.indexes.contains(&index)
+                && p.equality_keys.contains(&column)
+        }) {
+            missing.push(index);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "route statements missing exact indexed identities: {missing:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn s5_impl5_704_timeline_warm_second_page_compiles_nothing() -> R {
+    let (fixture, h, _, _) = history(1000)?;
+    let (_dir, conn) = crate::persistence::query_sql::tests::configured_copy(&fixture)?;
+    for mask in [0, 1, 2, 4, 8, 16, 32] {
+        let route = if mask == 8 {
+            "run_timeline"
+        } else {
+            "project_timeline"
+        };
+        let mut f = filter(mask, None, h);
+        f.limit = 1;
+        // Each route/path starts cold, independent of the previous route.
+        conn.flush_prepared_statement_cache();
+        let (first, cold) = query_with_stats(&conn, route, &f).expect("query page");
+        f.cursor = Some(first.next_cursor.expect("multiple timeline pages"));
+        let (_, warm) = query_with_stats(&conn, route, &f).expect("query page");
+        assert!(cold.compiled_statements > 0);
+        eprintln!("S5D_CACHE timeline mask={mask} cold={cold:?} warm={warm:?}");
+        assert_eq!(warm.compiled_statements, 0, "mask={mask}");
+    }
+    Ok(())
+}
+
+#[test]
+fn s5_impl5_h13_union_unknown_session_and_tuple_membership() -> R {
+    let (conn, _, _, _) = history(16000)?;
+    let mut expected = Vec::new();
+    for kind in [
+        "handoff.delivered",
+        "handoff.undelivered",
+        "handoff.superseded",
+    ] {
+        expected.push(insert_indexed(
+            &conn,
+            &format!("unknown/{kind}"),
+            Some("r1"),
+            kind,
+            &json!({"role":"developer","role_epoch":7,"session_id":"unregistered-session"}),
+        )?);
+    }
+    expected.push(insert_indexed(&conn,"unknown/both",Some("r1"),"handoff.prepared",
+        &json!({"role":"developer","role_epoch":9,"from":{"role_epoch":7,"session_id":"unregistered-session"},"to":{"role_epoch":9,"session_id":"unregistered-session"}}))?);
+    let h = *expected.last().unwrap();
+    let f = TimelineFilter {
+        session_id: Some("unregistered-session".into()),
+        role_epoch: Some(7),
+        limit: 100,
+        watermark: Some(h),
+        ..Default::default()
+    };
+    let (requests, page, _) = first_match(&conn, "project_timeline", f.clone())?;
+    assert_eq!(
+        requests, 1,
+        "unregistered H13 sessions need an exact-key path too"
+    );
+    assert_eq!(
+        page.items.iter().map(|i| i.seq).collect::<Vec<_>>(),
+        expected
+    );
+    // A same-session/from+to overlap is one event, including across one-item pages.
+    let mut f = TimelineFilter { limit: 1, ..f };
+    let mut found = Vec::new();
+    loop {
+        let p = query(&conn, "project_timeline", &f).expect("query page");
+        assert_eq!(query(&conn, "project_timeline", &f).expect("query page"), p);
+        found.extend(p.items.iter().map(|i| i.seq));
+        let Some(c) = p.next_cursor else {
+            break;
+        };
+        f.cursor = Some(c);
+    }
+    assert_eq!(found, expected);
+    // Same tuple, never from.session + to.epoch.
+    let f = TimelineFilter {
+        session_id: Some("target-session".into()),
+        role_epoch: Some(9),
+        limit: 100,
+        ..Default::default()
+    };
+    let p = query(&conn, "project_timeline", &f).expect("query page");
+    assert!(p.items.is_empty());
+    Ok(())
+}
+
+#[test]
+fn s5_impl5_every_combination_residual_progress_and_fixed_h() -> R {
+    let mut sizes = Vec::new();
+    for n in [1000, 16000] {
+        let (conn, _, _, _) = history(n)?;
+        let after: i64 = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+        for i in 0..900 {
+            insert_indexed(
+                &conn,
+                &format!("own-prefix/{i}"),
+                Some("r1"),
+                "input.queued",
+                &json!({"input_id":format!("i-{i}"),"attempt_id":"target-attempt","role":"developer","role_epoch":7,"session_id":"target-session"}),
+            )?;
+        }
+        let h = insert_indexed(
+            &conn,
+            "own-hit",
+            Some("r1"),
+            "future.progress",
+            &json!({"attempt_id":"target-attempt","role":"developer","role_epoch":7,"session_id":"target-session"}),
+        )?;
+        let mut counts = Vec::new();
+        for mask in 0..64 {
+            let f = TimelineFilter {
+                after_seq: Some(after),
+                ..filter(mask, Some(Layer::Agent), h)
+            };
+            let (requests, page, _) = first_match(&conn, "project_timeline", f.clone())?;
+            assert_eq!(
+                page.items.iter().map(|i| i.seq).collect::<Vec<_>>(),
+                vec![h]
+            );
+            assert_eq!(requests, 2, "mask={mask}: 900 own residual misses / W=768");
+            let first = query(&conn, "project_timeline", &f).expect("query page");
+            assert!(first.items.is_empty());
+            let cursor = first.next_cursor.expect("own window continuation");
+            let next = TimelineFilter {
+                cursor: Some(cursor),
+                ..f
+            };
+            let before = query(&conn, "project_timeline", &next).expect("query page");
+            if mask == 0 {
+                insert_indexed(
+                    &conn,
+                    "future-after-h",
+                    Some("r1"),
+                    "future.progress",
+                    &json!({"attempt_id":"target-attempt","role":"developer","role_epoch":7,"session_id":"target-session"}),
+                )?;
+            }
+            assert_eq!(
+                query(&conn, "project_timeline", &next).expect("query page"),
+                before
+            );
+            counts.push(requests);
+        }
+        sizes.push(counts);
+    }
+    assert_eq!(sizes[0], sizes[1]);
+    Ok(())
+}
