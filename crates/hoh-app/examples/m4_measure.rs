@@ -937,10 +937,12 @@ impl Drive {
             })
         };
         // The load ends with all markers, an acceptance of the Run on the fast stream and the inputs sent: at most
-        // 600 s after its start, and at most 240 s after its last marker.
+        // 600 s after its start, at most 240 s after its last marker, and 30 s after the last new marker once the
+        // Run is accepted and the inputs are sent (a marker the product dropped never comes).
         let mut limit = load_start + 600 * SECOND;
         let mut steer = Some(steer);
         let mut steered = Vec::new();
+        let (mut seen, mut seen_at) = (0usize, parts::mono_ns());
         loop {
             let (markers, accepted) = fast.log.lock().map_or((0, false), |l| {
                 let markers: BTreeSet<u64> = l
@@ -965,6 +967,16 @@ impl Drive {
                 steered = handle.join().unwrap_or_default();
             }
             if u64::try_from(markers)? >= self.count && accepted && steer.is_none() {
+                break;
+            }
+            if markers != seen {
+                (seen, seen_at) = (markers, parts::mono_ns());
+            }
+            if accepted && steer.is_none() && parts::mono_ns() > seen_at + 30 * SECOND {
+                self.note(
+                    "load_end_incomplete",
+                    json!({"markers": markers, "accepted": accepted}),
+                );
                 break;
             }
             if parts::mono_ns() > limit {

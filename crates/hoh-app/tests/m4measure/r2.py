@@ -131,7 +131,80 @@ def setup_release_paths(root):
     assert rec['proof_ok'] and rec['released'], rec
 
 
+MEASURE_LIMITS = dict(SETUP_LIMITS, measure=2400)
+
+
+def measure_inner(root):
+    """Inside the fixture-lock wrapper: the production release_build, then the measure phase with the load on both
+    paths (decision 2), group teardown, the final verdict, derive and collect. The rows' statuses are the
+    measurement's outcome on this machine and are recorded, not asserted (component evidence, never a measurement:
+    the dry-run limits make the admission NON_MEASUREMENT)."""
+    ev = root / 'evidence'
+    env = dict(os.environ, HOH_EVIDENCE_DIR=str(ev))
+    environment = root / 'environment.json'
+    limits = json.dumps(MEASURE_LIMITS)
+    build = m4('phase', 'release_build', '--environment', str(environment), '--dry-run-limits', limits, '--',
+               sys.executable, str(PKG), 'release', 'release_build', '--environment', str(environment), env=env)
+    assert build.returncode == 0, build.stderr[-4000:]
+    measure = m4('phase', 'measure', '--environment', str(environment), '--dry-run-limits', limits, '--',
+                 sys.executable, str(PKG), 'release', 'measure', '--environment', str(environment), env=env)
+    teardown = m4('teardown', '--group', 'release', env=env)
+    verdict = m4('verdict', '--final', env=env)
+    derived = m4('derive', '--evidence', str(ev), env=env)
+    collected = m4('collect', '--evidence', str(ev), env=env)
+    rows = [json.loads(l) for l in (ev / 'test-results.jsonl').read_text().splitlines()]
+    release = {r['name']: [r['status'], r.get('detail')] for r in rows if '_sse_' in r['name']}
+    setup = {path: json.loads((ev / f'm4/setup/{path}.json').read_text()) for path in ('service', 'scope')}
+    sse = {path: json.loads((ev / f'm4/sse/{path}.json').read_text()) for path in ('service', 'scope')}
+    builds = json.loads((ev / 'm4/builds.json').read_text())['builds']['candidate']
+    say({'exits': {'measure': measure.returncode, 'teardown': teardown.returncode, 'verdict': verdict.returncode,
+                   'derive': derived.returncode, 'collect': collected.returncode},
+         'release_rows': release, 'evidence': str(ev),
+         'setup': {p: [r['status'], r.get('reason'), r.get('step'), [s['step'] for s in r['steps']]] for p, r in setup.items()},
+         'drivers': {p: r['driver_exit'] for p, r in sse.items()}})
+    (root / 'records.json').write_text(json.dumps({'release_rows': release, 'measure_exit': measure.returncode},
+                                                  default=str))
+    # D-R2-1: the measured hoh is the plain --bin hoh build.
+    assert builds['plain_hoh_sha256'] == builds['binaries']['hoh']['sha256'], builds
+    for path, rec in setup.items():
+        assert rec['status'] == 'PASS', (path, rec.get('reason'), rec.get('step'), str(rec.get('detail'))[:3000])
+        assert [s['step'] for s in rec['steps']] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 11, 13], rec['steps']
+        assert rec['driver']['result'], rec['driver']
+    assert setup['service']['host_stopped']['host_ended'], setup['service'].get('host_stopped')
+    for path, rec in sse.items():
+        assert rec['auth'] == {'valid': 200, 'missing': 403, 'wrong': 403, 'host': 403}, rec['auth']
+        assert sorted(r['subscenario'] for r in rec['rows']) == ['sse_conflict', 'sse_fast', 'sse_reconnect', 'sse_slow']
+    # One derived row per required subscenario and path, whatever its status on this machine.
+    assert sorted(release) == sorted(f'm4_measure::test_064_05_{s}[{p}]' for s in
+                                     ('sse_fast', 'sse_slow', 'sse_reconnect', 'sse_conflict')
+                                     for p in ('service', 'scope')), release
+    assert json.loads(teardown.stdout)['ok'], teardown.stdout[-2000:]
+    assert collected.returncode == 0, collected.stderr[-4000:]
+    assert (ev / 'm4/units/record.json').is_file()
+
+
+def measure_release_paths(root):
+    """m4_measure_release_paths: under the measurement wrapper on a fixture lock pair (never the machine locks)."""
+    lockdir = root / 'locks'
+    locks.fixture_init(locks.LockSet.fixture(lockdir))
+    environment = root / 'environment.json'
+    environment.write_text(json.dumps({'m4_reference': {'fixture': '0' * 64, 'fixture_root': str(root / 'no-fixture'),
+                                                        'phase_limits': {'fixture_verify': 600}}}))
+    out = root / 'wrapper'
+    p = m4('exclusive', '--fixture-locks', str(lockdir), '--out', str(out), '--wait-cap', '5', '--',
+           sys.executable, str(Path(__file__).resolve()), 'measure-inner', str(root), timeout=3500)
+    rec = json.loads((out / 'wrapper.json').read_text())
+    say({'wrapper': {k: rec.get(k) for k in ('exit', 'proof_ok', 'released', 'reason')}})
+    assert p.returncode in (0, 78), p.stderr[-6000:]
+    assert rec['proof_ok'] and rec['released'], rec
+    keep = os.environ.get('HOH_M4_R2_KEEP')
+    if keep:  # the developer's self-test record of the evidence directory (never under the repository's tracked tree)
+        import shutil
+        shutil.copytree(root / 'evidence', Path(keep) / 'evidence')
+
+
 if __name__ == '__main__':
     mode, where = sys.argv[1], Path(sys.argv[2])
     {'client-identity': client_identity, 'setup-release-paths': setup_release_paths,
-     'setup-inner': setup_inner}[mode](where)
+     'setup-inner': setup_inner, 'measure-release-paths': measure_release_paths,
+     'measure-inner': measure_inner}[mode](where)
