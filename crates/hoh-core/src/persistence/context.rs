@@ -962,7 +962,7 @@ pub(super) fn reverification(
         let Some(check) = check.filter(|c| !listed.contains(c)) else {
             continue;
         };
-        let rows = super::closing::ac_rows(conn, candidate, ac, spec_id.as_deref())?;
+        let rows = super::closing::ac_rows_without_seq(conn, candidate, ac, spec_id.as_deref())?;
         let statuses: Vec<classify::Row> = rows
             .iter()
             .map(|r| super::closing::row_of(&r.status))
