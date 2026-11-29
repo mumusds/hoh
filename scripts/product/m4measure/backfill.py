@@ -211,6 +211,7 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
         log.poll()
 
     hosts = []
+    stopped = [False]
     try:
         t0 = mono()
         rec['t0_mono'] = t0
@@ -313,6 +314,7 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
         if rec['client'].get('facility_fail'):
             bad.append({'code': 'BACKFILL_CLIENT_FACILITY', 'detail': rec['client']})
         rec['stop'] = launch.stop()
+        stopped[0] = True
         log.reread()
         found, torn = records_of(log)
         kills = [(hosts[0], hosts[1])] if kill_it and len(hosts) == 2 else []
@@ -336,6 +338,12 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
         bad.append({'code': getattr(exc, 'code', 'BACKFILL_FACILITY'), 'detail': str(exc)})
         return rec
     finally:
+        if hosts and not stopped[0]:
+            # An early end (a bound missed, the kill window missed) still stops its host before the next clone.
+            try:
+                rec['stop'] = launch.stop()
+            except (OSError, ValueError) as exc:
+                bad.append({'code': 'BACKFILL_FACILITY', 'detail': f'stop: {exc}'})
         rec['status'] = 'FAIL' if bad else 'PASS'
         rec['reason'] = bad[0]['code'] if bad else None
         try:
