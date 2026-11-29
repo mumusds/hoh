@@ -7,11 +7,9 @@ use std::sync::{LazyLock, OnceLock};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StmtId {
     InputBirthWindow,
-    InputQueuedBirth,
     InputLifecycle,
     InputAnswer,
     InputPublicIdentity,
-    InputAttemptReservation,
     RunSpec,
     EvidenceWindow,
     EvidenceVisibility,
@@ -37,7 +35,6 @@ pub(super) enum StmtId {
     TaskWinnerAtH,
     TaskHeadWinner,
     TaskHeadGet,
-    AttemptHeadGet,
     RunningAttemptSummary,
     ImmutableTaskMeta,
     AttemptStartSource,
@@ -71,11 +68,22 @@ pub(super) enum StmtId {
     IterationRun,
     LegacyIterationRun,
     AttemptRun,
-    IndexStatus,
     TailKind,
     TailResumed,
     TailReconcile,
-    TimelineWindow,
+    TimelineProject,
+    TimelineAttempt,
+    TimelineIteration,
+    TimelineRun,
+    TimelineSession,
+    TimelineRole,
+    TimelineEpoch,
+    TimelineH13Session,
+    TimelineH13FromSession,
+    TimelineH13ToSession,
+    TimelineH13FromEpoch,
+    TimelineH13ToEpoch,
+    GenerationInvalidate,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -216,7 +224,6 @@ fn fixed_paths() -> Vec<AccessPath> {
         AccessPath { id: StmtId::IterationRun, sql: "SELECT run_id FROM ui_iteration_ranges WHERE generation=?1 AND iteration_key=?2 LIMIT 1".into(), purpose: "Iteration ownership", indexes: &["sqlite_autoindex_ui_iteration_ranges_2"], equality_keys: &["generation", "iteration_key"], searches: &["SEARCH ui_iteration_ranges USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?)"], bound: "One unique generation/iteration_key" },
         AccessPath { id: StmtId::LegacyIterationRun, sql: "SELECT run_id FROM iterations WHERE iteration_id=?1 LIMIT 1".into(), purpose: "Legacy iteration ownership", indexes: &["sqlite_autoindex_iterations_1"], equality_keys: &["iteration_id"], searches: &["SEARCH iterations USING INDEX sqlite_autoindex_iterations_1 (iteration_id=?)"], bound: "One unique iteration_id" },
         AccessPath { id: StmtId::AttemptRun, sql: "SELECT t.run_id FROM attempts a JOIN tasks t USING(task_id) WHERE a.attempt_id=?1 LIMIT 1".into(), purpose: "Attempt ownership", indexes: &["sqlite_autoindex_attempts_1", "sqlite_autoindex_tasks_1"], equality_keys: &["attempt_id", "task_id"], searches: &["SEARCH a USING INDEX sqlite_autoindex_attempts_1 (attempt_id=?)", "SEARCH t USING INDEX sqlite_autoindex_tasks_1 (task_id=?)"], bound: "One unique attempt_id and task_id" },
-        AccessPath { id: StmtId::IndexStatus, sql: "SELECT generation,indexed_through,target_watermark,index_ready FROM ui_index_generations WHERE generation <= 9223372036854775807 ORDER BY generation DESC LIMIT 1".into(), purpose: "Current generation", indexes: &["INTEGER PRIMARY KEY"], equality_keys: &[], searches: &["SEARCH ui_index_generations USING INTEGER PRIMARY KEY (rowid<?)"], bound: "One last-row B-tree seek" },
         AccessPath { id: StmtId::TailKind, sql: "SELECT i.seq,e.payload_json FROM ui_event_index i INDEXED BY ui_events_effective_kind_h JOIN events e ON e.seq=i.seq WHERE i.run_id=?1 AND i.kind=?2 AND i.effective=1 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq DESC LIMIT 1".into(), purpose: "Latest effective lifecycle fact for one run/kind", indexes: &["ui_events_effective_kind_h","INTEGER PRIMARY KEY"], equality_keys: &["run_id", "kind", "effective"], searches: &["SEARCH i USING INDEX ui_events_effective_kind_h (run_id=? AND kind=? AND effective=? AND seq<?)","SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"], bound: "Serving generation; effective=1; seq <= H; LIMIT 1" },
         AccessPath { id: StmtId::TailResumed, sql: "SELECT i.seq,e.payload_json FROM ui_event_index i INDEXED BY ui_events_effective_kind_h JOIN events e ON e.seq=i.seq WHERE i.run_id=?1 AND i.kind='run.resumed' AND i.effective=1 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq ASC LIMIT 4".into(), purpose: "Effective run resume following incomplete", indexes: &["ui_events_effective_kind_h","INTEGER PRIMARY KEY"], equality_keys: &["run_id", "kind", "effective"], searches: &["SEARCH i USING INDEX ui_events_effective_kind_h (run_id=? AND kind=? AND effective=? AND seq>? AND seq<?)","SEARCH e USING INTEGER PRIMARY KEY (rowid=?)"], bound: "Serving generation; effective=1; incomplete < seq <= H; LIMIT 4" },
         AccessPath { id: StmtId::TailReconcile, sql: "SELECT payload_json FROM events INDEXED BY events_run_kind WHERE run_id=?1 AND kind='reconcile.run' AND seq<?2 ORDER BY seq DESC LIMIT 1".into(), purpose: "Reconciled resume predecessor", indexes: &["events_run_kind"], equality_keys: &["run_id", "kind"], searches: &["SEARCH events USING INDEX events_run_kind (run_id=? AND kind=? AND seq<?)"], bound: "seq < resume <= H, LIMIT 1 for exact run/kind" },
@@ -247,28 +254,106 @@ fn timeline_paths() -> Vec<AccessPath> {
     let columns = format!(
         "i.seq,i.run_id,i.iteration_key,r.close_seq,i.attempt_id,i.role,i.role_epoch,i.session_id,e.project_id,e.kind,CASE WHEN ({matches}) THEN e.payload_json ELSE NULL END"
     );
-    vec![AccessPath {
-        id: StmtId::TimelineWindow,
-        sql: format!(
-            "SELECT {columns} FROM ui_event_index i INDEXED BY sqlite_autoindex_ui_event_index_1 \
+    // Every branch is a separately registered exact-identity window. A shared consumed
+    // seq frontier is merged by the reader; no SQL predicate scans other identities.
+    macro_rules! identity {
+        ($id:ident, $index:literal, $column:literal, $parameter:literal) => {
+            AccessPath {
+                id: StmtId::$id,
+                sql: format!(
+                    "SELECT {columns} FROM ui_event_index i INDEXED BY {} \
+                     JOIN events e ON e.seq=i.seq \
+                     LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+                     WHERE i.generation=?1 AND i.{}={} AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14",
+                    $index, $column, $parameter
+                ),
+                purpose: stringify!($id),
+                indexes: &[$index, "INTEGER PRIMARY KEY", "sqlite_autoindex_ui_iteration_ranges_2"],
+                equality_keys: &["generation", $column, "rowid", "iteration_key"],
+                searches: &[
+                    concat!("SEARCH i USING INDEX ", $index, " (generation=? AND ", $column, "=? AND seq>? AND seq<?)"),
+                    "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                    "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+                ],
+                bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
+            }
+        };
+    }
+    vec![
+        AccessPath {
+            id: StmtId::TimelineProject,
+            sql: format!(
+                "SELECT {columns} FROM ui_event_index i INDEXED BY sqlite_autoindex_ui_event_index_1 \
             JOIN events e ON e.seq=i.seq \
             LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
             WHERE i.generation=?1 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            ),
+            purpose: "Project window only when no identity filter is supplied",
+            indexes: &[
+                "sqlite_autoindex_ui_event_index_1",
+                "INTEGER PRIMARY KEY",
+                "sqlite_autoindex_ui_iteration_ranges_2",
+            ],
+            equality_keys: &["generation", "rowid", "iteration_key"],
+            searches: &[
+                "SEARCH i USING INDEX sqlite_autoindex_ui_event_index_1 (generation=? AND seq>? AND seq<?)",
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+            ],
+            bound: "after < seq <= H; LIMIT <= TIMELINE_WINDOW_ENTRIES; filters only select payloads inside the window",
+        },
+        identity!(
+            TimelineAttempt,
+            "ui4_events_attempt_seq",
+            "attempt_id",
+            "?6"
         ),
-        purpose: "One generation/seq window for all timeline predicates, including H13; no union branch or duplicate progress",
-        indexes: &[
-            "sqlite_autoindex_ui_event_index_1",
-            "INTEGER PRIMARY KEY",
-            "sqlite_autoindex_ui_iteration_ranges_2",
-        ],
-        equality_keys: &["generation", "rowid", "iteration_key"],
-        searches: &[
-            "SEARCH i USING INDEX sqlite_autoindex_ui_event_index_1 (generation=? AND seq>? AND seq<?)",
-            "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
-            "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
-        ],
-        bound: "after < seq <= H; LIMIT <= TIMELINE_WINDOW_ENTRIES; filters only select payloads inside the window",
-    }]
+        identity!(
+            TimelineIteration,
+            "ui4_events_iteration_seq",
+            "iteration_key",
+            "?7"
+        ),
+        identity!(TimelineRun, "ui4_events_run_seq", "run_id", "?5"),
+        identity!(
+            TimelineSession,
+            "ui4_events_session_seq",
+            "session_id",
+            "?10"
+        ),
+        identity!(TimelineRole, "ui4_events_role_seq", "role", "?8"),
+        identity!(TimelineEpoch, "ui4_events_epoch_seq", "role_epoch", "?9"),
+        identity!(
+            TimelineH13Session,
+            "ui4_events_h13_session_seq",
+            "h13_session_id",
+            "?10"
+        ),
+        identity!(
+            TimelineH13FromSession,
+            "ui4_events_h13_from_session_seq",
+            "h13_from_session_id",
+            "?10"
+        ),
+        identity!(
+            TimelineH13ToSession,
+            "ui4_events_h13_to_session_seq",
+            "h13_to_session_id",
+            "?10"
+        ),
+        identity!(
+            TimelineH13FromEpoch,
+            "ui4_events_h13_from_epoch_seq",
+            "h13_from_role_epoch",
+            "?9"
+        ),
+        identity!(
+            TimelineH13ToEpoch,
+            "ui4_events_h13_to_epoch_seq",
+            "h13_to_role_epoch",
+            "?9"
+        ),
+    ]
 }
 
 mod identities;

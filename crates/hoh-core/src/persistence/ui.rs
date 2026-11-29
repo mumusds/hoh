@@ -34,11 +34,9 @@ pub(super) fn recover_live_failure(
     let latest = status(&tx)?;
     let active = status_counted(&tx, &mut super::pages::QueryStats::default())?;
     if active.index_ready {
-        tx.execute(
-            "UPDATE ui_index_generations SET active=0,index_ready=0 WHERE generation=?1",
-            [active.generation],
-        )
-        .map_err(sqlite_error)?;
+        stmt(&tx, StmtId::GenerationInvalidate)?
+            .execute([active.generation])
+            .map_err(sqlite_error)?;
     }
     if latest.index_ready || latest.generation == 0 {
         let max: i64 = stmt(&tx, StmtId::Watermark)?
@@ -48,13 +46,11 @@ pub(super) fn recover_live_failure(
     }
     let state = status(&tx)?;
     let event_id = format!("ui-index/{}/live-failure", state.generation);
-    let recorded: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE event_id=?1)",
-            [&event_id],
-            |r| r.get(0),
-        )
-        .map_err(sqlite_error)?;
+    let recorded = stmt(&tx, StmtId::SourceEventById)?
+        .query_row([&event_id], |r| r.get::<_, i64>(0))
+        .optional()
+        .map_err(sqlite_error)?
+        .is_some();
     if !recorded && let Some(project) = error.0.as_ref() {
         super::writer::insert_event(
             &tx,
@@ -241,6 +237,7 @@ fn index_base(
     } else {
         None
     };
+    let h13 = h13_members(kind, payload);
     super::query_sql::stmt(conn, super::query_sql::StmtId::ProjectionInsert)?
         .execute(params![
             generation,
@@ -255,10 +252,56 @@ fn index_base(
             payload["task_id"].as_str().filter(|s| !s.is_empty()),
             payload["candidate_id"].as_str().filter(|s| !s.is_empty()),
             kind,
-            effective
+            effective,
+            h13.session,
+            h13.from_session,
+            h13.to_session,
+            h13.from_epoch,
+            h13.to_epoch
         ])
         .map_err(sqlite_error)?;
     Ok(())
+}
+
+/// Exact H13 member facts. Session keys need not have a registered sessions row;
+/// they are source identities, not foreign keys and never imply an Attempt.
+#[derive(Debug, PartialEq, Eq)]
+struct H13Members<'a> {
+    session: Option<&'a str>,
+    from_session: Option<&'a str>,
+    to_session: Option<&'a str>,
+    from_epoch: Option<i64>,
+    to_epoch: Option<i64>,
+}
+
+fn h13_members<'a>(kind: &str, payload: &'a Value) -> H13Members<'a> {
+    let prepared = kind == "handoff.prepared";
+    let side_session = |side: &str| {
+        prepared
+            .then(|| {
+                payload[side]["session_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            })
+            .flatten()
+    };
+    let side_epoch = |side: &str| {
+        prepared
+            .then(|| payload[side]["role_epoch"].as_i64().filter(|e| *e > 0))
+            .flatten()
+    };
+    H13Members {
+        session: matches!(
+            kind,
+            "handoff.delivered" | "handoff.undelivered" | "handoff.superseded" | "session.start"
+        )
+        .then(|| payload["session_id"].as_str())
+        .flatten(),
+        from_session: side_session("from"),
+        to_session: side_session("to"),
+        from_epoch: side_epoch("from"),
+        to_epoch: side_epoch("to"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

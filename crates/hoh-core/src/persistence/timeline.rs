@@ -530,9 +530,10 @@ fn validate_cross_run(
     Ok(())
 }
 
-/// A single generation/seq window serves every filter, including H13 session unions.
-/// Filtering is evaluated only in CASE, after selecting this bounded key range. Using the
-/// generation-leading primary key also prevents retained generations from expanding page work.
+/// Seek only the named identity's history (DC-S5d). H13 branches are exact-key windows,
+/// each limited to win_limit. After a sorted union, only the first win_limit distinct seqs
+/// are consumed. The common seq cursor is every branch's consumed frontier; prefetched
+/// entries above it are re-read next time. Thus overlapping members neither skip nor repeat.
 #[allow(clippy::too_many_arguments)]
 fn fetch_window(
     conn: &Connection,
@@ -561,27 +562,58 @@ fn fetch_window(
         h.into(),
         win_limit.into(),
     ];
-    let mut statement = stmt(conn, StmtId::TimelineWindow)?;
-    let rows = statement
-        .query_map(params_from_iter(args.iter()), |row| {
-            Ok(RawIndexRow {
-                seq: row.get(0)?,
-                run_id: row.get(1)?,
-                raw_iteration_key: row.get(2)?,
-                close_seq: row.get(3)?,
-                attempt_id: row.get(4)?,
-                role: row.get(5)?,
-                role_epoch: row.get(6)?,
-                session_id: row.get(7)?,
-                project_id: row.get(8)?,
-                kind: row.get(9)?,
-                payload_json: row.get(10)?,
+    let ids: &[StmtId] = if filter.attempt_id.is_some() {
+        &[StmtId::TimelineAttempt]
+    } else if filter.iteration_id.is_some() {
+        &[StmtId::TimelineIteration]
+    } else if filter.run_id.is_some() {
+        &[StmtId::TimelineRun]
+    } else if filter.session_id.is_some() {
+        &[
+            StmtId::TimelineSession,
+            StmtId::TimelineH13Session,
+            StmtId::TimelineH13FromSession,
+            StmtId::TimelineH13ToSession,
+        ]
+    } else if filter.role.is_some() {
+        &[StmtId::TimelineRole]
+    } else if filter.role_epoch.is_some() {
+        &[
+            StmtId::TimelineEpoch,
+            StmtId::TimelineH13FromEpoch,
+            StmtId::TimelineH13ToEpoch,
+        ]
+    } else {
+        &[StmtId::TimelineProject]
+    };
+    let mut rows = Vec::new();
+    for &id in ids {
+        let mut statement = stmt(conn, id)?;
+        let branch = statement
+            .query_map(params_from_iter(args.iter()), |row| {
+                Ok(RawIndexRow {
+                    seq: row.get(0)?,
+                    run_id: row.get(1)?,
+                    raw_iteration_key: row.get(2)?,
+                    close_seq: row.get(3)?,
+                    attempt_id: row.get(4)?,
+                    role: row.get(5)?,
+                    role_epoch: row.get(6)?,
+                    session_id: row.get(7)?,
+                    project_id: row.get(8)?,
+                    kind: row.get(9)?,
+                    payload_json: row.get(10)?,
+                })
             })
-        })
-        .map_err(sqlite_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(sqlite_error)?;
-    stats.record_stmt(&statement);
+            .map_err(sqlite_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sqlite_error)?;
+        stats.record_stmt(&statement);
+        rows.extend(branch);
+    }
+    rows.sort_unstable_by_key(|r| r.seq);
+    rows.dedup_by_key(|r| r.seq);
+    rows.truncate(win_limit as usize);
     Ok(rows)
 }
 

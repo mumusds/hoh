@@ -756,6 +756,14 @@ pub(crate) fn first_row_to_end<T>(
 
 /// Apply the per-connection settings (journal_mode is a property of the database and set by the writer only).
 fn configure(conn: &Connection, options: &Options, writer: bool) -> Result<(), PersistError> {
+    conn.set_prepared_statement_cache_capacity(128);
+    // Registered paths have fixed, audited plans. Prevent parameter-sensitive replanning
+    // when cached statements clear/rebind their parameters between cursor pages.
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG,
+        true,
+    )
+    .map_err(sqlite_error)?;
     if writer {
         let mode: String = first_row_to_end(conn, "PRAGMA journal_mode=WAL", |r| r.get(0))
             .map_err(sqlite_error)?;
