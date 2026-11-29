@@ -17,10 +17,14 @@ for var in $(compgen -e); do
 done
 export CLIPPY_CONF_DIR="$PWD"
 logs="$(mktemp -d)"; trap 'rm -rf "$logs"' EXIT
-# The members declare no features (the scan refuses them), so the dev and the release build are every build
-# (M2T01R-32, -35, -39: code under cfg(not(debug_assertions)) is compiled in the release profile only).
+# Workspace members declare no Cargo features except hoh-app's empty tui-acceptance (CR-045: not in default, enables
+# nothing, and product sources do not cfg on it). The dev and the release build without that feature are every product
+# build (M2T01R-32, -35, -39: code under cfg(not(debug_assertions)) is compiled in the release profile only).
 cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee "$logs/clippy.log"
 cargo clippy --workspace --all-targets --release --locked -- -D warnings 2>&1 | tee -a "$logs/clippy.log"
+# CR-045: lint the code tui-acceptance compiles (tests only) in dev, then release. The workspace runs above stay.
+cargo clippy -p hoh-app --all-targets --locked --features tui-acceptance -- -D warnings 2>&1 | tee -a "$logs/clippy.log"
+cargo clippy -p hoh-app --all-targets --release --locked --features tui-acceptance -- -D warnings 2>&1 | tee -a "$logs/clippy.log"
 # An entry that does not resolve is only a warning of clippy's configuration, so it fails here.
 if grep -q 'does not refer to a reachable function' "$logs/clippy.log"; then
   echo 'static: a clippy.toml disallowed-methods entry does not resolve' >&2

@@ -15,6 +15,11 @@ path = "src/lib.rs"
 name = "hoh"
 path = "src/main.rs"
 
+[features]
+# CR-045 / REQ-015: registers formal terminal-matrix tests only. Empty, and not in default,
+# so it enables no dependency feature. No product source cfgs on it (M4-T07 S3 will).
+tui-acceptance = []
+
 [dependencies]
 hoh-core = { path = "../hoh-core" }
 hoh-agents = { path = "../hoh-agents" }

@@ -26,8 +26,13 @@ The boundary is enforced by the compiler, and this scan checks that nothing swit
    directories (M2T01R-40) and no product root outside its member's src/ (M2T01R-46), no path dependency is outside
    the workspace (M2T01R-48), static.sh lints the dev and the release profile (`cfg(debug_assertions)`, M2T01R-39)
    and no other profile or `panic` setting exists (M2T01R-44), persistence/ defines no macros (M2T01R-49),
-   the members declare no Cargo features (so
-   the one build clippy checks is the build, M2T01R-32/-35), and no product source has a `clippy` cfg predicate
+   the members declare no Cargo features except the one CR-045 entry (hoh-app's empty `tui-acceptance`, absent from
+   `default`, enabling nothing; `cargo metadata --all-features` still enables it for these dependency checks,
+   M2T01R-32/-35). A `feature = "tui-acceptance"` predicate (`cfg`, `cfg_attr`'s condition, `cfg!`, including
+   `any`/`all`/`not` nests) is a hit in every member's src/ and build.rs and anywhere outside `crates/hoh-app/tests/`;
+   under that tests/ directory only a positive predicate is allowed, so `cfg(not(feature = "tui-acceptance"))` is a hit
+   in tests too (a test that exists only without the feature is invisible to the feature clippy). No product source has
+   a `clippy` cfg predicate
    (`cfg(not(clippy))` would compile code clippy never sees, M2T01R-36) or one taken from a macro argument. `forbid` makes the compiler
    reject any later `allow` of the lint, however it is written or generated (raw identifiers, `cfg_attr`, macros).
    Every .rs file of the member directories but the build output is also read: no `allow`/`expect` of the lint or a
@@ -283,6 +288,64 @@ def is_embedded_markdown(root: Path, lexical: Path, embedded: set) -> bool:
     """Whether a path as written (joined to its base, not normalised) leads, through no symbolic link, to a usable
     embedded_markdown entry (CR-034)."""
     return linkless_file(root, lexical) in embedded
+
+
+# The one Cargo feature a member may declare (CR-045). The record lives in the whitelist, like CR-034's exception;
+# the scan accepts only this shape, so a different JSON entry allows nothing.
+FEATURE_ALLOW_EXACT = {'member': 'hoh-app', 'feature': 'tui-acceptance', 'enables': []}
+TUI_ACCEPTANCE_TESTS = 'crates/hoh-app/tests/'
+
+
+def load_feature_allow(root: Path) -> tuple[dict | None, str | None]:
+    """(entry, problem). The entry is the one exact allow when the whitelist has it. A present entry of any other
+    shape is a problem and allows nothing. No key (or an unreadable whitelist) allows nothing and is not itself a hit;
+    check 6 reports an unreadable whitelist."""
+    try:
+        data = json.loads((root / WHITELIST).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(data, dict) or 'feature_allow' not in data:
+        return None, None
+    entry = data['feature_allow']
+    if not isinstance(entry, dict):
+        return None, 'feature_allow is not the one object'
+    reason = entry.get('reason')
+    body = {k: entry[k] for k in entry if k != 'reason'}
+    if body != FEATURE_ALLOW_EXACT or not isinstance(entry.get('enables'), list):
+        return None, 'feature_allow is not hoh-app / tui-acceptance / []'
+    if not isinstance(reason, str) or not reason.strip():
+        return None, 'feature_allow: no reason given'
+    return entry, None
+
+
+def record_member_features(packages: dict, members, feature_allow: dict | None, hits: list) -> None:
+    """Check 1's feature rule (M2T01R-35, CR-045). Empty `packages[].features` is the normal case. hoh-app may
+    declare exactly `{tui-acceptance: []}` when `feature_allow` is the one exact entry: the value enables nothing,
+    and a `default` key (even `default = []`) is not that map, so the feature is not on by default. Anything else,
+    including another member, another feature, a non-empty list (`rusqlite/blob`, `dep:x`) and the implicit feature
+    Cargo metadata gives an optional dependency (`{"q": ["dep:q"]}`), stays a features hit."""
+    exact = None
+    if feature_allow is not None:
+        exact = {feature_allow['feature']: list(feature_allow['enables'])}
+    used = False
+    for member in members:
+        package = packages[member]
+        declared = package.get('features') or {}
+        if not isinstance(declared, dict):
+            hits.append({'path': package['manifest_path'], 'kind': 'features',
+                         'match': f"{package['name']} features are not an object"})
+            continue
+        if not declared:
+            continue
+        name = package['name']
+        if exact is not None and name == feature_allow['member'] and declared == exact:
+            used = True
+            continue
+        hits.append({'path': package['manifest_path'], 'kind': 'features',
+                     'match': f"{name} declares {sorted(declared)}"})
+    if feature_allow is not None and not used:
+        hits.append({'path': WHITELIST, 'kind': 'features',
+                     'match': 'feature_allow: hoh-app does not declare exactly tui-acceptance = []'})
 
 
 # Markdown here is prose about the system, not something the product runs or embeds.
@@ -601,7 +664,7 @@ def load_metadata(root: Path, path: Path | None) -> dict:
     return json.loads(r.stdout)
 
 
-def dependency_checks(metadata: dict, hits: list) -> list[dict]:
+def dependency_checks(metadata: dict, hits: list, feature_allow: dict | None = None) -> list[dict]:
     """Check 1; returns the allowed dev-dependency uses."""
     packages = {p['id']: p for p in metadata['packages']}
     nodes = {n['id']: n for n in metadata['resolve']['nodes']}
@@ -625,12 +688,10 @@ def dependency_checks(metadata: dict, hits: list) -> list[dict]:
         # clippy run or the source checks (M2T01R-48).
         if p.get('source') is None and p['id'] not in members:
             hits.append({'path': p['manifest_path'], 'kind': 'path-dependency', 'match': f"{p['name']} is not a workspace member"})
-    for member in members:
-        if packages[member].get('features'):
-            # A feature can compile code clippy never sees (`cfg(not(feature = …))` against an all-features lint, or
-            # the reverse) and can switch on dependency APIs; the members declare none (M2T01R-35).
-            hits.append({'path': packages[member]['manifest_path'], 'kind': 'features',
-                         'match': f"{packages[member]['name']} declares {sorted(packages[member]['features'])}"})
+    # A feature can compile code clippy never sees (`cfg(not(feature = …))` against an all-features lint, or the
+    # reverse) and can switch on dependency APIs (M2T01R-35). CR-045 allows one empty feature; `--all-features` above
+    # still enables it, so a non-empty value shows up in the dependency feature checks.
+    record_member_features(packages, members, feature_allow, hits)
     for node in nodes.values():
         if packages[node['id']]['name'] == 'rusqlite':
             extra = sorted(set(node.get('features') or []) - KNOWN_RUSQLITE_FEATURES)
@@ -924,11 +985,14 @@ def blob_boundary_checks(rel: str, code: str, literals: list, hits: list) -> Non
 
 def scan(root: Path, metadata: dict) -> dict:
     hits = []
+    feature_allow, feature_allow_problem = load_feature_allow(root)
+    if feature_allow_problem:
+        hits.append({'path': WHITELIST, 'kind': 'features', 'match': feature_allow_problem})
     data = read_as_data(root)
     embedded = {rel for rel, why in embedded_markdown(root).items() if embedded_markdown_problem(root, rel, why) is None}
     allow = append_only_allow(root)
     used_allow: set = set()
-    dev_uses = dependency_checks(metadata, hits)
+    dev_uses = dependency_checks(metadata, hits, feature_allow)
     lint_configuration_checks(root, metadata, hits)
     files = rust_files(root, metadata)
     blob_enabled = any('blob' in n.get('features', []) and next(
@@ -946,7 +1010,10 @@ def scan(root: Path, metadata: dict) -> dict:
     for path in files:
         rel = rel_to(path, root)
         doc_comments: list = []
-        code, literals = split_rust(path.read_text(encoding='utf-8', errors='replace'), doc_comments)
+        raw = path.read_text(encoding='utf-8', errors='replace')
+        for problem in tui_acceptance_cfg_problems(rel, raw):
+            hits.append({'path': rel, 'kind': 'tui-acceptance-cfg', 'match': problem})
+        code, literals = split_rust(raw, doc_comments)
         blob_boundary_checks(rel, code, literals, hits)
         # Whitespace removed and raw identifiers read as plain ones (M2T01R-23, -27).
         compact = [re.sub(r'\br#', '', re.sub(r'\s+', '', attr)) for attr in attributes(code)]
@@ -1219,6 +1286,205 @@ def cfg_predicates(code: str) -> list[str]:
             i += 1
         out.append(' '.join(code[m.end():cut if cut is not None else i].split()))
     return out
+
+
+# `feature = "tui-acceptance"` as a cfg string: a plain literal or a raw literal (`r"…"`, `r#"…"#`).
+FEATURE_EQ = re.compile(r'\bfeature\s*=\s*(?:r(#*)"tui-acceptance"\1|"tui-acceptance")')
+
+
+def tui_acceptance_cfg_problems(rel: str, text: str) -> list[str]:
+    """CR-045. Hits for `feature = "tui-acceptance"` in cfg / cfg_attr / cfg!. Fail closed: a predicate that does not
+    parse, or the same tokens outside a cfg, is a hit. Allowed only as a positive predicate under
+    `crates/hoh-app/tests/` — `not(feature = "tui-acceptance")` is a hit everywhere, including there, because a test
+    compiled only without the feature is invisible to `cargo clippy --features tui-acceptance`. Comments and string
+    literals are not conditions. A cfg a macro builds without this literal in the source is out of reach (M2T01R-53)."""
+    if 'tui-acceptance' not in text:
+        return []
+    code, literals = split_rust(text)
+    string_spans = [(a, b) for a, b, _ in literals]
+
+    def comment_at(i: int) -> bool:
+        if i < 0 or i >= len(text) or text[i] == code[i]:
+            return False
+        return not any(a <= i < b for a, b in string_spans)
+
+    def in_string(i: int) -> bool:
+        return any(a <= i < b for a, b in string_spans)
+
+    def ignored(match: re.Match) -> bool:
+        if comment_at(match.start()):
+            return True
+        return any(a <= match.start() and match.end() <= b for a, b in string_spans)
+
+    # feature-keyword index -> negated (True/False) or None when the enclosing cfg did not parse.
+    classified: dict[int, bool | None] = {}
+    openings = []
+    for m in re.finditer(r'\bcfg(_attr)?\s*!?\s*\(', text):
+        if comment_at(m.start()) or in_string(m.start()):
+            continue
+        open_paren = m.end() - 1
+        if open_paren < 0 or text[open_paren] != '(':
+            continue
+        close = _match_paren(text, open_paren, comment_at, string_spans)
+        if close is None:
+            for fm in FEATURE_EQ.finditer(text, open_paren):
+                if not ignored(fm):
+                    classified.setdefault(fm.start(), None)
+            continue
+        openings.append((open_paren, close, m.group(1) == '_attr'))
+    for open_paren, close, is_attr in sorted(openings, reverse=True):
+        pred_end = _cfg_predicate_end(text, open_paren, close, is_attr, comment_at, string_spans)
+        found = _parse_feature_negation(text, open_paren + 1, pred_end, comment_at)
+        if found is None:
+            for fm in FEATURE_EQ.finditer(text, open_paren + 1, pred_end):
+                if not ignored(fm):
+                    classified.setdefault(fm.start(), None)
+            continue
+        for pos, negated in found:
+            classified[pos] = negated
+    allowed_dir = rel.startswith(TUI_ACCEPTANCE_TESTS)
+    problems = []
+    matches = [fm for fm in FEATURE_EQ.finditer(text) if not ignored(fm)]
+    positions = {fm.start() for fm in matches} | set(classified)
+    for pos in sorted(positions):
+        status = classified.get(pos, 'absent')
+        if status is True or (status is False and not allowed_dir) or status is None or status == 'absent':
+            if status is True:
+                problems.append('not(feature = "tui-acceptance")')
+            elif status is False:
+                problems.append('feature = "tui-acceptance"')
+            else:
+                problems.append('unparsed feature = "tui-acceptance"')
+    return problems
+
+
+def _match_paren(text: str, open_at: int, comment_at, string_spans: list[tuple[int, int]]) -> int | None:
+    depth, i, n = 0, open_at, len(text)
+    while i < n:
+        if comment_at(i):
+            i += 1
+            continue
+        end = next((b for a, b in string_spans if a <= i < b), None)
+        if end is not None:
+            i = end
+            continue
+        if text[i] == '(':
+            depth += 1
+        elif text[i] == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _cfg_predicate_end(text: str, open_paren: int, close: int, is_attr: bool, comment_at,
+                       string_spans: list[tuple[int, int]]) -> int:
+    """cfg_attr(predicate, attrs): the condition stops at the first comma at depth 1. cfg and cfg! use the whole."""
+    if not is_attr:
+        return close
+    depth, i = 1, open_paren + 1
+    while i < close:
+        if comment_at(i):
+            i += 1
+            continue
+        end = next((b for a, b in string_spans if a <= i < b), None)
+        if end is not None:
+            i = end
+            continue
+        if text[i] == '(':
+            depth += 1
+        elif text[i] == ')':
+            depth -= 1
+        elif text[i] == ',' and depth == 1:
+            return i
+        i += 1
+    return close
+
+
+def _skip_ws_comments(text: str, i: int, end: int, comment_at) -> int:
+    while i < end and (text[i].isspace() or comment_at(i)):
+        i += 1
+    return i
+
+
+def _parse_rust_string(text: str, i: int, end: int) -> tuple[str, int] | None:
+    raw = re.match(r'r(#*)"', text[i:end])
+    if raw:
+        body = i + raw.end()
+        close = '"' + raw.group(1)
+        j = text.find(close, body, end + len(close))
+        if j < 0 or j + len(close) > end:
+            return None
+        return text[body:j], j + len(close)
+    if i >= end or text[i] != '"':
+        return None
+    j = i + 1
+    while j < end and text[j] != '"':
+        j += 2 if text[j] == '\\' else 1
+    if j >= end or text[j] != '"':
+        return None
+    try:
+        return decode(text[i + 1:j]), j + 1
+    except ValueError:
+        return None
+
+
+def _parse_feature_negation(text: str, start: int, end: int, comment_at) -> list[tuple[int, bool]] | None:
+    """Feature predicates in one cfg condition, each with whether a `not` applies to it. None if the condition does
+    not parse (fail closed)."""
+    found: list[tuple[int, bool]] = []
+
+    def expr(i: int, negated: bool) -> int | None:
+        i = _skip_ws_comments(text, i, end, comment_at)
+        if i >= end:
+            return None
+        m = re.match(r'[A-Za-z_][A-Za-z0-9_]*', text[i:end])
+        if not m:
+            return None
+        name, name_at = m.group(0), i
+        i = _skip_ws_comments(text, i + m.end(), end, comment_at)
+        if i < end and text[i] == '(':
+            if name not in ('not', 'any', 'all'):
+                return None
+            i += 1
+            if name == 'not':
+                i = expr(i, not negated)
+                if i is None:
+                    return None
+                i = _skip_ws_comments(text, i, end, comment_at)
+                if i >= end or text[i] != ')':
+                    return None
+                return i + 1
+            i = _skip_ws_comments(text, i, end, comment_at)
+            if i < end and text[i] == ')':
+                return i + 1
+            while True:
+                i = expr(i, negated)
+                if i is None:
+                    return None
+                i = _skip_ws_comments(text, i, end, comment_at)
+                if i < end and text[i] == ',':
+                    i += 1
+                    continue
+                if i < end and text[i] == ')':
+                    return i + 1
+                return None
+        if i < end and text[i] == '=':
+            i = _skip_ws_comments(text, i + 1, end, comment_at)
+            parsed = _parse_rust_string(text, i, end)
+            if parsed is None:
+                return None
+            value, i = parsed
+            if name == 'feature' and value == 'tui-acceptance':
+                found.append((name_at, negated))
+            return i
+        return i
+
+    done = expr(start, False)
+    if done is None or _skip_ws_comments(text, done, end, comment_at) != end:
+        return None
+    return found
 
 
 def json_strings(value) -> list[str]:
