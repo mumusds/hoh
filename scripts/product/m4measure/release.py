@@ -119,6 +119,9 @@ def run(phase, environment, evidence, say, setup_only=False):
         result = fixture_verify.verify(ref, owned, builds.get('helper', {}), evidence)
         say(result['detail'])
         return 0 if result['status'] == 'PASS' else 1
+    if phase == 'backfill':
+        import backfill
+        return backfill.release_phase(evidence, phases.load_limits(environment)['backfill'], say)
     if phase == 'measure':  # R2
         import measure
         return measure.run(evidence, say, setup_only)

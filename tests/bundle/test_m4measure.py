@@ -2792,6 +2792,58 @@ class BackfillLogReader(unittest.TestCase):
         self.assertIn('BACKFILL_CHECKPOINT',[c for c,_ in bad])
 
 
+class BackfillRelease(unittest.TestCase):
+    """ADR-042 decision 3: the release backfill phase uses the two verified clones on the private manager's service path
+    (slice R2). Until that path is present it fails explicitly and starts no substitute workload. Synthetic records."""
+    def evidence(self):
+        import collect
+        from unittest import mock
+        ev=tmpdir(self)
+        env=mock.patch.dict(os.environ,{k:v for k,v in os.environ.items() if k!='HOH_M4_EXEC_ID'},clear=True)
+        env.start();self.addCleanup(env.stop)
+        collect.begin(ev);(ev/'m4/fixture').mkdir(parents=True)
+        def put(rel,data):
+            p=ev/rel;p.write_text(json.dumps(data));return {'path':rel,'sha256':collect.sha256_file(p)}
+        clones=[{'name':n,'root':str(ev/'clones'/n)} for n in ('backfill-normal','backfill-kill')]
+        record=put('m4/fixture/record.json',{'record':{'status':'PASS','clones':clones}})
+        manifest=put('m4/fixture/manifest.json',{'readback':{'iterations':[['run-1',1,'c',
+            'repair',1,2,'i']],'max_seq':2}})
+        collect.bound_json(ev,ev/'m4/fixture.json',{'fixture':{'record':record,'manifest':manifest}})
+        collect.bound_json(ev,ev/'m4/builds.json',{'builds':{'helper':{'binary':str(ev/'no-helper')}}})
+        (ev/'m4/fixture/ranges.txt').write_text('0 2\n')
+        return ev
+    def test_without_the_private_manager_path_the_phase_fails_and_starts_nothing(self):
+        import backfill
+        from unittest import mock
+        ev=self.evidence()
+        with mock.patch.dict(sys.modules,{'private':None}),mock.patch.object(backfill,'subcase') as sub:
+            with self.assertRaisesRegex(ValueError,'slice R2'):backfill.release_phase(ev,600,lambda t:None)
+        sub.assert_not_called();self.assertFalse((ev/'m4/backfill').exists())
+    def test_both_clones_run_in_series_on_one_budget_and_are_bound(self):
+        import backfill,collect,types
+        from unittest import mock
+        ev=self.evidence();calls=[]
+        fake=types.SimpleNamespace(backfill_launch=lambda e,name,project,run:('launch',name,str(project),run))
+        def sub(name,project,launch,**kw):
+            calls.append((name,launch,kw['kill_it'],kw['deadline']))
+            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'}}
+        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
+            self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
+        self.assertEqual([(c[0],c[2]) for c in calls],[('backfill-normal',False),('backfill-kill',True)])
+        self.assertEqual(calls[0][3],calls[1][3]);self.assertEqual(calls[0][1][3],'run-1')
+        for n in ('backfill-normal','backfill-kill'):
+            self.assertEqual(collect.read_bound(ev,ev/'m4/backfill'/f'{n}.json')['backfill']['status'],'PASS')
+    def test_unequal_index_digests_fail_the_phase(self):
+        import backfill,types
+        from unittest import mock
+        ev=self.evidence();digests=iter(['a','b'])
+        fake=types.SimpleNamespace(backfill_launch=lambda *a:None)
+        def sub(name,project,launch,**kw):
+            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':next(digests)}}
+        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
+            self.assertEqual(backfill.release_phase(ev,500,lambda t:None),1)
+
+
 # ---- ADR-042 R2 (decision 10): the lifecycle experiment's interval criteria, pure data. ----
 class LifecycleChecks(unittest.TestCase):
     """lifecycle_checks: proof within 30 s of the ending and of the trigger, the trigger not before the ending; a
