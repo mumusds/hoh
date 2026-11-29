@@ -677,3 +677,23 @@ fn cr044_guard_refuses_external_connection_helpers_and_transaction_sql_bypass() 
         assert!(unregistered(source), "transitive escape: {source}");
     }
 }
+
+mod completeness;
+
+// Run cache checks through the real per-connection configuration on a private WAL database.
+pub(in crate::persistence) fn configured_copy(
+    fixture: &Connection,
+) -> R<(tempfile::TempDir, Connection)> {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-s5-cache-")
+        .tempdir()?;
+    let file = dir.path().join("query.db");
+    fixture.execute("VACUUM INTO ?1", [file.to_string_lossy().as_ref()])?;
+    let conn = Connection::open(file)?;
+    crate::persistence::configure(
+        &conn,
+        &crate::persistence::Options::new(crate::spawn::Direct::shared()),
+        true,
+    )?;
+    Ok((dir, conn))
+}
