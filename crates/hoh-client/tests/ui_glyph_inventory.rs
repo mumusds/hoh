@@ -480,6 +480,31 @@ impl Selection {
 /// the scan, and so does an entry no site matches.
 const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
     (
+        "hoh-core",
+        "persistence::join::join",
+        "join.rs:144: lowercases the ASCII classification Debug name for event JSON",
+    ),
+    (
+        "hoh-core",
+        "persistence::closing::reconcile_in::{closure#13}",
+        "closing.rs:651: lowercases the ASCII classification Debug name for event JSON",
+    ),
+    (
+        "hoh-core",
+        "persistence::questions::choose",
+        "questions.rs:659: normalizes the runtime reply for choice matching; no generated UI text",
+    ),
+    (
+        "hoh-core",
+        "persistence::questions::choose::{closure#1}",
+        "questions.rs:663: two sites normalize the runtime choice ID and label for reply matching; no generated UI text",
+    ),
+    (
+        "hoh-core",
+        "verification::acceptance::normalise",
+        "acceptance.rs:320: normalizes runtime acceptance names for matching; no generated UI text",
+    ),
+    (
         "hoh-client",
         "client::encode::{closure#0}",
         "the unreserved ASCII bytes of a percent-encoded path segment or query value (client.rs encode): ASCII only",
@@ -1662,55 +1687,118 @@ fn scalar_bits(t: &[Tok], k: usize) -> Result<&'static str, String> {
     Ok("scalar bits constant")
 }
 
-/// What a line makes a char from at run time, if it does.
+/// The matching `>` of a MIR type's `<` (including nested generic arguments).
+fn angle_end(t: &[Tok], open: usize) -> Option<usize> {
+    if t.get(open) != Some(&Tok::Lt) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (at, token) in t.iter().enumerate().skip(open) {
+        match token {
+            Tok::Lt => depth += 1,
+            Tok::Gt => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// What a line can make a char from, including a conversion taken as a function pointer.
 fn computed_char(t: &[Tok]) -> Option<&'static str> {
     for k in 0..t.len() {
-        let at = |o: usize| t.get(k + o);
-        if ident(at(0)) == Some("as") && ident(at(1)) == Some("char") && at(2) == Some(&Tok::P('('))
+        if ident(t.get(k)) == Some("as")
+            && ident(t.get(k + 1)) == Some("char")
+            && t.get(k + 2) == Some(&Tok::P('('))
         {
             return Some("a cast to char");
         }
-        if at(0) == Some(&Tok::Lt)
-            && ident(at(1)) == Some("impl")
-            && ident(at(2)) == Some("char")
-            && at(3) == Some(&Tok::Gt)
-            && at(4) == Some(&Tok::Colons)
-            && let Some(m) = ident(at(5))
-            && ["from_u32", "from_u32_unchecked", "from_digit"].contains(&m)
-        {
-            return Some("char::from_u32, from_u32_unchecked or from_digit");
+        let Some(end) = angle_end(t, k) else {
+            continue;
+        };
+        if t.get(end + 1) != Some(&Tok::Colons) {
+            continue;
         }
-        if at(0) == Some(&Tok::Lt)
-            && ident(at(1)) == Some("char")
-            && ident(at(2)) == Some("as")
-            && let Some(r) = runs(&t[k + 3..]).into_iter().next()
-        {
-            let mut after = k + 3 + r.end;
-            // The trait's generic arguments: `From<u8>`.
-            if t.get(after) == Some(&Tok::Lt) {
-                let mut depth = 0usize;
-                while let Some(x) = t.get(after) {
-                    match x {
-                        Tok::Lt => depth += 1,
-                        Tok::Gt => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    after += 1;
-                }
-                after += 1;
-            }
-            if r.segs.last().is_some_and(|s| s == "From" || s == "TryFrom")
-                && t.get(after) == Some(&Tok::Gt)
-                && t.get(after + 1) == Some(&Tok::Colons)
-                && matches!(ident(t.get(after + 2)), Some("from" | "try_from"))
+        let Some(method) = ident(t.get(end + 2)) else {
+            continue;
+        };
+        let inner = &t[k + 1..end];
+        if ident(inner.first()) == Some("impl") {
+            if ident(inner.get(1)) == Some("char")
+                && ["from_u32", "from_u32_unchecked", "from_digit"].contains(&method)
             {
+                return Some("char::from_u32, from_u32_unchecked or from_digit");
+            }
+            if matches!(ident(inner.get(1)), Some("char" | "str"))
+                && ["to_uppercase", "to_lowercase"].contains(&method)
+            {
+                return Some("char or str case mapping");
+            }
+        }
+        // The trait-qualified form is `<Self as Trait<Args>>::method`; `as` inside a nested type is not its split.
+        let mut depth = 0usize;
+        let split = inner.iter().position(|token| {
+            match token {
+                Tok::Lt => depth += 1,
+                Tok::Gt => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && ident(Some(token)) == Some("as")
+        });
+        let Some(split) = split else {
+            continue;
+        };
+        let self_ty = &inner[..split];
+        let trait_ty = &inner[split + 1..];
+        let Some(trait_path) = runs(trait_ty).into_iter().find(|r| r.at == 0) else {
+            continue;
+        };
+        if !matches!(
+            trait_path.segs.first().map(String::as_str),
+            Some("std" | "core")
+        ) {
+            continue;
+        }
+        let trait_name = trait_path.segs.last()?.as_str();
+        let char_self = self_ty.len() == 1 && ident(self_ty.first()) == Some("char");
+        let generic_self = self_ty.len() == 1
+            && ident(self_ty.first())
+                .is_some_and(|n| n.chars().next().is_some_and(char::is_uppercase));
+        if ["From", "TryFrom"].contains(&trait_name) && ["from", "try_from"].contains(&method) {
+            if char_self {
                 return Some("char::from or char::try_from");
             }
+            if generic_self {
+                return Some("generic From or TryFrom can be instantiated with char");
+            }
+        }
+        let args = trait_path.end;
+        if ["Into", "TryInto"].contains(&trait_name)
+            && ["into", "try_into"].contains(&method)
+            && trait_ty.get(args) == Some(&Tok::Lt)
+            && ident(trait_ty.get(args + 1)) == Some("char")
+            && trait_ty.get(args + 2) == Some(&Tok::Gt)
+        {
+            return Some("Into<char> or TryInto<char>");
+        }
+        if char_self && trait_name == "Step" {
+            return Some("char as Step");
+        }
+        if ["Iterator", "DoubleEndedIterator", "IntoIterator"].contains(&trait_name)
+            && runs(self_ty).iter().any(|r| {
+                r.segs
+                    .last()
+                    .is_some_and(|s| ["Range", "RangeInclusive", "RangeFrom"].contains(&s.as_str()))
+                    && self_ty.get(r.end) == Some(&Tok::Lt)
+                    && ident(self_ty.get(r.end + 1)) == Some("char")
+                    && self_ty.get(r.end + 2) == Some(&Tok::Gt)
+            })
+        {
+            return Some("a char range used as an iterator");
         }
     }
     runs(t).into_iter().find_map(|r| {
@@ -4497,6 +4585,85 @@ fn cargo_renamed_ratatui_is_refused_with_either_extern_spelling_round_five() {
             {
                 failures.push(format!("{profile:?} {declaration:?}: {got:?}"));
             }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn conversions_ranges_and_case_mapping_need_reasons_round_five() {
+    let code = r#"#![feature(step_trait)]
+pub fn into(x: u8) -> char { x.into() }
+pub fn try_into(x: u32) -> Result<char, std::char::CharTryFromError> { x.try_into() }
+pub fn into_generic<T: Into<char>>(x: T) -> char { x.into() }
+pub fn try_into_generic<T: TryInto<char>>(x: T) -> Result<char, T::Error> { x.try_into() }
+pub fn into_ptr() -> fn(u8) -> char { <u8 as Into<char>>::into }
+pub fn try_into_ptr() -> fn(u32) -> Result<char, std::char::CharTryFromError> { <u32 as TryInto<char>>::try_into }
+pub fn from_generic<T: From<u8>>(x: u8) -> T { T::from(x) }
+pub fn try_from_generic<T: TryFrom<u32>>(x: u32) -> Result<T, T::Error> { T::try_from(x) }
+pub fn from_instantiated(x: u8) -> char { from_generic::<char>(x) }
+pub fn try_from_instantiated(x: u32) -> Option<char> { try_from_generic::<char>(x).ok() }
+pub fn from_ptr() -> fn(u8) -> char { <char as From<u8>>::from }
+pub fn try_from_ptr() -> fn(u32) -> Result<char, std::char::CharTryFromError> { <char as TryFrom<u32>>::try_from }
+pub fn range(i: usize) -> Option<char> { ('▁'..'█').nth(i) }
+pub fn inclusive(i: usize) -> Option<char> { ('▁'..='█').nth(i) }
+pub fn range_from(i: usize) -> Option<char> { ('▁'..).nth(i) }
+pub fn range_back(i: usize) -> Option<char> { ('▁'..='█').nth_back(i) }
+pub fn range_ptr() -> fn(&mut std::ops::Range<char>) -> Option<char> { <std::ops::Range<char> as Iterator>::next }
+pub fn step(c: char, n: usize) -> Option<char> { <char as std::iter::Step>::forward_checked(c, n) }
+pub fn upper_str(s: &str) -> String { s.to_uppercase() }
+pub fn lower_str(s: &str) -> String { s.to_lowercase() }
+pub fn upper_char(c: char) -> std::char::ToUppercase { c.to_uppercase() }
+pub fn lower_char(c: char) -> std::char::ToLowercase { c.to_lowercase() }
+"#;
+    // Generic conversion bodies are registered too: their T can be instantiated with char.
+    const LISTED: &[(&str, &str, &str)] = &[
+        ("k", "into", "synthetic u8 to char"),
+        ("k", "try_into", "synthetic u32 to char"),
+        ("k", "into_generic", "synthetic generic Into<char>"),
+        ("k", "try_into_generic", "synthetic generic TryInto<char>"),
+        ("k", "into_ptr", "synthetic Into<char> pointer"),
+        ("k", "try_into_ptr", "synthetic TryInto<char> pointer"),
+        (
+            "k",
+            "from_generic",
+            "synthetic From<T> instantiated with char",
+        ),
+        (
+            "k",
+            "try_from_generic",
+            "synthetic TryFrom<T> instantiated with char",
+        ),
+        ("k", "from_ptr", "synthetic From pointer"),
+        ("k", "try_from_ptr", "synthetic TryFrom pointer"),
+        ("k", "range", "synthetic char range"),
+        ("k", "inclusive", "synthetic inclusive char range"),
+        ("k", "range_from", "synthetic unbounded char range"),
+        ("k", "range_back", "synthetic backwards char range"),
+        ("k", "range_ptr", "synthetic char range pointer"),
+        ("k", "step", "synthetic char Step"),
+        ("k", "upper_str", "synthetic str uppercase"),
+        ("k", "lower_str", "synthetic str lowercase"),
+        ("k", "upper_char", "synthetic char uppercase"),
+        ("k", "lower_char", "synthetic char lowercase"),
+    ];
+    let mut failures = Vec::new();
+    for profile in [&["dev"][..], &["release"][..]] {
+        let files = [("k/src/lib.rs", code)];
+        let got = scan_of(&files, &scratch_options(profile));
+        for (_, site, _) in LISTED {
+            if !got
+                .as_ref()
+                .is_err_and(|e| e.contains(&format!("k {site}:")))
+            {
+                failures.push(format!("{profile:?}: unlisted {site}: {got:?}"));
+            }
+        }
+        let mut opts = scratch_options(profile);
+        opts.computed = LISTED;
+        let got = scan_of(&files, &opts);
+        if got.is_err() {
+            failures.push(format!("{profile:?}: listed sites: {got:?}"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
