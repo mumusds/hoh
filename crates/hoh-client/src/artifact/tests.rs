@@ -118,9 +118,7 @@ struct Running {
 
 impl Running {
     fn start() -> R<Self> {
-        let dir = tempfile::Builder::new()
-            .prefix("m4t05-s3-")
-            .tempdir_in("/home/ai/dev")?;
+        let dir = tempfile::Builder::new().prefix("m4t05-s3-").tempdir()?;
         let runtime = runtime()?;
         let host = runtime.block_on(crate::client::tests::start_when_free(
             crate::client::tests::config(dir.path())?,
@@ -264,7 +262,7 @@ fn io_reset_is_transport_and_a_timeout_is_not() {
 fn a_closed_socket_and_a_missing_socket_are_transport() -> R {
     let dir = tempfile::Builder::new()
         .prefix("m4t05-s3-transport-")
-        .tempdir_in("/home/ai/dev")?;
+        .tempdir()?;
     let missing = HostInfo {
         pid: 1,
         socket: dir.path().join("missing.sock"),
