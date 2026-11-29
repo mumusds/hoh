@@ -213,7 +213,8 @@ fn content_range(value: &str) -> Option<(u64, u64, u64)> {
 
 /// `GET /v1/artifacts/{artifact_id}` with one `Range: bytes=start-end` (end inclusive).
 ///
-/// A 206 is returned only when Content-Range is that range and ETag is `expected_sha256`.
+/// A 206 is returned only when Content-Range is that range, its inclusive end is before
+/// the header's total length, and ETag is `expected_sha256`.
 /// This route has no 422; a 422 here is [`ReaderErrorKind::UnexpectedResponse`].
 pub fn get_range(
     host: &HostInfo,
@@ -251,7 +252,7 @@ pub fn get_range(
             "206 without Content-Range",
         )
     })?;
-    let Some((got_start, got_end, _size)) = content_range(cr) else {
+    let Some((got_start, got_end, size)) = content_range(cr) else {
         return Err(ArtifactFailure::new(
             ReaderErrorKind::UnexpectedResponse,
             format!("Content-Range {cr} is not a single byte range"),
@@ -261,6 +262,15 @@ pub fn get_range(
         return Err(ArtifactFailure::new(
             ReaderErrorKind::UnexpectedResponse,
             format!("Content-Range {cr} is not bytes {start}-{end_inclusive}"),
+        ));
+    }
+    // `bytes start-end/size` is inclusive, so the last byte index is size-1.
+    if got_end >= size {
+        return Err(ArtifactFailure::new(
+            ReaderErrorKind::UnexpectedResponse,
+            format!(
+                "Content-Range {cr} ends at {got_end}, which is not before total length {size}"
+            ),
         ));
     }
     let expect = (end_inclusive - start + 1) as usize;
