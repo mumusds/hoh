@@ -1208,7 +1208,7 @@ fn register_raw_artifact(
             bytes.len()
         ),
     )?;
-    Ok((sha, project.join(&rel)))
+    Ok((sha.to_string(), project.join(&rel)))
 }
 
 struct RestoreMode {
