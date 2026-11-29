@@ -251,27 +251,52 @@ async fn test_013_05_upgrade_backfill_resumes_a_durable_bounded_checkpoint() -> 
     )?;
     let (store, _) = open(&dir)?;
     let first = store.ui_backfill().await?;
-    assert_eq!(first.indexed_through, 500);
+    // CR044-102 bounds derived writes, including diagnostics/checkpoint updates, rather
+    // than promising 500 source events per call. Keep the original logical prefixes
+    // below, and check the actual durable sub-checkpoint across the reopen.
+    assert!((1..=500).contains(&first.indexed_through));
     assert!(!first.index_ready);
     let stopped = store.writer_ended();
     drop(store);
     assert!(stopped.await);
     let (store, _) = open(&dir)?;
+    assert_eq!(store.reader()?.ui_index_status()?, first);
     let second = store.ui_backfill().await?;
     assert_eq!(second.generation, first.generation);
-    assert_eq!(second.indexed_through, 1000);
+    assert!((1..=500).contains(&(second.indexed_through - first.indexed_through)));
     assert!(!second.index_ready);
     let mut last = store.ui_backfill().await?;
-    // The original 500/1000 durable checkpoints are unchanged. Unknown legacy
-    // kinds now also have one public diagnostic each, all consumed before Ready.
     assert!(!last.index_ready);
-    assert_eq!(last.indexed_through, 1500);
-    for _ in 0..3 {
+    assert!((1..=500).contains(&(last.indexed_through - second.indexed_through)));
+    let mut prefixes = Vec::new();
+    // The 500/1000/1500 prefixes must still be complete, but may now span several
+    // committed sub-batches. Unknown kinds each add one diagnostic before Ready.
+    for _ in 0..32 {
+        for checkpoint in [500, 1000, 1500] {
+            if last.indexed_through >= checkpoint && !prefixes.contains(&checkpoint) {
+                assert_eq!(
+                    one(
+                        &path,
+                        &format!(
+                            "SELECT count(*) FROM ui_event_index WHERE generation={} AND seq<={checkpoint}",
+                            first.generation
+                        )
+                    )?,
+                    checkpoint
+                );
+                prefixes.push(checkpoint);
+            }
+        }
         if last.index_ready {
             break;
         }
-        last = store.ui_backfill().await?;
+        let next = store.ui_backfill().await?;
+        assert_eq!(next.generation, first.generation);
+        assert_ne!(next.progress_key(), last.progress_key());
+        assert!((0..=500).contains(&(next.indexed_through - last.indexed_through)));
+        last = next;
     }
+    assert_eq!(prefixes, [500, 1000, 1500]);
     assert!(last.index_ready);
     assert_eq!(last.generation, first.generation);
     assert_eq!(last.indexed_through, 2002);
