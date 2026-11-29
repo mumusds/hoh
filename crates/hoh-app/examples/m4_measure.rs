@@ -936,8 +936,9 @@ impl Drive {
                 out
             })
         };
-        // The load ends with all markers, an acceptance of the Run on the fast stream and the inputs sent.
-        let limit = load_start + 600 * SECOND;
+        // The load ends with all markers, an acceptance of the Run on the fast stream and the inputs sent: at most
+        // 600 s after its start, and at most 240 s after its last marker.
+        let mut limit = load_start + 600 * SECOND;
         let mut steer = Some(steer);
         let mut steered = Vec::new();
         loop {
@@ -953,6 +954,9 @@ impl Drive {
                     .any(|e| acceptance(&e.kind) && e.of_run(&run));
                 (markers.len(), accepted)
             });
+            if u64::try_from(markers)? >= self.count {
+                limit = limit.min(parts::mono_ns() + 240 * SECOND);
+            }
             if steer
                 .as_ref()
                 .is_some_and(std::thread::JoinHandle::is_finished)
