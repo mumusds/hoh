@@ -22,8 +22,6 @@
 #![forbid(unsafe_code)]
 #![forbid(clippy::disallowed_methods)]
 
-#[path = "m4measure/parts.rs"]
-#[allow(dead_code)] // public_text serves the tests that include the same file
 mod parts;
 
 use serde_json::{Value, json};
