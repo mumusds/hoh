@@ -31,10 +31,11 @@
 //!   rustc prints on one line is dumped without the allocations that value refers to: `pub const I: &CStr = c"é";`
 //!   is `const I: &std::ffi::CStr = const Slice { alloc_id: alloc1, meta: 3 }: &std::ffi::CStr;` and no `alloc1`
 //!   (a static, `static V: &CStr = c"ü";`, is a body with its dump).
-//! - Allocations. Every allocation that holds a `&str`'s, `&[u8]`'s or `&CStr`'s bytes has alignment 1 (19712 of the
-//!   release MIR of the real tree). A wider one is other data: `alloc14138 (size: 16, align: 8) { __ .. 00 ca 9a 3b
-//!   __ .. }` in hoh-core is an `Option<Duration>`'s niche (1_000_000_000 nanoseconds), whose bytes read as UTF-8
-//!   hold `ʚ`; any text such data refers to is a pointer to an allocation of its own.
+//! - Allocations. Every allocation that holds a `&str`'s, `&[u8]`'s or `&CStr`'s bytes has alignment 1 (the real tree's
+//!   dev and release MIR dump 37621 of alignment 1 and 569 wider ones, `Scan::guard`). A wider one is other data:
+//!   `alloc14138 (size: 16, align: 8) { __ .. 00 ca 9a 3b __ .. }` in hoh-core is an `Option<Duration>`'s niche
+//!   (1_000_000_000 nanoseconds), whose bytes read as UTF-8 hold `ʚ`; any text such data refers to is a pointer to an
+//!   allocation of its own.
 //! - Paths. Enum variants, calls and types print by path: `_3 = Double; _0 = ratatui::widgets::Block::<'_>::
 //!   border_type(move _1, move _3)` (the lead's `_4 = B::Double; bt(move _4)`). By default rustc trims a name unique
 //!   in the crate graph (`Gauge::<'_>::ratio`, `Double`, `format(move _2)`), local declarations aside. On the real
@@ -63,7 +64,7 @@
 //!   built in its own target directory (`target/tmp/ui-glyph-mir-product`); from an empty one the five targets took
 //!   about 2 min in dev and 4 min in release. The whole test file takes 3 min 47 s on 4 test threads, the synthetic
 //!   workspaces (`target/tmp/ui-glyph-mir-scratch`, dev only but one test) beside the product scan. It runs in `cargo
-//!   test --workspace` (scripts/check.sh, the workspace step of scripts/dev/pre-pr.sh).
+//!   test --workspace` (`scripts/check.sh --product`, the workspace step of scripts/dev/pre-pr.sh).
 //!
 //! The rules:
 //! - Targets: `cargo metadata --offline --all-features` (with `--locked` for this repository), run with the test's
