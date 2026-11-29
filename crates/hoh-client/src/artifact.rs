@@ -98,16 +98,22 @@ pub struct BinaryDownload {
     pub artifact_id: String,
     pub sha256: String,
     pub bytes: u64,
+    /// Registered media type (`mime` on the artifact row).
+    pub media_type: String,
 }
 
 /// ASCII metadata and the download action. Control bytes in the fields are dropped, so a body
 /// marker cannot reach the terminal through this view.
+///
+/// The only C0 byte this string contains is LF (0x0A), one after each field. It does not emit
+/// CR, ESC, BEL, NUL, DEL or C1.
 pub fn binary_download_view(meta: &BinaryDownload) -> String {
     format!(
-        "artifact {}\nsha256 {}\nbytes {}\naction download\n",
+        "artifact {}\nsha256 {}\nbytes {}\nmedia {}\naction download\n",
         ascii_visible(&meta.artifact_id),
         ascii_visible(&meta.sha256),
-        meta.bytes
+        meta.bytes,
+        ascii_visible(&meta.media_type)
     )
 }
 

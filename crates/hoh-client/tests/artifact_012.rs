@@ -11,15 +11,15 @@
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
+use hoh_client::HostInfo;
 use hoh_client::artifact::{
-    ArtifactMatch, ArtifactSearchPage, BinaryDownload, assemble_ranges, binary_download_view,
-    get_range, search_all, search_page,
+    ArtifactMatch, ArtifactPageReader, ArtifactSearchPage, BinaryDownload, BodySegment,
+    assemble_ranges, binary_download_view, get_range, search_all, search_page,
 };
 use hoh_client::block_action::MAX_PAGE_BYTES;
-use hoh_client::block_cache::ReaderErrorKind;
-use hoh_client::HostInfo;
+use hoh_client::block_cache::{PageReader, PageRequest, ReaderErrorKind};
 use std::io::{Read as _, Write as _};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -44,6 +44,34 @@ fn assert_same_bytes(got: &[u8], want: &[u8], what: &str) {
         got.len(),
         want.len()
     );
+}
+
+/// LF (0x0A) is the only C0 byte [`binary_download_view`] emits: one line break per metadata
+/// field. Raw PTY mode does not translate LF, so BEL, NUL, DEL, ESC and C1 in the capture are leaks.
+fn assert_no_leaked_controls(captured: &[u8]) {
+    for (index, byte) in captured.iter().copied().enumerate() {
+        let c0 = byte <= 0x1F && byte != b'\n';
+        let del = byte == 0x7F;
+        let c1 = (0x80..=0x9F).contains(&byte);
+        assert!(
+            !c0 && !del && !c1,
+            "captured byte {byte:#04x} at {index} is a C0 (other than LF), DEL or C1 control"
+        );
+    }
+}
+
+fn poll_page(
+    reader: &mut ArtifactPageReader,
+    id: u64,
+) -> Result<Vec<u8>, hoh_client::block_cache::ReaderError> {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(answer) = reader.poll(id) {
+            return answer;
+        }
+        assert!(Instant::now() < end, "page {id} did not answer");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn occurrences(hay: &[u8], needle: &[u8]) -> Vec<usize> {
@@ -350,20 +378,62 @@ fn test_012_02_range_assembly_search_cursor_and_binary_pty() -> R {
         "Range GET of a binary object returns the bytes and is not 422"
     );
 
+    let mut reader = ArtifactPageReader::new(host.clone());
+    reader.bind(
+        "binary",
+        1,
+        vec![BodySegment {
+            artifact_id: binary_id.clone(),
+            sha256: binary_sha.clone(),
+            first_offset: 0,
+            len: binary.len() as u64,
+            text: false,
+        }],
+    );
+    reader.start(&PageRequest {
+        id: 3,
+        block_id: "binary".to_owned(),
+        seq: 1,
+        offset: 0,
+        len: binary.len(),
+    });
+    match poll_page(&mut reader, 3) {
+        Err(err) => assert_eq!(err.kind, ReaderErrorKind::NotText, "{err:?}"),
+        Ok(bytes) => panic!("ArtifactPageReader returned binary bytes: {bytes:?}"),
+    }
+
     let view = binary_download_view(&BinaryDownload {
-        artifact_id: binary_id,
-        sha256: binary_sha,
+        artifact_id: format!("{binary_id}\0{}", String::from_utf8_lossy(MARKER)),
+        sha256: format!("{binary_sha}\x7f"),
         bytes: binary.len() as u64,
+        media_type: "application/octet-stream\u{009b}".to_owned(),
     });
     assert!(view.contains("action download"));
     assert!(view.contains(&format!("bytes {}\n", binary.len())));
     assert!(!view.contains('\u{1b}'));
     let captured = capture_pty(view.as_bytes())?;
     assert_eq!(occurrences(&captured, MARKER).len(), 0);
+    assert_no_leaked_controls(&captured);
+    let text = String::from_utf8_lossy(&captured);
     assert!(
-        captured
-            .windows(b"action download".len())
-            .any(|w| w == b"action download")
+        text.contains(&format!("artifact {binary_id}")),
+        "id missing: {text}"
+    );
+    assert!(
+        text.contains(&format!("sha256 {binary_sha}\n")),
+        "sha256 missing: {text}"
+    );
+    assert!(
+        text.contains(&format!("bytes {}\n", binary.len())),
+        "size missing: {text}"
+    );
+    assert!(
+        text.contains("media application/octet-stream\n"),
+        "media type missing: {text}"
+    );
+    assert!(
+        text.contains("action download\n"),
+        "download action missing: {text}"
     );
 
     running.shutdown();
