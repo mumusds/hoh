@@ -756,7 +756,7 @@ pub(super) fn winner(conn: &Connection, g: i64, seq: i64, run: &str) -> Result<(
 }
 
 #[cfg(test)]
-mod budget_tests {
+mod tests {
     use super::*;
     #[test]
     fn test_064_01_cr044_immutable_birth_deep_cursor_limit_500_n16()
