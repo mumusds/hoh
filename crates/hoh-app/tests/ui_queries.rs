@@ -1578,6 +1578,55 @@ async fn artifact_search_validates_errors_400_404_409_422_503() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn artifact_search_reads_a_retained_in_place_log_whose_canonical_object_was_collected() -> R {
+    // Slice 4's GC deletes canonical objects only: an artifact registered at another path (a raw log kept in place)
+    // is not collected even when its digest's canonical path has a tombstone (`Reader::artifact`). The search route
+    // applies the same rule to the same artifact id.
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let bytes = b"kept in place: needle in the log";
+    // Its canonical copy existed and was collected: file gone, tombstone written.
+    let sha = hoh_core::objects::put(dir.path(), bytes)?.to_string();
+    std::fs::remove_file(dir.path().join(hoh_core::objects::relative_path(&sha)))?;
+    let rel = ".hoh/attempts/m4t03-int2/stdout.log";
+    std::fs::create_dir_all(dir.path().join(".hoh/attempts/m4t03-int2"))?;
+    std::fs::write(dir.path().join(rel), bytes)?;
+    seed_sql(
+        &dir.path().join(".hoh/state.db"),
+        &format!(
+            "INSERT INTO artifacts(artifact_id, sha256, path, bytes, mime) \
+             VALUES('art-in-place', '{sha}', '{rel}', {}, 'text/plain'); \
+             INSERT INTO ui_object_tombstones(object_sha256, collected_at, reason) \
+             VALUES('{sha}', '2026-11-26T00:00:00Z', 'unreferenced_after_grace');",
+            bytes.len()
+        ),
+    )?;
+    let info = host
+        .store()
+        .reader()?
+        .artifact("art-in-place")?
+        .ok_or("registered artifact")?;
+    assert!(
+        !info.collected,
+        "an in-place artifact is outside GC's deletion scope"
+    );
+    let found = get(&host, "/v1/artifacts/art-in-place/search?query=needle").await?;
+    assert_eq!(
+        found.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&found.body)
+    );
+    let page = found.json()?;
+    let items = page["items"].as_array().ok_or("items")?;
+    assert_eq!(items.len(), 1, "{page}");
+    assert_eq!(items[0]["byte_offset"], json!(15));
+    assert_eq!(items[0]["length"], json!(6));
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
 /// Synchronous barrier on `FaultHooks::before_commit` so a test can observe state strictly before COMMIT.
 #[derive(Debug)]
 struct CommitBarrier {
