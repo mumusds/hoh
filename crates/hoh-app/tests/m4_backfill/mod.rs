@@ -230,7 +230,6 @@ fn stop(child: &mut std::process::Child) -> R<std::process::ExitStatus> {
 /// callback moved stderr to host.log and before its first batch commits (its values are the durable breakpoint the
 /// process found), then a `ui.backfill.progress` line after each progress change, the last one `index_ready=true`.
 /// Every line carries the host's identity prefix, equal to what this test reads from /proc/<pid>/stat and boot_id.
-#[cfg(debug_assertions)]
 #[test]
 fn m4_backfill_progress_lines() -> R {
     let t = on_disk("lines")?;
@@ -427,25 +426,21 @@ fn resume(variant: &str) -> R {
     Ok(())
 }
 
-#[cfg(debug_assertions)]
 #[test]
 fn m4_backfill_resume_checkpoint() -> R {
     resume("delayed_signal")
 }
 
-#[cfg(debug_assertions)]
 #[test]
 fn m4_backfill_resume_checkpoint_delayed_reread() -> R {
     resume("delayed_reread")
 }
 
-#[cfg(debug_assertions)]
 #[test]
 fn m4_backfill_resume_checkpoint_rotation() -> R {
     resume("rotation")
 }
 
-#[cfg(debug_assertions)]
 #[test]
 fn m4_backfill_resume_checkpoint_first_attach_after_rotation() -> R {
     resume("first_attach_after_rotation")
