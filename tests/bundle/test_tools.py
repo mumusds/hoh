@@ -841,34 +841,61 @@ class M4SharedEntryPoints(unittest.TestCase):
                 text=(ROOT/'scripts/product'/name).read_text()
                 self.assertNotIn('flock',text);self.assertNotIn('HOH_TEST_SLOT',text)
 
-def scan_metadata(root,graph,dirs=None,features=None,targets=None,member_features=None,path_deps=(),target_dir=None):
+def scan_metadata(root,graph,dirs=None,features=None,targets=None,member_features=None,path_deps=(),target_dir=None,dependencies=None,members=None):
     """cargo metadata JSON for persistence_scan.py: graph maps a package to [(extern name, package, kind)]; dirs maps a
-    workspace member to its directory under root (default crates/<name>); features lists rusqlite's features."""
-    members=['hoh-core','hoh-agents','hoh-app']
+    workspace member to its directory under root (default crates/<name>); features lists rusqlite's features.
+    dependencies maps a member to packages[].dependencies entries. A target item is (kind, src) or
+    (kind, src, required-features)."""
+    members=list(members or ['hoh-core','hoh-agents','hoh-app'])
     names=set(graph)|{p for deps in graph.values() for _,p,_ in deps}|set(members)
     pid=lambda n:f'id:{n}'
     where=lambda n:(Path(root)/(dirs or {}).get(n,f'crates/{n}')/'Cargo.toml') if n in members else Path(f'/registry/{n}/Cargo.toml')
+    def one_target(item):
+        target={'kind':[item[0]],'src_path':str(Path(root)/item[1]),'name':Path(item[1]).stem}
+        if len(item)>2:target['required-features']=list(item[2])
+        return target
     return {'workspace_members':[pid(m) for m in members],'target_directory':str(Path(root)/(target_dir or 'target')),
             'packages':[{'id':pid(n),'name':n,'manifest_path':str(where(n)),'features':(member_features or {}).get(n,{}),
+                         'dependencies':list((dependencies or {}).get(n,[])),
                          'source':None if n in members or n in (path_deps or ()) else 'registry+https://github.com/rust-lang/crates.io-index',
-                         'targets':[{'kind':[k],'src_path':str(Path(root)/s)} for k,s in (targets or {}).get(n,[])]} for n in sorted(names)],
+                         'targets':[one_target(item) for item in (targets or {}).get(n,[])]} for n in sorted(names)],
             'resolve':{'nodes':[{'id':pid(n),'features':(features if n=='rusqlite' and features is not None else ['bundled','default']) if n=='rusqlite' else [],
                                  'deps':[{'name':e,'pkg':pid(p),'dep_kinds':[{'kind':k,'target':None}]} for e,p,k in graph.get(n,[])]} for n in sorted(names)]}}
 
 BASE_GRAPH={'hoh-core':[('rusqlite','rusqlite',None)],'rusqlite':[('libsqlite3_sys','libsqlite3-sys',None)],
             'hoh-agents':[('hoh_core','hoh-core',None)],'hoh-app':[('hoh_core','hoh-core',None),('hoh_agents','hoh-agents',None)]}
 
+def static_sh_executed_commands(text):
+    """Command lines that run: not blank, not a comment, and before the first `exit` command. A trailing comment is
+    not part of the command. A commented-out line, or a line after `exit 0`, does not run."""
+    commands=[]
+    for raw in text.splitlines():
+        stripped=raw.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        code=stripped.split(' #',1)[0].rstrip()
+        if not code:
+            continue
+        commands.append(code)
+        if code=='exit' or code.startswith('exit '):
+            break
+    return commands
+
 def static_tui_acceptance_clippy_problems(text):
-    """CR-045: static.sh lints the workspace without tui-acceptance, then hoh-app with it, dev then release."""
+    """CR-045: the four clippy commands are uncommented lines that run before any exit, workspace dev, workspace
+    release, then hoh-app tui-acceptance dev and release."""
     workspace_debug='cargo clippy --workspace --all-targets --locked -- -D warnings'
     workspace_release='cargo clippy --workspace --all-targets --release --locked -- -D warnings'
     feature_debug='cargo clippy -p hoh-app --all-targets --locked --features tui-acceptance -- -D warnings'
     feature_release='cargo clippy -p hoh-app --all-targets --release --locked --features tui-acceptance -- -D warnings'
+    commands=static_sh_executed_commands(text)
     problems=[]
+    idxs=[]
     for line in (workspace_debug,workspace_release,feature_debug,feature_release):
-        if text.count(line)!=1:
+        found=[i for i,cmd in enumerate(commands) if line in cmd]
+        if len(found)!=1:
             problems.append(f'missing or duplicated: {line}')
-    idxs=[text.find(line) for line in (workspace_debug,workspace_release,feature_debug,feature_release)]
+        idxs.append(found[0] if len(found)==1 else -1)
     if any(i<0 for i in idxs) or idxs!=sorted(idxs):
         problems.append('order: workspace dev, workspace release, then hoh-app tui-acceptance dev and release')
     return problems
@@ -881,7 +908,7 @@ def clippy_toml(skip=()):
 class PersistenceScan(unittest.TestCase):
     """scripts/product/persistence_scan.py: AC-062-05, SQLite only through the Persistence module."""
     def run_scan(self,files,graph=BASE_GRAPH,out=None,dirs=None,features=None,clippy=None,targets=None,member_features=None,path_deps=(),
-                 whitelist=None,symlinks=None,git=None,target_dir=None,modes=None):
+                 whitelist=None,symlinks=None,git=None,target_dir=None,modes=None,dependencies=None,members=None):
         """whitelist: the files of scripts/product/persistence-whitelist.json; None lists every fixture file the
         content rule would flag (so a test of another rule sees only that rule), False writes no whitelist.
         git: a .gitignore text to make the root a git work tree with. modes: file -> permission bits to set."""
@@ -893,10 +920,10 @@ class PersistenceScan(unittest.TestCase):
             if whitelist is None:
                 sys.path.insert(0,str(ROOT/'scripts/product'))
                 import persistence_scan
-                members=tuple(f"{(dirs or {}).get(m,f'crates/{m}')}/" for m in ('hoh-core','hoh-agents','hoh-app'))
+                member_prefixes=tuple(f"{(dirs or {}).get(m,f'crates/{m}')}/" for m in ('hoh-core','hoh-agents','hoh-app'))
                 whitelist={rel:'fixture' for rel,text in files.items()
                            if persistence_scan.mentions(text) and not rel.startswith(persistence_scan.PERSISTENCE)
-                           and not (rel.endswith('.rs') and rel.startswith(members))}
+                           and not (rel.endswith('.rs') and rel.startswith(member_prefixes))}
             if whitelist is not False:
                 files.setdefault('scripts/product/persistence-whitelist.json',json.dumps({'files':whitelist}))
             for rel,text in files.items():
@@ -908,7 +935,7 @@ class PersistenceScan(unittest.TestCase):
             if git is not None:
                 (root/'.gitignore').write_text(git)
                 subprocess.run(['git','init','-q',str(root)],check=True)
-            meta=Path(d)/'metadata.json';meta.write_text(json.dumps(scan_metadata(root,graph,dirs,features,targets,member_features,path_deps,target_dir)))
+            meta=Path(d)/'metadata.json';meta.write_text(json.dumps(scan_metadata(root,graph,dirs,features,targets,member_features,path_deps,target_dir,dependencies,members)))
             argv=[sys.executable,str(ROOT/'scripts/product/persistence_scan.py'),'--root',str(root),'--metadata',str(meta)]
             if out:argv+=['--out',str(out)]
             r=subprocess.run(argv,capture_output=True,text=True)
@@ -1327,19 +1354,125 @@ impl Seek for ReadEventPayload<'_> {
             self.assertIn(rel,got,got)
         self.assertIn('not(feature = "tui-acceptance")',got['crates/hoh-app/tests/hidden.rs'])
     def test_tui_acceptance_positive_cfg_in_hoh_app_tests_is_not_a_hit(self):
-        # Positive cfg/cfg_attr/cfg! under crates/hoh-app/tests/ is the only allowed form. Comments and string
-        # literals that mention the predicate are not cfgs.
+        # CR045-001/002: the only allowed form under crates/hoh-app/tests/ is an attribute that, with whitespace
+        # removed, is exactly #[cfg(feature="tui-acceptance")] or #![cfg(feature="tui-acceptance")] (plain literal).
+        # Comments and string literals are not identifier tokens. The two assertions that cfg_attr and cfg! were
+        # allowed here are rewritten as hits in test_tui_acceptance_cfg_escapes_and_test_bypasses_are_hits, and so
+        # are the any/all nests this body used to include: CR045-002 does not allow them.
         body=('// feature = "tui-acceptance" in a comment is not a cfg\n'
               'const DOC: &str = r#"feature = "tui-acceptance""#;\n'
               '#[cfg(feature = "tui-acceptance")]\nfn formal() {}\n'
-              '#[cfg(all(unix, feature = "tui-acceptance"))]\nfn formal_unix() {}\n'
-              '#[cfg_attr(feature = "tui-acceptance", allow(dead_code))]\nfn attr() {}\n'
-              'fn gate() { let _ = cfg!(feature = "tui-acceptance"); }\n'
-              '#[cfg(all(not(debug_assertions), feature = "tui-acceptance"))]\nfn release_only() {}\n')
+              '#[ cfg ( feature = "tui-acceptance" ) ]\nfn spaced() {}\n'
+              '#![cfg(feature="tui-acceptance")]\n')
         files={'scripts/product/persistence-whitelist.json':self.tui_acceptance_allow(),
                'crates/hoh-app/tests/matrix.rs':body}
         rc,res=self.run_scan(files,member_features={'hoh-app':{'tui-acceptance':[]}},whitelist=False)
         self.assertEqual((rc,res['status'],res['hits']),(0,'PASS',[]),res)
+    def test_tui_acceptance_cfg_escapes_and_test_bypasses_are_hits(self):
+        # CR045-001/002. Each form was a full-scan PASS on 81fefd78. cfg_attr and cfg! below are the two forms
+        # test_tui_acceptance_positive_cfg_in_hoh_app_tests_is_not_a_hit used to assert were allowed; they are hits.
+        # The any/all nests from that same body are hits for the same reason (only the exact attribute is allowed).
+        src={
+            'hex escape': '#[cfg(feature = "tui\\x2dacceptance")]\nfn a() {}\n',
+            'unicode dash': '#[cfg(feature = "tui\\u{2d}acceptance")]\nfn a() {}\n',
+            'unicode t': '#[cfg(feature = "\\u{74}ui-acceptance")]\nfn a() {}\n',
+            'line continuation': '#[cfg(feature = "tui-\\\nacceptance")]\nfn a() {}\n',
+            'cfg bang macro argument': 'fn a() { let _ = cfg![feature = $f]; }\n',
+            'bare identifier': 'fn feature() {}\n',
+        }
+        tests={
+            'cfg_attr any': '#[cfg_attr(feature = "tui-acceptance", cfg(any()))]\nfn a() {}\n',
+            'cfg_attr false': '#[cfg_attr(feature = "tui-acceptance", cfg(false))]\nfn a() {}\n',
+            'cfg_attr ignore': '#[cfg_attr(feature = "tui-acceptance", ignore)]\nfn a() {}\n',
+            'cfg bang return': 'fn test_015_97() { if !cfg!(feature = "tui-acceptance") { return; } }\n',
+            'cfg_attr allow': '#[cfg_attr(feature = "tui-acceptance", allow(dead_code))]\nfn attr() {}\n',
+            'cfg bang': 'fn gate() { let _ = cfg!(feature = "tui-acceptance"); }\n',
+            'all nest': '#[cfg(all(unix, feature = "tui-acceptance"))]\nfn formal_unix() {}\n',
+            'not debug nest': '#[cfg(all(not(debug_assertions), feature = "tui-acceptance"))]\nfn release_only() {}\n',
+            'raw string': '#[cfg(feature = r"tui-acceptance")]\nfn a() {}\n',
+            'raw identifier': '#[cfg(r#feature = "tui-acceptance")]\nfn a() {}\n',
+            'bare identifier': 'fn feature() {}\n',
+        }
+        for label,body in src.items():
+            with self.subTest(where='src',case=label):
+                rel='crates/hoh-app/src/lib.rs'
+                rc,res=self.run_scan({rel:body})
+                hits=[h for h in res['hits'] if h['kind']=='tui-acceptance-cfg' and h['path']==rel]
+                self.assertEqual(rc,1,res)
+                self.assertTrue(hits,res)
+        for label,body in tests.items():
+            with self.subTest(where='tests',case=label):
+                rel='crates/hoh-app/tests/bypass.rs'
+                rc,res=self.run_scan({rel:body})
+                hits=[h for h in res['hits'] if h['kind']=='tui-acceptance-cfg' and h['path']==rel]
+                self.assertEqual(rc,1,res)
+                self.assertTrue(hits,res)
+    def test_member_dependency_enabling_hoh_app_features_is_a_hit(self):
+        # CR045-003. hoh-client already dev-depends on hoh-app. features = ["tui-acceptance"] on that entry (normal,
+        # dev or build) was a scan PASS on 81fefd78: only packages[].features was checked.
+        allow=self.tui_acceptance_allow()
+        members=['hoh-core','hoh-agents','hoh-app','hoh-client']
+        declared={'hoh-app':{'tui-acceptance':[]}}
+        files={'scripts/product/persistence-whitelist.json':allow,'crates/hoh-app/src/main.rs':'fn main(){}',
+               'crates/hoh-client/Cargo.toml':'[package]\n'}
+        for kind in ('dev','normal','build'):
+            with self.subTest(kind=kind):
+                deps={'hoh-client':[{'name':'hoh-app','kind':None if kind=='normal' else kind,'features':['tui-acceptance']}]}
+                rc,res=self.run_scan(files,member_features=declared,whitelist=False,dependencies=deps,members=members)
+                self.assertEqual(rc,1,res)
+                self.assertTrue(any(h['kind']=='features' and h['match']==f'hoh-client {kind} dependency hoh-app features [\'tui-acceptance\']' for h in res['hits']),res)
+        with self.subTest(case='empty features list'):
+            deps={'hoh-client':[{'name':'hoh-app','kind':'dev','features':[]}]}
+            rc,res=self.run_scan(files,member_features=declared,whitelist=False,dependencies=deps,members=members)
+            self.assertEqual((rc,res['status'],res['hits']),(0,'PASS',[]),res)
+        with self.subTest(case='another package features'):
+            deps={'hoh-client':[{'name':'hoh-app','kind':'dev','features':[]},
+                                {'name':'tokio','kind':None,'features':['rt']}]}
+            rc,res=self.run_scan(files,member_features=declared,whitelist=False,dependencies=deps,members=members)
+            self.assertEqual((rc,res['status'],res['hits']),(0,'PASS',[]),res)
+    def test_required_features_are_hits_except_hoh_app_matrix_test_target(self):
+        # CR045-004. required-features on the hoh bin, and on an extra [[bin]], were scan PASS on 81fefd78.
+        # A hoh-app target of kind test whose required-features is exactly ["tui-acceptance"] is the allowed way
+        # to register a formal matrix test target.
+        allow=self.tui_acceptance_allow()
+        F='#![forbid(clippy::disallowed_methods)]\n#![forbid(unsafe_code)]\n'
+        declared={'hoh-app':{'tui-acceptance':[]}}
+        def scan(files,targets,member_features=None,members=None):
+            files={'scripts/product/persistence-whitelist.json':allow,**files}
+            return self.run_scan(files,targets=targets,member_features=member_features if member_features is not None else declared,whitelist=False,members=members)
+        with self.subTest(case='hoh bin'):
+            rc,res=scan({'crates/hoh-app/src/main.rs':F+'fn main(){}'},
+                        {'hoh-app':[('bin','crates/hoh-app/src/main.rs',['tui-acceptance'])]})
+            self.assertEqual(rc,1,res)
+            self.assertTrue(any(h['kind']=='features' and 'required-features' in h['match'] and "['tui-acceptance']" in h['match'] for h in res['hits']),res)
+        with self.subTest(case='extra bin'):
+            rc,res=scan({'crates/hoh-app/src/main.rs':F+'fn main(){}','crates/hoh-app/src/bin/extra.rs':F+'fn main(){}'},
+                        {'hoh-app':[('bin','crates/hoh-app/src/main.rs'),('bin','crates/hoh-app/src/bin/extra.rs',['tui-acceptance'])]})
+            self.assertEqual(rc,1,res)
+            hits=[h for h in res['hits'] if h['kind']=='features' and 'required-features' in h['match']]
+            self.assertEqual(len(hits),1,res)
+            self.assertIn('extra',hits[0]['match'])
+        with self.subTest(case='hoh-app test target is allowed'):
+            rc,res=scan({'crates/hoh-app/tests/matrix.rs':F+'#[cfg(feature = "tui-acceptance")]\nfn formal() {}\n'},
+                        {'hoh-app':[('test','crates/hoh-app/tests/matrix.rs',['tui-acceptance'])]})
+            self.assertEqual((rc,res['status'],res['hits']),(0,'PASS',[]),res)
+        with self.subTest(case='hoh-app test target with another feature'):
+            rc,res=scan({'crates/hoh-app/tests/matrix.rs':F+'fn formal() {}\n'},
+                        {'hoh-app':[('test','crates/hoh-app/tests/matrix.rs',['tui-acceptance','other'])]})
+            self.assertEqual(rc,1,res)
+            self.assertTrue(any(h['kind']=='features' and 'required-features' in h['match'] for h in res['hits']),res)
+        with self.subTest(case='other member test target'):
+            rc,res=scan({'crates/hoh-core/tests/m.rs':F+'fn formal() {}\n'},
+                        {'hoh-core':[('test','crates/hoh-core/tests/m.rs',['tui-acceptance'])]})
+            self.assertEqual(rc,1,res)
+            self.assertTrue(any(h['kind']=='features' and 'required-features' in h['match'] and 'hoh-core' in h['match'] for h in res['hits']),res)
+    def test_stale_feature_allow_entry_is_a_hit(self):
+        # CR045-007. The allow entry is present and exact, but hoh-app does not declare tui-acceptance = [].
+        files={'scripts/product/persistence-whitelist.json':self.tui_acceptance_allow(),
+               'crates/hoh-app/src/main.rs':'fn main(){}'}
+        rc,res=self.run_scan(files,whitelist=False)
+        self.assertEqual(rc,1,res)
+        self.assertTrue(any(h['kind']=='features' and h['match']=='feature_allow: hoh-app does not declare exactly tui-acceptance = []' for h in res['hits']),res)
     def test_static_sh_clippies_tui_acceptance_in_dev_and_release(self):
         # CR-045: after the workspace clippy, debug then release, both with --features tui-acceptance.
         text=(ROOT/'scripts/product/static.sh').read_text()
@@ -1348,17 +1481,21 @@ impl Seek for ReadEventPayload<'_> {
         with self.subTest(case='mutation drops the flag'):
             release='cargo clippy -p hoh-app --all-targets --release --locked --features tui-acceptance -- -D warnings'
             mutated=text.replace(release,release.replace(' --features tui-acceptance',''),1)
-            if mutated==text:
-                mutated='\n'.join([
-                    'cargo clippy --workspace --all-targets --locked -- -D warnings',
-                    'cargo clippy --workspace --all-targets --release --locked -- -D warnings',
-                    'cargo clippy -p hoh-app --all-targets --locked --features tui-acceptance -- -D warnings',
-                    'cargo clippy -p hoh-app --all-targets --release --locked -- -D warnings'.replace(
-                        ' --features tui-acceptance',''),
-                ])
+            self.assertNotEqual(mutated,text)
             problems=static_tui_acceptance_clippy_problems(mutated)
             self.assertTrue(problems,problems)
             self.assertTrue(any('tui-acceptance' in p and 'release' in p for p in problems),problems)
+        debug='cargo clippy -p hoh-app --all-targets --locked --features tui-acceptance -- -D warnings'
+        with self.subTest(case='commented-out command'):
+            # A commented-out line does not run. The old substring count still saw it.
+            problems=static_tui_acceptance_clippy_problems(text.replace(debug,'# '+debug,1))
+            self.assertTrue(problems,problems)
+            self.assertTrue(any(debug in p for p in problems),problems)
+        with self.subTest(case='command after exit'):
+            # A line after exit 0 does not run. The old substring count still saw it.
+            problems=static_tui_acceptance_clippy_problems(text.replace(debug,'exit 0\n'+debug,1))
+            self.assertTrue(problems,problems)
+            self.assertTrue(any(debug in p for p in problems),problems)
     def test_embedded_files_test_classification_and_macro_cfgs(self):
         # M2T01R-41..43: an embedded helper run by an interpreter, a test target beside product modules exempting nothing,
         # and a cfg predicate taken from a macro argument.

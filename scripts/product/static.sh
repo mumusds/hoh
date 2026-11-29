@@ -18,11 +18,12 @@ done
 export CLIPPY_CONF_DIR="$PWD"
 logs="$(mktemp -d)"; trap 'rm -rf "$logs"' EXIT
 # Workspace members declare no Cargo features except hoh-app's empty tui-acceptance (CR-045: not in default, enables
-# nothing, and product sources do not cfg on it). The dev and the release build without that feature are every product
-# build (M2T01R-32, -35, -39: code under cfg(not(debug_assertions)) is compiled in the release profile only).
+# nothing). Product sources have no `feature` identifier, so these two builds are the product builds. Code under
+# cfg(not(debug_assertions)) is compiled in the release profile only (M2T01R-32, -35, -39).
 cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee "$logs/clippy.log"
 cargo clippy --workspace --all-targets --release --locked -- -D warnings 2>&1 | tee -a "$logs/clippy.log"
-# CR-045: lint the code tui-acceptance compiles (tests only) in dev, then release. The workspace runs above stay.
+# CR-045: lint hoh-app with tui-acceptance (its tests, and a test target whose required-features is exactly
+# ["tui-acceptance"]) in dev, then release. The workspace runs above stay without the feature.
 cargo clippy -p hoh-app --all-targets --locked --features tui-acceptance -- -D warnings 2>&1 | tee -a "$logs/clippy.log"
 cargo clippy -p hoh-app --all-targets --release --locked --features tui-acceptance -- -D warnings 2>&1 | tee -a "$logs/clippy.log"
 # An entry that does not resolve is only a warning of clippy's configuration, so it fails here.
