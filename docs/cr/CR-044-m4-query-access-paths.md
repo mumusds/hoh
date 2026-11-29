@@ -1400,7 +1400,7 @@ SEARCH events USING INDEX events_run_kind (run_id=? AND kind=? AND seq<?)
 
 session union：普通 `ui4_events_session_seq` + `ui4_events_h13_session_seq`（delivered/undelivered/superseded/session.start 的明确 payload.session_id）+ `ui4_events_h13_from_session_seq` + `ui4_events_h13_to_session_seq`。epoch union：`ui4_events_epoch_seq` + `ui4_events_h13_from_epoch_seq` + `ui4_events_h13_to_epoch_seq`。每个分支独立 LIMIT take，合并后按seq排序去重，只消费最前take项。游标的同一个seq是**每个分支共同的已消费前沿**：所有分支均已读完≤此前沿，>此前沿的预读项不消费、下一页重取；故无需改变已绑定H/G/query的整数position格式，且不丢项或重项。短合并页意味着每个分支均不足take，已穷尽；任一分支满take则合并至少take个不同seq。该有界合并在Rust中执行，SQL没有无界排序。
 
-T09 `index_base` 的普通身份：role来自payload/Attempt，session_id只保留sessions中存在的ID；prepared顶层epoch是目标方。004补5个可重建列 `h13_session_id/h13_from_session_id/h13_to_session_id/h13_from_role_epoch/h13_to_role_epoch`，来自明确payload且与普通行同事务写入；非对象from/to不写成员，缺session不猜，epoch必须>0。这些列不是class、不是权威数据。现有session_id外键及Attempt归属不变；真实写入和回填共享提取器。session.start目前只为outbox notice，覆盖其字段语义使用纯分类组件，不伪造生产持久事件。
+T09 `index_base` 的普通身份：role来自payload/Attempt，session_id只保留sessions中存在的ID；prepared顶层epoch是目标方。004补5个可重建列 `h13_session_id/h13_from_session_id/h13_to_session_id/h13_from_role_epoch/h13_to_role_epoch`，来自明确payload且与普通行同事务写入；非对象from/to不写成员，缺session不猜，epoch必须>0。这些列不是class、不是权威数据。现有session_id外键及Attempt归属不变；真实写入和回填共享提取器。回填流式投影仅为prepared保留from/to中的session_id与role_epoch，两侧其它字段逐字节验证后跳过；checkpoint保存成员状态，仍计入原1MiB携带预算。逐字节恢复和live/backfill成员等价均有自测。session.start目前只为outbox notice，覆盖其字段语义使用纯分类组件，不伪造生产持久事件。
 
 | mask | 身份组合 | 选择的索引（ui4_events_ 前缀） | 等值键 | 残余谓词 | W | 进度界 |
 |---|---|---|---|---|---|---|

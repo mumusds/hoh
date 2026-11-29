@@ -1,6 +1,71 @@
 use super::*;
 use serde_json::json;
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+#[test]
+fn s5_impl5_h13_session_start_member_uses_the_raw_session_identity() {
+    // session.start is not a persistent producer today (CR-028); exercise only
+    // the shared extractor, without fabricating such an authoritative event.
+    let payload = json!({"role":"developer","role_epoch":7,"session_id":"unregistered"});
+    assert_eq!(
+        h13_members("session.start", &payload),
+        H13Members {
+            session: Some("unregistered"),
+            from_session: None,
+            to_session: None,
+            from_epoch: None,
+            to_epoch: None,
+        }
+    );
+    assert_eq!(h13_members("public.message", &payload).session, None);
+}
+
+#[test]
+fn s5_impl5_h13_live_and_backfill_member_facts_are_equal() -> R {
+    let mut conn = db()?;
+    append(
+        &conn,
+        "handoff.prepared",
+        json!({"role":"developer","role_epoch":9,
+        "from":{"role_epoch":7,"session_id":"raw-from"},
+        "to":{"role_epoch":9,"session_id":"raw-to"}}),
+    )?;
+    let mut h = 0;
+    for kind in [
+        "handoff.delivered",
+        "handoff.undelivered",
+        "handoff.superseded",
+    ] {
+        h = append(
+            &conn,
+            kind,
+            json!({"role":"developer","role_epoch":9,"session_id":"raw-to"}),
+        )?;
+    }
+    let facts = |conn: &Connection, g| -> R<Vec<String>> {
+        Ok(conn.prepare("SELECT json_array(seq,h13_session_id,h13_from_session_id,h13_to_session_id,h13_from_role_epoch,h13_to_role_epoch) FROM ui_event_index WHERE generation=?1 ORDER BY seq")?
+            .query_map([g], |r| r.get(0))?.collect::<Result<_,_>>()?)
+    };
+    let live = facts(&conn, 1)?;
+    assert_eq!(live.len(), 4);
+    assert_eq!(live[0], "[1,null,\"raw-from\",\"raw-to\",7,9]");
+    for (i, row) in live.iter().enumerate().skip(1) {
+        assert_eq!(row, &format!("[{},\"raw-to\",null,null,null,null]", i + 1));
+    }
+    let registered: i64 = conn.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))?;
+    assert_eq!(
+        registered, 0,
+        "H13 identity facts need no fabricated session row"
+    );
+    begin_new_generation(&conn, 1, h)?;
+    let mut rebuilt = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    while !rebuilt.index_ready {
+        rebuilt = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    }
+    assert_eq!(facts(&conn, rebuilt.generation)?, live);
+    Ok(())
+}
+
 pub(super) fn db() -> R<Connection> {
     let conn = Connection::open_in_memory()?;
     crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
