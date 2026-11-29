@@ -24,8 +24,7 @@
 //!   byte string as `const b"\xe2\x94\x80x"`; a C string as `const Slice { alloc_id: alloc8, meta: 3 }: &CStr` with
 //!   the dump `alloc8 (size: 3, align: 1) { c3 a7 00 }`. `concat!("a", "\u{301}")` is `const "a\u{301}"`,
 //!   `include_str!("t.txt")` the file's text, `env!("CARGO_PKG_NAME")` `const "p"`. `format!("é{}ü{x:>5}→", x)` is the
-//!   template `const b"\x02\xc3\xa9\xc0\x02\xc3\xbc\xc3 \x00\x00(\x05\x00\x03\xe2\x86\x92\x00"`, whose UTF-8 runs are
-//!   the pieces. A named constant prints by its path (`const ratatui::symbols::border::THICK`) and its body where it is
+//!   template `const b"\x02\xc3\xa9\xc0\x02\xc3\xbc\xc3 \x00\x00(\x05\x00\x03\xe2\x86\x92\x00"`, whose pieces and fill characters are decoded using the template grammar below. A named constant prints by its path (`const ratatui::symbols::border::THICK`) and its body where it is
 //!   defined (`const C: &str = const "é";`). A macro never invoked, `#[cfg(test)]` code, documentation
 //!   (`#[doc = include_str!(..)]`) and a value no code uses (`let _ = "↓";`) are not in it. A const item whose value
 //!   rustc prints on one line is dumped without the allocations that value refers to: `pub const I: &CStr = c"é";`
@@ -66,6 +65,14 @@
 //!   workspaces (`target/tmp/ui-glyph-mir-scratch`, dev only but one test) beside the product scan. It runs in `cargo
 //!   test --workspace` (`scripts/check.sh --product`, the workspace step of scripts/dev/pre-pr.sh).
 //!
+//! Template grammar: the pinned rustc 1.99.1 source (commit 58cf8f9c35b355199727627d07ae34a4e2846d67),
+//! `library/core/src/fmt/mod.rs:642-711`, describes length-prefixed UTF-8 pieces (1..=0x7f, or 0x80 then u16 LE),
+//! placeholders (0b11xxxxxx; bits 0..3 add u32 flags, u16 width, u16 precision, u16 arg_index) and a final zero.
+//! The fill is flags & 0x1fffff (`mod.rs:293-309,493-497`), not UTF-8. Byte strings and alignment-1 allocations
+//! that parse completely contribute only their pieces and non-ASCII fills; control fields contribute no glyphs.
+//! Only a failed template parse falls back to maximal UTF-8 segments. Adjacent pieces are joined before grapheme
+//! segmentation (rustc can split a long piece at a UTF-8 boundary inside a grapheme).
+//!
 //! The rules:
 //! - Targets: `cargo metadata --offline --all-features` (with `--locked` for this repository), run with the test's
 //!   `CARGO`, names every workspace member (the product crates hoh-core, hoh-agents, hoh-client and hoh-app: a fixed
@@ -82,7 +89,7 @@
 //!   refers to is dumped in the file. Anything else refuses the scan, naming the file and line; the classified forms
 //!   are counted (`Scan::guard`, printed by the inventory test).
 //! - Collected: the decoded text of every string, char and C-string constant on every line of every body, the UTF-8
-//!   runs of every byte string and every alignment-1 allocation. A glyph is an extended grapheme cluster holding a
+//!   runs of non-template byte strings and alignment-1 allocations, and each template's pieces and non-ASCII fills. A glyph is an extended grapheme cluster holding a
 //!   non-ASCII code point; a cluster of whitespace or controls only (U+2028) is listed apart as `not_glyphs`.
 //! - What ratatui draws by itself: every path of a MIR line whose head is a ratatui crate (every package named
 //!   `ratatui*`) is looked up in `RATATUI`, the table of the items the product may use under every path rustc prints
@@ -1185,6 +1192,61 @@ fn lookup(segs: &[String]) -> Result<Item, String> {
 // ---------------------------------------------------------------------------------------------------------------
 // Reading MIR: files, bodies and allocations
 
+/// A complete fmt::Arguments template of the pinned compiler (core/src/fmt/mod.rs:642-711).
+/// Nothing is collected until every tag, field, UTF-8 piece and the final terminator have parsed.
+fn format_template(mut bytes: &[u8]) -> Option<Vec<String>> {
+    fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+        let (field, rest) = bytes.split_at_checked(n)?;
+        *bytes = rest;
+        Some(field)
+    }
+    let mut text = Vec::new();
+    let mut piece = String::new();
+    loop {
+        let tag = take(&mut bytes, 1)?[0];
+        match tag {
+            0 => {
+                if !bytes.is_empty() {
+                    return None;
+                }
+                text.push(piece);
+                return Some(text);
+            }
+            1..=0x80 => {
+                let len = if tag == 0x80 {
+                    let field = take(&mut bytes, 2)?;
+                    let len = usize::from(u16::from_le_bytes([field[0], field[1]]));
+                    if len <= 0x7f {
+                        return None;
+                    }
+                    len
+                } else {
+                    usize::from(tag)
+                };
+                // Adjacent pieces can be split at UTF-8 boundaries inside a grapheme; keep them together.
+                piece.push_str(std::str::from_utf8(take(&mut bytes, len)?).ok()?);
+            }
+            0xc0..=0xff => {
+                text.push(std::mem::take(&mut piece));
+                if tag & 1 != 0 {
+                    let field: [u8; 4] = take(&mut bytes, 4)?.try_into().ok()?;
+                    let fill = char::from_u32(u32::from_le_bytes(field) & 0x1f_ffff)?;
+                    if !fill.is_ascii() {
+                        text.push(fill.to_string());
+                    }
+                }
+                // Bits 1..3 say which u16 fields follow. Bits 4..5 select indirect counts, not extra fields.
+                for bit in [2, 4, 8] {
+                    if tag & bit != 0 {
+                        take(&mut bytes, 2)?;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct Inventory {
     /// Glyph -> its sources ("literal:<package>", "border:<set>").
@@ -1212,8 +1274,14 @@ impl Inventory {
         }
     }
 
-    /// Bytes decoded as UTF-8: each maximal valid run is text, the bytes between runs are not.
+    /// Templates are parsed as a whole; other bytes retain the maximal-valid-UTF-8-run fallback.
     fn add_bytes(&mut self, mut b: &[u8], source: &str, place: &str) {
+        if let Some(text) = format_template(b) {
+            for piece in text {
+                self.add(&piece, source, place);
+            }
+            return;
+        }
         while !b.is_empty() {
             match std::str::from_utf8(b) {
                 Ok(s) => {
@@ -4332,4 +4400,63 @@ fn the_crates_the_targets_and_the_dependencies_are_cargos() {
         ),
     ];
     assert_eq!(unmet_cases(cases), Vec::<String>::new());
+}
+
+// Round 5: the pinned compiler's format template holds fill code points in flags, not UTF-8.
+#[test]
+fn format_template_fills_and_pieces_are_glyphs_in_both_profiles() {
+    let mut failures = Vec::new();
+    for profile in [&["dev"][..], &["release"][..]] {
+        for (code, want) in [
+            (
+                "pub fn f(t: &str) -> String { format!(\"前{t:═^20}後\") }".to_owned(),
+                vec!["═", "前", "後"],
+            ),
+            // Long pieces and every optional placeholder field (including argument indices and dynamic counts).
+            (
+                format!(
+                    "pub fn f(t: &str, n: usize) -> String {{ format!(\"{}{{1:═^0$.2$}}後\", n, t, n) }}",
+                    "界".repeat(45)
+                ),
+                vec!["═", "後", "界"],
+            ),
+            // The bytes of an evaluated static's allocation use the same decoder as a template operand.
+            (
+                "pub static TEMPLATE: [u8; 8] = *b\"\\xc3\\x50\\x25\\x00\\x48\\x14\\x00\\x00\";"
+                    .to_owned(),
+                vec!["═"],
+            ),
+        ] {
+            let got = scan_of(&[("k/src/lib.rs", &code)], &scratch_options(profile))
+                .map(|s| s.inv.glyphs.into_keys().collect::<Vec<_>>());
+            let expected: Vec<String> = want.into_iter().map(str::to_owned).collect();
+            if got != Ok(expected.clone()) {
+                failures.push(format!(
+                    "{profile:?}: {code}: wanted {expected:?}, got {got:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn format_template_control_bytes_are_not_glyphs() {
+    let mut failures = Vec::new();
+    for profile in [&["dev"][..], &["release"][..]] {
+        let got = scan_of(
+            &[(
+                "k/src/lib.rs",
+                "pub fn f(t: &str) -> String { format!(\"{t:©^20}\") }",
+            )],
+            &scratch_options(profile),
+        )
+        .map(|s| s.inv.glyphs.into_keys().collect::<Vec<_>>());
+        if got != Ok(vec!["©".to_owned()]) {
+            failures.push(format!(
+                "{profile:?}: wanted © without false é, got {got:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
