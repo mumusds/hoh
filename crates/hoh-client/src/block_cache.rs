@@ -139,8 +139,12 @@ pub enum BodyRequest {
         request: RequestId,
         evicted: Vec<String>,
     },
-    /// The body is loaded (already, or now because it is empty).
-    Loaded,
+    /// The body is loaded: already (no `notices`), or by this call because it is empty, with the
+    /// state's notices for that load (an anchor clamped to the empty text), as
+    /// [`LoadEvent::Loaded`] carries them for a body completed by [`BlockList::poll`].
+    Loaded {
+        notices: Vec<Notice>,
+    },
     /// A load of this version is already in progress.
     Loading {
         request: RequestId,
@@ -508,7 +512,11 @@ impl<R: PageReader> BlockList<R> {
         };
         let (seq, body_len) = (entry.seq, entry.body_len);
         match &entry.load {
-            Load::Loaded => return BodyRequest::Loaded,
+            Load::Loaded => {
+                return BodyRequest::Loaded {
+                    notices: Vec::new(),
+                };
+            }
             Load::Loading(a) => {
                 return BodyRequest::Loading { request: a.request };
             }
@@ -518,7 +526,7 @@ impl<R: PageReader> BlockList<R> {
             return BodyRequest::Refused(Refusal::BodyTooLarge { body_len });
         }
         if body_len == 0 {
-            self.state.apply(BlockAction::LoadBody {
+            let outcome = self.state.apply(BlockAction::LoadBody {
                 block_id: block_id.to_owned(),
                 seq,
                 text: String::new(),
@@ -526,7 +534,9 @@ impl<R: PageReader> BlockList<R> {
             if let Some(entry) = self.entries.get_mut(block_id) {
                 entry.load = Load::Loaded;
             }
-            return BodyRequest::Loaded;
+            return BodyRequest::Loaded {
+                notices: outcome.notices,
+            };
         }
         if self.in_flight.len() >= MAX_IN_FLIGHT_PAGES {
             return BodyRequest::Refused(Refusal::InFlightLimit);
