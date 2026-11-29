@@ -95,13 +95,14 @@ fn connect(host: &HostInfo, timeout: Duration) -> std::io::Result<UnixStream> {
     Ok(stream)
 }
 
-/// The request's bytes: HTTP/1.1, the token, `Connection: close`.
+/// The request's bytes: HTTP/1.1, the token, `Connection: close`, then `extra` headers.
 fn request(
     host: &HostInfo,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
     last_id: Option<i64>,
+    extra: &[(&str, &str)],
 ) -> Vec<u8> {
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-HoH-Token: {}\r\n",
@@ -109,6 +110,12 @@ fn request(
     );
     if let Some(id) = last_id {
         head.push_str(&format!("Last-Event-ID: {id}\r\n"));
+    }
+    for (name, value) in extra {
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
     }
     if let Some(body) = body {
         head.push_str(&format!(
@@ -122,8 +129,18 @@ fn request(
     bytes
 }
 
-/// Read a response's head from `reader`: its status and whether its body is chunked, and its length otherwise.
-fn head(reader: &mut BufReader<UnixStream>) -> std::io::Result<(u16, bool, Option<usize>)> {
+/// A parsed response head: status, framing, and header names and values.
+#[derive(Debug, PartialEq, Eq)]
+struct ResponseHead {
+    status: u16,
+    chunked: bool,
+    length: Option<usize>,
+    headers: Vec<(String, String)>,
+}
+
+/// Read a response's head from `reader`: its status, whether its body is chunked, its length
+/// otherwise, and the header names and values.
+fn head(reader: &mut BufReader<UnixStream>) -> std::io::Result<ResponseHead> {
     let mut raw = Vec::new();
     loop {
         let mut line = Vec::new();
@@ -150,16 +167,74 @@ fn head(reader: &mut BufReader<UnixStream>) -> std::io::Result<(u16, bool, Optio
     let status = response.code.unwrap_or(0);
     let mut chunked = false;
     let mut length = None;
+    let mut headers = Vec::new();
     for header in response.headers.iter() {
         let value = String::from_utf8_lossy(header.value);
+        let value = value.trim();
+        headers.push((header.name.to_owned(), value.to_owned()));
         if header.name.eq_ignore_ascii_case("transfer-encoding") && value.contains("chunked") {
             chunked = true;
         }
         if header.name.eq_ignore_ascii_case("content-length") {
-            length = value.trim().parse().ok();
+            length = value.parse().ok();
         }
     }
-    Ok((status, chunked, length))
+    Ok(ResponseHead {
+        status,
+        chunked,
+        length,
+        headers,
+    })
+}
+
+/// The body that follows a parsed head.
+fn read_body(
+    reader: &mut BufReader<UnixStream>,
+    chunked: bool,
+    length: Option<usize>,
+) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            let data = chunk(reader)?;
+            if data.is_empty() {
+                break;
+            }
+            body.extend_from_slice(&data);
+        }
+    } else if let Some(length) = length {
+        body.resize(length, 0);
+        reader.read_exact(&mut body)?;
+    } else {
+        reader.read_to_end(&mut body)?;
+    }
+    Ok(body)
+}
+
+/// A response including its headers (Range needs ETag and Content-Range).
+pub(crate) struct Exchange {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// One request with `extra` headers and its whole response. No body is sent.
+pub(crate) fn exchange(
+    host: &HostInfo,
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+) -> std::io::Result<Exchange> {
+    let mut stream = connect(host, WAIT)?;
+    stream.write_all(&request(host, method, path, None, None, extra))?;
+    let mut reader = BufReader::new(stream);
+    let head = head(&mut reader)?;
+    let body = read_body(&mut reader, head.chunked, head.length)?;
+    Ok(Exchange {
+        status: head.status,
+        headers: head.headers,
+        body,
+    })
 }
 
 /// The next chunk of a chunked body; empty at its end.
@@ -196,25 +271,14 @@ pub fn call(
     body: Option<&[u8]>,
 ) -> std::io::Result<Reply> {
     let mut stream = connect(host, WAIT)?;
-    stream.write_all(&request(host, method, path, body, None))?;
+    stream.write_all(&request(host, method, path, body, None, &[]))?;
     let mut reader = BufReader::new(stream);
-    let (status, chunked, length) = head(&mut reader)?;
-    let mut body = Vec::new();
-    if chunked {
-        loop {
-            let data = chunk(&mut reader)?;
-            if data.is_empty() {
-                break;
-            }
-            body.extend_from_slice(&data);
-        }
-    } else if let Some(length) = length {
-        body.resize(length, 0);
-        reader.read_exact(&mut body)?;
-    } else {
-        reader.read_to_end(&mut body)?;
-    }
-    Ok(Reply { status, body })
+    let head = head(&mut reader)?;
+    let body = read_body(&mut reader, head.chunked, head.length)?;
+    Ok(Reply {
+        status: head.status,
+        body,
+    })
 }
 
 /// Whether `host` answers its health check.
@@ -1119,12 +1183,15 @@ impl Events {
         let mut stream = connect(host, Duration::from_secs(1))?;
         stream.set_read_timeout(Some(Duration::from_millis(200)))?;
         let path = format!("/v1/events?run_id={}&after={after}", encode(run_id));
-        stream.write_all(&request(host, "GET", &path, None, None))?;
+        stream.write_all(&request(host, "GET", &path, None, None, &[]))?;
         stream.set_read_timeout(Some(WAIT))?;
         let mut reader = BufReader::new(stream);
-        let (status, _, _) = head(&mut reader)?;
-        if status != 200 {
-            return Err(std::io::Error::other(format!("the host answered {status}")));
+        let head = head(&mut reader)?;
+        if head.status != 200 {
+            return Err(std::io::Error::other(format!(
+                "the host answered {}",
+                head.status
+            )));
         }
         reader
             .get_ref()
@@ -1333,7 +1400,11 @@ pub(crate) mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nrest",
             false,
         )?;
-        assert_eq!(head(&mut r)?, (200, true, None));
+        let parsed = head(&mut r)?;
+        assert_eq!(
+            (parsed.status, parsed.chunked, parsed.length),
+            (200, true, None)
+        );
         let mut rest = String::new();
         r.read_to_string(&mut rest)?;
         assert_eq!(rest, "rest", "the body is left unread");
@@ -1341,7 +1412,11 @@ pub(crate) mod tests {
             b"HTTP/1.1 404 Not Found\r\ncontent-length: 12\r\n\r\n",
             false,
         )?;
-        assert_eq!(head(&mut r)?, (404, false, Some(12)));
+        let parsed = head(&mut r)?;
+        assert_eq!(
+            (parsed.status, parsed.chunked, parsed.length),
+            (404, false, Some(12))
+        );
         let (mut r, _) = fed(b"HTTP/1.1 200 OK\r\n", false)?;
         assert_eq!(
             head(&mut r).map_err(|e| e.kind()),

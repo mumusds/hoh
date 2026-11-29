@@ -101,16 +101,28 @@ pub enum ReaderErrorKind {
     DbBusy,
     /// 503 DB_FULL.
     DbFull,
-    /// The object is not registered as text (ARTIFACT_NOT_TEXT): its bytes are never returned.
+    /// The block's registered classification is not text, so its bytes are never returned.
+    ///
+    /// `GET /v1/artifacts/{artifact_id}` has no 422: a Range GET of a binary object is 200 or 206
+    /// and carries the bytes. 422 `ARTIFACT_NOT_TEXT` belongs only to
+    /// `GET /v1/artifacts/{artifact_id}/search`. The reader refuses from the registered
+    /// classification (M4T05S2-402), not by waiting for a Range GET to answer 422.
     NotText,
     /// The answer is not the bound object: its ETag is not the sha256 of the block's reference,
     /// or the reference names another candidate (C1 is never replaced by a same-named C2).
     BindingMismatch,
     /// Any other answer: a status or error code the route does not document, or a 206 whose
-    /// Content-Range is not the requested range.
+    /// Content-Range is not the requested range. A refused, reset or early-closed connection is
+    /// [`ReaderErrorKind::Transport`], not this and not the host's 503
+    /// [`ReaderErrorKind::Unreadable`].
     UnexpectedResponse,
-    /// No answer within the reader's timeout.
+    /// No answer within the reader's timeout. A connection reset that arrives first is
+    /// [`ReaderErrorKind::Transport`], not a timeout.
     Timeout,
+    /// The connection failed before a documented HTTP status: refused (`ECONNREFUSED`), reset
+    /// (`ECONNRESET`), aborted, or closed before a complete response (early EOF). This is not the
+    /// host's 503 `ARTIFACT_UNREADABLE` and not [`ReaderErrorKind::Timeout`] (M4T05S2-401).
+    Transport,
 }
 
 /// A page the reader could not deliver.
@@ -134,12 +146,15 @@ pub struct ReaderError {
 /// - An unknown or settled id is ignored: `poll` of an id never started or already answered
 ///   returns `None` and changes nothing, and a response that arrives for a request already
 ///   answered (after its timeout) is dropped.
-/// - `Ok` holds exactly the requested bytes of the block's bound object, checked before it is
-///   returned: the reader resolves `(block_id, seq)` to the block's artifact reference, takes
-///   only a 206 whose Content-Range is the requested range ([`ReaderErrorKind::UnexpectedResponse`])
-///   and whose ETag is the reference's sha256 for the block's candidate
-///   ([`ReaderErrorKind::BindingMismatch`]), and never returns the bytes of an object that is not
-///   registered as text ([`ReaderErrorKind::NotText`]).
+/// - `Ok` holds exactly the requested bytes, checked before they are returned. The reader resolves
+///   `(block_id, seq)` to that block's public body. A body above 16 KiB is more than one
+///   `public_segments` row, each at most 1 MiB, identified by `(block_id, stream, first_offset)`
+///   (M4T05S2-402). One page can span those segments. Each segment is its own
+///   `GET /v1/artifacts/{artifact_id}` with a single byte Range: only a 206 whose Content-Range
+///   is that segment's requested range ([`ReaderErrorKind::UnexpectedResponse`]) and whose ETag
+///   is that segment's sha256 ([`ReaderErrorKind::BindingMismatch`]). A segment whose registered
+///   classification is not text is [`ReaderErrorKind::NotText`] and its bytes are not returned.
+///   Range GET itself does not answer 422; 422 `ARTIFACT_NOT_TEXT` is only the search route.
 /// - A request with no response within the reader's timeout is answered once with
 ///   [`ReaderErrorKind::Timeout`].
 /// - Each documented failure of the route is answered with its [`ReaderErrorKind`].

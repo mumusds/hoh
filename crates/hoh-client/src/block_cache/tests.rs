@@ -227,7 +227,7 @@ impl PageReader for FakeReader {
 }
 
 /// Every reader error kind, each the fake's failure in turn.
-const READER_ERROR_KINDS: [ReaderErrorKind; 11] = [
+const READER_ERROR_KINDS: [ReaderErrorKind; 12] = [
     ReaderErrorKind::Forbidden,
     ReaderErrorKind::NotFound,
     ReaderErrorKind::Invalid,
@@ -239,6 +239,7 @@ const READER_ERROR_KINDS: [ReaderErrorKind; 11] = [
     ReaderErrorKind::BindingMismatch,
     ReaderErrorKind::UnexpectedResponse,
     ReaderErrorKind::Timeout,
+    ReaderErrorKind::Transport,
 ];
 
 fn fake_failure(kind: ReaderErrorKind) -> ReaderError {
