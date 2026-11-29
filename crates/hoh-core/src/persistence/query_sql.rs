@@ -84,6 +84,12 @@ pub(super) enum StmtId {
     TimelineH13FromEpoch,
     TimelineH13ToEpoch,
     GenerationInvalidate,
+    UiRunSpec,
+    UiCompletedRuns,
+    UiRunAcceptedCandidate,
+    UiEventPayloadAtH,
+    UiBaselineProcessesAtH,
+    UiLastPublicActivityAtH,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

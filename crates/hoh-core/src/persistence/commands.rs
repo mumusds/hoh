@@ -978,6 +978,7 @@ pub type RunProjection = (
     Option<crate::readiness::Readiness>,
     serde_json::Value,
     serde_json::Value,
+    super::ui_projection::UiProjection,
 );
 
 /// An attempt of a run whose processes are tracked by the degraded /proc scan, as its `attempt.tracking` recorded it
@@ -1051,6 +1052,14 @@ pub(super) fn run_projection(
         let trace = super::trace::export(conn, run_id)?.unwrap_or(serde_json::Value::Null);
         // Its latest candidate's regression judgement against its baseline (docs/adr/ADR-039.md decision 8).
         let regression = super::baseline::regression(conn, run_id)?;
+        // Same-watermark UI projection (CR-028 §2/C3, CR-044 CR044-104).
+        let ui = super::ui_projection::read_in_tx(
+            conn,
+            run_id,
+            &run.project_id,
+            watermark,
+            team.team_revision,
+        )?;
         Ok::<_, PersistError>(Some((
             run,
             team,
@@ -1064,6 +1073,7 @@ pub(super) fn run_projection(
             readiness,
             trace,
             regression,
+            ui,
         )))
     })();
     // Ends the read transaction either way; nothing was written.

@@ -1,0 +1,422 @@
+//! M4-T02 S3 tests: server-side assembly of `getRun.projection.ui` at one watermark H
+//! (CR-028 §2/C3, CR-044 §3.1 CR044-104, REQ-010).
+
+use super::*;
+use hoh_core::ids::child_id;
+
+#[tokio::test]
+async fn s3_get_run_assembles_projection_ui_at_one_watermark() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s3-projection-ui-")
+        .tempdir()?;
+    let host = start_host(dir.path()).await?;
+
+    let outcome = async {
+        // 1. Fresh run before spec, project baseline, run.baseline, task, or activity.
+        let r_cur = start_run_cmd(&host, "s3-cur", "verify projection.ui at one H").await?;
+        let reply = get(&host, &format!("/v1/runs/{r_cur}")).await?;
+        assert_eq!(reply.status, 200);
+        let body = reply.json()?;
+        let h0 = body["watermark"].as_i64().ok_or("watermark")?;
+        let ui = &body["projection"]["ui"];
+        assert!(
+            ui.is_object(),
+            "getRun must include projection.ui object: {body}"
+        );
+        let obj = ui.as_object().ok_or("ui object")?;
+        for key in [
+            "spec",
+            "baseline",
+            "run_baseline",
+            "task",
+            "last_activity",
+            "input_states",
+            "team_revision",
+            "index_status",
+        ] {
+            assert!(obj.contains_key(key), "projection.ui missing {key}: {ui}");
+        }
+        assert_eq!(obj.len(), 8, "unexpected extra keys in projection.ui: {ui}");
+        assert!(ui["spec"].is_null(), "{ui}");
+        assert_eq!(ui["baseline"], json!({"commit": null, "source": null}));
+        assert!(ui["run_baseline"].is_null(), "{ui}");
+        assert!(ui["task"].is_null(), "{ui}");
+        assert!(ui["last_activity"].is_null(), "{ui}");
+        assert_eq!(
+            ui["input_states"],
+            json!([{"run_id": r_cur, "watermark": h0, "limit": 100, "cursor": null}])
+        );
+        assert_eq!(ui["team_revision"], body["projection"]["team_revision"]);
+        assert_eq!(ui["index_status"]["state"], "ready", "{ui}");
+        assert!(ui["index_status"]["generation"].as_i64().unwrap_or(0) >= 1);
+        assert!(ui["index_status"]["indexed_through"].as_i64().unwrap_or(-1) >= h0);
+
+        // 2. Populate:
+        //    - COMPLETED prior run r_prev with ACCEPTED candidate B (40-hex commit)
+        //    - spec bound to r_cur
+        //    - r_cur run.baseline with distinct head B0 != B and baseline_complete = true
+        //    - RUNNING task + unique RUNNING attempt with started_at on r_cur
+        //    - public.activity (current=true, epoch=2) followed by stale public.activity (current=false, epoch=1)
+        //    - committed input on r_cur
+        let r_prev = start_run_cmd(&host, "s3-prev", "completed baseline run").await?;
+        let db = dir.path().join(".hoh/state.db");
+        let b_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let b0_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let spec_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let tree_sha = "2222222222222222222222222222222222222222";
+        let env_sha = "3333333333333333333333333333333333333333333333333333333333333333";
+        let plan_sha = "4444444444444444444444444444444444444444444444444444444444444444";
+        seed_sql(
+            &db,
+            &format!(
+                "INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES('spec-s3', '{proj}', '{spec_sha}', 2);
+                 UPDATE runs SET state='COMPLETED' WHERE run_id='{r_prev}';
+                 UPDATE runs SET spec_id='spec-s3', state='RUNNING' WHERE run_id='{r_cur}';
+                 INSERT INTO candidates(candidate_id, run_id, git_commit, git_tree, spec_sha256, environment_sha256, test_plan_sha256, source_path, state, created_at)
+                   VALUES('cand-b', '{r_prev}', '{b_commit}', '{tree_sha}', '{spec_sha}', '{env_sha}', '{plan_sha}', '/repo', 'ACCEPTED', '2026-11-29T00:00:00Z');
+                 INSERT INTO tasks(task_id, run_id, spec_id, state, role, writer, created_seq)
+                   VALUES('task-s3', '{r_cur}', 'spec-s3', 'RUNNING', 'developer', 1, 1);
+                 INSERT INTO sessions(session_id, agent, role, native_id, native_path, agent_version, capabilities_json)
+                   VALUES('sess-s3', 'claude', 'developer', 'nat-1', NULL, '1.0', '{{}}');
+                 INSERT INTO attempts(attempt_id, task_id, session_id, state, role_epoch, host_epoch, config_revision, started_at)
+                   VALUES('att-s3', 'task-s3', 'sess-s3', 'RUNNING', 2, 1, 1, '2026-11-29T01:00:00Z');",
+                proj = host.project_id
+            ),
+        )?;
+
+        host.store()
+            .commit(Commit {
+                events: vec![
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r_prev.clone()),
+                        event_id: child_id("cand-b", "accepted"),
+                        kind: ProducedEventKind::CandidateAccepted,
+                        payload: json!({"candidate_id": "cand-b", "git_commit": b_commit}),
+                        intent: Intent::Progress,
+                    },
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r_cur.clone()),
+                        event_id: child_id(&r_cur, "baseline"),
+                        kind: ProducedEventKind::RunBaseline,
+                        payload: json!({
+                            "run_id": r_cur,
+                            "head": b0_commit,
+                            "dirty": [],
+                            "untracked": [],
+                            "build_commands": ["cargo build"],
+                            "test_commands": ["unknown"]
+                        }),
+                        intent: Intent::Progress,
+                    },
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r_cur.clone()),
+                        event_id: "task-s3/created".into(),
+                        kind: ProducedEventKind::PlanImported,
+                        payload: json!({
+                            "run_id": r_cur,
+                            "tasks": [{
+                                "task_id": "task-s3",
+                                "title": "implement",
+                                "state": "RUNNING",
+                                "role": "developer",
+                                "writer": true
+                            }]
+                        }),
+                        intent: Intent::Progress,
+                    },
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r_cur.clone()),
+                        event_id: "att-s3/running".into(),
+                        kind: ProducedEventKind::AttemptMoved,
+                        payload: json!({
+                            "attempt_id": "att-s3",
+                            "task_id": "task-s3",
+                            "from": "STARTING",
+                            "to": "RUNNING",
+                            "role": "developer",
+                            "role_epoch": 2
+                        }),
+                        intent: Intent::Progress,
+                    },
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r_cur.clone()),
+                        event_id: "att-s3/activity/1".into(),
+                        kind: ProducedEventKind::PublicActivity,
+                        payload: json!({
+                            "block_id": "att-s3/public/act/1",
+                            "attempt_id": "att-s3",
+                            "run_id": r_cur,
+                            "task_id": "task-s3",
+                            "role": "developer",
+                            "role_epoch": 2,
+                            "session_id": "sess-s3",
+                            "activity": "compacting",
+                            "current": true
+                        }),
+                        intent: Intent::Record,
+                    },
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r_cur.clone()),
+                        event_id: "att-old/activity/2".into(),
+                        kind: ProducedEventKind::PublicActivity,
+                        payload: json!({
+                            "block_id": "att-old/public/act/2",
+                            "attempt_id": "att-s3",
+                            "run_id": r_cur,
+                            "task_id": "task-s3",
+                            "role": "developer",
+                            "role_epoch": 1,
+                            "session_id": "sess-s3",
+                            "activity": "stale_epoch",
+                            "current": false
+                        }),
+                        intent: Intent::Record,
+                    },
+                ],
+                ..Commit::default()
+            })
+            .await?;
+
+        host.store()
+            .enqueue_input(NewInput {
+                input_id: "in-s3-1".into(),
+                run_id: r_cur.clone(),
+                kind: "REPLY".into(),
+                target_role: Some("commander".into()),
+                payload: json!({"text": "hello s3"}),
+            })
+            .await?;
+        host.store()
+            .commit(Commit {
+                events: vec![
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r_cur.clone()),
+                        event_id: child_id("in-s3-1", "delivered"),
+                        kind: ProducedEventKind::InputDelivered,
+                        payload: json!({
+                            "input_id": "in-s3-1",
+                            "to": "DELIVERED",
+                            "role": "commander",
+                            "role_epoch": 1,
+                            "boundary": "turn"
+                        }),
+                        intent: Intent::Progress,
+                    },
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r_cur.clone()),
+                        event_id: child_id("in-s3-1", "applied"),
+                        kind: ProducedEventKind::InputApplied,
+                        payload: json!({
+                            "input_id": "in-s3-1",
+                            "to": "APPLIED",
+                            "role": "commander",
+                            "role_epoch": 1
+                        }),
+                        intent: Intent::Progress,
+                    },
+                ],
+                ..Commit::default()
+            })
+            .await?;
+
+        let reply = get(&host, &format!("/v1/runs/{r_cur}")).await?;
+        assert_eq!(reply.status, 200);
+        let body = reply.json()?;
+        let h = body["watermark"].as_i64().ok_or("watermark")?;
+        let ui = &body["projection"]["ui"];
+
+        // spec
+        assert_eq!(
+            ui["spec"],
+            json!({"id": "spec-s3", "revision": 2, "sha256": spec_sha})
+        );
+        // baseline (project COMPLETED ACCEPTED, never replaced by run_baseline)
+        assert_eq!(ui["baseline"]["commit"], b_commit, "{ui}");
+        assert!(
+            ui["baseline"]["source"]
+                .as_str()
+                .is_some_and(|s| s.contains("cand-b")),
+            "{ui}"
+        );
+        // run_baseline (discovery shape + baseline_complete)
+        assert_eq!(ui["run_baseline"]["head"], b0_commit, "{ui}");
+        assert_eq!(ui["run_baseline"]["baseline_complete"], true, "{ui}");
+        // task (same H via ui_task_in)
+        let expected_task = host.store().reader()?.ui_task(&r_cur, h)?;
+        assert_eq!(ui["task"], serde_json::to_value(&expected_task)?, "{ui}");
+        assert_eq!(ui["task"]["task_id"], "task-s3", "{ui}");
+        // last_activity (current=true public.activity; skips current=false old epoch)
+        assert_eq!(ui["last_activity"]["activity"], "compacting", "{ui}");
+        assert_eq!(ui["last_activity"]["role"], "developer", "{ui}");
+        assert_eq!(ui["last_activity"]["role_epoch"], 2, "{ui}");
+        assert_eq!(ui["last_activity"]["attempt_id"], "att-s3", "{ui}");
+        assert_eq!(ui["last_activity"]["session_id"], "sess-s3", "{ui}");
+        assert!(
+            ui["last_activity"]["observed_at"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{ui}"
+        );
+        // input_states page ref works against GET /v1/runs/{run_id}/inputs
+        assert_eq!(
+            ui["input_states"],
+            json!([{"run_id": r_cur, "watermark": h, "limit": 100, "cursor": null}])
+        );
+        let inputs_reply = get(
+            &host,
+            &format!("/v1/runs/{r_cur}/inputs?watermark={h}&limit=100"),
+        )
+        .await?;
+        assert_eq!(inputs_reply.status, 200);
+        let page = inputs_reply.json()?;
+        let items = page["items"].as_array().ok_or("items")?;
+        assert_eq!(items.len(), 1, "{page}");
+        assert_eq!(items[0]["input_id"], "in-s3-1");
+        assert_eq!(items[0]["state"], "APPLIED");
+        assert_eq!(items[0]["role"], "commander");
+        assert_eq!(items[0]["role_epoch"], 1);
+        assert_eq!(items[0]["boundary"], "turn");
+        assert_eq!(ui["index_status"]["state"], "ready", "{ui}");
+
+        R::Ok(())
+    }
+    .await;
+
+    host.shutdown().await;
+    outcome
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn s3_get_run_keeps_200_with_rebuilding_index_status_and_null_task() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s3-rebuilding-")
+        .tempdir()?;
+    let index_gate = CommitBarrier::new();
+    let mut cfg = config(dir.path());
+    cfg.store.faults = std::sync::Arc::new(IndexBarrier(index_gate.clone()));
+    let host = Host::start(cfg).await?;
+
+    let outcome = async {
+        let r1 = start_run_cmd(&host, "s3-rebuild", "observe rebuilding marker").await?;
+        let db = dir.path().join(".hoh/state.db");
+        let spec_sha = "5555555555555555555555555555555555555555555555555555555555555555";
+        seed_sql(
+            &db,
+            &format!(
+                "INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES('spec-rb', '{proj}', '{spec_sha}', 1);
+                 UPDATE runs SET spec_id='spec-rb', state='RUNNING' WHERE run_id='{r1}';
+                 INSERT INTO tasks(task_id, run_id, spec_id, state, role, writer, created_seq)
+                   VALUES('task-rb', '{r1}', 'spec-rb', 'RUNNING', 'developer', 1, 1);
+                 INSERT INTO attempts(attempt_id, task_id, state, role_epoch, host_epoch, config_revision, started_at)
+                   VALUES('att-rb', 'task-rb', 'RUNNING', 1, 1, 1, '2026-11-29T02:00:00Z');",
+                proj = host.project_id
+            ),
+        )?;
+        host.store()
+            .commit(Commit {
+                events: vec![
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r1.clone()),
+                        event_id: "task-rb/created".into(),
+                        kind: ProducedEventKind::PlanImported,
+                        payload: json!({
+                            "run_id": r1,
+                            "tasks": [{
+                                "task_id": "task-rb",
+                                "title": "rebuild",
+                                "state": "RUNNING",
+                                "role": "developer",
+                                "writer": true
+                            }]
+                        }),
+                        intent: Intent::Progress,
+                    },
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r1.clone()),
+                        event_id: "att-rb/running".into(),
+                        kind: ProducedEventKind::AttemptMoved,
+                        payload: json!({
+                            "attempt_id": "att-rb",
+                            "task_id": "task-rb",
+                            "from": "STARTING",
+                            "to": "RUNNING",
+                            "role": "developer",
+                            "role_epoch": 1
+                        }),
+                        intent: Intent::Progress,
+                    },
+                ],
+                ..Commit::default()
+            })
+            .await?;
+
+        let ready_reply = get(&host, &format!("/v1/runs/{r1}")).await?;
+        assert_eq!(ready_reply.status, 200);
+        let ready_body = ready_reply.json()?;
+        assert_eq!(ready_body["projection"]["ui"]["task"]["task_id"], "task-rb");
+        assert_eq!(
+            ready_body["projection"]["ui"]["index_status"]["state"],
+            "ready"
+        );
+        let serving_gen = ready_body["projection"]["ui"]["index_status"]["generation"]
+            .as_i64()
+            .ok_or("generation")?;
+
+        // Pause backfill and deactivate the serving generation so no v4 generation covers H.
+        index_gate.arm();
+        let release = ReleaseIndex(index_gate.clone());
+        let _ = host.store().debug_rebuild_ui_index(false).await?;
+        seed_sql(
+            &db,
+            &format!("UPDATE ui_index_generations SET active=0 WHERE generation={serving_gen};"),
+        )?;
+
+        let rebuilding_reply = get(&host, &format!("/v1/runs/{r1}")).await?;
+        assert_eq!(rebuilding_reply.status, 200);
+        let rebuilding_body = rebuilding_reply.json()?;
+        let h = rebuilding_body["watermark"].as_i64().ok_or("watermark")?;
+        let ui = &rebuilding_body["projection"]["ui"];
+        assert!(
+            ui["task"].is_null(),
+            "task must be null while rebuilding: {ui}"
+        );
+        assert_eq!(
+            ui["index_status"],
+            json!({"state": "rebuilding", "generation": null, "indexed_through": null})
+        );
+        assert_eq!(
+            ui["input_states"],
+            json!([{"run_id": r1, "watermark": h, "limit": 100, "cursor": null}]),
+            "input_states must keep the page ref while rebuilding, never an empty array: {ui}"
+        );
+        let inputs_503 = get(&host, &format!("/v1/runs/{r1}/inputs?watermark={h}&limit=100")).await?;
+        assert_eq!(inputs_503.status, 503);
+        assert_eq!(inputs_503.json()?["details"]["reason"], "index_rebuilding");
+
+        drop(release);
+        let mut st = host.store().ui_backfill().await?;
+        while !st.index_ready {
+            st = host.store().ui_backfill().await?;
+        }
+        let recovered = get(&host, &format!("/v1/runs/{r1}")).await?.json()?;
+        assert_eq!(recovered["projection"]["ui"]["index_status"]["state"], "ready");
+        assert_eq!(recovered["projection"]["ui"]["task"]["task_id"], "task-rb");
+
+        R::Ok(())
+    }
+    .await;
+
+    host.shutdown().await;
+    outcome
+}
