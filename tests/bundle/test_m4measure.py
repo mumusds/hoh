@@ -2518,13 +2518,18 @@ class FixtureVerification(unittest.TestCase):
             result=release.build_release(ROOT,work,ev)
         # Lead decision D-R2-1 (ADR-042 decision 3): the measured hoh is built alone, as the delivered binary is;
         # the example in an invocation of its own, so its dev-dependency features never reach hoh.
-        self.assertEqual([c[0] for c in calls],[['cargo','build','--release','--locked','--offline','-p','hoh-app','--bin','hoh'],
-                                                ['cargo','build','--release','--locked','--offline','-p','hoh-app','--example','m4_measure']])
-        self.assertTrue(all(set(c[1]['env'])==set(build.KEPT_ENV) for c in calls))
-        candidate=result['candidate']
-        self.assertEqual(candidate['plain_hoh_sha256'],candidate['binaries']['hoh']['sha256'])
+        self.assertEqual([c[0] for c in calls],[
+            ['cargo','build','--release','--locked','--offline','-p','hoh-app','--bin','hoh'],
+            ['cargo','build','--release','--locked','--offline','-p','hoh-app','--example','m4_measure']])
+        for _argv,kw in calls:self.assertEqual(set(kw['env']),set(build.KEPT_ENV))
+        self.assertEqual(calls[0][1]['env'],calls[1][1]['env'])
         helper_build.assert_called_once()
         self.assertEqual(set(result),{'candidate','helper'})
+        import hashlib
+        hoh=result['candidate']['binaries']['hoh']
+        self.assertEqual(hoh['sha256'],hashlib.sha256(b'component candidate binary').hexdigest())
+        self.assertEqual(hoh['plain_build_sha256'],hoh['sha256'])
+        self.assertEqual(result['candidate']['argv'],calls[0][0]);self.assertEqual(result['candidate']['example_argv'],calls[1][0])
         self.assertNotIn('old',json.loads((ev/'m4/builds.json').read_text())['builds'])
 
     def test_release_build_fails_when_the_example_build_changes_hoh(self):
@@ -2545,6 +2550,29 @@ class FixtureVerification(unittest.TestCase):
             with self.assertRaisesRegex(build.BuildError,'plain'):
                 release.build_release(ROOT,work,ev)
         helper_build.assert_not_called()
+
+    def test_release_build_fails_when_the_example_build_changes_the_measured_hoh(self):
+        # D-R2-1: the measured hoh's sha256 must equal the plain `--bin hoh` build's; an example build that rewrites
+        # it (as one combined invocation's feature unification would) fails the phase and records no builds.
+        import importlib
+        from unittest.mock import patch
+        release=importlib.import_module('release')
+        from fixture import build
+        root=tmpdir(self);work=root/'work';work.mkdir();ev=root/'evidence';ev.mkdir()
+        def run(_children,argv,**kw):
+            target=Path(kw['env']['CARGO_TARGET_DIR'])/'release'
+            (target/'examples').mkdir(parents=True,exist_ok=True)
+            if '--bin' in argv:(target/'hoh').write_bytes(b'plain hoh')
+            if '--example' in argv:
+                (target/'examples/m4_measure').write_bytes(b'example')
+                (target/'hoh').write_bytes(b'hoh with the example features')
+            kw['stdout'].write_bytes(b'');kw['stderr'].write_bytes(b'')
+            return {'exit':0,'elapsed_s':0.01}
+        with patch.object(build.Children,'run',run),patch.object(build,'build_helper') as helper_build:
+            with self.assertRaises(build.BuildError) as e:release.build_release(ROOT,work,ev)
+        self.assertIn('plain --bin hoh',str(e.exception))
+        helper_build.assert_not_called()
+        self.assertFalse((ev/'m4/builds.json').exists())
 
 class DryRunAdmission(unittest.TestCase):
     """M4T03F2-L02: synthetic quiet window, real guardian state transitions; not measurement evidence."""
