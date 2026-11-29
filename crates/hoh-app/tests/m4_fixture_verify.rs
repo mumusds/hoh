@@ -466,6 +466,11 @@ static F2_PREPARED: std::sync::Mutex<std::sync::Weak<tempfile::TempDir>> =
     std::sync::Mutex::new(std::sync::Weak::new());
 
 fn f2_verify(name: &str) -> R {
+    fixture_case("f2.py", name)
+}
+
+/// One case of `crates/hoh-app/tests/m4measure/<case_script>` on the shared small fixture f2.py prepares.
+fn fixture_case(case_script: &str, name: &str) -> R {
     let repo = repository()?;
     assert!(
         repo.join("scripts/product/m4measure/fixture_verify.py")
@@ -506,9 +511,10 @@ fn f2_verify(name: &str) -> R {
         path
     };
     let out = Command::new("python3")
-        .arg(script)
+        .arg(repo.join("crates/hoh-app/tests/m4measure").join(case_script))
         .arg(name)
         .arg(base)
+        .env("HOH_R3_HOH", env!("CARGO_BIN_EXE_hoh"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env_remove("HOH_M4_LOCKS")
         .env_remove("HOH_M4_GUARDIAN")
@@ -584,3 +590,16 @@ fixture_faults!(
     m4_fixture_verify_dispatch_notice_fails,
 );
 
+// R3 (docs/adr/ADR-042.md decision 3 backfill invariants, M4T03R-706): candidate_readback.py on the same small fixture.
+macro_rules! r3_cases {
+    ($($name:ident),+ $(,)?) => {$(
+        #[test]
+        #[ignore = "component: prepares the pinned old writer and helper; run with the F2 cases on each candidate"]
+        fn $name() -> R { fixture_case("r3.py", stringify!($name)) }
+    )+};
+}
+
+r3_cases!(
+    m4_candidate_readback_matches_fixture_readback,
+    m4_backfill_upgraded_clone_does_not_dispatch,
+);
