@@ -4,7 +4,9 @@
 //! `crates/hoh-client/tests/artifact_012.rs` because TEST-012-02 is bound to
 //! check_id=integration. Self-test, not acceptance.
 
-use super::{BinaryDownload, binary_download_view, get_range, io_failure_kind, search_all};
+use super::{
+    BinaryDownload, binary_download_view, get_range, io_failure_kind, search_all, search_page,
+};
 use crate::block_cache::ReaderErrorKind;
 use crate::client::HostInfo;
 use std::io::{Read as _, Write as _};
@@ -12,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(debug_assertions)]
-use super::{ArtifactPageReader, BodySegment, search_page};
+use super::{ArtifactPageReader, BodySegment};
 #[cfg(debug_assertions)]
 use crate::block_action::{BlockDescriptor, BlockKind};
 #[cfg(debug_assertions)]
@@ -470,6 +472,63 @@ fn search_all_rejects_a_one_step_repeated_cursor() -> R {
     let err = search_all(&stub.host(), "obj", "q", 1).expect_err("repeated cursor");
     assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
     assert!(err.detail.contains("cursor"), "{err:?}");
+    Ok(())
+}
+
+fn search_items(offsets: &[u64], cursor: Option<&str>) -> Vec<u8> {
+    let items = offsets
+        .iter()
+        .map(|offset| format!(r#"{{"byte_offset":{offset},"length":1,"context":"a"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let next = match cursor {
+        Some(cursor) => format!("\"{cursor}\""),
+        None => "null".to_owned(),
+    };
+    let json = format!(r#"{{"items":[{items}],"next_cursor":{next}}}"#);
+    http_response(200, "OK", &[], json.as_bytes())
+}
+
+/// Offsets increase inside one page. A later page may still go backwards.
+#[test]
+fn search_all_requires_offsets_to_increase_across_pages() -> R {
+    let stub = ScriptedHost::start(vec![
+        search_items(&[50], Some("c1")),
+        search_items(&[40], None),
+    ])?;
+    let err = search_all(&stub.host(), "obj", "q", 1).expect_err("offset went backwards");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    assert!(
+        err.detail.contains("increase") || err.detail.contains("offset"),
+        "{err:?}"
+    );
+    Ok(())
+}
+
+/// A → B → A is not a one-step self loop. Three scripted pages only: a fourth request would be
+/// a transport error, which must not be what catches the cycle.
+#[test]
+fn search_all_rejects_a_cursor_seen_two_pages_ago() -> R {
+    let stub = ScriptedHost::start(vec![
+        search_items(&[1], Some("c1")),
+        search_items(&[2], Some("c2")),
+        search_items(&[3], Some("c1")),
+    ])?;
+    let err = search_all(&stub.host(), "obj", "q", 1).expect_err("cursor cycled");
+    assert_ne!(err.kind, ReaderErrorKind::Transport, "{err:?}");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    assert!(err.detail.contains("cursor"), "{err:?}");
+    Ok(())
+}
+
+/// OpenAPI `ArtifactSearchPage.items` maxItems is 100.
+#[test]
+fn search_page_rejects_more_than_100_items() -> R {
+    let offsets: Vec<u64> = (0..101).collect();
+    let stub = ScriptedHost::start(vec![search_items(&offsets, None)])?;
+    let err = search_page(&stub.host(), "obj", "q", 100, None).expect_err("101 items");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    assert!(err.detail.contains("100"), "{err:?}");
     Ok(())
 }
 

@@ -20,7 +20,7 @@ mod tests;
 use crate::block_cache::{PageReader, PageRequest, ReaderError, ReaderErrorKind, RequestId};
 use crate::client::{HostInfo, exchange};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
@@ -348,6 +348,15 @@ fn parse_search_page(body: &[u8]) -> Result<ArtifactSearchPage, ArtifactFailure>
                 "search page has no items array",
             )
         })?;
+    if items.len() > 100 {
+        return Err(ArtifactFailure::new(
+            ReaderErrorKind::UnexpectedResponse,
+            format!(
+                "search page has {} items, OpenAPI allows at most 100",
+                items.len()
+            ),
+        ));
+    }
     let mut matches = Vec::with_capacity(items.len());
     let mut previous: Option<u64> = None;
     for item in items {
@@ -414,7 +423,8 @@ pub fn search_page(
 
 /// Follow `next_cursor` until it is null, including empty pages that still have a cursor.
 ///
-/// A repeated cursor (the same value returned again) is refused: it would not advance.
+/// A cursor that repeats the page just fetched, or any cursor already returned, is refused.
+/// Match offsets must strictly increase across pages as well as inside one page.
 pub fn search_all(
     host: &HostInfo,
     artifact_id: &str,
@@ -422,20 +432,38 @@ pub fn search_all(
     limit: u32,
 ) -> Result<Vec<ArtifactMatch>, ArtifactFailure> {
     let mut cursor = None;
+    let mut seen_cursors = BTreeSet::new();
+    let mut last_offset: Option<u64> = None;
     let mut all = Vec::new();
     for _ in 0..10_000 {
         let page = search_page(host, artifact_id, query, limit, cursor.as_deref())?;
         if let Some(ref next) = page.next_cursor
-            && cursor.as_ref() == Some(next)
+            && (cursor.as_ref() == Some(next) || seen_cursors.contains(next))
         {
             return Err(ArtifactFailure::new(
                 ReaderErrorKind::UnexpectedResponse,
                 "search cursor did not advance",
             ));
         }
+        for item in &page.items {
+            let byte_offset = item.byte_offset;
+            if last_offset.is_some_and(|prev| byte_offset <= prev) {
+                return Err(ArtifactFailure::new(
+                    ReaderErrorKind::UnexpectedResponse,
+                    format!("search offsets do not increase at {byte_offset}"),
+                ));
+            }
+            last_offset = Some(byte_offset);
+        }
         all.extend(page.items);
         match page.next_cursor {
-            Some(next) => cursor = Some(next),
+            Some(next) => {
+                if let Some(current) = cursor.clone() {
+                    seen_cursors.insert(current);
+                }
+                seen_cursors.insert(next.clone());
+                cursor = Some(next);
+            }
             None => return Ok(all),
         }
     }
