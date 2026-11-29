@@ -2649,6 +2649,149 @@ class PrepareReap(unittest.TestCase):
         self.assertEqual([(r['step'],r['pass']) for r in rows],[('reap',1)]);self.assertIn('unproven',' '.join(rows[0]['problems']))
 
 
+class BackfillLogReader(unittest.TestCase):
+    """ADR-042 decision 3 (M4T03R-502, -601): the byte-stream reader of a rotating host.log, pure data over real files:
+    the test plays the product's rotation (unlink the oldest, rename down, new host.log; a write cut at the boundary)
+    with real rename, unlink and descriptors. Synthetic, never measurement evidence."""
+    BOOT='0b2c7d4e-1111-4222-8333-944455556666'
+    def setUp(self):
+        import backfill_log
+        self.bl=backfill_log;self.dir=tmpdir(self)
+    def ident(self,pid):return (pid,str(1000+pid),self.BOOT)
+    def line(self,kind,pid,g=2,t=0,h=1000,ready=False):
+        i=self.ident(pid)
+        return (f'ui.backfill.{kind} host_pid={i[0]} host_start_time={i[1]} boot_id={i[2]} generation={g} '
+                f'indexed_through={t} target_watermark={h} index_ready={"true" if ready else "false"}\n').encode()
+    def product(self,limit,count):
+        d,state=self.dir,{'bytes':0}
+        log=d/'host.log'
+        if log.exists():state['bytes']=log.stat().st_size
+        def rotate():
+            (d/f'host.log.{count-1}').unlink(missing_ok=True)
+            for n in range(count-2,0,-1):
+                if (d/f'host.log.{n}').exists():os.rename(d/f'host.log.{n}',d/f'host.log.{n+1}')
+            os.rename(log,d/'host.log.1');log.write_bytes(b'');state['bytes']=0
+        def emit(data):
+            while data:
+                if state['bytes']==limit:rotate()
+                n=min(len(data),limit-state['bytes'])
+                with log.open('ab') as f:f.write(data[:n])
+                state['bytes']+=n;data=data[n:]
+        return emit,rotate
+    def reader(self,limit,count):
+        r=self.bl.HostLog(self.dir,limit,count);self.addCleanup(r.close);return r
+    def parsed(self,r):
+        return self.bl.records(r.lines(),r.locate)
+    def test_two_rotations_between_polls_are_filled_in(self):
+        emit,_=self.product(64,4);r=self.reader(64,4)
+        first=b'a'*40;emit(first);r.poll()
+        more=b''.join(bytes([65+i])*10 for i in range(14));emit(more)
+        r.poll()
+        self.assertEqual(r.rotations,2,r.summary());self.assertEqual(r.stream(),first+more)
+        self.assertEqual([s['bytes'] for s in r.summary()['segments']],[64,64,len(first+more)-128])
+    def test_a_deleted_intermediate_segment_is_a_gap(self):
+        emit,_=self.product(64,3);r=self.reader(64,3)
+        emit(b'a'*10);r.poll();emit(b'b'*(54+64*3))
+        with self.assertRaises(self.bl.LogError) as e:r.poll()
+        self.assertEqual(e.exception.code,'BACKFILL_LOG_GAP')
+    def test_a_short_rotated_segment_or_a_replaced_inode_is_replaced(self):
+        emit,rotate=self.product(64,3);r=self.reader(64,3)
+        emit(b'a'*10);r.poll();rotate();emit(b'b'*5)
+        with self.assertRaises(self.bl.LogError) as e:r.poll()
+        self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED');self.assertIn('not 64',str(e.exception))
+        for name in ('host.log','host.log.1','host.log.2'):(self.dir/name).unlink(missing_ok=True)
+        emit,_=self.product(64,3);r=self.reader(64,3);emit(b'c'*10);r.poll()
+        (self.dir/'host.log').unlink();(self.dir/'host.log').write_bytes(b'c'*10)
+        with self.assertRaises(self.bl.LogError) as e:r.poll()
+        self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED')
+        r=self.reader(64,3);r.poll()
+        os.truncate(self.dir/'host.log',3)
+        with self.assertRaises(self.bl.LogError) as e:r.poll()
+        self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED');self.assertIn('shrank',str(e.exception))
+    def test_one_torn_line_at_the_kill_boundary_is_accepted_and_any_other_is_unattributed(self):
+        killed,restarted=self.ident(11),self.ident(12)
+        cut=self.line('progress',11,t=600)[:30]
+        good=self.line('begin',11)+self.line('progress',11,t=500)+cut+self.line('begin',12,t=600)+self.line('progress',12,t=1000)
+        emit,_=self.product(1<<20,2);emit(good);r=self.reader(1<<20,2);r.poll()
+        found,torn=self.parsed(r)
+        self.assertEqual(len(torn),1);self.assertEqual(torn[0]['bytes'],30);self.assertFalse(torn[0]['whole_line'])
+        self.assertEqual([(x.kind,x.identity[0]) for x in found],[('begin',11),('progress',11),('begin',12),('progress',12)])
+        self.assertEqual(self.bl.attribute(found,torn,[killed,restarted],[(killed,restarted)]),[])
+        (self.dir/'host.log').unlink();self.addCleanup(lambda:None)
+        bad=self.line('begin',11)+cut+self.line('progress',11,t=500)+self.line('begin',12,t=600)
+        emit,_=self.product(1<<20,2);emit(bad);r=self.reader(1<<20,2);r.poll()
+        found,torn=self.parsed(r)
+        codes=[c for c,_ in self.bl.attribute(found,torn,[killed,restarted],[(killed,restarted)])]
+        self.assertEqual(codes,['BACKFILL_LOG_UNATTRIBUTED'])
+        (self.dir/'host.log').unlink()
+        whole=self.line('begin',11)+b'x ui.backfill.progress host_pid=11 broken\n'+self.line('begin',12)
+        emit,_=self.product(1<<20,2);emit(whole);r=self.reader(1<<20,2);r.poll()
+        found,torn=self.parsed(r)
+        self.assertEqual(torn,[{'offset':len(self.line('begin',11)),'bytes':41,'whole_line':True}])
+        stranger=self.ident(99)
+        found[1].identity=stranger
+        codes=[c for c,_ in self.bl.attribute(found,[],[killed,restarted],[(killed,restarted)])]
+        self.assertIn('BACKFILL_LOG_UNATTRIBUTED',codes)
+    def test_a_first_attach_holds_both_segments_and_restores_a_begin_across_them(self):
+        limit=512;emit,_=self.product(limit,2)
+        emit(b'#'*(limit-20)+b'\n');emit(self.line('begin',11)+self.line('progress',11,t=500))
+        self.assertTrue((self.dir/'host.log.1').exists())
+        r=self.reader(limit,2);r.poll()
+        self.assertEqual([s['name'] for s in r.summary()['attach']],['host.log.1','host.log'])
+        found,torn=self.parsed(r)
+        self.assertEqual(torn,[]);self.assertEqual([x.kind for x in found],['begin','progress'])
+        begin=found[0]
+        self.assertEqual(begin.offset,limit-19);self.assertEqual(begin.segment,r.held[0].id)
+        self.assertEqual(self.bl.attribute(found,torn,[self.ident(11)],[]),[])
+    def test_a_rotation_during_the_first_enumeration_enumerates_again(self):
+        limit=64;emit,rotate=self.product(limit,3)
+        emit(b'a'*limit);emit(b'b'*10)
+        real=self.bl.HostLog._open;calls=[]
+        def racing(this,name):
+            calls.append(name)
+            seg=real(this,name)
+            if calls.count('host.log.1')==1 and name=='host.log.1':
+                emit(b'b'*(limit-10)+b'c'*5)  # the product rotates once while the reader enumerates
+            return seg
+        from unittest import mock
+        r=self.reader(limit,3)
+        with mock.patch.object(self.bl.HostLog,'_open',racing):r.poll()
+        self.assertGreaterEqual(r.attach_retries,1)
+        self.assertEqual([s['name'] for s in r.summary()['attach']],['host.log.2','host.log.1','host.log'])
+        self.assertEqual(r.stream(),b'a'*limit+b'b'*limit+b'c'*5)
+    def test_a_segment_deleted_before_the_first_attach_loses_its_begin(self):
+        limit=200;emit,_=self.product(limit,2)
+        emit(self.line('begin',11));emit(b'#'*(2*limit-len(self.line('begin',11))-1)+b'\n')
+        emit(self.line('progress',11,t=500))
+        r=self.reader(limit,2);r.poll()
+        found,torn=self.parsed(r)
+        codes=[c for c,_ in self.bl.attribute(found,torn,[self.ident(11)],[])]
+        self.assertEqual(codes,['BACKFILL_LOG_ORDER'])
+    def test_a_held_segment_the_product_deletes_is_still_read(self):
+        limit=128;emit,_=self.product(limit,2);r=self.reader(limit,2)
+        begin=self.line('begin',11);emit(begin);r.poll()
+        emit(b'#'*(limit-len(begin)));emit(b'x'*limit);r.poll();emit(b'y'*10)
+        r.poll()
+        segs=r.summary()['segments']
+        self.assertTrue(segs[0]['deleted_while_held'],segs);self.assertEqual(segs[0]['bytes'],limit)
+        self.assertTrue(r.reread().startswith(begin))
+    def test_the_resume_checkpoint_criteria(self):
+        k,n=self.ident(11),self.ident(12)
+        def rec(kind,who,t,h=1000,ready=False,g=2):
+            return self.bl.Record(0,kind,who,g,t,h,ready)
+        found=[rec('begin',k,0),rec('progress',k,500),rec('progress',k,700),rec('begin',n,900),rec('progress',n,1000,ready=True)]
+        bad,v=self.bl.checkpoint(found,k,n,500)
+        self.assertEqual(bad,[]);self.assertEqual((v['P_last'],v['T_r'],v['unobserved']),(700,900,200))
+        bad,_=self.bl.checkpoint(found[:3]+[rec('begin',n,1000,ready=True)],k,n,500)
+        self.assertIn('BACKFILL_KILL_MISSED',[c for c,_ in bad])
+        bad,_=self.bl.checkpoint(found[:3]+[rec('begin',n,0)],k,n,500)
+        self.assertIn('BACKFILL_CHECKPOINT',[c for c,_ in bad])
+        bad,_=self.bl.checkpoint(found[:3]+[rec('begin',n,900,g=3)],k,n,500)
+        self.assertIn('BACKFILL_CHECKPOINT',[c for c,_ in bad])
+        bad,_=self.bl.checkpoint(found[:3]+[rec('begin',n,900)],k,n,800)
+        self.assertIn('BACKFILL_CHECKPOINT',[c for c,_ in bad])
+
+
 # ---- ADR-042 R2 (decision 10): the lifecycle experiment's interval criteria, pure data. ----
 class LifecycleChecks(unittest.TestCase):
     """lifecycle_checks: proof within 30 s of the ending and of the trigger, the trigger not before the ending; a
