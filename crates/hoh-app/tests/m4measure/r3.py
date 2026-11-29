@@ -97,39 +97,49 @@ def upgraded_clone(base):
         small = {**manifest['params'], 'batch_rows': 500, 'batch_bytes': 1048576}
         result = fixture_verify.verify(ref, work, built, ev, expected=small)
         assert result['status'] == 'PASS', result
-        clone = Path(next(c['root'] for c in result['clones'] if c['name'] == 'backfill-normal')) / 'project'
-        child = subprocess.Popen([hoh, '__host', str(clone)], cwd=clone, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=open(t / 'host.stderr', 'wb'),
-                                 env={'HOME': str(home), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
-        try:
-            info = {}
-            def ready():
-                assert child.poll() is None, (child.returncode, (t / 'host.stderr').read_text())
-                try:
-                    info.update(json.loads((clone / '.hoh/host.json').read_text()))
-                except (OSError, ValueError):
-                    return False
-                return info.get('pid') == child.pid and healthz(info['port'])
-            wait('the upgraded host ready', 60, ready)
-            log = clone / '.hoh/host.log'
-            wait('index_ready=true', 120, lambda: log.exists() and any(
-                l.startswith('ui.backfill.progress ') and l.endswith(' index_ready=true')
-                for l in log.read_text(errors='replace').splitlines()))
-            # The candidate's runner and Commander loops ran after the reconcile; give them a moment to (not) act.
-            time.sleep(2)
-        finally:
-            child.send_signal(signal.SIGTERM)
-            code = child.wait(timeout=60)
-        assert code == 0, (code, (t / 'host.stderr').read_text())
-        db = clone / '.hoh/state.db'
-        ranges = candidate_readback.ranges_of(base / 'root/report/ranges.txt')
-        bad, facts = candidate_readback.invariants(helper, db, clone / '.hoh/objects', manifest['readback'], ranges,
-                                                   mode='--readonly')
-        index = candidate_readback.index_digest(helper, db, manifest['readback']['max_seq'], mode='--readonly')
-        print(json.dumps({'facts': facts, 'index': {k: v for k, v in index.items() if k != 'tables'}}, default=str))
-        assert not bad, bad
-        assert index['complete'], index
-        print(json.dumps({'case': 'upgraded_clone', 'mismatches': [], 'index_complete': True, 'mode': 'component'}))
+        digests = {}
+        for c in result['clones']:
+            digests[c['name']] = upgrade(hoh, Path(c['root']) / 'project', t, home, helper, manifest, base)
+        # The two clones upgraded independently index the same rows at the fixture's largest seq: the release
+        # backfill's comparison of the two clones' digests is deterministic.
+        assert digests['backfill-normal'] == digests['backfill-kill'], digests
+        print(json.dumps({'case': 'upgraded_clone', 'mismatches': [], 'index_complete': True,
+                          'digests_equal': True, 'mode': 'component'}))
+
+
+def upgrade(hoh, clone, t, home, helper, manifest, base):
+    child = subprocess.Popen([hoh, '__host', str(clone)], cwd=clone, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=open(t / 'host.stderr', 'wb'),
+                             env={'HOME': str(home), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+    try:
+        info = {}
+        def ready():
+            assert child.poll() is None, (child.returncode, (t / 'host.stderr').read_text())
+            try:
+                info.update(json.loads((clone / '.hoh/host.json').read_text()))
+            except (OSError, ValueError):
+                return False
+            return info.get('pid') == child.pid and healthz(info['port'])
+        wait('the upgraded host ready', 60, ready)
+        log = clone / '.hoh/host.log'
+        wait('index_ready=true', 120, lambda: log.exists() and any(
+            l.startswith('ui.backfill.progress ') and l.endswith(' index_ready=true')
+            for l in log.read_text(errors='replace').splitlines()))
+        # The candidate's runner and Commander loops ran after the reconcile; give them a moment to (not) act.
+        time.sleep(2)
+    finally:
+        child.send_signal(signal.SIGTERM)
+        code = child.wait(timeout=60)
+    assert code == 0, (code, (t / 'host.stderr').read_text())
+    db = clone / '.hoh/state.db'
+    ranges = candidate_readback.ranges_of(base / 'root/report/ranges.txt')
+    bad, facts = candidate_readback.invariants(helper, db, clone / '.hoh/objects', manifest['readback'], ranges,
+                                               mode='--readonly')
+    index = candidate_readback.index_digest(helper, db, manifest['readback']['max_seq'], mode='--readonly')
+    print(json.dumps({'facts': facts, 'index': {k: v for k, v in index.items() if k != 'tables'}}, default=str))
+    assert not bad, bad
+    assert index['complete'], index
+    return index['digest']
 
 
 if __name__ == '__main__':
