@@ -2511,3 +2511,6 @@ mod cr044_fanout;
 
 #[path = "ui_queries/cr044_cost.rs"]
 mod cr044_cost;
+
+#[path = "ui_queries/cr044_world.rs"]
+mod cr044_world;
