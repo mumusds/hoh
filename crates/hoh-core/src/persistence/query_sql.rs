@@ -256,29 +256,6 @@ fn timeline_paths() -> Vec<AccessPath> {
     );
     // Every branch is a separately registered exact-identity window. A shared consumed
     // seq frontier is merged by the reader; no SQL predicate scans other identities.
-    macro_rules! identity {
-        ($id:ident, $index:literal, $column:literal, $parameter:literal) => {
-            AccessPath {
-                id: StmtId::$id,
-                sql: format!(
-                    "SELECT {columns} FROM ui_event_index i INDEXED BY {} \
-                     JOIN events e ON e.seq=i.seq \
-                     LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
-                     WHERE i.generation=?1 AND i.{}={} AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14",
-                    $index, $column, $parameter
-                ),
-                purpose: stringify!($id),
-                indexes: &[$index, "INTEGER PRIMARY KEY", "sqlite_autoindex_ui_iteration_ranges_2"],
-                equality_keys: &["generation", $column, "rowid", "iteration_key"],
-                searches: &[
-                    concat!("SEARCH i USING INDEX ", $index, " (generation=? AND ", $column, "=? AND seq>? AND seq<?)"),
-                    "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
-                    "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
-                ],
-                bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
-            }
-        };
-    }
     vec![
         AccessPath {
             id: StmtId::TimelineProject,
@@ -302,57 +279,258 @@ fn timeline_paths() -> Vec<AccessPath> {
             ],
             bound: "after < seq <= H; LIMIT <= TIMELINE_WINDOW_ENTRIES; filters only select payloads inside the window",
         },
-        identity!(
-            TimelineAttempt,
-            "ui4_events_attempt_seq",
-            "attempt_id",
-            "?6"
-        ),
-        identity!(
-            TimelineIteration,
-            "ui4_events_iteration_seq",
-            "iteration_key",
-            "?7"
-        ),
-        identity!(TimelineRun, "ui4_events_run_seq", "run_id", "?5"),
-        identity!(
-            TimelineSession,
-            "ui4_events_session_seq",
-            "session_id",
-            "?10"
-        ),
-        identity!(TimelineRole, "ui4_events_role_seq", "role", "?8"),
-        identity!(TimelineEpoch, "ui4_events_epoch_seq", "role_epoch", "?9"),
-        identity!(
-            TimelineH13Session,
-            "ui4_events_h13_session_seq",
-            "h13_session_id",
-            "?10"
-        ),
-        identity!(
-            TimelineH13FromSession,
-            "ui4_events_h13_from_session_seq",
-            "h13_from_session_id",
-            "?10"
-        ),
-        identity!(
-            TimelineH13ToSession,
-            "ui4_events_h13_to_session_seq",
-            "h13_to_session_id",
-            "?10"
-        ),
-        identity!(
-            TimelineH13FromEpoch,
-            "ui4_events_h13_from_epoch_seq",
-            "h13_from_role_epoch",
-            "?9"
-        ),
-        identity!(
-            TimelineH13ToEpoch,
-            "ui4_events_h13_to_epoch_seq",
-            "h13_to_role_epoch",
-            "?9"
-        ),
+        AccessPath {
+            id: StmtId::TimelineAttempt,
+            sql: format!(
+                "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_attempt_seq \
+                 JOIN events e ON e.seq=i.seq \
+                 LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+                 WHERE i.generation=?1 AND i.attempt_id=?6 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            ),
+            purpose: "TimelineAttempt",
+            indexes: &[
+                "ui4_events_attempt_seq",
+                "INTEGER PRIMARY KEY",
+                "sqlite_autoindex_ui_iteration_ranges_2",
+            ],
+            equality_keys: &["generation", "attempt_id", "rowid", "iteration_key"],
+            searches: &[
+                "SEARCH i USING INDEX ui4_events_attempt_seq (generation=? AND attempt_id=? AND seq>? AND seq<?)",
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+            ],
+            bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
+        },
+        AccessPath {
+            id: StmtId::TimelineIteration,
+            sql: format!(
+                "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_iteration_seq \
+                 JOIN events e ON e.seq=i.seq \
+                 LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+                 WHERE i.generation=?1 AND i.iteration_key=?7 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            ),
+            purpose: "TimelineIteration",
+            indexes: &[
+                "ui4_events_iteration_seq",
+                "INTEGER PRIMARY KEY",
+                "sqlite_autoindex_ui_iteration_ranges_2",
+            ],
+            equality_keys: &["generation", "iteration_key", "rowid", "iteration_key"],
+            searches: &[
+                "SEARCH i USING INDEX ui4_events_iteration_seq (generation=? AND iteration_key=? AND seq>? AND seq<?)",
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+            ],
+            bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
+        },
+        AccessPath {
+            id: StmtId::TimelineRun,
+            sql: format!(
+                "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_run_seq \
+                 JOIN events e ON e.seq=i.seq \
+                 LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+                 WHERE i.generation=?1 AND i.run_id=?5 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            ),
+            purpose: "TimelineRun",
+            indexes: &[
+                "ui4_events_run_seq",
+                "INTEGER PRIMARY KEY",
+                "sqlite_autoindex_ui_iteration_ranges_2",
+            ],
+            equality_keys: &["generation", "run_id", "rowid", "iteration_key"],
+            searches: &[
+                "SEARCH i USING INDEX ui4_events_run_seq (generation=? AND run_id=? AND seq>? AND seq<?)",
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+            ],
+            bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
+        },
+        AccessPath {
+            id: StmtId::TimelineSession,
+            sql: format!(
+                "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_session_seq \
+                 JOIN events e ON e.seq=i.seq \
+                 LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+                 WHERE i.generation=?1 AND i.session_id=?10 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            ),
+            purpose: "TimelineSession",
+            indexes: &[
+                "ui4_events_session_seq",
+                "INTEGER PRIMARY KEY",
+                "sqlite_autoindex_ui_iteration_ranges_2",
+            ],
+            equality_keys: &["generation", "session_id", "rowid", "iteration_key"],
+            searches: &[
+                "SEARCH i USING INDEX ui4_events_session_seq (generation=? AND session_id=? AND seq>? AND seq<?)",
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+            ],
+            bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
+        },
+        AccessPath {
+            id: StmtId::TimelineRole,
+            sql: format!(
+                "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_role_seq \
+                 JOIN events e ON e.seq=i.seq \
+                 LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+                 WHERE i.generation=?1 AND i.role=?8 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            ),
+            purpose: "TimelineRole",
+            indexes: &[
+                "ui4_events_role_seq",
+                "INTEGER PRIMARY KEY",
+                "sqlite_autoindex_ui_iteration_ranges_2",
+            ],
+            equality_keys: &["generation", "role", "rowid", "iteration_key"],
+            searches: &[
+                "SEARCH i USING INDEX ui4_events_role_seq (generation=? AND role=? AND seq>? AND seq<?)",
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+            ],
+            bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
+        },
+        AccessPath {
+            id: StmtId::TimelineEpoch,
+            sql: format!(
+                "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_epoch_seq \
+                 JOIN events e ON e.seq=i.seq \
+                 LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+                 WHERE i.generation=?1 AND i.role_epoch=?9 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            ),
+            purpose: "TimelineEpoch",
+            indexes: &[
+                "ui4_events_epoch_seq",
+                "INTEGER PRIMARY KEY",
+                "sqlite_autoindex_ui_iteration_ranges_2",
+            ],
+            equality_keys: &["generation", "role_epoch", "rowid", "iteration_key"],
+            searches: &[
+                "SEARCH i USING INDEX ui4_events_epoch_seq (generation=? AND role_epoch=? AND seq>? AND seq<?)",
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+            ],
+            bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
+        },
+        AccessPath {
+            id: StmtId::TimelineH13Session,
+            sql: format!(
+                "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_h13_session_seq \
+                 JOIN events e ON e.seq=i.seq \
+                 LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+                 WHERE i.generation=?1 AND i.h13_session_id=?10 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            ),
+            purpose: "TimelineH13Session",
+            indexes: &[
+                "ui4_events_h13_session_seq",
+                "INTEGER PRIMARY KEY",
+                "sqlite_autoindex_ui_iteration_ranges_2",
+            ],
+            equality_keys: &["generation", "h13_session_id", "rowid", "iteration_key"],
+            searches: &[
+                "SEARCH i USING INDEX ui4_events_h13_session_seq (generation=? AND h13_session_id=? AND seq>? AND seq<?)",
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+            ],
+            bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
+        },
+        AccessPath {
+            id: StmtId::TimelineH13FromSession,
+            sql: format!(
+                "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_h13_from_session_seq \
+                 JOIN events e ON e.seq=i.seq \
+                 LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+                 WHERE i.generation=?1 AND i.h13_from_session_id=?10 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            ),
+            purpose: "TimelineH13FromSession",
+            indexes: &[
+                "ui4_events_h13_from_session_seq",
+                "INTEGER PRIMARY KEY",
+                "sqlite_autoindex_ui_iteration_ranges_2",
+            ],
+            equality_keys: &[
+                "generation",
+                "h13_from_session_id",
+                "rowid",
+                "iteration_key",
+            ],
+            searches: &[
+                "SEARCH i USING INDEX ui4_events_h13_from_session_seq (generation=? AND h13_from_session_id=? AND seq>? AND seq<?)",
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+            ],
+            bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
+        },
+        AccessPath {
+            id: StmtId::TimelineH13ToSession,
+            sql: format!(
+                "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_h13_to_session_seq \
+                 JOIN events e ON e.seq=i.seq \
+                 LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+                 WHERE i.generation=?1 AND i.h13_to_session_id=?10 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            ),
+            purpose: "TimelineH13ToSession",
+            indexes: &[
+                "ui4_events_h13_to_session_seq",
+                "INTEGER PRIMARY KEY",
+                "sqlite_autoindex_ui_iteration_ranges_2",
+            ],
+            equality_keys: &["generation", "h13_to_session_id", "rowid", "iteration_key"],
+            searches: &[
+                "SEARCH i USING INDEX ui4_events_h13_to_session_seq (generation=? AND h13_to_session_id=? AND seq>? AND seq<?)",
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+            ],
+            bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
+        },
+        AccessPath {
+            id: StmtId::TimelineH13FromEpoch,
+            sql: format!(
+                "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_h13_from_epoch_seq \
+                 JOIN events e ON e.seq=i.seq \
+                 LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+                 WHERE i.generation=?1 AND i.h13_from_role_epoch=?9 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            ),
+            purpose: "TimelineH13FromEpoch",
+            indexes: &[
+                "ui4_events_h13_from_epoch_seq",
+                "INTEGER PRIMARY KEY",
+                "sqlite_autoindex_ui_iteration_ranges_2",
+            ],
+            equality_keys: &[
+                "generation",
+                "h13_from_role_epoch",
+                "rowid",
+                "iteration_key",
+            ],
+            searches: &[
+                "SEARCH i USING INDEX ui4_events_h13_from_epoch_seq (generation=? AND h13_from_role_epoch=? AND seq>? AND seq<?)",
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+            ],
+            bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
+        },
+        AccessPath {
+            id: StmtId::TimelineH13ToEpoch,
+            sql: format!(
+                "SELECT {columns} FROM ui_event_index i INDEXED BY ui4_events_h13_to_epoch_seq \
+                 JOIN events e ON e.seq=i.seq \
+                 LEFT JOIN ui_iteration_ranges r ON r.generation=i.generation AND r.iteration_key=i.iteration_key \
+                 WHERE i.generation=?1 AND i.h13_to_role_epoch=?9 AND i.seq>?2 AND i.seq<=?3 AND i.generation=?4 ORDER BY i.seq LIMIT ?14"
+            ),
+            purpose: "TimelineH13ToEpoch",
+            indexes: &[
+                "ui4_events_h13_to_epoch_seq",
+                "INTEGER PRIMARY KEY",
+                "sqlite_autoindex_ui_iteration_ranges_2",
+            ],
+            equality_keys: &["generation", "h13_to_role_epoch", "rowid", "iteration_key"],
+            searches: &[
+                "SEARCH i USING INDEX ui4_events_h13_to_epoch_seq (generation=? AND h13_to_role_epoch=? AND seq>? AND seq<?)",
+                "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)",
+                "SEARCH r USING INDEX sqlite_autoindex_ui_iteration_ranges_2 (generation=? AND iteration_key=?) LEFT-JOIN",
+            ],
+            bound: "Exact generation/identity; after < seq <= H; LIMIT <=768 index entries; residuals only inside window",
+        },
     ]
 }
 

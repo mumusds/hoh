@@ -358,3 +358,122 @@ fn s5_impl5_every_combination_residual_progress_and_fixed_h() -> R {
     assert_eq!(sizes[0], sizes[1]);
     Ok(())
 }
+
+#[test]
+fn s5_impl5_h13_union_boundaries_and_work_at_n_and_16n() -> R {
+    let mut sizes = Vec::new();
+    for n in [1000, 16000] {
+        let (conn, after, _, _) = history(n)?;
+        let mut expected = Vec::new();
+        let mut h = after;
+        conn.execute_batch("BEGIN")?;
+        for i in 0..1100 {
+            let hit = [255, 256, 767, 768, 1099].contains(&i);
+            // Every event belongs to this session, but only these five match the
+            // session/epoch tuple. Hits overlap the ordinary/from/to session branches.
+            let from_epoch = if hit { 7 } else { 9 };
+            h = insert_indexed(
+                &conn,
+                &format!("union/{i}"),
+                Some("r1"),
+                "handoff.prepared",
+                &json!({"role":"developer","role_epoch":9,"session_id":"target-session",
+                    "from":{"role_epoch":from_epoch,"session_id":"target-session"},
+                    "to":{"role_epoch":7,"session_id":if hit {"target-session"} else {"elsewhere"}}}),
+            )?;
+            if hit {
+                expected.push(h);
+            }
+        }
+        conn.execute_batch("COMMIT")?;
+        let mut measured = Vec::new();
+        for mask in [1, 4, 5] {
+            for limit in [1, 100, 500] {
+                let mut f = TimelineFilter {
+                    after_seq: Some(after),
+                    limit,
+                    ..filter(mask, None, h)
+                };
+                let mut found = Vec::new();
+                let mut requests = 0;
+                loop {
+                    let (page, stats) =
+                        query_with_stats(&conn, "project_timeline", &f).expect("union page");
+                    assert_eq!(query(&conn, "project_timeline", &f).expect("replay"), page);
+                    assert_eq!(page.watermark, h);
+                    measured.push(stats);
+                    found.extend(page.items.iter().map(|i| i.seq));
+                    requests += 1;
+                    assert!(requests <= 1101, "union cursor must advance");
+                    let Some(cursor) = page.next_cursor else {
+                        break;
+                    };
+                    f.cursor = Some(cursor);
+                }
+                let wanted = if mask == 5 {
+                    expected.clone()
+                } else {
+                    ((after + 1)..=h).collect()
+                };
+                assert_eq!(found, wanted, "N={n} mask={mask} limit={limit}");
+                eprintln!(
+                    "S5D_UNION N={n} mask={mask} limit={limit} requests={requests} items={}",
+                    found.len()
+                );
+            }
+        }
+        sizes.push(measured);
+    }
+    assert_eq!(sizes[0].len(), sizes[1].len());
+    // Compare every page, including empty continuations and deep cursors. Keep the
+    // diagnostic output compact by reporting the page with the largest VM work.
+    for (small, big) in sizes[0].iter().zip(&sizes[1]) {
+        assert_eq!(small, big, "other identities must not add union page work");
+    }
+    let largest = sizes[0]
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, s)| s.vm_steps)
+        .unwrap()
+        .0;
+    assert_bounded_16n(
+        "S5D_H13_union/worst-page",
+        sizes[0][largest],
+        sizes[1][largest],
+    );
+    Ok(())
+}
+
+#[test]
+fn s5_impl5_union_cursor_generation_and_rebuilding_binding() -> R {
+    for mask in [1, 4] {
+        let (conn, h, _, _) = history(1000)?;
+        let mut f = TimelineFilter {
+            limit: 1,
+            ..filter(mask, None, h)
+        };
+        let first = query(&conn, "project_timeline", &f).expect("first page");
+        f.cursor = Some(first.next_cursor.expect("continuation"));
+        let changed = TimelineFilter {
+            role: Some("qa".into()),
+            ..f.clone()
+        };
+        assert!(matches!(
+            query(&conn, "project_timeline", &changed),
+            Err(QueryError::Invalid { .. })
+        ));
+        conn.execute_batch(
+            "UPDATE ui_index_generations SET active=0,index_ready=0 WHERE generation=1",
+        )?;
+        assert!(matches!(
+            query(&conn, "project_timeline", &f),
+            Err(QueryError::IndexRebuilding)
+        ));
+        conn.execute("INSERT INTO ui_index_generations(generation,indexed_through,target_watermark,index_ready,active) VALUES(2,?1,?1,1,1)", [h])?;
+        assert!(matches!(
+            query(&conn, "project_timeline", &f),
+            Err(QueryError::CursorExpired { .. })
+        ));
+    }
+    Ok(())
+}
