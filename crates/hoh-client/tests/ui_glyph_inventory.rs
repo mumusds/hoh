@@ -417,8 +417,8 @@ fn implies_test(predicate: &Meta) -> Result<bool, String> {
 // ---------------------------------------------------------------------------------------------------------------
 // One file
 
-/// DC-M4T07S0c rule 1 over the tokens of a whole file, test code and macro bodies included: a raw identifier that is
-/// not a keyword refuses the scan, so no name the scan compares is raw.
+/// DC-M4T07S0c rules 1 and 2 over the tokens of a whole file, test code and macro bodies included: a raw identifier
+/// that is not a keyword refuses the scan, so no name the scan compares is raw, and so does a `path` attribute.
 fn closed(text: &str, name: &str) -> Result<(), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let tokens = TokenStream::from_str(text)
@@ -427,7 +427,8 @@ fn closed(text: &str, name: &str) -> Result<(), String> {
 }
 
 fn closed_tokens(stream: TokenStream, name: &str) -> Result<(), String> {
-    for tree in stream {
+    let t: Vec<TokenTree> = stream.into_iter().collect();
+    for (i, tree) in t.iter().enumerate() {
         match tree {
             TokenTree::Ident(id) => {
                 let text = id.to_string();
@@ -440,11 +441,70 @@ fn closed_tokens(stream: TokenStream, name: &str) -> Result<(), String> {
                     ));
                 }
             }
-            TokenTree::Group(g) => closed_tokens(g.stream(), name)?,
+            TokenTree::Group(g) => {
+                // An attribute, outer or inner: a bracket group after `#` or `#!` (a doc comment is one too).
+                let attribute = g.delimiter() == Delimiter::Bracket
+                    && ((i >= 1 && punct(&t, i - 1, '#'))
+                        || (i >= 2 && punct(&t, i - 1, '!') && punct(&t, i - 2, '#')));
+                if attribute {
+                    path_attribute(&g.stream())
+                        .map_err(|why| format!("{name}:{}: {why}", g.span_open().start().line))?;
+                }
+                closed_tokens(g.stream(), name)?;
+            }
             TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }
     }
     Ok(())
+}
+
+/// DC-M4T07S0c rule 2: an attribute read as syn `Meta` whose name is `path`, as an attribute or as an element of a
+/// `cfg_attr` (or `unsafe(..)`) list at any depth, refuses the scan. Tokens that are no `Meta` occur in macro bodies
+/// only (`#[$m]`, `#[doc = $d]`: syn reads every other attribute as one), where a module file is refused
+/// (`macro_closure`); such an attribute named `path` or `cfg_attr` is refused all the same.
+fn path_attribute(stream: &TokenStream) -> Result<(), String> {
+    if let Ok(meta) = syn::parse2::<Meta>(stream.clone()) {
+        return path_meta(&meta);
+    }
+    let named = |input: syn::parse::ParseStream| {
+        let path = syn::Path::parse_mod_style(input)?;
+        input.parse::<TokenStream>()?;
+        Ok(path)
+    };
+    match syn::parse::Parser::parse2(named, stream.clone()) {
+        Ok(path) if matches!(last_name(&path).as_str(), "path" | "cfg_attr") => {
+            Err(format!("an attribute the scan cannot read: #[{stream}]"))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn last_name(path: &syn::Path) -> String {
+    path.segments
+        .last()
+        .map(|s| s.ident.to_string())
+        .unwrap_or_default()
+}
+
+fn path_meta(meta: &Meta) -> Result<(), String> {
+    let name = last_name(meta.path());
+    match name.as_str() {
+        "path" => Err("#[path] is refused".to_owned()),
+        "cfg_attr" | "unsafe" => {
+            let Meta::List(list) = meta else {
+                return Err(format!("an unreadable #[{name}]"));
+            };
+            let elements = list
+                .parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+                .map_err(|e| format!("an unreadable #[{name}]: {e}"))?;
+            // A cfg_attr's first element is its predicate, not an attribute.
+            for m in elements.iter().skip(usize::from(name == "cfg_attr")) {
+                path_meta(m)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A `mod name;` declaration: the inline modules around it, whether it is test-only, and where it is.
@@ -552,6 +612,56 @@ fn last_token_arg(group: &proc_macro2::Group) -> Option<Vec<String>> {
     (end == last.len()).then_some(path)
 }
 
+/// DC-M4T07S0c rule 3 at the identifier `t[i]` of macro tokens: the names the scan resolves only where syn parses
+/// them refuse it here. An import or a crate (`use`, `extern`): the alias, glob and include refusals read parsed
+/// ones only. A module file (`mod` not followed by a name and a braced body): it is not followed. An include other
+/// than `name!(one literal)`, handled before this. A path whose head is a metavariable (`$v::..`): it may name anything.
+fn macro_closure(t: &[TokenTree], i: usize, name: &str, metavariable: bool) -> Result<(), String> {
+    match name {
+        "use" | "extern" => Err(format!(
+            "`{name}` in a macro body or attribute: the scan resolves only the imports and crates syn parses"
+        )),
+        "mod" => {
+            let at = i + 1 + usize::from(punct(t, i + 1, '$'));
+            match (t.get(at), t.get(at + 1)) {
+                (Some(TokenTree::Ident(_)), Some(TokenTree::Group(g)))
+                    if g.delimiter() == Delimiter::Brace =>
+                {
+                    Ok(())
+                }
+                _ => Err(
+                    "a module file declared in a macro body: the scan does not follow it"
+                        .to_owned(),
+                ),
+            }
+        }
+        _ if include_kind(name).is_some() => Err(format!(
+            "`{name}`: the include family only as `{name}!(\"file\")` in a macro body or attribute"
+        )),
+        _ if metavariable && colons(t, i + 1) => Err(format!(
+            "a path whose head is a macro metavariable (${name}): the scan cannot tell what it names"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the group `t[i]` is a macro repetition `$( .. )` that a `::` joins to a path: before it, at its start or
+/// end, or after it (as its separator or after its operator).
+fn joined_repetition(t: &[TokenTree], i: usize) -> bool {
+    let Some(TokenTree::Group(g)) = t.get(i) else {
+        return false;
+    };
+    if i == 0 || !punct(t, i - 1, '$') || g.delimiter() != Delimiter::Parenthesis {
+        return false;
+    }
+    let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+    (i >= 3 && colons(t, i - 3))
+        || colons(&inner, 0)
+        || (inner.len() >= 2 && colons(&inner, inner.len() - 2))
+        || colons(t, i + 1)
+        || colons(t, i + 2)
+}
+
 /// The visitor of one file's production code.
 struct Scanner<'w> {
     /// The directory paths are told relative to (the workspace root).
@@ -561,7 +671,10 @@ struct Scanner<'w> {
     including: Vec<PathBuf>,
     inline: Vec<String>,
     blocks: usize,
-    /// Whether ratatui paths and border sets are read (the table check reads ratatui's own literals only).
+    /// How many `macro_rules!` bodies the tokens being read are in.
+    definitions: usize,
+    /// Whether ratatui paths and border sets are read and the namespace closed (DC-M4T07S0c); the table check reads
+    /// ratatui's own literals only.
     ratatui: bool,
     found: Found,
     error: Option<String>,
@@ -575,6 +688,7 @@ impl<'w> Scanner<'w> {
             including: Vec::new(),
             inline: Vec::new(),
             blocks: 0,
+            definitions: 0,
             ratatui,
             found: Found::default(),
             error: None,
@@ -632,17 +746,6 @@ impl<'w> Scanner<'w> {
             Lit::Char(c) => self.text(c.value().to_string(), span),
             Lit::Int(_) | Lit::Float(_) | Lit::Bool(_) => {}
             _ => self.fail(span, "a literal the scan cannot read"),
-        }
-    }
-
-    /// The literals of attribute arguments, which are not code.
-    fn attribute_literals(&mut self, stream: &TokenStream) {
-        for tree in stream.clone() {
-            match tree {
-                TokenTree::Group(g) => self.attribute_literals(&g.stream()),
-                TokenTree::Literal(l) => self.literal(&Lit::new(l)),
-                TokenTree::Ident(_) | TokenTree::Punct(_) => {}
-            }
         }
     }
 
@@ -750,32 +853,59 @@ impl<'w> Scanner<'w> {
         self.file = outer;
     }
 
-    /// Macro tokens: their literals, paths, identifiers and includes, unclassified.
+    /// Macro tokens (a macro body or invocation, a non-doc attribute's arguments, syntax syn keeps verbatim): their
+    /// literals, paths, identifiers and includes, unclassified. In the product the namespace is closed first
+    /// (DC-M4T07S0c rule 3, `macro_closure`, `joined_repetition`), and the paths are resolved by `settle`.
     fn tokens(&mut self, stream: &TokenStream) {
         let t: Vec<TokenTree> = stream.clone().into_iter().collect();
+        let mut defining = false;
         let mut i = 0;
         while i < t.len() && self.error.is_none() {
             match &t[i] {
-                TokenTree::Group(g) => self.tokens(&g.stream()),
+                TokenTree::Group(g) => {
+                    if self.ratatui && joined_repetition(&t, i) {
+                        return self.fail(
+                            g.span_open(),
+                            "a path joined by a macro repetition: the scan cannot tell what it names",
+                        );
+                    }
+                    self.tokens(&g.stream());
+                }
                 TokenTree::Literal(l) => self.literal(&Lit::new(l.clone())),
                 TokenTree::Punct(_) => {}
                 TokenTree::Ident(id) => {
                     let name = id.to_string();
                     let span = id.span();
+                    // `$name` is a metavariable; `$crate` is the crate defining the macro, a path head.
+                    let metavariable = i >= 1 && punct(&t, i - 1, '$') && name != "crate";
+                    // A `macro_rules!` in macro tokens: what follows is a definition.
+                    if name == "macro_rules" && punct(&t, i + 1, '!') && !defining {
+                        defining = true;
+                        self.definitions += 1;
+                    }
                     if let Some(kind) = include_kind(&name)
+                        && !metavariable
                         && punct(&t, i + 1, '!')
                         && let Some(TokenTree::Group(g)) = t.get(i + 2)
                     {
+                        if self.ratatui && self.definitions > 0 {
+                            return self.fail(span, format!("{kind}! in a macro_rules! body: rustc reads the file from where the macro is invoked"));
+                        }
                         self.include(kind, &g.stream(), span);
                         i += 3;
                         continue;
                     }
+                    if self.ratatui
+                        && let Err(why) = macro_closure(&t, i, &name, metavariable)
+                    {
+                        return self.fail(span, why);
+                    }
                     self.ident(&name, span);
-                    // A path starts at an identifier no `name::` or `>::` leads to.
+                    // A path starts at an identifier no `name::` or `>::` leads to; a metavariable is no name.
                     let continued = i >= 3
                         && colons(&t, i - 2)
                         && (matches!(t[i - 3], TokenTree::Ident(_)) || punct(&t, i - 3, '>'));
-                    if self.ratatui && !continued {
+                    if self.ratatui && !continued && !metavariable {
                         let (path, end) = token_path(&t, i);
                         if let Some(last) = path.last()
                             && (last == "border_type" || last == "border_set")
@@ -797,6 +927,9 @@ impl<'w> Scanner<'w> {
                 }
             }
             i += 1;
+        }
+        if defining {
+            self.definitions -= 1;
         }
     }
 
@@ -932,7 +1065,6 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         visit_item_fn: syn::ItemFn,
         visit_item_foreign_mod: syn::ItemForeignMod,
         visit_item_impl: syn::ItemImpl,
-        visit_item_macro: syn::ItemMacro,
         visit_item_static: syn::ItemStatic,
         visit_item_struct: syn::ItemStruct,
         visit_item_trait: syn::ItemTrait,
@@ -994,6 +1126,18 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
             self.border_call(&node.method.to_string(), node.args.last());
         }
         visit::visit_expr_method_call(self, node);
+    }
+
+    /// `macro_rules! name { .. }` (a name) is a definition: rustc resolves an include in its body from the file the
+    /// macro is invoked in, which the scan does not know.
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        if self.skip(&node.attrs) {
+            return;
+        }
+        let definition = usize::from(node.ident.is_some());
+        self.definitions += definition;
+        visit::visit_item_macro(self, node);
+        self.definitions -= definition;
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
@@ -1093,7 +1237,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         self.blocks -= 1;
     }
 
-    /// The completeness guard, and the literals of a non-doc attribute.
+    /// The completeness guard, and a non-doc attribute's arguments: an expression, or tokens closed like a macro's.
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
         if self.error.is_some() {
             return;
@@ -1117,7 +1261,7 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         }
         match &attr.meta {
             Meta::Path(_) => {}
-            Meta::List(list) => self.attribute_literals(&list.tokens),
+            Meta::List(list) => self.tokens(&list.tokens),
             Meta::NameValue(nv) => self.visit_expr(&nv.value),
         }
     }
@@ -1213,8 +1357,36 @@ impl<'ast> Visit<'ast> for ModCollector<'_> {
     }
 }
 
-/// The border sets one file's production code selects, or the refusal of what one-level resolution cannot follow.
-fn settle(found: &Found) -> Result<Vec<Selection>, String> {
+/// The names production `use ratatui::..` leaves bind, over every file of every member, each with the ratatui paths
+/// it stands for (DC-M4T07S0c rule 4).
+type Imports = BTreeMap<String, BTreeSet<Vec<String>>>;
+
+/// Where a path's names start: after its leading `crate`, `self` and `super` segments (`$crate` reads as `crate`; a
+/// leading `::` is no segment).
+fn canonical(path: &[String]) -> &[String] {
+    let k = path
+        .iter()
+        .take_while(|s| matches!(s.as_str(), "crate" | "self" | "super"))
+        .count();
+    &path[k..]
+}
+
+/// The one import set: a renamed, glob or re-exported ratatui import refuses the scan in `settle`, so the names that
+/// lead into ratatui are those its own leaves bind, wherever a path naming one is written, a macro body included. A
+/// name of the set that is really another item only adds what the workspace already imports.
+fn imports(found: &[Found]) -> Imports {
+    let mut out = Imports::new();
+    for u in found.iter().flat_map(|f| &f.uses) {
+        let c = canonical(&u.path);
+        if c.first().is_some_and(|s| s == "ratatui") && !u.glob {
+            out.entry(u.bound.clone()).or_default().insert(c.to_vec());
+        }
+    }
+    out
+}
+
+/// The border sets one file's production code selects, or the refusal of what the resolution cannot follow.
+fn settle(found: &Found, imports: &Imports) -> Result<Vec<Selection>, String> {
     let rooted = |p: &[String]| p.first().is_some_and(|s| s == "ratatui");
     // A path through one of the ratatui modules that does not start at `ratatui`: another module's import, a glob or
     // a re-export brought the module in, which the one-level resolution below does not follow.
@@ -1227,12 +1399,16 @@ fn settle(found: &Found) -> Result<Vec<Selection>, String> {
             && p.iter().any(|s| RATATUI_MODULES.contains(&s.as_str()))
     };
     // The names this file's own `use ratatui::..` leaves bind, each with the paths it stands for.
-    let mut from_ratatui: BTreeMap<&str, Vec<&Vec<String>>> = BTreeMap::new();
-    for u in found.uses.iter().filter(|u| rooted(&u.path) && !u.glob) {
+    let mut from_ratatui: BTreeMap<&str, Vec<&[String]>> = BTreeMap::new();
+    for u in found
+        .uses
+        .iter()
+        .filter(|u| rooted(canonical(&u.path)) && !u.glob)
+    {
         from_ratatui
             .entry(u.bound.as_str())
             .or_default()
-            .push(&u.path);
+            .push(canonical(&u.path));
     }
     let expand = |p: &[String]| -> Vec<Vec<String>> {
         if rooted(p) {
@@ -1245,13 +1421,27 @@ fn settle(found: &Found) -> Result<Vec<Selection>, String> {
             .map(|full| full.iter().chain(p.iter().skip(1)).cloned().collect())
             .collect()
     };
+    // The same through the one import set of the workspace, from where the path's names start.
+    let through = |p: &[String]| -> Vec<Vec<String>> {
+        let c = canonical(p);
+        if rooted(c) {
+            return vec![c.to_vec()];
+        }
+        c.first()
+            .and_then(|head| imports.get(head))
+            .into_iter()
+            .flatten()
+            .map(|full| full.iter().chain(&c[1..]).cloned().collect())
+            .collect()
+    };
     let mut out = found.selected.clone();
     for u in &found.uses {
         let place = &u.place;
         if u.path.last().is_some_and(|l| include_kind(l).is_some()) {
             return Err(format!("{place}: an imported include macro"));
         }
-        if rooted(&u.path) {
+        let c = canonical(&u.path);
+        if rooted(c) {
             if u.renamed {
                 return Err(format!(
                     "{place}: a ratatui item renamed with `as`; import it under its own name"
@@ -1265,12 +1455,38 @@ fn settle(found: &Found) -> Result<Vec<Selection>, String> {
             if u.glob {
                 return Err(format!("{place}: a glob or prelude import from ratatui"));
             }
-            lookup(&u.path[1..], place, true, &mut out)?;
+            lookup(&c[1..], place, true, &mut out)?;
         } else {
+            if u.bound == "ratatui" {
+                return Err(format!(
+                    "{place}: binds the name ratatui to something other than the ratatui crate"
+                ));
+            }
             if from_ratatui.contains_key(u.path[0].as_str()) {
                 return Err(format!(
                     "{place}: an alias chain of a ratatui import; write the path from ratatui::"
                 ));
+            }
+            // A `use` of a name a ratatui import of the workspace binds (`use super::Line;`): only under that name.
+            if c.first().is_some_and(|head| imports.contains_key(head)) {
+                if c.len() > 1 || u.glob {
+                    return Err(format!(
+                        "{place}: an alias chain of a ratatui import; write the path from ratatui::"
+                    ));
+                }
+                if u.renamed {
+                    return Err(format!(
+                        "{place}: a ratatui item renamed with `as`; import it under its own name"
+                    ));
+                }
+                if u.public {
+                    return Err(format!(
+                        "{place}: a re-export of ratatui; import ratatui items where they are used"
+                    ));
+                }
+                for f in through(c) {
+                    lookup(&f[1..], place, true, &mut out)?;
+                }
             }
             let selector = u.path.iter().any(|p| SELECTORS.contains(&p.as_str()));
             if u.renamed && selector {
@@ -1295,7 +1511,7 @@ fn settle(found: &Found) -> Result<Vec<Selection>, String> {
                 "{place}: a ratatui module reached through an alias chain; write the path from ratatui::"
             ));
         }
-        for f in &full {
+        for f in full.iter().chain(&through(path)) {
             lookup(&f[1..], place, false, &mut out)?;
         }
         // A BorderType by its name, wherever the name came from (a glob of a local module, `super::`).
@@ -1311,7 +1527,7 @@ fn settle(found: &Found) -> Result<Vec<Selection>, String> {
     }
     for arg in &found.border_set_args {
         let named = arg.as_ref().is_some_and(|a| {
-            expand(a).iter().any(|f| {
+            expand(a).iter().chain(&through(a)).any(|f| {
                 matches!(f.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
                     ["ratatui", "symbols", "border", name] if named_set(name).is_some())
             })
@@ -1613,11 +1829,16 @@ impl Inventory {
     }
 }
 
-/// Adds the production glyphs of one member, walking the module tree of each of its roots.
-fn member_inventory(ws: &Workspace, m: &Member, inv: &mut Inventory) -> Result<(), String> {
+/// Adds the production literals of one member, walking the module tree of each of its roots, and keeps what each
+/// production file names for `settle`.
+fn member_inventory(
+    ws: &Workspace,
+    m: &Member,
+    inv: &mut Inventory,
+    files: &mut Vec<Found>,
+) -> Result<(), String> {
     let literal = format!("literal:{}", m.name);
     let mut reached: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut selected = Vec::new();
     for root in &m.roots {
         let mut seen = BTreeSet::new();
         let mut todo = VecDeque::from([(root.clone(), parent(root), false)]);
@@ -1653,7 +1874,7 @@ fn member_inventory(ws: &Workspace, m: &Member, inv: &mut Inventory) -> Result<(
                 if let Some(e) = s.error {
                     return Err(e);
                 }
-                let found = s.found;
+                let mut found = s.found;
                 for (text, place) in &found.literals {
                     inv.add(text, &literal, place);
                 }
@@ -1664,8 +1885,9 @@ fn member_inventory(ws: &Workspace, m: &Member, inv: &mut Inventory) -> Result<(
                     reached.insert(target.clone());
                 }
                 reached.extend(found.reached.iter().cloned());
-                selected.extend(settle(&found)?);
-                found.modules
+                let modules = std::mem::take(&mut found.modules);
+                files.push(found);
+                modules
             };
             for d in &modules {
                 let (f, sub) = module_file(&dir, d)?;
@@ -1694,6 +1916,11 @@ fn member_inventory(ws: &Workspace, m: &Member, inv: &mut Inventory) -> Result<(
             orphans.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
+    Ok(())
+}
+
+/// The glyphs of the border sets the production code selects.
+fn add_border_sets(inv: &mut Inventory, selected: &[Selection]) {
     let sets: BTreeMap<String, border::Set<'static>> =
         selected.iter().flat_map(Selection::sets).collect();
     for (name, set) in sets {
@@ -1711,16 +1938,23 @@ fn member_inventory(ws: &Workspace, m: &Member, inv: &mut Inventory) -> Result<(
             inv.add(glyph, &source, "ratatui");
         }
     }
-    Ok(())
 }
 
-/// The inventory of every member of the workspace at `root`: the product crates.
+/// The inventory of every member of the workspace at `root`: the product crates. What a file names is settled once
+/// every file is read, through the import set of the whole workspace.
 fn workspace_inventory(root: &Path) -> Result<Inventory, String> {
     let ws = workspace(root)?;
     let mut inv = Inventory::default();
+    let mut files = Vec::new();
     for m in &ws.members {
-        member_inventory(&ws, m, &mut inv)?;
+        member_inventory(&ws, m, &mut inv, &mut files)?;
     }
+    let imports = imports(&files);
+    let mut selected = Vec::new();
+    for found in &files {
+        selected.extend(settle(found, &imports)?);
+    }
+    add_border_sets(&mut inv, &selected);
     Ok(inv)
 }
 
@@ -3135,5 +3369,353 @@ fn the_raw_keywords_are_those_syn_refuses_as_identifiers_and_gen() {
     for word in ["union", "raw", "safe", "macro_rules", "auto", "default"] {
         assert!(!KEYWORDS.contains(&word), "{word}");
         assert!(syn::parse_str::<syn::Ident>(word).is_ok(), "{word}");
+    }
+}
+
+#[test]
+fn a_path_attribute_is_refused_wherever_it_stands() {
+    // M4T07S0-401: the path a cfg_attr picks made the scan read src/chosen.rs, and the production glyph of the file
+    // rustc builds (outside src/, so no orphan) was missed.
+    let mut unmet = Vec::new();
+    let mut refused = |lib: &str, extra: &[(&str, &str)], why: &str| {
+        let mut files = vec![
+            ("k/src/lib.rs", lib),
+            ("k/prod.rs", "pub const P: &str = \"🦀\";"),
+        ];
+        files.extend_from_slice(extra);
+        let got = glyphs_of(&files);
+        if !got
+            .as_ref()
+            .is_err_and(|e| e.contains("k/src/lib.rs:1") && e.contains(why))
+        {
+            unmet.push(format!("{lib}: {got:?}"));
+        }
+    };
+    let chosen = [("k/src/chosen.rs", "")];
+    for lib in [
+        r#"#[cfg_attr(not(test), path = "../prod.rs")] pub mod chosen;"#,
+        r#"#[cfg_attr(unix, cfg_attr(not(test), path = "../prod.rs"))] pub mod chosen;"#,
+        r#"#[cfg_attr(all(), allow(dead_code), path = "../prod.rs")] pub mod chosen;"#,
+        r#"#[cfg_attr(any(), path = "../prod.rs")] #[cfg_attr(not(any()), path = "../prod.rs")] pub mod chosen;"#,
+    ] {
+        refused(lib, &chosen, "#[path] is refused");
+    }
+    // Inner attributes, test-only code and macro bodies are attribute positions too.
+    refused(
+        r#"pub mod chosen { #![cfg_attr(unix, path = "..")] }"#,
+        &[],
+        "#[path] is refused",
+    );
+    refused(
+        r#"#[cfg(test)] mod t { #[cfg_attr(unix, path = "../../prod.rs")] mod chosen; }"#,
+        &[("k/src/t/chosen.rs", "")],
+        "#[path] is refused",
+    );
+    refused(
+        r#"macro_rules! m { () => { #[path = "../prod.rs"] pub mod chosen; } } m!();"#,
+        &[],
+        "#[path] is refused",
+    );
+    refused(
+        r#"macro_rules! m { () => { #[cfg_attr(unix, path = "../prod.rs")] pub mod chosen; } } m!();"#,
+        &[],
+        "#[path] is refused",
+    );
+    // A module file declared in a macro body is not followed, whatever the invocation gives it.
+    refused(
+        r#"macro_rules! m { ($a:meta) => { #[$a] pub mod chosen; } } m!(path = "../prod.rs");"#,
+        &[],
+        "a module file declared in a macro body",
+    );
+    refused(
+        r#"macro_rules! m { ($i:item) => { $i } } m!(pub mod chosen;);"#,
+        &[],
+        "a module file declared in a macro body",
+    );
+    assert_eq!(unmet, Vec::<String>::new());
+    // An inline module in a macro body is scanned with it.
+    assert_eq!(
+        glyphs_of(&[(
+            "k/src/lib.rs",
+            r#"macro_rules! m { ($n:ident) => { pub mod $n { pub const P: &str = "↑"; } } } m!(x);"#
+        )]),
+        Ok(vec!["↑".to_owned()])
+    );
+}
+
+#[test]
+fn imports_and_includes_inside_a_macro_body_or_attribute_are_refused() {
+    // M4T07S0-403: a macro's own imports were not seen by the alias, glob and include refusals.
+    let mut unmet = Vec::new();
+    let mut check = |src: &str, want: Result<&[&str], &str>| {
+        let got = glyphs_of(&[("k/src/lib.rs", src), ("k/text.txt", "🦀")]);
+        let met = match want {
+            Ok(glyphs) => got.as_ref().is_ok_and(|g| g == glyphs),
+            Err(why) => got
+                .as_ref()
+                .is_err_and(|e| e.contains("k/src/lib.rs:1") && e.contains(why)),
+        };
+        if !met {
+            unmet.push(format!("{src}: {got:?}"));
+        }
+    };
+    for src in [
+        "macro_rules! f { () => {{ use ratatui::widgets as w; w::Gauge::default().ratio(1.0) }} } pub fn g() { let _ = f!(); }",
+        "macro_rules! f { () => {{ use ratatui::widgets::*; Gauge::default().ratio(1.0) }} } pub fn g() { let _ = f!(); }",
+        r#"macro_rules! f { () => {{ use std::include_str as inc; inc!("../text.txt") }} } pub fn g() -> &'static str { f!() }"#,
+        "pub fn g() { let _ = vec![{ use ratatui::widgets as w; w::Gauge::default() }]; }",
+    ] {
+        check(src, Err("`use` in a macro body or attribute"));
+    }
+    check(
+        "macro_rules! f { () => {{ extern crate ratatui as r; r::widgets::Gauge::default() }} }",
+        Err("`extern` in a macro body or attribute"),
+    );
+    // The include family only as `name!("file")`: in an invocation's tokens it is followed as outside macros; in a
+    // `macro_rules!` body rustc reads the file from where the macro is invoked, which the scan does not know.
+    check(
+        r#"pub fn g() -> Vec<&'static str> { vec![include_str!("../text.txt")] }"#,
+        Ok(&["🦀"]),
+    );
+    for src in [
+        r#"macro_rules! f { () => { include_str!("../text.txt") } } pub fn g() -> &'static str { f!() }"#,
+        r#"macro_rules! f { () => { vec![include_bytes!("../text.txt")] } }"#,
+        r#"macro_rules! f { ($p:literal) => { include_str!($p) } } pub fn g() -> &'static str { f!("../text.txt") }"#,
+        r#"pub fn g() { m!(macro_rules! f { () => { include_str!("../text.txt") } }); }"#,
+    ] {
+        check(src, Err("in a macro_rules! body"));
+    }
+    check(
+        r#"pub fn g() -> Vec<&'static str> { vec![include_str!(concat!("../", "text.txt"))] }"#,
+        Err("other than one literal"),
+    );
+    for src in [
+        r#"macro_rules! f { ($m:ident) => { $m!("../text.txt") } } pub fn g() -> &'static str { f!(include_str) }"#,
+        r#"pub fn g() -> String { let include_str = "x"; format!("{}", include_str) }"#,
+        r#"#[error("{}", include_bytes)] pub struct E;"#,
+    ] {
+        check(src, Err("the include family only as"));
+    }
+    // An attribute's tokens get the same closure: an include in it is followed, a ratatui path looked up.
+    check(
+        r#"#[derive(Debug)] #[error("{}", include_str!("../text.txt"))] pub struct E;"#,
+        Ok(&["🦀"]),
+    );
+    check(
+        r#"#[error("{}", ratatui::symbols::line::VERTICAL)] pub struct E;"#,
+        Err("ratatui::symbols::line::VERTICAL is not in the table"),
+    );
+    assert_eq!(unmet, Vec::<String>::new());
+}
+
+#[test]
+fn a_macro_resolves_names_through_the_ratatui_imports_of_the_whole_workspace() {
+    // A macro may be invoked in another file or crate than the one it is defined in: a name in its body resolves
+    // through every file's `use ratatui::..`, and what it names is looked up.
+    let mut unmet = Vec::new();
+    let mut refused = |name: &str, files: &[(&str, &str)], why: &str| {
+        let got = glyphs_of(files);
+        if !got.as_ref().is_err_and(|e| e.contains(why)) {
+            unmet.push(format!("{name}: {got:?}"));
+        }
+    };
+    refused(
+        "Gauge in another file",
+        &[
+            (
+                "k/src/lib.rs",
+                "macro_rules! gauge { () => { Gauge::default().ratio(1.0) } }\nmod ui;",
+            ),
+            (
+                "k/src/ui.rs",
+                "use ratatui::widgets::Gauge;\npub fn f() { let _ = gauge!(); }",
+            ),
+        ],
+        "ratatui::widgets::Gauge",
+    );
+    refused(
+        "a module import of another file",
+        &[
+            (
+                "k/src/lib.rs",
+                "macro_rules! masked { () => { text::Masked::new(\"x\", '*') } }\nmod ui;",
+            ),
+            (
+                "k/src/ui.rs",
+                "use ratatui::text;\npub fn f() { let _ = masked!(); }",
+            ),
+        ],
+        "ratatui::text::Masked::new is not in the table",
+    );
+    refused(
+        "a module import of another crate",
+        &[
+            (
+                "crates/a/src/lib.rs",
+                "#[macro_export] macro_rules! masked { () => { text::Masked::new(\"x\", '*') } }",
+            ),
+            (
+                "crates/b/src/lib.rs",
+                "use ratatui::text;\npub fn f() { let _ = a::masked!(); }",
+            ),
+        ],
+        "ratatui::text::Masked::new is not in the table",
+    );
+    // `$crate`, `crate`, `self` and `super` start where the path's names do.
+    for (name, src) in [
+        (
+            "crate",
+            "extern crate ratatui;\npub fn f() { let _ = crate::ratatui::text::Masked::new(\"x\", '*'); }",
+        ),
+        (
+            "$crate",
+            "extern crate ratatui;\n#[macro_export] macro_rules! m { () => { $crate::ratatui::text::Masked::new(\"x\", '*') } }",
+        ),
+        (
+            "super",
+            "use ratatui::style;\nmod ui { pub fn f() { let _ = super::style::Color::Red; } }",
+        ),
+        (
+            "self",
+            "use ratatui::text;\npub fn f() { let _ = self::text::Masked::new(\"x\", '*'); }",
+        ),
+    ] {
+        refused(name, &[("k/src/lib.rs", src)], "is not in the table");
+    }
+    // A name a macro cannot resolve: a metavariable path head, a path joined by a repetition.
+    refused(
+        "metavariable head",
+        &[(
+            "k/src/lib.rs",
+            "macro_rules! m { ($k:ident) => { $k::text::Masked::new(\"x\", '*') } } pub fn f() { let _ = m!(ratatui); }",
+        )],
+        "a path whose head is a macro metavariable",
+    );
+    refused(
+        "repetition",
+        &[(
+            "k/src/lib.rs",
+            "macro_rules! m { ($($s:ident)*) => { $($s)::*::new(\"x\", '*') } } pub fn f() { let _ = m!(ratatui text Masked); }",
+        )],
+        "a path joined by a macro repetition",
+    );
+    // A ratatui name imported again elsewhere keeps its name, or the scan refuses.
+    for (name, src, why) in [
+        (
+            "rename",
+            "use ratatui::text;\nmod ui { use super::text as t; pub fn f() { let _ = t::Masked::new(\"x\", '*'); } }",
+            "renamed with `as`",
+        ),
+        (
+            "re-export",
+            "use ratatui::text::Line;\npub mod ui { pub use super::Line; }",
+            "a re-export of ratatui",
+        ),
+        (
+            "through a module name",
+            "use ratatui::text;\nmod ui { use super::text::Masked; }",
+            "an alias chain",
+        ),
+        (
+            "another crate as ratatui",
+            "use std as ratatui;",
+            "binds the name ratatui",
+        ),
+    ] {
+        refused(name, &[("k/src/lib.rs", src)], why);
+    }
+    assert_eq!(unmet, Vec::<String>::new());
+    // A re-import under the same name names what it did.
+    assert_eq!(
+        border_sources(
+            &inventory_of(&[(
+                "k/src/lib.rs",
+                "use ratatui::widgets::{Block, BorderType};\nmod ui { use super::Block; pub fn f() -> Block<'static> { Block::new().border_type(super::BorderType::Rounded) } }",
+            )])
+            .unwrap()
+        ),
+        names(&["Rounded"])
+    );
+}
+
+#[test]
+fn the_round_3_neighbour_guard_and_border_probes_hold() {
+    // The reviewer's round-3 probes the scan already handled: kept as regressions.
+    for (name, src) in [
+        (
+            "closure-neighbor",
+            r#"pub fn f() { #[cfg(test)] let g = || { "🦄" }; let _ = || { "🦀" }; }"#,
+        ),
+        (
+            "impl-items",
+            r#"struct S; impl S { #[cfg(test)] const T: &'static str = "🦄"; const P: &'static str = "🦀"; }"#,
+        ),
+        (
+            "generic-field",
+            r#"struct S { #[cfg(test)] t: Result<(u8,u8), [u8; "🦄".len()]>, p: Result<(u8,u8), [u8; "🦀".len()]> }"#,
+        ),
+        (
+            "macro-statement",
+            r#"fn f() { #[cfg(test)] println!("🦄"); println!("🦀"); }"#,
+        ),
+        (
+            "nested-cfg-attr",
+            r#"#[cfg_attr(test, cfg_attr(unix, cfg(test)))] const P: &str = "🦀";"#,
+        ),
+        (
+            "cfg-all-any-not",
+            r#"#[cfg(all(test, unix))] const T: &str = "🦄"; #[cfg(any(test,unix))] const P: &str = "🦀"; #[cfg(not(test))] const Q: &str = "🦀";"#,
+        ),
+        (
+            "arm-closure",
+            r#"fn f(x: u8) { let g = match x { #[cfg(test)] 0 => || { "🦄" }, _ => || { "🦀" } }; }"#,
+        ),
+        (
+            "field-value",
+            r#"fn f() { let _ = S { #[cfg(test)] t: Some(("🦄",0)), p: Some(("🦀",0)) }; }"#,
+        ),
+        (
+            "trait-items",
+            r#"trait S { #[cfg(test)] const T: &'static str = "🦄"; const P: &'static str = "🦀"; }"#,
+        ),
+        (
+            "generic-param",
+            r#"struct S<#[cfg(test)] const T: usize = { "🦄".len() }, const P: usize = { "🦀".len() }>;"#,
+        ),
+    ] {
+        assert_eq!(
+            glyphs_of(&[("k/src/lib.rs", src)]),
+            Ok(vec!["🦀".to_owned()]),
+            "{name}"
+        );
+    }
+    let got = glyphs_of(&[(
+        "k/src/lib.rs",
+        r#"fn f() { let _ = |#[cfg(all(test,unix))] p: [u8; "🦄".len()]| 0; }"#,
+    )]);
+    assert!(
+        got.as_ref().is_err_and(|e| e.contains("does not classify")),
+        "{got:?}"
+    );
+    for (name, src) in [
+        (
+            "variable",
+            "use ratatui::widgets::{Block,BorderType}; fn f(v: BorderType) { let _=Block::bordered().border_type(v); }",
+        ),
+        (
+            "parse",
+            r#"use ratatui::widgets::Block; fn f() { let _=Block::bordered().border_type("Double".parse().unwrap()); }"#,
+        ),
+        (
+            "match",
+            "use ratatui::widgets::{Block,BorderType}; fn f(x: bool) { let _=Block::bordered().border_type(match x { true => BorderType::Double, false=>BorderType::Plain }); }",
+        ),
+        (
+            "macro-v",
+            "macro_rules! f { ($v:ident) => { ratatui::widgets::BorderType::$v } }",
+        ),
+    ] {
+        let inv = inventory_of(&[("k/src/lib.rs", src)]).unwrap();
+        assert_eq!(border_sources(&inv), every_border_type_name(), "{name}");
     }
 }
