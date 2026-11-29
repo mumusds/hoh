@@ -1034,12 +1034,16 @@ pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Val
     let mut host = host.clone();
     loop {
         let refused = match call(&host, "POST", "/v1/commands", Some(&body)) {
-            Ok(reply) if reply.status == 202 => return Ok(reply.json()),
+            Ok(reply) if reply.status == 202 => {
+                debug_log_command(&command, 202, None);
+                return Ok(reply.json());
+            }
             Ok(reply) => {
                 let error = reply.json();
                 let code = error["code"]
                     .as_str()
                     .unwrap_or_else(|| status_code(reply.status));
+                debug_log_command(&command, reply.status, Some(code));
                 let failure = Failure {
                     status: Some(reply.status),
                     details: error["details"].clone(),
@@ -1077,6 +1081,32 @@ pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Val
             host = again;
         }
     }
+}
+
+/// Debug builds only: `HOH_DEBUG_TUI_COMMAND_LOG=<path>` appends one JSON line per HTTP command
+/// submission (`kind`, `command_id`, `expected_revision`, `status`, `code`), so AC-010-02 PTY
+/// tests can verify single-submit SetMode 409 vs fresh-UUID SendInput 409 retry (Q4). Release
+/// builds compile no such trace.
+fn debug_log_command(command: &Value, status: u16, code: Option<&str>) {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_COMMAND_LOG")
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        use std::io::Write as _;
+        let entry = json!({
+            "kind": command["kind"],
+            "command_id": command["command_id"],
+            "expected_revision": command["expected_revision"],
+            "status": status,
+            "code": code,
+        });
+        let _ = writeln!(file, "{entry}");
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (command, status, code);
 }
 
 /// Run `run_id` as the host shows it (getRun): `None` when it has no such run.
@@ -2099,6 +2129,139 @@ pub(crate) mod tests {
             paths[1],
             "/v1/runs/R-1/inputs?limit=100&watermark=10&cursor=cur-page-2"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn s3_client_fresh_retries_sendinput_with_distinct_command_uuid() -> R {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("host.sock");
+        let listener = UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let stop_srv = stop.clone();
+        let seen_srv = seen.clone();
+        let served = std::thread::spawn(move || {
+            let mut posts = 0usize;
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                        let mut first = String::new();
+                        let _ = reader.read_line(&mut first);
+                        let method = first.split_whitespace().next().unwrap_or("").to_owned();
+                        let mut length = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0
+                                || line == "\r\n"
+                                || line == "\n"
+                            {
+                                break;
+                            }
+                            if let Some(n) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                length = n.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut req = vec![0; length];
+                        if length > 0 {
+                            let _ = reader.read_exact(&mut req);
+                        }
+                        let (status, body) = if method == "GET" {
+                            (
+                                "200 OK",
+                                json!({"run_id": "R-1", "state": "RUNNING", "revision": 7})
+                                    .to_string(),
+                            )
+                        } else {
+                            posts += 1;
+                            let parsed: Value = serde_json::from_slice(&req).unwrap_or(Value::Null);
+                            seen_srv.lock().expect("lock").push(parsed.clone());
+                            if posts == 1 {
+                                (
+                                    "409 Conflict",
+                                    json!({
+                                        "code": "STALE_REVISION",
+                                        "message": "revision 0 is stale",
+                                        "retryable": false,
+                                        "current_revision": 7
+                                    })
+                                    .to_string(),
+                                )
+                            } else {
+                                (
+                                    "202 Accepted",
+                                    json!({
+                                        "command_id": parsed["command_id"],
+                                        "run_id": "R-1",
+                                        "revision": 8
+                                    })
+                                    .to_string(),
+                                )
+                            }
+                        };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let host = HostInfo {
+            pid: 1,
+            socket,
+            token: "t".to_owned(),
+        };
+        let accepted = fresh(
+            |cmd| submit(dir.path(), &host, cmd),
+            || get_run(&host, "R-1"),
+            "R-1",
+            0,
+            |rev| {
+                json!({
+                    "expected_revision": rev,
+                    "kind": "SendInput",
+                    "run_id": "R-1",
+                    "payload": {"text": "retry me", "target_role": null, "input_kind": "REPLY"},
+                })
+            },
+        )
+        .map_err(|f| format!("{}: {}", f.code, f.message))?;
+        stop.store(true, Ordering::SeqCst);
+        served.join().map_err(|_| "server panicked")?;
+        let sent = seen.lock().expect("lock");
+        assert_eq!(
+            sent.len(),
+            2,
+            "SendInput must retry once after 409: {sent:?}"
+        );
+        assert_eq!(sent[0]["expected_revision"], 0);
+        assert_eq!(sent[1]["expected_revision"], 7);
+        assert_ne!(
+            sent[0]["command_id"], sent[1]["command_id"],
+            "SendInput retry must generate a fresh command UUID"
+        );
+        assert_ne!(
+            sent[0]["idempotency_key"], sent[1]["idempotency_key"],
+            "SendInput retry must generate a fresh idempotency key"
+        );
+        assert_eq!(accepted["command_id"], sent[1]["command_id"]);
         Ok(())
     }
 }

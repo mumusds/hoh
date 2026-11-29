@@ -298,6 +298,7 @@ fn input_to(port: &impl Port, run_id: &str, text: &str, role: Option<&str>) -> S
     {
         return said(format!("输入未发送：目标职位 {role} 当前未绑定"));
     }
+    let initial_revision = debug_sendinput_revision(run["revision"].as_i64().unwrap_or_default());
     let accepted = match crate::client::fresh(
         |command| {
             trace_command(command["kind"].as_str().unwrap_or(""));
@@ -305,7 +306,7 @@ fn input_to(port: &impl Port, run_id: &str, text: &str, role: Option<&str>) -> S
         },
         read,
         run_id,
-        run["revision"].as_i64().unwrap_or_default(),
+        initial_revision,
         |revision| {
             json!({
                 "expected_revision": revision,
@@ -1064,6 +1065,22 @@ fn debug_setmode_revision(actual: i64) -> i64 {
         {
             return forced;
         }
+    }
+    actual
+}
+
+/// Debug builds only: `HOH_DEBUG_TUI_SENDINPUT_REVISION` forces the initial `expected_revision` of
+/// the next SendInput (one shot: clears the file on consume) so `client::fresh` observes a real
+/// 409 `STALE_REVISION`, re-reads revision and retries with a new UUID (AC-010-02, Q4). Release
+/// builds ignore it.
+fn debug_sendinput_revision(actual: i64) -> i64 {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("HOH_DEBUG_TUI_SENDINPUT_REVISION")
+        && let Ok(text) = std::fs::read_to_string(&raw)
+        && let Ok(forced) = text.trim().parse::<i64>()
+    {
+        let _ = std::fs::write(&raw, b"");
+        return forced;
     }
     actual
 }

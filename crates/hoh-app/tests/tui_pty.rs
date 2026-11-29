@@ -2973,77 +2973,42 @@ fn test_008_01_running_plan_pause_resume_approval_review() -> R {
     result
 }
 
-/// The line AC-010-04's fold draws for `input_id`, built from the run's committed input events.
-fn input_fact_line(world: &world::World, input_id: &str) -> R<(String, String)> {
-    let rows = world.rows(&format!(
-        "SELECT kind, payload_json FROM events \
-         WHERE json_extract(payload_json, '$.input_id') = '{input_id}' ORDER BY seq"
-    ))?;
-    let mut path = Vec::new();
-    let mut role = None;
-    let mut epoch = None;
-    let mut boundary = None;
-    let mut reason = None;
-    for row in rows {
-        let payload: serde_json::Value =
-            serde_json::from_str(row["payload_json"].as_str().unwrap_or("{}"))?;
-        let kind = row["kind"].as_str().unwrap_or("");
-        if let Some(state) = payload["to"].as_str().map(str::to_owned).or_else(|| {
-            Some(
-                match kind {
-                    "input.queued" => "QUEUED",
-                    "input.delivered" => "DELIVERED",
-                    "input.applied" => "APPLIED",
-                    "input.rejected" => "REJECTED",
-                    _ => return None,
-                }
-                .to_owned(),
-            )
-        }) {
-            path.push(state);
-        }
-        if let Some(found) = payload["target_role"]
-            .as_str()
-            .or_else(|| payload["role"].as_str())
-        {
-            role = Some(found.to_owned());
-        }
-        if let Some(found) = payload["role_epoch"].as_i64() {
-            epoch = Some(found);
-        }
-        if let Some(found) = payload["boundary"].as_str() {
-            boundary = Some(found.to_owned());
-        }
-        if let Some(found) = payload["reason"].as_str() {
-            reason = Some(found.to_owned());
-        }
-    }
-    let path = if path.is_empty() {
-        "无".to_owned()
-    } else {
-        path.join("→")
+/// Expected Workspace line for one `InputStateItem` returned by `GET /v1/runs/{run_id}/inputs`,
+/// using the server's reconstructed item directly (no mirrored SQL state machine, inventory §7).
+fn input_line_from_item(item: &serde_json::Value, live_delivered_before_reject: bool) -> R<String> {
+    let id = item["input_id"].as_str().ok_or("input_id")?;
+    let state = item["state"].as_str().ok_or("state")?;
+    let path = match state {
+        "QUEUED" => "QUEUED",
+        "DELIVERED" => "QUEUED→DELIVERED",
+        "APPLIED" => "QUEUED→DELIVERED→APPLIED",
+        "REJECTED" if live_delivered_before_reject => "QUEUED→DELIVERED→REJECTED",
+        "REJECTED" => "QUEUED→REJECTED",
+        other => other,
     };
-    let epoch = epoch
-        .map(|epoch| epoch.to_string())
+    let role = item["role"].as_str().unwrap_or("无");
+    let epoch = item["role_epoch"]
+        .as_i64()
+        .map(|n| n.to_string())
         .unwrap_or_else(|| "无".to_owned());
-    let mut line = format!(
-        "输入 {input_id} {path} role={} epoch={epoch} boundary={}",
-        role.as_deref().unwrap_or("无"),
-        boundary.as_deref().unwrap_or("无"),
-    );
-    if let Some(reason) = &reason {
+    let boundary = item["boundary"].as_str().unwrap_or("无");
+    let mut line = format!("输入 {id} {path} role={role} epoch={epoch} boundary={boundary}");
+    if let Some(reason) = item["rejection_reason"].as_str() {
         line.push_str(" reason=");
         line.push_str(reason);
     }
-    Ok((path, line))
+    Ok(line)
 }
 
-/// A writer attempt is running. `/plan` shows BUILD and a pending PLAN, and only PLAN after the safe
-/// point. Two inputs show the states the product committed, with the role, epoch, boundary and rejection reason
-/// from those events. One SetMode with a stale expected_revision is refused once and does not change the mode.
-/// The SendInput 409 half needs the inputs page, so it is S3. This name is not TEST-010-02 evidence.
+/// AC-010-02 (TEST-010-02). A writer attempt is running. `/plan` shows BUILD and a pending PLAN,
+/// and only PLAN after the safe point. Committed inputs show QUEUED→DELIVERED→APPLIED and
+/// QUEUED→REJECTED (or QUEUED→DELIVERED→REJECTED live) with rejection reason and real role/epoch/
+/// boundary from `GET /v1/runs/{run_id}/inputs`. SetMode with a stale `expected_revision` hits 409
+/// once and does not resubmit or change mode; SendInput with a stale `expected_revision` preserves
+/// `client::fresh` semantics (409, re-reads revision, resubmits with a new UUID and succeeds). A
+/// re-attached client loads the committed inputs through `projection.ui.input_states`.
 #[test]
-fn pending_plan_and_input_states_survive_one_conflict() -> R {
+fn test_010_02_pending_plan_and_input_states_survive_setmode_and_sendinput_conflicts() -> R {
     use serde_json::json;
     use std::time::Instant;
     let world = world::World::named("pending-mode")?;
@@ -3114,9 +3079,12 @@ fn pending_plan_and_input_states_survive_one_conflict() -> R {
             )
             .into());
         }
-        let revision_file = world.root().join("setmode-revision");
+        let setmode_revision_file = world.root().join("setmode-revision");
+        let sendinput_revision_file = world.root().join("sendinput-revision");
         let trace = world.root().join("tui-commands");
-        std::fs::write(&revision_file, b"")?;
+        let command_log = world.root().join("tui-command-log.jsonl");
+        std::fs::write(&setmode_revision_file, b"")?;
+        std::fs::write(&sendinput_revision_file, b"")?;
         let (rows, cols) = (36, 180);
         let mut pty = Pty::new(rows, cols)?;
         let mut child = world.spawn_pty_with(
@@ -3125,8 +3093,16 @@ fn pending_plan_and_input_states_survive_one_conflict() -> R {
             &["attach", &run],
             true,
             &[
-                ("HOH_DEBUG_TUI_SETMODE_REVISION", revision_file.as_os_str()),
+                (
+                    "HOH_DEBUG_TUI_SETMODE_REVISION",
+                    setmode_revision_file.as_os_str(),
+                ),
+                (
+                    "HOH_DEBUG_TUI_SENDINPUT_REVISION",
+                    sendinput_revision_file.as_os_str(),
+                ),
                 ("HOH_DEBUG_TUI_COMMANDS", trace.as_os_str()),
+                ("HOH_DEBUG_TUI_COMMAND_LOG", command_log.as_os_str()),
             ],
         )?;
         pty::screen_until(&pty, rows, cols, WAIT, |screen| {
@@ -3134,6 +3110,13 @@ fn pending_plan_and_input_states_survive_one_conflict() -> R {
                 top.contains(&run[..8]) && top.contains("模式 BUILD") && !top.contains("待 PLAN")
             })
         })?;
+        let read_command_log = || -> R<Vec<serde_json::Value>> {
+            let raw = std::fs::read_to_string(&command_log).unwrap_or_default();
+            raw.lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| Ok(serde_json::from_str::<serde_json::Value>(line)?))
+                .collect()
+        };
         let setmodes = || -> R<usize> {
             Ok(std::fs::read_to_string(&trace)
                 .unwrap_or_default()
@@ -3163,6 +3146,8 @@ fn pending_plan_and_input_states_survive_one_conflict() -> R {
             "the writer ended before /plan showed"
         );
         assert_eq!(setmodes()?, 1, "/plan submits one SetMode");
+
+        // 1. Accepted -> APPLIED input and REJECTED input (with reason).
         pty.send(b"apply-me\r")?;
         world.wait(
             &format!(
@@ -3179,51 +3164,77 @@ fn pending_plan_and_input_states_survive_one_conflict() -> R {
             "1",
             Duration::from_secs(30),
         )?;
-        let ids = world.rows(&format!(
-            "SELECT input_id, state FROM input_queue WHERE run_id = '{run}' ORDER BY rowid"
+
+        // Verify projection.ui at one H and read the committed input items via GET /v1/runs/{run}/inputs.
+        let (st_run, run_snap) = runtime.block_on(world::exchange(
+            &host,
+            "GET",
+            &format!("/v1/runs/{run}"),
+            None,
         ))?;
-        assert_eq!(ids.len(), 2, "{ids:?}");
-        let mut applied = None;
-        let mut rejected = None;
-        for row in &ids {
-            let id = row["input_id"].as_str().ok_or("input_id")?;
-            let (path, line) = input_fact_line(&world, id)?;
-            if row["state"] == "APPLIED" {
-                assert_eq!(path, "QUEUED→DELIVERED→APPLIED", "{line}");
-                // Commander consume does not put a boundary string on the events. ADR-041 decision 4
-                // shows that missing field as 无 and does not invent one.
-                assert!(
-                    !line.contains("role=无") && !line.contains("epoch=无"),
-                    "{line}"
-                );
-                applied = Some(line);
-            } else {
-                assert!(
-                    path == "QUEUED→REJECTED" || path == "QUEUED→DELIVERED→REJECTED",
-                    "{path}"
-                );
-                assert!(
-                    line.contains(" reason=") && !line.contains("role=无"),
-                    "{line}"
-                );
-                rejected = Some(line);
-            }
-        }
-        let applied = applied.ok_or("no applied input")?;
-        let rejected = rejected.ok_or("no rejected input")?;
+        assert_eq!(st_run, 200, "{run_snap}");
+        let h_inputs = run_snap["watermark"].as_i64().ok_or("watermark")?;
+        assert_eq!(
+            run_snap["projection"]["ui"]["task"]["task_id"],
+            format!("{run}-dev"),
+            "projection.ui.task must identify the running writer task: {run_snap}"
+        );
+        assert_eq!(
+            run_snap["projection"]["ui"]["index_status"]["state"], "ready",
+            "{run_snap}"
+        );
+        assert_eq!(
+            run_snap["projection"]["ui"]["input_states"],
+            json!([{"run_id": run, "watermark": h_inputs, "limit": 100, "cursor": null}])
+        );
+        let (st_inp, inputs_page) = runtime.block_on(world::exchange(
+            &host,
+            "GET",
+            &format!("/v1/runs/{run}/inputs?watermark={h_inputs}&limit=100"),
+            None,
+        ))?;
+        assert_eq!(st_inp, 200, "{inputs_page}");
+        let items = inputs_page["items"].as_array().ok_or("items")?;
+        assert_eq!(items.len(), 2, "{items:?}");
+        let applied_item = items
+            .iter()
+            .find(|i| i["state"] == "APPLIED")
+            .ok_or("applied item")?;
+        let rejected_item = items
+            .iter()
+            .find(|i| i["state"] == "REJECTED")
+            .ok_or("rejected item")?;
+        assert!(
+            applied_item["role"].as_str().is_some()
+                && applied_item["role_epoch"].as_i64().is_some(),
+            "{applied_item}"
+        );
+        assert!(
+            rejected_item["role"].as_str().is_some()
+                && rejected_item["rejection_reason"].as_str().is_some(),
+            "{rejected_item}"
+        );
+        let applied_line = input_line_from_item(applied_item, false)?;
+        let rejected_live_delivered = input_line_from_item(rejected_item, true)?;
+        let rejected_direct = input_line_from_item(rejected_item, false)?;
         let shown = pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |screen| {
-            screen.contains(&applied) && screen.contains(&rejected)
+            screen.contains(&applied_line)
+                && (screen.contains(&rejected_live_delivered) || screen.contains(&rejected_direct))
         })?;
         assert!(
-            shown.contains(&applied) && shown.contains(&rejected),
+            shown.contains(&applied_line)
+                && (shown.contains(&rejected_live_delivered) || shown.contains(&rejected_direct)),
             "{shown}"
         );
+
+        // 2. SetMode 409 path: forced stale expected_revision -> exactly 1 attempt (409), no retry, mode unchanged.
         let mode_before = world.query(&format!("SELECT mode FROM runs WHERE run_id = '{run}'"))?;
-        let before_conflict = setmodes()?;
-        std::fs::write(&revision_file, b"0")?;
+        let before_setmode_conflict = setmodes()?;
+        let log_before_setmode = read_command_log()?.len();
+        std::fs::write(&setmode_revision_file, b"0")?;
         pty.send(b"/auto\r")?;
         let end = Instant::now() + Duration::from_secs(5);
-        while setmodes()? == before_conflict {
+        while setmodes()? == before_setmode_conflict {
             if Instant::now() > end {
                 return Err(format!(
                     "SetMode was not traced within 5 s (trace {:?})",
@@ -3236,8 +3247,23 @@ fn pending_plan_and_input_states_survive_one_conflict() -> R {
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!(
             setmodes()?,
-            before_conflict + 1,
+            before_setmode_conflict + 1,
             "a stale SetMode must not be submitted again"
+        );
+        let setmode_entries: Vec<_> = read_command_log()?
+            .into_iter()
+            .skip(log_before_setmode)
+            .filter(|e| e["kind"] == "SetMode")
+            .collect();
+        assert_eq!(
+            setmode_entries.len(),
+            1,
+            "SetMode 409 must issue exactly one HTTP submission: {setmode_entries:?}"
+        );
+        assert_eq!(setmode_entries[0]["status"], 409, "{setmode_entries:?}");
+        assert_eq!(
+            setmode_entries[0]["code"], "STALE_REVISION",
+            "{setmode_entries:?}"
         );
         assert_eq!(
             world.query(&format!("SELECT mode FROM runs WHERE run_id = '{run}'"))?,
@@ -3249,7 +3275,73 @@ fn pending_plan_and_input_states_survive_one_conflict() -> R {
             "1",
             "the refused SetMode is not a second accepted command"
         );
-        std::fs::write(&revision_file, b"")?;
+        std::fs::write(&setmode_revision_file, b"")?;
+
+        // 3. SendInput 409 path: forced stale expected_revision -> client::fresh re-reads revision
+        //    and resubmits with a NEW command UUID (409 then 202), accepted input reaches APPLIED.
+        let log_before_sendinput = read_command_log()?.len();
+        std::fs::write(&sendinput_revision_file, b"0")?;
+        pty.send(b"conflict-retry\r")?;
+        world.wait(
+            &format!(
+                "SELECT count(*) FROM input_queue WHERE run_id = '{run}' AND state = 'APPLIED'"
+            ),
+            "2",
+            Duration::from_secs(30),
+        )?;
+        let sendinput_entries: Vec<_> = read_command_log()?
+            .into_iter()
+            .skip(log_before_sendinput)
+            .filter(|e| e["kind"] == "SendInput")
+            .collect();
+        assert_eq!(
+            sendinput_entries.len(),
+            2,
+            "SendInput 409 must retry via client::fresh (409 then 202): {sendinput_entries:?}"
+        );
+        assert_eq!(
+            sendinput_entries[0]["expected_revision"], 0,
+            "{sendinput_entries:?}"
+        );
+        assert_eq!(sendinput_entries[0]["status"], 409, "{sendinput_entries:?}");
+        assert_eq!(
+            sendinput_entries[0]["code"], "STALE_REVISION",
+            "{sendinput_entries:?}"
+        );
+        assert!(
+            sendinput_entries[1]["expected_revision"]
+                .as_i64()
+                .unwrap_or(0)
+                > 0,
+            "SendInput retry must use the refreshed revision: {sendinput_entries:?}"
+        );
+        assert_eq!(sendinput_entries[1]["status"], 202, "{sendinput_entries:?}");
+        let id_first = sendinput_entries[0]["command_id"]
+            .as_str()
+            .ok_or("first command_id")?;
+        let id_retry = sendinput_entries[1]["command_id"]
+            .as_str()
+            .ok_or("retry command_id")?;
+        assert_ne!(
+            id_first, id_retry,
+            "SendInput retry must use a fresh UUID: {sendinput_entries:?}"
+        );
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM commands WHERE command_id = '{id_first}'"
+            ))?,
+            "0",
+            "refused 409 command_id must not be accepted into commands"
+        );
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM commands WHERE command_id = '{id_retry}'"
+            ))?,
+            "1",
+            "retried 202 command_id must be accepted into commands"
+        );
+
+        // 4. Safe point settles pending PLAN -> BUILD becomes PLAN.
         world.wait(
             &format!("SELECT mode FROM runs WHERE run_id = '{run}'"),
             "PLAN",
@@ -3260,11 +3352,34 @@ fn pending_plan_and_input_states_survive_one_conflict() -> R {
                 top.contains("模式 PLAN") && !top.contains("待 PLAN") && !top.contains("待 BUILD")
             })
         })?;
-        assert!(settled.contains(&applied), "{settled}");
-        assert!(settled.contains(&rejected), "{settled}");
+        assert!(settled.contains(&applied_line), "{settled}");
+        assert!(
+            settled.contains(&rejected_live_delivered) || settled.contains(&rejected_direct),
+            "{settled}"
+        );
         signal(&child, Signal::TERM)?;
         assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
         pty.drained(WAIT)?;
+
+        // 5. Re-attach a second client at H: must load committed inputs via GET /v1/runs/{run}/inputs
+        //    and display the exact QUEUED→DELIVERED→APPLIED and QUEUED→REJECTED rows.
+        let pty2 = Pty::new(rows, cols)?;
+        let mut child2 = world.hoh_pty(&pty2, &["attach", &run])?;
+        let reattached = pty::screen_until(&pty2, rows, cols, Duration::from_secs(20), |screen| {
+            screen
+                .lines()
+                .next()
+                .is_some_and(|top| top.contains("模式 PLAN"))
+                && screen.contains(&applied_line)
+                && screen.contains(&rejected_direct)
+        })?;
+        assert!(
+            reattached.contains(&applied_line) && reattached.contains(&rejected_direct),
+            "re-attached client must show inputs paged from GET /v1/runs/{{run}}/inputs:\n{reattached}"
+        );
+        signal(&child2, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child2, WAIT)?.code(), Some(143));
+        pty2.drained(WAIT)?;
         Ok(())
     })();
     runtime.block_on(host.shutdown());
@@ -3581,7 +3696,7 @@ fn status_seq(screen: &str) -> Option<i64> {
 /// M4A-001. A 24×120 Workspace body is 21 rows. Thirty accepted inputs are more than that.
 /// After they are on the client, the newest message and an unknown-command error stay visible.
 #[test]
-fn test_010_02_pty_command_error_stays_visible_past_a_screen_of_inputs() -> R {
+fn m4a_001_pty_command_error_stays_visible_past_a_screen_of_inputs() -> R {
     use serde_json::json;
     let world = world::World::named("m4a001")?;
     world.configure(&[], "")?;
@@ -3717,7 +3832,7 @@ fn test_007_01_pty_team_slash_enter_submits_setmode() -> R {
 /// M4A-050. At 120×24 a long wrapped message must not push a later short command error off the
 /// body. PageUp reaches the head of that message; PageDown returns to the error.
 #[test]
-fn test_010_02_pty_wrapped_message_keeps_command_error_visible() -> R {
+fn m4a_050_pty_wrapped_message_keeps_command_error_visible() -> R {
     use serde_json::json;
     let world = world::World::named("m4a050")?;
     world.configure(&[], "")?;

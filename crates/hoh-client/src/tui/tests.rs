@@ -2291,7 +2291,7 @@ fn unattached_modes_are_local_and_slashes_never_become_input() {
 /// M4A-001. More input states than a 120×24 body (21 rows) must not cover the newest message
 /// or a command error. The input list is bounded; those two lines stay on screen.
 #[test]
-fn test_010_02_latest_message_and_command_error_stay_visible_past_a_screen_of_inputs() {
+fn m4a_001_latest_message_and_command_error_stay_visible_past_a_screen_of_inputs() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut app = role_app(dir.path(), serde_json::json!([]));
     for seq in 1..=40 {
@@ -5375,4 +5375,49 @@ fn s3_app_seed_inputs_renders_paged_history_and_post_watermark_increments() {
         ),
         "Workspace must render paged rejected input with reason:\n{shown}"
     );
+}
+
+/// CTO decision Q4: every `HOH_DEBUG_TUI_*` hook in production `hoh-client` source must be
+/// gated under `#[cfg(debug_assertions)]` so release builds compile none of those entries.
+#[test]
+fn s3_debug_tui_hooks_are_cfg_debug_assertions_only() {
+    for (name, source) in [
+        ("tui.rs", include_str!("../tui.rs")),
+        ("client.rs", include_str!("../client.rs")),
+        ("app.rs", include_str!("app.rs")),
+        ("fold.rs", include_str!("fold.rs")),
+    ] {
+        let prod = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        let lines: Vec<&str> = prod.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") || !trimmed.contains("HOH_DEBUG_TUI_") {
+                continue;
+            }
+            // The enclosing statement/function must carry #[cfg(debug_assertions)] within the
+            // preceding 10 non-empty lines without crossing a `fn ` boundary.
+            let mut guarded = false;
+            for back in (0..idx).rev() {
+                let prev = lines[back].trim();
+                if prev == "#[cfg(debug_assertions)]" {
+                    guarded = true;
+                    break;
+                }
+                if prev.starts_with("fn ")
+                    || prev.starts_with("pub fn ")
+                    || prev.starts_with("pub(crate) fn ")
+                {
+                    if back > 0 && lines[back - 1].trim() == "#[cfg(debug_assertions)]" {
+                        guarded = true;
+                    }
+                    break;
+                }
+            }
+            assert!(
+                guarded,
+                "Q4 violation in {name}:{}: HOH_DEBUG_TUI_* must be inside #[cfg(debug_assertions)]: {trimmed}",
+                idx + 1
+            );
+        }
+    }
 }
