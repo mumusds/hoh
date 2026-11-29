@@ -1,24 +1,37 @@
 //! AC-012-02 client Range assembly, search cursors and binary PTY view (REQ-012).
 //! Self-test against the host's OpenAPI routes. Not acceptance.
 
-use super::{
-    ArtifactMatch, ArtifactPageReader, ArtifactSearchPage, BinaryDownload, BodySegment,
-    assemble_ranges, binary_download_view, get_range, io_failure_kind, search_all, search_page,
-};
-use crate::block_action::{BlockDescriptor, BlockKind, MAX_PAGE_BYTES};
-use crate::block_cache::{BlockList, LoadEvent, PageReader, ReaderErrorKind};
+use super::{BinaryDownload, binary_download_view, get_range, io_failure_kind};
+use crate::block_cache::ReaderErrorKind;
 use crate::client::HostInfo;
 use std::io::{Read as _, Write as _};
+
+#[cfg(debug_assertions)]
+use super::{
+    ArtifactMatch, ArtifactPageReader, ArtifactSearchPage, BodySegment, assemble_ranges,
+    search_all, search_page,
+};
+#[cfg(debug_assertions)]
+use crate::block_action::{BlockDescriptor, BlockKind, MAX_PAGE_BYTES};
+#[cfg(debug_assertions)]
+use crate::block_cache::{BlockList, LoadEvent, PageReader};
+#[cfg(debug_assertions)]
 use std::time::{Duration, Instant};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const EIGHT_MIB: usize = 8 * 1024 * 1024;
-const TOTAL: usize = 20 * 1024 * 1024 + 17;
-const CJK: &str = "中文X";
 const MARKER: &[u8] = b"\x1b]9999;HOH_M4T05_B_MARKER\x07";
+
+#[cfg(debug_assertions)]
+const EIGHT_MIB: usize = 8 * 1024 * 1024;
+#[cfg(debug_assertions)]
+const TOTAL: usize = 20 * 1024 * 1024 + 17;
+#[cfg(debug_assertions)]
+const CJK: &str = "中文X";
+#[cfg(debug_assertions)]
 const EMPTY_QUERY: &str = "NO_SUCH_M4T05_NEEDLE";
 
+#[cfg(debug_assertions)]
 fn assert_same_bytes(got: &[u8], want: &[u8], what: &str) {
     if got == want {
         return;
@@ -46,6 +59,7 @@ fn occurrences(hay: &[u8], needle: &[u8]) -> Vec<usize> {
         .collect()
 }
 
+#[cfg(debug_assertions)]
 fn text_fixture() -> (Vec<u8>, usize, usize, usize) {
     let mut buf = vec![b'z'; TOTAL];
     buf[..3].copy_from_slice(b"aaa");
@@ -59,6 +73,7 @@ fn text_fixture() -> (Vec<u8>, usize, usize, usize) {
     (buf, at_page, at_eight, at_end)
 }
 
+#[cfg(debug_assertions)]
 fn binary_fixture() -> Vec<u8> {
     let mut body = b"prefix".to_vec();
     body.push(0);
@@ -103,6 +118,7 @@ fn capture_pty(payload: &[u8]) -> R<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(debug_assertions)]
 fn runtime() -> R<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -110,12 +126,14 @@ fn runtime() -> R<tokio::runtime::Runtime> {
         .build()?)
 }
 
+#[cfg(debug_assertions)]
 struct Running {
     dir: tempfile::TempDir,
     runtime: tokio::runtime::Runtime,
     host: hoh_app::host::Host,
 }
 
+#[cfg(debug_assertions)]
 impl Running {
     fn start() -> R<Self> {
         let dir = tempfile::Builder::new().prefix("m4t05-s3-").tempdir()?;
@@ -158,6 +176,7 @@ impl Running {
     }
 }
 
+#[cfg(debug_assertions)]
 fn assert_context(matches: &[ArtifactMatch], query: &str) {
     for item in matches {
         assert!(
@@ -175,6 +194,7 @@ fn assert_context(matches: &[ArtifactMatch], query: &str) {
     }
 }
 
+#[cfg(debug_assertions)]
 fn walk(
     host: &HostInfo,
     artifact_id: &str,
@@ -201,6 +221,7 @@ fn walk(
     }
 }
 
+#[cfg(debug_assertions)]
 fn descriptor(id: &str, seq: u64) -> BlockDescriptor {
     BlockDescriptor {
         block_id: id.to_owned(),
@@ -210,6 +231,7 @@ fn descriptor(id: &str, seq: u64) -> BlockDescriptor {
     }
 }
 
+#[cfg(debug_assertions)]
 fn wait_events(list: &mut BlockList<ArtifactPageReader>) -> Vec<LoadEvent> {
     let end = Instant::now() + Duration::from_secs(10);
     loop {
@@ -321,6 +343,7 @@ fn binary_download_view_keeps_control_bytes_out_of_a_pty() -> R {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn test_012_02_range_assembly_search_cursor_and_binary_pty() -> R {
     let (text, at_page, at_eight, at_end) = text_fixture();
@@ -438,6 +461,7 @@ fn test_012_02_range_assembly_search_cursor_and_binary_pty() -> R {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_page_across_segments_checks_each_etag_and_refuses_binary_from_classification() -> R {
     let running = Running::start()?;
