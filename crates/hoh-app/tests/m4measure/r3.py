@@ -125,6 +125,17 @@ def upgrade(hoh, clone, t, home, helper, manifest, base):
         wait('index_ready=true', 120, lambda: log.exists() and any(
             l.startswith('ui.backfill.progress ') and l.endswith(' index_ready=true')
             for l in log.read_text(errors='replace').splitlines()))
+        # R3-003: the backfill client, `hoh attach <ended run> --output json`, against the upgraded host: a read-only
+        # snapshot of the fixture's ended Run, then exit 0 (crates/hoh-client/src/session.rs, decision 12).
+        run_id = manifest['readback']['iterations'][0][0]
+        started = time.monotonic()
+        attach = subprocess.run([hoh, 'attach', run_id, '--output', 'json', '--project', str(clone)], cwd=clone,
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
+                                env={'HOME': str(home), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+        seen = {'run_id': run_id, 'exit': attach.returncode, 'elapsed_s': round(time.monotonic() - started, 3),
+                'stdout': attach.stdout[-1000:], 'stderr': attach.stderr[-1000:]}
+        print(json.dumps({'attach_ended_run': seen}))
+        assert attach.returncode == 0 and isinstance(json.loads(attach.stdout), dict), seen
         # The candidate's runner and Commander loops ran after the reconcile; give them a moment to (not) act.
         time.sleep(2)
     finally:
@@ -136,7 +147,12 @@ def upgrade(hoh, clone, t, home, helper, manifest, base):
     bad, facts = candidate_readback.invariants(helper, db, clone / '.hoh/objects', manifest['readback'], ranges,
                                                mode='--readonly')
     index = candidate_readback.index_digest(helper, db, manifest['readback']['max_seq'], mode='--readonly')
-    print(json.dumps({'facts': facts, 'index': {k: v for k, v in index.items() if k != 'tables'}}, default=str))
+    # Observation for the lead (recorded, not judged): begin_host keys projects by repo_path, so a clone at another
+    # path than the fixture's project may hold a second project row after the upgrade.
+    projects = candidate_readback.select(helper, db, 'SELECT project_id, repo_path, host_epoch FROM projects ORDER BY rowid',
+                                         '--readonly')
+    print(json.dumps({'facts': facts, 'projects': projects, 'clone': str(clone),
+                      'index': {k: v for k, v in index.items() if k != 'tables'}}, default=str))
     assert not bad, bad
     assert index['complete'], index
     return index['digest']
