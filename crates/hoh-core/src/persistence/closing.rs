@@ -22,6 +22,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[cfg(test)]
+pub(super) mod tests;
+
 /// The outcome reasons a FAIL is no conclusion with (decision 11's inconclusive set).
 /// What one reconcile did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -872,6 +875,22 @@ pub(super) fn ac_rows(
     ac: &str,
     spec_id: Option<&str>,
 ) -> Result<Vec<RowAt>, PersistError> {
+    ac_rows_measured(
+        tx,
+        candidate,
+        ac,
+        spec_id,
+        &mut super::recovery::Work::default(),
+    )
+}
+
+fn ac_rows_measured(
+    tx: &Connection,
+    candidate: &str,
+    ac: &str,
+    spec_id: Option<&str>,
+    work: &mut super::recovery::Work,
+) -> Result<Vec<RowAt>, PersistError> {
     let mut statement = tx
         .prepare(
             "SELECT ar.status, ar.evidence_id, \
@@ -895,7 +914,9 @@ pub(super) fn ac_rows(
             })
         })
         .map_err(sqlite_error)?;
-    rows.collect::<Result<_, _>>().map_err(sqlite_error)
+    let rows = rows.collect::<Result<_, _>>().map_err(sqlite_error)?;
+    work.count(&statement);
+    Ok(rows)
 }
 
 /// One in-scope AC a verdict judges: its rows that verdict sees, each (status, evidence, reason), and whether its
