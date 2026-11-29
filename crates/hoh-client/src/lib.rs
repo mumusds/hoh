@@ -61,6 +61,9 @@ use std::io::{IsTerminal, Write};
 use std::path::Path;
 
 pub use client::manager_that_lingers;
+// `HostInfo` is the argument of the public artifact routes. Integration tests name it; the rest of
+// `client` stays private.
+pub use client::HostInfo;
 
 /// `text` as a line on stderr: through the client's one stderr writer once its signal state is registered, else (before
 /// it, or in a process that has none) straight to fd 2.
