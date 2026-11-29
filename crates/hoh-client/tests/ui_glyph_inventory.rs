@@ -2504,10 +2504,9 @@ fn a_glyph_new_to_the_code_or_gone_from_it_is_a_difference_from_the_inventory() 
     );
 }
 
-/// The MIR of a ratatui package's lib, by body (`body:<name>` sources), with its file and source directory.
+/// The MIR of a ratatui package's lib, by body (`body:<name>` sources), and its file (the caller removes it).
 fn ratatui_mir(
     package: &str,
-    dir: &Path,
     tc: &Toolchain,
     target: &Path,
 ) -> Result<(PathBuf, Inventory), String> {
@@ -2555,7 +2554,6 @@ fn ratatui_mir(
         dumped: BTreeSet::new(),
     };
     read_mir(&mir, &mut r)?;
-    let _ = dir;
     Ok((mir, s.inv))
 }
 
@@ -2625,7 +2623,7 @@ fn the_ratatui_table_cites_the_locked_sources() {
             if *draws != Draws::Nothing || read.contains_key(package) {
                 continue;
             }
-            let (mir, inv) = ratatui_mir(name, dir, &tc, &target).unwrap();
+            let (mir, inv) = ratatui_mir(name, &tc, &target).unwrap();
             for (g, sources) in inv.glyphs.iter().chain(&inv.not_glyphs) {
                 for body in sources.iter().filter_map(|s| s.strip_prefix("body:")) {
                     held.entry(format!("{package}/{}", body_file(dir, body)))
@@ -2653,12 +2651,15 @@ fn the_ratatui_table_cites_the_locked_sources() {
     }
     assert_eq!(problems, Vec::<String>::new());
     // The named border sets.
-    let (name, dir) = &packages["ratatui-core-0.1.2"];
+    let (name, _) = &packages["ratatui-core-0.1.2"];
     let mir = match read.get("ratatui-core-0.1.2") {
         Some(m) => m.clone(),
-        None => ratatui_mir(name, dir, &tc, &target).unwrap().0,
+        None => ratatui_mir(name, &tc, &target).unwrap().0,
     };
-    let text = std::fs::read_to_string(mir).unwrap();
+    let text = std::fs::read_to_string(&mir).unwrap();
+    for file in read.values().chain([&mir]) {
+        let _ = std::fs::remove_file(file);
+    }
     let consts: BTreeSet<String> = text
         .lines()
         .filter_map(|l| l.strip_prefix("const symbols::border::"))
