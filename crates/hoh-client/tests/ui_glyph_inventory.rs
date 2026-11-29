@@ -185,7 +185,9 @@ const RATATUI: &[(&[&str], Draws, &[&str])] = &[
         Draws::Nothing,
         &["ratatui-core-0.1.2/src/text/span.rs"],
     ),
-    // A block draws its border set when bordered: the border-set rules select it.
+    // A block draws its border set when bordered: the border-set rules select it. Its other drawing options need
+    // items this table does not hold: `merge_borders` (refused by name) and a `Shadow` other than the default overlay,
+    // which only restyles cells (ratatui-widgets-0.3.2/src/block/shadow.rs).
     (
         &["widgets", "Block"],
         Draws::Nothing,
