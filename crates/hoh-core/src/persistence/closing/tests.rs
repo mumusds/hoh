@@ -94,7 +94,8 @@ fn ac_rows_publication_seq_work_stays_within_budget() -> R {
         }
         tx.commit()?;
         let mut work = Work::default();
-        let rows = ac_rows_measured(&conn, "C", "AC", Some("S"), &mut work)?;
+        let seqs = PublicationSeqs::load(&conn, &mut work)?;
+        let rows = ac_rows(&conn, "C", "AC", Some("S"), &seqs, &mut work)?;
         assert_eq!(rows.len(), rounds);
         for (row, (id, seq)) in rows.iter().zip(expected) {
             assert_eq!((&row.evidence, row.seq), (&id, seq));
@@ -156,7 +157,18 @@ pub(in crate::persistence) fn assert_matches_legacy(
     case: &str,
 ) -> R<Vec<RowAt>> {
     let old = legacy_ac_rows(conn, candidate, ac, spec)?;
-    let new = ac_rows(conn, candidate, ac, spec)?;
+    let mut work = Work::default();
+    let seqs = PublicationSeqs::load(conn, &mut work)?;
+    let new = ac_rows(conn, candidate, ac, spec, &seqs, &mut work)?;
+    let without_seq = ac_rows_without_seq(conn, candidate, ac, spec)?;
+    assert_eq!(without_seq.len(), old.len(), "{case}: seq-free row count");
+    for (index, (new, old)) in without_seq.iter().zip(&old).enumerate() {
+        assert_eq!(
+            (&new.status, &new.evidence, new.degradable, &new.reason),
+            (&old.status, &old.evidence, old.degradable, &old.reason),
+            "{case} row {index}: seq-free fields/order"
+        );
+    }
     assert_eq!(new.len(), old.len(), "{case}: row count");
     for (index, (new, old)) in new.iter().zip(&old).enumerate() {
         assert_eq!(new.status, old.status, "{case} row {index}: status");

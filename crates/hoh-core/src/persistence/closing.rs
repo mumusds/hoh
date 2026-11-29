@@ -9,6 +9,7 @@
 //! candidate every round of which is closed and every one of whose development tasks waits at a passable round is
 //! joined in the same transaction (docs/adr/ADR-029.md decision 11, `join`).
 
+use super::recovery::Work;
 use super::retry::{Repair, RepairRequest, RepairVerdict};
 use super::verification::{ROUND_CLOSED, ROUND_OPENED, Source};
 use super::writer::{self, Change, Commit, Ctx, Intent, NewEvent, StateCas};
@@ -498,6 +499,9 @@ pub(super) fn reconcile_in(
             done.cancelled.push(task.clone());
         }
     }
+    // Load publication history only when classification needs it, once per reconcile. Each subsequent close adds
+    // its own publications after they are written, so later rounds see the transaction's earlier writes.
+    let mut publication_seqs: Option<PublicationSeqs> = None;
     // (2) Rounds to close: both verifier tasks settled.
     for round in &all {
         if verdicts.contains_key(&round.id) {
@@ -575,6 +579,10 @@ pub(super) fn reconcile_in(
             to_all(&mut items, format!("issue:{fingerprint}"));
         }
         let (verdict, class, inputs) = if verdict.is_empty() {
+            let seqs = match &mut publication_seqs {
+                Some(seqs) => seqs,
+                empty @ None => empty.insert(PublicationSeqs::load(tx, &mut Work::default())?),
+            };
             let (input, failed) = classify_round(
                 tx,
                 round,
@@ -582,6 +590,7 @@ pub(super) fn reconcile_in(
                 &attempts,
                 &evidence,
                 (&issues, &entries),
+                seqs,
             )?;
             let class = classify::classify(&input);
             if class == Class::Failed {
@@ -750,7 +759,7 @@ pub(super) fn reconcile_in(
             )
             .map_err(sqlite_error)?;
         }
-        writer::write(
+        let written = writer::write(
             tx,
             &Commit {
                 cas,
@@ -759,6 +768,11 @@ pub(super) fn reconcile_in(
             },
             ctx,
         )?;
+        // Classification above deliberately precedes this round's publication. The first event is its close;
+        // preserve the earliest seq if an older event already published an id (including seq zero).
+        if let Some(seqs) = &mut publication_seqs {
+            seqs.record(published.iter().copied(), written.event_seqs[0]);
+        }
         if matches!(verdict.as_str(), "repair" | "invalidated") {
             iteration(tx, (&project_id, run_id), &round.candidate, &verdict, ctx)?;
         }
@@ -868,35 +882,115 @@ pub(super) struct RowAt {
     pub degradable: bool,
 }
 
-/// The rows of AC `ac` on candidate `candidate` under specification `spec_id`.
-pub(super) fn ac_rows(
-    tx: &Connection,
-    candidate: &str,
-    ac: &str,
-    spec_id: Option<&str>,
-) -> Result<Vec<RowAt>, PersistError> {
-    ac_rows_measured(
-        tx,
-        candidate,
-        ac,
-        spec_id,
-        &mut super::recovery::Work::default(),
-    )
+/// Publication history shared by all classifications in one reconcile transaction. No run restriction: the old
+/// scalar subquery could see publications from other runs. Rowid order gives duplicates their smaller seq.
+struct PublicationSeqs(BTreeMap<String, i64>);
+
+impl PublicationSeqs {
+    fn load(conn: &Connection, work: &mut Work) -> Result<Self, PersistError> {
+        let mut statement = conn
+            .prepare(
+                "SELECT c.seq, p.value FROM events c, json_each(c.payload_json, '$.published') p \
+                 WHERE c.kind = 'verification.round_closed' ORDER BY c.seq",
+            )
+            .map_err(sqlite_error)?;
+        let rows = statement
+            .query_map([], |r| {
+                // json_each's numbers/nulls must not become text ids: the old comparison did not match them. Its text
+                // values include JSON objects/arrays as well as strings; keep SQLite's representation unchanged.
+                let id = match r.get_ref(1)? {
+                    rusqlite::types::ValueRef::Text(_) => Some(r.get::<_, String>(1)?),
+                    _ => None,
+                };
+                Ok((r.get::<_, i64>(0)?, id))
+            })
+            .map_err(sqlite_error)?;
+        let mut seqs = Self(BTreeMap::new());
+        for row in rows {
+            let (seq, id) = row.map_err(sqlite_error)?;
+            if let Some(id) = id {
+                seqs.0.entry(id).or_insert(seq);
+            }
+        }
+        work.count(&statement);
+        Ok(seqs)
+    }
+
+    fn record<'a>(&mut self, published: impl IntoIterator<Item = &'a str>, seq: i64) {
+        for id in published {
+            self.0
+                .entry(id.to_owned())
+                .and_modify(|first| *first = (*first).min(seq))
+                .or_insert(seq);
+        }
+    }
 }
 
-fn ac_rows_measured(
+/// An acceptance row without publication time: join and reverification read every row and need no seq lookup.
+pub(super) struct AcRow {
+    pub status: String,
+    pub evidence: String,
+    pub reason: String,
+    pub degradable: bool,
+}
+
+/// The rows of AC `ac` on candidate `candidate` under specification `spec_id`, with their publication seq.
+fn ac_rows(
     tx: &Connection,
     candidate: &str,
     ac: &str,
     spec_id: Option<&str>,
-    work: &mut super::recovery::Work,
+    seqs: &PublicationSeqs,
+    work: &mut Work,
 ) -> Result<Vec<RowAt>, PersistError> {
+    let rows = ac_rows_without_seq_measured(tx, candidate, ac, spec_id, work)?;
+    let mut fallback = tx
+        .prepare("SELECT seq FROM events WHERE event_id = ?1")
+        .map_err(sqlite_error)?;
+    rows.into_iter()
+        .map(|row| {
+            let seq = if let Some(seq) = seqs.0.get(&row.evidence) {
+                *seq
+            } else {
+                // Preserve the old literal suffix (not child_id's long-id truncation) and the UNIQUE event_id lookup.
+                let seq = fallback
+                    .query_row(params![format!("{}/evidence", row.evidence)], |r| r.get(0))
+                    .optional()
+                    .map_err(sqlite_error)?
+                    .unwrap_or(0);
+                work.count(&fallback);
+                seq
+            };
+            Ok(RowAt {
+                status: row.status,
+                evidence: row.evidence,
+                reason: row.reason,
+                seq,
+                degradable: row.degradable,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn ac_rows_without_seq(
+    tx: &Connection,
+    candidate: &str,
+    ac: &str,
+    spec_id: Option<&str>,
+) -> Result<Vec<AcRow>, PersistError> {
+    ac_rows_without_seq_measured(tx, candidate, ac, spec_id, &mut Work::default())
+}
+
+fn ac_rows_without_seq_measured(
+    tx: &Connection,
+    candidate: &str,
+    ac: &str,
+    spec_id: Option<&str>,
+    work: &mut Work,
+) -> Result<Vec<AcRow>, PersistError> {
     let mut statement = tx
         .prepare(
             "SELECT ar.status, ar.evidence_id, \
-             coalesce((SELECT c.seq FROM events c, json_each(c.payload_json, '$.published') p \
-               WHERE c.kind = 'verification.round_closed' AND p.value = ar.evidence_id), \
-               (SELECT seq FROM events WHERE event_id = ar.evidence_id || '/evidence'), 0), \
              (SELECT r.release_class FROM acceptance_criteria c JOIN requirements r ON r.requirement_id = \
               c.requirement_id AND r.spec_id = c.spec_id WHERE c.ac_id = ar.ac_id AND c.spec_id = ar.spec_id), \
              ar.reason \
@@ -905,12 +999,11 @@ fn ac_rows_measured(
         .map_err(sqlite_error)?;
     let rows = statement
         .query_map(params![candidate, ac, spec_id], |r| {
-            Ok(RowAt {
+            Ok(AcRow {
                 status: r.get(0)?,
                 evidence: r.get(1)?,
-                seq: r.get(2)?,
-                degradable: r.get::<_, Option<String>>(3)?.as_deref() == Some("degradable"),
-                reason: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                degradable: r.get::<_, Option<String>>(2)?.as_deref() == Some("degradable"),
+                reason: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
             })
         })
         .map_err(sqlite_error)?;
@@ -1051,6 +1144,7 @@ fn classify_round(
     attempts: &[String],
     evidence: &[Evidence],
     (issues, entries): (&[(String, String)], &[super::issues::Entry]),
+    seqs: &PublicationSeqs,
 ) -> Result<Judgement, PersistError> {
     // The critical and high entries delivered for confirmation (docs/adr/ADR-029.md decision 10, -150, -153, -254):
     // still present is a failing input; delivered to both and neither still present nor confirmed leaves the round
@@ -1069,7 +1163,14 @@ fn classify_round(
     let own: BTreeSet<&str> = evidence.iter().map(|e| e.id.as_str()).collect();
     let mut scoped = Vec::new();
     for ac in &round.scope {
-        let rows = ac_rows(tx, &round.candidate, ac, spec_id)?;
+        let rows = ac_rows(
+            tx,
+            &round.candidate,
+            ac,
+            spec_id,
+            seqs,
+            &mut Work::default(),
+        )?;
         scoped.push(Scoped {
             ac: ac.clone(),
             degradable: rows.iter().any(|r| r.degradable),
