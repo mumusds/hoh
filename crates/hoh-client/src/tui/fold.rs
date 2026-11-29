@@ -36,6 +36,31 @@ pub struct InputView {
 }
 
 impl InputView {
+    /// Derive an [`InputView`] from one server-reconstructed [`InputStateItem`] at watermark H
+    /// (CR-028 C3 / Q6). The path follows M3's linear input state machine; subsequent SSE events
+    /// with `seq > H` fold incrementally onto this view.
+    pub fn from_page_item(item: &hoh_core::persistence::InputStateItem) -> Self {
+        let path = match item.state.as_str() {
+            "QUEUED" => vec!["QUEUED".to_owned()],
+            "DELIVERED" => vec!["QUEUED".to_owned(), "DELIVERED".to_owned()],
+            "APPLIED" => vec![
+                "QUEUED".to_owned(),
+                "DELIVERED".to_owned(),
+                "APPLIED".to_owned(),
+            ],
+            "REJECTED" => vec!["QUEUED".to_owned(), "REJECTED".to_owned()],
+            other if !other.is_empty() => vec![other.to_owned()],
+            _ => Vec::new(),
+        };
+        Self {
+            path,
+            role: item.role.clone(),
+            role_epoch: item.role_epoch,
+            boundary: item.boundary.clone(),
+            reason: item.rejection_reason.clone(),
+        }
+    }
+
     /// `输入 {id} {QUEUED→…} role=… epoch=… boundary=…` and ` reason=` when one was recorded.
     pub fn line(&self, id: &str) -> String {
         let path = if self.path.is_empty() {
@@ -67,9 +92,24 @@ pub struct Projection {
     pub pending_mode: Option<String>,
     pub seqs: BTreeMap<i64, SeqView>,
     pub inputs: BTreeMap<String, InputView>,
+    pub seed_watermark: Option<i64>,
+    pub seeded_inputs: BTreeMap<String, InputView>,
 }
 
 impl Projection {
+    /// Seed committed input history from `GET /v1/runs/{run_id}/inputs` at watermark `watermark`
+    /// (CR-028 C3 / Q6). Events at `seq <= watermark` do not re-append to seeded input paths;
+    /// events at `seq > watermark` fold incrementally on top.
+    pub fn seed_inputs(&mut self, watermark: i64, items: &[hoh_core::persistence::InputStateItem]) {
+        self.seed_watermark = Some(watermark);
+        self.seeded_inputs.clear();
+        for item in items {
+            self.seeded_inputs
+                .insert(item.input_id.clone(), InputView::from_page_item(item));
+        }
+        self.recompute();
+    }
+
     /// Fold `events` into this projection. A seq already present is unchanged.
     pub fn absorb_all(&mut self, events: &[Value]) {
         let mut changed = false;
@@ -106,8 +146,8 @@ impl Projection {
     fn recompute(&mut self) {
         self.applied_mode = None;
         self.pending_mode = None;
-        self.inputs.clear();
-        for fact in self.seqs.values() {
+        self.inputs = self.seeded_inputs.clone();
+        for (seq, fact) in &self.seqs {
             if let Some(mode) = &fact.mode_to {
                 self.applied_mode = Some(mode.clone());
                 if self.pending_mode.as_ref() == Some(mode) {
@@ -117,11 +157,16 @@ impl Projection {
             if let Some(pending) = &fact.pending_to {
                 self.pending_mode = Some(pending.clone());
             }
+            if self.seed_watermark.is_some_and(|h| *seq <= h) {
+                continue;
+            }
             let Some(id) = &fact.input_id else {
                 continue;
             };
             let input = self.inputs.entry(id.clone()).or_default();
-            if let Some(state) = &fact.input_state {
+            if let Some(state) = &fact.input_state
+                && input.path.last() != Some(state)
+            {
                 input.path.push(state.clone());
             }
             if fact.role.is_some() {
@@ -559,5 +604,99 @@ mod tests {
         split.absorb_all(&events[..1]);
         split.absorb_all(&events[1..]);
         assert_eq!(full, split);
+    }
+
+    #[test]
+    fn s3_seed_inputs_holds_page_items_and_folds_only_post_watermark_increments() {
+        use hoh_core::persistence::{InputSourceRef, InputStateItem};
+        let src = |seq: i64, kind: &str| InputSourceRef {
+            event_seq: seq,
+            event_id: format!("ev-{seq}"),
+            kind: kind.to_owned(),
+        };
+        let items = vec![
+            InputStateItem {
+                input_id: "in-done".into(),
+                kind: Some("REPLY".into()),
+                state: "APPLIED".into(),
+                accept_seq: 2,
+                last_seq: 6,
+                role: Some("commander".into()),
+                role_epoch: Some(1),
+                boundary: Some("turn".into()),
+                attempt_id: Some("att-1".into()),
+                rejection_reason: None,
+                rejection_source: None,
+                accept_source: src(2, "input.accepted"),
+                state_source: src(6, "input.applied"),
+                public_block_id: Some("in-done/public".into()),
+            },
+            InputStateItem {
+                input_id: "in-live".into(),
+                kind: Some("STEER".into()),
+                state: "QUEUED".into(),
+                accept_seq: 8,
+                last_seq: 8,
+                role: Some("developer".into()),
+                role_epoch: Some(2),
+                boundary: None,
+                attempt_id: None,
+                rejection_reason: None,
+                rejection_source: None,
+                accept_source: src(8, "input.accepted"),
+                state_source: src(8, "input.accepted"),
+                public_block_id: None,
+            },
+        ];
+        let mut proj = Projection::default();
+        proj.seed_inputs(10, &items);
+        // Replaying events <= 10 must not duplicate states already seeded from the inputs page.
+        proj.absorb_all(&[
+            ev(
+                2,
+                "input.queued",
+                json!({"input_id": "in-done", "to": "QUEUED", "target_role": "commander", "role_epoch": 1}),
+            ),
+            ev(
+                4,
+                "input.delivered",
+                json!({"input_id": "in-done", "to": "DELIVERED", "boundary": "turn"}),
+            ),
+            ev(
+                6,
+                "input.applied",
+                json!({"input_id": "in-done", "to": "APPLIED"}),
+            ),
+            ev(
+                8,
+                "input.queued",
+                json!({"input_id": "in-live", "to": "QUEUED", "target_role": "developer", "role_epoch": 2}),
+            ),
+        ]);
+        assert_eq!(
+            proj.inputs["in-done"].line("in-done"),
+            "输入 in-done QUEUED→DELIVERED→APPLIED role=commander epoch=1 boundary=turn"
+        );
+        assert_eq!(
+            proj.inputs["in-live"].line("in-live"),
+            "输入 in-live QUEUED role=developer epoch=2 boundary=无"
+        );
+        // Events > 10 fold incrementally onto the seeded state.
+        proj.absorb_all(&[
+            ev(
+                11,
+                "input.delivered",
+                json!({"input_id": "in-live", "to": "DELIVERED", "boundary": "next_attempt"}),
+            ),
+            ev(
+                12,
+                "input.applied",
+                json!({"input_id": "in-live", "to": "APPLIED"}),
+            ),
+        ]);
+        assert_eq!(
+            proj.inputs["in-live"].line("in-live"),
+            "输入 in-live QUEUED→DELIVERED→APPLIED role=developer epoch=2 boundary=next_attempt"
+        );
     }
 }

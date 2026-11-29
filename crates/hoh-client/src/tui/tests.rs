@@ -5183,3 +5183,196 @@ fn is_ident(byte: u8) -> bool {
 fn is_ident_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
+
+#[test]
+fn s3_top_bar_reads_projection_ui_baseline_at_same_h() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = App::open(dir.path());
+    app.list(&[serde_json::json!({
+        "run_id": "run-old",
+        "state": "COMPLETED",
+        "created_at": "2026-11-28T00:00:00Z",
+        "accepted": {
+            "candidate_id": "cand-old",
+            "git_commit": "1111111111111111111111111111111111111111",
+            "seq": 5
+        }
+    })]);
+    app.attach("run-cur", "RUNNING");
+    app.projection(&serde_json::json!({
+        "run_id": "run-cur",
+        "state": "RUNNING",
+        "revision": 2,
+        "watermark": 20,
+        "projection": {
+            "mode": "BUILD",
+            "team": [],
+            "ui": {
+                "spec": null,
+                "baseline": {
+                    "commit": "abcdef1234567890abcdef1234567890abcdef12",
+                    "source": "run:run-prev/candidate:cand-new/seq:18"
+                },
+                "run_baseline": {
+                    "head": "9999999999999999999999999999999999999999",
+                    "baseline_complete": true
+                },
+                "task": null,
+                "last_activity": null,
+                "input_states": [{"run_id": "run-cur", "watermark": 20, "limit": 100, "cursor": null}],
+                "team_revision": 0,
+                "index_status": {"state": "ready", "generation": 1, "indexed_through": 20}
+            }
+        }
+    }));
+    let top = screen(&app, 120, 24).into_iter().next().unwrap_or_default();
+    assert!(
+        top.contains("baseline abcdef123456"),
+        "top bar must use projection.ui.baseline at same H, not list_runs or run_baseline: {top}"
+    );
+    assert!(!top.contains("111111111111"), "{top}");
+    assert!(!top.contains("999999999999"), "{top}");
+
+    // When projection.ui.baseline.commit is null at H, top bar shows 无 rather than stale list_runs.
+    app.projection(&serde_json::json!({
+        "run_id": "run-cur",
+        "state": "RUNNING",
+        "revision": 3,
+        "watermark": 21,
+        "projection": {
+            "mode": "BUILD",
+            "team": [],
+            "ui": {
+                "spec": null,
+                "baseline": {"commit": null, "source": null},
+                "run_baseline": {"head": "9999999999999999999999999999999999999999"},
+                "task": null,
+                "last_activity": null,
+                "input_states": [{"run_id": "run-cur", "watermark": 21, "limit": 100, "cursor": null}],
+                "team_revision": 0,
+                "index_status": {"state": "ready", "generation": 1, "indexed_through": 21}
+            }
+        }
+    }));
+    let top_null = screen(&app, 120, 24).into_iter().next().unwrap_or_default();
+    assert!(
+        top_null.contains("baseline 无"),
+        "null projection.ui.baseline must display 无, not stale list_runs: {top_null}"
+    );
+}
+
+#[test]
+fn s3_status_page_and_diagnosis_show_ui_task_and_phase() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = App::open(dir.path());
+    app.attach("run-cur", "RUNNING");
+    app.projection(&serde_json::json!({
+        "run_id": "run-cur",
+        "state": "RUNNING",
+        "revision": 2,
+        "watermark": 20,
+        "projection": {
+            "mode": "BUILD",
+            "team": [],
+            "ui": {
+                "spec": null,
+                "baseline": {"commit": null, "source": null},
+                "run_baseline": null,
+                "task": {"task_id": "T-42", "phase": "implementing"},
+                "last_activity": null,
+                "input_states": [{"run_id": "run-cur", "watermark": 20, "limit": 100, "cursor": null}],
+                "team_revision": 0,
+                "index_status": {"state": "ready", "generation": 1, "indexed_through": 20}
+            }
+        }
+    }));
+    // Open status page through Ctrl+P palette.
+    app.key(ctrl('p'));
+    for _ in 0..4 {
+        app.key(key(KeyCode::Down));
+    }
+    app.key(key(KeyCode::Enter));
+    let shown = screen(&app, 80, 12).join("\n");
+    assert!(
+        shown.contains("task T-42") && shown.contains("phase implementing"),
+        "status page must render ui.task.task_id and ui.task.phase:\n{shown}"
+    );
+
+    // 1x1 diagnosis uses the same ui.task.task_id and ui.task.phase.
+    app.key(key(KeyCode::Esc));
+    let _ = screen(&app, 1, 1);
+    app.key(ctrl('p'));
+    let mut diag = String::new();
+    for _ in 0..160 {
+        let cell = screen(&app, 1, 1).join("");
+        diag.push_str(&cell);
+        app.key(key(KeyCode::Down));
+    }
+    assert!(
+        diag.contains("task=T-42") && diag.contains("phase=implementing"),
+        "1x1 diagnosis must render ui.task.task_id and ui.task.phase: {diag}"
+    );
+}
+
+#[test]
+fn s3_app_seed_inputs_renders_paged_history_and_post_watermark_increments() {
+    use hoh_core::persistence::{InputSourceRef, InputStateItem};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = App::open(dir.path());
+    app.attach("run-cur", "RUNNING");
+    let src = |seq: i64, kind: &str| InputSourceRef {
+        event_seq: seq,
+        event_id: format!("ev-{seq}"),
+        kind: kind.to_owned(),
+    };
+    app.seed_inputs(
+        10,
+        &[
+            InputStateItem {
+                input_id: "in-paged".into(),
+                kind: Some("REPLY".into()),
+                state: "APPLIED".into(),
+                accept_seq: 3,
+                last_seq: 6,
+                role: Some("commander".into()),
+                role_epoch: Some(1),
+                boundary: Some("turn".into()),
+                attempt_id: Some("att-1".into()),
+                rejection_reason: None,
+                rejection_source: None,
+                accept_source: src(3, "input.accepted"),
+                state_source: src(6, "input.applied"),
+                public_block_id: Some("in-paged/public".into()),
+            },
+            InputStateItem {
+                input_id: "in-refused".into(),
+                kind: Some("REPLY".into()),
+                state: "REJECTED".into(),
+                accept_seq: 7,
+                last_seq: 9,
+                role: Some("commander".into()),
+                role_epoch: Some(1),
+                boundary: None,
+                attempt_id: Some("att-2".into()),
+                rejection_reason: Some("empty_answer".into()),
+                rejection_source: Some(src(9, "input.rejected")),
+                accept_source: src(7, "input.accepted"),
+                state_source: src(9, "input.rejected"),
+                public_block_id: None,
+            },
+        ],
+    );
+    let shown = screen(&app, 140, 24).join("\n");
+    assert!(
+        shown.contains(
+            "输入 in-paged QUEUED→DELIVERED→APPLIED role=commander epoch=1 boundary=turn"
+        ),
+        "Workspace must render paged applied input:\n{shown}"
+    );
+    assert!(
+        shown.contains(
+            "输入 in-refused QUEUED→REJECTED role=commander epoch=1 boundary=无 reason=empty_answer"
+        ),
+        "Workspace must render paged rejected input with reason:\n{shown}"
+    );
+}

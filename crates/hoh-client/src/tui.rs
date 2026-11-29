@@ -102,6 +102,42 @@ impl Conn {
         crate::client::submit(&self.project, &self.host(), command)
     }
 
+    /// One page of persisted input states (`GET /v1/runs/{run_id}/inputs`, CR-028 C3).
+    fn inputs_page(
+        &self,
+        run_id: &str,
+        watermark: Option<i64>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<hoh_core::persistence::InputsPage, Failure> {
+        let (project, host, run_id, cursor) = (
+            self.project.clone(),
+            self.host.clone(),
+            run_id.to_owned(),
+            cursor.map(str::to_owned),
+        );
+        match crate::signals::wait(move || {
+            let first = crate::client::inputs_page(
+                &current(&host),
+                &run_id,
+                watermark,
+                limit,
+                cursor.as_deref(),
+            );
+            match first {
+                Ok(page) => Ok(page),
+                Err(ref f) if f.status == Some(403) => {
+                    let found = again(&project, &host)?;
+                    crate::client::inputs_page(&found, &run_id, watermark, limit, cursor.as_deref())
+                }
+                Err(other) => Err(other),
+            }
+        }) {
+            Ok(result) => result,
+            Err(_) => Err(Failure::unreachable("信号中断了输入历史读取")),
+        }
+    }
+
     /// The link to run `run_id`: a reader thread receives its events from the first on, from the host found last.
     fn link(&self, run_id: &str) -> Link {
         let (send, events) = std::sync::mpsc::channel();
@@ -375,6 +411,7 @@ pub fn attach(project: &Path, host: HostInfo, run: &Value, state: &State) -> u8 
     let link = conn.link(&run_id);
     app.attach(&run_id, &label);
     app.projection(run);
+    load_inputs_history(&mut app, &conn, run);
     app.tracking(&run["projection"]["degraded_tracking"]);
     run_with(app, state, &conn, Some(link))
 }
@@ -786,11 +823,58 @@ fn attach_to(
     *link = Some(conn.link(run_id));
     app.attach(run_id, &label);
     app.projection(&run);
+    load_inputs_history(app, conn, &run);
     app.tracking(&run["projection"]["degraded_tracking"]);
     if let Ok(runs) = conn.runs() {
         app.list(&runs);
     }
     Ok(())
+}
+
+/// Load committed input history at getRun's watermark H using `projection.ui.input_states`
+/// (`GET /v1/runs/{run_id}/inputs`, CR-028 C3 / Q6). While `index_status.state == "rebuilding"`,
+/// or if the inputs route answers 503/410, skip seeding without fabricating an empty page.
+fn load_inputs_history(app: &mut App, conn: &Conn, run: &Value) {
+    const MAX_SEEDED_INPUTS: usize = 1000;
+    let ui = &run["projection"]["ui"];
+    if ui["index_status"]["state"].as_str() == Some("rebuilding") {
+        return;
+    }
+    let Some(page_ref) = ui["input_states"].as_array().and_then(|arr| arr.first()) else {
+        return;
+    };
+    let Some(run_id) = page_ref["run_id"]
+        .as_str()
+        .or_else(|| run["run_id"].as_str())
+    else {
+        return;
+    };
+    let Some(watermark) = page_ref["watermark"]
+        .as_i64()
+        .or_else(|| run["watermark"].as_i64())
+    else {
+        return;
+    };
+    let limit = usize::try_from(page_ref["limit"].as_u64().unwrap_or(100))
+        .unwrap_or(100)
+        .clamp(1, 500);
+    let mut cursor: Option<String> = page_ref["cursor"].as_str().map(str::to_owned);
+    let mut all = Vec::new();
+    loop {
+        let Ok(page) = conn.inputs_page(run_id, Some(watermark), limit, cursor.as_deref()) else {
+            return;
+        };
+        all.extend(page.items);
+        if all.len() >= MAX_SEEDED_INPUTS {
+            all.truncate(MAX_SEEDED_INPUTS);
+            break;
+        }
+        match page.next_cursor {
+            Some(next) if Some(next.as_str()) != cursor.as_deref() => cursor = Some(next),
+            _ => break,
+        }
+    }
+    app.seed_inputs(watermark, &all);
 }
 
 fn event_loop(

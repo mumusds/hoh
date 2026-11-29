@@ -1155,6 +1155,14 @@ impl App {
         }
     }
 
+    /// Seed committed input history from `GET /v1/runs/{run_id}/inputs` at snapshot watermark H
+    /// (CR-028 C3 / Q6).
+    pub fn seed_inputs(&mut self, watermark: i64, items: &[hoh_core::persistence::InputStateItem]) {
+        if let Some(run) = self.run.as_mut() {
+            run.folded.seed_inputs(watermark, items);
+        }
+    }
+
     pub fn mode_requested(&mut self, mode: &str) {
         if let Some(run) = self.run.as_mut() {
             run.pending_mode = Some(mode.to_owned());
@@ -1225,9 +1233,21 @@ impl App {
         self.runs = runs;
     }
 
-    /// The project's baseline (docs/adr/ADR-031.md decision 13): the first 12 hex digits of the commit of the candidate
-    /// accepted last among the COMPLETED runs' ACCEPTED candidates, or "无".
+    /// The project's baseline (docs/adr/ADR-031.md decision 13, CR-028 §2): when attached and
+    /// `projection.ui.baseline` is present at the same watermark H, read it directly (never
+    /// replaced by `run_baseline` or a stale `list_runs`); otherwise compute from `self.runs`.
     fn baseline(&self) -> String {
+        if let Some(ui_baseline) = self
+            .run
+            .as_ref()
+            .and_then(|r| r.snapshot["projection"]["ui"]["baseline"].as_object())
+        {
+            return ui_baseline
+                .get("commit")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+                .map_or_else(|| "无".to_owned(), |c| c.chars().take(12).collect());
+        }
         self.runs
             .iter()
             .filter(|r| r.state == "COMPLETED")
@@ -3487,22 +3507,30 @@ impl App {
         frame.set_cursor_position((area.x, area.y.min(area.bottom().saturating_sub(1))));
     }
 
+    /// `(phase, task)` from `projection.ui.task` at getRun's H, falling back to `state` / `unknown`.
+    fn ui_task_and_phase(&self) -> (&str, &str) {
+        let task_obj = self
+            .run
+            .as_ref()
+            .map(|run| &run.snapshot["projection"]["ui"]["task"]);
+        let task = task_obj
+            .and_then(|task| task["task_id"].as_str().or_else(|| task.as_str()))
+            .unwrap_or("unknown");
+        let phase = task_obj
+            .and_then(|task| task["phase"].as_str())
+            .or_else(|| {
+                self.run
+                    .as_ref()
+                    .and_then(|run| run.snapshot["state"].as_str())
+            })
+            .unwrap_or("unknown");
+        (phase, task)
+    }
+
     /// mode, phase/task, requirements n/m, and the three issue counts. n/m and the counts stay `unknown`
     /// until `projection.progress` exists (ADR-041). Never `acceptance.accepted/total`.
     fn status_facts(&self) -> Vec<String> {
-        let phase = self
-            .run
-            .as_ref()
-            .and_then(|run| run.snapshot["state"].as_str())
-            .unwrap_or("unknown");
-        let task = self
-            .run
-            .as_ref()
-            .and_then(|run| {
-                let task = &run.snapshot["projection"]["ui"]["task"];
-                task["task_id"].as_str().or_else(|| task.as_str())
-            })
-            .unwrap_or("unknown");
+        let (phase, task) = self.ui_task_and_phase();
         vec![
             format!("mode {}", self.mode()),
             format!("phase {phase}"),
@@ -3516,19 +3544,7 @@ impl App {
 
     /// The 1×1 diagnosis. Non-ASCII and controls become `?` so one cell is one character.
     fn diagnosis(&self) -> String {
-        let phase = self
-            .run
-            .as_ref()
-            .and_then(|run| run.snapshot["state"].as_str())
-            .unwrap_or("unknown");
-        let task = self
-            .run
-            .as_ref()
-            .and_then(|run| {
-                let task = &run.snapshot["projection"]["ui"]["task"];
-                task["task_id"].as_str().or_else(|| task.as_str())
-            })
-            .unwrap_or("unknown");
+        let (phase, task) = self.ui_task_and_phase();
         format!(
             "small terminal/input/Ctrl+C exit mode={} phase={} task={} requirements=unknown blocked=unknown open=unknown reopened=unknown",
             Self::ascii_token(self.mode()),
