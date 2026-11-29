@@ -1646,6 +1646,7 @@ async fn get_run(
             readiness,
             trace,
             regression,
+            ui,
         ))) => {
             let label = serde_json::from_value::<RunState>(json!(run.state)).map_or_else(
                 |_| run.state.clone(),
@@ -1707,6 +1708,8 @@ async fn get_run(
                     // Its latest candidate's regression judgement against its baseline (REQ-028; docs/adr/ADR-039.md
                     // decision 8; a free object).
                     "regression": regression,
+                    // Same-watermark UI projection (CR-028 §2/C3, CR-044 CR044-104).
+                    "ui": ui,
                 },
             })),
         )

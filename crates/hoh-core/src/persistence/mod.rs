@@ -58,6 +58,7 @@ mod timeline;
 mod ui;
 #[cfg_attr(not(test), allow(dead_code))] // CR-044 backfill consumer follows the producer audit.
 mod ui_payload;
+mod ui_projection;
 mod ui_task;
 pub use artifact_lookup::ArtifactRecord;
 pub use commands::{sse_event_bytes, sse_event_json};
@@ -67,6 +68,7 @@ pub use pages::{Cursor, CursorError, InputStatePageRef, QueryError, query_digest
 pub use readiness::SpecQuestion;
 pub use timeline::{BlockDescriptor, BlockRef, TimelineFilter, TimelinePage};
 pub use ui::{UiIdentity, UiIndexStatus};
+pub use ui_projection::{UiBaseline, UiProjection, UiServingIndexStatus, UiSpecIdentity};
 pub use ui_task::UiTask;
 mod reconcile;
 mod recovery;

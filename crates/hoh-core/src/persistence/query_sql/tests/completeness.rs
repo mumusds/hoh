@@ -115,6 +115,7 @@ fn s5_impl5_703_every_stmtid_has_a_production_reference() -> R {
         include_str!("../../input_page.rs"),
         include_str!("../../evidence_page.rs"),
         include_str!("../../ui_task.rs"),
+        include_str!("../../ui_projection.rs"),
         include_str!("../../pages.rs"),
     ]
     .iter()
@@ -124,7 +125,7 @@ fn s5_impl5_703_every_stmtid_has_a_production_reference() -> R {
         ui.split("pub(super) fn status_counted(")
             .nth(1)
             .unwrap()
-            .split("pub(super) fn serving_at(")
+            .split("fn exact_one(")
             .next()
             .unwrap(),
     );

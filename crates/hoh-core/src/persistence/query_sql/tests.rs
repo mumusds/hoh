@@ -255,6 +255,7 @@ fn connection_escapes(source: &str) -> bool {
         include_str!("../timeline.rs"),
         include_str!("../evidence_page.rs"),
         include_str!("../ui_task.rs"),
+        include_str!("../ui_projection.rs"),
         include_str!("../pages.rs"),
     ]
     .into_iter()
@@ -314,7 +315,9 @@ fn connection_escapes(source: &str) -> bool {
                 | "stats.registered_row"
                 | "stats.registered_row_optional"
                 | "super::ui::status_counted"
+                | "super::ui::serving_at"
                 | "super::ui::tail_hidden_counted"
+                | "super::ui_task::ui_task_in"
                 | "status_counted"
         ) || (!name.contains([':', '.']) && local.contains(name));
         if !allowed {
@@ -721,6 +724,7 @@ fn cr044_all_four_reader_routes_and_transitive_helpers_are_registered() {
         ("timeline", include_str!("../timeline.rs")),
         ("evidence_page", include_str!("../evidence_page.rs")),
         ("ui_task", include_str!("../ui_task.rs")),
+        ("ui_projection", include_str!("../ui_projection.rs")),
         ("pages", include_str!("../pages.rs")),
     ] {
         let production = source
@@ -732,10 +736,10 @@ fn cr044_all_four_reader_routes_and_transitive_helpers_are_registered() {
             "{name}: route and every local helper must use registered SQL"
         );
     }
-    // These are the only SQL-carrying callees outside the five complete modules above.
+    // These are the only SQL-carrying callees outside the six complete modules above.
     let ui = include_str!("../ui.rs");
     for (begin, end) in [
-        ("pub(super) fn status_counted(", "pub(super) fn serving_at("),
+        ("pub(super) fn status_counted(", "fn exact_one("),
         ("pub(super) fn tail_hidden_counted", "\n#[cfg(test)]"),
     ] {
         let body = ui
