@@ -781,7 +781,8 @@ impl Writer {
                         continue;
                     }
                     before();
-                    faults.before_job(job.name());
+                    let job_name = job.name();
+                    faults.before_job(job_name);
                     let ctx = Ctx {
                         resource_bundle: &resource_bundle,
                         job: job.name(),
@@ -1121,6 +1122,7 @@ impl Writer {
                         }
                     });
                     if let Some(send) = deferred {
+                        faults.answered(job_name, submitted.elapsed());
                         send();
                     }
                 }

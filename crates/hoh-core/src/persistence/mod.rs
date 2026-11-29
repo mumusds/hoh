@@ -267,6 +267,10 @@ pub trait FaultHooks: Send + Sync + std::fmt::Debug {
     /// from another connection here (another writer's commit that lands between a caller's reads and its write).
     fn before_job(&self, _job: &'static str) {}
 
+    /// Test-only observation of writer submission to its durable reply (includes queue wait).
+    /// The default product implementation does nothing; it cannot alter the reply.
+    fn answered(&self, _job: &'static str, _elapsed: std::time::Duration) {}
+
     /// How many unread wake events an end of a run allows (docs/adr/ADR-031.md decision 4's bound): a test's hook
     /// lowers it; `None`, the supervisor's batch.
     fn unread_limit(&self) -> Option<i64> {
