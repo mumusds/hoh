@@ -47,4 +47,10 @@ phase 记录含 `formal=false`、`dry_run=true`，guardian 在放行前持久保
 `fixture_verify` 失败后，后续 backfill 与 measure 记 `not_executed / PHASE_FAILED_EARLIER`，不向 guardian 发送它们的
 `phase_start`，也不建立它们的 phase scope。检查仍执行组 teardown、最终 admission verdict、派生与收取。
 最早错误保留在 fixture 阶段记录中；TEST-064-01 得到 `m4_measure::phase_fixture_verify` FAIL 行。
-detail 超过 4096 字符时按 code 保留计数与首例，并绑定完整 record。R3 的“派发通知为零”断言不属于 F2。
+detail 超过 4096 字符时按 code 保留计数与首例，并绑定完整 record。
+
+R3（CR042-401）在第 5 步加“派发通知为零”：按读回的 `outbox_by_kind_recipient_state`，状态为 `PENDING` 或 `DELIVERING`、
+收件角色不是 `runtime` 的消息，以及任何未送达的 `schedule.round`，计为派发通知，存在即 `FIXTURE_NOT_QUIESCENT`
+（字段 `dispatch_notices`，逐项写出 kind/recipient/state 与计数）。未送达的 runtime 通知（Commander 的 `decision.applied`
+run.started，R0-4）不判失败，写入 record 的 `runtime_notices_undelivered`；候选 host 不据它们派发 Attempt，由 backfill
+在升级克隆上证明。负例为 `m4_fixture_verify_dispatch_notice_fails`。
