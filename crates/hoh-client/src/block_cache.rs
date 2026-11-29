@@ -28,12 +28,16 @@
 //! Concurrency for this slice: single-threaded and poll-driven. Every call returns without
 //! blocking. [`BlockList::request_body`] either starts the first page at once or refuses with a
 //! typed [`Refusal`]; a third concurrent body load gets [`Refusal::InFlightLimit`] and nothing is
-//! queued. [`BlockList::poll`] asks the reader for each outstanding request in issue order; a
-//! finished page issues the next page of the same body in the same slot, completes the body, or
-//! fails it. Nothing is cancelled: a request whose block got a newer version, lost its descriptor
-//! or was marked unrecoverable keeps its slot until the reader answers it, and that answer is
-//! then discarded ([`LoadEvent::Discarded`]). The reader must answer every started request
-//! eventually (the real reader turns its own timeout into a failed page).
+//! queued. [`BlockList::poll`] asks the reader for each outstanding request in slot order
+//! ([`BlockList::in_flight`]); a finished page issues the next page of the same body in the same
+//! slot, completes the body, or fails it. Nothing is cancelled: a request whose block got a newer
+//! version, lost its descriptor or was marked unrecoverable keeps its slot until the reader
+//! answers it, and that answer is then discarded ([`LoadEvent::Discarded`]). An answer counts
+//! only for the request the body load is waiting on, matched by [`RequestId`]: the same
+//! `(block_id, seq, offset, len)` can be outstanding twice (a loading block dropped at the
+//! descriptor bound, re-added at the same version and requested again), and the older answer is
+//! discarded. The reader keeps the [`PageReader`] contract: keyed by request id, every request
+//! answered exactly once, its own timeout one failed answer.
 //!
 //! Eviction order, used when a body request needs room: first bodies of blocks outside the
 //! viewport, then viewport bodies, the anchor's body last; within each class the block farthest
@@ -75,47 +79,96 @@ pub struct PageRequest {
     pub len: usize,
 }
 
+/// Why the reader could not deliver a page: one kind per documented failure of the artifact
+/// route `GET /v1/artifacts/{artifact_id}` with a single byte Range (contracts/openapi.json,
+/// CR-028), one per check the reader makes before it returns text ([`PageReader`]), and its
+/// timeout. [`BlockList`] passes the kind through unchanged in [`LoadError::Reader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderErrorKind {
+    /// 403: token, Host or Origin refused. The whole connection is stale (AC-012-03): the caller
+    /// stops retrying the old token. Never a per-object permission.
+    Forbidden,
+    /// 404 ARTIFACT_NOT_FOUND; `details.reason` (unknown_id, missing_file or collected) goes in
+    /// [`ReaderError::detail`].
+    NotFound,
+    /// 409 ARTIFACT_INVALID: the host found the object's registered size or sha256 wrong.
+    Invalid,
+    /// 416 ARTIFACT_RANGE_INVALID: malformed, multiple or unsatisfiable range.
+    RangeInvalid,
+    /// 503 ARTIFACT_UNREADABLE; `details.reason` (permission or io) goes in the detail.
+    Unreadable,
+    /// 503 DB_BUSY.
+    DbBusy,
+    /// 503 DB_FULL.
+    DbFull,
+    /// The object is not registered as text (ARTIFACT_NOT_TEXT): its bytes are never returned.
+    NotText,
+    /// The answer is not the bound object: its ETag is not the sha256 of the block's reference,
+    /// or the reference names another candidate (C1 is never replaced by a same-named C2).
+    BindingMismatch,
+    /// Any other answer: a status or error code the route does not document, or a 206 whose
+    /// Content-Range is not the requested range.
+    UnexpectedResponse,
+    /// No answer within the reader's timeout.
+    Timeout,
+}
+
 /// A page the reader could not deliver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReaderError {
-    pub reason: String,
+    pub kind: ReaderErrorKind,
+    /// Free text for diagnosis: the Error body's code and `details.reason`, or what the reader's
+    /// own check found.
+    pub detail: String,
 }
 
-/// Non-blocking source of body pages. The fake in the tests and the real artifact reader (S3)
-/// implement it.
+/// Non-blocking source of body pages: the fake in the tests and the real artifact reader (S3)
+/// over the artifact Range route.
+///
+/// Contract [`BlockList`] relies on:
+/// - Requests are keyed by [`PageRequest::id`] alone, never by `(block_id, seq, offset, len)`:
+///   the same fields can be outstanding under two ids at once (see the module docs), and each id
+///   gets its own answer. The reader never merges, dedups or answers requests by their fields.
+/// - Every started request is answered exactly once: [`PageReader::poll`] returns `Some` for its
+///   id once, eventually. Nothing is cancelled.
+/// - An unknown or settled id is ignored: `poll` of an id never started or already answered
+///   returns `None` and changes nothing, and a response that arrives for a request already
+///   answered (after its timeout) is dropped.
+/// - `Ok` holds exactly the requested bytes of the block's bound object, checked before it is
+///   returned: the reader resolves `(block_id, seq)` to the block's artifact reference, takes
+///   only a 206 whose Content-Range is the requested range ([`ReaderErrorKind::UnexpectedResponse`])
+///   and whose ETag is the reference's sha256 for the block's candidate
+///   ([`ReaderErrorKind::BindingMismatch`]), and never returns the bytes of an object that is not
+///   registered as text ([`ReaderErrorKind::NotText`]).
+/// - A request with no response within the reader's timeout is answered once with
+///   [`ReaderErrorKind::Timeout`].
+/// - Each documented failure of the route is answered with its [`ReaderErrorKind`].
+///
+/// The list itself still fails a page of the wrong length or a body that is not UTF-8
+/// ([`LoadError`]).
 pub trait PageReader {
     /// Starts fetching `request`. Must not block.
     fn start(&mut self, request: &PageRequest);
-    /// The finished page for `id` if it is ready, at most once per request. Must not block.
+    /// The answer for `id` if it is ready, exactly once per started request; `None` for an
+    /// unknown or already answered id. Must not block.
     fn poll(&mut self, id: RequestId) -> Option<Result<Vec<u8>, ReaderError>>;
 }
 
 /// Why a page or a whole body load failed. Nothing of the load is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
+    /// The reader failed the page; its kind is kept.
     Reader(ReaderError),
     /// The page is longer than [`MAX_PAGE_BYTES`].
-    PageTooLarge {
-        got: usize,
-    },
+    PageTooLarge { got: usize },
     /// The page is longer than requested (and within [`MAX_PAGE_BYTES`]).
-    PageLongerThanRequested {
-        got: usize,
-        requested: usize,
-    },
+    PageLongerThanRequested { got: usize, requested: usize },
     /// The page is shorter than requested.
-    ShortPage {
-        got: usize,
-        requested: usize,
-    },
+    ShortPage { got: usize, requested: usize },
     /// The body is not UTF-8 text from this byte offset on.
-    InvalidUtf8 {
-        offset: usize,
-    },
+    InvalidUtf8 { offset: usize },
     /// The body ends inside the code point that starts at this byte offset.
-    TruncatedUtf8 {
-        offset: usize,
-    },
+    TruncatedUtf8 { offset: usize },
 }
 
 /// Why a body request was refused. Nothing was queued, started or evicted.
@@ -397,7 +450,9 @@ impl<R: PageReader> BlockList<R> {
             .sum()
     }
 
-    /// Outstanding page requests in issue order, at most [`MAX_IN_FLIGHT_PAGES`].
+    /// Outstanding page requests in slot order, at most [`MAX_IN_FLIGHT_PAGES`]: each body load
+    /// keeps one slot until its last answer, and a next page takes its finished page's place, so
+    /// slots are in the order the loads started, not in [`RequestId`] order.
     pub fn in_flight(&self) -> &[PageRequest] {
         &self.in_flight
     }

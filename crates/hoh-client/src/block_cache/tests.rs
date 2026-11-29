@@ -85,10 +85,9 @@ impl Text {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Behavior {
     /// The requested bytes after `n` polls that return nothing.
-    Exact {
-        delay: u32,
-    },
-    Fail,
+    Exact { delay: u32 },
+    /// A failed page of this kind.
+    Fail(ReaderErrorKind),
     /// Only the first `n` requested bytes.
     Short(usize),
     /// The requested bytes followed by `n` more.
@@ -142,7 +141,7 @@ impl FakeReader {
 
     fn random_behavior(rng: &mut Rng, len: usize) -> Behavior {
         match rng.usize(100) {
-            0..=2 => Behavior::Fail,
+            0..=2 => Behavior::Fail(READER_ERROR_KINDS[rng.usize(READER_ERROR_KINDS.len())]),
             3..=4 if len >= 2 => Behavior::Short(len / 2),
             5..=6 => Behavior::Extra(1),
             7 => Behavior::Extra(MAX_PAGE_BYTES),
@@ -192,14 +191,13 @@ impl PageReader for FakeReader {
         } = self.pending.remove(&id)?;
         let Some(text) = self.texts.get(&(request.block_id.clone(), request.seq)) else {
             return Some(Err(ReaderError {
-                reason: "no such fake text".to_owned(),
+                kind: ReaderErrorKind::NotFound,
+                detail: "no such fake text".to_owned(),
             }));
         };
         Some(match behavior {
             Behavior::Exact { .. } => Ok(text.bytes(request.offset, request.len)),
-            Behavior::Fail => Err(ReaderError {
-                reason: "fake failure".to_owned(),
-            }),
+            Behavior::Fail(kind) => Err(fake_failure(kind)),
             Behavior::Short(n) => Ok(text.bytes(request.offset, n)),
             Behavior::Extra(n) => {
                 let mut page = text.bytes(request.offset, request.len);
@@ -207,6 +205,28 @@ impl PageReader for FakeReader {
                 Ok(page)
             }
         })
+    }
+}
+
+/// Every reader error kind, each the fake's failure in turn.
+const READER_ERROR_KINDS: [ReaderErrorKind; 11] = [
+    ReaderErrorKind::Forbidden,
+    ReaderErrorKind::NotFound,
+    ReaderErrorKind::Invalid,
+    ReaderErrorKind::RangeInvalid,
+    ReaderErrorKind::Unreadable,
+    ReaderErrorKind::DbBusy,
+    ReaderErrorKind::DbFull,
+    ReaderErrorKind::NotText,
+    ReaderErrorKind::BindingMismatch,
+    ReaderErrorKind::UnexpectedResponse,
+    ReaderErrorKind::Timeout,
+];
+
+fn fake_failure(kind: ReaderErrorKind) -> ReaderError {
+    ReaderError {
+        kind,
+        detail: "fake failure".to_owned(),
     }
 }
 
@@ -450,7 +470,8 @@ fn short_and_failing_pages_load_nothing_and_a_retry_loads_the_exact_text() {
     add(&mut list, "s", 1, Text::pattern("文e\u{301}😀a", 300_000));
     let len = list.body_len("s").expect("cached");
     list.reader_mut().rule("s", 0, Behavior::Short(1000));
-    list.reader_mut().rule("s", 262_144, Behavior::Fail);
+    list.reader_mut()
+        .rule("s", 262_144, Behavior::Fail(ReaderErrorKind::Unreadable));
 
     // Short first page.
     assert_eq!(list.request_body("s"), started(1, &[]));
@@ -480,7 +501,8 @@ fn short_and_failing_pages_load_nothing_and_a_retry_loads_the_exact_text() {
         })
     ));
     let failed = LoadError::Reader(ReaderError {
-        reason: "fake failure".to_owned(),
+        kind: ReaderErrorKind::Unreadable,
+        detail: "fake failure".to_owned(),
     });
     assert_eq!(
         list.poll(),
@@ -499,6 +521,59 @@ fn short_and_failing_pages_load_nothing_and_a_retry_loads_the_exact_text() {
     assert_eq!(drain(&mut list), vec![loaded("s", 1)]);
     assert!(list.state().loaded_body("s") == Some(list.reader().full("s", 1).as_str()));
     assert_eq!(list.body_bytes(), len);
+}
+
+#[test]
+fn every_reader_error_kind_reaches_the_failed_load_unchanged() {
+    for kind in READER_ERROR_KINDS {
+        // On the first page and on the second page of a two-page body.
+        for offset in [0, 262_144] {
+            let mut list = BlockList::new(FakeReader::default());
+            add(&mut list, "k", 1, Text::pattern("文本", 262_150));
+            let len = list.body_len("k").expect("cached");
+            list.reader_mut().rule("k", offset, Behavior::Fail(kind));
+            assert_eq!(list.request_body("k"), started(1, &[]));
+            assert_eq!(list.body_bytes(), len);
+            let error = LoadError::Reader(ReaderError {
+                kind,
+                detail: "fake failure".to_owned(),
+            });
+            assert_eq!(
+                drain(&mut list),
+                vec![LoadEvent::Failed {
+                    block_id: "k".to_owned(),
+                    seq: 1,
+                    error: error.clone(),
+                }],
+                "{kind:?} at {offset}"
+            );
+            assert_eq!(list.body_load("k"), Some(BodyLoad::Failed(error)));
+            assert_eq!(list.state().body("k"), Some(&BlockBody::NotLoaded));
+            assert_eq!(list.body_bytes(), 0, "{kind:?} at {offset}");
+            assert!(list.in_flight().is_empty());
+        }
+    }
+}
+
+#[test]
+fn in_flight_is_in_load_start_order_and_a_next_page_keeps_its_slot() {
+    let mut list = BlockList::new(FakeReader::default());
+    add(&mut list, "a", 1, Text::Literal("a".repeat(262_145)));
+    add(&mut list, "b", 2, Text::Literal("b".to_owned()));
+    list.reader_mut().rule("b", 0, Behavior::Exact { delay: 1 });
+    assert_eq!(list.request_body("a"), started(1, &[]));
+    assert_eq!(list.request_body("b"), started(2, &[]));
+
+    // a's first page is answered; its next page, request 3, takes slot 0 ahead of request 2.
+    assert_eq!(list.poll(), vec![]);
+    let slots: Vec<(RequestId, &str, usize)> = list
+        .in_flight()
+        .iter()
+        .map(|r| (r.id, r.block_id.as_str(), r.offset))
+        .collect();
+    assert_eq!(slots, vec![(3, "a", 262_144), (2, "b", 0)]);
+    assert_eq!(list.poll(), vec![loaded("a", 1), loaded("b", 2)]);
+    assert!(list.in_flight().is_empty());
 }
 
 #[test]
@@ -895,7 +970,7 @@ fn an_empty_new_version_reports_the_anchor_clamp_from_request_body() {
     );
 }
 
-/// Checks every bound and the state/cache agreement; returns the loaded bytes.
+/// Checks every bound and the state/cache agreement; panics on the first violation.
 fn assert_cache_invariants(list: &BlockList<FakeReader>) {
     let state = list.state();
     assert!(list.descriptor_count() <= MAX_CACHED_DESCRIPTORS);
