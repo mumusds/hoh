@@ -536,8 +536,7 @@ async fn test_008_02_draft_phases_are_idempotent_and_discovery_has_no_effect() -
 }
 
 /// CR-044 P02/P17: genuine StartRun -> discovery -> draft birth -> draft lease; full per-commit oracle.
-#[tokio::test]
-async fn test_064_01_cr044_draft_birth_and_dispatch_are_equivalent() -> R {
+async fn cr044_draft_world() -> R<(tempfile::TempDir, Store, PathBuf)> {
     let dir = tempfile::Builder::new()
         .prefix("m4t03-draft-equivalence-")
         .tempdir()?;
@@ -601,5 +600,154 @@ async fn test_064_01_cr044_draft_birth_and_dispatch_are_equivalent() -> R {
         )?,
         1
     );
+    Ok((dir, store, path))
+}
+
+#[tokio::test]
+async fn test_064_01_cr044_draft_birth_and_dispatch_are_equivalent() -> R {
+    let _ = cr044_draft_world().await?;
+    Ok(())
+}
+#[tokio::test]
+async fn test_064_01_cr044_draft_complete_block_answer_and_approve_equivalence() -> R {
+    use crate::persistence::*;
+    for mode in ["block", "reject", "approve", "start-refused"] {
+        let (_dir, store, path) = cr044_draft_world().await?;
+        let now = std::time::SystemTime::now();
+        let notice = store
+            .runner_waiting("p1")
+            .await?
+            .dispatches
+            .into_iter()
+            .next()
+            .ok_or("draft notice")?;
+        let attempt = notice.attempt_id.clone();
+        let task = notice.task_id.clone();
+        if mode == "start-refused" {
+            let conn = Connection::open(&path)?;
+            let revision =
+                conn.query_row("SELECT revision FROM runs WHERE run_id='R'", [], |r| {
+                    r.get(0)
+                })?;
+            let mut command = answer_adopt("ask-mode", "R", revision, "unused");
+            command.kind = "SetMode".into();
+            command.target = RunTarget::SetMode(crate::protocol::Mode::Build);
+            store.submit_command(command).await?;
+            assert!(!store.runner_received(notice, now).await?);
+            assert_eq!(
+                conn.query_row("SELECT state FROM tasks WHERE task_id=?1", [&task], |r| {
+                    r.get::<_, String>(0)
+                })?,
+                "READY"
+            );
+            continue;
+        }
+        assert!(store.runner_received(notice, now).await?);
+        assert!(
+            store
+                .runner_running(
+                    &attempt,
+                    AttemptFacts {
+                        started_at: Some(crate::time::rfc3339_utc(now)),
+                        workspace_start: Some(
+                            json!({"head":null,"tree":null,"dirty":[],"untracked":[]})
+                        ),
+                        ..Default::default()
+                    },
+                    json!({})
+                )
+                .await?
+        );
+        assert!(
+            store
+                .runner_effect(
+                    &attempt,
+                    &crate::reconcile::work_key(&attempt),
+                    crate::reconcile::EffectState::Started,
+                    crate::reconcile::EffectState::Observed,
+                    json!({"success":true})
+                )
+                .await?
+        );
+        let sources=vec![crate::specindex::Source{path:"docs/spec/main.md".into(),bytes:"# 用户\n用户\n# 范围\n范围\n# 非目标\n无\n# 决策\n无\n# 开放问题\n无\n# 需求\n## REQ-A 标题\n### AC-A-01\ngiven: 前提\nwhen: 操作\nthen: 结果\ncheck: unit\n".as_bytes().to_vec()}];
+        let index = crate::specindex::generate_index(&sources)?;
+        let files = SpecFiles {
+            sources,
+            existing_index: Some(index.bytes().into()),
+            tracked_index: Some(index.bytes().into()),
+        };
+        let outcome = if mode == "block" {
+            WriterOutcome::DraftBlocked {
+                detail: "user scope needed".into(),
+                paths: vec![],
+            }
+        } else {
+            WriterOutcome::Draft {
+                git_commit: "a".repeat(40),
+                files: Box::new(files.clone()),
+            }
+        };
+        store
+            .complete_writer_attempt(WriterCompletion {
+                attempt_id: attempt,
+                ending: completion::tests::ending(),
+                outcome,
+            })
+            .await?;
+        let conn = Connection::open(&path)?;
+        let state: String =
+            conn.query_row("SELECT state FROM tasks WHERE task_id=?1", [&task], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(
+            state,
+            if mode == "block" {
+                "BLOCKED"
+            } else {
+                "IMPLEMENTED"
+            }
+        );
+        let q = questions::open(&conn, "R")?
+            .into_iter()
+            .last()
+            .ok_or("draft question")?;
+        let revision = conn.query_row("SELECT revision FROM runs WHERE run_id='R'", [], |r| {
+            r.get(0)
+        })?;
+        let mut answer = answer_adopt("draft-answer", "R", revision, &q.question_id);
+        if mode == "block" {
+            answer.target = RunTarget::Input(Input::Answer {
+                question_id: q.question_id,
+                answer: "draft with this scope".into(),
+                choice_id: None,
+            });
+        } else {
+            answer.kind = "ApproveSpec".into();
+            answer.target = RunTarget::Specification(Box::new(SpecRequest {
+                origin: crate::origin::Origin::User,
+                action: SpecAction::Approve(crate::protocol::ApproveSpec {
+                    spec_sha256: index.sha256(),
+                    decision: if mode == "reject" {
+                        crate::protocol::SpecDecision::Reject
+                    } else {
+                        crate::protocol::SpecDecision::ApproveOnly
+                    },
+                    note: Some(mode.into()),
+                }),
+                files: Ok(files),
+            }));
+        }
+        store.submit_command(answer).await?;
+        assert_eq!(
+            conn.query_row("SELECT state FROM tasks WHERE task_id=?1", [&task], |r| {
+                r.get::<_, String>(0)
+            })?,
+            if mode == "approve" {
+                "ACCEPTED"
+            } else {
+                "READY"
+            }
+        );
+    }
     Ok(())
 }

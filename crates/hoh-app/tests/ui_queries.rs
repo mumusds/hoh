@@ -2504,3 +2504,10 @@ async fn cr044_host_recovers_a_live_projection_sql_failure_after_ready() -> R {
     );
     Ok(())
 }
+
+#[cfg(debug_assertions)]
+#[path = "ui_queries/cr044_fanout.rs"]
+mod cr044_fanout;
+
+#[path = "ui_queries/cr044_cost.rs"]
+mod cr044_cost;
