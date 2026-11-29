@@ -445,3 +445,55 @@ fn m4_backfill_resume_checkpoint_rotation() -> R {
 fn m4_backfill_resume_checkpoint_first_attach_after_rotation() -> R {
     resume("first_attach_after_rotation")
 }
+
+/// ADR-042 decision 3 `backfill` on the release service path (R3 on R2's private.py): one production
+/// `private.Backfill` round (a private manager in its own outer scope, the common slice, both drop-ins, one installer
+/// run enabling both projects) runs `backfill.subcase` on two small fixtures, the second killed mid-backfill and
+/// restarted by its unit. Asserts (service.py) the barrier clients, the identity readback (no unplanned restart) and
+/// release-group registration of every host invocation, and the stop. The test target's hoh stands in for the release
+/// build. Each fixture is built where its host runs: a store copied to another project path opens as a second project
+/// of that database (begin_host keys projects by repo_path), whose first host start fails on the first project's
+/// `host-epoch/1/…` event ids (reported in the R3 record, not exercised here). Labelled component.
+#[test]
+fn m4_backfill_release_service_path() -> R {
+    let root = on_disk("service")?;
+    let normal = root.path().join("normal");
+    let kill = root.path().join("kill");
+    let before = [
+        backfill_fixture(&normal, RESUME_EVENTS)?,
+        backfill_fixture(&kill, RESUME_EVENTS)?,
+    ];
+    let repo = std::fs::canonicalize(repository())?;
+    let record = root.path().join("record.json");
+    let run = Command::new("python3")
+        .arg(repo.join("crates/hoh-app/tests/m4_backfill/service.py"))
+        .arg(root.path())
+        .arg(env!("CARGO_BIN_EXE_hoh"))
+        .arg(std::fs::canonicalize(&normal)?)
+        .arg(std::fs::canonicalize(&kill)?)
+        .arg(&record)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_remove("HOH_M4_LOCKS")
+        .env_remove("HOH_M4_GUARDIAN")
+        .env_remove("HOH_M4_EXEC_ID")
+        .output()?;
+    if let Some(ev) = std::env::var_os("HOH_R3_SELFTEST_OUT") {
+        let dir = PathBuf::from(ev).join("service_path");
+        std::fs::create_dir_all(&dir)?;
+        let _ = std::fs::copy(&record, dir.join("record.json"));
+        std::fs::write(dir.join("driver.stdout"), &run.stdout)?;
+        std::fs::write(dir.join("driver.stderr"), &run.stderr)?;
+        if let Ok(logs) = std::fs::read_dir(root.path().join("service-logs")) {
+            for log in logs.flatten() {
+                let _ = std::fs::copy(log.path(), dir.join(log.file_name()));
+            }
+        }
+    }
+    assert!(
+        run.status.success(),
+        "service path: before {before:?}\n{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    Ok(())
+}
