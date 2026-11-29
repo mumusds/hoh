@@ -2963,6 +2963,22 @@ class BackfillRelease(unittest.TestCase):
         self.assertEqual([b['code'] for b in bad],['BACKFILL_IDENTITY'])
         self.assertEqual([b['code'] for b in backfill.unit_mismatch(ident,{})],['BACKFILL_IDENTITY'])
 
+    def test_an_unplanned_restart_or_a_host_outside_the_slice_fails_the_identity(self):
+        # R3 service path: the unit's NRestarts at the first ready is 0 and after the kill 1. A host that crashed and
+        # was restarted by Restart=on-failure before its first ready is not a clean first ready (observed: a moved
+        # project's first start failing with a UNIQUE event_id, restarted 5 s later). Pure data.
+        import backfill
+        ident=(41,'1041','b');unit={'Id':'hoh-host@x.service','MainPID':'41','NRestarts':'0','in_slice':True,'affinity_ok':True}
+        self.assertEqual(backfill.unit_mismatch(ident,unit,restarts=0),[])
+        self.assertEqual(backfill.unit_mismatch(ident,dict(unit,NRestarts='1'),restarts=1),[])
+        bad=backfill.unit_mismatch(ident,dict(unit,NRestarts='1'),restarts=0)
+        self.assertEqual([b['code'] for b in bad],['BACKFILL_IDENTITY']);self.assertIn('restart',bad[0]['detail'])
+        self.assertEqual([b['code'] for b in backfill.unit_mismatch(ident,dict(unit,in_slice=False),restarts=0)],['BACKFILL_IDENTITY'])
+        self.assertEqual([b['code'] for b in backfill.unit_mismatch(ident,dict(unit,affinity_ok=False),restarts=0)],
+                         ['REFERENCE_ENV_MISMATCH'])
+        # A launch that reads no restart count (a test's own) is judged on MainPID alone, as before.
+        self.assertEqual(backfill.unit_mismatch(ident,{'MainPID':'41'},restarts=0),[])
+
     def test_an_early_end_still_stops_its_host_before_the_next_clone(self):
         import backfill,types
         from unittest import mock
