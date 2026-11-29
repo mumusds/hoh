@@ -99,7 +99,7 @@
 //! - Printed names: a ratatui item prints under a path that does not start at a ratatui crate only through a visible
 //!   re-export or an `extern crate` alias. A crate that is no member and reaches a ratatui crate at any depth refuses
 //!   the scan (it also draws from code product MIR does not show). In a member that reaches ratatui, the HIR tree's
-//!   `use` items with a ratatui resolution and a visibility (`pub`, `pub(..)`, written or from a macro) and its
+//!   `use` items with a ratatui resolution and unrestricted `pub` visibility (written or from a macro), and its
 //!   `extern crate` items of a ratatui crate that rename it or are visible refuse the scan. Cargo dependency renames
 //!   of any ratatui-family package in any member are refused too; an extern targeting a noncanonical ratatui name
 //!   is refused even without `as`. The path lookup also checks every potential extern spelling.
@@ -2151,6 +2151,7 @@ fn read_hir(
     family: &BTreeSet<String>,
     externs: &BTreeSet<String>,
     place: &str,
+    root: &Path,
 ) -> Result<usize, String> {
     struct Open {
         indent: usize,
@@ -2169,11 +2170,14 @@ fn read_hir(
             if indent == o.indent && t.starts_with("span: ") {
                 o.span = t["span: ".len()..].to_owned();
             } else if indent == o.indent && t.starts_with("vis_span: ") {
-                let public = visible(&t["vis_span: ".len()..]);
+                let visibility = &t["vis_span: ".len()..];
                 let o = open.take().ok_or("hir-tree: no item")?;
                 items += 1;
                 let ratatui: Vec<&String> =
                     o.crates.iter().filter(|c| family.contains(*c)).collect();
+                let relevant = !ratatui.is_empty()
+                    || (o.extern_crate && o.names.iter().any(|n| externs.contains(n)));
+                let public = relevant && visible(visibility, root)?;
                 if o.extern_crate {
                     let renamed = o.names.len() == 2 && o.names[0] != o.names[1];
                     let ratatui = o.names.iter().any(|n| externs.contains(n));
@@ -2230,19 +2234,64 @@ fn read_hir(
     Ok(items)
 }
 
-/// Whether a visibility span (`file:1:1: 1:4 (#0)`, `no-location (#1)`) covers a `pub`: an empty span is a private
-/// item's.
-fn visible(span: &str) -> bool {
+/// Only the exact unrestricted `pub` visibility exports a name to another crate. Read the compiler's span rather
+/// than assuming every nonempty span is public; a span whose source is unavailable or unrecognized is refused.
+fn visible(span: &str, root: &Path) -> Result<bool, String> {
     if span.starts_with("no-location") {
-        return false;
+        return Ok(false);
     }
+    let bad = || format!("hir-tree: cannot classify visibility span {span:?}");
     let body = span.rsplit_once(" (#").map_or(span, |(b, _)| b);
-    let Some((start, end)) = body.rsplit_once(": ") else {
-        return true;
-    };
+    let (start, end) = body.rsplit_once(": ").ok_or_else(bad)?;
     let start: Vec<&str> = start.rsplitn(3, ':').collect();
     let end: Vec<&str> = end.split(':').collect();
-    !(start.len() >= 2 && end.len() == 2 && start[1] == end[0] && start[0] == end[1])
+    if start.len() != 3 || end.len() != 2 {
+        return Err(bad());
+    }
+    let index = |s: &str| {
+        s.parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(bad)
+    };
+    let (sl, sc, el, ec) = (
+        index(start[1])?,
+        index(start[0])?,
+        index(end[0])?,
+        index(end[1])?,
+    );
+    if (sl, sc) == (el, ec) {
+        return Ok(false);
+    }
+    let path = root.join(start[2]);
+    let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let lines: Vec<&str> = source.lines().collect();
+    let mut text = String::new();
+    for line in sl..=el {
+        let chars: Vec<char> = lines.get(line).ok_or_else(bad)?.chars().collect();
+        let from = if line == sl { sc } else { 0 };
+        let to = if line == el { ec } else { chars.len() };
+        text.extend(chars.get(from..to).ok_or_else(bad)?);
+        if line != el {
+            text.push('\n');
+        }
+    }
+    let text = text.trim();
+    if text == "pub" {
+        Ok(true)
+    } else if text
+        .strip_prefix("pub")
+        .is_some_and(|s| s.trim_start().starts_with('('))
+        && text.ends_with(')')
+    {
+        Ok(false)
+    } else {
+        Err(format!(
+            "{}: visibility {text:?}: {}",
+            path.display(),
+            bad()
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2387,6 +2436,7 @@ fn scan_into(
                 &ws.family,
                 &ws.externs,
                 &place,
+                &ws.root,
             );
             if read.is_err() {
                 let _ = child.kill();
@@ -4505,7 +4555,7 @@ fn a_name_a_macro_or_another_file_uses_is_the_item_rustc_resolved() {
             "a re-export of an import",
             &[(
                 "k/src/lib.rs",
-                "use ratatui::text::Line;\npub mod ui { pub(crate) use super::Line; }",
+                "pub use ratatui::text::Line;\npub mod ui { pub use super::Line; }",
             )],
             Want::Refused(&["a re-export of ratatui"]),
         ),
@@ -4810,6 +4860,30 @@ fn computed_text_constants_require_a_static_or_literal_round_five() {
             .map(|s| s.inv.glyphs.into_keys().collect::<Vec<_>>());
         if got != Ok(vec!["𓀂".to_owned()]) {
             failures.push(format!("{profile:?}: evaluated static: {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn restricted_ratatui_reexports_remain_private_round_five() {
+    let mut failures = Vec::new();
+    for profile in [&["dev"][..], &["release"][..]] {
+        for vis in ["pub(crate)", "pub(super)", "pub(in crate::w)", "pub"] {
+            let code = format!(
+                "mod w {{ mod nested {{ {vis} use ratatui::widgets::Paragraph; pub fn f() -> Paragraph<'static> {{ Paragraph::new(\"界\") }} }} pub fn f() -> ratatui::widgets::Paragraph<'static> {{ nested::f() }} }} pub fn f() -> ratatui::widgets::Paragraph<'static> {{ w::f() }}"
+            );
+            let got = scan_of(&[("k/src/lib.rs", &code)], &scratch_options(profile))
+                .map(|s| s.inv.glyphs.into_keys().collect::<Vec<_>>());
+            let correct = if vis == "pub" {
+                got.as_ref()
+                    .is_err_and(|e| e.contains("a re-export of ratatui"))
+            } else {
+                got == Ok(vec!["界".to_owned()])
+            };
+            if !correct {
+                failures.push(format!("{profile:?} {vis}: {got:?}"));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
