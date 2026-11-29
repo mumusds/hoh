@@ -478,6 +478,115 @@ impl Selection {
 /// `char::from_u32_unchecked`, `char::from_digit`, `char::from(u8)` or `char::try_from(u32)`, or a cast to `char`, by
 /// package and the MIR body it is in, with what it can make. A site the scan finds and this list does not hold refuses
 /// the scan, and so does an entry no site matches.
+/// External constant paths whose locked definitions carry no UI glyphs. Prefixes are component-wise, as in
+/// RATATUI. A new external prefix is refused; a full locked scan also refuses every prefix no longer encountered.
+const EXTERNAL_CONSTS: &[(&[&str], &str)] = &[
+    (
+        &["i32"],
+        "primitive integer MIN/MAX boundaries; numeric, no text",
+    ),
+    (
+        &["i64"],
+        "primitive integer MIN/MAX boundaries; numeric, no text",
+    ),
+    (
+        &["u16"],
+        "primitive integer MIN/MAX boundaries; numeric, no text",
+    ),
+    (
+        &["u32"],
+        "primitive integer MIN/MAX boundaries; numeric, no text",
+    ),
+    (
+        &["u64"],
+        "primitive integer MIN/MAX boundaries; numeric, no text",
+    ),
+    (
+        &["usize"],
+        "primitive integer MIN/MAX boundaries; numeric, no text",
+    ),
+    (&["core", "f64"], "floating-point numeric limits; no text"),
+    (&["core", "num"], "integer limits; no text"),
+    (
+        &["httparse", "EMPTY_HEADER"],
+        "HTTP parser's empty header sentinel; ASCII/empty bytes",
+    ),
+    (&["hyper", "StatusCode"], "HTTP status numbers; no text"),
+    (&["hyper", "header"], "standard HTTP header names are ASCII"),
+    (
+        &["rusqlite", "OpenFlags"],
+        "SQLite open-mode bit flags; no text",
+    ),
+    (
+        &["rusqlite", "StatementStatus"],
+        "SQLite statement counter selectors; no text",
+    ),
+    (
+        &["rusqlite", "TransactionBehavior"],
+        "SQLite transaction mode variants; no text",
+    ),
+    (
+        &["rusqlite", "libsqlite3_sys"],
+        "SQLite numeric result codes; no text",
+    ),
+    (
+        &["rustix", "event"],
+        "poll flags and timeout values; no text",
+    ),
+    (&["rustix", "fd"], "file descriptor constants; no text"),
+    (
+        &["rustix", "fs"],
+        "filesystem flags, descriptors and mode variants; no text",
+    ),
+    (&["rustix", "io"], "numeric errno values; no text"),
+    (
+        &["rustix", "net"],
+        "socket families, flags and timeout selectors; no text",
+    ),
+    (&["rustix", "process"], "signals and wait flags; no text"),
+    (&["rustix", "time"], "clock identifier variants; no text"),
+    (
+        &["signal_hook", "consts"],
+        "signal numbers and the forbidden-signal list; no text",
+    ),
+    (&["std", "cmp"], "ordering variants; no text"),
+    (
+        &["std", "env", "consts"],
+        "host OS and architecture names are ASCII",
+    ),
+    (
+        &["std", "io"],
+        "error kind and seek position variants; no text",
+    ),
+    (&["std", "marker"], "PhantomData has no stored value"),
+    (
+        &["std", "mem", "SizedTypeProperties"],
+        "compiler layout SIZE and ALIGN constants; numeric, no text",
+    ),
+    (
+        &["std", "ops"],
+        "range aggregates; their operands are read separately",
+    ),
+    (
+        &["std", "option"],
+        "Option aggregates; their operands are read separately",
+    ),
+    (&["std", "path"], "zero-sized StripPrefixError; no text"),
+    (
+        &["std", "result"],
+        "Result aggregates; their operands are read separately",
+    ),
+    (
+        &["std", "sync", "atomic"],
+        "atomic ordering variants; no text",
+    ),
+    (
+        &["std", "task"],
+        "Poll aggregates; their operands are read separately",
+    ),
+    (&["std", "time"], "durations and timestamps; no text"),
+];
+
 const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
     (
         "hoh-core",
@@ -664,11 +773,20 @@ struct Workspace {
     targets: Vec<Target>,
     /// The crate names of the ratatui crates in the graph (every package named `ratatui*`).
     family: BTreeSet<String>,
+    /// Every crate name in the resolved graph, plus dependency aliases and the implicit standard crates.
+    crates: BTreeSet<String>,
     /// The names a member's code can give a ratatui crate in an `extern crate`: the crate names and the names a
     /// manifest renames a ratatui dependency to.
     externs: BTreeSet<String>,
     /// The packages from a path (members and path dependencies), by name.
     path_packages: BTreeSet<String>,
+}
+
+fn names_of_standard_crates() -> BTreeSet<String> {
+    ["std", "core", "alloc"]
+        .map(str::to_owned)
+        .into_iter()
+        .collect()
 }
 
 /// `cargo metadata` of the workspace at `root` with the resolve of every feature, run with the given cargo.
@@ -719,11 +837,25 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
         .ok_or_else(|| shape("packages"))?;
     let mut names: BTreeMap<&str, &str> = BTreeMap::new();
     let mut family = BTreeSet::new();
+    let mut crates = names_of_standard_crates();
     let mut path_packages = BTreeSet::new();
     for p in packages {
         let id = p["id"].as_str().ok_or_else(|| shape("a package id"))?;
         let name = p["name"].as_str().ok_or_else(|| shape("a package name"))?;
         names.insert(id, name);
+        for t in p["targets"].as_array().ok_or_else(|| shape("targets"))? {
+            if let Some(n) = t["name"].as_str() {
+                crates.insert(n.replace('-', "_"));
+            }
+        }
+        for d in p["dependencies"]
+            .as_array()
+            .ok_or_else(|| shape("dependencies"))?
+        {
+            if let Some(n) = d["rename"].as_str() {
+                crates.insert(n.replace('-', "_"));
+            }
+        }
         if p["source"].is_null() {
             path_packages.insert(name.to_owned());
         }
@@ -869,6 +1001,7 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
         members,
         targets,
         family,
+        crates,
         externs,
         path_packages,
     })
@@ -1344,6 +1477,8 @@ struct Scan {
     selected: Vec<Selection>,
     /// The computed-char sites: (package, body, what).
     computed: BTreeSet<(String, String, String)>,
+    /// Prefixes actually encountered in constant operands or static allocation headers.
+    external_consts: BTreeSet<String>,
     /// The completeness guard: how many of each MIR form were classified.
     guard: BTreeMap<&'static str, usize>,
     /// The ratatui paths the table refuses, each with the first place it is at: all are reported at once.
@@ -1421,6 +1556,10 @@ fn body_name(header: &str) -> String {
 struct Reader<'s> {
     package: &'s str,
     family: &'s BTreeSet<String>,
+    members: &'s BTreeSet<String>,
+    crates: &'s BTreeSet<String>,
+    local_heads: BTreeSet<String>,
+    local_items: BTreeSet<Vec<String>>,
     profile: &'s str,
     scan: &'s mut Scan,
     /// Sources by body (`body:<name>`, an allocation by the body printed before it) instead of by package: how the
@@ -1465,11 +1604,94 @@ impl Reader<'_> {
                         format!("{place}: {why}: the completeness guard refuses the scan")
                     })?;
                     self.count(form);
+                    if form == "path constant" {
+                        // A <static(DefId(..))> operand is checked through its named allocation header.
+                        let rest = &t[k + 1..];
+                        if rest.first() == Some(&Tok::Lt) && ident(rest.get(1)) == Some("static") {
+                            continue;
+                        }
+                        if rest.first() == Some(&Tok::Lt) {
+                            let end =
+                                angle_end(rest, 0).ok_or("an unclosed qualified constant path")?;
+                            let inner = &rest[1..end];
+                            let mut depth = 0usize;
+                            let split = inner.iter().position(|token| {
+                                match token {
+                                    Tok::Lt => depth += 1,
+                                    Tok::Gt => depth = depth.saturating_sub(1),
+                                    _ => {}
+                                }
+                                depth == 0 && ident(Some(token)) == Some("as")
+                            });
+                            // A promoted value inside a member's trait implementation is defined in that
+                            // member, even when its trait (Debug/Display, for example) is from another crate.
+                            if let Some(at) = split
+                                && rest[end + 1..]
+                                    .iter()
+                                    .any(|t| ident(Some(t)) == Some("promoted"))
+                                && let Some(owner) = runs(&inner[..at]).first()
+                                && (owner.segs.first().is_some_and(|h| {
+                                    self.members.contains(h) || self.local_heads.contains(h)
+                                }) || self
+                                    .local_items
+                                    .iter()
+                                    .any(|item| owner.segs.starts_with(item)))
+                            {
+                                continue;
+                            }
+                            let owner = split.map_or(inner, |at| &inner[at + 1..]);
+                            if let Some(mut path) = runs(owner).into_iter().next() {
+                                // An unqualified owner such as AllVariants is a member's trait/type (or a
+                                // generic parameter). External owners retain their crate prefix in MIR.
+                                if path.segs.len() == 1 && !self.crates.contains(&path.segs[0]) {
+                                    continue;
+                                }
+                                // <Self as Trait<Args>>::CONST belongs to Trait; Self and Args are types,
+                                // not separate const operands. <Type>::CONST belongs to Type.
+                                if rest.get(end + 1) == Some(&Tok::Colons)
+                                    && let Some(item) = runs(&rest[end + 2..]).first()
+                                {
+                                    path.segs.extend(item.segs.clone());
+                                }
+                                self.external_path(&path.segs, &place);
+                            }
+                        } else if let Some(path) = runs(rest).first() {
+                            self.external_path(&path.segs, &place);
+                        }
+                    }
                 }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Member-local paths are unqualified in MIR. The prepass records definitions and local type/module heads;
+    /// metadata tells those apart from dependency crate names. Every other qualified constant needs a prefix.
+    fn external_path(&mut self, path: &[String], place: &str) {
+        let Some(head) = path.first() else {
+            return;
+        };
+        if self.by_body
+            || path.len() < 2
+            || self.family.contains(head)
+            || self.members.contains(head)
+            || self.local_heads.contains(head)
+            || self.local_items.iter().any(|item| path.starts_with(item))
+        {
+            return;
+        }
+        if let Some((prefix, _)) = EXTERNAL_CONSTS
+            .iter()
+            .filter(|(p, _)| p.len() <= path.len() && p.iter().zip(path).all(|(a, b)| a == b))
+            .max_by_key(|(p, _)| p.len())
+        {
+            self.scan.external_consts.insert(prefix.join("::"));
+            self.count("listed external constant");
+        } else {
+            self.scan.refused.entry(format!("{} is not listed in EXTERNAL_CONSTS: an external constant's text cannot be assumed absent", path.join("::")))
+                .or_insert_with(|| place.to_owned());
+        }
     }
 
     /// One MIR body: its paths, border selections and computed chars.
@@ -2002,10 +2224,37 @@ fn computed_text_const(header: &str, lines: &[Vec<Tok>], statics: &BTreeSet<Stri
 fn read_mir(path: &Path, r: &mut Reader<'_>) -> Result<(), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut statics = BTreeSet::new();
+    r.local_heads.clear();
+    r.local_items.clear();
     for line in BufReader::new(file).lines() {
         let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
         if line.starts_with("static ") {
             statics.insert(body_name(&line));
+        }
+        let header = ["fn ", "const ", "static "]
+            .iter()
+            .any(|p| line.starts_with(p))
+            || (!line.starts_with(' ') && line.contains(": ") && line.ends_with(" = {"));
+        if header {
+            let tokens = lex(&body_name(&line))?;
+            if let Some(item) = runs(&tokens).first() {
+                r.local_items.insert(item.segs.clone());
+                if let Some(head) = item.segs.first()
+                    && !r.crates.contains(head)
+                {
+                    r.local_heads.insert(head.clone());
+                }
+            }
+        }
+        // A local enum with only unit variants need not have its own MIR body, but its type is declared at use.
+        if header || line.trim_start().starts_with("let ") {
+            for ty in runs(&lex(&line)?) {
+                if (ty.segs.len() >= 2 || ty.segs[0].chars().next().is_some_and(char::is_uppercase))
+                    && !r.crates.contains(&ty.segs[0])
+                {
+                    r.local_heads.insert(ty.segs[0].clone());
+                }
+            }
         }
     }
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2025,8 +2274,17 @@ fn read_mir(path: &Path, r: &mut Reader<'_>) -> Result<(), String> {
                 } else if let Some(h) = alloc_header(&line) {
                     let (name, more, text) = h.map_err(at)?;
                     r.dumped.insert(name.clone());
-                    if line.contains("(fn: ") || line.contains("(vtable: ") {
+                    if line.contains("(fn: ")
+                        || line.contains("(vtable: ")
+                        || line.contains("(static: ")
+                    {
                         let t = lex(&line).map_err(at)?;
+                        if let Some(rest) = line.split_once("(static: ").map(|(_, rest)| rest) {
+                            let target = rest.split([',', ')']).next().unwrap_or(rest);
+                            for path in runs(&lex(target).map_err(at)?) {
+                                r.external_path(&path.segs, &r.place(&name));
+                            }
+                        }
                         r.body(&name, &[t])?;
                     }
                     if more {
@@ -2375,6 +2633,7 @@ fn scan_into(
     let mut s = Scan::default();
     // Include potential extern spellings defensively, even though Cargo renames are refused before building.
     let prefixes = ws.family.union(&ws.externs).cloned().collect();
+    let members = ws.targets.iter().map(|t| t.krate.clone()).collect();
     for profile in opts.profiles {
         let start = std::time::Instant::now();
         let dir = out.join(profile);
@@ -2398,6 +2657,10 @@ fn scan_into(
             let mut r = Reader {
                 package: &t.package,
                 family: &prefixes,
+                members: &members,
+                crates: &ws.crates,
+                local_heads: BTreeSet::new(),
+                local_items: BTreeSet::new(),
                 profile,
                 scan: &mut s,
                 by_body: false,
@@ -2491,6 +2754,20 @@ fn scan_into(
             "COMPUTED_CHARS lists sites the code no longer has: {}",
             stale.join("; ")
         ));
+    }
+    // Synthetic partial graphs enforce refusals too; a locked full scan additionally audits every listed prefix.
+    if opts.locked {
+        let stale: Vec<_> = EXTERNAL_CONSTS
+            .iter()
+            .map(|(p, _)| p.join("::"))
+            .filter(|p| !s.external_consts.contains(p))
+            .collect();
+        if !stale.is_empty() {
+            return Err(format!(
+                "EXTERNAL_CONSTS lists prefixes the code no longer has: {}",
+                stale.join("; ")
+            ));
+        }
     }
     let selected = std::mem::take(&mut s.selected);
     add_border_sets(&mut s.inv, &selected);
@@ -2881,6 +3158,10 @@ fn ratatui_mir(
     let mut r = Reader {
         package: &krate,
         family: &none,
+        members: &none,
+        crates: &none,
+        local_heads: BTreeSet::new(),
+        local_items: BTreeSet::new(),
         profile: "dev",
         scan: &mut s,
         by_body: true,
@@ -3338,6 +3619,10 @@ fn read_text(mir: &str) -> Result<Scan, String> {
     let mut r = Reader {
         package: "k",
         family: &family,
+        members: &BTreeSet::new(),
+        crates: &names_of_standard_crates(),
+        local_heads: BTreeSet::new(),
+        local_items: BTreeSet::new(),
         profile: "dev",
         scan: &mut s,
         by_body: false,
@@ -4917,6 +5202,129 @@ fn cstr_const_diagnostic_offers_working_replacements_round_five() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn external_constants_and_static_headers_require_a_prefix_round_five() {
+    let mut failures = Vec::new();
+    for profile in [&["dev"][..], &["release"][..]] {
+        for (dep, source, item) in [
+            (
+                "pub const ARROW: &str = \"⇒\";",
+                "pub fn f() -> &'static str { shim::ARROW }",
+                "shim::ARROW",
+            ),
+            (
+                "pub const ARROW: &str = \"⇒\";",
+                "pub fn f() -> &'static str { const { shim::ARROW } }",
+                "shim::ARROW",
+            ),
+            (
+                "pub const SPIN: [char; 2] = ['◐', '◓'];",
+                "pub fn f(i: usize) -> char { shim::SPIN[i % 2] }",
+                "shim::SPIN",
+            ),
+            (
+                "pub const LIST: &[&str] = &[\"⣾\", \"⣽\"];",
+                "pub fn f(i: usize) -> &'static str { shim::LIST[i % 2] }",
+                "shim::LIST",
+            ),
+            (
+                "pub static SPIN: &[char] = &['◐', '◓'];",
+                "pub fn f(i: usize) -> char { shim::SPIN[i % 2] }",
+                "shim::SPIN",
+            ),
+            (
+                "pub static LABEL: &str = \"⇒\";",
+                "pub fn f() -> &'static str { shim::LABEL }",
+                "shim::LABEL",
+            ),
+        ] {
+            let got = scan_of(
+                &[
+                    (
+                        "Cargo.toml",
+                        "[workspace]\nresolver = \"3\"\nmembers = [\"k\"]\nexclude = [\"shim\"]\n",
+                    ),
+                    (
+                        "k/Cargo.toml",
+                        "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nshim = { path = \"../shim\" }\n",
+                    ),
+                    ("k/src/lib.rs", source),
+                    (
+                        "shim/Cargo.toml",
+                        "[package]\nname = \"shim\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+                    ),
+                    ("shim/src/lib.rs", dep),
+                ],
+                &scratch_options(profile),
+            );
+            if !got
+                .as_ref()
+                .is_err_and(|e| e.contains("EXTERNAL_CONSTS") && e.contains(item))
+            {
+                failures.push(format!("{profile:?} {source}: {got:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn ratatui_static_headers_use_the_path_table_round_five() {
+    let mut failures = Vec::new();
+    for profile in [&["dev"][..], &["release"][..]] {
+        let got = scan_of(
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\nresolver = \"3\"\nmembers = [\"k\"]\nexclude = [\"ratatui-glyphs\"]\n",
+                ),
+                (
+                    "k/Cargo.toml",
+                    "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nratatui-glyphs = { path = \"../ratatui-glyphs\" }\n",
+                ),
+                (
+                    "k/src/lib.rs",
+                    "pub fn f(i: usize) -> char { ratatui_glyphs::SPIN[i % 2] }",
+                ),
+                (
+                    "ratatui-glyphs/Cargo.toml",
+                    "[package]\nname = \"ratatui-glyphs\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+                ),
+                (
+                    "ratatui-glyphs/src/lib.rs",
+                    "pub static SPIN: &[char] = &['◐', '◓'];",
+                ),
+            ],
+            &scratch_options(profile),
+        );
+        if !got
+            .as_ref()
+            .is_err_and(|e| e.contains("ratatui_glyphs::SPIN"))
+        {
+            failures.push(format!("{profile:?}: {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn external_prefixes_missing_from_a_locked_scan_are_stale_round_five() {
+    let dir = scratch(&[("k/src/lib.rs", "pub const TEXT: &str = \"界\";")]).unwrap();
+    let _one = SCRATCH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Resolve this synthetic graph before requesting a locked scan, so lockfile drift cannot be the refusal.
+    cargo_metadata(dir.path(), &toolchain().unwrap(), false).unwrap();
+    let mut opts = scratch_options(PROFILES);
+    opts.locked = true;
+    let got = scan(dir.path(), &opts);
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.contains("EXTERNAL_CONSTS lists prefixes the code no longer has")),
+        "{got:?}"
+    );
 }
 
 #[test]
