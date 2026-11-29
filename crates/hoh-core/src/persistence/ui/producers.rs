@@ -1164,3 +1164,227 @@ async fn test_064_01_cr044_live_mid_fanout_failure_rolls_back_every_source_membe
     );
     Ok(())
 }
+
+/// Diagnostic for E.4 P09 versus DC-M4T03S5c rule 1, not an equivalence/acceptance test.
+#[tokio::test]
+async fn cr044_p09_eventless_public_commit_information_gap_diagnostic() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-p09-diagnostic-")
+        .tempdir()?;
+    let path = dir.path().join("state.db");
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    let db = Connection::open(&path)?;
+    db.execute_batch("INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/fixture','now'); INSERT INTO specs VALUES('s','p',printf('%.64c','1'),1); INSERT INTO requirements VALUES('REQ-1','s','fixture',1,'required'); INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('R','p','s','RUNNING','AUTO','now');")?;
+    store.import_plan("R",json!({"tasks":[{"task_id":"D","title":"public Commit","role":"qa","writer":false,"depends_on":[],"requirement_ids":["REQ-1"]}]})).await?;
+    let before = commands::max_seq(&db)?;
+    let revision = db.query_row("SELECT revision FROM tasks WHERE task_id='D'", [], |r| {
+        r.get(0)
+    })?;
+    store
+        .commit(Commit {
+            cas: vec![StateCas {
+                id: "D".into(),
+                expected_revision: revision,
+                change: Change::Task(crate::protocol::TaskState::Blocked),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    let after = commands::max_seq(&db)?;
+    let authority: String = db.query_row("SELECT state FROM tasks WHERE task_id='D'", [], |r| {
+        r.get(0)
+    })?;
+    let derived: String = db.query_row(
+        "SELECT state FROM ui_task_heads WHERE task_id='D' AND generation=1",
+        [],
+        |r| r.get(0),
+    )?;
+    eprintln!(
+        "CR044_P09_INFORMATION_GAP {}",
+        json!({"public_entry":"Store::commit","input":"Commit{cas:[Task READY->BLOCKED],events:[]}","before_seq":before,"after_seq":after,"authority":authority,"derived":derived,"diagnostic":"E.4 P09 allows this eventless public CAS; DC-M4T03S5c rule1 requires same-commit determining events. There is no event payload to add a field to. A new event contract or refusal changes public semantics and needs lead disposition."})
+    );
+    assert_eq!(
+        before, after,
+        "P09's documented eventless capability remains unchanged"
+    );
+    assert_eq!(authority, "BLOCKED");
+    assert_eq!(
+        derived, "READY",
+        "this diagnostic is evidence of the unresolved gap, not equivalence PASS"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct BackfillCost {
+    begun: std::sync::Mutex<Option<std::time::Instant>>,
+    batches: std::sync::Mutex<Vec<(f64, super::backfill::Stats)>>,
+}
+impl FaultHooks for BackfillCost {
+    fn at(&self, job: &'static str, point: WritePoint) {
+        if job != "UiBackfill" {
+            return;
+        }
+        if point == WritePoint::Begun {
+            *self
+                .begun
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(std::time::Instant::now());
+        }
+        if point == WritePoint::Committed
+            && let Some(start) = self
+                .begun
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            self.batches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((
+                    start.elapsed().as_secs_f64() * 1000.,
+                    super::backfill::stats(),
+                ));
+        }
+    }
+}
+#[tokio::test]
+#[ignore = "CR-044 reducer-heavy real producer backfill cost; explicit release run under shared slot"]
+async fn cr044_cost_reducer_heavy_two_runs_large_payload_and_publications() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t03-heavy-backfill-cost-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    let d = w.dispatch().await?;
+    w.start(&d).await?;
+    let candidate = w.freeze(&d).await?;
+    let pair = w.verifier_pair().await?;
+    let qa = pair
+        .iter()
+        .find(|v| v.task_id.ends_with("/qa"))
+        .ok_or("qa")?;
+    for n in 0..601 {
+        let mut record =
+            evidence::tests::recording(&format!("publication-{n:04}"), &candidate, &qa.attempt_id);
+        record.rows[0].ac_id = "AC-1-01".into();
+        w.store.record_evidence(record).await?;
+    }
+    w.settle_pair(&pair, "PASS").await?;
+    w.store
+        .reconcile_verification("R", Default::default())
+        .await?;
+    Connection::open(&w.path)?.execute_batch("INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('R2','p1','s1','RUNNING','AUTO','2026-11-28T00:00:00Z');")?;
+    for run in ["R", "R2"] {
+        let tasks:Vec<_>=(0..1201).map(|n|json!({"task_id":format!("{run}/fanout-{n:04}"),"title":"x".repeat(5000),"role":"qa","writer":false,"depends_on":[],"requirement_ids":["REQ-1"]})).collect();
+        w.store.import_plan(run, json!({"tasks":tasks})).await?;
+    }
+    w.store
+        .submit_command(w.command(
+            "cancel",
+            "CancelRun",
+            RunTarget::To(crate::protocol::RunState::CancelRequested),
+            crate::kinds::ProducedEventKind::RunCancelRequested,
+        )?)
+        .await?;
+    assert_eq!(
+        w.store
+            .finish_cancel(
+                "R",
+                json!({"fixture":"workspace"}),
+                Default::default(),
+                w.now
+            )
+            .await?,
+        Finished::Cancelled
+    );
+    let path = w.path.clone();
+    let ended = w.store.writer_ended();
+    drop(w);
+    assert!(ended.await);
+    let db = Connection::open(&path)?;
+    let max = commands::max_seq(&db)?;
+    let read = |generation: i64,
+                table: &str,
+                cols: &str,
+                order: &str|
+     -> R<Vec<Vec<rusqlite::types::Value>>> {
+        let mut q = db.prepare(&format!(
+            "SELECT {cols} FROM {table} WHERE generation=?1 ORDER BY {order}"
+        ))?;
+        let n = q.column_count();
+        Ok(
+            q.query_map([generation], |r| (0..n).map(|i| r.get(i)).collect())?
+                .collect::<Result<_, _>>()?,
+        )
+    };
+    let tables = [
+        (
+            "ui_task_facts",
+            "seq,task_id,run_id,birth,state,running_count,running_attempt_id,rank_known,started_sec,started_ns",
+            "task_id,seq",
+        ),
+        (
+            "ui_task_heads",
+            "task_id,run_id,state,known,started_sec,started_ns",
+            "task_id",
+        ),
+        (
+            "ui_attempt_heads",
+            "attempt_id,task_id,state,started_at",
+            "attempt_id",
+        ),
+        ("ui_run_winner_facts", "run_id,seq,task_id", "run_id,seq"),
+        (
+            "ui_evidence_publications",
+            "evidence_id,seq",
+            "evidence_id,seq",
+        ),
+    ];
+    // Fixture starts a replacement through the production hole-repair primitive. No debug-only timing path.
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    super::begin_new_generation(&db, 1, max)?;
+    db.execute_batch("COMMIT")?;
+    let hooks = std::sync::Arc::new(BackfillCost::default());
+    let start = std::time::Instant::now();
+    let store = Store::open(
+        &path,
+        Options {
+            faults: hooks.clone(),
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    let open_ms = start.elapsed().as_secs_f64() * 1000.;
+    let begin = std::time::Instant::now();
+    loop {
+        if store.ui_backfill().await?.index_ready {
+            break;
+        }
+    }
+    let backfill_ms = begin.elapsed().as_secs_f64() * 1000.;
+    for (table, cols, order) in tables {
+        assert_eq!(
+            read(1, table, cols, order)?,
+            read(2, table, cols, order)?,
+            "{table}"
+        );
+    }
+    let raw=hooks.batches.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|(ms,s)|json!({"commit_ms":ms,"derived_rows":s.rows,"input_bytes":s.input,"carried_bytes":s.carried})).collect::<Vec<_>>();
+    let mut timings: Vec<_> = raw.iter().filter_map(|v| v["commit_ms"].as_f64()).collect();
+    timings.sort_by(f64::total_cmp);
+    eprintln!(
+        "CR044_HEAVY_BACKFILL_COST {}",
+        json!({"events":max,"runs":2,"large_plan_members":2402,"title_bytes_each":5000,"publications":601,"attempts":3,"source":"actual Store producers, synthetic metadata/reports; full authority oracle during setup, disabled during timed production backfill","replacement_trigger":"same production primitive as hole repair; not migration or Host startup timing","open_ms":open_ms,"backfill_ms":backfill_ms,"batch_p95_ms":timings[(timings.len()*95).div_ceil(100)-1],"batch_max_ms":timings.last(),"batches":raw,"live_rebuild_all_columns_equal":true,"self_test":"not acceptance"})
+    );
+    let ended = store.writer_ended();
+    drop(store);
+    assert!(ended.await);
+    Ok(())
+}

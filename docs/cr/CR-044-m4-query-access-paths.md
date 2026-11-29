@@ -2274,3 +2274,18 @@ Deferred publication 直接使用 EvidencePublishedAtH（generation/evidence_id/
 #### E.5.4 repair 三分支的旧历史
 
 repair_in 的 Local、Protocol、Reverify 都接受 hold；缺决定字段时不能只诊断 Local。Protocol 同样空变化；Reverify 的带 count/limit 事件是 repair_in 拒绝，与 closing 对其它 source 发出的无 count/limit 的确定 BLOCKED 事件区分。流式验证也保留 count/limit 以调用同一 classifier。本轮117红灯确认旧 Protocol 被错误猜为 BLOCKED；新事件仍完整按 task_transition 处理。
+
+
+### E.5.5 实施 round 3 的真实 producer、Host 和停止点
+
+`ui::audit::Enabled` 仅在测试启用，在每个实际 Store 提交的原子状态上比较权威 Task/Attempt 和派生 heads、最新 facts、唯一 RUNNING Attempt/时间排名及 Run winner。项目/规格/会话、输入结果工件是显式测试夹具；Task/Attempt 的出生、调度、runner、repair、draft、question、review、verification、consult、supervisor、reconcile 和 spec migration 经生产入口执行。doctor 的隔离 scratch 仍按 P13 排除，不能称为项目 producer 等价证据。
+
+覆盖入口的测试分布：P01/P03/P05/P07/P08/P11/P14–P17/P23–P27/P29–P46/P48–P56 主要在 `ui/producers.rs`；P02/P18–P22/P26 在 `adoption/tests.rs`；P04/P28 在 `spec_review/open/tests.rs` 与 `ui/producers.rs`；P06/P10/P47 在 `retry/tests.rs` 的真实 consult 序列。共同 P09/P12 sink 被这些入口调用。逐提交 oracle 不用手写 mutable Task/Attempt SQL 制造成功路径。下面的公开 P09 反例使**全生产者 gate 尚不闭合**；不能把其诊断测试的正常退出当等价 PASS。
+
+**CR044-IMPL3-GAP-01（P09，待 lead）：** `Store::commit(Commit { cas: [Task READY→BLOCKED], events: [], … })` 是 E.4 P09 明确保留的合法低层能力。实际诊断：先真实 import_plan，seq=1；公开 CAS 成功后 seq 仍1，权威 Task=BLOCKED、derived head=READY。该提交没有 payload 可追加决定字段。自动产生一个新的状态事件，或拒绝既有合法 Commit，均涉及当前事件/入口语义，而不是给现有事件添加字段；DC-M4T03S5c rule1 与 E.4 P09 在此冲突。依 rule5 只停止这个入口的等价闭合，交 lead 决定，其余实现继续。没有增加 mutable-row fallback、伪造事件或缩小 Store 合法集合。诊断日志 `s5-impl3-139-p09-evidence.log`；诊断测试明确命名 information_gap，不充当验收证据。
+
+Host 故障夹具的 plan、consult、candidate、verifier、publication、单 Task question-cancel 和 Run cancel 均通过实际 Store 入口生成。它含三个大 plan（120/240/241 Task，标题5000字节）、601 deferred publication、ACCEPTED/CANCELLED 成员、完成的 consult、RUNNING Task。回填按不可变 birth group 也可提前让出一个子批（仍受500派生行/1MiB上界约束），持久键停在最后已处理成员，下一批由 SameSeq/Page 精确恢复。覆盖 publication phase、同 birth_seq 中间及 birth_seq 切换；真实 Host 每个子批提交前后 SIGKILL，并逐表与不中断结果比较。独立协调子例在回填尚未 ready 时提交 Pause，要求持久202；协调延迟仅在测试 fault hook 中，不作为性能样本。
+
+成本探针区分真实产品 Store/Host 与合成的项目、Task 描述及结果工件，未启动 live agent。事务 BEGIN→COMMIT、COMMIT→快 SSE、HTTP 控制回复与 writer submission→持久回复分别采样；后者包括排队及执行，不含 HTTP 序列化。`FaultHooks::answered` 默认空实现，只给测试观察既有 writer 提交时间戳与回复时长，不能改变结果。逻辑写行在独立额外样本通过 SQLite triggers 实测，不混入20个时长样本；Linux write_bytes 仅是同进程（含控制与 Host 背景）总写入，不能宣称隔离的物理归因。最终 release 日志、100k 与 reducer-heavy 回填样本及明确剩余事项写入本轮恢复工件；本节不预先声明成本达标或 v1 验收。
+
+四路由源码守卫追加 Connection 的参数/别名/transaction 传递闭包：未登记的外部 helper、函数指针、任意 execute/execute_batch 均拒绝，保留已登记 statement 执行与既有 BEGIN/COMMIT/ROLLBACK。151 为外部 helper 漏检的真实红灯，163 的9项登记/守卫测试通过（68条计划）。成本另有仅一个 Store 源事务、无 Host/background/并发控制的独立触发器计数，按表记录派生写行与同事务源事件数；它不提供时长结论。
