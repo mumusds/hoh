@@ -72,6 +72,9 @@ def _evaluate(subscenario, samples, f):
     if len(received) != len(set(received)):
         return result('FAIL', 'DUPLICATE_SEQ')
     if subscenario == 'sse_fast':
+        # ADR-042 decision 1 step 14 (c): every 202's input needs exactly one input.rejected{next_attempt,run_ended}.
+        if f.get('input_fate_missing'):
+            return result('FAIL', 'INPUT_FATE_MISSING', missing=len(f['input_fate_missing']))
         if len(f['inputs']) != 100 or any(len({i[k] for i in f['inputs']}) != 100 for k in ('accepted_seq', 'queued_seq', 'rejected_seq')) or any(i[k] not in received for i in f['inputs']
                                           for k in ('accepted_seq', 'queued_seq', 'rejected_seq')):
             return result('FAIL', 'INPUT_EVENTS_MISSING')
