@@ -26,6 +26,7 @@ macro_rules! say {
 }
 
 pub mod block_action;
+pub mod block_cache;
 mod cli;
 mod client;
 pub mod debug_hold;
