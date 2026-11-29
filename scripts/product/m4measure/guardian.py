@@ -7,8 +7,10 @@ stay held when the runner is SIGKILLed. It keeps the ownership manifest (lifecyc
 pidfd, enforces the phase limits and the work (3000 s) and cleanup (3300 s) deadlines, samples noise once a second,
 and on the runner's death, a cleanup request or a deadline performs the one cleanup. It closes the lock descriptors
 only after a successful cleanup proof, never otherwise (DC-M4T03A): a failed pass is recorded and the cleanup repeated,
-each pass ending what is still registered and alive by pidfd. The wrapper holds the same descriptors and, should this
-guardian die or overrun the cleanup deadline, performs the same cleanup itself before it closes its copies.
+each pass ending what is still registered and alive by pidfd. Asked by the wrapper, it closes them (and writes
+released.json) before it answers with the proof, so the wrapper's own close is the last one (FLK-18). The wrapper holds
+the same descriptors and, should this guardian die or overrun the cleanup deadline, performs the same cleanup itself
+before it closes its copies.
 
 Protocol: one JSON object per connection and one reply. The first connection is `hello` with the two descriptors.
 """
@@ -53,6 +55,7 @@ class Guardian:
         # The locks go only when the execution is over: the wrapper asked for the cleanup, the runner died, or the
         # service is being stopped. A cleanup a phase timeout or the work deadline started keeps them until then.
         self.over = False
+        self.released: dict | None = None
 
     def log(self, event: str, **data) -> None:
         append_jsonl(self.events, {'event': event, **now(), **data})
@@ -120,6 +123,10 @@ class Guardian:
         if op == 'cleanup':
             self.over = True
             self.start_cleanup(msg.get('reason', 'requested'))
+            if self.proof is not None and self.proof['ok']:
+                # Before the proof is answered (FLK-18): the wrapper's close is then the last one, so both locks are
+                # free and this release record exists when it returns (ADR-042 decision 4: `released` is the release).
+                self.release()
             return {'ok': True, 'proof': self.proof, 'timeouts': self.timeouts, 'verdict': self.final_verdict}
         return {'ok': False, 'error': f'unknown op {op!r}'}
 
@@ -362,12 +369,16 @@ class Guardian:
                 pass
 
     def release(self) -> None:
+        """Close this guardian's lock descriptors once, after a successful proof: before the reply to the wrapper's
+        cleanup request, or at the end of the loop when no wrapper asked (it died, or the service is being stopped)."""
+        if self.released is not None:
+            return
         for fd in self.lock_fds:
             os.close(fd)
         self.lock_fds = []
-        rec = {'released': now(), 'pid': os.getpid()}
-        write_json(self.state / 'released.json', rec)
-        self.log('locks_released', **rec)
+        self.released = {'released': now(), 'pid': os.getpid()}
+        write_json(self.state / 'released.json', self.released)
+        self.log('locks_released', **self.released)
 
     def persist(self) -> None:
         write_json(self.state / 'manifest.json', {'hello': self.hello, 'manifest': self.manifest.describe() if self.manifest else None,

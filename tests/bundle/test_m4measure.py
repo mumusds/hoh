@@ -484,6 +484,33 @@ class Exclusive(unittest.TestCase):
         work=[s for s in cleanup['steps']['scopes'] if s.get('role')=='work']
         self.assertEqual(len(work),1,cleanup['steps']['scopes']);self.assertIn(work[0]['result'],('removed','empty'))
         self.assertLessEqual(cleanup['finished']['mono'],released['released']['mono'])
+    def test_a_normally_returning_wrapper_returns_after_the_guardian_released_both_locks(self):
+        # FLK-18: a wrapper that returns after its guardian's proof returns after the guardian's release record, with
+        # both locks free; its own close is the last one (ADR-042 decision 4: wrapper.json `released` is the release).
+        # Test-only seam: the wrapper starts its guardian from a shim package whose Guardian.release first waits DELAY s,
+        # so a guardian that released only after answering the cleanup would be seen releasing late.
+        delay=5;shim=self.dir/'shim';shim.mkdir()
+        (shim/'__main__.py').write_text(
+            f'import runpy,sys,time\nsys.path.insert(0,{str(PKG)!r})\nimport guardian\nreal=guardian.Guardian.release\n'
+            f'def slow(self):\n    time.sleep({delay})\n    real(self)\nguardian.Guardian.release=slow\n'
+            f'runpy.run_path({str(PKG)!r},run_name="__main__")\n')
+        launcher=(f'import runpy,sys\nfrom pathlib import Path\nsys.path.insert(0,{str(PKG)!r})\nimport wrapper\n'
+                  f'wrapper.PKG=Path({str(shim)!r})\nsys.argv=[{str(PKG)!r},*sys.argv[1:]]\n'
+                  f'runpy.run_path({str(PKG)!r},run_name="__main__")\n')
+        r=subprocess.run([sys.executable,'-c',launcher,'exclusive','--fixture-locks',str(self.locks),'--wait-cap','2',
+                          '--out',str(self.out),'--','true'],capture_output=True,text=True,timeout=120)
+        returned=time.monotonic()
+        released_path=self.out/'guardian/released.json'
+        on_return=released_path.exists(),free(self.ls.slot),free(self.ls.measure)
+        rec=self.record()
+        self.assertEqual(r.returncode,self.expected_exit(rec),r.stderr)
+        self.assertEqual((rec['proof_ok'],rec['cleanup']['by']),(True,'guardian'),rec)
+        self.assertEqual(on_return,(True,True,True),'on the wrapper\'s return: (release record, slot free, measure free)')
+        released=json.loads(released_path.read_text())['released']['mono']
+        cleanup=json.loads((self.out/'guardian/cleanup.json').read_text());self.assertTrue(cleanup['ok'],cleanup)
+        self.assertGreaterEqual(released-cleanup['finished']['mono'],delay,'the seam did not delay the guardian\'s release')
+        self.assertLessEqual(released,rec['released']['closed_mono'],'the wrapper closed its copies before the guardian')
+        self.assertLessEqual(rec['released']['closed_mono'],returned)
     def test_a_child_forked_during_the_kill_grace_by_a_leader_that_then_exits_is_ended(self):
         # M4T03A-300: the leader ignores the cleanup's SIGTERM, forks a child that ignores it too, and exits inside the
         # grace; only the wrapper is SIGKILLed. The guardian's proof covers the child before the locks go.
