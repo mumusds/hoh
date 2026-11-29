@@ -63,7 +63,12 @@ inode 读取（`scripts/product/m4measure/backfill_log.py`）；kill 克隆在�
 `ui.backfill.progress` 时经 pidfd 对已核对身份的 host 发 SIGKILL，等待 systemd 重启，按断点判据核对重启后的第一行
 `ui.backfill.begin`；两个克隆在 host 停止后由 `candidate_readback.py` 经 helper 的 `select` 读回不变量与索引摘要。
 失败原因：`BACKFILL_FIRST_READY_BOUND`、`BACKFILL_READY_BOUND`、`BACKFILL_RECONCILE_BOUND`（各 30 s）、`BACKFILL_KILL_MISSED`、
-`BACKFILL_CHECKPOINT`、`BACKFILL_NOT_READY`、`BACKFILL_IDENTITY`（unit 的 MainPID 不是 host.json 的 pid）、`BACKFILL_LOG_GAP`、`BACKFILL_LOG_REPLACED`、`BACKFILL_LOG_ORDER`、
+`BACKFILL_CHECKPOINT`、`BACKFILL_NOT_READY`、`BACKFILL_IDENTITY`（unit 的 MainPID 不是 host.json 的 pid、host 不在 slice 内
+unit 的 cgroup 中，或 `NRestarts` 在首次 ready 时不为 0、kill 之后不为 1）、`BACKFILL_LOG_GAP`、`BACKFILL_LOG_REPLACED`、`BACKFILL_LOG_ORDER`、
 `BACKFILL_LOG_UNATTRIBUTED`、`BACKFILL_INVARIANT`、`FIXTURE_NOT_QUIESCENT`（升级克隆上出现派发）、`BACKFILL_CLIENT_FACILITY`
-（客户端 120 s 内不结束）与 `BACKFILL_FACILITY`。service 路径的客户端与 unit 读回来自 R2 的私有 manager
-（`private.backfill_launch`）；它不在时阶段明确失败，不启动替代负载。
+（客户端 120 s 内不结束，或它的 unit 失败）、`BACKFILL_STOP`（停机后 unit 仍在运行或 host 仍存活）与 `BACKFILL_FACILITY`；
+屏障客户端在放行前失败时沿用它自己的原因（如 `CLIENT_IDENTITY_UNREAD`）。service 路径是 R2 私有 manager 上的一轮
+`private.Backfill`：一个 manager、slice、两个实例 drop-in，真实安装器带两个 `--project` 只运行一次；客户端是 R2 的屏障
+客户端 service（`<安装的 hoh> attach <已结束 Run> --output json --project <p>`），host unit 在每次新的 invocation 时登记进
+release 组。阶段总是写 `m4/backfill/phase.json`（status、reason、各克隆记录的路径与 sha256）与 `m4/backfill/private.json`，
+phase runner 从前者取阶段记录的 reason，即 TEST-064-01 `m4_measure::phase_backfill` 行的 `cause`。
