@@ -717,6 +717,88 @@ fn cr044_305_duplicate_publication_and_winner_abort_the_component_transaction() 
     Ok(())
 }
 
+fn ui_projection_tx_violation(
+    ui_projection_prod: &str,
+    run_projection_body: &str,
+) -> Option<String> {
+    let code: String = ui_projection_prod
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for forbidden in [
+        "execute_batch",
+        "unchecked_transaction",
+        ".transaction(",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+    ] {
+        if code.contains(forbidden) {
+            return Some(format!(
+                "ui_projection.rs must stay inside the caller's read transaction; found {forbidden}"
+            ));
+        }
+    }
+    let string_lit = regex::Regex::new(r#""(?:[^"\\\n]|\\.)*""#).unwrap();
+    let tx_word = regex::Regex::new(r"(?i)\b(BEGIN|COMMIT|ROLLBACK)\b").unwrap();
+    for m in string_lit.find_iter(&code) {
+        if tx_word.is_match(m.as_str()) {
+            return Some(format!(
+                "ui_projection.rs contains transaction SQL literal: {}",
+                m.as_str()
+            ));
+        }
+    }
+
+    let rp_code: String = run_projection_body
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let rp_compact: String = rp_code.chars().filter(|c| !c.is_whitespace()).collect();
+    let begin_token = "execute_batch(\"BEGIN\")";
+    let commit_token = "execute_batch(\"COMMIT\")";
+    let wm_token = "max_seq(conn)";
+    let read_token = "super::ui_projection::read_in_tx(";
+    let Some(begin_pos) = rp_compact.find(begin_token) else {
+        return Some("run_projection missing execute_batch(\"BEGIN\")".into());
+    };
+    let Some(wm_pos) = rp_compact.find(wm_token) else {
+        return Some("run_projection missing max_seq(conn)".into());
+    };
+    let Some(read_pos) = rp_compact.find(read_token) else {
+        return Some("run_projection missing super::ui_projection::read_in_tx(".into());
+    };
+    let Some(commit_pos) = rp_compact.rfind(commit_token) else {
+        return Some("run_projection missing execute_batch(\"COMMIT\")".into());
+    };
+    if rp_compact.matches("execute_batch(").count() != 2 {
+        return Some(
+            "run_projection must have exactly two execute_batch calls (BEGIN/COMMIT)".into(),
+        );
+    }
+    if rp_compact.contains("ROLLBACK")
+        || rp_compact.contains("unchecked_transaction")
+        || rp_compact.contains(".transaction(")
+    {
+        return Some("run_projection must not split its single read transaction".into());
+    }
+    if !(begin_pos < wm_pos && wm_pos < read_pos && read_pos < commit_pos) {
+        return Some(
+            "run_projection must call max_seq(conn) and ui_projection::read_in_tx inside BEGIN..COMMIT"
+                .into(),
+        );
+    }
+    let inside = &rp_compact[begin_pos + begin_token.len()..commit_pos];
+    if inside.contains("BEGIN") || inside.contains("COMMIT") || inside.contains("ROLLBACK") {
+        return Some(
+            "run_projection contains nested/split transaction control inside BEGIN..COMMIT".into(),
+        );
+    }
+    None
+}
+
 #[test]
 fn cr044_all_four_reader_routes_and_transitive_helpers_are_registered() {
     for (name, source) in [
@@ -736,6 +818,25 @@ fn cr044_all_four_reader_routes_and_transitive_helpers_are_registered() {
             "{name}: route and every local helper must use registered SQL"
         );
     }
+    // M4T02S3-100: ui_projection.rs must never open, commit, or roll back a transaction;
+    // run_projection must call read_in_tx inside its single BEGIN..COMMIT read transaction.
+    let ui_projection_prod = include_str!("../ui_projection.rs")
+        .split("#[cfg(test)]")
+        .next()
+        .expect("ui_projection production source");
+    let commands_src = include_str!("../commands.rs");
+    let run_projection_body = commands_src
+        .split("pub(super) fn run_projection(")
+        .nth(1)
+        .expect("run_projection")
+        .split("\n/// A page of runs:")
+        .next()
+        .expect("run_projection end");
+    assert_eq!(
+        ui_projection_tx_violation(ui_projection_prod, run_projection_body),
+        None,
+        "M4T02S3-100: one-H read transaction invariant violated"
+    );
     // These are the only SQL-carrying callees outside the six complete modules above.
     let ui = include_str!("../ui.rs");
     for (begin, end) in [
@@ -770,6 +871,25 @@ fn cr044_guard_refuses_external_connection_helpers_and_transaction_sql_bypass() 
     ] {
         assert!(unregistered(source), "transitive escape: {source}");
     }
+    // M4T02S3-100 negative canaries: reviewer mutation M1 (COMMIT, read, BEGIN) and moving
+    // read_in_tx outside run_projection's read transaction must both be rejected.
+    let valid_rp = "conn.execute_batch(\"BEGIN\")?; let watermark = max_seq(conn)?; let ui = super::ui_projection::read_in_tx(conn, run_id, p, watermark, r)?; let _ = conn.execute_batch(\"COMMIT\");";
+    assert_eq!(ui_projection_tx_violation("fn ok() {}", valid_rp), None);
+    for bad_ui in [
+        "conn.execute_batch(\"COMMIT\")?; let spec = read_spec(conn, run_id, &mut stats)?; conn.execute_batch(\"BEGIN\")?;",
+        "conn.execute_batch(\"ROLLBACK\")?;",
+        "let _tx = conn.unchecked_transaction()?;",
+    ] {
+        assert!(
+            ui_projection_tx_violation(bad_ui, valid_rp).is_some(),
+            "M4T02S3-100 guard missed ui_projection bypass: {bad_ui}"
+        );
+    }
+    let outside_rp = "conn.execute_batch(\"BEGIN\")?; let watermark = max_seq(conn)?; let _ = conn.execute_batch(\"COMMIT\"); let ui = super::ui_projection::read_in_tx(conn, run_id, p, watermark, r)?;";
+    assert!(
+        ui_projection_tx_violation("fn ok() {}", outside_rp).is_some(),
+        "M4T02S3-100 guard missed read_in_tx outside COMMIT"
+    );
 }
 
 mod completeness;

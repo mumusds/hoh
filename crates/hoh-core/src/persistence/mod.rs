@@ -68,6 +68,10 @@ pub use pages::{Cursor, CursorError, InputStatePageRef, QueryError, query_digest
 pub use readiness::SpecQuestion;
 pub use timeline::{BlockDescriptor, BlockRef, TimelineFilter, TimelinePage};
 pub use ui::{UiIdentity, UiIndexStatus};
+#[cfg(debug_assertions)]
+pub use ui_projection::{
+    DebugUiProjectionReadBarrierGuard, debug_install_ui_projection_read_barrier,
+};
 pub use ui_projection::{UiBaseline, UiProjection, UiServingIndexStatus, UiSpecIdentity};
 pub use ui_task::UiTask;
 mod reconcile;

@@ -69,6 +69,8 @@ pub(super) fn read_in_tx(
     }
     let mut stats = QueryStats::default();
     let spec = read_spec(conn, run_id, &mut stats)?;
+    #[cfg(debug_assertions)]
+    debug_barrier::pause(run_id);
     let baseline = read_project_baseline(conn, project_id, watermark, &mut stats)?;
     let run_baseline = read_run_baseline(conn, run_id, watermark, &mut stats)?;
     let last_activity = read_last_activity(conn, run_id, watermark, &mut stats)?;
@@ -312,3 +314,61 @@ fn read_last_activity(
     }
     Ok(Some(out))
 }
+
+#[cfg(debug_assertions)]
+mod debug_barrier {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    fn hooks() -> &'static Mutex<HashMap<String, Hook>> {
+        static HOOKS: OnceLock<Mutex<HashMap<String, Hook>>> = OnceLock::new();
+        HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Removes the debug-only `ui_projection::read_in_tx` inter-key barrier on drop.
+    #[derive(Debug)]
+    pub struct DebugUiProjectionReadBarrierGuard {
+        run_id: String,
+    }
+
+    impl Drop for DebugUiProjectionReadBarrierGuard {
+        fn drop(&mut self) {
+            hooks()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.run_id);
+        }
+    }
+
+    /// Register a debug-only barrier invoked inside `ui_projection::read_in_tx` between `spec`
+    /// and the remaining key reads (`baseline`, `run_baseline`, `input_states`, etc.).
+    pub fn install(
+        run_id: impl Into<String>,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> DebugUiProjectionReadBarrierGuard {
+        let run_id = run_id.into();
+        hooks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run_id.clone(), Arc::new(hook));
+        DebugUiProjectionReadBarrierGuard { run_id }
+    }
+
+    pub(super) fn pause(run_id: &str) {
+        let hook = hooks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(run_id)
+            .cloned();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+pub use debug_barrier::{
+    DebugUiProjectionReadBarrierGuard, install as debug_install_ui_projection_read_barrier,
+};

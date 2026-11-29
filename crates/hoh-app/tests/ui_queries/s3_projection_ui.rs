@@ -420,3 +420,258 @@ async fn s3_get_run_keeps_200_with_rebuilding_index_status_and_null_task() -> R 
     host.shutdown().await;
     outcome
 }
+
+/// M4T02S3-100: prove that `getRun.projection.ui` holds a single SQLite read snapshot at H
+/// across key reads. While `ui_projection::read_in_tx` pauses between `spec` and `baseline`,
+/// the writer commits a concurrent `candidate.accepted` (and completes a prior run + starts a
+/// baseline process). `baseline`, `run_baseline`, and `input_states[0].watermark` must still
+/// answer H1, while a subsequent `getRun` observes H2. Reviewer mutation M1 (COMMIT, read spec,
+/// BEGIN) breaks the snapshot and fails this test as well as the static CR-044 guard.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_get_run_one_h_barrier_holds_same_watermark_across_concurrent_accept() -> R {
+    use hoh_core::persistence::debug_install_ui_projection_read_barrier;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s3-one-h-barrier-")
+        .tempdir()?;
+    let host = start_host(dir.path()).await?;
+
+    let outcome = async {
+        let r_prev0 = start_run_cmd(&host, "s3-bar-prev0", "completed baseline 0").await?;
+        let r_prev1 = start_run_cmd(&host, "s3-bar-prev1", "completing concurrently").await?;
+        let r_prev2 = start_run_cmd(&host, "s3-bar-prev2", "accepting concurrently").await?;
+        let r_cur = start_run_cmd(&host, "s3-bar-cur", "current run under barrier").await?;
+
+        let db = dir.path().join(".hoh/state.db");
+        let commit_0 = "0000000000000000000000000000000000000000";
+        let commit_1 = "1111111111111111111111111111111111111111";
+        let commit_2 = "2222222222222222222222222222222222222222";
+        let b0_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let spec_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let tree_sha = "2222222222222222222222222222222222222222";
+        let env_sha = "3333333333333333333333333333333333333333333333333333333333333333";
+        let plan_sha = "4444444444444444444444444444444444444444444444444444444444444444";
+
+        // At H1:
+        // - r_prev0 is COMPLETED with cand-0 (commit_0) accepted at seq <= H1.
+        // - r_prev1 is still RUNNING with cand-1 (commit_1) accepted at seq <= H1; moving r_prev1
+        //   to COMPLETED during the barrier leaks commit_1 if a mutation (M1) drops the H1 snapshot.
+        // - r_prev2 is COMPLETED with cand-2 (commit_2) whose candidate.accepted commits at H2 > H1.
+        // - r_cur has run.baseline (head = b0_commit, baseline_complete = true) at seq <= H1.
+        seed_sql(
+            &db,
+            &format!(
+                "INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES('spec-bar', '{proj}', '{spec_sha}', 1);
+                 UPDATE runs SET state='COMPLETED' WHERE run_id='{r_prev0}';
+                 UPDATE runs SET state='RUNNING' WHERE run_id='{r_prev1}';
+                 UPDATE runs SET state='COMPLETED' WHERE run_id='{r_prev2}';
+                 UPDATE runs SET spec_id='spec-bar', state='RUNNING' WHERE run_id='{r_cur}';
+                 INSERT INTO candidates(candidate_id, run_id, git_commit, git_tree, spec_sha256, environment_sha256, test_plan_sha256, source_path, state, created_at)
+                   VALUES('cand-0', '{r_prev0}', '{commit_0}', '{tree_sha}', '{spec_sha}', '{env_sha}', '{plan_sha}', '/repo', 'ACCEPTED', '2026-11-29T00:00:00Z');
+                 INSERT INTO candidates(candidate_id, run_id, git_commit, git_tree, spec_sha256, environment_sha256, test_plan_sha256, source_path, state, created_at)
+                   VALUES('cand-1', '{r_prev1}', '{commit_1}', '{tree_sha}', '{spec_sha}', '{env_sha}', '{plan_sha}', '/repo', 'ACCEPTED', '2026-11-29T00:00:01Z');
+                 INSERT INTO candidates(candidate_id, run_id, git_commit, git_tree, spec_sha256, environment_sha256, test_plan_sha256, source_path, state, created_at)
+                   VALUES('cand-2', '{r_prev2}', '{commit_2}', '{tree_sha}', '{spec_sha}', '{env_sha}', '{plan_sha}', '/repo', 'ACCEPTED', '2026-11-29T00:00:02Z');",
+                proj = host.project_id
+            ),
+        )?;
+
+        host.store()
+            .commit(Commit {
+                events: vec![
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r_prev0.clone()),
+                        event_id: child_id("cand-0", "accepted"),
+                        kind: ProducedEventKind::CandidateAccepted,
+                        payload: json!({"candidate_id": "cand-0", "git_commit": commit_0}),
+                        intent: Intent::Progress,
+                    },
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r_prev1.clone()),
+                        event_id: child_id("cand-1", "accepted"),
+                        kind: ProducedEventKind::CandidateAccepted,
+                        payload: json!({"candidate_id": "cand-1", "git_commit": commit_1}),
+                        intent: Intent::Progress,
+                    },
+                    NewEvent {
+                        project_id: host.project_id.clone(),
+                        run_id: Some(r_cur.clone()),
+                        event_id: child_id(&r_cur, "baseline"),
+                        kind: ProducedEventKind::RunBaseline,
+                        payload: json!({
+                            "run_id": r_cur,
+                            "head": b0_commit,
+                            "dirty": [],
+                            "untracked": [],
+                            "build_commands": ["cargo build"],
+                            "test_commands": ["unknown"]
+                        }),
+                        intent: Intent::Progress,
+                    },
+                ],
+                ..Commit::default()
+            })
+            .await?;
+
+        let h1 = *host.store().watermark().borrow();
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let released = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_hook = Arc::clone(&entered);
+        let released_hook = Arc::clone(&released);
+        let barrier_guard = debug_install_ui_projection_read_barrier(r_cur.clone(), move || {
+            {
+                let (lock, cvar) = &*entered_hook;
+                *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                cvar.notify_all();
+            }
+            let (lock, cvar) = &*released_hook;
+            let mut done = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            while !*done {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                let (guard, timeout) = cvar
+                    .wait_timeout(done, rem)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                done = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+        });
+
+        let run_path = format!("/v1/runs/{r_cur}");
+        let get_fut = get(&host, &run_path);
+        let writer_fut = async {
+            // Wait until the reader has executed `read_spec` and paused before `read_project_baseline`.
+            let entered_wait = Arc::clone(&entered);
+            tokio::task::spawn_blocking(move || {
+                let (lock, cvar) = &*entered_wait;
+                let mut seen = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while !*seen {
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        return false;
+                    };
+                    let (guard, timeout) = cvar
+                        .wait_timeout(seen, rem)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    seen = guard;
+                    if timeout.timed_out() {
+                        return false;
+                    }
+                }
+                true
+            })
+            .await
+            .map_err(|e| format!("join barrier wait: {e}"))?
+            .then_some(())
+            .ok_or("timed out waiting for ui_projection read barrier")?;
+
+            // Between the two key reads: complete r_prev1, commit cand-2's candidate.accepted at H2,
+            // and start an unsettled baseline process on r_cur so H2 flips baseline_complete to false.
+            seed_sql(
+                &db,
+                &format!("UPDATE runs SET state='COMPLETED' WHERE run_id='{r_prev1}';"),
+            )?;
+            host.store()
+                .commit(Commit {
+                    events: vec![
+                        NewEvent {
+                            project_id: host.project_id.clone(),
+                            run_id: Some(r_prev2.clone()),
+                            event_id: child_id("cand-2", "accepted"),
+                            kind: ProducedEventKind::CandidateAccepted,
+                            payload: json!({"candidate_id": "cand-2", "git_commit": commit_2}),
+                            intent: Intent::Progress,
+                        },
+                        NewEvent {
+                            project_id: host.project_id.clone(),
+                            run_id: Some(r_cur.clone()),
+                            event_id: child_id(&r_cur, "baseline/process/0/barrier"),
+                            kind: ProducedEventKind::RunBaselineProcess,
+                            payload: json!({
+                                "run_id": r_cur,
+                                "index": 0,
+                                "nonce": "barrier",
+                                "command": "cargo test"
+                            }),
+                            intent: Intent::Progress,
+                        },
+                    ],
+                    ..Commit::default()
+                })
+                .await?;
+
+            // Release the reader to finish reading baseline, run_baseline, input_states.
+            let (lock, cvar) = &*released;
+            *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            cvar.notify_all();
+            R::Ok(())
+        };
+
+        let (reply_res, write_res) = tokio::join!(get_fut, writer_fut);
+        // Always release the barrier even if writer_fut erred, so get_fut cannot hang.
+        {
+            let (lock, cvar) = &*released;
+            *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            cvar.notify_all();
+        }
+        drop(barrier_guard);
+        write_res?;
+        let reply = reply_res?;
+        assert_eq!(reply.status, 200);
+        let body = reply.json()?;
+        let ui = &body["projection"]["ui"];
+
+        assert_eq!(body["watermark"].as_i64(), Some(h1), "{body}");
+        assert_eq!(
+            ui["baseline"]["commit"], commit_0,
+            "M4T02S3-100: baseline must stay at H1 (cand-0), not leak concurrent commit: {ui}"
+        );
+        assert!(
+            ui["baseline"]["source"]
+                .as_str()
+                .is_some_and(|s| s.contains("cand-0")),
+            "{ui}"
+        );
+        assert_eq!(ui["run_baseline"]["head"], b0_commit, "{ui}");
+        assert_eq!(
+            ui["run_baseline"]["baseline_complete"], true,
+            "M4T02S3-100: run_baseline must stay at H1: {ui}"
+        );
+        assert_eq!(
+            ui["input_states"][0]["watermark"].as_i64(),
+            Some(h1),
+            "M4T02S3-100: input_states.watermark must match H1: {ui}"
+        );
+
+        // A fresh getRun after the barrier must observe H2 with cand-2 and baseline_complete=false.
+        let reply2 = get(&host, &format!("/v1/runs/{r_cur}")).await?;
+        assert_eq!(reply2.status, 200);
+        let body2 = reply2.json()?;
+        let h2 = body2["watermark"].as_i64().ok_or("watermark2")?;
+        assert!(h2 > h1, "expected H2 > H1: h1={h1} h2={h2}");
+        let ui2 = &body2["projection"]["ui"];
+        assert_eq!(ui2["baseline"]["commit"], commit_2, "{ui2}");
+        assert_eq!(ui2["run_baseline"]["baseline_complete"], false, "{ui2}");
+        assert_eq!(ui2["input_states"][0]["watermark"].as_i64(), Some(h2), "{ui2}");
+
+        R::Ok(())
+    }
+    .await;
+
+    host.shutdown().await;
+    outcome
+}
