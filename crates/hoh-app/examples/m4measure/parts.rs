@@ -87,7 +87,7 @@ pub fn parse_marker(text: &str) -> Option<(u64, i64)> {
         .windows(MARKER.len())
         .position(|w| w == MARKER.as_bytes())?;
     let rest = std::str::from_utf8(&head[at + MARKER.len()..]).ok()?;
-    let mut fields = rest.splitn(3, |c: char| c == ':' || c == ' ');
+    let mut fields = rest.splitn(3, [':', ' ']);
     let k = fields.next()?.parse().ok()?;
     let emit = fields.next()?;
     // The emit field must end before the window does: a cut number is no marker.
