@@ -209,9 +209,16 @@ async fn cr044_host_fanout_child() -> R {
 }
 async fn child(root: &Path, target: usize, mode: &str) -> R<std::process::ExitStatus> {
     let output = std::fs::File::create(root.join(format!("child-{mode}-{target}.log")))?;
+    let selected_test = format!(
+        "{}::cr044_host_fanout_child",
+        module_path!()
+            .split_once("::")
+            .ok_or("nested integration test module")?
+            .1
+    );
     let mut child = std::process::Command::new(std::env::current_exe()?)
         .arg("--exact")
-        .arg("cr044_fanout::cr044_host_fanout_child")
+        .arg(&selected_test)
         .arg("--nocapture")
         .env("HOH_CR044_FANOUT_CHILD", root)
         .env("HOH_CR044_FANOUT_CUT", target.to_string())
@@ -224,6 +231,15 @@ async fn child(root: &Path, target: usize, mode: &str) -> R<std::process::ExitSt
     let deadline = std::time::Instant::now() + Duration::from_secs(90);
     loop {
         if let Some(status) = child.try_wait()? {
+            let registered = root.join("owned-process.json");
+            let raw = std::fs::read(&registered).map_err(|e| format!("Host child {selected_test}, pid={pid}, exited {status} without registration {}: {e}", registered.display()))?;
+            let owned: Value = serde_json::from_slice(&raw)?;
+            assert_eq!(
+                owned["pid"],
+                json!(pid),
+                "selected child test must actually run"
+            );
+            assert_eq!(owned["start"], json!(start));
             return Ok(status);
         }
         if std::time::Instant::now() > deadline {
