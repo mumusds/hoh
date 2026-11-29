@@ -1165,16 +1165,29 @@ async fn test_064_01_cr044_live_mid_fanout_failure_rolls_back_every_source_membe
     Ok(())
 }
 
-/// Diagnostic for E.4 P09 versus DC-M4T03S5c rule 1, not an equivalence/acceptance test.
+/// Addendum 6 / E.4 P09: the public boundary refuses copied-value CAS before any write.
 #[tokio::test]
-async fn cr044_p09_eventless_public_commit_information_gap_diagnostic() -> R {
+async fn test_064_01_cr044_p09_public_task_cas_refused_without_writes() -> R {
+    use crate::protocol::AllVariants as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Debug, Default)]
+    struct Begun(AtomicUsize);
+    impl FaultHooks for Begun {
+        fn at(&self, job: &'static str, point: WritePoint) {
+            if job == "Commit" && point == WritePoint::Begun {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+    let hooks = std::sync::Arc::new(Begun::default());
     let dir = tempfile::Builder::new()
-        .prefix("m4t03-p09-diagnostic-")
+        .prefix("m4t03-p09-refusal-")
         .tempdir()?;
     let path = dir.path().join("state.db");
     let store = Store::open(
         &path,
         Options {
+            faults: hooks.clone(),
             wal_probe: Some(selftest::test_probe(None)),
             ..Options::new(crate::spawn::Direct::shared())
         },
@@ -1182,41 +1195,116 @@ async fn cr044_p09_eventless_public_commit_information_gap_diagnostic() -> R {
     let db = Connection::open(&path)?;
     db.execute_batch("INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/fixture','now'); INSERT INTO specs VALUES('s','p',printf('%.64c','1'),1); INSERT INTO requirements VALUES('REQ-1','s','fixture',1,'required'); INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('R','p','s','RUNNING','AUTO','now');")?;
     store.import_plan("R",json!({"tasks":[{"task_id":"D","title":"public Commit","role":"qa","writer":false,"depends_on":[],"requirement_ids":["REQ-1"]}]})).await?;
-    let before = commands::max_seq(&db)?;
-    let revision = db.query_row("SELECT revision FROM tasks WHERE task_id='D'", [], |r| {
-        r.get(0)
-    })?;
-    store
+    type Rows = Vec<Vec<rusqlite::types::Value>>;
+    let snapshot = || -> rusqlite::Result<Vec<Rows>> {
+        [
+            "runs",
+            "tasks",
+            "ui_task_heads",
+            "ui_task_facts",
+            "ui_run_winner_facts",
+            "events",
+            "outbox",
+        ]
+        .into_iter()
+        .map(|table| {
+            let mut statement = db.prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))?;
+            let columns = statement.column_count();
+            statement
+                .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())?
+                .collect()
+        })
+        .collect()
+    };
+    let before_seq = commands::max_seq(&db)?;
+    let before = snapshot()?;
+    for &target in crate::protocol::TaskState::ALL {
+        for mixed in [false, true] {
+            let mut commit = Commit {
+                cas: vec![StateCas {
+                    id: "D".into(),
+                    expected_revision: 0,
+                    change: Change::Task(target),
+                }],
+                ..Default::default()
+            };
+            if mixed {
+                commit.cas.insert(
+                    0,
+                    StateCas {
+                        id: "R".into(),
+                        expected_revision: 1,
+                        change: Change::Touch(Entity::Run),
+                    },
+                );
+                commit.events.push(NewEvent {
+                    project_id: "p".into(),
+                    run_id: Some("R".into()),
+                    event_id: "refused-event".into(),
+                    kind: crate::kinds::ProducedEventKind::TaskBlocked,
+                    payload: json!({"task_id":"D","from":"READY","to":"BLOCKED"}),
+                    intent: Intent::Progress,
+                });
+                commit.outbox.push(NewOutbox {
+                    message_id: "refused-message".into(),
+                    event: 0,
+                    run_id: Some("R".into()),
+                    recipient_role: "commander".into(),
+                    role_epoch: 1,
+                    payload: json!({"refused":true}),
+                });
+            }
+            let refused = store.commit(commit).await;
+            assert!(
+                matches!(refused, Err(PersistError::UnauditedStateChange {
+            ref id, change: Change::Task(actual)
+        }) if id == "D" && actual == target),
+                "P09 must refuse public Task CAS: {refused:?}"
+            );
+            assert_eq!(
+                hooks.0.load(Ordering::SeqCst),
+                0,
+                "public refusal must precede the writer transaction"
+            );
+            assert_eq!(
+                commands::max_seq(&db)?,
+                before_seq,
+                "refusal cannot append an event"
+            );
+            assert_eq!(
+                snapshot()?,
+                before,
+                "authority, derived heads/facts, revisions and outbox stay unchanged"
+            );
+        }
+    }
+    // Touch(Task) changes only the revision, which Appendix E does not copy.
+    let touched = store
         .commit(Commit {
             cas: vec![StateCas {
                 id: "D".into(),
-                expected_revision: revision,
-                change: Change::Task(crate::protocol::TaskState::Blocked),
+                expected_revision: 0,
+                change: Change::Touch(Entity::Task),
             }],
             ..Default::default()
         })
         .await?;
-    let after = commands::max_seq(&db)?;
-    let authority: String = db.query_row("SELECT state FROM tasks WHERE task_id='D'", [], |r| {
-        r.get(0)
-    })?;
-    let derived: String = db.query_row(
-        "SELECT state FROM ui_task_heads WHERE task_id='D' AND generation=1",
-        [],
-        |r| r.get(0),
-    )?;
-    eprintln!(
-        "CR044_P09_INFORMATION_GAP {}",
-        json!({"public_entry":"Store::commit","input":"Commit{cas:[Task READY->BLOCKED],events:[]}","before_seq":before,"after_seq":after,"authority":authority,"derived":derived,"diagnostic":"E.4 P09 allows this eventless public CAS; DC-M4T03S5c rule1 requires same-commit determining events. There is no event payload to add a field to. A new event contract or refusal changes public semantics and needs lead disposition."})
+    assert_eq!(touched.revisions, vec![1]);
+    assert_eq!(hooks.0.load(Ordering::SeqCst), 1);
+    let after = snapshot()?;
+    assert_eq!(after[0], before[0]);
+    assert_eq!(
+        after[2..],
+        before[2..],
+        "revision-only touch preserves all copied values and source seq"
     );
     assert_eq!(
-        before, after,
-        "P09's documented eventless capability remains unchanged"
-    );
-    assert_eq!(authority, "BLOCKED");
-    assert_eq!(
-        derived, "READY",
-        "this diagnostic is evidence of the unresolved gap, not equivalence PASS"
+        db.query_row(
+            "SELECT state,revision FROM tasks WHERE task_id='D'",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        )?,
+        ("READY".into(), 1)
     );
     Ok(())
 }

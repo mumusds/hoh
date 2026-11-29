@@ -273,6 +273,42 @@ async fn test_023_01_dc4_m3k502_finished_child_rejects_commander_and_direct_move
         "{decided:?}"
     );
     for to in [TaskState::Ready, TaskState::Cancelled, TaskState::Blocked] {
+        let run_revision = sql(
+            dir.path(),
+            "SELECT revision FROM runs WHERE run_id='R'",
+            true,
+        )?[0]["revision"]
+            .as_u64()
+            .ok_or("run revision")?;
+        let moved = store
+            .decide(
+                hoh_core::decision::Proposal {
+                    decision_id: format!("finished-consult-{to:?}"),
+                    run_id: "R".into(),
+                    role_epoch: 1,
+                    expected_revision: run_revision,
+                    spec_sha256: format!("{:064}", 1),
+                    candidate_id: None,
+                    causation_id: None,
+                    payload: DecisionPayload::TransitionTask {
+                        task_id: child.clone(),
+                        to_state: to,
+                        reason: Some("try a finished consult move".into()),
+                    },
+                },
+                context(),
+            )
+            .await?;
+        assert!(
+            matches!(
+                moved,
+                Decided::Rejected {
+                    reason: hoh_core::protocol::RejectionReason::IllegalTransition,
+                    ..
+                }
+            ),
+            "{moved:?}"
+        );
         let revision = sql(
             dir.path(),
             &format!("SELECT revision FROM tasks WHERE task_id='{child}'"),
@@ -291,7 +327,7 @@ async fn test_023_01_dc4_m3k502_finished_child_rejects_commander_and_direct_move
             })
             .await;
         assert!(
-            matches!(moved, Err(PersistError::IllegalTransition { .. })),
+            matches!(moved, Err(PersistError::UnauditedStateChange { .. })),
             "{moved:?}"
         );
     }
