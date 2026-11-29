@@ -1528,8 +1528,8 @@
     },
     {
       "path": "crates/hoh-client/tests/ui_glyph_inventory.rs",
-      "bytes": 56895,
-      "sha256": "f2a6a0d8e93ee35b67193b735c49f420133532e368e10f5869eaf149f393a5e2"
+      "bytes": 89265,
+      "sha256": "31d3fe10992e6d4f3ff7104640e988e4aec4c137a77534ebd9a9569323d270d4"
     },
     {
       "path": "crates/hoh-core/Cargo.toml",
@@ -7358,8 +7358,8 @@
     },
     {
       "path": "tests/fixtures/terminal-width/ui-glyphs.json",
-      "bytes": 33945,
-      "sha256": "0afa9fad18b7c3eda9b0491b12fc2866068adf8c3c6230cb96947197ecfe1ec6"
+      "bytes": 482305,
+      "sha256": "abecd90a02d6ae2549b2fc26a0a129c47f63cb477e0670dc9fdb1d03a23b8318"
     },
     {
       "path": "tools/agent_task.py",
