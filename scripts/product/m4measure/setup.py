@@ -615,7 +615,8 @@ class Driver:
         argv = [c.m4_measure, 'drive', '--dir', self.dir, '--path', c.path, '--project', c.project, '--after', c.after,
                 '--host-identity', json.dumps(host), '--agent-record', c.agent / 'developer.jsonl', '--exec',
                 c.p.exec_id, '--count', self.count, '--steers', self.steers]
-        self.rec = c.p.launcher(c.path, argv, cwd=c.project, files=self.dir, path_env=c.search_path())
+        # The driver needs no test PATH (and never the scope path's systemd-run forwarder).
+        self.rec = c.p.launcher(c.path, argv, cwd=c.project, files=self.dir)
         ready = self.wait_file('ready.json', 60)
         self.rec['ready'] = ready
         c.p.driver_readback(self.rec, int(ready['pid']))

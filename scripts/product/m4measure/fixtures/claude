@@ -149,7 +149,8 @@ def turn(text):
         subprocess.run(git + ['commit', '-qm', 'm4 setup specification'], check=True, stdout=sys.stderr)
         result(ident)
         return 'fixture specification committed'
-    if role in ('qa', 'reviewer') and '被验证的任务' in text:
+    # A verification names the verified task in its identity header (the role contract's prose mentions it too).
+    if role in ('qa', 'reviewer') and '被验证的任务' in ident:
         return verifier(role, ident, text)
     if role == 'reviewer':
         # A review opened in D must be cancelled with D, so the load run exercises the intake itself.
