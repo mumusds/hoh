@@ -7,6 +7,7 @@ enum Shape {
     Root,
     Task,
     Transition,
+    HandoffTuple,
     Verifiers,
     Fanout(String),
     Scalar,
@@ -98,6 +99,7 @@ impl Parser {
             return true;
         }
         match self.kind.as_str() {
+            "handoff.prepared" => matches!(key, "from" | "to"),
             "plan.imported" | "verification.round_opened" => key == "tasks",
             "verification.round_closed" => matches!(key, "tasks" | "published" | "round_id"),
             "attempt.created" => matches!(key, "state" | "task_transition"),
@@ -130,6 +132,7 @@ impl Parser {
         match &p.shape {
             Shape::Root if !self.selected(p.key.as_deref().unwrap_or("")) => Shape::Skip,
             Shape::Root => match p.key.as_deref().unwrap_or("") {
+                "from" | "to" if self.kind == "handoff.prepared" => Shape::HandoffTuple,
                 "tasks" => Shape::Verifiers,
                 "promoted" | "published" => Shape::Fanout(p.key.clone().unwrap_or_default()),
                 "task_transition" => Shape::Transition,
@@ -157,6 +160,13 @@ impl Parser {
             }
             Shape::Transition => {
                 if matches!(p.key.as_deref(), Some("from" | "to")) {
+                    Shape::Scalar
+                } else {
+                    Shape::Skip
+                }
+            }
+            Shape::HandoffTuple => {
+                if matches!(p.key.as_deref(), Some("role_epoch" | "session_id")) {
                     Shape::Scalar
                 } else {
                     Shape::Skip
@@ -690,6 +700,43 @@ mod tests {
             ]
         );
         assert_eq!(decode("plan.imported", source, false)?, (header, members));
+        Ok(())
+    }
+    #[test]
+    fn s5_impl5_h13_stream_preserves_tuples_at_every_restart_boundary() -> Result<(), String> {
+        let source = br#"{"role":"developer","role_epoch":9,"from":{"session_id":"s\u4e2d","role_epoch":7,"ignored":{"text":"unused"}},"to":{"session_id":"other","role_epoch":9}}"#;
+        let expected = serde_json::json!({"role":"developer","role_epoch":9,
+            "from":{"session_id":"s中","role_epoch":7},
+            "to":{"session_id":"other","role_epoch":9}});
+        for restart in [false, true] {
+            let (header, members) = decode("handoff.prepared", source, restart)?;
+            assert_eq!(header, expected);
+            assert!(
+                members.is_empty(),
+                "H13 tuples are fixed identities, not fanout"
+            );
+        }
+        let source = format!(
+            "{{\"from\":{{\"ignored\":\"{}\",\"session_id\":\"real\",\"role_epoch\":7}},\"to\":null}}",
+            "x".repeat(2 << 20)
+        );
+        let mut parser = Parser::new("handoff.prepared");
+        while parser.pos < source.len() as u64 {
+            parser.feed(source.as_bytes()[parser.pos as usize])?;
+            if parser.pos.is_multiple_of(4096) {
+                let checkpoint = serde_json::to_vec(&parser).map_err(|e| e.to_string())?;
+                assert!(
+                    checkpoint.len() < 2048,
+                    "unknown tuple fields must stay bounded"
+                );
+                parser = serde_json::from_slice(&checkpoint).map_err(|e| e.to_string())?;
+            }
+        }
+        parser.finish()?;
+        assert_eq!(
+            parser.header,
+            serde_json::json!({"from":{"session_id":"real","role_epoch":7},"to":null})
+        );
         Ok(())
     }
     #[test]
