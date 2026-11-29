@@ -3227,6 +3227,24 @@ async fn a_siblings_rows_published_after_a_round_opened_are_not_its_history() ->
         .reconcile_verification("R", Default::default())
         .await?;
     assert_eq!(first_close.closed.len(), 1, "{first_close:?}");
+    let conn = Connection::open(&path)?;
+    let published = crate::persistence::closing::tests::assert_matches_legacy(
+        &conn,
+        &c1,
+        "AC-2-01",
+        Some("s1"),
+        "sibling published after round 2 opened",
+    )?;
+    assert_eq!(published.len(), 1);
+    let round2_seq: i64 = conn.query_row(
+        "SELECT seq FROM events WHERE event_id = ?1",
+        [crate::ids::child_id(
+            &crate::ids::child_id(&c1, "round/2"),
+            "opened",
+        )],
+        |r| r.get(0),
+    )?;
+    assert!(published[0].seq > round2_seq);
     let [qa2, _] = settle_verifiers(&store, &path, "PASS", "PASS").await?;
     evidence_with(
         &path,
@@ -3242,6 +3260,70 @@ async fn a_siblings_rows_published_after_a_round_opened_are_not_its_history() ->
         second.closed,
         [(crate::ids::child_id(&c1, "round/2"), "passable".to_owned())]
     );
+    let published = crate::persistence::closing::tests::assert_matches_legacy(
+        &conn,
+        &c1,
+        "AC-2-01",
+        Some("s1"),
+        "sibling window after both closes",
+    )?;
+    assert_eq!(published.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn siblings_closed_in_one_transaction_keep_their_publication_window() -> R {
+    // Decision 11's history (M2T16R-04, I2, -754): round 1 (D) records a FAIL row of AC-2-01 before round 2 (E, whose
+    // scope AC-2-01 is) opens, but its rows are published only when round 1 closes, after that. Round 2 judges AC-2-01
+    // by the rows visible when it opened and its own: its own PASS, so it is passable whatever the closing order.
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(dir.path())?;
+    let first = freeze_of('b');
+    let c1 = first.sealed.candidate_id.clone();
+    store
+        .complete_writer_attempt(completion(freeze(first, result(None)?)))
+        .await?;
+    second_writer(&path, "E", "AE")?;
+    let [qa1, _] = settle_verifiers(&store, &path, "PASS", "PASS").await?;
+    evidence_with(
+        &path,
+        (&qa1, &c1, "g1-rec"),
+        ("unit", "FAIL"),
+        &[("AC-2-01", "TEST-2-01", "FAIL")],
+        &[("TEST-2-01", "test_2_01_orders", "FAIL")],
+    )?;
+    store
+        .complete_writer_attempt(WriterCompletion {
+            attempt_id: "AE".to_owned(),
+            ..completion(freeze(freeze_of('b'), result_of("E", "AE")?))
+        })
+        .await?;
+    // Both rounds settle before one reconcile; the second classification must see the first publication.
+    let [qa2, _] = settle_verifiers(&store, &path, "PASS", "PASS").await?;
+    evidence_with(
+        &path,
+        (&qa2, &c1, "g2-rec"),
+        ("unit", "PASS"),
+        &[("AC-2-01", "TEST-2-01", "PASS")],
+        &[("TEST-2-01", "test_2_01_orders", "PASS")],
+    )?;
+    let second = store
+        .reconcile_verification("R", Default::default())
+        .await?;
+    assert_eq!(second.closed.len(), 2, "{second:?}");
+    assert_eq!(
+        second.closed[1],
+        (crate::ids::child_id(&c1, "round/2"), "passable".to_owned())
+    );
+    let conn = Connection::open(&path)?;
+    let published = crate::persistence::closing::tests::assert_matches_legacy(
+        &conn,
+        &c1,
+        "AC-2-01",
+        Some("s1"),
+        "sibling window after both closes",
+    )?;
+    assert_eq!(published.len(), 2);
     Ok(())
 }
 
