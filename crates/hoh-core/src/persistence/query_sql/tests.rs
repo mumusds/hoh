@@ -139,13 +139,132 @@ fn registered_query_plans_use_declared_identity_and_range_searches() -> R {
     Ok(())
 }
 
+// A reader may pass a Connection only into the audited closure. Local helper bodies are
+// scanned in full; the two external UI helpers and the statement factory are scanned below.
+fn connection_escapes(source: &str) -> bool {
+    use std::collections::BTreeSet;
+    let parameters =
+        regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&(?:mut\s+)?(?:rusqlite::)?Connection")
+            .unwrap();
+    let mut connections: BTreeSet<String> = parameters
+        .captures_iter(source)
+        .map(|c| c[1].to_owned())
+        .collect();
+    let aliases = regex::Regex::new(
+        r"let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*&?([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .unwrap();
+    loop {
+        let previous = connections.len();
+        for c in aliases.captures_iter(source) {
+            let tail = source[c.get(0).unwrap().end()..].trim_start();
+            if c[1] != *"_"
+                && connections.contains(&c[2])
+                && (tail.starts_with(';') || tail.starts_with(".unchecked_transaction("))
+            {
+                connections.insert(c[1].to_owned());
+            }
+        }
+        if previous == connections.len() {
+            break;
+        }
+    }
+    let definitions = regex::Regex::new(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[(<]").unwrap();
+    let local: BTreeSet<String> = [
+        source,
+        include_str!("../input_page.rs"),
+        include_str!("../timeline.rs"),
+        include_str!("../evidence_page.rs"),
+        include_str!("../ui_task.rs"),
+        include_str!("../pages.rs"),
+    ]
+    .into_iter()
+    .flat_map(|s| {
+        definitions
+            .captures_iter(s.split("#[cfg(test)]").next().unwrap())
+            .map(|c| c[1].to_owned())
+    })
+    .collect();
+    let calls = regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_:.]*)\s*\(").unwrap();
+    for c in calls.captures_iter(source) {
+        let name = &c[1];
+        let begin = c.get(0).unwrap().end();
+        let mut nesting = 0;
+        let mut quoted = false;
+        let mut escaped = false;
+        let mut start = begin;
+        let mut args = Vec::new();
+        for (offset, ch) in source[begin..].char_indices() {
+            let at = begin + offset;
+            if quoted {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quoted = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => quoted = true,
+                '(' | '[' | '{' => nesting += 1,
+                ')' if nesting == 0 => {
+                    args.push(source[start..at].trim());
+                    break;
+                }
+                ')' | ']' | '}' => nesting -= 1,
+                ',' if nesting == 0 => {
+                    args.push(source[start..at].trim());
+                    start = at + 1;
+                }
+                _ => {}
+            }
+        }
+        let passes = args.iter().any(|a| {
+            connections.contains(a.trim_start_matches('&').trim_start_matches("mut ").trim())
+        });
+        if !passes {
+            continue;
+        }
+        let allowed = matches!(
+            name,
+            "stmt"
+                | "super::query_sql::stmt"
+                | "drop"
+                | "stats.registered_row"
+                | "stats.registered_row_optional"
+                | "super::ui::status_counted"
+                | "super::ui::tail_hidden_counted"
+                | "status_counted"
+        ) || (!name.contains([':', '.']) && local.contains(name));
+        if !allowed {
+            eprintln!("unregistered Connection callee {name}, args={args:?}");
+            return true;
+        }
+    }
+    false
+}
+
 fn unregistered(source: &str) -> bool {
+    if connection_escapes(source) {
+        return true;
+    }
     let compact: String = source
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .replace("r#", "");
+    for tail in compact.split(".execute_batch(").skip(1) {
+        if !["\"BEGIN\")", "\"COMMIT\")", "\"ROLLBACK\")"]
+            .iter()
+            .any(|allowed| tail.starts_with(allowed))
+        {
+            return true;
+        }
+    }
     for method in [
+        "execute",
         "query_row",
         "query_map",
         "query",
@@ -544,4 +663,17 @@ fn cr044_all_four_reader_routes_and_transitive_helpers_are_registered() {
     assert!(!facade.contains(".prepare("));
     assert!(facade.contains("let path = REGISTER"));
     assert!(include_str!("../pages.rs").contains("id: super::query_sql::StmtId"));
+}
+
+#[test]
+fn cr044_guard_refuses_external_connection_helpers_and_transaction_sql_bypass() {
+    for source in [
+        "fn route(conn: &Connection) { external::hidden_query(conn); }",
+        "fn route(db: &Connection) { let alias = db; external::hidden_query(alias); }",
+        "fn route(conn: &Connection) { let helper = external::hidden_query; helper(conn); }",
+        "fn route(conn: &Connection) { conn.execute_batch(\"SELECT * FROM events\"); }",
+        "fn route(conn: &Connection) { conn.execute(dynamic_sql, []); }",
+    ] {
+        assert!(unregistered(source), "transitive escape: {source}");
+    }
 }
