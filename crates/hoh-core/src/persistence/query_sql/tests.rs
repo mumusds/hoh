@@ -131,7 +131,11 @@ fn registered_query_plans_use_declared_identity_and_range_searches() -> R {
             );
         }
     }
-    eprintln!("CR044_REGISTER registered={} plan_tested={}",REGISTER.len(),REGISTER.len());
+    eprintln!(
+        "CR044_REGISTER registered={} plan_tested={}",
+        REGISTER.len(),
+        REGISTER.len()
+    );
     Ok(())
 }
 

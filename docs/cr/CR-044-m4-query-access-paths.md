@@ -2223,7 +2223,7 @@ CR044-105 要求不完整生命周期事件为空语义变化，并在原 genera
 本节覆盖 E.4.4/E.4.5 的等待状态；此前复现与证据保留为历史。实施起点为 `15b8d1981aeec254e3bb1a90b78446b653b5f3c8`，CR 仍为 DRAFT。每个复制值由它自己的提交事件与不可变身份确定，不能通过当前 mutable 行补历史。审计发现缺字段时在生产者追加决定字段，不改变旧字段含义；只有加法字段无法确定值或本 CR 与代码矛盾才停止该部分，并继续独立部分。
 
 - **P32 repair**：`repair_in` 的拒绝 `need_decision` 追加 `task_transition`；实际改变 Task 时为 `{"from":"<旧状态>","to":"BLOCKED"}`，hold=true、已 BLOCKED 或终态时为 null。两种请求的既有字段与权威行为保持。共享 reducer 严格消费该字段，不能从 reason、当前 Task 或 hold 的默认值猜测。
-- **旧 repair 历史**：`reason=local_repairs_exhausted` 且缺 `task_transition` 走 CR044-105；空语义变化、诊断包含 source event 与 ambiguity，Task 保持此前派生状态直到下一决定事件。fixture 的 events_by_kind 无该 kind，不更改百万 C5 负载。
+- **旧 repair 历史**：`reason=local_repairs_exhausted/protocol_repairs_exhausted`，或 `reason=reverify_exhausted` 且含 repair 计数 `count/limit`，缺 `task_transition` 时走 CR044-105；空语义变化、诊断包含 source event 与 ambiguity，Task 保持此前派生状态直到下一决定事件。fixture 的 events_by_kind 无该 kind，不更改百万 C5 负载。
 - **其它决定字段**：对 E.4 任一 P-row，若相同已有 payload 允许不同复制值，在原生产事件追加明确 `task_transition`（单 Task）或 `task_transitions`（每项含 task_id/from/to），缺失身份时追加 task_id/attempt_id。写端在实际状态转换的同一事务构造这些事实，不让 reducer 从 mutable state 合成。涉及 Attempt started_at 时仍遵守 §3.2 的 write-once 源规则，不修改既有字段含义。具体补充与对应 P-row、真实 Store 红绿证据必须随实现列明。
 - **effective**：004 的 ui_event_index 新增 NOT NULL 0/1 `effective`（默认0）；原 kind 不变。同一 reducer pass 在 live/backfill 中先验证/分类，再写该位。损坏生命周期与不可分类事件为0；可解释生命周期为1。不得在查询时扫描无效前缀。
 - **查询登记替换**：TailKind/TailResumed 使用 `ui_events_effective_kind_h(run_id,kind,effective,seq)` 的 exact run/kind/effective=1 和 seq≤H seek，绑定调用者的 serving generation；分别 LIMIT1/LIMIT4，源 payload 经 events rowid 点取。TailResumed 保留既有 incomplete 之后的有界顺序语义。无效尾事件不遮住此前有效事实。以下新增登记覆盖附录 A 的旧 Q57/Q58；旧 SQL 保留为历史，不作实施批准。
@@ -2269,3 +2269,8 @@ ui_task_in 在调用者读事务内以 ServingGeneration 和固定 H 取 TaskWin
 Deferred publication 直接使用 EvidencePublishedAtH（generation/evidence_id/seq≤H），不再猜 round1–4 或 task 后缀、不解码整份 published 数组。非标准 round ID 的 publication 红灯转绿；同 H 在发布前后保持一致。删除不再使用的任意 SQL QueryStats 包装入口。四个完整路由源文件、pages 包装层、status_counted/tail_hidden_counted 以及唯一登记 prepare_cached 门面受守卫覆盖；重命名 Connection、动态 SQL、UFCS/prepare_cached 等旧拒绝样本保留。
 
 本轮 098-four-route-green 日志的38项通过。完整 ui_task（非仅 phase）在同 Run N=1000/16N=16000 的旧、深、当前 H 分别均为151/151 VM steps、8/8 statements、0 fullscan；后续 NULL winner 与旧 H 不变均有断言。登记为68个唯一 StmtId，四读取路由守卫涉及39个唯一 StmtId，其余包含 writer/checkpoint 辅助项；不同于旧附录A的60个执行点。后续全回归、Host kill 和正式成本以最终 HEAD 的新记录为准。
+
+
+#### E.5.4 repair 三分支的旧历史
+
+repair_in 的 Local、Protocol、Reverify 都接受 hold；缺决定字段时不能只诊断 Local。Protocol 同样空变化；Reverify 的带 count/limit 事件是 repair_in 拒绝，与 closing 对其它 source 发出的无 count/limit 的确定 BLOCKED 事件区分。流式验证也保留 count/limit 以调用同一 classifier。本轮117红灯确认旧 Protocol 被错误猜为 BLOCKED；新事件仍完整按 task_transition 处理。

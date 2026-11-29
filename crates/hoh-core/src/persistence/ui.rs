@@ -8,6 +8,8 @@ use serde_json::Value;
 #[cfg(test)]
 pub(super) mod audit;
 mod backfill;
+#[cfg(test)]
+mod producers;
 mod reducer;
 mod stream;
 

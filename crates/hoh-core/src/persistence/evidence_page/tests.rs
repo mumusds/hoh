@@ -1467,3 +1467,86 @@ fn cr044_deferred_publication_uses_explicit_evidence_identity_at_every_h() -> R 
     );
     Ok(())
 }
+
+#[test]
+fn cr044_publication_whole_page_deep_limit_500_n16_all_h() -> R {
+    let mut measured = Vec::new();
+    for n in [1000, 16000] {
+        let (conn, _, _) = seed_evidence_scale(0, "filler_events_dense")?;
+        conn.execute_batch("BEGIN; INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES('review-task','r1','s1','IMPLEMENTED','reviewer',2);")?;
+        let mut ids = Vec::new();
+        for i in 0..n {
+            let id = format!("deferred-{i:06}");
+            ids.push(id.clone());
+            conn.execute("INSERT INTO evidence VALUES(?1,'c1','a1','art-1','unit','check','PASS','product','now')",[&id])?;
+            conn.execute(
+                "INSERT INTO acceptance_results VALUES('AC-2','s1','c1',?1,'PASS','ok')",
+                [&id],
+            )?;
+            let payload = json!({"evidence_id":id,"candidate_id":"c1","deferred_rows":true});
+            conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r1','evidence.recorded',?2,'now')",params![child_id(&id,"evidence"),payload.to_string()])?;
+            super::super::ui::inserted(
+                &conn,
+                conn.last_insert_rowid(),
+                Some("r1"),
+                "evidence.recorded",
+                &payload,
+            )?;
+        }
+        let old_h: i64 = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+        let payload = json!({"round_id":"arbitrary/round/100","candidate_id":"c1","tasks":{"qa":"t1","reviewer":"review-task"},"published":ids});
+        conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p','noncanonical-published','r1','verification.round_closed',?1,'now')",[payload.to_string()])?;
+        let published = conn.last_insert_rowid();
+        super::super::ui::inserted(
+            &conn,
+            published,
+            Some("r1"),
+            "verification.round_closed",
+            &payload,
+        )?;
+        conn.execute_batch("COMMIT")?;
+        let mut cases = Vec::new();
+        for h in [old_h, published] {
+            for limit in [1, 500] {
+                for deep in [false, true] {
+                    let cursor = Cursor {
+                        route: ROUTE.into(),
+                        run: Some("r1".into()),
+                        query_digest: query_digest(
+                            &json!({"candidate_id":null,"test_id":null,"limit":limit}),
+                        ),
+                        h,
+                        generation: 1,
+                        position: if deep {
+                            (n / 2 + 5).to_string()
+                        } else {
+                            "5".into()
+                        },
+                    }
+                    .encode();
+                    let (page, stats) =
+                        query_with_stats(&conn, "r1", None, None, limit, Some(&cursor))
+                            .expect("whole publication page");
+                    assert_eq!(page.items.len(), limit);
+                    assert!(
+                        page.items
+                            .iter()
+                            .all(|i| i.results.len() == usize::from(h == published))
+                    );
+                    assert_eq!(stats.fullscan_steps, 0);
+                    cases.push(stats);
+                    eprintln!(
+                        "CR044_PUBLICATION_BUDGET n={n} h={h} limit={limit} deep={deep} stats={stats:?}"
+                    );
+                }
+            }
+        }
+        measured.push(cases);
+    }
+    for (a, b) in measured[0].iter().zip(&measured[1]) {
+        assert!(b.vm_steps * 2 <= a.vm_steps * 3, "N={a:?};16N={b:?}");
+        assert!(b.rows_read * 2 <= a.rows_read * 3);
+        assert!(b.payloads_decoded * 2 <= a.payloads_decoded * 3);
+    }
+    Ok(())
+}
