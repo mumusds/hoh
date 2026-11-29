@@ -511,7 +511,10 @@ fn fixture_case(case_script: &str, name: &str) -> R {
         path
     };
     let out = Command::new("python3")
-        .arg(repo.join("crates/hoh-app/tests/m4measure").join(case_script))
+        .arg(
+            repo.join("crates/hoh-app/tests/m4measure")
+                .join(case_script),
+        )
         .arg(name)
         .arg(base)
         .env("HOH_R3_HOH", env!("CARGO_BIN_EXE_hoh"))
