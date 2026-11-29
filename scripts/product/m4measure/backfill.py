@@ -1,0 +1,388 @@
+"""ADR-042 decision 3 `backfill`: the orchestrator's own observation of one upgraded clone (CR:317, M4T03R-203/-306/-502).
+
+One subcase per clone of fixture_verify step 6, both on the service path (the installed release hoh, its hoh-host@ unit,
+systemd's Restart=on-failure after a crash):
+
+- t0 is CLOCK_MONOTONIC before the first client call (`hoh attach <ended run> --output json`); the client's exit and
+  stderr are facility observations only (its 10 s wait is not the 30 s bound; not ended within 120 s is a facility FAIL);
+- first ready: this orchestrator polls `<p>/.hoh/host.json` (a live process: pid and start time) and `GET /healthz`
+  every 50 ms; the first 200 is ready;
+- host.log is held as segment inodes (backfill_log.HostLog); the normal clone records when the `index_ready=true` line
+  was read; the kill clone SIGKILLs the identity-checked host through a pidfd at the first progress line with
+  0 < indexed_through < target_watermark, then waits for the restarted host's identity, `reconcile.completed` on SSE
+  (kill->reconcile, an upper bound), `/healthz` (kill->ready) and its first `ui.backfill.begin`, rereads the whole
+  stream and applies the resume criteria;
+- after the host stopped, candidate_readback's invariants and index digest at the fixture's largest seq.
+
+The release dispatcher supplies the private manager's client service and unit readback (decision 1, slice R2); tests
+supply their own through `Launch`. Hooks exist only for tests (the delayed signal, the delayed reread, the rotation
+prefill, the first-attach barrier); the release entry passes none.
+"""
+from __future__ import annotations
+from dataclasses import dataclass, field
+import http.client
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import time
+from typing import Callable, Optional
+
+import backfill_log
+import candidate_readback
+
+POLL_S = 0.05
+FIRST_READY_S = 30.0
+RECONCILE_S = 30.0
+READY_S = 30.0
+CLIENT_FACILITY_S = 120.0
+BACKFILL_S = 600.0
+DEFAULT_SEGMENT_BYTES, DEFAULT_SEGMENTS = 8388608, 5
+
+
+def mono():
+    return time.monotonic()
+
+
+def start_time(pid):
+    """Field 22 of /proc/<pid>/stat (clock ticks since boot) as text; None when there is no such process."""
+    try:
+        stat = Path(f'/proc/{pid}/stat').read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return stat[stat.rindex(b')') + 1:].split()[19].decode()
+
+
+def boot_id():
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def host_json(project):
+    try:
+        return json.loads((Path(project) / '.hoh/host.json').read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def healthz(port, timeout=1.0):
+    try:
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+        try:
+            c.request('GET', '/healthz', headers={'Host': f'127.0.0.1:{port}'})
+            return c.getresponse().status == 200
+        finally:
+            c.close()
+    except OSError:
+        return False
+
+
+def observability(project):
+    """The two host.log settings the host uses: the project's `[observability]`, else the defaults (CR-028)."""
+    import tomllib
+    try:
+        config = tomllib.loads((Path(project) / '.hoh/config.toml').read_text())
+    except FileNotFoundError:
+        config = {}
+    o = config.get('observability', {})
+    return int(o.get('log_segment_bytes', DEFAULT_SEGMENT_BYTES)), int(o.get('log_segments', DEFAULT_SEGMENTS))
+
+
+def wait_ready(project, since, limit, not_pid=None, poll=None):
+    """Poll host.json for a live host other than `not_pid` and /healthz; {'identity', 'host', 'ready_mono'}."""
+    end = since + limit
+    identity = None
+    while mono() < end:
+        if poll:
+            poll()
+        info = host_json(project)
+        if info and isinstance(info.get('pid'), int) and info['pid'] != not_pid:
+            start = start_time(info['pid'])
+            if start is not None:
+                identity = (info['pid'], start, boot_id())
+                if healthz(info['port']):
+                    return {'identity': identity, 'host': info, 'ready_mono': mono()}
+        time.sleep(POLL_S)
+    return {'identity': identity, 'host': None, 'ready_mono': None}
+
+
+def kill(identity, timeout=30.0):
+    """SIGKILL the host named by (pid, start time) through a pidfd opened before its start time is read again; wait
+    for its end. (kill_mono, ended_mono); never a signal to another process."""
+    pid, start, _boot = identity
+    fd = os.pidfd_open(pid)
+    try:
+        if start_time(pid) != start:
+            raise ProcessLookupError(f'{pid} is no longer the host started at {start}')
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        killed = mono()
+        p = select.poll()
+        p.register(fd, select.POLLIN)
+        if not p.poll(timeout * 1000):
+            raise TimeoutError(f'host {pid} did not end within {timeout} s of SIGKILL')
+        return killed, mono()
+    finally:
+        os.close(fd)
+
+
+def sse_reconcile(host, after, limit):
+    """The receipt time of the first `reconcile.completed` after seq `after` on the host's SSE stream, or None."""
+    port, token = host['port'], host['token']
+    end = mono() + limit
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=max(0.1, limit))
+    try:
+        c.request('GET', f'/v1/events?after={int(after)}&kinds=reconcile.completed',
+                  headers={'Host': f'127.0.0.1:{port}', 'X-HoH-Token': token, 'Accept': 'text/event-stream'})
+        r = c.getresponse()
+        if r.status != 200:
+            return None
+        seen = b''
+        while mono() < end:
+            c.sock.settimeout(max(0.05, end - mono()))
+            try:
+                chunk = r.read1(65536)
+            except TimeoutError:
+                return None
+            if not chunk:
+                return None
+            seen += chunk
+            if b'reconcile.completed' in seen:
+                return mono()
+        return None
+    except OSError:
+        return None
+    finally:
+        c.close()
+
+
+@dataclass
+class Launch:
+    """How the subcase starts its client and reads its unit: the release dispatcher's private manager (R2) or a test's
+    own manager. `client()` starts `hoh attach <run> --output json` and returns an object with `poll()` (exit code or
+    None) and `result()` (exit, stderr); `unit(pid)` reads back the unit of a host (MainPID must be pid); `stop()`
+    stops the host through its unit."""
+    client: Callable[[], object]
+    unit: Callable[[int], dict]
+    stop: Callable[[], dict]
+
+
+@dataclass
+class Hooks:
+    """Test-only timing hooks; the release entry passes none."""
+    signal_delay_s: float = 0.0                       # after reading the trigger line, before the signal
+    reread_after_restart_progress: bool = False       # reread only once the restarted host wrote begin and a progress
+    before_restart: Optional[Callable[[], None]] = None   # once the killed host ended (the rotation prefill)
+    attach_when: Optional[Callable[[], bool]] = None      # the first attach waits until this holds
+    reread_now: list = field(default_factory=list)    # filled with the immediate reread's P_last, for the variant
+
+
+def records_of(log):
+    found, torn = backfill_log.records(log.lines(), log.locate)
+    return found, torn
+
+
+def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readback=None, ranges=None,
+            deadline=None, hooks=None):
+    """Run one clone. Returns its record (also written to `out`, the m4/backfill/<clone>.json path)."""
+    hooks = hooks or Hooks()
+    project = Path(project)
+    segment_bytes, segments = observability(project)
+    rec = {'clone': name, 'project': str(project), 'kill': kill_it, 'status': 'FAIL', 'failures': [],
+           'log_segment_bytes': segment_bytes, 'log_segments': segments, 'bounds_s': {
+               'first_ready': FIRST_READY_S, 'kill_reconcile': RECONCILE_S, 'kill_ready': READY_S}}
+    bad = rec['failures']
+    deadline = deadline or (mono() + BACKFILL_S)
+    log = backfill_log.HostLog(project / '.hoh', segment_bytes, segments)
+    attached = [False]
+
+    def poll_log():
+        if not attached[0]:
+            if hooks.attach_when is not None and not hooks.attach_when():
+                return
+            attached[0] = True
+        log.poll()
+
+    hosts = []
+    try:
+        t0 = mono()
+        rec['t0_mono'] = t0
+        client = launch.client()
+        first = wait_ready(project, t0, min(FIRST_READY_S, deadline - t0), poll=poll_log)
+        if first['ready_mono'] is None:
+            bad.append({'code': 'BACKFILL_FIRST_READY_BOUND', 'detail': f'no ready host within {FIRST_READY_S} s',
+                        'identity': first['identity']})
+            return rec
+        ident = first['identity']
+        hosts.append(ident)
+        rec['first_ready_s'] = first['ready_mono'] - t0
+        rec['first_ready_gap_to_client_wait_s'] = rec['first_ready_s'] - 10.0
+        rec['identities'] = [{'pid': ident[0], 'start_time': ident[1], 'boot_id': ident[2],
+                              'unit': launch.unit(ident[0])}]
+        poll_log()
+        trigger = ready_line = None
+        while mono() < deadline:
+            poll_log()
+            found, _ = records_of(log)
+            mine = [r for r in found if r.identity == ident and r.kind == 'progress']
+            if kill_it:
+                trigger = next((r for r in mine if 0 < r.indexed_through < r.target_watermark), None)
+                if trigger is not None or any(r.index_ready for r in mine):
+                    break
+            else:
+                ready_line = next((r for r in mine if r.index_ready), None)
+                if ready_line is not None:
+                    rec['index_ready_s'] = mono() - t0
+                    break
+            time.sleep(POLL_S)
+        if kill_it:
+            if trigger is None:
+                bad.append({'code': 'BACKFILL_KILL_MISSED', 'detail': 'no progress line with 0 < indexed_through < '
+                            'target_watermark before index_ready or the deadline'})
+                return rec
+            rec['P_seen'] = trigger.indexed_through
+            rec['trigger'] = {'offset': trigger.offset, 'generation': trigger.generation,
+                              'indexed_through': trigger.indexed_through, 'target_watermark': trigger.target_watermark}
+            if hooks.signal_delay_s:
+                time.sleep(hooks.signal_delay_s)
+            log.poll()
+            rec['bytes_at_kill'] = len(log.stream())
+            kill_mono, ended_mono = kill(ident)
+            rec['kill_mono'], rec['killed_ended_mono'] = kill_mono, ended_mono
+            # Immediately after the end is confirmed: the whole stream again (M4T03R-306 step 1).
+            stream = log.reread()
+            found, _ = records_of(log)
+            last = [r for r in found if r.identity == ident and r.kind == 'progress']
+            rec['P_last_immediate'] = last[-1].indexed_through if last else None
+            hooks.reread_now.append(rec['P_last_immediate'])
+            rec['bytes_at_immediate_reread'] = len(stream)
+            if hooks.before_restart:
+                hooks.before_restart()
+            second = wait_ready(project, kill_mono, min(READY_S, deadline - kill_mono), not_pid=ident[0],
+                                poll=poll_log)
+            if second['ready_mono'] is None:
+                bad.append({'code': 'BACKFILL_READY_BOUND', 'detail': f'no restarted ready host within {READY_S} s'})
+                return rec
+            restarted = second['identity']
+            hosts.append(restarted)
+            rec['identities'].append({'pid': restarted[0], 'start_time': restarted[1], 'boot_id': restarted[2],
+                                      'unit': launch.unit(restarted[0])})
+            rec['kill_ready_s'] = second['ready_mono'] - kill_mono
+            got = sse_reconcile(second['host'], trigger.target_watermark,
+                                max(0.1, kill_mono + RECONCILE_S - mono()))
+            rec['kill_reconcile_s'] = None if got is None else got - kill_mono
+            if got is None:
+                bad.append({'code': 'BACKFILL_RECONCILE_BOUND', 'detail': f'no reconcile.completed within {RECONCILE_S} s'})
+            # The restarted host's first begin (and, for the delayed reread, a progress after it).
+            def restarted_wrote():
+                f, _ = records_of(log)
+                kinds = [r.kind for r in f if r.identity == restarted]
+                return 'begin' in kinds and (not hooks.reread_after_restart_progress or 'progress' in kinds)
+            while mono() < deadline and not restarted_wrote():
+                poll_log()
+                time.sleep(POLL_S)
+            stream = log.reread() if hooks.reread_after_restart_progress else stream
+            rec['bytes_at_reread'] = len(stream)
+            found, _ = records_of(log)
+            codes, values = backfill_log.checkpoint(found, ident, restarted, rec['P_seen'])
+            rec['checkpoint'] = values
+            bad += [{'code': c, 'detail': d} for c, d in codes]
+            if hooks.reread_after_restart_progress:
+                rec['last_progress_is_restarted'] = bool(found) and [r for r in found if r.kind == 'progress'][-1].identity == restarted
+            ident = restarted
+        while mono() < deadline:
+            poll_log()
+            found, _ = records_of(log)
+            ready = next((r for r in found if r.identity == ident and r.index_ready), None)
+            if ready is not None:
+                rec['index_ready_s'] = mono() - t0
+                break
+            time.sleep(POLL_S)
+        else:
+            bad.append({'code': 'BACKFILL_NOT_READY', 'detail': 'index_ready=true not read before the deadline'})
+        rec['client'] = client_result(client, t0)
+        if rec['client'].get('facility_fail'):
+            bad.append({'code': 'BACKFILL_CLIENT_FACILITY', 'detail': rec['client']})
+        rec['stop'] = launch.stop()
+        log.reread()
+        found, torn = records_of(log)
+        kills = [(hosts[0], hosts[1])] if kill_it and len(hosts) == 2 else []
+        bad += [{'code': c, 'detail': d} for c, d in backfill_log.attribute(found, torn, hosts, kills)]
+        rec['log'] = log.summary()
+        rec['offsets'] = {f'{i[0]}/{i[1]}': {
+            'begin': next((r.offset for r in found if r.identity == i and r.kind == 'begin'), None),
+            'last': max((r.offset for r in found if r.identity == i), default=None)} for i in hosts}
+        rec['torn'] = torn
+        if helper is not None and fixture_readback is not None:
+            db = project / '.hoh/state.db'
+            inv, facts = candidate_readback.invariants(helper, db, project / '.hoh/objects', fixture_readback, ranges,
+                                                       mode='--readonly')
+            rec['invariants'] = facts
+            bad += inv
+            rec['index'] = candidate_readback.index_digest(helper, db, fixture_readback['max_seq'], mode='--readonly')
+            if not rec['index']['complete']:
+                bad.append({'code': 'BACKFILL_INVARIANT', 'detail': 'the index at the fixture watermark is incomplete'})
+        return rec
+    except (OSError, ValueError, backfill_log.LogError, candidate_readback.ReadbackError) as exc:
+        bad.append({'code': getattr(exc, 'code', 'BACKFILL_FACILITY'), 'detail': str(exc)})
+        return rec
+    finally:
+        rec['status'] = 'FAIL' if bad else 'PASS'
+        rec['reason'] = bad[0]['code'] if bad else None
+        try:
+            log.close()
+        finally:
+            if out is not None:
+                Path(out).parent.mkdir(parents=True, exist_ok=True)
+                Path(out).write_text(json.dumps(rec, indent=1, sort_keys=True, default=str) + '\n')
+
+
+def client_result(client, t0):
+    """The client's exit and stderr (facility observation): not ended within 120 s of t0 is a facility FAIL."""
+    while client.poll() is None and mono() < t0 + CLIENT_FACILITY_S:
+        time.sleep(POLL_S)
+    if client.poll() is None:
+        return {'exit': None, 'facility_fail': True, 'detail': f'client not ended within {CLIENT_FACILITY_S} s'}
+    exit_code, stderr = client.result()
+    return {'exit': exit_code, 'stderr_tail': stderr[-2000:], 'facility_fail': False,
+            'within_client_wait': exit_code == 0}
+
+
+def release_phase(evidence, limit_s, say):
+    """The release `backfill` phase: both clones of fixture_verify step 6, in series, sharing one budget of `limit_s`
+    (<= 600 s); each record bound into m4/backfill/<clone>.json. The service path is the private manager's (decision 1,
+    slice R2: `private.backfill_launch`); without it this phase fails and starts no substitute workload."""
+    import collect
+    evidence = Path(evidence)
+    fixture = collect.read_bound(evidence, evidence / 'm4/fixture.json')['fixture']
+    record = json.loads(collect.checked_file(evidence, fixture['record']).read_text())['record']
+    if record.get('status') != 'PASS':
+        raise ValueError('fixture_verify did not pass: no clone may be used')
+    manifest = json.loads(collect.checked_file(evidence, fixture['manifest']).read_text())
+    helper = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']['helper']['binary']
+    ranges = candidate_readback.ranges_of(evidence / 'm4/fixture/ranges.txt')
+    try:
+        import private
+        launcher = private.backfill_launch
+    except (ImportError, AttributeError):
+        raise ValueError('backfill needs the private manager service path of slice R2 (private.backfill_launch)') \
+            from None
+    run_id = manifest['readback']['iterations'][0][0]
+    deadline = mono() + min(limit_s, BACKFILL_S)
+    results = []
+    for clone in record['clones']:
+        project = Path(clone['root']) / 'project'
+        rec = subcase(clone['name'], project, launcher(evidence, clone['name'], project, run_id),
+                      kill_it=clone['name'] == 'backfill-kill', out=None, helper=helper,
+                      fixture_readback=manifest['readback'], ranges=ranges, deadline=deadline)
+        collect.bound_json(evidence, evidence / 'm4/backfill' / f'{clone["name"]}.json', {'backfill': rec})
+        results.append(rec)
+    index = [r.get('index', {}).get('digest') for r in results]
+    if len(index) == 2 and index[0] != index[1]:
+        results[-1]['failures'].append({'code': 'BACKFILL_INVARIANT', 'detail': f'index digests differ: {index}'})
+        results[-1]['status'], results[-1]['reason'] = 'FAIL', results[-1]['reason'] or 'BACKFILL_INVARIANT'
+        collect.bound_json(evidence, evidence / 'm4/backfill' / f'{results[-1]["clone"]}.json',
+                           {'backfill': results[-1]})
+    failed = [r for r in results if r['status'] != 'PASS']
+    say(json.dumps({'status': 'FAIL' if failed else 'PASS',
+                    'clones': {r['clone']: {'status': r['status'], 'reason': r['reason']} for r in results}}))
+    return 1 if failed else 0
