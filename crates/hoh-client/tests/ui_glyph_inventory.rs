@@ -91,6 +91,18 @@ const SELECTORS: &[&str] = &[
     "BorderType",
     "Borders",
 ];
+/// The strict and reserved keywords of edition 2024 (The Rust Reference, chapter "Keywords": strict keywords, and
+/// reserved keywords with `gen` reserved from edition 2024). A raw identifier of one is an identifier and never that
+/// keyword, so no comparison of the scan can mistake it; any other raw identifier refuses the scan. Checked against
+/// rustc 1.99.1 (`--edition 2024`): each is refused as a plain identifier and accepted raw (`crate`, `self`, `Self`
+/// and `super` cannot be raw), while `union`, `raw`, `safe`, `macro_rules`, `auto` and `default` are identifiers.
+const KEYWORDS: [&str; 52] = [
+    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
+    "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+    "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where",
+    "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "gen",
+];
 
 // ---------------------------------------------------------------------------------------------------------------
 // What ratatui draws by itself
@@ -405,6 +417,36 @@ fn implies_test(predicate: &Meta) -> Result<bool, String> {
 // ---------------------------------------------------------------------------------------------------------------
 // One file
 
+/// DC-M4T07S0c rule 1 over the tokens of a whole file, test code and macro bodies included: a raw identifier that is
+/// not a keyword refuses the scan, so no name the scan compares is raw.
+fn closed(text: &str, name: &str) -> Result<(), String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let tokens = TokenStream::from_str(text)
+        .map_err(|e| format!("{name}:{}: does not parse: {e}", e.span().start().line))?;
+    closed_tokens(tokens, name)
+}
+
+fn closed_tokens(stream: TokenStream, name: &str) -> Result<(), String> {
+    for tree in stream {
+        match tree {
+            TokenTree::Ident(id) => {
+                let text = id.to_string();
+                if let Some(word) = text.strip_prefix("r#")
+                    && !KEYWORDS.contains(&word)
+                {
+                    return Err(format!(
+                        "{name}:{}: the raw identifier {text} is refused: the scan compares names as written",
+                        id.span().start().line
+                    ));
+                }
+            }
+            TokenTree::Group(g) => closed_tokens(g.stream(), name)?,
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// A `mod name;` declaration: the inline modules around it, whether it is test-only, and where it is.
 struct ModDecl {
     inline: Vec<String>,
@@ -690,6 +732,10 @@ impl<'w> Scanner<'w> {
         let Ok(text) = std::fs::read_to_string(&target) else {
             return self.fail(span, "include! of a missing or non-UTF-8 file");
         };
+        if let Err(e) = closed(&text, &rel(self.root, &target)) {
+            self.error = Some(e);
+            return;
+        }
         self.found.reached.push(target.clone());
         let outer = std::mem::replace(&mut self.file, target);
         self.including.push(outer.clone());
@@ -1584,6 +1630,7 @@ fn member_inventory(ws: &Workspace, m: &Member, inv: &mut Inventory) -> Result<(
             let text = std::fs::read_to_string(&file).map_err(|e| format!("{name}: {e}"))?;
             let ast = syn::parse_file(&text)
                 .map_err(|e| format!("{name}:{}: does not parse: {e}", e.span().start().line))?;
+            closed(&text, &name)?;
             let whole_file = test_only(&ast.attrs)
                 .map_err(|(span, why)| format!("{name}:{}: {why}", span.start().line))?;
             let modules = if test_only_unit || whole_file {
@@ -2983,4 +3030,110 @@ fn ratatui_is_reached_only_under_its_own_name() {
         glyphs_of(&[("k/Cargo.toml", manifest), ("k/src/lib.rs", "")]),
         Ok(Vec::new())
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// DC-M4T07S0c regressions: the reproductions of S0b review round 3, red on 2d79d893.
+
+#[test]
+fn a_raw_identifier_that_is_not_a_keyword_refuses_the_scan() {
+    // M4T07S0-402: each raw spelling slipped past a name comparison, and the glyph it draws was missed.
+    let mut unmet = Vec::new();
+    let mut refused = |name: &str, files: &[(&str, &str)], at: &str| {
+        let got = glyphs_of(files);
+        if !got
+            .as_ref()
+            .is_err_and(|e| e.contains(at) && e.contains("raw identifier"))
+        {
+            unmet.push(format!("{name}: {got:?}"));
+        }
+    };
+    for (name, src) in [
+        (
+            "border method",
+            r#"use ratatui::widgets::Block; pub fn f() -> Block<'static> { Block::bordered().r#border_type("Double".parse().unwrap()) }"#,
+        ),
+        (
+            "ratatui path",
+            "pub fn f() { let _ = r#ratatui::r#widgets::Gauge::default().ratio(1.0); }",
+        ),
+        (
+            "include macro",
+            r#"pub const P: &str = r#include_str!("../text.txt");"#,
+        ),
+        (
+            "macro body",
+            "macro_rules! m { () => { r#ratatui::widgets::Gauge::default() } }",
+        ),
+        (
+            "test code",
+            "#[cfg(test)] mod tests { fn f() { let _ = r#ratatui::widgets::Gauge::default(); } }",
+        ),
+        ("weak keyword", "pub fn f(r#union: u8) -> u8 { r#union }"),
+    ] {
+        refused(
+            name,
+            &[("k/src/lib.rs", src), ("k/text.txt", "🦀")],
+            "k/src/lib.rs:1",
+        );
+    }
+    // In a module file and in an include!d file as well.
+    refused(
+        "module file",
+        &[
+            ("k/src/lib.rs", "mod ui;"),
+            (
+                "k/src/ui.rs",
+                "\npub fn f() { let _ = r#ratatui::widgets::Gauge::default(); }",
+            ),
+        ],
+        "k/src/ui.rs:2",
+    );
+    refused(
+        "include!d file",
+        &[
+            ("k/src/lib.rs", "include!(\"part.rs\");"),
+            (
+                "k/src/part.rs",
+                "pub const P: &str = r#include_str!(\"../text.txt\");",
+            ),
+            ("k/text.txt", "🦀"),
+        ],
+        "k/src/part.rs:1",
+    );
+    assert_eq!(unmet, Vec::<String>::new());
+}
+
+#[test]
+fn a_raw_keyword_identifier_is_an_ordinary_name() {
+    // A raw keyword is an identifier no comparison of the scan reads as its keyword, as rustc does not either.
+    let src = r#"pub struct S { pub r#type: &'static str, pub r#match: u8 } pub fn f(s: &S) -> &'static str { let r#fn = s.r#type; if r#fn.is_empty() { "↑" } else { r#fn } }"#;
+    assert_eq!(
+        glyphs_of(&[("k/src/lib.rs", src)]),
+        Ok(vec!["↑".to_owned()])
+    );
+    assert_eq!(
+        glyphs_of(&[
+            ("k/src/lib.rs", "mod r#type;"),
+            ("k/src/type.rs", "pub const T: &str = \"↓\";"),
+        ]),
+        Ok(vec!["↓".to_owned()])
+    );
+}
+
+#[test]
+fn the_raw_keywords_are_those_syn_refuses_as_identifiers_and_gen() {
+    // syn 2.0.119 refuses the keywords of The Rust Reference 1.65.0 as identifiers (src/ident.rs); edition 2024
+    // reserved `gen` since. A typo in KEYWORDS would let a raw identifier through.
+    let refused: Vec<&str> = KEYWORDS
+        .iter()
+        .copied()
+        .filter(|k| syn::parse_str::<syn::Ident>(k).is_err())
+        .collect();
+    let all_but_gen: Vec<&str> = KEYWORDS.iter().copied().filter(|k| *k != "gen").collect();
+    assert_eq!(refused, all_but_gen);
+    for word in ["union", "raw", "safe", "macro_rules", "auto", "default"] {
+        assert!(!KEYWORDS.contains(&word), "{word}");
+        assert!(syn::parse_str::<syn::Ident>(word).is_ok(), "{word}");
+    }
 }
