@@ -25,6 +25,7 @@ macro_rules! say {
     };
 }
 
+pub mod artifact;
 pub mod block_action;
 pub mod block_cache;
 mod cli;
