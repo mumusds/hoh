@@ -25,6 +25,10 @@ pub struct SeqView {
     pub block_id: String,
 }
 
+/// Maximum number of input-state descriptions retained in the client projection cache (CTO Q6, M4T02S3-102).
+/// When exceeded, the oldest entries (by committed `last_seq`) are evicted so newest inputs are never dropped.
+pub const MAX_INPUT_CACHE: usize = 1000;
+
 /// One input accumulated across its events, in seq order.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct InputView {
@@ -33,6 +37,8 @@ pub struct InputView {
     pub role_epoch: Option<i64>,
     pub boundary: Option<String>,
     pub reason: Option<String>,
+    /// Greatest committed event seq reflected in this input's view (ordering and oldest-first cache eviction).
+    pub last_seq: i64,
 }
 
 impl InputView {
@@ -58,6 +64,7 @@ impl InputView {
             role_epoch: item.role_epoch,
             boundary: item.boundary.clone(),
             reason: item.rejection_reason.clone(),
+            last_seq: item.last_seq.max(item.accept_seq),
         }
     }
 
@@ -94,12 +101,35 @@ pub struct Projection {
     pub inputs: BTreeMap<String, InputView>,
     pub seed_watermark: Option<i64>,
     pub seeded_inputs: BTreeMap<String, InputView>,
+    /// Count of older seeded entries evicted to keep `seeded_inputs` within [`MAX_INPUT_CACHE`].
+    seeded_evicted: usize,
+    /// Total count of older input descriptions evicted from the bounded cache (never silent).
+    pub evicted_inputs: usize,
+}
+
+/// Evict the oldest entries (smallest `(last_seq, input_id)`) so `map` stays within `limit`
+/// while retaining the newest inputs. Returns how many entries were evicted.
+fn trim_oldest(map: &mut BTreeMap<String, InputView>, limit: usize) -> usize {
+    if map.len() <= limit {
+        return 0;
+    }
+    let excess = map.len() - limit;
+    let mut order: Vec<(i64, String)> = map
+        .iter()
+        .map(|(id, view)| (view.last_seq, id.clone()))
+        .collect();
+    order.sort();
+    for (_, id) in order.into_iter().take(excess) {
+        map.remove(&id);
+    }
+    excess
 }
 
 impl Projection {
     /// Seed committed input history from `GET /v1/runs/{run_id}/inputs` at watermark `watermark`
     /// (CR-028 C3 / Q6). Events at `seq <= watermark` do not re-append to seeded input paths;
-    /// events at `seq > watermark` fold incrementally on top.
+    /// events at `seq > watermark` fold incrementally on top. Keeps at most [`MAX_INPUT_CACHE`]
+    /// entries, evicting the oldest first so newest inputs are never dropped.
     pub fn seed_inputs(&mut self, watermark: i64, items: &[hoh_core::persistence::InputStateItem]) {
         self.seed_watermark = Some(watermark);
         self.seeded_inputs.clear();
@@ -107,7 +137,45 @@ impl Projection {
             self.seeded_inputs
                 .insert(item.input_id.clone(), InputView::from_page_item(item));
         }
+        self.seeded_evicted = trim_oldest(&mut self.seeded_inputs, MAX_INPUT_CACHE);
         self.recompute();
+    }
+
+    /// Seed the first input-history page for `requested_watermark` (CTO Q6). Ignores pages whose
+    /// `page.watermark != requested_watermark` without touching existing state.
+    pub fn seed_inputs_page(
+        &mut self,
+        requested_watermark: i64,
+        page: &hoh_core::persistence::InputsPage,
+    ) -> bool {
+        if page.watermark != requested_watermark {
+            return false;
+        }
+        self.seed_inputs(requested_watermark, &page.items);
+        true
+    }
+
+    /// Append a follow-up input-history page loaded on scroll for `requested_watermark` (CTO Q6).
+    /// Ignores pages whose `page.watermark != requested_watermark` or that do not match the active
+    /// `seed_watermark`. Keeps the cache `<= MAX_INPUT_CACHE` by evicting the oldest entries.
+    pub fn append_inputs_page(
+        &mut self,
+        requested_watermark: i64,
+        page: &hoh_core::persistence::InputsPage,
+    ) -> bool {
+        if page.watermark != requested_watermark || self.seed_watermark != Some(requested_watermark)
+        {
+            return false;
+        }
+        for item in &page.items {
+            self.seeded_inputs
+                .insert(item.input_id.clone(), InputView::from_page_item(item));
+        }
+        self.seeded_evicted = self
+            .seeded_evicted
+            .saturating_add(trim_oldest(&mut self.seeded_inputs, MAX_INPUT_CACHE));
+        self.recompute();
+        true
     }
 
     /// Fold `events` into this projection. A seq already present is unchanged.
@@ -164,6 +232,7 @@ impl Projection {
                 continue;
             };
             let input = self.inputs.entry(id.clone()).or_default();
+            input.last_seq = input.last_seq.max(*seq);
             if let Some(state) = &fact.input_state
                 && input.path.last() != Some(state)
             {
@@ -184,6 +253,8 @@ impl Projection {
                 input.reason.clone_from(&fact.reason);
             }
         }
+        let live_evicted = trim_oldest(&mut self.inputs, MAX_INPUT_CACHE);
+        self.evicted_inputs = self.seeded_evicted.saturating_add(live_evicted);
     }
 }
 
@@ -698,5 +769,92 @@ mod tests {
             proj.inputs["in-live"].line("in-live"),
             "输入 in-live QUEUED→DELIVERED→APPLIED role=developer epoch=2 boundary=next_attempt"
         );
+    }
+
+    #[test]
+    fn s3_m4t02s3_102_cache_stays_at_most_1000_and_never_drops_newest() {
+        use hoh_core::persistence::{InputSourceRef, InputStateItem};
+        let src = |seq: i64, kind: &str| InputSourceRef {
+            event_seq: seq,
+            event_id: format!("ev-{seq}"),
+            kind: kind.to_owned(),
+        };
+        let items: Vec<InputStateItem> = (0..1200)
+            .map(|i| {
+                let seq = i as i64 + 1;
+                InputStateItem {
+                    input_id: format!("in-{i:04}"),
+                    kind: Some("REPLY".into()),
+                    state: "APPLIED".into(),
+                    accept_seq: seq,
+                    last_seq: seq,
+                    role: Some("commander".into()),
+                    role_epoch: Some(1),
+                    boundary: Some("turn".into()),
+                    attempt_id: None,
+                    rejection_reason: None,
+                    rejection_source: None,
+                    accept_source: src(seq, "input.accepted"),
+                    state_source: src(seq, "input.applied"),
+                    public_block_id: None,
+                }
+            })
+            .collect();
+        let mut proj = Projection::default();
+        proj.seed_inputs(2000, &items);
+        assert_eq!(
+            proj.inputs.len(),
+            1000,
+            "description cache must stay <= 1000, got {}",
+            proj.inputs.len()
+        );
+        assert!(
+            proj.inputs.contains_key("in-1199"),
+            "newest input must never be dropped"
+        );
+        assert!(
+            !proj.inputs.contains_key("in-0000"),
+            "oldest input must be evicted when over 1000"
+        );
+        assert_eq!(proj.evicted_inputs, 200);
+        assert_eq!(proj.seeded_inputs.len(), MAX_INPUT_CACHE);
+
+        // Post-H SSE event for a newer input must keep cache <= 1000 and never drop the newest.
+        proj.absorb_all(&[ev(
+            2001,
+            "input.queued",
+            json!({"input_id": "in-live-newest", "to": "QUEUED", "target_role": "commander", "role_epoch": 1}),
+        )]);
+        assert_eq!(proj.inputs.len(), MAX_INPUT_CACHE);
+        assert!(proj.inputs.contains_key("in-live-newest"));
+        assert!(proj.inputs.contains_key("in-1199"));
+        assert!(!proj.inputs.contains_key("in-0200"));
+        assert_eq!(proj.evicted_inputs, 201);
+
+        // Pages whose watermark differs from the requested H are ignored.
+        let wrong_page = hoh_core::persistence::InputsPage {
+            items: vec![InputStateItem {
+                input_id: "in-bad-h".into(),
+                kind: Some("REPLY".into()),
+                state: "APPLIED".into(),
+                accept_seq: 9999,
+                last_seq: 9999,
+                role: Some("commander".into()),
+                role_epoch: Some(1),
+                boundary: None,
+                attempt_id: None,
+                rejection_reason: None,
+                rejection_source: None,
+                accept_source: src(9999, "input.accepted"),
+                state_source: src(9999, "input.applied"),
+                public_block_id: None,
+            }],
+            next_cursor: None,
+            watermark: 2001,
+        };
+        assert!(!proj.append_inputs_page(2000, &wrong_page));
+        assert!(!proj.inputs.contains_key("in-bad-h"));
+        assert!(!proj.seed_inputs_page(2000, &wrong_page));
+        assert!(!proj.inputs.contains_key("in-bad-h"));
     }
 }

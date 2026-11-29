@@ -20,7 +20,7 @@ mod tests;
 use crate::client::{Failure, HostInfo};
 use crate::exit::{ClientEvent, Ending, exit_code};
 use crate::signals::State;
-use app::{App, Exit, Outcome, Request};
+use app::{App, Exit, InputsPageRequest, Outcome, Request};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{Event, KeyEventKind};
@@ -552,6 +552,11 @@ fn take_events(app: &mut App, link: &Link) -> bool {
                 app.relabel(label);
             }
             app.projection(&run);
+            let conn = Conn {
+                project: link.project.clone(),
+                host: link.host.clone(),
+            };
+            load_inputs_history(app, &conn, &run);
             app.tracking(&run["projection"]["degraded_tracking"]);
         }
     }
@@ -666,6 +671,7 @@ fn perform(
         } => {
             answer_question(
                 app,
+                conn,
                 link.as_ref(),
                 exchange_id,
                 &question_id,
@@ -676,6 +682,7 @@ fn perform(
         Request::RejectDraft { question_id, note } => {
             answer_question(
                 app,
+                conn,
                 link.as_ref(),
                 exchange_id,
                 &question_id,
@@ -683,15 +690,16 @@ fn perform(
                 &note,
             );
         }
-        Request::SetMode(mode) => set_mode(app, link.as_ref(), &mode, exchange_id),
+        Request::SetMode(mode) => set_mode(app, conn, link.as_ref(), &mode, exchange_id),
         Request::CycleMode => {
             if let Some(link) = link.as_ref()
                 && let Ok(Some(run)) = link.run()
             {
                 app.projection(&run);
+                load_inputs_history(app, conn, &run);
             }
             let mode = app.next_mode();
-            set_mode(app, link.as_ref(), &mode, exchange_id);
+            set_mode(app, conn, link.as_ref(), &mode, exchange_id);
         }
         Request::Attach(run_id) => match attach_to(app, conn, link, &run_id) {
             Ok(()) => app.outcome(exchange_id, Outcome::answer(format!("已附着 Run {run_id}"))),
@@ -723,6 +731,7 @@ fn perform(
             match link.as_ref().map(|l| l.run()) {
                 Some(Ok(Some(run))) => {
                     app.projection(&run);
+                    load_inputs_history(app, conn, &run);
                     app.target(exchange_id, &name, &text, &draft, role_only);
                     // Finish this resolution before the next input in the same key batch.
                     for (follow_id, resolved) in app.take_bound_requests() {
@@ -761,7 +770,7 @@ fn deliver_input(app: &mut App, link: &Link, exchange_id: &str, text: &str, role
 
 /// The same SetMode command for Slash and Shift+Tab. A stale `expected_revision` is one refusal and does not
 /// submit again (AC-010-02). SendInput still refreshes, in [`input`].
-fn set_mode(app: &mut App, link: Option<&Link>, mode: &str, exchange_id: &str) {
+fn set_mode(app: &mut App, conn: &Conn, link: Option<&Link>, mode: &str, exchange_id: &str) {
     let Some(link) = link else {
         app.outcome(
             exchange_id,
@@ -787,6 +796,7 @@ fn set_mode(app: &mut App, link: Option<&Link>, mode: &str, exchange_id: &str) {
             app.mode_requested(mode);
             if let Ok(Some(run)) = link.run() {
                 app.projection(&run);
+                load_inputs_history(app, conn, &run);
             }
             app.outcome(
                 exchange_id,
@@ -832,11 +842,12 @@ fn attach_to(
     Ok(())
 }
 
-/// Load committed input history at getRun's watermark H using `projection.ui.input_states`
-/// (`GET /v1/runs/{run_id}/inputs`, CR-028 C3 / Q6). While `index_status.state == "rebuilding"`,
-/// or if the inputs route answers 503/410, skip seeding without fabricating an empty page.
+/// Load only the first committed input-history page at getRun's watermark H using
+/// `projection.ui.input_states` (`GET /v1/runs/{run_id}/inputs`, CR-028 C3 / CTO Q6).
+/// Further pages load lazily on scroll via [`load_next_inputs_page`].
+/// While `index_status.state == "rebuilding"`, or on 503/410 or watermark mismatch, skip
+/// seeding without fabricating an empty page.
 fn load_inputs_history(app: &mut App, conn: &Conn, run: &Value) {
-    const MAX_SEEDED_INPUTS: usize = 1000;
     let ui = &run["projection"]["ui"];
     if ui["index_status"]["state"].as_str() == Some("rebuilding") {
         return;
@@ -856,26 +867,36 @@ fn load_inputs_history(app: &mut App, conn: &Conn, run: &Value) {
     else {
         return;
     };
+    if app.attached_run_id() == Some(run_id) && app.inputs_watermark() == Some(watermark) {
+        return;
+    }
     let limit = usize::try_from(page_ref["limit"].as_u64().unwrap_or(100))
         .unwrap_or(100)
         .clamp(1, 500);
-    let mut cursor: Option<String> = page_ref["cursor"].as_str().map(str::to_owned);
-    let mut all = Vec::new();
-    loop {
-        let Ok(page) = conn.inputs_page(run_id, Some(watermark), limit, cursor.as_deref()) else {
-            return;
-        };
-        all.extend(page.items);
-        if all.len() >= MAX_SEEDED_INPUTS {
-            all.truncate(MAX_SEEDED_INPUTS);
-            break;
+    let cursor = page_ref["cursor"].as_str();
+    let Ok(page) = conn.inputs_page(run_id, Some(watermark), limit, cursor) else {
+        return;
+    };
+    let _ = app.apply_inputs_first_page(run_id, watermark, limit, &page);
+}
+
+/// Fetch one scroll-triggered continuation page at `req.watermark` (CTO Q6).
+/// Ignores pages whose returned watermark differs from `req.watermark`.
+fn load_next_inputs_page(app: &mut App, conn: &Conn, req: InputsPageRequest) {
+    match conn.inputs_page(
+        &req.run_id,
+        Some(req.watermark),
+        req.limit,
+        Some(&req.cursor),
+    ) {
+        Ok(page) => {
+            let _ = app.apply_inputs_next_page(&req, &page);
         }
-        match page.next_cursor {
-            Some(next) if Some(next.as_str()) != cursor.as_deref() => cursor = Some(next),
-            _ => break,
+        Err(failure) => {
+            let expired = failure.status == Some(410) || failure.code == "CURSOR_EXPIRED";
+            app.inputs_page_failed(&req, expired);
         }
     }
-    app.seed_inputs(watermark, &all);
 }
 
 fn event_loop(
@@ -960,6 +981,10 @@ fn event_loop(
         // What Enter and the selector asked of the host, in order, each on its own exchange.
         for (exchange_id, request) in app.take_bound_requests() {
             perform(app, conn, link, &exchange_id, request);
+            dirty = true;
+        }
+        if let Some(req) = app.take_pending_inputs_page() {
+            load_next_inputs_page(app, conn, req);
             dirty = true;
         }
     }
@@ -1115,6 +1140,7 @@ fn debug_panic() {
 /// (ADR-041 DC-M4T02d), never a loose notice.
 fn answer_question(
     app: &mut App,
+    conn: &Conn,
     link: Option<&Link>,
     exchange_id: &str,
     question_id: &str,
@@ -1167,6 +1193,7 @@ fn answer_question(
     }
     if let Ok(Some(run)) = link.run() {
         app.projection(&run);
+        load_inputs_history(app, conn, &run);
     }
 }
 

@@ -5376,3 +5376,385 @@ fn s3_app_seed_inputs_renders_paged_history_and_post_watermark_increments() {
         "Workspace must render paged rejected input with reason:\n{shown}"
     );
 }
+
+fn s3_q6_run_json(run_id: &str, watermark: i64) -> serde_json::Value {
+    serde_json::json!({
+        "run_id": run_id,
+        "state": "RUNNING",
+        "watermark": watermark,
+        "projection": {
+            "label": "RUNNING",
+            "mode": "BUILD",
+            "ui": {
+                "spec": null,
+                "baseline": {"commit": null, "source": null},
+                "run_baseline": null,
+                "task": null,
+                "last_activity": null,
+                "input_states": [{
+                    "run_id": run_id,
+                    "watermark": watermark,
+                    "limit": 100,
+                    "cursor": null
+                }],
+                "team_revision": 0,
+                "index_status": {
+                    "state": "ready",
+                    "generation": 1,
+                    "indexed_through": watermark
+                }
+            }
+        }
+    })
+}
+
+fn s3_q6_item_json(id: &str, seq: i64) -> serde_json::Value {
+    serde_json::json!({
+        "input_id": id,
+        "kind": "REPLY",
+        "state": "APPLIED",
+        "accept_seq": seq,
+        "last_seq": seq,
+        "role": "commander",
+        "role_epoch": 1,
+        "boundary": "turn",
+        "attempt_id": "att-1",
+        "rejection_reason": null,
+        "rejection_source": null,
+        "accept_source": {"event_seq": seq, "event_id": format!("e-{seq}"), "kind": "input.accepted"},
+        "state_source": {"event_seq": seq, "event_id": format!("e-{seq}"), "kind": "input.applied"},
+        "public_block_id": null
+    })
+}
+
+struct Q6InputsServer {
+    dir: tempfile::TempDir,
+    host: crate::client::HostInfo,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+fn spawn_q6_inputs_server(responses: Vec<(&'static str, serde_json::Value)>) -> Q6InputsServer {
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("host.sock");
+    let listener = UnixListener::bind(&socket).expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop_srv = stop.clone();
+    let seen_srv = seen.clone();
+    let handle = std::thread::spawn(move || {
+        let mut idx = 0usize;
+        while !stop_srv.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    let mut first = String::new();
+                    let _ = reader.read_line(&mut first);
+                    let target = first.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    seen_srv.lock().expect("lock").push(target);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    let (status, body_val) = responses.get(idx).cloned().unwrap_or((
+                        "200 OK",
+                        serde_json::json!({"items": [], "next_cursor": null, "watermark": 0}),
+                    ));
+                    idx += 1;
+                    let body = body_val.to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let host = crate::client::HostInfo {
+        pid: 1,
+        socket,
+        token: "tok".to_owned(),
+    };
+    Q6InputsServer {
+        dir,
+        host,
+        stop,
+        seen,
+        handle,
+    }
+}
+
+#[test]
+fn s3_m4t02s3_102_attach_loads_first_page_only() {
+    use std::sync::atomic::Ordering;
+    let Q6InputsServer {
+        dir,
+        host,
+        stop,
+        seen,
+        handle,
+    } = spawn_q6_inputs_server(vec![
+        (
+            "200 OK",
+            serde_json::json!({
+                "items": [s3_q6_item_json("in-p1", 2)],
+                "next_cursor": "cur-2",
+                "watermark": 10
+            }),
+        ),
+        (
+            "200 OK",
+            serde_json::json!({
+                "items": [s3_q6_item_json("in-p2", 5)],
+                "next_cursor": null,
+                "watermark": 10
+            }),
+        ),
+    ]);
+    let conn = super::Conn::new(dir.path(), host);
+    let mut app = App::open(dir.path());
+    let run = s3_q6_run_json("R-1", 10);
+    app.attach("R-1", "RUNNING");
+    app.projection(&run);
+    super::load_inputs_history(&mut app, &conn, &run);
+
+    stop.store(true, Ordering::SeqCst);
+    handle.join().expect("server join");
+
+    let paths = seen.lock().expect("seen").clone();
+    assert_eq!(
+        paths.len(),
+        1,
+        "Q6: attach must fetch ONLY the first input-history page, got requests: {paths:?}"
+    );
+}
+
+#[test]
+fn s3_m4t02s3_102_mismatched_watermark_page_is_ignored() {
+    use std::sync::atomic::Ordering;
+    let Q6InputsServer {
+        dir,
+        host,
+        stop,
+        seen: _,
+        handle,
+    } = spawn_q6_inputs_server(vec![(
+        "200 OK",
+        serde_json::json!({
+            "items": [s3_q6_item_json("in-wrong-h", 2)],
+            "next_cursor": null,
+            "watermark": 99
+        }),
+    )]);
+    let conn = super::Conn::new(dir.path(), host);
+    let mut app = App::open(dir.path());
+    let run = s3_q6_run_json("R-1", 10);
+    app.attach("R-1", "RUNNING");
+    app.projection(&run);
+    super::load_inputs_history(&mut app, &conn, &run);
+
+    stop.store(true, Ordering::SeqCst);
+    handle.join().expect("server join");
+
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        !shown.contains("in-wrong-h"),
+        "page with watermark != requested H must be ignored:\n{shown}"
+    );
+}
+
+#[test]
+fn s3_m4t02s3_102_scroll_loads_next_page_and_refresh_loads_first_page_only() {
+    use std::sync::atomic::Ordering;
+    let Q6InputsServer {
+        dir,
+        host,
+        stop,
+        seen,
+        handle,
+    } = spawn_q6_inputs_server(vec![
+        (
+            "200 OK",
+            serde_json::json!({
+                "items": [s3_q6_item_json("in-p1", 2)],
+                "next_cursor": "cur-2",
+                "watermark": 10
+            }),
+        ),
+        (
+            "200 OK",
+            serde_json::json!({
+                "items": [s3_q6_item_json("in-bad-scroll", 4)],
+                "next_cursor": "cur-bad",
+                "watermark": 999
+            }),
+        ),
+        (
+            "200 OK",
+            serde_json::json!({
+                "items": [s3_q6_item_json("in-p2", 5)],
+                "next_cursor": null,
+                "watermark": 10
+            }),
+        ),
+        (
+            "200 OK",
+            serde_json::json!({
+                "items": [s3_q6_item_json("in-h20-p1", 15)],
+                "next_cursor": "cur-h20-2",
+                "watermark": 20
+            }),
+        ),
+        (
+            "200 OK",
+            serde_json::json!({
+                "items": [s3_q6_item_json("in-h20-p2", 18)],
+                "next_cursor": null,
+                "watermark": 20
+            }),
+        ),
+    ]);
+    let conn = super::Conn::new(dir.path(), host);
+    let mut app = App::open(dir.path());
+    let run_h10 = s3_q6_run_json("R-1", 10);
+    app.attach("R-1", "RUNNING");
+    app.projection(&run_h10);
+    super::load_inputs_history(&mut app, &conn, &run_h10);
+
+    // Same-H refresh keeps scrolled state without extra request.
+    super::load_inputs_history(&mut app, &conn, &run_h10);
+    assert_eq!(seen.lock().expect("seen").len(), 1);
+    let s1 = screen(&app, 120, 24).join("\n");
+    assert!(s1.contains("in-p1"), "{s1}");
+    assert!(s1.contains("PageUp 加载更多"), "{s1}");
+    assert!(!s1.contains("in-p2"), "{s1}");
+
+    // Scroll PageUp -> fetches cur-2, receives mismatched watermark 999 -> ignored and cursor retained.
+    app.key(key(KeyCode::PageUp));
+    let req1 = app
+        .take_pending_inputs_page()
+        .expect("PageUp must queue next inputs page");
+    assert_eq!(req1.cursor, "cur-2");
+    assert_eq!(req1.watermark, 10);
+    super::load_next_inputs_page(&mut app, &conn, req1);
+    let s_bad = screen(&app, 120, 24).join("\n");
+    assert!(!s_bad.contains("in-bad-scroll"), "{s_bad}");
+    assert!(s_bad.contains("in-p1"), "{s_bad}");
+
+    // Scroll PageUp again -> matching watermark 10 -> in-p2 appended.
+    app.key(key(KeyCode::PageUp));
+    let req2 = app
+        .take_pending_inputs_page()
+        .expect("cursor must remain available after watermark mismatch");
+    assert_eq!(req2.cursor, "cur-2");
+    super::load_next_inputs_page(&mut app, &conn, req2);
+    let s2 = screen(&app, 120, 24).join("\n");
+    assert!(s2.contains("in-p1") && s2.contains("in-p2"), "{s2}");
+    assert!(app.take_pending_inputs_page().is_none());
+
+    // Snapshot refresh at newer H=20 -> loads ONLY page 1 at H=20.
+    let run_h20 = s3_q6_run_json("R-1", 20);
+    app.projection(&run_h20);
+    super::load_inputs_history(&mut app, &conn, &run_h20);
+
+    stop.store(true, Ordering::SeqCst);
+    handle.join().expect("server join");
+
+    let paths = seen.lock().expect("seen").clone();
+    assert_eq!(
+        paths,
+        vec![
+            "/v1/runs/R-1/inputs?limit=100&watermark=10",
+            "/v1/runs/R-1/inputs?limit=100&watermark=10&cursor=cur-2",
+            "/v1/runs/R-1/inputs?limit=100&watermark=10&cursor=cur-2",
+            "/v1/runs/R-1/inputs?limit=100&watermark=20",
+        ]
+    );
+    let s3 = screen(&app, 120, 24).join("\n");
+    assert!(s3.contains("in-h20-p1"), "{s3}");
+    assert!(!s3.contains("in-h20-p2"), "{s3}");
+}
+
+#[test]
+fn s3_m4t02s3_102_scrolling_past_1000_keeps_newest_and_shows_eviction_notice() {
+    use std::sync::atomic::Ordering;
+    let mut pages = Vec::new();
+    for p in 0..12usize {
+        let items: Vec<serde_json::Value> = (0..100usize)
+            .map(|j| {
+                let id = p * 100 + j;
+                s3_q6_item_json(&format!("in-{id:04}"), (id as i64) + 1)
+            })
+            .collect();
+        let next = if p < 11 {
+            serde_json::Value::String(format!("cur-{}", p + 1))
+        } else {
+            serde_json::Value::Null
+        };
+        pages.push((
+            "200 OK",
+            serde_json::json!({
+                "items": items,
+                "next_cursor": next,
+                "watermark": 2000
+            }),
+        ));
+    }
+    let Q6InputsServer {
+        dir,
+        host,
+        stop,
+        seen,
+        handle,
+    } = spawn_q6_inputs_server(pages);
+    let conn = super::Conn::new(dir.path(), host);
+    let mut app = App::open(dir.path());
+    let run = s3_q6_run_json("R-big", 2000);
+    app.attach("R-big", "RUNNING");
+    app.projection(&run);
+    super::load_inputs_history(&mut app, &conn, &run);
+    assert_eq!(seen.lock().expect("seen").len(), 1);
+
+    for _ in 0..11 {
+        let _ = screen(&app, 140, 24);
+        app.key(key(KeyCode::PageUp));
+        let req = app.take_pending_inputs_page().expect("next scroll page");
+        super::load_next_inputs_page(&mut app, &conn, req);
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    handle.join().expect("server join");
+
+    assert_eq!(seen.lock().expect("seen").len(), 12);
+    for _ in 0..200 {
+        app.key(key(KeyCode::PageDown));
+    }
+    let tail = screen(&app, 140, 24).join("\n");
+    assert!(
+        tail.contains("in-1199"),
+        "newest input in-1199 must remain visible after 1200 inputs:\n{tail}"
+    );
+    assert!(
+        tail.contains("已淘汰更早 200 条"),
+        "cache eviction above 1000 must be surfaced explicitly, never silent:\n{tail}"
+    );
+}
