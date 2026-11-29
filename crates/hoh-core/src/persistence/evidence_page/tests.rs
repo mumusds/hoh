@@ -1412,3 +1412,58 @@ fn cr044_evidence_cursor_stays_on_serving_generation_until_atomic_switch() -> R 
     ));
     Ok(())
 }
+
+#[test]
+fn cr044_deferred_publication_uses_explicit_evidence_identity_at_every_h() -> R {
+    let (conn, _, _) = seed_evidence_scale(0, "filler_events_dense")?;
+    conn.execute_batch("INSERT INTO tasks(task_id,run_id,spec_id,state,role,created_seq) VALUES('review-task','r1','s1','IMPLEMENTED','reviewer',2);
+        INSERT INTO evidence VALUES('deep-publication','c1','a1','art-1','unit','check','PASS','product','now');
+        INSERT INTO acceptance_results VALUES('AC-2','s1','c1','deep-publication','PASS','ok');")?;
+    let append = |id: &str, kind: &str, payload: Value| -> R<i64> {
+        conn.execute("INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r1',?2,?3,'now')",params![id,kind,payload.to_string()])?;
+        let seq = conn.last_insert_rowid();
+        super::super::ui::inserted(&conn, seq, Some("r1"), kind, &payload)?;
+        Ok(seq)
+    };
+    let evidence = append(
+        "deep-publication/evidence",
+        "evidence.recorded",
+        json!({"evidence_id":"deep-publication","candidate_id":"c1","deferred_rows":true}),
+    )?;
+    let early = Cursor {
+        route: ROUTE.into(),
+        run: Some("r1".into()),
+        query_digest: query_digest(&json!({"candidate_id":null,"test_id":"TEST-2","limit":500})),
+        h: evidence,
+        generation: 1,
+        position: "0".into(),
+    }
+    .encode();
+    assert!(
+        query(&conn, "r1", None, Some("TEST-2"), 500, Some(&early))
+            .expect("before publication")
+            .items
+            .is_empty()
+    );
+    append(
+        "round/noncanonical/100/closed",
+        "verification.round_closed",
+        json!({"round_id":"round/noncanonical/100","candidate_id":"c1","tasks":{"qa":"t1","reviewer":"review-task"},"published":["deep-publication"]}),
+    )?;
+    let now = query(&conn, "r1", None, Some("TEST-2"), 500, None).expect("after publication");
+    assert_eq!(
+        now.items
+            .iter()
+            .map(|e| e.evidence_id.as_str())
+            .collect::<Vec<_>>(),
+        ["deep-publication"]
+    );
+    assert_eq!(now.items[0].results.len(), 1);
+    assert!(
+        query(&conn, "r1", None, Some("TEST-2"), 500, Some(&early))
+            .expect("same old H")
+            .items
+            .is_empty()
+    );
+    Ok(())
+}

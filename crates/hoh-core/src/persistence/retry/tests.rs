@@ -2570,6 +2570,9 @@ async fn test_064_01_cr044_real_store_task_attempt_reducer_equivalence() -> R {
             })?,
             "IMPLEMENTED"
         );
+        let repair_h = crate::persistence::commands::max_seq(&conn)?;
+        let repair_ui = store.reader()?.ui_task("R", repair_h)?;
+        assert_eq!(repair_ui.as_ref().map(|t| t.task_id.as_str()), Some("T1"));
         store
             .request_repair(RepairRequest {
                 run_id: "R".into(),
@@ -2584,6 +2587,11 @@ async fn test_064_01_cr044_real_store_task_attempt_reducer_equivalence() -> R {
             })
             .await?;
         verify()?;
+        assert_eq!(
+            store.reader()?.ui_task("R", repair_h)?,
+            repair_ui,
+            "a later repair may block the Task but must not erase its historical winner"
+        );
         if hold {
             assert!(
                 store
