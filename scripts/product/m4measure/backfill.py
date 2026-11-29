@@ -176,6 +176,14 @@ class Hooks:
     reread_now: list = field(default_factory=list)    # filled with the immediate reread's P_last, for the variant
 
 
+def unit_mismatch(identity, unit):
+    """Decision 1's identity readback: the unit's MainPID is the pid host.json announced, else BACKFILL_IDENTITY."""
+    if unit.get('MainPID') != str(identity[0]):
+        return [{'code': 'BACKFILL_IDENTITY', 'detail': f'unit MainPID {unit.get("MainPID")!r} is not host {identity[0]}',
+                 'unit': unit}]
+    return []
+
+
 def records_of(log):
     found, torn = backfill_log.records(log.lines(), log.locate)
     return found, torn
@@ -218,6 +226,7 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
         rec['first_ready_gap_to_client_wait_s'] = rec['first_ready_s'] - 10.0
         rec['identities'] = [{'pid': ident[0], 'start_time': ident[1], 'boot_id': ident[2],
                               'unit': launch.unit(ident[0])}]
+        bad += unit_mismatch(ident, rec['identities'][-1]['unit'])
         poll_log()
         trigger = ready_line = None
         while mono() < deadline:
@@ -266,6 +275,7 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
             hosts.append(restarted)
             rec['identities'].append({'pid': restarted[0], 'start_time': restarted[1], 'boot_id': restarted[2],
                                       'unit': launch.unit(restarted[0])})
+            bad += unit_mismatch(restarted, rec['identities'][-1]['unit'])
             rec['kill_ready_s'] = second['ready_mono'] - kill_mono
             got = sse_reconcile(second['host'], trigger.target_watermark,
                                 max(0.1, kill_mono + RECONCILE_S - mono()))

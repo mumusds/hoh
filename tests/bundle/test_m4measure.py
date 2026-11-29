@@ -2843,6 +2843,14 @@ class BackfillRelease(unittest.TestCase):
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),1)
 
+    def test_a_unit_whose_main_pid_is_not_the_announced_host_fails_the_identity(self):
+        import backfill
+        ident=(41,'1041','b')
+        self.assertEqual(backfill.unit_mismatch(ident,{'Id':'hoh-host@x.service','MainPID':'41'}),[])
+        bad=backfill.unit_mismatch(ident,{'Id':'hoh-host@x.service','MainPID':'42'})
+        self.assertEqual([b['code'] for b in bad],['BACKFILL_IDENTITY'])
+        self.assertEqual([b['code'] for b in backfill.unit_mismatch(ident,{})],['BACKFILL_IDENTITY'])
+
 
 # ---- ADR-042 R2 (decision 10): the lifecycle experiment's interval criteria, pure data. ----
 class LifecycleChecks(unittest.TestCase):
