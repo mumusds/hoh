@@ -144,6 +144,7 @@ pub(super) fn run(
         stats: Stats::default(),
     };
     let mut through = state.indexed_through;
+    let mut birth_group_in_batch = None;
     let mut cursor: Option<Cursor> = state
         .pending_key
         .as_deref()
@@ -369,6 +370,14 @@ pub(super) fn run(
                     1,
                 )?;
                 if let Some((birth, id)) = page.into_iter().next() {
+                    // Yield at an immutable birth-group boundary as well as the resource budget.
+                    // The saved key remains the last applied member; the next batch takes the Page seek.
+                    if birth_group_in_batch
+                        .is_some_and(|(source, previous)| source == c.seq && previous != birth)
+                    {
+                        break;
+                    }
+                    birth_group_in_batch = Some((c.seq, birth));
                     if budget.room(c)? < id.len() + 128 {
                         break;
                     }
