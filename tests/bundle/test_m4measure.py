@@ -2851,6 +2851,17 @@ class BackfillRelease(unittest.TestCase):
         self.assertEqual([b['code'] for b in bad],['BACKFILL_IDENTITY'])
         self.assertEqual([b['code'] for b in backfill.unit_mismatch(ident,{})],['BACKFILL_IDENTITY'])
 
+    def test_an_early_end_still_stops_its_host_before_the_next_clone(self):
+        import backfill,types
+        from unittest import mock
+        project=tmpdir(self)/'p';(project/'.hoh').mkdir(parents=True);stops=[]
+        launch=backfill.Launch(client=lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
+                               unit=lambda pid:{'MainPID':str(pid)},stop=lambda:stops.append(1) or {'exit':0})
+        ready={'identity':(os.getpid(),'1','b'),'host':{},'ready_mono':backfill.mono()}
+        with mock.patch.object(backfill,'wait_ready',return_value=ready):
+            rec=backfill.subcase('backfill-kill',project,launch,kill_it=True,out=None,deadline=backfill.mono()+0.3)
+        self.assertEqual(rec['reason'],'BACKFILL_KILL_MISSED',rec);self.assertEqual(stops,[1])
+
 
 # ---- ADR-042 R2 (decision 10): the lifecycle experiment's interval criteria, pure data. ----
 class LifecycleChecks(unittest.TestCase):
