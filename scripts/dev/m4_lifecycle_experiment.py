@@ -40,6 +40,37 @@ def alive(pid: int, start: str) -> bool:
         return False
 
 
+PROOF_BOUND = 30
+
+
+def lifecycle_checks(ending_mono, trigger_mono, proof_mono, bound: float = PROOF_BOUND) -> dict:
+    """ADR-042 decision 10 interval criteria of rows 1-12 (M4T03R-501), all CLOCK_MONOTONIC of one boot:
+    0 <= proof - ending <= 30 (proof_within_30s_of_ending), and ending <= trigger with 0 <= proof - trigger <= 30
+    (proof_within_30s_of_trigger). Any negative difference is LIFECYCLE_ORDER, never clamped to zero; an endpoint
+    that was not measured is LIFECYCLE_UNMEASURED. The wrapper's exit is no endpoint (it waits for the proof)."""
+    if None in (ending_mono, trigger_mono, proof_mono):
+        checks = {'proof_within_30s_of_ending': False, 'proof_within_30s_of_trigger': False}
+        return {'status': 'FAIL', 'reason': 'LIFECYCLE_UNMEASURED', 'checks': checks, 'failed': list(checks),
+                'differences': {}}
+    d_end, d_trig, d_order = proof_mono - ending_mono, proof_mono - trigger_mono, trigger_mono - ending_mono
+    checks = {'proof_within_30s_of_ending': 0 <= d_end <= bound,
+              'proof_within_30s_of_trigger': ending_mono <= trigger_mono and 0 <= d_trig <= bound}
+    failed = [k for k, v in checks.items() if not v]
+    order = min(d_end, d_trig, d_order) < 0
+    return {'status': 'FAIL' if failed else 'PASS', 'reason': 'LIFECYCLE_ORDER' if order else ('LIFECYCLE_BOUND' if failed else None),
+            'checks': checks, 'failed': failed,
+            'differences': {'proof_minus_ending_s': round(d_end, 6), 'proof_minus_trigger_s': round(d_trig, 6),
+                            'trigger_minus_ending_s': round(d_order, 6)}}
+
+
+def delayed_negative(intervals: dict, other_checks: dict) -> bool:
+    """normal_delayed (decision 10): the expected failure holds only when the cell FAILS on exactly
+    proof_within_30s_of_ending (cleanup itself ran and proved); a PASS, an order failure or any other failing check
+    means the negative did not show what it is for."""
+    return intervals['status'] == 'FAIL' and intervals['reason'] == 'LIFECYCLE_BOUND' \
+        and intervals['failed'] == ['proof_within_30s_of_ending'] and all(other_checks.values())
+
+
 def free(path: Path) -> bool:
     import fcntl
     fd = os.open(path, os.O_RDONLY)
@@ -148,6 +179,7 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
         start = (phase.get('started') or {}).get('mono')
         ended_at = start + phase['elapsed_seconds'] if start is not None and phase.get('elapsed_seconds') is not None else None
     by = {'gkill': 'wrapper'}.get(mode, 'guardian')
+    intervals = lifecycle_checks(ended_at, trigger_mono, proof_mono)
     checks = {
         'driver_ready': got_ready,
         'attempt_cgroup_with_setsid_descendant': bool(identities) and '/attempt-' in identities['agent']['cgroup']
@@ -155,8 +187,7 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
         'cleanup_proof_ok': cleanup.get('ok') is True,
         'cleanup_by_expected': (own.exists() and by == 'wrapper' and wrapper_rec.get('reason') == 'guardian_died')
             or (not own.exists() and by == 'guardian' and released.exists()),
-        'proof_within_30s_of_ending': proof_mono is not None and ended_at is not None and proof_mono - ended_at <= 30,
-        'proof_within_30s_of_trigger': cleanup.get('proof_s') is not None and cleanup['proof_s'] <= 30,
+        **intervals['checks'],
         'outer_scope_cgroup_gone': bool(scope.get('cgroup')) and not Path('/sys/fs/cgroup', scope['cgroup'].lstrip('/')).exists(),
         'work_and_phase_scopes_registered': {x.get('role') for x in man.get('scopes', [])} >= {'work', 'phase', 'outer'},
         'every_scope_cgroup_gone': not scopes_gone,
@@ -189,6 +220,7 @@ def case(binary: Path, path: str, mode: str, out: Path, root_parent: Path) -> di
               'cleanup_by': by if cleanup else None, 'cleanup_path': str(cleanup_path), 'ended_at_mono': ended_at,
               'ending_to_proof_s': round(proof_mono - ended_at, 3) if None not in (proof_mono, ended_at) else None,
               'trigger_after_ending_s': round(trigger_mono - ended_at, 3) if None not in (trigger_mono, ended_at) else None,
+              'intervals': intervals,
               'phase': {k: phase.get(k) for k in ('status', 'reason', 'limit_seconds', 'elapsed_seconds', 'exit')},
               'still_alive': still, 'units_left': left, 'roots_left': roots_left, 'socket_left': socket_left,
               'unregistered_child': extra or None, 'dead_after_s': dead_after_s, 'checks': checks,
