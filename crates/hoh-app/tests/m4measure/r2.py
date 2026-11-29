@@ -165,7 +165,7 @@ def measure_inner(root):
     (root / 'records.json').write_text(json.dumps({'release_rows': release, 'measure_exit': measure.returncode},
                                                   default=str))
     # D-R2-1: the measured hoh is the plain --bin hoh build.
-    assert builds['plain_hoh_sha256'] == builds['binaries']['hoh']['sha256'], builds
+    assert builds['binaries']['hoh']['plain_build_sha256'] == builds['binaries']['hoh']['sha256'], builds
     for path, rec in setup.items():
         assert rec['status'] == 'PASS', (path, rec.get('reason'), rec.get('step'), str(rec.get('detail'))[:3000])
         assert [s['step'] for s in rec['steps']] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 11, 13], rec['steps']

@@ -20,9 +20,8 @@ import phases
 import reference
 
 REPO = Path(__file__).resolve().parents[3]
-# Lead decision D-R2-1 (ADR-042 decision 3): the measured hoh is built exactly as the delivered binary is, `--bin hoh`
-# in a cargo invocation of its own; the example follows in another, so its dev-dependency features are never unified
-# into hoh. The measured hoh's sha256 must still be the plain build's after the example's build.
+# D-R2-1 (ADR-042 decision 3): the measured hoh is built as the delivered release binary is, `--bin hoh` in a cargo
+# invocation of its own; the example in a separate one, so its dev-dependency features are not unified into hoh.
 CANDIDATE_ARGV = ['cargo', 'build', '--release', '--locked', '--offline', '-p', 'hoh-app', '--bin', 'hoh']
 EXAMPLE_ARGV = ['cargo', 'build', '--release', '--locked', '--offline', '-p', 'hoh-app', '--example', 'm4_measure']
 
@@ -61,8 +60,18 @@ def root(evidence):
     return path
 
 
+def regular(path):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise build.BuildError(f'candidate build left no regular {path}')
+    return path
+
+
 def build_release(repo, work, evidence):
-    """Two builds, candidate then helper. The pinned old writer is read only as Git metadata, never rebuilt."""
+    """Two builds, candidate then helper. The pinned old writer is read only as Git metadata, never rebuilt.
+
+    The candidate is two cargo invocations in one target directory: the plain `--bin hoh` build, whose sha256 is
+    recorded at once, then the example. The measured hoh's sha256 after both must equal the plain build's (D-R2-1)."""
     collect.begin(evidence)
     logs = Path(evidence) / 'm4/build-logs'
     logs.mkdir(parents=True)
@@ -72,25 +81,23 @@ def build_release(repo, work, evidence):
     env = build.scrubbed_env(work / 'target-candidate')
     children = build.Children()
     try:
-        def built(name, suffix):
-            path = Path(env['CARGO_TARGET_DIR']) / 'release' / suffix
-            if path.is_symlink() or not path.is_file():
-                raise build.BuildError(f'candidate build left no regular {path}')
-            return {'path': str(path), 'sha256': build.sha256_file(path)}
+        release = Path(env['CARGO_TARGET_DIR']) / 'release'
         result = build.checked(children.run(CANDIDATE_ARGV, cwd=repo, env=env,
                                              stdout=logs / 'candidate.stdout', stderr=logs / 'candidate.stderr'),
                                'candidate release build')
-        plain = built('hoh', 'hoh')['sha256']
+        plain = build.sha256_file(regular(release / 'hoh'))
         example = build.checked(children.run(EXAMPLE_ARGV, cwd=repo, env=env,
                                               stdout=logs / 'example.stdout', stderr=logs / 'example.stderr'),
-                                'measurement example release build')
-        binaries = {'hoh': built('hoh', 'hoh'), 'm4_measure': built('m4_measure', 'examples/m4_measure')}
+                                'example release build')
+        binaries = {name: {'path': str(path), 'sha256': build.sha256_file(regular(path))}
+                    for name, path in (('hoh', release / 'hoh'), ('m4_measure', release / 'examples/m4_measure'))}
+        binaries['hoh']['plain_build_sha256'] = plain
         if binaries['hoh']['sha256'] != plain:
-            raise build.BuildError(f'the measured hoh is no longer the plain --bin hoh build ({plain} -> '
-                                   f'{binaries["hoh"]["sha256"]}) after the example build')
+            raise build.BuildError(f"the measured hoh {binaries['hoh']['sha256']} is not the plain --bin hoh build "
+                                   f'{plain}: the example build changed it')
         candidate = {'commit': head, 'tree': tree, 'argv': list(CANDIDATE_ARGV), 'example_argv': list(EXAMPLE_ARGV),
-                     'env': env, 'binaries': binaries, 'plain_hoh_sha256': plain,
-                     'elapsed_s': result['elapsed_s'] + example['elapsed_s']}
+                     'env': env, 'binaries': binaries, 'elapsed_s': round(result['elapsed_s'] + example['elapsed_s'], 3),
+                     'hoh_elapsed_s': result['elapsed_s'], 'example_elapsed_s': example['elapsed_s']}
         helper = build.build_helper(repo, head, work, logs, pin_lock, children)
         helper['tree'] = tree
         builds = {'candidate': candidate, 'helper': helper}
