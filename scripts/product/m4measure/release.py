@@ -89,7 +89,7 @@ def build_release(repo, work, evidence):
         children.stop_all()
 
 
-def run(phase, environment, evidence, say):
+def run(phase, environment, evidence, say, setup_only=False):
     locks.verify_inherited(os.environ)
     ref = phases.reference(environment)
     missing = reference.fixture_missing(ref)
@@ -108,15 +108,18 @@ def run(phase, environment, evidence, say):
         result = fixture_verify.verify(ref, owned, builds.get('helper', {}), evidence)
         say(result['detail'])
         return 0 if result['status'] == 'PASS' else 1
+    if phase == 'measure':  # R2
+        import measure
+        return measure.run(evidence, say, setup_only)
     raise ValueError(f'{phase}: release workload is not delivered by F2 (sibling slice required)')
 
 
-def entry(phase, environment, evidence, say):
+def entry(phase, environment, evidence, say, setup_only=False):
     def interrupted(sig, _frame):
         raise Interrupted(sig)
     previous = {s: signal.signal(s, interrupted) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     try:
-        return run(phase, environment, evidence, say)
+        return run(phase, environment, evidence, say, setup_only)
     except Interrupted as exc:
         say(f'RELEASE_INTERRUPTED: {signal.Signals(exc.sig).name}; registered objects go to teardown')
         return 128 + exc.sig

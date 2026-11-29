@@ -1,0 +1,502 @@
+"""The private systemd user manager of a release measurement and the units it runs (ADR-042 decision 1, CR item 2/5).
+
+Same layout as crates/hoh-app/tests/installed/mod.rs::Manager: the real user manager hosts only the outer scope
+hoh-m4-manager-<exec>.scope (Delegate=yes, RuntimeMaxSec <= 3600 and no later than the work scope); the root is made
+by mkdtemp in the given parent on the project disk (never /tmp in a measurement); HOME=<root>/h with its XDG
+directories, XDG_RUNTIME_DIR=<root>/r, no D-Bus address, so every systemctl reaches <root>/r/systemd/private only. The
+manager starts an empty target. Before it starts, <root>/h/.config/systemd/user.conf sets CPUAffinity=0 1 2 3: the
+manager and every process it forks are 0-3 from their fork (M4T03R-402); its Cpus_allowed_list is read back at start
+and after each daemon-reload (ENVELOPE_SETUP otherwise).
+
+Under test: the common slice hoh-m4-<exec>.slice (MemoryMax=8 GiB, MemorySwapMax=0, CPUQuota=400%, read back from
+the manager and the cgroup files); the service path's instance drop-in; the release hoh installed by its real
+installer; clients as transient services behind a start barrier (FIFO, RemainAfterExit=yes, never --collect, identity
+read before the release); the driver launcher service and the literal scope it asks for in the delegated tree.
+
+Every object is registered (`register`, the guardian by default) with group "release" before it can outlive this
+process. No fake systemctl and no direct `__host` (decision 1).
+"""
+from __future__ import annotations
+import errno, hashlib, json, os, shutil, subprocess, tempfile, time
+from pathlib import Path
+
+import lifecycle
+from proc import cgroup_of, now, sha256_file, start_time
+
+SYSTEMD = Path('/usr/lib/systemd/systemd')
+CPU_SET = frozenset({0, 1, 2, 3})
+CPUS = '0-3'
+MEMORY_MAX = 8589934592
+ENVELOPE_PROPS = ['MemoryMax=8589934592', 'MemorySwapMax=0', 'CPUQuota=400%']
+CGROUP_EXPECT = {'memory.max': '8589934592', 'memory.swap.max': '0', 'cpu.max': '400000 100000'}
+MANAGER_WAIT = 10.0
+CLIENT_WAIT = 120.0
+REPO = Path(__file__).resolve().parents[3]
+
+
+class SetupError(Exception):
+    """A release path that cannot be set up as decision 1 requires: the path FAILS with `reason` (never skipped)."""
+
+    def __init__(self, reason: str, detail, category: str | None = None):
+        super().__init__(f'{reason}: {detail}')
+        self.reason, self.detail, self.category = reason, detail, category
+
+    def record(self) -> dict:
+        return {'reason': self.reason, 'detail': self.detail, **({'category': self.category} if self.category else {})}
+
+
+def cpu_list(text: str) -> set[int]:
+    """The CPUs of a Cpus_allowed_list ('0-3,5'); a malformed list is a ValueError."""
+    out: set[int] = set()
+    for part in text.strip().split(','):
+        lo, _, hi = part.partition('-')
+        out.update(range(int(lo), int(hi or lo) + 1))
+    return out
+
+
+def cpus_allowed(pid: int) -> str:
+    for line in Path(f'/proc/{pid}/status').read_text().splitlines():
+        if line.startswith('Cpus_allowed_list:'):
+            return line.split(':', 1)[1].strip()
+    raise ValueError(f'/proc/{pid}/status has no Cpus_allowed_list')
+
+
+def instance(project: Path) -> str:
+    """hoh_core::unit::instance: the first 8 bytes of SHA-256 of the canonical project path, in hex."""
+    return hashlib.sha256(os.fsencode(str(Path(project).resolve()))).digest()[:8].hex()
+
+
+def show_text(text: str) -> dict:
+    return dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+
+
+def subtree_pids(cgroup: str) -> list[int]:
+    """Every pid of `cgroup` and the cgroups below it (recursive cgroup.procs)."""
+    out = []
+    for dirpath, _dirs, files in os.walk(lifecycle.cgroup_dir(cgroup)):
+        if 'cgroup.procs' in files:
+            try:
+                out += [int(x) for x in (Path(dirpath) / 'cgroup.procs').read_text().split()]
+            except OSError:
+                continue
+    return out
+
+
+def open_gate(gate: Path, limit: float = 10.0) -> int:
+    """The FIFO's write end once the barrier shell has opened its read end (ENXIO until then), at most `limit` s."""
+    end = time.monotonic() + limit
+    while True:
+        try:
+            return os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno != errno.ENXIO or time.monotonic() > end:
+                raise SetupError('CLIENT_IDENTITY_UNREAD', {'gate': str(gate), 'error': str(exc)}) from None
+            time.sleep(0.01)
+
+
+def check_barrier(read: dict, slice_cgroup: str) -> None:
+    """Decision 1 step 2 on a barrier readback: every item read, the cgroup under the slice, affinity within 0-3."""
+    need = ('Id', 'MainPID', 'ControlGroup', 'InvocationID', 'Slice', 'start_time', 'cgroup', 'Cpus_allowed_list')
+    missing = [k for k in need if read.get(k) in (None, '', 0, '0')]
+    if missing:
+        raise SetupError('CLIENT_IDENTITY_UNREAD', {'missing': missing, 'read': read})
+    inside = slice_cgroup.rstrip('/') + '/'
+    if read['cgroup'] != read['ControlGroup'] or not read['ControlGroup'].startswith(inside):
+        raise SetupError('CLIENT_IDENTITY_UNREAD', {'outside_slice': slice_cgroup, 'read': read})
+    try:
+        cpus = cpu_list(read['Cpus_allowed_list'])
+    except ValueError:
+        raise SetupError('CLIENT_IDENTITY_UNREAD', {'cpus_unparsed': read['Cpus_allowed_list']}) from None
+    if not cpus <= CPU_SET:
+        raise SetupError('REFERENCE_ENV_MISMATCH', {'affinity': read['Cpus_allowed_list'], 'pid': read['MainPID']},
+                         category='envelope')
+
+
+def guardian_register(item: dict) -> dict:
+    import client
+    r = client.from_env({'op': 'register', 'item': item})
+    if not r.get('ok'):
+        raise SetupError('SETUP_UNREGISTERED', {'item': item, 'error': r.get('error')})
+    return r['item']
+
+
+class Private:
+    def __init__(self, parent: Path, exec_id: str, register=None, real_env: dict | None = None):
+        self.exec_id = exec_id
+        self.register = register or guardian_register
+        self.real_env = dict(real_env or os.environ)
+        self.real_env.setdefault('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')
+        self.real_env.pop('DBUS_SESSION_BUS_ADDRESS', None)
+        self.scope = f'hoh-m4-manager-{exec_id}.scope'
+        self.slice = f'hoh-m4-{exec_id}.slice'
+        self.root = Path(tempfile.mkdtemp(prefix='m4spec-', dir=parent))
+        st = self.root.stat()
+        self.root_id = (st.st_dev, st.st_ino)
+        self.child: subprocess.Popen | None = None
+        self.manager_pid: int | None = None
+        self.cgroup: str | None = None
+        self.records: dict = {'root': str(self.root), 'exec_id': exec_id, 'affinity_reads': []}
+        try:
+            self.register({'kind': 'root', 'path': str(self.root), 'group': 'release', 'role': 'private-root'})
+        except BaseException:
+            # Nothing was placed in it yet: remove only this exact inode.
+            current = os.lstat(self.root)
+            if (current.st_dev, current.st_ino) == self.root_id:
+                self.root.rmdir()
+            raise
+
+    # -- environment -------------------------------------------------------------------------------------------
+    @property
+    def home(self) -> Path:
+        return self.root / 'h'
+
+    @property
+    def runtime(self) -> Path:
+        return self.root / 'r'
+
+    def vars(self) -> dict:
+        home = self.home
+        return {'HOME': str(home), 'XDG_CONFIG_HOME': str(home / '.config'), 'XDG_DATA_HOME': str(home / '.local/share'),
+                'XDG_STATE_HOME': str(home / '.local/state'), 'XDG_CACHE_HOME': str(home / '.cache'),
+                'XDG_RUNTIME_DIR': str(self.runtime), 'USER': self.real_env.get('USER') or os.environ.get('USER', ''),
+                'LANG': 'C.UTF-8'}
+
+    def env(self, path: str = '/usr/bin:/bin') -> dict:
+        return dict(self.vars(), PATH=path)
+
+    def systemctl(self, *args: str, timeout: float = 30) -> subprocess.CompletedProcess:
+        return subprocess.run(['systemctl', '--user', *args], env=self.env(), capture_output=True, text=True,
+                              timeout=timeout)
+
+    def show(self, unit: str, props: str) -> dict:
+        r = self.systemctl('show', unit, '-p', props)
+        if r.returncode != 0:
+            raise SetupError('ENVELOPE_SETUP', {'show': unit, 'stderr': r.stderr.strip()[-500:]})
+        return show_text(r.stdout)
+
+    def real_show(self, unit: str, props: str) -> dict:
+        r = subprocess.run(['systemctl', '--user', 'show', unit, '-p', props], env=self.real_env, capture_output=True,
+                           text=True, timeout=30)
+        return show_text(r.stdout) if r.returncode == 0 else {'error': r.stderr.strip()[-500:]}
+
+    # -- the manager -------------------------------------------------------------------------------------------
+    def start(self, runtime_max_s: int = 3600) -> dict:
+        if not Path('/sys/fs/cgroup/cgroup.controllers').exists():
+            raise SetupError('ENVELOPE_SETUP', 'cgroup v2 is not mounted at /sys/fs/cgroup')
+        if not (Path(self.real_env['XDG_RUNTIME_DIR']) / 'systemd/private').exists():
+            raise SetupError('ENVELOPE_SETUP', 'the real user manager does not answer')
+        if not SYSTEMD.is_file():
+            raise SetupError('ENVELOPE_SETUP', f'{SYSTEMD} is missing')
+        for d in ('h/.config/systemd', 'h/.local/share', 'h/.local/state', 'h/.cache', 'r/systemd/user', 'bin'):
+            (self.root / d).mkdir(parents=True, exist_ok=True)
+        os.chmod(self.runtime, 0o700)
+        # M4T03R-402: the manager's and every forked process's default affinity (systemd-user.conf(5)).
+        (self.home / '.config/systemd/user.conf').write_text('[Manager]\nCPUAffinity=0 1 2 3\n')
+        (self.runtime / 'systemd/user/hoh-m4.target').write_text('[Unit]\nDescription=HoH M4 private manager\n')
+        bound = lifecycle.bounded(runtime_max_s)
+        self.register({'kind': 'scope', 'name': self.scope, 'role': 'outer', 'group': 'release'})
+        argv = [*lifecycle.scope_argv(self.scope, bound, ['Delegate=yes']), '/usr/bin/env', '-i',
+                *[f'{k}={v}' for k, v in self.vars().items()], 'PATH=/usr/bin:/bin', str(SYSTEMD), '--user',
+                '--log-target=console', '--unit=hoh-m4.target']
+        log = open(self.root / 'manager.log', 'wb')
+        try:
+            self.child = subprocess.Popen(argv, env=self.real_env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                          close_fds=True)
+        finally:
+            log.close()
+        socket = self.runtime / 'systemd/private'
+        end = time.monotonic() + MANAGER_WAIT
+        while not socket.exists():
+            if self.child.poll() is not None or time.monotonic() > end:
+                raise SetupError('ENVELOPE_SETUP', {'manager': 'did not answer', 'exit': self.child.poll(),
+                                                    'log': (self.root / 'manager.log').read_text()[-2000:]})
+            time.sleep(0.05)
+        own = self.systemctl('show', '-p', 'ControlGroup', '--value').stdout.strip()
+        real = self.real_show(self.scope, 'Id,ControlGroup,InvocationID')
+        if not own.endswith('/' + self.scope) or real.get('ControlGroup') != own:
+            raise SetupError('ENVELOPE_SETUP', {'manager_cgroup': own, 'outer_scope': real})
+        self.cgroup = own
+        self.register({'kind': 'scope', 'name': self.scope, 'cgroup': own, 'role': 'outer', 'group': 'release'})
+        # systemd --user moves itself into init.scope below its delegated cgroup: read the whole subtree.
+        procs = subtree_pids(own)
+        found = []
+        for pid in procs:
+            try:
+                exe = os.readlink(f'/proc/{pid}/exe')
+            except OSError:
+                exe = None
+            found.append({'pid': pid, 'start': start_time(pid), 'exe': exe})
+        managers = [p for p in found if p['exe'] == str(SYSTEMD)]
+        if len(managers) != 1:
+            raise SetupError('ENVELOPE_SETUP', {'manager_process': found})
+        self.manager_pid = managers[0]['pid']
+        for p in found:
+            self.register({'kind': 'process', 'pid': p['pid'], 'start': p['start'], 'group': 'release',
+                           'role': 'private-manager' if p['pid'] == self.manager_pid else 'outer-scope-main'})
+        self.records['manager'] = {'pid': self.manager_pid, 'start': managers[0]['start'], 'popen_pid': self.child.pid,
+                                   'scope_processes': found, 'cgroup': own, 'outer_scope': real,
+                                   'runtime_max_s': bound, 'user_conf': (self.home / '.config/systemd/user.conf').read_text()}
+        self.check_affinity('start')
+        return self.records['manager']
+
+    def manager_affinity(self) -> str:
+        return cpus_allowed(self.manager_pid)
+
+    def check_affinity(self, when: str) -> None:
+        try:
+            read = self.manager_affinity()
+        except (OSError, ValueError, TypeError) as exc:
+            raise SetupError('ENVELOPE_SETUP', {'manager_affinity': str(exc), 'when': when}) from None
+        self.records['affinity_reads'].append({'when': when, 'Cpus_allowed_list': read, **now()})
+        if read != CPUS:
+            raise SetupError('ENVELOPE_SETUP', {'manager_affinity': read, 'expected': CPUS, 'when': when})
+
+    def reload(self, why: str) -> None:
+        r = self.systemctl('daemon-reload')
+        if r.returncode != 0:
+            raise SetupError('ENVELOPE_SETUP', {'daemon-reload': r.stderr.strip()[-500:], 'why': why})
+        self.check_affinity('daemon-reload: ' + why)
+
+    # -- the envelope ------------------------------------------------------------------------------------------
+    def start_slice(self) -> dict:
+        unit = self.runtime / 'systemd/user' / self.slice
+        unit.write_text('[Slice]\nMemoryMax=8589934592\nMemorySwapMax=0\nCPUQuota=400%\n')
+        self.reload('slice')
+        r = self.systemctl('start', self.slice)
+        if r.returncode != 0:
+            raise SetupError('ENVELOPE_SETUP', {'start': self.slice, 'stderr': r.stderr.strip()[-500:]})
+        props = self.show(self.slice, 'Id,MemoryMax,MemorySwapMax,CPUQuotaPerSecUSec,ControlGroup,InvocationID,ActiveState')
+        cg = props.get('ControlGroup', '')
+        files = {}
+        for name in (*CGROUP_EXPECT, 'cgroup.controllers'):
+            try:
+                files[name] = (lifecycle.cgroup_dir(cg) / name).read_text().strip() if cg else None
+            except OSError as exc:
+                files[name] = f'unreadable: {exc}'
+        rec = {'unit': self.slice, 'file': str(unit), 'show': props, 'ControlGroup': cg, 'cgroup_files': files}
+        bad = {k: v for k, v in CGROUP_EXPECT.items() if files.get(k) != v}
+        controllers = set((files.get('cgroup.controllers') or '').split())
+        if props.get('MemoryMax') != str(MEMORY_MAX) or props.get('MemorySwapMax') != '0' \
+                or props.get('CPUQuotaPerSecUSec') != '4s' or bad or not {'memory', 'cpu'} <= controllers:
+            raise SetupError('ENVELOPE_SETUP', {'slice': rec, 'mismatch': bad})
+        self.register({'kind': 'unit', 'name': self.slice, 'runtime_dir': str(self.runtime), 'role': 'slice',
+                       'group': 'release'})
+        # The guardian samples the slice subtree from outside it every second (decision 1, envelope.py).
+        self.register({'kind': 'slice', 'cgroup': cg, 'group': 'release', 'envelope': {
+            'allowed_cpus': sorted(CPU_SET), 'memory_max': MEMORY_MAX, 'memory_swap_max': 0, 'cpu_quota': '400%'}})
+        self.records['slice'] = rec
+        return rec
+
+    def dropin(self, project: Path) -> dict:
+        """The service path's instance drop-in: within the envelope, nothing else of the template changed."""
+        name = f'hoh-host@{instance(project)}.service'
+        d = self.runtime / 'systemd/user' / f'{name}.d'
+        d.mkdir(parents=True, exist_ok=True)
+        text = (f'[Service]\nSlice={self.slice}\nCPUAffinity=0 1 2 3\nMemoryMax=8589934592\nMemorySwapMax=0\n'
+                'CPUQuota=400%\n')
+        (d / 'm4.conf').write_text(text)
+        self.reload('drop-in ' + name)
+        rec = {'unit': name, 'file': str(d / 'm4.conf'), 'text': text}
+        self.records.setdefault('dropins', []).append(rec)
+        return rec
+
+    def install(self, hoh: Path, project: Path) -> dict:
+        """The release hoh by its real installer (scripts/install.sh from a bundle staged as bundle.sh lays it out),
+        the project's instance enabled; then the template and instance as the manager loads them."""
+        bundle = self.root / 'bundle/hoh'
+        (bundle / 'bin').mkdir(parents=True)
+        shutil.copy2(hoh, bundle / 'bin/hoh')
+        shutil.copy2(REPO / 'scripts/install.sh', bundle / 'install.sh')
+        for f in ('LICENSE', 'THIRD_PARTY_NOTICES.md'):
+            shutil.copy2(REPO / f, bundle / f)
+        shutil.copytree(REPO / 'resources', bundle / 'resources')
+        r = subprocess.run(['bash', str(bundle / 'install.sh'), '--project', str(project)], env=self.env(),
+                           cwd=self.root, capture_output=True, text=True, timeout=120)
+        rec = {'argv': ['bash', str(bundle / 'install.sh'), '--project', str(project)], 'exit': r.returncode,
+               'stdout': r.stdout[-4000:], 'stderr': r.stderr[-4000:]}
+        if r.returncode != 0:
+            raise SetupError('ENVELOPE_SETUP', {'install': rec})
+        installed = self.home / '.local/bin/hoh'
+        template = self.home / '.local/share/systemd/user/hoh-host@.service'
+        unit = f'hoh-host@{instance(project)}.service'
+        rec.update(installed=str(installed), installed_sha256=sha256_file(installed), template=str(template),
+                   template_sha256=sha256_file(template), candidate_sha256=sha256_file(hoh),
+                   unit=self.show(unit, 'Id,LoadState,FragmentPath,DropInPaths,ExecStart,EnvironmentFiles,Slice,'
+                                        'CPUAffinity,MemoryMax,MemorySwapMax,CPUQuotaPerSecUSec'))
+        self.check_affinity('install')
+        self.records['install'] = rec
+        return rec
+
+    # -- clients behind a start barrier ------------------------------------------------------------------------
+    def no_expansion(self) -> list[str]:
+        return ['--expand-environment=no'] if lifecycle.systemd_run_version() >= 254 else []
+
+    def client(self, n: int, argv: list, cwd: Path, path_env: str = '/usr/bin:/bin', observe_delay: float = 0.0,
+               role: str = 'client', poll=None) -> dict:
+        """Decision 1 steps 1-4: the client as a transient service behind a FIFO barrier; its identity read and
+        registered before the release; its exit from the retained unit; the unit stopped and proven unloaded."""
+        unit = f'hoh-m4-client-{self.exec_id}-{n}.service'
+        gate = self.root / f'client-{n}.gate'
+        out, err = self.root / f'client-{n}.out', self.root / f'client-{n}.err'
+        os.mkfifo(gate, 0o600)
+        rec = {'unit': unit, 'gate': str(gate), 'argv': [str(a) for a in argv], 'stdout_file': str(out),
+               'stderr_file': str(err)}
+        run = ['systemd-run', '--user', '--quiet', *self.no_expansion(), f'--unit={unit}',
+               '-p', f'Slice={self.slice}', '-p', 'CPUAffinity=0 1 2 3', '-p', 'RemainAfterExit=yes',
+               '-p', f'WorkingDirectory={cwd}', '-p', f'StandardOutput=file:{out}', '-p', f'StandardError=file:{err}',
+               *[f'--setenv={k}={v}' for k, v in self.env(path_env).items()],
+               '--', '/bin/sh', '-c', 'read _ < "$0"; exec taskset -c 0-3 "$@"', str(gate), *map(str, argv)]
+        rec['systemd_run'] = run
+        try:
+            started = subprocess.run(run, env=self.env(), capture_output=True, text=True, timeout=30)
+            if started.returncode != 0:
+                raise SetupError('CLIENT_IDENTITY_UNREAD', {'systemd-run': started.stderr.strip()[-500:]})
+            end, read = time.monotonic() + 10, {}
+            while time.monotonic() < end:
+                read = self.show(unit, 'Id,MainPID,ControlGroup,InvocationID,Slice,SubState')
+                if int(read.get('MainPID') or 0) > 0 and read.get('ControlGroup'):
+                    break
+                time.sleep(0.02)
+            pid = int(read.get('MainPID') or 0)
+            read['MainPID'] = pid
+            try:
+                read.update(start_time=start_time(pid), cgroup=cgroup_of(pid), Cpus_allowed_list=cpus_allowed(pid))
+            except (OSError, ValueError, IndexError) as exc:
+                read['error'] = str(exc)
+            rec['barrier'] = read
+            check_barrier(read, self.records['slice']['ControlGroup'])
+            self.register({'kind': 'unit', 'name': unit, 'runtime_dir': str(self.runtime), 'role': role,
+                           'group': 'release'})
+            rec['registered_mono'] = time.monotonic()
+            fd = open_gate(gate)
+            try:
+                os.write(fd, b'go\n')
+            finally:
+                os.close(fd)
+            rec['released_mono'] = released = time.monotonic()
+            if observe_delay:
+                time.sleep(observe_delay)
+            end = released + CLIENT_WAIT
+            while True:
+                after = self.show(unit, 'SubState,Result,ExecMainPID,ExecMainCode,ExecMainStatus,ActiveState')
+                if after.get('SubState') in ('exited', 'failed'):
+                    break
+                if time.monotonic() > end:
+                    raise SetupError('CLIENT_TIMEOUT', {'unit': unit, 'after': after})
+                if poll is not None:  # e.g. register the host unit this client starts, while it waits for it
+                    poll()
+                time.sleep(0.05)
+            after['observed_after_release_s'] = round(time.monotonic() - released, 3)
+            for k in ('ExecMainPID', 'ExecMainCode', 'ExecMainStatus'):
+                after[k] = int(after.get(k) or 0)
+            rec['after'] = after
+            if after['ExecMainPID'] != pid:
+                raise SetupError('CLIENT_IDENTITY_UNREAD', {'barrier_pid': pid, 'exec_main_pid': after['ExecMainPID']})
+            # CLD_EXITED is 1: ExecMainStatus is then the exit code, else the signal that ended it.
+            rec['exit_code'] = after['ExecMainStatus'] if after['ExecMainCode'] == 1 else 128 + after['ExecMainStatus']
+            rec['stdout'] = out.read_text(errors='replace') if out.exists() else ''
+            rec['stderr'] = err.read_text(errors='replace') if err.exists() else ''
+        finally:
+            rec['stopped'] = self.stop_unit(unit)
+            gate.unlink(missing_ok=True)
+        return rec
+
+    def stop_unit(self, unit: str) -> dict:
+        stop = self.systemctl('stop', unit)
+        state = self.show(unit, 'LoadState,ActiveState,SubState')
+        if state.get('LoadState') != 'not-found':
+            self.systemctl('reset-failed', unit)
+            state = self.show(unit, 'LoadState,ActiveState,SubState')
+        state['stop_exit'] = stop.returncode
+        return state
+
+    # -- the driver launcher and its literal scope -------------------------------------------------------------
+    def launcher(self, path: str, argv: list, cwd: Path, files: Path, path_env: str = '/usr/bin:/bin') -> dict:
+        """Decision 1: the launcher service waits only; the driver runs in the literal scope it asks for inside the
+        delegated tree (systemd-run --user --scope from a unit of this manager), within the envelope and taskset."""
+        unit = f'hoh-m4-driver-{self.exec_id}-{path}.service'
+        scope = f'hoh-m4-driver-{self.exec_id}-{path}-run.scope'
+        exit_file = files / 'driver.exit'
+        inner = ('systemd-run --user --scope --quiet ' + ' '.join(self.no_expansion()) +
+                 f' --unit={scope[:-len(".scope")]} --slice={self.slice} -p MemoryMax=8589934592 -p MemorySwapMax=0'
+                 ' -p CPUQuota=400% -- taskset -c 0-3 "$@"; echo $? > "$EXIT_FILE"')
+        run = ['systemd-run', '--user', '--quiet', *self.no_expansion(), f'--unit={unit}', '-p', f'Slice={self.slice}',
+               '-p', 'CPUAffinity=0 1 2 3', '-p', f'WorkingDirectory={cwd}',
+               '-p', f'StandardOutput=file:{files / "driver.stdout"}', '-p', f'StandardError=file:{files / "driver.stderr"}',
+               *[f'--setenv={k}={v}' for k, v in self.env(path_env).items()], f'--setenv=EXIT_FILE={exit_file}',
+               '--', '/bin/sh', '-c', inner, 'sh', *map(str, argv)]
+        started = subprocess.run(run, env=self.env(), capture_output=True, text=True, timeout=30)
+        rec = {'unit': unit, 'scope': scope, 'argv': [str(a) for a in argv], 'systemd_run': run,
+               'exit_file': str(exit_file), 'started': started.returncode}
+        if started.returncode != 0:
+            raise SetupError('DRIVER_IDENTITY_UNREAD', {'systemd-run': started.stderr.strip()[-500:]})
+        self.register({'kind': 'unit', 'name': unit, 'runtime_dir': str(self.runtime), 'role': 'driver',
+                       'group': 'release'})
+        return rec
+
+    def driver_readback(self, rec: dict, driver_pid: int) -> dict:
+        """Before the driver's release: both units' identities, the driver in the scope, every affinity within 0-3."""
+        scope = self.show(rec['scope'], 'Id,ControlGroup,InvocationID,Slice')
+        launcher = self.show(rec['unit'], 'Id,MainPID,ControlGroup,InvocationID,Slice')
+        read = {'scope': scope, 'launcher': launcher}
+        try:
+            procs = [int(x) for x in (lifecycle.cgroup_dir(scope['ControlGroup']) / 'cgroup.procs').read_text().split()]
+            shell = int(launcher.get('MainPID') or 0)
+            read['driver'] = {'pid': driver_pid, 'start_time': start_time(driver_pid), 'cgroup': cgroup_of(driver_pid),
+                              'Cpus_allowed_list': cpus_allowed(driver_pid), 'in_scope_procs': driver_pid in procs}
+            read['launcher_shell'] = {'pid': shell, 'start_time': start_time(shell),
+                                      'Cpus_allowed_list': cpus_allowed(shell)}
+        except (OSError, ValueError, IndexError, KeyError) as exc:
+            raise SetupError('DRIVER_IDENTITY_UNREAD', {'error': str(exc), 'read': read}) from None
+        inside = self.records['slice']['ControlGroup'].rstrip('/') + '/'
+        if not (read['driver']['in_scope_procs'] and scope.get('InvocationID') and launcher.get('InvocationID')
+                and scope.get('ControlGroup', '').startswith(inside) and launcher.get('ControlGroup', '').startswith(inside)):
+            raise SetupError('DRIVER_IDENTITY_UNREAD', read)
+        for who in ('driver', 'launcher_shell'):
+            if not cpu_list(read[who]['Cpus_allowed_list']) <= CPU_SET:
+                raise SetupError('REFERENCE_ENV_MISMATCH', {who: read[who]}, category='envelope')
+        self.register({'kind': 'unit', 'name': rec['scope'], 'runtime_dir': str(self.runtime), 'role': 'driver',
+                       'group': 'release'})
+        self.register({'kind': 'process', 'pid': driver_pid, 'start': read['driver']['start_time'], 'role': 'driver',
+                       'group': 'release'})
+        rec['readback'] = read
+        return read
+
+    # -- test-only cleanup -------------------------------------------------------------------------------------
+    def close(self) -> dict:
+        """Component tests only (a measurement leaves this to the guardian's group teardown): stop the manager and
+        its outer scope, prove its cgroup gone, remove the root by its recorded identity."""
+        out = {'problems': []}
+        if self.child is not None and self.child.poll() is None:
+            try:
+                self.systemctl('exit', timeout=10)
+                self.child.wait(timeout=MANAGER_WAIT)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        if self.cgroup:
+            out['cgroup.kill'] = (lifecycle.cgroup_kill(self.cgroup, lifecycle.cgroup_id(self.cgroup))
+                                  if lifecycle.cgroup_id(self.cgroup) else 'removed')
+        stop = subprocess.run(['systemctl', '--user', 'stop', self.scope], env=self.real_env, capture_output=True,
+                              text=True, timeout=30)
+        out['scope_stop'] = stop.returncode
+        if self.child is not None:
+            try:
+                self.child.wait(timeout=MANAGER_WAIT)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                self.child.wait()
+        end = time.monotonic() + 10
+        while self.cgroup and lifecycle.cgroup_id(self.cgroup) and time.monotonic() < end:
+            time.sleep(0.05)
+        if self.cgroup and lifecycle.cgroup_id(self.cgroup):
+            out['problems'].append(f'outer scope cgroup {self.cgroup} still exists')
+        st = os.lstat(self.root) if self.root.exists() else None
+        if st and (st.st_dev, st.st_ino) == self.root_id:
+            out['root'] = lifecycle.remove_root(self.root)
+            if out['root'] not in ('removed', 'absent'):
+                out['problems'].append(f'root {self.root}: {out["root"]}')
+        out['ok'] = not out['problems']
+        return out
+
+    def write_records(self, path: Path) -> None:
+        path.write_text(json.dumps(self.records, indent=2, default=str) + '\n')

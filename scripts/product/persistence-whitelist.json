@@ -27,6 +27,7 @@
   "resources/skills/requirements/SKILL.md": "built-in skill text naming SQLite as a technology",
   "scripts/dev/m4_r0_spike.py": "M4-T03 R0 development spike (docs/adr/ADR-042.md decision 3): builds and runs the m4-sqlite helper on old-schema fixture copies; never product code",
   "scripts/dev/test-infra.sh": "development setup installing the sqlite3 shell for external-connection tests",
+  "scripts/product/m4measure/candidate_readback.py": "M4-T03 R2 candidate-side readback (docs/adr/ADR-042.md decisions 1 and 3, M4T03R-706): read-only SELECT text run by the frozen m4-sqlite helper's select subcommand; opens no database itself and writes nothing",
   "scripts/product/m4measure/fixture/CALLS.md": "M4-T03 R0/R0b fixture call list (docs/adr/ADR-042.md decision 3): documents the old-schema producer's Store calls and the SQLite cost of its statements; documentation, never product code",
   "scripts/product/m4measure/fixture/build.py": "M4-T03 fixture builds (docs/adr/ADR-042.md decision 3): builds the m4-sqlite helper and checks its linked SQLite version; opens no database",
   "scripts/product/m4measure/fixture/prepare.py": "M4-T03 fixture preparation command (docs/adr/ADR-042.md decision 3): runs the old-schema producer's writer and the m4-sqlite helper's read-only readback; holds no SQL",

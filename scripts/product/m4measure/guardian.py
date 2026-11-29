@@ -17,7 +17,7 @@ Protocol: one JSON object per connection and one reply. The first connection is 
 from __future__ import annotations
 import json, os, select, signal, socket, sys, time, threading
 from pathlib import Path
-import admission, lifecycle
+import admission, envelope, lifecycle
 from locks import holds_lock
 from proc import append_jsonl, cgroup_of, identity, now, start_time, write_json
 
@@ -56,6 +56,9 @@ class Guardian:
         # service is being stopped. A cleanup a phase timeout or the work deadline started keeps them until then.
         self.over = False
         self.released: dict | None = None
+        # ADR-042 R2: the registered slices' envelope sampling and what it found.
+        self.envelopes: list[dict] = []
+        self.envelope_violations: list[dict] = []
 
     def log(self, event: str, **data) -> None:
         append_jsonl(self.events, {'event': event, **now(), **data})
@@ -84,6 +87,8 @@ class Guardian:
                 return {'ok': False, 'error': 'teardown_started'}
             if self.trigger:
                 return {'ok': False, 'error': 'cleanup started: nothing more is registered'}
+            if (msg.get('item') or {}).get('kind') == 'slice':
+                return self.register_envelope(msg['item'])
             try:
                 rec = self.manifest.register(msg['item'])
             except (ValueError, KeyError) as exc:
@@ -242,6 +247,10 @@ class Guardian:
                 proof['populated_phase_scopes'] = populated
                 proof.setdefault('reason', 'PHASE_SCOPE_POPULATED')
             described = snapshot.describe()
+            # Decision 1: envelope sampling of a slice ends at the step that removed it.
+            ends = [u.get('stopped_mono') for u in (proof.get('steps') or {}).get('units', []) if u.get('role') == 'slice']
+            proof['envelope'] = {'end_mono': ends[-1] if ends else None,
+                                 'slices': [{'cgroup': e['cgroup'], 'ended': e['ended']} for e in self.envelopes]}
             objects = [dict(r, kind=k) for k, rows in described.items() if k != 'protected' for r in rows]
             proof.update(self.teardown_ack, finished=now(), objects=objects, manifest=described,
                          elapsed_s=time.monotonic()-self.teardown_ack['teardown_started_mono'])
@@ -255,6 +264,41 @@ class Guardian:
                 self.manifest.forget_group(group)
                 self.persist()
             self.teardown_proof = proof
+
+    def register_envelope(self, item: dict) -> dict:
+        """A slice to sample (decision 1): its cgroup and the envelope, beside its unit registration."""
+        try:
+            rec = envelope.validate(item)
+        except (ValueError, TypeError) as exc:
+            return {'ok': False, 'error': str(exc)}
+        rec.update(group=item.get('group'), registered=now(), ended=None, state={'seen': {}, 'pending': {}})
+        with self.state_lock:
+            self.envelopes.append(rec)
+        self.log('register', item={k: v for k, v in rec.items() if k != 'state'})
+        return {'ok': True, 'item': {k: v for k, v in rec.items() if k != 'state'}}
+
+    def envelope_registered(self) -> set:
+        cgs = {u['cgroup'] for u in self.manifest.units + self.manifest.scopes if u.get('cgroup')}
+        return cgs | {c['path'] for c in self.manifest.cgroups}
+
+    def take_envelope_sample(self) -> None:
+        for rec in self.envelopes:
+            if rec['ended'] is not None:
+                continue
+            found = envelope.scan(rec['cgroup'])
+            if found is None:  # the group teardown removed it: sampling ends there (decision 1)
+                rec['ended'] = now()
+                self.log('envelope_ended', cgroup=rec['cgroup'], at=rec['ended'])
+                continue
+            with self.state_lock:
+                registered = self.envelope_registered()
+            found_violations = envelope.judge(rec['envelope'], rec['cgroup'], found, registered, rec['state'])
+            mono = time.monotonic()
+            for v in found_violations:
+                v.update(mono=mono, slice=rec['cgroup'], post_window=self.window_end is not None)
+            self.envelope_violations.extend(found_violations)
+            append_jsonl(self.state / 'envelope-samples.jsonl', {'mono': mono, 'slice': rec['cgroup'],
+                         'pids': len(found['pids']), 'cgroups': len(found['cgroups']), 'violations': found_violations})
 
     def record_timeout(self, phase: str, limit: float, elapsed: float, by: str) -> None:
         if any(t['phase'] == phase for t in self.timeouts):
@@ -291,6 +335,11 @@ class Guardian:
             return self.final_verdict
         verdict = admission.evaluate([w for w in self.windows if not w.get('post_window') and w['mono'] <= end],
                                      self.sample_start, end, self.tree())
+        found = [v for v in self.envelope_violations if not v.get('post_window') and v['mono'] <= end]
+        if found:  # decision 1: REFERENCE_ENV_MISMATCH, category envelope; the noise verdict is kept beside it
+            verdict = {'status': 'MISMATCH', 'reason': 'REFERENCE_ENV_MISMATCH', 'category': 'envelope',
+                       'mismatches': [dict(v, key='envelope') for v in found[:20]], 'violations': len(found),
+                       'noise': verdict}
         return admission.exclude_dry_runs(verdict, self.phases.values())
 
     # -- cleanup ----------------------------------------------------------------------------------------------------
@@ -439,6 +488,7 @@ class Guardian:
                 if time.monotonic() >= self.next_sample:
                     self.next_sample = time.monotonic() + SAMPLE_EVERY
                     self.take_sample()
+                    self.take_envelope_sample()
                 self.check_deadlines()
             if self.proof is not None and self.proof['ok'] and self.over:
                 self.release()
