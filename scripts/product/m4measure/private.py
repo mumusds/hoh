@@ -300,9 +300,9 @@ class Private:
         self.records.setdefault('dropins', []).append(rec)
         return rec
 
-    def install(self, hoh: Path, project: Path) -> dict:
+    def install(self, hoh: Path, project: Path, *more: Path) -> dict:
         """The release hoh by its real installer (scripts/install.sh from a bundle staged as bundle.sh lays it out),
-        the project's instance enabled; then the template and instance as the manager loads them."""
+        the project's instance (and each of `more`'s) enabled; then the template and instance as the manager loads them."""
         bundle = self.root / 'bundle/hoh'
         (bundle / 'bin').mkdir(parents=True)
         shutil.copy2(hoh, bundle / 'bin/hoh')
@@ -310,10 +310,9 @@ class Private:
         for f in ('LICENSE', 'THIRD_PARTY_NOTICES.md'):
             shutil.copy2(REPO / f, bundle / f)
         shutil.copytree(REPO / 'resources', bundle / 'resources')
-        r = subprocess.run(['bash', str(bundle / 'install.sh'), '--project', str(project)], env=self.env(),
-                           cwd=self.root, capture_output=True, text=True, timeout=120)
-        rec = {'argv': ['bash', str(bundle / 'install.sh'), '--project', str(project)], 'exit': r.returncode,
-               'stdout': r.stdout[-4000:], 'stderr': r.stderr[-4000:]}
+        argv = ['bash', str(bundle / 'install.sh'), *[a for p in (project, *more) for a in ('--project', str(p))]]
+        r = subprocess.run(argv, env=self.env(), cwd=self.root, capture_output=True, text=True, timeout=120)
+        rec = {'argv': argv, 'exit': r.returncode, 'stdout': r.stdout[-4000:], 'stderr': r.stderr[-4000:]}
         if r.returncode != 0:
             raise SetupError('ENVELOPE_SETUP', {'install': rec})
         installed = self.home / '.local/bin/hoh'
@@ -500,3 +499,161 @@ class Private:
 
     def write_records(self, path: Path) -> None:
         path.write_text(json.dumps(self.records, indent=2, default=str) + '\n')
+
+
+# ---- ADR-042 decision 3 `backfill` (slice R3): both clones on one private manager's service path -------------------
+# Imported here, not above, so this appended block merges beside slice R2's edits of the lines above.
+import threading  # noqa: E402
+
+from proc import alive_as  # noqa: E402
+
+BARRIER_WAIT = 60.0
+
+
+def host_unit(project: Path) -> str:
+    return f'hoh-host@{instance(project)}.service'
+
+
+class BarrierClient:
+    """R2's barrier client (`Private.client`: its identity read and registered before the release, its exit from the
+    retained unit, the unit stopped and proven unloaded) run in a thread, because the backfill orchestrator observes the
+    host itself and does not wait for the client (decision 3, M4T03R-203). The constructor returns once the client is
+    released (or has failed); a failure before the release is a `backfill.LaunchError` with the barrier's reason.
+    `poll()` is None while the client runs; `result()` is (exit code, stderr), (None, error) when its unit failed."""
+
+    def __init__(self, p: 'Private', n: int, argv: list, cwd: Path, poll, view: dict):
+        import backfill
+        self.rec: dict | None = None
+        self.error: BaseException | None = None
+        self.released = threading.Event()
+        # What the records keep: the client's own record once it is known (JSON, never this object).
+        self.view = view
+        view.update(n=n, argv=[str(a) for a in argv])
+
+        def polled():
+            self.released.set()
+            poll()
+
+        def run():
+            try:
+                self.rec = p.client(n, argv, cwd=cwd, poll=polled)
+            except BaseException as exc:  # noqa: BLE001 -- handed to the orchestrator through result()
+                self.error = exc
+                self.view['error'] = exc.record() if isinstance(exc, SetupError) else f'{type(exc).__name__}: {exc}'
+            finally:
+                self.view.update(self.rec or {})
+                self.released.set()
+        self.thread = threading.Thread(target=run, daemon=True, name=f'm4-backfill-client-{n}')
+        self.thread.start()
+        if not self.released.wait(BARRIER_WAIT):
+            raise backfill.LaunchError('CLIENT_IDENTITY_UNREAD', f'client {n} not released within {BARRIER_WAIT} s')
+        if self.error is not None:  # before (or at once after) the release: the barrier's own reason
+            reason = self.error.reason if isinstance(self.error, SetupError) else 'BACKFILL_CLIENT_FACILITY'
+            raise backfill.LaunchError(reason, str(self.error))
+
+    def poll(self):
+        if self.thread.is_alive():
+            return None
+        return self.rec['exit_code'] if self.rec is not None else -1
+
+    def result(self):
+        self.thread.join()
+        if self.rec is None:
+            return None, f'{type(self.error).__name__}: {self.error}'
+        return self.rec['exit_code'], self.rec.get('stderr', '')
+
+
+class Backfill:
+    """The release backfill phase's service path (decision 3; decision 1's private manager, slice R2): one round, one
+    private manager for both clones, its names suffixed `-backfill` so a measure round's manager never shares them
+    (M4T03R-409). `start()` starts the manager and the common slice, writes both instance drop-ins, and runs the real
+    installer once with both projects (their instances enabled, not started: the first client starts each host). Per
+    clone, `launch()` is backfill.Launch:
+
+    - `client()`: `<installed hoh> attach <run> --output json --project <p>` as a barrier client service of this manager;
+    - `unit(pid)`: the host unit registered for the release group at each new invocation (a restart after the kill is
+      one), its readback (MainPID, ControlGroup, InvocationID, Slice) and the host process's cgroup and affinity;
+    - `stop()`: `systemctl stop` of the host unit, the unit inactive and every host process read back ended.
+
+    Every object outlives this process only as a registered object of the release group: decision 4's group teardown
+    stops and removes them (component tests call `p.close()`)."""
+
+    def __init__(self, parent: Path, exec_id: str, hoh: Path, projects: list, register=None):
+        self.hoh = Path(hoh)
+        self.projects = [Path(p) for p in projects]
+        self.p = Private(parent, f'{exec_id}-backfill', register=register)
+        self.installed: Path | None = None
+        self.lock = threading.Lock()
+        self.records: dict = {'private': self.p.records, 'clones': {}}
+
+    def start(self) -> None:
+        self.p.start()
+        self.p.start_slice()
+        for project in self.projects:
+            self.p.dropin(project)
+        install = self.p.install(self.hoh, *self.projects)
+        self.records['install'] = install
+        self.installed = Path(install['installed'])
+        units = {}
+        for project in self.projects:
+            unit = host_unit(project)
+            units[unit] = self.p.show(unit, 'Id,LoadState,ActiveState,FragmentPath,DropInPaths,Slice,CPUAffinity,'
+                                            'MemoryMax,MemorySwapMax,CPUQuotaPerSecUSec')
+        self.records['units'] = units
+        bad = {u: s for u, s in units.items() if s.get('LoadState') != 'loaded' or s.get('Slice') != self.p.slice
+               or s.get('ActiveState') != 'inactive'}
+        if bad:
+            raise SetupError('ENVELOPE_SETUP', {'host_units': bad})
+
+    def launch(self, clone: str, project: Path, run_id: str):
+        import backfill
+        project = Path(project)
+        unit = host_unit(project)
+        rec = {'unit': unit, 'run_id': run_id, 'registered': [], 'reads': [], 'clients': []}
+        self.records['clones'][clone] = rec
+        n = len(self.records['clones'])
+        argv = [self.installed, 'attach', run_id, '--output', 'json', '--project', project]
+        seen: set = set()
+
+        def register_host():
+            with self.lock:
+                props = self.p.show(unit, 'ControlGroup,InvocationID,MainPID,ActiveState')
+                invocation = props.get('InvocationID')
+                if props.get('ControlGroup') and invocation and invocation not in seen:
+                    self.p.register({'kind': 'unit', 'name': unit, 'runtime_dir': str(self.p.runtime), 'role': 'host',
+                                     'group': 'release'})
+                    seen.add(invocation)
+                    rec['registered'].append({**props, **now()})
+
+        def client():
+            view: dict = {}
+            rec['clients'].append(view)
+            return BarrierClient(self.p, n, argv, project, register_host, view)
+
+        def read_unit(pid: int) -> dict:
+            try:
+                register_host()
+                read = self.p.show(unit, 'Id,MainPID,ControlGroup,InvocationID,Slice,ActiveState,NRestarts')
+                read['host'] = {'pid': pid, 'start_time': start_time(pid), 'cgroup': cgroup_of(pid),
+                                'Cpus_allowed_list': cpus_allowed(pid)}
+            except (SetupError, OSError, ValueError, IndexError) as exc:
+                raise backfill.LaunchError('BACKFILL_IDENTITY', f'{unit}: {exc}') from None
+            inside = self.p.records['slice']['ControlGroup'].rstrip('/') + '/'
+            read['in_slice'] = read['host']['cgroup'] == read.get('ControlGroup') and read['host']['cgroup'].startswith(inside)
+            read['affinity_ok'] = cpu_list(read['host']['Cpus_allowed_list']) <= CPU_SET
+            rec['reads'].append({**read, **now()})
+            return read
+
+        def stop() -> dict:
+            try:
+                done = self.p.systemctl('stop', unit)
+                state = self.p.show(unit, 'ActiveState,SubState,MainPID,Result')
+            except (SetupError, OSError, subprocess.SubprocessError) as exc:
+                raise backfill.LaunchError('BACKFILL_STOP', f'{unit}: {exc}') from None
+            alive = [r['host'] for r in rec['reads'] if alive_as(r['host']['pid'], r['host']['start_time'])]
+            out = {'exit': done.returncode, 'stderr': done.stderr.strip()[-500:], **state, 'alive': alive, **now()}
+            rec['stop'] = out
+            if done.returncode != 0 or state.get('ActiveState') not in ('inactive', 'failed') or alive:
+                raise backfill.LaunchError('BACKFILL_STOP', out)
+            return out
+        return backfill.Launch(client=client, unit=read_unit, stop=stop)

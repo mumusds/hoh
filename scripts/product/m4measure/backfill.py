@@ -14,8 +14,8 @@ systemd's Restart=on-failure after a crash):
   stream and applies the resume criteria;
 - after the host stopped, candidate_readback's invariants and index digest at the fixture's largest seq.
 
-The release dispatcher supplies the private manager's client service and unit readback (decision 1, slice R2); tests
-supply their own through `Launch`. Hooks exist only for tests (the delayed signal, the delayed reread, the rotation
+The release dispatcher supplies the private manager's client service and unit readback (decision 1, private.Backfill);
+tests supply their own through `Launch`. Hooks exist only for tests (the delayed signal, the delayed reread, the rotation
 prefill, the first-attach barrier); the release entry passes none.
 """
 from __future__ import annotations
@@ -155,6 +155,14 @@ def sse_reconcile(host, after, limit):
         c.close()
 
 
+class LaunchError(ValueError):
+    """The service path could not start a client, read a unit back or stop a host: the subcase FAILS with `code`."""
+
+    def __init__(self, code, detail):
+        super().__init__(f'{code}: {detail}')
+        self.code, self.detail = code, detail
+
+
 @dataclass
 class Launch:
     """How the subcase starts its client and reads its unit: the release dispatcher's private manager (R2) or a test's
@@ -176,12 +184,25 @@ class Hooks:
     reread_now: list = field(default_factory=list)    # filled with the immediate reread's P_last, for the variant
 
 
-def unit_mismatch(identity, unit):
-    """Decision 1's identity readback: the unit's MainPID is the pid host.json announced, else BACKFILL_IDENTITY."""
+def unit_mismatch(identity, unit, restarts=None):
+    """Decision 1's identity readback: the unit's MainPID is the pid host.json announced, else BACKFILL_IDENTITY; where
+    the launch reads them, the unit restarted exactly `restarts` times (0 at the first ready, 1 after the kill: a host
+    that crashed and was restarted before it was ready is no clean first ready), the host in the unit's cgroup inside
+    the slice (BACKFILL_IDENTITY) and its affinity within the envelope (REFERENCE_ENV_MISMATCH, category envelope)."""
     if unit.get('MainPID') != str(identity[0]):
         return [{'code': 'BACKFILL_IDENTITY', 'detail': f'unit MainPID {unit.get("MainPID")!r} is not host {identity[0]}',
                  'unit': unit}]
-    return []
+    bad = []
+    if restarts is not None and 'NRestarts' in unit and unit['NRestarts'] != str(restarts):
+        bad.append({'code': 'BACKFILL_IDENTITY', 'detail': f'the unit restarted {unit["NRestarts"]} times, not {restarts}: '
+                    'an unplanned restart before this host was ready', 'unit': unit})
+    if unit.get('in_slice') is False:
+        bad.append({'code': 'BACKFILL_IDENTITY', 'detail': 'the host is not in its unit\'s cgroup inside the slice',
+                    'unit': unit})
+    if unit.get('affinity_ok') is False:
+        bad.append({'code': 'REFERENCE_ENV_MISMATCH', 'category': 'envelope', 'detail': 'host affinity wider than 0-3',
+                    'unit': unit})
+    return bad
 
 
 def records_of(log):
@@ -227,7 +248,7 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
         rec['first_ready_gap_to_client_wait_s'] = rec['first_ready_s'] - 10.0
         rec['identities'] = [{'pid': ident[0], 'start_time': ident[1], 'boot_id': ident[2],
                               'unit': launch.unit(ident[0])}]
-        bad += unit_mismatch(ident, rec['identities'][-1]['unit'])
+        bad += unit_mismatch(ident, rec['identities'][-1]['unit'], restarts=0)
         poll_log()
         trigger = ready_line = None
         while mono() < deadline:
@@ -276,7 +297,7 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
             hosts.append(restarted)
             rec['identities'].append({'pid': restarted[0], 'start_time': restarted[1], 'boot_id': restarted[2],
                                       'unit': launch.unit(restarted[0])})
-            bad += unit_mismatch(restarted, rec['identities'][-1]['unit'])
+            bad += unit_mismatch(restarted, rec['identities'][-1]['unit'], restarts=1)
             rec['kill_ready_s'] = second['ready_mono'] - kill_mono
             got = sse_reconcile(second['host'], trigger.target_watermark,
                                 max(0.1, kill_mono + RECONCILE_S - mono()))
@@ -361,7 +382,8 @@ def client_result(client, t0):
     if client.poll() is None:
         return {'exit': None, 'facility_fail': True, 'detail': f'client not ended within {CLIENT_FACILITY_S} s'}
     exit_code, stderr = client.result()
-    return {'exit': exit_code, 'stderr_tail': stderr[-2000:], 'facility_fail': False,
+    # No exit code: the client's unit failed (its barrier's own record says why), a facility failure too.
+    return {'exit': exit_code, 'stderr_tail': stderr[-2000:], 'facility_fail': exit_code is None,
             'within_client_wait': exit_code == 0}
 
 
