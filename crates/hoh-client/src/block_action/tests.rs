@@ -2747,3 +2747,60 @@ fn ac_012_04_pure_sequence_eight_kinds_appends_resizes_filter_and_reclaim() {
     assert_eq!(state.descriptors().len(), 115);
     assert_invariants(&state);
 }
+
+#[test]
+fn evict_descriptor_drops_a_non_anchored_block_without_tombstone_and_keeps_the_anchor() {
+    let mut state = BlockState::new();
+    state.apply(mk_upsert("a", BlockKind::Message, Some("R1"), 10, "甲"));
+    state.apply(mk_upsert(
+        "b",
+        BlockKind::Tool,
+        Some("R1"),
+        20,
+        "乙e\u{301}",
+    ));
+    state.apply(mk_upsert("c", BlockKind::Diff, Some("R1"), 30, "丙"));
+    state.apply(BlockAction::Select("a".to_owned()));
+    state.apply(BlockAction::Expand);
+    state.apply(BlockAction::Select("b".to_owned()));
+    state.apply(BlockAction::SetGraphemeOffset(1));
+    state.apply(BlockAction::Expand);
+    state.apply(BlockAction::Fullscreen);
+
+    // The anchored block (also fullscreen and expanded) and an unknown id are left alone.
+    let snapshot = state.clone();
+    for id in ["b", "missing"] {
+        let out = state.apply(BlockAction::EvictDescriptor(id.to_owned()));
+        assert!(out.notices.is_empty());
+        assert_eq!(state, snapshot, "{id}");
+    }
+
+    // A non-anchored block loses descriptor, body and expansion; the anchor stays.
+    let out = state.apply(BlockAction::EvictDescriptor("a".to_owned()));
+    assert!(out.notices.is_empty());
+    assert_eq!(state.descriptor("a"), None);
+    assert_eq!(state.body("a"), None);
+    assert!(!state.is_expanded("a"));
+    let ids: Vec<&str> = state
+        .descriptors()
+        .iter()
+        .map(|d| d.block_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["b", "c"]);
+    assert_eq!(
+        state.anchor(),
+        Some(&Anchor {
+            block_id: "b".to_owned(),
+            grapheme_offset: 1,
+        })
+    );
+    assert_eq!(state.fullscreen_block(), Some("b"));
+    assert!(state.tombstones.is_empty());
+
+    // Not a tombstone: the same committed event inserts it again, collapsed.
+    state.apply(mk_upsert("a", BlockKind::Message, Some("R1"), 10, "甲"));
+    assert_eq!(state.descriptor("a").map(|d| d.seq), Some(10));
+    assert_eq!(state.loaded_body("a"), Some("甲"));
+    assert!(!state.is_expanded("a"));
+    assert_invariants(&state);
+}
