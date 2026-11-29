@@ -481,6 +481,11 @@ impl Selection {
 const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
     (
         "hoh-core",
+        "integer::<impl at crates/hoh-core/src/integer.rs:11:1: 11:49>::visit_u64",
+        "integer.rs:19: conservatively registered generic TryFrom<u64>; deserializes numeric schema members, no drawn text",
+    ),
+    (
+        "hoh-core",
         "persistence::join::join",
         "join.rs:144: lowercases the ASCII classification Debug name for event JSON",
     ),
@@ -1895,8 +1900,114 @@ fn alloc_header(line: &str) -> Option<Result<(String, bool, bool), String>> {
     )
 }
 
+/// CTFE MIR is the computation, not its evaluated result. Referenced statics also have evaluated allocations;
+/// const items and inline consts do not. A static's promoted initializers belong to that static too.
+fn computed_text_const(header: &str, lines: &[Vec<Tok>], statics: &BTreeSet<String>) -> bool {
+    if header.starts_with("fn ") || header.starts_with("static ") {
+        return false;
+    }
+    let name = body_name(header);
+    if statics
+        .iter()
+        .any(|s| name.starts_with(&format!("{s}::promoted[")))
+    {
+        return false;
+    }
+    // The result local gives its type without the source spans that an impl's item header can contain.
+    let output = lines
+        .iter()
+        .find_map(|t| {
+            if ident(t.first()) != Some("let") {
+                return None;
+            }
+            let at = t.iter().position(|v| ident(Some(v)) == Some("_0"))?;
+            if t.get(at + 1) != Some(&Tok::P(':')) {
+                return None;
+            }
+            let rest = &t[at + 2..];
+            Some(rest.strip_suffix(&[Tok::P(';')]).unwrap_or(rest).to_vec())
+        })
+        .unwrap_or_default();
+    // rustix 1.1.6 src/backend/{linux_raw,libc}/fs/types.rs defines ResolveFlags as transparent u64
+    // bitflags (lines 281/476). Its impl-qualified union calls cannot create text either.
+    if runs(&output).iter().any(|r| {
+        r.at == 0
+            && r.end == output.len()
+            && r.segs
+                .iter()
+                .map(String::as_str)
+                .eq(["rustix", "fs", "ResolveFlags"])
+    }) {
+        return false;
+    }
+    // A function pointer's signature may mention text, but its value is still a pointer. A numeric or bool
+    // result cannot hold glyphs either (a const array length can call "④".len(), whose literal is read).
+    if (matches!(
+        ident(output.first()),
+        Some("fn" | "for" | "unsafe" | "extern")
+    ) && output.iter().any(|t| ident(Some(t)) == Some("fn")))
+        || output == [Tok::P('('), Tok::P(')')]
+        || (output.len() == 1
+            && ident(output.first()).is_some_and(|s| {
+                [
+                    "bool", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64",
+                    "i128", "isize", "f32", "f64",
+                ]
+                .contains(&s)
+            }))
+    {
+        return false;
+    }
+    let byte_array = |t: &[Tok]| {
+        t.windows(2)
+            .any(|w| w[0] == Tok::P('[') && ident(w.get(1)) == Some("u8"))
+    };
+    let bytes = byte_array(&output)
+        || lines
+            .iter()
+            .any(|t| ident(t.first()) == Some("let") && byte_array(t));
+    // Unknown aggregate result types may hide text. Do not infer safety from the absence of "str" in their
+    // type name: calls returning them are refused too, except constructors known to preserve their inputs
+    // and constructors of purely numeric values. A call making an input is checked on its own line.
+    lines.iter().skip(1).any(|t| {
+        if !t.windows(2).any(|w| w == [Tok::Arrow, Tok::P('[')]) {
+            return false;
+        }
+        if ident(t.first()) == Some("assert") {
+            // Selecting an existing str/char preserves its inventoried literal; joining byte pieces may not.
+            return bytes;
+        }
+        let Some(call) = runs(t)
+            .into_iter()
+            .find(|r| t.get(r.end) == Some(&Tok::P('(')))
+        else {
+            // Indirect/impl-qualified calls can lack a simple path; an assigned call result stays unknown.
+            return t.contains(&Tok::P('='));
+        };
+        let path: Vec<&str> = call.segs.iter().map(String::as_str).collect();
+        let stores_arguments = [
+            &["std", "thread", "LocalKey", "new"][..],
+            &["std", "cell", "RefCell", "new"][..],
+            &["std", "cell", "Cell", "new"][..],
+            &["std", "ops", "RangeInclusive", "new"][..],
+        ]
+        .contains(&path.as_slice());
+        let numeric = path.starts_with(&["std", "time", "Duration"])
+            || path.starts_with(&["rustix", "fs", "ResolveFlags"]);
+        !stores_arguments && !numeric
+    })
+}
+
 /// Reads one MIR file: every line is a header, a body line, an allocation or the dump's comment, or the scan refuses.
 fn read_mir(path: &Path, r: &mut Reader<'_>) -> Result<(), String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut statics = BTreeSet::new();
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| format!("{}: {e}", path.display()))?;
+        if line.starts_with("static ") {
+            statics.insert(body_name(&line));
+        }
+    }
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     enum State {
         Top,
@@ -1948,6 +2059,12 @@ fn read_mir(path: &Path, r: &mut Reader<'_>) -> Result<(), String> {
             }
             State::Body(header, mut lines) => {
                 if line == "}" {
+                    if !r.by_body && computed_text_const(&header, &lines, &statics) {
+                        return Err(at(format!(
+                            "{}: computed text constant: MIR contains its computation, not the evaluated text; make it a static or a literal",
+                            r.place(&body_name(&header))
+                        )));
+                    }
                     r.body(&header, &lines)?;
                     State::Top
                 } else if line.is_empty() {
@@ -4664,6 +4781,65 @@ pub fn lower_char(c: char) -> std::char::ToLowercase { c.to_lowercase() }
         let got = scan_of(&files, &opts);
         if got.is_err() {
             failures.push(format!("{profile:?}: listed sites: {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn computed_text_constants_require_a_static_or_literal_round_five() {
+    let pieces = "const fn joined() -> [u8; 4] { [b\"\\xf0\\x93\"[0], b\"\\xf0\\x93\"[1], b\"\\x80\\x82\"[0], b\"\\x80\\x82\"[1]] }\n";
+    let mut failures = Vec::new();
+    for profile in [&["dev"][..], &["release"][..]] {
+        for code in [
+            format!("{pieces} pub const TEXT: [u8; 4] = joined(); pub fn f() -> [u8; 4] {{ TEXT }}"),
+            format!("{pieces} pub fn f() -> [u8; 4] {{ const {{ joined() }} }}"),
+            format!("{pieces} const BYTES: [u8; 4] = joined(); pub const TEXT: &str = unsafe {{ std::str::from_utf8_unchecked(&BYTES) }}; pub fn f() -> &'static str {{ TEXT }}"),
+            "pub const TEXT: &str = match std::str::from_utf8(b\"\\xc3\\xa9\") { Ok(s) => s, Err(_) => \"\" }; pub fn f() -> &'static str { TEXT }".to_owned(),
+            "pub const TEXT: [u8; 4] = [b\"\\xf0\\x93\"[0], b\"\\xf0\\x93\"[1], b\"\\x80\\x82\"[0], b\"\\x80\\x82\"[1]]; pub fn f() -> [u8; 4] { TEXT }".to_owned(),
+        ] {
+            let got = scan_of(&[("k/src/lib.rs", &code)], &scratch_options(profile));
+            if !got.as_ref().is_err_and(|e| e.contains("computed text constant") && e.contains("static or a literal")) {
+                failures.push(format!("{profile:?}: {code}: {got:?}"));
+            }
+        }
+        let code = format!(
+            "{pieces} pub static TEXT: &str = unsafe {{ std::str::from_utf8_unchecked(&joined()) }}; pub fn f() -> &'static str {{ TEXT }}"
+        );
+        let got = scan_of(&[("k/src/lib.rs", &code)], &scratch_options(profile))
+            .map(|s| s.inv.glyphs.into_keys().collect::<Vec<_>>());
+        if got != Ok(vec!["𓀂".to_owned()]) {
+            failures.push(format!("{profile:?}: evaluated static: {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn opaque_text_constants_require_evaluated_storage_round_five() {
+    let helper = "pub struct Text([u8; 4]); const fn joined() -> Text { Text([b\"\\xf0\\x93\"[0], b\"\\xf0\\x93\"[1], b\"\\x80\\x82\"[0], b\"\\x80\\x82\"[1]]) }";
+    let mut failures = Vec::new();
+    for profile in [&["dev"][..], &["release"][..]] {
+        for body in [
+            "pub const TEXT: Text = joined(); pub fn f() -> [u8; 4] { TEXT.0 }",
+            "pub fn f() -> [u8; 4] { const { joined() }.0 }",
+            "pub const TEXT: Text = Text([b\"\\xf0\\x93\"[0], b\"\\xf0\\x93\"[1], b\"\\x80\\x82\"[0], b\"\\x80\\x82\"[1]]); pub fn f() -> [u8; 4] { TEXT.0 }",
+        ] {
+            let code = format!("{helper} {body}");
+            let got = scan_of(&[("k/src/lib.rs", &code)], &scratch_options(profile));
+            if !got.as_ref().is_err_and(|e| {
+                e.contains("computed text constant") && e.contains("static or a literal")
+            }) {
+                failures.push(format!("{profile:?} {body}: {got:?}"));
+            }
+        }
+        let code = format!(
+            "{helper} pub static TEXT: Text = joined(); pub fn f() -> &'static [u8; 4] {{ &TEXT.0 }}"
+        );
+        let got = scan_of(&[("k/src/lib.rs", &code)], &scratch_options(profile))
+            .map(|s| s.inv.glyphs.into_keys().collect::<Vec<_>>());
+        if got != Ok(vec!["𓀂".to_owned()]) {
+            failures.push(format!("{profile:?}: evaluated opaque static: {got:?}"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
