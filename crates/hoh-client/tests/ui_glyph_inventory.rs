@@ -3,17 +3,25 @@
 //! `tests/fixtures/terminal-width/ui-glyphs.json`. A glyph added to the code and not to the file fails, and so does one
 //! the file keeps after the code dropped it. The width slice checks each entry against the measured tables.
 //!
-//! Cargo decides the targets and a Rust parser reads the code (DC-M4T07S0b); every gap refuses the scan instead of
-//! skipping code:
+//! Cargo decides the targets, a Rust parser reads the code (DC-M4T07S0b), and the scan closes the namespace it
+//! resolves before it resolves anything (DC-M4T07S0c); every gap refuses the scan instead of skipping code:
 //! - Targets: `cargo metadata --no-deps --offline --locked`, run with the `CARGO` the test runs under, names every
 //!   workspace member (the product crates hoh-core, hoh-agents, hoh-client and hoh-app: a fixed message of hoh-core
 //!   reaches the TUI as a notice) and the roots of its lib, bin and proc-macro targets. Tests, benches, examples and
 //!   the build script are not UI sources. A failing command, an unexpected shape or target kind, a root outside its
-//!   package and a normal or build dependency on a `ratatui*` crate other than `ratatui` itself, or on ratatui under
-//!   another name, refuse the scan.
+//!   package, a normal or build dependency on a `ratatui*` crate other than `ratatui` itself, on ratatui under another
+//!   name, or on a crate that is no member and depends on a `ratatui*` crate at any depth, refuse the scan.
+//! - The closed namespace: over every token of every file read as Rust (test code, macro bodies and attributes
+//!   included), a raw identifier that is not a strict or reserved keyword of edition 2024 (`KEYWORDS`) refuses the
+//!   scan, and so does an attribute named `path` at any attribute position, an element of a `cfg_attr` list at any
+//!   depth included (read as syn `Meta`). In macro tokens (macro bodies and invocations, the arguments of a non-doc
+//!   attribute, syntax syn keeps verbatim) `use` and `extern`, a module file, an include other than `name!("file")`,
+//!   an include in a `macro_rules!` body (rustc reads its file from where the macro is invoked), a path whose head is
+//!   a metavariable and a path a repetition joins refuse it. The scan parses no macro's arguments as expressions:
+//!   every macro is read as tokens, and only the include family's argument is parsed, as one string literal.
 //! - Modules: every file is parsed with syn, and `mod name;` is followed to `name.rs` or `name/mod.rs` in the module's
 //!   directory (a crate root's or a `mod.rs`'s own directory, else the file's stem; inline modules add theirs). A file
-//!   that does not parse, `#[path]`, a module file declared inside a block or an `include!`d file, a module with
+//!   that does not parse, a module file declared inside a block, a macro body or an `include!`d file, a module with
 //!   neither or both files, and a `.rs` file under a root's directory that no declaration reaches (as production or
 //!   as test-only) refuse the scan.
 //! - Test-only: a node one of whose own attributes is `#[cfg(test)]`, or a `cfg(all(..))` holding `test`, is skipped
@@ -25,27 +33,111 @@
 //!   it is on a node the classification does not handle, and refuses the scan. The module files a test-only module or
 //!   file declares are test-only.
 //! - Collected from production code: the decoded string, raw string, byte string, C string and char literals; every
-//!   literal token of a macro invocation, a `macro_rules!` body and a non-doc attribute (a `#[cfg(test)]` inside a macro
-//!   body is not classified, so its literals count); the text of the files a literal `include_str!` or
-//!   `include_bytes!` names; the Rust of a literal `include!`, parsed in place. Doc comments and `#[doc]` are not
-//!   drawn. An include of anything but one string literal (`concat!`, `env!`), a byte literal or included file that is
-//!   not UTF-8 and a literal syn cannot read refuse the scan. A glyph is an extended grapheme cluster holding a
-//!   non-ASCII code point; a cluster of whitespace or controls only (U+2028 in a JSON escape, say) is listed apart as
-//!   `not_glyphs`, compared the same way.
-//! - What ratatui draws by itself: a path into `ratatui`, as written or through one `use ratatui::..` of the same file,
-//!   is looked up in `RATATUI`, the table of the items the product may use with what each draws by default, read from
-//!   the locked ratatui 0.30.2 sources and cited by file; an item missing from it refuses the scan. So that one-level
+//!   literal token of macro tokens (a `#[cfg(test)]` inside a macro body is not classified, so its literals count);
+//!   the text of the files a literal `include_str!` or `include_bytes!` names; the Rust of a literal `include!`, parsed
+//!   in place. Doc comments and `#[doc]` are not drawn. An include of anything but one string literal (`concat!`,
+//!   `env!`), a byte literal or included file that is not UTF-8 and a literal syn cannot read refuse the scan. A glyph
+//!   is an extended grapheme cluster holding a non-ASCII code point; a cluster of whitespace or controls only (U+2028
+//!   in a JSON escape, say) is listed apart as `not_glyphs`, compared the same way.
+//! - What ratatui draws by itself: a path into `ratatui` is looked up in `RATATUI`, the table of the items the product
+//!   may use with what each draws by default, read from the locked ratatui 0.30.2 sources and cited by file; an item
+//!   missing from it refuses the scan. A path leads into ratatui when, after its leading `crate`, `self`, `super`,
+//!   `$crate` or `::`, it starts at `ratatui`, or at a name a production `use ratatui::..` of any file of the
+//!   workspace binds (the one import set: a macro may be invoked in another file or crate than its own). So that the
 //!   resolution is complete, the scan refuses, naming the file and line: a ratatui item renamed with `as` (or `extern
-//!   crate ratatui as ..`), a re-export of ratatui, an alias chain (a `use` through a name a ratatui import of the file
-//!   binds, a ratatui module reached by a path that does not start at `ratatui`), a rename of a selecting name
-//!   (`BorderType`, `Borders`, `border`, `symbols`, `widgets`) and a glob import from ratatui or of a selecting name.
+//!   crate ratatui as ..`), a re-export of ratatui, a glob import from ratatui or of a selecting name, an alias chain
+//!   (a `use` through a name a ratatui import binds, a ratatui module reached by a path that neither starts at
+//!   `ratatui` nor goes through an import of the same file), a `use` of a name of the import set under another name,
+//!   through it or as a re-export, a rename of a selecting name (`BorderType`, `Borders`, `border`, `symbols`,
+//!   `widgets`) and a binding of the name `ratatui` to anything else.
 //! - Border sets, each read from the ratatui crate the client is built with: `Borders`, `bordered` and `border!` select
 //!   the default `BorderType`; a `BorderType::Variant` path selects that variant's set wherever the name came from;
 //!   any other `BorderType` (a type, an alias, a parsed or deserialised value, `BorderType::$v`) may be any of the 12,
 //!   so it selects every one, and so does a `border_type` call or method whose last argument is not a
 //!   `BorderType::Variant` path, or a `border_type` that is not called; `border::NAME` selects that named set, and a
 //!   `border_set` whose last argument is not a named `symbols::border` set selects every named set. An unknown variant
-//!   or set name and `merge_borders` refuse the scan.
+//!   or set name (`border::$v` included) and `merge_borders` refuse the scan.
+//!
+//! Completeness (DC-M4T07S0c rule 5): every place the scan compares a name, by line of this file, and how each
+//! spelling of it is resolved or refused. A raw identifier is refused everywhere (`closed`, 514), and a raw
+//! keyword is an identifier that is never its keyword, to rustc or to a comparison below; it is not repeated. "Macro
+//! tokens" are every token stream `Scanner::tokens` (951) reads; "an include! file" is a file a literal
+//! `include!` brings in, read in place by the same visitor under its own path, so every rule below holds in it.
+//! 1. Module files: the `mod` name (`visit_item_mod` 1235, `ModCollector::module` 1405,
+//!    `module_file` 1945) and the attribute `path` (`path_meta` 581, `path_attribute`
+//!    557; also `visit_item_mod` 1241, `ModCollector::module` 1415,
+//!    `visit_attribute` 1351).
+//!    - plain `mod x;`: `x.rs` or `x/mod.rs` in the module's directory, neither or both refused; `mod r#type;` is
+//!      `type.rs`; an inline `mod x { .. }` adds its directory.
+//!    - `path` as an outer or inner attribute, on test code, inside `cfg_attr` at any depth or `unsafe(..)`, in macro
+//!      tokens: refused; an attribute that is no `Meta` but is named `path` or `cfg_attr`: refused.
+//!    - macro tokens: `mod` without a name and a braced body (`mod $n;`, `#[$a] mod x;`, an invocation's
+//!      `mod x;` for an `$i:item`) refused (`macro_closure` 711); an inline one is read as tokens.
+//!    - a block, an include! file: a module file declared there refused; any other `.rs` under a root's directory
+//!      is an orphan, refused (`member_inventory` 2089).
+//!    - a use, alias, glob, re-export, block-scoped use, `self`/`super`/`crate`/`$crate`, a leading `::`: no
+//!      spelling of a module file.
+//! 2. Test-only code: `cfg`, `test` and `all` (`is_test_cfg` 478, `implies_test` 492).
+//!    - only `#[cfg(test)]` and `#[cfg(all(.., test, ..))]` on the node itself skip it (and the module files of a
+//!      test-only module or file); any other spelling (`cfg_attr(.., cfg(test))`, a path-qualified `cfg`, `any`,
+//!      `not`, a `#[cfg(test)]` in macro tokens or in a verbatim node) is production: more is counted, nothing
+//!      skipped. A test `cfg` on a node kind the classification does not handle refuses (`visit_attribute`
+//!      1343).
+//!    - use, alias, glob, re-export, `self`/`super`/`crate`/`::`: no spelling of `cfg`.
+//! 3. Documentation: `doc` (`visit_attribute` 1348): `#[doc = ..]` and doc comments are not drawn; any other
+//!    spelling (inside `cfg_attr`, path-qualified) is read as an attribute's arguments and counted.
+//! 4. Includes: `include`, `include_str` and `include_bytes`, by the last segment of a macro's path (`include_kind`
+//!    652; `visit_macro` 1377, `tokens` 978).
+//!    - plain or qualified (`std::`, `::core::`, `self::`) `include_str!("f")` in code, in an invocation's tokens
+//!      or in a non-doc attribute's arguments: followed (`include` 911); its argument must be one string
+//!      literal.
+//!    - a `use` of one, renamed or not (`use std::include_str as inc;`): refused (`settle` 1533);
+//!      a glob or re-export cannot rename it, so it is still found by its name. A block-scoped use: the same.
+//!    - in a `macro_rules!` body (rustc reads the file from where the macro is invoked): refused (`tokens`
+//!      984); any other occurrence of the three names in macro tokens (`$m!` given one, a variable named
+//!      so): refused (`macro_closure` 731); a `use` in macro tokens: refused.
+//!    - `cfg_attr(.., doc = include_str!(..))`: an attribute's arguments, followed and counted.
+//! 5. Crates: a member's dependencies by package name (`workspace` 1799,
+//!    `ratatui_through_another_crate` 1878) and the bindings of the name `ratatui` (`settle`
+//!    1554).
+//!    - `ratatui` as a normal or build dependency under its own name: read through the table; under another name,
+//!      a `ratatui*` crate depended on directly, or a crate that is no member and reaches a `ratatui*` crate at any
+//!      depth (it could re-export ratatui): refused. A member's re-export of ratatui is refused where it is written.
+//!    - `extern crate ratatui;` and `use ratatui;` bind ratatui itself; `extern crate ratatui as r`, `use x as
+//!      ratatui`, `use x::ratatui`, `extern crate x as ratatui`: refused. So `std`, `core` and `alloc`, exempt
+//!      from the alias-chain rule, are never ratatui, and `$crate::ratatui::..` reads as `ratatui::..`.
+//! 6. Paths into ratatui: syntax paths, `use` leaves and macro token paths alike (`settle` 1481, `canonical`
+//!    1458, `imports` 1469, `lookup` 1635, `token_path` 672).
+//!    - a plain path from `ratatui`: looked up in `RATATUI`; an item missing refuses.
+//!    - a leading `::`, `crate::`, `self::`, `super::` or `$crate::`: the path is read from the name after them, so
+//!      `crate::ratatui::..` (after `extern crate ratatui;`) reads as `ratatui::..` and `super::Line` as `Line`.
+//!    - a `use ratatui::..` leaf, file-level or block-scoped (`{self}` binds the module, `as _` nothing): looked
+//!      up, and its name enters the one import set; a
+//!      path whose first name is in the set, in any file of any member and in macro tokens, is looked up with each
+//!      ratatui path the name stands for (1517); so is one through an import of its own file (1505).
+//!    - an alias (`as`, `extern crate .. as`), a glob or a re-export (`pub`, `pub(..)`) of ratatui: refused
+//!      (1536); a `use` of a name of the set through it (`use super::text::X`), as a glob, under another
+//!      name or as a re-export: refused (1563); under the same name (`use super::Line;`) it adds nothing.
+//!    - a ratatui module (`widgets`, `symbols`, `border`, `prelude`) reached by a path that neither starts at
+//!      `ratatui` nor goes through an import of its own file (`super::widgets::..`): refused (1485).
+//!    - macro tokens: `a::b::c` is read as a syntax path; a metavariable after the head is kept as a segment
+//!      (`ratatui::widgets::$w` is no item: refused); a metavariable head (`$k::..`, 734) or a
+//!      repetition joined by `::` (`joined_repetition` 742) refuses; `use` and `extern` refuse.
+//!    - `cfg_attr` and every other attribute: its arguments are macro tokens. Attribute names are not looked up:
+//!      ratatui 0.30.2 exports no attribute macro, and ratatui-macros is a dependency the crate rule refuses.
+//! 7. Border selectors: `Borders`, `bordered` and `merge_borders` (`ident` 844); `border_type` and
+//!    `border_set` (`border_arg` 865, `path` 900, `visit_expr_call` 1198,
+//!    `visit_expr_method_call` 1217, `tokens` 1003); `BorderType` and its variants
+//!    (`direct_variant` 646, `settle` 1610, `lookup` 1656); the named
+//!    sets after `border` (`settle` 1624, `lookup` 1663).
+//!    - matched by the name wherever it is written, a syntax identifier or a macro token, whatever path leads to
+//!      it: a plain path, a `use`, a glob of a local module, a block-scoped use, `super::`/`crate::`/`self::`, an
+//!      include! file and macro tokens all keep the name.
+//!    - an alias of a selecting name (`BorderType`, `Borders`, `border`, `symbols`, `widgets`) or a glob of one:
+//!      refused; a re-export of one: refused as a re-export of ratatui.
+//!    - a `border_type` whose argument is not a `BorderType::Variant` path, a `BorderType` of any other origin
+//!      and `BorderType::$v`: every BorderType set; a `border_set` whose argument is not a named set: every named
+//!      set; `border::$v` is no named set: refused; `merge_borders`: refused.
 //!
 //! Limits: a glyph made at run time (`char::from_u32`, code point arithmetic, `env!` values, a `border::Set` built from
 //! run-time strings) or by a macro from non-literal tokens is not a literal and is not seen. The scan over-approximates
