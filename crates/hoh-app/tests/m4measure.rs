@@ -1493,6 +1493,9 @@ fn m4_fixture_prepare_residue_during_the_lock_wait_busy() -> R {
     Ok(())
 }
 
+// ---- M4-T03 slice R3: backfill lines and resume checkpoint (docs/adr/ADR-042.md decision 3 `backfill`). ----
+mod m4_backfill;
+
 // ---- M4-T03 slice R2 (docs/adr/ADR-042.md decision 1): the private manager, slice and barrier client. ----
 //
 // Component tests, no TEST id: the production private.py starts a private manager in an outer scope of the real user
