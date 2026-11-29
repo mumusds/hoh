@@ -57,6 +57,15 @@ pub enum Request {
     Attach(String),
 }
 
+/// Follow-up `GET /v1/runs/{run_id}/inputs` page requested lazily on scroll (CTO Q6, M4T02S3-102).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputsPageRequest {
+    pub run_id: String,
+    pub watermark: i64,
+    pub limit: usize,
+    pub cursor: String,
+}
+
 /// A run as list_runs gives it (docs/adr/ADR-031.md decision 13).
 #[derive(Debug, Clone)]
 struct Listed {
@@ -883,6 +892,15 @@ struct Member {
     removed: bool,
 }
 
+/// Pagination cursor state for the attached run's committed input history at watermark H (CTO Q6).
+#[derive(Debug, Clone, Default)]
+struct InputPaging {
+    watermark: Option<i64>,
+    limit: usize,
+    next_cursor: Option<String>,
+    in_flight: bool,
+}
+
 /// The run a client is attached to, with how many of its events it received and the latest one's seq, and its attempts
 /// tracked by the degraded /proc scan (docs/adr/ADR-021.md decision 8d, M2T06R-560).
 #[derive(Debug)]
@@ -899,6 +917,8 @@ struct Attached {
     project_id: Option<String>,
     /// Committed events folded so far (AC-010-04). A projection refresh does not clear it.
     folded: super::fold::Projection,
+    /// Active input-history pagination state at `folded.seed_watermark` (CTO Q6).
+    input_paging: InputPaging,
 }
 
 /// A public block id is resolved. An event id is resolved only with a non-empty
@@ -1010,6 +1030,8 @@ pub struct App {
     local_seq: u64,
     /// The body laid out for the last frame. Paging reads it; the next frame replaces it.
     frame_body: std::cell::RefCell<FrameBody>,
+    /// Follow-up input-history page queued by body scroll (CTO Q6, not a user exchange).
+    pending_inputs_page: Option<InputsPageRequest>,
 }
 
 impl App {
@@ -1060,6 +1082,7 @@ impl App {
             latest_id: None,
             local_seq: 0,
             frame_body: std::cell::RefCell::new(FrameBody::default()),
+            pending_inputs_page: None,
         }
     }
 
@@ -1157,10 +1180,94 @@ impl App {
 
     /// Seed committed input history from `GET /v1/runs/{run_id}/inputs` at snapshot watermark H
     /// (CR-028 C3 / Q6).
+    #[cfg(test)]
     pub fn seed_inputs(&mut self, watermark: i64, items: &[hoh_core::persistence::InputStateItem]) {
         if let Some(run) = self.run.as_mut() {
             run.folded.seed_inputs(watermark, items);
         }
+    }
+
+    /// The run id currently attached, if any.
+    pub fn attached_run_id(&self) -> Option<&str> {
+        self.run.as_ref().map(|r| r.run_id.as_str())
+    }
+
+    /// Snapshot watermark H for which the first input-history page is currently seeded.
+    pub fn inputs_watermark(&self) -> Option<i64> {
+        self.run.as_ref().and_then(|r| r.input_paging.watermark)
+    }
+
+    /// Apply the first `GET /v1/runs/{run_id}/inputs` page at `requested_watermark` (CTO Q6).
+    /// Pages whose `page.watermark != requested_watermark` are ignored.
+    pub fn apply_inputs_first_page(
+        &mut self,
+        run_id: &str,
+        requested_watermark: i64,
+        limit: usize,
+        page: &hoh_core::persistence::InputsPage,
+    ) -> bool {
+        let Some(run) = self.run.as_mut() else {
+            return false;
+        };
+        if run.run_id != run_id || !run.folded.seed_inputs_page(requested_watermark, page) {
+            return false;
+        }
+        run.input_paging = InputPaging {
+            watermark: Some(requested_watermark),
+            limit: limit.clamp(1, 500),
+            next_cursor: page.next_cursor.clone(),
+            in_flight: false,
+        };
+        self.pending_inputs_page = None;
+        true
+    }
+
+    /// Append a follow-up page loaded on scroll for `req` (CTO Q6).
+    /// Pages whose `page.watermark != req.watermark` are ignored without advancing the cursor.
+    pub fn apply_inputs_next_page(
+        &mut self,
+        req: &InputsPageRequest,
+        page: &hoh_core::persistence::InputsPage,
+    ) -> bool {
+        let Some(run) = self.run.as_mut() else {
+            return false;
+        };
+        if run.run_id != req.run_id || run.input_paging.watermark != Some(req.watermark) {
+            return false;
+        }
+        run.input_paging.in_flight = false;
+        if !run.folded.append_inputs_page(req.watermark, page) {
+            run.input_paging.next_cursor = Some(req.cursor.clone());
+            return false;
+        }
+        run.input_paging.next_cursor = page
+            .next_cursor
+            .clone()
+            .filter(|next| next.as_str() != req.cursor.as_str());
+        true
+    }
+
+    /// Record a failed scroll-triggered page load without fabricating empty history.
+    /// On 410 `CURSOR_EXPIRED`, stop reusing the expired cursor until the next snapshot refresh;
+    /// on transient errors (e.g. 503), retain the cursor so a later scroll can retry.
+    pub fn inputs_page_failed(&mut self, req: &InputsPageRequest, expired: bool) {
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        if run.run_id != req.run_id || run.input_paging.watermark != Some(req.watermark) {
+            return;
+        }
+        run.input_paging.in_flight = false;
+        if expired {
+            run.input_paging.next_cursor = None;
+        } else if run.input_paging.next_cursor.is_none() {
+            run.input_paging.next_cursor = Some(req.cursor.clone());
+        }
+    }
+
+    /// Take the next scroll-triggered input-history page request, if any.
+    pub fn take_pending_inputs_page(&mut self) -> Option<InputsPageRequest> {
+        self.pending_inputs_page.take()
     }
 
     pub fn mode_requested(&mut self, mode: &str) {
@@ -1212,7 +1319,9 @@ impl App {
             degraded: std::collections::BTreeSet::new(),
             project_id: None,
             folded: super::fold::Projection::default(),
+            input_paging: InputPaging::default(),
         });
+        self.pending_inputs_page = None;
         self.messages.clear();
         self.picker = None;
         self.target_picker = None;
@@ -2140,6 +2249,22 @@ impl App {
         };
         self.body_scroll = next.min(max);
         self.scroll_doc = doc;
+        // CTO Q6 (M4T02S3-102): scrolling through history lazily fetches the next inputs page at H.
+        if older
+            && self.pending_inputs_page.is_none()
+            && let Some(run) = self.run.as_mut()
+            && !run.input_paging.in_flight
+            && let Some(watermark) = run.input_paging.watermark
+            && let Some(cursor) = run.input_paging.next_cursor.take()
+        {
+            run.input_paging.in_flight = true;
+            self.pending_inputs_page = Some(InputsPageRequest {
+                run_id: run.run_id.clone(),
+                watermark,
+                limit: run.input_paging.limit.clamp(1, 500),
+                cursor,
+            });
+        }
     }
 
     /// A key while the selector is open: Up and Down choose, Enter attaches the run chosen, Esc closes the selector (or
@@ -2928,17 +3053,33 @@ impl App {
         let Some(run) = &self.run else {
             return Vec::new();
         };
-        let mut last_seq: std::collections::BTreeMap<&str, i64> = std::collections::BTreeMap::new();
-        for (seq, fact) in &run.folded.seqs {
-            if let Some(id) = fact.input_id.as_deref() {
-                last_seq.insert(id, *seq);
-            }
-        }
         let mut ids: Vec<&str> = run.folded.inputs.keys().map(String::as_str).collect();
-        ids.sort_by_key(|id| (last_seq.get(id).copied().unwrap_or(0), *id));
-        ids.into_iter()
+        ids.sort_by_key(|id| (run.folded.inputs[*id].last_seq, *id));
+        let mut lines: Vec<String> = ids
+            .into_iter()
             .map(|id| run.folded.inputs[id].line(id))
-            .collect()
+            .collect();
+        let has_more = run.input_paging.next_cursor.is_some() || run.input_paging.in_flight;
+        let evicted = run.folded.evicted_inputs;
+        if has_more && evicted > 0 {
+            lines.push(format!(
+                "输入历史缓存 {} 条（已淘汰更早 {} 条，保留最新；PageUp 续页）",
+                run.folded.inputs.len(),
+                evicted
+            ));
+        } else if has_more {
+            lines.push(format!(
+                "输入历史已加载 {} 条（PageUp 加载更多）",
+                run.folded.inputs.len()
+            ));
+        } else if evicted > 0 {
+            lines.push(format!(
+                "输入历史缓存已达上限 {} 条（已淘汰更早 {} 条，保留最新）",
+                run.folded.inputs.len(),
+                evicted
+            ));
+        }
+        lines
     }
 
     /// Unanswered rows for [`BodyBlock::Questions`]. Same text the Plan choice used to draw in
