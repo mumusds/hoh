@@ -318,6 +318,9 @@ pub enum PersistError {
     Migration { version: i64, detail: String },
     /// A FOREIGN KEY, CHECK, UNIQUE or NOT NULL constraint failed; nothing of the transaction was written.
     IntegrityViolation(String),
+    /// A public generic commit tried to change a value copied by the UI reducer. Only an audited
+    /// producer may make that change, with determining events in the same transaction (CR-044 P09).
+    UnauditedStateChange { id: String, change: Change },
     /// The recipient still owes its first input; return this delivery without counting it.
     FirstInputPending,
     /// An interrupted end of the writer lease's holder (to UNKNOWN_EFFECT, or from RUNNING to any end but SETTLED)
@@ -525,6 +528,10 @@ impl std::fmt::Display for PersistError {
                 write!(f, "migration {version} failed: {detail}")
             }
             PersistError::IntegrityViolation(detail) => write!(f, "IntegrityViolation: {detail}"),
+            PersistError::UnauditedStateChange { id, change } => write!(
+                f,
+                "unaudited state change for {id}: {change:?}; use the determining producer"
+            ),
             PersistError::AppendOnly(table) => {
                 write!(f, "APPEND_ONLY: {table} rows are never changed or removed")
             }
@@ -1330,7 +1337,23 @@ impl Store {
         self.writer.debug_commit_unknown_event(event).await
     }
 
+    /// Commit events and CAS of values not copied by the UI reducer. Task state changes belong to
+    /// the audited producers, which use the internal writer directly (CR-044 Appendix E / Addendum 6).
     pub async fn commit(&self, commit: Commit) -> Result<Committed, PersistError> {
+        for cas in &commit.cas {
+            // Exhaustive by construction: a new Change variant must be classified against Appendix E.
+            match cas.change {
+                Change::Task(_) => {
+                    return Err(PersistError::UnauditedStateChange {
+                        id: cas.id.clone(),
+                        change: cas.change,
+                    });
+                }
+                // Appendix E copies Task/Attempt state, ranking and publication, not Run state,
+                // resume state or blockers. Touch changes only a revision, also not copied.
+                Change::Run(_) | Change::Unblock(_) | Change::Touch(_) => {}
+            }
+        }
         self.writer.commit(commit).await
     }
 

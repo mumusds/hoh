@@ -571,7 +571,8 @@ async fn an_illegal_transition_is_refused_and_writes_nothing() -> R {
         Err(PersistError::IllegalTransition { .. })
     ));
     assert_eq!(snapshot(&path)?, before);
-    // Tasks are checked against their own machine.
+    // Tasks are checked against their own machine at the production writer sink. The public Store
+    // boundary now refuses all Task CAS; these assertions exercise the internal machine, not seeding.
     Connection::open(&path)?.execute_batch(
         "INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES ('s1', 'p1', printf('%064d', 1), 1);
          INSERT INTO tasks(task_id, run_id, spec_id, state, role, created_seq) VALUES ('t1', 'r1', 's1', 'READY', 'developer', 1);",
@@ -586,6 +587,7 @@ async fn an_illegal_transition_is_refused_and_writes_nothing() -> R {
             entity: Entity::Task,
             ..
         }) = store
+            .writer
             .commit(Commit {
                 cas: vec![task(to)],
                 events: vec![event("e-task")],
@@ -598,6 +600,7 @@ async fn an_illegal_transition_is_refused_and_writes_nothing() -> R {
     }
     assert_eq!(snapshot(&path)?, before);
     let done = store
+        .writer
         .commit(Commit {
             cas: vec![task(TaskState::Leased)],
             events: vec![event("e-task")],
@@ -806,6 +809,8 @@ async fn blockers_survive_a_pause_and_hold_back_work() -> R {
         assert_eq!(result.is_ok(), resumes, "{json:?}: {result:?}");
     }
     // Tasks likewise: a blocked task with a recorded reason becomes ready only once the reason is removed.
+    // Exercise the existing internal writer sink so the blocker/transition assertions stay independent
+    // of the public Store's blanket Task CAS refusal (CR-044 P09).
     conn.execute_batch(
         "INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES ('s1', 'p1', printf('%064d', 1), 1);
          INSERT INTO tasks(task_id, run_id, spec_id, state, role, created_seq, blocked_reason)
@@ -818,6 +823,7 @@ async fn blockers_survive_a_pause_and_hold_back_work() -> R {
     };
     for to in [TaskState::Ready, TaskState::Pending] {
         let Err(PersistError::IllegalTransition { .. }) = store
+            .writer
             .commit(Commit {
                 cas: vec![task(to)],
                 ..Commit::default()
@@ -828,6 +834,7 @@ async fn blockers_survive_a_pause_and_hold_back_work() -> R {
         };
     }
     store
+        .writer
         .commit(Commit {
             cas: vec![task(TaskState::Cancelled)],
             ..Commit::default()
