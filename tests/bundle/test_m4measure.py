@@ -2841,4 +2841,110 @@ class R2Envelope(unittest.TestCase):
         self.assertFalse(g.register_envelope({'kind':'slice','cgroup':'relative','envelope':self.ENV})['ok'])
         self.assertFalse(g.register_envelope({'kind':'slice','cgroup':self.S,'envelope':{}})['ok'])
 
+
+class R2Load(unittest.TestCase):
+    """ADR-042 decision 1 负载生产者 and step 15 (R2): the claude fixture's load turn and its verifier turn, with a
+    stub m4_measure and a stub run-check; product+synthetic fixture behaviour, not measurement evidence."""
+    FIXTURE=PKG/'fixtures/claude'
+    RECORDINGS=ROOT/'tests/fixtures/protocol/claude/2.1.318'
+    def setup_dirs(self):
+        d=tmpdir(self);state=d/'state';project=d/'project';state.mkdir();project.mkdir()
+        git=['git','-c','user.name=t','-c','user.email=t@example.invalid','-C',str(project)]
+        subprocess.run(git+['init','-q'],check=True);(project/'a').write_text('a\n')
+        subprocess.run(git+['add','a'],check=True);subprocess.run(git+['commit','-qm','init'],check=True)
+        stub=d/'m4_measure'
+        stub.write_text('#!/usr/bin/env python3\nimport json,sys\na=sys.argv[1:]\n'
+            'open(sys.argv[0]+".argv","w").write(json.dumps(a))\n'
+            'r=a[a.index("--record")+1];open(r,"a").write(json.dumps({"ident":json.loads(a[a.index("--ident")+1])})+"\\n")\n'
+            'for k in (1,2,3): print(json.dumps({"type":"assistant","stub":k,"session_id":a[a.index("--session")+1]}),flush=True)\n')
+        stub.chmod(0o755)
+        return d,state,project,stub
+    def turn(self,state,project,stub,prompt,env=None):
+        return subprocess.run([sys.executable,str(self.FIXTURE),str(state),str(self.RECORDINGS),str(stub),'load','-p'],
+                              input=prompt,capture_output=True,text=True,cwd=project,env=env or dict(os.environ),timeout=60)
+    def ident(self,d,role):
+        return (f'\n#### 本次 Attempt\n- run_id：R1\n- task_id：T1\n- attempt_id：A1\n- role：{role}\n- role_epoch：1\n'
+                f'- 输出文件（TaskResult 与发出的消息，每行一个 JSON 对象）：{d/"out.jsonl"}\n')
+    def test_the_developer_load_runs_the_agent_in_this_session_then_commits_and_completes(self):
+        d,state,project,stub=self.setup_dirs()
+        p=self.turn(state,project,stub,self.ident(d,'developer'))
+        self.assertEqual(p.returncode,0,p.stderr)
+        frames=[json.loads(l) for l in p.stdout.splitlines()]
+        session=frames[0]['session_id']
+        self.assertEqual((frames[0]['type'],frames[0].get('subtype')),('system','init'))
+        self.assertEqual([f.get('stub') for f in frames[1:4]],[1,2,3],'the agent lines follow the init frame')
+        self.assertTrue(all(f['session_id']==session for f in frames if 'session_id' in f))
+        self.assertEqual(frames[-1]['type'],'result');self.assertEqual(frames[-1]['result'],'fixture load done')
+        argv=json.loads(Path(str(stub)+'.argv').read_text())
+        self.assertEqual(argv[:8],['agent','--rate','100','--count','10000','--bytes','8192','--setsid-descendant'])
+        self.assertEqual(argv[argv.index('--session')+1],session)
+        self.assertEqual(json.loads((state/'developer.jsonl').read_text())['ident']['run_id'],'R1')
+        out=[json.loads(l) for l in (d/'out.jsonl').read_text().splitlines()]
+        self.assertEqual([(o['status'],o['role']) for o in out],[('COMPLETED','developer')])
+        log=subprocess.run(['git','-C',str(project),'log','--format=%s'],capture_output=True,text=True,check=True).stdout
+        self.assertEqual(log.splitlines()[0],'m4 load work A1')
+        self.assertEqual(subprocess.run(['git','-C',str(project),'status','--porcelain'],capture_output=True,text=True).stdout,'')
+    def test_a_verifier_runs_the_check_and_reports_pass_over_the_in_scope_acs(self):
+        d,state,project,stub=self.setup_dirs()
+        check=d/'run-check';check.write_text('#!/bin/sh\necho "$@" > "$0.argv"\nexit 0\n');check.chmod(0o755)
+        prompt=(self.ident(d,'qa').replace('- role：qa\n','- role：qa\n- 被验证的任务（不是本 Task）：T0\n')
+                +'\n#### 验收标准（in-scope AC，原文）\n- AC-901-01：given: fixture\n')
+        p=self.turn(state,project,stub,prompt,env=dict(os.environ,HOH_RUN_CHECK=str(check)))
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(Path(str(check)+'.argv').read_text().split(),['m4-check'])
+        final=[json.loads(l) for l in p.stdout.splitlines()][-1]['result']
+        report=json.loads(final.split('```hoh-report\n',1)[1].split('\n```',1)[0])
+        self.assertEqual(report,{'role':'qa','status':'PASS','scope':['AC-901-01'],'findings':[]})
+        self.assertEqual(json.loads((d/'out.jsonl').read_text())['status'],'COMPLETED')
+
+
+class R2Measure(unittest.TestCase):
+    """ADR-042 decisions 1, 2 and 10 (R2): the measure phase's records of the driver and the units; derive's step-14
+    input fate. Pure data, not measurement evidence."""
+    def fast(self):
+        samples=[{'seq':n,'marker':n,'emit_mono_ns':n,'receive_mono_ns':n+1,'latency_ns':1} for n in range(10000)]
+        facts={'status':'PASS','committed_seqs':list(range(10000)),'received_seqs':list(range(10000)),
+               'inputs':[{'accepted_seq':n,'queued_seq':n+100,'rejected_seq':n+200} for n in range(100)],
+               'input_fate_missing':[],'kinds':{'tool':1,'decision':1,'acceptance':1},
+               'clock':{'agent_boot_id':'b','driver_boot_id':'b','agent_time_ns':1,'driver_time_ns':1},
+               'auth':{'valid':200,'missing':403,'wrong':403,'host':403}}
+        return samples,facts
+    def test_an_input_without_its_fate_is_input_fate_missing(self):
+        import derive
+        samples,facts=self.fast()
+        self.assertEqual(derive.evaluate('sse_fast',samples,facts)['status'],'PASS')
+        v=derive.evaluate('sse_fast',samples,dict(facts,input_fate_missing=['m4-steer-0/input']))
+        self.assertEqual((v['status'],v['reason']),('FAIL','INPUT_FATE_MISSING'))
+    def test_the_sse_record_binds_the_driver_samples_and_rows(self):
+        import collect,derive,measure
+        d=tmpdir(self);ev=d/'evidence';ev.mkdir();drv=d/'driver';drv.mkdir()
+        samples,facts=self.fast()
+        (drv/'sse_fast.jsonl').write_text(''.join(json.dumps(dict(x,subscenario='sse_fast',path='service'))+'\n' for x in samples))
+        (drv/'result.json').write_text(json.dumps({'auth':facts['auth'],'rows':[
+            {'subscenario':'sse_fast','path':'service','facts':facts,'samples_file':str(drv/'sse_fast.jsonl')},
+            {'subscenario':'sse_conflict','path':'service','facts':{'auth':facts['auth'],'after':1,'last_event_id':2,
+             'http_status':409,'code':'CONFLICT','status':'PASS'}}]}))
+        from unittest import mock
+        with mock.patch.dict(os.environ,{},clear=False):
+            os.environ.pop('HOH_M4_EXEC_ID',None)
+            rec=measure.sse_record(ev,'service',{'driver':{'result':str(drv/'result.json'),'exit':0}})
+            collect.bound_json(ev,ev/'m4/sse/service.json',rec)
+            rows,descriptors,_raw=collect.release_data(ev)
+        self.assertEqual(rec['rows'][0]['samples']['path'],'samples/sse_fast-service.jsonl')
+        self.assertEqual({(r['subscenario'],r['status']) for r in rows},{('sse_fast','PASS'),('sse_conflict','PASS')})
+        self.assertEqual(next(x for x in descriptors if x['subscenario']=='sse_fast' and x['path']=='service')['lines'],10000)
+        # A failed auth assertion opens no stream: every subscenario of the path derives AUTH_SHAPE.
+        (drv/'result.json').write_text(json.dumps({'auth':dict(facts['auth'],host=200)}))
+        failed=measure.sse_record(ev,'scope',{'driver':{'result':str(drv/'result.json'),'exit':1}})
+        self.assertEqual([derive.evaluate(r['subscenario'],[],r['facts'])['reason'] for r in failed['rows']],['AUTH_SHAPE']*4)
+    def test_the_units_record_reports_other_units_that_changed(self):
+        import measure
+        before={'units':{'a.service':'active/running','hoh-host@x.service':'active/running'},'hosts':[[1,'5']]}
+        after={'units':{'a.service':'inactive/dead','hoh-host@x.service':'active/running'},'hosts':[]}
+        rec=measure.units_record(before,after)
+        self.assertEqual((rec['gate'],rec['mode']),(False,'component'))
+        self.assertEqual(rec['changed_other_units'],{'a.service':['active/running','inactive/dead']})
+        self.assertEqual(rec['hoh_host_units_before'],['hoh-host@x.service'])
+        self.assertEqual(rec['old_hosts_before'],[[1,'5']])
+
 if __name__=='__main__':unittest.main()

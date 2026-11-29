@@ -394,9 +394,11 @@ class Chain:
         self.record['sse_after'] = self.after
         return {'draft': draft, 'approved': approved}
 
-    def load(self, approved) -> str:
+    def load(self, approved, on_run=None) -> str:
         """Steps 10-13: the load Run L to its Developer Attempt RUNNING (the driver's streams are opened before)."""
         load = self.cli(10, 'm4 load')['run_id']
+        if on_run is not None:
+            on_run(load)
         adopted = self.wait(10, 'load adopted specification', lambda: self.matching('spec.changed', load))
         check(10, len(adopted) == 1 and adopted[0]['payload']['cause'] == 'adopted', adopted)
         check(10, adopted[0]['payload']['spec_id'] == approved[0]['payload']['spec_id'], adopted)
@@ -545,6 +547,128 @@ class Chain:
         if self.record['cancel_errors'] and self.record['status'] == 'PASS':
             self.record.update(status='FAIL', reason='SETUP_STEP_FAILED', step='end', detail=self.record['cancel_errors'])
         return self.record
+
+
+    # -- the load (decision 2; R2) --------------------------------------------------------------------------------
+    def run_load(self, count: int = 10000, steers: int = 100) -> dict:
+        """Steps 1-9; the host's identity before any sample; the driver in its launcher service and literal scope,
+        read back before its release; its auth assertion and three streams; then steps 10-13 (the load Run's
+        Developer turn runs the load), this chain's own stream ended before the driver's ordered closes; the
+        driver's end. The SSE records are the driver's (m4/sse/<path>.json, written by measure.py)."""
+        self.driver = None
+        try:
+            self.prepare()
+            proven = self.prove()
+            self.record['identity'] = self.identity(1)
+            self.driver = Driver(self, count, steers)
+            self.driver.start()
+            if self.driver.streams.get('ok'):
+                self.load(proven['approved'], on_run=self.driver.load_run)
+                self.close()
+            self.driver.wait()
+            self.record['status'] = 'PASS' if self.driver.streams.get('ok') else 'FAIL'
+            if not self.driver.streams.get('ok'):
+                self.record.update(reason=self.driver.streams.get('reason', 'DRIVER_STREAMS'), step=14)
+        except StepFailed as exc:
+            self.record.update(status='FAIL', reason='SETUP_STEP_FAILED', step=exc.step, detail=exc.detail,
+                               traceback=traceback.format_exc()[-4000:])
+        except SetupError as exc:
+            self.record.update(status='FAIL', **exc.record(), traceback=traceback.format_exc()[-4000:])
+        finally:
+            if self.driver is not None:
+                self.record['driver'] = self.driver.finish()
+            self.record['cancel_errors'] = self.cancel_runs()
+            self.record['http'] = self.http_log[-50:]
+            self.close()
+        if self.record['cancel_errors'] and self.record['status'] == 'PASS':
+            self.record.update(status='FAIL', reason='SETUP_STEP_FAILED', step='end', detail=self.record['cancel_errors'])
+        return self.record
+
+    def stop_host(self) -> dict:
+        """D-R2-4: the service path's host stops before the next path's load (group teardown proves it later)."""
+        unit = self.host_unit()
+        stop = self.p.systemctl('stop', unit, timeout=60)
+        state = self.p.show(unit, 'ActiveState,SubState,MainPID')
+        gone = not Path(f'/proc/{self.host["pid"]}/stat').exists() or start_time(self.host['pid']) != self.host['start_time']
+        rec = {'unit': unit, 'stop_exit': stop.returncode, 'state': state, 'host_ended': gone, **now()}
+        self.record['host_stopped'] = rec
+        return rec
+
+
+class Driver:
+    """`m4_measure drive` of one path (decision 1): the launcher service waits only, the driver runs in the literal
+    scope it asks for; ready file, identity readback, release file; the load Run handed over in load.json."""
+
+    def __init__(self, chain: Chain, count: int, steers: int):
+        self.chain, self.count, self.steers = chain, count, steers
+        self.dir = chain.base / 'driver'
+        self.dir.mkdir()
+        self.rec = None
+        self.streams = {}
+        self.done = False
+
+    def start(self) -> None:
+        c = self.chain
+        unit = c.host_unit()
+        host = dict(c.host, unit=unit, invocation_id=c.p.show(unit, 'InvocationID').get('InvocationID'))
+        host.pop('cgroup', None)
+        argv = [c.m4_measure, 'drive', '--dir', self.dir, '--path', c.path, '--project', c.project, '--after', c.after,
+                '--host-identity', json.dumps(host), '--agent-record', c.agent / 'developer.jsonl', '--exec',
+                c.p.exec_id, '--count', self.count, '--steers', self.steers]
+        self.rec = c.p.launcher(c.path, argv, cwd=c.project, files=self.dir, path_env=c.search_path())
+        ready = self.wait_file('ready.json', 60)
+        self.rec['ready'] = ready
+        c.p.driver_readback(self.rec, int(ready['pid']))
+        (self.dir / 'release').write_text('{}\n')
+        self.rec['released'] = now()
+        self.streams = self.wait_file('streams.json', 120)
+        self.rec['streams'] = self.streams
+
+    def wait_file(self, name: str, seconds: float) -> dict:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            try:
+                return json.loads((self.dir / name).read_text())
+            except (OSError, ValueError):
+                pass
+            if (self.dir / 'driver.exit').exists():
+                raise SetupError('DRIVER_ENDED', {'waiting_for': name, 'exit': (self.dir / 'driver.exit').read_text().strip(),
+                                                  'stderr': self.stderr()})
+            time.sleep(0.02)
+        raise SetupError('DRIVER_TIMEOUT', {'waiting_for': name, 'stderr': self.stderr()})
+
+    def stderr(self) -> str:
+        try:
+            return (self.dir / 'driver.stderr').read_text(errors='replace')[-2000:]
+        except OSError:
+            return ''
+
+    def load_run(self, run: str) -> None:
+        tmp = self.dir / 'load.json.tmp'
+        tmp.write_text(json.dumps({'run_id': run}))
+        tmp.rename(self.dir / 'load.json')
+
+    def wait(self, seconds: float = 1200) -> None:
+        end = time.monotonic() + seconds
+        while not (self.dir / 'driver.exit').exists():
+            if time.monotonic() > end:
+                raise SetupError('DRIVER_TIMEOUT', {'waiting_for': 'driver.exit', 'stderr': self.stderr()})
+            time.sleep(0.2)
+        self.done = True
+
+    def finish(self) -> dict:
+        """The driver's record; a driver still running after a failure is stopped with its units."""
+        out = {'dir': str(self.dir), 'launch': self.rec}
+        if self.rec and not (self.dir / 'driver.exit').exists():
+            out['stopped'] = [self.chain.p.stop_unit(self.rec['scope']), self.chain.p.stop_unit(self.rec['unit'])]
+        try:
+            out['exit'] = int((self.dir / 'driver.exit').read_text().strip())
+        except (OSError, ValueError):
+            out['exit'] = None
+        out['stderr'] = self.stderr()
+        result = self.dir / 'result.json'
+        out['result'] = str(result) if result.exists() else None
+        return out
 
 
 def envelope(slice_cgroup: str) -> dict:

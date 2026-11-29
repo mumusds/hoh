@@ -8,28 +8,88 @@ installation), m4/setup/<path>.json (each step's facts, the clients, the approva
 
 `--setup-only` (the release form test m4_setup_release_paths) stops after step 13 and the runs' cancellation: no load,
 no driver and no m4/sse record, so a measurement run that used it can only derive SUBSCENARIO_MISSING (fail closed).
+
+Without it (decision 2): steps 1-9, the host identity before any sample, the driver in its launcher service and
+literal scope, steps 10-13 after its streams are open, the load and its four subscenarios; the driver's rows go to
+m4/sse/<path>.json and its sample files to samples/<subscenario>-<path>.jsonl. The service path's host is stopped
+before the scope path's load (D-R2-4). m4/units/record.json holds the real manager's units and `__host` processes
+before and after (decision 10's check, an observation off the reference machine: D-R2-3).
 """
 from __future__ import annotations
+import json, shutil, subprocess
 from pathlib import Path
 
 import collect
 import private
 import setup
 from fixture import disk
+from proc import now, sha256_file
 
 PATHS = ('service', 'scope')
 
 
+def real_state(exec_id: str) -> dict:
+    """The real manager's units (this execution's apart) and every process whose argv has `__host`."""
+    r = subprocess.run(['systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend'], capture_output=True,
+                       text=True, timeout=30)
+    units = {}
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) >= 4:
+            units[f[0]] = f[2] + '/' + f[3]
+    hosts = []
+    for d in Path('/proc').iterdir():
+        if d.name.isdigit():
+            try:
+                if b'__host' in (d / 'cmdline').read_bytes().split(b'\0'):
+                    hosts.append([int(d.name), (d / 'stat').read_text().rsplit(')', 1)[1].split()[19]])
+            except (OSError, IndexError):
+                pass
+    return {'units': {u: v for u, v in units.items() if exec_id not in u},
+            'own_units': sorted(u for u in units if exec_id in u), 'hosts': sorted(hosts), **now()}
+
+
+def units_record(before: dict, after: dict) -> dict:
+    """Decision 10's before/after check: hoh-host@ units, units not of this execution that changed, `__host`
+    processes. Recorded only: other sessions share this machine (D-R2-3; C5 asserts on the reference machine)."""
+    changed = {u: [v, after['units'].get(u)] for u, v in before['units'].items() if after['units'].get(u) != v}
+    return {'gate': False, 'mode': 'component', 'observation': 'D-R2-3: recorded, asserted only by C5',
+            'before': before, 'after': after, 'changed_other_units': changed,
+            'old_hosts_before': before['hosts'],
+            'hoh_host_units_before': sorted(u for u in before['units'] if u.startswith('hoh-host@'))}
+
+
+def sse_record(evidence: Path, path: str, rec: dict) -> dict:
+    """m4/sse/<path>.json from the driver's result: its rows (facts as observed), each sample file copied into the
+    evidence directory as samples/<subscenario>-<path>.jsonl and bound by its sha256."""
+    driver = rec.get('driver') or {}
+    result = json.loads(Path(driver['result']).read_text()) if driver.get('result') else {}
+    rows = []
+    for row in result.get('rows', []):
+        out = {'subscenario': row['subscenario'], 'path': path, 'facts': row['facts']}
+        if row.get('samples_file'):
+            target = evidence / 'samples' / f'{row["subscenario"]}-{path}.jsonl'
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(row['samples_file'], target)
+            out['samples'] = {'path': collect.relative(evidence, target), 'sha256': sha256_file(target)}
+        rows.append(out)
+    if not rows and result.get('auth') is not None:
+        # The auth assertion failed: no stream was opened and no load started (AUTH_SHAPE for every subscenario).
+        rows = [{'subscenario': sub, 'path': path, 'facts': {'auth': result['auth'], 'status': 'FAIL'}}
+                for sub in ('sse_fast', 'sse_slow', 'sse_reconnect', 'sse_conflict')]
+    keep = {k: v for k, v in result.items() if k != 'rows'}
+    return {'rows': rows, 'auth': result.get('auth'), 'driver': keep, 'driver_exit': driver.get('exit'),
+            'label': 'product+synthetic'}
+
+
 def run(evidence: Path, say, setup_only: bool) -> int:
     evidence = Path(evidence)
-    if not setup_only:
-        say('MEASURE_NOT_DELIVERED: the load, the driver and the SSE subscenarios are not in this candidate')
-        return 1
     builds = collect.read_bound(evidence, evidence / 'm4/builds.json')['builds']
     candidate = builds['candidate']['binaries']
     hoh, m4, helper = candidate['hoh']['path'], candidate['m4_measure']['path'], builds['helper']['binary']
     exec_id = collect.begin(evidence)['exec_id']
     disk.on_disk(disk.DISK_PARENT)
+    before = None if setup_only else real_state(exec_id)
     priv = private.Private(disk.DISK_PARENT, exec_id)
     failed = []
     try:
@@ -41,9 +101,13 @@ def run(evidence: Path, say, setup_only: bool) -> int:
             say(f'{exc.reason}: {exc.detail}')
             return 1
         for path in PATHS:
-            chain = setup.Chain(priv, path, hoh, m4, helper)
-            rec = chain.run_setup()
+            chain = setup.Chain(priv, path, hoh, m4, helper, developer='hold' if setup_only else 'load')
+            rec = chain.run_setup() if setup_only else chain.run_load()
             identity = rec.pop('identity', None)
+            if not setup_only:
+                collect.bound_json(evidence, evidence / 'm4/sse' / f'{path}.json', sse_record(evidence, path, rec))
+                if path != PATHS[-1] and chain.info:
+                    chain.stop_host()
             collect.bound_json(evidence, evidence / 'm4/setup' / f'{path}.json', rec)
             if identity is not None:
                 collect.bound_json(evidence, evidence / 'm4/identity' / f'{path}-1.json', identity)
@@ -52,4 +116,6 @@ def run(evidence: Path, say, setup_only: bool) -> int:
                 say(f'{path}: {rec.get("reason")} step={rec.get("step")}: {str(rec.get("detail"))[:2000]}')
     finally:
         collect.bound_json(evidence, evidence / 'm4/private.json', priv.records)
+        if before is not None:
+            collect.subrecord(evidence, 'units', units_record(before, real_state(exec_id)), [])
     return 1 if failed else 0

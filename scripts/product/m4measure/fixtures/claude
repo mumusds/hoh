@@ -5,10 +5,14 @@ Behaviour copied from the proven DC-ADR042a fixture crates/hoh-app/tests/m4_setu
 2.1.318 probe answers, one native stream per turn, a new native session id per new session and the product's id with
 --resume, Commander turns by the `#### 本次唤醒` section (decisions only from the wake header), the other roles by the
 `#### 本次 Attempt` role. Differences: the CTO indexes with the release example (`m4_measure spec-index`), not a test
-binary; the Developer holds a setsid descendant (`hold`, the setup chain's steps 1-13). It never opens the HoH
+binary; the Developer holds a setsid descendant (`hold`, the setup chain's steps 1-13) or runs the load (`load`: the
+example's `m4_measure agent --rate 100 --count 10000 --bytes 8192 --setsid-descendant` as this turn's child, its native
+lines on this turn's stdout after the init frame, in this session; then one work commit and a COMPLETED TaskResult).
+QA and the reviewer of a verification (their prompt names the verified task) run the plan's `m4-check` through
+$HOH_RUN_CHECK and report PASS over the in-scope ACs, as tests/world's verifier does (step 15). It never opens the HoH
 database, imports no test code and runs no database tool.
 
-Usage (a launcher on the test PATH): claude-fixture <state dir> <recordings> <m4_measure> <hold> <claude args...>
+Usage (a launcher on the test PATH): claude-fixture <state dir> <recordings> <m4_measure> <hold|load> <claude args...>
 """
 import hashlib
 import json
@@ -23,6 +27,8 @@ import uuid
 ROOT, RECORDINGS, M4_MEASURE = map(Path, sys.argv[1:4])
 DEVELOPER = sys.argv[4]
 ARGS = sys.argv[5:]
+SESSION = None
+LOAD = ['--rate', '100', '--count', '10000', '--bytes', '8192', '--setsid-descendant']
 
 
 def record(name, value):
@@ -89,6 +95,39 @@ def commander(text, wake):
     return 'fixture decisions\n```hoh-decisions\n' + '\n'.join(map(json.dumps, messages)) + '\n```'
 
 
+def load(ident):
+    """The load of decision 1: the agent writes its native lines straight to this turn's stdout (flushed first, so
+    the init frame precedes them), records its identity, its setsid descendant and its clock; then the work commit
+    and the TaskResult, so the candidate is frozen and verified within the SSE window (step 15)."""
+    sys.stdout.flush()
+    argv = [str(M4_MEASURE), 'agent', *LOAD, '--session', SESSION, '--record', str(ROOT / 'developer.jsonl'),
+            '--ident', json.dumps(ident, ensure_ascii=False)]
+    started = time.monotonic_ns()
+    done = subprocess.run(argv, stdin=subprocess.DEVNULL)
+    record('load.jsonl', {'argv': argv, 'exit': done.returncode, 'started_mono_ns': started,
+                          'ended_mono_ns': time.monotonic_ns(), 'ident': ident})
+    if done.returncode != 0:
+        raise SystemExit(f'claude fixture: m4_measure agent exited {done.returncode}')
+    with open('m4-load-work.txt', 'a', encoding='utf-8') as f:
+        f.write(ident['attempt_id'] + '\n')
+    git = ['git', '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid']
+    subprocess.run(git + ['add', 'm4-load-work.txt'], check=True, stdout=sys.stderr)
+    subprocess.run(git + ['commit', '-qm', 'm4 load work ' + ident['attempt_id']], check=True, stdout=sys.stderr)
+    result(ident)
+    return 'fixture load done'
+
+
+def verifier(role, ident, text):
+    """tests/world/mod.rs verifier shape: run the plan's check, report PASS over the in-scope ACs."""
+    done = subprocess.run([os.environ['HOH_RUN_CHECK'], 'm4-check'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    record('checks.jsonl', {'role': role, 'attempt_id': ident.get('attempt_id'), 'exit': done.returncode,
+                            'output': done.stdout.decode('utf-8', 'replace')[-2000:]})
+    scope = [k for k in section(text, '#### 验收标准') if k.startswith('AC-')] or ['AC-901-01']
+    result(ident)
+    return 'fixture verification\n```hoh-report\n' + json.dumps({
+        'role': role, 'status': 'PASS' if done.returncode == 0 else 'FAIL', 'scope': scope, 'findings': []}) + '\n```'
+
+
 def turn(text):
     wake = section(text, '#### 本次唤醒')
     ident = wake if 'nonce' in wake else section(text, '#### 本次 Attempt')
@@ -110,6 +149,8 @@ def turn(text):
         subprocess.run(git + ['commit', '-qm', 'm4 setup specification'], check=True, stdout=sys.stderr)
         result(ident)
         return 'fixture specification committed'
+    if role in ('qa', 'reviewer') and '被验证的任务' in text:
+        return verifier(role, ident, text)
     if role == 'reviewer':
         # A review opened in D must be cancelled with D, so the load run exercises the intake itself.
         if 'm4 load' not in text:
@@ -117,6 +158,8 @@ def turn(text):
         result(ident)
         return 'fixture review\n```hoh-report\n' + json.dumps({
             'role': 'reviewer', 'status': 'PASS', 'scope': ['REQ-901'], 'findings': []}) + '\n```'
+    if role == 'developer' and DEVELOPER == 'load':
+        return load(ident)
     if role == 'developer':
         if DEVELOPER != 'hold':
             raise SystemExit(f'claude fixture: unknown developer behaviour {DEVELOPER!r}')
@@ -143,8 +186,10 @@ def main():
         return
     if ARGS and ARGS[0] == 'auth':
         sys.exit(1)
+    global SESSION
     text = sys.stdin.read()
     session = ARGS[ARGS.index('--resume') + 1] if '--resume' in ARGS else str(uuid.uuid4())
+    SESSION = session
     frames = [json.loads(line) for line in (RECORDINGS / 'success/stdout.jsonl').read_text().splitlines()]
 
     def emit(frame):
