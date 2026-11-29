@@ -1095,6 +1095,46 @@ pub fn get_run(host: &HostInfo, run_id: &str) -> Result<Option<Value>, Failure> 
     }
 }
 
+/// One page of persisted input states at watermark `H` (`GET /v1/runs/{run_id}/inputs`, CR-028 C3).
+/// Omits `watermark` and `cursor` query parameters when `None`.
+pub fn inputs_page(
+    host: &HostInfo,
+    run_id: &str,
+    watermark: Option<i64>,
+    limit: usize,
+    cursor: Option<&str>,
+) -> Result<hoh_core::persistence::InputsPage, Failure> {
+    let mut path = format!("/v1/runs/{}/inputs?limit={limit}", encode(run_id));
+    if let Some(h) = watermark {
+        path.push_str(&format!("&watermark={h}"));
+    }
+    if let Some(cursor) = cursor {
+        path.push_str(&format!("&cursor={}", encode(cursor)));
+    }
+    match call(host, "GET", &path, None) {
+        Ok(reply) if reply.status == 200 => serde_json::from_slice(&reply.body)
+            .map_err(|e| Failure::unreachable(format!("invalid inputs page json: {e}"))),
+        Ok(reply) => {
+            let error = reply.json();
+            let code = error["code"]
+                .as_str()
+                .unwrap_or_else(|| status_code(reply.status));
+            Err(Failure {
+                status: Some(reply.status),
+                details: error["details"].clone(),
+                ..Failure::new(
+                    code,
+                    error["message"].as_str().unwrap_or("refused"),
+                    refusal_exit(reply.status, code, &error["details"]),
+                )
+            })
+        }
+        Err(e) => Err(Failure::unreachable(format!(
+            "the host did not answer: {e}"
+        ))),
+    }
+}
+
 /// Every run of the host (listRuns, every page; ADR-021 decision 6), newest first: one not ended on a later page counts
 /// as much as one on the first (M2T06R-05).
 pub fn runs(host: &HostInfo) -> Result<Vec<Value>, Failure> {
@@ -1929,6 +1969,136 @@ pub(crate) mod tests {
         assert_eq!(failure.status, Some(503));
         assert_eq!(failure.exit, 69);
         assert_eq!(failure.details, details);
+        Ok(())
+    }
+
+    #[test]
+    fn s3_inputs_page_follows_page_ref_and_surfaces_index_rebuilding() -> R {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("host.sock");
+        let listener = UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop_srv = stop.clone();
+        let paths_srv = seen_paths.clone();
+        let served = std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                        let mut first = String::new();
+                        let _ = reader.read_line(&mut first);
+                        let target = first.split_whitespace().nth(1).unwrap_or("").to_owned();
+                        paths_srv.lock().expect("lock").push(target);
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0
+                                || line == "\r\n"
+                                || line == "\n"
+                            {
+                                break;
+                            }
+                        }
+                        n += 1;
+                        let (status, body) = match n {
+                            1 => (
+                                "200 OK",
+                                json!({
+                                    "items": [{
+                                        "input_id": "in-1",
+                                        "kind": "REPLY",
+                                        "state": "APPLIED",
+                                        "accept_seq": 2,
+                                        "last_seq": 5,
+                                        "role": "commander",
+                                        "role_epoch": 1,
+                                        "boundary": "turn",
+                                        "attempt_id": "att-1",
+                                        "rejection_reason": null,
+                                        "rejection_source": null,
+                                        "accept_source": {"event_seq": 2, "event_id": "e2", "kind": "input.accepted"},
+                                        "state_source": {"event_seq": 5, "event_id": "e5", "kind": "input.applied"},
+                                        "public_block_id": "in-1/public"
+                                    }],
+                                    "next_cursor": "cur-page-2",
+                                    "watermark": 10
+                                })
+                                .to_string(),
+                            ),
+                            2 => (
+                                "200 OK",
+                                json!({
+                                    "items": [],
+                                    "next_cursor": null,
+                                    "watermark": 10
+                                })
+                                .to_string(),
+                            ),
+                            _ => (
+                                "503 Service Unavailable",
+                                json!({
+                                    "code": "DB_BUSY",
+                                    "message": "index rebuilding",
+                                    "retryable": true,
+                                    "details": {"reason": "index_rebuilding"}
+                                })
+                                .to_string(),
+                            ),
+                        };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let host = HostInfo {
+            pid: 1,
+            socket,
+            token: "t".to_owned(),
+        };
+        let p1 = inputs_page(&host, "R-1", Some(10), 100, None)
+            .map_err(|f| format!("{}: {}", f.code, f.message))?;
+        assert_eq!(p1.watermark, 10);
+        assert_eq!(p1.items.len(), 1);
+        assert_eq!(p1.items[0].input_id, "in-1");
+        assert_eq!(p1.next_cursor.as_deref(), Some("cur-page-2"));
+
+        let p2 = inputs_page(&host, "R-1", Some(10), 100, p1.next_cursor.as_deref())
+            .map_err(|f| format!("{}: {}", f.code, f.message))?;
+        assert!(p2.items.is_empty());
+        assert_eq!(p2.next_cursor, None);
+
+        let err = inputs_page(&host, "R-1", Some(10), 100, None)
+            .err()
+            .ok_or("expected 503 index_rebuilding")?;
+        assert_eq!(err.status, Some(503));
+        assert_eq!(err.code, "DB_BUSY");
+        assert_eq!(err.details["reason"], "index_rebuilding");
+
+        stop.store(true, Ordering::SeqCst);
+        served.join().map_err(|_| "server panicked")?;
+        let paths = seen_paths.lock().expect("lock");
+        assert_eq!(paths[0], "/v1/runs/R-1/inputs?limit=100&watermark=10");
+        assert_eq!(
+            paths[1],
+            "/v1/runs/R-1/inputs?limit=100&watermark=10&cursor=cur-page-2"
+        );
         Ok(())
     }
 }
