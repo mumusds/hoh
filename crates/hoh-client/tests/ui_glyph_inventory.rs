@@ -100,7 +100,9 @@
 //!   re-export or an `extern crate` alias. A crate that is no member and reaches a ratatui crate at any depth refuses
 //!   the scan (it also draws from code product MIR does not show). In a member that reaches ratatui, the HIR tree's
 //!   `use` items with a ratatui resolution and a visibility (`pub`, `pub(..)`, written or from a macro) and its
-//!   `extern crate` items of a ratatui crate that rename it or are visible refuse the scan.
+//!   `extern crate` items of a ratatui crate that rename it or are visible refuse the scan. Cargo dependency renames
+//!   of any ratatui-family package in any member are refused too; an extern targeting a noncanonical ratatui name
+//!   is refused even without `as`. The path lookup also checks every potential extern spelling.
 //! - Border sets, read from the ratatui crate the client is built with, on MIR operands: a `border_type` call whose
 //!   last argument is a `BorderType::Variant` constant (`const ..::BorderType::Variant`, or a local assigned once from
 //!   one) selects that variant's set; any other `border_type` argument and any other use of `BorderType` (a type, a
@@ -753,7 +755,7 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
     }
     let member_names: BTreeSet<&str> = ids.iter().map(|i| name(i)).collect::<Result<_, _>>()?;
     let (mut members, mut targets) = (Vec::new(), Vec::new());
-    let mut externs = family.clone();
+    let externs = family.clone();
     for id in &ids {
         let member = name(id)?;
         for &dep in deps.get(id).into_iter().flatten() {
@@ -786,7 +788,10 @@ fn workspace(root: &Path, tc: &Toolchain, locked: bool) -> Result<Workspace, Str
             if d["name"].as_str().is_some_and(|n| n.starts_with("ratatui"))
                 && let Some(alias) = d["rename"].as_str()
             {
-                externs.insert(alias.replace('-', "_"));
+                return Err(format!(
+                    "{member}: a dependency rename of {} as {alias}: ratatui-family packages must keep their Cargo name",
+                    d["name"].as_str().unwrap_or_default()
+                ));
             }
         }
         let mut any = false;
@@ -1967,7 +1972,11 @@ fn read_hir(
                 if o.extern_crate {
                     let renamed = o.names.len() == 2 && o.names[0] != o.names[1];
                     let ratatui = o.names.iter().any(|n| externs.contains(n));
-                    if ratatui && (renamed || public) {
+                    let noncanonical = o
+                        .names
+                        .first()
+                        .is_some_and(|n| externs.contains(n) && !family.contains(n));
+                    if noncanonical || (ratatui && (renamed || public)) {
                         return Err(format!(
                             "{place}: {}: an extern crate that renames or re-exports a ratatui crate ({:?}): rustc \
                              would print its items under that name",
@@ -2110,6 +2119,8 @@ fn scan_into(
     out: &Path,
 ) -> Result<Scan, String> {
     let mut s = Scan::default();
+    // Include potential extern spellings defensively, even though Cargo renames are refused before building.
+    let prefixes = ws.family.union(&ws.externs).cloned().collect();
     for profile in opts.profiles {
         let start = std::time::Instant::now();
         let dir = out.join(profile);
@@ -2132,7 +2143,7 @@ fn scan_into(
             )?;
             let mut r = Reader {
                 package: &t.package,
-                family: &ws.family,
+                family: &prefixes,
                 profile,
                 scan: &mut s,
                 by_body: false,
@@ -4316,9 +4327,10 @@ fn a_name_a_macro_or_another_file_uses_is_the_item_rustc_resolved() {
 #[test]
 fn the_crates_the_targets_and_the_dependencies_are_cargos() {
     // Rounds 1 and 2 (M4T07S0-202, 303): every member, the roots cargo names whatever the manifest text, and ratatui
-    // under any dependency name; a crate depended on directly prints its items under its own path.
-    let lib = "pub fn f() { let _ = tui::text::Line::raw(\"\"); }";
-    let renamed = "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\ntui = { package = \"ratatui\", version = \"0.30.2\", default-features = false, features = [\"crossterm\"] }\n";
+    // under a private use alias; a crate depended on directly prints its items under its own path. Cargo renames
+    // are now refused (round 5), with that refusal tested separately.
+    let lib = "use ratatui as tui; pub fn f() { let _ = tui::text::Line::raw(\"\"); }";
+    let canonical = "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nratatui = { version = \"0.30.2\", default-features = false, features = [\"crossterm\"] }\n";
     let widgets = "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nratatui-widgets = { version = \"0.3.2\", default-features = false }\n";
     let commented = "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib] # ordinary TOML comment\npath = \"src/actual.rs\"\n\n[[bin]] # a tool\nname = \"tool\"\npath = \"tools/tool.rs\"\n";
     let outside = "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"../shared/lib.rs\"\n";
@@ -4383,8 +4395,8 @@ fn the_crates_the_targets_and_the_dependencies_are_cargos() {
             Want::Glyphs(&["🦀"]),
         ),
         (
-            "ratatui renamed in the manifest",
-            &[("k/Cargo.toml", renamed), ("k/src/lib.rs", lib)],
+            "ratatui privately imported under another name",
+            &[("k/Cargo.toml", canonical), ("k/src/lib.rs", lib)],
             Want::Glyphs(&[]),
         ),
         (
@@ -4456,6 +4468,35 @@ fn format_template_control_bytes_are_not_glyphs() {
             failures.push(format!(
                 "{profile:?}: wanted © without false é, got {got:?}"
             ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn cargo_renamed_ratatui_is_refused_with_either_extern_spelling_round_five() {
+    let mut failures = Vec::new();
+    for profile in [&["dev"][..], &["release"][..]] {
+        for declaration in ["", "extern crate tui;", "extern crate tui as tui;"] {
+            let source = format!(
+                "{declaration} pub fn f() -> impl Sized {{ tui::widgets::Gauge::default() }}"
+            );
+            let got = scan_of(
+                &[
+                    (
+                        "k/Cargo.toml",
+                        "[package]\nname = \"k\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\ntui = { package = \"ratatui\", version = \"0.30.2\", default-features = false }\n",
+                    ),
+                    ("k/src/lib.rs", &source),
+                ],
+                &scratch_options(profile),
+            );
+            if !got
+                .as_ref()
+                .is_err_and(|e| e.contains("dependency rename") && e.contains("tui"))
+            {
+                failures.push(format!("{profile:?} {declaration:?}: {got:?}"));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
