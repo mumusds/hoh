@@ -5,22 +5,20 @@
 //! check_id=integration. Self-test, not acceptance.
 
 use super::{
-    BinaryDownload, binary_download_view, get_range, io_failure_kind, search_all, search_page,
+    ArtifactPageReader, BinaryDownload, BodySegment, binary_download_view, get_range,
+    io_failure_kind, search_all, search_page,
 };
-use crate::block_cache::ReaderErrorKind;
+use crate::block_cache::{PageReader, PageRequest, ReaderErrorKind};
 use crate::client::HostInfo;
 use std::io::{Read as _, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-#[cfg(debug_assertions)]
-use super::{ArtifactPageReader, BodySegment};
 #[cfg(debug_assertions)]
 use crate::block_action::{BlockDescriptor, BlockKind};
 #[cfg(debug_assertions)]
-use crate::block_cache::{BlockList, LoadEvent, PageReader};
-#[cfg(debug_assertions)]
-use std::time::{Duration, Instant};
+use crate::block_cache::{BlockList, LoadEvent};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -529,6 +527,245 @@ fn search_page_rejects_more_than_100_items() -> R {
     let err = search_page(&stub.host(), "obj", "q", 100, None).expect_err("101 items");
     assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
     assert!(err.detail.contains("100"), "{err:?}");
+    Ok(())
+}
+
+/// Serves `GET /v1/artifacts/{id}` with the `Range` the client asked for. ETag is the sha the
+/// test bound, not a hash of the bytes: `get_range` compares the header to that sha.
+struct RangeStub {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RangeStub {
+    fn start(objects: &[(&str, &str, &[u8])]) -> R<Self> {
+        let mut owned = std::collections::HashMap::new();
+        for (id, sha, bytes) in objects {
+            owned.insert((*id).to_owned(), ((*sha).to_owned(), (*bytes).to_vec()));
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("m4t05-s3fix1-range-")
+            .tempdir()?;
+        let path = dir.path().join("api.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let response = range_response(&buf, &owned);
+                        let _ = stream.write_all(&response);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            _dir: dir,
+            path,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn host(&self) -> HostInfo {
+        HostInfo {
+            pid: 1,
+            socket: self.path.clone(),
+            token: "token".to_owned(),
+        }
+    }
+}
+
+impl Drop for RangeStub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn range_response(
+    raw: &[u8],
+    objects: &std::collections::HashMap<String, (String, Vec<u8>)>,
+) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    let mut lines = text.split("\r\n");
+    let path = lines.next().unwrap_or("").split(' ').nth(1).unwrap_or("");
+    let id = path.rsplit('/').next().unwrap_or("");
+    let mut range = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("range") {
+            continue;
+        }
+        let Some(span) = value.trim().strip_prefix("bytes=") else {
+            continue;
+        };
+        let Some((start, end)) = span.split_once('-') else {
+            continue;
+        };
+        if let (Ok(start), Ok(end)) = (start.parse::<u64>(), end.parse::<u64>()) {
+            range = Some((start, end));
+        }
+    }
+    let Some((sha, bytes)) = objects.get(id) else {
+        return http_response(404, "Not Found", &[], b"missing");
+    };
+    let Some((start, end)) = range else {
+        return http_response(416, "Range Not Satisfiable", &[], b"");
+    };
+    if end < start || usize::try_from(end).is_ok_and(|end| end >= bytes.len()) {
+        return http_response(416, "Range Not Satisfiable", &[], b"");
+    }
+    let body = &bytes[start as usize..=end as usize];
+    let cr = format!("bytes {start}-{end}/{}", bytes.len());
+    let etag = format!("\"{sha}\"");
+    http_response(
+        206,
+        "Partial Content",
+        &[("ETag", etag.as_str()), ("Content-Range", cr.as_str())],
+        body,
+    )
+}
+
+fn text_segment(id: &str, sha: &str, first_offset: u64, bytes: &[u8]) -> BodySegment {
+    BodySegment {
+        artifact_id: id.to_owned(),
+        sha256: sha.to_owned(),
+        first_offset,
+        len: bytes.len() as u64,
+        text: true,
+    }
+}
+
+fn poll_reader(
+    reader: &mut ArtifactPageReader,
+    id: u64,
+) -> Result<Vec<u8>, crate::block_cache::ReaderError> {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(answer) = reader.poll(id) {
+            return answer;
+        }
+        assert!(Instant::now() < end, "page {id} did not answer");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn fetch_bound(
+    host: HostInfo,
+    segments: Vec<BodySegment>,
+    len: usize,
+) -> Result<Vec<u8>, crate::block_cache::ReaderError> {
+    let mut reader = ArtifactPageReader::new(host);
+    reader.bind("block", 1, segments);
+    reader.start(&PageRequest {
+        id: 1,
+        block_id: "block".to_owned(),
+        seq: 1,
+        offset: 0,
+        len,
+    });
+    poll_reader(&mut reader, 1)
+}
+
+/// Bind stores the later segment first. Lengths still sum to the request, so a total-only check
+/// returns the reversed body.
+#[test]
+fn bind_orders_segments_by_first_offset() -> R {
+    let sha_a = "aa".repeat(32);
+    let sha_b = "bb".repeat(32);
+    let stub = RangeStub::start(&[
+        ("b", sha_b.as_str(), b"bbbb"),
+        ("a", sha_a.as_str(), b"aaaa"),
+    ])?;
+    let got = fetch_bound(
+        stub.host(),
+        vec![
+            text_segment("b", &sha_b, 4, b"bbbb"),
+            text_segment("a", &sha_a, 0, b"aaaa"),
+        ],
+        8,
+    )
+    .expect("segments cover the request");
+    assert_eq!(got, b"aaaabbbb");
+    Ok(())
+}
+
+/// A 0..6 segment and a 4..10 segment copy 12 bytes for a 12-byte request: the overlap replaces
+/// the missing tail, so `out.len() == request.len` still holds.
+#[test]
+fn fetch_page_rejects_an_overlap_that_cancels_a_tail_gap() -> R {
+    let sha_a = "aa".repeat(32);
+    let sha_b = "bb".repeat(32);
+    let stub = RangeStub::start(&[
+        ("a", sha_a.as_str(), b"aaaaaa"),
+        ("b", sha_b.as_str(), b"bbbbbb"),
+    ])?;
+    let err = fetch_bound(
+        stub.host(),
+        vec![
+            text_segment("a", &sha_a, 0, b"aaaaaa"),
+            text_segment("b", &sha_b, 4, b"bbbbbb"),
+        ],
+        12,
+    )
+    .expect_err("overlap must not satisfy the request length");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    assert!(
+        err.detail.contains("overlap") || err.detail.contains("do not continue"),
+        "{err:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn fetch_page_names_a_gap_between_segments() -> R {
+    let sha_a = "aa".repeat(32);
+    let sha_b = "bb".repeat(32);
+    let stub = RangeStub::start(&[("a", sha_a.as_str(), b"aaaa"), ("b", sha_b.as_str(), b"bb")])?;
+    let err = fetch_bound(
+        stub.host(),
+        vec![
+            text_segment("a", &sha_a, 0, b"aaaa"),
+            text_segment("b", &sha_b, 6, b"bb"),
+        ],
+        8,
+    )
+    .expect_err("gap");
+    assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
+    let detail = err.detail.to_ascii_lowercase();
+    assert!(
+        detail.contains("gap") || detail.contains("overlap") || detail.contains("do not continue"),
+        "{err:?}"
+    );
     Ok(())
 }
 

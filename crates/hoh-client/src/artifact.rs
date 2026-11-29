@@ -505,8 +505,10 @@ impl ArtifactPageReader {
         }
     }
 
-    /// Register the segments of `(block_id, seq)`. Later calls replace that body.
-    pub fn bind(&mut self, block_id: impl Into<String>, seq: u64, segments: Vec<BodySegment>) {
+    /// Register the segments of `(block_id, seq)`, stored by increasing `first_offset`.
+    /// Later calls replace that body.
+    pub fn bind(&mut self, block_id: impl Into<String>, seq: u64, mut segments: Vec<BodySegment>) {
+        segments.sort_by_key(|segment| segment.first_offset);
         self.bodies.insert((block_id.into(), seq), segments);
     }
 }
@@ -539,16 +541,10 @@ fn fetch_page(
             ),
         });
     }
+    let plan = coverage_plan(segments, start, end)?;
     let mut out = Vec::with_capacity(request.len);
-    for segment in segments {
-        let seg_end = segment.first_offset.saturating_add(segment.len);
-        let lo = start.max(segment.first_offset);
-        let hi = end.min(seg_end);
-        if lo >= hi {
-            continue;
-        }
-        let local_start = lo - segment.first_offset;
-        let local_end = hi - segment.first_offset - 1;
+    for (index, local_start, local_end) in plan {
+        let segment = &segments[index];
         let page = get_range(
             host,
             &segment.artifact_id,
@@ -571,6 +567,55 @@ fn fetch_page(
         });
     }
     Ok(out)
+}
+
+/// Slices that abut from `start` to `end` with no gap and no overlap. `segments` are in
+/// `first_offset` order (`bind` sorts them). Each item is `(index, local_start, local_end)`
+/// with `local_end` inclusive.
+fn coverage_plan(
+    segments: &[BodySegment],
+    start: u64,
+    end: u64,
+) -> Result<Vec<(usize, u64, u64)>, ReaderError> {
+    let mut covered = start;
+    let mut plan = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        let seg_end = segment.first_offset.saturating_add(segment.len);
+        let lo = start.max(segment.first_offset);
+        let hi = end.min(seg_end);
+        if lo >= hi {
+            continue;
+        }
+        if lo < covered {
+            return Err(ReaderError {
+                kind: ReaderErrorKind::UnexpectedResponse,
+                detail: format!(
+                    "segments overlap at offset {lo} and do not continue the requested range"
+                ),
+            });
+        }
+        if lo > covered {
+            return Err(ReaderError {
+                kind: ReaderErrorKind::UnexpectedResponse,
+                detail: format!(
+                    "segments have a gap at offset {covered} and do not continue the requested range"
+                ),
+            });
+        }
+        let local_start = lo - segment.first_offset;
+        let local_end = hi - segment.first_offset - 1;
+        plan.push((index, local_start, local_end));
+        covered = hi;
+    }
+    if covered != end {
+        return Err(ReaderError {
+            kind: ReaderErrorKind::UnexpectedResponse,
+            detail: format!(
+                "segments have a gap at offset {covered} and do not continue the requested range"
+            ),
+        });
+    }
+    Ok(plan)
 }
 
 fn overlaps(segment: &BodySegment, start: u64, end: u64) -> bool {
