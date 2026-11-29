@@ -92,7 +92,7 @@ M4-T03 slice 4 接入已登记对象的 `GET /v1/artifacts/{artifact_id}`：正�
 应用核对列出的历史根；解析不可靠时保留对象并记录诊断。仅无根、无读 pin/发布 reservation、
 已封口且达到 `observability.orphan_grace_seconds` 的对象可在事务内重查后写墓碑，再删除文件；
 崩溃后重复执行可完成未清理的墓碑。删除范围仅 `.hoh/objects/sha256/**` 和已知过期 staged 文件，
-不删除 events/evidence/acceptance，不轮换 Attempt 原始日志。artifact search 和查询页 cursor 由后续切片交付。
+不删除 events/evidence/acceptance，不轮换 Attempt 原始日志。artifact search 和查询页 cursor 由 M4-T03 slice 5 交付（CR-044）。
 根闭包在每轮首批删除事务内刷新一次，路径根共用该轮的内存映射并补入 mark 后新增的登记。
 每批最多处理 32 个候选并让出 writer；后续批次若检测到数据库写入，保留余下对象供下一轮重新扫描。
 根查询、文档身份核对和引用索引写入均在取得 pin 互斥量之前完成；pin 锁仍从候选复查持有至墓碑提交和文件删除。
