@@ -1169,3 +1169,75 @@ fn answer_question(
         app.projection(&run);
     }
 }
+
+#[cfg(test)]
+mod debug_hooks_guard {
+    /// CTO decision Q4: every `HOH_DEBUG_TUI_*` hook in production `hoh-client` source must be
+    /// gated under `#[cfg(debug_assertions)]` so release builds compile none of those entries.
+    #[test]
+    fn s3_debug_tui_hooks_are_cfg_debug_assertions_only() {
+        let mut found = 0usize;
+        for (name, source) in [
+            ("tui.rs", include_str!("tui.rs")),
+            ("client.rs", include_str!("client.rs")),
+            ("tui/app.rs", include_str!("tui/app.rs")),
+            ("tui/fold.rs", include_str!("tui/fold.rs")),
+        ] {
+            let prod = match source.find("\n#[cfg(test)]\nmod ") {
+                Some(pos)
+                    if source[pos..]
+                        .lines()
+                        .nth(2)
+                        .is_some_and(|l| l.contains('{')) =>
+                {
+                    &source[..pos]
+                }
+                _ => match source.rfind("\n#[cfg(test)]\nmod ") {
+                    Some(pos)
+                        if source[pos..]
+                            .lines()
+                            .nth(2)
+                            .is_some_and(|l| l.contains('{')) =>
+                    {
+                        &source[..pos]
+                    }
+                    _ => source,
+                },
+            };
+            let lines: Vec<&str> = prod.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("//") || !trimmed.contains("HOH_DEBUG_TUI_") {
+                    continue;
+                }
+                found += 1;
+                let mut guarded = false;
+                for back in (0..idx).rev() {
+                    let prev = lines[back].trim();
+                    if prev == "#[cfg(debug_assertions)]" {
+                        guarded = true;
+                        break;
+                    }
+                    if prev.starts_with("fn ")
+                        || prev.starts_with("pub fn ")
+                        || prev.starts_with("pub(crate) fn ")
+                    {
+                        if back > 0 && lines[back - 1].trim() == "#[cfg(debug_assertions)]" {
+                            guarded = true;
+                        }
+                        break;
+                    }
+                }
+                assert!(
+                    guarded,
+                    "Q4 violation in {name}:{}: HOH_DEBUG_TUI_* must be inside #[cfg(debug_assertions)]: {trimmed}",
+                    idx + 1
+                );
+            }
+        }
+        assert!(
+            found >= 6,
+            "expected all six HOH_DEBUG_TUI_* hooks to be checked, saw {found}"
+        );
+    }
+}
