@@ -9,11 +9,12 @@ The corpus is exactly the union, deduplicated by raw code point sequence and nev
    Tangut, the surrogate blocks and the private use areas). A First without its Last, or a pair whose names or
    categories differ, is refused. "Control" is General_Category Cc, the Unicode category named Control (C0, DEL and
    C1): excluded. Cs (surrogates) is excluded as well: a surrogate is no Unicode scalar value and has no UTF-8 form,
-   and CR-028 identifies every item by its exact UTF-8 bytes. Cn (reserved code points and noncharacters) has no line
-   in UnicodeData.txt, so it is not assigned. Co (private use) is included: the Unicode glossary's "assigned
-   character" covers graphic, format, control and private-use characters, so private use is assigned and not
-   control. Cf (format: ZWJ, soft hyphen, bidirectional formatting) is assigned with category Format, not Control, so
-   it is included; measuring it is what lets the renderer send a zero-width one to the fallback.
+   and CR-028 identifies every item by its exact UTF-8 bytes. Co (private use) is excluded too: CR-028 counts UCD
+   16.0's assigned, non-control single code points as 154998, which is General_Category not Cc, Cs or Co, and a
+   private-use character has no standard glyph to measure. Cn (reserved code points and noncharacters) has no line
+   in UnicodeData.txt, so it is not assigned. Cf (format: ZWJ, soft hyphen, bidirectional formatting) is assigned
+   with category Format, not Control, so it is included; measuring it is what lets the renderer send a zero-width
+   one to the fallback.
 2. Every RGI sequence of emoji-test.txt: its fully-qualified lines, since the file states that "the RGI set is
    covered by the listed fully-qualified emoji"; minimally-qualified and unqualified lines are forms of RGI elements
    missing presentation selectors (UTS #51 ED-18a, ED-19), not RGI. The component lines (skin tones, hair) are taken
@@ -51,7 +52,7 @@ MANIFEST = 'tests/fixtures/terminal-width/manifest.json'
 CORPUS = 'tests/fixtures/terminal-width/corpus.json'
 GENERATOR = 'tools/terminal-width/gen_corpus.py'
 DATA_DIR = 'tests/fixtures/terminal-width/ucd/'
-EXCLUDED_CATEGORIES = ('Cc', 'Cs')
+EXCLUDED_CATEGORIES = ('Cc', 'Cs', 'Co')
 RGI_STATUSES = ('fully-qualified', 'component')
 COMBINING = ('Mn', 'Mc', 'Me')
 PRINTABLE_ASCII = (0x20, 0x7E)
@@ -112,7 +113,8 @@ DERIVATIONS = {
 RULES = [
     'Union, deduplicated by raw code point sequence and never normalised, of the parts below (CR-028 §4 rule 1).',
     'Every assigned single code point of UnicodeData.txt (First/Last ranges expanded) except General_Category Cc '
-    '(control) and Cs (surrogate, no UTF-8 form); Cn has no entry; Co and Cf are assigned and not control.',
+    '(control), Cs (surrogate, no UTF-8 form) and Co (private use): the 154998 of CR-028; Cn has no entry; Cf is '
+    'assigned and not control.',
     'Every RGI sequence of emoji-test.txt: the fully-qualified lines (the file: "The RGI set is covered by the listed '
     'fully-qualified emoji") and the component lines; not the minimally-qualified or unqualified ones.',
     'Every VS15/VS16 pair of emoji-variation-sequences.txt.',

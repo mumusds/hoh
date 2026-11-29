@@ -114,13 +114,15 @@ class Corpus(unittest.TestCase):
         union = self.gen.union(self.data)
         singles = {item[0] for item in union if len(item) == 1}
         self.assertTrue(set(range(0x20, 0x7F)) <= singles, 'printable ASCII')
-        # Assigned and not a control: letters, private use (Co) and format characters (Cf) are in; controls (Cc),
-        # surrogates (Cs, no UTF-8 form) and unassigned code points (Cn, no UnicodeData.txt entry) are out.
-        for cp in (0x4E2D, 0x9FFF, 0x3400, 0x20000, 0x323AF, 0xAC00, 0xE000, 0xF0000, 0x10FFFD, 0x200D, 0x00AD, 0x0301):
+        # Assigned and not a control: letters and format characters (Cf) are in; controls (Cc), surrogates (Cs, no
+        # UTF-8 form), private use (Co) and unassigned code points (Cn, no UnicodeData.txt entry) are out.
+        for cp in (0x4E2D, 0x9FFF, 0x3400, 0x20000, 0x323AF, 0xAC00, 0x200D, 0x00AD, 0x0301):
             self.assertIn(cp, singles, f'{cp:04X}')
-        for cp in (0x00, 0x09, 0x1F, 0x7F, 0x85, 0x9F, 0xD800, 0xDFFF, 0x0378, 0xFDD0, 0xFFFE, 0x10FFFF):
+        for cp in (0x00, 0x09, 0x1F, 0x7F, 0x85, 0x9F, 0xD800, 0xDFFF, 0xE000, 0xF8FF, 0xF0000, 0x10FFFD, 0x0378,
+                   0xFDD0, 0xFFFE, 0x10FFFF):
             self.assertNotIn(cp, singles, f'{cp:04X}')
-        self.assertEqual(len(singles), 292466)
+        # CR-028's count of UCD 16.0's assigned, non-control single code points: General_Category not Cc, Cs or Co.
+        self.assertEqual(len(singles), 154998)
         sequences = {item for item in union if len(item) > 1}
         test = (WIDTH / f'ucd/{VERSION}/emoji-test.txt').read_text(encoding='utf-8')
         rgi = {tuple(int(x, 16) for x in line.split(';')[0].split()) for line in test.splitlines()

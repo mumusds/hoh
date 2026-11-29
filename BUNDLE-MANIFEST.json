@@ -3813,8 +3813,8 @@
     },
     {
       "path": "tests/bundle/test_terminal_width.py",
-      "bytes": 12802,
-      "sha256": "f3436cdc367dfaea68ae67ba8d41ea4e770f1624a0be52d08f3dbf3c01bb4f77"
+      "bytes": 12945,
+      "sha256": "6df5899da1fbdb9f06a096d5e54e7c6ed90945c645fd7944e365b782e179dca0"
     },
     {
       "path": "tests/bundle/test_tools.py",
@@ -7333,13 +7333,13 @@
     },
     {
       "path": "tests/fixtures/terminal-width/corpus.json",
-      "bytes": 353809,
-      "sha256": "0e77a1aa78c0d45973518ab75f44dfe716a3846a3f098197dd001cb6c2e09343"
+      "bytes": 353791,
+      "sha256": "29a513dc7de1d358cef6d4ebe69bc7656430636efae06b905c5949e51c85bb05"
     },
     {
       "path": "tests/fixtures/terminal-width/manifest.json",
       "bytes": 2403,
-      "sha256": "7cbe6c7c26b542888df1d94cb0d9e366fe48de543f461a1ddcc198cc85708863"
+      "sha256": "3ccf06b08309f43a220e879a03dff245b7be1f15ecd599a1c62680cf9b17b56e"
     },
     {
       "path": "tests/fixtures/terminal-width/ucd/16.0.0/UnicodeData.txt",
@@ -7428,8 +7428,8 @@
     },
     {
       "path": "tools/terminal-width/gen_corpus.py",
-      "bytes": 21489,
-      "sha256": "90fa99695a58002080b5993126623d0f83aa4be1f3de47d64e51a918a5734298"
+      "bytes": 21576,
+      "sha256": "ad7eae41dc2a711bf9e4db7b0809ccdeaed10d7c3838855a8f899c9f0e7faf1b"
     },
     {
       "path": "tools/test_bundle.py",

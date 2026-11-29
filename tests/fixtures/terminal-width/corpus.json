@@ -20,17 +20,17 @@
   ],
   "rules": [
     "Union, deduplicated by raw code point sequence and never normalised, of the parts below (CR-028 §4 rule 1).",
-    "Every assigned single code point of UnicodeData.txt (First/Last ranges expanded) except General_Category Cc (control) and Cs (surrogate, no UTF-8 form); Cn has no entry; Co and Cf are assigned and not control.",
+    "Every assigned single code point of UnicodeData.txt (First/Last ranges expanded) except General_Category Cc (control), Cs (surrogate, no UTF-8 form) and Co (private use): the 154998 of CR-028; Cn has no entry; Cf is assigned and not control.",
     "Every RGI sequence of emoji-test.txt: the fully-qualified lines (the file: \"The RGI set is covered by the listed fully-qualified emoji\") and the component lines; not the minimally-qualified or unqualified ones.",
     "Every VS15/VS16 pair of emoji-variation-sequences.txt.",
     "The named clusters of the CR-028 §4 rule 1 sentence, with its category phrases derived from the locked data.",
     "All printable ASCII, U+0020..U+007E."
   ],
   "counts": {
-    "single_code_points": 292466,
-    "single_code_point_ranges": 732,
+    "single_code_points": 154998,
+    "single_code_point_ranges": 730,
     "sequences": 3823,
-    "items": 296289
+    "items": 158821
   },
   "named_clusters": [
     {"id": "chinese-and-fullwidth-punctuation", "phrase": "中文正文与全角标点“，。、《》”", "clusters": [{"code_points": ["FF0C"]}, {"code_points": ["3002"]}, {"code_points": ["3001"]}, {"code_points": ["300A"]}, {"code_points": ["300B"]}], "derived": null, "derived_items": 0},
@@ -359,7 +359,7 @@
     ["AC00", "D7A3"],
     ["D7B0", "D7C6"],
     ["D7CB", "D7FB"],
-    ["E000", "FA6D"],
+    ["F900", "FA6D"],
     ["FA70", "FAD9"],
     ["FB00", "FB06"],
     ["FB13", "FB17"],
@@ -778,9 +778,7 @@
     ["31350", "323AF"],
     ["E0001", "E0001"],
     ["E0020", "E007F"],
-    ["E0100", "E01EF"],
-    ["F0000", "FFFFD"],
-    ["100000", "10FFFD"]
+    ["E0100", "E01EF"]
   ],
   "sequences": [
     {"code_points": ["0023", "FE0E"], "sources": ["emoji-variation-sequences"]},

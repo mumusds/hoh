@@ -38,8 +38,8 @@
   "corpus": {
     "path": "tests/fixtures/terminal-width/corpus.json",
     "generator": "tools/terminal-width/gen_corpus.py",
-    "sha256": "0e77a1aa78c0d45973518ab75f44dfe716a3846a3f098197dd001cb6c2e09343",
-    "generator_sha256": "90fa99695a58002080b5993126623d0f83aa4be1f3de47d64e51a918a5734298",
-    "items": 296289
+    "sha256": "29a513dc7de1d358cef6d4ebe69bc7656430636efae06b905c5949e51c85bb05",
+    "generator_sha256": "ad7eae41dc2a711bf9e4db7b0809ccdeaed10d7c3838855a8f899c9f0e7faf1b",
+    "items": 158821
   }
 }
