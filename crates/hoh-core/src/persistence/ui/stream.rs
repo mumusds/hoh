@@ -10,6 +10,8 @@ enum Shape {
     HandoffTuple,
     Verifiers,
     Fanout(String),
+    /// `candidate.frozen.superseded`: a list of string ids kept on the header, not fanned out.
+    IdList,
     Scalar,
     Presence,
     Skip,
@@ -120,7 +122,11 @@ impl Parser {
             "run.result" | "run.cancelled" => key == "state",
             "run.resumed" => matches!(key, "command_id" | "reason" | "from" | "to" | "due"),
             "run.incomplete" => matches!(key, "stop" | "from" | "remaining"),
-            "evidence.recorded" => matches!(key, "evidence_id" | "deferred_rows"),
+            "evidence.recorded" => matches!(key, "evidence_id" | "deferred_rows" | "outcome"),
+            "candidate.frozen" => key == "superseded",
+            kind if super::super::recovery::is_judgment_event(kind) => key == "reason",
+            "run.baseline_process_ended" => key == "process",
+            "public.activity" | "public.usage" => key == "current",
             _ => false,
         }
     }
@@ -138,10 +144,12 @@ impl Parser {
                 "task_transition" => Shape::Transition,
                 "task" => Shape::Task,
                 "remaining" => Shape::Presence,
-                "evidence_id" | "deferred_rows" | "task_id" | "attempt_id" | "input_id"
-                | "candidate_id" | "round_id" | "role" | "target_role" | "role_epoch"
-                | "session_id" | "iteration" | "state" | "from" | "to" | "due" | "command_id"
-                | "reason" | "stop" | "subject" | "exit" | "choice_id" | "status" => Shape::Scalar,
+                "superseded" if self.kind == "candidate.frozen" => Shape::IdList,
+                "evidence_id" | "deferred_rows" | "outcome" | "process" | "current" | "task_id"
+                | "attempt_id" | "input_id" | "candidate_id" | "round_id" | "role"
+                | "target_role" | "role_epoch" | "session_id" | "iteration" | "state" | "from"
+                | "to" | "due" | "command_id" | "reason" | "stop" | "subject" | "exit"
+                | "choice_id" | "status" => Shape::Scalar,
                 _ => Shape::Skip,
             },
             Shape::Verifiers => {
@@ -179,6 +187,7 @@ impl Parser {
                     Shape::Scalar
                 }
             }
+            Shape::IdList => Shape::Scalar,
             _ => Shape::Skip,
         }
     }
@@ -209,12 +218,21 @@ impl Parser {
                 return Err("unexpected array value".into());
             }
             p.state = 1;
-            if let Shape::Fanout(field) = &p.shape {
+            let fanout = match &p.shape {
+                Shape::Fanout(field) => Some(field.clone()),
+                Shape::IdList => None,
+                _ => None,
+            };
+            let keep_id = matches!(p.shape, Shape::IdList);
+            if let Some(field) = fanout {
                 return Ok(Some(Member {
-                    field: field.clone(),
+                    field,
                     end: self.pos,
                     value,
                 }));
+            }
+            if keep_id && let Some(items) = p.value.as_array_mut() {
+                items.push(value);
             }
         }
         Ok(None)
@@ -785,6 +803,39 @@ mod tests {
         assert_eq!(parser.header, serde_json::json!({"input_id":"real-id"}));
         let invalid = format!("{{\"role_epoch\":{}}}", "1".repeat(512));
         assert!(decode("adapter.item", invalid.as_bytes(), false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cr046_rev2_backfill_header_keeps_baseline_fields() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use serde_json::json;
+        for (kind, payload) in [
+            (
+                "candidate.frozen",
+                json!({"candidate_id":"c2","superseded":["c1"]}),
+            ),
+            (
+                "candidate.stale",
+                json!({"candidate_id":"c1","reason":"evidence_unrecoverable"}),
+            ),
+            (
+                "evidence.recorded",
+                json!({"evidence_id":"e1","outcome":"INVALID","deferred_rows":false}),
+            ),
+            ("run.baseline_process_ended", json!({"process":"p1"})),
+            ("public.activity", json!({"current":false})),
+            ("public.usage", json!({"current":0.0})),
+        ] {
+            for checkpoint in [false, true] {
+                let (header, members) = decode(kind, payload.to_string().as_bytes(), checkpoint)?;
+                assert_eq!(header, payload, "{kind} checkpoint={checkpoint}");
+                assert!(
+                    members.is_empty(),
+                    "baseline scalar/header fields must not fan out"
+                );
+            }
+        }
         Ok(())
     }
 }

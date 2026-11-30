@@ -1529,6 +1529,11 @@ impl App {
     /// `projection.ui.baseline` is present at the same watermark H, read it directly (never
     /// replaced by `run_baseline` or a stale `list_runs`); otherwise compute from `self.runs`.
     fn baseline(&self) -> String {
+        if self.run.as_ref().is_some_and(|r| {
+            r.snapshot["projection"]["ui"]["index_status"]["state"].as_str() == Some("rebuilding")
+        }) {
+            return "重建中".to_owned();
+        }
         if let Some(ui_baseline) = self
             .run
             .as_ref()

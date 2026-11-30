@@ -234,6 +234,7 @@ pub(super) fn run(
                     && let Err(error) = super::classification(
                         conn,
                         state.generation,
+                        c.seq,
                         &c.kind,
                         &c.header,
                         c.run.as_deref(),
@@ -348,6 +349,7 @@ pub(super) fn run(
                 let changes = super::classification(
                     conn,
                     state.generation,
+                    c.seq,
                     &c.kind,
                     &c.header,
                     c.run.as_deref(),

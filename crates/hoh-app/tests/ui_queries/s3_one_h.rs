@@ -1,9 +1,11 @@
 //! DC-M4T02S3a / M4T02S3-200, DC-M4T02S3b / M4T02S3-300: behavioural one-H proof, product +
 //! synthetic SQL fixture. Every barrier write changes the answer at the SAME H.
+use super::s3_projection_ui::{s3_candidate_events, s3_seed_candidate_tasks};
 use super::*;
 use hoh_core::ids::child_id;
 use hoh_core::persistence::{
-    DebugUiProjectionReadPoint, debug_install_ui_projection_read_barrier_at,
+    Change, DebugUiProjectionReadPoint, Entity, StateCas,
+    debug_install_ui_projection_read_barrier_at,
 };
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -46,29 +48,41 @@ const INVENTORY: &[Read] = &[
         input: Input::Mutable("insert an APPLIED revision 1"),
     },
     Read {
+        key: "index_status",
+        file: "ui_projection.rs",
+        at: "    let max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;\n",
+        stmt: "Watermark",
+        rows: "events: max(seq), only the check H == max of the read snapshot (CR046-012)",
+        input: Input::Mutable("events appended after H; the answer only needs H == max"),
+    },
+    Read {
         key: "spec",
         file: "ui_projection.rs",
-        at: "    let spec = read_spec(conn, run_id, &mut stats)?;\n",
+        at: "    let spec = read_spec(conn, run_id, stats)?;\n",
         stmt: "UiRunSpec",
         rows: "runs(run_id).spec_id joined to specs(spec_id): spec_id, revision, sha256; no H bound",
         input: Input::Mutable("bind spec-b (revision 2) to the run: UPDATE runs.spec_id"),
     },
     Read {
-        key: "baseline",
+        key: "index_status",
         file: "ui_projection.rs",
-        at: "        let mut statement = stmt(conn, StmtId::UiCompletedRuns)?;\n",
-        stmt: "UiCompletedRuns",
-        rows: "runs(project_id, state='COMPLETED'): run_id; no H bound",
-        input: Input::Mutable("the live run, accepted before H, turns COMPLETED"),
+        at: "    let mut serving = super::ui::status_counted(conn, stats)?;\n",
+        stmt: "ServingGeneration",
+        rows: "ui_index_generations(active=1, index_ready=1, access_version=5): generation G, \
+               indexed_through, target_watermark, index_ready; G also selects the fact rows that \
+               baseline, run_baseline and last_activity read (CR-046)",
+        input: Input::Mutable("commit after H (indexed_through advances), then deactivate G"),
     },
     Read {
         key: "baseline",
         file: "ui_projection.rs",
-        at: "        let found: Option<(String, String, i64)> = stats.registered_row_optional(\n",
-        stmt: "UiRunAcceptedCandidate",
-        rows: "events(run_id, kind='candidate.accepted', seq<=H).payload candidate_id (immutable) \
-               joined to candidates(candidate_id, run_id): git_commit, state='ACCEPTED' (mutable)",
-        input: Input::Mutable("the done run's ACCEPTED candidate turns INVALID"),
+        at: "    let found: Option<BaselineFactRow> = stats.registered_row_optional(\n",
+        stmt: "UiProjectBaselineAtH",
+        rows: "ui_project_baseline_facts(generation=G, project_id, seq<=H): run_id, candidate_id, \
+               git_commit, accepted_seq; runs.state and candidates.state are not read (CR-046 D3)",
+        input: Input::Immutable(
+            "derived rows of G with seq <= indexed_through are never rewritten",
+        ),
     },
     Read {
         key: "run_baseline",
@@ -89,18 +103,12 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "run_baseline",
         file: "ui_projection.rs",
-        at: "        let mut statement = stmt(conn, StmtId::UiBaselineProcessesAtH)?;\n",
-        stmt: "UiBaselineProcessesAtH",
-        rows: "events(run_id, kind='run.baseline_process', seq<=H): event_id",
-        input: Input::Immutable("append-only events with seq <= H"),
-    },
-    Read {
-        key: "run_baseline",
-        file: "ui_projection.rs",
-        at: "        let ended: Option<String> = stats.registered_row_optional(\n",
-        stmt: "UiEventPayloadAtH",
-        rows: "events(event_id=<process>/ended, seq<=H): payload_json",
-        input: Input::Immutable("append-only event with seq <= H"),
+        at: "    let unsettled: Option<i64> = stats.registered_row_optional(\n",
+        stmt: "UiRunBaselineUnsettledAtH",
+        rows: "ui_run_baseline_process_facts(generation=G, run_id, seq<=H): unsettled_count",
+        input: Input::Immutable(
+            "derived rows of G with seq <= indexed_through are never rewritten",
+        ),
     },
     Read {
         key: "run_baseline",
@@ -113,28 +121,13 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "last_activity",
         file: "ui_projection.rs",
-        at: "        let row: Option<(i64, String, String, String)> = stats.registered_row_optional(\n",
-        stmt: "UiLastPublicActivityAtH",
-        rows: "events(run_id, kind in public.activity/public.usage, seq<=H, current IS NOT 0): \
-               seq, kind, payload_json, created_at",
-        input: Input::Immutable("append-only events with seq <= H"),
-    },
-    Read {
-        key: "index_status",
-        file: "ui.rs",
-        at: "    let max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;\n",
-        stmt: "Watermark",
-        rows: "events: max(seq), only the bound check H <= max",
-        input: Input::Mutable("events appended after H; the answer only needs H <= max"),
-    },
-    Read {
-        key: "index_status",
-        file: "ui.rs",
-        at: "    let mut serving = status_counted(conn, &mut stats)?;\n",
-        stmt: "ServingGeneration",
-        rows: "ui_index_generations(active=1, index_ready=1, access_version=4): generation, \
-               indexed_through, target_watermark, index_ready",
-        input: Input::Mutable("commit after H (indexed_through advances), then deactivate G"),
+        at: "    let latest: Option<(i64, String, String, String)> = stats.registered_row_optional(\n",
+        stmt: "UiRunLastActivityAtH",
+        rows: "ui_run_last_activity_facts(generation=G, run_id, current=1, seq<=H) joined to \
+               events(seq): seq, kind, payload_json, created_at",
+        input: Input::Immutable(
+            "derived rows of G with seq <= indexed_through are never rewritten",
+        ),
     },
     Read {
         key: "task",
@@ -149,7 +142,7 @@ const INVENTORY: &[Read] = &[
         file: "ui_task.rs",
         at: "    let serving = super::ui::status_counted(conn, stats)?;\n    stats.rows_read += usize::from(serving.generation != 0);\n",
         stmt: "ServingGeneration",
-        rows: "ui_index_generations active ready v4: generation G, indexed_through, index_ready",
+        rows: "ui_index_generations active ready v5: generation G, indexed_through, index_ready",
         input: Input::Mutable("deactivate G: a reader that sees it answers Busy (503)"),
     },
     Read {
@@ -185,7 +178,7 @@ const INVENTORY: &[Read] = &[
         file: "ui_task.rs",
         at: "    let serving = super::ui::status_counted(conn, stats)?;\n    if !serving.index_ready || serving.indexed_through < watermark {\n        return Err(PersistError::Busy(\"index_rebuilding\".to_owned()));\n",
         stmt: "ServingGeneration",
-        rows: "ui_index_generations active ready v4, re-read for the phase",
+        rows: "ui_index_generations active ready v5, re-read for the phase",
         input: Input::Mutable("deactivate G: a reader that sees it answers Busy (503)"),
     },
     Read {
@@ -395,8 +388,14 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
                VALUES('s3fix3-att','{TASK}','RUNNING',1,1,1,'2026-11-30T01:00:00Z');",
             project = host.project_id
         ))?;
+        // CR-046 D3: the baseline at H comes from the events the writer commits with these rows:
+        // frozen, round opened, accepted and the done run's run.result COMPLETED (Touch below).
+        for (r, c) in [(&done, CAND_DONE), (&live, CAND_LIVE)] {
+            s3_seed_candidate_tasks(&db, r, c, SPEC_A)?;
+        }
+        let done_revision = sql_json(&db, &format!("SELECT revision FROM runs WHERE run_id='{done}'"))?[0][0].as_i64().ok_or("done revision")?;
         let process = child_id(&run, "baseline/process/0/s3fix3");
-        let events = vec![
+        let events = s3_candidate_events(&host, &done, CAND_DONE).into_iter().chain(s3_candidate_events(&host, &live, CAND_LIVE)).chain([
             event(&host, &done, child_id(CAND_DONE, "accepted"), ProducedEventKind::CandidateAccepted,
                 json!({"candidate_id": CAND_DONE, "git_commit": commit_done})),
             event(&host, &live, child_id(CAND_LIVE, "accepted"), ProducedEventKind::CandidateAccepted,
@@ -411,13 +410,18 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
                 json!({"run_id": run, "tasks": [{"task_id": TASK, "title": "one-H", "state": "RUNNING", "role": "developer", "writer": true}]})),
             event(&host, &run, "s3fix3-att/running".to_owned(), ProducedEventKind::AttemptMoved,
                 json!({"attempt_id": "s3fix3-att", "task_id": TASK, "from": "STARTING", "to": "RUNNING", "role": "developer", "role_epoch": 1})),
-        ];
-        host.store().commit(Commit { events, ..Commit::default() }).await?;
+            // CR-046: last_activity reads G's facts, so it has a value at H that rebuilding hides.
+            event(&host, &run, "s3fix3-activity-at-h".to_owned(), ProducedEventKind::PublicActivity,
+                json!({"run_id": run, "role": "developer", "role_epoch": 1, "attempt_id": "s3fix3-att", "activity": "planning", "current": true})),
+        ]).collect();
+        let cas = vec![StateCas { id: done.clone(), expected_revision: done_revision, change: Change::Touch(Entity::Run) }];
+        host.store().commit(Commit { cas, events, ..Commit::default() }).await?;
         let ready = host.store().ui_backfill().await?;
         assert!(ready.index_ready);
         let h = *host.store().watermark().borrow();
         assert_eq!(ready.indexed_through, h);
         let done_seq = sql_json(&db, &format!("SELECT seq FROM events WHERE event_id='{}'", child_id(CAND_DONE, "accepted")))?[0][0].clone();
+        let activity = sql_json(&db, "SELECT seq,created_at FROM events WHERE event_id='s3fix3-activity-at-h'")?[0].clone();
         // Independent oracle: the answer at H built from the fixture above, never from
         // getRun/read_in_tx. phase "implement": a writer developer's work task without rework
         // (skills::phase); baseline_complete: its one process ended and no tests were asked.
@@ -426,7 +430,7 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
             "baseline": {"commit": commit_done, "source": format!("run:{done}/candidate:{CAND_DONE}/seq:{done_seq}")},
             "run_baseline": {"run_id": run, "head": head, "dirty": [], "untracked": [], "baseline_complete": true, "baseline_tests": null},
             "task": {"task_id": TASK, "phase": "implement"},
-            "last_activity": null,
+            "last_activity": {"seq": activity[0], "kind": "public.activity", "activity": "planning", "role": "developer", "role_epoch": 1, "attempt_id": "s3fix3-att", "session_id": null, "observed_at": activity[1]},
             "input_states": [{"run_id": run, "watermark": h, "limit": 100, "cursor": null}],
             "team_revision": 0,
             "index_status": {"state": "ready", "generation": ready.generation, "indexed_through": h}
@@ -449,6 +453,7 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
             tokio::time::timeout(Duration::from_secs(20), entered_rx).await??;
             // A second connection changes the mutable state every later read joins (inventory
             // above); no event at or below H is edited and no answer comes from a mock reader.
+            let live_revision = sql_json(&db, &format!("SELECT revision FROM runs WHERE run_id='{live}'"))?[0][0].as_i64().ok_or("live revision")?;
             same_h_writer(&db, &host.project_id, &run, &live)?;
             // Events after H for the immutable keys; the host's real commit path also advances
             // the serving generation's indexed_through past H.
@@ -460,7 +465,10 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
                 event(&host, &run, "s3fix3-team".to_owned(), ProducedEventKind::TeamConfigured,
                     json!({"team_revision": 1})),
             ];
-            host.store().commit(Commit { events, ..Commit::default() }).await?;
+            // The live run turns COMPLETED after H through the writer's own run.result, so the
+            // baseline of every later H names it (CR-046 D3); getRun at H must not see it.
+            let cas = vec![StateCas { id: live.clone(), expected_revision: live_revision, change: Change::Touch(Entity::Run) }];
+            host.store().commit(Commit { cas, events, ..Commit::default() }).await?;
             // Deactivating the serving generation is the first statement of a rebuild's
             // activation; getRun at H must stay 200 with the ready answer.
             deactivate_serving(&db, ready.generation)?;
@@ -529,17 +537,28 @@ fn same_h_self_check(host: &Host, db: &Path, run: &str, h: i64, expected: &Value
     if spec_at_h == expected["spec"] {
         unchanged.push(format!("spec {spec_at_h}"));
     }
-    let baseline = sql_json(db, &format!(
-        "SELECT c.git_commit,'run:'||r.run_id||'/candidate:'||c.candidate_id||'/seq:'||e.seq FROM runs r
-           JOIN events e ON e.run_id=r.run_id AND e.kind='candidate.accepted' AND e.seq<={h}
-           JOIN candidates c ON c.candidate_id=json_extract(e.payload_json,'$.candidate_id') AND c.run_id=r.run_id AND c.state='ACCEPTED'
-         WHERE r.project_id='{project}' AND r.state='COMPLETED' ORDER BY e.seq DESC LIMIT 1", project = host.project_id))?;
-    let baseline_at_h = baseline
-        .get(0)
-        .map(|r| json!({"commit": r[0], "source": r[1]}))
-        .unwrap_or(json!({"commit": null, "source": null}));
+    // The product's own index read at the same H, in a fresh read transaction. CR-046: the
+    // serving generation G is the one mutable input of baseline, run_baseline and
+    // last_activity; their rows of G at seq <= H never change, and without a serving G
+    // getRun answers rebuilding (baseline commit and source null, run_baseline null).
+    let reader = host.store().reader()?;
+    let serving = reader.ui_serving_index_status(h)?;
+    let baseline_at_h = if serving.index_ready {
+        let fact = sql_json(db, &format!(
+            "SELECT git_commit,'run:'||run_id||'/candidate:'||candidate_id||'/seq:'||accepted_seq FROM ui_project_baseline_facts
+              WHERE generation={g} AND project_id='{project}' AND seq<={h} ORDER BY seq DESC LIMIT 1",
+            g = serving.generation, project = host.project_id))?;
+        fact.get(0)
+            .map(|r| json!({"commit": r[0], "source": r[1]}))
+            .unwrap_or(json!({"commit": null, "source": null}))
+    } else {
+        json!({"commit": null, "source": null})
+    };
     if baseline_at_h == expected["baseline"] {
         unchanged.push(format!("baseline {baseline_at_h}"));
+    }
+    if serving.index_ready {
+        unchanged.push("run_baseline, last_activity: G still serves H".to_owned());
     }
     let team = sql_json(
         db,
@@ -552,9 +571,6 @@ fn same_h_self_check(host: &Host, db: &Path, run: &str, h: i64, expected: &Value
     if team_at_h == expected["team_revision"] {
         unchanged.push(format!("team_revision {team_at_h}"));
     }
-    // The product's own index and task reads at the same H, each in a fresh read transaction.
-    let reader = host.store().reader()?;
-    let serving = reader.ui_serving_index_status(h)?;
     let index_at_h = if serving.index_ready {
         json!({"state": "ready", "generation": serving.generation, "indexed_through": serving.indexed_through})
     } else {
@@ -572,7 +588,7 @@ fn same_h_self_check(host: &Host, db: &Path, run: &str, h: i64, expected: &Value
         Err(PersistError::Busy(_)) => {}
         Err(error) => return Err(error.into()),
     }
-    // run_baseline, last_activity: append-only events with seq <= H; input_states: no read.
+    // input_states: no read.
     if unchanged.is_empty() {
         Ok(())
     } else {

@@ -474,9 +474,11 @@ fn cr044_m4t02s3_300_get_run_call_chain_derives_the_guard_file_list() -> R {
             "derived file list lacks {required}: {files:?}"
         );
     }
+    // CR-046 C46-2: read_in_tx reads the serving generation through read_in_tx_counted and
+    // status_counted; ui::serving_at is no longer on the getRun path.
     for required in [
         "read_in_tx",
-        "serving_at",
+        "read_in_tx_counted",
         "ui_task_in_counted",
         "task_phase_counted",
         "view",

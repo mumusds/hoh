@@ -20,7 +20,7 @@ fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
             )?;
         }
         let before = snapshot(&conn)?;
-        assert_eq!(migrate(&conn, MIGRATIONS)?, 4);
+        assert_eq!(migrate(&conn, MIGRATIONS)?, 5);
         let after = snapshot(&conn)?;
         for table in [
             "events",
@@ -54,8 +54,8 @@ fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
                 (3, 0)
             );
         }
-        assert_eq!(conn.query_row("SELECT access_version,index_ready,active,target_watermark FROM ui_index_generations ORDER BY generation DESC LIMIT 1", [], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, i64>(3)?)))?, (4,0,0,1));
-        assert_eq!(migrate(&conn, MIGRATIONS)?, 4);
+        assert_eq!(conn.query_row("SELECT access_version,index_ready,active,target_watermark FROM ui_index_generations ORDER BY generation DESC LIMIT 1", [], |r| Ok((r.get::<_, i64>(0)?,r.get::<_, i64>(1)?,r.get::<_, i64>(2)?,r.get::<_, i64>(3)?)))?, (5,0,0,1));
+        assert_eq!(migrate(&conn, MIGRATIONS)?, 5);
         assert_eq!(
             snapshot(&conn)?,
             after,
@@ -64,7 +64,7 @@ fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
         assert!(matches!(
             migrate(&conn, &MIGRATIONS[..3]),
             Err(PersistError::SchemaTooNew {
-                found: 4,
+                found: 5,
                 supported: 3
             })
         ));
@@ -83,22 +83,18 @@ fn test_064_01_cr044_upgrade_001_002_003_to_004() -> R {
 #[test]
 fn test_064_01_cr044_empty_database_ready_without_host() -> R {
     let conn = Connection::open_in_memory()?;
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 4);
-    assert_eq!(conn.query_row("SELECT generation,access_version,indexed_through,target_watermark,index_ready,active FROM ui_index_generations", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?)))?, (1,4,0,0,1,1));
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 5);
+    assert_eq!(conn.query_row("SELECT generation,access_version,indexed_through,target_watermark,index_ready,active FROM ui_index_generations", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?)))?, (1,5,0,0,1,1));
     Ok(())
 }
 
 #[test]
 fn test_064_01_cr044_failed_004_restores_003_rows_schema_and_version() -> R {
-    assert_eq!(MIGRATIONS.last().unwrap().0, 4);
+    assert_eq!(MIGRATIONS.last().unwrap().0, 5);
     let conn = populated()?;
-    migrate(&conn, &MIGRATIONS[..3])?;
-    conn.execute_batch(
-        "INSERT INTO ui_index_generations VALUES(7,1,1,1,1);
-        INSERT INTO ui_event_index(generation,seq,run_id) VALUES(7,1,'r');",
-    )?;
+    migrate(&conn, &MIGRATIONS[..4])?;
     let before = snapshot(&conn)?;
-    // Fail after the rename, new structures and version update, in the real migration runner.
+    // Fail after 005's rename, new structures and version update, in the real migration runner.
     let broken = format!(
         "{}\nSELECT cr044_injected_missing_function();",
         MIGRATIONS.last().unwrap().1
@@ -107,17 +103,18 @@ fn test_064_01_cr044_failed_004_restores_003_rows_schema_and_version() -> R {
         MIGRATIONS[0],
         MIGRATIONS[1],
         MIGRATIONS[2],
-        (4, broken.as_str()),
+        MIGRATIONS[3],
+        (5, broken.as_str()),
     ];
     let err = migrate(&conn, &migrations).unwrap_err();
     assert!(
         err.to_string().contains("cr044_injected_missing_function"),
         "{err}"
     );
-    assert_eq!(user_version(&conn)?, 3);
+    assert_eq!(user_version(&conn)?, 4);
     assert_eq!(snapshot(&conn)?, before);
     fk_on(&conn)?;
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 4);
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 5);
     Ok(())
 }
 

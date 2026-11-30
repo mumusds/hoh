@@ -1590,3 +1590,172 @@ mod costs {
         Ok(())
     }
 }
+
+// debug_rebuild_ui_index exists only with debug_assertions, like the other rebuild proofs here.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn cr046_rev2_real_producer_baseline_accept_complete_invalid_equivalence() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("cr046-rev2-producer-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    let d = w.dispatch().await?;
+    w.start(&d).await?;
+    let candidate = w.freeze(&d).await?;
+    let pair = w.verifier_pair().await?;
+    let qa = pair
+        .iter()
+        .find(|v| v.task_id.ends_with("/qa"))
+        .ok_or("qa")?;
+    let mut record = evidence::tests::recording("cr046-pass", &candidate, &qa.attempt_id);
+    record.rows[0].ac_id = "AC-1-01".into();
+    w.store.record_evidence(record).await?;
+    w.settle_pair(&pair, "PASS").await?;
+    for _ in 0..3 {
+        issues::tests::reconcile(&w.store).await?;
+    }
+    let db = Connection::open(&w.path)?;
+    let state: String = db.query_row(
+        "SELECT state FROM candidates WHERE candidate_id=?1",
+        [&candidate],
+        |r| r.get(0),
+    )?;
+    assert_eq!(state, "ACCEPTED");
+    w.commander()?;
+    for (i, to) in ["VERIFYING", "COMPLETED"].into_iter().enumerate() {
+        let revision: i64 =
+            db.query_row("SELECT revision FROM runs WHERE run_id='R'", [], |r| {
+                r.get(0)
+            })?;
+        let message: crate::protocol::Message = serde_json::from_value(json!({
+            "schema_version":"1.0","message_id":format!("cr046-decision-{i}"),"run_id":"R","task_id":"-","attempt_id":"-",
+            "sender_role":"commander","recipient_role":"runtime","role_epoch":1,"correlation_id":"cr046","causation_id":null,
+            "idempotency_key":format!("cr046-decision-{i}"),"expected_revision":revision,"spec_sha256":"1".repeat(64),
+            "candidate_id":candidate,"kind":"decision","payload":{"kind":"transition_run","to_state":to,"accepted_requirements":["REQ-1"],"reason":"CR046 real producer proof"}
+        }))?;
+        let result = w
+            .store
+            .decide(
+                crate::decision::Proposal::from_message(&message)?,
+                w.context(),
+            )
+            .await?;
+        assert!(
+            matches!(result, Decided::Applied { .. }),
+            "{to}: {result:?}"
+        );
+    }
+    let winner:Option<String>=db.query_row("SELECT candidate_id FROM ui_project_baseline_facts WHERE generation=1 ORDER BY seq DESC LIMIT 1",[],|r|r.get(0))?;
+    assert_eq!(winner.as_deref(), Some(candidate.as_str()));
+    // CR046-400: the oracle compares the COMPLETED Run's frontier candidate and accepted_seq with the
+    // authority's ACCEPTED candidate and its child_id(c,"accepted") event seq.
+    let other = format!("{candidate}-cr046-other");
+    for (label, sql) in [
+        (
+            "re-stamped accepted_seq",
+            "UPDATE ui_project_baseline_runs SET accepted_seq=(SELECT max(seq) FROM events) WHERE generation=1 AND run_id='R'".to_owned(),
+        ),
+        (
+            "other candidate",
+            format!("INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at) SELECT '{other}',run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,'STALE',created_at FROM candidates WHERE candidate_id='{candidate}'; UPDATE ui_project_baseline_runs SET candidate_id='{other}' WHERE generation=1 AND run_id='R'"),
+        ),
+    ] {
+        cr046_rev3_audit_outcome(&db, label, &sql, false)?;
+    }
+    let mut invalid = evidence::tests::recording("cr046-invalid", &candidate, &qa.attempt_id);
+    invalid.source = RecordingSource::Recovery;
+    invalid.record.source_unchanged = false;
+    invalid.outcome = crate::verification::Outcome {
+        status: crate::verification::Status::Invalid,
+        reason: None,
+    };
+    invalid.reasons = vec!["SOURCE_CHANGED"];
+    invalid.tree_after = json!({"head":"a","tree":"b","diff":"c"});
+    invalid.integrity = vec!["source changed: src/lib.rs".into()];
+    invalid.rows[0].ac_id = "AC-1-01".into();
+    invalid.rows[0].status = "INVALID";
+    invalid.rows[0].reason = "SOURCE_CHANGED".into();
+    w.store.record_evidence(invalid).await?;
+    let state: String = db.query_row(
+        "SELECT state FROM candidates WHERE candidate_id=?1",
+        [&candidate],
+        |r| r.get(0),
+    )?;
+    assert_eq!(state, "INVALID");
+    let winner:Option<String>=db.query_row("SELECT candidate_id FROM ui_project_baseline_facts WHERE generation=1 ORDER BY seq DESC LIMIT 1",[],|r|r.get(0))?;
+    assert_eq!(winner, None);
+    let live = super::cr046::snapshot(&db, 1)?;
+    let build = w.store.debug_rebuild_ui_index(false).await?;
+    for n in 0..100 {
+        let ready = w.store.ui_backfill().await?;
+        if ready.index_ready {
+            break;
+        }
+        assert!(n < 99, "producer backfill did not finish");
+    }
+    assert_eq!(super::cr046::snapshot(&db, build.generation)?, live);
+    eprintln!(
+        "CR046_EQ real_producer freeze_round_accept_complete_invalid live=backfill rows={}",
+        live.len()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr046_rev2_audit_refuses_frontier_authority_mismatch() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("cr046-rev2-audit-")
+        .tempdir()?;
+    let w = World::new(dir.path()).await?;
+    let d = w.dispatch().await?;
+    w.start(&d).await?;
+    w.freeze(&d).await?;
+    let db = Connection::open(&w.path)?;
+    for (label, sql) in [
+        (
+            "accepted",
+            "UPDATE ui_project_baseline_runs SET candidate_state='ACCEPTED',accepted_seq=1 WHERE generation=1 AND run_id='R'",
+        ),
+        (
+            "completed",
+            "UPDATE ui_project_baseline_runs SET completed=1 WHERE generation=1 AND run_id='R'",
+        ),
+    ] {
+        db.execute_batch("BEGIN")?;
+        super::audit::begin(&db, true)?;
+        db.execute_batch(sql)?;
+        let result = super::audit::verify(&db);
+        assert!(
+            matches!(result,Err(PersistError::IntegrityViolation(ref s)) if s.contains("CR046_EQUIVALENCE")),
+            "audit must reject {label}: {result:?}"
+        );
+        db.execute_batch("ROLLBACK")?;
+    }
+    // CR046-401: the one stated exclusion. On a Run that is not COMPLETED, recovery's spec_changed
+    // turns a judged ACCEPTED candidate STALE without an event; the frontier stays ACCEPTED.
+    cr046_rev3_audit_outcome(
+        &db,
+        "event-less STALE of a judged ACCEPTED candidate on a Run that is not COMPLETED",
+        "UPDATE ui_project_baseline_runs SET candidate_state='ACCEPTED',accepted_seq=1 WHERE generation=1 AND run_id='R'; UPDATE candidates SET state='STALE' WHERE candidate_id=(SELECT candidate_id FROM ui_project_baseline_runs WHERE generation=1 AND run_id='R')",
+        true,
+    )?;
+    Ok(())
+}
+
+/// Run `sql` in a rolled-back transaction between the oracle's begin and verify.
+fn cr046_rev3_audit_outcome(db: &Connection, label: &str, sql: &str, accepted: bool) -> R {
+    db.execute_batch("BEGIN")?;
+    super::audit::begin(db, true)?;
+    db.execute_batch(sql)?;
+    let result = super::audit::verify(db);
+    db.execute_batch("ROLLBACK")?;
+    if accepted {
+        assert!(result.is_ok(), "audit must accept {label}: {result:?}");
+    } else {
+        assert!(
+            matches!(result,Err(PersistError::IntegrityViolation(ref s)) if s.contains("CR046_EQUIVALENCE")),
+            "audit must reject {label}: {result:?}"
+        );
+    }
+    Ok(())
+}

@@ -37,6 +37,37 @@ pub(super) enum Change {
     CancelRun(String),
     CloseRound(String),
     Publication(String),
+    /// Latest freeze for one run, plus the ids its payload lists as superseded.
+    CandidateFrozen {
+        candidate_id: String,
+        superseded: Vec<String>,
+    },
+    CandidateRound {
+        candidate_id: String,
+    },
+    CandidateAccepted {
+        candidate_id: String,
+    },
+    CandidateStale {
+        candidate_id: String,
+        reason: String,
+    },
+    EvidenceInvalid {
+        evidence_id: String,
+    },
+    RunCompleted {
+        run_id: String,
+    },
+    BaselineProcessStart {
+        run_id: String,
+    },
+    BaselineProcessEnd {
+        run_id: String,
+    },
+    LastActivity {
+        run_id: String,
+        current: i64,
+    },
 }
 fn text<'a>(p: &'a Value, key: &str) -> Result<&'a str, String> {
     p[key]
@@ -450,6 +481,19 @@ pub(super) fn resolve(
                     return Ok(Err(format!("Attempt {id} belongs to another Task")));
                 }
             }
+            ref found @ (Change::CandidateFrozen { .. }
+            | Change::CandidateRound { .. }
+            | Change::CandidateAccepted { .. }
+            | Change::CandidateStale { .. }
+            | Change::EvidenceInvalid { .. }
+            | Change::RunCompleted { .. }
+            | Change::BaselineProcessStart { .. }
+            | Change::BaselineProcessEnd { .. }
+            | Change::LastActivity { .. }) => {
+                if let Some(reason) = super::baseline::missing_identity(conn, found)? {
+                    return Ok(Err(reason));
+                }
+            }
             Change::CloseRound(id) => {
                 let source: Option<(i64, Option<String>, String)> =
                     stmt(conn, StmtId::SourceEventById)?
@@ -616,6 +660,15 @@ pub(super) fn apply_one(
                 .execute(params![g, id, seq])
                 .map_err(sqlite_error)?;
         }
+        Change::CandidateFrozen { .. }
+        | Change::CandidateRound { .. }
+        | Change::CandidateAccepted { .. }
+        | Change::CandidateStale { .. }
+        | Change::EvidenceInvalid { .. }
+        | Change::RunCompleted { .. }
+        | Change::BaselineProcessStart { .. }
+        | Change::BaselineProcessEnd { .. }
+        | Change::LastActivity { .. } => super::baseline::apply_change(conn, g, seq, c)?,
         Change::ViaAttempt { .. } | Change::CloseRound(_) => {
             return Err(PersistError::IntegrityViolation(
                 "unresolved UI change".into(),
