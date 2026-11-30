@@ -46,7 +46,7 @@ PKG = ROOT / 'scripts/product/m4measure'
 sys.path.insert(0, str(PKG))
 import deadline  # noqa: E402
 import owned  # noqa: E402
-from deadline import Deadline, before, ordered, within  # noqa: E402
+from deadline import Deadline, ordered, within  # noqa: E402
 from owned import Owned  # noqa: E402
 PATHS = ('service', 'scope')
 # ADR-042 decision 10's thirteen rows, in its order. rc_timeout, rc_cancel and rcgkill run tools/run_check.py with an
@@ -415,7 +415,7 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path, rc_c
     if mode in ('gkill', 'dkill'):   # M4T03R23-102 pattern c: the kill's own result is checked
         checks['guardian_kill_sent'] = (victim or {}).get('guardian_kill_exit') == 0
     if mode in RUN_CHECK_ROWS:
-        checks['driver_ready_before_the_ending'] = before(ready_seen, ended_at)
+        checks['driver_ready_before_the_ending'] = deadline.before(ready_seen, ended_at)
         if mode == 'rc_timeout':
             checks['run_check_timed_out'] = execution.get('timed_out') is True and execution.get('exit_code') == 124
         elif mode == 'rc_cancel':
