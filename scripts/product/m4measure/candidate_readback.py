@@ -21,11 +21,13 @@ identity set, so changing it never invalidates a prepared fixture.
 Nothing here opens the database itself, and no system sqlite3 is used: every row comes through `select`.
 """
 from __future__ import annotations
+import contextlib
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
+import time
 
 # The readback fields that are a reading of the file, not of authoritative rows: compared only on an un-upgraded
 # copy. `journal_mode_immutable` is recorded, never judged (CR042-402).
@@ -64,10 +66,41 @@ class ReadbackError(Exception):
     pass
 
 
+_BUDGET = [None]   # the CLOCK_MONOTONIC end of the caller's budget (a backfill clone's deadline), else None
+
+
+@contextlib.contextmanager
+def budget(end):
+    """Pattern a (M4T03R23-100): every helper call inside is clamped to what is left of `end`, and one that would start
+    after it, or does not answer by it, is a ReadbackError."""
+    previous, _BUDGET[0] = _BUDGET[0], end
+    try:
+        yield
+    finally:
+        _BUDGET[0] = previous
+
+
+def budget_end():
+    return _BUDGET[0]
+
+
+def run_helper(argv, timeout=None):
+    """One helper call (`subprocess.run`, text output), its timeout clamped to the current budget."""
+    end = _BUDGET[0]
+    if end is not None:
+        left = end - time.monotonic()
+        if left <= 0:
+            raise ReadbackError(f'the budget ended before {argv[1:2]}')
+        timeout = left if timeout is None else min(timeout, left)
+    try:
+        return subprocess.run([str(a) for a in argv], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ReadbackError(f'{argv[1:2]} did not answer within {round(timeout, 3)} s') from None
+
+
 def select(helper, db, sql, mode='--immutable', columns=False, timeout=None):
     """The rows (lists) of one read-only statement through `m4-sqlite select`; (columns, rows) when `columns`."""
-    result = subprocess.run([str(helper), 'select', mode, str(db), sql], capture_output=True, text=True,
-                            timeout=timeout)
+    result = run_helper([helper, 'select', mode, db, sql], timeout)
     if result.returncode != 0:
         raise ReadbackError(f'm4-sqlite select failed ({result.returncode}): {result.stderr.strip()[-500:]} [{sql}]')
     try:
