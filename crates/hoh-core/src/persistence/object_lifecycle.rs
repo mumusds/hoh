@@ -5,6 +5,7 @@ mod roots;
 // Derived object metadata and lifecycle jobs on the sole database writer.
 #[cfg(debug_assertions)]
 use super::ArtifactRow;
+use super::artifact_lookup;
 use super::{PersistError, Reader, Store, sqlite_error, writer};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -29,12 +30,18 @@ pub(super) enum Request {
 }
 
 impl Reader {
+    /// The same row and tombstone rule as `Reader::artifact_record` (one statement, M4T03INT2-R2): GC only
+    /// deletes canonical objects, so a retained raw log at another registered path is a distinct artifact even
+    /// when its digest once existed in the managed tree and that canonical path still has a tombstone.
     pub fn artifact(&self, id: &str) -> Result<Option<ArtifactInfo>, PersistError> {
-        // GC only deletes canonical objects. A retained raw log at another registered path is a distinct artifact,
-        // even when its digest once existed in the managed tree and that canonical path still has a tombstone.
-        self.conn.query_row("SELECT a.sha256,a.path,a.bytes,a.mime,t.object_sha256 IS NOT NULL,m.text_kind FROM artifacts a LEFT JOIN ui_object_tombstones t ON t.object_sha256=a.sha256 AND a.path=('.hoh/objects/sha256/' || substr(a.sha256,1,2) || '/' || a.sha256) LEFT JOIN ui_object_metadata m ON m.object_sha256=a.sha256 WHERE a.artifact_id=?1", [id], |r| {
-            Ok(ArtifactInfo { sha256:r.get(0)?,path:r.get(1)?,bytes:r.get::<_,i64>(2)? as u64,mime:r.get(3)?,collected:r.get(4)?,text_kind:r.get(5)? })
-        }).optional().map_err(sqlite_error)
+        Ok(artifact_lookup::row(&self.conn, id)?.map(|r| ArtifactInfo {
+            sha256: r.sha256,
+            path: r.path,
+            bytes: r.bytes,
+            mime: r.mime,
+            collected: r.collected,
+            text_kind: r.text_kind,
+        }))
     }
 }
 impl Store {
