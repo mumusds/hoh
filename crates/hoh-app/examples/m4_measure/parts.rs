@@ -282,6 +282,9 @@ pub fn p95(latencies: &[i64]) -> Option<i64> {
     rank.checked_sub(1).and_then(|i| sorted.get(i).copied())
 }
 
+/// The load's markers (ADR-042 decision 2): the reconnect window is LOAD_COUNT/2 +- LOAD_COUNT/10.
+const LOAD_COUNT: u64 = 10_000;
+
 /// The driver's own verdict of one subscenario row: a cross-check only (derive.py decides; a driver PASS that the
 /// collector does not reach is SELF_REPORT_MISMATCH). It never judges more strictly than the collector.
 pub fn self_verdict(
@@ -387,11 +390,12 @@ pub fn self_verdict(
             }
         }
         "sse_reconnect" => {
-            let marker = facts["marker_at_disconnect"].as_u64().unwrap_or(0);
-            if facts["last_seq"].is_null()
-                || facts["last_seq"] != facts["last_event_id"]
-                || marker == 0
-                || marker >= 10_000
+            // ADR-042 decision 2 (M4T03R23-201): the disconnect lies in the middle of the load, within
+            // LOAD_COUNT/10 of its LOAD_COUNT/2-th marker (the driver disconnects at the first marker >= LOAD_COUNT/2).
+            let middle = facts["marker_at_disconnect"]
+                .as_u64()
+                .is_some_and(|m| m.abs_diff(LOAD_COUNT / 2) <= LOAD_COUNT / 10);
+            if facts["last_seq"].is_null() || facts["last_seq"] != facts["last_event_id"] || !middle
             {
                 return fail("RECONNECT");
             }
@@ -562,6 +566,33 @@ mod tests {
             "committed_seqs": seqs, "received_seqs": seqs, "inputs": inputs,
             "kinds": {"tool": 10_000, "decision": 3, "acceptance": 1}});
         (facts, samples)
+    }
+
+    /// ADR-042 decision 2 (M4T03R23-201): the reconnect disconnects in the middle of the load, at a marker within
+    /// count/10 of count/2 (4000..=6000 of 10000); a disconnect at the first or the last marker is no such reconnect.
+    #[test]
+    fn m4_reconnect_disconnects_around_the_middle_of_the_load() {
+        let (mut facts, samples) = sse_facts(20_300);
+        facts["last_seq"] = json!(10_100);
+        facts["last_event_id"] = json!(10_100);
+        for marker in [5000u64, 4000, 6000, 5001] {
+            facts["marker_at_disconnect"] = json!(marker);
+            assert_eq!(
+                super::self_verdict("sse_reconnect", &facts, &samples),
+                ("PASS", None),
+                "marker {marker}"
+            );
+        }
+        for marker in [0u64, 1, 3999, 6001, 9999, 10_000] {
+            facts["marker_at_disconnect"] = json!(marker);
+            assert_eq!(
+                super::self_verdict("sse_reconnect", &facts, &samples)
+                    .1
+                    .as_deref(),
+                Some("RECONNECT"),
+                "marker {marker}"
+            );
+        }
     }
 
     /// The driver's self-report (ADR-042 decision 2, M4T03R-209) never passes what the collector fails: the latency
