@@ -95,10 +95,11 @@ fn event_less_stale(
     if accepted != Some(accepted_seq) {
         return Ok(false);
     }
+    let (judgment_id, judgment_kind) = super::super::recovery::judgment(candidate);
     let judgment: Option<(i64, Option<String>)> = c
         .query_row(
-            "SELECT seq,json_extract(payload_json,'$.reason') FROM events WHERE event_id=?1 AND kind='candidate.stale'",
-            [crate::ids::child_id(candidate, "stale")],
+            "SELECT seq,json_extract(payload_json,'$.reason') FROM events WHERE event_id=?1 AND kind=?2",
+            params![judgment_id, judgment_kind.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()

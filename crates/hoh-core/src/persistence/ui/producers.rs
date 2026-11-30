@@ -1735,84 +1735,145 @@ async fn cr046_rev2_audit_refuses_frontier_authority_mismatch() -> R {
     // the candidate was accepted (its real `child_id(c,"accepted")` event), judged
     // `evidence_unrecoverable` (its real `child_id(c,"stale")` event keeps ACCEPTED), and then
     // recovery's spec_changed turned it STALE without an event; the frontier stays ACCEPTED.
-    let event = |suffix: &str, kind: &str, payload: String| {
-        format!(
-            "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p1','{}','R','{kind}',{payload},'2026-11-30T00:00:00Z');",
-            crate::ids::child_id(&candidate, suffix)
+    // The events go through the writer's one insert function, in the rolled-back transaction.
+    let write = |db: &Connection,
+                 event_id: String,
+                 kind: crate::kinds::ProducedEventKind,
+                 payload: serde_json::Value|
+     -> R<i64> {
+        let intent = if super::super::hold::RECORD_KINDS.contains(&kind) {
+            Intent::Record
+        } else {
+            Intent::Progress
+        };
+        Ok(super::super::writer::insert_event(
+            db,
+            &NewEvent {
+                project_id: "p1".into(),
+                run_id: Some("R".into()),
+                event_id,
+                kind,
+                payload,
+                intent,
+            },
+        )?)
+    };
+    let accept = |db: &Connection| -> R<i64> {
+        write(
+            db,
+            crate::ids::child_id(&candidate, "accepted"),
+            crate::kinds::ProducedEventKind::CandidateAccepted,
+            json!({"candidate_id": candidate, "join_id": "cr046-700"}),
         )
     };
-    let accepted = event(
-        "accepted",
-        "candidate.accepted",
-        format!("json_object('candidate_id','{candidate}','join_id','cr046-700')"),
-    );
-    let judged = |reason: &str| {
-        event(
-            "stale",
-            "candidate.stale",
-            format!("json_object('candidate_id','{candidate}','reason','{reason}')"),
+    let judge = |db: &Connection, reason: &str| -> R<i64> {
+        let (id, kind) = super::super::recovery::judgment(&candidate);
+        write(
+            db,
+            id,
+            kind,
+            json!({"candidate_id": candidate, "reason": reason}),
         )
     };
-    let stale = format!("UPDATE candidates SET state='STALE' WHERE candidate_id='{candidate}';");
-    let frontier = |seq: &str| {
-        format!(
-            "UPDATE ui_project_baseline_runs SET candidate_state='ACCEPTED',accepted_seq={seq} WHERE generation=1 AND run_id='R';"
+    let refreeze = |db: &Connection| -> R<i64> {
+        let other = format!("{candidate}-cr046-700");
+        db.execute(
+            "INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at) SELECT ?2,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,'FROZEN',created_at FROM candidates WHERE candidate_id=?1",
+            [&candidate, &other],
+        )?;
+        write(
+            db,
+            crate::ids::child_id(&other, "frozen"),
+            crate::kinds::ProducedEventKind::CandidateFrozen,
+            json!({"candidate_id": other, "superseded": [candidate], "source_path": "/repo"}),
         )
     };
-    let accepted_seq = format!(
-        "(SELECT seq FROM events WHERE event_id='{}')",
-        crate::ids::child_id(&candidate, "accepted")
-    );
-    let refrozen = format!(
-        "INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at) SELECT '{candidate}-cr046-700',run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,'FROZEN',created_at FROM candidates WHERE candidate_id='{candidate}'; {}",
-        event(
-            "cr046-700-refrozen",
-            "candidate.frozen",
-            format!(
-                "json_object('candidate_id','{candidate}-cr046-700','superseded',json_array('{candidate}'),'source_path','/repo')"
-            ),
-        )
-    );
-    cr046_rev3_audit_outcome(
+    // Recovery's event-less spec_changed, and the frontier the exclusion is about: the
+    // candidate ACCEPTED at `accepted_seq`.
+    let event_less_stale = |db: &Connection, accepted_seq: i64| -> R {
+        db.execute(
+            "UPDATE candidates SET state='STALE' WHERE candidate_id=?1",
+            [&candidate],
+        )?;
+        db.execute(
+            "UPDATE ui_project_baseline_runs SET candidate_id=?1,git_commit=(SELECT git_commit FROM candidates WHERE candidate_id=?1),candidate_state='ACCEPTED',accepted_seq=?2 WHERE generation=1 AND run_id='R'",
+            rusqlite::params![candidate, accepted_seq],
+        )?;
+        Ok(())
+    };
+    let mut wrong = Vec::new();
+    wrong.extend(cr046_700_audit_outcome(
         &db,
         "event-less STALE of a judged ACCEPTED candidate on a Run that is not COMPLETED",
-        &format!(
-            "{accepted} {} {stale} {}",
-            judged("evidence_unrecoverable"),
-            frontier(&accepted_seq)
-        ),
+        |db| {
+            let accepted = accept(db)?;
+            judge(db, "evidence_unrecoverable")?;
+            event_less_stale(db, accepted)
+        },
         true,
-    )?;
+    )?);
     // CR046-700: each negative below passed the wide exclusion (Run not COMPLETED, authority STALE).
-    for (label, sql) in [
-        (
-            "a judgment with an event whose reason is spec_changed",
-            format!(
-                "{accepted} {} {stale} {}",
-                judged("spec_changed"),
-                frontier(&accepted_seq)
-            ),
-        ),
-        (
-            "a candidate.frozen{superseded:[c]} after the acceptance that the frontier missed",
-            format!(
-                "{accepted} {} {refrozen} {stale} {}",
-                judged("evidence_unrecoverable"),
-                frontier(&accepted_seq)
-            ),
-        ),
-        (
-            "a tampered STALE frontier accepted_seq",
-            format!(
-                "{accepted} {} {stale} {}",
-                judged("evidence_unrecoverable"),
-                frontier("(SELECT max(seq) FROM events)")
-            ),
-        ),
-    ] {
-        cr046_rev3_audit_outcome(&db, label, &sql, false)?;
-    }
+    wrong.extend(cr046_700_audit_outcome(
+        &db,
+        "a judgment with an event whose reason is spec_changed",
+        |db| {
+            let accepted = accept(db)?;
+            judge(db, "spec_changed")?;
+            event_less_stale(db, accepted)
+        },
+        false,
+    )?);
+    wrong.extend(cr046_700_audit_outcome(
+        &db,
+        "a candidate.frozen{superseded:[c]} after the acceptance that the frontier missed",
+        |db| {
+            let accepted = accept(db)?;
+            judge(db, "evidence_unrecoverable")?;
+            refreeze(db)?;
+            event_less_stale(db, accepted)
+        },
+        false,
+    )?);
+    wrong.extend(cr046_700_audit_outcome(
+        &db,
+        "a tampered STALE frontier accepted_seq",
+        |db| {
+            accept(db)?;
+            let judged = judge(db, "evidence_unrecoverable")?;
+            event_less_stale(db, judged)
+        },
+        false,
+    )?);
+    // Every scenario is evaluated before the verdict, so a red names each one that is wrong.
+    assert!(wrong.is_empty(), "CR046-700 oracle outcomes: {wrong:#?}");
     Ok(())
+}
+
+/// Run `setup` in a rolled-back transaction between the oracle's begin and verify (CR046-700).
+/// The outcome is printed; a wrong one is returned for the caller's verdict.
+fn cr046_700_audit_outcome(
+    db: &Connection,
+    label: &str,
+    setup: impl Fn(&Connection) -> R,
+    accepted: bool,
+) -> R<Option<String>> {
+    db.execute_batch("BEGIN")?;
+    super::audit::begin(db, true)?;
+    let done = setup(db);
+    let result = done.map(|()| super::audit::verify(db));
+    db.execute_batch("ROLLBACK")?;
+    let result = result?;
+    let right = if accepted {
+        result.is_ok()
+    } else {
+        matches!(result,Err(PersistError::IntegrityViolation(ref s)) if s.contains("CR046_EQUIVALENCE"))
+    };
+    let verb = if accepted { "accept" } else { "reject" };
+    eprintln!(
+        "CR046_700 {label}: must {verb}, got {result:?} -> {}",
+        if right { "ok" } else { "WRONG" }
+    );
+    Ok((!right).then(|| format!("audit must {verb} {label}: {result:?}")))
 }
 
 /// Run `sql` in a rolled-back transaction between the oracle's begin and verify.
