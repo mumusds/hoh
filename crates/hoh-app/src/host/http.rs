@@ -1902,6 +1902,7 @@ async fn stream_events(
         in_flight_bytes: 0,
         run_id: query.run_id,
         kinds,
+        replayed: false,
     };
     Sse::new(events(state))
         .keep_alive(KeepAlive::default())
@@ -1929,6 +1930,8 @@ struct Stream_ {
     in_flight_bytes: usize,
     run_id: Option<String>,
     kinds: Option<Vec<String>>,
+    /// The `: upto H` comment for the replay has been sent (ADR-041 S4, decision 31).
+    replayed: bool,
 }
 
 fn events(state: Stream_) -> impl Stream<Item = Result<SseEvent, Infallible>> {
@@ -1994,6 +1997,14 @@ fn events(state: Stream_) -> impl Stream<Item = Result<SseEvent, Infallible>> {
                     _ => return None,
                 }
                 continue;
+            }
+            // The replay (after, H] is complete. One SSE comment names H, so a filtered
+            // stream can say it has delivered everything of its run up to H. Comments carry
+            // no id and no data; event consumers skip them (ADR-041 S4, decision 31).
+            if !s.replayed {
+                s.replayed = true;
+                let upto = SseEvent::default().comment(format!("upto {}", s.cursor));
+                return Some((Ok(upto), s));
             }
             if *s.stop.borrow() {
                 return None;
