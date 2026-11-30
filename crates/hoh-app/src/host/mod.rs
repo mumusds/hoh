@@ -24,6 +24,7 @@ mod verifying;
 pub(crate) use completion::inputs as completion_inputs;
 pub(crate) mod control;
 mod http;
+mod index_worker;
 mod inputs;
 pub mod log;
 mod origin;
@@ -669,9 +670,9 @@ impl Host {
                 let mut changed = indexing.store.ui_index_changes();
                 let mut committed = indexing.store.watermark();
                 let mut first = true;
-                let mut last = None;
-                // Backfill errors back off and each distinct error is logged once (M4-T09).
-                let mut backoff = public_stream::BackfillBackoff::default();
+                // Backfill errors back off and each distinct error is logged once (M4-T09); the decisions live in
+                // `index_worker` so a test can drive them.
+                let mut worker = index_worker::IndexWorker::default();
                 loop {
                     if *index_stop.borrow() { break; }
                     // Subscribe first, then read/mark the notification. A change during the
@@ -680,43 +681,30 @@ impl Host {
                     committed.borrow_and_update();
                     let needs_work = first || observed.as_ref().map_or(true, |s| !s.index_ready);
                     first = false;
-                    let mut progressing = false;
+                    let mut wake = index_worker::Wake::Wait;
                     let mut diagnostic = None;
-                    let mut retry = None;
                     if needs_work {
-                        match indexing.store.ui_backfill().await {
-                            Ok(s) if s.index_ready => { last = None; backoff.on_ok(); }
-                            Ok(s) => {
-                                backoff.on_ok();
-                                let progress = s.progress_key();
-                                if last.as_ref() == Some(&progress) {
-                                    diagnostic = Some(format!("generation {} has no committed checkpoint progress; waiting for a durable change", s.generation));
-                                } else {
-                                    last = Some(progress);
-                                    progressing = true;
-                                }
-                            }
-                            Err(error) => {
-                                let error = error.to_string();
-                                let (delay, log) = backoff.on_err(&error);
-                                if log { diagnostic = Some(error); }
-                                retry = Some(delay);
-                            }
-                        }
+                        let (w, d) = worker.after(indexing.store.ui_backfill().await);
+                        wake = w;
+                        diagnostic = d;
                     }
                     if let Some(error) = diagnostic { eprintln!("public identity backfill: {error}"); }
-                    if progressing {
-                        // Yield the single writer between batches for urgent control requests.
-                        tokio::select! { result=index_stop.changed()=>{ if result.is_err() { break; } }, _=tokio::time::sleep(std::time::Duration::from_millis(10))=>{} }
-                    } else if let Some(delay) = retry {
-                        tokio::select! { result=index_stop.changed()=>{ if result.is_err() { break; } }, _=tokio::time::sleep(delay)=>{} }
-                    } else {
-                        // Ready is a supervised wait, not the end of the worker. The registered
-                        // receiver also covers rebuilds with no new authoritative event seq.
-                        tokio::select! {
-                            result=index_stop.changed()=>{ if result.is_err() { break; } },
-                            result=changed.changed()=>{ if result.is_err() { break; } },
-                            result=committed.changed()=>{ if result.is_err() { break; } },
+                    match wake {
+                        index_worker::Wake::Progress => {
+                            // Yield the single writer between batches for urgent control requests.
+                            tokio::select! { result=index_stop.changed()=>{ if result.is_err() { break; } }, _=tokio::time::sleep(std::time::Duration::from_millis(10))=>{} }
+                        }
+                        index_worker::Wake::Retry(delay) => {
+                            tokio::select! { result=index_stop.changed()=>{ if result.is_err() { break; } }, _=tokio::time::sleep(delay)=>{} }
+                        }
+                        index_worker::Wake::Wait => {
+                            // Ready is a supervised wait, not the end of the worker. The registered
+                            // receiver also covers rebuilds with no new authoritative event seq.
+                            tokio::select! {
+                                result=index_stop.changed()=>{ if result.is_err() { break; } },
+                                result=changed.changed()=>{ if result.is_err() { break; } },
+                                result=committed.changed()=>{ if result.is_err() { break; } },
+                            }
                         }
                     }
                 }
