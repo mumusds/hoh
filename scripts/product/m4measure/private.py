@@ -32,6 +32,11 @@ CGROUP_EXPECT = {'memory.max': '8589934592', 'memory.swap.max': '0', 'cpu.max': 
 MANAGER_WAIT = 10.0
 CLIENT_WAIT = 120.0
 REPO = Path(__file__).resolve().parents[3]
+# The launcher shell's last command: the driver scope's exit code into $EXIT_FILE, written whole under a temporary name
+# and renamed, so setup.Driver, which parses only $EXIT_FILE once it exists, never reads it empty or partial (lead
+# decision D-R3-2, R3B-004: the FLK-21 class).
+# No variable of its own and no `%`: below systemd 254 systemd-run expands $NAME (and the unit sets only EXIT_FILE).
+EXIT_RECORD = 'echo $? > "$EXIT_FILE.partial" && mv -f "$EXIT_FILE.partial" "$EXIT_FILE"'
 
 
 class SetupError(Exception):
@@ -418,7 +423,7 @@ class Private:
         exit_file = files / 'driver.exit'
         inner = ('systemd-run --user --scope --quiet ' + ' '.join(self.no_expansion()) +
                  f' --unit={scope[:-len(".scope")]} --slice={self.slice} -p MemoryMax=8589934592 -p MemorySwapMax=0'
-                 ' -p CPUQuota=400% -- taskset -c 0-3 "$@"; echo $? > "$EXIT_FILE"')
+                 ' -p CPUQuota=400% -- taskset -c 0-3 "$@"; ' + EXIT_RECORD)
         run = ['systemd-run', '--user', '--quiet', *self.no_expansion(), f'--unit={unit}', '-p', f'Slice={self.slice}',
                '-p', 'CPUAffinity=0 1 2 3', '-p', f'WorkingDirectory={cwd}',
                '-p', f'StandardOutput=file:{files / "driver.stdout"}', '-p', f'StandardError=file:{files / "driver.stderr"}',
