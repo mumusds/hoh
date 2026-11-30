@@ -1582,6 +1582,84 @@ async fn artifact_search_validates_errors_400_404_409_422_503() -> R {
 }
 
 #[tokio::test]
+async fn m4low4_001_search_names_the_first_unknown_parameter_in_url_order() -> R {
+    // M4LOW4-001: with several unknown parameters, `details.param` names the first one in URL order. Eight rotations
+    // of 64 unknown keys: an order that is not the URL's (a HashMap's random iteration order) names the expected
+    // key in all eight replies with probability 64^-8.
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    register_raw_artifact(dir.path(), "art-order", b"alpha", "text/plain")?;
+    let keys: Vec<String> = (0..64).map(|i| format!("unknown{i:02}")).collect();
+    for first in (0..keys.len()).step_by(8) {
+        let pairs: Vec<String> = keys[first..]
+            .iter()
+            .chain(&keys[..first])
+            .map(|k| format!("{k}=1"))
+            .collect();
+        let url = format!("/v1/artifacts/art-order/search?query=a&{}", pairs.join("&"));
+        let r = get(&host, &url).await?;
+        assert_eq!(r.status, 400, "url={url}");
+        let j = r.json()?;
+        assert_eq!(j["code"], json!("QUERY_INVALID"), "url={url}");
+        assert_eq!(
+            j["details"]["param"],
+            json!(keys[first]),
+            "the first unknown parameter in URL order: url={url}"
+        );
+    }
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn m4low4_007_a_duplicate_or_badly_encoded_key_is_named_in_details_param() -> R {
+    // M4LOW4-007 (the class of M4T03S5-206): a duplicate or badly percent-encoded key is reported by its own name
+    // (a key that does not decode by its raw text), and one pass in URL order decides between unknown, duplicate
+    // and badly encoded parameters (M4LOW4-001).
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    register_raw_artifact(dir.path(), "art-keys", b"alpha", "text/plain")?;
+    for (query, expected_param) in [
+        ("query=a&limit=1&limit=2", "limit"),
+        ("limit=1&query=a&limit=2", "limit"),
+        ("query=a&query=b", "query"),
+        ("query=a&%zz=1", "%zz"),
+        ("query=a&lim%zzit=1", "lim%zzit"),
+        ("limit=%zz&query=a", "limit"),
+        ("query=a&cursor=%e4%b8", "cursor"),
+        ("query=%zz", "query"),
+        ("query=a&zz=1&limit=1&limit=2", "zz"),
+        ("query=a&limit=1&limit=2&zz=1", "limit"),
+        ("query=a&limit=%zz&zz=1", "limit"),
+        ("query=a&zz=1&limit=%zz", "zz"),
+        ("%zz=1&zz=1", "%zz"),
+    ] {
+        let url = format!("/v1/artifacts/art-keys/search?{query}");
+        let r = get(&host, &url).await?;
+        assert_eq!(r.status, 400, "url={url}");
+        let j = r.json()?;
+        assert_eq!(j["code"], json!("QUERY_INVALID"), "url={url}");
+        assert_eq!(j["details"]["param"], json!(expected_param), "url={url}");
+    }
+    // `/v1/timeline` shares the parser and also answers QUERY_INVALID with `details.param`.
+    for (query, expected_param) in [
+        ("limit=1&limit=2", "limit"),
+        ("level=project&cursor=a&cursor=b", "cursor"),
+        ("limit=%zz", "limit"),
+        ("%zz=1", "%zz"),
+    ] {
+        let url = format!("/v1/timeline?{query}");
+        let r = get(&host, &url).await?;
+        assert_eq!(r.status, 400, "url={url}");
+        let j = r.json()?;
+        assert_eq!(j["code"], json!("QUERY_INVALID"), "url={url}");
+        assert_eq!(j["details"]["param"], json!(expected_param), "url={url}");
+    }
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
 async fn artifact_search_reads_a_retained_in_place_log_whose_canonical_object_was_collected() -> R {
     // Slice 4's GC deletes canonical objects only: an artifact registered at another path (a raw log kept in place)
     // is not collected even when its digest's canonical path has a tombstone (`Reader::artifact`). The search route

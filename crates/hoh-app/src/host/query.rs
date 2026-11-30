@@ -11,26 +11,64 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Parse raw URL query string into `key -> value` pairs, rejecting malformed percent-encoding
-/// or duplicate keys.
-pub(super) fn parse_raw_query(raw: Option<&str>) -> Result<HashMap<String, String>, &'static str> {
-    let mut map = HashMap::new();
-    let Some(raw) = raw else {
-        return Ok(map);
-    };
-    if raw.is_empty() {
-        return Ok(map);
+/// The first offending pair of a query string in URL order (M4LOW4-001/007), named by its key; a key that is not
+/// valid percent-encoded UTF-8 is named by its raw text.
+#[derive(Debug)]
+pub(super) enum QueryParamError {
+    Malformed(String),
+    Unknown(String),
+    Duplicate(String),
+}
+
+impl QueryParamError {
+    /// The offending parameter, for `details.param`.
+    pub(super) fn param(&self) -> &str {
+        match self {
+            Self::Malformed(key) | Self::Unknown(key) | Self::Duplicate(key) => key,
+        }
     }
-    for pair in raw.split('&') {
-        if pair.is_empty() {
-            continue;
+
+    pub(super) fn message(&self) -> String {
+        match self {
+            Self::Malformed(key) => {
+                format!("query parameter `{key}` is not valid percent-encoded UTF-8")
+            }
+            Self::Unknown(key) => format!("unknown query parameter `{key}`"),
+            Self::Duplicate(key) => format!("query parameter `{key}` is repeated"),
         }
+    }
+
+    /// `details.param` on the timeline, evidence and inputs routes: an unknown key is still named `query` there, as
+    /// before; only `searchArtifact` names the unknown key itself (M4T03S5-206).
+    fn route_param(&self) -> &str {
+        match self {
+            Self::Unknown(_) => "query",
+            other => other.param(),
+        }
+    }
+}
+
+/// Parse a raw URL query string into `key -> value` pairs in one pass in URL order: the first pair whose key or
+/// value is not valid percent-encoded UTF-8, whose key is not `known`, or whose key repeats an earlier one is the
+/// error, so the parameter reported never depends on a map's iteration order (M4LOW4-001).
+pub(super) fn parse_raw_query(
+    raw: Option<&str>,
+    known: impl Fn(&str) -> bool,
+) -> Result<HashMap<String, String>, QueryParamError> {
+    let mut map = HashMap::new();
+    for pair in raw.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = percent_decode(k).ok_or("query")?;
-        let val = percent_decode(v).ok_or("query")?;
-        if map.insert(key, val).is_some() {
-            return Err("query");
+        let key = percent_decode(k).ok_or_else(|| QueryParamError::Malformed(k.to_owned()))?;
+        let Some(val) = percent_decode(v) else {
+            return Err(QueryParamError::Malformed(key));
+        };
+        if !known(&key) {
+            return Err(QueryParamError::Unknown(key));
         }
+        if map.contains_key(&key) {
+            return Err(QueryParamError::Duplicate(key));
+        }
+        map.insert(key, val);
     }
     Ok(map)
 }
@@ -181,11 +219,8 @@ fn parse_nonempty(
     Ok(Some(raw.clone()))
 }
 
-fn parse_timeline_filter(
-    params: &HashMap<String, String>,
-    allow_run_id: bool,
-    path_run_id: Option<String>,
-) -> Result<TimelineFilter, (&'static str, String)> {
+/// The timeline routes' query parameters; `run_id` only on `/v1/timeline`.
+fn timeline_param_known(key: &str, allow_run_id: bool) -> bool {
     const ALLOWED: &[&str] = &[
         "limit",
         "cursor",
@@ -200,11 +235,14 @@ fn parse_timeline_filter(
         "watermark",
         "run_id",
     ];
-    for key in params.keys() {
-        if !ALLOWED.contains(&key.as_str()) || (key == "run_id" && !allow_run_id) {
-            return Err(("query", format!("unknown query parameter {key}")));
-        }
-    }
+    ALLOWED.contains(&key) && (key != "run_id" || allow_run_id)
+}
+
+fn parse_timeline_filter(
+    params: &HashMap<String, String>,
+    allow_run_id: bool,
+    path_run_id: Option<String>,
+) -> Result<TimelineFilter, (&'static str, String)> {
     let limit = parse_limit(params, 100, 500)?;
     let level = match params.get("level").map(String::as_str) {
         None => None,
@@ -259,9 +297,9 @@ pub(super) async fn list_project_timeline(
     State(shared): State<Arc<Shared>>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
-    let params = match parse_raw_query(raw_query.as_deref()) {
+    let params = match parse_raw_query(raw_query.as_deref(), |k| timeline_param_known(k, true)) {
         Ok(p) => p,
-        Err(param) => return invalid_query(true, param, "malformed query string"),
+        Err(e) => return invalid_query(true, e.route_param(), e.message()),
     };
     let filter = match parse_timeline_filter(&params, true, None) {
         Ok(f) => f,
@@ -288,9 +326,9 @@ pub(super) async fn list_run_timeline(
     let Ok(UrlPath(run_id)) = run_id else {
         return no_run("");
     };
-    let params = match parse_raw_query(raw_query.as_deref()) {
+    let params = match parse_raw_query(raw_query.as_deref(), |k| timeline_param_known(k, false)) {
         Ok(p) => p,
-        Err(param) => return invalid_query(false, param, "malformed query string"),
+        Err(e) => return invalid_query(false, e.route_param(), e.message()),
     };
     let filter = match parse_timeline_filter(&params, false, Some(run_id.clone())) {
         Ok(f) => f,
@@ -316,18 +354,12 @@ pub(super) async fn list_evidence(
     let Ok(UrlPath(run_id)) = run_id else {
         return no_run("");
     };
-    let params = match parse_raw_query(raw_query.as_deref()) {
+    let params = match parse_raw_query(raw_query.as_deref(), |k| {
+        matches!(k, "limit" | "cursor" | "candidate_id" | "test_id")
+    }) {
         Ok(p) => p,
-        Err(param) => return invalid_query(false, param, "malformed query string"),
+        Err(e) => return invalid_query(false, e.route_param(), e.message()),
     };
-    for key in params.keys() {
-        if !matches!(
-            key.as_str(),
-            "limit" | "cursor" | "candidate_id" | "test_id"
-        ) {
-            return invalid_query(false, "query", format!("unknown query parameter {key}"));
-        }
-    }
     let limit = match parse_limit(&params, 100, 500) {
         Ok(n) => n,
         Err((param, msg)) => return invalid_query(false, param, msg),
@@ -371,15 +403,12 @@ pub(super) async fn list_inputs(
     let Ok(UrlPath(run_id)) = run_id else {
         return no_run("");
     };
-    let params = match parse_raw_query(raw_query.as_deref()) {
+    let params = match parse_raw_query(raw_query.as_deref(), |k| {
+        matches!(k, "limit" | "cursor" | "watermark")
+    }) {
         Ok(p) => p,
-        Err(param) => return invalid_query(false, param, "malformed query string"),
+        Err(e) => return invalid_query(false, e.route_param(), e.message()),
     };
-    for key in params.keys() {
-        if !matches!(key.as_str(), "limit" | "cursor" | "watermark") {
-            return invalid_query(false, "query", format!("unknown query parameter {key}"));
-        }
-    }
     let limit = match parse_limit(&params, 100, 500) {
         Ok(n) => n,
         Err((param, msg)) => return invalid_query(false, param, msg),
