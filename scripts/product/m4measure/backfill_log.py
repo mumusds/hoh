@@ -5,15 +5,17 @@ The host writes `host.log` and rotates it at `log_segment_bytes` into `host.log.
 
 - first attach: opens every existing segment oldest to newest and holds its descriptor, then stats each path; the list is
   consistent only when every path still names the held inode and no new segment appeared, else it starts again;
-- follow: stats `host.log`; the same inode is read on from the held descriptor; another inode is a rotation, checked by
-  finding the previous active inode in `host.log.1` (or `host.log.k`, k>=2: the newer segments are held in between)
-  in a snapshot whose descriptors are held while it is built (DC-R23b item 4, M4T03R23-304): every segment name is
-  opened (or matched to a descriptor already held), its identity is the fstat of that held descriptor, and the
-  snapshot counts only when a new stat of every name still names those inodes; the descriptors stay held (pending)
-  across retries and polls until ownership moves to the held list. A held inode cannot be reused, so a segment
-  replaced between the listing and the open can no longer pass as the listed one. A segment observed newer than the
-  active one (at `host.log`, or in a snapshot's newer list) must stay listed, in order, until it is owned, and its
-  observed length never decreases; else it was lost or replaced (M4T03R23-104, -304);
+- follow: opens `host.log` (DC-R23c item 4, M4T03R23-402: a segment's descriptor is held from its first observation;
+  a stat of an inode this reader does not hold is never an observation, since that inode can be reused); the active
+  inode is read on from its held descriptor; another inode is a rotation, checked by finding the previous active inode
+  in `host.log.1` (or `host.log.k`, k>=2: the newer segments are held in between) in a snapshot whose descriptors are
+  held while it is built (DC-R23b item 4, M4T03R23-304): every segment name is matched to a descriptor already held
+  (a stat naming a held inode is that inode: a held inode cannot be reused) or opened, its identity is the fstat of
+  that held descriptor, and the snapshot counts only when a new stat of every name still names those inodes. The
+  descriptors stay held (pending) across failed snapshots, retries and polls until ownership moves to the held list,
+  and so do their identity, order and largest length: every pending segment must be listed newer than the active one
+  in each consistent snapshot, in the order any earlier pass saw it, never shorter; a pending segment that vanished
+  before the hand-over fails the follow (M4T03R23-104, -304, -402);
 - rotated segments must be exactly `log_segment_bytes` long and no held segment may shrink (`BACKFILL_LOG_REPLACED`);
   a previous active inode found nowhere after the slots were all filled by rotations is a lost segment
   (`BACKFILL_LOG_GAP`), with slots still free it cannot be a rotation (`BACKFILL_LOG_REPLACED`);
@@ -70,7 +72,8 @@ class HostLog:
         self.rotations = 0
         self.newer_seen: list = []   # (dev, ino) of the segments newer than the held active one, as last listed
         self.pending: dict = {}      # (dev, ino) -> Segment opened by a follow, held until ownership moves (304)
-        self.observed: dict = {}     # (dev, ino) -> the largest length seen of a segment observed newer than the active
+        self.observed: dict = {}     # (dev, ino) -> the largest length seen of a pending segment (held, 402)
+        self.orders: list = []       # the pending segments in the order each pass saw them, failed passes too (402)
         self.lengths: dict = {}      # (dev, ino) -> the largest length seen through a held descriptor
 
     def names(self):
@@ -95,14 +98,25 @@ class HostLog:
         self.lengths[s.id] = size
         return size
 
-    def _observe(self, stat):
-        """A segment observed newer than the active one (dev, ino, size): it must stay listed until it is owned, and
-        its length never decreases (an inode reused by a replacement shorter than what was observed)."""
-        ident, size = stat[:2], stat[2]
-        if size < self.observed.get(ident, 0):
-            raise LogError('BACKFILL_LOG_REPLACED', f'the segment {ident} observed newer than the active one shrank from '
-                                                     f'{self.observed[ident]} to {size} bytes: replaced')
-        self.observed[ident] = size
+    def _observe(self, seg):
+        """A pending segment observed through its held descriptor: it must stay listed until it is owned, and its
+        length never decreases."""
+        self.observed[seg.id] = self._length(seg)
+
+    def _first(self, name):
+        """The segment at `name` held from this first observation (opened; matched to a descriptor this reader already
+        holds by the fstat of the new one, which is then closed), or None when there is no such name."""
+        try:
+            seg = self._open(name)
+        except FileNotFoundError:
+            return None
+        known = self._held(seg.id)
+        if known is not None:
+            os.close(seg.fd)
+            return known
+        self.pending[seg.id] = seg
+        self._observe(seg)
+        return seg
 
     def open_count(self):
         return len(self.held) + len(self.pending)
@@ -119,18 +133,17 @@ class HostLog:
             st = self._stat(name)
             seg = self._held(st[:2]) if st is not None else None
             if seg is None:
-                try:
-                    seg = self._open(name)
-                except FileNotFoundError:
+                seg = self._first(name)
+                if seg is None:
                     continue
-                known = self._held(seg.id)
-                if known is not None:
-                    os.close(seg.fd)
-                    seg = known
-                else:
-                    self.pending[seg.id] = seg
             self._length(seg)
+            if seg.id in self.pending:
+                self._observe(seg)
             opened[name] = seg
+        # DC-R23c item 4: the order this pass saw its pending segments in is kept, whether or not the pass counts.
+        seen = tuple(seg.id for seg in opened.values() if seg.id in self.pending)
+        if seen and seen not in self.orders:
+            self.orders.append(seen)
         current = {n: s[:2] for n in self.names() if (s := self._stat(n)) is not None}
         if current != {n: seg.id for n, seg in opened.items()}:
             return None
@@ -195,12 +208,10 @@ class HostLog:
             self.attach()
             return
         active = self.held[-1]
-        now = self._stat('host.log')
-        if now is not None and now[:2] == active.id:
+        now = self._first('host.log')   # held from this first observation (M4T03R23-402)
+        if now is active:
             self._read()
             return
-        if now is not None:
-            self._observe(now)   # host.log names a newer inode than the active one
         for _ in range(LISTING_TRIES):
             snap = self.snapshot()
             if snap is None:
@@ -223,11 +234,17 @@ class HostLog:
                                                         f'lost or moved out of order: {self.newer_seen} then {order}')
             lost = [i for i in self.observed if i not in order]
             if lost:
-                raise LogError('BACKFILL_LOG_REPLACED', f'segments observed newer than ({active.dev},{active.ino}) are '
-                                                        f'in no segment name: {lost} (listed now: {order})')
+                raise LogError('BACKFILL_LOG_REPLACED', f'segments held newer than ({active.dev},{active.ino}) are in '
+                                                        f'no segment name: {lost} (listed now: {order})')
+            # M4T03R23-402: every pass, failed ones included, saw its pending segments in their order.
+            unordered = [seq for seq in self.orders if not subsequence(seq, order)]
+            if unordered:
+                raise LogError('BACKFILL_LOG_REPLACED', f'segments held newer than ({active.dev},{active.ino}) were '
+                                                        f'seen in another order: {unordered} (listed now: {order})')
             for n in newer:
-                self._observe((*snap[n].id, self._length(snap[n])))
+                self._observe(snap[n])
             self.newer_seen = order
+            self.orders = [tuple(order)] if order else []
             if at == ['host.log']:
                 self._read()
                 return
@@ -249,6 +266,7 @@ class HostLog:
             self.pending = {}
             self.newer_seen = []
             self.observed = {}
+            self.orders = []
             self._read()
             return
         raise LogError('BACKFILL_LOG_REPLACED', f'no consistent segment list in {LISTING_TRIES} tries while following')
@@ -303,6 +321,12 @@ class HostLog:
             os.close(s.fd)
         self.held = []
         self.pending = {}
+
+
+def subsequence(seq, order) -> bool:
+    """`seq` appears in `order` in the same relative order."""
+    it = iter(order)
+    return all(any(x == y for y in it) for x in seq)
 
 
 @dataclass

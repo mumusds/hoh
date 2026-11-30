@@ -99,19 +99,21 @@ def subtree_pids(cgroup: str) -> list[int]:
 
 def open_gate(gate: Path, limit: float = GATE_S) -> int:
     """The FIFO's write end once the barrier shell has opened its read end (ENXIO until then), at most `limit` s."""
-    bound = Deadline.after(limit)
-    while True:
+    def opened():
         try:
-            fd = os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
+            return [os.open(gate, os.O_WRONLY | os.O_NONBLOCK)]
         except OSError as exc:
-            if exc.errno != errno.ENXIO or bound.expired():
+            if exc.errno != errno.ENXIO:
                 raise SetupError('CLIENT_IDENTITY_UNREAD', {'gate': str(gate), 'error': str(exc)}) from None
-            bound.sleep(0.01)
-            continue
-        if not bound.accept(deadline.now()):   # M4T03R23-100 pattern a: opened only after the limit is not within it
-            os.close(fd)
-            raise SetupError('CLIENT_IDENTITY_UNREAD', {'gate': str(gate), 'error': f'opened after {limit} s'})
-        return fd
+            return None
+    got = Deadline.after(limit).wait(opened, 0.01)
+    if got.value is None:
+        raise SetupError('CLIENT_IDENTITY_UNREAD', {'gate': str(gate), 'error': f'not opened within {limit} s'})
+    fd = got.value[0]
+    if not got.ok:   # M4T03R23-100 pattern a: opened only after the limit is not within it
+        os.close(fd)
+        raise SetupError('CLIENT_IDENTITY_UNREAD', {'gate': str(gate), 'error': f'opened after {limit} s'})
+    return fd
 
 
 def unit_gone(state: dict) -> bool:
@@ -230,12 +232,10 @@ class Private:
         finally:
             log.close()
         socket = self.runtime / 'systemd/private'
-        answer = Deadline.after(MANAGER_WAIT)
-        while not (socket.exists() and answer.accept(deadline.now())):   # pattern a: an answer seen late is none
-            if self.child.poll() is not None or answer.expired():
-                raise SetupError('ENVELOPE_SETUP', {'manager': 'did not answer', 'exit': self.child.poll(),
-                                                    'log': (self.root / 'manager.log').read_text()[-2000:]})
-            answer.sleep(0.05)
+        # Pattern a, DC-R23c item 3: an answer seen late is none.
+        if not Deadline.after(MANAGER_WAIT).wait(socket.exists, 0.05, until=lambda: self.child.poll() is not None):
+            raise SetupError('ENVELOPE_SETUP', {'manager': 'did not answer', 'exit': self.child.poll(),
+                                                'log': (self.root / 'manager.log').read_text()[-2000:]})
         own = self.systemctl('show', '-p', 'ControlGroup', '--value').stdout.strip()
         real = self.real_show(self.scope, 'Id,ControlGroup,InvocationID')
         if not own.endswith('/' + self.scope) or real.get('ControlGroup') != own:
@@ -355,10 +355,13 @@ class Private:
     def no_expansion(self) -> list[str]:
         return ['--expand-environment=no'] if lifecycle.systemd_run_version() >= 254 else []
 
-    def client(self, n: int, argv: list, cwd: Path, path_env: str = '/usr/bin:/bin', observe_delay: float = 0.0,
-               role: str = 'client', poll=None) -> dict:
+    def client(self, n: int, argv: list, cwd: Path, *, ledger: Owned, path_env: str = '/usr/bin:/bin',
+               observe_delay: float = 0.0, role: str = 'client', poll=None) -> dict:
         """Decision 1 steps 1-4: the client as a transient service behind a FIFO barrier; its identity read and
-        registered before the release; its exit from the retained unit; the unit stopped and proven unloaded."""
+        registered before the release; its exit from the retained unit; the unit stopped and proven unloaded.
+
+        The unit is a duty of `ledger.child()` (DC-R23c item 1, M4T03R23-400): the caller's path or clone ledger holds
+        its row also when this call raises, and continues only when it reads back ended."""
         unit = f'hoh-m4-client-{self.exec_id}-{n}.service'
         gate = self.root / f'client-{n}.gate'
         out, err = self.root / f'client-{n}.out', self.root / f'client-{n}.err'
@@ -371,8 +374,9 @@ class Private:
                *[f'--setenv={k}={v}' for k, v in self.env(path_env).items()],
                '--', '/bin/sh', '-c', 'read _ < "$0"; exec taskset -c 0-3 "$@"', str(gate), *map(str, argv)]
         rec['systemd_run'] = run
-        # DC-R23b item 2: the unit is this call's from before its systemd-run, stopped by its name on every exit.
-        owner = Owned(f'client-{n}')
+        # DC-R23b item 2: the unit is owned from before its systemd-run, stopped by its name on every exit; its end is
+        # a fresh readback by name (DC-R23c item 2).
+        owner = ledger.child(f'client-{n}')
 
         def stop_client_unit():
             rec['stopped'] = self.stop_unit(unit)
@@ -380,17 +384,18 @@ class Private:
         try:
             started = owner.own('unit', unit, start=lambda: owned.run(run, env=self.env(), capture_output=True,
                                                                      text=True, timeout=SYSTEMD_RUN_S),
-                                stop=stop_client_unit, ended=lambda: unit_gone(rec['stopped']))
+                                stop=stop_client_unit, ended=lambda: self.unit_ended(unit))
             if started.returncode != 0:
                 raise SetupError('CLIENT_IDENTITY_UNREAD', {'systemd-run': started.stderr.strip()[-500:]})
-            bound, read = Deadline.after(IDENTITY_S), {}
-            while not bound.expired():
-                read = self.show(unit, 'Id,MainPID,ControlGroup,InvocationID,Slice,SubState')
-                if int(read.get('MainPID') or 0) > 0 and read.get('ControlGroup'):
-                    if not bound.accept(deadline.now()):   # M4T03R23-100 pattern a: read only after the 10 s
-                        read = {'late': read}
-                    break
-                bound.sleep(0.02)
+            last: dict = {}
+
+            def identity():
+                last['read'] = self.show(unit, 'Id,MainPID,ControlGroup,InvocationID,Slice,SubState')
+                return int(last['read'].get('MainPID') or 0) > 0 and bool(last['read'].get('ControlGroup'))
+            got = Deadline.after(IDENTITY_S).wait(identity, 0.02)
+            read = last.get('read', {})
+            if got.value and not got.ok:   # M4T03R23-100 pattern a: read only after the 10 s
+                read = {'late': read}
             pid = int(read.get('MainPID') or 0)
             read['MainPID'] = pid
             try:
@@ -410,17 +415,19 @@ class Private:
             rec['released_mono'] = released = deadline.now()
             if observe_delay:
                 time.sleep(observe_delay)
-            bound = Deadline.after(CLIENT_WAIT, released)
-            while True:
-                after = self.show(unit, 'SubState,Result,ExecMainPID,ExecMainCode,ExecMainStatus,ActiveState')
-                seen = deadline.now()
-                if after.get('SubState') in ('exited', 'failed') and bound.accept(seen):
-                    break
-                if bound.expired(seen):   # M4T03R23-100 pattern a: an exit first seen after CLIENT_WAIT is not within it
-                    raise SetupError('CLIENT_TIMEOUT', {'unit': unit, 'after': after})
+            state: dict = {}
+
+            def exited():
+                state['after'] = self.show(unit, 'SubState,Result,ExecMainPID,ExecMainCode,ExecMainStatus,ActiveState')
+                if state['after'].get('SubState') in ('exited', 'failed'):
+                    return True
                 if poll is not None:  # e.g. register the host unit this client starts, while it waits for it
                     poll()
-                bound.sleep(0.05)
+                return False
+            if not Deadline.after(CLIENT_WAIT, released).wait(exited, 0.05):
+                # M4T03R23-100 pattern a: an exit first seen after CLIENT_WAIT is not within it
+                raise SetupError('CLIENT_TIMEOUT', {'unit': unit, 'after': state.get('after')})
+            after = state['after']
             after['observed_after_release_s'] = round(deadline.now() - released, 3)
             for k in ('ExecMainPID', 'ExecMainCode', 'ExecMainStatus'):
                 after[k] = int(after.get(k) or 0)
@@ -441,6 +448,10 @@ class Private:
             raise SetupError('CLIENT_STOP', {'unit': unit, 'stopped': rec.get('stopped'), 'ended': rec['ended']})
         return rec
 
+    def unit_ended(self, unit: str) -> bool:
+        """A fresh readback by name: the unit is unloaded, or loaded but inactive or failed."""
+        return unit_gone(self.show(unit, 'LoadState,ActiveState,SubState'))
+
     def stop_unit(self, unit: str) -> dict:
         stop = self.systemctl('stop', unit)
         state = self.show(unit, 'LoadState,ActiveState,SubState')
@@ -456,9 +467,11 @@ class Private:
         """Decision 1: the launcher service waits only; the driver runs in the literal scope it asks for inside the
         delegated tree (systemd-run --user --scope from a unit of this manager), within the envelope and taskset.
 
-        Both units are `owner`'s from before the systemd-run (DC-R23b item 2, M4T03R23-301): the duty stops the scope
-        and the launcher service by their names, known here before the start, also when the start or the guardian's
-        registration after it raises; it has ended when both read back unloaded, inactive or failed."""
+        Both units are duties of `owner` (the driver's child of its path ledger) from before the systemd-run (DC-R23b
+        item 2, M4T03R23-301), stopped by their names, known here before the start, also when the start or the
+        guardian's registration after it raises. The launcher creates the scope (DC-R23c item 2, M4T03R23-401): it is
+        stopped first and read back ended before the scope is stopped, so it cannot start the scope after the scope's
+        stop; each has ended when a fresh readback after both stops says unloaded, inactive or failed."""
         unit = f'hoh-m4-driver-{self.exec_id}-{path}.service'
         scope = f'hoh-m4-driver-{self.exec_id}-{path}-run.scope'
         exit_file = files / 'driver.exit'
@@ -473,17 +486,15 @@ class Private:
         rec = {'unit': unit, 'scope': scope, 'argv': [str(a) for a in argv], 'systemd_run': run,
                'exit_file': str(exit_file)}
 
-        def stop_units():
-            rec['stopped'] = [self.stop_unit(scope), self.stop_unit(unit)]
-            return rec['stopped']
-
-        def units_ended():
-            states = rec.get('stopped') or [self.show(u, 'LoadState,ActiveState,SubState') for u in (scope, unit)]
-            return all(unit_gone(s) for s in states)
-        started = owner.own('unit', {'unit': unit, 'scope': scope},
-                            start=lambda: owned.run(run, env=self.env(), capture_output=True, text=True,
-                                                    timeout=SYSTEMD_RUN_S),
-                            stop=stop_units, ended=units_ended)
+        def stopper(name):
+            def stop():
+                rec.setdefault('stopped', {})[name] = self.stop_unit(name)
+                return rec['stopped'][name]
+            return stop
+        scope_duty = owner.register('scope', scope, stop=stopper(scope), ended=lambda: self.unit_ended(scope))
+        started = owner.own('unit', unit, start=lambda: owned.run(run, env=self.env(), capture_output=True, text=True,
+                                                                 timeout=SYSTEMD_RUN_S),
+                            stop=stopper(unit), ended=lambda: self.unit_ended(unit), creates=[scope_duty])
         rec['started'] = started.returncode
         if started.returncode != 0:
             raise SetupError('DRIVER_IDENTITY_UNREAD', {'systemd-run': started.stderr.strip()[-500:]})
@@ -587,7 +598,7 @@ class BarrierClient:
     `stop()` ends its wait (ClientStopped), so the thread's own finally stops and unloads the unit, and waits for the
     thread (M4T03R23-300). The constructor starts nothing: `start()` does, so the owner holds the object first."""
 
-    def __init__(self, p: 'Private', n: int, argv: list, cwd: Path, poll, view: dict):
+    def __init__(self, p: 'Private', n: int, argv: list, cwd: Path, poll, view: dict, ledger: Owned):
         self.p, self.n, self.argv, self.cwd = p, n, argv, cwd
         self.unit = f'hoh-m4-client-{p.exec_id}-{n}.service'
         self.rec: dict | None = None
@@ -606,7 +617,7 @@ class BarrierClient:
 
         def run():
             try:
-                self.rec = p.client(n, argv, cwd=cwd, poll=polled)
+                self.rec = p.client(n, argv, cwd=cwd, poll=polled, ledger=ledger)
             except BaseException as exc:  # noqa: BLE001 -- handed to the orchestrator through result()
                 self.error = exc
                 self.view['error'] = exc.record() if isinstance(exc, SetupError) else f'{type(exc).__name__}: {exc}'
@@ -720,10 +731,10 @@ class Backfill:
         made: list = []
         client_unit = f'hoh-m4-client-{self.p.exec_id}-{n}.service'
 
-        def client():
+        def client(ledger: Owned):
             view: dict = {}
             rec['clients'].append(view)
-            made.append(BarrierClient(self.p, n, argv, project, register_host, view))
+            made.append(BarrierClient(self.p, n, argv, project, register_host, view, ledger))
             return made[-1].start()
 
         def client_stop(_client) -> dict:

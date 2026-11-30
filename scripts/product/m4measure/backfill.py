@@ -31,7 +31,6 @@ import http.client
 import json
 import os
 from pathlib import Path
-import select
 import signal
 import time
 from typing import Callable, Optional
@@ -118,11 +117,11 @@ def wait_ready(project, since, limit, not_pid=None, poll=None):
             start = start_time(info['pid'])
             if start is not None and not bound.expired():
                 identity = (info['pid'], start, boot_id())
-                if healthz(info['port'], Deadline(bound.end).earliest(Deadline.after(HEALTHZ_S))):
-                    done = deadline.now()
-                    if bound.accept(done):
-                        return {'identity': identity, 'host': info, 'ready_mono': done, 'late_mono': None}
-                    late = done
+                got = bound.call(lambda: healthz(info['port'], Deadline(bound.end).earliest(Deadline.after(HEALTHZ_S))))
+                if got.ok:
+                    return {'identity': identity, 'host': info, 'ready_mono': got.at, 'late_mono': None}
+                if got.value:
+                    late = got.at
                     break
         bound.sleep(POLL_S)
     return {'identity': identity, 'host': None, 'ready_mono': None, 'late_mono': late}
@@ -138,12 +137,12 @@ def kill(identity):
             raise ProcessLookupError(f'{pid} is no longer the host started at {start}')
         signal.pidfd_send_signal(fd, signal.SIGKILL)
         killed = deadline.now()
-        bound = Deadline.after(KILL_END_S, killed)
-        p = select.poll()
-        p.register(fd, select.POLLIN)
-        if not p.poll(bound.remaining() * 1000):
-            raise TimeoutError(f'host {pid} did not end within {KILL_END_S} s of SIGKILL')
-        return killed, deadline.now()
+        # DC-R23c item 3 (M4T03R23-403): the end counts only if it was observed by KILL_END_S after the signal.
+        ended = Deadline.after(KILL_END_S, killed).readable(fd)
+        if not ended.ok:
+            raise TimeoutError(f'host {pid} did not end within {KILL_END_S} s of SIGKILL'
+                               + (f' (its end was observed {ended.late:.3f} s late)' if ended.late else ''))
+        return killed, ended.at
     finally:
         os.close(fd)
 
@@ -166,20 +165,22 @@ def sse_reconcile(host, after, bound):
         r = c.getresponse()
         if r.status != 200:
             return None
-        seen = b''
-        while not bound.expired():
-            sock.settimeout(bound.remaining())
-            try:
-                chunk = r.read1(65536)
-            except TimeoutError:
-                return None
-            if not chunk:
-                return None
-            seen += chunk
-            if b'reconcile.completed' in seen:
-                got = deadline.now()
-                return got if bound.accept(got) else None
-        return None
+        def received():
+            seen = b''
+            while not bound.expired():
+                sock.settimeout(bound.remaining())
+                try:
+                    chunk = r.read1(65536)
+                except TimeoutError:
+                    return False
+                if not chunk:
+                    return False
+                seen += chunk
+                if b'reconcile.completed' in seen:
+                    return True
+            return False
+        got = bound.call(received)
+        return got.at if got.ok else None
     except (OSError, ValueError):
         return None
     finally:
@@ -197,16 +198,17 @@ class LaunchError(ValueError):
 @dataclass
 class Launch:
     """How the subcase starts its client and reads its unit: the release dispatcher's private manager (R2) or a test's
-    own manager. `client()` starts `hoh attach <run> --output json` and returns an object with `poll()` (exit code or
-    None) and `result()` (exit, stderr), or None when it started nothing (component tests); `unit(pid)` reads back the
-    unit of a host (MainPID must be pid); `stop()` stops the host through its unit.
+    own manager. `client(ledger)` starts `hoh attach <run> --output json` and returns an object with `poll()` (exit
+    code or None) and `result()` (exit, stderr), or None when it started nothing (component tests); `ledger` is the
+    clone ledger's child for what the client start registers (DC-R23c item 1: the private manager's client unit);
+    `unit(pid)` reads back the unit of a host (MainPID must be pid); `stop()` stops the host through its unit.
 
     The client's duties (DC-R23b item 2, M4T03R23-300): `client_stop(client)` stops it by `client_identity`, which is
     known before the start (the private manager's client unit name), also when `client()` raised partway (client None);
     `client_ended(client)` reads back True, False or None (unknown). Without them the object's own `stop()` is used and
     it has ended when `poll()` is not None; a client the subcase cannot stop and that has not ended blocks the next
     clone."""
-    client: Callable[[], object]
+    client: Callable[[Owned], object]
     unit: Callable[[int], dict]
     stop: Callable[[], dict]
     client_identity: object = None
@@ -280,10 +282,12 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
     (the release entry; needs `helper`), the clone step of D-R3-1 runs before the first client call and its checks
     after each host start; `fixture_root` is the prepared fixture's root, which the step refuses to write under.
 
-    Everything the clone starts or holds is an `Owned` duty registered before its start (DC-R23b item 2): host.log's
-    descriptors, the host (by its unit, before the client that starts it) and the client. Leaving the clone, normally or
-    early, ends each and reads back whether it ended; `resources_ended` is True only when every one did, and the phase
-    starts the next clone only then (M4T03R23-300)."""
+    Everything the clone starts or holds is a duty of the clone's ledger, the one top-level `Owned` of the clone
+    (DC-R23c item 1), registered before its start (DC-R23b item 2): host.log's descriptors, the host (by its unit, before
+    the client that starts it), the client, and the client's own child ledger (its unit). The client creates the host
+    and its child's unit (DC-R23c item 2): it is stopped first and read back ended before them. Leaving the clone,
+    normally or early, stops each and then reads every one back afresh; `resources_ended` is True only when every one
+    ended, and the phase starts the next clone only then (M4T03R23-300, -400)."""
     hooks = hooks or Hooks()
     project = Path(project)
     segment_bytes, segments = observability(project)
@@ -321,9 +325,9 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         return rec['stop']
 
     def host_ended():
+        # Fresh: every host identity seen is read back (a pid with its start time); the stop must have been proven.
         alive = [list(i) for i in dict.fromkeys(i for i in seen if i) if start_time(i[0]) == i[1]]
-        if alive:
-            bad.append({'code': 'BACKFILL_STOP', 'detail': f'hosts not ended after the stop: {alive}'})
+        rec['hosts_alive_after_stop'] = alive
         return stopped[0] and not alive
 
     def stop_client(client):
@@ -364,8 +368,10 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         # (b) Registered before the client call: a client call that fails may still have started the host and the
         # client; each is stopped by an identity known before the start (the host's unit, the client's unit).
         host_duty = owner.register('host', name, stop=stop_host, ended=host_ended)
-        box['client'] = owner.own('client', launch.client_identity, start=lambda: launch.client(),
-                                  stop=client_duty_stop, ended=client_duty_ended)
+        client_ledger = owner.child(f'client-{name}')
+        box['client'] = owner.own('client', launch.client_identity, start=lambda: launch.client(client_ledger),
+                                  stop=client_duty_stop, ended=client_duty_ended,
+                                  creates=[host_duty, client_ledger.place])
         client_duty = owner.duties[-1]
         watch.client = box['client']
         first = wait_ready(project, t0, min(FIRST_READY_S, budget.end - t0), poll=poll_log)
@@ -386,21 +392,22 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         if rebind:
             bad += clone_project.after_start(helper, project, rec['project_row'], host=first['host'])
         poll_log()
-        trigger = ready_line = None
-        while not budget.expired():
+
+        def scan():
             poll_log()
             found, _ = records_of(log)
             mine = [r for r in found if r.identity == ident and r.kind == 'progress']
             if kill_it:
-                trigger = next((r for r in mine if 0 < r.indexed_through < r.target_watermark), None)
-                if trigger is not None or any(r.index_ready for r in mine):
-                    break
-            else:
-                ready_line = next((r for r in mine if r.index_ready), None)
-                if ready_line is not None:
-                    rec['index_ready_s'] = deadline_now() - t0
-                    break
-            budget.sleep(POLL_S)
+                hit = next((r for r in mine if 0 < r.indexed_through < r.target_watermark), None)
+                return ('trigger', hit) if hit is not None else ('ready', None) if any(r.index_ready for r in mine) \
+                    else None
+            hit = next((r for r in mine if r.index_ready), None)
+            return ('ready', hit) if hit is not None else None
+        # DC-R23c item 3: a line counts only if it was read by the deadline.
+        scanned = budget.wait(scan, POLL_S)
+        trigger = scanned.value[1] if scanned.ok and scanned.value[0] == 'trigger' else None
+        if scanned.ok and not kill_it:
+            rec['index_ready_s'] = scanned.at - t0
         if kill_it:
             if trigger is None:
                 bad.append({'code': 'BACKFILL_KILL_MISSED', 'detail': 'no progress line with 0 < indexed_through < '
@@ -462,18 +469,15 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
             if hooks.reread_after_restart_progress:
                 rec['last_progress_is_restarted'] = bool(found) and [r for r in found if r.kind == 'progress'][-1].identity == restarted
             ident = restarted
-        ready_at = None
-        while not budget.expired():
+        def ready_read():
             poll_log()
             found, _ = records_of(log)
-            if any(r.identity == ident and r.index_ready for r in found):
-                ready_at = deadline_now()
-                break
-            budget.sleep(POLL_S)
-        if budget.accept(ready_at):
-            rec['index_ready_s'] = ready_at - t0
+            return any(r.identity == ident and r.index_ready for r in found)
+        ready = budget.wait(ready_read, POLL_S)
+        if ready.ok:
+            rec['index_ready_s'] = ready.at - t0
         else:   # (a) judged by when the line was read, never by a read that started before the deadline
-            rec['index_ready_late_s'] = None if ready_at is None else ready_at - t0
+            rec['index_ready_late_s'] = None if not ready.value else ready.at - t0
             bad.append({'code': 'BACKFILL_NOT_READY', 'detail': 'index_ready=true not read before the deadline'})
         rec['client'] = client_result(watch, t0)
         if rec['client'].get('facility_fail'):
@@ -546,14 +550,14 @@ def client_result(watch, t0):
     """The client's exit and stderr (facility observation): not ended within 120 s of t0 is a facility FAIL, judged by
     the cached time its end was first seen while the backfill ran (M4T03R23-100, -302); a client still running when
     the index is ready is watched on to the end of its own bound, never to the backfill's."""
-    bound = Deadline(t0 + CLIENT_FACILITY_S)
-    watch.observe()
-    while watch.client is not None and watch.ended_at is None and not bound.expired():
-        bound.sleep(POLL_S)
+    def ended():
         watch.observe()
+        return watch.ended_at is not None
+    if watch.client is not None:
+        Deadline(t0 + CLIENT_FACILITY_S).wait(ended, POLL_S)
     if watch.client is None:
         return {'exit': None, 'facility_fail': False, 'started': False}
-    if not bound.accept(watch.ended_at):
+    if not within(t0, watch.ended_at, CLIENT_FACILITY_S):   # the cached moment its end was first seen
         return {'exit': watch.client.poll(), 'facility_fail': True, 'ended_after_s': None if watch.ended_at is None
                 else watch.ended_at - t0, 'detail': f'client not ended within {CLIENT_FACILITY_S} s'}
     exit_code, stderr = watch.client.result()

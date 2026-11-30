@@ -291,11 +291,9 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path, rc_c
             Owned(f'cell-{mode}') as cell_owner:
         p = cell_owner.popen(argv, env=env, stdout=so, stderr=se, start_new_session=True)
         ready = out / 'driver/ready'
-        while not ready.exists() and p.poll() is None and not setup.reached():
-            setup.sleep(0.2)
-        ready_seen = deadline.now() if ready.exists() else None
-        # M4T03R23-100 pattern a: a ready first seen after SETUP_LIMIT is not ready within it.
-        got_ready = setup.accept(ready_seen)
+        # M4T03R23-100 pattern a, DC-R23c item 3: a ready first seen after SETUP_LIMIT is not ready within it.
+        seen = setup.wait(ready.exists, 0.2, until=lambda: p.poll() is not None)
+        ready_seen, got_ready = (seen.at if seen.value else None), seen.ok
         identities = json.loads((out / 'driver/identities.json').read_text()) if got_ready else None
         ended_at = None
         if got_ready and mode in ('rc_cancel', 'rcgkill'):

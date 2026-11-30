@@ -20,7 +20,7 @@ from pathlib import Path
 import admission, envelope, lifecycle
 from locks import holds_lock
 from proc import append_jsonl, cgroup_of, identity, now, start_time, write_json
-from deadline import Deadline
+from deadline import Deadline, ordered
 
 PHASE_GRACE = 5.0
 SAMPLE_EVERY = 1.0
@@ -340,10 +340,10 @@ class Guardian:
     def verdict(self, end: float) -> dict:
         if self.final_verdict is not None:
             return self.final_verdict
-        cut = Deadline(end)
-        verdict = admission.evaluate([w for w in self.windows if not w.get('post_window') and cut.accept(w['mono'])],
+        # Recorded observations up to the cut (an ordering of two recorded moments: deadline.ordered).
+        verdict = admission.evaluate([w for w in self.windows if not w.get('post_window') and ordered(w['mono'], end)],
                                      self.sample_start, end, self.tree())
-        found = [v for v in self.envelope_violations if not v.get('post_window') and cut.accept(v['mono'])]
+        found = [v for v in self.envelope_violations if not v.get('post_window') and ordered(v['mono'], end)]
         if found:  # decision 1: REFERENCE_ENV_MISMATCH, category envelope; the noise verdict is kept beside it
             verdict = {'status': 'MISMATCH', 'reason': 'REFERENCE_ENV_MISMATCH', 'category': 'envelope',
                        'mismatches': [dict(v, key='envelope') for v in found[:20]], 'violations': len(found),

@@ -3001,7 +3001,7 @@ class BackfillRelease(unittest.TestCase):
         import backfill,types
         from unittest import mock
         project=tmpdir(self)/'p';(project/'.hoh').mkdir(parents=True);stops=[]
-        launch=backfill.Launch(client=lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
+        launch=backfill.Launch(client=lambda ledger:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
                                unit=lambda pid:{'MainPID':str(pid)},stop=lambda:stops.append(1) or {'exit':0})
         ready={'identity':(os.getpid(),'1','b'),'host':{},'ready_mono':backfill.mono()}
         with mock.patch.object(backfill,'wait_ready',return_value=ready):
@@ -3399,7 +3399,7 @@ class CloneProject(unittest.TestCase):
         # In the subcase: the record keeps the project row, no client (no host) is started.
         _root2,_h,project2=self.store([('p-fixture','/prepared/R/project',1,'now')])
         clients=[]
-        launch=backfill.Launch(client=lambda:clients.append(1),unit=lambda pid:{},stop=lambda:{})
+        launch=backfill.Launch(client=lambda ledger:clients.append(1),unit=lambda pid:{},stop=lambda:{})
         rec=backfill.subcase('backfill-normal',project2,launch,kill_it=False,out=None,helper=helper,rebind=True,
                              deadline=backfill.mono()+5)
         self.assertEqual((rec['status'],rec['reason']),('FAIL','BACKFILL_CLONE_PROJECT'),rec)
@@ -3439,7 +3439,7 @@ class CloneProject(unittest.TestCase):
         import backfill,types
         _root,helper,project=self.store([('p-fixture','/prepared/R/project',1,'now'),('p-new','/clone/project',1,'now')])
         clients=[]
-        launch=backfill.Launch(client=lambda:clients.append(1),unit=lambda pid:{},stop=lambda:{})
+        launch=backfill.Launch(client=lambda ledger:clients.append(1),unit=lambda pid:{},stop=lambda:{})
         rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True,
                              deadline=backfill.mono()+5)
         self.assertEqual((rec['status'],rec['reason']),('FAIL','BACKFILL_CLONE_PROJECT'),rec)
@@ -3449,7 +3449,7 @@ class CloneProject(unittest.TestCase):
         from unittest import mock
         _root,helper,project=self.store([('p-fixture','/prepared/R/project',1,'now')])
         stops=[]
-        launch=backfill.Launch(client=lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
+        launch=backfill.Launch(client=lambda ledger:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
                                unit=lambda pid:{'MainPID':str(pid)},stop=lambda:stops.append(1) or {'exit':0})
         ready={'identity':(os.getpid(),'1','b'),'host':{'project_id':'p-other','host_epoch':1},'ready_mono':backfill.mono()}
         with mock.patch.object(backfill,'wait_ready',return_value=ready):
@@ -3613,7 +3613,7 @@ class OutboxInvariants(unittest.TestCase):
         from unittest import mock
         helper,project,db,readback=self.store()
         clients=[]
-        def client():
+        def client(ledger):
             # The host settles its runtime notice at its first start: a snapshot taken after this would not be the
             # fixture's (its counts would differ from the manifest's).
             clients.append(1);self.settle(db)
@@ -3639,7 +3639,7 @@ class OutboxInvariants(unittest.TestCase):
         helper,project,db,readback=self.store()
         forged=copy.deepcopy(readback);forged['outbox_by_kind_recipient_state']['decision.applied/runtime/PENDING']=2
         clients=[]
-        launch=backfill.Launch(client=lambda:clients.append(1),unit=lambda pid:{},stop=lambda:{})
+        launch=backfill.Launch(client=lambda ledger:clients.append(1),unit=lambda pid:{},stop=lambda:{})
         rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True,
                              fixture_readback=forged,deadline=backfill.mono()+5)
         self.assertEqual((rec['status'],rec['reason']),('FAIL','BACKFILL_INVARIANT'),rec)
@@ -3663,7 +3663,7 @@ class DriverExitFile(unittest.TestCase):
         import owned
         driver=setup.Driver.__new__(setup.Driver);driver.dir=d;driver.rec=None;driver.done=False
         driver.owner=owned.Owned('driver-test')
-        driver.wait(30)
+        driver.wait_exit(30)
         self.assertEqual(driver.finish()['exit'],7)
         self.assertEqual(writer.wait(30),0)
         self.assertEqual(sorted(p.name for p in d.iterdir()),['driver.exit'])
@@ -3698,7 +3698,7 @@ class R23LifecycleEdges(unittest.TestCase):
         stops=[]
         def stop():
             stops.append(1);host.terminate();host.wait(10);return {'exit':0}
-        launch=backfill.Launch(lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),lambda pid:{'MainPID':str(pid)},stop)
+        launch=backfill.Launch(lambda ledger:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),lambda pid:{'MainPID':str(pid)},stop)
         import deadline
         with mock.patch.object(deadline,'now',side_effect=lambda:now[0]),\
              mock.patch.object(backfill,'host_json',return_value={'pid':ident[0],'port':12345}),\
@@ -3780,7 +3780,7 @@ class R23LifecycleEdges(unittest.TestCase):
         import backfill,types
         from unittest import mock
         project=tmpdir(self);(project/'.hoh').mkdir();children=[];stops=[];waited=[]
-        def launched():
+        def launched(ledger):
             children.append(self.child())
             def poll():
                 waited.append(1);return children[0].poll()
@@ -3801,7 +3801,7 @@ class R23LifecycleEdges(unittest.TestCase):
         # M4T03R23-101: responsibility is registered before the first step that can fail (the client call itself).
         import backfill
         project=tmpdir(self);(project/'.hoh').mkdir();stops=[]
-        def client():raise backfill.LaunchError('CLIENT_IDENTITY_UNREAD','client 1 not released')
+        def client(ledger):raise backfill.LaunchError('CLIENT_IDENTITY_UNREAD','client 1 not released')
         launch=backfill.Launch(client,lambda pid:{},lambda:stops.append(1) or {'exit':0})
         rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,deadline=backfill.mono()+5)
         self.assertEqual((rec['status'],rec['reason']),('FAIL','CLIENT_IDENTITY_UNREAD'),rec)
@@ -3813,7 +3813,7 @@ class R23LifecycleEdges(unittest.TestCase):
         from unittest import mock
         project=tmpdir(self);(project/'.hoh').mkdir();host=self.child()
         ident=(host.pid,backfill.start_time(host.pid),backfill.boot_id())
-        launch=backfill.Launch(lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
+        launch=backfill.Launch(lambda ledger:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
                                lambda pid:{'MainPID':str(pid)},lambda:{'exit':0})
         ready={'identity':ident,'host':{},'ready_mono':backfill.mono()}
         with mock.patch.object(backfill,'wait_ready',return_value=ready):
@@ -3821,7 +3821,7 @@ class R23LifecycleEdges(unittest.TestCase):
         self.assertIn('BACKFILL_STOP',[b['code'] for b in rec['failures']],rec['failures'])
         self.assertFalse(rec['host_down'])
         def failing():raise backfill.LaunchError('BACKFILL_STOP',{'exit':1,'ActiveState':'active'})
-        launch=backfill.Launch(lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
+        launch=backfill.Launch(lambda ledger:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
                                lambda pid:{'MainPID':str(pid)},failing)
         with mock.patch.object(backfill,'wait_ready',return_value=dict(ready,identity=(os.getpid(),'1','b'))):
             rec=backfill.subcase('backfill-kill',project,launch,kill_it=True,out=None,deadline=backfill.mono()+0.3)
@@ -3991,12 +3991,14 @@ class R23PatternSites(unittest.TestCase):
         ended=[]
         class P:
             exec_id='t'
-            def client(self,n,argv,cwd,poll):
+            def client(self,n,argv,cwd,poll,ledger):
                 time.sleep(0.3);ended.append(1);raise private.SetupError('CLIENT_IDENTITY_UNREAD','no identity')
         view={}
+        import owned
         from unittest import mock
         with mock.patch.object(private,'BARRIER_WAIT',0.05):
-            with self.assertRaises(backfill.LaunchError):private.BarrierClient(P(),1,['hoh'],Path('.'),lambda:None,view).start()
+            with self.assertRaises(backfill.LaunchError):
+                private.BarrierClient(P(),1,['hoh'],Path('.'),lambda:None,view,owned.Owned('t')).start()
         self.assertEqual(ended,[1]);self.assertTrue(view['thread_ended'],view)
     def test_a_unit_readback_proves_a_stop_only_when_the_unit_no_longer_runs(self):
         import private
@@ -4126,11 +4128,11 @@ class R23PatternSitesMore(unittest.TestCase):
             time.sleep(0.12);return 'empty'
         end=time.monotonic()+0.05
         with mock.patch.object(phases.lifecycle,'cgroup_state',side_effect=slow_empty):
-            state,seen=phases.settle('/x',(1,2),end)
-        self.assertEqual(state,'empty');self.assertGreater(seen,end)
+            state,seen,emptied=phases.settle('/x',(1,2),end)
+        self.assertEqual((state,emptied),('empty',False));self.assertGreater(seen,end)
         with mock.patch.object(phases.lifecycle,'cgroup_state',return_value='empty'):
-            state,seen=phases.settle('/x',(1,2),time.monotonic()+5)
-        self.assertEqual(state,'empty')
+            state,seen,emptied=phases.settle('/x',(1,2),time.monotonic()+5)
+        self.assertEqual((state,emptied),('empty',True))
     def test_helper_reads_inside_the_backfill_budget_are_clamped_to_it(self):
         import candidate_readback
         d=tmpdir(self);helper=d/'slow-helper'
@@ -4149,7 +4151,7 @@ class R23PatternSitesMore(unittest.TestCase):
         project=tmpdir(self)/'p';(project/'.hoh').mkdir(parents=True);seen=[]
         def before(helper,db,readback):
             seen.append(candidate_readback.budget_end());raise candidate_readback.ReadbackError('stop here')
-        launch=backfill.Launch(client=lambda:None,unit=lambda pid:{},stop=lambda:{})
+        launch=backfill.Launch(client=lambda ledger:None,unit=lambda pid:{},stop=lambda:{})
         with mock.patch.object(candidate_readback,'outbox_before',side_effect=before):
             end=backfill.mono()+50
             rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=Path('h'),
@@ -4211,7 +4213,10 @@ class R23bPrimitives(unittest.TestCase):
         def interrupted():raise KeyboardInterrupt
         o.register('b','b',stop=interrupted,ended=lambda:True)
         with self.assertRaises(KeyboardInterrupt):o.close()
-        self.assertEqual(stopped,['a']);self.assertEqual([r['ended'] for r in o.rows()],[True,None])
+        # DC-R23c item 2: the stop of a still ran; every end is a fresh readback after all stops (here True for both),
+        # and the interrupted stop is recorded.
+        self.assertEqual(stopped,['a']);self.assertEqual([r['ended'] for r in o.rows()],[True,True])
+        self.assertIn('KeyboardInterrupt',o.rows()[1]['stop_error'])
     def test_an_owned_child_is_terminated_and_waited_when_its_block_is_left_early(self):
         import owned
         with self.assertRaises(ValueError):
@@ -4236,7 +4241,7 @@ class R23bClone(unittest.TestCase):
         import backfill,types
         from unittest import mock
         project=tmpdir(self);(project/'.hoh').mkdir();p=self.child();stops=[]
-        launch=backfill.Launch(lambda:types.SimpleNamespace(poll=p.poll,result=lambda:(p.wait(),'')),lambda pid:{},
+        launch=backfill.Launch(lambda ledger:types.SimpleNamespace(poll=p.poll,result=lambda:(p.wait(),'')),lambda pid:{},
                                lambda:stops.append('host') or {'exit':0,'ActiveState':'inactive'})
         with mock.patch.object(backfill,'CLIENT_FACILITY_S',0.1),\
              mock.patch.object(backfill,'wait_ready',return_value={'identity':None,'host':None,'ready_mono':None}):
@@ -4257,7 +4262,7 @@ class R23bClone(unittest.TestCase):
         project=tmpdir(self);(project/'.hoh').mkdir();p=self.child();stopped=[]
         def client_stop(client):
             stopped.append(client is not None);p.terminate();p.wait(10);return {'exit':p.returncode}
-        launch=backfill.Launch(lambda:types.SimpleNamespace(poll=p.poll,result=lambda:(p.wait(),'')),lambda pid:{},
+        launch=backfill.Launch(lambda ledger:types.SimpleNamespace(poll=p.poll,result=lambda:(p.wait(),'')),lambda pid:{},
                                lambda:{'exit':0},client_identity='hoh-m4-client-x-1.service',client_stop=client_stop,
                                client_ended=lambda client:p.poll() is not None)
         with mock.patch.object(backfill,'wait_ready',return_value={'identity':None,'host':None,'ready_mono':None}):
@@ -4269,7 +4274,7 @@ class R23bClone(unittest.TestCase):
     def test_a_client_start_that_raises_partway_is_stopped_by_identity_and_an_unknown_end_blocks(self):
         import backfill
         project=tmpdir(self);(project/'.hoh').mkdir();stopped=[]
-        def client():raise backfill.LaunchError('CLIENT_IDENTITY_UNREAD','client 1 not released')
+        def client(ledger):raise backfill.LaunchError('CLIENT_IDENTITY_UNREAD','client 1 not released')
         launch=backfill.Launch(client,lambda pid:{},lambda:{'exit':0},client_identity='hoh-m4-client-x-1.service',
                                client_stop=lambda c:stopped.append(c) or {},client_ended=lambda c:None)
         rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,deadline=backfill.mono()+5)
@@ -4291,7 +4296,7 @@ class R23bClone(unittest.TestCase):
         original=backfill.records_of
         def records(log):
             clock[0]=230.0;return original(log)
-        launch=backfill.Launch(lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
+        launch=backfill.Launch(lambda ledger:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
                                lambda pid:{'MainPID':str(pid)},lambda:{'exit':0})
         with mock.patch('time.monotonic',side_effect=lambda:clock[0]),\
              mock.patch.object(backfill,'wait_ready',side_effect=ready),\
@@ -4321,14 +4326,18 @@ class R23bDriver(unittest.TestCase):
         p.no_expansion=lambda:[];p.root=d
         def register(item):raise private.SetupError('SETUP_UNREGISTERED','injected refusal after unit start')
         p.register=register
-        p.show=lambda *a:{'InvocationID':'owned'}
+        states={}
+        def show(unit,*a):
+            return {'InvocationID':'owned',**states.get(unit,{'LoadState':'loaded','ActiveState':'active'})}
+        p.show=show
         def stop_unit(unit):
             stops.append(unit)
             if state=='not-found':
                 for c in children:
                     if c.poll() is None:c.terminate()
                     c.wait(5)
-            return {'LoadState':state} if state=='not-found' else {'LoadState':'loaded','ActiveState':state}
+            states[unit]={'LoadState':state} if state=='not-found' else {'LoadState':'loaded','ActiveState':state}
+            return dict(states[unit])
         p.stop_unit=stop_unit
         return p
     def started(self,children):
@@ -4343,8 +4352,10 @@ class R23bDriver(unittest.TestCase):
         return run
     def driver(self,p,d):
         import setup,types
+        import owned
         chain=types.SimpleNamespace(base=d,path='service',project=d,host={'pid':1,'start_time':'x'},after=0,agent=d,
-                                    m4_measure='dummy',p=p,host_unit=lambda:'owned-host.service')
+                                    m4_measure='dummy',p=p,host_unit=lambda:'owned-host.service',
+                                    ledger=owned.Owned('measure-service'))
         return setup.Driver(chain,1,1)
     def test_a_launcher_whose_registration_fails_after_its_start_is_stopped_by_name(self):
         # Codex's injection: systemd-run succeeded, the guardian refused the registration; Driver.rec stayed None and
@@ -4357,7 +4368,8 @@ class R23bDriver(unittest.TestCase):
             with self.assertRaises(private.SetupError) as e:driver.start()
         self.assertEqual(e.exception.reason,'SETUP_UNREGISTERED')
         rec=driver.finish()
-        self.assertEqual(stops,['hoh-m4-driver-r23b-service-run.scope','hoh-m4-driver-r23b-service.service'])
+        # DC-R23c item 2 (M4T03R23-401): the launcher, which can create the scope, is stopped first.
+        self.assertEqual(stops,['hoh-m4-driver-r23b-service.service','hoh-m4-driver-r23b-service-run.scope'])
         self.assertIsNotNone(children[0].poll());self.assertIs(rec['stop_ok'],True)
     def test_a_driver_unit_read_back_running_after_its_stop_is_not_ended(self):
         import private
@@ -4430,10 +4442,16 @@ class R23bCompletion(unittest.TestCase):
 
 class R23bHostLog(unittest.TestCase):
     """M4T03R23-304: the snapshot's descriptors are held, identity is the fstat of the held descriptor, an observed
-    segment's length never decreases; the true replacement is refused whether or not its inode is reused."""
+    segment's length never decreases; the true replacement is refused whether or not its inode is reused.
+
+    DC-R23c item 4 (M4T03R23-402) moved the first observation of a new host.log from a stat to an open: a replacement
+    before the reader's first contact with B is one the reader never observed (its stream is then a consistent
+    rotation history without B, as for any polling reader). The replacements below come right after that first
+    contact: the poll's stat of host.log on f5f24198, its open now."""
     class Reused:
         """os for backfill_log, except that stat and fstat report `alias` (a real (dev, ino)) as `as_ino`: the
-        filesystem reusing the unlinked inode for the replacement, forced (what ext4 did in the reviewer's run)."""
+        filesystem reusing the unlinked inode for the replacement, forced (what ext4 did in the reviewer's run). A
+        kernel reuses only an inode nobody holds: `held` says whether this reader holds the original."""
         def __init__(self):self.alias={}
         def __getattr__(self,name):return getattr(os,name)
         def fix(self,st):
@@ -4441,41 +4459,51 @@ class R23bHostLog(unittest.TestCase):
             return st if ino is None else os.stat_result((st.st_mode,ino,*tuple(st)[2:10]))
         def stat(self,*a,**k):return self.fix(os.stat(*a,**k))
         def fstat(self,fd):return self.fix(os.fstat(fd))
-    def replaced(self,root,reused):
-        """B (32 bytes, listed at host.log) unlinked and C (8 bytes) made in its place."""
-        before=os.stat(root/'host.log');(root/'host.log').unlink();(root/'host.log').write_bytes(b'c'*8)
+    def replaced(self,root,reused,held=False,size=8):
+        """B (32 bytes at host.log) unlinked and C (`size` bytes) made in its place; with `reused`, C reported with B's
+        inode unless the reader holds B (then no kernel could reuse it)."""
+        before=os.stat(root/'host.log')
+        (root/'host.log').unlink();(root/'host.log').write_bytes(b'c'*size)
         after=os.stat(root/'host.log')
-        if reused is not None:reused.alias[(after.st_dev,after.st_ino)]=before.st_ino
+        if reused is not None and not held:reused.alias[(after.st_dev,after.st_ino)]=before.st_ino
         return before,after
+    @staticmethod
+    def after_first_contact(reader,act):
+        """Patches of the reader's _stat and _open that call `act(held)` once, right after the first call on host.log
+        that showed an inode other than the active one (the reader's first contact with the new segment; `held`: that
+        contact was an open, so the reader holds it)."""
+        from unittest import mock
+        active=reader.held[-1].id;fired=[];stat,opened=reader._stat,reader._open
+        def check(name,ident,held):
+            if name=='host.log' and ident is not None and ident!=active and not fired:fired.append(act(held))
+        def st(name):
+            r=stat(name);check(name,r[:2] if r else None,False);return r
+        def op(name):
+            seg=opened(name);check(name,seg.id,True);return seg
+        return fired,mock.patch.object(reader,'_stat',side_effect=st),mock.patch.object(reader,'_open',side_effect=op)
     def test_a_replacement_that_reuses_the_listed_inode_is_replaced(self):
         import backfill_log
         from unittest import mock
         root=tmpdir(self);(root/'host.log').write_bytes(b'a'*32);reader=backfill_log.HostLog(root,32,5)
         self.addCleanup(reader.close);reader.poll()
         (root/'host.log').rename(root/'host.log.1');(root/'host.log').write_bytes(b'b'*32)
-        shim=self.Reused();original=reader._open;fired=[]
-        def replace_before_open(name):
-            if not fired:fired.append(self.replaced(root,shim))
-            return original(name)
-        with mock.patch.object(backfill_log,'os',shim),mock.patch.object(reader,'_open',side_effect=replace_before_open):
+        shim=self.Reused()
+        fired,a,b=self.after_first_contact(reader,lambda held:self.replaced(root,shim,held))
+        with mock.patch.object(backfill_log,'os',shim),a,b:
             with self.assertRaises(backfill_log.LogError) as e:reader.poll()
         self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED')
         self.assertTrue(fired)
     def test_a_replacement_between_the_listing_and_the_open_is_replaced_every_time(self):
         # The reviewer's real-disk experiment repeated: whether ext4 reuses the inode or not, never accepted.
         import backfill_log
-        from unittest import mock
         reuse=[]
         for attempt in range(20):
             root=tmpdir(self);(root/'host.log').write_bytes(b'a'*32);reader=backfill_log.HostLog(root,32,5)
             try:
                 reader.poll()
                 (root/'host.log').rename(root/'host.log.1');(root/'host.log').write_bytes(b'b'*32)
-                original=reader._open;fired=[]
-                def replace_before_open(name):
-                    if not fired:fired.append(self.replaced(root,None))
-                    return original(name)
-                with mock.patch.object(reader,'_open',side_effect=replace_before_open):
+                fired,a,b=self.after_first_contact(reader,lambda held:self.replaced(root,None))
+                with a,b:
                     with self.assertRaises(backfill_log.LogError,msg=f'attempt {attempt}') as e:reader.poll()
                 self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED')
                 reuse.append(fired[0][0].st_ino==fired[0][1].st_ino)
@@ -4576,5 +4604,315 @@ class R23bReconnectWindow(unittest.TestCase):
         for marker in (0,1,3999,6001,9999,10000):
             self.assertEqual(derive.evaluate('sse_reconnect',[],dict(facts,marker_at_disconnect=marker)),
                              {'status':'FAIL','reason':'RECONNECT'},marker)
+
+
+# ---- Fix round 3 (lead design correction DC-R23c): one ledger per path and per clone, dependency order and a fresh ----
+# readback, one wait primitive; the round-3 reviewers' injections (Codex new-class-injections.py: M4T03R23-400..403;
+# Pi: 501..503) as bundle tests. Synthetic; each test is written to reach its assertion on f5f24198 as well.
+def owned_ledger(label):
+    import owned
+    try:
+        return owned.Owned(label)
+    except TypeError:
+        return None
+
+
+class R23cLedger(unittest.TestCase):
+    """DC-R23c item 1 (M4T03R23-400): a callee's resources reach its path's ledger, on an exception too."""
+    def test_a_setup_client_not_proven_stopped_blocks_the_next_path(self):
+        # Codex's injection: Private.client's transient start fails late (systemd-run exit 1 after the unit's process
+        # started); its stop reads the unit back running. The scope path then started beside the live client
+        # (prior_clients_alive=[pid]).
+        import measure,setup,private,collect,owned,types,inspect
+        from unittest import mock
+        d=tmpdir(self);children=[];calls=[];stops=[]
+        takes_ledger='ledger' in inspect.signature(private.Private.client).parameters
+        class P(private.Private):
+            def __init__(self,*a):self.root=d;self.exec_id='r23c400';self.slice='owned.slice';self.records={};self.n=0
+            def start(self):pass
+            def start_slice(self):pass
+            def env(self,*a):return {}
+            def no_expansion(self):return []
+            def show(self,unit,*a):return {'LoadState':'loaded','ActiveState':'active','SubState':'running'}
+            def stop_unit(self,u):stops.append(u);return {'LoadState':'loaded','ActiveState':'active','SubState':'running'}
+        class C(setup.Chain):
+            def __init__(self,p,path,*a,**kw):
+                self.p=p;self.path=path;self.project=d;self.record={'path':path};self.http_log=[];self.info={}
+                self.host=None;self.ledger=kw.get('ledger')
+            def prepare(self):
+                calls.append({'path':self.path,'prior_clients_alive':[c.pid for c in children if c.poll() is None]})
+                self.p.n+=1
+                self.p.client(self.p.n,['dummy'],d,**({'ledger':self.ledger} if takes_ledger else {}))
+            def cancel_runs(self):return []
+            def close(self):pass
+            def stop_host(self):return {'ok':True}
+            def host_ended(self):return True
+        def partial(argv,**kw):
+            c=subprocess.Popen(['sleep','30']);children.append(c)
+            def reap():
+                if c.poll() is None:c.kill()
+                c.wait(10)
+            self.addCleanup(reap)
+            return types.SimpleNamespace(returncode=1,stderr='injected late transient-unit failure')
+        builds={'candidate':{'binaries':{'hoh':{'path':'unused'},'m4_measure':{'path':'unused'}}},'helper':{'binary':'unused'}}
+        env=mock.patch.dict(os.environ,{k:v for k,v in os.environ.items() if k!='HOH_M4_EXEC_ID'},clear=True)
+        env.start();self.addCleanup(env.stop);collect.begin(d/'evidence')
+        with mock.patch.object(collect,'read_bound',return_value={'builds':builds}),mock.patch.object(private,'Private',P),\
+             mock.patch.object(setup,'Chain',C),mock.patch.object(measure.disk,'on_disk'),\
+             mock.patch.object(measure,'real_state',return_value={'units':{},'hosts':[]}),\
+             mock.patch.object(owned,'run',side_effect=partial):
+            rc=measure.run(d/'evidence',lambda x:None,False)
+        self.assertEqual(rc,1)
+        self.assertEqual(calls,[{'path':'service','prior_clients_alive':[]}],'the scope path started beside the client')
+        rec=json.loads((d/'evidence/m4/setup/service.json').read_text())
+        self.assertEqual((rec['status'],rec['reason'],rec['cause']),('FAIL','PATH_STOP','CLIENT_IDENTITY_UNREAD'))
+        self.assertEqual([(r['kind'],r['identity'],r['ended']) for r in rec['resources']],
+                         [('host','service',True),('unit','hoh-m4-client-r23c400-1.service',False)])
+        self.assertFalse((d/'evidence/m4/setup/scope.json').exists())
+    def test_a_child_ledger_merges_its_rows_into_its_parent_on_an_exception_too(self):
+        import owned
+        top=owned.Owned('path')
+        top.register('host','h',stop=lambda:None,ended=lambda:True)
+        with self.assertRaises(RuntimeError):
+            with top.child('client-1') as kid:
+                kid.own('unit','u1',start=lambda:(_ for _ in ()).throw(RuntimeError('late failure')),stop=lambda:None,
+                        ended=lambda:False)
+        self.assertEqual([(r['identity'],r['ended']) for r in top.rows()],[('h',None),('u1',False)])
+        rows=top.close()
+        self.assertEqual([(r['identity'],r['ended']) for r in rows],[('h',True),('u1',False)])
+        self.assertFalse(owned.all_ended(rows))
+        # An open child is stopped by its parent's close.
+        top=owned.Owned('path');stopped=[]
+        kid=top.child('driver');kid.register('unit','d',stop=lambda:stopped.append('d'),ended=lambda:True)
+        self.assertEqual(stopped,[]);self.assertTrue(owned.all_ended(top.close()));self.assertEqual(stopped,['d'])
+        with self.assertRaises(RuntimeError):top.register('late','x',stop=None,ended=None)
+
+
+class R23cOrder(unittest.TestCase):
+    """DC-R23c item 2 (M4T03R23-401): the launcher, which can create its scope, is stopped first and read back ended
+    before the scope is stopped; every end is a fresh readback after all stops; each stop runs after another raised."""
+    def manager(self,d,create_on_scope_stop):
+        """A fake private manager: the launcher creates its scope whenever the scope is stopped while the launcher is
+        still active (`create_on_scope_stop='if-launcher'`), or after every scope stop (Codex's injection: 'always')."""
+        import private
+        p=private.Private.__new__(private.Private);p.exec_id='r23c-race';p.slice='owned.slice';p.root=d
+        p.env=lambda *a:{};p.no_expansion=lambda:[];p.register=lambda item:None
+        states={'scope':'not-found','unit':'active'};calls=[]
+        def kind(u):return 'scope' if u.endswith('.scope') else 'unit'
+        def show(u,*a):
+            k=kind(u)
+            return {'LoadState':'not-found'} if states[k]=='not-found' else \
+                {'LoadState':'loaded','ActiveState':states[k],'SubState':'running'}
+        def stop(u):
+            calls.append(u)
+            if kind(u)=='scope':
+                result={'LoadState':'not-found'} if states['scope']=='not-found' else {'LoadState':'not-found'}
+                launcher_alive=states['unit']=='active'
+                states['scope']='not-found'
+                if create_on_scope_stop=='always' or launcher_alive:
+                    states['scope']='active'   # created between this stop's readback and the launcher's stop
+                return result
+            states['unit']='not-found';return {'LoadState':'not-found'}
+        p.show=show;p.stop_unit=stop
+        return p,states,calls
+    def launch(self,p,d,owner):
+        import owned,types
+        from unittest import mock
+        with mock.patch.object(owned,'run',return_value=types.SimpleNamespace(returncode=0,stderr='')):
+            return p.launcher('service',['dummy'],d,d,owner)
+    def test_the_launcher_is_stopped_first_so_its_scope_never_appears_after_its_stop(self):
+        import owned
+        d=tmpdir(self);p,states,calls=self.manager(d,'if-launcher');o=owned.Owned('driver-service')
+        rec=self.launch(p,d,o);rows=o.close()
+        self.assertEqual(calls,[rec['unit'],rec['scope']])
+        self.assertEqual(states,{'scope':'not-found','unit':'not-found'})
+        self.assertTrue(owned.all_ended(rows),rows)
+    def test_a_scope_that_appears_after_its_stop_is_read_back_running_never_ended(self):
+        # Codex's injection: after every scope stop the scope is created (here also with the launcher stopped first);
+        # the earlier code judged ended from the stop's own readback and reported all ended while it ran.
+        import owned
+        d=tmpdir(self);p,states,calls=self.manager(d,'always');o=owned.Owned('driver-service')
+        self.launch(p,d,o);rows=o.close()
+        self.assertEqual(states['scope'],'active')
+        self.assertFalse(owned.all_ended(rows),rows)
+    def test_every_stop_runs_after_an_earlier_one_raised_and_a_fresh_readback_decides(self):
+        import owned
+        o=owned.Owned('t');log=[];state={'a':'running','b':'running','c':'running'}
+        a=o.register('unit','a',stop=lambda:log.append('a') or state.update(a='gone'),ended=lambda:state['a']=='gone')
+        def failing():
+            log.append('b');raise OSError('injected stop failure')
+        o.register('unit','b',stop=failing,ended=lambda:state['b']=='gone')
+        # c reads back ended at its own stop, then comes back before the end: only a fresh readback sees it.
+        def c_stop():
+            log.append('c');state['c']='gone';return {'LoadState':'not-found'}
+        o.register('unit','c',stop=c_stop,ended=lambda:state['c']=='gone',creates=[a])
+        o.end(o.duties[-1]);self.assertIs(o.duties[-1].row['ended'],True)
+        state['c']='running'
+        rows=o.close()
+        self.assertEqual(log,['c','b','a'])
+        self.assertEqual([r['ended'] for r in rows],[True,False,False]);self.assertIn('injected',rows[1]['stop_error'])
+    def test_a_creator_is_waited_for_before_what_it_created_is_stopped(self):
+        import owned
+        from unittest import mock
+        o=owned.Owned('t');log=[];reads=[0]
+        made=o.register('scope','s',stop=lambda:log.append('scope'),ended=lambda:True)
+        def launcher_ended():
+            reads[0]+=1;log.append(f'read-{reads[0]}');return reads[0]>=3
+        o.register('unit','l',stop=lambda:log.append('launcher'),ended=launcher_ended,creates=[made],stop_s=5)
+        with mock.patch.object(owned.Deadline,'sleep'):o.close()
+        self.assertEqual(log[:5],['launcher','read-1','read-2','read-3','scope'])
+
+
+class R23cWait(unittest.TestCase):
+    """DC-R23c item 3 (M4T03R23-403): every bounded wait judges its success by when it completed, inside the primitive;
+    Codex's two injections (the kill poll, Manifest.cleanup without a cancel event)."""
+    def test_a_host_end_observed_after_the_kill_bound_is_no_end(self):
+        import backfill,deadline
+        from unittest import mock
+        clock=[100.0]
+        class Poll:
+            def register(self,*a):pass
+            def poll(self,ms):clock[0]=130.2;return [(999,1)]
+        with mock.patch.object(backfill.os,'pidfd_open',return_value=999),mock.patch.object(backfill.os,'close'),\
+             mock.patch.object(backfill,'start_time',return_value='1'),\
+             mock.patch.object(backfill.signal,'pidfd_send_signal'),mock.patch('select.poll',return_value=Poll()),\
+             mock.patch.object(deadline,'now',side_effect=lambda:clock[0]):
+            with self.assertRaises(TimeoutError) as e:backfill.kill((123,'1','dummy'))
+        self.assertIn('late',str(e.exception))
+    def test_a_cleanup_readback_completed_after_its_deadline_is_not_proven_without_a_cancel_event(self):
+        import lifecycle
+        from unittest import mock
+        m=lifecycle.Manifest.__new__(lifecycle.Manifest);m.real_env={};m.processes=[];m.cgroups=[];m.units=[];m.roots=[]
+        m.scopes=[{'name':'r23c-dummy.scope','role':'work','cgroup':None}];m.systemctl=lambda *a:{'exit':0};clock=[100.0]
+        def late_state(name):
+            clock[0]=130.2;return {'exit':0,'LoadState':'not-found','ControlGroup':'','InvocationID':''}
+        m.scope_state=late_state
+        with mock.patch('time.monotonic',side_effect=lambda:clock[0]):rec=m.cleanup(130.0)
+        self.assertIs(rec['ok'],False,rec)
+        self.assertEqual(rec['steps']['scopes'][0]['result'],'late')
+        # In time, the same readback proves it.
+        clock[0]=100.0;m.scope_state=lambda name:{'exit':0,'LoadState':'not-found'}
+        with mock.patch('time.monotonic',side_effect=lambda:clock[0]):rec=m.cleanup(130.0)
+        self.assertIs(rec['ok'],True,rec)
+    def test_the_wait_primitives_take_the_completion_time_themselves(self):
+        import deadline,threading
+        from unittest import mock
+        clock=[100.0]
+        with mock.patch.object(deadline,'now',side_effect=lambda:clock[0]),mock.patch.object(deadline.time,'sleep'):
+            d=deadline.Deadline.after(30)
+            def late():
+                clock[0]=130.2;return 'value'
+            got=d.wait(late)
+            self.assertEqual((got.ok,got.value,got.at),(False,'value',130.2));self.assertAlmostEqual(got.late,0.2)
+            clock[0]=100.0;got=deadline.Deadline.after(30).call(lambda:'v')
+            self.assertEqual((bool(got),got.value,got.late),(True,'v',None))
+            seen=iter([None,None,'x']);clock[0]=100.0
+            self.assertEqual(deadline.Deadline.after(30).wait(lambda:next(seen)).value,'x')
+            # A wait ended by `until` is no success.
+            self.assertFalse(deadline.Deadline.after(30).wait(lambda:None,until=lambda:True))
+        ev=threading.Event();ev.set();self.assertTrue(deadline.Deadline.after(5).event(ev))
+        th=threading.Thread(target=lambda:None);th.start();self.assertTrue(deadline.Deadline.after(5).join(th))
+        child=subprocess.Popen(['true']);got=deadline.Deadline.after(10).exit(child)
+        self.assertEqual((got.ok,got.value),(True,0))
+
+
+def disk_tmpdir(test):
+    """A temporary directory on the checkout's own filesystem (ext4 here, where an unheld inode is reused at once; /tmp
+    is tmpfs, which never reuses one quickly): under target/ (ignored by git), removed at the end."""
+    base=ROOT/'target'/'m4t03-r23c-tmp'
+    try:
+        base.mkdir(parents=True,exist_ok=True)
+    except OSError:
+        return tmpdir(test)
+    d=tempfile.TemporaryDirectory(prefix='m4t03-r23c-',dir=base);test.addCleanup(d.cleanup);return Path(d.name)
+
+
+class R23cHostLog(unittest.TestCase):
+    """DC-R23c item 4 (M4T03R23-402): a segment is held from its first observation; across failed snapshots the pending
+    segments keep their identity, order and largest length; one that vanishes before the hand-over fails the follow.
+    Codex's rotation-same-length (real disk, no inode shim) and the A+D+C injection."""
+    def test_a_same_length_replacement_after_the_first_contact_is_refused_on_a_real_disk(self):
+        # Codex's rotation-same-length.json: B (32 bytes) at host.log is replaced by C (32 bytes) right after the reader
+        # first looked at it. f5f24198 looked by stat (unheld): ext4 reused B's inode and A+C was accepted, B lost.
+        import backfill_log
+        from unittest import mock
+        root=disk_tmpdir(self);(root/'host.log').write_bytes(b'a'*32);reader=backfill_log.HostLog(root,32,5)
+        self.addCleanup(reader.close);reader.poll()
+        (root/'host.log').rename(root/'host.log.1');(root/'host.log').write_bytes(b'b'*32)
+        fired,a,b=R23bHostLog.after_first_contact(reader,lambda held:R23bHostLog.replaced(self,root,None,size=32))
+        try:
+            with a,b:reader.poll()
+            outcome=('accepted',reader.stream())
+        except backfill_log.LogError as exc:
+            outcome=(exc.code,None)
+        self.assertTrue(fired)
+        self.assertEqual(outcome[0],'BACKFILL_LOG_REPLACED',f'accepted {outcome[1]!r}: B lost; inode reused: '
+                         f'{fired[0][0].st_ino==fired[0][1].st_ino}')
+        self.assertNotEqual(fired[0][0].st_ino,fired[0][1].st_ino,'the reader held B: its inode was not reusable')
+    def test_a_middle_segment_seen_by_a_failed_snapshot_that_vanishes_fails_the_follow(self):
+        # Codex's A+D+C injection: A active, then A -> host.log.2, B (32) at host.log.1, C (8) at host.log. The snapshot
+        # opens B; B is replaced by D before that snapshot is consistent; the retry listed A, D, C and f5f24198 accepted
+        # it, closing B's pending descriptor (B lost). The replacement comes right after B's open.
+        import backfill_log
+        root=disk_tmpdir(self);(root/'host.log').write_bytes(b'a'*32);r=backfill_log.HostLog(root,32,5)
+        self.addCleanup(r.close);r.poll()
+        (root/'host.log').rename(root/'host.log.2');(root/'host.log.1').write_bytes(b'b'*32)
+        (root/'host.log').write_bytes(b'c'*8)
+        from unittest import mock
+        original=r._open;fired=[]
+        def replacing(name):
+            seg=original(name)
+            if name=='host.log.1' and not fired:
+                (root/'host.log.1').unlink();(root/'host.log.1').write_bytes(b'd'*32);fired.append(seg.id)
+            return seg
+        try:
+            with mock.patch.object(r,'_open',side_effect=replacing):r.poll()
+            outcome=('accepted',r.stream())
+        except backfill_log.LogError as exc:
+            outcome=(exc.code,str(exc))
+        self.assertTrue(fired)
+        self.assertEqual(outcome[0],'BACKFILL_LOG_REPLACED',outcome)
+    def test_pending_segments_keep_their_order_across_failed_snapshots(self):
+        import backfill_log
+        r=backfill_log.HostLog(tmpdir(self),32,5);root=r.dir;(root/'host.log').write_bytes(b'a'*32)
+        self.addCleanup(r.close);r.poll()
+        (root/'host.log').rename(root/'host.log.2');(root/'host.log.1').write_bytes(b'b'*32);(root/'host.log').write_bytes(b'c'*4)
+        b=os.stat(root/'host.log.1');c=os.stat(root/'host.log')
+        # A pass saw B before C (B older); a later listing shows them swapped: not a rotation.
+        r.orders=[((b.st_dev,b.st_ino),(c.st_dev,c.st_ino))]
+        (root/'host.log.1').rename(root/'swap');(root/'host.log').rename(root/'host.log.1');(root/'swap').rename(root/'host.log')
+        with self.assertRaises(backfill_log.LogError) as e:r.poll()
+        self.assertIn('another order',str(e.exception))
+    def test_a_rotation_during_a_failed_snapshot_is_still_followed(self):
+        # Legitimate: the host rotates while a snapshot is built (B, C seen; then B -> .2, C -> .1, E at host.log).
+        import backfill_log
+        from unittest import mock
+        root=tmpdir(self);(root/'host.log').write_bytes(b'a'*32);r=backfill_log.HostLog(root,32,5)
+        self.addCleanup(r.close);r.poll()
+        (root/'host.log').rename(root/'host.log.2');(root/'host.log.1').write_bytes(b'b'*32);(root/'host.log').write_bytes(b'c'*32)
+        original=r._stat;fired=[]
+        def rotating(name):
+            st=original(name)
+            if name=='host.log' and len([1 for _ in fired])==0 and r.pending:
+                fired.append(1)
+                (root/'host.log.2').rename(root/'host.log.3');(root/'host.log.1').rename(root/'host.log.2')
+                (root/'host.log').rename(root/'host.log.1');(root/'host.log').write_bytes(b'e'*5)
+            return st
+        with mock.patch.object(r,'_stat',side_effect=rotating):r.poll()
+        self.assertTrue(fired);self.assertEqual(r.stream(),b'a'*32+b'b'*32+b'c'*32+b'e'*5);self.assertEqual(r.pending,{})
+
+
+class R23cSetupStep1(unittest.TestCase):
+    """M4T03R23-503 (Pi): setup step 1's negative `config.invalid` match waits until the SSE buffer reached the draft
+    snapshot's watermark (a config.invalid behind the projection is seen). The event arrives 0.3 s late."""
+    Stop=R23bSetupStream.Stop
+    def test_step_1_sees_a_config_invalid_the_projection_already_reflects(self):
+        import setup
+        compat={'seq':5,'kind':'compat.suite_completed','run_id':None,'payload':{'agent':'claude','status':'PASS'}}
+        invalid={'seq':8,'kind':'config.invalid','run_id':None,'payload':{'reason':'injected'}}
+        snap={'D':{'state':'BLOCKED','watermark':8,'revision':1,'projection':{'mode':'BUILD','questions':[{'q':1}]}}}
+        c=R23bSetupStream.chain(self,snap,[compat],[invalid])
+        with self.assertRaises(setup.StepFailed) as e:c.prove()
+        self.assertEqual(e.exception.step,1,e.exception)
 
 if __name__=='__main__':unittest.main()

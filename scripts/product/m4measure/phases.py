@@ -85,23 +85,25 @@ def record_dir() -> Path:
 def wait_end(child, deadline: float, poll_s: float = 0.05) -> tuple:
     """(exit or None, when it was observed, late): the phase limit is judged by when the command's end was observed
     (M4T03R23-100 pattern a), so an end first seen after `deadline` is late (a PHASE_TIMEOUT, its exit kept)."""
-    bound = Deadline(deadline)
-    while True:
-        rc, seen = child.poll(), clock_now()
-        if rc is not None or bound.expired(seen):
-            return rc, seen, rc is None or not bound.accept(seen)
-        bound.sleep(poll_s)
+    last: dict = {}
+
+    def ended():
+        last['rc'] = child.poll()
+        return last['rc'] is not None
+    got = Deadline(deadline).wait(ended, poll_s)
+    return last['rc'], got.at, not got.ok
 
 
 def settle(cgroup: str, ident, end: float, poll_s: float = 0.05) -> tuple:
-    """(state, when it was read): the scope read until it is no longer populated or `end` passed. Pattern a
-    (M4T03R23-100): a scope read empty only after `end` did not empty within it."""
-    bound = Deadline(end)
-    while True:
-        state, seen = lifecycle.cgroup_state(cgroup, ident), clock_now()
-        if state != 'populated' or bound.expired(seen):
-            return state, seen
-        bound.sleep(poll_s)
+    """(state, when it was read, emptied within `end`): the scope read until it is no longer populated or `end`
+    passed. Pattern a (M4T03R23-100): a scope read empty only after `end` did not empty within it."""
+    last: dict = {}
+
+    def emptied():
+        last['state'] = lifecycle.cgroup_state(cgroup, ident)
+        return last['state'] != 'populated'
+    got = Deadline(end).wait(emptied, poll_s)
+    return last['state'], got.at, got.ok
 
 
 def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limits: dict | None, say) -> int:
@@ -240,8 +242,8 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     # and record PHASE_RESIDUE. The scope emptying during the grace keeps the leader's status.
     if lifecycle.cgroup_state(gate.cgroup, ident) == 'populated':
         grace = Deadline.after(STOP_GRACE)
-        state, seen = settle(gate.cgroup, ident, grace.end)
-        if state == 'populated' or not grace.accept(seen):
+        state, seen, emptied = settle(gate.cgroup, ident, grace.end)
+        if not emptied:
             rec['stop_signals'] = [{'signal': 'SIGKILL', 'sent': [
                 {'role': 'cgroup', 'path': gate.cgroup, 'result': lifecycle.cgroup_kill(gate.cgroup, ident)}]}]
             end = Deadline.after(STOP_GRACE)

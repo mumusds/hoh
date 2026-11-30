@@ -1,22 +1,41 @@
-"""The one place a CLOCK_MONOTONIC bound is judged (lead design correction DC-R23b item 1; ADR-042 decision 11).
+"""The one place a CLOCK_MONOTONIC bound is judged (DC-R23b item 1, DC-R23c item 3; ADR-042 decision 11).
 
-A bound has an end on CLOCK_MONOTONIC. Two rules, for every bounded wait of the measurement (scripts/product/m4measure
-and scripts/dev/m4_lifecycle_*.py; tests/bundle/test_m4measure_guard.py refuses a comparison of the clock anywhere else):
+A bound has an end on CLOCK_MONOTONIC. Three rules, for every bounded wait of the measurement (scripts/product/m4measure,
+its fixture package and scripts/dev/m4_lifecycle_*.py; tests/bundle/test_m4measure_guard.py refuses a comparison of the
+clock, a call of `accept` and a blocking wait anywhere else):
 
 - `remaining()` clamps every I/O timeout to what is left of the bound (never negative), so no single wait outlives it;
-- `accept(completed_at)` counts a success only if it completed by the end, and is called after the success with the
-  moment it completed (the observation's own completion time, never the time the attempt started).
-
-`expired()` is the loop condition of a bounded wait; `late(completed_at)` is how far after the end an observation came
-(None when it was in time), for the records. Everything else here only reads the clock.
+- a success counts only if it completed by the end. The wait primitives take the completion time themselves and judge
+  it here (`accept` is called only inside this module, so no call site can forget it): `wait(probe)` polls,
+  `call(fn)` judges one call, `exit(child)` waits for a process, `join(thread)` for a thread, `event(ev)` for an event
+  and `readable(fd)` for a descriptor. Each returns a `Waited`: `ok` only for a success completed by the end, `value`
+  what the last observation returned, `at` when it completed, `late` how far after the end it came;
+- `expired()` is the loop condition of a bounded loop whose result is judged afterwards by one of the primitives.
 """
 from __future__ import annotations
+import select
+import subprocess
 import time
 
 
 def now() -> float:
     """CLOCK_MONOTONIC in seconds: the completion time of an observation."""
     return time.monotonic()
+
+
+class Waited:
+    """The outcome of one bounded wait (truthy only when `ok`)."""
+
+    __slots__ = ('ok', 'value', 'at', 'late')
+
+    def __init__(self, ok: bool, value, at: float | None, late: float | None):
+        self.ok, self.value, self.at, self.late = ok, value, at, late
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+    def __repr__(self) -> str:
+        return f'Waited(ok={self.ok!r}, value={self.value!r}, at={self.at!r}, late={self.late!r})'
 
 
 class Deadline:
@@ -50,7 +69,8 @@ class Deadline:
         return (now() if at is None else at) >= self.end
 
     def accept(self, completed_at: float | None) -> bool:
-        """A success counts only if it completed by the end; None (nothing completed) never counts."""
+        """A success counts only if it completed by the end; None (nothing completed) never counts. Called only by
+        the primitives below (the guard refuses it elsewhere)."""
         return completed_at is not None and completed_at <= self.end
 
     def late(self, completed_at: float | None) -> float | None:
@@ -67,12 +87,64 @@ class Deadline:
         """The tighter of two bounds."""
         return self if other is None or self.end <= other.end else other
 
+    # -- the wait primitives (DC-R23c item 3): each takes the completion time and judges it itself ------------------
+    def judged(self, success: bool, value, at: float | None) -> Waited:
+        ok = bool(success) and self.accept(at)
+        return Waited(ok, value, at, self.late(at) if success else None)
+
+    def wait(self, probe, step: float = 0.05, *, until=None) -> Waited:
+        """Poll `probe()` every `step` s until it returns a truthy value or the bound passes; `until()` (optional)
+        ends the wait early when it holds (the thing waited for can no longer come). A truthy value counts only if
+        its observation completed by the end (a late one is returned, not ok, and the wait stops there)."""
+        while True:
+            value = probe()
+            at = now()
+            if value:
+                return self.judged(True, value, at)
+            if self.expired(at) or (until is not None and until()):
+                return Waited(False, value, at, None)
+            self.sleep(step)
+
+    def call(self, fn, success=bool) -> Waited:
+        """One call whose own waits are clamped by remaining(): its value counts only if `success(value)` and it
+        completed by the end."""
+        value = fn()
+        at = now()
+        return self.judged(success(value), value, at)
+
+    def exit(self, child: subprocess.Popen) -> Waited:
+        """A child process's exit within the bound: value is its exit code (None while it runs)."""
+        try:
+            rc = child.wait(timeout=self.remaining())
+        except subprocess.TimeoutExpired:
+            return Waited(False, None, now(), None)
+        return self.judged(True, rc, now())
+
+    def join(self, thread) -> Waited:
+        """A thread's end within the bound: value is whether it ended."""
+        thread.join(self.remaining())
+        at = now()
+        ended = not thread.is_alive()
+        return self.judged(ended, ended, at)
+
+    def event(self, ev) -> Waited:
+        """A threading.Event set within the bound."""
+        got = ev.wait(self.remaining())
+        return self.judged(got, got, now())
+
+    def readable(self, fd: int) -> Waited:
+        """A descriptor readable (a pidfd: its process ended) within the bound."""
+        p = select.poll()
+        p.register(fd, select.POLLIN)
+        events = p.poll(self.remaining() * 1000)
+        return self.judged(bool(events), events, now())
+
     def __repr__(self) -> str:
         return f'Deadline(end={self.end!r})'
 
 
 def within(start: float | None, completed_at: float | None, bound: float) -> bool:
-    """`completed_at` lies within `bound` seconds of `start`: Deadline.after(bound, start).accept(completed_at)."""
+    """`completed_at` lies within `bound` seconds of `start` (both recorded): judging two recorded moments."""
     return start is not None and Deadline(start + bound).accept(completed_at)
 
 
