@@ -188,15 +188,16 @@ fn assert_no_osc_or_dcs(bytes: &[u8]) {
                 break;
             }
             Err(err) => {
-                let valid = std::str::from_utf8(&rest[..err.valid_up_to()]).expect("valid prefix");
-                assert!(
-                    !valid.contains('\u{009D}'),
-                    "8-bit OSC (U+009D) found in PTY stream"
-                );
-                assert!(
-                    !valid.contains('\u{0090}'),
-                    "8-bit DCS (U+0090) found in PTY stream"
-                );
+                if let Ok(valid) = std::str::from_utf8(&rest[..err.valid_up_to()]) {
+                    assert!(
+                        !valid.contains('\u{009D}'),
+                        "8-bit OSC (U+009D) found in PTY stream"
+                    );
+                    assert!(
+                        !valid.contains('\u{0090}'),
+                        "8-bit DCS (U+0090) found in PTY stream"
+                    );
+                }
                 let bad_len = err.error_len().unwrap_or(rest.len() - err.valid_up_to());
                 let bad = &rest[err.valid_up_to()..err.valid_up_to() + bad_len];
                 assert!(
