@@ -248,7 +248,8 @@ class Scoped(Gated):
         while time.monotonic() < end and self.child.poll() is None:
             cg = cgroup_of(self.child.pid)
             if cg.endswith('/' + unit):
-                self.cgroup = cg
+                # M4T03R23-100 pattern a: reached only after `limit` is not reached (the caller aborts the gate).
+                self.cgroup = cg if time.monotonic() <= end else None
                 break
             time.sleep(0.01)
 

@@ -193,8 +193,14 @@ def cmd_outer_scope(a) -> int:
     child = subprocess.Popen([*lifecycle.scope_argv(unit, runtime_max, ['Delegate=yes']), *argv], env=env)
     end, cg = time.monotonic() + 10, ''
     while not cg and time.monotonic() < end and child.poll() is None:
-        cg = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'ControlGroup', '--value'], env=env,
-                            capture_output=True, text=True).stdout.strip()
+        try:
+            cg = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'ControlGroup', '--value'], env=env,
+                                capture_output=True, text=True, timeout=max(0.01, end - time.monotonic())).stdout.strip()
+        except subprocess.TimeoutExpired:
+            cg = ''
+        if cg and time.monotonic() > end:   # M4T03R23-100 pattern a: read only after the 10 s is not read
+            cg = ''
+            break
         if not cg:
             time.sleep(0.05)
     if not cg:

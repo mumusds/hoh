@@ -108,6 +108,10 @@ def run(evidence: Path, say, setup_only: bool) -> int:
             blocked = False
             if not setup_only:
                 collect.bound_json(evidence, evidence / 'm4/sse' / f'{path}.json', sse_record(evidence, path, rec))
+                if (rec.get('driver') or {}).get('stop_ok') is False:
+                    # A driver not proven stopped after a failure (pattern c) blocks the next path as a host does.
+                    blocked = True
+                    rec.update(status='FAIL', reason='DRIVER_STOP', step='stop', detail=rec['driver'].get('stopped'))
                 if path != PATHS[-1]:
                     # D-R2-4, checked (M4T03R23-102): a host not proven stopped fails the path and starts no next load.
                     stop = chain.stop_host()

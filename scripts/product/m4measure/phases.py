@@ -81,6 +81,16 @@ def record_dir() -> Path:
     return Path(base) / 'm4' / 'phases'
 
 
+def wait_end(child, deadline: float, poll_s: float = 0.05) -> tuple:
+    """(exit or None, when it was observed, late): the phase limit is judged by when the command's end was observed
+    (M4T03R23-100 pattern a), so an end first seen after `deadline` is late (a PHASE_TIMEOUT, its exit kept)."""
+    while True:
+        rc, seen = child.poll(), time.monotonic()
+        if rc is not None or seen >= deadline:
+            return rc, seen, rc is None or seen > deadline
+        time.sleep(min(poll_s, deadline - seen))
+
+
 def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limits: dict | None, say) -> int:
     if name not in PHASES:
         say(f'unknown phase {name!r}; phases are {list(PHASES)}')
@@ -178,18 +188,11 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     rec['scope'] = {'unit': unit, 'cgroup': gate.cgroup, 'dev': ident and ident[0], 'ino': ident and ident[1],
                     'runtime_max_s': runtime_max}
     gate.release()
-    deadline = t0 + limit
-    rc = None
-    while rc is None:
-        rc = child.poll()
-        if rc is None and time.monotonic() >= deadline:
-            break
-        if rc is None:
-            time.sleep(0.05)
-    elapsed = time.monotonic() - t0
-    if rc is None:
+    rc, seen, late = wait_end(child, t0 + limit)
+    elapsed = seen - t0
+    if late:
         timeout = {'reason': 'PHASE_TIMEOUT', 'phase': name, 'limit_seconds': limit, 'elapsed_seconds': round(elapsed, 3)}
-        rec.update(status='FAIL', **timeout)
+        rec.update(status='FAIL', **timeout, **({'exit': rc} if rc is not None else {}))
         collect.bound_json(out.parent.parent, out / f'{name}.json', rec)
         say(f'PHASE_TIMEOUT: phase {name} exceeded its {limit} s limit; stopping it')
         try:

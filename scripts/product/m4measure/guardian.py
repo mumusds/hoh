@@ -237,6 +237,9 @@ class Guardian:
             elif proof.get('ok') is not True and time.monotonic() >= deadline - 1.0:
                 # A stop given this deadline can return a little early. That failed stop is the segment deadline.
                 proof.update(ok=False, reason='CLEANUP_UNPROVEN')
+            elif time.monotonic() > deadline:
+                # M4T03R23-100 pattern a: a proof that completed only after the segment deadline is not within it.
+                proof.update(ok=False, reason='CLEANUP_UNPROVEN', completed_after_deadline=True)
             populated = [s['name'] for s in self.manifest.scopes
                          if s.get('role') == 'phase' and s.get('cgroup') and s.get('ino') is not None
                          and lifecycle.cgroup_state(s['cgroup'], (s['dev'], s['ino'])) == 'populated']
