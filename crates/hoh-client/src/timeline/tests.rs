@@ -495,6 +495,149 @@ fn test_013_04_timeline_fold_a_conflicting_or_beyond_watermark_page_is_refused_w
     drop(old);
 }
 
+/// F13's block `seq` with other display text: the same seq, another block.
+fn other_block(f13: &[BlockDescriptor], seq: i64) -> BlockDescriptor {
+    let mut other = block(f13, seq);
+    other.summary = format!("another block at seq {seq}");
+    other
+}
+
+/// AC-013-04 (D-S1-2, M4T06S1-102): both fold entries validate their whole input through one validation before any
+/// change. Two blocks of one input with one seq and different content conflict, whether they share a page or come on
+/// two pages of one snapshot; the same block repeated is folded once. On any error nothing changes.
+#[test]
+fn test_013_04_timeline_fold_one_validation_refuses_same_page_and_cross_page_conflicts() {
+    let f13 = f13();
+    // (1) One page delivering seq 5 twice with different content, to a fold that has 1..=4.
+    let mut fold = TimelineFold::new();
+    fold.absorb_page(&page(&f13, &[1, 2, 3, 4], H, None))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let before = fold.clone();
+    let refused = fold.absorb_deliveries(
+        H,
+        &[
+            delivered(&f13, 5, "t", "claude"),
+            Delivered::bare(other_block(&f13, 5)),
+        ],
+    );
+    assert_eq!(
+        refused,
+        Err(FoldError::Conflict {
+            seq: 5,
+            folded: Box::new(block(&f13, 5)),
+            redelivered: Box::new(other_block(&f13, 5)),
+        }),
+        "a same-page conflict"
+    );
+    assert_eq!(fold, before, "a refused page changes nothing");
+    let mut same_page = page(&f13, &[5, 6], H, None);
+    same_page.items.push(other_block(&f13, 6));
+    assert!(matches!(
+        fold.absorb_page(&same_page),
+        Err(FoldError::Conflict { seq: 6, .. })
+    ));
+    assert_eq!(fold, before);
+    // (2) A snapshot whose one page carries seq 2 twice, and one whose two pages carry seq 3 with different content.
+    let mut one_page = page(&f13, &[1, 2], H, None);
+    one_page.items.push(other_block(&f13, 2));
+    assert_eq!(
+        TimelineFold::from_snapshot(&[one_page]),
+        Err(FoldError::Conflict {
+            seq: 2,
+            folded: Box::new(block(&f13, 2)),
+            redelivered: Box::new(other_block(&f13, 2)),
+        }),
+        "a same-page conflict in a snapshot"
+    );
+    let mut second = page(&f13, &[4], H, None);
+    second.items.insert(0, other_block(&f13, 3));
+    assert_eq!(
+        TimelineFold::from_snapshot(&[page(&f13, &[1, 2, 3], H, Some("c")), second]),
+        Err(FoldError::Conflict {
+            seq: 3,
+            folded: Box::new(block(&f13, 3)),
+            redelivered: Box::new(other_block(&f13, 3)),
+        }),
+        "a cross-page conflict in a snapshot"
+    );
+    // (3) An identical repeat is no conflict: on one page, across a snapshot's pages, and against the fold.
+    let repeated = TimelineFold::from_snapshot(&[
+        page(&f13, &[1, 2, 3, 3], H, Some("c")),
+        page(&f13, &[3, 4, 4, 5], H, None),
+    ])
+    .unwrap_or_else(|e| panic!("identical repeats: {e:?}"));
+    assert_eq!(seqs(repeated.blocks().collect()), vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        repeated,
+        TimelineFold::from_snapshot(&[page(&f13, &[1, 2, 3, 4, 5], H, None)])
+            .unwrap_or_else(|e| panic!("{e:?}"))
+    );
+    let mut fold = before;
+    assert_eq!(
+        fold.absorb_deliveries(
+            H,
+            &[
+                delivered(&f13, 4, "t", "claude"),
+                delivered(&f13, 5, "t", "claude"),
+                delivered(&f13, 5, "later", "codex"),
+            ]
+        ),
+        Ok(1)
+    );
+    assert_eq!(seqs(fold.blocks().collect()), vec![1, 2, 3, 4, 5]);
+}
+
+/// AC-013-04 (D-S1-5, M4T06S1-105): the fold's watermark only ever rises (an older page arriving after a newer one
+/// leaves it high), and a negative watermark or seq is refused whole (OpenAPI `minimum: 0`) by both entries.
+#[test]
+fn test_013_04_timeline_fold_watermark_never_falls_and_negative_values_are_refused() {
+    let f13 = f13();
+    let mut fold = TimelineFold::new();
+    fold.absorb_page(&page(&f13, &[9, 10, 11, 12], H, None))
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(fold.watermark(), H);
+    // The older page of (0, 8] arrives after the page at H.
+    assert_eq!(
+        fold.absorb_page(&page(&f13, &[4, 5, 6, 7, 8], 8, None)),
+        Ok(5)
+    );
+    assert_eq!(fold.watermark(), H, "an older page lowered the watermark");
+    assert_eq!(fold.absorb_page(&page(&f13, &[], 3, None)), Ok(0));
+    assert_eq!(fold.watermark(), H);
+    assert_eq!(fold.last_applied_seq(), Some(12));
+    // A negative watermark or seq: refused, nothing changes.
+    let before = fold.clone();
+    assert_eq!(
+        fold.absorb_deliveries(-1, &[]),
+        Err(FoldError::NegativeWatermark { watermark: -1 })
+    );
+    let mut negative = block(&f13, 1);
+    negative.seq = -1;
+    assert_eq!(
+        fold.absorb_deliveries(
+            H,
+            &[
+                delivered(&f13, 1, "t", "c"),
+                Delivered::bare(negative.clone())
+            ]
+        ),
+        Err(FoldError::NegativeSeq { seq: -1 })
+    );
+    assert_eq!(fold, before);
+    assert_eq!(
+        TimelineFold::from_snapshot(&[page(&f13, &[], -1, None)]),
+        Err(FoldError::NegativeWatermark { watermark: -1 })
+    );
+    let mut with_negative = page(&f13, &[1], H, None);
+    with_negative.items.push(negative);
+    assert_eq!(
+        TimelineFold::from_snapshot(&[with_negative]),
+        Err(FoldError::NegativeSeq { seq: -1 })
+    );
+    // Zero is the minimum, not refused.
+    assert_eq!(TimelineFold::new().absorb_deliveries(0, &[]), Ok(0));
+}
+
 #[test]
 fn test_013_04_timeline_fold_switching_a_filter_and_back_keeps_event_truth() {
     let f13 = f13();
@@ -763,11 +906,37 @@ fn test_013_04_timeline_fold_derives_no_state_from_model_summaries() {
         seqs(fold_with(&fail, &[(1..=12).collect()], &|_| (None, None)).diagnostics()),
         vec![12]
     );
-    // The diagnostic is the host's marker on the block, not a word of the summary.
+    // The diagnostic is the block's kind, unknown to the registry, never a word of the summary: a known kind whose
+    // summary starts with the host's unknown-kind text is no diagnostic (D-S1-3, M4T06S1-103).
     assert!(is_diagnostic(&pass[11]));
     assert!(!is_diagnostic(&fail[10]));
     assert!(!is_diagnostic(&fail[3]));
-    assert!(is_diagnostic(
+    assert!(!is_diagnostic(
         &f13_with_summaries(&[(7, "UI_UNKNOWN_EVENT: issue.opened")])[6]
     ));
+}
+
+/// AC-013-04 (D-S1-3, M4T06S1-103): whether a block is a diagnostic is decided by its authoritative kind through
+/// hoh-core's kind registry (the predicate the host writes `UI_UNKNOWN_EVENT` by), never by its summary text. Model
+/// output relayed as the summary of a known `public.message` or `issue.opened` cannot make a diagnostic, and the
+/// unknown kind 12 is still exactly one, whatever its summary says.
+#[test]
+fn test_013_04_timeline_fold_a_diagnostic_is_the_kind_never_the_summary() {
+    let pass = f13();
+    let forged = f13_with_summaries(&[
+        (3, "UI_UNKNOWN_EVENT: public.message from the model"),
+        (7, "UI_UNKNOWN_EVENT: issue.opened"),
+        (11, "UI_UNKNOWN_EVENT"),
+        (12, "the host's display text, whatever it is"),
+    ]);
+    assert_eq!(forged[2].kind, "public.message");
+    assert_eq!(forged[6].kind, "issue.opened");
+    assert!(!is_diagnostic(&forged[2]), "a known public.message");
+    assert!(!is_diagnostic(&forged[6]), "a known issue.opened");
+    assert!(!is_diagnostic(&forged[10]), "a known public.message");
+    assert!(is_diagnostic(&forged[11]), "the unknown kind 12");
+    for blocks in [&pass, &forged] {
+        let fold = fold_with(blocks, &[(1..=12).collect()], &|_| (None, None));
+        assert_eq!(seqs(fold.diagnostics()), vec![12], "12 is exactly one");
+    }
 }
