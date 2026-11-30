@@ -6017,6 +6017,9 @@ fn s4_stale_clears_although_a_key_waits_at_up_and_at_the_last_catch_up_event() {
     );
     send.send(super::Got::Caught(9)).expect("send");
     super::take_events_until(&mut app, &link, one_then_yield());
+    // A key is still waiting on the next turn and nothing more comes from the link. The
+    // pending re-check runs before that yield, so stale cannot stay for want of a new event.
+    super::take_events_until(&mut app, &link, || true);
     assert!(
         !app.is_stale(),
         "a key waiting at the catch-up point must not skip the stale re-check"
