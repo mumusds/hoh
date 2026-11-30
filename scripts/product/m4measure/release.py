@@ -16,8 +16,11 @@ import client
 import collect
 from fixture import build, disk, pin
 import locks
+import owned
 import phases
 import reference
+
+GIT_S = 60   # one git read of the candidate checkout (HEAD, its tree, the pin's Cargo.lock)
 
 REPO = Path(__file__).resolve().parents[3]
 # D-R2-1 (ADR-042 decision 3): the measured hoh is built exactly as scripts/product/release-exe.sh builds the delivered
@@ -77,9 +80,10 @@ def build_release(repo, work, evidence):
     collect.begin(evidence)
     logs = Path(evidence) / 'm4/build-logs'
     logs.mkdir(parents=True)
-    head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
-    tree = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', head + '^{tree}'], text=True).strip()
-    pin_lock = subprocess.check_output(['git', '-C', str(repo), 'cat-file', 'blob', pin.COMMIT + ':Cargo.lock'], text=True)
+    head = owned.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True, timeout=GIT_S).strip()
+    tree = owned.check_output(['git', '-C', str(repo), 'rev-parse', head + '^{tree}'], text=True, timeout=GIT_S).strip()
+    pin_lock = owned.check_output(['git', '-C', str(repo), 'cat-file', 'blob', pin.COMMIT + ':Cargo.lock'], text=True,
+                                  timeout=GIT_S)
     env = build.scrubbed_env(work / 'target-candidate')
     children = build.Children()
     try:

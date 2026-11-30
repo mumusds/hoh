@@ -35,6 +35,7 @@ import candidate_readback
 
 CODE = 'BACKFILL_CLONE_PROJECT'
 PROJECTS = 'SELECT project_id, repo_path, host_epoch FROM projects ORDER BY rowid'
+BUSY_S = 30   # sqlite3's busy wait for the one UPDATE's write lock (no host runs on the clone yet)
 UPDATE = 'UPDATE projects SET repo_path = ?1 WHERE project_id = ?2 AND repo_path = ?3'
 
 
@@ -48,7 +49,8 @@ class ProjectError(Exception):
 
 
 def rows(helper, db) -> list[dict]:
-    names, found = candidate_readback.select(helper, db, PROJECTS, '--readonly', columns=True, timeout=60)
+    names, found = candidate_readback.select(helper, db, PROJECTS, '--readonly', columns=True,
+                                             timeout=candidate_readback.REGISTRATIONS_S)
     return [dict(zip(names, r)) for r in found]
 
 
@@ -98,7 +100,7 @@ def rebind(helper, project, fixture_root=None) -> dict:
     parameters = [target, row['project_id'], row['repo_path']]
     rec = {'project_id': row['project_id'], 'before': row, 'statement': UPDATE, 'parameters': parameters,
            'engine': f'python sqlite3 {sqlite3.sqlite_version}', 'db': str(db), 'header': {'before': header(db)}}
-    conn = sqlite3.connect(db, isolation_level=None, timeout=30)
+    conn = sqlite3.connect(db, isolation_level=None, timeout=BUSY_S)
     try:
         conn.execute('BEGIN IMMEDIATE')
         changed = conn.execute(UPDATE, parameters).rowcount

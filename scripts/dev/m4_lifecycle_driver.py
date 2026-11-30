@@ -20,7 +20,12 @@ from pathlib import Path
 PKG = Path(__file__).resolve().parents[2] / 'scripts/product/m4measure'
 sys.path.insert(0, str(PKG))
 import private, setup  # noqa: E402
+import owned  # noqa: E402
+from deadline import Deadline  # noqa: E402
 from proc import cgroup_of, identity, start_time  # noqa: E402
+
+SHELL_S = 10      # the shell that starts the unregistered child and prints its pid
+SETSID_S = 5      # the child leading its own session after setsid(2)
 
 
 def unregistered_child(mode: str) -> dict | None:
@@ -28,13 +33,13 @@ def unregistered_child(mode: str) -> dict | None:
         return None
     line = ('setsid sleep 600 </dev/null >/dev/null 2>&1 & echo $!' if mode == 'setsid'
             else 'sleep 600 </dev/null >/dev/null 2>&1 & echo $!')
-    pid = int(subprocess.run(['sh', '-c', line], capture_output=True, text=True, check=True).stdout.strip())
-    end = time.monotonic() + 5
+    pid = int(owned.run(['sh', '-c', line], capture_output=True, text=True, check=True, timeout=SHELL_S).stdout.strip())
+    end = Deadline.after(SETSID_S)
     while True:  # `$!` is known before setsid(2) ran in the child: record it once it leads its own session
         rec = dict(identity(pid), pgid=os.getpgid(pid))
-        if mode != 'setsid' or rec['pgid'] == pid or time.monotonic() > end:
+        if mode != 'setsid' or rec['pgid'] == pid or end.expired():
             return rec
-        time.sleep(0.02)
+        end.sleep(0.02)
 
 
 def main() -> int:

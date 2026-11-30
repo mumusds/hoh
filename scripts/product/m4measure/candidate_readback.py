@@ -27,7 +27,10 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import time
+
+import deadline
+import owned
+from deadline import Deadline
 
 # The readback fields that are a reading of the file, not of authoritative rows: compared only on an un-upgraded
 # copy. `journal_mode_immutable` is recorded, never judged (CR042-402).
@@ -66,14 +69,18 @@ class ReadbackError(Exception):
     pass
 
 
-_BUDGET = [None]   # the CLOCK_MONOTONIC end of the caller's budget (a backfill clone's deadline), else None
+# A helper call outside any budget is bounded only by the measurement's own scope (RuntimeMaxSec <= 3600, decision 4).
+HELPER_S = 3600.0
+ROWS_S = 600.0           # one row-by-row read of a table (rows_of): a clone's budget clamps it further
+REGISTRATIONS_S = 60.0   # the identity readback's attempt.tracking rows (decision 1)
+_BUDGET = [None]   # the caller's budget (a Deadline: a backfill clone's deadline), else None
 
 
 @contextlib.contextmanager
 def budget(end):
-    """Pattern a (M4T03R23-100): every helper call inside is clamped to what is left of `end`, and one that would start
-    after it, or does not answer by it, is a ReadbackError."""
-    previous, _BUDGET[0] = _BUDGET[0], end
+    """Pattern a (M4T03R23-100): every helper call inside is clamped to what is left of `end` (a Deadline or its
+    CLOCK_MONOTONIC end), and one that would start after it, or does not answer by it, is a ReadbackError."""
+    previous, _BUDGET[0] = _BUDGET[0], end if isinstance(end, Deadline) or end is None else Deadline(end)
     try:
         yield
     finally:
@@ -81,24 +88,26 @@ def budget(end):
 
 
 def budget_end():
-    return _BUDGET[0]
+    return None if _BUDGET[0] is None else _BUDGET[0].end
 
 
-def run_helper(argv, timeout=None):
-    """One helper call (`subprocess.run`, text output), its timeout clamped to the current budget."""
-    end = _BUDGET[0]
-    if end is not None:
-        left = end - time.monotonic()
-        if left <= 0:
-            raise ReadbackError(f'the budget ended before {argv[1:2]}')
-        timeout = left if timeout is None else min(timeout, left)
+def run_helper(argv, timeout=HELPER_S):
+    """One helper call (owned.run, text output) within `timeout` s and the current budget (the tighter). DC-R23b item
+    1 (M4T03R23-303): its answer counts only if it completed by that bound, checked after the call returned."""
+    bound = Deadline.after(timeout).earliest(_BUDGET[0])
+    if bound.expired():
+        raise ReadbackError(f'the budget ended before {argv[1:2]}')
     try:
-        return subprocess.run([str(a) for a in argv], capture_output=True, text=True, timeout=timeout)
+        result = owned.run([str(a) for a in argv], capture_output=True, text=True, timeout=bound.remaining())
     except subprocess.TimeoutExpired:
-        raise ReadbackError(f'{argv[1:2]} did not answer within {round(timeout, 3)} s') from None
+        raise ReadbackError(f'{argv[1:2]} did not answer within its bound') from None
+    done = deadline.now()
+    if not bound.accept(done):
+        raise ReadbackError(f'{argv[1:2]} answered {round(bound.late(done), 3)} s after its bound')
+    return result
 
 
-def select(helper, db, sql, mode='--immutable', columns=False, timeout=None):
+def select(helper, db, sql, mode='--immutable', columns=False, timeout=HELPER_S):
     """The rows (lists) of one read-only statement through `m4-sqlite select`; (columns, rows) when `columns`."""
     result = run_helper([helper, 'select', mode, db, sql], timeout)
     if result.returncode != 0:
@@ -112,7 +121,7 @@ def select(helper, db, sql, mode='--immutable', columns=False, timeout=None):
 
 def rows_of(helper, db, sql, mode):
     """The rows of one read-only statement as dicts by column name."""
-    names, found = select(helper, db, sql, mode, columns=True, timeout=600)
+    names, found = select(helper, db, sql, mode, columns=True, timeout=ROWS_S)
     return [dict(zip(names, r)) for r in found]
 
 
@@ -413,7 +422,7 @@ def index_digest(helper, db, h, mode='--immutable'):
             'complete': bool(generation) and indexed[0] == indexed[1] == events}
 
 
-def attempt_registrations(helper, db, mode='--readonly', timeout=60):
+def attempt_registrations(helper, db, mode='--readonly', timeout=REGISTRATIONS_S):
     """Every committed `attempt.tracking` event: the Attempt, how it is tracked and the cgroup the host registered."""
     names, rows = select(helper, db, ATTEMPT_TRACKING, mode, columns=True, timeout=timeout)
     out = []

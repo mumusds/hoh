@@ -2921,7 +2921,7 @@ class BackfillRelease(unittest.TestCase):
         def sub(name,project,launch,**kw):
             bad=name=='backfill-kill'
             return {'clone':name,'status':'FAIL' if bad else 'PASS','reason':'BACKFILL_KILL_MISSED' if bad else None,
-                    'failures':[{'code':'BACKFILL_KILL_MISSED'}] if bad else [],'index':{'digest':'d'},'host_down':True}
+                    'failures':[{'code':'BACKFILL_KILL_MISSED'}] if bad else [],'index':{'digest':'d'},'host_down':True,'resources_ended':True}
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),1)
         summary=self.phase_summary(ev)
@@ -2949,7 +2949,7 @@ class BackfillRelease(unittest.TestCase):
         fake=types.SimpleNamespace(Backfill=self.service(started))
         def sub(name,project,launch,**kw):
             calls.append((name,launch,kw['kill_it'],kw['deadline']))
-            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True}
+            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True,'resources_ended':True}
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
         self.assertEqual([(c[0],c[2]) for c in calls],[('backfill-normal',False),('backfill-kill',True)])
@@ -2968,7 +2968,7 @@ class BackfillRelease(unittest.TestCase):
         fake=types.SimpleNamespace(Backfill=self.service())
         def sub(name,project,launch,**kw):
             return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':next(digests)},
-                    'host_down':True}
+                    'host_down':True,'resources_ended':True}
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),1)
         self.assertEqual(self.phase_summary(ev)['reason'],'BACKFILL_INVARIANT')
@@ -3465,7 +3465,7 @@ class CloneProject(unittest.TestCase):
         fake=types.SimpleNamespace(Backfill=BackfillRelease.service())
         def sub(name,project,launch,**kw):
             calls.append((name,kw['rebind'],kw['fixture_root'],kw['helper']))
-            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True}
+            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True,'resources_ended':True}
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
         self.assertEqual(calls,[(n,True,'/prepared/fixture-root',str(ev/'no-helper'))
@@ -3660,7 +3660,9 @@ class DriverExitFile(unittest.TestCase):
         writer=subprocess.Popen(['bash','-c',self.SLOW+'(exit 7); '+private.EXIT_RECORD],
                                 env={'EXIT_FILE':str(d/'driver.exit'),'PATH':'/usr/bin:/bin'})
         self.addCleanup(writer.wait,30)
+        import owned
         driver=setup.Driver.__new__(setup.Driver);driver.dir=d;driver.rec=None;driver.done=False
+        driver.owner=owned.Owned('driver-test')
         driver.wait(30)
         self.assertEqual(driver.finish()['exit'],7)
         self.assertEqual(writer.wait(30),0)
@@ -3691,13 +3693,14 @@ class R23LifecycleEdges(unittest.TestCase):
         ident=(host.pid,backfill.start_time(host.pid),backfill.boot_id())
         (project/'.hoh/host.log').write_text(self.line(ident,'begin',0,False)+self.line(ident,'progress',1000,True))
         timeouts=[]
-        def health(port,timeout=1):
-            timeouts.append((timeout,130.0-now[0]));now[0]=130.2;return True
+        def health(port,dl):
+            timeouts.append((dl.remaining(),130.0-now[0]));now[0]=130.2;return True
         stops=[]
         def stop():
             stops.append(1);host.terminate();host.wait(10);return {'exit':0}
         launch=backfill.Launch(lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),lambda pid:{'MainPID':str(pid)},stop)
-        with mock.patch.object(backfill,'mono',side_effect=lambda:now[0]),\
+        import deadline
+        with mock.patch.object(deadline,'now',side_effect=lambda:now[0]),\
              mock.patch.object(backfill,'host_json',return_value={'pid':ident[0],'port':12345}),\
              mock.patch.object(backfill,'healthz',side_effect=health):
             rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,deadline=700)
@@ -3720,8 +3723,8 @@ class R23LifecycleEdges(unittest.TestCase):
             thread.join(5);server.server_close()
         self.addCleanup(joined)
         real=backfill.healthz;asked=[]
-        def spy(port,timeout=1.0):
-            asked.append((timeout,end-backfill.mono()));return real(port,timeout)
+        def spy(port,dl):
+            asked.append((dl.remaining(),end-backfill.mono()));return real(port,dl)
         begin=backfill.mono();end=begin+0.05
         with mock.patch.object(backfill,'host_json',return_value={'pid':os.getpid(),'port':server.server_port}),\
              mock.patch.object(backfill,'healthz',side_effect=spy):
@@ -3733,9 +3736,10 @@ class R23LifecycleEdges(unittest.TestCase):
         # SSE line was received, and its socket waits are clamped to the bound.
         import backfill,http.server,threading
         from unittest import mock
+        import deadline
         now=[200.0]
-        def health(port,timeout=1):now[0]+=timeout+0.5;return True
-        with mock.patch.object(backfill,'mono',side_effect=lambda:now[0]),\
+        def health(port,dl):now[0]+=dl.remaining()+0.5;return True
+        with mock.patch.object(deadline,'now',side_effect=lambda:now[0]),\
              mock.patch.object(backfill,'host_json',return_value={'pid':os.getpid(),'port':1}),\
              mock.patch.object(backfill,'healthz',side_effect=health):
             rec=backfill.wait_ready(Path('.'),200.0,0.4,not_pid=-1)
@@ -3754,7 +3758,7 @@ class R23LifecycleEdges(unittest.TestCase):
             thread.join(5);server.server_close()
         self.addCleanup(joined)
         begin=backfill.mono()
-        got=backfill.sse_reconcile({'port':server.server_port,'token':'t'},0,begin+0.15)
+        got=backfill.sse_reconcile({'port':server.server_port,'token':'t'},0,deadline.Deadline(begin+0.15))
         self.assertIsNone(got)
         self.assertLess(backfill.mono()-begin,0.35)
     def test_a_client_ended_after_its_facility_bound_is_a_facility_failure(self):
@@ -3765,8 +3769,10 @@ class R23LifecycleEdges(unittest.TestCase):
         def poll():
             now[0]+=70.0;return 0 if now[0]>121 else None
         client=types.SimpleNamespace(poll=poll,result=lambda:(0,''))
-        with mock.patch.object(backfill,'mono',side_effect=lambda:now[0]),mock.patch.object(backfill.time,'sleep'):
-            rec=backfill.client_result(client,0.0)
+        import deadline
+        watch=backfill.ClientWatch();watch.client=client
+        with mock.patch.object(deadline,'now',side_effect=lambda:now[0]),mock.patch.object(backfill.time,'sleep'):
+            rec=backfill.client_result(watch,0.0)
         self.assertTrue(rec['facility_fail'],rec)
     def test_a_failed_first_ready_stops_the_clone_and_waits_for_its_client(self):
         # M4T03R23-101, the reviewer's injection: the client was started, the first ready failed; the host's stop
@@ -3825,7 +3831,7 @@ class R23LifecycleEdges(unittest.TestCase):
         def sub(name,project,launch,**kw):
             calls.append(name)
             return {'clone':name,'status':'FAIL','reason':'BACKFILL_STOP','failures':[{'code':'BACKFILL_STOP'}],
-                    'host_down':False}
+                    'host_down':False,'resources_ended':False}
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),1)
         self.assertEqual(calls,['backfill-normal'])
@@ -3984,12 +3990,13 @@ class R23PatternSites(unittest.TestCase):
         import private,backfill
         ended=[]
         class P:
+            exec_id='t'
             def client(self,n,argv,cwd,poll):
                 time.sleep(0.3);ended.append(1);raise private.SetupError('CLIENT_IDENTITY_UNREAD','no identity')
         view={}
         from unittest import mock
         with mock.patch.object(private,'BARRIER_WAIT',0.05):
-            with self.assertRaises(backfill.LaunchError):private.BarrierClient(P(),1,['hoh'],Path('.'),lambda:None,view)
+            with self.assertRaises(backfill.LaunchError):private.BarrierClient(P(),1,['hoh'],Path('.'),lambda:None,view).start()
         self.assertEqual(ended,[1]);self.assertTrue(view['thread_ended'],view)
     def test_a_unit_readback_proves_a_stop_only_when_the_unit_no_longer_runs(self):
         import private
@@ -4153,6 +4160,274 @@ class R23PatternSitesMore(unittest.TestCase):
 
 # ---- Fix round 2 (lead design correction DC-R23b): the shared primitives, and the round-2 reviewers' injections ----
 # (Codex new-injections-v2.py: M4T03R23-300..304; Grok: M4T03R23-200, -201) as bundle tests. Synthetic.
+class R23bPrimitives(unittest.TestCase):
+    """deadline.Deadline (item 1) and owned.Owned (item 2) on their own."""
+    def test_a_deadline_clamps_every_wait_and_counts_a_success_only_by_its_completion(self):
+        import deadline
+        from unittest import mock
+        clock=[100.0]
+        with mock.patch.object(deadline,'now',side_effect=lambda:clock[0]):
+            d=deadline.Deadline.after(30)
+            self.assertEqual((d.remaining(),d.remaining(5)),(30,5))
+            clock[0]=129.5;self.assertEqual(d.remaining(),0.5);self.assertFalse(d.expired());self.assertFalse(d.reached())
+            self.assertTrue(d.accept(130.0));self.assertFalse(d.accept(130.2));self.assertFalse(d.accept(None))
+            self.assertAlmostEqual(d.late(130.2),0.2);self.assertIsNone(d.late(129))
+            clock[0]=130.0;self.assertTrue(d.reached());self.assertFalse(d.expired())
+            clock[0]=131.0;self.assertEqual(d.remaining(),0);self.assertEqual(d.remaining(floor=0.01),0.01)
+            self.assertTrue(d.expired())
+        self.assertTrue(deadline.within(10,40,30));self.assertFalse(deadline.within(10,40.1,30))
+        self.assertFalse(deadline.within(None,1,30));self.assertFalse(deadline.within(1,None,30))
+        self.assertTrue(deadline.ordered(1,1));self.assertFalse(deadline.before(1,1));self.assertFalse(deadline.ordered(None,1))
+    def test_a_start_that_raises_partway_is_still_stopped_by_its_identity_newest_first(self):
+        import owned
+        order=[];o=owned.Owned('t')
+        o.register('a','unit-a',stop=lambda:order.append('a'),ended=lambda:True)
+        def partial():
+            order.append('b-started');raise RuntimeError('registration refused after the start')
+        with self.assertRaises(RuntimeError):
+            o.own('b','unit-b',start=partial,stop=lambda:order.append('b'),ended=lambda:True)
+        rows=o.close()
+        self.assertEqual(order,['b-started','b','a'])
+        self.assertEqual([(r['kind'],r['identity'],r['started'],r['ended']) for r in rows],
+                         [('a','unit-a',False,True),('b','unit-b',False,True)])
+        self.assertTrue(owned.all_ended(rows))
+    def test_an_end_read_back_false_or_unknown_is_not_ended(self):
+        import owned
+        o=owned.Owned('t')
+        def fails(what):
+            def f():raise OSError(what)
+            return f
+        o.register('x','x',stop=lambda:None,ended=lambda:False)
+        o.register('y','y',stop=fails('stop failed'),ended=fails('no readback'))
+        o.register('z','z',stop=lambda:None,ended=lambda:'yes')
+        rows=o.close()
+        self.assertEqual([r['ended'] for r in rows],[False,None,None]);self.assertFalse(owned.all_ended(rows))
+        self.assertIn('stop failed',rows[1]['stop_error']);self.assertIn('no readback',rows[1]['ended_error'])
+        self.assertFalse(owned.all_ended(None))
+    def test_an_interrupt_in_one_stop_still_stops_the_others_and_is_raised(self):
+        import owned
+        stopped=[];o=owned.Owned('t')
+        o.register('a','a',stop=lambda:stopped.append('a'),ended=lambda:True)
+        def interrupted():raise KeyboardInterrupt
+        o.register('b','b',stop=interrupted,ended=lambda:True)
+        with self.assertRaises(KeyboardInterrupt):o.close()
+        self.assertEqual(stopped,['a']);self.assertEqual([r['ended'] for r in o.rows()],[True,None])
+    def test_an_owned_child_is_terminated_and_waited_when_its_block_is_left_early(self):
+        import owned
+        with self.assertRaises(ValueError):
+            with owned.Owned('t') as o:
+                p=o.popen(['sleep','30'])
+                raise ValueError('an early end')
+        self.assertIsNotNone(p.poll());self.assertTrue(o.ended())
+
+
+class R23bClone(unittest.TestCase):
+    """M4T03R23-300 (a clone's client not ended blocks the next clone, and is stopped when the launch can) and 302 (the
+    client's 120 s bound judged by its cached end, apart from the backfill's)."""
+    def child(self,seconds=30):
+        p=subprocess.Popen(['sleep',str(seconds)])
+        def reap():
+            if p.poll() is None:p.kill()
+            p.wait(10)
+        self.addCleanup(reap);return p
+    def test_a_client_left_alive_after_an_early_exit_blocks_the_next_clone(self):
+        # Codex's injection: the first ready fails and the client, a process apart from the host the launch stops, is
+        # still running; the phase started the second clone beside it (host_down=True covered the host only).
+        import backfill,types
+        from unittest import mock
+        project=tmpdir(self);(project/'.hoh').mkdir();p=self.child();stops=[]
+        launch=backfill.Launch(lambda:types.SimpleNamespace(poll=p.poll,result=lambda:(p.wait(),'')),lambda pid:{},
+                               lambda:stops.append('host') or {'exit':0,'ActiveState':'inactive'})
+        with mock.patch.object(backfill,'CLIENT_FACILITY_S',0.1),\
+             mock.patch.object(backfill,'wait_ready',return_value={'identity':None,'host':None,'ready_mono':None}):
+            rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None)
+        self.assertEqual(stops,['host']);self.assertIsNone(p.poll(),'this launch has no way to stop its client')
+        self.assertEqual(rec['status'],'FAIL')
+        ev=BackfillRelease.evidence(self);calls=[]
+        fake=types.SimpleNamespace(Backfill=BackfillRelease.service())
+        def sub(name,project,launch,**kw):
+            calls.append({'name':name,'prior_client_alive':p.poll() is None});return dict(rec,clone=name)
+        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
+            self.assertEqual(backfill.release_phase(ev,500,lambda t:None),1)
+        self.assertEqual([c['name'] for c in calls],['backfill-normal'])
+        self.assertEqual(BackfillRelease.phase_summary(self,ev)['not_started'],['backfill-kill'])
+    def test_an_early_exit_stops_the_client_by_its_identity_and_waits_for_its_end(self):
+        import backfill,types
+        from unittest import mock
+        project=tmpdir(self);(project/'.hoh').mkdir();p=self.child();stopped=[]
+        def client_stop(client):
+            stopped.append(client is not None);p.terminate();p.wait(10);return {'exit':p.returncode}
+        launch=backfill.Launch(lambda:types.SimpleNamespace(poll=p.poll,result=lambda:(p.wait(),'')),lambda pid:{},
+                               lambda:{'exit':0},client_identity='hoh-m4-client-x-1.service',client_stop=client_stop,
+                               client_ended=lambda client:p.poll() is not None)
+        with mock.patch.object(backfill,'wait_ready',return_value={'identity':None,'host':None,'ready_mono':None}):
+            rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None)
+        self.assertEqual(stopped,[True]);self.assertIsNotNone(p.poll())
+        self.assertIs(rec['resources_ended'],True,rec['resources'])
+        self.assertEqual([r['kind'] for r in rec['resources']],['descriptors','host','client'])
+        self.assertEqual(rec['resources'][2]['identity'],'hoh-m4-client-x-1.service')
+    def test_a_client_start_that_raises_partway_is_stopped_by_identity_and_an_unknown_end_blocks(self):
+        import backfill
+        project=tmpdir(self);(project/'.hoh').mkdir();stopped=[]
+        def client():raise backfill.LaunchError('CLIENT_IDENTITY_UNREAD','client 1 not released')
+        launch=backfill.Launch(client,lambda pid:{},lambda:{'exit':0},client_identity='hoh-m4-client-x-1.service',
+                               client_stop=lambda c:stopped.append(c) or {},client_ended=lambda c:None)
+        rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,deadline=backfill.mono()+5)
+        self.assertEqual(stopped,[None]);self.assertIsNone(rec['resources_ended'] or None)
+        self.assertEqual(rec['reason'],'CLIENT_IDENTITY_UNREAD')
+        self.assertIn('BACKFILL_STOP',[b['code'] for b in rec['failures']])
+    def test_a_client_that_ended_early_is_judged_by_its_cached_end_not_after_index_ready(self):
+        # Codex's comparison: the client exited at once, index_ready was read 130 s after t0 (within the 600 s
+        # backfill budget); the first client poll came after index_ready and judged the 120 s bound by it.
+        import backfill,types
+        from unittest import mock
+        project=tmpdir(self);(project/'.hoh').mkdir();ident=(99999999,'1',backfill.boot_id());clock=[100.0]
+        def line(kind,t,ready):
+            return (f'ui.backfill.{kind} host_pid={ident[0]} host_start_time={ident[1]} boot_id={ident[2]} generation=1 '
+                    f'indexed_through={t} target_watermark=1000 index_ready={str(ready).lower()}\n')
+        (project/'.hoh/host.log').write_text(line('begin',0,False)+line('progress',1000,True))
+        def ready(*a,**k):
+            clock[0]=101.0;return {'identity':ident,'host':{},'ready_mono':101.0}
+        original=backfill.records_of
+        def records(log):
+            clock[0]=230.0;return original(log)
+        launch=backfill.Launch(lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
+                               lambda pid:{'MainPID':str(pid)},lambda:{'exit':0})
+        with mock.patch('time.monotonic',side_effect=lambda:clock[0]),\
+             mock.patch.object(backfill,'wait_ready',side_effect=ready),\
+             mock.patch.object(backfill,'records_of',side_effect=records):
+            rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,deadline=700)
+        self.assertEqual((rec['status'],rec['reason']),('PASS',None),rec['failures'])
+        self.assertEqual(rec['index_ready_s'],130.0)
+        self.assertFalse(rec['client']['facility_fail'],rec['client'])
+    def test_a_client_not_ended_within_its_own_bound_is_a_facility_failure_apart_from_the_backfill(self):
+        import backfill,types
+        from unittest import mock
+        clock=[0.0];watch=backfill.ClientWatch()
+        def poll():
+            clock[0]+=50.0;return 0 if clock[0]>130 else None
+        watch.client=types.SimpleNamespace(poll=poll,result=lambda:(0,''))
+        with mock.patch('time.monotonic',side_effect=lambda:clock[0]),mock.patch.object(backfill.time,'sleep'):
+            rec=backfill.client_result(watch,0.0)
+        self.assertTrue(rec['facility_fail'],rec);self.assertEqual(rec['ended_after_s'],150.0)
+
+
+class R23bDriver(unittest.TestCase):
+    """M4T03R23-301: the driver's two units are owned from before their systemd-run; a registration refused after the
+    start still stops both by name; measure.run starts no further path unless the driver's end is read back True."""
+    def fake(self,d,stops,children,state='not-found'):
+        import private
+        p=private.Private.__new__(private.Private);p.exec_id='r23b';p.slice='owned.slice';p.env=lambda *a:{}
+        p.no_expansion=lambda:[];p.root=d
+        def register(item):raise private.SetupError('SETUP_UNREGISTERED','injected refusal after unit start')
+        p.register=register
+        p.show=lambda *a:{'InvocationID':'owned'}
+        def stop_unit(unit):
+            stops.append(unit)
+            if state=='not-found':
+                for c in children:
+                    if c.poll() is None:c.terminate()
+                    c.wait(5)
+            return {'LoadState':state} if state=='not-found' else {'LoadState':'loaded','ActiveState':state}
+        p.stop_unit=stop_unit
+        return p
+    def started(self,children):
+        import types
+        def run(argv,**kw):
+            c=subprocess.Popen(['sleep','30']);children.append(c)
+            def reap():
+                if c.poll() is None:c.kill()
+                c.wait(5)
+            self.addCleanup(reap)
+            return types.SimpleNamespace(returncode=0,stderr='')
+        return run
+    def driver(self,p,d):
+        import setup,types
+        chain=types.SimpleNamespace(base=d,path='service',project=d,host={'pid':1,'start_time':'x'},after=0,agent=d,
+                                    m4_measure='dummy',p=p,host_unit=lambda:'owned-host.service')
+        return setup.Driver(chain,1,1)
+    def test_a_launcher_whose_registration_fails_after_its_start_is_stopped_by_name(self):
+        # Codex's injection: systemd-run succeeded, the guardian refused the registration; Driver.rec stayed None and
+        # finish() stopped nothing (stop_calls=[]), the launched process alive.
+        import private
+        from unittest import mock
+        d=tmpdir(self);stops=[];children=[]
+        driver=self.driver(self.fake(d,stops,children),d)
+        with mock.patch.object(private.subprocess,'run',side_effect=self.started(children)):
+            with self.assertRaises(private.SetupError) as e:driver.start()
+        self.assertEqual(e.exception.reason,'SETUP_UNREGISTERED')
+        rec=driver.finish()
+        self.assertEqual(stops,['hoh-m4-driver-r23b-service-run.scope','hoh-m4-driver-r23b-service.service'])
+        self.assertIsNotNone(children[0].poll());self.assertIs(rec['stop_ok'],True)
+    def test_a_driver_unit_read_back_running_after_its_stop_is_not_ended(self):
+        import private
+        from unittest import mock
+        d=tmpdir(self);stops=[];children=[]
+        driver=self.driver(self.fake(d,stops,children,state='active'),d)
+        with mock.patch.object(private.subprocess,'run',side_effect=self.started(children)):
+            with self.assertRaises(private.SetupError):driver.start()
+        rec=driver.finish()
+        self.assertEqual(len(stops),2);self.assertIs(rec['stop_ok'],False)
+    def test_a_driver_whose_end_is_unknown_or_unread_blocks_the_next_path(self):
+        import measure,setup,private,collect,types
+        from unittest import mock
+        for driver in ({'launch':None,'exit':None},{'stop_ok':None,'resources':[{'kind':'unit','ended':None}]},
+                       {'stop_ok':False}):
+            calls=[]
+            class P:
+                def __init__(self,*args):self.records={}
+                def start(self):pass
+                def start_slice(self):pass
+            class Chain:
+                def __init__(self,p,path,*a,**kw):self.path=path;self.info={}
+                def run_load(self):
+                    calls.append(self.path)
+                    return {'path':self.path,'status':'FAIL','reason':'SETUP_UNREGISTERED','driver':driver}
+                def stop_host(self):return {'ok':True}
+            ev=tmpdir(self)
+            builds={'candidate':{'binaries':{'hoh':{'path':'unused'},'m4_measure':{'path':'unused'}}},'helper':{'binary':'unused'}}
+            env=mock.patch.dict(os.environ,{k:v for k,v in os.environ.items() if k!='HOH_M4_EXEC_ID'},clear=True)
+            env.start();self.addCleanup(env.stop);collect.begin(ev)
+            with mock.patch.object(collect,'read_bound',return_value={'builds':builds}),mock.patch.object(private,'Private',P),\
+                 mock.patch.object(setup,'Chain',Chain),mock.patch.object(measure.disk,'on_disk'),\
+                 mock.patch.object(measure,'real_state',return_value={'units':{},'hosts':[]}),\
+                 mock.patch.object(measure,'sse_record',return_value={'rows':[]}):
+                rc=measure.run(ev,lambda x:None,False)
+            self.assertEqual((rc,calls),(1,['service']),driver)
+            self.assertEqual(json.loads((ev/'m4/setup/service.json').read_text())['reason'],'DRIVER_STOP')
+
+
+class R23bCompletion(unittest.TestCase):
+    """M4T03R23-303: a success that completed after its bound is no success, checked after the call returned."""
+    def test_a_guardian_reply_completed_after_its_timeout_is_no_reply(self):
+        import client
+        from unittest import mock
+        clock=[100.0]
+        class Socket:
+            def settimeout(self,v):pass
+            def connect(self,p):pass
+            def sendall(self,b):pass
+            def recv(self,n):clock[0]=130.2;return b'{"ok":true}\n'
+            def close(self):pass
+        with mock.patch.object(client.socket,'socket',return_value=Socket()),\
+             mock.patch('time.monotonic',side_effect=lambda:clock[0]):
+            with self.assertRaises(client.GuardianError):client.request('/owned-dummy',{},timeout=30)
+            clock[0]=100.0
+            class Quick(Socket):
+                def recv(self,n):clock[0]=129.9;return b'{"ok":true}\n'
+            with mock.patch.object(client.socket,'socket',return_value=Quick()):
+                self.assertEqual(client.request('/owned-dummy',{},timeout=30),{'ok':True})
+    def test_a_helper_answer_completed_after_its_budget_is_refused(self):
+        import candidate_readback,types
+        from unittest import mock
+        clock=[100.0]
+        def ran(*a,**k):
+            clock[0]=130.2;return types.SimpleNamespace(returncode=0,stdout='{"rows":[]}',stderr='')
+        with mock.patch('time.monotonic',side_effect=lambda:clock[0]):
+            with candidate_readback.budget(130),mock.patch.object(candidate_readback.subprocess,'run',side_effect=ran):
+                with self.assertRaises(candidate_readback.ReadbackError):candidate_readback.select('helper','db','SELECT 1')
+
+
 class R23bHostLog(unittest.TestCase):
     """M4T03R23-304: the snapshot's descriptors are held, identity is the fstat of the held descriptor, an observed
     segment's length never decreases; the true replacement is refused whether or not its inode is reused."""

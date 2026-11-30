@@ -43,6 +43,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'scripts/product/m4measure'
+sys.path.insert(0, str(PKG))
+import deadline  # noqa: E402
+import owned  # noqa: E402
+from deadline import Deadline, before, ordered, within  # noqa: E402
+from owned import Owned  # noqa: E402
 PATHS = ('service', 'scope')
 # ADR-042 decision 10's thirteen rows, in its order. rc_timeout, rc_cancel and rcgkill run tools/run_check.py with an
 # experiment-only frozen candidate as the wrapper's workload (frozen_candidate below).
@@ -68,6 +73,13 @@ def alive(pid: int, start: str) -> bool:
 
 
 PROOF_BOUND = 30
+GIT_S = 60            # one git command of the experiment candidate's temporary repository
+FREEZE_S = 120        # its `candidate.py freeze`
+SHOW_S = 30           # one `systemctl --user list-units` of the real manager
+KILL_S = 15           # `systemctl --user kill` of the guardian unit (gkill, dkill)
+WRAPPER_EXIT_S = 120  # the wrapper's end after the phase limit
+RECORDS_S = 60        # the cleanup record after the wrapper's end
+CLEANUP_CMD_S = 60    # one removal command of a root this experiment made (dkill leaves it by design)
 
 
 def phase_argv(limit: int) -> list:
@@ -102,12 +114,12 @@ def frozen_candidate(parent: Path) -> dict:
     git = ['git', '-c', 'user.name=m4-lifecycle-experiment', '-c', 'user.email=experiment@localhost',
            '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false']
     for args in (['init', '-q'], ['add', '-A'], ['commit', '-q', '-m', 'experiment-only candidate']):
-        subprocess.run([*git, *args], cwd=root, check=True, capture_output=True, text=True)
+        owned.run([*git, *args], cwd=root, check=True, capture_output=True, text=True, timeout=GIT_S)
     manifest = root / '.hoh-dev/candidate.json'
-    r = subprocess.run([sys.executable, str(root / 'tools/candidate.py'), 'freeze', '--spec', str(root / 'spec.json'),
-                        '--environment', str(root / 'environment.json'), '--test-plan', str(root / 'plan.json'),
-                        '--out', str(manifest)], cwd=root, capture_output=True, text=True,
-                       env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+    r = owned.run([sys.executable, str(root / 'tools/candidate.py'), 'freeze', '--spec', str(root / 'spec.json'),
+                   '--environment', str(root / 'environment.json'), '--test-plan', str(root / 'plan.json'),
+                   '--out', str(manifest)], cwd=root, capture_output=True, text=True,
+                  env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'), timeout=FREEZE_S)
     if r.returncode != 0:
         raise RuntimeError(f'freezing the experiment candidate failed: {r.stderr}')
     return {'root': str(root), 'candidate_file': str(manifest), 'candidate': json.loads(manifest.read_text()),
@@ -140,10 +152,12 @@ def lifecycle_checks(ending_mono, trigger_mono, proof_mono, bound: float = PROOF
         return {'status': 'FAIL', 'reason': 'LIFECYCLE_UNMEASURED', 'checks': checks, 'failed': list(checks),
                 'differences': {}}
     d_end, d_trig, d_order = proof_mono - ending_mono, proof_mono - trigger_mono, trigger_mono - ending_mono
-    checks = {'proof_within_30s_of_ending': 0 <= d_end <= bound,
-              'proof_within_30s_of_trigger': ending_mono <= trigger_mono and 0 <= d_trig <= bound}
+    checks = {'proof_within_30s_of_ending': ordered(ending_mono, proof_mono) and within(ending_mono, proof_mono, bound),
+              'proof_within_30s_of_trigger': ordered(ending_mono, trigger_mono) and ordered(trigger_mono, proof_mono)
+              and within(trigger_mono, proof_mono, bound)}
     failed = [k for k, v in checks.items() if not v]
-    order = min(d_end, d_trig, d_order) < 0
+    order = not (ordered(ending_mono, proof_mono) and ordered(trigger_mono, proof_mono)
+                 and ordered(ending_mono, trigger_mono))
     return {'status': 'FAIL' if failed else 'PASS', 'reason': 'LIFECYCLE_ORDER' if order else ('LIFECYCLE_BOUND' if failed else None),
             'checks': checks, 'failed': failed,
             'differences': {'proof_minus_ending_s': round(d_end, 6), 'proof_minus_trigger_s': round(d_trig, 6),
@@ -171,8 +185,8 @@ def free(path: Path) -> bool:
 
 
 def units(exec_id: str) -> list[str]:
-    r = subprocess.run(['systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend', f'*{exec_id}*'],
-                       capture_output=True, text=True)
+    r = owned.run(['systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend', f'*{exec_id}*'],
+                  capture_output=True, text=True, timeout=SHOW_S)
     return [line.split()[0] for line in r.stdout.splitlines() if line.strip()]
 
 
@@ -180,8 +194,8 @@ def real_state() -> dict:
     """The real manager's units and every process whose argv has `__host` (pid, start time): recorded before and
     after each cell (decision 10). Other sessions on a shared machine run hosts and units of their own, so these are
     observations, not assertions."""
-    r = subprocess.run(['systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend'], capture_output=True,
-                       text=True, timeout=30)
+    r = owned.run(['systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend'], capture_output=True,
+                  text=True, timeout=SHOW_S)
     units = {}
     for line in r.stdout.splitlines():
         f = line.split()
@@ -271,14 +285,17 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path, rc_c
     before = real_state()
     t0 = time.monotonic()
     victim = None
-    with open(out / 'wrapper.stdout', 'wb') as so, open(out / 'wrapper.stderr', 'wb') as se:
-        p = subprocess.Popen(argv, env=env, stdout=so, stderr=se, start_new_session=True)
+    setup = Deadline.after(SETUP_LIMIT, t0)
+    # DC-R23b item 2: the wrapper is this cell's from before its start; any early end of the cell stops and waits for it.
+    with open(out / 'wrapper.stdout', 'wb') as so, open(out / 'wrapper.stderr', 'wb') as se, \
+            Owned(f'cell-{mode}') as cell_owner:
+        p = cell_owner.popen(argv, env=env, stdout=so, stderr=se, start_new_session=True)
         ready = out / 'driver/ready'
-        while not ready.exists() and p.poll() is None and time.monotonic() - t0 < SETUP_LIMIT:
-            time.sleep(0.2)
-        ready_seen = time.monotonic() if ready.exists() else None
+        while not ready.exists() and p.poll() is None and not setup.reached():
+            setup.sleep(0.2)
+        ready_seen = deadline.now() if ready.exists() else None
         # M4T03R23-100 pattern a: a ready first seen after SETUP_LIMIT is not ready within it.
-        got_ready = ready_seen is not None and ready_seen - t0 <= SETUP_LIMIT
+        got_ready = setup.accept(ready_seen)
         identities = json.loads((out / 'driver/identities.json').read_text()) if got_ready else None
         ended_at = None
         if got_ready and mode in ('rc_cancel', 'rcgkill'):
@@ -292,8 +309,8 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path, rc_c
             p.send_signal(signal.SIGKILL)  # the wrapper only: an unreaped child of this script, nothing else
         elif got_ready and mode == 'dkill':  # the guardian and the wrapper: nobody is left to clean up
             ended_at = time.monotonic()
-            k = subprocess.run(['systemctl', '--user', 'kill', '-s', 'KILL', f'hoh-m4-guardian-{exec_id}.service'],
-                               capture_output=True, text=True, timeout=15)
+            k = owned.run(['systemctl', '--user', 'kill', '-s', 'KILL', f'hoh-m4-guardian-{exec_id}.service'],
+                          capture_output=True, text=True, timeout=KILL_S)
             p.send_signal(signal.SIGKILL)
             victim = {'guardian_kill_exit': k.returncode, 'stderr': k.stderr}
             (out / 'dkill.json').write_text(json.dumps(victim) + '\n')
@@ -310,23 +327,23 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path, rc_c
             (out / 'drvkill.json').write_text(json.dumps({'victim': drv, 'signal_mono': ended_at}) + '\n')
         elif got_ready and mode == 'gkill':
             ended_at = time.monotonic()
-            k = subprocess.run(['systemctl', '--user', 'kill', '-s', 'KILL', f'hoh-m4-guardian-{exec_id}.service'],
-                               capture_output=True, text=True, timeout=15)
+            k = owned.run(['systemctl', '--user', 'kill', '-s', 'KILL', f'hoh-m4-guardian-{exec_id}.service'],
+                          capture_output=True, text=True, timeout=KILL_S)
             victim = {'guardian_kill_exit': k.returncode, 'stderr': k.stderr}
             (out / 'gkill.json').write_text(json.dumps(victim) + '\n')
         elif not got_ready and p.poll() is None:
             p.send_signal(signal.SIGTERM)
         try:
-            rc = p.wait(timeout=limit + 120)
+            rc = p.wait(timeout=Deadline.after(limit + WRAPPER_EXIT_S).remaining())
         except subprocess.TimeoutExpired:
             p.kill()
             rc = p.wait()
         wrapper_exit_mono = time.monotonic()  # an observation only, never an interval's endpoint (decision 10)
     released = wrapper_out / 'guardian/released.json'
     own = wrapper_out / 'wrapper-cleanup.json'
-    deadline = time.monotonic() + 60
-    while mode != 'dkill' and not (released.exists() or own.exists()) and time.monotonic() < deadline:
-        time.sleep(0.2)
+    records = Deadline.after(RECORDS_S)
+    while mode != 'dkill' and not (released.exists() or own.exists()) and not records.reached():
+        records.sleep(0.2)
     cleanup_path = own if own.exists() else wrapper_out / 'guardian/cleanup.json'
     cleanup = json.loads(cleanup_path.read_text()) if cleanup_path.exists() else {}
     wrapper_rec = json.loads((wrapper_out / 'wrapper.json').read_text()) if (wrapper_out / 'wrapper.json').exists() else {}
@@ -338,13 +355,14 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path, rc_c
     ids = [(pr['pid'], pr['start']) for pr in man.get('processes', [])]
     extra = (identities or {}).get('unregistered_child') or {}
     unregistered = [(extra['pid'], extra['start'])] if extra else []
-    dead_after_s = None
+    dead_after_s = dead_at = None
     if mode == 'dkill':  # nobody cleans up: the work scope's bound and the user manager end the tree, or nothing does
-        end = t0 + DKILL_BOUND + 90
-        while time.monotonic() < end and (any(alive(*i) for i in ids + unregistered) or any(
+        end = Deadline(t0 + DKILL_BOUND + 90)
+        while not end.reached() and (any(alive(*i) for i in ids + unregistered) or any(
                 Path('/sys/fs/cgroup', x['cgroup'].lstrip('/')).exists() for x in man.get('scopes', []) if x.get('cgroup'))):
-            time.sleep(0.5)
-        dead_after_s = round(time.monotonic() - t0, 3)
+            end.sleep(0.5)
+        dead_at = deadline.now()
+        dead_after_s = round(dead_at - t0, 3)
         scopes_gone = [x['name'] for x in man.get('scopes', []) if x.get('cgroup')
                        and Path('/sys/fs/cgroup', x['cgroup'].lstrip('/')).exists()]
     still = [i for i in ids + unregistered if alive(*i)]
@@ -397,7 +415,7 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path, rc_c
     if mode in ('gkill', 'dkill'):   # M4T03R23-102 pattern c: the kill's own result is checked
         checks['guardian_kill_sent'] = (victim or {}).get('guardian_kill_exit') == 0
     if mode in RUN_CHECK_ROWS:
-        checks['driver_ready_before_the_ending'] = ready_seen is not None and ended_at is not None and ready_seen < ended_at
+        checks['driver_ready_before_the_ending'] = before(ready_seen, ended_at)
         if mode == 'rc_timeout':
             checks['run_check_timed_out'] = execution.get('timed_out') is True and execution.get('exit_code') == 124
         elif mode == 'rc_cancel':
@@ -417,13 +435,12 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path, rc_c
         checks['no_cleanup_after_the_double_death'] = not (released.exists() or own.exists()
                                                            or (wrapper_out / 'guardian/cleanup.json').exists())
         checks['lock_files_free'] = all(free(f) for f in (locks / 'slot.lock', locks / 'measure.lock'))
-        checks['ended_by_the_work_scope_bound'] = not still and dead_after_s is not None \
-            and dead_after_s <= DKILL_BOUND + 30
+        checks['ended_by_the_work_scope_bound'] = not still and within(t0, dead_at, DKILL_BOUND + 30)
         checks['work_scope_bound_recorded'] = (wrapper_rec.get('work_scope') or {}).get('runtime_max_s') == DKILL_BOUND
         # Left by design after a double death, recorded here, then removed by this experiment (its own files).
         for r in roots_left:
-            subprocess.run(['chmod', '-R', 'u+rwx', r], capture_output=True)
-            subprocess.run(['rm', '-rf', r], capture_output=True)
+            owned.run(['chmod', '-R', 'u+rwx', r], capture_output=True, timeout=CLEANUP_CMD_S)
+            owned.run(['rm', '-rf', r], capture_output=True, timeout=CLEANUP_CMD_S)
         socket.unlink(missing_ok=True)
     after = real_state()
     observed = {'before': before, 'after': after,

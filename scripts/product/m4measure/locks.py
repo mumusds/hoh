@@ -22,6 +22,7 @@ from __future__ import annotations
 import dataclasses, fcntl, grp, json, os, pwd, stat, time
 from pathlib import Path
 from proc import alive_as, ancestors, boot_id, start_time  # noqa: F401  (start_time re-exported for tests)
+from deadline import Deadline, now as clock_now
 
 MACHINE_MEASURE = '/run/lock/hoh-m4-measure.lock'
 MACHINE_CONF = '/etc/tmpfiles.d/hoh-m4-measure.conf'
@@ -162,11 +163,12 @@ def _registry_lock(fd: int, path: Path, deadline: float) -> dict:
     """LOCK_EX on the registry, polled until `deadline`: its wait record, or RegistryBusy."""
     rec = {'lock': 'registry', 'path': str(path), 'requested_mono': time.monotonic(), 'acquired_mono': None,
            'waited_s': 0.0}
+    bound = Deadline(deadline)
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            at = time.monotonic()
-            if at > deadline:   # M4T03R23-100 pattern a: taken only after the deadline is not taken by it
+            at = clock_now()
+            if not bound.accept(at):   # M4T03R23-100 pattern a: taken only after the deadline is not taken by it
                 fcntl.flock(fd, fcntl.LOCK_UN)
                 rec['waited_s'] = round(at - rec['requested_mono'], 3)
                 raise RegistryBusy(rec)
@@ -174,11 +176,10 @@ def _registry_lock(fd: int, path: Path, deadline: float) -> dict:
             rec['waited_s'] = round(rec['acquired_mono'] - rec['requested_mono'], 3)
             return rec
         except BlockingIOError:
-            now = time.monotonic()
-            if now >= deadline:
-                rec['waited_s'] = round(now - rec['requested_mono'], 3)
+            if bound.expired():
+                rec['waited_s'] = round(clock_now() - rec['requested_mono'], 3)
                 raise RegistryBusy(rec) from None
-            time.sleep(min(POLL, deadline - now))
+            bound.sleep(POLL)
 
 
 def register_inode(ls: LockSet, lock: dict, deadline: float | None = None) -> dict:
@@ -238,8 +239,15 @@ class Held:
 
 
 def _take(path: Path, flags: int, deadline: float, name: str, records: list) -> int | None:
+    """The lock's descriptor once its flock is taken by `deadline` (the caller's Held owns it from then), else None;
+    every refusal closes it here."""
+    bound = Deadline(deadline)
     fd = os.open(path, flags, 0o644)
-    st = os.fstat(fd)
+    try:
+        st = os.fstat(fd)
+    except BaseException:
+        os.close(fd)
+        raise
     rec = {'lock': name, 'path': str(path), 'dev': st.st_dev, 'ino': st.st_ino, 'fd': fd, 'pid': os.getpid(),
            'requested_mono': time.monotonic(), 'requested_wall': time.time(), 'acquired_mono': None,
            'acquired_wall': None, 'waited_s': 0.0}
@@ -247,8 +255,8 @@ def _take(path: Path, flags: int, deadline: float, name: str, records: list) -> 
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            at = time.monotonic()
-            if at <= deadline:
+            at = clock_now()
+            if bound.accept(at):
                 rec.update(acquired_mono=at, acquired_wall=time.time())
                 rec['waited_s'] = round(rec['acquired_mono'] - rec['requested_mono'], 3)
                 return fd
@@ -259,13 +267,12 @@ def _take(path: Path, flags: int, deadline: float, name: str, records: list) -> 
             rec['fd'] = None
             return None
         except BlockingIOError:
-            now = time.monotonic()
-            if now >= deadline:
-                rec['waited_s'] = round(now - rec['requested_mono'], 3)
+            if bound.expired():
+                rec['waited_s'] = round(clock_now() - rec['requested_mono'], 3)
                 os.close(fd)
                 rec['fd'] = None
                 return None
-            time.sleep(min(POLL, deadline - now))
+            bound.sleep(POLL)
 
 
 def acquire_exclusive(ls: LockSet, cap: float | None = None, expect: dict | None = None,

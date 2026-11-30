@@ -16,6 +16,7 @@ import json, os, signal, subprocess, time
 from pathlib import Path
 import admission, client, lifecycle, locks, collect
 from proc import now, write_json
+from deadline import Deadline, now as clock_now
 
 PHASES = ('debug_integration', 'release_build', 'fixture_verify', 'backfill', 'measure')
 WORK_TOTAL = 3000
@@ -84,21 +85,23 @@ def record_dir() -> Path:
 def wait_end(child, deadline: float, poll_s: float = 0.05) -> tuple:
     """(exit or None, when it was observed, late): the phase limit is judged by when the command's end was observed
     (M4T03R23-100 pattern a), so an end first seen after `deadline` is late (a PHASE_TIMEOUT, its exit kept)."""
+    bound = Deadline(deadline)
     while True:
-        rc, seen = child.poll(), time.monotonic()
-        if rc is not None or seen >= deadline:
-            return rc, seen, rc is None or seen > deadline
-        time.sleep(min(poll_s, deadline - seen))
+        rc, seen = child.poll(), clock_now()
+        if rc is not None or bound.expired(seen):
+            return rc, seen, rc is None or not bound.accept(seen)
+        bound.sleep(poll_s)
 
 
 def settle(cgroup: str, ident, end: float, poll_s: float = 0.05) -> tuple:
     """(state, when it was read): the scope read until it is no longer populated or `end` passed. Pattern a
     (M4T03R23-100): a scope read empty only after `end` did not empty within it."""
+    bound = Deadline(end)
     while True:
-        state, seen = lifecycle.cgroup_state(cgroup, ident), time.monotonic()
-        if state != 'populated' or seen >= end:
+        state, seen = lifecycle.cgroup_state(cgroup, ident), clock_now()
+        if state != 'populated' or bound.expired(seen):
             return state, seen
-        time.sleep(min(poll_s, end - seen))
+        bound.sleep(poll_s)
 
 
 def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limits: dict | None, say) -> int:
@@ -125,9 +128,10 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         ctx = locks.verify_inherited(os.environ)
         rec['context'] = {'exec_id': ctx['exec_id'], 'gate': ctx['gate']}
         if os.environ.get('HOH_M4_FEASIBILITY') == '1':
-            left = float(os.environ['HOH_M4_WORK_MONO']) - time.monotonic()
-            if left <= 0:
+            work = Deadline(float(os.environ['HOH_M4_WORK_MONO']))
+            if work.expired():
                 raise LimitsError('no remaining work time')
+            left = work.remaining()
             limits = {p: min(left, CAPPED.get(p, left)) for p in PHASES}
             frozen = reference(environment).get('phase_limits')
             fixture_limit = frozen.get('fixture_verify') if isinstance(frozen, dict) else None
@@ -217,9 +221,9 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
         if lifecycle.cgroup_state(gate.cgroup, ident) == 'populated':
             rec['stop_signals'].append({'signal': 'SIGKILL', 'sent': [
                 {'role': 'cgroup', 'path': gate.cgroup, 'result': lifecycle.cgroup_kill(gate.cgroup, ident)}]})
-            end = time.monotonic() + STOP_GRACE
-            while lifecycle.cgroup_state(gate.cgroup, ident) == 'populated' and time.monotonic() < end:
-                time.sleep(0.05)
+            end = Deadline.after(STOP_GRACE)
+            while lifecycle.cgroup_state(gate.cgroup, ident) == 'populated' and not end.expired():
+                end.sleep(0.05)
         rec['scope']['result'] = lifecycle.cgroup_state(gate.cgroup, ident)
         try:
             child.wait(timeout=STOP_GRACE)
@@ -235,14 +239,14 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     # decision 4 step 5: a sealed phase scope is empty. Wait out the stop grace, then cgroup.kill
     # and record PHASE_RESIDUE. The scope emptying during the grace keeps the leader's status.
     if lifecycle.cgroup_state(gate.cgroup, ident) == 'populated':
-        grace_end = time.monotonic() + STOP_GRACE
-        state, seen = settle(gate.cgroup, ident, grace_end)
-        if state == 'populated' or seen > grace_end:
+        grace = Deadline.after(STOP_GRACE)
+        state, seen = settle(gate.cgroup, ident, grace.end)
+        if state == 'populated' or not grace.accept(seen):
             rec['stop_signals'] = [{'signal': 'SIGKILL', 'sent': [
                 {'role': 'cgroup', 'path': gate.cgroup, 'result': lifecycle.cgroup_kill(gate.cgroup, ident)}]}]
-            end = time.monotonic() + STOP_GRACE
-            while lifecycle.cgroup_state(gate.cgroup, ident) == 'populated' and time.monotonic() < end:
-                time.sleep(0.05)
+            end = Deadline.after(STOP_GRACE)
+            while lifecycle.cgroup_state(gate.cgroup, ident) == 'populated' and not end.expired():
+                end.sleep(0.05)
             rec['scope']['result'] = lifecycle.cgroup_state(gate.cgroup, ident)
             os.close(leader)
             rec.update(status='FAIL', reason='PHASE_RESIDUE', exit=rc,

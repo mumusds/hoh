@@ -17,22 +17,24 @@ service path with HOST_STOP and the scope path is not started (M4T03R23-102). m4
 before and after (decision 10's check, an observation off the reference machine: D-R2-3).
 """
 from __future__ import annotations
-import json, shutil, subprocess
+import json, shutil
 from pathlib import Path
 
 import collect
+import owned
 import private
 import setup
 from fixture import disk
 from proc import now, sha256_file
 
 PATHS = ('service', 'scope')
+LIST_UNITS_S = 30     # one `systemctl --user list-units` of the real manager (decision 10's record)
 
 
 def real_state(exec_id: str) -> dict:
     """The real manager's units (this execution's apart) and every process whose argv has `__host`."""
-    r = subprocess.run(['systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend'], capture_output=True,
-                       text=True, timeout=30)
+    r = owned.run(['systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend'], capture_output=True,
+                  text=True, timeout=LIST_UNITS_S)
     units = {}
     for line in r.stdout.splitlines():
         f = line.split()
@@ -108,14 +110,16 @@ def run(evidence: Path, say, setup_only: bool) -> int:
             blocked = False
             if not setup_only:
                 collect.bound_json(evidence, evidence / 'm4/sse' / f'{path}.json', sse_record(evidence, path, rec))
-                if (rec.get('driver') or {}).get('stop_ok') is False:
-                    # A driver not proven stopped after a failure (pattern c) blocks the next path as a host does.
+                if rec.get('driver') is not None and rec['driver'].get('stop_ok') is not True:
+                    # A driver not proven ended (False or unknown: DC-R23b item 2, M4T03R23-301) blocks the next path
+                    # as a host does.
                     blocked = True
-                    rec.update(status='FAIL', reason='DRIVER_STOP', step='stop', detail=rec['driver'].get('stopped'))
+                    rec.update(status='FAIL', reason='DRIVER_STOP', step='stop',
+                               detail=rec['driver'].get('resources') or rec['driver'].get('stopped'))
                 if path != PATHS[-1]:
                     # D-R2-4, checked (M4T03R23-102): a host not proven stopped fails the path and starts no next load.
                     stop = chain.stop_host()
-                    if not stop['ok']:
+                    if stop.get('ok') is not True:
                         blocked = True
                         rec.update(status='FAIL', reason='HOST_STOP', step='stop', detail=stop)
             collect.bound_json(evidence, evidence / 'm4/setup' / f'{path}.json', rec)
