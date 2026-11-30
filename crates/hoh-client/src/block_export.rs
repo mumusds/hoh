@@ -291,23 +291,23 @@ fn check_exports_ignored_named(
     let top_raw = top_raw.strip_suffix('\n').unwrap_or(top_raw);
     let top_canon = std::fs::canonicalize(top_raw).map_err(|e| io_err(Path::new(top_raw), e))?;
     let project_canon = std::fs::canonicalize(project).map_err(|e| io_err(project, e))?;
-    let Ok(rel_project) = project_canon.strip_prefix(&top_canon) else {
+    if !project_canon.starts_with(&top_canon) {
         return Err(ExportError::IgnoreRuleMissing {
             path: exports_dir,
             detail: "git toplevel does not contain the project".to_owned(),
         });
-    };
-    let rel_hoh = rel_project.join(".hoh");
-    let rel_prefix = rel_hoh.to_string_lossy();
+    }
+    // Both commands run in the project directory with paths relative to it. A path that starts
+    // with `.hoh/` is never pathspec magic, whatever the project's own path is (M4T05S4-300: a
+    // directory named ':' or '::x' made the toplevel-relative path select another `.hoh`).
     let mut paths = vec![
-        format!("{rel_prefix}/exports"),
-        format!(
-            "{rel_prefix}/exports/0000000000000000000000000000000000000000000000000000000000000000.txt"
-        ),
-        format!("{rel_prefix}/exports/{temp_name}"),
+        ".hoh/exports".to_owned(),
+        ".hoh/exports/0000000000000000000000000000000000000000000000000000000000000000.txt"
+            .to_owned(),
+        format!(".hoh/exports/{temp_name}"),
     ];
     if let Some(file) = target_file {
-        paths.push(format!("{rel_prefix}/exports/{file}"));
+        paths.push(format!(".hoh/exports/{file}"));
     }
 
     let mut ls_args = vec!["ls-files", "-z", "--"];
@@ -316,7 +316,7 @@ fn check_exports_ignored_named(
         code: ls_code,
         stdout: ls_out,
         stderr: ls_err,
-    } = run_git(&top_canon, &ls_args, None, Arc::clone(&spawner)).map_err(|detail| {
+    } = run_git(&project_canon, &ls_args, None, Arc::clone(&spawner)).map_err(|detail| {
         ExportError::IgnoreRuleMissing {
             path: exports_dir.clone(),
             detail: format!("git ls-files failed: {detail}"),
@@ -355,7 +355,7 @@ fn check_exports_ignored_named(
         stdout: ign_out,
         stderr: ign_err,
     } = run_git(
-        &top_canon,
+        &project_canon,
         &["check-ignore", "--stdin", "-z"],
         Some(&input),
         spawner,
