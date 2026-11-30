@@ -234,11 +234,48 @@ fn attached(world: &world::World) -> R<(Pty, Hoh)> {
     Ok((pty, child))
 }
 
-/// The marker is drawn only after the preceding input batch and its commands were handled.
-/// Host-bound drafts stay in the editor until 202, so the marker waits for that empty line.
+/// The marker is drawn only after this command has left the editor.
+/// Host-bound drafts stay until 202, so a prompt row that was already `>` does not count.
+/// Slash rewrites the typed text (`/st` becomes `/status`) before the echo, so a new `你：` row
+/// counts. The editor must not still be holding `text` when the marker is typed.
 fn submit(pty: &mut Pty, text: &str, marker: &str) -> R<String> {
+    let before = pty::snapshot(&pty.output(), 34, 150)?;
+    let echoes = before
+        .lines()
+        .filter(|line| line.starts_with("你："))
+        .count();
     pty.send(format!("{text}\r").as_bytes())?;
-    pty::screen_until(pty, 34, 150, WAIT, |s| s.lines().any(|line| line == ">"))?;
+    let end = std::time::Instant::now() + WAIT;
+    loop {
+        let screen = pty::snapshot(&pty.output(), 34, 150)?;
+        let holding = screen
+            .lines()
+            .any(|line| line == format!("> {text}") || line.starts_with(&format!("> {text}")));
+        let idle = screen.lines().any(|line| line == ">")
+            && !screen
+                .lines()
+                .any(|line| line.starts_with('>') && line != ">");
+        let new_echo = screen
+            .lines()
+            .any(|line| line.starts_with("你：") && !before.lines().any(|old| old == line));
+        let grew = screen
+            .lines()
+            .filter(|line| line.starts_with("你："))
+            .count()
+            > echoes;
+        let saw = if text.starts_with('\u{1b}') {
+            screen.contains('→') && !screen.contains("选择目标职位")
+        } else {
+            new_echo || grew
+        };
+        if saw && idle && !holding {
+            break;
+        }
+        if std::time::Instant::now() > end {
+            return Err(format!("the editor did not clear after {text:?}:\n{screen}").into());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
     pty.send(marker.as_bytes())?;
     pty::screen_until(pty, 34, 150, WAIT, |s| {
         s.lines().any(|s| s == format!("> {marker}"))
@@ -589,13 +626,31 @@ fn test_017_04_ambiguous_agent_picker_cancel_and_select() -> R {
     );
     assert_eq!(world.query("SELECT count(*) FROM input_queue")?, "0");
     pty.send(b"\x1b")?;
+    // The held draft is already `> @claude 先写测试` while the picker is open. Wait until Esc
+    // has closed the picker, not until that prompt line exists.
     pty::screen_until(&pty, 34, 150, WAIT, |s| {
-        s.lines().any(|s| s == "> @claude 先写测试")
+        !s.contains("选择目标职位") && s.lines().any(|s| s == "> @claude 先写测试")
     })?;
     assert_eq!(world.query("SELECT count(*) FROM input_queue")?, "0");
     pty.send(b"\r")?;
     pty::screen_until(&pty, 34, 150, WAIT, |s| s.contains("选择目标职位"))?;
-    let screen = submit(&mut pty, "\x1b[B", "chosen")?;
+    // Down and Enter in one write used to confirm `cto` before the highlight moved.
+    pty.send(b"\x1b[B")?;
+    let moved = pty::screen_until(&pty, 34, 150, WAIT, |s| s.contains("> developer"))?;
+    assert!(
+        moved.contains("选择目标职位"),
+        "Down left the picker:\n{moved}"
+    );
+    pty.send(b"\r")?;
+    pty::screen_until(&pty, 34, 150, WAIT, |s| {
+        s.contains("→ developer")
+            && !s.contains("选择目标职位")
+            && s.lines().any(|line| line == ">")
+    })?;
+    pty.send(b"chosen")?;
+    let screen = pty::screen_until(&pty, 34, 150, WAIT, |s| {
+        s.lines().any(|line| line == "> chosen")
+    })?;
     assert_eq!(
         world.query("SELECT target_role FROM input_queue")?,
         "developer",
