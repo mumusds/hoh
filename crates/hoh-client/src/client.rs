@@ -1306,6 +1306,14 @@ fn debug_sse_last_event_id() -> Option<i64> {
     None
 }
 
+/// One frame of an event stream: an event, or the host's replay boundary.
+#[derive(Debug, PartialEq)]
+pub enum Frame {
+    Event(Value),
+    /// `: upto H`. Everything of this stream up to seq H has been sent.
+    Upto(i64),
+}
+
 /// An open event stream of the host (`/v1/events`), read event by event.
 pub struct Events {
     reader: BufReader<UnixStream>,
@@ -1368,6 +1376,19 @@ impl Events {
     /// be read (dropping it would leave a gap, docs/adr/ADR-031.md decision 10).
     pub fn next(&mut self) -> std::io::Result<Option<Value>> {
         loop {
+            match self.next_frame()? {
+                Some(Frame::Event(event)) => return Ok(Some(event)),
+                Some(Frame::Upto(_)) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Like [`Self::next`], but also returns the host's `: upto H` comment: the replay of
+    /// (after, H] is complete, so every event of the subscribed run up to H has been delivered
+    /// before it (ADR-041 S4, decision 31). Other comments are skipped.
+    pub fn next_frame(&mut self) -> std::io::Result<Option<Frame>> {
+        loop {
             if let Some(end) = self.pending.windows(2).position(|w| w == b"\n\n") {
                 let block: Vec<u8> = self.pending.drain(..end + 2).collect();
                 let text = String::from_utf8_lossy(&block);
@@ -1378,10 +1399,17 @@ impl Events {
                     .collect::<Vec<_>>()
                     .join("\n");
                 if data.is_empty() {
+                    if let Some(upto) = text.lines().find_map(|l| {
+                        l.strip_prefix(':')
+                            .and_then(|c| c.trim().strip_prefix("upto "))
+                            .and_then(|n| n.trim().parse::<i64>().ok())
+                    }) {
+                        return Ok(Some(Frame::Upto(upto)));
+                    }
                     continue;
                 }
                 return match serde_json::from_str(&data) {
-                    Ok(event) => Ok(Some(event)),
+                    Ok(event) => Ok(Some(Frame::Event(event))),
                     Err(e) => {
                         let id = text
                             .lines()
@@ -1596,6 +1624,35 @@ pub(crate) mod tests {
         assert_eq!(chunk(&mut r)?, b"");
         let (mut r, _) = fed(b"zz\r\nhello\r\n", false)?;
         assert!(chunk(&mut r).is_err());
+        Ok(())
+    }
+
+    /// ADR-041 S4 decision 31 (M4T02S4-101). The host's `: upto H` comment is a frame; a
+    /// keep-alive comment is not, and `next` still skips both.
+    #[test]
+    fn the_event_stream_gives_the_hosts_upto_comment_as_a_frame() -> R {
+        let frames: &[&[u8]] = &[
+            b"id: 5\ndata: {\"seq\":5}\n\n",
+            b":\n\n",
+            b": upto 111\n\n",
+            b"id: 112\ndata: {\"seq\":112}\n\n",
+            b": upto 113\n\n",
+        ];
+        let mut body = Vec::new();
+        for frame in frames {
+            body.extend_from_slice(format!("{:x}\r\n", frame.len()).as_bytes());
+            body.extend_from_slice(frame);
+            body.extend_from_slice(b"\r\n");
+        }
+        let (reader, _theirs) = fed(&body, true)?;
+        let mut events = Events {
+            reader,
+            pending: Vec::new(),
+        };
+        assert_eq!(events.next_frame()?, Some(Frame::Event(json!({"seq": 5}))));
+        assert_eq!(events.next_frame()?, Some(Frame::Upto(111)));
+        assert_eq!(events.next()?, Some(json!({"seq": 112})));
+        assert_eq!(events.next()?, None, "next skips the upto comment");
         Ok(())
     }
 
