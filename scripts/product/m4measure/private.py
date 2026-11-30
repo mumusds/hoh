@@ -230,12 +230,12 @@ class Private:
         finally:
             log.close()
         socket = self.runtime / 'systemd/private'
-        bound = Deadline.after(MANAGER_WAIT)
-        while not (socket.exists() and bound.accept(deadline.now())):   # pattern a: an answer seen late is none
-            if self.child.poll() is not None or bound.expired():
+        answer = Deadline.after(MANAGER_WAIT)
+        while not (socket.exists() and answer.accept(deadline.now())):   # pattern a: an answer seen late is none
+            if self.child.poll() is not None or answer.expired():
                 raise SetupError('ENVELOPE_SETUP', {'manager': 'did not answer', 'exit': self.child.poll(),
                                                     'log': (self.root / 'manager.log').read_text()[-2000:]})
-            bound.sleep(0.05)
+            answer.sleep(0.05)
         own = self.systemctl('show', '-p', 'ControlGroup', '--value').stdout.strip()
         real = self.real_show(self.scope, 'Id,ControlGroup,InvocationID')
         if not own.endswith('/' + self.scope) or real.get('ControlGroup') != own:

@@ -91,7 +91,7 @@ ALLOWLIST = {
     'scripts/product/m4measure/clone_project.py:*:raw-timeout:candidate_readback.REGISTRATIONS_S':
         'one projects read of the clone step; run_helper clamps it to the clone budget',
     'scripts/product/m4measure/clone_project.py:*:raw-timeout:BUSY_S':
-        "sqlite3's busy wait for the one UPDATE's write lock (no host runs on the clone yet)",
+        "the clone step's busy wait for its database lock (no host runs on the clone yet)",
     'scripts/product/m4measure/lifecycle.py:*:raw-timeout:VERSION_S':
         'systemd-run --version, once per process; only its version number is used',
     'scripts/product/m4measure/phases.py:*:raw-timeout:STOP_GRACE':
