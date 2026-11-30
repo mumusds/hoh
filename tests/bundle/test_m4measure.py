@@ -3620,9 +3620,14 @@ class OutboxInvariants(unittest.TestCase):
             return types.SimpleNamespace(poll=lambda:0,result=lambda:(0,''))
         launch=backfill.Launch(client=client,unit=lambda pid:{'MainPID':str(pid)},stop=lambda:{'exit':0})
         ready={'identity':(os.getpid(),'1','b'),'host':{'project_id':'p-fixture','host_epoch':2},'ready_mono':backfill.mono()}
+        # The host's begin and ready lines, so the reads after the stop run inside the deadline they are clamped to
+        # (pattern a), not after it.
+        (project/'.hoh/host.log').write_text(''.join(
+            f'ui.backfill.{k} host_pid={os.getpid()} host_start_time=1 boot_id=b generation=1 indexed_through={t} '
+            f'target_watermark=1 index_ready={r}\n' for k,t,r in (('begin',0,'false'),('progress',1,'true'))))
         with mock.patch.object(backfill,'wait_ready',return_value=ready):
             rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True,
-                                 fixture_readback=readback,deadline=backfill.mono()+0.3)
+                                 fixture_readback=readback,deadline=backfill.mono()+3)
         self.assertEqual(clients,[1])
         self.assertEqual(rec['project_row']['after']['repo_path'],os.path.realpath(project))
         self.assertEqual(rec['outbox_before']['counts'],readback['outbox_by_kind_recipient_state'])
@@ -4090,5 +4095,46 @@ class R23RunCheckRows(unittest.TestCase):
         (d/'wrapper.json').write_text(json.dumps({'workload':{'pid':other.pid,'start':'1'}}))   # not that process
         rec=self.x.signal_run_check('rc_cancel',d,-1,d)
         self.assertFalse(rec['signalled'],rec);self.assertIsNone(other.poll())
+
+
+class R23PatternSitesMore(unittest.TestCase):
+    """Two more sites of pattern (a) found while listing them (M4T03R23-100): the phase runner's residue grace, and the
+    helper reads inside a backfill clone, clamped to the backfill budget. Synthetic, never measurement evidence."""
+    def test_a_phase_scope_seen_empty_only_after_its_grace_did_not_empty_within_it(self):
+        from unittest import mock
+        def slow_empty(cgroup,ident):
+            time.sleep(0.12);return 'empty'
+        end=time.monotonic()+0.05
+        with mock.patch.object(phases.lifecycle,'cgroup_state',side_effect=slow_empty):
+            state,seen=phases.settle('/x',(1,2),end)
+        self.assertEqual(state,'empty');self.assertGreater(seen,end)
+        with mock.patch.object(phases.lifecycle,'cgroup_state',return_value='empty'):
+            state,seen=phases.settle('/x',(1,2),time.monotonic()+5)
+        self.assertEqual(state,'empty')
+    def test_helper_reads_inside_the_backfill_budget_are_clamped_to_it(self):
+        import candidate_readback
+        d=tmpdir(self);helper=d/'slow-helper'
+        helper.write_text('#!/bin/sh\nsleep 3\necho \'{"rows": []}\'\n');helper.chmod(0o755)
+        t=time.monotonic()
+        with candidate_readback.budget(time.monotonic()+0.3):
+            with self.assertRaises(candidate_readback.ReadbackError):
+                candidate_readback.select(helper,d/'state.db','SELECT 1',timeout=600)
+        self.assertLess(time.monotonic()-t,2.5)
+        with candidate_readback.budget(time.monotonic()-1):
+            with self.assertRaises(candidate_readback.ReadbackError):candidate_readback.select(helper,d/'state.db','SELECT 1')
+        self.assertIsNone(candidate_readback.budget_end())
+    def test_the_backfill_subcase_reads_within_its_deadline(self):
+        import backfill,candidate_readback
+        from unittest import mock
+        project=tmpdir(self)/'p';(project/'.hoh').mkdir(parents=True);seen=[]
+        def before(helper,db,readback):
+            seen.append(candidate_readback.budget_end());raise candidate_readback.ReadbackError('stop here')
+        launch=backfill.Launch(client=lambda:None,unit=lambda pid:{},stop=lambda:{})
+        with mock.patch.object(candidate_readback,'outbox_before',side_effect=before):
+            end=backfill.mono()+50
+            rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=Path('h'),
+                                 fixture_readback={},deadline=end)
+        self.assertEqual(seen,[end]);self.assertEqual(rec['status'],'FAIL')
+        self.assertIsNone(candidate_readback.budget_end())
 
 if __name__=='__main__':unittest.main()

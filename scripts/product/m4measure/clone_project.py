@@ -68,7 +68,7 @@ def header(db) -> dict:
 
 def integrity(helper, db) -> dict:
     """The helper's `integrity <db>` (PRAGMA integrity_check, the store opened read-only): its JSON answer."""
-    result = subprocess.run([str(helper), 'integrity', str(db)], capture_output=True, text=True, timeout=1800)
+    result = candidate_readback.run_helper([helper, 'integrity', db], 1800)   # clamped to the backfill budget
     try:
         out = json.loads(result.stdout)
     except ValueError:
