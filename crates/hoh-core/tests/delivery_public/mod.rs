@@ -39,7 +39,7 @@ async fn test_011_05_native_occurrences_survive_upgrade_reopen_and_stale_epoch()
     )?;
     seed(&path, WORLD)?;
     let (store, _) = open(&dir)?;
-    assert_eq!(one(&path, "PRAGMA user_version")?, 4);
+    assert_eq!(one(&path, "PRAGMA user_version")?, 5);
     let original = message("a", 0, 0);
     let first = store.record_public("a", 1, original.clone()).await?;
     assert!(first.is_some());
@@ -580,7 +580,7 @@ async fn test_011_05_input_acceptance_replay_and_shared_body_after_001_002_003()
     )?;
     seed(&path, WORLD)?;
     let (store, _) = open(&dir)?;
-    assert_eq!(one(&path, "PRAGMA user_version")?, 4);
+    assert_eq!(one(&path, "PRAGMA user_version")?, 5);
     let original = "accepted\r\noriginal\rtext\n".repeat(2000);
     let normalized = original.replace("\r\n", "\n").replace('\r', "\n");
     let command = |id: &str, revision: i64| SubmitCommand {

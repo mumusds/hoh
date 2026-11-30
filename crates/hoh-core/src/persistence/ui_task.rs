@@ -81,7 +81,7 @@ pub(super) fn ui_task_in(
     ui_task_in_counted(conn, run_id, watermark, &mut QueryStats::default())
 }
 
-fn ui_task_in_counted(
+pub(super) fn ui_task_in_counted(
     conn: &Connection,
     run_id: &str,
     watermark: i64,

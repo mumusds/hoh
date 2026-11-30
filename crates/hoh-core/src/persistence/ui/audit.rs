@@ -44,11 +44,11 @@ fn snapshot(c: &Connection) -> Result<Snapshot, PersistError> {
         )?,
         heads: rows(
             c,
-            "SELECT task_id,run_id,state FROM ui_task_heads WHERE generation=(SELECT generation FROM ui_index_generations WHERE active=1 AND index_ready=1 AND access_version=4)",
+            "SELECT task_id,run_id,state FROM ui_task_heads WHERE generation=(SELECT generation FROM ui_index_generations WHERE active=1 AND index_ready=1 AND access_version=5)",
         )?,
         attempt_heads: rows(
             c,
-            "SELECT attempt_id,task_id,state,started_at FROM ui_attempt_heads WHERE generation=(SELECT generation FROM ui_index_generations WHERE active=1 AND index_ready=1 AND access_version=4)",
+            "SELECT attempt_id,task_id,state,started_at FROM ui_attempt_heads WHERE generation=(SELECT generation FROM ui_index_generations WHERE active=1 AND index_ready=1 AND access_version=5)",
         )?,
         seq: super::super::commands::max_seq(c)?,
         full: false,
@@ -91,6 +91,100 @@ pub(in super::super) fn verify(c: &Connection) -> Result<(), PersistError> {
         .map_err(sqlite_error)?
         .collect::<Result<_, _>>()
         .map_err(sqlite_error)?;
+    // Independent authority oracle, at this commit H: do not use the reducer to construct expected values.
+    // Per Run, `completed` equals the authority. The authority's ACCEPTED candidate (at most one) must be the
+    // frontier's candidate, ACCEPTED, with accepted_seq equal to the seq of its `child_id(c,"accepted")` event
+    // (CR046-400). A frontier ACCEPTED without an authority ACCEPTED candidate is refused, with one stated
+    // exclusion (CR046-401): on a Run that is not COMPLETED, recovery's spec_changed turns a judged ACCEPTED
+    // candidate STALE without an event, so there the frontier may stay ACCEPTED while the authority is STALE.
+    // Other candidate states are intentionally collapsed (REJECTED is not a frontier event).
+    let mut run_query = c.prepare("SELECT r.run_id, r.state='COMPLETED', coalesce(h.completed,0), coalesce(h.candidate_state='ACCEPTED',0), h.candidate_id, h.accepted_seq, (SELECT x.state FROM candidates x WHERE x.candidate_id=h.candidate_id) FROM runs r LEFT JOIN ui_project_baseline_runs h ON h.run_id=r.run_id AND h.generation=(SELECT generation FROM ui_index_generations WHERE active=1 AND index_ready=1 AND access_version=5) ORDER BY r.run_id").map_err(sqlite_error)?;
+    type RunRow = (
+        String,
+        bool,
+        bool,
+        bool,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    );
+    let run_rows: Vec<RunRow> = run_query
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .map_err(sqlite_error)?
+        .collect::<Result<_, _>>()
+        .map_err(sqlite_error)?;
+    let mut run_count = 0;
+    for (
+        run,
+        completed,
+        derived_completed,
+        derived_accepted,
+        candidate,
+        accepted_seq,
+        authority_state,
+    ) in run_rows
+    {
+        let accepted: Vec<String> = c
+            .prepare("SELECT candidate_id FROM candidates WHERE run_id=?1 AND state='ACCEPTED' ORDER BY candidate_id LIMIT 2")
+            .map_err(sqlite_error)?
+            .query_map([&run], |r| r.get(0))
+            .map_err(sqlite_error)?
+            .collect::<Result<_, _>>()
+            .map_err(sqlite_error)?;
+        let authority = match accepted.as_slice() {
+            [] => None,
+            [id] => {
+                use rusqlite::OptionalExtension as _;
+                let seq: Option<i64> = c
+                    .query_row(
+                        "SELECT seq FROM events WHERE event_id=?1",
+                        [crate::ids::child_id(id, "accepted")],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sqlite_error)?;
+                Some((id.clone(), seq))
+            }
+            _ => {
+                return Err(PersistError::IntegrityViolation(format!(
+                    "CR046_EQUIVALENCE Run {run}: more than one ACCEPTED candidate {accepted:?}"
+                )));
+            }
+        };
+        let frontier = derived_accepted.then(|| (candidate.clone(), accepted_seq));
+        let equal = completed == derived_completed
+            && match (&authority, &frontier) {
+                (Some((id, seq)), Some((frontier_id, frontier_seq))) => {
+                    frontier_id.as_ref() == Some(id) && seq.is_some() && seq == frontier_seq
+                }
+                (None, None) => accepted_seq.is_none(),
+                (None, Some(_)) => !completed && authority_state.as_deref() == Some("STALE"),
+                (Some(_), None) => false,
+            };
+        if !equal {
+            let detail = format!(
+                "CR046_EQUIVALENCE Run {run}: authority completed={completed} accepted={authority:?}, frontier completed={derived_completed} accepted={frontier:?} candidate={candidate:?} accepted_seq={accepted_seq:?} candidate_authority_state={authority_state:?}, events={kinds:?}"
+            );
+            eprintln!("{detail}");
+            return Err(PersistError::IntegrityViolation(detail));
+        }
+        run_count += 1;
+    }
+    eprintln!(
+        "CR046_EQUIVALENCE H={} runs={run_count} accepted_completed=equal candidate_and_accepted_seq=equal",
+        after.seq
+    );
+
     let mut tasks = changed(&before.tasks, &after.tasks)
         .union(&changed(&before.heads, &after.heads))
         .cloned()

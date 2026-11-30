@@ -6312,3 +6312,33 @@ fn s4_an_old_echo_with_the_same_text_is_not_folded_into_the_pending_submission()
     );
     assert!(shown.contains("已接受"), "{shown}");
 }
+
+#[test]
+fn cr046_rev2_baseline_rebuilding_and_ready_render_distinctly() {
+    let dir = tempfile::Builder::new()
+        .prefix("cr046-rev2-client-")
+        .tempdir()
+        .unwrap();
+    for (state, expected, forbidden) in [
+        ("rebuilding", "baseline 重建中", "baseline 无"),
+        ("ready", "baseline 无", "baseline 重建中"),
+    ] {
+        let mut app = App::open(dir.path());
+        app.attach("run-cur", "RUNNING");
+        let mut snapshot = s3_q6_run_json("run-cur", 42);
+        snapshot["projection"]["ui"]["index_status"] = if state == "ready" {
+            serde_json::json!({"state":state,"generation":1,"indexed_through":42})
+        } else {
+            serde_json::json!({"state":state,"generation":null,"indexed_through":null})
+        };
+        snapshot["projection"]["ui"]["baseline"] = serde_json::json!({"commit":null,"source":null});
+        app.projection(&snapshot);
+        let shown = screen(&app, 120, 32).join("\n");
+        eprintln!("CR046_RENDER state={state}\n{shown}");
+        assert!(shown.contains(expected), "missing {expected}: {shown}");
+        assert!(
+            !shown.contains(forbidden),
+            "unexpected {forbidden}: {shown}"
+        );
+    }
+}

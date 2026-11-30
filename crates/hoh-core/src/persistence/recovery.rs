@@ -27,6 +27,12 @@ pub(super) const KINDS: [ProducedEventKind; 3] = [
     ProducedEventKind::CandidateStale,
 ];
 
+/// Identify an already-fetched source event for the UI's seq-ordered live/replay projection.
+/// This exposes no recovery query or event constructor; authoritative recovery lookups still use this module's ids.
+pub(super) fn is_judgment_event(kind: &str) -> bool {
+    kind == ProducedEventKind::CandidateStale.as_str()
+}
+
 /// A recovery failure's `attempt` and `at_ms`, as its event has them.
 pub(crate) type Failed = (Option<i64>, Option<String>);
 

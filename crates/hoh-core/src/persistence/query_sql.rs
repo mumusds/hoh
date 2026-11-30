@@ -1,7 +1,8 @@
 //! Declared query access paths (DC-M4T03S5b). Blocked paths are not registered as bounded.
 use super::{PersistError, sqlite_error};
 use crate::kinds::{Layer, ProducedEventKind};
-use rusqlite::{CachedStatement, Connection, StatementStatus};
+use rusqlite::{Connection, StatementStatus};
+pub(super) mod counted;
 use std::sync::{LazyLock, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,11 +86,19 @@ pub(super) enum StmtId {
     TimelineH13ToEpoch,
     GenerationInvalidate,
     UiRunSpec,
-    UiCompletedRuns,
-    UiRunAcceptedCandidate,
+    UiProjectBaselineAtH,
+    UiRunBaselineUnsettledAtH,
+    UiRunLastActivityAtH,
     UiEventPayloadAtH,
-    UiBaselineProcessesAtH,
-    UiLastPublicActivityAtH,
+    ProjectBaselineRunGet,
+    ProjectBaselineRunUpsert,
+    ProjectBaselineHeadWinner,
+    ProjectBaselineFactInsert,
+    RunBaselineProcessFactInsert,
+    RunLastActivityFactInsert,
+    ImmutableRunProject,
+    ImmutableCandidateMeta,
+    ImmutableEvidenceCandidate,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -128,7 +137,10 @@ pub(super) static REGISTER: LazyLock<Vec<AccessPath>> = LazyLock::new(|| {
     paths
 });
 
-pub(super) fn stmt(conn: &Connection, id: StmtId) -> Result<CachedStatement<'_>, PersistError> {
+pub(super) fn stmt(
+    conn: &Connection,
+    id: StmtId,
+) -> Result<counted::CountedStatement<'_>, PersistError> {
     let path = REGISTER
         .iter()
         .find(|entry| entry.id == id)
@@ -145,7 +157,7 @@ pub(super) fn stmt(conn: &Connection, id: StmtId) -> Result<CachedStatement<'_>,
     ] {
         statement.reset_status(status);
     }
-    Ok(statement)
+    Ok(counted::CountedStatement::new(statement, conn, id))
 }
 
 /// Pre-formatted SQL kind lists derived directly from the central slice-2 [`ProducedEventKind`]
@@ -545,3 +557,8 @@ mod readers;
 
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+pub(super) fn assert_cr046_maintenance_registered() {
+    tests::assert_cr046_maintenance_registered();
+}

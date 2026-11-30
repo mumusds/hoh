@@ -743,6 +743,7 @@ async fn timeline_routes_filter_classify_f13_h13_and_enforce_errors() -> R {
     let r2 = start_run_cmd(&host, "tl-r2", "run two").await?;
     let store = host.store();
 
+    seed_timeline_candidate(&dir.path().join(".hoh/state.db"), &r1, "cand-1")?;
     let baseline = store.reader()?.max_seq()?;
 
     // 1. Project-level run_id=NULL event (spec.changed -> P only).
@@ -1030,6 +1031,7 @@ async fn timeline_routes_generation_410_and_index_rebuilding_503() -> R {
     let store = host.store();
 
     for i in 0..3 {
+        seed_timeline_candidate(&dir.path().join(".hoh/state.db"), &r1, &format!("c-{i}"))?;
         store
             .commit(Commit {
                 events: vec![NewEvent {
@@ -3006,4 +3008,14 @@ mod ui_queries {
     #[cfg(debug_assertions)]
     mod s3_one_h;
     mod s3_projection_ui;
+}
+
+// A frozen event names immutable candidate metadata, as the real producer does.
+fn seed_timeline_candidate(db: &Path, run: &str, candidate: &str) -> R {
+    seed_sql(
+        db,
+        &format!(
+            "INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at) VALUES('{candidate}','{run}','0123456789abcdef0123456789abcdef01234567','0123456789abcdef0123456789abcdef01234567',printf('%064d',1),printf('%064d',2),printf('%064d',3),'/fixture','FROZEN','2026-11-30T00:00:00Z');"
+        ),
+    )
 }

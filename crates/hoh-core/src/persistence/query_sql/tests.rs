@@ -90,6 +90,10 @@ fn registered_query_plans_use_declared_identity_and_range_searches() -> R {
             let details = plan
                 .query_map(params_from_iter(args), |r| r.get::<_, String>(3))?
                 .collect::<Result<Vec<_>, _>>()?;
+            eprintln!(
+                "CR046_PLAN qpsg={qpsg} id={:?} details={details:?}",
+                path.id
+            );
             for expected in path.searches {
                 assert!(
                     details.iter().any(|line| line == expected),
@@ -126,6 +130,10 @@ fn registered_query_plans_use_declared_identity_and_range_searches() -> R {
                 "ui_run_winner_facts",
                 "ui_evidence_publications",
                 "ui_pending_runs",
+                "ui_project_baseline_runs",
+                "ui_project_baseline_facts",
+                "ui_run_baseline_process_facts",
+                "ui_run_last_activity_facts",
             ] {
                 assert!(
                     !details.iter().any(|line| line == &format!("SCAN {table}")
@@ -257,6 +265,7 @@ fn connection_escapes(source: &str) -> bool {
         include_str!("../ui_task.rs"),
         include_str!("../ui_projection.rs"),
         include_str!("../pages.rs"),
+        include_str!("../ui/baseline.rs"),
     ]
     .into_iter()
     .flat_map(|s| {
@@ -318,6 +327,7 @@ fn connection_escapes(source: &str) -> bool {
                 | "super::ui::serving_at"
                 | "super::ui::tail_hidden_counted"
                 | "super::ui_task::ui_task_in"
+                | "super::ui_task::ui_task_in_counted"
                 | "status_counted"
         ) || (!name.contains([':', '.']) && local.contains(name));
         if !allowed {
@@ -824,6 +834,7 @@ fn cr044_all_four_reader_routes_and_transitive_helpers_are_registered() {
         ("ui_task", include_str!("../ui_task.rs")),
         ("ui_projection", include_str!("../ui_projection.rs")),
         ("pages", include_str!("../pages.rs")),
+        ("baseline", include_str!("../ui/baseline.rs")),
     ] {
         let production = source
             .split("#[cfg(test)]")
@@ -947,4 +958,31 @@ fn s3_m4t02s3_200_guard_rejects_all_transaction_entry_points_and_case() {
             "missed callee: {call}"
         );
     }
+}
+
+pub(super) fn assert_cr046_maintenance_registered() {
+    assert!(
+        !unregistered(include_str!("../ui/baseline.rs")),
+        "CR046 maintenance must use registered, counted SQL on the writer connection"
+    );
+    let counted = include_str!("counted.rs");
+    for forbidden in [
+        ".prepare(",
+        ".prepare_cached(",
+        ".query_row(",
+        ".execute(",
+        ".execute_batch(",
+    ] {
+        assert!(
+            !counted.contains(forbidden),
+            "observer must not issue SQL: {forbidden}"
+        );
+    }
+}
+#[test]
+fn cr046_rev2_maintenance_sql_bypass_guard() {
+    assert_cr046_maintenance_registered();
+    assert!(unregistered(
+        "fn publish(conn: &Connection) { conn.prepare(\"SELECT count(*) FROM ui_project_baseline_runs\"); }"
+    ));
 }

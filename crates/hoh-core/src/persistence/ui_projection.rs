@@ -1,9 +1,9 @@
 //! Same-watermark assembly of `getRun.projection.ui` (CR-028 §2/C3, CR-044 §3.1 CR044-104).
 
+use super::PersistError;
 use super::pages::{InputStatePageRef, QueryStats};
-use super::query_sql::{StmtId, stmt};
+use super::query_sql::StmtId;
 use super::ui_task::UiTask;
-use super::{PersistError, sqlite_error};
 use crate::ids::child_id;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -62,48 +62,45 @@ pub(super) fn read_in_tx(
     watermark: i64,
     team_revision: i64,
 ) -> Result<UiProjection, PersistError> {
+    read_in_tx_counted(
+        conn,
+        run_id,
+        project_id,
+        watermark,
+        team_revision,
+        &mut QueryStats::default(),
+    )
+}
+
+/// `read_in_tx` with the caller's stats, so the CR-046 N/16N proof counts every statement of the
+/// real read path, including `ui_task`'s own Watermark and ServingGeneration reads.
+pub(super) fn read_in_tx_counted(
+    conn: &Connection,
+    run_id: &str,
+    project_id: &str,
+    watermark: i64,
+    team_revision: i64,
+    stats: &mut QueryStats,
+) -> Result<UiProjection, PersistError> {
     if conn.is_autocommit() {
         return Err(PersistError::BadRequest(
             "ui_projection::read_in_tx requires an active read transaction".into(),
         ));
     }
-    let mut stats = QueryStats::default();
+    // CR046-012: the only production caller passes the snapshot's max_seq as H.
+    let max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;
+    if watermark != max {
+        return Err(PersistError::IntegrityViolation(
+            "getRun projection.ui requires H equal to the read snapshot watermark".into(),
+        ));
+    }
     #[cfg(debug_assertions)]
     debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeSpec);
-    let spec = read_spec(conn, run_id, &mut stats)?;
-    #[cfg(debug_assertions)]
-    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeBaseline);
-    let baseline = read_project_baseline(conn, project_id, watermark, &mut stats)?;
-    #[cfg(debug_assertions)]
-    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeRunBaseline);
-    let run_baseline = read_run_baseline(conn, run_id, watermark, &mut stats)?;
-    #[cfg(debug_assertions)]
-    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeLastActivity);
-    let last_activity = read_last_activity(conn, run_id, watermark, &mut stats)?;
-
+    let spec = read_spec(conn, run_id, stats)?;
     #[cfg(debug_assertions)]
     debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeIndexStatus);
-    let serving = super::ui::serving_at(conn, watermark)?;
-    #[cfg(debug_assertions)]
-    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeTask);
-    let (task, index_status) = if serving.index_ready {
-        let task = super::ui_task::ui_task_in(conn, run_id, watermark)?;
-        (
-            task,
-            UiServingIndexStatus::Ready {
-                generation: serving.generation,
-                indexed_through: serving.indexed_through,
-            },
-        )
-    } else {
-        (
-            None,
-            UiServingIndexStatus::Rebuilding {
-                generation: None,
-                indexed_through: None,
-            },
-        )
-    };
+    let mut serving = super::ui::status_counted(conn, stats)?;
+    serving.index_ready &= serving.indexed_through >= watermark;
 
     // No read: the page reference is built from the run id and H alone.
     let input_states = vec![InputStatePageRef {
@@ -116,6 +113,38 @@ pub(super) fn read_in_tx(
     // No read here: `team::view` read it in `run_projection` after `BeforeTeamRevision`.
     let team_revision = Some(team_revision);
 
+    // CR-046 D6: rebuilding means unknown, not absence. The fact tables are not read, the
+    // baseline object stays with null commit and source, the other three keys are null.
+    if !serving.index_ready {
+        return Ok(UiProjection {
+            spec,
+            baseline: UiBaseline {
+                commit: None,
+                source: None,
+            },
+            run_baseline: None,
+            task: None,
+            last_activity: None,
+            input_states,
+            team_revision,
+            index_status: UiServingIndexStatus::Rebuilding {
+                generation: None,
+                indexed_through: None,
+            },
+        });
+    }
+    #[cfg(debug_assertions)]
+    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeBaseline);
+    let baseline = read_project_baseline(conn, project_id, serving.generation, watermark, stats)?;
+    #[cfg(debug_assertions)]
+    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeRunBaseline);
+    let run_baseline = read_run_baseline(conn, run_id, serving.generation, watermark, stats)?;
+    #[cfg(debug_assertions)]
+    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeLastActivity);
+    let last_activity = read_last_activity(conn, run_id, serving.generation, watermark, stats)?;
+    #[cfg(debug_assertions)]
+    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeTask);
+    let task = super::ui_task::ui_task_in_counted(conn, run_id, watermark, stats)?;
     Ok(UiProjection {
         spec,
         baseline,
@@ -124,7 +153,10 @@ pub(super) fn read_in_tx(
         last_activity,
         input_states,
         team_revision,
-        index_status,
+        index_status: UiServingIndexStatus::Ready {
+            generation: serving.generation,
+            indexed_through: serving.indexed_through,
+        },
     })
 }
 
@@ -145,43 +177,23 @@ fn read_spec(
 fn read_project_baseline(
     conn: &Connection,
     project_id: &str,
+    generation: i64,
     watermark: i64,
     stats: &mut QueryStats,
 ) -> Result<UiBaseline, PersistError> {
-    let completed_runs: Vec<String> = {
-        let mut statement = stmt(conn, StmtId::UiCompletedRuns)?;
-        let rows = statement
-            .query_map(params![project_id], |r| r.get::<_, String>(0))
-            .map_err(sqlite_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?;
-        stats.record_stmt(&statement);
-        rows
-    };
-
-    let mut best: Option<(i64, String, String, String)> = None;
-    for completed_run in completed_runs {
-        let found: Option<(String, String, i64)> = stats.registered_row_optional(
-            conn,
-            StmtId::UiRunAcceptedCandidate,
-            params![&completed_run, watermark],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        if let Some((candidate_id, git_commit, seq)) = found
-            && best
-                .as_ref()
-                .is_none_or(|(best_seq, _, _, _)| seq > *best_seq)
-        {
-            best = Some((seq, completed_run, candidate_id, git_commit));
-        }
-    }
-
-    Ok(match best {
-        Some((seq, run_id, candidate_id, commit)) => UiBaseline {
+    type BaselineFactRow = (Option<String>, Option<String>, Option<String>, Option<i64>);
+    let found: Option<BaselineFactRow> = stats.registered_row_optional(
+        conn,
+        StmtId::UiProjectBaselineAtH,
+        params![generation, project_id, watermark],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    Ok(match found {
+        Some((Some(run_id), Some(candidate_id), Some(commit), Some(seq))) => UiBaseline {
             commit: Some(commit),
             source: Some(format!("run:{run_id}/candidate:{candidate_id}/seq:{seq}")),
         },
-        None => UiBaseline {
+        _ => UiBaseline {
             commit: None,
             source: None,
         },
@@ -191,6 +203,7 @@ fn read_project_baseline(
 fn read_run_baseline(
     conn: &Connection,
     run_id: &str,
+    generation: i64,
     watermark: i64,
     stats: &mut QueryStats,
 ) -> Result<Option<Value>, PersistError> {
@@ -223,29 +236,13 @@ fn read_run_baseline(
     )?;
     let tested: Option<Value> = tested_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok());
 
-    let started_processes: Vec<String> = {
-        let mut statement = stmt(conn, StmtId::UiBaselineProcessesAtH)?;
-        let rows = statement
-            .query_map(params![run_id, watermark], |r| r.get::<_, String>(0))
-            .map_err(sqlite_error)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(sqlite_error)?;
-        stats.record_stmt(&statement);
-        rows
-    };
-    let mut any_unsettled = false;
-    for process_id in started_processes {
-        let ended: Option<String> = stats.registered_row_optional(
-            conn,
-            StmtId::UiEventPayloadAtH,
-            params![child_id(&process_id, "ended"), watermark],
-            |r| r.get(0),
-        )?;
-        if ended.is_none() {
-            any_unsettled = true;
-            break;
-        }
-    }
+    let unsettled: Option<i64> = stats.registered_row_optional(
+        conn,
+        StmtId::UiRunBaselineUnsettledAtH,
+        params![generation, run_id, watermark],
+        |r| r.get(0),
+    )?;
+    let any_unsettled = unsettled.unwrap_or(0) > 0;
     let complete =
         if any_unsettled {
             false
@@ -271,25 +268,16 @@ fn read_run_baseline(
 fn read_last_activity(
     conn: &Connection,
     run_id: &str,
+    generation: i64,
     watermark: i64,
     stats: &mut QueryStats,
 ) -> Result<Option<Value>, PersistError> {
-    let mut latest: Option<(i64, String, String, String)> = None;
-    for kind in ["public.activity", "public.usage"] {
-        let row: Option<(i64, String, String, String)> = stats.registered_row_optional(
-            conn,
-            StmtId::UiLastPublicActivityAtH,
-            params![run_id, kind, watermark],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
-        if let Some(candidate) = row
-            && latest
-                .as_ref()
-                .is_none_or(|(best_seq, _, _, _)| candidate.0 > *best_seq)
-        {
-            latest = Some(candidate);
-        }
-    }
+    let latest: Option<(i64, String, String, String)> = stats.registered_row_optional(
+        conn,
+        StmtId::UiRunLastActivityAtH,
+        params![generation, run_id, watermark],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
     let Some((seq, kind, raw, created_at)) = latest else {
         return Ok(None);
     };
@@ -343,10 +331,10 @@ mod debug_barrier {
         AfterWatermark,
         BeforeTeamRevision,
         BeforeSpec,
+        BeforeIndexStatus,
         BeforeBaseline,
         BeforeRunBaseline,
         BeforeLastActivity,
-        BeforeIndexStatus,
         BeforeTask,
     }
 
@@ -355,10 +343,10 @@ mod debug_barrier {
             Self::AfterWatermark,
             Self::BeforeTeamRevision,
             Self::BeforeSpec,
+            Self::BeforeIndexStatus,
             Self::BeforeBaseline,
             Self::BeforeRunBaseline,
             Self::BeforeLastActivity,
-            Self::BeforeIndexStatus,
             Self::BeforeTask,
         ];
     }

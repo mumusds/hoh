@@ -3,6 +3,7 @@
 
 use super::*;
 use hoh_core::ids::child_id;
+use hoh_core::persistence::{Change, Entity, StateCas};
 
 #[tokio::test]
 async fn s3_get_run_assembles_projection_ui_at_one_watermark() -> R {
@@ -84,9 +85,12 @@ async fn s3_get_run_assembles_projection_ui_at_one_watermark() -> R {
             ),
         )?;
 
+        s3_seed_candidate_tasks(&db,&r_prev,"cand-b","spec-s3")?;
+        let prev_revision=get(&host,&format!("/v1/runs/{r_prev}")).await?.json()?["revision"].as_i64().ok_or("previous revision")?;
         host.store()
             .commit(Commit {
-                events: vec![
+                cas:vec![StateCas{id:r_prev.clone(),expected_revision:prev_revision,change:Change::Touch(Entity::Run)}],
+                events: s3_candidate_events(&host,&r_prev,"cand-b").into_iter().chain([
                     NewEvent {
                         project_id: host.project_id.clone(),
                         run_id: Some(r_prev.clone()),
@@ -178,7 +182,7 @@ async fn s3_get_run_assembles_projection_ui_at_one_watermark() -> R {
                         }),
                         intent: Intent::Record,
                     },
-                ],
+                ]).collect(),
                 ..Commit::default()
             })
             .await?;
@@ -373,7 +377,7 @@ async fn s3_get_run_keeps_200_with_rebuilding_index_status_and_null_task() -> R 
             .as_i64()
             .ok_or("generation")?;
 
-        // Pause backfill and deactivate the serving generation so no v4 generation covers H.
+        // Pause backfill and deactivate the serving generation so no v5 generation covers H.
         index_gate.arm();
         let release = ReleaseIndex(index_gate.clone());
         let _ = host.store().debug_rebuild_ui_index(false).await?;
@@ -395,6 +399,12 @@ async fn s3_get_run_keeps_200_with_rebuilding_index_status_and_null_task() -> R 
             ui["index_status"],
             json!({"state": "rebuilding", "generation": null, "indexed_through": null})
         );
+        // CR-046 D6 / CR046-304: unknown while rebuilding; the baseline object is kept with null
+        // commit and source, the other three keys are themselves null, spec is still read.
+        assert_eq!(ui["baseline"], json!({"commit": null, "source": null}), "{ui}");
+        for key in ["run_baseline", "last_activity", "task"] {
+            assert!(ui[key].is_null(), "{key} must be null while rebuilding: {ui}");
+        }
         assert_eq!(
             ui["input_states"],
             json!([{"run_id": r1, "watermark": h, "limit": 100, "cursor": null}]),
@@ -458,7 +468,7 @@ async fn s3_get_run_one_h_barrier_holds_same_watermark_across_concurrent_accept(
         // - r_prev0 is COMPLETED with cand-0 (commit_0) accepted at seq <= H1.
         // - r_prev1 is still RUNNING with cand-1 (commit_1) accepted at seq <= H1; moving r_prev1
         //   to COMPLETED during the barrier leaks commit_1 if a mutation (M1) drops the H1 snapshot.
-        // - r_prev2 is COMPLETED with cand-2 (commit_2) whose candidate.accepted commits at H2 > H1.
+        // - r_prev2 is VERIFYING; its cand-2 acceptance and COMPLETED result commit at H2 > H1.
         // - r_cur has run.baseline (head = b0_commit, baseline_complete = true) at seq <= H1.
         seed_sql(
             &db,
@@ -466,7 +476,7 @@ async fn s3_get_run_one_h_barrier_holds_same_watermark_across_concurrent_accept(
                 "INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES('spec-bar', '{proj}', '{spec_sha}', 1);
                  UPDATE runs SET state='COMPLETED' WHERE run_id='{r_prev0}';
                  UPDATE runs SET state='RUNNING' WHERE run_id='{r_prev1}';
-                 UPDATE runs SET state='COMPLETED' WHERE run_id='{r_prev2}';
+                 UPDATE runs SET state='VERIFYING' WHERE run_id='{r_prev2}';
                  UPDATE runs SET spec_id='spec-bar', state='RUNNING' WHERE run_id='{r_cur}';
                  INSERT INTO candidates(candidate_id, run_id, git_commit, git_tree, spec_sha256, environment_sha256, test_plan_sha256, source_path, state, created_at)
                    VALUES('cand-0', '{r_prev0}', '{commit_0}', '{tree_sha}', '{spec_sha}', '{env_sha}', '{plan_sha}', '/repo', 'ACCEPTED', '2026-11-29T00:00:00Z');
@@ -478,9 +488,15 @@ async fn s3_get_run_one_h_barrier_holds_same_watermark_across_concurrent_accept(
             ),
         )?;
 
+        for (run,candidate) in [(&r_prev0,"cand-0"),(&r_prev1,"cand-1"),(&r_prev2,"cand-2")] {s3_seed_candidate_tasks(&db,run,candidate,"spec-bar")?;}
+        let prev0_revision=get(&host,&format!("/v1/runs/{r_prev0}")).await?.json()?["revision"].as_i64().ok_or("previous revision")?;
+        let prev1_revision=get(&host,&format!("/v1/runs/{r_prev1}")).await?.json()?["revision"].as_i64().ok_or("previous revision")?;
+        let prev2_revision=get(&host,&format!("/v1/runs/{r_prev2}")).await?.json()?["revision"].as_i64().ok_or("previous revision")?;
+
         host.store()
             .commit(Commit {
-                events: vec![
+                cas:vec![StateCas{id:r_prev0.clone(),expected_revision:prev0_revision,change:Change::Touch(Entity::Run)}],
+                events:s3_candidate_events(&host,&r_prev0,"cand-0").into_iter().chain(s3_candidate_events(&host,&r_prev1,"cand-1")).chain(s3_candidate_events(&host,&r_prev2,"cand-2")).chain([
                     NewEvent {
                         project_id: host.project_id.clone(),
                         run_id: Some(r_prev0.clone()),
@@ -512,7 +528,7 @@ async fn s3_get_run_one_h_barrier_holds_same_watermark_across_concurrent_accept(
                         }),
                         intent: Intent::Progress,
                     },
-                ],
+                ]).collect(),
                 ..Commit::default()
             })
             .await?;
@@ -581,12 +597,11 @@ async fn s3_get_run_one_h_barrier_holds_same_watermark_across_concurrent_accept(
 
             // Between the two key reads: complete r_prev1, commit cand-2's candidate.accepted at H2,
             // and start an unsettled baseline process on r_cur so H2 flips baseline_complete to false.
-            seed_sql(
-                &db,
-                &format!("UPDATE runs SET state='COMPLETED' WHERE run_id='{r_prev1}';"),
-            )?;
+            // Historical query fixture: publish the completion facts through the writer's result path.
+            seed_sql(&db,&format!("UPDATE runs SET state='COMPLETED' WHERE run_id IN ('{r_prev1}','{r_prev2}');"))?;
             host.store()
                 .commit(Commit {
+                    cas:vec![StateCas{id:r_prev1.clone(),expected_revision:prev1_revision,change:Change::Touch(Entity::Run)},StateCas{id:r_prev2.clone(),expected_revision:prev2_revision,change:Change::Touch(Entity::Run)}],
                     events: vec![
                         NewEvent {
                             project_id: host.project_id.clone(),
@@ -674,4 +689,37 @@ async fn s3_get_run_one_h_barrier_holds_same_watermark_across_concurrent_accept(
 
     host.shutdown().await;
     outcome
+}
+
+// Historical query fixtures still supply the source facts a producer commits together.
+// Real producer/state equivalence is independently exercised in core ui/producers.rs.
+pub(super) fn s3_seed_candidate_tasks(db: &Path, run: &str, candidate: &str, spec: &str) -> R {
+    seed_sql(
+        db,
+        &format!(
+            "INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES
+      ('{candidate}/qa','{run}','{spec}','READY','qa',0,0),
+      ('{candidate}/reviewer','{run}','{spec}','READY','reviewer',0,0);"
+        ),
+    )
+}
+pub(super) fn s3_candidate_events(host: &Host, run: &str, candidate: &str) -> [NewEvent; 2] {
+    [
+        NewEvent {
+            project_id: host.project_id.clone(),
+            run_id: Some(run.into()),
+            event_id: child_id(candidate, "frozen"),
+            kind: ProducedEventKind::CandidateFrozen,
+            payload: json!({"candidate_id":candidate,"superseded":[],"source_path":"/repo"}),
+            intent: Intent::Progress,
+        },
+        NewEvent {
+            project_id: host.project_id.clone(),
+            run_id: Some(run.into()),
+            event_id: child_id(candidate, "round"),
+            kind: ProducedEventKind::VerificationRoundOpened,
+            payload: json!({"candidate_id":candidate,"round_id":child_id(candidate,"round"),"tasks":{"qa":format!("{candidate}/qa"),"reviewer":format!("{candidate}/reviewer")}}),
+            intent: Intent::Progress,
+        },
+    ]
 }

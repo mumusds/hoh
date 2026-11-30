@@ -8,6 +8,9 @@ use serde_json::Value;
 #[cfg(test)]
 pub(super) mod audit;
 mod backfill;
+mod baseline;
+#[cfg(test)]
+mod cr046;
 #[cfg(test)]
 mod producers;
 mod reducer;
@@ -365,7 +368,7 @@ pub(super) fn status(conn: &Connection) -> Result<UiIndexStatus, PersistError> {
                 generation: r.get(0)?,
                 indexed_through: r.get(1)?,
                 target_watermark: r.get(2)?,
-                index_ready: r.get::<_, bool>(3)? && r.get::<_, i64>(4)? == 4,
+                index_ready: r.get::<_, bool>(3)? && r.get::<_, i64>(4)? == 5,
                 pending_seq: r.get(5)?,
                 pending_key: r.get(6)?,
             })
@@ -375,7 +378,7 @@ pub(super) fn status(conn: &Connection) -> Result<UiIndexStatus, PersistError> {
         .map(Option::unwrap_or_default)
 }
 
-/// Only an active, ready v4 generation is a reader's snapshot source.
+/// Only an active, ready v5 generation is a reader's snapshot source.
 pub(super) fn status_counted(
     conn: &Connection,
     stats: &mut super::pages::QueryStats,
@@ -663,6 +666,7 @@ fn validate(kind: &str, p: &Value) -> Result<(), PersistError> {
 fn classification(
     conn: &Connection,
     generation: i64,
+    seq: i64,
     kind: &str,
     p: &Value,
     run: Option<&str>,
@@ -674,10 +678,15 @@ fn classification(
     } else {
         reducer::classify(kind, p, run)
     };
-    Ok(match classified {
-        Ok(changes) => reducer::resolve(conn, generation, changes)?,
-        Err(reason) => Err(reason),
-    })
+    match classified {
+        Ok(mut changes) => {
+            match baseline::screen(conn, generation, seq, kind, p, run, &mut changes)? {
+                Ok(()) => reducer::resolve(conn, generation, changes),
+                Err(reason) => Ok(Err(reason)),
+            }
+        }
+        Err(reason) => Ok(Err(reason)),
+    }
 }
 /// Classification failures have no state transition. SQL and authoritative-boundary errors
 /// from applying the base identity remain errors and roll back the source transaction.
@@ -689,7 +698,7 @@ fn try_index(
     kind: &str,
     p: &Value,
 ) -> Result<Option<String>, PersistError> {
-    let classified = classification(conn, generation, kind, p, run)?;
+    let classified = classification(conn, generation, seq, kind, p, run)?;
     let diagnostic = match classified {
         Ok(changes) => {
             reducer::apply(conn, generation, seq, &changes)?;

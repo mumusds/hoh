@@ -24,15 +24,18 @@ impl QueryStats {
         // Run survives cache reuse; the first execution belongs to a freshly compiled statement.
         // Include automatic schema-driven recompilations, then reset only that delta counter.
         self.compiled_statements += u64::from(stmt.get_status(StatementStatus::Run) == 1)
-            + u64::try_from(stmt.reset_status(StatementStatus::RePrepare)).unwrap_or(0);
+            + u64::try_from(stmt.get_status(StatementStatus::RePrepare)).unwrap_or(0);
         self.vm_steps = self
             .vm_steps
             .saturating_add(u64::try_from(stmt.get_status(StatementStatus::VmStep)).unwrap_or(0));
         self.fullscan_steps = self.fullscan_steps.saturating_add(
             u64::try_from(stmt.get_status(StatementStatus::FullscanStep)).unwrap_or(0),
         );
-        stmt.reset_status(StatementStatus::VmStep);
-        stmt.reset_status(StatementStatus::FullscanStep);
+        if !super::query_sql::counted::active() {
+            stmt.reset_status(StatementStatus::RePrepare);
+            stmt.reset_status(StatementStatus::VmStep);
+            stmt.reset_status(StatementStatus::FullscanStep);
+        }
     }
 
     pub(super) fn registered_row<T, P, F>(

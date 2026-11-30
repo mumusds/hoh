@@ -48,16 +48,30 @@ INSERT INTO candidates(candidate_id, run_id, git_commit, git_tree, spec_sha256, 
   ('c2a', 'C2', <c>, <t>, printf('%064d', 1), printf('%064d', 2), printf('%064d', 3), '/x', 'ACCEPTED', '2026-11-02T01:00:00Z'),
   ('c3r', 'C3', <e>, <t>, printf('%064d', 1), printf('%064d', 2), printf('%064d', 3), '/x', 'REJECTED', '2026-11-03T01:00:00Z'),
   ('ra', 'R', <d>, <t>, printf('%064d', 1), printf('%064d', 2), printf('%064d', 3), '/x', 'ACCEPTED', '2026-11-04T01:00:00Z');
+INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('workspace-baseline',:p,printf('%064d',1),1);
+INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES
+ ('C1/qa','C1','workspace-baseline','READY','qa',0,0),('C1/reviewer','C1','workspace-baseline','READY','reviewer',0,0),
+ ('C2/qa','C2','workspace-baseline','READY','qa',0,0),('C2/reviewer','C2','workspace-baseline','READY','reviewer',0,0);
 INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES
+  (:p, 'c1a/frozen', 'C1', 'candidate.frozen', '{\"candidate_id\":\"c1a\",\"superseded\":[],\"source_path\":\"/x\"}', '2026-11-01T00:00:00Z'),
+  (:p, 'c1a/round', 'C1', 'verification.round_opened', '{\"candidate_id\":\"c1a\",\"round_id\":\"c1a/round\",\"tasks\":{\"qa\":\"C1/qa\",\"reviewer\":\"C1/reviewer\"}}', '2026-11-01T00:00:00Z'),
   (:p, 'e1', 'C1', 'candidate.accepted', '{\"candidate_id\":\"c1a\",\"join_id\":\"j1\"}', '2026-11-01T01:00:00Z'),
+  (:p, 'c1b/frozen', 'C1', 'candidate.frozen', '{\"candidate_id\":\"c1b\",\"superseded\":[\"c1a\"],\"source_path\":\"/x\"}', '2026-11-01T00:00:00Z'),
+  (:p, 'c1b/round', 'C1', 'verification.round_opened', '{\"candidate_id\":\"c1b\",\"round_id\":\"c1b/round\",\"tasks\":{\"qa\":\"C1/qa\",\"reviewer\":\"C1/reviewer\"}}', '2026-11-01T00:00:00Z'),
   (:p, 'e2', 'C1', 'candidate.accepted', '{\"candidate_id\":\"c1b\",\"join_id\":\"j2\"}', '2026-11-01T02:00:00Z'),
+  (:p, 'c2a/frozen', 'C2', 'candidate.frozen', '{\"candidate_id\":\"c2a\",\"superseded\":[],\"source_path\":\"/x\"}', '2026-11-01T00:00:00Z'),
+  (:p, 'c2a/round', 'C2', 'verification.round_opened', '{\"candidate_id\":\"c2a\",\"round_id\":\"c2a/round\",\"tasks\":{\"qa\":\"C2/qa\",\"reviewer\":\"C2/reviewer\"}}', '2026-11-01T00:00:00Z'),
   (:p, 'e3', 'C2', 'candidate.accepted', '{\"candidate_id\":\"c2a\",\"join_id\":\"j3\"}', '2026-11-02T01:00:00Z'),
   (:p, 'e4', 'C1', 'candidate.accepted', '{\"candidate_id\":\"c1r\",\"join_id\":\"j4\"}', '2026-11-01T03:00:00Z'),
   (:p, 'e5', 'R', 'candidate.accepted', '{\"candidate_id\":\"ra\",\"join_id\":\"j5\"}', '2026-11-04T01:00:00Z');
+INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES
+ (:p,'C1/result/3','C1','run.result',json_object('state','COMPLETED','revision',3),'2026-11-04T04:00:00Z'),
+ (:p,'C2/result/3','C2','run.result',json_object('state','COMPLETED','revision',3),'2026-11-04T04:00:00Z'),
+ (:p,'C3/result/3','C3','run.result',json_object('state','COMPLETED','revision',3),'2026-11-04T04:00:00Z');
 ";
 
 /// [`BASELINE_WORLD`] in the world's store.
-fn seed_baseline(world: &World) -> R {
+async fn seed_baseline(world: &World, host: &hoh_app::host::Host) -> R {
     let mut sql = BASELINE_WORLD.to_owned();
     for (name, c) in [
         ("<a>", 'a'),
@@ -70,7 +84,19 @@ fn seed_baseline(world: &World) -> R {
     ] {
         sql = sql.replace(name, &format!("'{}'", hex40(c)));
     }
-    world.exec(&sql)
+    world.exec(&sql)?;
+    rebuild_baseline_fixture_index(host).await
+}
+
+/// The fixture's raw events bypass the writer, so the active generation stops short of max(seq):
+/// `ui_backfill` then replaces it through the production rebuild path, in every build profile.
+async fn rebuild_baseline_fixture_index(host: &hoh_app::host::Host) -> R {
+    for _ in 0..100 {
+        if host.store().ui_backfill().await?.index_ready {
+            return Ok(());
+        }
+    }
+    Err("workspace baseline fixture did not finish backfill".into())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -79,7 +105,7 @@ async fn list_runs_gives_each_runs_goal_and_a_completed_runs_latest_accepted_can
     // COMPLETED run only, `accepted` — its ACCEPTED candidate with the greatest `candidate.accepted` seq, or null.
     let world = World::new()?;
     let host = world.start_plain_host(None).await?;
-    seed_baseline(&world)?;
+    seed_baseline(&world, &host).await?;
     let seq = |event: &str| -> R<i64> {
         Ok(world
             .query(&format!(
@@ -450,12 +476,13 @@ fn the_status_bar_counts_the_attached_runs_events_and_the_top_bar_shows_the_base
     let world = World::new()?;
     let runtime = tokio::runtime::Runtime::new()?;
     let host = runtime.block_on(world.start_plain_host(None))?;
-    seed_baseline(&world)?;
+    runtime.block_on(seed_baseline(&world, &host))?;
     world.exec(
         "INSERT INTO events(project_id, event_id, run_id, kind, payload_json, created_at) VALUES
            (:p, 'r1', 'R', 'task.created', '{}', '2026-11-04T02:00:00Z'),
            (:p, 'r2', 'R', 'task.ready', '{}', '2026-11-04T03:00:00Z');",
     )?;
+    runtime.block_on(rebuild_baseline_fixture_index(&host))?;
     let (n, last) = (
         world.query("SELECT count(*) FROM events WHERE run_id = 'R'")?,
         world.query("SELECT max(seq) FROM events WHERE run_id = 'R'")?,
