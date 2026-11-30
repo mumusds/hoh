@@ -108,7 +108,7 @@
     {"glyph": "偏", "code_points": ["504F"], "sources": ["literal:hoh-core"]},
     {"glyph": "做", "code_points": ["505A"], "sources": ["literal:hoh-client","literal:hoh-core"]},
     {"glyph": "停", "code_points": ["505C"], "sources": ["literal:hoh-client","literal:hoh-core"]},
-    {"glyph": "储", "code_points": ["50A8"], "sources": ["literal:hoh-core"]},
+    {"glyph": "储", "code_points": ["50A8"], "sources": ["literal:hoh-client","literal:hoh-core"]},
     {"glyph": "僵", "code_points": ["50F5"], "sources": ["literal:hoh-core"]},
     {"glyph": "儿", "code_points": ["513F"], "sources": ["literal:hoh-core"]},
     {"glyph": "允", "code_points": ["5141"], "sources": ["literal:hoh-app","literal:hoh-client","literal:hoh-core"]},
@@ -755,7 +755,7 @@
     {"glyph": "起", "code_points": ["8D77"], "sources": ["literal:hoh-app","literal:hoh-client","literal:hoh-core"]},
     {"glyph": "超", "code_points": ["8D85"], "sources": ["literal:hoh-app","literal:hoh-client","literal:hoh-core"]},
     {"glyph": "越", "code_points": ["8D8A"], "sources": ["literal:hoh-core"]},
-    {"glyph": "足", "code_points": ["8DB3"], "sources": ["literal:hoh-core"]},
+    {"glyph": "足", "code_points": ["8DB3"], "sources": ["literal:hoh-client","literal:hoh-core"]},
     {"glyph": "跑", "code_points": ["8DD1"], "sources": ["literal:hoh-core"]},
     {"glyph": "跟", "code_points": ["8DDF"], "sources": ["literal:hoh-client","literal:hoh-core"]},
     {"glyph": "跨", "code_points": ["8DE8"], "sources": ["literal:hoh-core"]},
@@ -888,7 +888,7 @@
     {"glyph": "😀", "code_points": ["1F600"], "sources": ["literal:hoh-agents"]}
   ],
   "not_glyphs": [
-    {"glyph": " ", "code_points": ["2028"], "sources": ["literal:hoh-client"]},
-    {"glyph": " ", "code_points": ["2029"], "sources": ["literal:hoh-client"]}
+    {"glyph": " ", "code_points": ["2028"], "sources": ["literal:hoh-client","literal:hoh-core"]},
+    {"glyph": " ", "code_points": ["2029"], "sources": ["literal:hoh-client","literal:hoh-core"]}
   ]
 }
