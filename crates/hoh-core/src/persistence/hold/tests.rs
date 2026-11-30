@@ -1072,12 +1072,21 @@ fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
             {
                 continue;
             }
-            // Skip `struct NewEvent {` and the `-> NewEvent {` of a function's body.
-            if k > 0
-                && (tokens[k - 1].tok == Tok::Ident("struct")
-                    || (k > 1
-                        && tokens[k - 1].tok == Tok::Punct('>')
-                        && tokens[k - 2].tok == Tok::Punct('-')))
+            // Skip `struct NewEvent {` and the `-> NewEvent {` of a function's body, its type named by any path
+            // (`-> writer::NewEvent {`): the path's first token is the one after `struct` or `->`.
+            let mut start = k;
+            while start >= 3
+                && tokens[start - 1].tok == Tok::Punct(':')
+                && tokens[start - 2].tok == Tok::Punct(':')
+                && matches!(tokens[start - 3].tok, Tok::Ident(_))
+            {
+                start -= 3;
+            }
+            if start > 0
+                && (tokens[start - 1].tok == Tok::Ident("struct")
+                    || (start > 1
+                        && tokens[start - 1].tok == Tok::Punct('>')
+                        && tokens[start - 2].tok == Tok::Punct('-')))
             {
                 continue;
             }
@@ -2382,6 +2391,32 @@ fn test_013_04_registry_guard_whitelist_refuses_each_bypass_or_fails() -> R {
     assert_eq!(detected.len(), 30);
     assert_eq!(clean.len(), 7);
     Ok(())
+}
+
+/// AC-013-04 (D-S1-1 item 5, M4T06S1-106): a function returning `NewEvent` by a qualified path (`-> writer::NewEvent`,
+/// as `persistence/public.rs` does) has a body, not a literal: the literal inside it is the one read, and a raw kind
+/// there is refused for its own reason.
+#[test]
+fn test_013_04_event_write_guard_reads_a_qualified_return_type_as_a_type() {
+    let path = PathBuf::from("crates/hoh-core/src/persistence/qualified.rs");
+    let clean = "fn gap() -> writer::NewEvent {\n    let payload = json!({});\n    writer::NewEvent {\n        intent: writer::Intent::Record,\n        event_id: id,\n        kind: PublicKind::Gap.produced_kind(),\n        payload,\n    }\n}\nfn again(e: NewEvent) -> crate::persistence::writer::NewEvent {\n    crate::persistence::writer::NewEvent { kind, ..e }\n}\n";
+    let ours = |hits: Vec<String>| -> Vec<String> {
+        hits.into_iter()
+            .filter(|v| v.contains("qualified.rs"))
+            .collect()
+    };
+    assert_eq!(
+        ours(scan_event_write_guard(&[(path.clone(), clean.to_owned())])),
+        Vec::<String>::new()
+    );
+    let raw = clean.replacen("PublicKind::Gap.produced_kind()", "r#\"public.gap\"#", 1);
+    assert_eq!(
+        ours(scan_event_write_guard(&[(path.clone(), raw)])),
+        vec![format!(
+            "{}:3: non-ProducedEventKind kind expression `<literal>`",
+            path.display()
+        )]
+    );
 }
 
 /// AC-013-04 (D-S1-1 item 5, M4T06S1-106): the product view of a source leaves out its inline test module and the
