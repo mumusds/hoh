@@ -528,7 +528,27 @@ pub(super) fn begin<'c>(
 /// `BEGIN IMMEDIATE`, waiting for the write lock at most until the request's deadline (DC-FLK14b): what is left of
 /// its busy_timeout since it was submitted, nothing once that is gone (the lock is still taken when free). The
 /// connection's busy_timeout is set back right after, so the PRAGMA reads the configured value between requests.
-fn immediate(conn: &Connection, wait: Option<LockWait>) -> Result<Transaction<'_>, PersistError> {
+///
+/// Debug builds with `HOH_DEBUG_WRITER_WAIT` set use a busy handler that records the wait
+/// (ADR-041 S4, decision 34). Release builds never read that variable.
+fn immediate(
+    conn: &mut Connection,
+    wait: Option<LockWait>,
+) -> Result<Transaction<'_>, PersistError> {
+    #[cfg(debug_assertions)]
+    if let Some(wait) = wait {
+        if let Some(path) = std::env::var_os("HOH_DEBUG_WRITER_WAIT") {
+            return immediate_probed(conn, wait, std::path::Path::new(&path));
+        }
+        return immediate_unprobed(conn, Some(wait));
+    }
+    immediate_unprobed(conn, wait)
+}
+
+fn immediate_unprobed(
+    conn: &Connection,
+    wait: Option<LockWait>,
+) -> Result<Transaction<'_>, PersistError> {
     let Some(wait) = wait else {
         return Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
             .map_err(sqlite_error);
@@ -547,6 +567,70 @@ fn immediate(conn: &Connection, wait: Option<LockWait>) -> Result<Transaction<'_
     let tx = began.map_err(sqlite_error)?;
     reset.map_err(sqlite_error)?;
     Ok(tx)
+}
+
+/// Debug-only wait probe. `entered <unix_millis>` before `BEGIN IMMEDIATE`, `waiting` on the
+/// first busy callback, `released` once the lock is held, `timeout` when the budget is gone.
+/// The handler is cleared again via `busy_timeout` on both success and failure.
+#[cfg(debug_assertions)]
+fn immediate_probed<'c>(
+    conn: &'c mut Connection,
+    wait: LockWait,
+    path: &std::path::Path,
+) -> Result<Transaction<'c>, PersistError> {
+    let left = wait
+        .deadline
+        .saturating_duration_since(std::time::Instant::now());
+    let budget = std::time::Duration::from_millis(
+        u64::try_from(left.as_micros().div_ceil(1000)).unwrap_or(u64::MAX),
+    )
+    .min(wait.busy_timeout);
+    let started = std::time::Instant::now();
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    probe_line(path, &format!("entered {millis}"));
+    let probe = path.to_path_buf();
+    let mut announced = false;
+    conn.busy_handler(Some(move |_count: i32| {
+        if !announced {
+            announced = true;
+            probe_line(&probe, "waiting");
+        }
+        if started.elapsed() >= budget {
+            probe_line(&probe, "timeout");
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        true
+    }))
+    .map_err(sqlite_error)?;
+    let began = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+    let reset = conn.busy_timeout(wait.busy_timeout);
+    match began {
+        Ok(tx) => {
+            probe_line(path, "released");
+            reset.map_err(sqlite_error)?;
+            Ok(tx)
+        }
+        Err(error) => {
+            let _ = reset;
+            Err(sqlite_error(error))
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn probe_line(path: &std::path::Path, line: &str) {
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
 }
 
 /// Send a request's answer; one that succeeded passes the Committed point first (after its commit, before its answer).

@@ -4598,3 +4598,188 @@ fn test_010_03_sse_conflict_is_real_409_and_410_is_static_stub_only() -> R {
     runtime.block_on(host.shutdown());
     outcome
 }
+
+/// `hoh __host` with `HOH_DEBUG_WRITER_WAIT` pointed at `probe`. The test process does not
+/// set that variable. Drop kills the child.
+#[cfg(debug_assertions)]
+struct ProbedHost {
+    child: std::process::Child,
+}
+
+#[cfg(debug_assertions)]
+impl Drop for ProbedHost {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(debug_assertions)]
+fn start_probed_host(project: &Path, home: &Path, probe: &Path) -> R<ProbedHost> {
+    use std::os::unix::process::CommandExt as _;
+    std::fs::create_dir_all(project)?;
+    std::fs::create_dir_all(home)?;
+    let err = std::fs::File::create(home.join("host-start.err"))?;
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_hoh"));
+    pty::isolate(&mut cmd, home)?;
+    let child = cmd
+        .arg("__host")
+        .arg(project)
+        .env("HOH_DEBUG_WRITER_WAIT", probe)
+        .current_dir(project)
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(err)
+        .spawn()?;
+    let mut host = ProbedHost { child };
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = host.child.try_wait()? {
+            let err = std::fs::read_to_string(home.join("host-start.err")).unwrap_or_default();
+            let log = std::fs::read_to_string(project.join(".hoh/host.log")).unwrap_or_default();
+            return Err(format!("probed host exited {status}: {err} {log}").into());
+        }
+        if scalar(project, "SELECT count(*) FROM projects").is_ok() {
+            return Ok(host);
+        }
+        if std::time::Instant::now() >= end {
+            let err = std::fs::read_to_string(home.join("host-start.err")).unwrap_or_default();
+            let log = std::fs::read_to_string(project.join(".hoh/host.log")).unwrap_or_default();
+            return Err(format!("probed host did not open its database: {err} {log}").into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Hold `BEGIN IMMEDIATE` on `db` until the child is killed or its stdin is closed.
+#[cfg(debug_assertions)]
+fn hold_immediate(db: &Path) -> R<std::process::Child> {
+    let mut child = std::process::Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import sqlite3,sys\n\
+             c=sqlite3.connect(sys.argv[1], timeout=5)\n\
+             c.isolation_level=None\n\
+             c.execute('BEGIN IMMEDIATE')\n\
+             print('held', flush=True)\n\
+             sys.stdin.readline()\n\
+             c.execute('ROLLBACK')\n",
+        )
+        .arg(db)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take().ok_or("holder stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        use std::io::BufRead as _;
+        let _ = std::io::BufReader::new(&mut stdout).read_line(&mut line);
+        let _ = tx.send(line);
+    });
+    let line = rx
+        .recv_timeout(Duration::from_secs(8))
+        .map_err(|_| "the outside lock was not taken")?;
+    if line.trim() != "held" {
+        let err = child
+            .stderr
+            .take()
+            .and_then(|mut err| {
+                let mut text = String::new();
+                use std::io::Read as _;
+                let _ = err.read_to_string(&mut text);
+                Some(text)
+            })
+            .unwrap_or_default();
+        return Err(format!("outside lock: {line:?} {err}").into());
+    }
+    Ok(child)
+}
+
+#[cfg(debug_assertions)]
+fn probe_text(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// AC-010-03 G2/W4/T4. An outside `BEGIN IMMEDIATE` holds the writer past `busy_timeout`.
+/// Pause is refused as 503 `DB_BUSY` (`未接受`) while the draw thread still accepts a draft
+/// and keeps painting the attached run. The client retries the same bytes inside 10 s first.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s4-busy-")
+        .tempdir()?;
+    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
+    let probe = dir.path().join("writer.probe");
+    let mut host = start_probed_host(&project, &home, &probe)?;
+    sqlite(
+        &project.join(".hoh/state.db"),
+        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+         c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+        "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
+           ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
+    )?;
+    let mut session = open_attach_with(&project, &home, &[])?;
+    let drawn = pty::snapshot(&session.pty.output(), 30, 100)?;
+    assert!(
+        drawn.contains("run R") && s4_status_line(&drawn).contains("事件"),
+        "the snapshot is on screen before the lock:\n{drawn}"
+    );
+    let mut holder = hold_immediate(&project.join(".hoh/state.db"))?;
+    let from = session.pty.output().len();
+    session.pty.send(b"\x03")?;
+    session.pty.wait_for("暂停", from, WAIT)?;
+    session.pty.send(b"\x1b[B")?;
+    session.pty.send(b"\r")?;
+    let end = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if probe_text(&probe).lines().any(|line| line == "waiting") {
+            break;
+        }
+        if std::time::Instant::now() >= end {
+            return Err(format!(
+                "writer never reported waiting while the lock was held:\n{}",
+                probe_text(&probe)
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    session.pty.send(b"zxq")?;
+    let drafting = pty::screen_until(&session.pty, 30, 100, Duration::from_secs(3), |screen| {
+        screen.contains("zxq") && !screen.contains("未接受")
+    })?;
+    assert!(
+        s4_status_line(&drafting).contains("事件"),
+        "the old snapshot keeps drawing while the writer waits:\n{drafting}"
+    );
+    let refused = pty::screen_until(&session.pty, 30, 100, Duration::from_secs(20), |screen| {
+        screen.contains("未接受") && screen.contains("DB_BUSY") && screen.contains("zxq")
+    })?;
+    assert!(
+        probe_text(&probe).lines().any(|line| line == "timeout"),
+        "the busy handler held until the budget:\n{}",
+        probe_text(&probe)
+    );
+    assert!(
+        s4_status_line(&refused).contains("事件"),
+        "the run is still drawn after the refusal:\n{refused}"
+    );
+    let commands = scalar(
+        &project,
+        "SELECT count(*) FROM commands WHERE kind = 'CancelRun'",
+    )?;
+    assert_eq!(commands, "0", "pause did not cancel");
+    // The editor is not empty: the first Ctrl+C clears `zxq`, the second opens 脱离.
+    session.pty.send(b"\x03")?;
+    assert_eq!(session.detach()?, Some(0));
+    let _ = holder.kill();
+    let _ = holder.wait();
+    let _ = host.child.kill();
+    let _ = host.child.wait();
+    Ok(())
+}
