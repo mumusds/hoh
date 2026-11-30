@@ -68,14 +68,24 @@ pub(super) fn read_in_tx(
         ));
     }
     let mut stats = QueryStats::default();
+    #[cfg(debug_assertions)]
+    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeSpec);
     let spec = read_spec(conn, run_id, &mut stats)?;
     #[cfg(debug_assertions)]
-    debug_barrier::pause(run_id);
+    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeBaseline);
     let baseline = read_project_baseline(conn, project_id, watermark, &mut stats)?;
+    #[cfg(debug_assertions)]
+    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeRunBaseline);
     let run_baseline = read_run_baseline(conn, run_id, watermark, &mut stats)?;
+    #[cfg(debug_assertions)]
+    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeLastActivity);
     let last_activity = read_last_activity(conn, run_id, watermark, &mut stats)?;
 
+    #[cfg(debug_assertions)]
+    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeIndexStatus);
     let serving = super::ui::serving_at(conn, watermark)?;
+    #[cfg(debug_assertions)]
+    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeTask);
     let (task, index_status) = if serving.index_ready {
         let task = super::ui_task::ui_task_in(conn, run_id, watermark)?;
         (
@@ -95,12 +105,18 @@ pub(super) fn read_in_tx(
         )
     };
 
+    #[cfg(debug_assertions)]
+    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeInputStates);
     let input_states = vec![InputStatePageRef {
         run_id: run_id.to_owned(),
         watermark,
         limit: 100,
         cursor: None,
     }];
+
+    #[cfg(debug_assertions)]
+    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeTeamRevision);
+    let team_revision = Some(team_revision);
 
     Ok(UiProjection {
         spec,
@@ -109,7 +125,7 @@ pub(super) fn read_in_tx(
         task,
         last_activity,
         input_states,
-        team_revision: Some(team_revision),
+        team_revision,
         index_status,
     })
 }
@@ -320,7 +336,35 @@ mod debug_barrier {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
 
-    type Hook = Arc<dyn Fn() + Send + Sync>;
+    /// Every getRun snapshot seam, including the first UI key and the watermark boundary.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DebugUiProjectionReadPoint {
+        AfterWatermark,
+        BeforeSpec,
+        BeforeBaseline,
+        BeforeRunBaseline,
+        BeforeLastActivity,
+        BeforeIndexStatus,
+        BeforeTask,
+        BeforeInputStates,
+        BeforeTeamRevision,
+    }
+
+    impl DebugUiProjectionReadPoint {
+        pub const ALL: [Self; 9] = [
+            Self::AfterWatermark,
+            Self::BeforeSpec,
+            Self::BeforeBaseline,
+            Self::BeforeRunBaseline,
+            Self::BeforeLastActivity,
+            Self::BeforeIndexStatus,
+            Self::BeforeTask,
+            Self::BeforeInputStates,
+            Self::BeforeTeamRevision,
+        ];
+    }
+
+    type Hook = Arc<dyn Fn(DebugUiProjectionReadPoint) + Send + Sync>;
 
     fn hooks() -> &'static Mutex<HashMap<String, Hook>> {
         static HOOKS: OnceLock<Mutex<HashMap<String, Hook>>> = OnceLock::new();
@@ -348,27 +392,50 @@ mod debug_barrier {
         run_id: impl Into<String>,
         hook: impl Fn() + Send + Sync + 'static,
     ) -> DebugUiProjectionReadBarrierGuard {
+        install_at(run_id, DebugUiProjectionReadPoint::BeforeBaseline, hook)
+    }
+
+    /// Register one named seam. Only debug builds contain the hook or its callers.
+    pub fn install_at(
+        run_id: impl Into<String>,
+        point: DebugUiProjectionReadPoint,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> DebugUiProjectionReadBarrierGuard {
         let run_id = run_id.into();
         hooks()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(run_id.clone(), Arc::new(hook));
+            .insert(
+                run_id.clone(),
+                Arc::new(move |at| {
+                    if at == point {
+                        hook();
+                    }
+                }),
+            );
         DebugUiProjectionReadBarrierGuard { run_id }
     }
 
-    pub(super) fn pause(run_id: &str) {
+    pub(super) fn pause(run_id: &str, point: DebugUiProjectionReadPoint) {
         let hook = hooks()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(run_id)
             .cloned();
         if let Some(hook) = hook {
-            hook();
+            hook(point);
         }
     }
 }
 
 #[cfg(debug_assertions)]
 pub use debug_barrier::{
-    DebugUiProjectionReadBarrierGuard, install as debug_install_ui_projection_read_barrier,
+    DebugUiProjectionReadBarrierGuard, DebugUiProjectionReadPoint,
+    install as debug_install_ui_projection_read_barrier,
+    install_at as debug_install_ui_projection_read_barrier_at,
 };
+
+#[cfg(debug_assertions)]
+pub(super) fn debug_pause_ui_projection(run_id: &str, point: DebugUiProjectionReadPoint) {
+    debug_barrier::pause(run_id, point);
+}

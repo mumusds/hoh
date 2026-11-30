@@ -70,7 +70,8 @@ pub use timeline::{BlockDescriptor, BlockRef, TimelineFilter, TimelinePage};
 pub use ui::{UiIdentity, UiIndexStatus};
 #[cfg(debug_assertions)]
 pub use ui_projection::{
-    DebugUiProjectionReadBarrierGuard, debug_install_ui_projection_read_barrier,
+    DebugUiProjectionReadBarrierGuard, DebugUiProjectionReadPoint,
+    debug_install_ui_projection_read_barrier, debug_install_ui_projection_read_barrier_at,
 };
 pub use ui_projection::{UiBaseline, UiProjection, UiServingIndexStatus, UiSpecIdentity};
 pub use ui_task::UiTask;

@@ -756,6 +756,22 @@ fn ui_projection_tx_violation(
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
+    // Secondary defence only: the named-barrier test proves snapshot behaviour. Inspect every
+    // SQL execution entry point, including prepared statements, with SQL's case-insensitive words.
+    let sql_call = regex::Regex::new(
+        r#"(?s)\.\s*(?:execute|execute_batch|prepare)\s*\(\s*"((?:[^"\\]|\\.)*)""#,
+    )
+    .unwrap();
+    let controls: Vec<_> = sql_call
+        .captures_iter(&rp_code)
+        .filter(|call| tx_word.is_match(&call[1]))
+        .map(|call| call[1].trim().to_ascii_uppercase())
+        .collect();
+    if controls != ["BEGIN", "COMMIT"] {
+        return Some(format!(
+            "run_projection transaction SQL must be exactly BEGIN then COMMIT: {controls:?}"
+        ));
+    }
     let rp_compact: String = rp_code.chars().filter(|c| !c.is_whitespace()).collect();
     let begin_token = "execute_batch(\"BEGIN\")";
     let commit_token = "execute_batch(\"COMMIT\")";
@@ -778,7 +794,7 @@ fn ui_projection_tx_violation(
             "run_projection must have exactly two execute_batch calls (BEGIN/COMMIT)".into(),
         );
     }
-    if rp_compact.contains("ROLLBACK")
+    if rp_compact.to_ascii_uppercase().contains("ROLLBACK")
         || rp_compact.contains("unchecked_transaction")
         || rp_compact.contains(".transaction(")
     {
@@ -790,7 +806,7 @@ fn ui_projection_tx_violation(
                 .into(),
         );
     }
-    let inside = &rp_compact[begin_pos + begin_token.len()..commit_pos];
+    let inside = rp_compact[begin_pos + begin_token.len()..commit_pos].to_ascii_uppercase();
     if inside.contains("BEGIN") || inside.contains("COMMIT") || inside.contains("ROLLBACK") {
         return Some(
             "run_projection contains nested/split transaction control inside BEGIN..COMMIT".into(),
@@ -910,4 +926,24 @@ pub(in crate::persistence) fn configured_copy(
         true,
     )?;
     Ok((dir, conn))
+}
+
+#[test]
+fn s3_m4t02s3_200_guard_rejects_all_transaction_entry_points_and_case() {
+    let valid = "conn.execute_batch(\"BEGIN\")?; let watermark = max_seq(conn)?; let ui = super::ui_projection::read_in_tx(conn, run_id, p, watermark, r)?; let _ = conn.execute_batch(\"COMMIT\");";
+    for call in [
+        "conn.execute(\"commit\", [])?; conn.execute(\"begin\", [])?;",
+        "conn.execute_batch(\"cOmMiT; BeGiN\")?;",
+        "conn.prepare(\"commit\")?.execute([])?; conn.prepare(\"begin\")?.execute([])?;",
+    ] {
+        let bad = valid.replace("let ui =", &format!("{call} let ui ="));
+        assert!(
+            ui_projection_tx_violation("fn ok() {}", &bad).is_some(),
+            "missed caller: {call}"
+        );
+        assert!(
+            ui_projection_tx_violation(call, valid).is_some(),
+            "missed callee: {call}"
+        );
+    }
 }
