@@ -899,19 +899,11 @@ fn perform(
                 Outcome::error("未能附着", format!("未能附着 Run {run_id}：{why}")),
             ),
         },
-        Request::ResolveTarget {
-            name,
-            text,
-            draft,
-            role_only,
-        } => resolve_target(
+        request @ Request::ResolveTarget { .. } => resolve_target(
             app,
             conn,
             exchange_id,
-            name,
-            text,
-            draft,
-            role_only,
+            request,
             link.as_ref().map(|l| l.run()),
             link.as_ref().map(|l| l.run_id.as_str()),
         ),
@@ -927,13 +919,19 @@ fn resolve_target(
     app: &mut App,
     conn: &Conn,
     exchange_id: &str,
-    name: String,
-    text: String,
-    draft: String,
-    role_only: bool,
+    request: Request,
     run: Option<Result<Option<Value>, Failure>>,
     run_id: Option<&str>,
 ) {
+    let Request::ResolveTarget {
+        name,
+        text,
+        draft,
+        role_only,
+    } = request
+    else {
+        return;
+    };
     match run {
         Some(Ok(Some(run))) => {
             app.projection(&run);
