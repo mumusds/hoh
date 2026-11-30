@@ -19,7 +19,7 @@ import candidate_readback
 import lifecycle
 import private
 from private import SetupError, cpu_list, cpus_allowed
-from proc import boot_id, cgroup_of, now, start_time
+from proc import alive_as, boot_id, cgroup_of, now, start_time
 
 PKG = Path(__file__).resolve().parent
 REPO = PKG.parents[2]
@@ -585,12 +585,23 @@ class Chain:
         return self.record
 
     def stop_host(self) -> dict:
-        """D-R2-4: the service path's host stops before the next path's load (group teardown proves it later)."""
-        unit = self.host_unit()
-        stop = self.p.systemctl('stop', unit, timeout=60)
-        state = self.p.show(unit, 'ActiveState,SubState,MainPID')
-        gone = not Path(f'/proc/{self.host["pid"]}/stat').exists() or start_time(self.host['pid']) != self.host['start_time']
-        rec = {'unit': unit, 'stop_exit': stop.returncode, 'state': state, 'host_ended': gone, **now()}
+        """D-R2-4: the service path's host stops before the next path's load (group teardown proves it later). The stop
+        is checked (M4T03R23-102): `ok` only when systemctl stop exited 0, the unit reads back inactive or failed and
+        the host process (when one started) has ended; the caller starts no further path otherwise."""
+        unit = self.host_unit() if self.host is not None or self.path == 'service' else None
+        if unit is None:   # the scope path's host unit is named by its cgroup: no host started, nothing to stop
+            rec = {'unit': None, 'stop_exit': None, 'state': None, 'host_ended': True, 'ok': True, **now()}
+            self.record['host_stopped'] = rec
+            return rec
+        try:
+            stop = self.p.systemctl('stop', unit, timeout=60)
+            state = self.p.show(unit, 'ActiveState,SubState,MainPID')
+            code, error = stop.returncode, None
+        except (SetupError, OSError, subprocess.SubprocessError) as exc:
+            state, code, error = None, None, f'{type(exc).__name__}: {exc}'
+        gone = self.host is None or not alive_as(self.host['pid'], self.host['start_time'])
+        ok = code == 0 and (state or {}).get('ActiveState') in ('inactive', 'failed') and gone
+        rec = {'unit': unit, 'stop_exit': code, 'state': state, 'host_ended': gone, 'ok': ok, 'error': error, **now()}
         self.record['host_stopped'] = rec
         return rec
 
