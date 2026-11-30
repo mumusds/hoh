@@ -7,7 +7,9 @@ The host writes `host.log` and rotates it at `log_segment_bytes` into `host.log.
   consistent only when every path still names the held inode and no new segment appeared, else it starts again;
 - follow: stats `host.log`; the same inode is read on from the held descriptor; another inode is a rotation, checked by
   finding the previous active inode in `host.log.1` (or `host.log.k`, k>=2: the newer segments are held in between),
-  over a directory listing repeated until two consecutive ones agree;
+  over a directory listing repeated until two consecutive ones agree; a newer segment whose inode changed between the
+  listing and its open closes the new descriptors and lists again, and a segment once listed newer than the active one
+  must stay listed in the same order (another rotation), else it was lost or replaced (M4T03R23-104);
 - rotated segments must be exactly `log_segment_bytes` long and no held segment may shrink (`BACKFILL_LOG_REPLACED`);
   a previous active inode found nowhere after the slots were all filled by rotations is a lost segment
   (`BACKFILL_LOG_GAP`), with slots still free it cannot be a rotation (`BACKFILL_LOG_REPLACED`);
@@ -62,6 +64,7 @@ class HostLog:
         self.attach_listing = None
         self.attach_retries = 0
         self.rotations = 0
+        self.newer_seen: list = []   # (dev, ino) of the segments newer than the held active one, as last listed
 
     def names(self):
         return [f'host.log.{k}' for k in range(self.count - 1, 0, -1)] + ['host.log']
@@ -143,45 +146,53 @@ class HostLog:
         if now is not None and now[:2] == active.id:
             self._read()
             return
-        listing = self.listing()
-        at = [n for n, s in listing.items() if s[:2] == active.id]
-        if at == ['host.log']:
+        for _ in range(LISTING_TRIES):
+            listing = self.listing()
+            at = [n for n, s in listing.items() if s[:2] == active.id]
+            if at == ['host.log'] and not self.newer_seen:
+                self._read()
+                return
+            if not at:
+                rotated = [n for n in listing if n != 'host.log']
+                code = 'BACKFILL_LOG_GAP' if len(rotated) == self.count - 1 else 'BACKFILL_LOG_REPLACED'
+                raise LogError(code, f'the active segment ({active.dev},{active.ino}) is in no segment name: {listing}')
+            k = 0 if at[0] == 'host.log' else int(at[0].rsplit('.', 1)[1])
+            newer = [f'host.log.{j}' for j in range(k - 1, 0, -1)] + (['host.log'] if k and 'host.log' in listing else [])
+            order = [listing[n][:2] for n in newer]
+            # M4T03R23-104: a rotation only renames down and adds at host.log, so every segment an earlier listing of
+            # this follow showed newer than the active one is still there, in the same order, first among the newer.
+            if order[:len(self.newer_seen)] != self.newer_seen:
+                raise LogError('BACKFILL_LOG_REPLACED', f'a segment listed newer than ({active.dev},{active.ino}) was '
+                                                        f'lost or moved out of order: {self.newer_seen} then {listing}')
+            self.newer_seen = order
+            # The previous active segment is no longer written once renamed: read it to its end, then the newer ones.
             self._read()
-            return
-        if not at:
-            rotated = [n for n in listing if n != 'host.log']
-            code = 'BACKFILL_LOG_GAP' if len(rotated) == self.count - 1 else 'BACKFILL_LOG_REPLACED'
-            raise LogError(code, f'the active segment ({active.dev},{active.ino}) is in no segment name: {listing}')
-        k = int(at[0].rsplit('.', 1)[1])
-        newer = [f'host.log.{j}' for j in range(k - 1, 0, -1)] + (['host.log'] if 'host.log' in listing else [])
-        # The previous active segment is no longer written once renamed: read it to its end, then the newer ones.
-        self._read()
-        self._full(active)
-        added = []
-        try:
-            for name in newer:
-                s = self._open(name)
-                added.append(s)
-                if s.id != listing[name][:2]:
-                    raise LogError('BACKFILL_LOG_REPLACED', f'{name} changed while being held: {listing}')
-        except FileNotFoundError:
-            for s in added:
-                os.close(s.fd)
-            return  # moved again meanwhile: the next poll lists again
-        except BaseException:
-            for s in added:
-                os.close(s.fd)
-            raise
-        if added and added[-1].name != 'host.log':
-            # Between two renames: hold none of them yet; the next poll finds the new host.log.
-            for s in added:
-                os.close(s.fd)
-            return
-        for s in added[:-1]:
-            self._full(s)
-        self.held.extend(added)
-        self.rotations += len(added)
-        self._read()
+            self._full(active)
+            added = []
+            try:   # M4T03R23-105: the new descriptors are this scope's until every check passed and self.held took them
+                for name in newer:
+                    try:
+                        s = self._open(name)
+                    except FileNotFoundError:
+                        return   # moved again meanwhile: the next poll lists again (newer_seen kept)
+                    added.append(s)
+                    if s.id != listing[name][:2]:
+                        break    # rotated again between the listing and the open: list again
+                else:
+                    if not added or added[-1].name != 'host.log':
+                        return   # between two renames: hold none of them yet; the next poll finds the new host.log
+                    for s in added[:-1]:
+                        self._full(s)
+                    self.held.extend(added)
+                    self.rotations += len(added)
+                    added = []
+                    self.newer_seen = []
+                    self._read()
+                    return
+            finally:
+                for s in added:
+                    os.close(s.fd)
+        raise LogError('BACKFILL_LOG_REPLACED', f'no consistent segment list in {LISTING_TRIES} tries while following')
 
     def reread(self):
         """The whole stream again from offset 0 of the first held segment to the end of the active one."""

@@ -12,7 +12,8 @@ no driver and no m4/sse record, so a measurement run that used it can only deriv
 Without it (decision 2): steps 1-9, the host identity before any sample, the driver in its launcher service and
 literal scope, steps 10-13 after its streams are open, the load and its four subscenarios; the driver's rows go to
 m4/sse/<path>.json and its sample files to samples/<subscenario>-<path>.jsonl. The service path's host is stopped
-before the scope path's load (D-R2-4). m4/units/record.json holds the real manager's units and `__host` processes
+before the scope path's load (D-R2-4); a stop that is not proven (stop exit, unit state, host process) fails the
+service path with HOST_STOP and the scope path is not started (M4T03R23-102). m4/units/record.json holds the real manager's units and `__host` processes
 before and after (decision 10's check, an observation off the reference machine: D-R2-3).
 """
 from __future__ import annotations
@@ -104,16 +105,25 @@ def run(evidence: Path, say, setup_only: bool) -> int:
             chain = setup.Chain(priv, path, hoh, m4, helper, developer='hold' if setup_only else 'load')
             rec = chain.run_setup() if setup_only else chain.run_load()
             identity = rec.pop('identity', None)
+            blocked = False
             if not setup_only:
                 collect.bound_json(evidence, evidence / 'm4/sse' / f'{path}.json', sse_record(evidence, path, rec))
-                if path != PATHS[-1] and chain.info:
-                    chain.stop_host()
+                if path != PATHS[-1]:
+                    # D-R2-4, checked (M4T03R23-102): a host not proven stopped fails the path and starts no next load.
+                    stop = chain.stop_host()
+                    if not stop['ok']:
+                        blocked = True
+                        rec.update(status='FAIL', reason='HOST_STOP', step='stop', detail=stop)
             collect.bound_json(evidence, evidence / 'm4/setup' / f'{path}.json', rec)
             if identity is not None:
                 collect.bound_json(evidence, evidence / 'm4/identity' / f'{path}-1.json', identity)
             if rec['status'] != 'PASS':
                 failed.append(path)
                 say(f'{path}: {rec.get("reason")} step={rec.get("step")}: {str(rec.get("detail"))[:2000]}')
+            if blocked:
+                say(f'{path}: its host was not proven stopped; the paths after it are not started: '
+                    f'{list(PATHS[PATHS.index(path) + 1:])}')
+                break
     finally:
         collect.bound_json(evidence, evidence / 'm4/private.json', priv.records)
         if before is not None:

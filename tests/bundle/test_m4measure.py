@@ -2921,7 +2921,7 @@ class BackfillRelease(unittest.TestCase):
         def sub(name,project,launch,**kw):
             bad=name=='backfill-kill'
             return {'clone':name,'status':'FAIL' if bad else 'PASS','reason':'BACKFILL_KILL_MISSED' if bad else None,
-                    'failures':[{'code':'BACKFILL_KILL_MISSED'}] if bad else [],'index':{'digest':'d'}}
+                    'failures':[{'code':'BACKFILL_KILL_MISSED'}] if bad else [],'index':{'digest':'d'},'host_down':True}
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),1)
         summary=self.phase_summary(ev)
@@ -2949,7 +2949,7 @@ class BackfillRelease(unittest.TestCase):
         fake=types.SimpleNamespace(Backfill=self.service(started))
         def sub(name,project,launch,**kw):
             calls.append((name,launch,kw['kill_it'],kw['deadline']))
-            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'}}
+            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True}
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
         self.assertEqual([(c[0],c[2]) for c in calls],[('backfill-normal',False),('backfill-kill',True)])
@@ -2967,7 +2967,8 @@ class BackfillRelease(unittest.TestCase):
         ev=self.evidence();digests=iter(['a','b'])
         fake=types.SimpleNamespace(Backfill=self.service())
         def sub(name,project,launch,**kw):
-            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':next(digests)}}
+            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':next(digests)},
+                    'host_down':True}
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),1)
         self.assertEqual(self.phase_summary(ev)['reason'],'BACKFILL_INVARIANT')
@@ -3464,7 +3465,7 @@ class CloneProject(unittest.TestCase):
         fake=types.SimpleNamespace(Backfill=BackfillRelease.service())
         def sub(name,project,launch,**kw):
             calls.append((name,kw['rebind'],kw['fixture_root'],kw['helper']))
-            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'}}
+            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'},'host_down':True}
         with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
             self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
         self.assertEqual(calls,[(n,True,'/prepared/fixture-root',str(ev/'no-helper'))
@@ -3659,5 +3660,260 @@ class DriverExitFile(unittest.TestCase):
         self.assertEqual(driver.finish()['exit'],7)
         self.assertEqual(writer.wait(30),0)
         self.assertEqual(sorted(p.name for p in d.iterdir()),['driver.exit'])
+
+
+# ---- Review round 1 of the R2+R3 integration (M4T03R23-100..105): the reviewer's injections as bundle tests. ----
+class R23LifecycleEdges(unittest.TestCase):
+    """Pattern (a): a bound is judged by when its observation completed, every I/O timeout clamped to what is left;
+    (b): cleanup is owned from the start, every early exit stops and waits; (c): a stop is checked and a host not
+    proven ended blocks what follows. Synthetic: dummy processes and local servers, never measurement evidence."""
+    BOOT='0b2c7d4e-1111-4222-8333-944455556666'
+    def child(self,seconds=30):
+        p=subprocess.Popen(['sleep',str(seconds)])
+        def reap():
+            if p.poll() is None:p.kill()
+            p.wait(10)
+        self.addCleanup(reap);return p
+    def line(self,ident,kind,t,ready):
+        return (f'ui.backfill.{kind} host_pid={ident[0]} host_start_time={ident[1]} boot_id={ident[2]} generation=1 '
+                f'indexed_through={t} target_watermark=1000 index_ready={str(ready).lower()}\n')
+    def test_a_ready_answer_completed_after_the_first_ready_bound_is_no_ready(self):
+        # M4T03R23-100, the reviewer's injection: /healthz answers 200 but the answer completes at 30.2 s of a 30 s
+        # bound. It must FAIL BACKFILL_FIRST_READY_BOUND (it passed with first_ready_s=30.2), and the host stops.
+        import backfill,types
+        from unittest import mock
+        project=tmpdir(self);(project/'.hoh').mkdir();now=[100.0];host=self.child()
+        ident=(host.pid,backfill.start_time(host.pid),backfill.boot_id())
+        (project/'.hoh/host.log').write_text(self.line(ident,'begin',0,False)+self.line(ident,'progress',1000,True))
+        timeouts=[]
+        def health(port,timeout=1):
+            timeouts.append((timeout,130.0-now[0]));now[0]=130.2;return True
+        stops=[]
+        def stop():
+            stops.append(1);host.terminate();host.wait(10);return {'exit':0}
+        launch=backfill.Launch(lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),lambda pid:{'MainPID':str(pid)},stop)
+        with mock.patch.object(backfill,'mono',side_effect=lambda:now[0]),\
+             mock.patch.object(backfill,'host_json',return_value={'pid':ident[0],'port':12345}),\
+             mock.patch.object(backfill,'healthz',side_effect=health):
+            rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,deadline=700)
+        self.assertEqual((rec['status'],rec['reason']),('FAIL','BACKFILL_FIRST_READY_BOUND'),rec)
+        self.assertNotIn('first_ready_s',rec)
+        self.assertAlmostEqual(rec['first_ready_late_s'],30.2,places=6)
+        self.assertTrue(all(t<=left for t,left in timeouts),timeouts)
+        self.assertEqual(stops,[1]);self.assertTrue(rec['host_down'],rec)
+    def test_a_real_ready_answer_slower_than_the_bound_is_refused_and_its_wait_clamped(self):
+        # M4T03R23-100, the reviewer's real local HTTP experiment: the answer takes 0.15 s, the bound is 0.05 s.
+        import backfill,http.server,threading
+        from unittest import mock
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                time.sleep(0.15);self.send_response(200);self.end_headers()
+            def log_message(self,*a):pass
+        server=http.server.HTTPServer(('127.0.0.1',0),Slow);server.timeout=2
+        thread=threading.Thread(target=server.handle_request);thread.start()
+        def joined():
+            thread.join(5);server.server_close()
+        self.addCleanup(joined)
+        real=backfill.healthz;asked=[]
+        def spy(port,timeout=1.0):
+            asked.append((timeout,end-backfill.mono()));return real(port,timeout)
+        begin=backfill.mono();end=begin+0.05
+        with mock.patch.object(backfill,'host_json',return_value={'pid':os.getpid(),'port':server.server_port}),\
+             mock.patch.object(backfill,'healthz',side_effect=spy):
+            rec=backfill.wait_ready(Path('.'),begin,0.05)
+        self.assertIsNone(rec['ready_mono'],rec)
+        self.assertTrue(asked and all(t<=left+1e-3 for t,left in asked),asked)
+    def test_a_restart_ready_or_a_reconcile_after_its_bound_is_none(self):
+        # M4T03R23-100: the restart's ready goes through the same function; kill->reconcile is judged by when the
+        # SSE line was received, and its socket waits are clamped to the bound.
+        import backfill,http.server,threading
+        from unittest import mock
+        now=[200.0]
+        def health(port,timeout=1):now[0]+=timeout+0.5;return True
+        with mock.patch.object(backfill,'mono',side_effect=lambda:now[0]),\
+             mock.patch.object(backfill,'host_json',return_value={'pid':os.getpid(),'port':1}),\
+             mock.patch.object(backfill,'healthz',side_effect=health):
+            rec=backfill.wait_ready(Path('.'),200.0,0.4,not_pid=-1)
+        self.assertIsNone(rec['ready_mono'],rec);self.assertIsNotNone(rec['late_mono'])
+        class Late(http.server.BaseHTTPRequestHandler):
+            protocol_version='HTTP/1.1'
+            def do_GET(self):
+                self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
+                time.sleep(0.4)
+                try:self.wfile.write(b'event: reconcile.completed\ndata: {}\n\n');self.wfile.flush()
+                except OSError:pass
+            def log_message(self,*a):pass
+        server=http.server.HTTPServer(('127.0.0.1',0),Late);server.timeout=3
+        thread=threading.Thread(target=server.handle_request);thread.start()
+        def joined():
+            thread.join(5);server.server_close()
+        self.addCleanup(joined)
+        begin=backfill.mono()
+        got=backfill.sse_reconcile({'port':server.server_port,'token':'t'},0,begin+0.15)
+        self.assertIsNone(got)
+        self.assertLess(backfill.mono()-begin,0.35)
+    def test_a_client_ended_after_its_facility_bound_is_a_facility_failure(self):
+        # M4T03R23-100 site: the client not ended within 120 s of t0 is a facility FAIL, judged when its end was seen.
+        import backfill,types
+        from unittest import mock
+        now=[0.0]
+        def poll():
+            now[0]+=70.0;return 0 if now[0]>121 else None
+        client=types.SimpleNamespace(poll=poll,result=lambda:(0,''))
+        with mock.patch.object(backfill,'mono',side_effect=lambda:now[0]),mock.patch.object(backfill.time,'sleep'):
+            rec=backfill.client_result(client,0.0)
+        self.assertTrue(rec['facility_fail'],rec)
+    def test_a_failed_first_ready_stops_the_clone_and_waits_for_its_client(self):
+        # M4T03R23-101, the reviewer's injection: the client was started, the first ready failed; the host's stop
+        # was never called and the started child stayed alive. Cleanup is owned from the first client call.
+        import backfill,types
+        from unittest import mock
+        project=tmpdir(self);(project/'.hoh').mkdir();children=[];stops=[];waited=[]
+        def launched():
+            children.append(self.child())
+            def poll():
+                waited.append(1);return children[0].poll()
+            return types.SimpleNamespace(poll=poll,result=lambda:(children[0].returncode,''))
+        def stop():
+            stops.append(1)
+            for c in children:
+                if c.poll() is None:c.terminate()
+                c.wait(5)
+            return {'exit':0}
+        launch=backfill.Launch(launched,lambda pid:{'MainPID':str(pid)},stop)
+        with mock.patch.object(backfill,'wait_ready',return_value={'identity':None,'host':None,'ready_mono':None}):
+            rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None)
+        self.assertEqual((rec['status'],rec['reason']),('FAIL','BACKFILL_FIRST_READY_BOUND'),rec)
+        self.assertEqual(stops,[1]);self.assertIsNotNone(children[0].poll())
+        self.assertTrue(waited);self.assertIn('client',rec);self.assertTrue(rec['host_down'],rec)
+    def test_a_client_call_that_fails_still_stops_the_host_it_may_have_started(self):
+        # M4T03R23-101: responsibility is registered before the first step that can fail (the client call itself).
+        import backfill
+        project=tmpdir(self);(project/'.hoh').mkdir();stops=[]
+        def client():raise backfill.LaunchError('CLIENT_IDENTITY_UNREAD','client 1 not released')
+        launch=backfill.Launch(client,lambda pid:{},lambda:stops.append(1) or {'exit':0})
+        rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,deadline=backfill.mono()+5)
+        self.assertEqual((rec['status'],rec['reason']),('FAIL','CLIENT_IDENTITY_UNREAD'),rec)
+        self.assertEqual(stops,[1]);self.assertTrue(rec['host_down'])
+    def test_a_host_still_alive_after_its_stop_fails_the_clone_and_blocks_the_next(self):
+        # M4T03R23-102 in the backfill: a stop that returned but left the host running, or a stop that failed, is
+        # BACKFILL_STOP; the phase starts no further clone.
+        import backfill,types
+        from unittest import mock
+        project=tmpdir(self);(project/'.hoh').mkdir();host=self.child()
+        ident=(host.pid,backfill.start_time(host.pid),backfill.boot_id())
+        launch=backfill.Launch(lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
+                               lambda pid:{'MainPID':str(pid)},lambda:{'exit':0})
+        ready={'identity':ident,'host':{},'ready_mono':backfill.mono()}
+        with mock.patch.object(backfill,'wait_ready',return_value=ready):
+            rec=backfill.subcase('backfill-kill',project,launch,kill_it=True,out=None,deadline=backfill.mono()+0.3)
+        self.assertIn('BACKFILL_STOP',[b['code'] for b in rec['failures']],rec['failures'])
+        self.assertFalse(rec['host_down'])
+        def failing():raise backfill.LaunchError('BACKFILL_STOP',{'exit':1,'ActiveState':'active'})
+        launch=backfill.Launch(lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
+                               lambda pid:{'MainPID':str(pid)},failing)
+        with mock.patch.object(backfill,'wait_ready',return_value=dict(ready,identity=(os.getpid(),'1','b'))):
+            rec=backfill.subcase('backfill-kill',project,launch,kill_it=True,out=None,deadline=backfill.mono()+0.3)
+        self.assertEqual(rec['failures'][-1]['code'],'BACKFILL_STOP',rec['failures']);self.assertFalse(rec['host_down'])
+        ev=BackfillRelease.evidence(self);calls=[]
+        fake=types.SimpleNamespace(Backfill=BackfillRelease.service())
+        def sub(name,project,launch,**kw):
+            calls.append(name)
+            return {'clone':name,'status':'FAIL','reason':'BACKFILL_STOP','failures':[{'code':'BACKFILL_STOP'}],
+                    'host_down':False}
+        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
+            self.assertEqual(backfill.release_phase(ev,500,lambda t:None),1)
+        self.assertEqual(calls,['backfill-normal'])
+        summary=BackfillRelease.phase_summary(self,ev)
+        self.assertEqual((summary['status'],summary['reason']),('FAIL','BACKFILL_STOP'))
+        self.assertEqual(summary['not_started'],['backfill-kill'])
+    def test_a_failed_service_host_stop_fails_measure_and_starts_no_scope_load(self):
+        # M4T03R23-102, the reviewer's injection: stop_exit=1 with ActiveState=active; the scope path's load still
+        # ran and measure.run returned 0. D-R2-4: path 1's host stops before path 2's load, proven.
+        import measure,setup,private,backfill,collect,types
+        from unittest import mock
+        calls=[]
+        class P:
+            def __init__(self,*args):self.records={}
+            def start(self):pass
+            def start_slice(self):pass
+            def systemctl(self,*args,**kw):
+                calls.append(['systemctl',*args]);return types.SimpleNamespace(returncode=1,stderr='injected stop failure')
+            def show(self,*args):return {'ActiveState':'active','SubState':'running','MainPID':str(os.getpid())}
+        class Chain(setup.Chain):
+            def __init__(self,p,path,*args,**kw):
+                self.p=p;self.path=path;self.info={'pid':os.getpid()}
+                self.host={'pid':os.getpid(),'start_time':backfill.start_time(os.getpid())}
+                self.record={'status':'PASS','path':path}
+            def run_load(self):calls.append(['run_load',self.path]);return self.record
+            def host_unit(self):return 'owned-dummy.service'
+        ev=tmpdir(self)
+        builds={'candidate':{'binaries':{'hoh':{'path':'unused'},'m4_measure':{'path':'unused'}}},'helper':{'binary':'unused'}}
+        env=mock.patch.dict(os.environ,{k:v for k,v in os.environ.items() if k!='HOH_M4_EXEC_ID'},clear=True)
+        env.start();self.addCleanup(env.stop);collect.begin(ev)
+        with mock.patch.object(collect,'read_bound',return_value={'builds':builds}),mock.patch.object(private,'Private',P),\
+             mock.patch.object(setup,'Chain',Chain),mock.patch.object(measure.disk,'on_disk'),\
+             mock.patch.object(measure,'real_state',return_value={'units':{},'hosts':[]}):
+            rc=measure.run(ev,lambda x:None,False)
+        rec=json.loads((ev/'m4/setup/service.json').read_text())
+        self.assertEqual(rc,1)
+        self.assertEqual(calls,[['run_load','service'],['systemctl','stop','owned-dummy.service']])
+        self.assertFalse(rec['host_stopped']['ok']);self.assertEqual((rec['status'],rec['reason']),('FAIL','HOST_STOP'))
+        self.assertFalse((ev/'m4/setup/scope.json').exists())
+    def test_a_rotation_between_the_listing_and_the_open_is_followed(self):
+        # M4T03R23-104, the reviewer's rename experiment: a full, gapless stream rotated once more between the
+        # follow's listing and its open was BACKFILL_LOG_REPLACED.
+        import backfill_log
+        from unittest import mock
+        root=tmpdir(self);(root/'host.log').write_bytes(b'a'*32);reader=backfill_log.HostLog(root,32,5)
+        self.addCleanup(reader.close);reader.poll()
+        (root/'host.log').rename(root/'host.log.1');(root/'host.log').write_bytes(b'b'*32)
+        original=reader._open;fired=[False]
+        def rotate_before_open(name):
+            if not fired[0]:
+                fired[0]=True;(root/'host.log.1').rename(root/'host.log.2');(root/'host.log').rename(root/'host.log.1')
+                (root/'host.log').write_bytes(b'c'*8)
+            return original(name)
+        with mock.patch.object(reader,'_open',side_effect=rotate_before_open):reader.poll()
+        self.assertEqual(reader.stream(),b'a'*32+b'b'*32+b'c'*8)
+        self.assertEqual(reader.rotations,2)
+    def test_a_segment_replaced_between_the_listing_and_the_open_is_still_replaced(self):
+        # M4T03R23-104: the newer segment the listing named is unlinked and a new host.log made (no rename): a lost
+        # segment, never a rotation.
+        import backfill_log
+        from unittest import mock
+        root=tmpdir(self);(root/'host.log').write_bytes(b'a'*32);reader=backfill_log.HostLog(root,32,5)
+        self.addCleanup(reader.close);reader.poll()
+        (root/'host.log').rename(root/'host.log.1');(root/'host.log').write_bytes(b'b'*32)
+        original=reader._open;fired=[False]
+        def replace_before_open(name):
+            if not fired[0]:
+                fired[0]=True;(root/'host.log').unlink();(root/'host.log').write_bytes(b'c'*8)
+            return original(name)
+        with mock.patch.object(reader,'_open',side_effect=replace_before_open):
+            with self.assertRaises(backfill_log.LogError) as e:reader.poll()
+        self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED')
+    def test_a_short_middle_segment_leaves_no_descriptor_open(self):
+        # M4T03R23-105, the reviewer's experiment: the new segments' _full check failed outside the cleanup that owns
+        # them; after reader.close() two descriptors were still open.
+        import backfill_log
+        from unittest import mock
+        root=tmpdir(self);(root/'host.log').write_bytes(b'a'*32);reader=backfill_log.HostLog(root,32,5);reader.poll()
+        (root/'host.log').rename(root/'host.log.2');(root/'host.log.1').write_bytes(b'b'*5);(root/'host.log').write_bytes(b'c')
+        opened=[];orig=reader._open
+        def captured(n):
+            seg=orig(n);opened.append(seg);return seg
+        try:
+            with mock.patch.object(reader,'_open',side_effect=captured):
+                with self.assertRaises(backfill_log.LogError) as e:reader.poll()
+        finally:reader.close()
+        self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED')
+        leaked=[]
+        for seg in opened:
+            try:st=os.fstat(seg.fd)
+            except OSError:continue
+            if (st.st_dev,st.st_ino)==seg.id:leaked.append(seg.name);os.close(seg.fd)
+        self.assertEqual([s.name for s in opened],['host.log.1','host.log'])
+        self.assertEqual(leaked,[])
 
 if __name__=='__main__':unittest.main()
