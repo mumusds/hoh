@@ -17,11 +17,22 @@ const POLL: Duration = Duration::from_millis(20);
 const LOOK: Duration = Duration::from_millis(200);
 
 /// What a client needs of a running host (its `host.json`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HostInfo {
     pub pid: u32,
     pub socket: PathBuf,
     pub token: String,
+}
+
+/// Debug without the bearer token (M4T05S3-203): other types print a `HostInfo` in their own Debug.
+impl std::fmt::Debug for HostInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostInfo")
+            .field("pid", &self.pid)
+            .field("socket", &self.socket)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Why a client could not do what it was asked, with the exit code it ends with: a refused command's code, message and
@@ -1183,6 +1194,25 @@ pub(crate) mod tests {
     use hoh_core::persistence::selftest::ProbeCommand;
 
     pub(crate) type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn host_info_debug_hides_the_bearer_token() {
+        // M4T05S3-203: HostInfo is exported (lib.rs) and other types print it in their Debug; its bearer token never
+        // appears in a Debug rendering, while pid and socket still do.
+        let host = HostInfo {
+            pid: 4242,
+            socket: PathBuf::from("/run/hoh-debug-probe.sock"),
+            token: "secret-bearer-7f3a".to_owned(),
+        };
+        for shown in [format!("{host:?}"), format!("{host:#?}")] {
+            assert!(!shown.contains("secret-bearer-7f3a"), "{shown}");
+            assert!(
+                shown.contains("4242") && shown.contains("hoh-debug-probe.sock"),
+                "{shown}"
+            );
+            assert!(shown.contains("token"), "{shown}");
+        }
+    }
 
     #[test]
     fn a_start_whose_helper_thread_cannot_be_made_starts_no_host() {
