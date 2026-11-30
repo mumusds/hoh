@@ -140,16 +140,14 @@ pub(super) async fn search_artifact(
             "artifact_id must be between 1 and 160 characters",
         );
     }
-    let params = match parse_raw_query(raw.as_deref()) {
+    // OpenAPI: QUERY_INVALID names the invalid parameter itself (M4T03S5-206), the first one in URL order
+    // (M4LOW4-001/007).
+    let params = match parse_raw_query(raw.as_deref(), |k| {
+        matches!(k, "query" | "limit" | "cursor")
+    }) {
         Ok(p) => p,
-        Err(param) => return invalid_query(true, param, "malformed or duplicate query parameter"),
+        Err(e) => return invalid_query(true, e.param(), e.message()),
     };
-    for key in params.keys() {
-        if !matches!(key.as_str(), "query" | "limit" | "cursor") {
-            // OpenAPI: QUERY_INVALID names the invalid parameter itself (M4T03S5-206).
-            return invalid_query(true, key, format!("unknown query parameter `{key}`"));
-        }
-    }
     let Some(query) = params.get("query").cloned() else {
         return invalid_query(true, "query", "query parameter is required");
     };
