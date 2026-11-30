@@ -329,3 +329,159 @@ fn ac_rows_matches_legacy_publication_edge_cases() -> R {
     }
     Ok(())
 }
+
+#[test]
+fn publication_seqs_record_keeps_the_smallest_seq_of_a_duplicate_id() -> R {
+    // M4T03CL-001: a round this reconcile closes republishes an id the history already published; the
+    // map keeps the history's (smaller) seq, 0 included (mutation M3B: `.max` passed every other test).
+    let (_dir, conn) = database()?;
+    acceptance(&conn, "e", "PASS", Some("observed"))?;
+    event(
+        &conn,
+        Some(10),
+        "first",
+        "R",
+        ROUND_CLOSED,
+        json!({"published": ["e"]}),
+    )?;
+    event(
+        &conn,
+        Some(20),
+        "second",
+        "R",
+        ROUND_CLOSED,
+        json!({"published": ["e"]}),
+    )?;
+    event(
+        &conn,
+        Some(0),
+        "zero",
+        "R",
+        ROUND_CLOSED,
+        json!({"published": ["z"]}),
+    )?;
+    let mut work = Work::default();
+    let mut seqs = PublicationSeqs::load(&conn, &mut work)?;
+    assert_eq!(
+        seqs.0.get("e"),
+        Some(&10),
+        "rowid order keeps the smaller seq"
+    );
+    assert_eq!(seqs.0.get("z"), Some(&0));
+    seqs.record(["e", "fresh"], 30);
+    assert_eq!(
+        seqs.0.get("e"),
+        Some(&10),
+        "a larger seq does not replace the history's"
+    );
+    assert_eq!(
+        seqs.0.get("fresh"),
+        Some(&30),
+        "an unpublished id takes the closing round's seq"
+    );
+    seqs.record(["z"], 7);
+    assert_eq!(
+        seqs.0.get("z"),
+        Some(&0),
+        "0 is a published seq, not a missing one"
+    );
+    seqs.record(["e"], 5);
+    assert_eq!(seqs.0.get("e"), Some(&5), "a smaller seq wins");
+    seqs.record(["dup", "dup"], 40);
+    assert_eq!(seqs.0.get("dup"), Some(&40));
+    Ok(())
+}
+
+#[test]
+fn publication_seqs_loaded_once_serve_every_ac_of_the_candidate() -> R {
+    // M4T03CL-002: the reconcile classifies each AC with the one map it loaded for the candidate. The budget
+    // test above covers one call; here the same map serves several ACs and the history is not rescanned per AC.
+    const ROUNDS: usize = 256;
+    const ACS: usize = 4;
+    let (_dir, mut conn) = database()?;
+    conn.execute_batch(&format!(
+        "INSERT INTO acceptance_criteria(ac_id, requirement_id, spec_id, body, check_id) VALUES {}",
+        (1..ACS)
+            .map(|n| format!("('AC{n}', 'REQ', 'S', 'Query fixture {n}', 'unit')"))
+            .collect::<Vec<_>>()
+            .join(",")
+    ))?;
+    let tx = conn.transaction()?;
+    for round in 0..ROUNDS {
+        for noise in 0..20 {
+            event(
+                &tx,
+                None,
+                &format!("noise-{round}-{noise}"),
+                "R",
+                "noise",
+                json!({}),
+            )?;
+        }
+        event(
+            &tx,
+            None,
+            &format!("close-{round}"),
+            "R",
+            ROUND_CLOSED,
+            json!({"published": (0..8).map(|p| format!("old-{round}-{p}")).collect::<Vec<_>>()}),
+        )?;
+    }
+    for ac in 0..ACS {
+        for row in 0..16 {
+            let id = format!("e{ac}-{row:04}");
+            event(
+                &tx,
+                None,
+                &format!("{id}/evidence"),
+                "R",
+                "evidence.recorded",
+                json!({}),
+            )?;
+            acceptance_for(&tx, &format!("AC{ac}"), &id)?;
+        }
+    }
+    tx.commit()?;
+    let history = {
+        let mut w = Work::default();
+        PublicationSeqs::load(&conn, &mut w)?;
+        w.0
+    };
+    assert!(history > 0);
+    // The candidate's ACs classified with one map (what reconcile does) ...
+    let mut shared = Work::default();
+    let seqs = PublicationSeqs::load(&conn, &mut shared)?;
+    let mut rows = Vec::new();
+    for ac in 0..ACS {
+        rows.push(ac_rows(
+            &conn,
+            "C",
+            &format!("AC{ac}"),
+            Some("S"),
+            &seqs,
+            &mut shared,
+        )?);
+    }
+    assert!(rows.iter().all(|r| r.len() == 16), "every AC has its rows");
+    // ... and the whole candidate costs less than two more history loads: a rescan per AC (or per row) would
+    // multiply the history scan by the number of ACs (rows).
+    eprintln!(
+        "publication VM steps: history={history} one map over {ACS} ACs={} (a load per AC would be >= {})",
+        shared.0,
+        history * (ACS as i64 + 1)
+    );
+    assert!(
+        shared.0 <= 3 * history,
+        "the map loaded once was not reused across the ACs: {shared:?} (history {history})"
+    );
+    Ok(())
+}
+
+fn acceptance_for(conn: &Connection, ac: &str, id: &str) -> R {
+    conn.execute(
+        "INSERT INTO acceptance_results(ac_id, spec_id, candidate_id, evidence_id, status, reason)
+         VALUES (?1, 'S', 'C', ?2, 'PASS', 'observed')",
+        params![ac, id],
+    )?;
+    Ok(())
+}
