@@ -1028,6 +1028,12 @@ pub(super) fn run_projection(
         let Some((run, _)) = snapshot_rows(conn, run_id)? else {
             return Ok(None);
         };
+        // projection.ui.team_revision is read here, in team::view (M4T02S3-302).
+        #[cfg(debug_assertions)]
+        super::ui_projection::debug_pause_ui_projection(
+            run_id,
+            super::ui_projection::DebugUiProjectionReadPoint::BeforeTeamRevision,
+        );
         let team = super::team::view(conn, run_id, &run.project_id, resource_version)?;
         let Some(acceptance) = super::snapshot::view_in(conn, run_id, watermark)? else {
             return Ok(None);
