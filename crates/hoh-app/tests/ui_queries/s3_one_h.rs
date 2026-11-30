@@ -32,7 +32,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "H",
         file: "commands.rs",
-        at: "        let watermark = max_seq(conn)?;\n",
+        at: "    let read = (|| {\n        let watermark = max_seq(conn)?;\n",
         stmt: "max_seq",
         rows: "events: max(seq), fixes H (first read of the transaction)",
         input: Input::Mutable("not a key: every later read is bounded by this H"),
