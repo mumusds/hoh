@@ -4931,3 +4931,141 @@ fn test_010_03_detach_completes_before_the_writer_releases_or_times_out() -> R {
     let _ = host.child.wait();
     Ok(())
 }
+
+/// The loop ext4 mount from `HOH_ENOSPC_MOUNT`. Missing or not ext4 is a facility failure.
+#[cfg(debug_assertions)]
+fn enospc_mount() -> R<std::path::PathBuf> {
+    let raw = std::env::var_os("HOH_ENOSPC_MOUNT")
+        .filter(|value| !value.is_empty())
+        .ok_or("FACILITY_MISSING: HOH_ENOSPC_MOUNT is unset")?;
+    let canon = std::fs::canonicalize(raw)?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+    let mount = canon.to_string_lossy();
+    let ext4 = mountinfo.lines().any(|line| {
+        let Some((left, right)) = line.split_once(" - ") else {
+            return false;
+        };
+        let point = left.split_whitespace().nth(4);
+        let fstype = right.split_whitespace().next();
+        point.is_some_and(|point| point == mount) && fstype == Some("ext4")
+    });
+    if !ext4 {
+        return Err(format!("FACILITY_MISSING: {mount} is not an ext4 mountpoint").into());
+    }
+    Ok(canon)
+}
+
+/// Leave about 20 MiB free on `dir`'s filesystem, under the 32 MiB object reserve.
+#[cfg(debug_assertions)]
+fn fill_leaving(dir: &Path, leave: u64) -> R<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(dir.join("filler.bin"))?;
+    let block = vec![0xA5u8; 256 << 10];
+    loop {
+        let avail = hoh_core::space::available_bytes(dir)?;
+        if avail <= leave {
+            break;
+        }
+        let want = usize::try_from((avail - leave).min(block.len() as u64)).unwrap_or(block.len());
+        match file.write_all(&block[..want]) {
+            Ok(()) => {}
+            Err(error) if hoh_core::space::is_space_error(&error) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let _ = file.sync_all();
+    Ok(())
+}
+
+/// AC-010-03 G3/W5/W6/T7/T8/T10. A 32KiB draft and a selected target hit the real object
+/// preflight. `STORAGE_LOW_SPACE` is not retried: the refusal is on screen within a few
+/// seconds, with available/required/min_free, and the draft and target are unchanged.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_storage_low_space_keeps_draft_and_target_with_no_retry() -> R {
+    let _slot = s4_slot();
+    let mount = enospc_mount()?;
+    let dir = tempfile::Builder::new().prefix("s4l").tempdir_in(&mount)?;
+    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
+    let probe = dir.path().join("writer.probe");
+    let draft_path = dir.path().join("draft.json");
+    let command_log = dir.path().join("command-log");
+    let mut host = start_probed_host(&project, &home, &probe)?;
+    sqlite(
+        &project.join(".hoh/state.db"),
+        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+         c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+        "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
+           ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');
+         INSERT INTO role_bindings(run_id, role, agent, role_epoch, config_revision, bound_at) VALUES
+           ('R', 'developer', 'claude', 1, 1, '2026-11-07T00:00:00Z');",
+    )?;
+    // Below the 32 MiB reserve, still enough for the state database.
+    fill_leaving(dir.path(), 20 << 20)?;
+    let avail = hoh_core::space::available_bytes(&project.join(".hoh"))?;
+    assert!(
+        avail < 32 << 20,
+        "real statvfs available {avail} is not under the 32 MiB reserve"
+    );
+    let draft_s = draft_path.to_str().ok_or("draft path")?;
+    let log_s = command_log.to_str().ok_or("command log path")?;
+    let mut session = open_attach_with(
+        &project,
+        &home,
+        &[
+            ("HOH_DEBUG_TUI_DRAFT", draft_s),
+            ("HOH_DEBUG_TUI_COMMAND_LOG", log_s),
+        ],
+    )?;
+    let body = "q".repeat(32 * 1024);
+    let draft = format!("@developer {body}");
+    let mut paste = Vec::with_capacity(draft.len() + 16);
+    paste.extend_from_slice(b"\x1b[200~");
+    paste.extend_from_slice(draft.as_bytes());
+    paste.extend_from_slice(b"\x1b[201~");
+    session.pty.send(&paste)?;
+    session.pty.send(b"\r")?;
+    // Immediate: a 10 s retry window would still be inside the writer here.
+    let refused = pty::screen_until(&session.pty, 30, 100, Duration::from_secs(5), |screen| {
+        screen.contains("未接受")
+            && screen.contains("STORAGE_LOW_SPACE")
+            && screen.contains("available=")
+            && screen.contains("required=")
+            && screen.contains("min_free=")
+    })?;
+    assert!(
+        !refused.contains("你："),
+        "a pre-acceptance 503 added a user block:\n{refused}"
+    );
+    let recorded: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&draft_path).unwrap_or_default())
+            .unwrap_or(serde_json::Value::Null);
+    assert_eq!(recorded["draft"], draft, "the draft was not kept verbatim");
+    assert_eq!(
+        recorded["target"], "developer",
+        "the selected target was not kept"
+    );
+    let log = std::fs::read_to_string(&command_log).unwrap_or_default();
+    let sends: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("SendInput"))
+        .collect();
+    assert_eq!(sends.len(), 1, "STORAGE_LOW_SPACE was retried:\n{log}");
+    assert!(
+        sends[0].contains("503") && sends[0].contains("STORAGE_LOW_SPACE"),
+        "{log}"
+    );
+    assert_eq!(
+        scalar(
+            &project,
+            "SELECT count(*) FROM events WHERE kind IN ('input.accepted', 'public.message')",
+        )?,
+        "0",
+        "low space persisted an acceptance"
+    );
+    session.pty.send(b"\x03")?;
+    assert_eq!(session.detach()?, Some(0));
+    let _ = host.child.kill();
+    let _ = host.child.wait();
+    Ok(())
+}

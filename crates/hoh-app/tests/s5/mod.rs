@@ -235,8 +235,11 @@ fn attached(world: &world::World) -> R<(Pty, Hoh)> {
 }
 
 /// The marker is drawn only after the preceding input batch and its commands were handled.
+/// Host-bound drafts stay in the editor until 202, so the marker waits for that empty line.
 fn submit(pty: &mut Pty, text: &str, marker: &str) -> R<String> {
-    pty.send(format!("{text}\r{marker}").as_bytes())?;
+    pty.send(format!("{text}\r").as_bytes())?;
+    pty::screen_until(pty, 34, 150, WAIT, |s| s.lines().any(|line| line == ">"))?;
+    pty.send(marker.as_bytes())?;
     pty::screen_until(pty, 34, 150, WAIT, |s| {
         s.lines().any(|s| s == format!("> {marker}"))
     })
