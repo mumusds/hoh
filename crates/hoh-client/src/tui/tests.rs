@@ -2023,7 +2023,7 @@ fn an_event_the_link_cannot_read_is_said_with_its_id_and_nothing_after_it_is_fol
             token: "t".to_owned(),
         },
     );
-    let link = conn.link("R");
+    let link = conn.link("R", 0);
     let mut app = app_in(dir.path());
     app.attach("R", "RUNNING");
     let said = |app: &App| {

@@ -407,6 +407,7 @@ mod tests {
             exit: 3,
             status: Some(409),
             details,
+            snapshot_watermark: None,
         }
     }
 

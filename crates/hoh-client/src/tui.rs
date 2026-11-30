@@ -135,8 +135,10 @@ impl Conn {
         }
     }
 
-    /// The link to run `run_id`: a reader thread receives its events from the first on, from the host found last.
-    fn link(&self, run_id: &str) -> Link {
+    /// The link to run `run_id`. The first subscribe is `after = snapshot_h` (events with seq > H).
+    /// After a delivered seq past H, a reconnect asks for `after = last - 1` so the boundary event
+    /// is replayed and the shell drops `seq <= last` (ADR-041 S4, decision 31).
+    fn link(&self, run_id: &str, snapshot_h: i64) -> Link {
         let (send, events) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         {
@@ -144,16 +146,44 @@ impl Conn {
             let project = self.project.clone();
             std::thread::spawn(move || {
                 let mut last = 0i64;
+                let mut up = false;
+                // One debug drop per reader. `remove_var` is unsafe on edition 2024; this flag is the one-shot.
+                let mut drop_armed = true;
                 let mut trace = received_trace();
                 while !stop.load(Ordering::SeqCst) {
-                    let Ok(mut stream) =
-                        crate::client::Events::open(&current(&host), &run_id, last)
-                    else {
-                        // The host went or was started again: found again, the stream goes on after `last`.
-                        std::thread::sleep(Duration::from_millis(500));
-                        let _ = again(&project, &host);
-                        continue;
+                    let after = if last > snapshot_h {
+                        last.saturating_sub(1)
+                    } else {
+                        snapshot_h
                     };
+                    let mut stream =
+                        match crate::client::Events::open(&current(&host), &run_id, after) {
+                            Ok(stream) => stream,
+                            Err(error)
+                                if error.status == 409
+                                    || error.status == 410
+                                    || error.code == "CONFLICT"
+                                    || error.code == "CURSOR_EXPIRED" =>
+                            {
+                                let _ = send.send(Got::Conflict(format_stream_open(&error)));
+                                return;
+                            }
+                            Err(_) => {
+                                // A failure before the stream has been up is the existing retry, not stale.
+                                if up {
+                                    up = false;
+                                    let _ = send.send(Got::Down);
+                                }
+                                std::thread::sleep(Duration::from_millis(500));
+                                let _ = again(&project, &host);
+                                continue;
+                            }
+                        };
+                    up = true;
+                    if send.send(Got::Up).is_err() {
+                        return;
+                    }
+                    let mut dropped = false;
                     while !stop.load(Ordering::SeqCst) {
                         match stream.next() {
                             Ok(Some(event)) => {
@@ -161,21 +191,34 @@ impl Conn {
                                     use std::io::Write as _;
                                     let _ = writeln!(trace, "{}", event["seq"]);
                                 }
-                                last = event["seq"].as_i64().unwrap_or(last).max(last);
+                                let seq = event["seq"].as_i64().unwrap_or(last);
+                                last = seq.max(last);
                                 if send.send(Got::Event(event)).is_err() {
                                     return;
                                 }
+                                if drop_armed && debug_drop_after_seq(seq) {
+                                    drop_armed = false;
+                                    dropped = true;
+                                    up = false;
+                                    let _ = send.send(Got::Down);
+                                    break;
+                                }
                             }
                             Ok(None) => {}
-                            // An event that cannot be read is never skipped (docs/adr/ADR-031.md decision 10), and
-                            // reading it again gives the same: the following stops, no new event is shown, and the
-                            // shell says which event it was (its SSE id).
+                            // An event that cannot be read is never skipped (docs/adr/ADR-031.md decision 10).
                             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                                 let _ = send.send(Got::Unreadable(e.to_string()));
                                 return;
                             }
-                            Err(_) => break,
+                            Err(_) => {
+                                up = false;
+                                let _ = send.send(Got::Down);
+                                break;
+                            }
                         }
+                    }
+                    if dropped {
+                        debug_hold_link();
                     }
                 }
             });
@@ -190,12 +233,56 @@ impl Conn {
     }
 }
 
+fn format_stream_open(error: &crate::client::StreamOpenError) -> String {
+    let mut line = format!("SSE {} {} {}", error.status, error.code, error.message);
+    if let Some(watermark) = error.snapshot_watermark {
+        line.push_str(&format!(" snapshot_watermark={watermark}"));
+    }
+    line
+}
+
+/// Debug builds only: `HOH_DEBUG_TUI_DROP_AFTER_SEQ` names the seq after which the reader closes once.
+fn debug_drop_after_seq(seq: i64) -> bool {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("HOH_DEBUG_TUI_DROP_AFTER_SEQ")
+        && raw.trim().parse::<i64>().ok() == Some(seq)
+    {
+        return true;
+    }
+    let _ = seq;
+    false
+}
+
+/// Debug builds only: after a debug drop, `HOH_DEBUG_TUI_LINK_GATE` holds the reader until the file is gone.
+/// A missing file is waited for up to 30 s, then while it exists. A natural disconnect does not call this.
+fn debug_hold_link() {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_LINK_GATE") {
+        let path = PathBuf::from(path);
+        if !path.exists() {
+            let started = std::time::Instant::now();
+            while !path.exists() && started.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        while path.exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// What a link's reader thread hands the shell.
 enum Got {
     /// An event of the run.
     Event(Value),
     /// An event whose data could not be read, as the error names it (its SSE id): the reader follows no further.
     Unreadable(String),
+    /// The stream is open. The shell may clear stale once it has caught the host watermark.
+    Up,
+    /// The stream that had been up is down. The draft stays; the status shows stale.
+    Down,
+    /// SSE 409 or a parsed 410. Shown once. The reader does not reopen and does not POST.
+    Conflict(String),
 }
 
 /// A run the shell is attached to (docs/adr/ADR-021.md decision 10): its host, its id, and its events as a reader
@@ -436,8 +523,10 @@ pub fn attach(project: &Path, host: HostInfo, run: &Value, state: &State) -> u8 
     };
     let mut app = App::open(project);
     app.list(&runs);
-    let link = conn.link(&run_id);
+    let snapshot_h = run["watermark"].as_i64().unwrap_or(0);
+    let link = conn.link(&run_id, snapshot_h);
     app.attach(&run_id, &label);
+    app.bind_snapshot(snapshot_h);
     app.projection(run);
     load_inputs_history(&mut app, &conn, run);
     app.tracking(&run["projection"]["degraded_tracking"]);
@@ -562,32 +651,66 @@ fn take_events(app: &mut App, link: &Link) -> bool {
     let mut any = false;
     while let Ok(got) = link.events.try_recv() {
         any = true;
-        let event = match got {
-            Got::Event(event) => event,
+        match got {
+            Got::Up => {
+                app.mark_stream_up();
+                // A failed read must not clear stale against the watermark from before the gap.
+                if !app.is_stale() || refresh_host_watermark(app, link) {
+                    app.maybe_clear_stale();
+                }
+            }
+            Got::Down => app.mark_stale(),
+            Got::Conflict(text) => app.say(text),
             Got::Unreadable(why) => {
                 app.say(format!("{why}；之后的事件不再跟随（脱离后重新附着可再试）"));
-                continue;
             }
-        };
-        if app.event(&event)
-            && let Ok(reply) =
-                link.get(&format!("/v1/runs/{}", crate::client::encode(&link.run_id)))
-            && reply.status == 200
-        {
-            let run = reply.json();
-            if let Some(label) = run["projection"]["label"].as_str() {
-                app.relabel(label);
+            Got::Event(event) => {
+                let stale = app.is_stale();
+                let applied = app.event(&event);
+                // Stale clears only against a watermark read after the gap. A failed read keeps it.
+                let mut fresh = !stale;
+                if applied {
+                    if let Ok(reply) =
+                        link.get(&format!("/v1/runs/{}", crate::client::encode(&link.run_id)))
+                        && reply.status == 200
+                    {
+                        let run = reply.json();
+                        if let Some(label) = run["projection"]["label"].as_str() {
+                            app.relabel(label);
+                        }
+                        app.projection(&run);
+                        let conn = Conn {
+                            project: link.project.clone(),
+                            host: link.host.clone(),
+                        };
+                        load_inputs_history(app, &conn, &run);
+                        app.tracking(&run["projection"]["degraded_tracking"]);
+                        fresh = true;
+                    }
+                } else if stale {
+                    // A replay or a non-run event still learns the new watermark.
+                    // This path does not refetch inputs or replace the snapshot.
+                    fresh = refresh_host_watermark(app, link);
+                }
+                if fresh {
+                    app.maybe_clear_stale();
+                }
             }
-            app.projection(&run);
-            let conn = Conn {
-                project: link.project.clone(),
-                host: link.host.clone(),
-            };
-            load_inputs_history(app, &conn, &run);
-            app.tracking(&run["projection"]["degraded_tracking"]);
         }
     }
     any
+}
+
+/// GET the attached run and store its watermark. Not a command POST.
+fn refresh_host_watermark(app: &mut App, link: &Link) -> bool {
+    if let Ok(reply) = link.get(&format!("/v1/runs/{}", crate::client::encode(&link.run_id)))
+        && reply.status == 200
+        && let Some(watermark) = reply.json()["watermark"].as_i64()
+    {
+        app.set_host_watermark(watermark);
+        return true;
+    }
+    false
 }
 
 /// Pause or Cancel is a submission (M4A-254). The host's line is that exchange's outcome.
@@ -816,8 +939,10 @@ fn attach_to(
         .or(run["state"].as_str())
         .unwrap_or_default()
         .to_owned();
-    *link = Some(conn.link(run_id));
+    let snapshot_h = run["watermark"].as_i64().unwrap_or(0);
+    *link = Some(conn.link(run_id, snapshot_h));
     app.attach(run_id, &label);
+    app.bind_snapshot(snapshot_h);
     app.projection(&run);
     load_inputs_history(app, conn, &run);
     app.tracking(&run["projection"]["degraded_tracking"]);
