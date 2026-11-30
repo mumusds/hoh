@@ -1440,7 +1440,10 @@ async fn artifact_search_validates_errors_400_404_409_422_503() -> R {
         ("/v1/artifacts/art-valid/search?query=a&limit=0", "limit"),
         ("/v1/artifacts/art-valid/search?query=a&limit=101", "limit"),
         ("/v1/artifacts/art-valid/search?query=a&limit=abc", "limit"),
-        ("/v1/artifacts/art-valid/search?query=a&unknown=1", "query"),
+        (
+            "/v1/artifacts/art-valid/search?query=a&unknown=1&other=2",
+            "unknown",
+        ),
     ] {
         let r = get(&host, url).await?;
         assert_eq!(r.status, 400, "url={url}");
