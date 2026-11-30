@@ -105,8 +105,7 @@ pub(super) fn read_in_tx(
         )
     };
 
-    #[cfg(debug_assertions)]
-    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeInputStates);
+    // No read: the page reference is built from the run id and H alone.
     let input_states = vec![InputStatePageRef {
         run_id: run_id.to_owned(),
         watermark,
@@ -114,8 +113,7 @@ pub(super) fn read_in_tx(
         cursor: None,
     }];
 
-    #[cfg(debug_assertions)]
-    debug_pause_ui_projection(run_id, DebugUiProjectionReadPoint::BeforeTeamRevision);
+    // No read here: `team::view` read it in `run_projection` after `BeforeTeamRevision`.
     let team_revision = Some(team_revision);
 
     Ok(UiProjection {
@@ -336,31 +334,32 @@ mod debug_barrier {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
 
-    /// Every getRun snapshot seam, including the first UI key and the watermark boundary.
+    /// Every getRun snapshot seam, in execution order. Each named point precedes a real read:
+    /// `AfterWatermark` the run row read right after H is fixed, `BeforeTeamRevision` the
+    /// `team::view` read in `run_projection`, the others the key read inside `read_in_tx`.
+    /// `input_states` reads nothing (it is built from the run id and H), so it has no point.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum DebugUiProjectionReadPoint {
         AfterWatermark,
+        BeforeTeamRevision,
         BeforeSpec,
         BeforeBaseline,
         BeforeRunBaseline,
         BeforeLastActivity,
         BeforeIndexStatus,
         BeforeTask,
-        BeforeInputStates,
-        BeforeTeamRevision,
     }
 
     impl DebugUiProjectionReadPoint {
-        pub const ALL: [Self; 9] = [
+        pub const ALL: [Self; 8] = [
             Self::AfterWatermark,
+            Self::BeforeTeamRevision,
             Self::BeforeSpec,
             Self::BeforeBaseline,
             Self::BeforeRunBaseline,
             Self::BeforeLastActivity,
             Self::BeforeIndexStatus,
             Self::BeforeTask,
-            Self::BeforeInputStates,
-            Self::BeforeTeamRevision,
         ];
     }
 
