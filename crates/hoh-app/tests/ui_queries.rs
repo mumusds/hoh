@@ -1970,6 +1970,18 @@ async fn m4t03int2_r1_artifact_search_answers_collected_when_gc_runs_between_loo
     Ok(())
 }
 
+/// Notified when the Host's object collection finishes (the start-up one runs after reconcile, the next an hour later).
+#[cfg(debug_assertions)]
+#[derive(Debug, Default)]
+struct GcFinished(tokio::sync::Notify);
+
+#[cfg(debug_assertions)]
+impl hoh_app::host::HostHooks for GcFinished {
+    fn object_gc_finished(&self) {
+        self.0.notify_one();
+    }
+}
+
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn m4low4_002_artifact_search_read_pin_keeps_the_object_through_a_gc_after_the_reread() -> R {
@@ -1978,7 +1990,16 @@ async fn m4low4_002_artifact_search_read_pin_keeps_the_object_through_a_gc_after
     // file is deleted and the reply is 404 missing_file). A second unreferenced object, unpinned, shows that this
     // GC ran and collected what it could.
     let dir = tempfile::tempdir()?;
-    let host = start_host(dir.path()).await?;
+    // The Host collects once after its start-up reconcile and then hourly. Wait for that first collection, so the
+    // back-dated objects below meet only the seam's collection: a start-up collection after they exist removes both
+    // before the request (seen twice in 20 runs).
+    let gc = std::sync::Arc::new(GcFinished::default());
+    let mut cfg = config(dir.path());
+    cfg.hooks = gc.clone();
+    let host = Host::start(cfg).await?;
+    tokio::time::timeout(Duration::from_secs(10), gc.0.notified())
+        .await
+        .map_err(|_| "the Host's start-up object collection did not finish within 10 s")?;
     let old = std::fs::FileTimes::new()
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
     let (_, path) = register_raw_artifact(
@@ -2001,13 +2022,14 @@ async fn m4low4_002_artifact_search_read_pin_keeps_the_object_through_a_gc_after
     }
     host.debug_collect_objects_after_artifact_search_reread(Duration::from_secs(48 * 3600));
     let reply = get(&host, "/v1/artifacts/art-gc-pinned/search?query=needle").await?;
+    let answered = format!("{} {}", reply.status, String::from_utf8_lossy(&reply.body));
     assert!(
         !decoy.exists(),
-        "the seam's collection ran during the request and removed the unpinned object"
+        "the seam's collection ran during the request and removed the unpinned object: {answered}"
     );
     assert!(
         path.exists(),
-        "a GC after the pin and the re-read must spare the pinned object"
+        "a GC after the pin and the re-read must spare the pinned object: {answered}"
     );
     assert_eq!(
         reply.status,
