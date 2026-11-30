@@ -20,6 +20,7 @@ SQLITE_CRATE = 'libsqlite3-sys-0.39.1'
 HELPER_DIR = 'scripts/product/m4measure/sqlite-helper'
 HELPER_ARGV = ('cargo', 'build', '--release', '--locked', '--offline')
 TERM_GRACE = 10.0
+GIT_S = 120.0      # one git read of the local object store (ls-tree, cat-file, show); killed and waited after it
 
 
 class BuildError(Exception):
@@ -143,7 +144,7 @@ def blobs(repo: Path, commit: str, rel: str) -> list[tuple[str, bytes]]:
     """The regular files under `rel` in commit `commit` (path, content), by path: what a build copies, read from the
     repository's objects, so a later change to the working tree cannot reach the build."""
     out = subprocess.run(['git', '-C', str(repo), 'ls-tree', '-r', '-z', commit, '--', rel], capture_output=True,
-                         check=True).stdout
+                         check=True, timeout=GIT_S).stdout
     files = []
     for entry in out.split(b'\0'):
         if not entry:
@@ -153,7 +154,7 @@ def blobs(repo: Path, commit: str, rel: str) -> list[tuple[str, bytes]]:
         if kind != 'blob' or mode not in ('100644', '100755'):
             raise BuildError(f'{path.decode()}: a {kind} of mode {mode}, not a regular file')
         content = subprocess.run(['git', '-C', str(repo), 'cat-file', 'blob', blob], capture_output=True,
-                                 check=True).stdout
+                                 check=True, timeout=GIT_S).stdout
         files.append((path.decode(), content))
     return sorted(files)
 

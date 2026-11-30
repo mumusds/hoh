@@ -268,11 +268,11 @@ class ClientWatch:
     poll of the subcase, and the client's 120 s bound is judged by the cached time its end was first seen."""
 
     def __init__(self):
-        self.client = None
+        self.watched = None      # the client object, once its start returned
         self.ended_at = None
 
     def observe(self):
-        if self.client is not None and self.ended_at is None and self.client.poll() is not None:
+        if self.watched is not None and self.ended_at is None and self.watched.poll() is not None:
             self.ended_at = deadline.now()
 
 
@@ -373,7 +373,7 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
                                   stop=client_duty_stop, ended=client_duty_ended,
                                   creates=[host_duty, client_ledger.place])
         client_duty = owner.duties[-1]
-        watch.client = box['client']
+        watch.watched = box['client']
         first = wait_ready(project, t0, min(FIRST_READY_S, budget.end - t0), poll=poll_log)
         seen.append(first['identity'])
         if first.get('late_mono') is not None:
@@ -538,12 +538,12 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
 
 def client_observation(watch):
     """An early end's record of the client: its exit if it ended by itself before the stop, else none."""
-    if watch.client is None:
+    if watch.watched is None:
         return {'exit': None, 'started': False}
     watch.observe()
     if watch.ended_at is None:
         return {'exit': None, 'ended_by_itself': False}
-    return {'exit': watch.client.poll(), 'ended_by_itself': True}
+    return {'exit': watch.watched.poll(), 'ended_by_itself': True}
 
 
 def client_result(watch, t0):
@@ -553,14 +553,14 @@ def client_result(watch, t0):
     def ended():
         watch.observe()
         return watch.ended_at is not None
-    if watch.client is not None:
+    if watch.watched is not None:
         Deadline(t0 + CLIENT_FACILITY_S).wait(ended, POLL_S)
-    if watch.client is None:
+    if watch.watched is None:
         return {'exit': None, 'facility_fail': False, 'started': False}
     if not within(t0, watch.ended_at, CLIENT_FACILITY_S):   # the cached moment its end was first seen
-        return {'exit': watch.client.poll(), 'facility_fail': True, 'ended_after_s': None if watch.ended_at is None
+        return {'exit': watch.watched.poll(), 'facility_fail': True, 'ended_after_s': None if watch.ended_at is None
                 else watch.ended_at - t0, 'detail': f'client not ended within {CLIENT_FACILITY_S} s'}
-    exit_code, stderr = watch.client.result()
+    exit_code, stderr = watch.watched.result()
     # No exit code: the client's unit failed (its barrier's own record says why), a facility failure too.
     return {'exit': exit_code, 'stderr_tail': stderr[-2000:], 'facility_fail': exit_code is None,
             'within_client_wait': exit_code == 0, 'ended_s': watch.ended_at - t0}

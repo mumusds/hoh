@@ -483,8 +483,10 @@ class Chain:
         rec = {'boot_id': boot_id(), 'host_json': self.info, 'k': k, 'path': self.path, **now()}
         try:
             fd = os.pidfd_open(pid)
-            rec['pidfd'] = True
-            os.close(fd)
+            try:
+                rec['pidfd'] = True
+            finally:
+                os.close(fd)
         except OSError as exc:
             rec['pidfd'] = f'failed: {exc}'
         rec['host'] = {'pid': pid, 'start_time': start_time(pid), 'pgid': os.getpgid(pid), 'cgroup': cgroup_of(pid)}
@@ -546,7 +548,7 @@ class Chain:
         if self.stream:
             self.stream.close()
         if self.thread:
-            self.thread.join(timeout=SSE_JOIN_S)
+            Deadline.after(SSE_JOIN_S).join(self.thread)
 
     def run_setup(self) -> dict:
         """Steps 1-13 and the end of the runs (no load): the record m4/setup/<path>.json is made of."""

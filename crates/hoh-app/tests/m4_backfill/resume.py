@@ -19,8 +19,10 @@ REPO = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(REPO / 'scripts/product/m4measure'))
 import backfill  # noqa: E402
 import backfill_log  # noqa: E402
+import owned  # noqa: E402
 
 LIMIT = 1048576
+SYSTEMCTL_S = 30   # one systemctl call to the test's user manager (a stop or a show); its result is checked after
 
 
 class Client:
@@ -40,7 +42,7 @@ class Client:
 
 
 def systemctl(*args):
-    r = subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=30)
+    r = owned.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=SYSTEMCTL_S)
     return {'exit': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr}
 
 

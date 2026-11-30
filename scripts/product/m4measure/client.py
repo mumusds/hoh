@@ -22,9 +22,9 @@ def request(sock_path: Path | str, msg: dict, fds: list[int] | None = None, time
     bound = Deadline.after(timeout)
     piece = min(timeout, wait) if wait else timeout
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(bound.remaining(piece))
-    waits = 0
     try:
+        waits = 0
+        s.settimeout(bound.remaining(piece))
         s.connect(str(sock_path))
         data = (json.dumps(msg) + '\n').encode()
         if fds:

@@ -264,11 +264,11 @@ class Scoped(Gated):
     def abort(self, wait: float = ABORT_S) -> int | None:
         """The gate exits 125 unrun; a systemd-run that has not launched it yet is ended through a pidfd (our child)."""
         super().abort()
-        try:
-            return self.child.wait(timeout=Deadline.after(wait).remaining())
-        except subprocess.TimeoutExpired:
-            send_child(self.child, signal.SIGKILL)
-            return self.child.wait()
+        ended = Deadline.after(wait).exit(self.child)
+        if ended.value is not None:
+            return ended.value
+        send_child(self.child, signal.SIGKILL)
+        return self.child.wait()
 
 
 def send_child(child: subprocess.Popen, sig) -> str:

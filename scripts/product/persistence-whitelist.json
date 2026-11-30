@@ -41,6 +41,7 @@
   "scripts/product/static.sh": "runs this check",
   "tests/bundle/test_m4_r0_spike.py": "bundle tests of the M4-T03 R0 spike's lock, header and readback checks (synthetic fixtures)",
   "tests/bundle/test_m4measure.py": "M4-T03 component tests: exercise fixture/release build contracts with synthetic build metadata, and the clone step on synthetic one-table stores it builds itself; never product database access",
+  "tests/bundle/test_m4measure_guard.py": "the M4 measurement's parser guard: it names the stdlib call sqlite3.connect only to refuse a positional timeout (rule 2) and in the reviewers' evasion corpus; it opens no database",
   "tests/bundle/test_sql.py": "kit tests of the SQL contract on temporary databases",
   "tests/bundle/test_tools.py": "kit tests of this check (fixtures)",
   "tests/fixtures/protocol/codex/0.166.0/app-server-schema/ClientRequest.json": "recorded Codex schema (merge strategy value upsert)",
