@@ -91,6 +91,16 @@ def wait_end(child, deadline: float, poll_s: float = 0.05) -> tuple:
         time.sleep(min(poll_s, deadline - seen))
 
 
+def settle(cgroup: str, ident, end: float, poll_s: float = 0.05) -> tuple:
+    """(state, when it was read): the scope read until it is no longer populated or `end` passed. Pattern a
+    (M4T03R23-100): a scope read empty only after `end` did not empty within it."""
+    while True:
+        state, seen = lifecycle.cgroup_state(cgroup, ident), time.monotonic()
+        if state != 'populated' or seen >= end:
+            return state, seen
+        time.sleep(min(poll_s, end - seen))
+
+
 def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limits: dict | None, say) -> int:
     if name not in PHASES:
         say(f'unknown phase {name!r}; phases are {list(PHASES)}')
@@ -226,9 +236,8 @@ def run_phase(name: str, argv: list[str], environment: Path | None, dry_run_limi
     # and record PHASE_RESIDUE. The scope emptying during the grace keeps the leader's status.
     if lifecycle.cgroup_state(gate.cgroup, ident) == 'populated':
         grace_end = time.monotonic() + STOP_GRACE
-        while lifecycle.cgroup_state(gate.cgroup, ident) == 'populated' and time.monotonic() < grace_end:
-            time.sleep(0.05)
-        if lifecycle.cgroup_state(gate.cgroup, ident) == 'populated':
+        state, seen = settle(gate.cgroup, ident, grace_end)
+        if state == 'populated' or seen > grace_end:
             rec['stop_signals'] = [{'signal': 'SIGKILL', 'sent': [
                 {'role': 'cgroup', 'path': gate.cgroup, 'result': lifecycle.cgroup_kill(gate.cgroup, ident)}]}]
             end = time.monotonic() + STOP_GRACE

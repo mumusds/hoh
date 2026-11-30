@@ -234,8 +234,15 @@ def records_of(log):
     return found, torn
 
 
-def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readback=None, ranges=None,
-            deadline=None, hooks=None, rebind=False, fixture_root=None):
+def subcase(name, project, launch, *, deadline=None, **kw):
+    """Run one clone (`_subcase`), every helper read in it clamped to the clone's deadline (pattern a, M4T03R23-100)."""
+    deadline = deadline or (mono() + BACKFILL_S)
+    with candidate_readback.budget(deadline):
+        return _subcase(name, project, launch, deadline=deadline, **kw)
+
+
+def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readback=None, ranges=None,
+             deadline=None, hooks=None, rebind=False, fixture_root=None):
     """Run one clone. Returns its record (also written to `out`, the m4/backfill/<clone>.json path). With `rebind`
     (the release entry; needs `helper`), the clone step of D-R3-1 runs before the first client call and its checks
     after each host start; `fixture_root` is the prepared fixture's root, which the step refuses to write under."""
