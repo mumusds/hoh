@@ -7,17 +7,20 @@
 //!
 //! What the fold never does: order by a time ([`Delivered::at`] is carried, never read), merge roles by agent name
 //! ([`Delivered::agent`] is carried, never read: a block's role is the host's), or derive state from a block's summary
-//! (the summary is display text; only the host's [`UNKNOWN_EVENT_MARKER`] makes a diagnostic). A seq is folded once:
-//! the same block again changes nothing, the same seq with another block is a [`FoldError::Conflict`] the caller
-//! resynchronises from with a new snapshot. Every page is validated whole before any of it is folded.
+//! (the summary is display text, model output included; a diagnostic is a block whose kind hoh-core's registry does not
+//! know, see [`is_diagnostic`]). A seq is folded once: the same block again changes nothing, the same seq with another
+//! block is a [`FoldError::Conflict`] the caller resynchronises from with a new snapshot. Both entries validate their
+//! whole input through one validation before any of it is folded; on an error nothing changes.
 //!
 //! A snapshot is validated whole and then *replaces* what was folded before: [`TimelineFold::from_snapshot`] returns a
 //! new fold whose pages share one watermark, so an H1 state is never merged into an H2 one.
 
+use hoh_core::kinds::EventKind;
 use hoh_core::persistence::{BlockDescriptor, TimelinePage};
 use std::collections::BTreeMap;
 
-/// The marker the host writes in the summary of a block whose kind it does not know (CR-028 §2, last row).
+/// The display text the host writes as the summary of a block whose kind it does not know (CR-028 §2, last row). Display
+/// only: whether a block is a diagnostic is never read from its summary.
 pub const UNKNOWN_EVENT_MARKER: &str = "UI_UNKNOWN_EVENT";
 
 /// One delivered block with what its transport carried besides the descriptor: the event's time and the agent name
@@ -43,7 +46,8 @@ impl Delivered {
 /// Why a delivery was refused whole: nothing of it was folded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FoldError {
-    /// The same seq came again with another block.
+    /// The same seq came again with another block: against a block folded already, or within the one input (one page,
+    /// or the pages of one snapshot). `folded` is the block that came first.
     Conflict {
         seq: i64,
         folded: Box<BlockDescriptor>,
@@ -53,6 +57,10 @@ pub enum FoldError {
     BeyondWatermark { seq: i64, watermark: i64 },
     /// The pages of one snapshot do not share one watermark.
     MixedWatermarks { first: i64, other: i64 },
+    /// A page's watermark is below zero (OpenAPI `TimelinePage.watermark`, `minimum: 0`).
+    NegativeWatermark { watermark: i64 },
+    /// A block's seq is below zero (OpenAPI `BlockDescriptor.seq`, `minimum: 0`).
+    NegativeSeq { seq: i64 },
 }
 
 impl std::fmt::Display for FoldError {
@@ -69,6 +77,10 @@ impl std::fmt::Display for FoldError {
                 f,
                 "a snapshot's pages share one watermark: {first} and {other} were delivered together"
             ),
+            Self::NegativeWatermark { watermark } => {
+                write!(f, "watermark {watermark} is below zero")
+            }
+            Self::NegativeSeq { seq } => write!(f, "seq {seq} is below zero"),
         }
     }
 }
@@ -115,9 +127,11 @@ impl BlockFilter {
     }
 }
 
-/// Whether `block` is a diagnostic block: the host marked its kind unknown. A summary's words make no diagnostic.
+/// Whether `block` is a diagnostic block: its authoritative kind is unknown to hoh-core's kind registry, the predicate
+/// the host writes `UI_UNKNOWN_EVENT` by (`EventKind::is_unknown`). The summary is never read: model text relayed as the
+/// summary of a known kind makes no diagnostic.
 pub fn is_diagnostic(block: &BlockDescriptor) -> bool {
-    block.summary.starts_with(UNKNOWN_EVENT_MARKER)
+    EventKind::from_wire(&block.kind).is_unknown()
 }
 
 /// The blocks folded so far, keyed by project `seq`.
@@ -134,9 +148,9 @@ impl TimelineFold {
         Self::default()
     }
 
-    /// A complete snapshot read at one H: every page is validated whole (each block within the page's watermark, the
-    /// pages sharing one watermark) before any block is folded. The result is a new fold for the caller to put in the
-    /// old one's place: a snapshot replaces, it never merges into an older state.
+    /// A complete snapshot read at one H: the pages share one watermark, and all of them together pass the one
+    /// validation of both entries (`validate`) before any block is folded. The result is a new fold for the caller to
+    /// put in the old one's place: a snapshot replaces, it never merges into an older state.
     pub fn from_snapshot(pages: &[TimelinePage]) -> Result<Self, FoldError> {
         let mut fold = Self::new();
         if let Some(first) = pages.first()
@@ -150,16 +164,12 @@ impl TimelineFold {
                 other,
             });
         }
-        for page in pages {
-            for block in &page.items {
-                if block.seq > page.watermark {
-                    return Err(FoldError::BeyondWatermark {
-                        seq: block.seq,
-                        watermark: page.watermark,
-                    });
-                }
-            }
-        }
+        fold.validate(
+            pages.iter().map(|page| page.watermark),
+            pages
+                .iter()
+                .flat_map(|page| page.items.iter().map(move |block| (page.watermark, block))),
+        )?;
         fold.watermark = pages.first().map_or(0, |page| page.watermark);
         for page in pages {
             fold.apply(page.items.iter().cloned().map(Delivered::bare));
@@ -167,31 +177,20 @@ impl TimelineFold {
         Ok(fold)
     }
 
-    /// Fold the blocks of one delivery at `watermark`, validated whole before any of them is folded: no block may lie
-    /// beyond the watermark, and no block may conflict with one folded already. A seq folded already, with the same
-    /// block, is left as it was. Returns how many seqs were new. The fold's watermark only ever rises.
+    /// Fold the blocks of one delivery at `watermark`, all of them passing the one validation of both entries
+    /// (`validate`) before any is folded. A seq folded already, with the same block, is left as it was. Returns how many
+    /// seqs were new. The fold's watermark only ever rises: an older page arriving after a newer one leaves it there.
     pub fn absorb_deliveries(
         &mut self,
         watermark: i64,
         deliveries: &[Delivered],
     ) -> Result<usize, FoldError> {
-        for delivery in deliveries {
-            if delivery.block.seq > watermark {
-                return Err(FoldError::BeyondWatermark {
-                    seq: delivery.block.seq,
-                    watermark,
-                });
-            }
-            if let Some(folded) = self.blocks.get(&delivery.block.seq)
-                && *folded != delivery.block
-            {
-                return Err(FoldError::Conflict {
-                    seq: delivery.block.seq,
-                    folded: Box::new(folded.clone()),
-                    redelivered: Box::new(delivery.block.clone()),
-                });
-            }
-        }
+        self.validate(
+            [watermark],
+            deliveries
+                .iter()
+                .map(|delivery| (watermark, &delivery.block)),
+        )?;
         let added = self.apply(deliveries.iter().cloned());
         self.watermark = self.watermark.max(watermark);
         Ok(added)
@@ -247,6 +246,50 @@ impl TimelineFold {
             .values()
             .filter(|block| filter.matches(block))
             .collect()
+    }
+
+    /// The one validation of both entries (D-S1-2), of a whole input before any change: every watermark and seq at
+    /// least zero (OpenAPI `minimum: 0`), every block within the watermark of the page that carried it, no block
+    /// conflicting with one folded already, and no two blocks of the input (one page, or across a snapshot's pages)
+    /// with one seq and different content. The same block repeated is no conflict: it is folded once.
+    fn validate<'a>(
+        &self,
+        watermarks: impl IntoIterator<Item = i64>,
+        blocks: impl IntoIterator<Item = (i64, &'a BlockDescriptor)>,
+    ) -> Result<(), FoldError> {
+        if let Some(watermark) = watermarks.into_iter().find(|watermark| *watermark < 0) {
+            return Err(FoldError::NegativeWatermark { watermark });
+        }
+        let mut input: BTreeMap<i64, &BlockDescriptor> = BTreeMap::new();
+        for (watermark, block) in blocks {
+            if block.seq < 0 {
+                return Err(FoldError::NegativeSeq { seq: block.seq });
+            }
+            if block.seq > watermark {
+                return Err(FoldError::BeyondWatermark {
+                    seq: block.seq,
+                    watermark,
+                });
+            }
+            let first = self
+                .blocks
+                .get(&block.seq)
+                .or_else(|| input.get(&block.seq).copied());
+            match first {
+                Some(first) if first != block => {
+                    return Err(FoldError::Conflict {
+                        seq: block.seq,
+                        folded: Box::new(first.clone()),
+                        redelivered: Box::new(block.clone()),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    input.insert(block.seq, block);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Apply deliveries already validated: each seq once.
