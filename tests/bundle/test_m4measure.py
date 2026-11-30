@@ -3319,10 +3319,23 @@ class R2Measure(unittest.TestCase):
 class CloneProject(unittest.TestCase):
     """clone_project.py on synthetic stores: the projects table of contracts/sql/001_initial.sql, the helper's select
     stood in by a read-only script. Not the fixture, not the candidate host."""
-    HELPER=("#!/usr/bin/env python3\nimport json,sqlite3,sys\n_,cmd,mode,db,sql=sys.argv\n"
+    HELPER=("#!/usr/bin/env python3\nimport json,sqlite3,sys\n"
+            "if sys.argv[1]=='integrity':\n"
+            # The helper's `integrity <db>`: PRAGMA integrity_check read-only; each call logs the projects rows it saw.
+            " c=sqlite3.connect('file:'+sys.argv[2]+'?mode=ro',uri=True)\n"
+            " rows=[list(r) for r in c.execute('PRAGMA integrity_check')]\n"
+            " open(sys.argv[0]+'.calls','a').write(json.dumps(c.execute('SELECT repo_path FROM projects').fetchall())+'\\n')\n"
+            " print(json.dumps({'integrity_check':rows,'ok':rows==[['ok']]}));sys.exit(0 if rows==[['ok']] else 1)\n"
+            "_,cmd,mode,db,sql=sys.argv\n"
             "assert cmd=='select' and mode in ('--readonly','--immutable')\n"
             "c=sqlite3.connect('file:'+db+'?mode=ro',uri=True);cur=c.execute(sql)\n"
             "print(json.dumps({'columns':[d[0] for d in cur.description],'rows':[list(r) for r in cur.fetchall()]}))\n")
+    # A helper whose integrity_check of the clone is not ok (a stand-in for a damaged store); its select is HELPER's.
+    DAMAGED=("#!/usr/bin/env python3\nimport json,os,sys\n"
+             "if sys.argv[1]=='integrity':\n"
+             " print(json.dumps({'integrity_check':[['*** in database main ***'],['Page 2: btreeInitPage() returns error code 11']],"
+             "'ok':False}));sys.exit(1)\n"
+             "os.execv(%r,[%r]+sys.argv[1:])\n")
     def store(self,rows):
         import sqlite3
         root=tmpdir(self);helper=root/'helper';helper.write_text(self.HELPER);helper.chmod(0o755)
@@ -3364,6 +3377,47 @@ class CloneProject(unittest.TestCase):
         with self.assertRaises(clone_project.ProjectError) as e:clone_project.rebind(helper,project,fixture_root=root/'clone')
         self.assertIn('never written',str(e.exception))
         self.assertEqual(self.projects(project),[('p-fixture','/prepared/R/project',1)])
+    def test_rebind_runs_integrity_check_through_the_helper_after_the_update(self):
+        # Lead decision D-R23-2: after the UPDATE and before the host start, the helper's read-only integrity_check.
+        import clone_project
+        _root,helper,project=self.store([('p-fixture','/prepared/R/project',1,'now')])
+        rec=clone_project.rebind(helper,project)
+        self.assertEqual(rec['integrity'],{'integrity_check':[['ok']],'ok':True})
+        self.assertIsInstance(rec['integrity_s'],float)
+        # The one integrity call saw the rewritten row: it ran after the UPDATE.
+        calls=[json.loads(l) for l in Path(f'{helper}.calls').read_text().splitlines()]
+        self.assertEqual(calls,[[[os.path.realpath(project)]]])
+    def test_rebind_fails_a_clone_whose_integrity_check_is_not_ok_and_keeps_the_record(self):
+        import backfill,clone_project
+        root,plain,project=self.store([('p-fixture','/prepared/R/project',1,'now')])
+        helper=root/'helper-damaged';helper.write_text(self.DAMAGED%(str(plain),str(plain)));helper.chmod(0o755)
+        with self.assertRaises(clone_project.ProjectError) as e:clone_project.rebind(helper,project)
+        self.assertEqual(e.exception.code,'BACKFILL_CLONE_PROJECT');self.assertIn('integrity_check',str(e.exception))
+        self.assertEqual(e.exception.record['integrity']['ok'],False)
+        self.assertEqual(e.exception.record['after']['repo_path'],os.path.realpath(project))
+        # In the subcase: the record keeps the project row, no client (no host) is started.
+        _root2,_h,project2=self.store([('p-fixture','/prepared/R/project',1,'now')])
+        clients=[]
+        launch=backfill.Launch(client=lambda:clients.append(1),unit=lambda pid:{},stop=lambda:{})
+        rec=backfill.subcase('backfill-normal',project2,launch,kill_it=False,out=None,helper=helper,rebind=True,
+                             deadline=backfill.mono()+5)
+        self.assertEqual((rec['status'],rec['reason']),('FAIL','BACKFILL_CLONE_PROJECT'),rec)
+        self.assertEqual(clients,[]);self.assertEqual(rec['project_row']['integrity']['ok'],False)
+    def test_rebind_records_header_bytes_18_19_and_the_page_count_before_and_after(self):
+        import clone_project,sqlite3
+        _root,helper,project=self.store([('p-fixture','/prepared/R/project',1,'now')])
+        db=project/'.hoh/state.db'
+        def seen():
+            c=sqlite3.connect(f'file:{db}?mode=ro',uri=True)
+            try:page_size,page_count=c.execute('PRAGMA page_size').fetchone()[0],c.execute('PRAGMA page_count').fetchone()[0]
+            finally:c.close()
+            head=db.read_bytes()[:100]
+            return {'write_version':head[18],'read_version':head[19],'page_size':page_size,'page_count':page_count,
+                    'file_bytes':db.stat().st_size}
+        before=seen()
+        self.assertEqual((before['write_version'],before['read_version']),(2,2))
+        rec=clone_project.rebind(helper,project)
+        self.assertEqual(rec['header'],{'before':before,'after':seen()})
     def test_after_start_fails_a_second_project_and_a_host_of_another_project(self):
         import clone_project,sqlite3
         _root,helper,project=self.store([('p-fixture','/prepared/R/project',1,'now')])

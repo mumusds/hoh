@@ -380,6 +380,9 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
         return rec
     except (OSError, ValueError, backfill_log.LogError, candidate_readback.ReadbackError,
             clone_project.ProjectError) as exc:
+        if getattr(exc, 'record', None) is not None:
+            # The clone step failed after its UPDATE (for example integrity_check not ok): its record is kept.
+            rec['project_row'] = exc.record
         bad.append({'code': getattr(exc, 'code', 'BACKFILL_FACILITY'), 'detail': str(exc)})
         return rec
     finally:
