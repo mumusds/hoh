@@ -3417,6 +3417,176 @@ class CloneProject(unittest.TestCase):
                                 for n in ('backfill-normal','backfill-kill')])
 
 
+# ---- ADR-042 decision 3 backfill invariants, lead decision D-R23-1 (R23-001): the outbox compared row by row. ----
+class OutboxInvariants(unittest.TestCase):
+    """candidate_readback's per-row outbox and receipt comparison of an upgraded clone and the clone step's per-row
+    before snapshot, on synthetic stores of the old schema (contracts/sql/001 and 002). The helper's select is stood
+    in by CloneProject's read-only script; the stand-in readback is fixture_fields of the store before the "host"
+    (m4_candidate_readback_matches_fixture_readback ties the two on the real fixture). The "host" is one SQL write per
+    case: the runner's ACK of a runtime notice (crates/hoh-core/src/persistence/runner.rs RunnerJob::Ack) or a
+    mutation. Not the fixture, not the candidate host."""
+    NOTICE='R/notice'
+    def store(self):
+        import sqlite3,candidate_readback
+        root=tmpdir(self);helper=root/'helper';helper.write_text(CloneProject.HELPER);helper.chmod(0o755)
+        project=root/'clone/project';(project/'.hoh/objects').mkdir(parents=True)
+        db=project/'.hoh/state.db'
+        c=sqlite3.connect(db)
+        for name in ('001_initial.sql','002_spec_drafting.sql'):c.executescript((ROOT/'contracts/sql'/name).read_text())
+        c.execute("INSERT INTO projects(project_id,repo_path,host_epoch,created_at) VALUES ('p-fixture','/prepared/R/project',1,'t')")
+        c.execute("INSERT INTO runs(run_id,project_id,state,mode,created_at) VALUES ('R','p-fixture','FAILED','AUTO','t')")
+        for seq,kind in enumerate(('decision.applied','schedule.round','schedule.round','candidate_ready'),1):
+            c.execute('INSERT INTO events(seq,project_id,event_id,run_id,kind,payload_json,created_at) VALUES (?,?,?,?,?,?,?)',
+                      (seq,'p-fixture',f'e{seq}','R',kind,'{}','t'))
+        rows=[(self.NOTICE,1,'runtime','{"notice":"runtime","kind":"run.started","run_id":"R"}','PENDING'),
+              ('R/m1',2,'developer','{"n":1}','ACKED'),('R/m2',3,'developer','{"n":2}','ACKED'),
+              ('R/hcp',4,'reviewer','{"n":3}','PENDING')]
+        c.executemany("INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,role_epoch,payload_json,state) "
+                      "VALUES (?,?,'R',?,1,?,?)",rows)
+        c.execute("INSERT INTO receipts(consumer,message_id,applied_at,result_json) VALUES ('runner','R/m1','t','{}')")
+        c.commit();c.close()
+        readback=candidate_readback.fixture_fields(helper,db,project/'.hoh/objects',4,mode='--readonly')
+        return helper,project,db,readback
+    def write(self,db,*sql):
+        import sqlite3
+        c=sqlite3.connect(db)
+        for s in sql:c.execute(s)
+        c.commit();c.close()
+    def settle(self,db):
+        # What the candidate's runner does with a run.started notice it takes (RunnerJob::Ack).
+        self.write(db,f"UPDATE outbox SET state='ACKED',next_retry_at=NULL WHERE message_id='{self.NOTICE}'")
+    def check(self,helper,project,db,readback,before):
+        import candidate_readback
+        return candidate_readback.invariants(helper,db,project/'.hoh/objects',readback,None,mode='--readonly',
+                                             before=before)
+    def test_the_before_snapshot_is_per_row_and_tied_to_the_manifest_counts(self):
+        import candidate_readback
+        helper,project,db,readback=self.store()
+        before,bad=candidate_readback.outbox_before(helper,db,readback)
+        self.assertEqual(bad,[])
+        self.assertEqual([r['message_id'] for r in before['outbox']],['R/hcp','R/m1','R/m2',self.NOTICE])
+        self.assertEqual(before['outbox'][3],{'message_id':self.NOTICE,'event_seq':1,'run_id':'R','recipient_role':'runtime',
+            'role_epoch':1,'payload_json':'{"notice":"runtime","kind":"run.started","run_id":"R"}','state':'PENDING',
+            'attempt_count':0,'next_retry_at':None,'last_error':None,'kind':'decision.applied'})
+        self.assertEqual(before['receipts'],[{'consumer':'runner','message_id':'R/m1','applied_at':'t','result_json':'{}'}])
+        summary=candidate_readback.snapshot_summary(before)
+        self.assertEqual((summary['outbox_rows'],summary['receipts']),(4,1))
+        self.assertEqual(summary['counts'],readback['outbox_by_kind_recipient_state'])
+        # A store whose outbox is not the manifest's (one row more than the counts say) is no fixture clone: FAIL.
+        self.write(db,"INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,role_epoch,payload_json,state) "
+                      "VALUES ('R/extra',2,'R','qa',1,'{}','ACKED')")
+        _before,bad=candidate_readback.outbox_before(helper,db,readback)
+        self.assertEqual([(b['code'],b['field']) for b in bad],[('BACKFILL_INVARIANT','outbox_before.counts')])
+        self.assertEqual(bad[0]['actual']['schedule.round/qa/ACKED'],1)
+    def test_a_settled_runtime_notice_is_listed_apart_with_its_receipt(self):
+        import candidate_readback
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db)
+        self.write(db,f"INSERT INTO receipts(consumer,message_id,applied_at,result_json) VALUES ('runner','{self.NOTICE}','t2','{{}}')")
+        bad,facts=self.check(helper,project,db,readback,before)
+        self.assertEqual(bad,[])
+        self.assertEqual(facts['outbox_settled'],[{'message_id':self.NOTICE,'reason':'runtime_notice_settled',
+            'kind':'decision.applied','notice_kind':'run.started','run_id':'R','run_state':'FAILED',
+            'before':{'state':'PENDING','attempt_count':0,'next_retry_at':None,'last_error':None},
+            'after':{'state':'ACKED','attempt_count':0,'next_retry_at':None,'last_error':None},
+            'receipts':[{'consumer':'runner','message_id':self.NOTICE,'applied_at':'t2','result_json':'{}'}]}])
+        self.assertEqual(facts['outbox_rows_before'],4)
+    def test_a_runtime_notice_not_settled_fails_with_its_own_reason(self):
+        import candidate_readback
+        for end in ('PENDING','DELIVERING','DEAD_LETTER'):
+            with self.subTest(end=end):
+                helper,project,db,readback=self.store()
+                before,_=candidate_readback.outbox_before(helper,db,readback)
+                if end!='PENDING':
+                    self.write(db,f"UPDATE outbox SET state='{end}',attempt_count=1 WHERE message_id='{self.NOTICE}'")
+                bad,facts=self.check(helper,project,db,readback,before)
+                self.assertEqual([(b['code'],b['field'],b['actual']) for b in bad],
+                                 [('BACKFILL_NOTICE_UNSETTLED',f'outbox.unsettled.{self.NOTICE}',end)])
+                self.assertEqual(facts['outbox_settled'],[])
+    def test_every_other_outbox_change_fails(self):
+        import candidate_readback
+        insert=("INSERT INTO outbox(message_id,event_seq,run_id,recipient_role,role_epoch,payload_json,state) "
+                "VALUES ('R/new',2,'R','developer',1,'{}','ACKED')")
+        cases={
+            'non_runtime_pending_acked':(["UPDATE outbox SET state='ACKED' WHERE message_id='R/hcp'"],['outbox.changed.R/hcp']),
+            'listed_payload':([f"UPDATE outbox SET payload_json='{{}}' WHERE message_id='{self.NOTICE}'"],
+                              [f'outbox.changed.{self.NOTICE}']),
+            'acked_payload':(["UPDATE outbox SET payload_json='{\"n\":9}' WHERE message_id='R/m1'"],['outbox.changed.R/m1']),
+            'acked_delivery_column':(["UPDATE outbox SET attempt_count=attempt_count+1 WHERE message_id='R/m1'"],
+                                     ['outbox.changed.R/m1']),
+            'missing':(["DELETE FROM outbox WHERE message_id='R/m2'"],['outbox.missing.R/m2']),
+            'new':([insert],['outbox.new.R/new']),
+            # Same kind, recipient and state: the count rule ADR-042 had (counts by kind and state unchanged) passes it.
+            'same_kind_state_swap':(["UPDATE outbox SET message_id='R/m3' WHERE message_id='R/m2'"],
+                                    ['outbox.missing.R/m2','outbox.new.R/m3']),
+        }
+        for name,(sql,fields) in cases.items():
+            with self.subTest(case=name):
+                helper,project,db,readback=self.store()
+                before,_=candidate_readback.outbox_before(helper,db,readback)
+                self.settle(db);self.write(db,*sql)
+                bad,facts=self.check(helper,project,db,readback,before)
+                self.assertEqual([(b['code'],b['field']) for b in bad],[('BACKFILL_INVARIANT',f) for f in fields],bad)
+                if name=='same_kind_state_swap':
+                    # Apart from the settled notice's own kind, the counts are those of the manifest.
+                    now=candidate_readback.fixture_fields(helper,db,project/'.hoh/objects',4,mode='--readonly')
+                    other=lambda c:{k:v for k,v in c.items() if not k.startswith('decision.applied/')}
+                    self.assertEqual(other(now['outbox_by_kind_recipient_state']),
+                                     other(readback['outbox_by_kind_recipient_state']))
+                if name!='listed_payload':
+                    self.assertEqual([s['message_id'] for s in facts['outbox_settled']],[self.NOTICE])
+    def test_an_unlisted_receipt_fails(self):
+        import candidate_readback
+        for message in ('R/m2','R/hcp'):
+            with self.subTest(message=message):
+                helper,project,db,readback=self.store()
+                before,_=candidate_readback.outbox_before(helper,db,readback)
+                self.settle(db)
+                self.write(db,f"INSERT INTO receipts(consumer,message_id,applied_at,result_json) VALUES ('runner','{message}','t2','{{}}')")
+                bad,facts=self.check(helper,project,db,readback,before)
+                self.assertEqual([(b['code'],b['field']) for b in bad],[('BACKFILL_INVARIANT',f'receipts.new.runner/{message}')])
+                self.assertEqual(facts['outbox_settled'][0]['receipts'],[])
+        # A receipt the fixture had is kept as it was.
+        helper,project,db,readback=self.store()
+        before,_=candidate_readback.outbox_before(helper,db,readback)
+        self.settle(db);self.write(db,"UPDATE receipts SET result_json='{\"x\":1}' WHERE message_id='R/m1'")
+        bad,_=self.check(helper,project,db,readback,before)
+        self.assertEqual([(b['code'],b['field']) for b in bad],[('BACKFILL_INVARIANT','receipts.changed.runner/R/m1')])
+    def test_subcase_takes_the_snapshot_after_the_clone_step_and_before_the_first_client(self):
+        import backfill,types
+        from unittest import mock
+        helper,project,db,readback=self.store()
+        clients=[]
+        def client():
+            # The host settles its runtime notice at its first start: a snapshot taken after this would not be the
+            # fixture's (its counts would differ from the manifest's).
+            clients.append(1);self.settle(db)
+            return types.SimpleNamespace(poll=lambda:0,result=lambda:(0,''))
+        launch=backfill.Launch(client=client,unit=lambda pid:{'MainPID':str(pid)},stop=lambda:{'exit':0})
+        ready={'identity':(os.getpid(),'1','b'),'host':{'project_id':'p-fixture','host_epoch':2},'ready_mono':backfill.mono()}
+        with mock.patch.object(backfill,'wait_ready',return_value=ready):
+            rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True,
+                                 fixture_readback=readback,deadline=backfill.mono()+0.3)
+        self.assertEqual(clients,[1])
+        self.assertEqual(rec['project_row']['after']['repo_path'],os.path.realpath(project))
+        self.assertEqual(rec['outbox_before']['counts'],readback['outbox_by_kind_recipient_state'])
+        self.assertEqual([s['message_id'] for s in rec['invariants']['outbox_settled']],[self.NOTICE])
+        self.assertFalse([b for b in rec['failures'] if b['code']=='BACKFILL_NOTICE_UNSETTLED' or
+                          str(b.get('field','')).startswith('outbox')],rec['failures'])
+    def test_subcase_with_a_snapshot_unlike_the_manifest_starts_no_host(self):
+        import backfill,copy
+        helper,project,db,readback=self.store()
+        forged=copy.deepcopy(readback);forged['outbox_by_kind_recipient_state']['decision.applied/runtime/PENDING']=2
+        clients=[]
+        launch=backfill.Launch(client=lambda:clients.append(1),unit=lambda pid:{},stop=lambda:{})
+        rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True,
+                             fixture_readback=forged,deadline=backfill.mono()+5)
+        self.assertEqual((rec['status'],rec['reason']),('FAIL','BACKFILL_INVARIANT'),rec)
+        self.assertEqual(rec['failures'][0]['field'],'outbox_before.counts')
+        self.assertEqual(clients,[]);self.assertIn('project_row',rec)
+
+
 # ---- ADR-042 R2 decision 1, lead decision D-R3-2 (R3B-004, the FLK-21 class): the driver's exit file is whole. ----
 class DriverExitFile(unittest.TestCase):
     """The launcher shell's exit record (private.EXIT_RECORD) against its reader (setup.Driver.wait and finish): a

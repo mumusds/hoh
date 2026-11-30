@@ -9,7 +9,10 @@ identity set, so changing it never invalidates a prepared fixture.
   seq). On an un-upgraded copy they must equal the manifest's readback (`m4_candidate_readback_matches_fixture_readback`);
   if the two implementations ever disagree the comparison is unequal and FAILs (closed direction).
 - `invariants`: an upgraded clone against the manifest readback: the authoritative fields equal, the upgrade's own
-  events listed by kind apart from them, and no Attempt dispatched by the candidate (`FIXTURE_NOT_QUIESCENT`).
+  events listed by kind apart from them, and no Attempt dispatched by the candidate (`FIXTURE_NOT_QUIESCENT`). The
+  outbox and the receipts are compared row by row against the clone's own snapshot (`outbox_before`, lead decision
+  D-R23-1): every row unchanged in every column, except the fixture's PENDING runtime notices, which the candidate's
+  runner must settle (ACKED, only their delivery columns changed) and which are listed apart.
 - `index_digest`: the UI index tables' rows at one H (seq <= H where a table has a seq column), per table and overall,
   with the no-omission and no-duplicate counts of `ui_event_index`.
 - `attempt_registrations` (R2, decision 1 identity readback): every committed `attempt.tracking` event of a measured
@@ -42,6 +45,17 @@ STATE_COUNTS = {
     'artifacts_by_bytes': "SELECT bytes, count(*) FROM artifacts GROUP BY bytes ORDER BY bytes",
 }
 ATTEMPT_TRACKING = "SELECT seq, run_id, payload_json FROM events WHERE kind = 'attempt.tracking' ORDER BY seq"
+# The outbox row by row (contracts/sql/001_initial.sql) with its event's kind, and the receipts (lead decision
+# D-R23-1). Only the delivery columns of a settled runtime notice may differ after the upgrade.
+OUTBOX_COLUMNS = ('message_id', 'event_seq', 'run_id', 'recipient_role', 'role_epoch', 'payload_json', 'state',
+                  'attempt_count', 'next_retry_at', 'last_error')
+DELIVERY_COLUMNS = ('state', 'attempt_count', 'next_retry_at', 'last_error')
+OUTBOX_ROWS = ('SELECT ' + ', '.join(f'o.{c}' for c in OUTBOX_COLUMNS) + ", coalesce(e.kind, 'no-event') AS kind "
+               'FROM outbox o LEFT JOIN events e ON e.seq = o.event_seq ORDER BY o.message_id')
+RECEIPT_ROWS = 'SELECT consumer, message_id, applied_at, result_json FROM receipts ORDER BY consumer, message_id'
+# Compared row by row against the clone's own snapshot, which is checked against these counts before the first start.
+PER_ROW = ('outbox_by_kind_recipient_state',)
+NOTICE_UNSETTLED = 'BACKFILL_NOTICE_UNSETTLED'
 # Event kinds that mean the candidate dispatched or ran an Attempt.
 DISPATCH_KINDS = ('schedule.round', 'attempt.created', 'attempt.moved', 'candidate_ready', 'verification.attempt_started')
 
@@ -61,6 +75,12 @@ def select(helper, db, sql, mode='--immutable', columns=False, timeout=None):
         return (out['columns'], out['rows']) if columns else out['rows']
     except (ValueError, KeyError, TypeError) as exc:
         raise ReadbackError(f'm4-sqlite select: unexpected output ({exc}) [{sql}]') from None
+
+
+def rows_of(helper, db, sql, mode):
+    """The rows of one read-only statement as dicts by column name."""
+    names, found = select(helper, db, sql, mode, columns=True, timeout=600)
+    return [dict(zip(names, r)) for r in found]
 
 
 def counts(rows):
@@ -211,21 +231,107 @@ def ranges_of(path):
     return [tuple(int(v) for v in line.split()) for line in Path(path).read_text().splitlines() if line.strip()]
 
 
-def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable'):
-    """An upgraded clone against the fixture's readback: (mismatches [{code, field, expected, actual}], facts)."""
+def outbox_before(helper, db, manifest_readback, mode='--readonly'):
+    """The clone's outbox (with each row's event kind) and receipts, row by row, read after the clone step and before
+    the candidate host first starts on it (lead decision D-R23-1 item 1): ({'outbox', 'receipts'}, mismatches). The
+    snapshot is tied to the fixture: its counts by kind, recipient and state must be the manifest readback's, else
+    BACKFILL_INVARIANT (`outbox_before.counts`)."""
+    before = {'outbox': rows_of(helper, db, OUTBOX_ROWS, mode), 'receipts': rows_of(helper, db, RECEIPT_ROWS, mode)}
+    seen = snapshot_counts(before)
+    expected = manifest_readback.get('outbox_by_kind_recipient_state')
+    bad = [] if seen == expected else [{'code': 'BACKFILL_INVARIANT', 'field': 'outbox_before.counts',
+                                        'expected': expected, 'actual': seen}]
+    return before, bad
+
+
+def snapshot_counts(before):
+    seen = {}
+    for r in before['outbox']:
+        key = f"{r['kind']}/{r['recipient_role']}/{r['state']}"
+        seen[key] = seen.get(key, 0) + 1
+    return dict(sorted(seen.items()))
+
+
+def snapshot_summary(before):
+    """What the record keeps of the snapshot: its sizes, counts and digest."""
+    return {'outbox_rows': len(before['outbox']), 'receipts': len(before['receipts']),
+            'counts': snapshot_counts(before),
+            'sha256': sha256_hex(json.dumps(before, sort_keys=True, separators=(',', ':')).encode())}
+
+
+def listed(row):
+    """The one exception of the outbox comparison: a runtime notice still PENDING in the fixture."""
+    return row['state'] == 'PENDING' and row['recipient_role'] == 'runtime'
+
+
+def outbox_changes(before, outbox, receipts, runs):
+    """The outbox and receipts after the host stopped against the snapshot `before` (lead decision D-R23-1 items 2
+    and 3): (mismatches, settled). Every before row exists with every column identical, except a listed row (PENDING,
+    recipient `runtime`), which must end ACKED with only its delivery columns changed: it is settled, recorded by
+    message_id with its kind, Run and the Run's state (`runs`), before and after delivery columns and the receipts
+    written for it. A listed row not ACKED is NOTICE_UNSETTLED; any other changed, missing or new row, a new receipt
+    for anything but a settled message, and a changed or missing receipt are BACKFILL_INVARIANT."""
+    was = {r['message_id']: r for r in before['outbox']}
+    now = {r['message_id']: r for r in outbox}
+    bad, settled = [], {}
+    for mid in sorted(set(was) - set(now)):
+        bad.append({'code': 'BACKFILL_INVARIANT', 'field': f'outbox.missing.{mid}', 'expected': was[mid],
+                    'actual': None})
+    for mid in sorted(set(now) - set(was)):
+        bad.append({'code': 'BACKFILL_INVARIANT', 'field': f'outbox.new.{mid}', 'expected': None, 'actual': now[mid]})
+    for mid in sorted(set(was) & set(now)):
+        a, b = was[mid], now[mid]
+        exception = listed(a)
+        changed = [c for c in OUTBOX_COLUMNS if a[c] != b[c] and not (exception and c in DELIVERY_COLUMNS)]
+        if changed:
+            bad.append({'code': 'BACKFILL_INVARIANT', 'field': f'outbox.changed.{mid}',
+                        'expected': {c: a[c] for c in changed}, 'actual': {c: b[c] for c in changed}})
+        elif exception and b['state'] != 'ACKED':
+            bad.append({'code': NOTICE_UNSETTLED, 'field': f'outbox.unsettled.{mid}', 'expected': 'ACKED',
+                        'actual': b['state']})
+        elif exception:
+            try:
+                notice = json.loads(a['payload_json']).get('kind')
+            except (ValueError, AttributeError):
+                notice = None
+            settled[mid] = {'message_id': mid, 'reason': 'runtime_notice_settled', 'kind': a['kind'],
+                            'notice_kind': notice, 'run_id': a['run_id'], 'run_state': runs.get(a['run_id']),
+                            'before': {c: a[c] for c in DELIVERY_COLUMNS}, 'after': {c: b[c] for c in DELIVERY_COLUMNS},
+                            'receipts': []}
+    old = {(r['consumer'], r['message_id']): r for r in before['receipts']}
+    new = {(r['consumer'], r['message_id']): r for r in receipts}
+    for key in sorted(set(old) - set(new)):
+        bad.append({'code': 'BACKFILL_INVARIANT', 'field': f'receipts.missing.{key[0]}/{key[1]}', 'expected': old[key],
+                    'actual': None})
+    for key in sorted(new):
+        if key in old:
+            if new[key] != old[key]:
+                bad.append({'code': 'BACKFILL_INVARIANT', 'field': f'receipts.changed.{key[0]}/{key[1]}',
+                            'expected': old[key], 'actual': new[key]})
+        elif key[1] in settled:
+            settled[key[1]]['receipts'].append(new[key])
+        else:
+            bad.append({'code': 'BACKFILL_INVARIANT', 'field': f'receipts.new.{key[0]}/{key[1]}', 'expected': None,
+                        'actual': new[key]})
+    return bad, [settled[m] for m in sorted(settled)]
+
+
+def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable', *, before):
+    """An upgraded clone against the fixture's readback and the clone's own outbox snapshot `before`
+    (`outbox_before`): (mismatches [{code, field, expected, actual}], facts)."""
     m = manifest_readback['max_seq']
     now = fixture_fields(helper, db, objects, m, ranges, mode)
     bad = []
-    authoritative = [k for k in manifest_readback if k not in FILE_FIELDS + NOT_JUDGED and k != 'objects']
+    authoritative = [k for k in manifest_readback if k not in FILE_FIELDS + NOT_JUDGED + PER_ROW and k != 'objects']
     for name, a, b in compare(manifest_readback, now, authoritative):
         code = 'FIXTURE_NOT_QUIESCENT' if name.split('.')[0] in ('attempts_by_state', 'effects_by_state') else \
             'BACKFILL_INVARIANT'
         bad.append({'code': code, 'field': name, 'expected': a, 'actual': b})
     # Object files: every fixture object unchanged; the upgrade's own files apart.
-    before = manifest_readback['objects']
+    objects_before = manifest_readback['objects']
     for key in ('mismatched', 'missing'):
-        if now['objects'][key] != before[key]:
-            bad.append({'code': 'BACKFILL_INVARIANT', 'field': 'objects.' + key, 'expected': before[key],
+        if now['objects'][key] != objects_before[key]:
+            bad.append({'code': 'BACKFILL_INVARIANT', 'field': 'objects.' + key, 'expected': objects_before[key],
                         'actual': now['objects'][key]})
     q = lambda sql: select(helper, db, sql, mode)
     added = counts(q(f'SELECT kind, count(*) FROM events WHERE seq > {int(m)} GROUP BY kind ORDER BY kind'))
@@ -236,11 +342,13 @@ def invariants(helper, db, objects, manifest_readback, ranges, mode='--immutable
     new_attempts = q(f"SELECT count(*) FROM attempts")[0][0] - sum(manifest_readback['attempts_by_state'].values())
     if new_attempts:
         bad.append({'code': 'FIXTURE_NOT_QUIESCENT', 'field': 'attempts', 'expected': 0, 'actual': new_attempts})
-    outbox_after = counts(q("SELECT coalesce(e.kind, 'no-event'), o.recipient_role, o.state, count(*) FROM outbox o "
-                            f"LEFT JOIN events e ON e.seq = o.event_seq WHERE o.event_seq > {int(m)} "
-                            "GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"))
-    facts = {'max_seq_before': m, 'events_after_upgrade_by_kind': added, 'outbox_after_upgrade': outbox_after,
-             'object_files_after': now['objects']['files'], 'object_files_before': before['files'],
+    runs = {run: state for run, state in q('SELECT run_id, state FROM runs')}
+    changes, settled = outbox_changes(before, rows_of(helper, db, OUTBOX_ROWS, mode),
+                                      rows_of(helper, db, RECEIPT_ROWS, mode), runs)
+    bad += changes
+    facts = {'max_seq_before': m, 'events_after_upgrade_by_kind': added,
+             'outbox_rows_before': len(before['outbox']), 'outbox_settled': settled,
+             'object_files_after': now['objects']['files'], 'object_files_before': objects_before['files'],
              'unregistered_after': now['objects']['unregistered']}
     return bad, facts
 

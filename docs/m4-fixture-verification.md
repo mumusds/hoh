@@ -65,10 +65,15 @@ inode 读取（`scripts/product/m4measure/backfill_log.py`）。每个克隆在�
 从不写入；每次 host 启动之后仍须恰好这一行，host.json 的 `project_id` 等于它，于是候选 host 以 fixture 自己的项目运行。kill 克隆在第一行 `0 < indexed_through < target_watermark` 的
 `ui.backfill.progress` 时经 pidfd 对已核对身份的 host 发 SIGKILL，等待 systemd 重启，按断点判据核对重启后的第一行
 `ui.backfill.begin`；两个克隆在 host 停止后由 `candidate_readback.py` 经 helper 的 `select` 读回不变量与索引摘要。
+outbox 与 receipts 逐行比较（lead 裁定 D-R23-1）：克隆步骤之后、host 第一次启动之前逐行读出快照，其计数须等于 manifest
+读回的 `outbox_by_kind_recipient_state`（否则不启动 host，记录的 `outbox_before` 写行数、计数与 sha256）；host 停止后
+每行全部列不变，只有快照中 PENDING、收件 `runtime` 的通知必须被候选 runner 确认为 ACKED（只改投递列），按 message_id
+写入 `invariants.outbox_settled`（`runtime_notice_settled`）。
 失败原因：`BACKFILL_FIRST_READY_BOUND`、`BACKFILL_READY_BOUND`、`BACKFILL_RECONCILE_BOUND`（各 30 s）、`BACKFILL_KILL_MISSED`、
 `BACKFILL_CHECKPOINT`、`BACKFILL_NOT_READY`、`BACKFILL_IDENTITY`（unit 的 MainPID 不是 host.json 的 pid、host 不在 slice 内
 unit 的 cgroup 中，或 `NRestarts` 在首次 ready 时不为 0、kill 之后不为 1）、`BACKFILL_LOG_GAP`、`BACKFILL_LOG_REPLACED`、`BACKFILL_LOG_ORDER`、
-`BACKFILL_LOG_UNATTRIBUTED`、`BACKFILL_INVARIANT`、`BACKFILL_CLONE_PROJECT`（克隆步骤之前不是恰好一行 projects、写入失败，或 host
+`BACKFILL_LOG_UNATTRIBUTED`、`BACKFILL_INVARIANT`（含快照计数不符、outbox 行改变、缺失或新增、无关的新收据）、
+`BACKFILL_NOTICE_UNSETTLED`（快照中 PENDING 的 runtime 通知停止后不是 ACKED）、`BACKFILL_CLONE_PROJECT`（克隆步骤之前不是恰好一行 projects、写入失败，或 host
 启动之后多出项目、host.json 的 project_id 不是 fixture 的）、`FIXTURE_NOT_QUIESCENT`（升级克隆上出现派发）、`BACKFILL_CLIENT_FACILITY`
 （客户端 120 s 内不结束，或它的 unit 失败）、`BACKFILL_STOP`（停机后 unit 仍在运行或 host 仍存活）与 `BACKFILL_FACILITY`；
 屏障客户端在放行前失败时沿用它自己的原因（如 `CLIENT_IDENTITY_UNREAD`）。service 路径是 R2 私有 manager 上的一轮
