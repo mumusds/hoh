@@ -908,6 +908,7 @@ fn cr044_guard_refuses_external_connection_helpers_and_transaction_sql_bypass() 
     );
 }
 
+mod call_chain;
 mod completeness;
 
 // Run cache checks through the real per-connection configuration on a private WAL database.
