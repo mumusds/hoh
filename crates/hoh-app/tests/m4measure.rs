@@ -1497,6 +1497,23 @@ fn m4_fixture_prepare_residue_during_the_lock_wait_busy() -> R {
 // Its fixture starts a UI rebuild through the debug-only production rebuild path: debug builds only.
 #[cfg(debug_assertions)]
 mod m4_backfill;
+// m4_backfill's own helpers from this file: the installed-product manager and a process's start time. D-R2-5 removed
+// their other users with m4_lifecycle_driver; they compile where m4_backfill does.
+#[cfg(debug_assertions)]
+mod installed;
+
+#[cfg(debug_assertions)]
+fn start_of(pid: u32) -> R<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    Ok(stat
+        .rsplit_once(')')
+        .ok_or("stat")?
+        .1
+        .split_whitespace()
+        .nth(19)
+        .ok_or("starttime")?
+        .to_owned())
+}
 
 // ---- M4-T03 slice R2 (docs/adr/ADR-042.md decision 1): the private manager, slice and barrier client. ----
 //
