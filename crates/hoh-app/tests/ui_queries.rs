@@ -2324,6 +2324,13 @@ async fn test_064_05_byte_bounded_batches() -> R {
     }
     assert!(m2.streams_ended >= 2);
     assert_eq!(m2.total_oversized_events, 1);
+    // M4T03S5-204: the in-flight accounting counts the oversized frame while the writer sends it; dropping
+    // `+ in_flight_bytes` would leave only the small trailing frame here.
+    assert!(
+        m2.max_pending_bytes >= sse_event_bytes(&b1[0]),
+        "the oversized frame ({}) must be counted in flight: {m2:?}",
+        sse_event_bytes(&b1[0])
+    );
 
     assert!(host.shutdown().await);
     Ok(())
