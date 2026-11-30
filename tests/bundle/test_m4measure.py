@@ -2534,6 +2534,21 @@ class FixtureVerification(unittest.TestCase):
                 self.assertTrue(path.name.startswith('m4-release-'),path)
                 self.assertEqual(register.call_args.args[0]['item'],{'kind':'root','path':str(path),'group':'release'})
 
+    def test_release_build_builds_the_measured_hoh_with_the_delivered_binary_cargo_arguments(self):
+        """D-R2-1 (integration): the measured hoh is built exactly as scripts/product/release-exe.sh builds the
+        delivered binary: its cargo build arguments, nothing else but --offline (the check has no network; it changes
+        no compilation input). The example's build stays a separate invocation."""
+        import importlib,re,shlex
+        release=importlib.import_module('release')
+        script=(ROOT/'scripts/product/release-exe.sh').read_text()
+        builds=re.findall(r'cargo build ([^)|"]*)',script)
+        self.assertEqual(len(builds),1,builds)
+        delivered=[a for a in shlex.split(builds[0]) if not a.startswith('--message-format')]
+        self.assertEqual(release.CANDIDATE_ARGV,['cargo','build',*delivered,'--offline'])
+        self.assertNotIn('--example',release.CANDIDATE_ARGV)
+        self.assertEqual(release.EXAMPLE_ARGV,['cargo','build','--release','--locked','--offline','-p','hoh-app',
+                                               '--example','m4_measure'])
+
     def test_release_build_builds_candidate_and_helper_without_an_old_build(self):
         import importlib
         from unittest.mock import patch
@@ -2546,7 +2561,7 @@ class FixtureVerification(unittest.TestCase):
             calls.append((list(argv),kw))
             target=Path(kw['env']['CARGO_TARGET_DIR'])/'release'
             (target/'examples').mkdir(parents=True,exist_ok=True)
-            if '--bin' in argv:
+            if '--example' not in argv:
                 (target/'hoh').write_bytes(b'component candidate binary')
             if '--example' in argv:
                 (target/'examples/m4_measure').write_bytes(b'component measurement binary')
@@ -2556,10 +2571,11 @@ class FixtureVerification(unittest.TestCase):
                 'argv':['cargo','build','--release','--locked','--offline']}
         with patch.object(build.Children,'run',run),patch.object(build,'build_helper',return_value=helper) as helper_build:
             result=release.build_release(ROOT,work,ev)
-        # Lead decision D-R2-1 (ADR-042 decision 3): the measured hoh is built alone, as the delivered binary is;
-        # the example in an invocation of its own, so its dev-dependency features never reach hoh.
+        # Lead decision D-R2-1 (ADR-042 decision 3): the measured hoh is built alone, as the delivered binary is
+        # (release-exe.sh's cargo arguments); the example in an invocation of its own, so its dev-dependency features
+        # never reach hoh.
         self.assertEqual([c[0] for c in calls],[
-            ['cargo','build','--release','--locked','--offline','-p','hoh-app','--bin','hoh'],
+            ['cargo','build','--workspace','--release','--locked','--offline'],
             ['cargo','build','--release','--locked','--offline','-p','hoh-app','--example','m4_measure']])
         for _argv,kw in calls:self.assertEqual(set(kw['env']),set(build.KEPT_ENV))
         self.assertEqual(calls[0][1]['env'],calls[1][1]['env'])
@@ -2573,7 +2589,7 @@ class FixtureVerification(unittest.TestCase):
         self.assertNotIn('old',json.loads((ev/'m4/builds.json').read_text())['builds'])
 
     def test_release_build_fails_when_the_example_build_changes_hoh(self):
-        """D-R2-1: the measured hoh must stay the plain --bin hoh build's bytes; a later invocation that rewrote it fails."""
+        """D-R2-1: the measured hoh must stay the delivered-binary build's bytes; a later invocation that rewrote it fails."""
         import importlib
         from unittest.mock import patch
         release=importlib.import_module('release')
@@ -2582,7 +2598,7 @@ class FixtureVerification(unittest.TestCase):
         def run(_children,argv,**kw):
             target=Path(kw['env']['CARGO_TARGET_DIR'])/'release'
             (target/'examples').mkdir(parents=True,exist_ok=True)
-            (target/'hoh').write_bytes(b'plain' if '--bin' in argv else b'unified')
+            (target/'hoh').write_bytes(b'plain' if '--example' not in argv else b'unified')
             (target/'examples/m4_measure').write_bytes(b'example')
             kw['stdout'].write_bytes(b'');kw['stderr'].write_bytes(b'')
             return {'exit':0,'elapsed_s':0.01}
@@ -2592,7 +2608,7 @@ class FixtureVerification(unittest.TestCase):
         helper_build.assert_not_called()
 
     def test_release_build_fails_when_the_example_build_changes_the_measured_hoh(self):
-        # D-R2-1: the measured hoh's sha256 must equal the plain `--bin hoh` build's; an example build that rewrites
+        # D-R2-1: the measured hoh's sha256 must equal the delivered-binary build's; an example build that rewrites
         # it (as one combined invocation's feature unification would) fails the phase and records no builds.
         import importlib
         from unittest.mock import patch
@@ -2602,7 +2618,7 @@ class FixtureVerification(unittest.TestCase):
         def run(_children,argv,**kw):
             target=Path(kw['env']['CARGO_TARGET_DIR'])/'release'
             (target/'examples').mkdir(parents=True,exist_ok=True)
-            if '--bin' in argv:(target/'hoh').write_bytes(b'plain hoh')
+            if '--example' not in argv:(target/'hoh').write_bytes(b'plain hoh')
             if '--example' in argv:
                 (target/'examples/m4_measure').write_bytes(b'example')
                 (target/'hoh').write_bytes(b'hoh with the example features')
@@ -2610,7 +2626,7 @@ class FixtureVerification(unittest.TestCase):
             return {'exit':0,'elapsed_s':0.01}
         with patch.object(build.Children,'run',run),patch.object(build,'build_helper') as helper_build:
             with self.assertRaises(build.BuildError) as e:release.build_release(ROOT,work,ev)
-        self.assertIn('plain --bin hoh',str(e.exception))
+        self.assertIn('plain delivered-binary build',str(e.exception))
         helper_build.assert_not_called()
         self.assertFalse((ev/'m4/builds.json').exists())
 
