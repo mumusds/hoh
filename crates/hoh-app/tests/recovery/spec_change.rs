@@ -805,8 +805,11 @@ fn live(restart: bool) -> R {
     std::fs::write(&agent, text)?;
     let plan_path = world.project().join("tests/check-plan.json");
     let mut plan: Value = serde_json::from_slice(&std::fs::read(&plan_path)?)?;
+    // The check writes its marker under a temporary name and renames it: the parent parses check-started.json as
+    // soon as it exists (FLK21M-001, the FLK-21 class). The 50 ms pause before the write keeps a non-atomic write
+    // visible to the parent's 20 ms poll, so this test fails again if the rename is dropped.
     let script = format!(
-        "import os,time,signal,json\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\npid=os.getpid(); start=open('/proc/self/stat').read().rsplit(')',1)[1].split()[19]\nwith open({owned:?},'a') as f: f.write('proc %d %s\\n'%(pid,start))\nwith open({mark:?},'w') as f: json.dump({{'pid':pid,'start':start,'cgroup':open('/proc/self/cgroup').read()}},f)\ntime.sleep(60)\n",
+        "import os,time,signal,json\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\npid=os.getpid(); start=open('/proc/self/stat').read().rsplit(')',1)[1].split()[19]\nwith open({owned:?},'a') as f: f.write('proc %d %s\\n'%(pid,start))\nwith open({mark:?}+'.partial','w') as f: time.sleep(0.05); json.dump({{'pid':pid,'start':start,'cgroup':open('/proc/self/cgroup').read()}},f)\nos.replace({mark:?}+'.partial',{mark:?})\ntime.sleep(60)\n",
         owned = world.root().join("owned-processes").display().to_string(),
         mark = world
             .root()
