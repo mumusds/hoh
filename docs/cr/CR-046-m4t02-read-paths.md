@@ -1,16 +1,33 @@
 # CR-046 · M4-T02 `getRun.projection.ui` 读取访问路径
 
 ID：CR-046  
-状态：DRAFT  
-批准人：待定（CTO 依 CR-003 D1 预授权；本稿未批准、未重锁，分支不含 `contracts/` 锁定编辑）  
+状态：APPROVED  
+批准人：CTO（主会话）依 CR-003 D1 预授权，2026-11-30，四轮设计审查后批准（见“批准”一节）  
 日期：2026-11-30\
 绑定基线：
-- 主分支起点：`main` `3fabfeddf9b8002afd6df90884d160537210dd45`（`contracts/requirements.json` SHA-256：`edec43ad8fca961ab97f0314b6d47b41182372b226a211931e1f1ba245c843d4`）
+- 主分支起点：起草于 `main` `3fabfeddf9b8002afd6df90884d160537210dd45`；批准时重放到 `main` `e0e4ad5e8eef5d49ede9edfe23c368e630de74f0`（基线 rev 35；`contracts/requirements.json` SHA-256 不变：`edec43ad8fca961ab97f0314b6d47b41182372b226a211931e1f1ba245c843d4`）
 - 代码盘点与沙箱实证来源：`task/M4-T02-main` `1fcc1e26dc518ca52ae186026b701439d72ae839`（同 `contracts/requirements.json` SHA-256）
 
 关联：REQ-010 / AC-010-01..04、REQ-064 / AC-064-01、M4-T02（S3/S4/S5/S6）、M4T02S3-101、M4T02S3-103、CR-028 §2/§2.2/C3/C5、CR-044 §3.1/§3.2/§5/§7（CR044-101、CR044-104、CR044-105）、ADR-031 决定 13、ADR-039 决定 8、ADR-041 §26–29。
 
-> **状态声明**：本稿仍是 DRAFT。Revision 3 按 DC-CR046b 1–5 修订：原型在 `1fcc1e26` 的 scratch worktree 上跑完整个 CI（`bash scripts/dev/pre-pr.sh`，§6.3），并补上 500、400、401、402、501、502 的处置。最终原型补丁 `rev3-prototype.patch` 与日志保存在 `.hoh-dev/self-tests/cr046/`；证据与范围见 §6。所有结果为**自测，非验收**。本分支只修订 CR，未修改 `contracts/`、未重锁。
+> **状态声明**：已批准（2026-11-30）。批准提交同时落地 §5.2 的锁定编辑：新增 `contracts/sql/005_ui_projection_read_paths.sql`（§5.3 全文，与 Revision 3 原型逐字节相同）、`scripts/product/persistence-whitelist.json` 的 005 条目、`contracts/openapi.json` 两处 description，并以 `python3 tools/baseline.py relock --cr docs/cr/CR-046-m4t02-read-paths.md --add contracts/sql/005_ui_projection_read_paths.sql` 重锁到 rev 36。产品代码（迁移接线、reducer、reader、客户端渲染）由 M4-T02 在 `task/M4-T02-main` 上按 §7.1 与 §8.2 实施；在那之前 005 只是契约文件（与 CR-028 的 003 先于 M4-T09 接线同理）。
+
+## 批准（2026-11-30）
+
+| 轮次 | 审查者 | 结果 |
+|---|---|---|
+| round 1（草稿 84763edc） | Claude + Grok | FAIL：CR046-001..013、100..104 |
+| round 2（修订 1 56dd52dc） | Claude + Codex | Claude PASS（200 medium）；Codex FAIL（300、301 high）→ DC-CR046a |
+| round 3（修订 2 938c622b） | Claude + Pi | Claude PASS（400 medium）；Pi FAIL（500 high）→ DC-CR046b |
+| round 4，上限（修订 3） | Pi + agy | Pi PASS（600、601 low）；agy PASS（700 medium、701 low） |
+
+round 4 没有 critical/high，按审查收敛规则通过；medium 由 lead 处置，不再开轮。round 4 处置：
+
+- **CR046-700（medium，测试 oracle）**：CR046-401 的 oracle 例外按代码实际比文字宽（`(None, Some(_)) => !completed && 权威 STALE`），会放过未完成 Run 上带事件的 `candidate.stale{spec_changed}`、漏处理的 `candidate.frozen{superseded:[c1]}`、被篡改的 STALE 候选前沿 accepted_seq。T02 实施时把例外收窄为同时满足：Run 未 COMPLETED；存在 `child_id(c,"accepted")` 事件且其 seq 等于前沿 accepted_seq；存在 `child_id(c,"stale")` 事件且 reason 为 `evidence_unrecoverable`；同 Run 在其后没有新的 `candidate.frozen`。先红后绿：上述三种场景各一个负例，在当前宽例外下必须被 `audit::verify` 放过（红），收窄后拒绝（绿）；正向夹具写入真实的 accepted 与 evidence_unrecoverable 事件。产品 reducer 与事实表不受影响。§3.2、§8.2 第 3 项按此执行。
+- **CR046-701（low）**：`rev2_write_delta` 的多重集断言在 T02 中补上 §4.3-C 的四个子分支（当前候选 `candidate.stale`、非当前候选 `evidence.recorded{INVALID}`、无效 `run.baseline_process_ended` 早退、run_id 为 NULL 的 `public.activity` 及其它 kind 的零语句路径）。§8.2 第 2 项。
+- **CR046-600（low，文档）**：§7.3 schema-versions 表恢复 Revision 2 的逐行处置（命中行与命中数不变）；§5.2 的 host.rs 行数改正为 26。
+- **CR046-601（low）**：冻结检查计划里的 `build`（`scripts/product/build.sh`）与 `recovery`（`scripts/product/recovery.sh`）不在 CI 与 pre-pr 内。round 4 Pi 在原型上运行二者均 exit 0。T02 实施的验证集合在 pre-pr 之外再加这两个脚本（§8.2 第 0 项）；是否把它们并入 pre-pr 另作工具改进，不在本 CR。
+
 
 ## Revision 3（2026-11-30，round-3 设计审查）
 
@@ -314,7 +331,7 @@ M4-T02 Slice 3 独立审查（`s3-review-r1-pi-final.txt`）检出高严重度�
 
 > 既有 `contracts/sql/001..004`、`contracts/requirements.json`、`contracts/release-policy.json`、`tests/check-plan.json` 均不做任何修改。OpenAPI 不改 type、required、nullable、additionalProperties 或字段名。两处 description 的原文如下。
 
-> **白名单与 005 同批（CR046-500）**：005 含 SQL 写语句，`scripts/product/persistence_scan.py` 的 check 6 会把未列入白名单的 005 记为命中（round 3 Pi 在 rev2 原型上得到 2 个命中：005 未列入，以及 `ui.rs` 的 `path-or-include`）。因此白名单条目与 005、与 §7.1 的标准模块布局在同一提交落地。Revision 3 原型带上了这一条目，`persistence_scan.py` PASS，pre-pr 的 static 步骤 exit 0（§6.3）。原型**不含**两处 OpenAPI description 编辑：`contracts/openapi.json` 受锁，重锁前编辑会让 pre-pr bundle 步骤里的 `tools/baseline.py verify` 失败。`rg -n -i openapi crates` 在原型上 67 行命中（`rev3-openapi-refs.log`），除 `crates/hoh-app/tests/host.rs` 的 21 行外都是注释；`host.rs` 读取 `openapi.json` 并用 `hoh_core::schema` 校验响应，而 `schema.rs` 把 `description` 列为不参与校验的注解（`ANNOTATIONS`），所以这两段描述不改变原型的 CI 结果；它们按 §8.1 在批准时与重锁一起落地。
+> **白名单与 005 同批（CR046-500）**：005 含 SQL 写语句，`scripts/product/persistence_scan.py` 的 check 6 会把未列入白名单的 005 记为命中（round 3 Pi 在 rev2 原型上得到 2 个命中：005 未列入，以及 `ui.rs` 的 `path-or-include`）。因此白名单条目与 005、与 §7.1 的标准模块布局在同一提交落地。Revision 3 原型带上了这一条目，`persistence_scan.py` PASS，pre-pr 的 static 步骤 exit 0（§6.3）。原型**不含**两处 OpenAPI description 编辑：`contracts/openapi.json` 受锁，重锁前编辑会让 pre-pr bundle 步骤里的 `tools/baseline.py verify` 失败。`rg -n -i openapi crates` 在原型上 67 行命中（`rev3-openapi-refs.log`），除 `crates/hoh-app/tests/host.rs` 的 26 行外都是注释；`host.rs` 读取 `openapi.json` 并用 `hoh_core::schema` 校验响应，而 `schema.rs` 把 `description` 列为不参与校验的注解（`ANNOTATIONS`），所以这两段描述不改变原型的 CI 结果；它们按 §8.1 在批准时与重锁一起落地。
 
 `UiBaseline.description` 改前（`contracts/openapi.json`）：
 
@@ -866,87 +883,89 @@ python3 scripts/product/m4measure shared -- cargo test -p hoh-client --locked --
 
 **schema-versions**：`rg -n 'user_version|SchemaTooNew|supports \([0-9]+\)|supported: [0-9]+|found: [0-9]+' crates/hoh-core crates/hoh-app crates/hoh-client` — **79 行**，exit **0**。
 
+> 处置（CR046-600）：下表各行的处置恢复为 Revision 2 的逐组处置；命中行与命中数与 Revision 2 相同（round 4 Pi 重跑 15 条命令均一致）。
+
 | 命中 | 处置 |
 |---|---|
-| `crates/hoh-app/src/host/mod.rs:339` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/tests/delivery_public/mod.rs:42` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/tests/delivery_public/mod.rs:583` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-app/tests/recovery/drafting.rs:442` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-app/tests/recovery/drafting.rs:458` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-app/tests/recovery/drafting.rs:473` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-app/tests/recovery/drafting.rs:476` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-app/tests/service.rs:1002` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-app/tests/common/quiescent.rs:45` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-app/tests/common/quiescent.rs:249` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-app/tests/install.rs:1621` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-app/tests/db_faults.rs:152` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-app/tests/db_faults.rs:156` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-app/tests/db_faults.rs:1213` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-app/tests/db_faults.rs:1222` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/clippy_canary.rs:30` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/clippy_canary.rs:31` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/clippy_canary.rs:32` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/clippy_canary.rs:33` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/clippy_canary.rs:34` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:109` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:156` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:158` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:159` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:160` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:176` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:183` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:194` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:200` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:223` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:260` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:276` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:280` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:285` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:289` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:293` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:308` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:332` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:341` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:350` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:2104` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/tests.rs:2235` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/mod.rs:9` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/mod.rs:321` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/mod.rs:322` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/mod.rs:529` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/mod.rs:837` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/mod.rs:907` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/mod.rs:909` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/mod.rs:945` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/mod.rs:961` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/mod.rs:963` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/mod.rs:1006` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/mod.rs:1007` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:66` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:67` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:68` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:114` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:162` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:272` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:273` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:274` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:283` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:292` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:305` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:306` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:319` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:464` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:485` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:486` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:487` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:501` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:540` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:585` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:587` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:621` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:622` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:623` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
-| `crates/hoh-core/src/persistence/migration/tests.rs:668` | 既有生产源码范围/attempt/event/recovery 守卫保持原断言；pre-pr 的 workspace 步骤执行。 |
+| `crates/hoh-core/tests/delivery_public/mod.rs:42` | 原型升级后公开集成测试的当前版本期望为 5。 |
+| `crates/hoh-core/tests/delivery_public/mod.rs:583` | 原型升级后公开集成测试的当前版本期望为 5。 |
+| `crates/hoh-app/tests/recovery/drafting.rs:442` | 刻意保留失败/旧版本夹具的版本 2；不是当前产品 schema 版本。 |
+| `crates/hoh-app/tests/recovery/drafting.rs:458` | 刻意保留失败/旧版本夹具的版本 2；不是当前产品 schema 版本。 |
+| `crates/hoh-app/tests/recovery/drafting.rs:473` | 刻意保留失败/旧版本夹具的版本 2；不是当前产品 schema 版本。 |
+| `crates/hoh-app/tests/recovery/drafting.rs:476` | 刻意保留失败/旧版本夹具的版本 2；不是当前产品 schema 版本。 |
+| `crates/hoh-core/src/clippy_canary.rs:30` | 刻意触发 lint 的 pragma canary，保留；不表示产品当前 schema。 |
+| `crates/hoh-core/src/clippy_canary.rs:31` | 刻意触发 lint 的 pragma canary，保留；不表示产品当前 schema。 |
+| `crates/hoh-core/src/clippy_canary.rs:32` | 刻意触发 lint 的 pragma canary，保留；不表示产品当前 schema。 |
+| `crates/hoh-core/src/clippy_canary.rs:33` | 刻意触发 lint 的 pragma canary，保留；不表示产品当前 schema。 |
+| `crates/hoh-core/src/clippy_canary.rs:34` | 刻意触发 lint 的 pragma canary，保留；不表示产品当前 schema。 |
+| `crates/hoh-app/tests/service.rs:1002` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-app/src/host/mod.rs:339` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-app/tests/install.rs:1621` | 模式误命中注释中的 found: 69；与 schema 版本无关，保留。 |
+| `crates/hoh-app/tests/common/quiescent.rs:45` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-app/tests/common/quiescent.rs:249` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-app/tests/db_faults.rs:152` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-app/tests/db_faults.rs:156` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-app/tests/db_faults.rs:1213` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-app/tests/db_faults.rs:1222` | 更新错误消息的当前支持版本 4→5；较新库 7、退出码 78、库内容不变断言全部保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:109` | 当前 schema 5；较新 schema 拒绝场景为 found 6 / supported 5。 |
+| `crates/hoh-core/src/persistence/tests.rs:156` | 当前 schema 5；较新 schema 拒绝场景为 found 6 / supported 5。 |
+| `crates/hoh-core/src/persistence/tests.rs:158` | 当前 schema 5；较新 schema 拒绝场景为 found 6 / supported 5。 |
+| `crates/hoh-core/src/persistence/tests.rs:159` | 当前 schema 5；较新 schema 拒绝场景为 found 6 / supported 5。 |
+| `crates/hoh-core/src/persistence/tests.rs:160` | 当前 schema 5；较新 schema 拒绝场景为 found 6 / supported 5。 |
+| `crates/hoh-core/src/persistence/tests.rs:176` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:183` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:194` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:200` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:223` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:260` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:276` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:280` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:285` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:289` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:293` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:308` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:332` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:341` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:350` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:2104` | 历史迁移、语法边界、回滚或旧版本升级场景；1/2/3/4/5 是该测试显式迁移链的版本，按原断言保留。 |
+| `crates/hoh-core/src/persistence/tests.rs:2235` | 当前 schema 5；较新 schema 拒绝场景为 found 6 / supported 5。 |
+| `crates/hoh-core/src/persistence/mod.rs:9` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-core/src/persistence/mod.rs:321` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-core/src/persistence/mod.rs:322` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-core/src/persistence/mod.rs:529` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-core/src/persistence/mod.rs:837` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-core/src/persistence/mod.rs:907` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-core/src/persistence/mod.rs:909` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-core/src/persistence/mod.rs:945` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-core/src/persistence/mod.rs:961` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-core/src/persistence/mod.rs:963` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-core/src/persistence/mod.rs:1006` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-core/src/persistence/mod.rs:1007` | 版本读取/错误传播/显式旧库或较新库夹具，保留既有语义；本轮全套实际执行并检查。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:66` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:67` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:68` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:114` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:162` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:272` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:273` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:274` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:283` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:292` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:305` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:306` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:319` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:464` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:485` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:486` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:487` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:501` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:540` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:585` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:587` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:621` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:622` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:623` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
+| `crates/hoh-core/src/persistence/migration/tests.rs:668` | 迁移 runner、错误类型或历史迁移夹具；当前目标 5，历史中间版本/失败回滚值按场景保留。 |
 
 **counted-path**：`rg -n 'CountedStatement|Capture::start|counted::active|fn stmt|fn prepare|fn read_in_tx|fn ui_task_in_counted|classification\(' crates/hoh-core/src/persistence/query_sql.rs crates/hoh-core/src/persistence/query_sql/counted.rs crates/hoh-core/src/persistence/pages.rs crates/hoh-core/src/persistence/ui.rs crates/hoh-core/src/persistence/ui/backfill.rs crates/hoh-core/src/persistence/ui_projection.rs crates/hoh-core/src/persistence/ui_task.rs crates/hoh-core/src/persistence/ui/cr046/tests.rs` — **21 行**，exit **0**。
 
@@ -1029,7 +1048,7 @@ python3 scripts/product/m4measure shared -- cargo test -p hoh-client --locked --
 
 ### 8.2 M4-T02 实施与验收前验证清单
 
-0. **验证集合是 CI 的全部（DC-CR046b item 1）**：实施候选在推 PR 之前于自己的 worktree 跑 `bash scripts/dev/pre-pr.sh` 到结束：shellcheck、bootstrap dry run、bundle（`CI=1`）、static（fmt、dev/release 与 tui-acceptance 的 clippy、clippy canary、cargo deny 的 licenses/bans/sources、`persistence_scan.py`、`machine_path_scan.py`、`spawn_scan.py`）、workspace 构建与全部测试、特权故障矩阵两步、deny、deployment。每一步记录 exit 码；任何 NOT_RUN 步骤写明原因，未全部运行时不算完成。§6.3 是 Revision 3 原型上的这张表。手列套件不能替代它：round 1–3 的 100、301、500 与 Revision 3 自己发现的 release clippy 失败都出在手列集合之外的既有检查上。
+0. **验证集合是 CI 的全部（DC-CR046b item 1），再加冻结检查计划里 pre-pr 不跑的 `scripts/product/build.sh` 与 `scripts/product/recovery.sh`（CR046-601）**：实施候选在推 PR 之前于自己的 worktree 跑 `bash scripts/dev/pre-pr.sh` 到结束：shellcheck、bootstrap dry run、bundle（`CI=1`）、static（fmt、dev/release 与 tui-acceptance 的 clippy、clippy canary、cargo deny 的 licenses/bans/sources、`persistence_scan.py`、`machine_path_scan.py`、`spawn_scan.py`）、workspace 构建与全部测试、特权故障矩阵两步、deny、deployment。每一步记录 exit 码；任何 NOT_RUN 步骤写明原因，未全部运行时不算完成。§6.3 是 Revision 3 原型上的这张表。手列套件不能替代它：round 1–3 的 100、301、500 与 Revision 3 自己发现的 release clippy 失败都出在手列集合之外的既有检查上。
 1. **红→绿 TDD**：先在同基线 export 原样应用上一版补丁，完整跑 core（含 integration）、app UI/index/getRun 与 guard、client 套件，保存所有失败；不得用名字过滤代替完整套件。再以 MA2、M9、M10 和 TestBackend 的实际红灯固定本轮回归。实施七轴 N/16N（16 对 256：已完成 Run、未完成 Run、基线进程、`current=0` 活动、失效候选、generation 数量、同 writer 事务内的真实事件维护调用）以及 §6.2 的等价、空库和 rebuilding 测试，在 `1fcc1e26` 上确认读路径按 §1 的比例变红（已完成 Run 10.52×、基线进程 8.08×、`current=0` 活动 4.04×；失效候选与 generation、写侧是本 CR 新增的轴，改造前没有对应索引），再合入 `005` 与 reducer/reader。阈值是 ratio ≤ 1.5 且 fullscan 为 0。不以草稿的 306 为期望值。
 2. **CR-044 守卫**：完整调用链/连接 allow list、`cr046_rev2_maintenance_sql_bypass_guard`、`registered_query_plans_use_declared_identity_and_range_searches` 与 `s5_impl5_703`；M9 的新维护模块绕过必须被拒，M10 的每调用清缓存必须使热执行编译数非零。每条新增读取登记返回上界，七轴的 16N/N ≤1.5×，fullscan=0、warm compiled=0。写侧 `rev2_write_delta` 断言每个事件注册语句执行的**完整多重集**（§4.3-C 的 CR-046 预算加 §6.1 列出的既有 CR-044 路径），多一次常数成本语句也必须红（`m502-extra-headwinner`，CR046-502）。`inserted`/`insert_live`/`iteration_bounds`/`index_base` 的既有未登记 raw SQL 不在写侧计数与 baseline 绕过守卫内；T02 须把它们登记为 `StmtId` 或把绕过守卫扩到这些生产函数，并改正 `insert_live` 中“Production opens migration 004”的注释（CR046-501，§6.1）。位点清单必须从 §7.3 的命令重建，含 `rg -n '#\[path|include!\(' crates/hoh-core/src/persistence`（须 0 命中）。
 3. **等价与迁移**：`persistence::ui`（含 producers）、`ui_task`、`evidence_page`、`input_page`、`timeline`、`persistence::tests`、`crates/hoh-app/tests/ui_queries`（含 `s3_projection_ui` 与 HTTP 200 rebuilding）。必需命名测试含 `cr046_rev2_non_current_candidate_events_are_noops`（C1 REJECTED、C2 frozen superseded=[]、C2 开轮、C1 recovery stale、C2 accepted、Run COMPLETED，MA2 必红）、规范 id/跨 Run/早结束/缺字段/缺启动的进程测试、数字与 bool current 持久化。必需命名测试 `cr046_rev3_unrecoverable_judgment_keeps_winner_and_accepted_seq`（CR046-400）：d 在 S 接受并 COMPLETED，e 在 U>S 接受并 COMPLETED，再 `candidate.stale{cd, evidence_unrecoverable}`；断言事实行不变、d 的 accepted_seq 仍等于 S、getRun 的 baseline 是 e、回填全列相等；重打 accepted_seq 的变异下必须红。`cr046_rev2_real_producer_baseline_accept_complete_invalid_equivalence` 必须走真实 Store 的冻结→开轮→接受→完成→INVALID；audit 在每次提交逐 Run 比较 completed，以及权威 ACCEPTED 候选与前沿的候选 id、accepted_seq（`child_id(c,"accepted")` 事件 seq），不能仅比同 reducer 的 live/backfill；“前沿 ACCEPTED、权威非 ACCEPTED”只在 Run 未 COMPLETED 且候选权威状态为 STALE 时放行（CR046-401），已 COMPLETED 的 Run 没有例外。rebuilding 必须序列化为保留的 `baseline={commit:null,source:null}` 与另外三个 null 字段；TestBackend 同测 ready/rebuilding，后者不得显示“无”。
