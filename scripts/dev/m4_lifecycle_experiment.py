@@ -22,7 +22,13 @@ ended, the test root removed and no unit of this execution left in the real mana
 there is no proof: it checks that no cleanup record appears, the lock files are free, and the scopes' bounds end the
 whole tree in time; the test root and the socket are left by design, recorded, then removed by the experiment. The
 experiment signals nothing but the runner, the driver or the guardian it is told to end. rc_timeout, rc_cancel and
-rcgkill (a tools/run_check.py workload with an experiment-only frozen candidate) are listed in the matrix NOT_RUN.
+rcgkill (rows 4, 5 and 10, M4T03R23-103) run tools/run_check.py as the wrapper's workload with an experiment-only frozen
+candidate: a temporary git repository of its own (run_check.py, candidate.py and common.py copied byte for byte from
+this checkout, the check-plan schema) whose own one-check test plan runs the driver's phase command; never the real
+candidate or tests/check-plan.json. rc_timeout: run_check's --timeout (RC_TIMEOUT) ends its command's process group, the
+ending is the driver's receipt of that SIGTERM; rc_cancel: SIGTERM to run_check alone, by its recorded identity through a
+pidfd; rcgkill: killpg(pgid(run_check), SIGKILL), the pgid read before the signal with its member list (refused unless
+run_check leads the group and neither this experiment nor the wrapper is in it). A row is NOT_RUN only when it did not run.
 normal_delayed (not one of the 2x13) is the expected-failure negative: it passes only when exactly
 proof_within_30s_of_ending fails. Each cell records the real manager's units and the `__host` processes before and
 after it (observations: other sessions' units and hosts are not this experiment's).
@@ -32,18 +38,21 @@ Usage (run under the development test slot): flock <the test slot> \
   m4_measure> --helper <the release helper> --out <fresh dir> --root-parent <a directory on the project disk>
 """
 from __future__ import annotations
-import argparse, json, os, signal, subprocess, sys, time
+import argparse, json, os, shutil, signal, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'scripts/product/m4measure'
 PATHS = ('service', 'scope')
-# ADR-042 decision 10's thirteen rows, in its order. rc_timeout, rc_cancel and rcgkill need tools/run_check.py with an
-# experiment-only frozen candidate as the workload; this experiment does not make one (recorded NOT_RUN, never PASS).
+# ADR-042 decision 10's thirteen rows, in its order. rc_timeout, rc_cancel and rcgkill run tools/run_check.py with an
+# experiment-only frozen candidate as the wrapper's workload (frozen_candidate below).
 ROWS = ('normal', 'fail', 'timeout', 'rc_timeout', 'rc_cancel', 'cancel', 'drvkill', 'sigkill', 'setsid', 'rcgkill',
         'gkill', 'forkexit', 'dkill')
 RUN_CHECK_ROWS = ('rc_timeout', 'rc_cancel', 'rcgkill')
-MODES = tuple(m for m in ROWS if m not in RUN_CHECK_ROWS)
+MODES = ROWS
+RC_TIMEOUT = 90  # rc_timeout's run_check --timeout: after the driver's ready (about 15-40 s), long before the phase limit
+CHECK_ID = 'lifecycle'
+RC_TOOLS = ('tools/run_check.py', 'tools/candidate.py', 'tools/common.py', 'contracts/check-plan.schema.json')
 DELAYED = 'normal_delayed'  # the expected-failure negative, outside the 2x13
 DRIVER = ROOT / 'scripts/dev/m4_lifecycle_driver.py'
 SETUP_LIMIT = 240
@@ -59,6 +68,66 @@ def alive(pid: int, start: str) -> bool:
 
 
 PROOF_BOUND = 30
+
+
+def phase_argv(limit: int) -> list:
+    limits = {'debug_integration': 1, 'release_build': 1, 'fixture_verify': 1, 'backfill': 1, 'measure': limit}
+    return [sys.executable, str(PKG), 'phase', 'measure', '--dry-run-limits', json.dumps(limits), '--',
+            sys.executable, str(DRIVER)]
+
+
+def sha256(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def frozen_candidate(parent: Path) -> dict:
+    """The experiment-only frozen candidate of rows 4, 5 and 10 (M4T03R23-103): a temporary git repository of its own
+    under `parent`, never the real candidate or tests/check-plan.json. run_check.py, candidate.py and common.py are
+    copied byte for byte from this checkout (their sha256 recorded and compared); its own test plan has one check,
+    CHECK_ID, whose argv is the driver's phase command (the same as the other rows' workload). Frozen with its own
+    tools/candidate.py; run_check verifies it before and after the command, as it would any candidate."""
+    root = Path(tempfile.mkdtemp(prefix='m4t03-lifecycle-rccand-', dir=parent))
+    for rel in RC_TOOLS:
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / rel, root / rel)
+    (root / '.gitignore').write_text('.hoh-dev/\n__pycache__/\n')
+    plan = {'schema_version': '1.0', 'plan_id': 'm4t03-lifecycle-experiment',
+            'description': 'Experiment only (ADR-042 decision 10 rows 4, 5, 10): never acceptance evidence.',
+            'checks': {CHECK_ID: {'mode': 'product', 'argv': phase_argv(SETUP_LIMIT + 600), 'timeout_seconds': 1800,
+                                  'description': 'the lifecycle driver phase command under the measurement wrapper'}}}
+    (root / 'plan.json').write_text(json.dumps(plan, indent=2) + '\n')
+    (root / 'spec.json').write_text(json.dumps({'experiment': 'M4-T03 lifecycle rows 4, 5, 10; not a spec'}) + '\n')
+    (root / 'environment.json').write_text(json.dumps({'experiment': True}) + '\n')
+    git = ['git', '-c', 'user.name=m4-lifecycle-experiment', '-c', 'user.email=experiment@localhost',
+           '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false']
+    for args in (['init', '-q'], ['add', '-A'], ['commit', '-q', '-m', 'experiment-only candidate']):
+        subprocess.run([*git, *args], cwd=root, check=True, capture_output=True, text=True)
+    manifest = root / '.hoh-dev/candidate.json'
+    r = subprocess.run([sys.executable, str(root / 'tools/candidate.py'), 'freeze', '--spec', str(root / 'spec.json'),
+                        '--environment', str(root / 'environment.json'), '--test-plan', str(root / 'plan.json'),
+                        '--out', str(manifest)], cwd=root, capture_output=True, text=True,
+                       env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
+    if r.returncode != 0:
+        raise RuntimeError(f'freezing the experiment candidate failed: {r.stderr}')
+    return {'root': str(root), 'candidate_file': str(manifest), 'candidate': json.loads(manifest.read_text()),
+            'plan': plan, 'tools': {rel: {'copied': sha256(root / rel), 'checkout': sha256(ROOT / rel)} for rel in RC_TOOLS}}
+
+
+def group_members(pgid: int) -> list:
+    """Every process whose process group is `pgid`: pid, start time and argv, read from /proc."""
+    out = []
+    for d in Path('/proc').iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            fields = (d / 'stat').read_text().rsplit(')', 1)[1].split()
+            if int(fields[2]) == pgid:
+                out.append({'pid': int(d.name), 'start': fields[19],
+                            'argv': (d / 'cmdline').read_bytes().decode(errors='replace').split('\0')[:8]})
+        except (OSError, IndexError, ValueError):
+            pass
+    return out
 
 
 def lifecycle_checks(ending_mono, trigger_mono, proof_mono, bound: float = PROOF_BOUND) -> dict:
@@ -129,14 +198,54 @@ def real_state() -> dict:
     return {'units': units, 'hosts': hosts}
 
 
-def case(release: dict, path: str, mode: str, out: Path, root_parent: Path) -> dict:
+def signal_run_check(mode: str, wrapper_out: Path, wrapper_pid: int, out: Path) -> dict:
+    """Rows 5 and 10 (M4T03R23-103): the exact victim, read before the signal from the wrapper's record of its workload
+    (run_check's pid and start time). rc_cancel: SIGTERM to run_check alone through a pidfd. rcgkill:
+    killpg(pgid(run_check), SIGKILL), the pgid and its member list read before the signal while run_check, its leader,
+    is held alive by the pidfd (so the pgid cannot be reused); refused, and nothing signalled, unless run_check leads its
+    group and neither this experiment nor the wrapper is a member."""
+    rec: dict = {'mode': mode, 'signalled': False}
+    try:
+        work = json.loads((wrapper_out / 'wrapper.json').read_text())['workload']
+        pid, start = int(work['pid']), str(work['start'])
+        fd = os.pidfd_open(pid)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        rec['refused'] = f'run_check not read or not alive: {type(exc).__name__}: {exc}'
+        (out / f'{mode}.json').write_text(json.dumps(rec, indent=2) + '\n')
+        return rec
+    rec['run_check'] = {'pid': pid, 'start': start}
+    try:
+        if not alive(pid, start):
+            rec['refused'] = 'the pid is no longer the recorded run_check'
+        elif mode == 'rc_cancel':
+            rec.update(signal='SIGTERM', signal_mono=time.monotonic())
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+            rec['signalled'] = True
+        else:
+            pgid = os.getpgid(pid)
+            members = group_members(pgid)
+            rec.update(pgid=pgid, members=members, own_pgid=os.getpgid(0), wrapper_pid=wrapper_pid)
+            if pgid != pid or {os.getpid(), wrapper_pid} & {m['pid'] for m in members} or os.getpgid(0) == pgid:
+                rec['refused'] = 'run_check does not lead its own group, or the group holds this experiment or the wrapper'
+            elif not alive(pid, start):
+                rec['refused'] = 'run_check ended while its group was read'
+            else:
+                rec.update(signal='SIGKILL', signal_mono=time.monotonic())
+                os.killpg(pgid, signal.SIGKILL)
+                rec['signalled'] = True
+    finally:
+        os.close(fd)
+    (out / f'{mode}.json').write_text(json.dumps(rec, indent=2) + '\n')
+    return rec
+
+
+def case(release: dict, path: str, mode: str, out: Path, root_parent: Path, rc_cand: dict | None = None) -> dict:
     out.mkdir(parents=True)
     locks = out / 'locks'
     sys.path.insert(0, str(PKG))
     import locks as lk
     lk.fixture_init(lk.LockSet.fixture(locks))
     limit = TIMEOUT_LIMIT if mode == 'timeout' else SETUP_LIMIT + 600
-    limits = {'debug_integration': 1, 'release_build': 1, 'fixture_verify': 1, 'backfill': 1, 'measure': limit}
     driver_mode = {'normal': 'normal', DELAYED: 'normal', 'fail': 'fail', 'forkexit': 'forkexit',
                    'setsid': 'setsid'}.get(mode, 'hang')
     exec_id = time.strftime('%Y%m%dT%H%M%S', time.gmtime()) + f'-{path[:2]}{mode[:2]}'
@@ -147,21 +256,34 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path) -> d
     bound = ['--scope-max-s', str(DKILL_BOUND)] if mode == 'dkill' else []
     argv = [sys.executable, str(PKG), 'exclusive', '--fixture-locks', str(locks), '--wait-cap', '5', '--exec-id', exec_id,
             '--out', str(wrapper_out), *bound, '--']
-    phase_argv = [sys.executable, str(PKG), 'phase', 'measure', '--dry-run-limits', json.dumps(limits), '--',
-                  sys.executable, str(DRIVER)]
+    command = phase_argv(limit)
+    rc_out = None
+    if mode in RUN_CHECK_ROWS:
+        # Rows 4, 5, 10: the workload is run_check with the experiment-only frozen candidate; its one check is the same
+        # phase command (M4T03R23-103).
+        rc_out = Path(rc_cand['root']) / '.hoh-dev/evidence' / f'{path}-{mode}'
+        command = [sys.executable, str(Path(rc_cand['root']) / 'tools/run_check.py'), '--check-id', CHECK_ID,
+                   '--candidate-file', rc_cand['candidate_file'], '--out', str(rc_out),
+                   *(['--timeout', str(RC_TIMEOUT)] if mode == 'rc_timeout' else [])]
     # normal_delayed: the phase command ends at E, the workload about E+40, so the cleanup is triggered only then.
-    argv += (['sh', '-c', '"$@"; rc=$?; sleep 40; exit $rc', 'sh', *phase_argv] if mode == DELAYED else phase_argv)
+    argv += (['sh', '-c', '"$@"; rc=$?; sleep 40; exit $rc', 'sh', *command] if mode == DELAYED else command)
     before = real_state()
     t0 = time.monotonic()
+    victim = None
     with open(out / 'wrapper.stdout', 'wb') as so, open(out / 'wrapper.stderr', 'wb') as se:
         p = subprocess.Popen(argv, env=env, stdout=so, stderr=se, start_new_session=True)
         ready = out / 'driver/ready'
         while not ready.exists() and p.poll() is None and time.monotonic() - t0 < SETUP_LIMIT:
             time.sleep(0.2)
-        got_ready = ready.exists()
+        ready_seen = time.monotonic() if ready.exists() else None
+        # M4T03R23-100 pattern a: a ready first seen after SETUP_LIMIT is not ready within it.
+        got_ready = ready_seen is not None and ready_seen - t0 <= SETUP_LIMIT
         identities = json.loads((out / 'driver/identities.json').read_text()) if got_ready else None
         ended_at = None
-        if got_ready and mode == 'cancel':
+        if got_ready and mode in ('rc_cancel', 'rcgkill'):
+            victim = signal_run_check(mode, wrapper_out, p.pid, out)
+            ended_at = victim.get('signal_mono')
+        elif got_ready and mode == 'cancel':
             ended_at = time.monotonic()
             p.send_signal(signal.SIGTERM)
         elif got_ready and mode in ('sigkill', 'setsid'):
@@ -172,7 +294,8 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path) -> d
             k = subprocess.run(['systemctl', '--user', 'kill', '-s', 'KILL', f'hoh-m4-guardian-{exec_id}.service'],
                                capture_output=True, text=True, timeout=15)
             p.send_signal(signal.SIGKILL)
-            (out / 'dkill.json').write_text(json.dumps({'exit': k.returncode, 'stderr': k.stderr}) + '\n')
+            victim = {'guardian_kill_exit': k.returncode, 'stderr': k.stderr}
+            (out / 'dkill.json').write_text(json.dumps(victim) + '\n')
         elif got_ready and mode == 'drvkill':  # only the driver process, by its recorded identity, through a pidfd
             drv = identities['driver']
             fd = os.pidfd_open(drv['pid'])
@@ -188,7 +311,8 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path) -> d
             ended_at = time.monotonic()
             k = subprocess.run(['systemctl', '--user', 'kill', '-s', 'KILL', f'hoh-m4-guardian-{exec_id}.service'],
                                capture_output=True, text=True, timeout=15)
-            (out / 'gkill.json').write_text(json.dumps({'exit': k.returncode, 'stderr': k.stderr}) + '\n')
+            victim = {'guardian_kill_exit': k.returncode, 'stderr': k.stderr}
+            (out / 'gkill.json').write_text(json.dumps(victim) + '\n')
         elif not got_ready and p.poll() is None:
             p.send_signal(signal.SIGTERM)
         try:
@@ -228,8 +352,21 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path) -> d
     proof_mono = (cleanup.get('finished') or {}).get('mono')
     trigger_mono = (cleanup.get('trigger') or {}).get('mono')
     phase = {}
-    if (wrapper_out / 'm4/phases/measure.json').exists():
-        phase = json.loads((wrapper_out / 'm4/phases/measure.json').read_text())
+    evidence = rc_out / 'artifacts' if rc_out is not None else wrapper_out   # run_check's HOH_EVIDENCE_DIR
+    if (evidence / 'm4/phases/measure.json').exists():
+        phase = json.loads((evidence / 'm4/phases/measure.json').read_text())
+    execution = {}
+    if rc_out is not None:
+        if (rc_out / 'execution.json').exists():
+            execution = json.loads((rc_out / 'execution.json').read_text())
+        if rc_out.exists():
+            shutil.copytree(rc_out, out / 'run_check')   # run_check's own records, kept with this cell
+    received = []
+    if (out / 'driver/signals.jsonl').exists():
+        received = [json.loads(line) for line in (out / 'driver/signals.jsonl').read_text().splitlines() if line.strip()]
+    if mode == 'rc_timeout':
+        # The ending is run_check's timeout: the moment its SIGTERM to the command's process group reached the driver.
+        ended_at = next((r['mono'] for r in received if r['signal'] == 'SIGTERM'), None)
     # The ending, measured: normal/fail end when the phase's command ended; a timeout when the runner reached the limit.
     if mode in ('normal', 'fail', 'forkexit', DELAYED):
         ended_at = (phase.get('ended') or {}).get('mono')
@@ -256,6 +393,20 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path) -> d
     }
     if mode in ('forkexit', 'setsid'):
         checks['unregistered_child_recorded'] = bool(unregistered) and (mode != 'setsid' or extra.get('pgid') == extra['pid'])
+    if mode in ('gkill', 'dkill'):   # M4T03R23-102 pattern c: the kill's own result is checked
+        checks['guardian_kill_sent'] = (victim or {}).get('guardian_kill_exit') == 0
+    if mode in RUN_CHECK_ROWS:
+        checks['driver_ready_before_the_ending'] = ready_seen is not None and ended_at is not None and ready_seen < ended_at
+        if mode == 'rc_timeout':
+            checks['run_check_timed_out'] = execution.get('timed_out') is True and execution.get('exit_code') == 124
+        elif mode == 'rc_cancel':
+            checks['run_check_cancelled'] = bool(victim and victim.get('signalled')) and execution.get('exit_code') == 130
+        else:
+            ws = (wrapper_rec.get('workload') or {})
+            checks['run_check_group_killed'] = bool(victim and victim.get('signalled')) and not execution \
+                and ws.get('exit') == -signal.SIGKILL
+            checks['group_members_ended'] = bool(victim and victim.get('members')) and not any(
+                alive(m['pid'], m['start']) for m in victim['members'])
     socket = Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}'), 'hoh-m4', f'{exec_id}.sock')
     socket_left = socket.exists()
     if mode == 'dkill':
@@ -286,8 +437,11 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path) -> d
               'intervals': intervals,
               'phase': {k: phase.get(k) for k in ('status', 'reason', 'limit_seconds', 'elapsed_seconds', 'exit')},
               'still_alive': still, 'units_left': left, 'roots_left': roots_left, 'socket_left': socket_left,
-              'unregistered_child': extra or None, 'dead_after_s': dead_after_s, 'checks': checks,
-              'ok': all(checks.values())}
+              'unregistered_child': extra or None, 'dead_after_s': dead_after_s, 'victim': victim,
+              'ready_seen_mono': ready_seen, 'driver_signals': received,
+              'run_check': ({'execution': execution, 'out': str(out / 'run_check'),
+                             'timeout_s': RC_TIMEOUT if mode == 'rc_timeout' else None} if rc_out is not None else None),
+              'checks': checks, 'ok': all(checks.values())}
     if mode == DELAYED:
         # The negative passes only when exactly proof_within_30s_of_ending fails (decision 10).
         others = {k: v for k, v in checks.items() if k not in intervals['checks']}
@@ -313,23 +467,37 @@ def main() -> int:
         return 64
     a.out.mkdir(parents=True, exist_ok=True)
     release = {'hoh': a.hoh.resolve(), 'm4_measure': a.m4_measure.resolve(), 'helper': a.helper.resolve()}
-    results = []
-    for path in a.paths.split(','):
-        for mode in a.modes.split(','):
-            if mode in RUN_CHECK_ROWS:
-                raise SystemExit(f'{mode} needs tools/run_check.py with an experiment-only frozen candidate')
-            r = case(release, path, mode, a.out / f'{path}-{mode}', a.root_parent.resolve())
-            results.append(r)
-            print(f'{path:8} {mode:8} ok={r["ok"]} proof_s={r["proof_s"]} ending_to_proof_s={r["ending_to_proof_s"]} '
-                  f'failed={[k for k, v in r["checks"].items() if not v]}', flush=True)
+    modes = a.modes.split(',')
+    unknown = [m for m in modes if m not in ROWS + (DELAYED,)]
+    if unknown:
+        print(f'unknown modes: {unknown}', file=sys.stderr)
+        return 64
+    results, rc_cand = [], None
+    try:
+        if any(m in RUN_CHECK_ROWS for m in modes):
+            rc_cand = frozen_candidate(a.root_parent.resolve())
+            (a.out / 'rc-candidate').mkdir()
+            for name in ('plan.json', '.hoh-dev/candidate.json'):
+                shutil.copyfile(Path(rc_cand['root']) / name, a.out / 'rc-candidate' / Path(name).name)
+        for path in a.paths.split(','):
+            for mode in modes:
+                r = case(release, path, mode, a.out / f'{path}-{mode}', a.root_parent.resolve(), rc_cand)
+                results.append(r)
+                print(f'{path:8} {mode:10} ok={r["ok"]} proof_s={r["proof_s"]} ending_to_proof_s={r["ending_to_proof_s"]} '
+                      f'failed={[k for k, v in r["checks"].items() if not v]}', flush=True)
+    finally:
+        if rc_cand is not None:   # this experiment's own temporary repository, by its recorded path
+            shutil.rmtree(rc_cand['root'], ignore_errors=True)
     matrix = [{'row': i + 1, 'mode': m, 'path': path,
-               'status': ('NOT_RUN' if m in RUN_CHECK_ROWS else
-                          next(('PASS' if r['ok'] else 'FAIL' for r in results if r['mode'] == m and r['path'] == path),
-                               'NOT_RUN'))}
+               'status': next(('PASS' if r['ok'] else 'FAIL' for r in results if r['mode'] == m and r['path'] == path),
+                              'NOT_RUN')}
               for path in PATHS for i, m in enumerate(ROWS)]
     summary = {'label': 'M4-T03 lifecycle delivery experiment (product+synthetic fixture agent; not live, not gate evidence)',
                'release': {k: str(v) for k, v in release.items()}, 'matrix': matrix,
-               'not_run': {m: 'needs tools/run_check.py and an experiment-only frozen candidate' for m in RUN_CHECK_ROWS},
+               'rc_candidate': None if rc_cand is None else {
+                   'candidate_id': rc_cand['candidate']['candidate_id'], 'git_commit': rc_cand['candidate']['git_commit'],
+                   'plan': rc_cand['plan'], 'tools': rc_cand['tools'], 'root_removed': not Path(rc_cand['root']).exists(),
+                   'label': 'experiment-only frozen candidate; never the real candidate or tests/check-plan.json'},
                'results': results, 'ok': all(r['ok'] for r in results)}
     (a.out / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     return 0 if summary['ok'] else 1

@@ -14,7 +14,7 @@ Environment: M4_DRIVER_PATH, M4_DRIVER_MODE, M4_DRIVER_OUT, M4_ROOT_PARENT, M4_H
 wrapper's HOH_M4_EXEC_ID / HOH_M4_GUARDIAN.
 """
 from __future__ import annotations
-import json, os, subprocess, sys, time
+import json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 PKG = Path(__file__).resolve().parents[2] / 'scripts/product/m4measure'
@@ -76,6 +76,16 @@ def main() -> int:
     if mode == 'fail':
         print('the driver fails on purpose (lifecycle experiment)', file=sys.stderr)
         return 1
+
+    def received(sig, _frame):
+        # When the stop reached this process (rc_timeout's ending: run_check's SIGTERM to its command's group), then
+        # the default action, so the driver ends as it did without the record.
+        with open(out / 'signals.jsonl', 'a') as f:
+            f.write(json.dumps({'signal': signal.Signals(sig).name, 'mono': time.monotonic()}) + '\n')
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, received)
     while True:
         time.sleep(1)
 

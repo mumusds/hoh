@@ -4031,4 +4031,64 @@ class R23PatternSites(unittest.TestCase):
         chain.p.show=lambda *a:{'ActiveState':'active','SubState':'running','MainPID':'5'}
         self.assertFalse(chain.stop_host()['ok'])
 
+
+class R23RunCheckRows(unittest.TestCase):
+    """M4T03R23-103: the lifecycle experiment's rows 4, 5 and 10 run tools/run_check.py with an experiment-only frozen
+    candidate, and signal exact victims. Synthetic: a temporary repository and dummy processes, never the real candidate,
+    never tests/check-plan.json, never measurement evidence."""
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0,str(ROOT/'scripts/dev'))
+        import m4_lifecycle_experiment as experiment
+        cls.x=experiment
+    def test_the_experiment_candidate_is_frozen_on_its_own_plan_and_verifies(self):
+        parent=tmpdir(self);cand=self.x.frozen_candidate(parent)
+        root=Path(cand['root']);self.assertTrue(root.is_relative_to(parent))
+        self.assertEqual(list(cand['plan']['checks']),[self.x.CHECK_ID])
+        argv=cand['plan']['checks'][self.x.CHECK_ID]['argv']
+        self.assertEqual(argv[-1],str(self.x.DRIVER));self.assertIn('phase',argv)
+        self.assertEqual(cand['candidate']['test_plan']['path'],'plan.json')
+        for rel,h in cand['tools'].items():self.assertEqual(h['copied'],h['checkout'],rel)
+        r=subprocess.run([sys.executable,str(root/'tools/candidate.py'),'verify',cand['candidate_file']],cwd=root,
+                         capture_output=True,text=True,env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1'))
+        self.assertEqual(r.returncode,0,r.stderr)
+        # run_check refuses any command but the planned one: the frozen plan is what runs.
+        out=root/'.hoh-dev/evidence/refused'
+        r=subprocess.run([sys.executable,str(root/'tools/run_check.py'),'--check-id',self.x.CHECK_ID,'--candidate-file',
+                          cand['candidate_file'],'--out',str(out),'--','true'],cwd=root,capture_output=True,text=True,
+                         env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1'))
+        self.assertEqual(r.returncode,1);self.assertIn('differs from the frozen check plan',r.stderr)
+    def wrapper_record(self,d,child):
+        start=proc.start_time(child.pid)
+        (d/'wrapper.json').write_text(json.dumps({'workload':{'pid':child.pid,'start':start}}));return start
+    def child(self,**kw):
+        c=subprocess.Popen(['sleep','30'],**kw)
+        def reap():
+            if c.poll() is None:c.kill()
+            c.wait(10)
+        self.addCleanup(reap);return c
+    def test_rcgkill_reads_the_group_before_its_signal_and_ends_every_member(self):
+        d=tmpdir(self);leader=self.child(start_new_session=True);self.wrapper_record(d,leader)
+        rec=self.x.signal_run_check('rcgkill',d,-1,d)
+        self.assertTrue(rec['signalled'],rec);self.assertEqual(rec['pgid'],leader.pid)
+        self.assertEqual([m['pid'] for m in rec['members']],[leader.pid])
+        self.assertEqual(leader.wait(10),-signal.SIGKILL)
+        self.assertEqual(json.loads((d/'rcgkill.json').read_text())['signal'],'SIGKILL')
+    def test_rcgkill_refuses_a_group_this_process_or_the_wrapper_is_in(self):
+        d=tmpdir(self);same=self.child();self.wrapper_record(d,same)   # in this test runner's own group
+        rec=self.x.signal_run_check('rcgkill',d,-1,d)
+        self.assertFalse(rec['signalled'],rec);self.assertIn('refused',rec);self.assertIsNone(same.poll())
+        d=tmpdir(self);leader=self.child(start_new_session=True);self.wrapper_record(d,leader)
+        rec=self.x.signal_run_check('rcgkill',d,leader.pid,d)   # the wrapper named as a member
+        self.assertFalse(rec['signalled'],rec);self.assertIsNone(leader.poll())
+    def test_rc_cancel_signals_run_check_alone_by_its_recorded_identity(self):
+        d=tmpdir(self);run_check=self.child(start_new_session=True);self.wrapper_record(d,run_check)
+        rec=self.x.signal_run_check('rc_cancel',d,-1,d)
+        self.assertTrue(rec['signalled']);self.assertEqual(rec['signal'],'SIGTERM')
+        self.assertEqual(run_check.wait(10),-signal.SIGTERM)
+        d=tmpdir(self);other=self.child(start_new_session=True)
+        (d/'wrapper.json').write_text(json.dumps({'workload':{'pid':other.pid,'start':'1'}}))   # not that process
+        rec=self.x.signal_run_check('rc_cancel',d,-1,d)
+        self.assertFalse(rec['signalled'],rec);self.assertIsNone(other.poll())
+
 if __name__=='__main__':unittest.main()
