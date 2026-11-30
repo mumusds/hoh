@@ -1688,6 +1688,64 @@ async fn m4t03s5_205_artifact_search_refuses_a_fifo_without_opening_it() -> R {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn m4t03int2_r1_artifact_search_answers_collected_when_gc_runs_between_lookup_and_open() -> R
+{
+    // M4T03INT2-R1 (= M4T03I2-101/205): the route takes slice 4's read pin after its lookup and re-reads the
+    // tombstone, as `GET /v1/artifacts/{id}` does. A collection that removes the file in that window yields
+    // 404 `collected`, never `missing_file`. The debug seam runs the real GC there, deterministically.
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let (sha, path) = register_raw_artifact(
+        dir.path(),
+        "art-gc-race",
+        b"needle collected by gc",
+        "text/plain",
+    )?;
+    std::fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_times(
+            std::fs::FileTimes::new().set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            ),
+        )?;
+    let before = host
+        .store()
+        .reader()?
+        .artifact_record("art-gc-race")?
+        .ok_or("registered artifact")?;
+    assert!(!before.tombstoned);
+    assert_eq!(before.sha256, sha);
+    host.debug_collect_objects_before_artifact_search_open(Duration::from_secs(48 * 3600));
+    let reply = get(&host, "/v1/artifacts/art-gc-race/search?query=needle").await?;
+    assert!(
+        !path.exists(),
+        "the seam must have collected the object before the open"
+    );
+    assert_eq!(
+        reply.status,
+        404,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    let body = reply.json()?;
+    assert_eq!(body["code"], json!("ARTIFACT_NOT_FOUND"));
+    assert_eq!(
+        body["details"]["reason"],
+        json!("collected"),
+        "a GC in the lookup/open window is reported as collected, not as a missing file"
+    );
+    assert!(!String::from_utf8_lossy(&reply.body).contains("needle"));
+    // The seam is one shot: a second request reads the tombstone at its first lookup like any other request.
+    let again = get(&host, "/v1/artifacts/art-gc-race/search?query=needle").await?;
+    assert_eq!(again.status, 404);
+    assert_eq!(again.json()?["details"]["reason"], json!("collected"));
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
 /// Synchronous barrier on `FaultHooks::before_commit` so a test can observe state strictly before COMMIT.
 #[derive(Debug)]
 struct CommitBarrier {

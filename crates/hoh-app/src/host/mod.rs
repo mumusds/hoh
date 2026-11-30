@@ -557,6 +557,8 @@ impl Host {
             root: config.project.clone(),
             search_cache: artifact_search::SearchValidationCache::new(),
             sse_stats: http::SseHostStats::default(),
+            #[cfg(debug_assertions)]
+            collect_before_artifact_search_open: Mutex::new(None),
         });
         // What the host starts (super::begun) keeps its shared state, and with it the store whose writer holds the
         // project's lock (ADR-016 decision 12): the lock goes only once every counted task and step has ended
@@ -757,6 +759,17 @@ impl Host {
     /// of a host built in the test target (CR-006 F3).
     pub fn store(&self) -> &Store {
         &self.shared.store
+    }
+
+    /// Debug builds only (M4T03INT2-R1): the next `searchArtifact` request collects unreferenced objects older than
+    /// `grace` after its tombstone lookup and before its read pin, so the GC race is driven deterministically.
+    #[cfg(debug_assertions)]
+    pub fn debug_collect_objects_before_artifact_search_open(&self, grace: std::time::Duration) {
+        *self
+            .shared
+            .collect_before_artifact_search_open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(grace);
     }
 
     /// How many event streams are open now (docs/adr/ADR-021.md decision 6: an attach that does not pick a run
