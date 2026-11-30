@@ -1910,11 +1910,14 @@ impl App {
     }
 
     /// Editor bytes for `HOH_DEBUG_TUI_DRAFT`. The product loop writes them; tests do not.
+    /// Release builds do not compile the hook, so the accessor is debug-only too.
+    #[cfg(debug_assertions)]
     pub(crate) fn draft_debug(&self) -> &str {
         self.editor.text()
     }
 
     /// Selected target for `HOH_DEBUG_TUI_DRAFT`. Empty when the draft names none.
+    #[cfg(debug_assertions)]
     pub(crate) fn target_debug(&self) -> &str {
         self.input_target.as_deref().unwrap_or("")
     }
