@@ -4795,6 +4795,20 @@ class R23cWait(unittest.TestCase):
         clock[0]=100.0;m.scope_state=lambda name:{'exit':0,'LoadState':'not-found'}
         with mock.patch('time.monotonic',side_effect=lambda:clock[0]):rec=m.cleanup(130.0)
         self.assertIs(rec['ok'],True,rec)
+    def test_a_group_teardown_whose_last_readback_came_after_its_deadline_is_unproven(self):
+        import lifecycle
+        from unittest import mock
+        m=lifecycle.Manifest.__new__(lifecycle.Manifest);m.real_env={};m.processes=[];m.cgroups=[];m.units=[];m.scopes=[]
+        clock=[100.0];m.roots=[{'path':'/nonexistent/r23c-root','group':'release'}]
+        def late_removal(path):
+            clock[0]=130.2;return 'absent'
+        with mock.patch('time.monotonic',side_effect=lambda:clock[0]),mock.patch.object(lifecycle,'remove_root',late_removal):
+            rec=m.group_teardown(130.0)
+        self.assertIs(rec['ok'],False,rec);self.assertIn('after its deadline',rec['problems'][0])
+        clock[0]=100.0
+        with mock.patch('time.monotonic',side_effect=lambda:clock[0]),\
+             mock.patch.object(lifecycle,'remove_root',lambda path:'absent'):
+            self.assertIs(m.group_teardown(130.0)['ok'],True)
     def test_the_wait_primitives_take_the_completion_time_themselves(self):
         import deadline,threading
         from unittest import mock
