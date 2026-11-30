@@ -560,3 +560,64 @@ fn s4fix1_mr3_error_view_keeps_reason() -> R {
     assert!(view.contains("Permission denied"), "{view}");
     Ok(())
 }
+
+#[test]
+fn s4fix1_mr5_removing_only_excl_cannot_open_an_existing_name() -> R {
+    let dir = project(false)?;
+    let (path, fd) = open_exports_dir(dir.path())?;
+    let created = Mutex::new(Vec::new());
+    let result = create_temp_export_file(&path, &fd, &|name| {
+        // Create a collision for this exact proposal, independent of other tests' sequence use.
+        let entry = path.join(name);
+        std::fs::write(&entry, b"owned before openat")
+            .map_err(|e| super::super::io_err(&entry, e))?;
+        let ino = std::fs::metadata(&entry)
+            .map_err(|e| super::super::io_err(&entry, e))?
+            .ino();
+        created.lock().unwrap().push((entry, ino));
+        Ok(())
+    });
+    assert!(
+        result.is_err(),
+        "O_EXCL must refuse opening an existing name even without TRUNC"
+    );
+    let created = created.lock().unwrap();
+    assert_eq!(created.len(), 1000);
+    for (entry, ino) in created.iter() {
+        assert_eq!(std::fs::read(entry)?, b"owned before openat");
+        assert_eq!(std::fs::metadata(entry)?.ino(), *ino);
+    }
+    Ok(())
+}
+
+#[test]
+fn s4fix1_mr4_nonzero_exit_refused_even_with_all_paths_on_stdout() -> R {
+    let dir = project(true)?;
+    let paths = vec![
+        ".hoh/exports".to_owned(),
+        format!(".hoh/exports/{}.txt", "0".repeat(64)),
+        format!(".hoh/exports/.export-{}-0.tmp", std::process::id()),
+    ];
+    let spawner = hooked(move |_, command| {
+        if command.get_args().any(|arg| arg == "check-ignore") {
+            // Fault-injected helper response: complete stdout cannot authorize a failed check.
+            // The preceding rev-parse and ls-files still run real Git. This is not live Git output.
+            *command = Command::new("sh");
+            command
+                .args([
+                    "-c",
+                    "printf '%s\\0' \"$@\"; printf 'injected check failure\\n' >&2; exit 128",
+                    "s4fix1-check-ignore-fixture",
+                ])
+                .args(&paths)
+                .stdout(std::process::Stdio::piped());
+        }
+        Ok(())
+    });
+    let result = check_exports_ignored(dir.path(), spawner, None);
+    assert!(
+        matches!(result, Err(ExportError::IgnoreRuleMissing { .. })),
+        "nonzero exit must be rejected independently of stdout coverage: {result:?}"
+    );
+    Ok(())
+}
