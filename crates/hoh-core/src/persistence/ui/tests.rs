@@ -1397,3 +1397,76 @@ fn test_064_01_cr044_all_legacy_repair_payloads_are_ambiguous() -> R {
     }
     Ok(())
 }
+
+#[test]
+fn test_064_01_m4t03s5_956_version_1_checkpoint_carrying_handoff_tuple_is_refused() -> R {
+    let mut conn = db()?;
+    // One handoff.prepared source whose `from` tuple is larger than the 1 MiB input budget of a batch: the
+    // batch stops inside the tuple, so the persisted checkpoint carries Shape::HandoffTuple.
+    let payload = json!({"role":"developer","role_epoch":9,
+        "from":{"role_epoch":7,"session_id":"raw-from","zz_pad":"x".repeat(2 << 20)},
+        "to":{"role_epoch":9,"session_id":"raw-to"}});
+    let seq: i64 = conn.query_row("SELECT coalesce(max(seq),0)+1 FROM events", [], |r| {
+        r.get(0)
+    })?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r','handoff.prepared',?2,'now')",
+        params![format!("event/{seq}"), payload.to_string()],
+    )?;
+    inserted(&conn, seq, Some("r"), "handoff.prepared", &payload)?;
+    begin_new_generation(&conn, 1, seq)?;
+    let state = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    assert!(!state.index_ready);
+    assert_eq!(state.pending_seq, Some(seq));
+    let mut key: Value =
+        serde_json::from_str(state.pending_key.as_deref().ok_or("no checkpoint")?)?;
+    let shapes: Vec<&str> = key["parser"]["frames"]
+        .as_array()
+        .ok_or("parser frames")?
+        .iter()
+        .map(|f| f["shape"].as_str().unwrap_or_default())
+        .collect();
+    assert!(
+        shapes.contains(&"HandoffTuple"),
+        "the fixture must stop inside the handoff tuple: {shapes:?}"
+    );
+    // A checkpoint written by a build whose Shape had no HandoffTuple variant says version 1; a version-1
+    // checkpoint that carries the new shape is refused by the typed check, never resumed.
+    key["version"] = json!(1);
+    conn.execute(
+        "UPDATE ui_index_generations SET pending_key=?1 WHERE generation=?2",
+        params![key.to_string(), state.generation],
+    )?;
+    match backfill(&mut conn, &super::super::writer::Ctx::quiet()) {
+        Err(PersistError::IntegrityViolation(m)) => {
+            assert_eq!(m, "invalid UI source sub-checkpoint")
+        }
+        other => {
+            return Err(format!(
+                "a version-1 checkpoint carrying Shape::HandoffTuple was accepted: {other:?}"
+            )
+            .into());
+        }
+    }
+    assert_eq!(status(&conn)?.indexed_through, 0);
+    // The checkpoint this build writes for the same shape is version 2.
+    conn.execute(
+        "UPDATE ui_index_generations SET pending_key=?1 WHERE generation=?2",
+        params![state.pending_key, state.generation],
+    )?;
+    let fresh: Value = serde_json::from_str(state.pending_key.as_deref().ok_or("no checkpoint")?)?;
+    assert_eq!(fresh["version"], json!(2));
+    let mut resumed = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    let mut batches = 1;
+    while !resumed.index_ready {
+        resumed = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+        batches += 1;
+        assert!(
+            batches < 10,
+            "the version-2 checkpoint must resume: {resumed:?}"
+        );
+    }
+    assert_eq!(resumed.indexed_through, seq);
+    assert_eq!(resumed.pending_key, None);
+    Ok(())
+}
