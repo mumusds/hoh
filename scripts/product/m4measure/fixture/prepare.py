@@ -70,7 +70,7 @@ def on_signal(sig, _frame):
 
 
 def git(*args: str, text: bool = True):
-    r = subprocess.run(['git', '-C', str(REPO), *args], capture_output=True, text=text)
+    r = subprocess.run(['git', '-C', str(REPO), *args], capture_output=True, text=text, timeout=build.GIT_S)
     if r.returncode != 0:
         raise PrepareError(f'git {" ".join(args)}: exit {r.returncode}: {r.stderr if text else r.stderr.decode()}')
     return r.stdout

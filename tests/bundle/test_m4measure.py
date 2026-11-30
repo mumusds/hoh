@@ -3770,7 +3770,7 @@ class R23LifecycleEdges(unittest.TestCase):
             now[0]+=70.0;return 0 if now[0]>121 else None
         client=types.SimpleNamespace(poll=poll,result=lambda:(0,''))
         import deadline
-        watch=backfill.ClientWatch();watch.client=client
+        watch=backfill.ClientWatch();watch.watched=client
         with mock.patch.object(deadline,'now',side_effect=lambda:now[0]),mock.patch.object(backfill.time,'sleep'):
             rec=backfill.client_result(watch,0.0)
         self.assertTrue(rec['facility_fail'],rec)
@@ -3896,14 +3896,14 @@ class R23LifecycleEdges(unittest.TestCase):
         root=tmpdir(self);(root/'host.log').write_bytes(b'a'*32);reader=backfill_log.HostLog(root,32,5)
         self.addCleanup(reader.close);reader.poll()
         (root/'host.log').rename(root/'host.log.1');(root/'host.log').write_bytes(b'b'*32)
-        original=reader._open;fired=[False]
-        def replace_before_open(name):
-            if not fired[0]:
-                fired[0]=True;(root/'host.log').unlink();(root/'host.log').write_bytes(b'c'*8)
-            return original(name)
-        with mock.patch.object(reader,'_open',side_effect=replace_before_open):
+        # DC-R23c item 4: the replacement comes right after the reader's first contact with B (an open now; see
+        # R23bHostLog): before it, B was never observed by this reader.
+        def replace():
+            (root/'host.log').unlink();(root/'host.log').write_bytes(b'c'*8)
+        fired,a,b=R23bHostLog.after_first_contact(reader,lambda held:replace())
+        with a,b:
             with self.assertRaises(backfill_log.LogError) as e:reader.poll()
-        self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED')
+        self.assertTrue(fired);self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED')
     def test_a_short_middle_segment_leaves_no_descriptor_open(self):
         # M4T03R23-105, the reviewer's experiment: the new segments' _full check failed outside the cleanup that owns
         # them; after reader.close() two descriptors were still open.
@@ -3924,7 +3924,8 @@ class R23LifecycleEdges(unittest.TestCase):
             try:st=os.fstat(seg.fd)
             except OSError:continue
             if (st.st_dev,st.st_ino)==seg.id:leaked.append(seg.name);os.close(seg.fd)
-        self.assertEqual([s.name for s in opened],['host.log.1','host.log'])
+        # host.log is opened first, at its first observation (DC-R23c item 4), then host.log.1 by the snapshot.
+        self.assertEqual(sorted(s.name for s in opened),['host.log','host.log.1'])
         self.assertEqual(leaked,[])
 
 
@@ -4311,7 +4312,7 @@ class R23bClone(unittest.TestCase):
         clock=[0.0];watch=backfill.ClientWatch()
         def poll():
             clock[0]+=50.0;return 0 if clock[0]>130 else None
-        watch.client=types.SimpleNamespace(poll=poll,result=lambda:(0,''))
+        watch.watched=types.SimpleNamespace(poll=poll,result=lambda:(0,''))
         with mock.patch('time.monotonic',side_effect=lambda:clock[0]),mock.patch.object(backfill.time,'sleep'):
             rec=backfill.client_result(watch,0.0)
         self.assertTrue(rec['facility_fail'],rec);self.assertEqual(rec['ended_after_s'],150.0)
