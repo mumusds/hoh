@@ -39,6 +39,9 @@ from typing import Callable, Optional
 import backfill_log
 import candidate_readback
 import clone_project
+import deadline
+from deadline import Deadline, within
+from owned import Owned, all_ended
 
 POLL_S = 0.05
 FIRST_READY_S = 30.0
@@ -46,11 +49,15 @@ RECONCILE_S = 30.0
 READY_S = 30.0
 CLIENT_FACILITY_S = 120.0
 BACKFILL_S = 600.0
+HEALTHZ_S = 1.0          # one /healthz request, clamped to what is left of its bound
+KILL_END_S = 30.0        # SIGKILL to the host's end (a facility wait: the bounds are judged from kill_mono)
+CLIENT_STOP_S = 60.0     # an early exit's stop of the client, and the wait for its end
 DEFAULT_SEGMENT_BYTES, DEFAULT_SEGMENTS = 8388608, 5
 
 
 def mono():
-    return time.monotonic()
+    """deadline.now(), kept for the component tests (crates/hoh-app/tests/m4_backfill/service.py)."""
+    return deadline.now()
 
 
 def start_time(pid):
@@ -73,9 +80,10 @@ def host_json(project):
         return None
 
 
-def healthz(port, timeout=1.0):
+def healthz(port, dl):
+    """One GET /healthz within `dl` (a Deadline): True on a 200."""
     try:
-        c = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=dl.remaining())
         try:
             c.request('GET', '/healthz', headers={'Host': f'127.0.0.1:{port}'})
             return c.getresponse().status == 200
@@ -100,68 +108,67 @@ def wait_ready(project, since, limit, not_pid=None, poll=None):
     """Poll host.json for a live host other than `not_pid` and /healthz; {'identity', 'host', 'ready_mono',
     'late_mono'}. Ready is the completion of a 200 by `since + limit` (M4T03R23-100): each /healthz timeout is clamped to
     what is left, and an answer completed after the bound is only recorded (`late_mono`), never ready."""
-    end = since + limit
+    bound = Deadline(since + limit)
     identity = late = None
-    while mono() < end:
+    while not bound.expired():
         if poll:
             poll()
         info = host_json(project)
         if info and isinstance(info.get('pid'), int) and info['pid'] != not_pid:
             start = start_time(info['pid'])
-            left = end - mono()
-            if start is not None and left > 0:
+            if start is not None and not bound.expired():
                 identity = (info['pid'], start, boot_id())
-                if healthz(info['port'], timeout=min(1.0, left)):
-                    done = mono()
-                    if done <= end:
+                if healthz(info['port'], Deadline(bound.end).earliest(Deadline.after(HEALTHZ_S))):
+                    done = deadline.now()
+                    if bound.accept(done):
                         return {'identity': identity, 'host': info, 'ready_mono': done, 'late_mono': None}
                     late = done
                     break
-        time.sleep(max(0.0, min(POLL_S, end - mono())))
+        bound.sleep(POLL_S)
     return {'identity': identity, 'host': None, 'ready_mono': None, 'late_mono': late}
 
 
-def kill(identity, timeout=30.0):
+def kill(identity):
     """SIGKILL the host named by (pid, start time) through a pidfd opened before its start time is read again; wait
-    for its end. (kill_mono, ended_mono); never a signal to another process."""
+    for its end (KILL_END_S, a facility wait). (kill_mono, ended_mono); never a signal to another process."""
     pid, start, _boot = identity
     fd = os.pidfd_open(pid)
     try:
         if start_time(pid) != start:
             raise ProcessLookupError(f'{pid} is no longer the host started at {start}')
         signal.pidfd_send_signal(fd, signal.SIGKILL)
-        killed = mono()
+        killed = deadline.now()
+        bound = Deadline.after(KILL_END_S, killed)
         p = select.poll()
         p.register(fd, select.POLLIN)
-        if not p.poll(timeout * 1000):
-            raise TimeoutError(f'host {pid} did not end within {timeout} s of SIGKILL')
-        return killed, mono()
+        if not p.poll(bound.remaining() * 1000):
+            raise TimeoutError(f'host {pid} did not end within {KILL_END_S} s of SIGKILL')
+        return killed, deadline.now()
     finally:
         os.close(fd)
 
 
-def sse_reconcile(host, after, end):
-    """The receipt time of the first `reconcile.completed` after seq `after` on the host's SSE stream, received by
-    `end` (CLOCK_MONOTONIC), else None (M4T03R23-100): every socket wait is clamped to what is left of the bound and a
-    line received after it does not count."""
+def sse_reconcile(host, after, bound):
+    """The receipt time of the first `reconcile.completed` after seq `after` on the host's SSE stream, received
+    within `bound` (a Deadline), else None (M4T03R23-100): every socket wait is clamped to what is left of the bound and
+    a line received after it does not count."""
     port, token = host['port'], host['token']
-    left = end - mono()
-    if left <= 0:
+    if bound.expired():
         return None
-    c = http.client.HTTPConnection('127.0.0.1', port, timeout=left)
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=bound.remaining())
     try:
         c.request('GET', f'/v1/events?after={int(after)}&kinds=reconcile.completed',
                   headers={'Host': f'127.0.0.1:{port}', 'X-HoH-Token': token, 'Accept': 'text/event-stream'})
         sock = c.sock   # kept: a response that will close takes the connection over and c.sock becomes None
-        if (left := end - mono()) <= 0:
+        if bound.expired():
             return None
-        sock.settimeout(left)
+        sock.settimeout(bound.remaining())
         r = c.getresponse()
         if r.status != 200:
             return None
         seen = b''
-        while (left := end - mono()) > 0:
-            sock.settimeout(left)
+        while not bound.expired():
+            sock.settimeout(bound.remaining())
             try:
                 chunk = r.read1(65536)
             except TimeoutError:
@@ -170,8 +177,8 @@ def sse_reconcile(host, after, end):
                 return None
             seen += chunk
             if b'reconcile.completed' in seen:
-                got = mono()
-                return got if got <= end else None
+                got = deadline.now()
+                return got if bound.accept(got) else None
         return None
     except (OSError, ValueError):
         return None
@@ -191,11 +198,20 @@ class LaunchError(ValueError):
 class Launch:
     """How the subcase starts its client and reads its unit: the release dispatcher's private manager (R2) or a test's
     own manager. `client()` starts `hoh attach <run> --output json` and returns an object with `poll()` (exit code or
-    None) and `result()` (exit, stderr); `unit(pid)` reads back the unit of a host (MainPID must be pid); `stop()`
-    stops the host through its unit."""
+    None) and `result()` (exit, stderr), or None when it started nothing (component tests); `unit(pid)` reads back the
+    unit of a host (MainPID must be pid); `stop()` stops the host through its unit.
+
+    The client's duties (DC-R23b item 2, M4T03R23-300): `client_stop(client)` stops it by `client_identity`, which is
+    known before the start (the private manager's client unit name), also when `client()` raised partway (client None);
+    `client_ended(client)` reads back True, False or None (unknown). Without them the object's own `stop()` is used and
+    it has ended when `poll()` is not None; a client the subcase cannot stop and that has not ended blocks the next
+    clone."""
     client: Callable[[], object]
     unit: Callable[[int], dict]
     stop: Callable[[], dict]
+    client_identity: object = None
+    client_stop: Optional[Callable[[object], dict]] = None
+    client_ended: Optional[Callable[[object], Optional[bool]]] = None
 
 
 @dataclass
@@ -236,28 +252,55 @@ def records_of(log):
 
 def subcase(name, project, launch, *, deadline=None, **kw):
     """Run one clone (`_subcase`), every helper read in it clamped to the clone's deadline (pattern a, M4T03R23-100)."""
-    deadline = deadline or (mono() + BACKFILL_S)
-    with candidate_readback.budget(deadline):
-        return _subcase(name, project, launch, deadline=deadline, **kw)
+    end = deadline or (deadline_now() + BACKFILL_S)
+    with candidate_readback.budget(Deadline(end)):
+        return _subcase(name, project, launch, deadline=end, **kw)
+
+
+def deadline_now():
+    return deadline.now()
+
+
+class ClientWatch:
+    """The client's end, observed and cached while the backfill runs (M4T03R23-302): `observe()` is called from every
+    poll of the subcase, and the client's 120 s bound is judged by the cached time its end was first seen."""
+
+    def __init__(self):
+        self.client = None
+        self.ended_at = None
+
+    def observe(self):
+        if self.client is not None and self.ended_at is None and self.client.poll() is not None:
+            self.ended_at = deadline.now()
 
 
 def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readback=None, ranges=None,
              deadline=None, hooks=None, rebind=False, fixture_root=None):
     """Run one clone. Returns its record (also written to `out`, the m4/backfill/<clone>.json path). With `rebind`
     (the release entry; needs `helper`), the clone step of D-R3-1 runs before the first client call and its checks
-    after each host start; `fixture_root` is the prepared fixture's root, which the step refuses to write under."""
+    after each host start; `fixture_root` is the prepared fixture's root, which the step refuses to write under.
+
+    Everything the clone starts or holds is an `Owned` duty registered before its start (DC-R23b item 2): host.log's
+    descriptors, the host (by its unit, before the client that starts it) and the client. Leaving the clone, normally or
+    early, ends each and reads back whether it ended; `resources_ended` is True only when every one did, and the phase
+    starts the next clone only then (M4T03R23-300)."""
     hooks = hooks or Hooks()
     project = Path(project)
     segment_bytes, segments = observability(project)
     rec = {'clone': name, 'project': str(project), 'kill': kill_it, 'status': 'FAIL', 'failures': [],
            'log_segment_bytes': segment_bytes, 'log_segments': segments, 'bounds_s': {
-               'first_ready': FIRST_READY_S, 'kill_reconcile': RECONCILE_S, 'kill_ready': READY_S}}
+               'first_ready': FIRST_READY_S, 'kill_reconcile': RECONCILE_S, 'kill_ready': READY_S,
+               'client_facility': CLIENT_FACILITY_S}}
     bad = rec['failures']
-    deadline = deadline or (mono() + BACKFILL_S)
+    budget = Deadline(deadline or (deadline_now() + BACKFILL_S))
+    owner = Owned(f'backfill-{name}')
     log = backfill_log.HostLog(project / '.hoh', segment_bytes, segments)
+    owner.register('descriptors', str(project / '.hoh/host.log*'), stop=log.close, ended=lambda: log.open_count() == 0)
     attached = [False]
+    watch = ClientWatch()
 
     def poll_log():
+        watch.observe()
         if not attached[0]:
             if hooks.attach_when is not None and not hooks.attach_when():
                 return
@@ -266,9 +309,45 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
 
     hosts = []
     seen = []                 # every host identity observed, ready or not: each must have ended after the stop (c)
-    launched = [False]        # (b) the clone's host and client are this subcase's to stop from the first client call
-    client = [None]
     stopped = [False]
+
+    def stop_host():
+        try:
+            rec['stop'] = launch.stop()
+        except (OSError, ValueError) as exc:
+            bad.append({'code': getattr(exc, 'code', 'BACKFILL_STOP'), 'detail': f'stop: {exc}'})
+            raise
+        stopped[0] = True
+        return rec['stop']
+
+    def host_ended():
+        alive = [list(i) for i in dict.fromkeys(i for i in seen if i) if start_time(i[0]) == i[1]]
+        if alive:
+            bad.append({'code': 'BACKFILL_STOP', 'detail': f'hosts not ended after the stop: {alive}'})
+        return stopped[0] and not alive
+
+    def stop_client(client):
+        if launch.client_stop is not None:
+            return launch.client_stop(client)
+        if client is not None and client.poll() is None and callable(getattr(client, 'stop', None)):
+            return client.stop()
+        return None
+
+    def client_ended(client):
+        if launch.client_ended is not None:
+            return launch.client_ended(client)
+        return True if client is None else client.poll() is not None
+
+    box = {}                  # the client, once its start returned
+
+    def client_duty_stop():
+        return stop_client(box.get('client'))
+
+    def client_duty_ended():
+        if 'client' not in box:   # the start raised partway: only the launch's readback by identity can tell
+            return launch.client_ended(None) if launch.client_ended is not None else None
+        return client_ended(box['client'])
+
     t0 = None
     try:
         if rebind:
@@ -280,15 +359,20 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
             if mismatched:
                 bad += mismatched
                 return rec
-        t0 = mono()
+        t0 = deadline_now()
         rec['t0_mono'] = t0
-        launched[0] = True    # before the call: a client call that fails may still have started the host
-        client[0] = launch.client()
-        first = wait_ready(project, t0, min(FIRST_READY_S, deadline - t0), poll=poll_log)
+        # (b) Registered before the client call: a client call that fails may still have started the host and the
+        # client; each is stopped by an identity known before the start (the host's unit, the client's unit).
+        host_duty = owner.register('host', name, stop=stop_host, ended=host_ended)
+        box['client'] = owner.own('client', launch.client_identity, start=lambda: launch.client(),
+                                  stop=client_duty_stop, ended=client_duty_ended)
+        client_duty = owner.duties[-1]
+        watch.client = box['client']
+        first = wait_ready(project, t0, min(FIRST_READY_S, budget.end - t0), poll=poll_log)
         seen.append(first['identity'])
         if first.get('late_mono') is not None:
             rec['first_ready_late_s'] = first['late_mono'] - t0
-        if first['ready_mono'] is None or first['ready_mono'] - t0 > FIRST_READY_S:
+        if not within(t0, first['ready_mono'], FIRST_READY_S):
             bad.append({'code': 'BACKFILL_FIRST_READY_BOUND', 'detail': f'no ready host within {FIRST_READY_S} s',
                         'identity': first['identity']})
             return rec
@@ -303,7 +387,7 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
             bad += clone_project.after_start(helper, project, rec['project_row'], host=first['host'])
         poll_log()
         trigger = ready_line = None
-        while mono() < deadline:
+        while not budget.expired():
             poll_log()
             found, _ = records_of(log)
             mine = [r for r in found if r.identity == ident and r.kind == 'progress']
@@ -314,9 +398,9 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
             else:
                 ready_line = next((r for r in mine if r.index_ready), None)
                 if ready_line is not None:
-                    rec['index_ready_s'] = mono() - t0
+                    rec['index_ready_s'] = deadline_now() - t0
                     break
-            time.sleep(POLL_S)
+            budget.sleep(POLL_S)
         if kill_it:
             if trigger is None:
                 bad.append({'code': 'BACKFILL_KILL_MISSED', 'detail': 'no progress line with 0 < indexed_through < '
@@ -340,12 +424,12 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
             rec['bytes_at_immediate_reread'] = len(stream)
             if hooks.before_restart:
                 hooks.before_restart()
-            second = wait_ready(project, kill_mono, min(READY_S, deadline - kill_mono), not_pid=ident[0],
+            second = wait_ready(project, kill_mono, min(READY_S, budget.end - kill_mono), not_pid=ident[0],
                                 poll=poll_log)
             seen.append(second['identity'])
             if second.get('late_mono') is not None:
                 rec['kill_ready_late_s'] = second['late_mono'] - kill_mono
-            if second['ready_mono'] is None or second['ready_mono'] - kill_mono > READY_S:
+            if not within(kill_mono, second['ready_mono'], READY_S):
                 bad.append({'code': 'BACKFILL_READY_BOUND', 'detail': f'no restarted ready host within {READY_S} s'})
                 return rec
             restarted = second['identity']
@@ -356,18 +440,19 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
             if rebind:
                 bad += clone_project.after_start(helper, project, rec['project_row'], host=second['host'])
             rec['kill_ready_s'] = second['ready_mono'] - kill_mono
-            got = sse_reconcile(second['host'], trigger.target_watermark, min(deadline, kill_mono + RECONCILE_S))
+            got = sse_reconcile(second['host'], trigger.target_watermark,
+                                Deadline.after(RECONCILE_S, kill_mono).earliest(budget))
             rec['kill_reconcile_s'] = None if got is None else got - kill_mono
-            if got is None or got - kill_mono > RECONCILE_S:
+            if not within(kill_mono, got, RECONCILE_S):
                 bad.append({'code': 'BACKFILL_RECONCILE_BOUND', 'detail': f'no reconcile.completed within {RECONCILE_S} s'})
             # The restarted host's first begin (and, for the delayed reread, a progress after it).
             def restarted_wrote():
                 f, _ = records_of(log)
                 kinds = [r.kind for r in f if r.identity == restarted]
                 return 'begin' in kinds and (not hooks.reread_after_restart_progress or 'progress' in kinds)
-            while mono() < deadline and not restarted_wrote():
+            while not budget.expired() and not restarted_wrote():
                 poll_log()
-                time.sleep(POLL_S)
+                budget.sleep(POLL_S)
             stream = log.reread() if hooks.reread_after_restart_progress else stream
             rec['bytes_at_reread'] = len(stream)
             found, _ = records_of(log)
@@ -378,23 +463,26 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
                 rec['last_progress_is_restarted'] = bool(found) and [r for r in found if r.kind == 'progress'][-1].identity == restarted
             ident = restarted
         ready_at = None
-        while mono() < deadline:
+        while not budget.expired():
             poll_log()
             found, _ = records_of(log)
             if any(r.identity == ident and r.index_ready for r in found):
-                ready_at = mono()
+                ready_at = deadline_now()
                 break
-            time.sleep(POLL_S)
-        if ready_at is not None and ready_at <= deadline:
+            budget.sleep(POLL_S)
+        if budget.accept(ready_at):
             rec['index_ready_s'] = ready_at - t0
         else:   # (a) judged by when the line was read, never by a read that started before the deadline
             rec['index_ready_late_s'] = None if ready_at is None else ready_at - t0
             bad.append({'code': 'BACKFILL_NOT_READY', 'detail': 'index_ready=true not read before the deadline'})
-        rec['client'] = client_result(client[0], t0)
+        rec['client'] = client_result(watch, t0)
         if rec['client'].get('facility_fail'):
             bad.append({'code': 'BACKFILL_CLIENT_FACILITY', 'detail': rec['client']})
-        rec['stop'] = launch.stop()
-        stopped[0] = True
+        # The client's and the host's ends, proven (c) before the stopped host's log and store are read.
+        owner.end(client_duty)
+        owner.end(host_duty)
+        if not stopped[0]:
+            return rec
         log.reread()
         found, torn = records_of(log)
         kills = [(hosts[0], hosts[1])] if kill_it and len(hosts) == 2 else []
@@ -422,47 +510,56 @@ def _subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readba
         bad.append({'code': getattr(exc, 'code', 'BACKFILL_FACILITY'), 'detail': str(exc)})
         return rec
     finally:
-        if launched[0] and not stopped[0]:
-            # (b) An early end (a bound missed, the kill window missed, a failed client call) still stops the clone's
-            # host and waits for its client before the next clone (M4T03R23-101).
-            try:
-                rec['stop'] = launch.stop()
-                stopped[0] = True
-            except (OSError, ValueError) as exc:
-                bad.append({'code': getattr(exc, 'code', 'BACKFILL_STOP'), 'detail': f'stop: {exc}'})
-            if client[0] is not None and 'client' not in rec:
-                rec['client'] = client_result(client[0], t0)
-        # (c) The stop is checked: every host identity this clone saw has ended, else the clone FAILS and the phase
-        # starts no further clone (`host_down`, M4T03R23-102).
-        alive = [list(i) for i in dict.fromkeys(i for i in seen if i) if start_time(i[0]) == i[1]]
-        if alive:
-            bad.append({'code': 'BACKFILL_STOP', 'detail': f'hosts not ended after the stop: {alive}'})
-        rec['host_down'] = not launched[0] or (stopped[0] and not alive)
-        rec['status'] = 'FAIL' if bad else 'PASS'
-        rec['reason'] = bad[0]['code'] if bad else None
+        # (b)(c) Every duty ended newest first (an early end stops the client, then the host, then the descriptors),
+        # each read back; the phase starts no further clone unless all are True (M4T03R23-101/-102/-300).
         try:
-            log.close()
+            rows = owner.close()
         finally:
+            rows = owner.rows()
+            rec['resources'] = rows
+            rec['resources_ended'] = all_ended(rows)
+            rec['host_down'] = next((r.get('ended') for r in rows if r['kind'] == 'host'), True) is True
+            if not rec['resources_ended']:
+                bad.append({'code': 'BACKFILL_STOP', 'detail': {
+                    'not_proven_ended': [{k: r.get(k) for k in ('kind', 'identity', 'ended', 'stop_error',
+                                                                 'ended_error')} for r in rows if r.get('ended') is not True]}})
+            if 'client' not in rec and box.get('client') is not None:
+                rec['client'] = client_observation(watch)
+            rec['status'] = 'FAIL' if bad else 'PASS'
+            rec['reason'] = bad[0]['code'] if bad else None
             if out is not None:
                 Path(out).parent.mkdir(parents=True, exist_ok=True)
                 Path(out).write_text(json.dumps(rec, indent=1, sort_keys=True, default=str) + '\n')
 
 
-def client_result(client, t0):
-    """The client's exit and stderr (facility observation): not seen ended within 120 s of t0 is a facility FAIL, judged
-    by when its end was observed (M4T03R23-100)."""
-    end = t0 + CLIENT_FACILITY_S
-    while True:
-        ended, at = client.poll(), mono()
-        if ended is not None or at >= end:
-            break
-        time.sleep(max(0.0, min(POLL_S, end - at)))
-    if ended is None or at > end:
-        return {'exit': ended, 'facility_fail': True, 'detail': f'client not ended within {CLIENT_FACILITY_S} s'}
-    exit_code, stderr = client.result()
+def client_observation(watch):
+    """An early end's record of the client: its exit if it ended by itself before the stop, else none."""
+    if watch.client is None:
+        return {'exit': None, 'started': False}
+    watch.observe()
+    if watch.ended_at is None:
+        return {'exit': None, 'ended_by_itself': False}
+    return {'exit': watch.client.poll(), 'ended_by_itself': True}
+
+
+def client_result(watch, t0):
+    """The client's exit and stderr (facility observation): not ended within 120 s of t0 is a facility FAIL, judged by
+    the cached time its end was first seen while the backfill ran (M4T03R23-100, -302); a client still running when
+    the index is ready is watched on to the end of its own bound, never to the backfill's."""
+    bound = Deadline(t0 + CLIENT_FACILITY_S)
+    watch.observe()
+    while watch.client is not None and watch.ended_at is None and not bound.expired():
+        bound.sleep(POLL_S)
+        watch.observe()
+    if watch.client is None:
+        return {'exit': None, 'facility_fail': False, 'started': False}
+    if not bound.accept(watch.ended_at):
+        return {'exit': watch.client.poll(), 'facility_fail': True, 'ended_after_s': None if watch.ended_at is None
+                else watch.ended_at - t0, 'detail': f'client not ended within {CLIENT_FACILITY_S} s'}
+    exit_code, stderr = watch.client.result()
     # No exit code: the client's unit failed (its barrier's own record says why), a facility failure too.
     return {'exit': exit_code, 'stderr_tail': stderr[-2000:], 'facility_fail': exit_code is None,
-            'within_client_wait': exit_code == 0}
+            'within_client_wait': exit_code == 0, 'ended_s': watch.ended_at - t0}
 
 
 def release_phase(evidence, limit_s, say):
@@ -489,7 +586,7 @@ def release_phase(evidence, limit_s, say):
         from fixture import disk
         run_id = manifest['readback']['iterations'][0][0]
         clones = [(c['name'], Path(c['root']) / 'project') for c in record['clones']]
-        deadline = mono() + min(limit_s, BACKFILL_S)
+        end = deadline_now() + min(limit_s, BACKFILL_S)
         service = private.Backfill(disk.DISK_PARENT, collect.begin(evidence)['exec_id'], hoh, [p for _n, p in clones])
         results = []
         try:
@@ -497,11 +594,12 @@ def release_phase(evidence, limit_s, say):
             for name, project in clones:
                 rec = subcase(name, project, service.launch(name, project, run_id), kill_it=name == 'backfill-kill',
                               out=None, helper=helper, fixture_readback=manifest['readback'], ranges=ranges,
-                              deadline=deadline, rebind=True, fixture_root=fixture['root'])
+                              deadline=end, rebind=True, fixture_root=fixture['root'])
                 collect.bound_json(evidence, evidence / 'm4/backfill' / f'{name}.json', {'backfill': rec})
                 results.append(rec)
-                if rec.get('host_down') is not True:
-                    # (c) A clone whose host was not proven stopped blocks the next one (M4T03R23-102).
+                if rec.get('resources_ended') is not True:
+                    # (c) A clone with any resource not proven ended (False or unknown) blocks the next one
+                    # (M4T03R23-102, -300).
                     summary['not_started'] = [n for n, _p in clones[len(results):]]
                     break
         finally:

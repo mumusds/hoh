@@ -168,8 +168,12 @@ def cmd_register(a) -> int:
     return 0 if r.get('ok') else 1
 
 
+OUTER_CGROUP_S = 10.0     # the outer scope's ControlGroup read back after its systemd-run
+TEARDOWN_STATUS_S = 5.0   # one teardown_status request, clamped to the guardian's segment deadline
+
+
 def cmd_outer_scope(a) -> int:
-    import subprocess, time
+    import subprocess
     from proc import start_time
     argv = command(a)
     if not a.name.startswith('hoh-m4-manager-') or not argv:
@@ -189,20 +193,21 @@ def cmd_outer_scope(a) -> int:
     except client.GuardianError as exc:
         say(f'FAIL: outer scope not registered: {exc}')
         return 1
+    import deadline, owned
     env = wrapper.real_manager_env()
     child = subprocess.Popen([*lifecycle.scope_argv(unit, runtime_max, ['Delegate=yes']), *argv], env=env)
-    end, cg = time.monotonic() + 10, ''
-    while not cg and time.monotonic() < end and child.poll() is None:
+    bound, cg = deadline.Deadline.after(OUTER_CGROUP_S), ''
+    while not cg and not bound.expired() and child.poll() is None:
         try:
-            cg = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'ControlGroup', '--value'], env=env,
-                                capture_output=True, text=True, timeout=max(0.01, end - time.monotonic())).stdout.strip()
+            cg = owned.run(['systemctl', '--user', 'show', unit, '-p', 'ControlGroup', '--value'], env=env,
+                           capture_output=True, text=True, timeout=bound.remaining(floor=0.01)).stdout.strip()
         except subprocess.TimeoutExpired:
             cg = ''
-        if cg and time.monotonic() > end:   # M4T03R23-100 pattern a: read only after the 10 s is not read
+        if cg and not bound.accept(deadline.now()):   # M4T03R23-100 pattern a: read only after the 10 s is not read
             cg = ''
             break
         if not cg:
-            time.sleep(0.05)
+            bound.sleep(0.05)
     if not cg:
         say(f'FAIL: {unit} has no cgroup')
         child.kill()
@@ -252,20 +257,21 @@ def save_protocol_record(name, data):
 
 
 def cmd_teardown(a):
-    import time
+    from deadline import Deadline
     try:
         ack = client.from_env({'op': 'teardown', 'group': a.group})
         if not ack.get('ok'):
             say(f'CLEANUP_UNPROVEN: {ack.get("error")}')
             return 1
-        while time.monotonic() < ack['segment_deadline_mono']:
-            r = client.from_env({'op': 'teardown_status'}, timeout=max(.01, min(5, ack['segment_deadline_mono']-time.monotonic())))
+        segment = Deadline(ack['segment_deadline_mono'])
+        while not segment.reached():
+            r = client.from_env({'op': 'teardown_status'}, timeout=segment.remaining(TEARDOWN_STATUS_S, floor=0.01))
             if r.get('done'):
                 proof = r['proof']
                 save_protocol_record('teardown', proof)
                 print(json.dumps(proof))
                 return 0 if proof['ok'] else 1
-            time.sleep(.2)
+            segment.sleep(.2)
         say('CLEANUP_UNPROVEN: segment deadline')
         return 1
     except (client.GuardianError, locks.InheritError, OSError, ValueError) as exc:

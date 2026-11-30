@@ -52,6 +52,8 @@ import argparse, fcntl, hashlib, json, os, signal, subprocess, sys, time
 from pathlib import Path
 import lifecycle, locks
 from proc import Gated, append_jsonl, cgroup_of, now, start_time, stat_fields, write_json
+import owned
+from deadline import Deadline, now as clock_now
 
 PKG = Path(__file__).resolve().parent
 sys.path.append(str(PKG / 'fixture'))
@@ -66,6 +68,10 @@ FORWARD_GRACE = 120.0
 KILL_GRACE = 10.0
 DRAIN_S = 5.0
 SETTLE_S = 30.0
+SHOW_S = 15           # one systemctl readback of the real manager
+SYSTEMCTL_S = 30      # one systemctl action (a stop: its result is read back after it)
+SCOPE_REACH_S = 10.0  # the gated command reaching its transient scope's cgroup
+WAIT_STEP_S = 0.2     # one wait for the command's end between the forwarded signals and the scans
 SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
@@ -98,9 +104,9 @@ def loaded_scopes(ls: locks.LockSet, env: dict | None = None) -> list[str]:
     be asked (fail closed)."""
     pattern = f'{UNIT_PREFIX}{tag(ls)}*.scope'
     try:
-        r = subprocess.run(['systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend', '--no-pager',
-                            '--type=scope', pattern], env=env or real_env(), capture_output=True, text=True,
-                           timeout=15)
+        r = owned.run(['systemctl', '--user', 'list-units', '--all', '--plain', '--no-legend', '--no-pager',
+                       '--type=scope', pattern], env=env or real_env(), capture_output=True, text=True,
+                      timeout=SHOW_S)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise PrepareError(f'systemctl list-units {pattern}: {exc}') from None
     if r.returncode != 0:
@@ -113,8 +119,8 @@ def loaded_scopes(ls: locks.LockSet, env: dict | None = None) -> list[str]:
 def show(unit: str, env: dict) -> dict:
     """Id, LoadState, ActiveState, ControlGroup and InvocationID of a unit of the real user manager."""
     try:
-        r = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'Id,LoadState,ActiveState,ControlGroup,'
-                            'InvocationID'], env=env, capture_output=True, text=True, timeout=15)
+        r = owned.run(['systemctl', '--user', 'show', unit, '-p', 'Id,LoadState,ActiveState,ControlGroup,'
+                       'InvocationID'], env=env, capture_output=True, text=True, timeout=SHOW_S)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {'exit': None, 'error': str(exc)}
     props = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
@@ -123,7 +129,7 @@ def show(unit: str, env: dict) -> dict:
 
 def systemctl(args: list[str], env: dict) -> dict:
     try:
-        r = subprocess.run(['systemctl', '--user', *args], env=env, capture_output=True, text=True, timeout=30)
+        r = owned.run(['systemctl', '--user', *args], env=env, capture_output=True, text=True, timeout=SYSTEMCTL_S)
         return {'argv': ['systemctl', '--user', *args], 'exit': r.returncode, 'stderr': r.stderr.strip()[-500:]}
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {'argv': ['systemctl', '--user', *args], 'exit': None, 'stderr': str(exc)}
@@ -244,16 +250,16 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
 
     def cgroup_empty() -> bool:
         return lifecycle.cgroup_state(t.cgroup, t.ident) != 'populated'
-    end = time.monotonic() + kill_grace
-    while time.monotonic() < end and not (t.all_ended() and cgroup_empty()):
+    end = Deadline.after(kill_grace)
+    while not end.reached() and not (t.all_ended() and cgroup_empty()):
         t.scan()
-        time.sleep(0.02)
+        end.sleep(0.02)
     if not cgroup_empty():
         kill = {'step': 'cgroup.kill', 'mono': time.monotonic(), 'cgroup': t.cgroup, 'ino': t.ident[1]}
         kill['result'] = steps['cgroup.kill'] = lifecycle.cgroup_kill(t.cgroup, t.ident)
-        end = time.monotonic() + DRAIN_S
-        while time.monotonic() < end and not cgroup_empty():
-            time.sleep(0.02)
+        end = Deadline.after(DRAIN_S)
+        while not end.reached() and not cgroup_empty():
+            end.sleep(0.02)
         kill['drained'] = lifecycle.cgroup_state(t.cgroup, t.ident)
         order.append(kill)
     state = show(unit, env)
@@ -262,14 +268,14 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
         steps['stop'] = systemctl(['stop', unit], env)
         stop.update(issued=True, systemctl=steps['stop'])
     order.append(stop)
-    end = time.monotonic() + SETTLE_S
+    end = Deadline.after(SETTLE_S)
     while True:
         t.update()
         state = show(unit, env)
         settled = t.all_ended() and cgroup_empty() and not_ours(state, invocation)
-        if settled or time.monotonic() >= end:
+        if settled or end.reached():
             break
-        time.sleep(0.05)
+        end.sleep(0.05)
     problems = []
     if not t.all_ended():
         problems += [f'process {r["pid"]} did not end' for r in t.rows.values() if r['ended_mono'] is None]
@@ -367,13 +373,13 @@ class Wrap:
         env = dict(self.env, **{EXEC_ENV: self.exec_id, OUT_ENV: str(out)})
         gate = Gated(self.argv, prefix=self.scope_argv(), env=env, start_new_session=True)
         child = gate.child
-        cgroup, end = None, time.monotonic() + 10
-        while time.monotonic() < end and child.poll() is None:
+        cgroup, end = None, Deadline.after(SCOPE_REACH_S)
+        while not end.reached() and child.poll() is None:
             cg = cgroup_of(child.pid)
             if cg.endswith('/' + self.unit):
-                cgroup = cg if time.monotonic() <= end else None   # M4T03R23-100 pattern a: late is not reached
+                cgroup = cg if end.accept(clock_now()) else None   # M4T03R23-100 pattern a: late is not reached
                 break
-            time.sleep(0.01)
+            end.sleep(0.01)
         state = show(self.unit, self.env) if cgroup else {}
         ident = lifecycle.cgroup_id(cgroup) if cgroup else None
         leader = {'pid': child.pid}
@@ -407,14 +413,14 @@ class Wrap:
             if self.rec['signals'] and not self.rec['signals'][-1]['forwarded']:
                 break
             try:
-                rc = child.wait(timeout=0.2)
+                rc = child.wait(timeout=WAIT_STEP_S)
                 break
             except subprocess.TimeoutExpired:
                 pass
-            if ok and time.monotonic() >= next_scan:
+            if ok and Deadline(next_scan).reached():
                 tracked.scan()
                 next_scan = time.monotonic() + SCAN_EVERY
-            if forwarded_at is not None and time.monotonic() - forwarded_at > self.forward_grace:
+            if forwarded_at is not None and Deadline(forwarded_at + self.forward_grace).expired():
                 self.rec['forward_grace_expired'] = now()
                 break
         self.rec['command'] = {'exit': rc, 'ended': now() if rc is not None else None}

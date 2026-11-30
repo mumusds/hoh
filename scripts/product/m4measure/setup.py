@@ -16,8 +16,12 @@ import hashlib, http.client, json, os, shutil, subprocess, threading, time, trac
 from pathlib import Path
 
 import candidate_readback
+import deadline
 import lifecycle
+import owned
 import private
+from deadline import Deadline
+from owned import Owned, all_ended
 from private import SetupError, cpu_list, cpus_allowed
 from proc import alive_as, boot_id, cgroup_of, now, start_time
 
@@ -28,6 +32,11 @@ ROLES = ['commander', 'cto', 'developer', 'qa', 'reviewer', 'researcher']
 TOOLS = ['sh', 'bash', 'python3', 'git', 'cat', 'sleep', 'systemctl']
 TERMINAL_TASK = ('ACCEPTED', 'CANCELLED', 'FAILED')
 TERMINAL_ATTEMPT = ('SETTLED', 'FAILED', 'CANCELLED', 'UNKNOWN_EFFECT')
+COMMAND_S = 60        # one preparation command (git in the project, step 8's approval at the sudo boundary)
+HTTP_S = 10           # one request to the host's API
+SSE_S = 300           # the SSE connection's socket timeout: a stream silent this long has failed
+SSE_JOIN_S = 5        # the SSE reader's thread after its connection was closed
+HOST_STOP_S = 60      # D-R2-4: the service path's `systemctl stop` of its host unit (its result is checked)
 
 
 class StepFailed(Exception):
@@ -123,8 +132,8 @@ class Chain:
         self.record['hoh'] = str(self.hoh)
 
     def command(self, argv, env=None, cwd=None):
-        done = subprocess.run(argv, cwd=cwd or self.project, env=env or self.p.env(self.search_path()),
-                              capture_output=True, text=True, timeout=60)
+        done = owned.run(argv, cwd=cwd or self.project, env=env or self.p.env(self.search_path()),
+                         capture_output=True, text=True, timeout=COMMAND_S)
         self.commands.append({'argv': list(map(str, argv)), 'exit_code': done.returncode,
                               'stdout': done.stdout[-4000:], 'stderr': done.stderr[-4000:]})
         if done.returncode != 0:
@@ -163,7 +172,7 @@ class Chain:
         argv = ['sudo', '-n', '-u', f'#{os.getuid()}', '--', '/usr/bin/env', '-i', f'HOME={env["HOME"]}',
                 f'XDG_RUNTIME_DIR={env["XDG_RUNTIME_DIR"]}', f'PATH={env["PATH"]}', 'LANG=C.UTF-8', str(self.hoh), '-p',
                 'approve', '--resume', run, '--detach', '--output', 'json', '--project', str(self.project)]
-        done = subprocess.run(argv, cwd=self.project, capture_output=True, text=True, timeout=60)
+        done = owned.run(argv, cwd=self.project, capture_output=True, text=True, timeout=COMMAND_S)
         rec = {'argv': argv, 'exit_code': done.returncode, 'stdout': done.stdout[-4000:], 'stderr': done.stderr[-4000:],
                'host_before': before, 'host_after': self.host_identity()}
         self.record['approval'] = rec
@@ -224,7 +233,7 @@ class Chain:
 
     # -- HTTP and SSE (the TCP listener: one Host, the token, no Origin) ---------------------------------------
     def http(self, method, path, body=None):
-        conn = http.client.HTTPConnection('127.0.0.1', self.info['port'], timeout=10)
+        conn = http.client.HTTPConnection('127.0.0.1', self.info['port'], timeout=HTTP_S)
         headers = {'X-HoH-Token': self.info['token'], 'Host': f'127.0.0.1:{self.info["port"]}'}
         if body is not None:
             headers['Content-Type'] = 'application/json'
@@ -260,7 +269,7 @@ class Chain:
         raise SetupError('SETUP_STEP_FAILED', {'POST': kind, 'stale': 20})
 
     def start_events(self):
-        self.stream = http.client.HTTPConnection('127.0.0.1', self.info['port'], timeout=300)
+        self.stream = http.client.HTTPConnection('127.0.0.1', self.info['port'], timeout=SSE_S)
         self.stream.request('GET', '/v1/events?after=0', headers={
             'X-HoH-Token': self.info['token'], 'Host': f'127.0.0.1:{self.info["port"]}', 'Accept': 'text/event-stream'})
         response = self.stream.getresponse()
@@ -294,14 +303,14 @@ class Chain:
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def wait(self, step, what, predicate, seconds=60):
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
+        bound = Deadline.after(seconds)
+        while not bound.expired():
             if self.event_error:
                 raise StepFailed(step, {'events': self.event_error})
             value = predicate()
-            if value and time.monotonic() <= end:   # M4T03R23-100 pattern a: judged when the observation completed
+            if value and bound.accept(deadline.now()):   # M4T03R23-100 pattern a: judged when the observation completed
                 return value
-            time.sleep(0.05)
+            bound.sleep(0.05)
         raise StepFailed(step, f'{what}: not observed within {seconds}s; last events: {self.events[-5:]}')
 
     def quiescent(self, step, run):
@@ -525,7 +534,7 @@ class Chain:
         if self.stream:
             self.stream.close()
         if self.thread:
-            self.thread.join(timeout=5)
+            self.thread.join(timeout=SSE_JOIN_S)
 
     def run_setup(self) -> dict:
         """Steps 1-13 and the end of the runs (no load): the record m4/setup/<path>.json is made of."""
@@ -594,7 +603,7 @@ class Chain:
             self.record['host_stopped'] = rec
             return rec
         try:
-            stop = self.p.systemctl('stop', unit, timeout=60)
+            stop = self.p.systemctl('stop', unit, timeout=HOST_STOP_S)
             state = self.p.show(unit, 'ActiveState,SubState,MainPID')
             code, error = stop.returncode, None
         except (SetupError, OSError, subprocess.SubprocessError) as exc:
@@ -617,6 +626,9 @@ class Driver:
         self.rec = None
         self.streams = {}
         self.done = False
+        # DC-R23b item 2 (M4T03R23-301): the launcher service and its scope are this driver's from before their
+        # systemd-run; finish() stops them by name and reads back whether they ended.
+        self.owner = Owned(f'driver-{chain.path}')
 
     def start(self) -> None:
         c = self.chain
@@ -627,7 +639,7 @@ class Driver:
                 '--host-identity', json.dumps(host), '--agent-record', c.agent / 'developer.jsonl', '--exec',
                 c.p.exec_id, '--count', self.count, '--steers', self.steers]
         # The driver needs no test PATH (and never the scope path's systemd-run forwarder).
-        self.rec = c.p.launcher(c.path, argv, cwd=c.project, files=self.dir)
+        self.rec = c.p.launcher(c.path, argv, cwd=c.project, files=self.dir, owner=self.owner)
         ready = self.wait_file('ready.json', 60)
         self.rec['ready'] = ready
         c.p.driver_readback(self.rec, int(ready['pid']))
@@ -637,18 +649,18 @@ class Driver:
         self.rec['streams'] = self.streams
 
     def wait_file(self, name: str, seconds: float) -> dict:
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
+        bound = Deadline.after(seconds)
+        while not bound.expired():
             try:
                 value = json.loads((self.dir / name).read_text())
-                if time.monotonic() <= end:   # M4T03R23-100 pattern a: read only after the wait is not within it
+                if bound.accept(deadline.now()):   # M4T03R23-100 pattern a: read only after the wait is not within it
                     return value
             except (OSError, ValueError):
                 pass
             if (self.dir / 'driver.exit').exists():
                 raise SetupError('DRIVER_ENDED', {'waiting_for': name, 'exit': (self.dir / 'driver.exit').read_text().strip(),
                                                   'stderr': self.stderr()})
-            time.sleep(0.02)
+            bound.sleep(0.02)
         raise SetupError('DRIVER_TIMEOUT', {'waiting_for': name, 'stderr': self.stderr()})
 
     def stderr(self) -> str:
@@ -663,20 +675,22 @@ class Driver:
         tmp.rename(self.dir / 'load.json')
 
     def wait(self, seconds: float = 1200) -> None:
-        end = time.monotonic() + seconds
-        while not (self.dir / 'driver.exit').exists() or time.monotonic() > end:   # pattern a: seen late is not seen
-            if time.monotonic() > end:
+        bound = Deadline.after(seconds)
+        while not ((self.dir / 'driver.exit').exists() and bound.accept(deadline.now())):   # seen late is not seen
+            if bound.expired():
                 raise SetupError('DRIVER_TIMEOUT', {'waiting_for': 'driver.exit', 'stderr': self.stderr()})
-            time.sleep(0.2)
+            bound.sleep(0.2)
         self.done = True
 
     def finish(self) -> dict:
-        """The driver's record; a driver still running after a failure is stopped with its units."""
+        """The driver's record. Its units are stopped by name and read back on every end (a driver that already
+        ended leaves nothing to stop): `stop_ok` is True only when every one ended; measure.run starts no further path
+        otherwise, unknown included (M4T03R23-102, -301)."""
         out = {'dir': str(self.dir), 'launch': self.rec}
-        if self.rec and not (self.dir / 'driver.exit').exists():
-            out['stopped'] = [self.chain.p.stop_unit(self.rec['scope']), self.chain.p.stop_unit(self.rec['unit'])]
-            # M4T03R23-102 pattern c: checked; measure.run starts no further path after a driver not proven stopped.
-            out['stop_ok'] = all(private.unit_gone(s) for s in out['stopped'])
+        rows = self.owner.close()
+        out['resources'] = rows
+        out['stopped'] = (self.rec or {}).get('stopped')
+        out['stop_ok'] = all_ended(rows)
         try:
             out['exit'] = int((self.dir / 'driver.exit').read_text().strip())
         except (OSError, ValueError):

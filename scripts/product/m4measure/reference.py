@@ -12,6 +12,10 @@ import json, os, platform, re, subprocess, tomllib
 from pathlib import Path
 from fixture import pin
 from proc import boot_id, write_json
+import owned
+
+GIT_S = 60       # one git read of the pinned old commit
+VERSION_S = 10   # one `--version` of a tool of the reference environment
 
 PREFLIGHT_KEYS = ('cpu_family', 'cpu_model', 'topology', 'physical_memory_bytes', 'mount_source', 'fs_type',
                   'backend_class', 'build_profile', 'release_opt_level', 'release_lto')
@@ -29,7 +33,8 @@ def release_profile(repo: Path):
 
 
 def verify_helper_lock(repo: Path):
-    old = subprocess.run(['git', 'show', pin.COMMIT + ':Cargo.lock'], cwd=repo, capture_output=True, text=True, check=True)
+    old = owned.run(['git', 'show', pin.COMMIT + ':Cargo.lock'], cwd=repo, capture_output=True, text=True, check=True,
+                    timeout=GIT_S)
     packages = {p['name']: p for p in tomllib.loads(old.stdout)['package']}
     helper = tomllib.loads((repo / 'scripts/product/m4measure/sqlite-helper/Cargo.lock').read_text())
     return [p['name'] for p in helper['package'] if 'source' in p and
@@ -87,7 +92,7 @@ def _sysfs_text(path):
 
 def version(argv):
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=10)
+        p = owned.run(argv, capture_output=True, text=True, timeout=VERSION_S)
         return {'exit': p.returncode, 'text': (p.stdout or p.stderr).strip()[:1000]}
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {'error': str(exc)}

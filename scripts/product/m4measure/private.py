@@ -20,7 +20,11 @@ from __future__ import annotations
 import errno, hashlib, json, os, shutil, subprocess, tempfile, time
 from pathlib import Path
 
+import deadline
 import lifecycle
+import owned
+from deadline import Deadline
+from owned import Owned, all_ended
 from proc import cgroup_of, now, sha256_file, start_time
 
 SYSTEMD = Path('/usr/lib/systemd/systemd')
@@ -31,6 +35,12 @@ ENVELOPE_PROPS = ['MemoryMax=8589934592', 'MemorySwapMax=0', 'CPUQuota=400%']
 CGROUP_EXPECT = {'memory.max': '8589934592', 'memory.swap.max': '0', 'cpu.max': '400000 100000'}
 MANAGER_WAIT = 10.0
 CLIENT_WAIT = 120.0
+SYSTEMCTL_S = 30          # one systemctl call to a manager (a readback or a stop): its result is judged, not its time
+SYSTEMD_RUN_S = 30        # one systemd-run of a transient unit: it returns once the manager queued the unit
+INSTALL_S = 120           # the real installer, run once per round
+MANAGER_EXIT_S = 10       # component tests' close(): `systemctl exit` of the private manager
+GATE_S = 10.0             # the barrier shell opening its FIFO's read end
+IDENTITY_S = 10.0         # a client unit's MainPID and ControlGroup read back after its systemd-run
 REPO = Path(__file__).resolve().parents[3]
 # The launcher shell's last command: the driver scope's exit code into $EXIT_FILE, written whole under a temporary name
 # and renamed, so setup.Driver, which parses only $EXIT_FILE once it exists, never reads it empty or partial (lead
@@ -87,20 +97,21 @@ def subtree_pids(cgroup: str) -> list[int]:
     return out
 
 
-def open_gate(gate: Path, limit: float = 10.0) -> int:
+def open_gate(gate: Path, limit: float = GATE_S) -> int:
     """The FIFO's write end once the barrier shell has opened its read end (ENXIO until then), at most `limit` s."""
-    end = time.monotonic() + limit
+    bound = Deadline.after(limit)
     while True:
         try:
             fd = os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
-            if time.monotonic() > end:   # M4T03R23-100 pattern a: opened only after the limit is not within it
-                os.close(fd)
-                raise SetupError('CLIENT_IDENTITY_UNREAD', {'gate': str(gate), 'error': f'opened after {limit} s'})
-            return fd
         except OSError as exc:
-            if exc.errno != errno.ENXIO or time.monotonic() > end:
+            if exc.errno != errno.ENXIO or bound.expired():
                 raise SetupError('CLIENT_IDENTITY_UNREAD', {'gate': str(gate), 'error': str(exc)}) from None
-            time.sleep(0.01)
+            bound.sleep(0.01)
+            continue
+        if not bound.accept(deadline.now()):   # M4T03R23-100 pattern a: opened only after the limit is not within it
+            os.close(fd)
+            raise SetupError('CLIENT_IDENTITY_UNREAD', {'gate': str(gate), 'error': f'opened after {limit} s'})
+        return fd
 
 
 def unit_gone(state: dict) -> bool:
@@ -178,9 +189,9 @@ class Private:
     def env(self, path: str = '/usr/bin:/bin') -> dict:
         return dict(self.vars(), PATH=path)
 
-    def systemctl(self, *args: str, timeout: float = 30) -> subprocess.CompletedProcess:
-        return subprocess.run(['systemctl', '--user', *args], env=self.env(), capture_output=True, text=True,
-                              timeout=timeout)
+    def systemctl(self, *args: str, timeout: float = SYSTEMCTL_S) -> subprocess.CompletedProcess:
+        return owned.run(['systemctl', '--user', *args], env=self.env(), capture_output=True, text=True,
+                         timeout=timeout)
 
     def show(self, unit: str, props: str) -> dict:
         r = self.systemctl('show', unit, '-p', props)
@@ -189,8 +200,8 @@ class Private:
         return show_text(r.stdout)
 
     def real_show(self, unit: str, props: str) -> dict:
-        r = subprocess.run(['systemctl', '--user', 'show', unit, '-p', props], env=self.real_env, capture_output=True,
-                           text=True, timeout=30)
+        r = owned.run(['systemctl', '--user', 'show', unit, '-p', props], env=self.real_env, capture_output=True,
+                      text=True, timeout=SYSTEMCTL_S)
         return show_text(r.stdout) if r.returncode == 0 else {'error': r.stderr.strip()[-500:]}
 
     # -- the manager -------------------------------------------------------------------------------------------
@@ -219,12 +230,12 @@ class Private:
         finally:
             log.close()
         socket = self.runtime / 'systemd/private'
-        end = time.monotonic() + MANAGER_WAIT
-        while not socket.exists() or time.monotonic() > end:   # pattern a: an answer seen after the wait is none
-            if self.child.poll() is not None or time.monotonic() > end:
+        bound = Deadline.after(MANAGER_WAIT)
+        while not (socket.exists() and bound.accept(deadline.now())):   # pattern a: an answer seen late is none
+            if self.child.poll() is not None or bound.expired():
                 raise SetupError('ENVELOPE_SETUP', {'manager': 'did not answer', 'exit': self.child.poll(),
                                                     'log': (self.root / 'manager.log').read_text()[-2000:]})
-            time.sleep(0.05)
+            bound.sleep(0.05)
         own = self.systemctl('show', '-p', 'ControlGroup', '--value').stdout.strip()
         real = self.real_show(self.scope, 'Id,ControlGroup,InvocationID')
         if not own.endswith('/' + self.scope) or real.get('ControlGroup') != own:
@@ -325,7 +336,7 @@ class Private:
             shutil.copy2(REPO / f, bundle / f)
         shutil.copytree(REPO / 'resources', bundle / 'resources')
         argv = ['bash', str(bundle / 'install.sh'), *[a for p in (project, *more) for a in ('--project', str(p))]]
-        r = subprocess.run(argv, env=self.env(), cwd=self.root, capture_output=True, text=True, timeout=120)
+        r = owned.run(argv, env=self.env(), cwd=self.root, capture_output=True, text=True, timeout=INSTALL_S)
         rec = {'argv': argv, 'exit': r.returncode, 'stdout': r.stdout[-4000:], 'stderr': r.stderr[-4000:]}
         if r.returncode != 0:
             raise SetupError('ENVELOPE_SETUP', {'install': rec})
@@ -360,18 +371,26 @@ class Private:
                *[f'--setenv={k}={v}' for k, v in self.env(path_env).items()],
                '--', '/bin/sh', '-c', 'read _ < "$0"; exec taskset -c 0-3 "$@"', str(gate), *map(str, argv)]
         rec['systemd_run'] = run
+        # DC-R23b item 2: the unit is this call's from before its systemd-run, stopped by its name on every exit.
+        owner = Owned(f'client-{n}')
+
+        def stop_client_unit():
+            rec['stopped'] = self.stop_unit(unit)
+            return rec['stopped']
         try:
-            started = subprocess.run(run, env=self.env(), capture_output=True, text=True, timeout=30)
+            started = owner.own('unit', unit, start=lambda: owned.run(run, env=self.env(), capture_output=True,
+                                                                     text=True, timeout=SYSTEMD_RUN_S),
+                                stop=stop_client_unit, ended=lambda: unit_gone(rec['stopped']))
             if started.returncode != 0:
                 raise SetupError('CLIENT_IDENTITY_UNREAD', {'systemd-run': started.stderr.strip()[-500:]})
-            end, read = time.monotonic() + 10, {}
-            while time.monotonic() < end:
+            bound, read = Deadline.after(IDENTITY_S), {}
+            while not bound.expired():
                 read = self.show(unit, 'Id,MainPID,ControlGroup,InvocationID,Slice,SubState')
                 if int(read.get('MainPID') or 0) > 0 and read.get('ControlGroup'):
-                    if time.monotonic() > end:   # M4T03R23-100 pattern a: read only after the 10 s is not read
+                    if not bound.accept(deadline.now()):   # M4T03R23-100 pattern a: read only after the 10 s
                         read = {'late': read}
                     break
-                time.sleep(0.02)
+                bound.sleep(0.02)
             pid = int(read.get('MainPID') or 0)
             read['MainPID'] = pid
             try:
@@ -382,27 +401,27 @@ class Private:
             check_barrier(read, self.records['slice']['ControlGroup'])
             self.register({'kind': 'unit', 'name': unit, 'runtime_dir': str(self.runtime), 'role': role,
                            'group': 'release'})
-            rec['registered_mono'] = time.monotonic()
+            rec['registered_mono'] = deadline.now()
             fd = open_gate(gate)
             try:
                 os.write(fd, b'go\n')
             finally:
                 os.close(fd)
-            rec['released_mono'] = released = time.monotonic()
+            rec['released_mono'] = released = deadline.now()
             if observe_delay:
                 time.sleep(observe_delay)
-            end = released + CLIENT_WAIT
+            bound = Deadline.after(CLIENT_WAIT, released)
             while True:
                 after = self.show(unit, 'SubState,Result,ExecMainPID,ExecMainCode,ExecMainStatus,ActiveState')
-                seen = time.monotonic()
-                if after.get('SubState') in ('exited', 'failed') and seen <= end:
+                seen = deadline.now()
+                if after.get('SubState') in ('exited', 'failed') and bound.accept(seen):
                     break
-                if seen > end:   # M4T03R23-100 pattern a: an exit first seen after CLIENT_WAIT is not within it
+                if bound.expired(seen):   # M4T03R23-100 pattern a: an exit first seen after CLIENT_WAIT is not within it
                     raise SetupError('CLIENT_TIMEOUT', {'unit': unit, 'after': after})
                 if poll is not None:  # e.g. register the host unit this client starts, while it waits for it
                     poll()
-                time.sleep(0.05)
-            after['observed_after_release_s'] = round(time.monotonic() - released, 3)
+                bound.sleep(0.05)
+            after['observed_after_release_s'] = round(deadline.now() - released, 3)
             for k in ('ExecMainPID', 'ExecMainCode', 'ExecMainStatus'):
                 after[k] = int(after.get(k) or 0)
             rec['after'] = after
@@ -413,11 +432,13 @@ class Private:
             rec['stdout'] = out.read_text(errors='replace') if out.exists() else ''
             rec['stderr'] = err.read_text(errors='replace') if err.exists() else ''
         finally:
-            rec['stopped'] = self.stop_unit(unit)
-            gate.unlink(missing_ok=True)
-        if not unit_gone(rec['stopped']):
+            try:
+                rec['ended'] = owner.close()
+            finally:
+                gate.unlink(missing_ok=True)
+        if not all_ended(rec['ended']):
             # M4T03R23-102 pattern c: a client unit not proven stopped is a failed client, never a finished one.
-            raise SetupError('CLIENT_STOP', {'unit': unit, 'stopped': rec['stopped']})
+            raise SetupError('CLIENT_STOP', {'unit': unit, 'stopped': rec.get('stopped'), 'ended': rec['ended']})
         return rec
 
     def stop_unit(self, unit: str) -> dict:
@@ -430,9 +451,14 @@ class Private:
         return state
 
     # -- the driver launcher and its literal scope -------------------------------------------------------------
-    def launcher(self, path: str, argv: list, cwd: Path, files: Path, path_env: str = '/usr/bin:/bin') -> dict:
+    def launcher(self, path: str, argv: list, cwd: Path, files: Path, owner: Owned,
+                 path_env: str = '/usr/bin:/bin') -> dict:
         """Decision 1: the launcher service waits only; the driver runs in the literal scope it asks for inside the
-        delegated tree (systemd-run --user --scope from a unit of this manager), within the envelope and taskset."""
+        delegated tree (systemd-run --user --scope from a unit of this manager), within the envelope and taskset.
+
+        Both units are `owner`'s from before the systemd-run (DC-R23b item 2, M4T03R23-301): the duty stops the scope
+        and the launcher service by their names, known here before the start, also when the start or the guardian's
+        registration after it raises; it has ended when both read back unloaded, inactive or failed."""
         unit = f'hoh-m4-driver-{self.exec_id}-{path}.service'
         scope = f'hoh-m4-driver-{self.exec_id}-{path}-run.scope'
         exit_file = files / 'driver.exit'
@@ -444,9 +470,21 @@ class Private:
                '-p', f'StandardOutput=file:{files / "driver.stdout"}', '-p', f'StandardError=file:{files / "driver.stderr"}',
                *[f'--setenv={k}={v}' for k, v in self.env(path_env).items()], f'--setenv=EXIT_FILE={exit_file}',
                '--', '/bin/sh', '-c', inner, 'sh', *map(str, argv)]
-        started = subprocess.run(run, env=self.env(), capture_output=True, text=True, timeout=30)
         rec = {'unit': unit, 'scope': scope, 'argv': [str(a) for a in argv], 'systemd_run': run,
-               'exit_file': str(exit_file), 'started': started.returncode}
+               'exit_file': str(exit_file)}
+
+        def stop_units():
+            rec['stopped'] = [self.stop_unit(scope), self.stop_unit(unit)]
+            return rec['stopped']
+
+        def units_ended():
+            states = rec.get('stopped') or [self.show(u, 'LoadState,ActiveState,SubState') for u in (scope, unit)]
+            return all(unit_gone(s) for s in states)
+        started = owner.own('unit', {'unit': unit, 'scope': scope},
+                            start=lambda: owned.run(run, env=self.env(), capture_output=True, text=True,
+                                                    timeout=SYSTEMD_RUN_S),
+                            stop=stop_units, ended=units_ended)
+        rec['started'] = started.returncode
         if started.returncode != 0:
             raise SetupError('DRIVER_IDENTITY_UNREAD', {'systemd-run': started.stderr.strip()[-500:]})
         self.register({'kind': 'unit', 'name': unit, 'runtime_dir': str(self.runtime), 'role': 'driver',
@@ -488,15 +526,15 @@ class Private:
         out = {'problems': []}
         if self.child is not None and self.child.poll() is None:
             try:
-                self.systemctl('exit', timeout=10)
+                self.systemctl('exit', timeout=MANAGER_EXIT_S)
                 self.child.wait(timeout=MANAGER_WAIT)
             except (subprocess.TimeoutExpired, OSError):
                 pass
         if self.cgroup:
             out['cgroup.kill'] = (lifecycle.cgroup_kill(self.cgroup, lifecycle.cgroup_id(self.cgroup))
                                   if lifecycle.cgroup_id(self.cgroup) else 'removed')
-        stop = subprocess.run(['systemctl', '--user', 'stop', self.scope], env=self.real_env, capture_output=True,
-                              text=True, timeout=30)
+        stop = owned.run(['systemctl', '--user', 'stop', self.scope], env=self.real_env, capture_output=True,
+                         text=True, timeout=SYSTEMCTL_S)
         out['scope_stop'] = stop.returncode
         if self.child is not None:
             try:
@@ -504,9 +542,9 @@ class Private:
             except subprocess.TimeoutExpired:
                 self.child.kill()
                 self.child.wait()
-        end = time.monotonic() + 10
-        while self.cgroup and lifecycle.cgroup_id(self.cgroup) and time.monotonic() < end:
-            time.sleep(0.05)
+        bound = Deadline.after(MANAGER_WAIT)
+        while self.cgroup and lifecycle.cgroup_id(self.cgroup) and not bound.expired():
+            bound.sleep(0.05)
         if self.cgroup and lifecycle.cgroup_id(self.cgroup):
             out['problems'].append(f'outer scope cgroup {self.cgroup} still exists')
         st = os.lstat(self.root) if self.root.exists() else None
@@ -528,6 +566,12 @@ import threading  # noqa: E402
 from proc import alive_as  # noqa: E402
 
 BARRIER_WAIT = 60.0
+ABANDON_S = CLIENT_WAIT + BARRIER_WAIT + 120   # a failed constructor's wait for its client thread (its unit's stop)
+CLIENT_STOP_S = 60.0                           # a stopped client's thread: its unit stopped and unloaded
+
+
+class ClientStopped(Exception):
+    """Raised in a barrier client's wait when its owner stops it (M4T03R23-300): its unit is stopped and unloaded."""
 
 
 def host_unit(project: Path) -> str:
@@ -537,21 +581,27 @@ def host_unit(project: Path) -> str:
 class BarrierClient:
     """R2's barrier client (`Private.client`: its identity read and registered before the release, its exit from the
     retained unit, the unit stopped and proven unloaded) run in a thread, because the backfill orchestrator observes the
-    host itself and does not wait for the client (decision 3, M4T03R-203). The constructor returns once the client is
+    host itself and does not wait for the client (decision 3, M4T03R-203). `start()` returns once the client is
     released (or has failed); a failure before the release is a `backfill.LaunchError` with the barrier's reason.
-    `poll()` is None while the client runs; `result()` is (exit code, stderr), (None, error) when its unit failed."""
+    `poll()` is None while the client runs; `result()` is (exit code, stderr), (None, error) when its unit failed;
+    `stop()` ends its wait (ClientStopped), so the thread's own finally stops and unloads the unit, and waits for the
+    thread (M4T03R23-300). The constructor starts nothing: `start()` does, so the owner holds the object first."""
 
     def __init__(self, p: 'Private', n: int, argv: list, cwd: Path, poll, view: dict):
-        import backfill
+        self.p, self.n, self.argv, self.cwd = p, n, argv, cwd
+        self.unit = f'hoh-m4-client-{p.exec_id}-{n}.service'
         self.rec: dict | None = None
         self.error: BaseException | None = None
         self.released = threading.Event()
+        self.stopping = False
         # What the records keep: the client's own record once it is known (JSON, never this object).
         self.view = view
         view.update(n=n, argv=[str(a) for a in argv])
 
         def polled():
             self.released.set()
+            if self.stopping:
+                raise ClientStopped(f'client {n} stopped by its owner')
             poll()
 
         def run():
@@ -564,6 +614,11 @@ class BarrierClient:
                 self.view.update(self.rec or {})
                 self.released.set()
         self.thread = threading.Thread(target=run, daemon=True, name=f'm4-backfill-client-{n}')
+
+    def start(self) -> 'BarrierClient':
+        """Start the client; return once it is released, else a backfill.LaunchError with the barrier's reason."""
+        import backfill
+        n = self.n
         self.thread.start()
         if not self.released.wait(BARRIER_WAIT):
             self.abandon()
@@ -572,12 +627,21 @@ class BarrierClient:
             self.abandon()
             reason = self.error.reason if isinstance(self.error, SetupError) else 'BACKFILL_CLIENT_FACILITY'
             raise backfill.LaunchError(reason, str(self.error))
+        return self
 
     def abandon(self) -> None:
-        """M4T03R23-101 pattern b: a constructor that fails hands its caller no object to clean up, so it waits here for
-        its client thread (whose own finally stops and unloads the client unit) to end, and records whether it did."""
-        self.thread.join(CLIENT_WAIT + BARRIER_WAIT + 120)
+        """M4T03R23-101 pattern b: a start that fails waits here for its client thread (whose own finally stops and
+        unloads the client unit) to end, and records whether it did; its owner's stop reads the unit back by name."""
+        self.thread.join(ABANDON_S)
         self.view['thread_ended'] = not self.thread.is_alive()
+
+    def stop(self) -> dict:
+        """End the client's wait and wait for its thread; the unit is stopped by the thread's finally."""
+        self.stopping = True
+        if self.thread.is_alive():
+            self.thread.join(CLIENT_STOP_S)
+        self.view['thread_ended'] = not self.thread.is_alive()
+        return {'thread_ended': self.view['thread_ended']}
 
     def poll(self):
         if self.thread.is_alive():
@@ -653,10 +717,26 @@ class Backfill:
                     seen.add(invocation)
                     rec['registered'].append({**props, **now()})
 
+        made: list = []
+        client_unit = f'hoh-m4-client-{self.p.exec_id}-{n}.service'
+
         def client():
             view: dict = {}
             rec['clients'].append(view)
-            return BarrierClient(self.p, n, argv, project, register_host, view)
+            made.append(BarrierClient(self.p, n, argv, project, register_host, view))
+            return made[-1].start()
+
+        def client_stop(_client) -> dict:
+            """By identity (M4T03R23-300): the client object made before its start, then its unit by name."""
+            out = made[-1].stop() if made else {}
+            out['unit'] = self.p.stop_unit(client_unit)
+            rec.setdefault('client_stops', []).append({**out, **now()})
+            return out
+
+        def client_ended(_client):
+            if made and made[-1].thread.is_alive():
+                return False
+            return unit_gone(self.p.show(client_unit, 'LoadState,ActiveState,SubState'))
 
         def read_unit(pid: int) -> dict:
             try:
@@ -684,4 +764,5 @@ class Backfill:
             if done.returncode != 0 or state.get('ActiveState') not in ('inactive', 'failed') or alive:
                 raise backfill.LaunchError('BACKFILL_STOP', out)
             return out
-        return backfill.Launch(client=client, unit=read_unit, stop=stop)
+        return backfill.Launch(client=client, unit=read_unit, stop=stop, client_identity=client_unit,
+                               client_stop=client_stop, client_ended=client_ended)

@@ -29,9 +29,17 @@ import errno, math, os, select, shutil, signal, subprocess, time
 from pathlib import Path
 from proc import Gated, alive_as, cgroup_of, start_time
 
+import deadline
+import owned
+from deadline import Deadline
+
 CGROUP_ROOT = Path('/sys/fs/cgroup')
 KILL_GRACE = 5.0
 SCOPE_STOP_S = 5
+VERSION_S = 15        # `systemd-run --version`, once per process
+SYSTEMCTL_S = 15      # one systemctl call of a cleanup, clamped to the cleanup's deadline
+SCOPED_S = 10.0       # a gated child reaching its transient scope's cgroup
+ABORT_S = 10.0        # an aborted gate's systemd-run ending
 
 
 def pidfd_for(pid: int, start: str) -> int | None:
@@ -149,11 +157,11 @@ def cgroup_kill(path: str, ident: tuple[int, int]) -> str:
 def cgroup_signal(path: str, ident: tuple[int, int], sig) -> dict | str:
     """`sig` to every process of the registered cgroup's subtree, each through a pidfd opened for it and confirmed in
     that subtree after the open (never a bare pid); the directory is walked beneath a descriptor whose inode matched."""
+    out = {'signalled': 0, 'ended': 0, 'skipped': 0}
     try:
         dfd = os.open(cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except FileNotFoundError:
         return 'removed'
-    out = {'signalled': 0, 'ended': 0, 'skipped': 0}
     try:
         if not same(dfd, ident):
             return 'replaced'
@@ -219,7 +227,7 @@ _SYSTEMD_RUN_VERSION: list[int] = []
 
 def systemd_run_version() -> int:
     if not _SYSTEMD_RUN_VERSION:
-        r = subprocess.run(['systemd-run', '--version'], capture_output=True, text=True, timeout=15)
+        r = owned.run(['systemd-run', '--version'], capture_output=True, text=True, timeout=VERSION_S)
         words = (r.stdout.splitlines() or [''])[0].split()
         _SYSTEMD_RUN_VERSION.append(int(words[1]) if len(words) > 1 and words[1].isdigit() else 0)
     return _SYSTEMD_RUN_VERSION[0]
@@ -240,24 +248,24 @@ class Scoped(Gated):
     """A command started behind the gate inside a fresh transient scope: `cgroup` is the scope's cgroup once the child
     is in it (None if it never got there within `limit`). Register the scope (name, cgroup) before `release()`: from
     then on every descendant is in that cgroup, however its parent ends."""
-    def __init__(self, argv: list[str], unit: str, runtime_max_s: int, limit: float = 10.0, **popen):
+    def __init__(self, argv: list[str], unit: str, runtime_max_s: int, limit: float = SCOPED_S, **popen):
         super().__init__(argv, prefix=scope_argv(unit, runtime_max_s), **popen)
         self.unit = unit
         self.cgroup = None
-        end = time.monotonic() + limit
-        while time.monotonic() < end and self.child.poll() is None:
+        bound = Deadline.after(limit)
+        while not bound.expired() and self.child.poll() is None:
             cg = cgroup_of(self.child.pid)
             if cg.endswith('/' + unit):
                 # M4T03R23-100 pattern a: reached only after `limit` is not reached (the caller aborts the gate).
-                self.cgroup = cg if time.monotonic() <= end else None
+                self.cgroup = cg if bound.accept(deadline.now()) else None
                 break
-            time.sleep(0.01)
+            bound.sleep(0.01)
 
-    def abort(self, wait: float = 10.0) -> int | None:
+    def abort(self, wait: float = ABORT_S) -> int | None:
         """The gate exits 125 unrun; a systemd-run that has not launched it yet is ended through a pidfd (our child)."""
         super().abort()
         try:
-            return self.child.wait(timeout=wait)
+            return self.child.wait(timeout=Deadline.after(wait).remaining())
         except subprocess.TimeoutExpired:
             send_child(self.child, signal.SIGKILL)
             return self.child.wait()
@@ -401,11 +409,18 @@ class Manifest:
         m.roots = [dict(r) for r in described.get('roots', [])]
         return m
 
+    def command_bound(self) -> Deadline:
+        """One systemctl call of a cleanup: SYSTEMCTL_S, clamped to the cleanup's deadline when one runs."""
+        bound = Deadline.after(SYSTEMCTL_S)
+        end = getattr(self, '_cleanup_deadline', None)
+        return bound if end is None else bound.earliest(Deadline(end))
+
     def systemctl(self, args: list[str], runtime_dir: str) -> dict:
         env = {k: v for k, v in self.real_env.items() if k != 'DBUS_SESSION_BUS_ADDRESS'}
         env['XDG_RUNTIME_DIR'] = runtime_dir
         try:
-            r = subprocess.run(['systemctl', '--user', *args], env=env, capture_output=True, text=True, timeout=max(.01, min(15, getattr(self, '_cleanup_deadline', time.monotonic()+15)-time.monotonic())))
+            r = owned.run(['systemctl', '--user', *args], env=env, capture_output=True, text=True,
+                          timeout=self.command_bound().remaining(floor=0.01))
             return {'argv': args, 'exit': r.returncode, 'stderr': r.stderr.strip()[-2000:]}
         except subprocess.TimeoutExpired:
             return {'argv': args, 'exit': None, 'stderr': 'timeout'}
@@ -416,8 +431,8 @@ class Manifest:
         if runtime_dir is not None:
             env['XDG_RUNTIME_DIR'] = runtime_dir
         try:
-            r = subprocess.run(['systemctl', '--user', 'show', name, '-p', 'LoadState,ActiveState,ControlGroup,InvocationID,MainPID'],
-                               env=env, capture_output=True, text=True, timeout=max(.01, min(15, getattr(self, '_cleanup_deadline', time.monotonic()+15)-time.monotonic())))
+            r = owned.run(['systemctl', '--user', 'show', name, '-p', 'LoadState,ActiveState,ControlGroup,InvocationID,MainPID'],
+                          env=env, capture_output=True, text=True, timeout=self.command_bound().remaining(floor=0.01))
         except subprocess.TimeoutExpired:
             return {'exit': None, 'error': 'timeout'}
         props = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
@@ -435,8 +450,9 @@ class Manifest:
         """Run the cleanup in the order above; the proof says ok only if every registered object is accounted for."""
         t0 = time.monotonic()
         self._cleanup_deadline = deadline
+        bound = Deadline(deadline)
         def interrupted():
-            return cancel is not None and (time.monotonic() >= deadline or cancel.is_set())
+            return cancel is not None and (bound.expired() or cancel.is_set())
         def aborted():
             return {'ok': False, 'problems': ['cleanup interrupted or deadline reached'], 'steps': steps,
                     'elapsed_s': time.monotonic()-t0}
@@ -474,9 +490,9 @@ class Manifest:
         def settled() -> bool:
             return all(t['row'].get('fd') is None or ended(t['row']['fd']) for t in procs) and \
                 all(cgroup_state(c['path'], c['id']) != 'populated' for c in cgs)
-        grace = min(deadline, time.monotonic() + KILL_GRACE)
-        while not settled() and time.monotonic() < grace and not interrupted():
-            time.sleep(0.05)
+        grace = Deadline.after(KILL_GRACE).earliest(bound)
+        while not settled() and not grace.expired() and not interrupted():
+            grace.sleep(0.05)
         if interrupted():
             return aborted()
         for t in procs:
@@ -486,8 +502,8 @@ class Manifest:
         for c in cgs:
             if cgroup_state(c['path'], c['id']) == 'populated':
                 c['actions'].append({'cgroup.kill': cgroup_kill(c['path'], c['id'])})
-        while not settled() and time.monotonic() < deadline and not interrupted():
-            time.sleep(0.05)
+        while not settled() and not bound.expired() and not interrupted():
+            bound.sleep(0.05)
         for t in procs:
             r = t['row']
             done = r.get('fd') is None or ended(r['fd'])
@@ -512,10 +528,10 @@ class Manifest:
                 continue
             # Registered before systemd-run made it: no cgroup of ours to look at. Only the manager answering that no
             # such unit is loaded (it never started, or it stopped and its cgroup went with it) proves it empty.
-            end = min(deadline, time.monotonic() + SCOPE_STOP_S)
+            end = Deadline.after(SCOPE_STOP_S).earliest(bound)
             state = self.scope_state(s['name'])
-            while not self.not_loaded(state) and time.monotonic() < end:
-                time.sleep(0.1)
+            while not self.not_loaded(state) and not end.expired():
+                end.sleep(0.1)
                 state = self.scope_state(s['name'])
             row = {'name': s['name'], 'role': s['role'], 'cgroup': None, 'stop': stops.get(s['name']), 'show': state}
             if self.not_loaded(state):
@@ -560,11 +576,12 @@ class Manifest:
         """
         t0 = time.monotonic()
         self._cleanup_deadline = deadline
+        bound = Deadline(deadline)
         steps: dict = {'order': [], 'cgroups': [], 'units': [], 'scopes': [], 'processes': [], 'roots': []}
         problems: list[str] = []
 
         def interrupted():
-            return time.monotonic() >= deadline or (cancel is not None and cancel.is_set())
+            return bound.expired() or (cancel is not None and cancel.is_set())
 
         def aborted():
             return {'ok': False, 'problems': problems + ['cleanup interrupted or deadline reached'], 'steps': steps,
@@ -597,19 +614,19 @@ class Manifest:
                        'stopped_mono': time.monotonic(), 'result': after, 'registered_id': [s['dev'], s['ino']]}
                 if after == 'populated' and fallback:
                     row['fallback_cgroup_kill'] = cgroup_kill(s['cgroup'], ident)
-                    end = min(deadline, time.monotonic() + KILL_GRACE)
-                    while cgroup_state(s['cgroup'], ident) == 'populated' and time.monotonic() < end and not interrupted():
-                        time.sleep(0.05)
+                    end = Deadline.after(KILL_GRACE).earliest(bound)
+                    while cgroup_state(s['cgroup'], ident) == 'populated' and not end.expired() and not interrupted():
+                        end.sleep(0.05)
                     after = cgroup_state(s['cgroup'], ident)
                     row['result'] = after
                 if after == 'populated':
                     problems.append(f'scope {s["name"]} cgroup {s["cgroup"]} is still populated')
             else:
                 stopped = self.systemctl(['stop', s['name']], rt)
-                end = min(deadline, time.monotonic() + SCOPE_STOP_S)
+                end = Deadline.after(SCOPE_STOP_S).earliest(bound)
                 state = self.scope_state(s['name'])
-                while not self.not_loaded(state) and time.monotonic() < end and not interrupted():
-                    time.sleep(0.1)
+                while not self.not_loaded(state) and not end.expired() and not interrupted():
+                    end.sleep(0.1)
                     state = self.scope_state(s['name'])
                 row = {'name': s['name'], 'role': s.get('role', ''), 'cgroup': None, 'stop': stopped,
                        'show': state, 'stopped_mono': time.monotonic()}
@@ -638,9 +655,9 @@ class Manifest:
                 action = {'path': c['path'], 'role': c.get('role'), 'before': state}
                 if state == 'populated':
                     action['cgroup.kill'] = cgroup_kill(c['path'], ident)
-                    end = min(deadline, time.monotonic() + KILL_GRACE)
-                    while cgroup_state(c['path'], ident) == 'populated' and time.monotonic() < end and not interrupted():
-                        time.sleep(0.05)
+                    end = Deadline.after(KILL_GRACE).earliest(bound)
+                    while cgroup_state(c['path'], ident) == 'populated' and not end.expired() and not interrupted():
+                        end.sleep(0.05)
                     action['after'] = cgroup_state(c['path'], ident)
                     if action['after'] == 'populated':
                         problems.append(f'attempt cgroup {c["path"]} still populated after product cancel')
@@ -678,9 +695,9 @@ class Manifest:
             fd, signals = p.get('fd'), []
             if fd is not None and not ended(fd) and send(fd, signal.SIGKILL) == 'signalled':
                 signals.append('SIGKILL')
-            end = min(deadline, time.monotonic() + KILL_GRACE)
-            while fd is not None and not ended(fd) and time.monotonic() < end and not interrupted():
-                time.sleep(0.05)
+            end = Deadline.after(KILL_GRACE).earliest(bound)
+            while fd is not None and not ended(fd) and not end.expired() and not interrupted():
+                end.sleep(0.05)
             done = fd is None or ended(fd)
             row = {'pid': p['pid'], 'start': p['start'], 'role': p.get('role', ''), 'signals': signals,
                    'result': 'ended' if fd is not None and done else ('alive' if not done else 'not_held')}
