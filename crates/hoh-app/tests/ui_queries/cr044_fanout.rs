@@ -256,7 +256,7 @@ fn snapshot(path: &Path) -> R<Value> {
 import json,sqlite3,sys
 c=sqlite3.connect(sys.argv[1]);g=c.execute('select generation from ui_index_generations where active=1').fetchone()[0]
 out={}
-for table,cols,order in [('ui_task_facts','seq,task_id,run_id,birth,state,running_count,running_attempt_id,rank_known,started_sec,started_ns','task_id,seq'),('ui_task_heads','task_id,run_id,state,known,started_sec,started_ns','task_id'),('ui_attempt_heads','attempt_id,task_id,state,started_at','attempt_id'),('ui_run_winner_facts','run_id,seq,task_id','run_id,seq'),('ui_evidence_publications','evidence_id,seq','evidence_id,seq'),('ui_pending_runs','source_seq,run_id','source_seq,run_id')]:
+for table,cols,order in [('ui_task_facts','seq,task_id,run_id,birth,state,running_count,running_attempt_id,rank_known,started_sec,started_ns','task_id,seq'),('ui_task_heads','task_id,run_id,state,known,started_sec,started_ns','task_id'),('ui_attempt_heads','attempt_id,task_id,state,started_at','attempt_id'),('ui_run_winner_facts','run_id,seq,task_id','run_id,seq'),('ui_evidence_publications','evidence_id,seq','evidence_id,seq'),('ui_pending_runs','source_seq,run_id','source_seq,run_id'),('ui_iteration_ranges','run_id,number,iteration_key,start_seq,close_seq','run_id,number')]:
  out[table]=c.execute(f'SELECT {cols} FROM {table} WHERE generation=? ORDER BY {order}',(g,)).fetchall()
 out['source']=c.execute('SELECT seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id,input_id,task_id,candidate_id,kind,effective FROM ui_event_index WHERE generation=? AND run_id="R" ORDER BY seq',(g,)).fetchall()
 print(json.dumps(out))
