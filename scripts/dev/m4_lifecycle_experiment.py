@@ -240,6 +240,7 @@ def signal_run_check(mode: str, wrapper_out: Path, wrapper_pid: int, out: Path) 
 
 
 def case(release: dict, path: str, mode: str, out: Path, root_parent: Path, rc_cand: dict | None = None) -> dict:
+    out = Path(out).resolve()
     out.mkdir(parents=True)
     locks = out / 'locks'
     sys.path.insert(0, str(PKG))
@@ -462,6 +463,9 @@ def main() -> int:
     ap.add_argument('--paths', default=','.join(PATHS))
     ap.add_argument('--modes', default=','.join(MODES + (DELAYED,)))
     a = ap.parse_args()
+    # Absolute: every path handed to the workload must not depend on its cwd (run_check runs its command in the
+    # candidate root: a relative M4_DRIVER_OUT put the driver's ready file there, M4T03R23-103's first run).
+    a.out = a.out.resolve()
     if a.out.exists() and any(a.out.iterdir()):
         print(f'{a.out} is not empty', file=sys.stderr)
         return 64
