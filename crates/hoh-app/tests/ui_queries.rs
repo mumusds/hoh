@@ -1729,15 +1729,16 @@ async fn m4t03s5_203_artifact_search_cache_key_includes_stat_identity_and_is_inv
     );
     assert_eq!(first.json()?["items"][0]["byte_offset"], json!(0));
     // A later, same-length rewrite: timestamps move (the kernel's coarse clock needs a tick), so the key changes.
+    // The new mtime is an hour ago, inside the 48 h grace, so the Host's start-up collection can never take the
+    // object between the two searches (M4LOW4-100).
     tokio::time::sleep(Duration::from_millis(50)).await;
     std::fs::write(&path, b"needle TAMPERED")?;
     std::fs::File::options()
         .write(true)
         .open(&path)?
         .set_times(
-            std::fs::FileTimes::new().set_modified(
-                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
-            ),
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)),
         )?;
     let second = get(&host, "/v1/artifacts/art-cache/search?query=TAMPERED").await?;
     assert_eq!(
@@ -1918,9 +1919,11 @@ async fn m4t03int2_r1_artifact_search_answers_collected_when_gc_runs_between_loo
 {
     // M4T03INT2-R1 (= M4T03I2-101/205): the route takes slice 4's read pin after its lookup and re-reads the
     // tombstone, as `GET /v1/artifacts/{id}` does. A collection that removes the file in that window yields
-    // 404 `collected`, never `missing_file`. The debug seam runs the real GC there, deterministically.
+    // 404 `collected`, never `missing_file`. The debug seam runs the real GC there, deterministically. The Host's own
+    // start-up collection has finished first, so it cannot collect the back-dated object before the seam does
+    // (M4LOW4-100).
     let dir = tempfile::tempdir()?;
-    let host = start_host(dir.path()).await?;
+    let host = start_host_after_its_startup_gc(dir.path()).await?;
     let (sha, path) = register_raw_artifact(
         dir.path(),
         "art-gc-race",
@@ -1982,6 +1985,20 @@ impl hoh_app::host::HostHooks for GcFinished {
     }
 }
 
+/// A Host whose start-up object collection has finished: objects back-dated after this meet only the collections the
+/// test runs itself (M4LOW4-002, M4LOW4-100).
+#[cfg(debug_assertions)]
+async fn start_host_after_its_startup_gc(project: &Path) -> R<Host> {
+    let gc = std::sync::Arc::new(GcFinished::default());
+    let mut cfg = config(project);
+    cfg.hooks = gc.clone();
+    let host = Host::start(cfg).await?;
+    tokio::time::timeout(Duration::from_secs(10), gc.0.notified())
+        .await
+        .map_err(|_| "the Host's start-up object collection did not finish within 10 s")?;
+    Ok(host)
+}
+
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn m4low4_002_artifact_search_read_pin_keeps_the_object_through_a_gc_after_the_reread() -> R {
@@ -1993,13 +2010,7 @@ async fn m4low4_002_artifact_search_read_pin_keeps_the_object_through_a_gc_after
     // The Host collects once after its start-up reconcile and then hourly. Wait for that first collection, so the
     // back-dated objects below meet only the seam's collection: a start-up collection after they exist removes both
     // before the request (seen twice in 20 runs).
-    let gc = std::sync::Arc::new(GcFinished::default());
-    let mut cfg = config(dir.path());
-    cfg.hooks = gc.clone();
-    let host = Host::start(cfg).await?;
-    tokio::time::timeout(Duration::from_secs(10), gc.0.notified())
-        .await
-        .map_err(|_| "the Host's start-up object collection did not finish within 10 s")?;
+    let host = start_host_after_its_startup_gc(dir.path()).await?;
     let old = std::fs::FileTimes::new()
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
     let (_, path) = register_raw_artifact(
