@@ -1,6 +1,6 @@
 //! The TUI shell's editor, history, keys and screen (ADR-014), without a terminal.
 
-use super::app::{App, Exit, Outcome, Request, mode_of};
+use super::app::{App, Exit, Fact, Outcome, Request, State, mode_of};
 use super::editor::Editor;
 use super::history::History;
 use ratatui::Terminal;
@@ -3658,7 +3658,9 @@ fn test_m4a_253_late_answer_quotes_a_short_summary() {
 }
 
 /// M4A-254. Pause/Cancel from the Ctrl+C menu is a submission. The loop must not `say` the
-/// host line, and `control` records it with `outcome`.
+/// host line, and `control` records it on its exchange through `outcome`. Since fix2 (DC-M4T02S4b
+/// item 1) `control` hands the line to the one transition, `App::settle` with `Fact::Control`,
+/// which opens the exchange and records through `outcome`: the same proof, one entry further in.
 #[test]
 fn test_m4a_254_control_is_not_a_plain_notice() {
     let tui_src = include_str!("../tui.rs");
@@ -3670,12 +3672,20 @@ fn test_m4a_254_control_is_not_a_plain_notice() {
     );
     let control = fn_named(&fns, "control").expect("control");
     assert!(
-        control.interior.contains(".outcome(") && control.interior.contains("open_control("),
-        "control does not record an outcome"
+        control.interior.contains(".settle(") && control.interior.contains("Fact::Control"),
+        "control does not hand its line to the state machine"
     );
     assert!(
         !control.interior.contains(".say(") && !control.interior.contains("messages.push"),
-        "control bypasses outcome"
+        "control bypasses the state machine"
+    );
+    let app_fns = extract_functions(include_str!("app.rs")).expect("parse app.rs");
+    let settle = fn_named(&app_fns, "settle").expect("settle");
+    assert!(
+        settle.interior.contains("Fact::Control { kind, line }")
+            && settle.interior.contains("open_control(")
+            && settle.interior.contains(".outcome("),
+        "the Control transition does not open the exchange and record through outcome"
     );
 }
 
@@ -3744,9 +3754,9 @@ fn test_dc_m4t02d_source_pin_say_not_in_submission_paths() {
     }
     for name in [
         "perform",
+        "resolve_target",
         "set_mode",
         "deliver_input",
-        "control",
         "answer_question",
     ] {
         match fn_named(&tui_fns, name) {
@@ -3763,9 +3773,28 @@ fn test_dc_m4t02d_source_pin_say_not_in_submission_paths() {
                 if !item.interior.contains(".outcome(") {
                     failures.push(format!("fn {name} does not call outcome"));
                 }
+                // A draft submission's handlers go through the state machine (fix2).
+                if matches!(name, "resolve_target" | "deliver_input")
+                    && !item.interior.contains(".settle(")
+                {
+                    failures.push(format!("fn {name} does not call settle"));
+                }
             }
             None => failures.push(format!("fn {name} is missing")),
         }
+    }
+    // `control` records through the one transition (fix2, DC-M4T02S4b item 1): see
+    // `test_m4a_254_control_is_not_a_plain_notice` for its `settle` arm's `outcome`.
+    match fn_named(&tui_fns, "control") {
+        Some(item) => {
+            if item.interior.contains(".say(") || item.interior.contains("messages.push") {
+                failures.push("fn control says or pushes messages".to_owned());
+            }
+            if !item.interior.contains(".settle(") {
+                failures.push("fn control does not call settle".to_owned());
+            }
+        }
+        None => failures.push("fn control is missing".to_owned()),
     }
     match fn_named(&tui_fns, "event_loop") {
         Some(item) if item.interior.contains(".say(") => {
@@ -6263,19 +6292,15 @@ fn s4_e4_the_same_read_tail_is_dropped_after_a_refusal_and_typed_after_a_202() {
     }
 }
 
-/// M4T02S4-109. An echo with the pending text that was committed before Enter (a replayed old
-/// input) is not folded into the pending submission. One committed after Enter under an id the
-/// stale-revision retry minted is, once.
+/// M4T02S4-109 / 300 / 302 (DC-M4T02S4b items 1 and 2). An echo is bound to the pending
+/// submission by its id only. One under an id no submission knows is the host fact it is, drawn
+/// once whatever its text and seq: the old input another client committed while the stream was
+/// down, and a retry's echo that beat its 202. The submission stays pending and the draft stays.
+/// When the 202 names the retry's id, the exchange binds to that block: no second user block.
 #[test]
-fn s4_an_old_echo_with_the_same_text_is_not_folded_into_the_pending_submission() {
+fn s4_an_echo_under_an_unknown_id_is_a_host_fact_until_the_202_links_its_id() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut app = role_app(dir.path(), serde_json::json!([]));
-    app.projection(&serde_json::json!({
-        "state":"RUNNING", "revision":7, "watermark": 50,
-        "projection":{"mode":"AUTO", "active_roles":[], "team":[
-            {"role":"developer","agent":"claude","model":"model-d","role_epoch":2}
-        ]}
-    }));
     typed(&mut app, "继续");
     app.key(key(KeyCode::Enter));
     let (id, request) = app.take_held_requests().into_iter().next().expect("input");
@@ -6287,30 +6312,1396 @@ fn s4_an_old_echo_with_the_same_text_is_not_folded_into_the_pending_submission()
             "payload": {"text": "继续", "speaker": "user", "input_id": input}
         })
     };
-    app.event(&echo(40, "old-input"));
+    // Committed by another client after Enter, same text: not this submission's.
+    app.event(&echo(60, "old-input"));
     let shown = screen(&app, 120, 24).join("\n");
     assert!(
         shown.contains("提交中"),
-        "the old echo was taken as this one:\n{shown}"
+        "an echo under an unknown id accepted the submission:\n{shown}"
     );
-    app.event(&echo(60, "retry-input"));
+    assert_eq!(app.editor_text(), "继续");
+    assert_eq!(
+        shown.matches("你：继续").count(),
+        1,
+        "the host fact is drawn once:\n{shown}"
+    );
+    assert!(History::load(dir.path()).entries().is_empty());
+    // The retry's echo, under the id its new UUID minted, beats the worker's 202.
+    let retry = "cmd-retry";
+    let input = hoh_core::ids::child_id(retry, "input");
+    app.event(&echo(61, &input));
     let shown = screen(&app, 120, 24).join("\n");
-    assert!(!shown.contains("提交中"), "{shown}");
+    assert!(shown.contains("提交中"), "{shown}");
+    assert_eq!(app.editor_text(), "继续");
+    assert_eq!(app.submission_state(), Some(State::Pending));
     super::deliver_input(
         &mut app,
         &id,
         Some(super::Sent {
             said: Vec::new(),
-            awaiting: Some("cmd-retry".to_owned()),
+            awaiting: Some(retry.to_owned()),
         }),
     );
     let shown = screen(&app, 120, 24).join("\n");
+    assert!(!shown.contains("提交中"), "{shown}");
+    assert_eq!(app.editor_text(), "");
+    assert_eq!(app.submission_state(), Some(State::Accepted));
+    // The retry's block is the exchange; the old echo stays a host fact. No second block.
     assert_eq!(
-        shown.lines().filter(|l| l.contains("你：继续")).count(),
+        shown.matches("你：继续").count(),
         2,
-        "one old notice and one accepted exchange:\n{shown}"
+        "one old fact and one accepted exchange:\n{shown}"
     );
-    assert!(shown.contains("已接受"), "{shown}");
+    assert!(
+        shown.contains("已接受"),
+        "the bound echo is the accepted fact:\n{shown}"
+    );
+    assert_eq!(
+        app.exchange_aliases(),
+        [(
+            "你：继续".to_owned(),
+            vec![
+                "cmd-bound".to_owned(),
+                "cmd-bound/input".to_owned(),
+                "cmd-retry".to_owned(),
+                "cmd-retry/input".to_owned(),
+            ],
+            Some("已接受".to_owned()),
+            None,
+        )]
+    );
+    // The first POST's id was refused (409): its receipt is no longer awaited; the retry's is.
+    assert_eq!(app.awaiting_ids(), ["cmd-retry"]);
+    assert_eq!(History::load(dir.path()).entries(), ["继续"]);
+}
+
+/// M4T02S4-401 (mutant R2-M6). The acceptance event names the bound id before the worker's 202:
+/// the event alone opens the exchange, and the 202 that follows neither opens a second exchange
+/// nor puts the consumed id back into `awaiting`; a later event under that id records no second
+/// receipt. Intake rejections name only the input child id (M4A-251); so does an echo.
+#[test]
+fn s4_an_acceptance_event_before_the_202_opens_the_exchange_once_and_the_202_awaits_nothing() {
+    let accepted = serde_json::json!({
+        "seq": 10, "run_id": "R", "project_id": "p", "kind": "input.accepted",
+        "payload": {"command_id": "C", "input_id": "C/input"}
+    });
+    let rejected = serde_json::json!({
+        "seq": 10, "run_id": "R", "project_id": "p", "kind": "input.rejected",
+        "payload": {"input_id": "C/input", "reason": "no such role"}
+    });
+    let echo = serde_json::json!({
+        "seq": 10, "run_id": "R", "project_id": "p", "kind": "public.message",
+        "payload": {"text": "first", "speaker": "user", "input_id": "C/input"}
+    });
+    // (event, the answer after it, the error after it, what is still awaited, the answer after
+    // one more event under C: the receipt still awaited is recorded once, never twice)
+    for (event, answer, error, awaited, later_answer) in [
+        (
+            accepted,
+            "→ developer · 已排队",
+            None,
+            vec![],
+            "→ developer · 已排队",
+        ),
+        (
+            rejected,
+            "→ developer",
+            Some("输入未应用：no such role"),
+            vec![],
+            "→ developer",
+        ),
+        (
+            echo,
+            "→ developer · 已接受",
+            None,
+            vec!["C".to_owned()],
+            "→ developer · 已接受 · 已排队",
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = role_app(dir.path(), serde_json::json!([]));
+        let id = s4_pending_to_developer(&mut app, "@developer first");
+        app.bind_command(&id, "C");
+        assert_eq!(app.awaiting_ids(), ["C"]);
+        app.event(&event);
+        assert_eq!(app.submission_state(), Some(State::Accepted), "{event}");
+        let shown = screen(&app, 120, 24).join("\n");
+        assert_eq!(shown.matches("你：@developer first").count(), 1, "{shown}");
+        assert!(!shown.contains("提交中"), "{shown}");
+        super::deliver_input(
+            &mut app,
+            &id,
+            Some(super::Sent {
+                said: Vec::new(),
+                awaiting: Some("C".to_owned()),
+            }),
+        );
+        assert_eq!(
+            app.awaiting_ids(),
+            awaited,
+            "the 202 re-inserted a consumed id"
+        );
+        assert_eq!(
+            app.exchange_aliases(),
+            [(
+                "你：@developer first".to_owned(),
+                vec!["C".to_owned(), "C/input".to_owned()],
+                Some(answer.to_owned()),
+                error.map(str::to_owned),
+            )],
+            "{event}"
+        );
+        // A later event under the same id is not a second receipt.
+        let later = serde_json::json!({
+            "seq": 11, "run_id": "R", "project_id": "p", "kind": "input.queued",
+            "payload": {"command_id": "C", "input_id": "C/input"}
+        });
+        app.event(&later);
+        assert_eq!(app.awaiting_ids(), Vec::<String>::new(), "{event}");
+        let (_, _, late_answer, _) = app.exchange_aliases()[0].clone();
+        assert_eq!(
+            late_answer.as_deref(),
+            Some(later_answer),
+            "a receipt was recorded twice (or not once) after the 202: {event}"
+        );
+        assert_eq!(app.submission_state(), Some(State::Accepted));
+    }
+}
+
+/// M4T02S4-402 (DC-M4T02S4b item 1). The target resolution's getRun ends in a host error, or
+/// the host no longer knows the run: a pre-acceptance failure of the worker path. The draft and
+/// the target stay, there is no user block, no history entry and no `InputTo`; the reason is
+/// pinned. Only a shell with no attached Run refuses locally and clears the draft.
+#[test]
+fn s4_a_host_error_resolving_the_target_keeps_the_draft_and_the_target() {
+    use crate::client::{Failure, HostInfo};
+    for run in [
+        Err(Failure::unreachable("the host did not answer")),
+        Ok(None),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = role_app(dir.path(), serde_json::json!([]));
+        let id = s4_pending_unresolved(&mut app, "@developer kept");
+        let conn = super::Conn::new(
+            dir.path(),
+            HostInfo {
+                pid: 1,
+                socket: dir.path().join("no-host.sock"),
+                token: "t".to_owned(),
+            },
+        );
+        super::resolve_target(
+            &mut app,
+            &conn,
+            &id,
+            "developer".to_owned(),
+            "kept".to_owned(),
+            "@developer kept".to_owned(),
+            false,
+            Some(run),
+            Some("R"),
+        );
+        assert_eq!(app.submission_state(), Some(State::Refused));
+        assert_eq!(app.editor_text(), "@developer kept");
+        assert_eq!(app.target_debug(), "developer");
+        assert!(
+            app.refusal_line()
+                .is_some_and(|line| line.starts_with("输入未发送"))
+        );
+        assert!(app.take_held_requests().is_empty(), "an InputTo was queued");
+        let shown = screen(&app, 120, 24).join("\n");
+        assert!(!shown.contains("你："), "{shown}");
+        assert!(!shown.contains("提交中"), "{shown}");
+        assert!(History::load(dir.path()).entries().is_empty());
+    }
+    // No attached Run at all: local, as before AC-010-03.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    typed(&mut app, "@developer kept");
+    app.key(key(KeyCode::Enter));
+    let (id, request) = app
+        .take_held_requests()
+        .into_iter()
+        .next()
+        .expect("resolution");
+    let Request::ResolveTarget {
+        name,
+        text,
+        draft,
+        role_only,
+    } = request
+    else {
+        panic!("{request:?}")
+    };
+    let conn = super::Conn::new(
+        dir.path(),
+        HostInfo {
+            pid: 1,
+            socket: dir.path().join("no-host.sock"),
+            token: "t".to_owned(),
+        },
+    );
+    super::resolve_target(
+        &mut app, &conn, &id, name, text, draft, role_only, None, None,
+    );
+    assert_eq!(app.submission_state(), Some(State::Discarded));
+    assert_eq!(app.editor_text(), "");
+    assert_eq!(History::load(dir.path()).entries(), ["@developer kept"]);
+}
+
+/// M4T02S4-404. `App::attach` resets the pinned refusal and the dropped tail of the run left
+/// behind: the old refusal is not drawn on the new run, and a tail typed on the new run is typed.
+#[test]
+fn s4_attach_resets_the_refusal_and_the_drop_tail() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    let id = s4_pending_to_developer(&mut app, "@developer first");
+    super::deliver_input(
+        &mut app,
+        &id,
+        Some(super::Sent {
+            said: vec!["输入未接受：DB_FULL：full".to_owned()],
+            awaiting: None,
+        }),
+    );
+    assert!(app.refusal_line().is_some());
+    assert!(screen(&app, 120, 24).join("\n").contains("输入未接受"));
+    let mut deferred = std::collections::VecDeque::new();
+    deferred.push_back(super::HeldInput::Key(key(KeyCode::Char('x'))));
+    app.attach("R2", "RUNNING");
+    assert_eq!(app.refusal_line(), None);
+    assert!(
+        !screen(&app, 120, 24).join("\n").contains("输入未接受"),
+        "the old run's refusal is drawn on the new one"
+    );
+    let (jobs, _effects) = std::sync::mpsc::channel();
+    let mut in_flight = 0u64;
+    let mut dirty = false;
+    assert_eq!(
+        super::settle_tail(
+            &mut app,
+            &None,
+            &jobs,
+            &mut in_flight,
+            &mut deferred,
+            &mut dirty
+        ),
+        None
+    );
+    assert!(deferred.is_empty());
+    assert_eq!(
+        app.editor_text(),
+        "@developer firstx",
+        "the tail was dropped"
+    );
+}
+
+/// M4T02S4-114 / M4T02S4-403 (mutant R2-M7). A Ctrl+C menu choice in a same-read tail after an
+/// accepted submission goes to the worker as PauseRun or CancelRun, as if chosen now; the shell
+/// stays and the exchange opens when the effect comes back. Ctrl+C is never queued: in the tail
+/// the first one clears the editor that holds the draft (decision 35) and the second opens the
+/// menu at once; the arrow and Enter wait for the hold and are applied by `settle_tail`.
+#[test]
+fn s4_the_tail_pause_and_cancel_after_an_acceptance_are_sent_not_left() {
+    use super::input::Decoder;
+    for (tail, keys, kind, label) in [
+        (&b"\x03\x03\x1b[B\r"[..], 4, "PauseRun", "暂停"),
+        (&b"\x03\x03\x1b[B\x1b[B\r"[..], 5, "CancelRun", "取消任务"),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (link, _send) = s4_manual_link(dir.path());
+        let mut link = Some(link);
+        let mut app = role_app(dir.path(), serde_json::json!([]));
+        let mut decoder = Decoder::default();
+        let mut read = b"@developer first\r".to_vec();
+        read.extend_from_slice(tail);
+        decoder.feed(&read);
+        let mut deferred = std::collections::VecDeque::new();
+        let mut dirty = false;
+        assert_eq!(
+            super::handle(
+                &mut app,
+                &mut decoder,
+                false,
+                || 0,
+                &mut dirty,
+                &mut deferred
+            ),
+            None
+        );
+        assert_eq!(
+            deferred.len(),
+            keys - 2,
+            "the arrow and Enter wait for the hold; the two Ctrl+C do not"
+        );
+        assert_eq!(app.editor_text(), "", "the first Ctrl+C cleared the draft");
+        assert!(
+            screen(&app, 120, 24).join("\n").contains("脱离"),
+            "the second Ctrl+C did not open the menu"
+        );
+        // The draw thread resolves the target; the queued InputTo is drained, not typed.
+        let (id, request) = app
+            .take_held_requests()
+            .into_iter()
+            .next()
+            .expect("resolution");
+        let Request::ResolveTarget {
+            name,
+            text,
+            draft,
+            role_only,
+        } = request
+        else {
+            panic!("{request:?}")
+        };
+        app.target(&id, &name, &text, &draft, role_only);
+        assert!(
+            matches!(
+                app.take_held_requests().as_slice(),
+                [(qid, Request::InputTo { .. })] if qid == &id
+            ),
+            "the InputTo was not queued"
+        );
+        assert_eq!(
+            deferred.len(),
+            keys - 2,
+            "resolving the target applied the tail"
+        );
+        super::deliver_input(
+            &mut app,
+            &id,
+            Some(super::Sent {
+                said: Vec::new(),
+                awaiting: Some("cmd-1".to_owned()),
+            }),
+        );
+        let (jobs, effects) = std::sync::mpsc::channel();
+        let mut in_flight = 0u64;
+        assert_eq!(
+            super::settle_tail(
+                &mut app,
+                &link,
+                &jobs,
+                &mut in_flight,
+                &mut deferred,
+                &mut dirty
+            ),
+            None,
+            "{kind}: the shell left instead of sending"
+        );
+        assert!(deferred.is_empty());
+        assert_eq!(in_flight, 1, "{kind} was not sent");
+        let job = effects
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("a job");
+        assert!(matches!(job.work, super::worker::Work::Control(k) if k == kind));
+        assert_eq!(job.exchange_id, "");
+        assert!(
+            !screen(&app, 120, 24).join("\n").contains("脱离"),
+            "the menu stayed open"
+        );
+        // The exchange opens with the worker's line, as for a choice made now.
+        let conn = super::Conn::new(
+            dir.path(),
+            crate::client::HostInfo {
+                pid: 1,
+                socket: dir.path().join("no-host.sock"),
+                token: "t".to_owned(),
+            },
+        );
+        super::apply_effect(
+            &mut app,
+            &conn,
+            &mut link,
+            super::worker::Effect {
+                exchange_id: String::new(),
+                work: super::worker::Work::Control(kind.to_owned()),
+                done: super::worker::Done::Control {
+                    kind: kind.to_owned(),
+                    line: format!("{kind} 已受理"),
+                },
+            },
+        );
+        let shown = screen(&app, 120, 24).join("\n");
+        assert_eq!(shown.matches(label).count(), 1, "{shown}");
+        assert!(shown.contains(&format!("{kind} 已受理")), "{shown}");
+    }
+}
+
+/// The pending submission of `text` to `developer`, with its target resolved and the `InputTo`
+/// drained, but no id bound: the state between resolution and dispatch.
+fn s4_pending_unresolved(app: &mut App, text: &str) -> String {
+    app.paste(text);
+    app.key(key(KeyCode::Enter));
+    assert_eq!(app.editor_text(), text, "the draft stays in the editor");
+    let mut id = None;
+    for (exchange_id, request) in app.take_held_requests() {
+        let Request::ResolveTarget {
+            name,
+            text,
+            draft,
+            role_only,
+        } = request
+        else {
+            panic!("not a target resolution: {request:?}");
+        };
+        app.target(&exchange_id, &name, &text, &draft, role_only);
+        id = Some(exchange_id);
+    }
+    let queued = app.take_held_requests();
+    assert!(
+        matches!(queued.as_slice(), [(qid, Request::InputTo { role, .. })] if Some(qid) == id.as_ref() && role == "developer"),
+        "{queued:?}"
+    );
+    id.expect("a resolution")
+}
+
+/// One exchange as the tests compare it: user line, aliases, answer, error.
+type Ex = (String, Vec<String>, Option<String>, Option<String>);
+
+/// What the state machine's tests observe after a fact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    state: Option<State>,
+    editor: String,
+    target: String,
+    history: Vec<String>,
+    /// Rows of the 120×24 screen that start a user block.
+    user_blocks: usize,
+    /// The neutral `提交中…` marker is on screen.
+    marker: bool,
+    refusal: Option<String>,
+    awaiting: Vec<String>,
+    exchanges: Vec<Ex>,
+}
+
+fn observe(app: &App, dir: &std::path::Path) -> Seen {
+    let shown = screen(app, 120, 24).join("\n");
+    Seen {
+        state: app.submission_state(),
+        editor: app.editor_text().to_owned(),
+        target: app.target_debug().to_owned(),
+        history: History::load(dir).entries().to_vec(),
+        user_blocks: shown
+            .lines()
+            .filter(|row| row.trim_start().starts_with("你："))
+            .count(),
+        marker: shown.contains("提交中"),
+        refusal: app.refusal_line().map(str::to_owned),
+        awaiting: app.awaiting_ids().to_vec(),
+        exchanges: app.exchange_aliases(),
+    }
+}
+
+/// The states a submission can be in when a fact comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// No submission in this shell.
+    None,
+    /// Enter and resolution done, no command bound yet.
+    Unbound,
+    /// The draw thread bound `C` before the POST.
+    Bound,
+    /// The 202 for `C` came.
+    Accepted202,
+    /// `input.accepted` naming `C` came before the 202.
+    AcceptedEvent,
+    /// The worker's refusal came.
+    Refused,
+    /// A local refusal (no attached Run) came.
+    Discarded,
+}
+
+/// The facts, applied through the handler that carries each in the product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    /// `bind_command` of a second id.
+    Bound,
+    /// The 202 for the bound id.
+    AcceptedBound,
+    /// The 202 for a new id (a stale revision's retry).
+    AcceptedRetry,
+    /// A StartRun's 202.
+    AcceptedNone,
+    /// `input.accepted` carrying the command id.
+    EventCommand,
+    /// The user echo carrying the input child id.
+    EventEcho,
+    /// A user echo under an id no submission knows, with the same text.
+    EventUnknown,
+    /// `input.accepted` under the retry's ids, before its 202.
+    EventRetry,
+    /// A pre-acceptance 503.
+    Failed,
+    /// The draw thread found no attached Run.
+    LocalRefusal,
+    /// The target picker was closed.
+    Withdrawn,
+    /// The worker's PauseRun result.
+    Control,
+}
+
+const ACTS: &[Act] = &[
+    Act::Bound,
+    Act::AcceptedBound,
+    Act::AcceptedRetry,
+    Act::AcceptedNone,
+    Act::EventCommand,
+    Act::EventEcho,
+    Act::EventUnknown,
+    Act::EventRetry,
+    Act::Failed,
+    Act::LocalRefusal,
+    Act::Withdrawn,
+    Act::Control,
+];
+
+const DRAFT: &str = "@developer first";
+const USER: &str = "你：@developer first";
+const C: &str = "C";
+const CI: &str = "C/input";
+const C2: &str = "C2";
+const C2I: &str = "C2/input";
+const CR: &str = "CR";
+const CRI: &str = "CR/input";
+const PAUSE: &str = "你：暂停";
+const FAILED: &str = "输入未接受：DB_BUSY：busy";
+const LOCAL: &str = "输入未发送：没有附着的 Run";
+
+fn ex(user: &str, aliases: &[&str], answer: Option<&str>, error: Option<&str>) -> Ex {
+    (
+        user.to_owned(),
+        aliases.iter().map(|id| (*id).to_owned()).collect(),
+        answer.map(str::to_owned),
+        error.map(str::to_owned),
+    )
+}
+
+fn ids(aliases: &[&str]) -> Vec<String> {
+    aliases.iter().map(|id| (*id).to_owned()).collect()
+}
+
+fn build(start: Start, dir: &std::path::Path) -> (App, String) {
+    let mut app = role_app(dir, serde_json::json!([]));
+    let mut id = "local-9".to_owned();
+    if start != Start::None {
+        id = s4_pending_unresolved(&mut app, DRAFT);
+    }
+    if matches!(
+        start,
+        Start::Bound | Start::Accepted202 | Start::AcceptedEvent | Start::Refused
+    ) {
+        app.bind_command(&id, C);
+    }
+    match start {
+        Start::Accepted202 => super::deliver_input(
+            &mut app,
+            &id,
+            Some(super::Sent {
+                said: Vec::new(),
+                awaiting: Some(C.to_owned()),
+            }),
+        ),
+        Start::AcceptedEvent => {
+            app.event(&serde_json::json!({
+                "seq": 10, "run_id": "R", "project_id": "p", "kind": "input.accepted",
+                "payload": {"command_id": C, "input_id": CI}
+            }));
+        }
+        Start::Refused => super::deliver_input(
+            &mut app,
+            &id,
+            Some(super::Sent {
+                said: vec![FAILED.to_owned()],
+                awaiting: None,
+            }),
+        ),
+        Start::Discarded => super::deliver_input(&mut app, &id, None),
+        _ => {}
+    }
+    (app, id)
+}
+
+fn apply(app: &mut App, id: &str, act: Act) {
+    match act {
+        Act::Bound => app.bind_command(id, C2),
+        Act::AcceptedBound => super::deliver_input(
+            app,
+            id,
+            Some(super::Sent {
+                said: Vec::new(),
+                awaiting: Some(C.to_owned()),
+            }),
+        ),
+        Act::AcceptedRetry => super::deliver_input(
+            app,
+            id,
+            Some(super::Sent {
+                said: Vec::new(),
+                awaiting: Some(CR.to_owned()),
+            }),
+        ),
+        Act::AcceptedNone => app.settle(id, Fact::Accepted { command_id: None }),
+        Act::EventCommand => {
+            app.event(&serde_json::json!({
+                "seq": 20, "run_id": "R", "project_id": "p", "kind": "input.accepted",
+                "payload": {"command_id": C, "input_id": CI}
+            }));
+        }
+        Act::EventEcho => {
+            app.event(&serde_json::json!({
+                "seq": 20, "run_id": "R", "project_id": "p", "kind": "public.message",
+                "payload": {"text": "first", "speaker": "user", "input_id": CI}
+            }));
+        }
+        Act::EventUnknown | Act::EventRetry => {
+            app.event(&serde_json::json!({
+                "seq": 20, "run_id": "R", "project_id": "p",
+                "kind": if act == Act::EventUnknown { "public.message" } else { "input.accepted" },
+                "payload": {"text": "first", "speaker": "user", "input_id": CRI, "command_id": CR}
+            }));
+        }
+        Act::Failed => super::deliver_input(
+            app,
+            id,
+            Some(super::Sent {
+                said: vec!["输入未接受：DB_FULL：full".to_owned()],
+                awaiting: None,
+            }),
+        ),
+        Act::LocalRefusal => super::deliver_input(app, id, None),
+        Act::Withdrawn => app.settle(id, Fact::Withdrawn),
+        Act::Control => super::control(app, "PauseRun", "PauseRun 已受理".to_owned()),
+    }
+}
+
+/// DC-M4T02S4b item 3. The submission state machine, table-driven: each state by each effect,
+/// event and failure kind, with the transition, the draft and target, the history, the drawn
+/// user blocks, the `提交中…` marker, the pinned refusal, `awaiting` and the exchanges. Every
+/// fact goes through the handler that carries it in the product. Every (state, fact) pair has
+/// its own expected row: none falls through a default.
+///
+/// Mutants: no promote (R2-M6) fails `Bound x EventCommand` and `Bound x EventEcho`; promoting on
+/// body equality fails `Unbound x EventUnknown` and `Bound x EventUnknown`; re-inserting a
+/// consumed id (401) fails `AcceptedEvent x AcceptedBound`; a local refusal that discards after
+/// a POST fails `Bound x LocalRefusal`.
+#[test]
+fn s4_the_submission_state_machine_each_state_by_each_fact() {
+    /// One expected observation.
+    fn s(
+        state: Option<State>,
+        editor: &str,
+        target: &str,
+        history: &[&str],
+        user_blocks: usize,
+        marker: bool,
+        refusal: Option<&str>,
+        awaiting: &[&str],
+        exchanges: &[Ex],
+    ) -> Seen {
+        Seen {
+            state,
+            editor: editor.to_owned(),
+            target: target.to_owned(),
+            history: history.iter().map(|h| (*h).to_owned()).collect(),
+            user_blocks,
+            marker,
+            refusal: refusal.map(str::to_owned),
+            awaiting: ids(awaiting),
+            exchanges: exchanges.to_vec(),
+        }
+    }
+    let full = "输入未接受：DB_FULL：full";
+    let arrow = Some("→ developer");
+    let accepted = [ex(USER, &[C, CI], arrow, None)];
+    let queued = [ex(USER, &[C, CI], Some("→ developer · 已排队"), None)];
+    let echo = [ex(USER, &[C, CI], Some("→ developer · 已接受"), None)];
+    let pause = ex(PAUSE, &[], Some("PauseRun 已受理"), None);
+    let discarded = [ex(USER, &[], None, Some(LOCAL))];
+    let fact = 1;
+    for start in [
+        Start::None,
+        Start::Unbound,
+        Start::Bound,
+        Start::Accepted202,
+        Start::AcceptedEvent,
+        Start::Refused,
+        Start::Discarded,
+    ] {
+        for act in ACTS {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (mut app, id) = build(start, dir.path());
+            apply(&mut app, &id, *act);
+            let after = observe(&app, dir.path());
+            let want = match (start, act) {
+                // ---------------- no submission in the shell
+                (Start::None, Act::Bound) => s(None, "", "", &[], 0, false, None, &[C2], &[]),
+                (Start::None, Act::AcceptedBound | Act::AcceptedRetry | Act::AcceptedNone) => {
+                    s(None, "", "", &[], 0, false, None, &[], &[])
+                }
+                (Start::None, Act::EventCommand | Act::EventRetry) => {
+                    s(None, "", "", &[], 0, false, None, &[], &[])
+                }
+                (Start::None, Act::EventEcho | Act::EventUnknown) => {
+                    s(None, "", "", &[], fact, false, None, &[], &[])
+                }
+                (Start::None, Act::Failed | Act::LocalRefusal | Act::Withdrawn) => {
+                    s(None, "", "", &[], 0, false, None, &[], &[])
+                }
+                (Start::None, Act::Control) => {
+                    s(None, "", "", &[], 1, false, None, &[], &[pause.clone()])
+                }
+                // ---------------- pending, resolved, nothing bound
+                (Start::Unbound, Act::Bound) => s(
+                    Some(State::Pending),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    true,
+                    None,
+                    &[C2],
+                    &[],
+                ),
+                (Start::Unbound, Act::AcceptedBound) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C],
+                    &accepted,
+                ),
+                (Start::Unbound, Act::AcceptedRetry) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[CR],
+                    &[ex(USER, &[CR, CRI], arrow, None)],
+                ),
+                (Start::Unbound, Act::AcceptedNone) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &[ex(USER, &[], arrow, None)],
+                ),
+                (Start::Unbound, Act::EventCommand | Act::EventRetry) => s(
+                    Some(State::Pending),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    true,
+                    None,
+                    &[],
+                    &[],
+                ),
+                (Start::Unbound, Act::EventEcho | Act::EventUnknown) => s(
+                    Some(State::Pending),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    fact,
+                    true,
+                    None,
+                    &[],
+                    &[],
+                ),
+                (Start::Unbound, Act::Failed) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    false,
+                    Some(full),
+                    &[],
+                    &[],
+                ),
+                (Start::Unbound, Act::LocalRefusal) => s(
+                    Some(State::Discarded),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &discarded,
+                ),
+                (Start::Unbound, Act::Withdrawn) => {
+                    s(None, DRAFT, "developer", &[], 0, false, None, &[], &[])
+                }
+                (Start::Unbound, Act::Control) => s(
+                    Some(State::Pending),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    1,
+                    true,
+                    None,
+                    &[],
+                    &[pause.clone()],
+                ),
+                // ---------------- pending, C bound and POSTed
+                (Start::Bound, Act::Bound) => s(
+                    Some(State::Pending),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    true,
+                    None,
+                    &[C, C2],
+                    &[],
+                ),
+                (Start::Bound, Act::AcceptedBound | Act::AcceptedNone) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C],
+                    &accepted,
+                ),
+                (Start::Bound, Act::AcceptedRetry) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[CR],
+                    &[ex(USER, &[C, CI, CR, CRI], arrow, None)],
+                ),
+                (Start::Bound, Act::EventCommand) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &queued,
+                ),
+                (Start::Bound, Act::EventEcho) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C],
+                    &echo,
+                ),
+                (Start::Bound, Act::EventUnknown) => s(
+                    Some(State::Pending),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    fact,
+                    true,
+                    None,
+                    &[C],
+                    &[],
+                ),
+                (Start::Bound, Act::EventRetry) => s(
+                    Some(State::Pending),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    true,
+                    None,
+                    &[C],
+                    &[],
+                ),
+                (Start::Bound, Act::Failed) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    false,
+                    Some(full),
+                    &[C],
+                    &[],
+                ),
+                (Start::Bound, Act::LocalRefusal) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    false,
+                    Some(LOCAL),
+                    &[C],
+                    &[],
+                ),
+                (Start::Bound, Act::Withdrawn) => s(
+                    Some(State::Pending),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    true,
+                    None,
+                    &[C],
+                    &[],
+                ),
+                (Start::Bound, Act::Control) => s(
+                    Some(State::Pending),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    1,
+                    true,
+                    None,
+                    &[C],
+                    &[pause.clone()],
+                ),
+                // ---------------- accepted by the 202 for C
+                (Start::Accepted202, Act::Bound) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C, C2],
+                    &[ex(USER, &[C, CI, C2, C2I], arrow, None)],
+                ),
+                (Start::Accepted202, Act::AcceptedBound | Act::AcceptedNone) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C],
+                    &accepted,
+                ),
+                (Start::Accepted202, Act::AcceptedRetry) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C, CR],
+                    &[ex(USER, &[C, CI, CR, CRI], arrow, None)],
+                ),
+                (Start::Accepted202, Act::EventCommand) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &queued,
+                ),
+                (Start::Accepted202, Act::EventEcho) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C],
+                    &echo,
+                ),
+                (Start::Accepted202, Act::EventUnknown) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    2,
+                    false,
+                    None,
+                    &[C],
+                    &accepted,
+                ),
+                (Start::Accepted202, Act::EventRetry) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C],
+                    &accepted,
+                ),
+                (Start::Accepted202, Act::Failed) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C],
+                    &[ex(USER, &[C, CI], arrow, Some(full))],
+                ),
+                (Start::Accepted202, Act::LocalRefusal) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C],
+                    &[ex(USER, &[C, CI], arrow, Some(LOCAL))],
+                ),
+                (Start::Accepted202, Act::Withdrawn) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C],
+                    &accepted,
+                ),
+                (Start::Accepted202, Act::Control) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    2,
+                    false,
+                    None,
+                    &[C],
+                    &[accepted[0].clone(), pause.clone()],
+                ),
+                // ---------------- accepted by input.accepted naming C before the 202
+                (Start::AcceptedEvent, Act::Bound) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C2],
+                    &[ex(
+                        USER,
+                        &[C, CI, C2, C2I],
+                        Some("→ developer · 已排队"),
+                        None,
+                    )],
+                ),
+                (Start::AcceptedEvent, Act::AcceptedBound | Act::AcceptedNone) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &queued,
+                ),
+                (Start::AcceptedEvent, Act::AcceptedRetry) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[CR],
+                    &[ex(
+                        USER,
+                        &[C, CI, CR, CRI],
+                        Some("→ developer · 已排队"),
+                        None,
+                    )],
+                ),
+                (Start::AcceptedEvent, Act::EventCommand) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &queued,
+                ),
+                (Start::AcceptedEvent, Act::EventEcho) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &[ex(
+                        USER,
+                        &[C, CI],
+                        Some("→ developer · 已排队 · 已接受"),
+                        None,
+                    )],
+                ),
+                (Start::AcceptedEvent, Act::EventUnknown) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    2,
+                    false,
+                    None,
+                    &[],
+                    &queued,
+                ),
+                (Start::AcceptedEvent, Act::EventRetry) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &queued,
+                ),
+                (Start::AcceptedEvent, Act::Failed) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &[ex(USER, &[C, CI], Some("→ developer · 已排队"), Some(full))],
+                ),
+                (Start::AcceptedEvent, Act::LocalRefusal) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &[ex(
+                        USER,
+                        &[C, CI],
+                        Some("→ developer · 已排队"),
+                        Some(LOCAL),
+                    )],
+                ),
+                (Start::AcceptedEvent, Act::Withdrawn) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &queued,
+                ),
+                (Start::AcceptedEvent, Act::Control) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    2,
+                    false,
+                    None,
+                    &[],
+                    &[queued[0].clone(), pause.clone()],
+                ),
+                // ---------------- refused before acceptance
+                (Start::Refused, Act::Bound) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    false,
+                    Some(FAILED),
+                    &[C, C2],
+                    &[],
+                ),
+                (Start::Refused, Act::AcceptedBound | Act::AcceptedRetry | Act::AcceptedNone) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    false,
+                    Some(FAILED),
+                    &[C],
+                    &[],
+                ),
+                (Start::Refused, Act::EventCommand) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    false,
+                    Some(FAILED),
+                    &[],
+                    &[],
+                ),
+                (Start::Refused, Act::EventRetry) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    false,
+                    Some(FAILED),
+                    &[C],
+                    &[],
+                ),
+                (Start::Refused, Act::EventEcho | Act::EventUnknown) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    fact,
+                    false,
+                    Some(FAILED),
+                    &[C],
+                    &[],
+                ),
+                (Start::Refused, Act::Failed | Act::LocalRefusal | Act::Withdrawn) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    false,
+                    Some(FAILED),
+                    &[C],
+                    &[],
+                ),
+                (Start::Refused, Act::Control) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    1,
+                    false,
+                    Some(FAILED),
+                    &[C],
+                    &[pause.clone()],
+                ),
+                // ---------------- discarded by a local refusal
+                (Start::Discarded, Act::Bound) => s(
+                    Some(State::Discarded),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[C2],
+                    &[ex(USER, &[C2, C2I], None, Some(LOCAL))],
+                ),
+                (Start::Discarded, Act::AcceptedBound | Act::AcceptedRetry | Act::AcceptedNone) => {
+                    s(
+                        Some(State::Discarded),
+                        "",
+                        "",
+                        &[DRAFT],
+                        1,
+                        false,
+                        None,
+                        &[],
+                        &discarded,
+                    )
+                }
+                (Start::Discarded, Act::EventCommand | Act::EventRetry) => s(
+                    Some(State::Discarded),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &discarded,
+                ),
+                (Start::Discarded, Act::EventEcho | Act::EventUnknown) => s(
+                    Some(State::Discarded),
+                    "",
+                    "",
+                    &[DRAFT],
+                    2,
+                    false,
+                    None,
+                    &[],
+                    &discarded,
+                ),
+                (Start::Discarded, Act::Failed) => s(
+                    Some(State::Discarded),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &[ex(USER, &[], None, Some(full))],
+                ),
+                (Start::Discarded, Act::LocalRefusal | Act::Withdrawn) => s(
+                    Some(State::Discarded),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    &discarded,
+                ),
+                (Start::Discarded, Act::Control) => s(
+                    Some(State::Discarded),
+                    "",
+                    "",
+                    &[DRAFT],
+                    2,
+                    false,
+                    None,
+                    &[],
+                    &[discarded[0].clone(), pause.clone()],
+                ),
+            };
+            assert_eq!(after, want, "{start:?} x {act:?}");
+        }
+    }
 }
 
 #[test]

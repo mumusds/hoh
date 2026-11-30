@@ -6091,3 +6091,424 @@ fn test_010_03_a_worker_panic_is_reported_and_the_terminal_stays_in_the_tui() ->
     let _ = a.host.child.wait();
     Ok(())
 }
+
+/// M4T02S4-300 (DC-M4T02S4b items 1 and 3). Another client's same-text input is committed and
+/// accepted while this client's stream is down, after its last snapshot and before its Enter.
+/// On reconnect the replayed echo reaches the shell while this client's own SendInput waits on
+/// the writer lock. The echo is a host fact, not this submission's acceptance: the draft and the
+/// target stay, `提交中…` stays, nothing of this input is accepted, and the store holds only the
+/// old command. Before fix2 the echo's text and seq promoted the pending submission.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_an_old_echo_replayed_before_enter_does_not_accept_the_new_input() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s4-oldecho-")
+        .tempdir()?;
+    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
+    std::fs::create_dir_all(&project)?;
+    std::fs::create_dir_all(&home)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let _daemons = Daemons(project.clone());
+    let host = runtime.block_on(hoh_app::host::Host::start(in_process(&project)))?;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R {
+        sqlite(
+            &project.join(".hoh/state.db"),
+            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+             c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+            "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
+               ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');
+             INSERT INTO role_bindings(run_id, role, agent, role_epoch, config_revision, bound_at) VALUES
+               ('R', 'developer', 'claude', 1, 1, '2026-11-07T00:00:00Z');",
+        )?;
+        std::thread::sleep(Duration::from_millis(250));
+        let committed = runtime.block_on(host.store().commit(hoh_core::persistence::Commit {
+            events: vec![hoh_core::persistence::NewEvent {
+                project_id: host.project_id.clone(),
+                event_id: "drop-here".into(),
+                run_id: Some("R".into()),
+                kind: hoh_core::kinds::ProducedEventKind::PublicMessage,
+                payload: serde_json::json!({"speaker":"system","text":"drop-here"}),
+                intent: hoh_core::persistence::Intent::Progress,
+            }],
+            ..Default::default()
+        }))?;
+        let seq = committed.event_seqs[0].to_string();
+        let gate = dir.path().join("gate");
+        std::fs::write(&gate, b"hold")?;
+        let draft = dir.path().join("draft.json");
+        let log = dir.path().join("log");
+        let (gate_s, draft_s, log_s) = (
+            gate.display().to_string(),
+            draft.display().to_string(),
+            log.display().to_string(),
+        );
+        let mut session = open_attach_with(
+            &project,
+            &home,
+            &[
+                ("HOH_DEBUG_TUI_DROP_AFTER_SEQ", &seq),
+                ("HOH_DEBUG_TUI_LINK_GATE", &gate_s),
+                ("HOH_DEBUG_TUI_DRAFT", &draft_s),
+                ("HOH_DEBUG_TUI_COMMAND_LOG", &log_s),
+            ],
+        )?;
+        pty::screen_until(&session.pty, 30, 100, WAIT, |s| s.contains("stale"))?;
+        // A different client submits and receives 202 before our Enter: an authentic old echo.
+        let (status, old) = runtime.block_on(world::exchange(
+            &host,
+            "POST",
+            "/v1/commands",
+            Some(&serde_json::json!({
+                "schema_version":"1.0","command_id":"old-command","idempotency_key":"old-command",
+                "expected_revision":1,"kind":"SendInput","run_id":"R",
+                "payload":{"text":"repeated","target_role":"developer","input_kind":"ASK"}
+            })),
+        ))?;
+        assert_eq!(status, 202, "old action {old}");
+        let old_max = scalar(&project, "SELECT max(seq) FROM events")?;
+        let holder = hold_immediate(&project.join(".hoh/state.db"))?;
+        session.pty.send(b"@developer repeated\r")?;
+        pty::screen_until(&session.pty, 30, 100, WAIT, |s| s.contains("提交中"))?;
+        assert!(
+            s4_sends(&log).is_empty(),
+            "the POST did not wait for the writer"
+        );
+        std::fs::remove_file(&gate)?;
+        // The stream is back and past the old echo; the POST still waits on the lock.
+        let shown = pty::screen_until(&session.pty, 30, 100, WAIT, |s| {
+            s4_status_line(s).contains(&format!("#{old_max}"))
+                && !s4_status_line(s).contains("stale")
+                && s.contains("你：repeated")
+        })?;
+        std::thread::sleep(Duration::from_millis(500));
+        let recorded = s4_recorded_draft(&draft);
+        // Each clause is recorded, so a run on a build that breaks several shows all of them.
+        let mut failures = Vec::new();
+        if recorded["draft"] != "@developer repeated" {
+            failures.push(format!(
+                "the replayed old echo cleared or changed the draft: {}",
+                recorded["draft"]
+            ));
+        }
+        if recorded["target"] != "developer" {
+            failures.push(format!("the target was not kept: {}", recorded["target"]));
+        }
+        if !shown.contains("提交中") {
+            failures.push(format!("the submission is no longer pending:\n{shown}"));
+        }
+        if shown.contains("已接受") || shown.contains("→ developer") {
+            failures.push(format!(
+                "the replayed old echo was taken as this input's acceptance:\n{shown}"
+            ));
+        }
+        if shown.matches("你：repeated").count() != 1 {
+            failures.push(format!(
+                "the old echo is not drawn as one host fact:\n{shown}"
+            ));
+        }
+        if !s4_sends(&log).is_empty() {
+            failures.push(format!(
+                "the POST did not wait for the writer: {:?}",
+                s4_sends(&log)
+            ));
+        }
+        let commands = scalar(&project, "SELECT count(*) FROM commands")?;
+        if commands != "1" {
+            failures.push(format!(
+                "commands accepted: {commands}, not only the old one"
+            ));
+        }
+        assert_eq!(session.detach()?, Some(0));
+        drop(holder);
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    }));
+    runtime.block_on(host.shutdown());
+    match result {
+        Ok(r) => r,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+/// M4T02S4-402 (DC-M4T02S4b item 1). The host dies after the attach. Enter on `@developer
+/// kept-draft` resolves the target through getRun, which fails: the project directory is held
+/// by the test, so the client's second attempt (a host started again) cannot succeed within its
+/// 10 s. That host read error is a pre-acceptance failure of the worker path: the draft and the
+/// target stay verbatim, there is no user block, no history entry and no POST, and the reason
+/// is pinned. Before fix2 `discard_unsent` cleared the editor, wrote the history and drew `你：`.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_a_host_error_resolving_the_target_keeps_the_draft_and_the_target() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s4-hosterr-")
+        .tempdir()?;
+    let mut a = s4_attached(dir.path(), &[])?;
+    // The host is gone. While the project directory is locked no client can start another.
+    a.host.child.kill()?;
+    a.host.child.wait()?;
+    let project_lock = std::fs::File::open(&a.project)?;
+    rustix::fs::flock(
+        &project_lock,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )?;
+    a.session.pty.send(b"@developer kept-draft")?;
+    pty::screen_until(&a.session.pty, 30, 100, WAIT, |_| {
+        s4_recorded_draft(&a.draft)["draft"] == "@developer kept-draft"
+    })?;
+    a.session.pty.send(b"\r")?;
+    // getRun cannot connect, `ensure` waits the client's 10 s for the project, then the reason is pinned.
+    let shown = pty::screen_until(&a.session.pty, 30, 100, Duration::from_secs(30), |s| {
+        s.contains("输入未发送")
+    })?;
+    std::thread::sleep(Duration::from_millis(300));
+    let recorded = s4_recorded_draft(&a.draft);
+    let mut failures = Vec::new();
+    if recorded["draft"] != "@developer kept-draft" {
+        failures.push(format!(
+            "the host error cleared the draft: {}",
+            recorded["draft"]
+        ));
+    }
+    if recorded["target"] != "developer" {
+        failures.push(format!("the target was not kept: {}", recorded["target"]));
+    }
+    if shown.contains("你：") {
+        failures.push(format!("a host read error drew a user block:\n{shown}"));
+    }
+    if shown.contains("提交中") {
+        failures.push(format!("the submission is still pending:\n{shown}"));
+    }
+    if !shown.contains("输入未发送：") {
+        failures.push(format!("the reason is not on screen:\n{shown}"));
+    }
+    let history = a.project.join(".hoh/input-history.jsonl");
+    let written = std::fs::read_to_string(&history).unwrap_or_default();
+    if written.contains("kept-draft") {
+        failures.push(format!(
+            "the unsent draft was written to the history: {written}"
+        ));
+    }
+    if !s4_sends(&a.log).is_empty() {
+        failures.push(format!("a POST was sent: {:?}", s4_sends(&a.log)));
+    }
+    if scalar(&a.project, "SELECT count(*) FROM commands")? != "0" {
+        failures.push("a command reached the store".to_owned());
+    }
+    // The refusal stays pinned while the editor is cleared and refilled (it is not a `say`).
+    a.session.pty.send(b"\x03")?;
+    pty::screen_until(&a.session.pty, 30, 100, WAIT, |_| {
+        s4_recorded_draft(&a.draft)["draft"] == ""
+    })?;
+    a.session.pty.send(b"x")?;
+    let still = pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| {
+        s4_recorded_draft(&a.draft)["draft"] == "x" && s.contains("输入未发送")
+    })?;
+    if !still.contains("输入未发送：") {
+        failures.push(format!("the refusal was not pinned:\n{still}"));
+    }
+    assert_eq!(a.session.detach()?, Some(0));
+    drop(project_lock);
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
+/// M4T02S4-302 (DC-M4T02S4b items 2 and 3). The first POST carries the bound id with a stale
+/// revision and is refused 409; the retry mints a new UUID and is accepted. Its echo, the 32 KiB
+/// body as a block reference, reaches the shell before the worker's 202 (the worker is held at
+/// its effect). While pending, the echo is drawn as the host fact it is and nothing else; the
+/// 202 binds the exchange to that block. Scrolling through the whole document shows one user
+/// block, and the store holds one acceptance under the retry's id and none under the bound id.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_an_echo_before_the_202_of_a_retry_with_a_block_body_is_one_user_block() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s4-echo202-")
+        .tempdir()?;
+    let hold = dir.path().join("hold");
+    std::fs::create_dir_all(&hold)?;
+    std::fs::write(hold.join("worker-effect"), b"1")?;
+    let revision = dir.path().join("revision");
+    std::fs::write(&revision, b"99")?;
+    let (hold_s, revision_s) = (hold.display().to_string(), revision.display().to_string());
+    let mut a = s4_attached(
+        dir.path(),
+        &[
+            ("HOH_DEBUG_HOLD_DIR", &hold_s),
+            ("HOH_DEBUG_TUI_SENDINPUT_REVISION", &revision_s),
+        ],
+    )?;
+    let (draft, paste) = s4_marked_big_draft();
+    a.session.pty.send(&paste)?;
+    pty::screen_until(&a.session.pty, 30, 100, WAIT, |_| {
+        s4_recorded_draft(&a.draft)["draft"] == draft
+    })?;
+    a.session.pty.send(b"\r")?;
+    // The retry's echo, a block reference, is applied while the worker holds the 202. A build
+    // without the hold applies the effect at once; then the pending phase cannot be observed
+    // and that is a failed clause, like any other.
+    let reached = hold.join("worker-effect.reached");
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while !reached.exists() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut failures = Vec::new();
+    if reached.exists() {
+        std::thread::sleep(Duration::from_millis(300));
+        let pending = pty::snapshot(&a.session.pty.output(), 30, 100)?;
+        let recorded = s4_recorded_draft(&a.draft);
+        if recorded["draft"] != draft || recorded["target"] != "developer" {
+            failures.push(format!(
+                "the echo under the unknown retry id changed the submission: draft {} target {}",
+                recorded["draft"], recorded["target"]
+            ));
+        }
+        if pending.contains("已接受") || pending.contains("→ developer") {
+            failures.push(format!(
+                "the echo accepted the submission before its 202:\n{pending}"
+            ));
+        }
+        if !pending.contains("块引用") || !pending.contains("提交中") {
+            failures.push(format!(
+                "while pending, the echo is not drawn as a host fact beside 提交中:\n{pending}"
+            ));
+        }
+        if user_block_rows(&pending) != 1 {
+            failures.push(format!(
+                "while pending, the echo is not exactly one host fact:\n{pending}"
+            ));
+        }
+        // Release the effect: the exchange binds to the retry's block.
+        std::fs::remove_file(hold.join("worker-effect"))?;
+    } else {
+        failures.push(
+            "the worker's effect was not held: the echo-before-effect phase could not be observed"
+                .to_owned(),
+        );
+    }
+    let accepted = pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| {
+        s.contains("已接受") && !s.contains("提交中") && s4_recorded_draft(&a.draft)["draft"] == ""
+    })?;
+    std::thread::sleep(Duration::from_millis(300));
+    if accepted.contains("块引用") {
+        failures.push(format!(
+            "the bound echo is still drawn as a host fact next to its exchange:\n{accepted}"
+        ));
+    }
+    // Every row of the document, page by page to the top: one user block in all. The body
+    // carries a running number, so no two rows read alike and a page that did not move is the top.
+    let mut pages = vec![accepted];
+    loop {
+        a.session.pty.send(b"\x1b[5~")?;
+        std::thread::sleep(Duration::from_millis(300));
+        let page = pty::snapshot(&a.session.pty.output(), 30, 100)?;
+        if pages.last() == Some(&page) {
+            break;
+        }
+        pages.push(page);
+        if pages.len() > 60 {
+            return Err("PageUp never reached the top of the document".into());
+        }
+    }
+    let blocks = user_block_rows_over(&pages);
+    if blocks != 1 {
+        failures.push(format!(
+            "{blocks} user blocks over {} pages; the retry's echo became a second one:\n{}",
+            pages.len(),
+            pages
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n==== page ====\n")
+        ));
+    }
+    if pages.iter().any(|page| page.contains("块引用")) {
+        failures.push("a block reference is still drawn after the bind".to_owned());
+    }
+    let sends = s4_sends(&a.log);
+    if sends.len() != 2
+        || sends[0]["status"] != 409
+        || sends[0]["code"] != "STALE_REVISION"
+        || sends[1]["status"] != 202
+        || sends[0]["command_id"] == sends[1]["command_id"]
+    {
+        failures.push(format!("the retry path was not taken: {sends:?}"));
+    }
+    let log = std::fs::read_to_string(&a.log).unwrap_or_default();
+    let bound: Vec<String> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|line| line["bound"].as_str().map(str::to_owned))
+        .collect();
+    if bound.len() != 1 || bound[0] != sends[0]["command_id"].as_str().unwrap_or("") {
+        failures.push(format!("the first POST did not use the bound id:\n{log}"));
+    }
+    let old = sql_quote(sends[0]["command_id"].as_str().unwrap_or(""));
+    let new = sql_quote(sends[1]["command_id"].as_str().unwrap_or(""));
+    for (id, want) in [(old, "0"), (new, "1")] {
+        let count = scalar(
+            &a.project,
+            &format!(
+                "SELECT count(*) FROM events WHERE kind='input.accepted' AND json_extract(payload_json,'$.command_id')={id}"
+            ),
+        )?;
+        if count != want {
+            failures.push(format!(
+                "input.accepted under an id: {count}, wanted {want}"
+            ));
+        }
+    }
+    if scalar(
+        &a.project,
+        "SELECT count(*) FROM events WHERE kind='public.message'",
+    )? != "1"
+    {
+        failures.push("more than one user block was published".to_owned());
+    }
+    assert_eq!(a.session.detach()?, Some(0));
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
+/// Rows of a 30×100 screen that start a user block (`你：` at the row's first cell).
+#[cfg(debug_assertions)]
+fn user_block_rows(screen: &str) -> usize {
+    screen.lines().filter(|row| row.starts_with("你：")).count()
+}
+
+/// The distinct rows over pages of one document that start a user block. Pages of a marked body
+/// share no row text except where the last step to the top overlaps the page before it.
+#[cfg(debug_assertions)]
+fn user_block_rows_over(pages: &[String]) -> usize {
+    pages
+        .iter()
+        .flat_map(|page| page.lines())
+        .filter(|row| row.starts_with("你："))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+/// The AC's 32 KiB draft with a running number in every row: `@developer `, then chunks of 44
+/// `q` and a five-digit index, to 32 KiB. Every wrapped row of the body carries its own number,
+/// so a scroll that did not move shows the same screen and no two rows read alike.
+#[cfg(debug_assertions)]
+fn s4_marked_big_draft() -> (String, Vec<u8>) {
+    let mut body = String::with_capacity(32 * 1024 + 16);
+    let mut index = 0u32;
+    while body.len() < 32 * 1024 {
+        body.push_str(&"q".repeat(44));
+        body.push_str(&format!("{index:05}"));
+        index += 1;
+    }
+    let draft = format!("@developer {body}");
+    let mut paste = Vec::with_capacity(draft.len() + 16);
+    paste.extend_from_slice(b"\x1b[200~");
+    paste.extend_from_slice(draft.as_bytes());
+    paste.extend_from_slice(b"\x1b[201~");
+    (draft, paste)
+}
