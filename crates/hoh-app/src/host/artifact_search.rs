@@ -145,7 +145,8 @@ pub(super) async fn search_artifact(
     };
     for key in params.keys() {
         if !matches!(key.as_str(), "query" | "limit" | "cursor") {
-            return invalid_query(true, "query", format!("unknown query parameter `{key}`"));
+            // OpenAPI: QUERY_INVALID names the invalid parameter itself (M4T03S5-206).
+            return invalid_query(true, key, format!("unknown query parameter `{key}`"));
         }
     }
     let Some(query) = params.get("query").cloned() else {
