@@ -44,6 +44,8 @@ pub struct Failure {
     pub exit: u8,
     pub status: Option<u16>,
     pub details: Value,
+    /// Top-level `snapshot_watermark` on a 410 `CURSOR_EXPIRED` body. Absent on other errors.
+    pub snapshot_watermark: Option<i64>,
 }
 
 impl Failure {
@@ -54,6 +56,7 @@ impl Failure {
             exit,
             status: None,
             details: Value::Null,
+            snapshot_watermark: None,
         }
     }
 
@@ -1047,6 +1050,7 @@ pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Val
                 let failure = Failure {
                     status: Some(reply.status),
                     details: error["details"].clone(),
+                    snapshot_watermark: error["snapshot_watermark"].as_i64(),
                     ..Failure::new(
                         code,
                         error["message"].as_str().unwrap_or("refused"),
@@ -1152,6 +1156,7 @@ pub fn inputs_page(
             Err(Failure {
                 status: Some(reply.status),
                 details: error["details"].clone(),
+                snapshot_watermark: error["snapshot_watermark"].as_i64(),
                 ..Failure::new(
                     code,
                     error["message"].as_str().unwrap_or("refused"),
@@ -1241,6 +1246,59 @@ pub fn fresh(
     }
 }
 
+/// Why opening an event stream failed. A 409 `CONFLICT` is the real SSE disagreement.
+/// A 410 body is parsed for tests; v1 does not produce SSE expiry.
+#[derive(Debug)]
+pub struct StreamOpenError {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+    pub snapshot_watermark: Option<i64>,
+}
+
+impl StreamOpenError {
+    fn io(error: std::io::Error) -> StreamOpenError {
+        StreamOpenError {
+            status: 0,
+            code: "IO".to_owned(),
+            message: error.to_string(),
+            snapshot_watermark: None,
+        }
+    }
+}
+
+/// Parse a non-200 SSE open body. `snapshot_watermark` is the top-level field when present.
+pub fn parse_stream_open(status: u16, body: &[u8]) -> StreamOpenError {
+    let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let code = value["code"]
+        .as_str()
+        .filter(|code| !code.is_empty())
+        .unwrap_or_else(|| match status {
+            409 => "CONFLICT",
+            410 => "CURSOR_EXPIRED",
+            _ => "ERROR",
+        })
+        .to_owned();
+    StreamOpenError {
+        status,
+        code,
+        message: value["message"].as_str().unwrap_or("").to_owned(),
+        snapshot_watermark: value["snapshot_watermark"].as_i64(),
+    }
+}
+
+/// Debug builds only: `HOH_DEBUG_TUI_SSE_LAST_EVENT_ID` forces `Last-Event-ID` so it can disagree
+/// with `after`. Release builds send no such header from this hook.
+fn debug_sse_last_event_id() -> Option<i64> {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("HOH_DEBUG_TUI_SSE_LAST_EVENT_ID")
+        && let Ok(id) = raw.trim().parse()
+    {
+        return Some(id);
+    }
+    None
+}
+
 /// An open event stream of the host (`/v1/events`), read event by event.
 pub struct Events {
     reader: BufReader<UnixStream>,
@@ -1249,23 +1307,49 @@ pub struct Events {
 
 impl Events {
     /// Subscribe to `run_id`'s events after `after`.
-    pub fn open(host: &HostInfo, run_id: &str, after: i64) -> std::io::Result<Events> {
-        let mut stream = connect(host, Duration::from_secs(1))?;
-        stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+    pub fn open(host: &HostInfo, run_id: &str, after: i64) -> Result<Events, StreamOpenError> {
+        let mut stream = connect(host, Duration::from_secs(1)).map_err(StreamOpenError::io)?;
+        stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .map_err(StreamOpenError::io)?;
         let path = format!("/v1/events?run_id={}&after={after}", encode(run_id));
-        stream.write_all(&request(host, "GET", &path, None, None, &[]))?;
-        stream.set_read_timeout(Some(WAIT))?;
+        stream
+            .write_all(&request(
+                host,
+                "GET",
+                &path,
+                None,
+                debug_sse_last_event_id(),
+                &[],
+            ))
+            .map_err(StreamOpenError::io)?;
+        stream
+            .set_read_timeout(Some(WAIT))
+            .map_err(StreamOpenError::io)?;
         let mut reader = BufReader::new(stream);
-        let head = head(&mut reader)?;
+        let head = head(&mut reader).map_err(StreamOpenError::io)?;
         if head.status != 200 {
-            return Err(std::io::Error::other(format!(
-                "the host answered {}",
-                head.status
-            )));
+            let mut body = Vec::new();
+            if head.chunked {
+                loop {
+                    let data = chunk(&mut reader).map_err(StreamOpenError::io)?;
+                    if data.is_empty() {
+                        break;
+                    }
+                    body.extend_from_slice(&data);
+                }
+            } else if let Some(length) = head.length {
+                body.resize(length, 0);
+                reader.read_exact(&mut body).map_err(StreamOpenError::io)?;
+            } else {
+                let _ = reader.read_to_end(&mut body);
+            }
+            return Err(parse_stream_open(head.status, &body));
         }
         reader
             .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(200)))?;
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .map_err(StreamOpenError::io)?;
         Ok(Events {
             reader,
             pending: Vec::new(),
@@ -2009,9 +2093,7 @@ pub(crate) mod tests {
         use std::os::unix::net::UnixListener;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
-        let dir = tempfile::Builder::new()
-            .prefix("s4-dbfull")
-            .tempdir_in("/home/ai/dev")?;
+        let dir = tempfile::Builder::new().prefix("s4-dbfull").tempdir()?;
         let socket = dir.path().join("s.sock");
         let listener = UnixListener::bind(&socket)?;
         listener.set_nonblocking(true)?;

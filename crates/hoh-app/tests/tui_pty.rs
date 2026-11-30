@@ -839,9 +839,14 @@ fn alive(pid: u32, start: &str) -> R<bool> {
 
 /// `hoh attach R` in a PTY, once the Workspace bound to R is drawn.
 fn open_attach(project: &Path, home: &Path) -> R<Session> {
+    open_attach_with(project, home, &[])
+}
+
+/// [`open_attach`] with extra environment for the child. The test process itself is not modified.
+fn open_attach_with(project: &Path, home: &Path, env: &[(&str, &str)]) -> R<Session> {
     let pty = Pty::new(30, 100)?;
     let baseline = pty.stty()?;
-    let child = spawn_in(&pty, project, home, &["attach", "R"], &[])?;
+    let child = spawn_in(&pty, project, home, &["attach", "R"], env)?;
     pty.wait_for("run R", 0, WAIT)?;
     pty.wait_for("host 已连接", 0, WAIT)?;
     Ok(Session {
@@ -4015,6 +4020,286 @@ fn test_007_01_pty_resume_picker_owns_enter_from_team_and_focus() -> R {
         signal(&child, Signal::TERM)?;
         assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
         pty.drained(WAIT)?;
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
+/// One at a time: these PTY tests share no process environment, but each holds an in-process host.
+#[cfg(debug_assertions)]
+fn s4_slot() -> std::sync::MutexGuard<'static, ()> {
+    static SLOT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SLOT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(debug_assertions)]
+fn s4_status_line(screen: &str) -> String {
+    screen
+        .lines()
+        .rev()
+        .find(|line| line.contains("事件"))
+        .unwrap_or("")
+        .to_owned()
+}
+
+#[cfg(debug_assertions)]
+fn s4_seqs(path: &Path) -> R<Vec<i64>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text
+            .lines()
+            .filter_map(|line| line.trim().parse::<i64>().ok())
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// AC-010-03 G1/W1/T1/T6. Attach at H=100 with draft「继续核对」, apply 105, drop the stream,
+/// let the host reach 110 while the reader is held, then reconnect. 105 is delivered again and
+/// drawn once. The draft stays. Reconnect and the snapshot read do not POST a user command.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_stale_keeps_the_draft_until_110_and_dedupes_105() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s4-stale-")
+        .tempdir()?;
+    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
+    std::fs::create_dir_all(&project)?;
+    std::fs::create_dir_all(&home)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let _daemons = Daemons(project.clone());
+    let host = runtime.block_on(hoh_app::host::Host::start(in_process(&project)))?;
+    let outcome = (|| -> R {
+        sqlite(
+            &project.join(".hoh/state.db"),
+            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+             c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+            "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
+               ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
+        )?;
+        let project_id = scalar(&project, "SELECT project_id FROM projects")?;
+        let store = host.store();
+        // An idle host can still commit one startup event. Wait until the seq stops moving,
+        // then pad to exactly 100 so attach's H is the scenario's watermark.
+        let stable_max = |store: &hoh_core::persistence::Store| -> R<i64> {
+            let mut last = store.reader()?.max_seq()?;
+            let mut still = 0u32;
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(40));
+                let now = store.reader()?.max_seq()?;
+                if now == last {
+                    still += 1;
+                    if still >= 5 {
+                        return Ok(now);
+                    }
+                } else {
+                    last = now;
+                    still = 0;
+                }
+            }
+            Ok(last)
+        };
+        let mut now = stable_max(store)?;
+        let mut n = 0u32;
+        while now < 100 {
+            n += 1;
+            // A registered kind. An unknown kind makes the UI index append runner.diagnostic
+            // and the watermark jumps past the scenario's H.
+            let committed = runtime.block_on(store.commit(hoh_core::persistence::Commit {
+                events: vec![hoh_core::persistence::NewEvent {
+                    project_id: project_id.clone(),
+                    event_id: format!("s4-pad-{now}-{n}"),
+                    run_id: Some("R".to_owned()),
+                    kind: hoh_core::kinds::ProducedEventKind::PublicMessage,
+                    payload: serde_json::json!({"text": format!("pad-{n}"), "speaker": "system"}),
+                    intent: hoh_core::persistence::Intent::Progress,
+                }],
+                ..Default::default()
+            }))?;
+            let seq = committed.event_seqs.first().copied().unwrap_or(0);
+            now = store.reader()?.max_seq()?;
+            if seq > 100 || now > 100 {
+                let kinds = scalar(
+                    &project,
+                    "SELECT group_concat(seq || ':' || kind, ' ') FROM events",
+                )?;
+                return Err(format!("pad overshot seq={seq} max={now}: {kinds}").into());
+            }
+        }
+        let h = stable_max(store)?;
+        if h != 100 {
+            let kinds = scalar(
+                &project,
+                "SELECT group_concat(seq || ':' || kind, ' ') FROM events",
+            )?;
+            return Err(format!("attach watermark moved to {h}: {kinds}").into());
+        }
+        let gate = dir.path().join("link.gate");
+        std::fs::write(&gate, b"hold")?;
+        let seqs = dir.path().join("seqs.txt");
+        let commands = dir.path().join("commands.txt");
+        let command_log = dir.path().join("command-log.txt");
+        let gate_s = gate.display().to_string();
+        let seqs_s = seqs.display().to_string();
+        let commands_s = commands.display().to_string();
+        let log_s = command_log.display().to_string();
+        let mut s = open_attach_with(
+            &project,
+            &home,
+            &[
+                ("HOH_DEBUG_TUI_DROP_AFTER_SEQ", "105"),
+                ("HOH_DEBUG_TUI_LINK_GATE", &gate_s),
+                ("HOH_DEBUG_TUI_SEQS", &seqs_s),
+                ("HOH_DEBUG_TUI_COMMANDS", &commands_s),
+                ("HOH_DEBUG_TUI_COMMAND_LOG", &log_s),
+            ],
+        )?;
+        let attached = pty::screen_until(&s.pty, 30, 100, WAIT, |screen| {
+            s4_status_line(screen).contains("#0")
+        })?;
+        assert!(
+            !s4_status_line(&attached).contains("stale"),
+            "attach at H is not stale:\n{attached}"
+        );
+        s.pty.send("继续核对".as_bytes())?;
+        pty::screen_until(&s.pty, 30, 100, WAIT, |screen| screen.contains("继续核对"))?;
+        let mark = |next: i64| -> R<i64> {
+            let committed = runtime.block_on(store.commit(hoh_core::persistence::Commit {
+                events: vec![hoh_core::persistence::NewEvent {
+                    project_id: project_id.clone(),
+                    event_id: format!("s4-mark-{next}"),
+                    run_id: Some("R".to_owned()),
+                    kind: hoh_core::kinds::ProducedEventKind::PublicMessage,
+                    payload: serde_json::json!({
+                        "text": format!("mark-{next}"),
+                        "speaker": "system"
+                    }),
+                    intent: hoh_core::persistence::Intent::Progress,
+                }],
+                ..Default::default()
+            }))?;
+            let seq = committed.event_seqs.first().copied().unwrap_or(0);
+            if seq != next {
+                let kinds = scalar(
+                    &project,
+                    "SELECT group_concat(seq || ':' || kind, ' ') FROM events WHERE seq > 95",
+                )?;
+                return Err(format!("wanted mark {next}, committed {seq}: {kinds}").into());
+            }
+            Ok(seq)
+        };
+        for next in 101..=105 {
+            mark(next)?;
+        }
+        let dropped = pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |screen| {
+            let status = s4_status_line(screen);
+            screen.contains("mark-105")
+                && screen.contains("继续核对")
+                && status.contains("#105")
+                && status.contains("stale")
+        })?;
+        assert_eq!(
+            dropped.matches("mark-105").count(),
+            1,
+            "105 drawn once before the replay:\n{dropped}"
+        );
+        let seen = s4_seqs(&seqs)?;
+        assert!(seen.contains(&105), "reader saw 105: {seen:?}");
+        assert!(
+            seen.iter().all(|seq| *seq <= 105),
+            "the gate holds the reader: {seen:?}"
+        );
+        assert_eq!(
+            scalar(&project, "SELECT count(*) FROM commands")?,
+            "0",
+            "no user command before the gap"
+        );
+        for next in 106..=110 {
+            mark(next)?;
+        }
+        assert_eq!(
+            scalar(&project, "SELECT coalesce(max(seq),0) FROM events")?,
+            "110"
+        );
+        std::thread::sleep(Duration::from_millis(400));
+        let held = pty::snapshot(&s.pty.output(), 30, 100)?;
+        let held_status = s4_status_line(&held);
+        assert!(
+            held_status.contains("stale") && held_status.contains("#105"),
+            "110 is committed while the reader is held:\n{held}"
+        );
+        assert!(
+            !held.contains("mark-110"),
+            "the held reader has not drawn 110:\n{held}"
+        );
+        assert!(
+            held.contains("继续核对"),
+            "draft stays while stale:\n{held}"
+        );
+        assert!(
+            s4_seqs(&seqs)?.iter().all(|seq| *seq <= 105),
+            "no seq past 105 until the gate opens"
+        );
+        std::fs::remove_file(&gate)?;
+        let caught = pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |screen| {
+            let status = s4_status_line(screen);
+            screen.contains("mark-110")
+                && screen.contains("继续核对")
+                && status.contains("#110")
+                && !status.contains("stale")
+        })?;
+        assert_eq!(
+            caught.matches("mark-105").count(),
+            1,
+            "replayed 105 is not drawn again:\n{caught}"
+        );
+        assert_eq!(caught.matches("mark-110").count(), 1, "{caught}");
+        let replayed = s4_seqs(&seqs)?;
+        assert_eq!(
+            replayed.iter().filter(|seq| **seq == 105).count(),
+            2,
+            "105 is delivered again: {replayed:?}"
+        );
+        for seq in 101..=104 {
+            assert_eq!(
+                replayed.iter().filter(|got| **got == seq).count(),
+                1,
+                "{replayed:?}"
+            );
+        }
+        for seq in 106..=110 {
+            assert_eq!(
+                replayed.iter().filter(|got| **got == seq).count(),
+                1,
+                "{replayed:?}"
+            );
+        }
+        assert!(
+            replayed.iter().all(|seq| *seq > 100),
+            "history at or before H is not replayed: {replayed:?}"
+        );
+        assert_eq!(
+            scalar(&project, "SELECT count(*) FROM commands")?,
+            "0",
+            "reconnect and the snapshot read posted no user command"
+        );
+        assert!(
+            !commands.exists() || std::fs::read(&commands)?.is_empty(),
+            "command trace"
+        );
+        assert!(
+            !command_log.exists() || std::fs::read(&command_log)?.is_empty(),
+            "http command log"
+        );
+        // A non-empty editor swallows the first Ctrl+C. Clear it, then detach.
+        s.pty.send(b"\x03")?;
+        assert_eq!(s.detach()?, Some(0));
         Ok(())
     })();
     runtime.block_on(host.shutdown());

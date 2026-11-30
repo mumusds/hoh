@@ -921,6 +921,14 @@ struct Attached {
     folded: super::fold::Projection,
     /// Active input-history pagination state at `folded.seed_watermark` (CTO Q6).
     input_paging: InputPaging,
+    /// Attach-time getRun watermark H. Later snapshots do not move it (ADR-041 S4, decision 31).
+    snapshot_h: i64,
+    /// Latest getRun watermark. Stale clears only once `last` has caught this and the stream is up.
+    host_watermark: i64,
+    /// The event stream that had been up is down. The editor is not touched.
+    stale: bool,
+    /// The reader has an open stream.
+    stream_up: bool,
 }
 
 /// A public block id is resolved. An event id is resolved only with a non-empty
@@ -1169,6 +1177,10 @@ impl App {
                     run.pending_mode = None;
                 }
             }
+            // A refetch moves the live watermark only. It does not clear stale or rewrite H.
+            if let Some(watermark) = value["watermark"].as_i64() {
+                run.host_watermark = watermark;
+            }
         }
         if self.question_choice.as_ref().is_some_and(|selected| {
             !self
@@ -1319,6 +1331,61 @@ impl App {
         }
     }
 
+    /// Record attach-time watermark H. Called once, immediately after [`Self::attach`].
+    pub fn bind_snapshot(&mut self, watermark: i64) {
+        if let Some(run) = self.run.as_mut() {
+            run.snapshot_h = watermark;
+            run.host_watermark = watermark;
+        }
+    }
+
+    /// The stream that had been up is down. The draft stays in the editor.
+    pub fn mark_stale(&mut self) {
+        if let Some(run) = self.run.as_mut() {
+            run.stale = true;
+            run.stream_up = false;
+        }
+    }
+
+    /// The reader has an open stream again. Stale stays until the applied seq catches the host.
+    pub fn mark_stream_up(&mut self) {
+        if let Some(run) = self.run.as_mut() {
+            run.stream_up = true;
+        }
+    }
+
+    /// A getRun watermark. Does not clear stale and does not overwrite `snapshot_h`.
+    pub fn set_host_watermark(&mut self, watermark: i64) {
+        if let Some(run) = self.run.as_mut() {
+            run.host_watermark = watermark;
+        }
+    }
+
+    /// Drop stale once the stream is up and every seq after attach-time H is applied.
+    ///
+    /// Events at or before H are not replayed (`after=H`), so `last` stays 0 until a later seq
+    /// arrives. A quiet reconnect at the same watermark is already caught up.
+    pub fn maybe_clear_stale(&mut self) {
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        if !(run.stale && run.stream_up) {
+            return;
+        }
+        let caught = if run.last == 0 {
+            run.host_watermark <= run.snapshot_h
+        } else {
+            run.last >= run.host_watermark
+        };
+        if caught {
+            run.stale = false;
+        }
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.run.as_ref().is_some_and(|run| run.stale)
+    }
+
     /// Bind the shell to run `run_id`, shown as `label`.
     pub fn attach(&mut self, run_id: &str, label: &str) {
         self.run = Some(Attached {
@@ -1333,6 +1400,10 @@ impl App {
             project_id: None,
             folded: super::fold::Projection::default(),
             input_paging: InputPaging::default(),
+            snapshot_h: 0,
+            host_watermark: 0,
+            stale: false,
+            stream_up: false,
         });
         self.pending_inputs_page = None;
         self.messages.clear();
@@ -3394,17 +3465,20 @@ impl App {
                 " 选择 Run │ ↑↓ 选择 · Enter 附着 · Esc {}",
                 if picker.leaves { "脱离" } else { "返回" }
             ),
-            (None, Some(run)) => format!(
-                " {} │ 事件 {} · #{}{} │ Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出",
-                self.mode(),
-                run.events,
-                run.last,
-                if run.degraded.is_empty() {
+            (None, Some(run)) => {
+                let stale = if run.stale { " · stale" } else { "" };
+                let degraded = if run.degraded.is_empty() {
                     String::new()
                 } else {
                     format!(" · 跟踪降级 {}", run.degraded.len())
-                }
-            ),
+                };
+                format!(
+                    " {} │ 事件 {} · #{}{stale}{degraded} │ Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出",
+                    self.mode(),
+                    run.events,
+                    run.last,
+                )
+            }
             (None, None) => format!(
                 " {} │ host 已连接 │ Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出",
                 self.mode()
