@@ -26,15 +26,18 @@ def request(sock_path: Path | str, msg: dict, fds: list[int] | None = None, time
             s.sendall(data)
         buf = b''
         while not buf.endswith(b'\n'):
+            # M4T03R23-100 pattern a: every wait is clamped to what is left of `timeout`.
+            left = end - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(f'no reply within {timeout} s')
+            s.settimeout(min(piece, left))
             try:
                 chunk = s.recv(1 << 16)
             except TimeoutError:
-                left = end - time.monotonic()
-                if on_wait is None or left <= 0:
+                if on_wait is None or end - time.monotonic() <= 0:
                     raise
                 waits += 1
                 on_wait(waits)
-                s.settimeout(max(0.01, min(piece, end - time.monotonic())))
                 continue
             if not chunk:
                 break

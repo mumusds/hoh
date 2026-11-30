@@ -3916,4 +3916,119 @@ class R23LifecycleEdges(unittest.TestCase):
         self.assertEqual([s.name for s in opened],['host.log.1','host.log'])
         self.assertEqual(leaked,[])
 
+
+class R23PatternSites(unittest.TestCase):
+    """The other sites of the three patterns behind M4T03R23-100..102 (lead disposition: fix the class): every bound is
+    judged when its observation completed; a failed constructor waits for what it started; a stop is checked and
+    blocks what follows. Synthetic, never measurement evidence."""
+    def test_a_lock_taken_only_after_its_deadline_is_no_admission(self):
+        import locks
+        from unittest import mock
+        d=tmpdir(self);path=d/'slot.lock';path.write_text('');real=fcntl.flock
+        def slow(fd,op):
+            time.sleep(0.15);return real(fd,op)
+        records=[]
+        with mock.patch.object(locks.fcntl,'flock',side_effect=slow):
+            fd=locks._take(path,os.O_RDWR|os.O_CLOEXEC,time.monotonic()+0.05,'slot',records)
+        self.assertIsNone(fd,records);self.assertIsNone(records[0]['acquired_mono'])
+        probe=os.open(path,os.O_RDWR);self.addCleanup(os.close,probe)
+        fcntl.flock(probe,fcntl.LOCK_EX|fcntl.LOCK_NB)   # the late attempt left no lock behind
+        reg=d/'registry';reg.write_text('');rfd=os.open(reg,os.O_RDWR);self.addCleanup(os.close,rfd)
+        with mock.patch.object(locks.fcntl,'flock',side_effect=slow):
+            with self.assertRaises(locks.RegistryBusy):locks._registry_lock(rfd,reg,time.monotonic()+0.05)
+    def test_a_phase_end_first_seen_after_its_limit_is_late(self):
+        import types
+        deadline=time.monotonic()+0.05
+        def poll():
+            time.sleep(0.12);return 0
+        rc,seen,late=phases.wait_end(types.SimpleNamespace(poll=poll),deadline)
+        self.assertEqual(rc,0);self.assertGreater(seen,deadline);self.assertTrue(late)
+        rc,seen,late=phases.wait_end(types.SimpleNamespace(poll=lambda:0),time.monotonic()+5)
+        self.assertEqual((rc,late),(0,False))
+    def test_a_group_proof_completed_after_the_segment_deadline_is_unproven(self):
+        from unittest.mock import patch
+        g=GroupTeardown.guardian(self)
+        g.hello['deadlines']['segment_deadline_mono']=time.monotonic()+0.4
+        GroupTeardown._host_unit(self,g)
+        def late_but_proven(self,deadline,cancel=None):
+            # Every step succeeded, the last one completing after the segment deadline.
+            time.sleep(0.6);return {'ok':True,'problems':[],'steps':{}}
+        with patch.object(lifecycle,'cgroup_state',lambda path,ident:'empty'),\
+             patch.object(lifecycle.Manifest,'group_teardown',late_but_proven):
+            self.assertTrue(g.handle({'op':'teardown','group':'release'},[])['ok'])
+            g.teardown_thread.join(5)
+        self.assertFalse(g.teardown_proof['ok'],g.teardown_proof)
+        self.assertEqual(g.teardown_proof.get('reason'),'CLEANUP_UNPROVEN')
+    def test_setup_waits_judge_an_observation_by_when_it_completed(self):
+        import setup
+        chain=setup.Chain.__new__(setup.Chain);chain.event_error=None;chain.events=[]
+        def slow():
+            time.sleep(0.15);return {'seen':True}
+        with self.assertRaises(setup.StepFailed):chain.wait(9,'a slow observation',slow,seconds=0.05)
+        d=tmpdir(self)/'driver';d.mkdir();(d/'ready.json').write_text('{"pid": 1}')
+        driver=setup.Driver.__new__(setup.Driver);driver.dir=d
+        real=Path.read_text
+        def slow_read(path,*a,**k):
+            if path.name=='ready.json':time.sleep(0.15)
+            return real(path,*a,**k)
+        from unittest import mock
+        with mock.patch.object(Path,'read_text',slow_read):
+            with self.assertRaises(setup.SetupError) as e:driver.wait_file('ready.json',0.05)
+        self.assertEqual(e.exception.reason,'DRIVER_TIMEOUT')
+    def test_a_failed_barrier_client_waits_for_its_thread(self):
+        import private,backfill
+        ended=[]
+        class P:
+            def client(self,n,argv,cwd,poll):
+                time.sleep(0.3);ended.append(1);raise private.SetupError('CLIENT_IDENTITY_UNREAD','no identity')
+        view={}
+        from unittest import mock
+        with mock.patch.object(private,'BARRIER_WAIT',0.05):
+            with self.assertRaises(backfill.LaunchError):private.BarrierClient(P(),1,['hoh'],Path('.'),lambda:None,view)
+        self.assertEqual(ended,[1]);self.assertTrue(view['thread_ended'],view)
+    def test_a_unit_readback_proves_a_stop_only_when_the_unit_no_longer_runs(self):
+        import private
+        self.assertTrue(private.unit_gone({'LoadState':'not-found'}))
+        self.assertTrue(private.unit_gone({'LoadState':'loaded','ActiveState':'inactive'}))
+        self.assertFalse(private.unit_gone({'LoadState':'loaded','ActiveState':'deactivating'}))
+        self.assertFalse(private.unit_gone({}))
+    def test_a_driver_not_proven_stopped_blocks_the_next_path(self):
+        import measure,setup,private,backfill,collect,types
+        from unittest import mock
+        calls=[]
+        class P:
+            def __init__(self,*args):self.records={}
+            def start(self):pass
+            def start_slice(self):pass
+            def systemctl(self,*args,**kw):calls.append(['systemctl',*args]);return types.SimpleNamespace(returncode=0,stderr='')
+            def show(self,*args):return {'ActiveState':'inactive','SubState':'dead','MainPID':'0'}
+        class Chain(setup.Chain):
+            def __init__(self,p,path,*args,**kw):
+                self.p=p;self.path=path;self.info={'pid':1};self.host={'pid':1,'start_time':'no-such-start'}
+                self.record={'status':'FAIL','path':path,'reason':'SETUP_STEP_FAILED',
+                             'driver':{'stopped':[{'LoadState':'loaded','ActiveState':'active'}],'stop_ok':False}}
+            def run_load(self):calls.append(['run_load',self.path]);return self.record
+            def host_unit(self):return 'owned-dummy.service'
+        ev=tmpdir(self)
+        builds={'candidate':{'binaries':{'hoh':{'path':'unused'},'m4_measure':{'path':'unused'}}},'helper':{'binary':'unused'}}
+        env=mock.patch.dict(os.environ,{k:v for k,v in os.environ.items() if k!='HOH_M4_EXEC_ID'},clear=True)
+        env.start();self.addCleanup(env.stop);collect.begin(ev)
+        with mock.patch.object(collect,'read_bound',return_value={'builds':builds}),mock.patch.object(private,'Private',P),\
+             mock.patch.object(setup,'Chain',Chain),mock.patch.object(measure.disk,'on_disk'),\
+             mock.patch.object(measure,'real_state',return_value={'units':{},'hosts':[]}),\
+             mock.patch.object(measure,'sse_record',return_value={'rows':[]}):
+            rc=measure.run(ev,lambda x:None,False)
+        self.assertEqual(rc,1);self.assertNotIn(['run_load','scope'],calls)
+        rec=json.loads((ev/'m4/setup/service.json').read_text())
+        self.assertEqual(rec['reason'],'DRIVER_STOP')
+    def test_a_service_stop_without_a_host_is_checked_by_its_unit(self):
+        import setup,types
+        chain=setup.Chain.__new__(setup.Chain);chain.path='service';chain.host=None;chain.record={}
+        chain.p=types.SimpleNamespace(systemctl=lambda *a,**k:types.SimpleNamespace(returncode=0,stderr=''),
+                                      show=lambda *a:{'ActiveState':'inactive','SubState':'dead','MainPID':'0'})
+        chain.host_unit=lambda:'hoh-host@x.service'
+        self.assertTrue(chain.stop_host()['ok'])
+        chain.p.show=lambda *a:{'ActiveState':'active','SubState':'running','MainPID':'5'}
+        self.assertFalse(chain.stop_host()['ok'])
+
 if __name__=='__main__':unittest.main()
