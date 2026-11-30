@@ -251,6 +251,9 @@ async fn child(root: &Path, target: usize, mode: &str) -> R<std::process::ExitSt
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+/// The active generation's projection (M4T03S5-802): the R run's index rows by seq, and the other index rows
+/// (project-scope UI index diagnostics) by event id, kind and effect, not by seq, leaving out the reconcile events
+/// each Host start writes: a killed run starts one Host more, which shifts the later seqs.
 fn snapshot(path: &Path) -> R<Value> {
     let output=std::process::Command::new("python3").arg("-c").arg(r#"
 import json,sqlite3,sys
@@ -259,6 +262,7 @@ out={}
 for table,cols,order in [('ui_task_facts','seq,task_id,run_id,birth,state,running_count,running_attempt_id,rank_known,started_sec,started_ns','task_id,seq'),('ui_task_heads','task_id,run_id,state,known,started_sec,started_ns','task_id'),('ui_attempt_heads','attempt_id,task_id,state,started_at','attempt_id'),('ui_run_winner_facts','run_id,seq,task_id','run_id,seq'),('ui_evidence_publications','evidence_id,seq','evidence_id,seq'),('ui_pending_runs','source_seq,run_id','source_seq,run_id'),('ui_iteration_ranges','run_id,number,iteration_key,start_seq,close_seq','run_id,number')]:
  out[table]=c.execute(f'SELECT {cols} FROM {table} WHERE generation=? ORDER BY {order}',(g,)).fetchall()
 out['source']=c.execute('SELECT seq,run_id,iteration_key,attempt_id,role,role_epoch,session_id,input_id,task_id,candidate_id,kind,effective FROM ui_event_index WHERE generation=? AND run_id="R" ORDER BY seq',(g,)).fetchall()
+out['project']=c.execute("SELECT e.event_id,u.run_id,u.iteration_key,u.attempt_id,u.role,u.role_epoch,u.session_id,u.input_id,u.task_id,u.candidate_id,u.kind,u.effective FROM ui_event_index u JOIN events e ON e.seq=u.seq WHERE u.generation=? AND u.run_id IS NOT 'R' AND u.kind NOT IN ('reconcile.started','reconcile.completed') ORDER BY u.seq",(g,)).fetchall()
 print(json.dumps(out))
 "#).arg(path).output()?;
     assert!(
@@ -433,6 +437,14 @@ async fn test_064_01_cr044_host_sigkill_at_each_fanout_sub_batch_103_302() -> R 
     let baseline = clone("baseline")?;
     assert!(child(&baseline, 0, "after").await?.success());
     let expected = snapshot(&baseline.join(".hoh/state.db"))?;
+    eprintln!("CR044_HOST_BASELINE_PROJECT_ROWS {}", expected["project"]);
+    assert!(
+        expected["project"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "the project-scope rows are compared too: {}",
+        expected["project"]
+    );
     let traces: Vec<Value> = std::fs::read_to_string(baseline.join("trace.jsonl"))?
         .lines()
         .map(serde_json::from_str)
