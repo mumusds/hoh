@@ -1631,6 +1631,64 @@ async fn artifact_search_reads_a_retained_in_place_log_whose_canonical_object_wa
 }
 
 #[tokio::test]
+async fn m4t03s5_203_artifact_search_cache_key_includes_stat_identity_and_is_invalidated_by_a_change()
+-> R {
+    // M4T03S5-203: the Q11 validation cache is keyed by (sha256, dev, ino, size, mtime_ns, ctime_ns). A file
+    // rewritten in place with the same length no longer validates against the registered digest, even though its
+    // sha256 key is unchanged: the search must revalidate and answer 409, never the tampered content (mutation A2:
+    // all stat fields zeroed).
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let (sha, path) =
+        register_raw_artifact(dir.path(), "art-cache", b"needle ORIGINAL", "text/plain")?;
+    assert_eq!(sha.len(), 64);
+    let first = get(&host, "/v1/artifacts/art-cache/search?query=needle").await?;
+    assert_eq!(
+        first.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    assert_eq!(first.json()?["items"][0]["byte_offset"], json!(0));
+    // A later, same-length rewrite: timestamps move (the kernel's coarse clock needs a tick), so the key changes.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::fs::write(&path, b"needle TAMPERED")?;
+    std::fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_times(
+            std::fs::FileTimes::new().set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            ),
+        )?;
+    let second = get(&host, "/v1/artifacts/art-cache/search?query=TAMPERED").await?;
+    assert_eq!(
+        second.status,
+        409,
+        "a changed file must be revalidated: {}",
+        String::from_utf8_lossy(&second.body)
+    );
+    let body = second.json()?;
+    assert_eq!(body["code"], json!("ARTIFACT_INVALID"));
+    assert_eq!(body["details"]["reason"], json!("hash_mismatch"));
+    assert!(!String::from_utf8_lossy(&second.body).contains("needle TAMPERED"));
+    // Restoring the registered bytes makes the next search validate and succeed again (the cache serves
+    // nothing stale after the second change either).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::fs::write(&path, b"needle ORIGINAL")?;
+    let third = get(&host, "/v1/artifacts/art-cache/search?query=needle").await?;
+    assert_eq!(
+        third.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&third.body)
+    );
+    assert_eq!(third.json()?["items"][0]["byte_offset"], json!(0));
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+#[tokio::test]
 async fn m4t03s5_205_artifact_search_refuses_a_fifo_without_opening_it() -> R {
     // M4T03S5-205: the file type is checked before `File::open`. Opening a FIFO for reading blocks until a writer
     // appears, which would pin the begun-counted search thread and hang the host's shutdown.
