@@ -10,7 +10,34 @@ ID：CR-046
 
 关联：REQ-010 / AC-010-01..04、REQ-064 / AC-064-01、M4-T02（S3/S4/S5/S6）、M4T02S3-101、M4T02S3-103、CR-028 §2/§2.2/C3/C5、CR-044 §3.1/§3.2/§5/§7（CR044-101、CR044-104、CR044-105）、ADR-031 决定 13、ADR-039 决定 8、ADR-041 §26–29。
 
-> **状态声明**：本稿中所有测量、执行计划与语义验证均在独立沙箱副本上以 **自测（非验收）** 完成；沙箱副本已于实证后按登记路径删除。本 DRAFT 分支未修改 `contracts/`、未新增迁移文件、未运行 `tools/baseline.py relock`。
+> **状态声明**：本稿仍是 DRAFT。修订 1 的语义与语句在独立沙箱副本上以 **自测（非验收）** 复现；该副本的 `git diff` 留在 `.hoh-dev/self-tests/cr046/rev1-prototype.patch`，日志在同目录。本分支未修改 `contracts/`、未把迁移文件写入受锁树、未运行 `tools/baseline.py relock`。草稿里写过的“改造后 306 VM steps”不沿用，除非修订 1 的日志再次打出这个数字。
+
+## 修订 1（2026-11-29，round-1 设计审查）
+
+Lead 决定（`.hoh-dev/m4t02/cr046-lead-decisions.md`，绑定）：Q1–Q4 均为 Option A。001 与 002 是同一类，不另造“任何更晚的 freeze / 任何 stale 都清除”的规则，候选在 H 的状态由写者的 `candidates::apply_transition` / `CandidateTransition` 推出。003 在 Q4 Option A 上增加三条。005 把失效候选、generation 数量和写侧放进约束性的 N/16N 计划。C5 的阈值不改（backfill ≤600s，host ready ≤30s）；CR-046 先于 C5 进入主线，C5 测量带 005 的候选。
+
+| Finding | 改了什么 | 章节 |
+|---|---|---|
+| CR046-001 | 前沿行是该 Run **最近一次** `candidate.frozen` 装上的候选。`superseded` 里等于当前 `candidate_id` 的 id 才走 `CandidateTransition::SupersededOrStale`，然后该行被新 id 从 `None` 覆盖为 `Frozen`。不按“同 Run 上任何更晚的 frozen”清掉一个已不在行上的 id。 | §3.2、§5.3 |
+| CR046-002 | `candidate.stale` 读 `reason`：`evidence_unrecoverable` → `EvidenceUnrecoverable`（`ACCEPTED` 保持 `ACCEPTED`，`VERIFYING` → `STALE`）；`spec_changed` 及其余原因 → `SupersededOrStale`（`FROZEN`/`VERIFYING`/`ACCEPTED` → `STALE`，并清 `accepted_seq`）。 | §3.2 |
+| CR046-003 | Q4 仍是 Option A（不回退扫描）。列出五条会失活 active generation 的路径和窗口（一次全量 backfill，C5 上界 600s）。`index_status=rebuilding` 时 `baseline` / `run_baseline` / `last_activity` / `task` 的 null 是“重建中未知”，不是就绪时的“无”。OpenAPI 只改描述，给出改前与改后原文。删掉“此后所有 v5→v5 重建都不进入 rebuilding”。 | §3.5、§5.2、§5.4 |
+| CR046-004 | `UiBaseline.description` 与 `UiProjection.index_status.description` 的改前、改后原文写入 §5.2。不改 type、required、nullable 或其它 schema 关键字。 | §5.2 |
+| CR046-005 | 约束性测量从五轴改为七轴：已完成 Run、未完成 Run、基线进程、`current=0` 活动、被失效的候选、generation 数量、以及每事件写侧（`HeadWinner` 与其余维护 SELECT）。N=16，16N=256。 | §6.1、§8.2 |
+| CR046-006 | 不再写“与旧循环严格等价”。旧代码把任意 `child_id(process,"ended")` 且 seq≤H 算作已结束；新规则还要求 payload 的 `process`、同一 Run、先启动后结束、启动事件在 seq−1 已有效。只在生产者写不出的序列上不同（结束早于启动、畸形 payload）：旧代码减计数，新规则记 `baseline_process_end_not_effective`，计数不变，不回滚源事件。 | §3.3 |
+| CR046-007 | `current` 只按 bool 判定，函数名 `activity_current`，live 与 backfill 共用。`true`→1，`false`→0，缺失、null 和非 bool（含 JSON `0.0`）→1。不声称等价于 SQLite `IS NOT 0`（`0.0` 在 SQLite 中被排除，`serde_json` 里 `0.0 != 0`）。生产者只写 bool。 | §3.4 |
+| CR046-008 | `1fcc1e26` 上的名字是 `ui_projection::read_in_tx`、`ui::serving_at`、`ui::status_counted`。`read_in_tx_counted` 只存在于修订 1 原型。调用链：`commands::run_projection`（`commands.rs:1015`）以 `watermark = max_seq` 调用 `read_in_tx`。 | §4.1、D6 |
+| CR046-009 | relock 写成 `python3 tools/baseline.py relock --cr docs/cr/CR-046-m4t02-read-paths.md --add contracts/sql/005_ui_projection_read_paths.sql`。`scripts/product/persistence-whitelist.json` 是 AC-062-05 的持久化扫描白名单，不在 `contracts/baseline-lock.json` 里，不称“受锁”。 | §5.2、§8.1 |
+| CR046-010 | 每种相关事件的语句预算写在 §4.3-C。上一笔未结束计数复用已登记的 `UiRunBaselineUnsettledAtH`，不新增第 91 条。`candidate_state` 是既有 upsert 的一列，不是新 `StmtId`。 | §4.3 |
+| CR046-011 | AC-010-01 里用 SQL 播种的既有 COMPLETED Run 必须同时写入 `candidate.accepted` 与 `run.result{state:"COMPLETED"}` 并重建索引，不能只改 `s3_projection_ui.rs`。凡 `INSERT` 了 `runs.state='COMPLETED'` 的夹具都要带上写者在同一事务提交的 `run.result` 事件。 | §7.1 |
+| CR046-012 | `read_in_tx` 要求 `H ==` 该读快照的 watermark，否则 `PersistError::IntegrityViolation("getRun projection.ui requires H equal to the read snapshot watermark")`。生产唯一调用方 `run_projection` 传入的就是 `max_seq`。不改用形状不同的 `RunSpecAtH`。 | §3.5 |
+| CR046-013 | 按 CR-042 / R0b 已发表计数估算 002 百万事件回填多写的行，按 kind 列出，并声明 C5 阈值不变。这是估算，不是在 005 上重跑百万库。 | §8.2 |
+| CR046-100 | 箱内所有把 `access_version` 跟 4 比较或写成 4 的生产位点改为 5，并列入 §7.1：`ServingGeneration`、`GenerationAdvance`、`LiveGenerationAdvance`、`GenerationReady` 的 SQL 字面量，`GenerationCreate` 写入的版本，`ui::status()` 的 `== 5`，`ui/audit.rs` 两处快照查询。`ui_task/tests.rs` 向非 active 代 `INSERT` 的 `4` 不是比较，CHECK 仍允许 4，保持不动并记为已核对。空库经过 005 后已是 `active=1,index_ready=1,access_version=5`，`status()` 为 5 时首次 backfill 直接返回。 | §4.3、§7.1 |
+| CR046-101 | `ui/stream.rs` 的 `selected()` 与 `shape()` 都带上 `outcome`、`process`、`current`；`candidate.stale` 的 `reason` 进入 `selected()`；`candidate.frozen` 的 `superseded` 以 `Shape::IdList` 留在 header（不是 fan-out）。回填 header 因此带上这些字段。每张新表有 live==backfill 等价测试，序列含 `current=false`、INVALID 证据（含 `run_id` NULL）、同 Run 内冻结、每种 stale reason、`baseline_process_ended`。 | §5.4、§6.2 |
+| CR046-102 | `evidence.recorded` 在 `classify` 里保持 `deferred_rows == false` → `Publication`。`baseline::screen` 在 classify 成功之后，若 `outcome=="INVALID"` 再追加 `EvidenceInvalid`。两条 Change 都经 `apply_one`。不把 INVALID 放进那个互斥的 classify 臂。`resolve` 缺不可变身份时整组（含 Publication）失败，所以证据行必须先存在。 | §5.4 |
+| CR046-103 | 与 010 同一处修正：写侧预算是 Get、HeadWinner、Immutable*，结束事件再加 `SourceEventById`、`EffectiveEventAtH`、`BackfillSourceAt` 和 `UiRunBaselineUnsettledAtH`。都是 O(1) SEARCH。 | §4.3、§5.4 |
+| CR046-104 | winner 是否变化比较的元组是 `(run_id, candidate_id, git_commit, accepted_seq)`，不是单独的 `run_id`。Upsert 更新 `candidate_id`、`git_commit`、`accepted_seq`、`candidate_state`，不更新 `project_id`。事实行缺失与四列全 NULL 都是“没有 winner”；只有从前一个 Some 变成 None 时才插入显式全 NULL 事实。`git_commit` 与 `project_id` 来自 `ImmutableCandidateMeta` / `ImmutableRunProject`，不来自事件 payload，也不来自 `candidates.state` 或 `runs.state`。 | §3.2、§5.4 |
+
+代码证明（修订 1 原型，自测，非验收）在沙箱测试 `cr046_rev1_activity_current_is_bool_only`、`cr046_rev1_empty_store_005_reaches_index_ready`、`cr046_rev1_rebuilding_skips_facts_and_lower_h_errors`、`cr046_rev1_live_equals_backfill_on_the_review_sequences`、`cr046_rev1_seven_axis_n_over_16n`，外加 CR-044 的登记/计划测试 `registered_query_plans_use_declared_identity_and_range_searches` 与完整性测试 `s5_impl5_703`。日志：`.hoh-dev/self-tests/cr046/rev1-proof.log`。补丁：`.hoh-dev/self-tests/cr046/rev1-prototype.patch`。
 
 ---
 
@@ -20,7 +47,7 @@ M4-T02 Slice 3 独立审查（`s3-review-r1-pi-final.txt`）检出高严重度�
 
 开发者在 `task/M4-T02-main`（`1fcc1e26`）上的首次复现（`s3-fix1-developer-final.txt` / `s3fix1-101-red.log`）仅在“COMPLETED Run 数量增长”单轴上已测得 `getRun.projection.ui` 内部查询从 N=16 的 777 VM steps 增长至 16N=256 的 10,617 VM steps（**13.66×**），遂按 CR-044 止损规则停下并升级为本 CR。
 
-我们在 `task/M4-T02-main` HEAD（`1fcc1e26`）的独立沙箱副本上，对完整 `ui_projection::read_in_tx_counted`（含 `serving_at_counted` 与 `ui_task_in_counted`）进行了 **五轴** N=16 对 16N=256 的基线复测（日志：`.hoh-dev/self-tests/cr046/before-measure.log`；热执行，连接语句缓存已预热，`compiled_statements=0`）：
+改造前的五轴是在 `task/M4-T02-main` HEAD（`1fcc1e26`）的沙箱副本上，对当时的无界读取（`read_in_tx`，不是后来原型里的 `read_in_tx_counted`）做的 N=16 对 16N=256 复测（日志：`.hoh-dev/self-tests/cr046/before-measure.log`；热执行，`compiled_statements=0`）：
 
 | 测试轴（`task/M4-T02-main` `1fcc1e26` 现状） | N=16 warm VM steps（语句数） | 16N=256 warm VM steps（语句数） | 16N / N VM 比 | 16N / N 语句比 | 增长根因 |
 |---|---:|---:|---:|---:|---|
@@ -45,18 +72,18 @@ M4-T02 Slice 3 独立审查（`s3-review-r1-pi-final.txt`）检出高严重度�
   2. `ui_project_baseline_facts`（按 `(generation, project_id, seq)` 记录项目基线变更点历史事实，含显式全 `NULL` 撤销行）；
   3. `ui_run_baseline_process_facts`（按 `(generation, run_id, seq)` 记录 Run 在该事件后未结束的 `run.baseline_process` 计数）；
   4. `ui_run_last_activity_facts`（按 `(generation, run_id, current, seq)` 记录每条 `public.activity` / `public.usage` 及其 `current ∈ {0,1}` 分区）。
-- **D2（退役 4 条无界读取，登记 3 条 O(1) 读取 + 9 条 O(1) 维护语句）**：从 `query_sql::REGISTER` 退役 `UiCompletedRuns`、`UiRunAcceptedCandidate`、`UiBaselineProcessesAtH`、`UiLastPublicActivityAtH`；新增 3 条受守卫读取语句 `UiProjectBaselineAtH`、`UiRunBaselineUnsettledAtH`、`UiRunLastActivityAtH`（均为单次主键/覆盖索引 `ORDER BY seq DESC LIMIT 1`），以及 9 条 reducer 维护语句（`ImmutableCandidateMeta`、`ImmutableEvidenceCandidate`、`ImmutableRunProject`、`ProjectBaselineRunGet`、`ProjectBaselineRunUpsert`、`ProjectBaselineHeadWinner`、`ProjectBaselineFactInsert`、`BaselineProcessFactInsert`、`LastActivityFactInsert`）。同时在 `BackfillSourceNext`/`BackfillSourceAt` 增加返回 `event_id` 列（无 payload 抽取），供 `run.baseline_process_ended` 校验规范事件 ID。登记表总数为 **90 条**（远低于 128 条连接缓存上限）。
-- **D3（项目 baseline 严格按水印 H 从事件与不可变身份还原）**：`ui_project_baseline_runs` 与 `ui_project_baseline_facts` 仅由 `candidate.accepted`、`candidate.frozen`、`candidate.stale`、`evidence.recorded{outcome:"INVALID"}` 与 `run.result{state:"COMPLETED"}` 驱动，只连接不可变主键列（`candidates.run_id`、`candidates.git_commit`、`evidence.candidate_id`、`runs.project_id`），绝不读取可变的 `runs.state` 或 `candidates.state`。跨 COMPLETED Run 按 `accepted_seq DESC, run_id ASC` 取优（ADR-031 决定 13）；事后 `INVALID` 证据撤回该 Run 的候选时，自动回落至其余 COMPLETED Run 中 `accepted_seq` 次高者，若无则写入显式 `NULL` 事实行。
-- **D4（基线进程计数不设静态 `LIMIT`）**：因 Pause/Restart 可在同一 Run 的 `baseline/commands` 之前多次重跑基线测试并产生任意多非幂等 nonce 进程，不在 `UiBaselineProcessesAtH` 上加截断 `LIMIT`，而是由 reducer 按有效 `run.baseline_process`（+1）与规范 `run.baseline_process_ended`（校验 `event_id == child_id(process, "ended")` 且对应启动事件在 `seq-1` 之前已有效索引，-1）维护单调/精确历史计数 `unsettled_count`，读取仅 1 次 `DESC LIMIT 1`。
+- **D2（退役 4 条无界读取，登记 3 条 O(1) 读取 + 9 条 O(1) 维护语句）**：从 `query_sql::REGISTER` 退役 `UiCompletedRuns`、`UiRunAcceptedCandidate`、`UiBaselineProcessesAtH`、`UiLastPublicActivityAtH`；新增 3 条受守卫读取语句 `UiProjectBaselineAtH`、`UiRunBaselineUnsettledAtH`、`UiRunLastActivityAtH`（均为单次主键/覆盖索引 `ORDER BY seq DESC LIMIT 1`），以及 9 条 reducer 维护语句（`ImmutableCandidateMeta`、`ImmutableEvidenceCandidate`、`ImmutableRunProject`、`ProjectBaselineRunGet`、`ProjectBaselineRunUpsert`、`ProjectBaselineHeadWinner`、`ProjectBaselineFactInsert`、`RunBaselineProcessFactInsert`、`RunLastActivityFactInsert`）。同时在 `BackfillSourceNext`/`BackfillSourceAt` 增加返回 `event_id` 列（无 payload 抽取），供 `run.baseline_process_ended` 校验规范事件 ID。登记表总数为 **90 条**（82 − 4 退役 + 3 条读取 + 9 条维护；远低于 128 条连接缓存上限）。`candidate_state` 是 `ProjectBaselineRunUpsert` 的一列，不是第 91 条语句。
+- **D3（项目 baseline 严格按水印 H 从事件与不可变身份还原）**：每个 Run 在一代里只有一行前沿，装的是最近一次 `candidate.frozen` 的候选。该行的 `candidate_state` 由写者的 `candidates::apply_transition`（`CandidateTransition`）从事件推出，不读 `runs.state` 或 `candidates.state`。身份只取不可变列：`ImmutableCandidateMeta`（`candidates.run_id`、`candidates.git_commit` 与所属 `runs.project_id`）、`ImmutableEvidenceCandidate`、`ImmutableRunProject`。跨 COMPLETED Run 的 winner 是 `completed=1 AND accepted_seq IS NOT NULL` 上 `accepted_seq DESC, run_id ASC` 的第一行（ADR-031 决定 13）。winner 变化比较元组 `(run_id, candidate_id, git_commit, accepted_seq)`；从 Some 变成 None 时写入四列全 NULL 的事实行。驱动事件还包含 `verification.round_opened`（否则 `Accepted` 在 `FROZEN` 上是空操作）。状态表见 §3.2。
+- **D4（基线进程计数不设静态 `LIMIT`）**：因 Pause/Restart 可在同一 Run 的 `baseline/commands` 之前多次重跑基线测试并产生任意多非幂等 nonce 进程，不在已退役的 `UiBaselineProcessesAtH` 上加截断 `LIMIT`。reducer 对有效 `run.baseline_process` 做 +1，对通过 `child_id(process,"ended")`、同 Run、先启动后结束且启动事件在 seq−1 已有效这四项校验的结束事件做 −1。校验失败记 `baseline_process_end_not_effective`，计数不变。这与旧循环在生产者写不出的序列上有意不同（§3.3）。读取仍是一次 `DESC LIMIT 1`。
 - **D5（`last_activity` 消除残余 JSON 过滤并保留 `current ∈ {0,1}` 扩展能力）**：`ui_run_last_activity_facts` 将 `current ∈ {0,1}` 放入复合主键前缀 `(generation, run_id, current, seq)`，`UiRunLastActivityAtH` 按 `current = 1 AND seq <= H ORDER BY seq DESC LIMIT 1` 零残余过滤一次同时覆盖 `public.activity` 与 `public.usage`（读取语句由 2 次降为 1 次）。同时入库 `current = 0` 使后续任务（如 T06）如需查非 current 活动也无需再改 schema。
-- **D6（与 CR044-104 对齐的 `rebuilding` 行为）**：`ui_projection::read_in_tx_counted` 先调用 `ui::serving_at_counted(conn, watermark, stats)` 检查是否存在覆盖 `H` 的 active/ready v5 代。若正在 `rebuilding`（例如首次 `002→005` 回填或一次性 `004→005` 升级回填；此后 v5→v5 重建期间仍保留健康 active v5 代继续服务），`getRun` 保持 HTTP 200，保留 `spec`、`input_states`（同 `H` 的 `InputStatePageRef`）、`team_revision` 与 `index_status={state:"rebuilding",generation:null,indexed_through:null}`，并将依赖 v5 索引的 `baseline`（`{commit:null,source:null}`）、`run_baseline`（`null`）、`last_activity`（`null`）、`task`（`null`）显式置空，绝不回退全历史扫描或读取可变表。
+- **D6（与 CR044-104 对齐的 `rebuilding` 行为）**：`1fcc1e26` 的入口是 `ui_projection::read_in_tx`；修订 1 原型把它委托给 `read_in_tx_counted`，并用 `ui::status_counted` 判断是否有覆盖 `H` 的 active/ready v5 代（`index_ready` 还要求 `indexed_through >= H`）。没有可服务代时 `getRun` 保持 HTTP 200，保留 `spec`、`input_states`、`team_revision`，`index_status={state:"rebuilding",generation:null,indexed_through:null}`，并且 **不再查询** 四张事实表，也不调用 `ui_task`。此时 `baseline={commit:null,source:null}`、`run_baseline=null`、`last_activity=null`、`task=null` 的含义是“重建中未知”，不是就绪索引上的“无”。失活路径和窗口见 §5.4；显式 `debug_rebuild` 的 v5→v5 会保留健康前代直到原子切换，但另外四条运行期路径仍会进入 rebuilding。
 - **D7（确认 M4-T02 S4–S6 不新增持久化 SQL）**：经核对 `ADR-041` 与 `inventory-2026-11-27.md`，M4-T02 S4–S6 仅消费已有 API（`getRun`、CR-044 分页端点、`/v1/events`、`/v1/artifacts/{id}` 及既有 M2/M3 `/v1/runs/{id}/tasks`、`/v1/runs/{id}/issues`），无需新增数据库读路径。
 
 ---
 
 ## 3. 语义界定
 
-本节逐项援引已锁定规格文本，明确 4 项读取语义；凡已锁定文本未唯一决断之处，均显式列为 §9 待确认问题，不静默猜测。
+本节逐项援引已锁定规格文本，明确 4 项读取语义。Q1–Q4 已由 lead 关闭（§9），正文按 Option A 书写。
 
 ### 3.1 项目 baseline：H 时刻 COMPLETED，而非“此刻 runs.state”
 
@@ -68,7 +95,7 @@ M4-T02 Slice 3 独立审查（`s3-review-r1-pi-final.txt`）检出高严重度�
 - **生产者闭包核实**：
   - `RunState::Completed` 在全库中只经 `decide.rs` 状态迁移写入，且 `writer::commit`（`writer.rs:1636`）必在**同一提交事务**内追加 `run.result{state:"COMPLETED"}`。
   - 因此在任意水印 `H` 下，Run `R` 是否已 `COMPLETED` 等价于是否存在 `seq <= H` 的有效事件 `run.result{state:"COMPLETED"}`（`COMPLETED` 是终态，不可逆转）。
-- **语义裁定**：项目 baseline 按事件驱动，仅在 `run.result{state:"COMPLETED"}` 到达时将 `R` 纳入候选竞争集合；不在读路径查询可变列 `runs.state`。若调用方在较早的 `H` 读取，即使 `R` 此刻已 `COMPLETED`，只要 `run.result{state:"COMPLETED"}` 的 `seq > H`，在 `H` 时刻仍不计入（待确认项见 §9 Q1）。
+- **语义裁定**（Q1 已按 Option A 关闭）：项目 baseline 按事件驱动，仅在 `seq <= H` 的 `run.result{state:"COMPLETED"}` 把 `R` 的前沿标成 `completed=1`；不在读路径查询可变列 `runs.state`。较早的 `H` 看不到尚未到达的完成事件。
 
 ### 3.2 “最近 `candidate.accepted`”的跨 Run 排序与候选失效/撤回
 
@@ -78,9 +105,26 @@ M4-T02 Slice 3 独立审查（`s3-review-r1-pi-final.txt`）检出高严重度�
   1. `candidate.accepted` 仅在 `join.rs:377,387` 写入，payload 必含 `candidate_id`。
   2. 同一 Run 在任意时刻至多有 **1 个** `ACCEPTED` 候选：`candidates::freeze_in`（`candidates.rs:212-214,239`）在冻结新候选的同一事务内把该 Run 此前全部 `CURRENT`（含 `FROZEN|VERIFYING|ACCEPTED`）候选置 `STALE` 并追加 `candidate.frozen`。
   3. 候选还可能由 `recovery.rs:124` 的 `candidate.stale{candidate_id}` 置 `STALE`，或由 `evidence.rs:270` 的 `evidence.recorded{outcome:"INVALID", evidence_id}` 触发 `CandidateTransition::InvalidEvidence`（即使 Run 已 `COMPLETED`，`evidence.rs` 仍可通过 `Intent::Record` 以 `events.run_id = NULL` 补记历史证据）。
-- **语义裁定**：
-  - 跨 COMPLETED Run 排序键严格按 **`accepted_seq DESC, run_id ASC`**（同 `seq` 不可能跨两事件出现，`run_id ASC` 为确定性决胜键），即 ADR-031 原文的“取 `candidate.accepted` 事件 `seq` 最大的一个”（不以 `run.result` 的 `seq` 覆盖 `accepted_seq`）。
-  - 同一 Run 上后来的 `candidate.frozen`、`candidate.stale` 或 `evidence.recorded{outcome:"INVALID"}` 若命中该 Run 当前的 `accepted candidate_id`，则清除该 Run 的候选并立即重算项目 winner：若存在其它 COMPLETED Run 的仍有效 `ACCEPTED` 候选，则回落至其中 `accepted_seq` 最大者；若全部失效，则写入一行四列全 `NULL` 的 `ui_project_baseline_facts` 事实行，保证 `H` 之后查询返回 `{commit:null, source:null}` 而历史 `H` 仍看到失效前的基线（待确认项见 §9 Q2）。
+- **语义裁定**（Q1、Q2 已按 Option A 关闭）：
+  - Run 在 H 算 COMPLETED，只认 `seq <= H` 的 `run.result{state:"COMPLETED"}`。`RunCompleted` 把前沿 `completed` 置 1，不改 `candidate_state`。没有 `accepted_seq` 的行不是 winner。
+  - 跨 COMPLETED Run 的排序键是 **`accepted_seq DESC, run_id ASC`**。winner 只取 `completed=1 AND candidate_state=ACCEPTED`（因而 `accepted_seq` 非 NULL）。比较的是整元组 `(run_id, candidate_id, git_commit, accepted_seq)`。`git_commit` 来自 `ImmutableCandidateMeta`，`project_id` 来自 `ImmutableRunProject`。
+  - 状态函数是 `candidates::apply_transition`。前沿只保留该 Run 最近一次 `candidate.frozen` 的候选：其它 id 上的事件是空操作，不把已经盖掉的 id 救回来。`candidate.frozen` 先对 `superseded` 中等于当前 `candidate_id` 的每一项施加 `SupersededOrStale`，再把新 id 当作从 `None` 出发的 `Frozen` 写上该行。映射：`candidate.frozen` → 新 id 的 `Frozen` 加上上述 superseded；`verification.round_opened` → `RoundOpened`；`candidate.accepted` → `Accepted`；`candidate.stale` 的 `reason=="evidence_unrecoverable"` → `EvidenceUnrecoverable`，其它 reason（含 `spec_changed`）→ `SupersededOrStale`；`evidence.recorded{outcome:"INVALID"}` 经 `ImmutableEvidenceCandidate` 找到候选后 → `InvalidEvidence`（`events.run_id` 是否为 NULL 不影响，身份来自证据行）。`Rejected` 不单列 Change：未接受的行本来就不是 winner。
+  - `apply_transition` 在这条前沿上的结果：
+
+    | 当前行 | 事件 | 下一状态 | 是不是 winner |
+    |---|---|---|---|
+    | 无行 / 全空 | `Frozen` | `FROZEN`，`accepted_seq` 空 | 否 |
+    | `FROZEN` | `RoundOpened` | `VERIFYING` | 否 |
+    | `VERIFYING` | `Accepted` | `ACCEPTED`，`accepted_seq`=该事件 seq | 仅当该 Run 已 `completed=1` |
+    | `FROZEN` | `Accepted` | 保持 `FROZEN` | 否 |
+    | `ACCEPTED` | `SupersededOrStale`（`spec_changed`，或 id 出现在后来的 `frozen.superseded`） | `STALE`，`accepted_seq` 清空 | 否 |
+    | `ACCEPTED` | `EvidenceUnrecoverable` | 保持 `ACCEPTED` | 保持 |
+    | `VERIFYING` | `EvidenceUnrecoverable` | `STALE` | 否 |
+    | `FROZEN`/`VERIFYING`/`ACCEPTED`/`STALE` | `InvalidEvidence` | `INVALID`，`accepted_seq` 清空 | 否 |
+    | 任意 | `run.result` COMPLETED | `candidate_state` 不变，`completed=1` | 仅当状态已是 `ACCEPTED` |
+
+  - 同 Run 内先接受 C1、再冻结 C2 且 `superseded=[C1]`、再对 C2 开轮、再 `run.result` COMPLETED：C1 先变 `STALE`，行被 C2 覆盖为 `FROZEN` 再 `VERIFYING`，从未 `ACCEPTED`，该 Run 不提供 baseline。`evidence_unrecoverable` 打在已 COMPLETED 的 ACCEPTED C1 上时 C1 仍是 winner。`spec_changed` 把它打成 `STALE` 并清空 `accepted_seq`。
+  - 发布：每个相关事件之后用 `ProjectBaselineHeadWinner` 与 `UiProjectBaselineAtH`（seq−1；缺行或任一列为 NULL 都是 None）比较元组。不同才 `ProjectBaselineFactInsert`。两边都是 None 时不插入。第二次相同的 `run.result` COMPLETED 不插入。只有从前一个 Some 变成 None 时才写显式全 NULL 事实。source 字符串仍是 `run:{run_id}/candidate:{candidate_id}/seq:{accepted_seq}`。
 
 ### 3.3 `run_baseline` 的未结束进程判定（`UiBaselineProcessesAtH` 无上界）
 
@@ -89,7 +133,8 @@ M4-T02 Slice 3 独立审查（`s3-review-r1-pi-final.txt`）检出高严重度�
 - **生产者闭包核实**：
   - `baseline::commands` 单轮返回至多 4 条命令，但 `host/discovery.rs:125-140` 与 `baseline.rs:316` 在 Run 暂停并重启后、尚未写出 `baseline/commands` 之前，会以新的 nonce 重新启动基线测试并写入新的 `run.baseline_process` 事件；因而单 Run 内 `run.baseline_process` 数量**理论上无静态常数上界**。
   - 结束事件由 `baseline.rs:362-388` 写入，固定使用规范事件 ID `event_id = child_id(process_id, "ended")`（受 `events.event_id UNIQUE` 约束，每个进程至多结束一次），payload 含 `"process": process_id`。
-- **语义裁定**：不可对 `UiBaselineProcessesAtH` 加静态 `LIMIT`（截断后可能漏检靠前的未结束进程或已结束进程）。改由 reducer 在 `ui_run_baseline_process_facts` 维护精确历史计数 `unsettled_count`：有效 `run.baseline_process` 时 `unsettled_count = prev + 1`；`run.baseline_process_ended` 时先校验 `event_id == child_id(process, "ended")`、`SourceEventById(process)` 属于同 Run 且 `start_seq < seq`、`EffectiveEventAtH(g, process, "run.baseline_process", seq - 1)` 存在且 `prev >= 1`（否则按 CR044-105 记诊断、不变更计数），再写入 `unsettled_count = prev - 1`。读取时 `any_unsettled = (unsettled_count > 0)`，与原循环逐个查 `ended` 语义严格等价且恒为 O(1)。
+- **语义裁定**：不可对已退役的 `UiBaselineProcessesAtH` 加静态 `LIMIT`。改由 reducer 在 `ui_run_baseline_process_facts` 维护 `unsettled_count`。有效 `run.baseline_process`（`EffectiveEventAtH` 意义上的有效启动）时 `unsettled_count = prev + 1`，`prev` 来自已登记的 `UiRunBaselineUnsettledAtH`（seq−1，缺行当作 0）。结束事件只有在下面四项都成立时才减 1：`event_id == child_id(process, "ended")`（`process` 来自 payload，经 `BackfillSourceAt` 取出本事件的 `event_id`）、`SourceEventById(process)` 是同一 Run 的 `run.baseline_process`、`start_seq < seq`、`EffectiveEventAtH(g, process, "run.baseline_process", seq-1)` 存在且 `prev >= 1`。否则记诊断 `baseline_process_end_not_effective`，计数不变，**不回滚**源事件（CR044-105）。读取时 `any_unsettled = (unsettled_count > 0)`，恒为 O(1)。
+  - 这与 `1fcc1e26` 的旧循环**不是严格等价**。旧代码（`ui_projection.rs` 里按 `child_id(process,"ended")` 且 seq≤H 即算结束）在“结束早于启动”或 payload 没有 `process` 时仍把进程算作已结束。新规则在这些生产者写不出的序列上不减计数，并记诊断。这个差异是有意的，由 `cr046_rev1_live_equals_backfill_on_the_review_sequences` 覆盖（先启动后结束的正常对，以及一次缺少 process 的结束不减计数）。重建第二代会再记一条诊断（诊断 `event_id` 含 generation），比较的是事实表，不是重建期间写进前代的诊断事件。
   - 其余 3 次 `UiEventPayloadAtH`（`child_id(run,"baseline")`、`child_id(run,"baseline/commands")`、`child_id(run,"baseline_tests/question")`）均为唯一 `event_id` 主键点查，每次 `getRun` 最多执行 3 次（常数），保持不变。
 
 ### 3.4 `last_activity` 的 `current` 过滤与项目级补记事件（M4T02S3-103）
@@ -98,14 +143,15 @@ M4-T02 Slice 3 独立审查（`s3-review-r1-pi-final.txt`）检出高严重度�
   - `contracts/openapi.json:1488`（`UiProjection.last_activity`）：“Explicit committed public activity/usage with role/epoch/attempt/session and observed time. Alive alone means activity unknown; model summary is labelled analysis.”
   - `crates/hoh-core/src/persistence/public.rs:39-48`：写入 `public.activity` / `public.usage` 时根据“绑定 role_epoch 一致且 Attempt 仍为 `RUNNING`”设置 `payload.current: bool`；同时 `public.rs:307` 采用 `Intent::Record`，故 Run 停止后的迟到帧可能以 `events.run_id = NULL` 写入项目级事件。
   - `crates/hoh-core/src/persistence/ui_projection.rs:280-296` 与 `crates/hoh-app/tests/ui_queries/s3_projection_ui.rs`：现状要求 `events.run_id = ?1` 且 `json_extract(payload_json, '$.current') IS NOT 0`（即 `current` 为 `true` 或缺失/非 `false`/非 `0` 时纳入；`current == false` 或 `current == 0` 时排除）。
-- **语义裁定**：
-  - `ui_run_last_activity_facts(generation, run_id, current, seq)` 仅索引 `events.run_id IS NOT NULL` 的 `public.activity` 与 `public.usage`（`events.run_id IS NULL` 的迟到项目级帧静默跳过、不触发诊断），并按 `current = 0`（当 `payload.current === false` 或 `payload.current === 0`）或 `current = 1`（其余情形，完全等价于 SQLite `IS NOT 0`）写入主键前缀。
-  - `UiRunLastActivityAtH` 默认查 `f.current = 1 AND f.seq <= ?3 ORDER BY f.seq DESC LIMIT 1`，既完全保持现有测试契约与 CR-028 §2.2 过滤旧 epoch 噪声的语义，又彻底消除了表行残余 `json_extract` 扫描（4.04× → 1.00×）。是否将 `last_activity` 改为也包含 `current = 0` 列为 §9 Q3。
+- **语义裁定**（Q3 已按 Option A 关闭；M4T02S3-103 仍是留给 T06 确认含义的 low）：
+  - 只索引 `events.run_id IS NOT NULL` 的 `public.activity` 与 `public.usage`。`run_id` 为 NULL 的迟到帧跳过，不记诊断。
+  - `current` 由 live 与 backfill 共用的 `activity_current` 决定，只认 bool：`true`→1，`false`→0；缺失、null 以及任何非 bool（含 JSON 数字 `0.0`）→1。这**不是** SQLite `json_extract(...) IS NOT 0`：SQLite 会排除 `0.0`，`serde_json` 的 `0.0 != 0`。生产者（`public.rs`）只写 bool。`0.0`→1 由 `cr046_rev1_activity_current_is_bool_only` 固定。
+  - `current=0` 的行照样入库（Q3-A），读取不返回它们。`UiRunLastActivityAtH` 是一条语句：`current=1 AND seq<=H ORDER BY seq DESC LIMIT 1`，再按事件主键取出 payload。它替换原先按两种 kind 各扫一次的循环。
 
 ### 3.5 `UiRunSpec` 与 `rebuilding` 状态说明
 
-- **`UiRunSpec`（`runs JOIN specs`）**：`getRun` 在 `commands::run_projection` 内部开启单个读事务并取 `H = max_seq(tx)`，在该读快照中 `runs.spec_id` 即 `H` 时刻绑定的规格（快照隔离保证事务内不受并发写者影响，已有 `DebugUiProjectionReadBarrierGuard` 证明），且查询走 `runs` 主键 + `specs` 主键，恒为 O(1)。若未来对外暴露历史 `H < max_seq` 的 `getRun`，可无缝复用 CR-044 已登记的 `RunSpecAtH`（Q27）/ `RunSpecAfterH`（Q28）。
-- **`rebuilding` 期间的 `getRun.projection.ui`**：CR-044 `CR044-104`（`docs/cr/CR-044-m4-query-access-paths.md:47`）规定在无可服务 generation 时 `getRun` 保持 HTTP 200，不回退全历史扫描。在 `005` 下，`baseline`、`run_baseline`、`last_activity` 与 `task` 均读取 v5 generation 事实表，故当 `serving.index_ready == false`（首次 `002→005` 回填或一次性 `004→005` 升级回填；此后 v5→v5 重建不失活旧 v5，故不触发 `rebuilding`）时，四项均显式返回空值（`baseline={commit:null,source:null}`、`run_baseline=null`、`last_activity=null`、`task=null`），`index_status` 返回 `{state:"rebuilding",generation:null,indexed_through:null}`（详见 §9 Q4）。
+- **`UiRunSpec`（`runs JOIN specs`）**：它读的是可变列 `runs.spec_id`，只在 H 等于同一读事务的 watermark 时成立。`read_in_tx` 的生产调用方只有 `commands::run_projection`，传入的 watermark 就是 `max_seq`。修订 1 在读路径上断言二者相等，否则 `PersistError::IntegrityViolation("getRun projection.ui requires H equal to the read snapshot watermark")`。查询仍走 `runs` 主键 + `specs` 主键。不在本 CR 改用形状不同的 `RunSpecAtH`。
+- **`rebuilding` 期间的 `getRun.projection.ui`**（Q4 已按 Option A 关闭，并加上 CR046-003 的三条）：无可服务的 v5 代时 `getRun` 保持 HTTP 200，零次回溯扫描，也不读事实表。`spec`、`input_states`、`team_revision` 保留。`index_status` 为 `{state:"rebuilding",generation:null,indexed_through:null}`。四个依赖索引的字段为 null，客户端必须显示重建中，不得把它们显示成就绪时的“无”。就绪且索引里确实没有基线时，同样的 null 才是“无”。OpenAPI 原文见 §5.2。哪些路径会进入这个窗口、窗口最长多久，见 §5.4。
 
 ---
 
@@ -115,7 +161,7 @@ M4-T02 Slice 3 独立审查（`s3-review-r1-pi-final.txt`）检出高严重度�
 
 #### A. `getRun` `projection.ui` 路径传递可达的全部 `StmtId`（共 **13 条**；**4 条随历史增长**，9 条有界）
 
-调用链：`commands::run_projection`（`commands.rs:1015`）→ `ui_projection::read_in_tx_counted`（`ui_projection.rs:75`）→ `ui::serving_at_counted`（`ui.rs:401`）+ `ui_task::ui_task_in_counted`（`ui_task.rs:34`）+ `ui_task::task_phase`（`ui_task.rs:106`）。
+调用链（`1fcc1e26` 上的真实名字）：`commands::run_projection`（`commands.rs:1015`，`watermark = max_seq`）→ `ui_projection::read_in_tx` → `ui::serving_at`（内部用 `status_counted`）+ `ui_task::ui_task_in`。修订 1 原型把读路径改成 `read_in_tx_counted`，并用 `status_counted` 做 serving 判断；`ui_task_in_counted` 在原型里是 `pub(super)`。下面行号是 `1fcc1e26` 的盘点，不是原型行号。
 
 | # | 位置 | `StmtId` | 身份键 | 使用索引 | 触碰行数 / 步数上界 | 是否随历史增长 | CR-046 处置 |
 |---:|---|---|---|---|---|---|---|
@@ -125,8 +171,8 @@ M4-T02 Slice 3 独立审查（`s3-review-r1-pi-final.txt`）检出高严重度�
 | 4 | `ui_projection.rs:202,223,243,262` | `UiEventPayloadAtH` | `event_id`, `seq<=H` | `sqlite_autoindex_events_1` | 单次 ≤1 行；但 `:243` 在 `UiBaselineProcessesAtH` 循环中被 **N+1 调用** | 自身 O(1)；因 #5 导致总调用 **O(N_proc)** | 保留（移除 `:243` 循环后固定 ≤3 次/请求） |
 | 5 | `ui_projection.rs:230` | `UiBaselineProcessesAtH` | `run_id`, `kind='run.baseline_process'`, `seq<=H` | `events_run_kind` | 该 Run 全部基线进程事件（**无 LIMIT**） | **是（O(N_proc)）** | **退役**，由 `UiRunBaselineUnsettledAtH` 替代 |
 | 6 | `ui_projection.rs:284` | `UiLastPublicActivityAtH` | `run_id`, `kind`, `seq<=H` + 残余 `json_extract($.current)` | `events_run_kind` | 遍历所有尾部 `current=0` 的 `public.activity`/`public.usage` 行（2 次调用） | **是（O(N_stale_act) 残余过滤）** | **退役**，由 `UiRunLastActivityAtH` 替代 |
-| 7 | `ui.rs:411`（经 `serving_at_counted`） | `Watermark` | `events.rowid` | `INTEGER PRIMARY KEY` | 1 行（`DESC LIMIT 1`） | 否（O(1)） | 保留 |
-| 8 | `ui.rs:384`（经 `status_counted`） | `ServingGeneration` | `active=1`（partial unique） | `ui_one_active_generation` | ≤1 行 | 否（O(1)） | 保留（`access_version=4`→`5`） |
+| 7 | `serving_at` 内 | `Watermark` | `events.rowid` | `INTEGER PRIMARY KEY` | 1 行（`DESC LIMIT 1`） | 否（O(1)） | 保留 |
+| 8 | `status_counted` | `ServingGeneration` | `active=1`（partial unique） | `ui_one_active_generation` | ≤1 行 | 否（O(1)） | 保留（SQL 与 `ui::status()` 的比较都从 4 改为 5） |
 | 9 | `ui_task.rs:44` | `TaskWinnerAtH` | `generation`, `run_id`, `seq<=H` | `sqlite_autoindex_ui_run_winner_facts_1` | ≤1 行（`DESC LIMIT 1`） | 否（O(1)） | 保留 |
 | 10 | `ui_task.rs:58` | `TaskStateAtH` | `generation`, `task_id`, `seq<=H` | `sqlite_autoindex_ui_task_facts_1` | ≤1 行（`DESC LIMIT 1`） | 否（O(1)） | 保留 |
 | 11 | `ui_task.rs:79` | `ImmutableTaskMeta` | `task_id` | `sqlite_autoindex_tasks_1` | ≤1 行 | 否（O(1)） | 保留 |
@@ -175,16 +221,33 @@ M4-T02 Slice 3 独立审查（`s3-review-r1-pi-final.txt`）检出高严重度�
 | `ImmutableCandidateMeta`（新增） | `SELECT c.run_id,c.git_commit,r.project_id FROM candidates c JOIN runs r ON r.run_id=c.run_id WHERE c.candidate_id=?1` | `sqlite_autoindex_candidates_1`, `sqlite_autoindex_runs_1` | `candidate_id` → `run_id`；≤1 行（仅不可变列） | `SEARCH c USING INDEX sqlite_autoindex_candidates_1 (candidate_id=?)` / `SEARCH r USING INDEX sqlite_autoindex_runs_1 (run_id=?)` |
 | `ImmutableEvidenceCandidate`（新增） | `SELECT e.candidate_id,c.run_id,r.project_id FROM evidence e JOIN candidates c ON c.candidate_id=e.candidate_id JOIN runs r ON r.run_id=c.run_id WHERE e.evidence_id=?1` | `sqlite_autoindex_evidence_1`, `sqlite_autoindex_candidates_1`, `sqlite_autoindex_runs_1` | `evidence_id` → `candidate_id` → `run_id`；≤1 行（仅不可变列） | `SEARCH e USING INDEX sqlite_autoindex_evidence_1 (evidence_id=?)` / `SEARCH c ...` / `SEARCH r ...` |
 | `ImmutableRunProject`（新增） | `SELECT project_id FROM runs WHERE run_id=?1` | `sqlite_autoindex_runs_1` | `run_id`；≤1 行（仅不可变 `project_id`） | `SEARCH runs USING INDEX sqlite_autoindex_runs_1 (run_id=?)` |
-| `ProjectBaselineRunGet`（新增） | `SELECT completed,candidate_id,git_commit,accepted_seq FROM ui_project_baseline_runs WHERE generation=?1 AND run_id=?2` | `sqlite_autoindex_ui_project_baseline_runs_1` | `generation`, `run_id`；≤1 行（仅 writer/backfill） | `SEARCH ui_project_baseline_runs USING INDEX sqlite_autoindex_ui_project_baseline_runs_1 (generation=? AND run_id=?)` |
-| `ProjectBaselineRunUpsert`（新增） | `INSERT INTO ui_project_baseline_runs(generation,project_id,run_id,completed,candidate_id,git_commit,accepted_seq) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(generation,run_id) DO UPDATE SET completed=excluded.completed,candidate_id=excluded.candidate_id,git_commit=excluded.git_commit,accepted_seq=excluded.accepted_seq;` | PK upsert | 1 行写（仅 writer/backfill） | N/A（写语句） |
+| `ProjectBaselineRunGet`（新增） | `SELECT completed,candidate_id,git_commit,accepted_seq,candidate_state FROM ui_project_baseline_runs WHERE generation=?1 AND run_id=?2` | `sqlite_autoindex_ui_project_baseline_runs_1` | `generation`, `run_id`；≤1 行（仅 writer/backfill） | `SEARCH ui_project_baseline_runs USING INDEX sqlite_autoindex_ui_project_baseline_runs_1 (generation=? AND run_id=?)` |
+| `ProjectBaselineRunUpsert`（新增） | `INSERT INTO ui_project_baseline_runs(generation,project_id,run_id,completed,candidate_id,git_commit,accepted_seq,candidate_state) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(generation,run_id) DO UPDATE SET completed=excluded.completed,candidate_id=excluded.candidate_id,git_commit=excluded.git_commit,accepted_seq=excluded.accepted_seq,candidate_state=excluded.candidate_state`（不更新 `project_id`） | PK upsert | 1 行写（仅 writer/backfill） | N/A（写语句） |
 | `ProjectBaselineHeadWinner`（新增） | `SELECT run_id,candidate_id,git_commit,accepted_seq FROM ui_project_baseline_runs INDEXED BY ui_project_baseline_rank WHERE generation=?1 AND project_id=?2 AND completed=1 AND accepted_seq IS NOT NULL ORDER BY accepted_seq DESC,run_id ASC LIMIT 1` | `ui_project_baseline_rank` | `generation`, `project_id`, `completed=1`, `accepted_seq>?`；≤1 行（仅 writer/backfill） | `SEARCH ui_project_baseline_runs USING INDEX ui_project_baseline_rank (generation=? AND project_id=? AND completed=? AND accepted_seq>?)` |
 | `ProjectBaselineFactInsert`（新增） | `INSERT INTO ui_project_baseline_facts(generation,project_id,seq,run_id,candidate_id,git_commit,accepted_seq) VALUES(?1,?2,?3,?4,?5,?6,?7);` | PK insert | 1 行写（普通 `INSERT` 拒重复） | N/A（写语句） |
-| `BaselineProcessFactInsert`（新增） | `INSERT INTO ui_run_baseline_process_facts(generation,run_id,seq,unsettled_count) VALUES(?1,?2,?3,?4);` | PK insert | 1 行写（普通 `INSERT` 拒重复） | N/A（写语句） |
-| `LastActivityFactInsert`（新增） | `INSERT INTO ui_run_last_activity_facts(generation,run_id,current,seq) VALUES(?1,?2,?3,?4);` | PK insert | 1 行写（普通 `INSERT` 拒重复） | N/A（写语句） |
+| `RunBaselineProcessFactInsert`（新增） | `INSERT INTO ui_run_baseline_process_facts(generation,run_id,seq,unsettled_count) VALUES(?1,?2,?3,?4);` | PK insert | 1 行写（普通 `INSERT` 拒重复） | N/A（写语句） |
+| `RunLastActivityFactInsert`（新增） | `INSERT INTO ui_run_last_activity_facts(generation,run_id,current,seq) VALUES(?1,?2,?3,?4);` | PK insert | 1 行写（普通 `INSERT` 拒重复） | N/A（写语句） |
 | `BackfillSourceNext`（更新） | `SELECT seq,run_id,kind,event_id FROM events WHERE seq>?1 AND seq<=?2 ORDER BY seq LIMIT 1` | `INTEGER PRIMARY KEY` | `through < seq <= max`；≤1 行（不读 payload） | `SEARCH events USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)` |
 | `BackfillSourceAt`（更新） | `SELECT seq,run_id,kind,event_id FROM events WHERE seq=?1` | `INTEGER PRIMARY KEY` | 1 行（不读 payload） | `SEARCH events USING INTEGER PRIMARY KEY (rowid=?)` |
 
-> `GenerationCreate`、`GenerationAdvance`、`LiveGenerationAdvance`、`GenerationReady` 四条控制语句的 `access_version` 常量同步从 `4` 升为 `5`，索引与执行计划完全不变。
+> `GenerationCreate`（`VALUES` 里的版本字面量）、`GenerationAdvance`、`LiveGenerationAdvance`、`GenerationReady` 四条控制语句的 `access_version` 从 `4` 升为 `5`，索引与执行计划不变。`ServingGeneration` 的 SQL 与 bound 文本同样改为 `access_version=5`。`ui::status()` 把 BuildStatus 的 `access_version` 列与 `5` 比较，和这四条常量写在同一句影响清单里（§7.1）。计划测试不比较 `ServingGeneration` 的 bound 散文，只比较 EXPLAIN。
+
+#### C. 每条相关事件的维护语句预算（都是 O(1) SEARCH 或单行写，不进入 getRun 的 N/16N）
+
+上一笔计数复用 `UiRunBaselineUnsettledAtH`，上一笔 winner 事实复用 `UiProjectBaselineAtH`。不新增第 91 条。
+
+| 事件 | 读取 | 写入 |
+|---|---|---|
+| `candidate.frozen` | 每个 id 一次 `ImmutableCandidateMeta`；`ProjectBaselineRunGet`；发布时 `ProjectBaselineHeadWinner` + `UiProjectBaselineAtH`（seq−1） | 至多一次 `ProjectBaselineRunUpsert`；元组变了才 `ProjectBaselineFactInsert` |
+| `verification.round_opened` / `candidate.accepted` / `candidate.stale` | 一次 `ImmutableCandidateMeta`；`ProjectBaselineRunGet`；发布时同上两条 | 当前 `candidate_id` 吻合才 upsert；否则空操作 |
+| `evidence.recorded` outcome INVALID | `ImmutableEvidenceCandidate`；若该候选就是当前行，再 Get + 发布那两条。`classify` 在 `deferred_rows==false` 时另有一条已登记的 `PublicationInsert` | 当前候选才 upsert；元组从 Some 到 None 才插入全 NULL 事实 |
+| `run.result` COMPLETED | `ImmutableRunProject`；Get；发布那两条 | upsert `completed=1`；元组变了才插事实。重复的 COMPLETED 不插第二行 |
+| `run.baseline_process` | `ImmutableRunProject`；`UiRunBaselineUnsettledAtH`（seq−1） | 一次 `RunBaselineProcessFactInsert`（prev+1） |
+| `run.baseline_process_ended` | `BackfillSourceAt`（本事件 `event_id`）、`SourceEventById`、`EffectiveEventAtH`、`UiRunBaselineUnsettledAtH` | 校验通过才 `RunBaselineProcessFactInsert`（prev−1）；否则只记诊断 |
+| `public.activity` / `public.usage`（`run_id` 非 NULL） | `ImmutableRunProject` | 一次 `RunLastActivityFactInsert` |
+| 其它 kind（含 `adapter.item`） | 无 | 无 |
+
+`round_opened` 仍走既有 `classify`：payload 必须有 `tasks.qa` 与 `tasks.reviewer`，`resolve` 要求这些 task 已存在，否则整组 Change（含基线迁移）失败。本 CR 不放宽这一点。
 
 ---
 
@@ -199,18 +262,36 @@ M4-T02 Slice 3 独立审查（`s3-review-r1-pi-final.txt`）检出高严重度�
 | **Option 0c（无锁定编辑：给 `UiBaselineProcessesAtH` 加静态 `LIMIT`）** | 否 | 仅尝试截断 `baseline_processes` | **否决**：语义错误。Pause/Restart 可产生超过任意静态上限的基线进程，截断会漏掉未结束进程或错判 `baseline_complete`。 |
 | **Option 1a（仅加局部索引 `ui_event_index(generation, kind, seq) WHERE kind='candidate.accepted'` + 连接 `runs`/`candidates` 过滤 `state`）** | 是（005 建索引） | 仅尝试解决 `completed_runs` | **否决**：(1) 在 `before-measure.log` 实测 `REJECTED_OPT1A`：在 `non_completed_runs` 轴上 N=16 `vm_steps=217` → 16N=256 `vm_steps=2,857`（**13.17×**），因为必须跨过全部未完成/失败/取消 Run 的 `candidate.accepted`；(2) 仍读取可变列 `runs.state` 与 `candidates.state`，破坏单一水印 H 语义；(3) 在已有数据的 `ui_event_index` 上建索引会在迁移事务内扫描大表，违反 CR-028 §2:135“迁移事务只建空结构”。 |
 | **Option 1b（在 `ui_event_index` 上加列 + 局部索引）** | 是（005 改表+建索引） | 尝试复用 `ui_event_index` | **否决**：在已有 `ui_event_index`（百万级事件）上 `CREATE INDEX` 会在迁移事务内扫描既有行，违反 CR-028 §2:135“迁移事务只建空结构”（百万库迁移超 30s 门槛风险）。 |
-| **Option 2（选定方案：`005_ui_projection_read_paths.sql` 仅建空派生表 + `ui_index_generations` 升 `access_version=5` + 复用现有 backfill）** | 是（最小可重建 005） | 一次性根治全部 3 个增长轴 + 历史 H 语义 + `current` 残余过滤 | **选定**：(1) 迁移事务只建 4 张空表 + 重建仅数行的 `ui_index_generations`，**不扫描 `events`/`ui_event_index` 或任何权威表**（实测 DDL 耗时 ~54–69 ms）；(2) 全五轴 N→16N 均达到 **1.00×**（306→306 VM steps，16→16 语句，comp=0，fullscan=0）；(3) 完全复用 CR-044 既有的 `backfill` 分批机制、子批预算、CAS 激活与 live/backfill 共享 reducer。 |
+| **Option 2（选定方案：`005_ui_projection_read_paths.sql` 仅建空派生表 + `ui_index_generations` 升 `access_version=5` + 复用现有 backfill）** | 是（最小可重建 005） | 根治三个增长轴 + 历史 H 语义 + `current` 残余过滤，并加上失效候选、generation 与写侧 | **选定**：(1) 迁移事务只建 4 张空表 + 重建仅数行的 `ui_index_generations`，不扫描 `events`/`ui_event_index` 的行内容；(2) 有界性以修订 1 的七轴日志为准（§6.1），不沿用已删除草稿原型的 306；(3) 复用 CR-044 的 `backfill` 分批、子批预算、CAS 激活，以及 live/backfill 共用的 reducer。 |
 
 ### 5.2 拟议锁定编辑清单（批准后落地；本 DRAFT 分支未编辑）
 
 | 文件 | 变更类型 | 变更前 | 变更后 |
 |---|---|---|---|
-| `contracts/sql/005_ui_projection_read_paths.sql` | 新增（受锁） | 不存在 | 见 §5.3 完整 DDL；`PRAGMA user_version = 5`、`schema_migrations` 版本 5 |
-| `scripts/product/persistence-whitelist.json` | 增项（受锁/白名单） | 含 `001`..`004` | 新增 `"contracts/sql/005_ui_projection_read_paths.sql": "CR-046: rebuildable generation-scoped access paths for getRun.projection.ui; embedded only by Persistence MIGRATIONS."` |
-| `contracts/baseline-lock.json` | 重锁（批准时执行） | 锁定 001..004 | 批准后按 CR-003 D1 执行 `tools/baseline.py relock --cr CR-046 --add contracts/sql/005_ui_projection_read_paths.sql`（若 Q4 更新了 `openapi.json` 描述亦同批重锁） |
-| `contracts/openapi.json`（可选，视 §9 Q4） | 仅文档描述微调（不改 schema 结构/字段/必填项） | `UiProjection.index_status.description` 仅提及 `task null` | 补充说明 `rebuilding` 期间依赖索引的 `baseline`/`run_baseline`/`last_activity`/`task` 均为空值、`getRun` 保持 HTTP 200 |
+| `contracts/sql/005_ui_projection_read_paths.sql` | 新增（批准后进入 baseline） | 不存在 | 见 §5.3 完整 DDL；`PRAGMA user_version = 5`、`schema_migrations` 版本 5 |
+| `scripts/product/persistence-whitelist.json` | 增项（AC-062-05 持久化扫描白名单；**不在** `baseline-lock.json`） | 含 `001`..`004` | 新增 `"contracts/sql/005_ui_projection_read_paths.sql": "CR-046: rebuildable generation-scoped access paths for getRun.projection.ui; embedded only by Persistence MIGRATIONS."` |
+| `contracts/baseline-lock.json` | 重锁（批准时执行） | 锁定 001..004 | `python3 tools/baseline.py relock --cr docs/cr/CR-046-m4t02-read-paths.md --add contracts/sql/005_ui_projection_read_paths.sql`。OpenAPI 描述同批重锁 |
+| `contracts/openapi.json` | **必须**只改两处 description（不改 schema 形状） | 见下方改前原文 | 见下方改后原文 |
 
-> 既有 `contracts/sql/001..004`、`contracts/requirements.json`、`contracts/release-policy.json`、`tests/check-plan.json` 均**不做任何修改**。
+> 既有 `contracts/sql/001..004`、`contracts/requirements.json`、`contracts/release-policy.json`、`tests/check-plan.json` 均不做任何修改。OpenAPI 不改 type、required、nullable、additionalProperties 或字段名。两处 description 的原文如下。
+
+`UiBaseline.description` 改前（`contracts/openapi.json`）：
+
+> ADR-031 project baseline: latest ACCEPTED candidate from a COMPLETED project Run, otherwise null. Never replaced by the current Run discovery baseline.
+
+`UiBaseline.description` 改后：
+
+> ADR-031 project baseline: latest ACCEPTED candidate from a COMPLETED project Run. When index_status.state is ready, null commit and null source mean there is no such candidate. When index_status.state is rebuilding, those nulls mean the value is unknown until rebuild finishes; the client shows rebuilding and must not show the ready-state absence. Never replaced by the current Run discovery baseline.
+
+`UiProjection.index_status.description` 改前：
+
+> CR-044: serviceability of the UI identities at the same getRun H. Rebuilding keeps getRun 200 and task null; paged references return DB_BUSY/index_rebuilding.
+
+`UiProjection.index_status.description` 改后：
+
+> CR-044/CR-046: serviceability of the UI identities at the same getRun H. While state is rebuilding, baseline, run_baseline, last_activity and task are unknown (JSON null), not the absence those nulls mean when state is ready; the client shows rebuilding and must not show that absence. getRun stays HTTP 200. Paged references return DB_BUSY/index_rebuilding.
+
+`run_baseline`、`last_activity`、`task` 在 schema 里已经可为 null，本 CR 不改它们的关键字。T02 实现必须有测试：rebuilding 时这四项与 `index_status.state=rebuilding` 一起出现，客户端路径不得把它画成“无”。
 
 ### 5.3 `contracts/sql/005_ui_projection_read_paths.sql` 精确 SQL
 
@@ -243,7 +324,9 @@ DROP TABLE ui_index_generations;
 ALTER TABLE ui_index_generations_new RENAME TO ui_index_generations;
 CREATE UNIQUE INDEX ui_one_active_generation ON ui_index_generations(active) WHERE active=1;
 
--- Writer/backfill frontier for project baseline; read routes never query this table.
+-- Writer/backfill frontier for one run's current candidate. Read routes never query this table.
+-- candidate_state is the writer's apply_transition result. A non-ACCEPTED current candidate keeps
+-- its id and commit with accepted_seq NULL so a later accept can replay. ACCEPTED requires accepted_seq.
 CREATE TABLE ui_project_baseline_runs(
     generation INTEGER NOT NULL REFERENCES ui_index_generations(generation),
     project_id TEXT NOT NULL REFERENCES projects(project_id),
@@ -252,9 +335,15 @@ CREATE TABLE ui_project_baseline_runs(
     candidate_id TEXT REFERENCES candidates(candidate_id),
     git_commit TEXT CHECK(git_commit IS NULL OR length(git_commit) IN (40,64)),
     accepted_seq INTEGER REFERENCES events(seq),
+    candidate_state TEXT CHECK(candidate_state IS NULL OR candidate_state IN ('FROZEN','VERIFYING','ACCEPTED','REJECTED','STALE','INVALID')),
     PRIMARY KEY(generation,run_id),
-    CHECK((candidate_id IS NULL AND git_commit IS NULL AND accepted_seq IS NULL)
-       OR (candidate_id IS NOT NULL AND git_commit IS NOT NULL AND accepted_seq IS NOT NULL))
+    CHECK(
+        (candidate_id IS NULL AND git_commit IS NULL AND accepted_seq IS NULL AND candidate_state IS NULL)
+        OR (candidate_id IS NOT NULL AND git_commit IS NOT NULL AND candidate_state IS NOT NULL
+            AND candidate_state <> 'ACCEPTED' AND accepted_seq IS NULL)
+        OR (candidate_id IS NOT NULL AND git_commit IS NOT NULL AND accepted_seq IS NOT NULL
+            AND candidate_state = 'ACCEPTED')
+    )
 );
 CREATE INDEX ui_project_baseline_rank
     ON ui_project_baseline_runs(generation,project_id,completed,accepted_seq DESC,run_id)
@@ -283,7 +372,7 @@ CREATE TABLE ui_run_baseline_process_facts(
     PRIMARY KEY(generation,run_id,seq)
 );
 
--- Historical public.activity / public.usage index partitioned by payload.current (0 or 1).
+-- Historical public.activity / public.usage index partitioned by the shared bool current predicate (0 or 1).
 CREATE TABLE ui_run_last_activity_facts(
     generation INTEGER NOT NULL REFERENCES ui_index_generations(generation),
     run_id TEXT NOT NULL REFERENCES runs(run_id),
@@ -292,8 +381,8 @@ CREATE TABLE ui_run_last_activity_facts(
     PRIMARY KEY(generation,run_id,current,seq)
 );
 
--- Upgrade an untouched v4 generation (fresh empty DB or 002->005 before backfill) in place;
--- otherwise deactivate any populated v4 generation and open a building v5 generation.
+-- Upgrade an untouched v4 generation (fresh empty DB or a building v4 with no checkpoint) in place;
+-- otherwise deactivate any still-active pre-v5 generation and open a building v5 generation.
 UPDATE ui_index_generations
    SET access_version=5
  WHERE generation=(SELECT max(generation) FROM ui_index_generations)
@@ -321,50 +410,67 @@ COMMIT;
 ### 5.4 维护路径、事务归属、回填/重建规则与开销
 
 1. **写入者与事务归属（单 writer 不变量）**：
-   - **Live 路径**：`writer::insert_event`（`writer.rs:2021`）在写事件所在的同一 `BEGIN IMMEDIATE` 事务内调用 `ui::inserted(tx, seq, &event.event_id, run_id, kind_wire, &payload)`。仅当存在 `active=1 AND index_ready=1 AND access_version=5` 的代时，调用共享 reducer（`classify` → `resolve` → `apply`）同步写入上述 4 张表，随后经 `LiveGenerationAdvance` 推进 `indexed_through`。若尚无 ready v5 代（building 中），按 CR044-101 规则只保留权威事件，由后续 backfill 顺序消费。
-   - **Backfill 路径**：`ui::backfill` 在独立写者事务内按 `seq` 升序逐事件经 `stream::Parser` 提取固定标量字段（新增选中 `evidence.recorded.outcome`、`run.baseline_process_ended.process`、`public.activity|public.usage.current`；`candidate_id` 与 `run.result.state` 原已选中），在 `fixed` 阶段复用**完全相同的** `classification` → `reducer::apply_one`，与 live 逐行等价。
-2. **回填与升级规则**：
-   - **全新空库 / `002→005`（如 CR-042 百万库升级）**：`004` 刚创建的 untouched generation 1（`indexed_through=0 AND pending_seq IS NULL`）在 `005` 内原地升级为 `access_version=5`，不浪费代号，后续仅需**单遍** backfill 填满所有 v4+v5 表。
-   - **已有数据的 `004→005` 升级**：`005` 失活旧 v4 generation 并插入新的 building v5 generation（`index_ready=0, active=0`），随后由单 writer 异步分批（每批 ≤500 行写入 / ≤1 MiB 输入+携带字节）回填并在最后消费事务内经 `GenerationDeactivate` + `GenerationReady` 原子激活。
-   - **v5→v5 后续重建**：沿用 CR-044 规则，重建期间保留健康 active v5 代继续服务，完成全部回填后再原子切换。
-   - **删除重建等价性**：4 张新表均为纯派生、generation-scoped 表，可随时随新 generation 从 `events` + 不可变元数据完整重建，不含任何权威真值。
-3. **写路径与存储开销**：
-   - 每条相关源事件新增写操作均为 O(1)：`candidate.accepted`/`candidate.frozen`/`candidate.stale`/`evidence.recorded{INVALID}`/`run.result{COMPLETED}` 至多 1 次 `ProjectBaselineRunUpsert` +（仅当项目 winner 确实变化时）1 次 `ProjectBaselineFactInsert`；`run.baseline_process*` 恰 1 次 `BaselineProcessFactInsert`；`public.activity`/`public.usage` 恰 1 次 `LastActivityFactInsert`。无关事件（如 `adapter.item`、`public.message` 等高频事件）**0 额外查询、0 额外写入**。
-   - 迁移 DDL 在沙箱已填充 v4 库上实测耗时 **53.7–69.1 ms**（`53683 us` / `69054 us`，日志：`after-proof.log` / `after-proof-green.log`），与库中事件总量无关。
+   - **Live 路径**：`writer::insert_event`（`writer.rs:2021`）在写事件的同一 `BEGIN IMMEDIATE` 事务里调用 `ui::inserted(conn, seq, run, kind, payload)`。这个签名**不加** `event_id`；结束事件在 `valid_process_end` 里用已登记的 `BackfillSourceAt(seq)` 读出 `event_id`。调用点保持 `writer.rs`、`ui_task/tests.rs`、`evidence_page/tests.rs` 的原参数。仅当 `status()` 看到 `active=1 AND index_ready=1 AND access_version=5` 时，`classification`（`classify` 成功后再 `baseline::screen`，然后 `resolve`）经 `apply_one` 写入四张表，再 `LiveGenerationAdvance`。没有 ready v5 代时只留权威事件，等 backfill。
+   - **两份白名单**：`stream::selected()` 与 `stream::shape()` 都要放行 `evidence.recorded` 的 `outcome`、`candidate.stale` 的 `reason`、`run.baseline_process_ended` 的 `process`、`public.activity`/`public.usage` 的 `current`。`candidate.frozen` 的 `superseded` 用 `Shape::IdList` 把字符串 id 留在 header 上，不 fan-out（非 fan-out 的数组在 `end_value` 里会丢掉元素）。只改 `selected()` 时，`feed` 会清掉 Skip 键，header 里没有这些字段，live（直接吃完整 JSON）和 backfill 会分叉。
+   - **叠臂**：`classify` 对 `evidence.recorded` 且 `deferred_rows==false` 的臂仍只产生 `Publication`。`baseline::screen` 在这之后若 `outcome=="INVALID"` 再 push `EvidenceInvalid`。一次事件可以两者都有。INVALID 不放进那个互斥臂。`screen` 只读；写入只在 `apply_change`。
+   - **Backfill**：`fixed` 阶段用同一套 `classification` → `apply_one`。`screen` 在 validating 与 fixed 各跑一次，两次都不得写。等价测试比较事实表、前沿和 `ui_evidence_publications`，不比较重建时多出来的诊断事件。
+2. **会失活 active generation 的路径**（`1fcc1e26` 的 `ui.rs`，修订 1 不改这些控制流，只把版本比较改成 5）：
+   - `recover_live_failure`：active 代 `index_ready` 时 `GenerationInvalidate`，必要时 `begin_new_generation`。
+   - `backfill` 发现空洞、没跟上或边界缺失，且当前代 `index_ready`：立刻 `active=0,index_ready=0` 并 `begin_new_generation`。显式 `debug_rebuild` **不**走这条，它只 `begin_new_generation`，健康前代继续服务到原子切换。
+   - `complete_boundaries`：缺 iteration close 时把该代 `active=0,index_ready=0`。
+   - live 索引里 iteration 边界对不上：`active=0,index_ready=0`（`active=1 AND index_ready=1`）。
+   - 迁移 005：`access_version<5` 的 active 代被置 `active=0`；若不存在 v5 行，再插入 building v5（有事件时 `index_ready=0,active=0`）。空库或未动过的 v4（`indexed_through=0`、无 pending、且无事件或尚未激活）原地改成 v5，空库因此直接 `index_ready=1,active=1`。
+   - 窗口是新一代的一次全量 backfill。C5 把 backfill 限制在 ≤600s。窗口内四字段是“未知”，不是“无”。
+3. **写路径**：语句预算见 §4.3-C。winner 变化指元组 `(run_id, candidate_id, git_commit, accepted_seq)` 变化，不是只看 `run_id`。`adapter.item` 与其它未列入的 kind 不进入这九条语句。005 的 DDL 不扫描 `events` 或 `ui_event_index` 的行内容。草稿沙箱记过 DDL 53.7–69.1 ms（`after-proof.log` / `after-proof-green.log`）；修订 1 没有重测这段耗时。
 
 ---
 
 ## 6. 代码实证与 N vs 16N 测量（自测，非验收）
 
-本设计在落稿前已于独立沙箱副本（由 `git archive 1fcc1e26` 解出至临时目录、独立 `CARGO_TARGET_DIR`，验证后已按登记路径删除）完成全量编码与测试。以下全部数据均来自真实执行日志，明确标注为 **自测，非验收**。
+修订 1 在 `git archive 1fcc1e26` 的沙箱副本上重新编码并运行。副本删除前把 `git diff --cached` 存成 `.hoh-dev/self-tests/cr046/rev1-prototype.patch`。下面的通过与否和七轴数字只认 `rev1-proof.log`，不认草稿里已经删掉的原型。**自测，非验收。** 草稿曾写改造后五轴都是 306/306；那个数字作废，除非本日志再次打出它。
 
-### 6.1 五轴 N=16 对 16N=256 前后对照（热执行，`compiled_statements=0`，`fullscan_steps=0`）
+### 6.1 七轴 N=16 对 16N=256（热执行）
 
-| 测试轴 | 改造前 N=16 VM（语句） | 改造前 16N=256 VM（语句） | 改造前 16N/N | 改造后 N=16 VM（语句） | 改造后 16N=256 VM（语句） | 改造后 16N/N | 16N 降幅 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `completed_runs` | 1,034（35） | 10,874（275） | 10.52×（7.86×） | **306（16）** | **306（16）** | **1.00×（1.00×）** | -97.2% |
-| `non_completed_runs` | 378（19） | 378（19） | 1.00×（1.00×） | **306（16）** | **306（16）** | **1.00×（1.00×）** | -19.0% |
-| `baseline_processes` | 678（34） | 5,478（274） | 8.08×（8.06×） | **306（16）** | **306（16）** | **1.00×（1.00×）** | -94.4% |
-| `stale_public_activity` | 474（19） | 1,914（19） | 4.04×（1.00×） | **306（16）** | **306（16）** | **1.00×（1.00×）** | -84.0% |
-| `combined_all` | 1,430（50） | 17,510（530） | 12.24×（10.60×） | **306（16）** | **306（16）** | **1.00×（1.00×）** | **-98.3%**（57.2× 提速） |
+改造前的五轴仍以 §1 的 `before-measure.log` 为准（`1fcc1e26`）。改造后七轴各用独立内存库，主体 Run `r0`/`c0` 是一个真实完成的 winner，并写入 `run.baseline` 与 `baseline/commands` 以及一条 `current=true` 的活动，使读路径语句数在 N 与 16N 上稳定。写侧轴量的是十条维护 SELECT 的 VM steps 之和（`ProjectBaselineHeadWinner`、`ProjectBaselineRunGet`、`UiProjectBaselineAtH`、`UiRunBaselineUnsettledAtH`、`ImmutableCandidateMeta`、`ImmutableRunProject`、`ImmutableEvidenceCandidate`、`SourceEventById`、`EffectiveEventAtH`、`BackfillSourceAt`），不是 INSERT。generation 轴插入 n 个 `active=0, access_version=5` 的非服务代，外加一个 active 代。
 
-> 16 条语句构成：`UiRunSpec`(1) + `Watermark`(1) + `ServingGeneration`(1) + `UiProjectBaselineAtH`(1) + `UiEventPayloadAtH`(3：`baseline`、`baseline/commands`、`baseline_tests/question` 或其中 2 条) + `UiRunBaselineUnsettledAtH`(1) + `UiRunLastActivityAtH`(1) + `ui_task_in_counted`(7：`Watermark` + `ServingGeneration` + `TaskWinnerAtH` + `TaskStateAtH` + `ImmutableTaskMeta` + `TaskWorkOf` + `TaskRework`；其中 `baseline/commands` 存在时省略 `baseline_tests/question`，恰为 16 条)。所有 5 轴均满足 `compiled_statements == 0`、`fullscan_steps == 0`、`ratio <= 1.5×`。
+读路径在有任务 winner 时大约是 16 条语句（`UiRunSpec`、watermark、`ServingGeneration`、`UiProjectBaselineAtH`、至多 3 次 `UiEventPayloadAtH`、`UiRunBaselineUnsettledAtH`、`UiRunLastActivityAtH`，加上 `ui_task` 的 7 条）。本夹具不插入运行中的 task，所以 `ui_task` 在没有 winner 时更早返回，语句数小于 16，但必须在 N 与 16N 上相同。断言是 ratio ≤ 1.5、`fullscan_steps=0`、热运行 `compiled_statements=0`。下表是 `rev1-proof.log` 的 `CR046_AXIS` 行（自测，非验收）。七个轴的 16N/N 都是 1.0000，fullscan 与 compiled 在 N 和 16N 上都是 0。`baseline_processes` 是 206 步、11 条语句；其余读轴是 203 步、11 条语句。写侧是 10 条 SELECT、191 步。
 
-### 6.2 CR-044 注册/计划守卫与回归测试结果
+测量连接使用与 `persistence::configure` 相同的两项读设置：语句缓存容量 128，以及 `SQLITE_DBCONFIG_ENABLE_QPSG`。不打开 QPSG 时，重绑会影响查询计划的宿主参数会使 SQLite 把该语句标为 expired 并重新 prepare；`QueryStats` 把 `SQLITE_STMTSTATUS_REPREPARE` 计入 `compiled_statements`，热运行也不会是 0。rusqlite 默认缓存容量是 16，装不下本夹具写路径留下的语句。这两项是产品连接的设置，断言本身不放宽。
 
-沙箱命令（完整日志：`.hoh-dev/self-tests/cr046/after-proof-green.log`，退出码 `0`）：
+| 轴 | N=16 VM steps（语句） | 16N=256 VM steps（语句） | 16N/N | fullscan | compiled |
+|---|---:|---:|---:|---:|---:|
+| `completed_runs` | 203（11） | 203（11） | 1.0000 | 0 | 0 |
+| `non_completed_runs` | 203（11） | 203（11） | 1.0000 | 0 | 0 |
+| `baseline_processes` | 206（11） | 206（11） | 1.0000 | 0 | 0 |
+| `current0_activity` | 203（11） | 203（11） | 1.0000 | 0 | 0 |
+| `invalidated_candidates` | 203（11） | 203（11） | 1.0000 | 0 | 0 |
+| `generations` | 203（11） | 203（11） | 1.0000 | 0 | 0 |
+| `write_side` | 191（10） | 191（10） | 1.0000 | 0 | 0 |
+
+`rev1-proof.log` 末尾 `EXIT:0`。七项测试通过。等价行：`CR046_EQ live_gen=1 backfill_gen=2 rows=19 spins=1`。登记与计划：`CR044_REGISTER registered=90 plan_tested=90`。完整性：`S5D_REGISTER registered=90 production_referenced=90`。
+
+### 6.2 修订 1 要跑的测试（自测，非验收）
+
+沙箱命令（日志 `.hoh-dev/self-tests/cr046/rev1-proof.log`；退出码以该日志末尾 `EXIT:` 为准）：
+
 ```text
-cargo test --locked -p hoh-core --lib -- \
-  query_sql ui_projection persistence::ui::tests persistence::ui::stream::tests \
-  persistence::ui::reducer::tests persistence::ui_task::tests \
-  persistence::tests::reopening_keeps_the_schema \
-  persistence::ui::producers::test_064_01_cr044_round_publication_and_verifier_end_equivalence \
-  --nocapture
+flock /home/ai/dev/.hoh-test-slot.lock cargo test --locked -p hoh-core --lib -- \
+  --test-threads=8 --nocapture \
+  registered_query_plans_use_declared_identity_and_range_searches \
+  s5_impl5_703 \
+  cr046_rev1
 ```
-结果：**61 passed; 0 failed; 1 ignored**（`cr044_cost_100k_events_through_the_production_store` 为显式 release 长跑项）；0 编译告警。关键验证点：
-- `S5D_REGISTER`：`registered=90 production_referenced=90 guarded_distinct=55`（所有 90 条 `StmtId` 均有生产引用、全部通过 `qpsg=false` 与 `qpsg=true` 精确 plan 断言、无 `SCAN`、无 `TEMP B-TREE`、无未登记 `Connection` 逃逸）。
-- 语义与边界：`cr046_after_semantics_rebuilding_and_live_backfill_equivalence` 逐项验证：跨 Run 乱序完成、历史 `H` 早于完成时刻、`events.run_id=NULL` 迟到 `INVALID` 证据触发回落及全部失效显式 `NULL`、基线进程 `0→1→2→1→0` 历史计数、`public.activity`/`public.usage` 的 `current=true/false/缺失/NULL run`、`rebuilding` 返回空值且 0 fullscan、4 张新表 live 与 `debug_rebuild` 逐行完全一致、以及已填充 v4 库执行 `004→005` 迁移后回填就绪。
-- 真实 `Store` 生产者：`persistence::ui::producers::test_064_01_cr044_round_publication_and_verifier_end_equivalence` 在 `audit::Enabled` 下通过。
+
+`--nocapture` 必须写在测试二进制的选项位置（`cargo test -- --nocapture <filter>`）。再写一个 `--` 会让 libtest 把 `--nocapture` 当成过滤器，通过的测试就不打印 `CR046_AXIS` / `CR046_EQ`。失败时 cargo 仍会倒出捕获的输出，所以不能靠失败日志判断这条命令写对了。
+
+- 计划测试与 `s5_impl5_703`：每条 `StmtId` 都在 REGISTER 里，生产代码引用它，EXPLAIN 含声明的 search 串，无登记表上的 SCAN，无意外 TEMP B-TREE。
+- `cr046_rev1_empty_store_005_reaches_index_ready`：空库 migrate 到 5 后 `index_ready`，generation `(1,0,0)`，`access_version=5`，backfill 早退且代号不变。
+- `cr046_rev1_rebuilding_skips_facts_and_lower_h_errors`：低于 watermark 的 H 是 IntegrityViolation；失活后读取返回 rebuilding，四字段为 null，`spec` 仍在，语句数为 3，fullscan 为 0。
+- `cr046_rev1_live_equals_backfill_on_the_review_sequences`：乱序完成、重复 COMPLETED、NULL run_id 的 INVALID、非 winner 的 INVALID、最后一名 winner 的全 NULL、INVALID 与 Publication 叠臂、同 Run 冻结、`evidence_unrecoverable` 保留 winner、`spec_changed` 清掉 `accepted_seq`、进程计数 0→1→2→1→0 后一次无效结束不减、`current` true/false 分别存 1/0、NULL run 的活动不入库；然后快照、`begin_new_generation`、backfill 到 `index_ready`，事实行与 live 相同。
+- `cr046_rev1_activity_current_is_bool_only`：`0.0` → 1。
+- `cr046_rev1_seven_axis_n_over_16n`：上表七轴。
+
+草稿那次更宽的 `query_sql`/`ui_projection`/`ui::tests` 套件（61 passed）记在 `after-proof-green.log`，它证明的是已删除的草稿原型，不是修订 1。修订 1 不把那次退出码当作本次证据。
 
 ---
 
@@ -374,14 +480,28 @@ cargo test --locked -p hoh-core --lib -- \
 
 - **落地分支**：本 CR 批准并按 §8 在主线/目标分支完成锁定编辑与重锁后，M4-T02 实施在 `task/M4-T02-main` 跟进（关闭 `M4T02S3-101` 与 `M4T02S3-103`）。
 - **生产代码受影响文件（`crates/hoh-core/src/persistence/`）**：
-  - `mod.rs`（`MIGRATIONS` 加入 `(5, include_str!("../../../../contracts/sql/005_ui_projection_read_paths.sql"))`）
-  - `query_sql.rs`、`query_sql/readers.rs`、`query_sql/identities.rs`、`query_sql/tests.rs`
-  - `ui.rs`、`ui/stream.rs`、`ui/backfill.rs`、`ui/reducer.rs`、`writer.rs`（`:2021` 传递 `&event.event_id`）
-  - `ui_projection.rs`
+  - `mod.rs`（`MIGRATIONS` 加入 `(5, include_str!(...005_ui_projection_read_paths.sql))`）
+  - `query_sql.rs`、`query_sql/readers.rs`、`query_sql/identities.rs`、`query_sql/tests.rs`（SCAN 拒绝名单加上四张新表）
+  - `ui.rs`（`status()` 的 `access_version == 5`；`classification` 增加 `seq` 并在 classify 成功后调用 `baseline::screen`）
+  - `ui/baseline.rs`（新模块：`activity_current`、`screen`、`apply_change`）
+  - `ui/stream.rs`（`selected` 与 `shape` 两份白名单，`Shape::IdList`）
+  - `ui/backfill.rs`（两处 `classification` 传入 `seq`）
+  - `ui/reducer.rs`（九个 Change；`resolve` 的身份检查；`apply_one` 委托。`classify` 的 Publication 臂不改）
+  - `ui/audit.rs`（两处快照 SQL `access_version=5`）
+  - `ui_projection.rs`（有界读取；H 必须等于 watermark；rebuilding 时不查事实）
+  - `ui_task.rs`（`ui_task_in_counted` 改为 `pub(super)`，供读路径在 rebuilding 时跳过）
+  - `writer.rs` **不改** `inserted` 的参数
+- **`access_version` 与 4 比较或写成 4 的位点**（全箱核对后全部改为 5，除最后一条）：
+  - `query_sql/identities.rs`：`ServingGeneration`、`GenerationAdvance`、`LiveGenerationAdvance`、`GenerationReady` 的 SQL；`GenerationCreate` 的 `VALUES(...,5,...)`；`ServingGeneration` 的 bound 文本。
+  - `ui.rs` `status()`：`index_ready` 列并且 `access_version == 5`。
+  - `ui/audit.rs` 两处 `WHERE active=1 AND index_ready=1 AND access_version=5`。
+  - 迁移 005 的 CHECK `(3,4,5)`、原地 `UPDATE` 和新建行的字面量 5。
+  - **不改**：`ui_task/tests.rs` 里给非 active 代插入的 `access_version=4`。那是写入，不是比较；CHECK 仍接受 4。
 - **受影响的既有测试（须同步更新）**：
-  - `crates/hoh-core/src/persistence/tests.rs`：`applied == 5`、`user_version == 5`（旧版本拒绝测试随之测试 6）。
-  - `crates/hoh-core/src/persistence/ui/audit.rs`、`ui_task/tests.rs`：`access_version == 5`；`ui/tests.rs`、`ui_task/tests.rs`、`evidence_page/tests.rs` 测试辅助调用 `ui::inserted` 补传 `event_id`。
-  - `crates/hoh-app/tests/ui_queries/s3_projection_ui.rs`：现有直接向 `runs` 表播种 `state='COMPLETED'` 但未写 `run.result{state:"COMPLETED"}` 的合成夹具，须按 §3.1 补写 `run.result{state:"COMPLETED"}`（以匹配真实生产提交语义）。
+  - `persistence/tests.rs`：打开库的版本是 5；重开时把 user_version 设成 6 应得到 SchemaTooNew（found 6，supported 5）。
+  - `persistence/migration/tests.rs`：`004→005`；空库 `(1,5,0,0,1,1)`；失败的 005 回滚到 user_version 4（注入的坏语句放在 005 末尾，真实 runner 整段回滚）。
+  - `crates/hoh-core/tests/delivery_public/mod.rs`：两处 `PRAGMA user_version` 从 4 改为 5（集成测试，不在 `--lib` 里）。
+  - AC-010-01 与任何 `INSERT` 了 `runs.state='COMPLETED'` 的夹具：必须同时插入写者会一起提交的 `run.result{state:"COMPLETED"}`，并且若该 Run 要成为 baseline，还要有 `candidate.accepted` 与一轮能把候选从 `FROZEN` 迁到 `VERIFYING` 的 `verification.round_opened`，然后重建索引。不能只改 `s3_projection_ui.rs`。
 
 ### 7.2 CR-003 D1 预授权核对与不变内容
 
@@ -396,52 +516,42 @@ cargo test --locked -p hoh-core --lib -- \
 ### 8.1 批准与重锁步骤（仅批准后执行）
 
 1. 将本文状态由 `DRAFT` 更新为 `APPROVED`，记录批准人与审查轮次。
-2. 写入 `contracts/sql/005_ui_projection_read_paths.sql`（§5.3 精确全文）并更新 `scripts/product/persistence-whitelist.json`（及若 Q4 批准，微调 `contracts/openapi.json` 描述）。
+2. 写入 `contracts/sql/005_ui_projection_read_paths.sql`（§5.3 精确全文），更新 `scripts/product/persistence-whitelist.json`，并按 §5.2 的改后原文修改 `contracts/openapi.json` 的两处 description。
 3. 执行基线重锁与完整性校验：
-   - `python3 tools/baseline.py relock --cr CR-046 --add contracts/sql/005_ui_projection_read_paths.sql`
+   - `python3 tools/baseline.py relock --cr docs/cr/CR-046-m4t02-read-paths.md --add contracts/sql/005_ui_projection_read_paths.sql`
    - `bash scripts/check.sh --bundle`（须退出码 0）
 
 ### 8.2 M4-T02 实施与验收前验证清单
 
-1. **红→绿 TDD**：先在 `ui_projection.rs` 写入五轴 N/16N（16 vs 256）测试、历史 `H` 与乱序完成/迟到 `INVALID` 语义测试，确认改造前按预期红灯（10.52× / 8.08× / 4.04× / 12.24×），再合入 `005` 与 reducer/reader 改造使之全绿。
-2. **CR-044 守卫全套**：运行 `query_sql::tests`（含 `qpsg=false/true` plan assertion、completeness、connection escape guard），确认 0 未登记语句、0 `SCAN`、0 `TEMP B-TREE`、0 残余过滤。
-3. **全量等价与迁移回归**：运行 `persistence::ui::`（含 `producers` 全部真实 Store 等价性测试）、`persistence::ui_task::`、`persistence::evidence_page::`、`persistence::input_page::`、`persistence::timeline::`、`persistence::tests::`、`crates/hoh-app/tests/ui_queries/`（含 `s3_projection_ui` 与 HTTP 200 `rebuilding` 回归）。
-4. **C5 性能回归**：按 CR-028 C5 / CR-044 要求在 release 模式复测 `002→005` 百万库迁移与回填时延，确认 `kill→reconcile` 与 `host ready ≤ 30s`、`backfill ≤ 600s` 不退化。
+1. **红→绿 TDD**：先写七轴 N/16N（16 对 256：已完成 Run、未完成 Run、基线进程、`current=0` 活动、失效候选、generation 数量、写侧 SELECT）以及 §6.2 的等价、空库和 rebuilding 测试，在 `1fcc1e26` 上确认读路径按 §1 的比例变红（已完成 Run 10.52×、基线进程 8.08×、`current=0` 活动 4.04×；失效候选与 generation、写侧是本 CR 新增的轴，改造前没有对应索引），再合入 `005` 与 reducer/reader。阈值是 ratio ≤ 1.5 且 fullscan 为 0。不以草稿的 306 为期望值。
+2. **CR-044 守卫**：`registered_query_plans_use_declared_identity_and_range_searches` 与 `s5_impl5_703`。0 条未登记语句，0 个登记表 SCAN，0 个意外 TEMP B-TREE。
+3. **等价与迁移**：`persistence::ui`（含 producers）、`ui_task`、`evidence_page`、`input_page`、`timeline`、`persistence::tests`、`crates/hoh-app/tests/ui_queries`（含 `s3_projection_ui` 与 HTTP 200 rebuilding）。rebuilding 时四字段的 null 必须和 `index_status.state=rebuilding` 一起测，客户端不得显示“无”。
+4. **C5 行数估算（不是 005 上的实测）与不变的阈值**。来源：`/home/ai/dev/hoh/.hoh-dev/evidence/m4t03-r0b/r0b-spike-summary.json` 的 `full`（100 Run、10 iteration、1_000_000 事件）和 `m4t03-r0` 工作树里 `r0b-study/structure40.json`（40 Run、`fixture_events=0`、watermark 25584，即每 Run 639.6 条结构事件）。C5 全量约 63,960 条结构事件，其余约 936,040 条是 `adapter.item`（`m4_fixture.rs` 的 `FILLER_KIND`）。`adapter.item` 不进入 `screen`，四张新表 0 行。
+
+   夹具控制流（`m4_fixture.rs` 的 `build` / `start_run`）对结构事件的含义：
+
+   | kind | 夹具怎么产生 | 100 Run 的行数上界 |
+   |---|---|---|
+   | `adapter.item` | 每个 attempt 结束时的填充，直到 watermark 到 1_000_000 | 四张新表 **0** 行 |
+   | `candidate.frozen` | 每个 writer 迭代 `develop` 返回 `Verifying`，10 次/Run | 前沿 upsert ≤ 1,000 次；表基数 ≤ 100 行（每 Run 一行） |
+   | `verification.round_opened` | writer 一轮 + qa + reviewer，约 30 次/Run（runs40 的 `schedule_round` 为 1201） | upsert ≤ 3,003 次；不新增前沿行 |
+   | `candidate.accepted` | `reconcile_verification` 期望 `repair`，正常路径不接受 | 事实行 **0** |
+   | `candidate.stale` | 下一轮冻结的 `superseded` 打在当前 id 上，每 Run ≤ 9 次 | 不新增行；当前行离开 ACCEPTED |
+   | `evidence.recorded` INVALID | 夹具不把检查记成 INVALID | **0** |
+   | `run.result` COMPLETED | 每 Run 的 `end` 一次 | upsert 100 次；无 ACCEPTED 时 winner 元组不变，事实行 **0** |
+   | `run.baseline` | `record_baseline({})` 每 Run 一次 | **0**（`screen` 不处理这个 kind） |
+   | `run.baseline_process` / `_ended` | 夹具不调用 `baseline_process_started` / `baseline_process_ended` | **0** |
+   | `public.activity` / `public.usage` | 夹具不调用 public 记录器，也不设置 `public_end_gap` | **0**（若产品命令额外发出，每条一行，仍是 O(1) PK 插入） |
+
+   因此 005 在这条 002 夹具上多出来的**存放行**是约 100 行前沿，加上既有的 `ui_event_index` 每事件一行（那是 CR-044 已有的，不是这四张表）。写放大是大约四千次前沿 upsert，相对 1_000_000 次事件可忽略。C5 阈值不改：`fixture_build` ≤ 600s，`backfill` ≤ 600s，host ready ≤ 30s。C5 仍要在带 005 的候选上实跑；本表只是批准前的上界，避免把未测的行数写成预算。
 
 ---
 
-## 9. 待 Lead / CTO 确认的问题
+## 9. 已关闭的问题
 
-以下 4 项在现有锁定文本中存在可进一步钉死的细节边界，请审阅确认：
+Q1–Q4 已由 lead 在 2026-11-29 选 Option A（`.hoh-dev/m4t02/cr046-lead-decisions.md`）。正文按该决定书写，这里不再把它们列成开放问题。
 
-### Q1. 项目 baseline 是否严格按水印 `H` 的 `run.result{state:"COMPLETED"}` 事件驱动？
-
-- **背景**：现状 `UiCompletedRuns` 直接查可变列 `runs.state = 'COMPLETED'`，导致在较早水印 `H` 查询时泄漏未来完成态；同时 `s3_projection_ui.rs` 中有合成夹具仅 `INSERT INTO runs(..., state='COMPLETED')` 而未插入 `run.result{state:"COMPLETED"}`。
-- **选项**：
-  - **Option A（推荐）**：严格事件驱动——仅以 `seq <= H` 的 `run.result{state:"COMPLETED"}` 认定 Run 在 `H` 已完成，从根上满足 CR-028 C3 / CR-044 单一水印 H 规则；同步更新 `s3_projection_ui.rs` 合成夹具补发 `run.result{state:"COMPLETED"}`（与真实 `writer::commit` 行为一致）。
-  - **Option B**：在 `getRun` 读取时额外回退检查 `runs.state = 'COMPLETED'`。这会破坏“历史 H 不借用后来可变状态”的不变量，且需要维护跨表可变连接。
-- **推荐**：**Option A**。
-
-### Q2. 跨 COMPLETED Run 的“最近 `candidate.accepted`”排序键及事后 `INVALID` 证据撤回规则？
-
-- **背景**：ADR-031 决定 13 明确规定按 `candidate.accepted` 的 `seq` 最大者取优，但未显式写出两个边界：(1) 若 R1 先 `candidate.accepted`、R2 后 `candidate.accepted`，但 R2 先 `COMPLETED`、R1 后 `COMPLETED`，是否仍以 `accepted_seq` 更大的 R2 为准？(2) 若已 `COMPLETED` 的 R2 其候选在事后通过 `Intent::Record` 补记了 `evidence.recorded{outcome:"INVALID"}`，项目 baseline 应回落至上一个仍有效的 COMPLETED Run（R1），还是直接置 `null`？
-- **选项**：
-  - **Option A（推荐）**：按 **`accepted_seq DESC, run_id ASC`** 排序（忠实于 ADR-031 决定 13 原文）；若当前 winner 的候选因 `candidate.frozen`/`candidate.stale`/`evidence.recorded{outcome:"INVALID"}` 失效，自动回落至其余 COMPLETED Run 中 `accepted_seq` 最大的仍有效 `ACCEPTED` 候选，若全无则写入显式 `NULL` 事实行返回 `{commit:null, source:null}`。
-  - **Option B**：按 `completed_seq DESC` 排序（若采用，仅需调整 `ui_project_baseline_rank` 排序列为 `completed_seq DESC, run_id ASC`，其余结构不变）。
-- **推荐**：**Option A**。
-
-### Q3. `projection.ui.last_activity` 是否保持仅返回 `current = 1`（排除 `current = 0`）？（M4T02S3-103）
-
-- **背景**：`public.rs:39-48` 在 Attempt 非 `RUNNING` 或旧 `role_epoch` 时将 `public.activity`/`public.usage` 标记为 `current: false`。现状代码与 `s3_projection_ui.rs` 使用 `json_extract(payload_json, '$.current') IS NOT 0` 排除 `current: false`，但审查者（M4T02S3-103）指出若 Attempt 结束时附带 `public.usage{current:false}`，按 `current=1` 过滤将不会出现在 `last_activity` 中。
-- **选项**：
-  - **Option A（推荐）**：保持 `UiRunLastActivityAtH` 按 `f.current = 1` 查询（等价于现有 `IS NOT 0` 契约，屏蔽旧 epoch / 非活动帧对顶部“当前活动”的污染）；同时 `ui_run_last_activity_facts` 已把 `current ∈ {0,1}` 均建入主键前缀，若后续需要读取最近非 current 帧（例如结束 usage），无需改表结构即可 O(1) 查询。
-  - **Option B**：`UiRunLastActivityAtH` 改为不按 `current` 过滤（只需去掉 `AND f.current = 1` 并将 `ui_run_last_activity_facts` 主键改为 `(generation, run_id, seq)`），但需同步修改 `s3_projection_ui.rs` 中显式断言忽略 `current:false` 的测试用例。
-- **推荐**：**Option A**。
-
-### Q4. `index_status.state == "rebuilding"` 期间 `getRun.projection.ui` 中依赖 v5 索引的字段返回值？
-
-- **背景**：在首次 `002→005` 回填或一次性 `004→005` 升级回填窗口期（此后 v5→v5 重建保持旧 active v5 在线，不进入 `rebuilding`），尚无可用 v5 generation。CR044-104 规定 `getRun` 保持 HTTP 200 且不得回退全历史扫描。
-- **选项**：
-  - **Option A（推荐）**：`serving.index_ready == false` 时，`getRun` 返回 HTTP 200，保留 `spec`、`input_states`（同 `H` 的 `InputStatePageRef`）、`team_revision` 与 `index_status={state:"rebuilding",generation:null,indexed_through:null}`；将依赖 v5 索引的 `baseline`（`{commit:null,source:null}`）、`run_baseline`（`null`）、`last_activity`（`null`）与 `task`（`null`）统一置空，零回退扫描，并在批准时同步微调 `contracts/openapi.json` 中 `UiProjection.index_status.description` 的文字说明。
-  - **Option B**：在 `rebuilding` 时对 `run_baseline` 的 3 条唯一 `event_id` 点查仍返回（但 `baseline_complete` 无法在 O(1) 内校验 `unsettled_count`，易给出半完整结论）。不推荐。
-- **推荐**：**Option A**。
+- **Q1 Option A**：H 上的 COMPLETED 只认 `run.result{state:"COMPLETED"}` 且 seq≤H。播种 `runs.state='COMPLETED'` 的夹具必须带上同一事件。
+- **Q2 Option A**：排序 `accepted_seq DESC, run_id ASC`。命中当前候选的 frozen / stale / INVALID 按 `apply_transition` 回落；没有下一名 winner 时写显式全 NULL 事实。
+- **Q3 Option A**：`last_activity` 只读 `current=1`。`current=0` 入库。M4T02S3-103 仍留给 T06。
+- **Q4 Option A**：rebuilding 时不回退扫描。null 表示未知。OpenAPI 只改 §5.2 的两段描述。另外三条（CR046-003）：失活路径清单、窗口最长一次全量 backfill（C5 ≤600s）、客户端不得把 rebuilding 的 null 显示成“无”。
