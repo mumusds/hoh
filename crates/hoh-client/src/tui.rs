@@ -21,7 +21,7 @@ mod worker;
 use crate::client::{Failure, HostInfo};
 use crate::exit::{ClientEvent, Ending, exit_code};
 use crate::signals::State;
-use app::{App, Exit, InputsPageRequest, Outcome, Request};
+use app::{App, Exit, Fact, InputsPageRequest, Outcome, Request};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -780,16 +780,17 @@ fn refresh_snapshot(app: &mut App, link: &Link) {
     }
 }
 
-/// Pause or Cancel is a submission (M4A-254). The host's line is that exchange's outcome.
-/// `line` is already the worker's result: this runs on the draw thread and does not submit.
+/// Pause or Cancel is a submission (M4A-254). The host's line is that exchange's outcome, through
+/// the submission state machine like every other handler (DC-M4T02S4b item 1). `line` is already
+/// the worker's result: this runs on the draw thread and does not submit.
 fn control(app: &mut App, kind: &str, line: String) {
-    let label = match kind {
-        "PauseRun" => "暂停",
-        "CancelRun" => "取消任务",
-        other => other,
-    };
-    let id = app.open_control(label);
-    app.outcome(&id, said_outcome(line));
+    app.settle(
+        "",
+        Fact::Control {
+            kind: kind.to_owned(),
+            line,
+        },
+    );
 }
 
 /// `未接受` for a pre-acceptance 503, `未受理` otherwise (ADR-041 S4, decisions 34 and 35).
@@ -903,31 +904,64 @@ fn perform(
             text,
             draft,
             role_only,
-        } => match link.as_ref().map(|l| l.run()) {
-            Some(Ok(Some(run))) => {
-                app.projection(&run);
-                load_inputs_history(app, conn, &run);
-                app.target(exchange_id, &name, &text, &draft, role_only);
-            }
-            Some(Err(f)) => {
-                app.discard_unsent(exchange_id);
-                app.outcome(
-                    exchange_id,
-                    Outcome::error(
-                        "输入未发送",
-                        format!("输入未发送：{}：{}", f.code, f.message),
-                    ),
-                );
-            }
-            _ => {
-                app.discard_unsent(exchange_id);
-                app.outcome(
-                    exchange_id,
-                    Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
-                );
-            }
-        },
+        } => resolve_target(
+            app,
+            conn,
+            exchange_id,
+            name,
+            text,
+            draft,
+            role_only,
+            link.as_ref().map(|l| l.run()),
+            link.as_ref().map(|l| l.run_id.as_str()),
+        ),
         other => apply_unattached(app, conn, exchange_id, other),
+    }
+}
+
+/// Resolve `@role` / `/agent` against the attached run (getRun read on the draw thread), then
+/// queue its `InputTo`. A host read error or a run the host no longer knows is a pre-acceptance
+/// failure of the worker path: the draft and the target stay (M4T02S4-402). Only a shell with
+/// no attached Run refuses locally (DC-M4T02S4b item 1).
+fn resolve_target(
+    app: &mut App,
+    conn: &Conn,
+    exchange_id: &str,
+    name: String,
+    text: String,
+    draft: String,
+    role_only: bool,
+    run: Option<Result<Option<Value>, Failure>>,
+    run_id: Option<&str>,
+) {
+    match run {
+        Some(Ok(Some(run))) => {
+            app.projection(&run);
+            load_inputs_history(app, conn, &run);
+            app.target(exchange_id, &name, &text, &draft, role_only);
+        }
+        Some(Ok(None)) => {
+            let line = format!("输入未发送：没有 Run {}", run_id.unwrap_or_default());
+            app.settle(exchange_id, Fact::Failed { line: line.clone() });
+            app.outcome(exchange_id, Outcome::error("输入未发送", line));
+        }
+        Some(Err(f)) => {
+            let line = format!("输入未发送：{}：{}", f.code, f.message);
+            app.settle(exchange_id, Fact::Failed { line: line.clone() });
+            app.outcome(exchange_id, Outcome::error("输入未发送", line));
+        }
+        None => {
+            app.settle(
+                exchange_id,
+                Fact::LocalRefusal {
+                    line: "输入未发送：没有附着的 Run".to_owned(),
+                },
+            );
+            app.outcome(
+                exchange_id,
+                Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
+            );
+        }
     }
 }
 
@@ -948,7 +982,12 @@ fn apply_unattached(app: &mut App, conn: &Conn, exchange_id: &str, request: Requ
         }
         Request::Input(_) | Request::InputTo { .. } => deliver_input(app, exchange_id, None),
         Request::Start { .. } => {
-            app.discard_unsent(exchange_id);
+            app.settle(
+                exchange_id,
+                Fact::LocalRefusal {
+                    line: "未提交：没有可提交的目标".to_owned(),
+                },
+            );
             app.outcome(
                 exchange_id,
                 Outcome::error("未提交", "未提交：没有可提交的目标"),
@@ -963,23 +1002,39 @@ fn apply_unattached(app: &mut App, conn: &Conn, exchange_id: &str, request: Requ
 /// exchange; any refusal keeps the editor, the target and zero acceptance facts (M4T02S4-202).
 fn deliver_input(app: &mut App, exchange_id: &str, sent: Option<Sent>) {
     let Some(sent) = sent else {
-        app.discard_unsent(exchange_id);
+        app.settle(
+            exchange_id,
+            Fact::LocalRefusal {
+                line: "输入未发送：没有附着的 Run".to_owned(),
+            },
+        );
         app.outcome(
             exchange_id,
             Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
         );
         return;
     };
-    // 202 wins over a later ResumeRun refusal: the input itself was accepted.
+    // 202 wins over a later ResumeRun refusal: the input itself was accepted. The accepted
+    // command id joins the submission through the state machine, which decides whether its
+    // receipt is still awaited (DC-M4T02S4b item 1; M4T02S4-401).
     if let Some(command) = sent.awaiting {
-        app.accept_pending(exchange_id);
-        app.bind_command(exchange_id, &command);
+        app.settle(
+            exchange_id,
+            Fact::Accepted {
+                command_id: Some(command),
+            },
+        );
         for line in sent.said {
             app.outcome(exchange_id, said_outcome(line));
         }
         return;
     }
-    app.refuse_pending(exchange_id, sent.said.join("；"));
+    app.settle(
+        exchange_id,
+        Fact::Failed {
+            line: sent.said.join("；"),
+        },
+    );
 }
 
 /// Record a SetMode the worker already submitted. A stale `expected_revision` is one refusal and does not
@@ -1333,7 +1388,7 @@ fn apply_start(
 ) {
     match result {
         Ok(run_id) => {
-            app.accept_pending(exchange_id);
+            app.settle(exchange_id, Fact::Accepted { command_id: None });
             if let Err(why) = attach_to(app, conn, link, &run_id) {
                 app.outcome(
                     exchange_id,
@@ -1355,7 +1410,7 @@ fn apply_start(
             } else {
                 format!("未提交：{}：{}", f.code, f.message)
             };
-            app.refuse_pending(exchange_id, line);
+            app.settle(exchange_id, Fact::Failed { line });
         }
     }
 }
@@ -1369,7 +1424,12 @@ fn apply_effect(app: &mut App, conn: &Conn, link: &mut Option<Link>, effect: wor
             worker::Work::Control(kind) => control(app, &kind, format!("{kind} 未能确认：{line}")),
             worker::Work::Bound(
                 Request::Input(_) | Request::InputTo { .. } | Request::Start { .. },
-            ) => app.refuse_pending(&exchange_id, format!("输入{line}")),
+            ) => app.settle(
+                &exchange_id,
+                Fact::Failed {
+                    line: format!("输入{line}"),
+                },
+            ),
             worker::Work::Bound(_) => {
                 app.outcome(&exchange_id, Outcome::error("未能确认", line));
             }
@@ -1443,10 +1503,16 @@ fn dispatch_one(
             })
             .is_ok();
         if !queued {
-            // The worker is gone (M4T02S4-105): nothing was sent.
+            // The worker is gone (M4T02S4-105): nothing was sent. A pending submission is
+            // refused through the state machine; another exchange records the error.
             let line = "未发送：命令线程已退出，脱离后重新附着可再试".to_owned();
             if app.submit_is_in_flight() {
-                app.refuse_pending(&exchange_id, format!("输入{line}"));
+                app.settle(
+                    &exchange_id,
+                    Fact::Failed {
+                        line: format!("输入{line}"),
+                    },
+                );
             } else {
                 app.outcome(&exchange_id, Outcome::error("未发送", line));
             }

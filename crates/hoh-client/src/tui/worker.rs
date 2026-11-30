@@ -91,6 +91,9 @@ pub(super) fn spawn_with(
                     work,
                     done: Done::Panicked(panic_text(payload.as_ref())),
                 });
+            // Debug builds: a PTY test holds the finished result here until it has seen what
+            // reached the draw thread first (`HOH_DEBUG_HOLD_DIR`, the point `worker-effect`).
+            crate::debug_hold::at("worker-effect");
             if effects_tx.send(effect).is_err() {
                 break;
             }
