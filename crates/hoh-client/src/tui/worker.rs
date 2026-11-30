@@ -32,6 +32,10 @@ pub(super) struct Job {
     pub(super) exchange_id: String,
     pub(super) endpoint: Endpoint,
     pub(super) work: Work,
+    /// Minted on the draw thread and bound to the exchange before this job is queued.
+    /// `None` for Pause/Cancel and for commands that do not echo a user block.
+    /// The worker's first POST uses this id; a stale-revision retry still mints another.
+    pub(super) command_id: Option<String>,
 }
 
 /// What the worker hands back. The draw thread turns it into `outcome` calls.
@@ -134,6 +138,7 @@ mod tests {
                 run_id: "R".to_owned(),
             },
             work: Work::Bound(Request::Input("blocked".to_owned())),
+            command_id: None,
         };
         let sent = Instant::now();
         tx.send(job).expect("enqueue");

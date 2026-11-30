@@ -24,7 +24,7 @@ use crate::signals::State;
 use app::{App, Exit, InputsPageRequest, Outcome, Request};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{Event, KeyEventKind};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use serde_json::{Value, json};
 use std::io::Stdin;
@@ -135,9 +135,11 @@ impl Conn {
         }
     }
 
-    /// The link to run `run_id`. The first subscribe is `after = snapshot_h` (events with seq > H).
-    /// After a delivered seq past H, a reconnect asks for `after = last - 1` so the boundary event
-    /// is replayed and the shell drops `seq <= last` (ADR-041 S4, decision 31).
+    /// The link to run `run_id`. A fresh reader replays from seq 0 (REQ-005: attach sees
+    /// events committed before it subscribed; the anchor resolves those folded blocks).
+    /// `snapshot_h` is the inputs snapshot and the stale watermark, not this cursor.
+    /// A reconnect asks for `after = last - 1` so the boundary event is delivered again
+    /// and the shell drops `seq <= last` (ADR-041 S4, decision 31).
     fn link(&self, run_id: &str, snapshot_h: i64) -> Link {
         let (send, events) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -147,15 +149,15 @@ impl Conn {
             std::thread::spawn(move || {
                 let mut last = 0i64;
                 let mut up = false;
+                // H is recorded on the shell for the inputs page and the stale watermark.
+                // This cursor starts at 0 so committed events are folded; a later pass uses
+                // the last applied seq, not H (REQ-005, ADR-041 decision 31).
+                let _ = snapshot_h;
                 // One debug drop per reader. `remove_var` is unsafe on edition 2024; this flag is the one-shot.
                 let mut drop_armed = true;
                 let mut trace = received_trace();
                 while !stop.load(Ordering::SeqCst) {
-                    let after = if last > snapshot_h {
-                        last.saturating_sub(1)
-                    } else {
-                        snapshot_h
-                    };
+                    let after = if last > 0 { last.saturating_sub(1) } else { 0 };
                     let mut stream =
                         match crate::client::Events::open(&current(&host), &run_id, after) {
                             Ok(stream) => stream,
@@ -388,11 +390,21 @@ pub(crate) struct Sent {
 /// target_role: null, REPLY} at the run's revision (read again while it is stale), then, when the run was
 /// INCOMPLETE, ResumeRun at the revision the input left. A resume refused because the run's stop still holds names
 /// that stop; any refusal is said with its code.
+///
+/// Tests call this when they do not care which id is minted. The product loop uses [`input_to`]
+/// so the id bound on the draw thread is the one the first POST sends.
+#[cfg(test)]
 pub(crate) fn input(port: &impl Port, run_id: &str, text: &str) -> Sent {
-    input_to(port, run_id, text, None)
+    input_to(port, run_id, text, None, None)
 }
 
-fn input_to(port: &impl Port, run_id: &str, text: &str, role: Option<&str>) -> Sent {
+fn input_to(
+    port: &impl Port,
+    run_id: &str,
+    text: &str,
+    role: Option<&str>,
+    command_id: Option<&str>,
+) -> Sent {
     let said = |line: String| Sent {
         said: vec![line],
         awaiting: None,
@@ -413,8 +425,16 @@ fn input_to(port: &impl Port, run_id: &str, text: &str, role: Option<&str>) -> S
         return said(format!("输入未发送：目标职位 {role} 当前未绑定"));
     }
     let initial_revision = debug_sendinput_revision(run["revision"].as_i64().unwrap_or_default());
+    // Only the first attempt keeps the id the draw thread already bound. A stale
+    // revision builds a new command and `submit` mints a new UUID (AC-010-02).
+    // `fresh` takes `Fn`, so the one-shot id sits in a cell.
+    let preset = std::cell::Cell::new(command_id.map(str::to_owned));
     let accepted = match crate::client::fresh(
-        |command| {
+        |mut command| {
+            if let Some(id) = preset.take() {
+                command["command_id"] = json!(id.clone());
+                command["idempotency_key"] = json!(id);
+            }
             trace_command(command["kind"].as_str().unwrap_or(""));
             port.submit(command)
         },
@@ -647,7 +667,18 @@ fn outcome(
 
 /// The attached run's events received so far, shown and counted; a run event also refreshes its label. An event that
 /// could not be read is said with its SSE id, and that no event after it is followed (docs/adr/ADR-031.md decision 10).
+#[cfg(test)]
 fn take_events(app: &mut App, link: &Link) -> bool {
+    take_events_until(app, link, || false)
+}
+
+/// Like [`take_events`], but returns before the next event when `yield_now` is true so a waiting
+/// key is handled before another synchronous getRun.
+fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -> bool {
+    // A key already in the kernel buffer must not wait behind this batch's getRun.
+    if yield_now() {
+        return false;
+    }
     let mut any = false;
     while let Ok(got) = link.events.try_recv() {
         any = true;
@@ -655,7 +686,8 @@ fn take_events(app: &mut App, link: &Link) -> bool {
             Got::Up => {
                 app.mark_stream_up();
                 // A failed read must not clear stale against the watermark from before the gap.
-                if !app.is_stale() || refresh_host_watermark(app, link) {
+                // A waiting key skips that getRun; the next idle turn refreshes.
+                if !yield_now() && (!app.is_stale() || refresh_host_watermark(app, link)) {
                     app.maybe_clear_stale();
                 }
             }
@@ -667,6 +699,11 @@ fn take_events(app: &mut App, link: &Link) -> bool {
             Got::Event(event) => {
                 let stale = app.is_stale();
                 let applied = app.event(&event);
+                // Ctrl+C or PageUp arrived while this event was queued. Apply it locally and
+                // let the draw loop read the key before getRun (ADR-041 decision 30).
+                if yield_now() {
+                    break;
+                }
                 // Stale clears only against a watermark read after the gap. A failed read keeps it.
                 let mut fresh = !stale;
                 if applied {
@@ -696,6 +733,10 @@ fn take_events(app: &mut App, link: &Link) -> bool {
                     app.maybe_clear_stale();
                 }
             }
+        }
+        // A key already waiting (Ctrl+C during an event storm) is handled before the next getRun.
+        if yield_now() {
+            break;
         }
     }
     any
@@ -843,7 +884,7 @@ fn perform(
                 app.target(exchange_id, &name, &text, &draft, role_only);
             }
             Some(Err(f)) => {
-                app.release_submit_hold();
+                app.discard_unsent_draft();
                 app.outcome(
                     exchange_id,
                     Outcome::error(
@@ -853,7 +894,7 @@ fn perform(
                 );
             }
             _ => {
-                app.release_submit_hold();
+                app.discard_unsent_draft();
                 app.outcome(
                     exchange_id,
                     Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
@@ -1100,12 +1141,16 @@ fn execute(job: worker::Job) -> worker::Effect {
             line: control_line(&port, &job.endpoint.run_id, kind),
         },
         worker::Work::Bound(Request::Start { goal, mode }) => {
-            let command = json!({
+            let mut command = json!({
                 "expected_revision": 0,
                 "kind": "StartRun",
                 "run_id": null,
                 "payload": {"goal": goal, "mode": mode, "interactive": true},
             });
+            if let Some(id) = job.command_id.as_deref() {
+                command["command_id"] = json!(id);
+                command["idempotency_key"] = json!(id);
+            }
             trace_command("StartRun");
             worker::Done::Start(
                 crate::client::submit(&job.endpoint.project, &current(&job.endpoint.host), command)
@@ -1122,12 +1167,20 @@ fn execute(job: worker::Job) -> worker::Effect {
             };
             worker::Done::SetMode { mode, result, run }
         }
-        worker::Work::Bound(Request::Input(text)) => {
-            worker::Done::Input(input(&port, &job.endpoint.run_id, text))
-        }
-        worker::Work::Bound(Request::InputTo { role, text }) => {
-            worker::Done::Input(input_to(&port, &job.endpoint.run_id, text, Some(role)))
-        }
+        worker::Work::Bound(Request::Input(text)) => worker::Done::Input(input_to(
+            &port,
+            &job.endpoint.run_id,
+            text,
+            None,
+            job.command_id.as_deref(),
+        )),
+        worker::Work::Bound(Request::InputTo { role, text }) => worker::Done::Input(input_to(
+            &port,
+            &job.endpoint.run_id,
+            text,
+            Some(role),
+            job.command_id.as_deref(),
+        )),
         worker::Work::Bound(Request::Answer {
             question_id,
             choice,
@@ -1318,17 +1371,26 @@ fn dispatch_one(
     exchange_id: String,
     request: Request,
 ) -> bool {
-    let send = |endpoint: worker::Endpoint, work: worker::Work| {
+    let send = |endpoint: worker::Endpoint, work: worker::Work, command_id: Option<String>| {
         jobs.send(worker::Job {
             generation,
             exchange_id: exchange_id.clone(),
             endpoint,
             work,
+            command_id,
         })
         .is_ok()
     };
     if matches!(request, Request::Start { .. }) {
-        return send(endpoint_of_conn(conn), worker::Work::Bound(request));
+        // Bind before the worker POSTs. The acceptance echo can arrive on the next
+        // poll, before this effect is applied, and must find this exchange.
+        let command_id = crate::client::new_id();
+        app.bind_command(&exchange_id, &command_id);
+        return send(
+            endpoint_of_conn(conn),
+            worker::Work::Bound(request),
+            Some(command_id),
+        );
     }
     if matches!(request, Request::CycleMode) {
         let Some(current) = link.as_ref() else {
@@ -1341,7 +1403,7 @@ fn dispatch_one(
         }
         let mode = app.next_mode();
         let endpoint = endpoint_of(current);
-        return send(endpoint, worker::Work::Bound(Request::SetMode(mode)));
+        return send(endpoint, worker::Work::Bound(Request::SetMode(mode)), None);
     }
     if blocks_on_submit(&request) {
         let Some(current) = link.as_ref() else {
@@ -1349,7 +1411,15 @@ fn dispatch_one(
             return false;
         };
         let endpoint = endpoint_of(current);
-        return send(endpoint, worker::Work::Bound(request));
+        let command_id = match &request {
+            Request::Input(_) | Request::InputTo { .. } => {
+                let command_id = crate::client::new_id();
+                app.bind_command(&exchange_id, &command_id);
+                Some(command_id)
+            }
+            _ => None,
+        };
+        return send(endpoint, worker::Work::Bound(request), command_id);
     }
     perform(app, conn, link, &exchange_id, request);
     false
@@ -1408,13 +1478,15 @@ fn event_loop(
     let generation = 1u64;
     let mut in_flight = 0u64;
     let mut held = std::collections::VecDeque::<(String, Request)>::new();
+    // Keys already in the read that set `submit_in_flight`, applied once that hold ends.
+    let mut deferred = std::collections::VecDeque::<HeldInput>::new();
     loop {
         let sig = signal.load(Ordering::SeqCst);
         if sig != 0 {
             return Ok(End::Signal(sig));
         }
         if let Some(link) = link.as_ref()
-            && take_events(app, link)
+            && take_events_until(app, link, || stdin_ready(&stdin))
         {
             dirty = true;
         }
@@ -1424,6 +1496,13 @@ fn event_loop(
             }
             in_flight = in_flight.saturating_sub(1);
             apply_effect(app, conn, link, effect);
+            dirty = true;
+        }
+        // A same-read tail waits until this hold ends, then becomes the next command.
+        if !app.submit_is_in_flight() && !deferred.is_empty() {
+            if let Some(exit) = flush_deferred(app, &mut deferred) {
+                return Ok(End::Left(exit));
+            }
             dirty = true;
         }
         if pump_requests(
@@ -1440,12 +1519,8 @@ fn event_loop(
         if resized.swap(false, Ordering::SeqCst) {
             dirty = true;
         }
-        if dirty {
-            terminal.draw(|f| app.draw(f))?;
-            write_debug_draft(app);
-            dirty = false;
-            debug_panic();
-        }
+        // Paint before waiting, so a frame that only changed from SSE is on screen.
+        paint(&mut terminal, app, &mut dirty)?;
         let limit = match decoder.pending() {
             input::Pending::Nothing => TICK,
             input::Pending::Esc => ESC_WAIT,
@@ -1479,6 +1554,7 @@ fn event_loop(
             idle,
             || signal.load(Ordering::SeqCst),
             &mut dirty,
+            &mut deferred,
         ) {
             // Pause and cancel are sent and the shell stays (REQ-043 behaviour 6, ADR-021 decision 10).
             // The worker submits. This thread keeps drawing.
@@ -1495,6 +1571,7 @@ fn event_loop(
                             exchange_id: String::new(),
                             endpoint: endpoint_of(current),
                             work: worker::Work::Control(kind.to_owned()),
+                            command_id: None,
                         })
                         .is_ok()
                     {
@@ -1518,22 +1595,96 @@ fn event_loop(
         ) {
             dirty = true;
         }
+        // A local refusal can end the hold without a worker effect. Apply the tail, then send it.
+        if !app.submit_is_in_flight() && !deferred.is_empty() {
+            if let Some(exit) = flush_deferred(app, &mut deferred) {
+                return Ok(End::Left(exit));
+            }
+            dirty = true;
+        }
+        if pump_requests(
+            app,
+            conn,
+            link,
+            &jobs,
+            generation,
+            &mut held,
+            &mut in_flight,
+        ) {
+            dirty = true;
+        }
+        // Draw the key before a scroll-triggered inputs GET and before the next `take_events`.
+        // Both do synchronous HTTP; an event storm must not delay the detach menu or a PageUp.
+        paint(&mut terminal, app, &mut dirty)?;
         if let Some(req) = app.take_pending_inputs_page() {
             load_next_inputs_page(app, conn, req);
             dirty = true;
+            paint(&mut terminal, app, &mut dirty)?;
         }
     }
 }
 
+/// One input that arrived in the same read as the Enter that put a host submit in flight.
+/// It is applied after that hold ends, so a pasted next command is not concatenated onto the draft.
+enum HeldInput {
+    Key(KeyEvent),
+    Paste(String),
+}
+
+fn is_ctrl_c(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+/// Apply inputs until one Enter sets `submit_in_flight`. Later inputs in this batch are queued.
+/// Ctrl+C is never queued: detach has to stay live while a command is in flight.
+fn apply_batch(
+    app: &mut App,
+    inputs: impl IntoIterator<Item = HeldInput>,
+    deferred: &mut std::collections::VecDeque<HeldInput>,
+) -> Option<Exit> {
+    let mut deferring = false;
+    for input in inputs {
+        match input {
+            HeldInput::Key(key) if deferring && !is_ctrl_c(&key) => {
+                deferred.push_back(HeldInput::Key(key));
+            }
+            HeldInput::Paste(text) if deferring => deferred.push_back(HeldInput::Paste(text)),
+            HeldInput::Key(key) => {
+                let before = app.submit_is_in_flight();
+                if let Some(exit) = app.key(key) {
+                    return Some(exit);
+                }
+                if !before && app.submit_is_in_flight() {
+                    deferring = true;
+                }
+            }
+            HeldInput::Paste(text) => app.paste(&text),
+        }
+    }
+    None
+}
+
+/// Apply a queued tail. `None` stays in the shell. The caller paints.
+fn flush_deferred(
+    app: &mut App,
+    deferred: &mut std::collections::VecDeque<HeldInput>,
+) -> Option<Exit> {
+    let pending: Vec<HeldInput> = deferred.drain(..).collect();
+    apply_batch(app, pending, deferred)
+}
+
 /// Act on the events decoded from what was read, one at a time. The signal flag is looked at before each, so a long
 /// batch (each Enter writes the history) cannot hold up the exit (M1T08R-21); what is left is not acted on.
+/// Keys after the Enter that starts a host submit, in this same read, are deferred (ADR-041 decision 35).
 fn handle(
     app: &mut App,
     decoder: &mut input::Decoder,
     idle: bool,
     signal: impl Fn() -> usize,
     dirty: &mut bool,
+    deferred: &mut std::collections::VecDeque<HeldInput>,
 ) -> Option<End> {
+    let mut deferring = false;
     loop {
         let sig = signal();
         if sig != 0 {
@@ -1541,13 +1692,25 @@ fn handle(
         }
         match decoder.next(idle)? {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
-                if let Some(exit) = app.key(key) {
-                    return Some(End::Left(exit));
+                if deferring && !is_ctrl_c(&key) {
+                    deferred.push_back(HeldInput::Key(key));
+                } else {
+                    let before = app.submit_is_in_flight();
+                    if let Some(exit) = app.key(key) {
+                        return Some(End::Left(exit));
+                    }
+                    if !before && app.submit_is_in_flight() {
+                        deferring = true;
+                    }
                 }
                 *dirty = true;
             }
             Event::Paste(text) => {
-                app.paste(&text);
+                if deferring {
+                    deferred.push_back(HeldInput::Paste(text));
+                } else {
+                    app.paste(&text);
+                }
                 *dirty = true;
             }
             Event::Mouse(mouse) => {
@@ -1674,6 +1837,27 @@ fn trace_command(kind: &str) {
     }
     #[cfg(not(debug_assertions))]
     let _ = kind;
+}
+
+/// Stdin already has a byte. Used to leave an event batch before the next synchronous getRun.
+fn stdin_ready(stdin: &Stdin) -> bool {
+    matches!(wait(stdin, Duration::ZERO), Ok(Wait::Input))
+}
+
+/// Draw when `dirty`. One place so a key is painted before the next event batch and before poll.
+fn paint<W: std::io::Write>(
+    terminal: &mut Terminal<CrosstermBackend<terminal::Output<'_, W>>>,
+    app: &App,
+    dirty: &mut bool,
+) -> std::io::Result<()> {
+    if !*dirty {
+        return Ok(());
+    }
+    terminal.draw(|frame| app.draw(frame))?;
+    write_debug_draft(app);
+    *dirty = false;
+    debug_panic();
+    Ok(())
 }
 
 /// Debug builds only: `HOH_DEBUG_TUI_DRAFT=<path>` rewrites `{"draft","target"}` after each draw so a

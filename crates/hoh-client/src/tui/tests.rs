@@ -901,8 +901,16 @@ fn a_signal_ends_a_batch_between_two_events() {
         if looks.get() > 2 { 15 } else { 0 }
     };
     let mut dirty = false;
+    let mut deferred = std::collections::VecDeque::new();
     assert_eq!(
-        handle(&mut app, &mut decoder, false, signal, &mut dirty),
+        handle(
+            &mut app,
+            &mut decoder,
+            false,
+            signal,
+            &mut dirty,
+            &mut deferred
+        ),
         Some(End::Signal(15))
     );
     assert!(dirty);
@@ -910,16 +918,24 @@ fn a_signal_ends_a_batch_between_two_events() {
     // The first Enter is still in flight. Draining it is this test's stand-in for the
     // worker result, so the next batch is not the same user command (ADR-041 S4).
     assert!(!app.take_requests().is_empty());
-    // Without a signal the batch is handled until the next Enter. That Enter is in
-    // flight, so `z` stays in the editor and is not a second command.
+    // The Enter that sends `y` holds the draft. `z` and the next Enter were already in
+    // this read, so they wait instead of being glued onto `y` or becoming a command now.
     let mut decoder = Decoder::default();
     decoder.feed(b"y\rz\r");
     assert_eq!(
-        handle(&mut app, &mut decoder, false, || 0, &mut dirty),
+        handle(
+            &mut app,
+            &mut decoder,
+            false,
+            || 0,
+            &mut dirty,
+            &mut deferred
+        ),
         None
     );
     assert_eq!(History::load(dir.path()).entries(), ["x", "y"]);
-    assert_eq!(app.editor_text(), "yz");
+    assert_eq!(app.editor_text(), "y");
+    assert!(!deferred.is_empty());
 }
 
 /// The cells a grapheme takes when ratatui draws it (a control character is not drawn).

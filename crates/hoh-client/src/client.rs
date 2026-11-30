@@ -1028,7 +1028,14 @@ pub fn refusal_exit(status: u16, code: &str, details: &Value) -> u8 {
 /// answers a retryable 503 or no longer knows the token (a host started again), within 10 s (ADR-021 decision 4): the
 /// accepted body, or why not.
 pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Value, Failure> {
-    let id = new_id();
+    // A draw thread may bind an id before enqueue so the acceptance echo finds that
+    // exchange. A command without one still gets a fresh id. The key matches the id.
+    // One call keeps this body for every retry; `fresh` builds a new command per attempt.
+    let id = command["command_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(new_id);
     command["command_id"] = json!(id);
     command["idempotency_key"] = json!(id);
     command["schema_version"] = json!("1.0");

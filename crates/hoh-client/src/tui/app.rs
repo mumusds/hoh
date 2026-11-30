@@ -1872,6 +1872,21 @@ impl App {
             self.note(echo.to_owned());
             return;
         };
+        // The acceptance can be read before the worker effect returns. The draw thread
+        // binds the first id before POST, so this lookup usually hits. A stale-revision
+        // retry mints a second id; while that submit is in flight and this echo is the
+        // open exchange's own user line, fold it there. A different line (history still
+        // replaying) stays a notice.
+        if self.exchange_index(id).is_none()
+            && self.submit_in_flight
+            && let Some(latest) = self.latest_id.clone()
+            && self
+                .exchanges
+                .iter()
+                .any(|exchange| exchange.id == latest && exchange.user == echo)
+        {
+            self.alias(&latest, id);
+        }
         let Some(index) = self.exchange_index(id) else {
             self.note(echo.to_owned());
             return;
@@ -1922,11 +1937,28 @@ impl App {
         self.input_target.as_deref().unwrap_or("")
     }
 
+    /// A host-bound submit is waiting on the worker. The draw thread uses this to tell a
+    /// same-read burst from a later keystroke (ADR-041 S4 decision 35).
+    pub(crate) fn submit_is_in_flight(&self) -> bool {
+        self.submit_in_flight
+    }
+
     /// The in-flight host submit ended without a 202 and without a pre-acceptance 503.
     /// The editor still holds the text when this submit did not `take` it.
     pub(crate) fn release_submit_hold(&mut self) {
         self.submit_in_flight = false;
         self.held_draft = None;
+    }
+
+    /// A local refusal before any POST. Not a 503: the editor must not keep the bytes,
+    /// or the next key is appended to a command that was never sent.
+    pub(crate) fn discard_unsent_draft(&mut self) {
+        if let Some(draft) = self.held_draft.clone()
+            && self.editor.text() == draft
+        {
+            self.editor.clear();
+        }
+        self.release_submit_hold();
     }
 
     /// 202 arrived. Clear the editor only when the user has not edited the held draft since.
@@ -2780,7 +2812,7 @@ impl App {
         role_only: bool,
     ) {
         let Some(snapshot) = self.run.as_ref().map(|run| run.snapshot.clone()) else {
-            self.release_submit_hold();
+            self.discard_unsent_draft();
             self.outcome(
                 exchange_id,
                 Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
@@ -2788,7 +2820,7 @@ impl App {
             return;
         };
         if name.is_empty() || text.is_empty() {
-            self.release_submit_hold();
+            self.discard_unsent_draft();
             self.outcome(
                 exchange_id,
                 Outcome::error(
@@ -2835,7 +2867,7 @@ impl App {
         }
         match roles.as_slice() {
             [] => {
-                self.release_submit_hold();
+                self.discard_unsent_draft();
                 self.outcome(
                     exchange_id,
                     Outcome::error("输入未发送", format!("输入未发送：未知目标 {name}")),

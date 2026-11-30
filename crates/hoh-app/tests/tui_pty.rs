@@ -88,14 +88,58 @@ impl Session {
         Ok(status.code())
     }
 
-    /// Ctrl+C on an empty editor, then "脱离".
+    /// Ctrl+C, then "脱离". A non-empty editor consumes the first Ctrl+C (decision 35);
+    /// that clear is waited for, and the next Ctrl+C opens the menu.
+    ///
+    /// The first Ctrl+C is not judged from the screen taken before it is sent: a paste can
+    /// still be in `handle` and fill the editor after that snapshot. Wait until a paint
+    /// shows "脱离" or an empty editor, then send a second only in the empty case. Two
+    /// Ctrl+C bytes in one read open the menu and close it before "脱离" is drawn.
     fn detach(mut self) -> R<Option<i32>> {
         let from = self.pty.output().len();
+        // A Ctrl+C the test already typed (draft clear) has to leave the queue first,
+        // or this one shares its read.
+        let _ = self.pty.wait_for_queued(0, Duration::from_secs(2));
         self.pty.send(b"\x03")?;
-        self.pty.wait_for("脱离", from, WAIT)?;
+        let opened = self.menu_opened_after_ctrl_c(from)?;
+        if !opened {
+            let screen = pty::snapshot(&self.pty.output(), 30, 100)?;
+            if editor_row(&screen) == ">" {
+                let _ = self.pty.wait_for_queued(0, Duration::from_millis(500));
+                self.pty.send(b"\x03")?;
+            }
+        }
+        if let Err(err) = self.pty.wait_for("脱离", from, WAIT) {
+            let now = pty::snapshot(&self.pty.output(), 30, 100).unwrap_or_default();
+            return Err(format!("{err}\nnow:\n{now}").into());
+        }
         self.pty.send(b"\r")?;
         self.ended()
     }
+
+    /// True once "脱离" has been drawn since `from`. The wait is long enough for one paint
+    /// after the key is read, and short enough that a second Ctrl+C is not required on an
+    /// idle empty editor.
+    fn menu_opened_after_ctrl_c(&self, from: usize) -> R<bool> {
+        let end = std::time::Instant::now() + Duration::from_millis(800);
+        loop {
+            let out = self.pty.output();
+            if pty::squash(&out[from.min(out.len())..]).contains("脱离") {
+                return Ok(true);
+            }
+            if std::time::Instant::now() > end {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// The editor prompt row: the status bar is the last line of a 30×100 frame.
+fn editor_row(screen: &str) -> &str {
+    let mut lines = screen.lines().rev();
+    let _status = lines.next();
+    lines.next().unwrap_or("")
 }
 
 #[test]
@@ -442,14 +486,45 @@ fn a_sequence_split_by_a_slow_link_is_still_one_key() -> R {
     let mut s = open(project.path(), home.path(), &[])?;
     s.pty.send(b"one\r")?;
     s.pty.wait_for("已附着", 0, WAIT)?;
-    for (start, rest) in [
-        (&b"\x1b["[..], &b"A\r"[..]),
+    let sequences: [(&[u8], &[u8]); 2] = [
+        (b"\x1b[", b"A\r"),
         (b"\x1b[20", b"0~line1\rline2\x1b[201~\r"),
-    ] {
+    ];
+    for (i, (start, rest)) in sequences.iter().enumerate() {
         s.pty.send_and_wait_until_read(&s.child, start, WAIT)?;
         std::thread::sleep(Duration::from_millis(150));
         // Read before the next step, which starts from an empty queue.
         s.pty.send_and_wait_until_read(&s.child, rest, WAIT)?;
+        if i == 0 {
+            // Decision 35: Enter while that host submit is in flight is not a new command.
+            // The paste must be its own submission, so wait until the recalled line is
+            // accepted and the editor is empty. One sample can land after history is
+            // synced and before that draft is painted; the empty editor has to stay.
+            let wanted = "{\"text\":\"one\"}\n{\"text\":\"one\"}\n";
+            let end = std::time::Instant::now() + WAIT;
+            let mut stable: Option<std::time::Instant> = None;
+            loop {
+                let hist = std::fs::read_to_string(&history).unwrap_or_default();
+                let screen = pty::snapshot(&s.pty.output(), 30, 100)?;
+                let settled = hist == wanted && editor_row(&screen) == ">";
+                if settled {
+                    let since = *stable.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= Duration::from_millis(100) {
+                        break;
+                    }
+                } else {
+                    stable = None;
+                }
+                if std::time::Instant::now() > end {
+                    return Err(format!(
+                        "recalled input still in flight; editor={:?} history={hist:?}\n{screen}",
+                        editor_row(&screen)
+                    )
+                    .into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
     assert_eq!(s.detach()?, Some(0));
     assert_eq!(
@@ -3894,17 +3969,35 @@ fn m4a_050_pty_wrapped_message_keeps_command_error_visible() -> R {
             shown.contains("未知命令") && !shown.contains("OLD_HEAD"),
             "a wrapped message hid the command error or kept its head on screen:\n{shown}"
         );
-        pty.send(b"\x1b[5~")?;
-        let older =
-            pty::screen_until(&pty, rows, cols, WAIT, |screen| screen.contains("OLD_HEAD"))?;
+        // One PageUp is the layout contract in the library test. Live notices can sit
+        // above that head, so page until it is on screen, then page back to the error.
+        // Each key is waited until `hoh` has read it, so a later press cannot share a
+        // read and skip the head.
+        let mut older = String::new();
+        for _ in 0..6 {
+            pty.send_and_wait_until_read(&child, b"\x1b[5~", WAIT)?;
+            if let Ok(screen) = pty::screen_until(&pty, rows, cols, Duration::from_secs(2), |s| {
+                s.contains("OLD_HEAD")
+            }) {
+                older = screen;
+                break;
+            }
+        }
         assert!(
             older.contains("OLD_HEAD"),
-            "PageUp did not reach the wrapped message:\n{older}"
+            "PageUp did not reach the wrapped message:\n{}",
+            pty::snapshot(&pty.output(), rows, cols)?
         );
-        pty.send(b"\x1b[6~")?;
-        let tail = pty::screen_until(&pty, rows, cols, WAIT, |screen| {
-            screen.contains("未知命令") && !screen.contains("OLD_HEAD")
-        })?;
+        let mut tail = String::new();
+        for _ in 0..6 {
+            pty.send_and_wait_until_read(&child, b"\x1b[6~", WAIT)?;
+            if let Ok(screen) = pty::screen_until(&pty, rows, cols, Duration::from_secs(2), |s| {
+                s.contains("未知命令") && !s.contains("OLD_HEAD")
+            }) {
+                tail = screen;
+                break;
+            }
+        }
         assert!(
             tail.contains("未知命令") && !tail.contains("OLD_HEAD"),
             "PageDown did not return to the command error:\n{tail}"
@@ -4160,8 +4253,10 @@ fn test_010_03_stale_keeps_the_draft_until_110_and_dedupes_105() -> R {
                 ("HOH_DEBUG_TUI_COMMAND_LOG", &log_s),
             ],
         )?;
-        let attached = pty::screen_until(&s.pty, 30, 100, WAIT, |screen| {
-            s4_status_line(screen).contains("#0")
+        // Fresh attach replays seq 1..=H (REQ-005). Wait until that replay has caught H
+        // before the draft is typed. Reconnect still must not draw 105 twice.
+        let attached = pty::screen_until(&s.pty, 30, 100, Duration::from_secs(30), |screen| {
+            s4_status_line(screen).contains("#100")
         })?;
         assert!(
             !s4_status_line(&attached).contains("stale"),
@@ -4280,10 +4375,25 @@ fn test_010_03_stale_keeps_the_draft_until_110_and_dedupes_105() -> R {
                 "{replayed:?}"
             );
         }
-        assert!(
-            replayed.iter().all(|seq| *seq > 100),
-            "history at or before H is not replayed: {replayed:?}"
-        );
+        // Startup seqs that are not on run R are absent from this stream. Require each
+        // committed run-R seq at or below 100 once, and do not invent a seq the trace never had.
+        let early = scalar(
+            &project,
+            "SELECT coalesce(group_concat(seq), '') FROM events WHERE run_id='R' AND seq<=100",
+        )?;
+        let expected: Vec<i64> = early
+            .split(',')
+            .filter(|seq| !seq.is_empty())
+            .map(|seq| seq.parse::<i64>())
+            .collect::<Result<_, _>>()?;
+        assert!(!expected.is_empty(), "run R has no seq at or below 100");
+        for seq in expected {
+            assert_eq!(
+                replayed.iter().filter(|got| **got == seq).count(),
+                1,
+                "seq {seq} is replayed once on attach and not again: {replayed:?}"
+            );
+        }
         assert_eq!(
             scalar(&project, "SELECT count(*) FROM commands")?,
             "0",
@@ -4338,7 +4448,8 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
             "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
              c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
             "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
-               ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
+               ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z'),
+               ('PAD', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
         )?;
         let project_id = scalar(&project, "SELECT project_id FROM projects")?;
         let store = host.store();
@@ -4379,7 +4490,9 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
                 events: vec![hoh_core::persistence::NewEvent {
                     project_id: project_id.clone(),
                     event_id: format!("s4-410-pad-{now}-{n}"),
-                    run_id: Some("R".to_owned()),
+                    // Pads raise the global watermark. They are not on run R, so attach does not
+                    // draw them over the page hint and the live `#110` line (SSE filters by run).
+                    run_id: Some("PAD".to_owned()),
                     kind: hoh_core::kinds::ProducedEventKind::PublicMessage,
                     payload: serde_json::json!({"text": format!("pad-{n}"), "speaker": "system"}),
                     intent: hoh_core::persistence::Intent::Progress,
@@ -4991,6 +5104,19 @@ fn test_010_03_storage_low_space_keeps_draft_and_target_with_no_retry() -> R {
     let draft_path = dir.path().join("draft.json");
     let command_log = dir.path().join("command-log");
     let mut host = start_probed_host(&project, &home, &probe)?;
+    let ready = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if scalar(&project, "SELECT count(*) FROM projects")
+            .ok()
+            .is_some_and(|count| count != "0")
+        {
+            break;
+        }
+        if std::time::Instant::now() >= ready {
+            return Err("probed host did not insert a project row".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     sqlite(
         &project.join(".hoh/state.db"),
         "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
