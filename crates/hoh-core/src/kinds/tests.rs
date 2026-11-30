@@ -748,14 +748,41 @@ fn test_013_04_kind_registry_classes_named_by_the_acceptance_criterion() {
                 .map(move |step| format!("{prefix}.{}", step.as_str()))
         })
         .collect();
+    let steps: BTreeSet<&str> = crate::reconcile::SettleStep::ALL
+        .iter()
+        .map(|step| step.as_str())
+        .collect();
     let registered_closing: BTreeSet<String> = ProducedEventKind::ALL
         .iter()
         .map(|k| k.as_str().to_owned())
-        .filter(|wire| wire.starts_with("lease.") || wire.starts_with("runner."))
+        .filter(|wire| {
+            wire.split_once('.').is_some_and(|(prefix, suffix)| {
+                (prefix == "lease" || prefix == "runner") && steps.contains(suffix)
+            })
+        })
         .collect();
     assert_eq!(registered_closing, expected);
     assert_eq!(registered_closing.len(), 30);
     for wire in &expected {
+        iteration(wire);
+    }
+    // Every other registered `lease.*` / `runner.*` kind: none under `lease`, and under `runner` exactly the five
+    // recovery diagnostics of the table's reconcile row, each Iteration.
+    let other_runner: BTreeSet<String> = ProducedEventKind::ALL
+        .iter()
+        .map(|k| k.as_str().to_owned())
+        .filter(|wire| wire.starts_with("lease.") || wire.starts_with("runner."))
+        .filter(|wire| !registered_closing.contains(wire))
+        .collect();
+    let five = [
+        "runner.diagnostic",
+        "runner.outside",
+        "runner.received",
+        "runner.refused",
+        "runner.unreaped",
+    ];
+    assert_eq!(other_runner, five.into_iter().map(str::to_owned).collect());
+    for wire in five {
         iteration(wire);
     }
     // The original config / compat / session set.
