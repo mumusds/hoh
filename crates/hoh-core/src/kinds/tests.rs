@@ -844,7 +844,7 @@ fn test_013_04_kind_registry_classes_named_by_the_acceptance_criterion() {
     }
     // session.start is classified for its fields (I, A): it is an outbox notice today, so no test writes it as an
     // event. Like the handoffs it may have no Attempt, so a run-less row keeps Agent (matched only by its real
-    // role/epoch); Iteration needs the run.
+    // role/epoch), and a row with a run is in its iteration and in Agent whatever else it carries.
     let start = registered("session.start");
     assert_eq!(start.class(), &[Layer::Iteration, Layer::Agent]);
     assert_eq!(
@@ -856,7 +856,7 @@ fn test_013_04_kind_registry_classes_named_by_the_acceptance_criterion() {
             has_run: true,
             ..Default::default()
         }),
-        vec![Layer::Agent]
+        vec![Layer::Iteration, Layer::Agent]
     );
     assert_eq!(
         start.layers_for(EventIdentity {
