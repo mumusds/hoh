@@ -940,3 +940,18 @@ fn test_013_04_timeline_fold_a_diagnostic_is_the_kind_never_the_summary() {
         assert_eq!(seqs(fold.diagnostics()), vec![12], "12 is exactly one");
     }
 }
+
+#[test]
+fn s2_trace_label_agrees_with_core() {
+    let facts = hoh_core::trace::ChainFacts {
+        stale: false,
+        orphan: true,
+        broken: true,
+    };
+    assert_eq!(
+        super::trace_label(facts),
+        hoh_core::trace::label(facts),
+        "orphan wins over broken"
+    );
+    assert!(!super::trace_label(facts).counts_as_accepted());
+}

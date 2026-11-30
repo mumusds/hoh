@@ -254,5 +254,134 @@ pub fn export(input: &Input) -> Value {
     })
 }
 
+/// Facts a chain already has. The classifier does not discover them and does not rewrite [`export`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainFacts {
+    pub stale: bool,
+    pub orphan: bool,
+    pub broken: bool,
+}
+
+/// The one trace label (REQ-013 AC-013-03). Priority is stale, then orphan, then broken, then current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceLabel {
+    Stale,
+    Orphan,
+    Broken,
+    Current,
+}
+
+impl TraceLabel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stale => "stale",
+            Self::Orphan => "orphan",
+            Self::Broken => "broken",
+            Self::Current => "current",
+        }
+    }
+
+    /// Only a current chain counts as accepted. Stale, orphan and broken do not.
+    pub fn counts_as_accepted(self) -> bool {
+        matches!(self, Self::Current)
+    }
+}
+
+/// One label for `facts`. A new revision's stale fact wins over an old PASS that is also orphan or broken.
+pub fn label(facts: ChainFacts) -> TraceLabel {
+    if facts.stale {
+        TraceLabel::Stale
+    } else if facts.orphan {
+        TraceLabel::Orphan
+    } else if facts.broken {
+        TraceLabel::Broken
+    } else {
+        TraceLabel::Current
+    }
+}
+
+/// `id` and `seq` kept as given, with the single label of `facts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelledNode {
+    pub id: String,
+    pub seq: i64,
+    pub label: TraceLabel,
+}
+
+pub fn label_node(id: &str, seq: i64, facts: ChainFacts) -> LabelledNode {
+    LabelledNode {
+        id: id.to_owned(),
+        seq,
+        label: label(facts),
+    }
+}
+
+fn same_result(node: &Value, result: &Value) -> bool {
+    node["ac_id"] == result["ac_id"]
+        && node["spec_revision"] == result["spec_revision"]
+        && node["candidate_id"] == result["candidate_id"]
+        && node["evidence_id"] == result["evidence_id"]
+}
+
+fn listed(array: Option<&Vec<Value>>, result: &Value) -> bool {
+    array
+        .into_iter()
+        .flatten()
+        .any(|node| same_result(node, result))
+}
+
+/// Labels of `export`'s result rows and broken TEST nodes. Reads only: `export` is not modified, and a row that
+/// [`export`] lists in both `orphan` and `stale` is labelled stale once.
+pub fn labelled_nodes(export: &Value) -> Vec<LabelledNode> {
+    let orphan = export.get("orphan").and_then(Value::as_array);
+    let stale = export.get("stale").and_then(Value::as_array);
+    let mut out = Vec::new();
+    for result in export
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let ac = result["ac_id"].as_str().unwrap_or_default();
+        let rev = result["spec_revision"].as_i64().unwrap_or(0);
+        let cand = result["candidate_id"].as_str().unwrap_or_default();
+        let id = format!("{ac}@{rev}/{cand}");
+        let seq = result["seq"].as_i64().unwrap_or(0);
+        out.push(label_node(
+            &id,
+            seq,
+            ChainFacts {
+                stale: result["stale"].as_bool() == Some(true) || listed(stale, result),
+                orphan: listed(orphan, result),
+                broken: false,
+            },
+        ));
+    }
+    for node in export
+        .get("broken")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if node["node"] != "test" {
+            continue;
+        }
+        let id = node["id"].as_str().unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
+        out.push(label_node(
+            id,
+            node["seq"].as_i64().unwrap_or(0),
+            ChainFacts {
+                stale: false,
+                orphan: false,
+                broken: true,
+            },
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests;

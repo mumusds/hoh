@@ -1827,6 +1827,13 @@ impl Drop for StreamGauges {
     }
 }
 
+/// Top-level field names of the `streamEvents` 410 body, in the OpenAPI `required` order.
+/// v1 does not delete events, so the product does not produce this response; callers check the shape against
+/// the OpenAPI document instead of injecting an expiry.
+pub fn sse_cursor_expired_field_names() -> &'static [&'static str] {
+    &["code", "message", "snapshot_watermark"]
+}
+
 /// `GET /v1/events` (openapi `streamEvents`): the high watermark H is taken first, then (after, H] is replayed from
 /// the database in byte-bounded batches (<= 500 items, <= 1 MiB, always >= 1 row) and every later commit is read from
 /// it as the watermark moves, so a client sees each committed event once, in seq order, and nothing that did not commit.
