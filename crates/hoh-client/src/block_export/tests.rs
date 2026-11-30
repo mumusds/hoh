@@ -15,7 +15,6 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[path = "fix1_tests.rs"]
 mod fix1;
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
