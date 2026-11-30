@@ -696,9 +696,10 @@ fn test_013_05_kill_during_migration_003_rolls_back_to_version_2() -> R {
         ))?,
         0
     );
-    // M4T03I2-202: the rolled-back chain then continues through 004 (the fixture's task and event survive it).
-    assert_eq!(migrate(&conn, MIGRATIONS)?, 4);
-    assert_eq!(user_version(&conn)?, 4);
+    // M4T03I2-202: the rolled-back chain then continues through 004 and CR-046's 005 (the fixture's
+    // task and event survive it).
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 5);
+    assert_eq!(user_version(&conn)?, 5);
     fk_on(&conn)?;
     assert_eq!(
         conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r

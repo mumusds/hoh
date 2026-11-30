@@ -953,9 +953,14 @@ fn real_maintenance_batch(
     )?;
     writer::commit(tx, &ctx)?;
     let late = capture.snapshot();
+    // A Record of a stopped run is written with run_id NULL (writer::insert), so this event has no
+    // iteration range; its baseline identity comes from the evidence row (section 3.2).
     rev2_write_delta(
         name,
-        &Expect::current("evidence.recorded", 1),
+        &Expect {
+            run: false,
+            ..Expect::current("evidence.recorded", 1)
+        },
         &Default::default(),
         &late,
     );
@@ -981,7 +986,8 @@ enum Branch {
 }
 
 /// The expected multiset of one event: its kind, how many ids `superseded` lists, whether it
-/// names the frontier's current candidate, how many fact rows it writes, and its branch.
+/// names the frontier's current candidate, how many fact rows it writes, its branch, and whether
+/// it is stored with a run_id (the iteration-range statements of the frame).
 #[derive(Clone, Copy, Debug)]
 struct Expect {
     kind: &'static str,
@@ -989,6 +995,7 @@ struct Expect {
     current: bool,
     fact: u64,
     branch: Branch,
+    run: bool,
 }
 
 impl Expect {
@@ -999,6 +1006,7 @@ impl Expect {
             current: true,
             fact,
             branch: Branch::Normal,
+            run: true,
         }
     }
     fn plain(kind: &'static str) -> Self {
@@ -1008,6 +1016,7 @@ impl Expect {
             current: false,
             fact: 0,
             branch: Branch::Normal,
+            run: true,
         }
     }
 }
@@ -1099,7 +1108,7 @@ fn rev3_event_multiset(expect: &Expect) -> std::collections::BTreeMap<String, u6
             frame(&mut m, false, true);
             return m;
         }
-        Branch::Normal => frame(&mut m, true, true),
+        Branch::Normal => frame(&mut m, expect.run, true),
     }
     match kind {
         "candidate.frozen" => {
