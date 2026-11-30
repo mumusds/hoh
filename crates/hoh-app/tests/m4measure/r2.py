@@ -164,7 +164,7 @@ def measure_inner(root):
          'drivers': {p: r['driver_exit'] for p, r in sse.items()}})
     (root / 'records.json').write_text(json.dumps({'release_rows': release, 'measure_exit': measure.returncode},
                                                   default=str))
-    # D-R2-1: the measured hoh is the plain --bin hoh build.
+    # D-R2-1: the measured hoh is the delivered-binary build (release-exe.sh's cargo arguments), unchanged by the example's.
     assert builds['binaries']['hoh']['plain_build_sha256'] == builds['binaries']['hoh']['sha256'], builds
     for path, rec in setup.items():
         assert rec['status'] == 'PASS', (path, rec.get('reason'), rec.get('step'), str(rec.get('detail'))[:3000])

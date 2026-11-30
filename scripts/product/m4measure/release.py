@@ -20,9 +20,10 @@ import phases
 import reference
 
 REPO = Path(__file__).resolve().parents[3]
-# D-R2-1 (ADR-042 decision 3): the measured hoh is built as the delivered release binary is, `--bin hoh` in a cargo
-# invocation of its own; the example in a separate one, so its dev-dependency features are not unified into hoh.
-CANDIDATE_ARGV = ['cargo', 'build', '--release', '--locked', '--offline', '-p', 'hoh-app', '--bin', 'hoh']
+# D-R2-1 (ADR-042 decision 3): the measured hoh is built exactly as scripts/product/release-exe.sh builds the delivered
+# binary, its cargo build arguments in an invocation of their own (plus --offline: the check has no network, and it
+# changes no compilation input); the example in a separate one, so its dev-dependency features are not unified into hoh.
+CANDIDATE_ARGV = ['cargo', 'build', '--workspace', '--release', '--locked', '--offline']
 EXAMPLE_ARGV = ['cargo', 'build', '--release', '--locked', '--offline', '-p', 'hoh-app', '--example', 'm4_measure']
 
 
@@ -70,8 +71,9 @@ def regular(path):
 def build_release(repo, work, evidence):
     """Two builds, candidate then helper. The pinned old writer is read only as Git metadata, never rebuilt.
 
-    The candidate is two cargo invocations in one target directory: the plain `--bin hoh` build, whose sha256 is
-    recorded at once, then the example. The measured hoh's sha256 after both must equal the plain build's (D-R2-1)."""
+    The candidate is two cargo invocations in one target directory: the delivered binary's build (release-exe.sh's
+    cargo arguments), whose hoh sha256 is recorded at once, then the example. The measured hoh's sha256 after both must
+    equal that delivered-binary build's (D-R2-1)."""
     collect.begin(evidence)
     logs = Path(evidence) / 'm4/build-logs'
     logs.mkdir(parents=True)
@@ -93,8 +95,8 @@ def build_release(repo, work, evidence):
                     for name, path in (('hoh', release / 'hoh'), ('m4_measure', release / 'examples/m4_measure'))}
         binaries['hoh']['plain_build_sha256'] = plain
         if binaries['hoh']['sha256'] != plain:
-            raise build.BuildError(f"the measured hoh {binaries['hoh']['sha256']} is not the plain --bin hoh build "
-                                   f'{plain}: the example build changed it')
+            raise build.BuildError(f"the measured hoh {binaries['hoh']['sha256']} is not the plain delivered-binary "
+                                   f'build {plain} (release-exe.sh cargo arguments): the example build changed it')
         candidate = {'commit': head, 'tree': tree, 'argv': list(CANDIDATE_ARGV), 'example_argv': list(EXAMPLE_ARGV),
                      'env': env, 'binaries': binaries, 'elapsed_s': round(result['elapsed_s'] + example['elapsed_s'], 3),
                      'hoh_elapsed_s': result['elapsed_s'], 'example_elapsed_s': example['elapsed_s']}
