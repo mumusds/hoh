@@ -4495,3 +4495,106 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
     runtime.block_on(host.shutdown());
     outcome
 }
+
+/// AC-010-03 W3/T3. `after` and `Last-Event-ID` disagree, so the host's stream open is a real
+/// 409 CONFLICT and the shell shows it without posting a command. SSE 410 is checked only as
+/// the OpenAPI schema plus a stub body passed to `parse_stream_open`. v1 does not expire the
+/// event stream, so that stub is not product evidence.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_sse_conflict_is_real_409_and_410_is_static_stub_only() -> R {
+    let spec: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/openapi.json"),
+    )?)?;
+    let schema = &spec["paths"]["/v1/events"]["get"]["responses"]["410"]["content"]["application/json"]
+        ["schema"];
+    let required = schema["required"]
+        .as_array()
+        .ok_or("streamEvents 410 schema has no required list")?;
+    for field in ["code", "message", "snapshot_watermark"] {
+        assert!(
+            required.iter().any(|item| item == field),
+            "SSE 410 must require {field} at the top level: {required:?}"
+        );
+    }
+    assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+    assert_eq!(
+        schema["properties"]["code"]["const"],
+        serde_json::json!("CURSOR_EXPIRED")
+    );
+    assert_eq!(
+        schema["properties"]["snapshot_watermark"]["type"],
+        serde_json::json!("integer")
+    );
+    // Stub. The product path does not produce this body (CR-028: v1 SSE expiry is unreachable).
+    let stub = hoh_client::parse_stream_open(
+        410,
+        br#"{"code":"CURSOR_EXPIRED","message":"stub cursor expired","snapshot_watermark":110}"#,
+    );
+    assert_eq!(stub.status, 410);
+    assert_eq!(stub.code, "CURSOR_EXPIRED");
+    assert_eq!(stub.message, "stub cursor expired");
+    assert_eq!(stub.snapshot_watermark, Some(110));
+
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new().prefix("m4t02-s4-sse-").tempdir()?;
+    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
+    std::fs::create_dir_all(&project)?;
+    std::fs::create_dir_all(&home)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let _daemons = Daemons(project.clone());
+    let host = runtime.block_on(hoh_app::host::Host::start(in_process(&project)))?;
+    let outcome = (|| -> R {
+        sqlite(
+            &project.join(".hoh/state.db"),
+            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+             c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+            "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
+               ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
+        )?;
+        let commands = dir.path().join("commands.txt");
+        let command_log = dir.path().join("command-log.txt");
+        let commands_s = commands.display().to_string();
+        let log_s = command_log.display().to_string();
+        let s = open_attach_with(
+            &project,
+            &home,
+            &[
+                ("HOH_DEBUG_TUI_SSE_LAST_EVENT_ID", "999999"),
+                ("HOH_DEBUG_TUI_COMMANDS", &commands_s),
+                ("HOH_DEBUG_TUI_COMMAND_LOG", &log_s),
+            ],
+        )?;
+        let shown = pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |screen| {
+            screen.contains("SSE 409 CONFLICT") && screen.contains("Last-Event-ID=999999")
+        })?;
+        assert!(
+            shown.contains("disagree"),
+            "the 409 body is the host's disagreement, not a stub:\n{shown}"
+        );
+        assert!(
+            !shown.contains("SSE 410"),
+            "v1 does not open an expired event stream:\n{shown}"
+        );
+        assert_eq!(
+            scalar(&project, "SELECT count(*) FROM commands")?,
+            "0",
+            "a stream conflict posted no user command"
+        );
+        assert!(
+            !commands.exists() || std::fs::read(&commands)?.is_empty(),
+            "command trace"
+        );
+        assert!(
+            !command_log.exists() || std::fs::read(&command_log)?.is_empty(),
+            "http command log"
+        );
+        assert_eq!(s.detach()?, Some(0));
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
