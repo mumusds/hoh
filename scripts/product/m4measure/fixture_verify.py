@@ -18,6 +18,7 @@ import subprocess
 import time
 
 import collect
+import owned
 from derive import fixture_detail
 from fixture import build, disk, pin
 import locks
@@ -27,6 +28,7 @@ REPO = Path(__file__).resolve().parents[3]
 EXPECT_FULL = {'runs': 100, 'iterations': 10, 'events': 1_000_000, 'objects': 10_000, 'object_bytes': 16384,
                'batch_rows': 500, 'batch_bytes': 1_048_576}
 IDENTITY_DIRS = ('scripts/product/m4measure/fixture', 'scripts/product/m4measure/sqlite-helper')
+GIT_S = 120   # one git read of the candidate's own checkout (the identity set's blobs, the pin)
 PIN_FILES = {'contracts/sql/002_spec_drafting.sql': 'sql_002_sha256', 'Cargo.lock': 'cargo_lock_sha256'}
 DB = 'project/.hoh/state.db'
 TERMINAL = {'COMPLETED', 'FAILED', 'CANCELLED', 'INCOMPLETE'}
@@ -156,7 +158,7 @@ class Verifier:
         return json.loads(self.command(label, [self.helper['binary'], *args]))
 
     def git(self, *args, text=False):
-        return subprocess.check_output(['git', '-C', str(self.repo), *args], text=text)
+        return owned.check_output(['git', '-C', str(self.repo), *args], text=text, timeout=GIT_S)
 
     def manifest_step(self):
         root = Path(self.ref['fixture_root'])

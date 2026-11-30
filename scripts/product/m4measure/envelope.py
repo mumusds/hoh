@@ -17,6 +17,7 @@ recorded), and nothing after it counts as an escape.
 """
 from __future__ import annotations
 import os, time
+from deadline import Deadline
 from pathlib import Path
 
 from proc import alive_as, cgroup_of as proc_cgroup_of
@@ -129,7 +130,7 @@ def judge(env: dict, slice_cgroup: str, now_scan: dict, registered: set[str], st
     unregistered = {c for c in children if c not in registered}
     pending = {c: state['pending'].get(c, mono) for c in unregistered}
     for c in sorted(pending):
-        if mono - pending[c] >= UNREGISTERED_GRACE:
+        if Deadline(pending[c] + UNREGISTERED_GRACE).reached(mono):
             out.append({'kind': 'unregistered_cgroup', 'cgroup': c, 'since_mono': pending[c]})
     state['pending'] = pending
     now_pids = {(p['pid'], p['start']) for p in now_scan['pids']}

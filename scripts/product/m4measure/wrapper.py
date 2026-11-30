@@ -29,12 +29,19 @@ import json, os, secrets, signal, subprocess, sys, time
 from pathlib import Path
 import admission, client, lifecycle, locks, phases, prepare_wrap
 from proc import append_jsonl, cgroup_of, identity, now, write_json
+import owned
+from deadline import Deadline, now as clock_now
 
 PKG = Path(__file__).resolve().parent
 WORK_S = 3000.0
 CLEANUP_S = 3300.0
 PROOF_S = 30.0
 REPORT_EVERY = 10.0
+SYSTEMD_RUN_S = 30        # the guardian unit's systemd-run (it returns once the manager queued the unit)
+GUARDIAN_SOCKET_S = 10    # the guardian opening its socket after its start
+SHOW_S = 15               # one `systemctl --user show` readback
+SYSTEMCTL_STOP_S = 30     # one `systemctl --user stop` (its result is read back after it)
+WAIT_STEP_S = 0.2         # one wait for the workload's end between the deadline, guardian and cancel checks
 SCOPE_MAX_S = 3600
 CANCEL_GRACE = 10.0
 EXIT_SKIPPED = 78
@@ -73,18 +80,18 @@ def start_guardian(exec_id: str, state: Path, sock: Path, real_env: dict) -> dic
             '-p', f'StandardOutput=append:{state}/guardian.out', '-p', f'StandardError=append:{state}/guardian.out',
             f'--setenv=XDG_RUNTIME_DIR={real_env["XDG_RUNTIME_DIR"]}', '--setenv=PYTHONDONTWRITEBYTECODE=1',
             '--', sys.executable, str(PKG), 'guardian', '--state', str(state), '--socket', str(sock)]
-    r = subprocess.run(argv, env=real_env, capture_output=True, text=True, timeout=30)
+    r = owned.run(argv, env=real_env, capture_output=True, text=True, timeout=SYSTEMD_RUN_S)
     if r.returncode != 0:
         raise client.GuardianError(f'systemd-run of {unit} failed ({r.returncode}): {r.stderr.strip()}')
-    end = time.monotonic() + 10
+    bound = Deadline.after(GUARDIAN_SOCKET_S)
     while not sock.exists():
-        if time.monotonic() > end:
+        if bound.expired():
             raise client.GuardianError(f'{unit} did not open {sock}')
-        time.sleep(0.05)
-    if time.monotonic() > end:   # M4T03R23-100 pattern a: seen only after the wait is not within it
-        raise client.GuardianError(f'{unit} did not open {sock} within 10 s')
-    show = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'MainPID,ControlGroup,InvocationID,ActiveState,RuntimeMaxUSec'],
-                          env=real_env, capture_output=True, text=True, timeout=15).stdout
+        bound.sleep(0.05)
+    if not bound.accept(clock_now()):   # M4T03R23-100 pattern a: seen only after the wait is not within it
+        raise client.GuardianError(f'{unit} did not open {sock} within {GUARDIAN_SOCKET_S} s')
+    show = owned.run(['systemctl', '--user', 'show', unit, '-p', 'MainPID,ControlGroup,InvocationID,ActiveState,RuntimeMaxUSec'],
+                     env=real_env, capture_output=True, text=True, timeout=SHOW_S).stdout
     props = dict(line.split('=', 1) for line in show.splitlines() if '=' in line)
     return {'unit': unit, 'argv': argv, 'show': props}
 
@@ -95,10 +102,11 @@ def abandon_guardian(unit: str, sock: Path, real_env: dict) -> dict:
     once the unit is no longer running its socket is removed here (M4T03A-303)."""
     out: dict = {'unit': unit, 'socket': str(sock)}
     try:
-        stop = subprocess.run(['systemctl', '--user', 'stop', unit], env=real_env, capture_output=True, text=True, timeout=30)
+        stop = owned.run(['systemctl', '--user', 'stop', unit], env=real_env, capture_output=True, text=True,
+                         timeout=SYSTEMCTL_STOP_S)
         out['stop'] = {'exit': stop.returncode, 'stderr': stop.stderr.strip()[-500:]}
-        show = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'ActiveState', '--value'], env=real_env,
-                              capture_output=True, text=True, timeout=15)
+        show = owned.run(['systemctl', '--user', 'show', unit, '-p', 'ActiveState', '--value'], env=real_env,
+                         capture_output=True, text=True, timeout=SHOW_S)
         out['active_state'] = show.stdout.strip()
     except subprocess.TimeoutExpired as exc:
         out['error'] = f'timeout: {exc.cmd}'
@@ -423,8 +431,8 @@ class Run:
         rc = None
         while trigger is None:
             try:
-                rc = self.child.wait(timeout=0.2)
-                if time.monotonic() >= self.work_deadline():
+                rc = self.child.wait(timeout=WAIT_STEP_S)
+                if Deadline(self.work_deadline()).reached():
                     # M4T03R23-100 pattern a: an end first seen after the work deadline is not within it.
                     trigger = 'CLEANUP_UNPROVEN' if self.rec.get('teardown_ack') else 'work_deadline'
                 break
@@ -432,9 +440,10 @@ class Run:
                 pass
             if not self.guardian_alive():
                 trigger = 'guardian_died'
-            elif time.monotonic() >= self.work_deadline():
+            elif Deadline(self.work_deadline()).reached():
                 trigger = 'CLEANUP_UNPROVEN' if self.rec.get('teardown_ack') else 'work_deadline'
-            elif self.stop['at'] is not None and not self.stop['killed'] and time.monotonic() - self.stop['at'] > CANCEL_GRACE:
+            elif self.stop['at'] is not None and not self.stop['killed'] \
+                    and Deadline(self.stop['at'] + CANCEL_GRACE).expired():
                 lifecycle.send(self.child_fd, signal.SIGKILL)
                 self.stop['killed'] = True
         reason = trigger or ('cancel' if self.stop['signal'] else ('normal' if rc == 0 else 'workload_failed'))
@@ -488,7 +497,8 @@ class Run:
             ack = json.loads((self.state / 'teardown-ack.json').read_text())
             g = ack['guardian']
             if (g['pid'], g['start']) == (self.guardian['pid'], self.guardian['start']) \
-                    and ack['exec_id'] == self.exec_id and ack['teardown_started_mono'] < self.deadlines['work_mono'] \
+                    and ack['exec_id'] == self.exec_id \
+                    and not Deadline(self.deadlines['work_mono']).reached(ack['teardown_started_mono']) \
                     and ack['segment_deadline_mono'] == self.deadlines['segment_deadline_mono']:
                 self.rec['teardown_ack'] = ack
                 return ack['segment_deadline_mono']
@@ -504,25 +514,25 @@ class Run:
         def unproven(n: int) -> None:  # M4T03A-400: every wait of proof_s without the proof is recorded and reported
             since = round(time.monotonic() - t0, 3)
             self.record(append_jsonl, 'wrapper-guardian-unproven.jsonl', {'wait': n, 'since_request_s': since, **now()})
-            if reported[0] is None or time.monotonic() - reported[0] >= REPORT_EVERY:
+            if reported[0] is None or Deadline(reported[0] + REPORT_EVERY).reached():
                 reported[0] = time.monotonic()
                 self.say(f'the guardian\'s cleanup is still unproven after {round(since)} s: both locks stay held '
                          f'(records: {self.out})')
+        cleanup = Deadline(self.deadlines['cleanup_mono'])
         while self.guardian_alive():
-            left = self.deadlines['cleanup_mono'] - time.monotonic()
-            if left <= 0:
+            if cleanup.reached():
                 self.say('the cleanup deadline passed without the guardian\'s proof: cleaning up here')
                 return None
             try:
                 # M4T03R23-100 pattern a: the wait is clamped to the cleanup deadline, and a proof received after it
                 # is not the guardian's proof within it (this wrapper cleans up itself; the guardian's stays recorded).
-                done = client.request(self.sock, {'op': 'cleanup', 'reason': reason}, timeout=left,
+                done = client.request(self.sock, {'op': 'cleanup', 'reason': reason}, timeout=cleanup.remaining(),
                                       wait=self.deadlines['proof_s'], on_wait=unproven)
             except client.GuardianError as exc:
                 self.rec.setdefault('cleanup_errors', []).append({'error': str(exc), **now()})
-                time.sleep(max(0.0, min(0.5, self.deadlines['cleanup_mono'] - time.monotonic())))
+                cleanup.sleep(0.5)
                 continue
-            if time.monotonic() > self.deadlines['cleanup_mono']:
+            if cleanup.expired():
                 self.rec.setdefault('cleanup_errors', []).append({'late_reply': {k: done.get(k) for k in ('ok', 'error')},
                                                                   **now()})
                 self.say('the guardian\'s proof came after the cleanup deadline: cleaning up here')
@@ -567,8 +577,9 @@ class Run:
         trigger = {'reason': reason, 'by': 'wrapper', 'guardian_alive': self.guardian_alive(), **now()}
         barrier = self.a.barrier
         if barrier:  # fixture seam only, as in the guardian
-            while not Path(barrier).exists() and time.monotonic() < self.deadlines['cleanup_mono']:
-                time.sleep(0.05)
+            cleanup = Deadline(self.deadlines['cleanup_mono'])
+            while not Path(barrier).exists() and not cleanup.reached():
+                cleanup.sleep(0.05)
         m, failed, passes, reported = None, None, 0, None
         while True:
             passes += 1
@@ -586,7 +597,7 @@ class Run:
             self.record(append_jsonl, 'wrapper-cleanup-overdue.jsonl', {'pass': passes, 'problems': result['problems'],
                                                                        'since_trigger_s': round(time.monotonic() - trigger['mono'], 3),
                                                                        **now()})
-            if reported is None or time.monotonic() - reported >= REPORT_EVERY:
+            if reported is None or Deadline(reported + REPORT_EVERY).reached():
                 reported = time.monotonic()
                 self.say(f'cleanup still unproven after {passes} pass(es), {round(reported - trigger["mono"])} s: both '
                          f'locks stay held; {result["problems"][:3]} (records: {self.out})')

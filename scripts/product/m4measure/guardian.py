@@ -20,9 +20,13 @@ from pathlib import Path
 import admission, envelope, lifecycle
 from locks import holds_lock
 from proc import append_jsonl, cgroup_of, identity, now, start_time, write_json
+from deadline import Deadline
 
 PHASE_GRACE = 5.0
 SAMPLE_EVERY = 1.0
+HELLO_WAIT_S = 60.0     # a wrapper that never says hello
+SERVE_POLL_S = 0.2      # the serve loop's select: one pacing step between its deadline checks and samples
+REQUEST_S = 10.0        # one client connection's request and reply
 
 
 class Guardian:
@@ -177,7 +181,7 @@ class Guardian:
             # Fail closed: a fixture_verify that never ran, or whose runner died before phase_end, is not a PASS.
             verified = self.phases.get('fixture_verify', {}).get('status') or 'not ended with PASS'
             refuse = f'PHASE_FAILED_EARLIER (fixture_verify {verified}): work goes directly to teardown'
-        elif time.monotonic() >= self.hello['deadlines']['work_mono']:
+        elif Deadline(self.hello['deadlines']['work_mono']).reached():
             refuse = 'the work deadline has passed'
         elif name in self.phases:
             refuse = f'phase {name} already ran'
@@ -197,7 +201,7 @@ class Guardian:
         if self.trigger:
             return {'ok': False, 'error': 'cleanup_started'}
         started = time.monotonic()
-        if started >= self.hello['deadlines']['work_mono']:
+        if Deadline(self.hello['deadlines']['work_mono']).reached(started):
             return {'ok': False, 'error': 'teardown_after_work_deadline'}
         group = msg.get('group')
         if group != 'release':
@@ -234,10 +238,10 @@ class Guardian:
         with self.state_lock:
             if self.teardown_cancel.is_set():
                 proof.update(ok=False, reason=(self.trigger or {}).get('reason', 'cleanup_triggered'))
-            elif proof.get('ok') is not True and time.monotonic() >= deadline - 1.0:
+            elif proof.get('ok') is not True and Deadline(deadline - 1.0).reached():
                 # A stop given this deadline can return a little early. That failed stop is the segment deadline.
                 proof.update(ok=False, reason='CLEANUP_UNPROVEN')
-            elif time.monotonic() > deadline:
+            elif Deadline(deadline).expired():
                 # M4T03R23-100 pattern a: a proof that completed only after the segment deadline is not within it.
                 proof.update(ok=False, reason='CLEANUP_UNPROVEN', completed_after_deadline=True)
             populated = [s['name'] for s in self.manifest.scopes
@@ -336,9 +340,10 @@ class Guardian:
     def verdict(self, end: float) -> dict:
         if self.final_verdict is not None:
             return self.final_verdict
-        verdict = admission.evaluate([w for w in self.windows if not w.get('post_window') and w['mono'] <= end],
+        cut = Deadline(end)
+        verdict = admission.evaluate([w for w in self.windows if not w.get('post_window') and cut.accept(w['mono'])],
                                      self.sample_start, end, self.tree())
-        found = [v for v in self.envelope_violations if not v.get('post_window') and v['mono'] <= end]
+        found = [v for v in self.envelope_violations if not v.get('post_window') and cut.accept(v['mono'])]
         if found:  # decision 1: REFERENCE_ENV_MISMATCH, category envelope; the noise verdict is kept beside it
             verdict = {'status': 'MISMATCH', 'reason': 'REFERENCE_ENV_MISMATCH', 'category': 'envelope',
                        'mismatches': [dict(v, key='envelope') for v in found[:20]], 'violations': len(found),
@@ -353,7 +358,7 @@ class Guardian:
         self.log('cleanup_triggered', **self.trigger)
         if self.teardown_thread is not None and self.teardown_thread.is_alive():
             self.teardown_cancel.set()
-            self.teardown_thread.join(max(0, self.hello['deadlines']['cleanup_mono']-time.monotonic()))
+            self.teardown_thread.join(Deadline(self.hello['deadlines']['cleanup_mono']).remaining())
             # Each step is bounded by the segment deadline. Never run two cleanup passes concurrently.
             if self.teardown_thread.is_alive():
                 self.log('teardown_join_overdue')
@@ -371,8 +376,9 @@ class Guardian:
         write_json(self.state / 'noise-verdict.json', self.final_verdict)
         barrier = self.hello.get('barrier')
         if barrier:  # fixture seam only (the wrapper refuses it on the machine locks)
-            while not Path(barrier).exists() and time.monotonic() < self.hello['deadlines']['cleanup_mono']:
-                time.sleep(0.05)
+            cleanup_end = Deadline(self.hello['deadlines']['cleanup_mono'])
+            while not Path(barrier).exists() and not cleanup_end.reached():
+                cleanup_end.sleep(0.05)
             self.log('barrier_released', path=barrier)
         # The proof is retried until it holds: the locks are never released on a failed one (DC-M4T03A 1). Each pass
         # signals what is still registered and alive (TERM, then KILL after the grace), so a pass that failed because
@@ -400,7 +406,7 @@ class Guardian:
                 failed = dict(result, trigger=self.trigger, at=now(), manifest=self.manifest.describe())
                 self.record(lambda: write_json(self.state / 'cleanup-failed.json', failed))
             self.record(lambda: self.log('cleanup_unproven', **{'pass': passes, 'problems': result['problems']}))
-            if time.monotonic() >= self.hello['deadlines']['cleanup_mono']:
+            if Deadline(self.hello['deadlines']['cleanup_mono']).reached():
                 self.record(lambda: self.log('cleanup_overdue', **{'pass': passes, 'problems': result['problems']}))
             time.sleep(0.5)
         result.update(trigger=self.trigger, finished=now(), passes_failed=failed is not None,
@@ -440,13 +446,13 @@ class Guardian:
     def check_deadlines(self) -> None:
         t = time.monotonic()
         for name, ph in self.phases.items():
-            if ph['ended'] is None and t >= ph['deadline_mono']:
+            if ph['ended'] is None and Deadline(ph['deadline_mono']).reached(t):
                 self.record_timeout(name, ph['limit_seconds'], t - ph['started_mono'], by='guardian')
                 ph['ended'] = now()
                 self.start_cleanup('phase_timeout')  # its scope's cgroup ends with every other registered object
         if self.hello and not self.trigger:
             deadline = self.teardown_ack['segment_deadline_mono'] if self.teardown_ack else self.hello['deadlines']['work_mono']
-            if t >= deadline:
+            if Deadline(deadline).reached(t):
                 reason = 'CLEANUP_UNPROVEN' if self.teardown_ack else 'work_deadline'
                 self.log(reason)
                 self.start_cleanup(reason)
@@ -458,12 +464,11 @@ class Guardian:
         srv.listen(16)
         self.log('listening', socket=str(self.sock_path), pid=os.getpid(), start=start_time(os.getpid()))
         signal.signal(signal.SIGTERM, lambda *_: setattr(self, 'term', True))
-        idle_until = time.monotonic() + 60  # a wrapper that never says hello
+        idle = Deadline.after(HELLO_WAIT_S)  # a wrapper that never says hello
         while True:
             fds = [srv] + ([self.runner_fd] if self.runner_fd is not None else [])
-            timeout = 0.2
-            ready, _, _ = select.select(fds, [], [], timeout)
-            if self.hello is None and (self.term or time.monotonic() > idle_until):
+            ready, _, _ = select.select(fds, [], [], SERVE_POLL_S)
+            if self.hello is None and (self.term or idle.expired()):
                 self.log('no_hello')
                 srv.close()
                 self.sock_path.unlink(missing_ok=True)
@@ -478,7 +483,7 @@ class Guardian:
                 self.start_cleanup('runner_died')
             if srv in ready:
                 conn, _ = srv.accept()
-                conn.settimeout(10)
+                conn.settimeout(REQUEST_S)
                 try:
                     msg, got = self.receive(conn)
                     reply = self.handle(msg, got)
@@ -488,7 +493,7 @@ class Guardian:
                 finally:
                     conn.close()
             if self.hello and not self.trigger:
-                if time.monotonic() >= self.next_sample:
+                if Deadline(self.next_sample).reached():
                     self.next_sample = time.monotonic() + SAMPLE_EVERY
                     self.take_sample()
                     self.take_envelope_sample()
