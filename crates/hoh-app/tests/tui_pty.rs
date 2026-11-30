@@ -5731,6 +5731,11 @@ fn test_010_03_recovered_user_action_uses_a_new_uuid() -> R {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    // The 202 opened `again`'s exchange: the editor is empty and no `提交中…` remains
+    // (M4T02S4-400). Until then a Ctrl+C would clear a non-empty editor and race the detach.
+    pty::screen_until(&again.pty, 30, 100, WAIT, |screen| {
+        !screen.contains("提交中") && s4_recorded_draft(&draft_path)["draft"] == ""
+    })?;
     let log = std::fs::read_to_string(&command_log).unwrap_or_default();
     let sends: Vec<serde_json::Value> = log
         .lines()
@@ -5778,7 +5783,8 @@ fn test_010_03_recovered_user_action_uses_a_new_uuid() -> R {
         "1",
         "recovery wrote more than one user block"
     );
-    again.pty.send(b"\x03")?;
+    // No extra Ctrl+C: the accepted submission cleared the editor, so one would open the menu
+    // and race `detach` (M4T02S4-400).
     assert_eq!(again.detach()?, Some(0));
     let _ = host.child.kill();
     let _ = host.child.wait();
