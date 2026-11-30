@@ -3969,35 +3969,39 @@ fn m4a_050_pty_wrapped_message_keeps_command_error_visible() -> R {
             shown.contains("未知命令") && !shown.contains("OLD_HEAD"),
             "a wrapped message hid the command error or kept its head on screen:\n{shown}"
         );
-        // One PageUp is the layout contract in the library test. Live notices can sit
-        // above that head, so page until it is on screen, then page back to the error.
-        // Each key is waited until `hoh` has read it, so a later press cannot share a
-        // read and skip the head.
-        let mut older = String::new();
-        for _ in 0..6 {
-            pty.send_and_wait_until_read(&child, b"\x1b[5~", WAIT)?;
-            if let Ok(screen) = pty::screen_until(&pty, rows, cols, Duration::from_secs(2), |s| {
-                s.contains("OLD_HEAD")
-            }) {
-                older = screen;
-                break;
-            }
-        }
+        // Exactly one PageUp (M4T02S4-115). With the `/nope` exchange reserved (2 rows), the
+        // 24-row frame leaves 19 scrollable rows. No question holds rows, so the last page is
+        // min(inputs, 19 / 2) = 9 input-state rows (31 queued inputs: the fixture's 30 and
+        // OLD_HEAD) and 10 dialogue rows. The replayed notices of the 30 inputs sit above
+        // OLD_HEAD's settled block. That block is 26 wrapped rows (3012 cells at 120) and its
+        // receipt row, so its first row is 27 - 10 = 17 rows above the last page's dialogue,
+        // plus the live notices of OLD_HEAD that arrived after it settled (none or one). One
+        // page of 19 rows therefore reaches it, and a second press is not needed.
+        let quiet: i64 = world
+            .query(&format!(
+                "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}'"
+            ))?
+            .parse()?;
+        pty::screen_until(&pty, rows, cols, WAIT, |screen| {
+            status_seq(screen).is_some_and(|seq| seq >= quiet)
+        })?;
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM input_queue WHERE run_id = '{run}'"
+            ))?,
+            "31",
+            "the fixture's input count the page arithmetic uses"
+        );
+        pty.send_and_wait_until_read(&child, b"\x1b[5~", WAIT)?;
+        let older = pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("OLD_HEAD"))?;
         assert!(
             older.contains("OLD_HEAD"),
-            "PageUp did not reach the wrapped message:\n{}",
-            pty::snapshot(&pty.output(), rows, cols)?
+            "one PageUp did not reach the wrapped message:\n{older}"
         );
-        let mut tail = String::new();
-        for _ in 0..6 {
-            pty.send_and_wait_until_read(&child, b"\x1b[6~", WAIT)?;
-            if let Ok(screen) = pty::screen_until(&pty, rows, cols, Duration::from_secs(2), |s| {
-                s.contains("未知命令") && !s.contains("OLD_HEAD")
-            }) {
-                tail = screen;
-                break;
-            }
-        }
+        pty.send_and_wait_until_read(&child, b"\x1b[6~", WAIT)?;
+        let tail = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.contains("未知命令") && !s.contains("OLD_HEAD")
+        })?;
         assert!(
             tail.contains("未知命令") && !tail.contains("OLD_HEAD"),
             "PageDown did not return to the command error:\n{tail}"
@@ -4558,6 +4562,18 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
                 payload: serde_json::json!({"text": id}),
             }))?;
         }
+        // One block on R before H, so Ctrl+N has a folded block to pin. No R event follows H.
+        runtime.block_on(store.commit(hoh_core::persistence::Commit {
+            events: vec![hoh_core::persistence::NewEvent {
+                project_id: project_id.clone(),
+                event_id: "s4-410-block".to_owned(),
+                run_id: Some("R".to_owned()),
+                kind: hoh_core::kinds::ProducedEventKind::RunWaiting,
+                payload: serde_json::json!({"next_retry_at": "2026-11-30T00:00:00Z", "waiting": []}),
+                intent: hoh_core::persistence::Intent::Progress,
+            }],
+            ..Default::default()
+        }))?;
         let mut now = stable_max(store)?;
         let mut n = 0u32;
         while now < 109 {
@@ -4606,9 +4622,11 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
                 ("HOH_DEBUG_TUI_COMMAND_LOG", &log_s),
             ],
         )?;
-        // The first page at the attach-time H=109, with a real cursor.
+        // The first page at the attach-time H=109, with a real cursor, and R's block folded.
         let folded = pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |screen| {
-            screen.contains("PageUp 加载更多") && (screen.contains("s4a") || screen.contains("s4b"))
+            screen.contains("PageUp 加载更多")
+                && (screen.contains("s4a") || screen.contains("s4b"))
+                && screen.contains("run.waiting")
         })?;
         let committed = runtime.block_on(store.commit(hoh_core::persistence::Commit {
             events: vec![hoh_core::persistence::NewEvent {
@@ -5510,6 +5528,9 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
     })?;
     session.pty.send(b"\r")?;
     let started = std::time::Instant::now();
+    pty::screen_until(&session.pty, 30, 100, WAIT, |screen| {
+        screen.contains("提交中") && s4_recorded_draft(&draft_path)["target"] == "developer"
+    })?;
     // Through the 10 s same-key window the draft and target stay byte for byte, with no user
     // block, until the refusal. An immediate refusal would be the low-space rule.
     let mut kept = 0u32;
@@ -5857,25 +5878,35 @@ fn test_010_03_an_edit_typed_in_flight_stays_and_the_202_removes_only_the_accept
     let seen = probe_text(&a.probe).lines().count();
     a.session.pty.send(b"\r")?;
     s4_wait_writer_waiting(&a.probe, seen)?;
-    let pending = pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| s.contains("提交中"))?;
-    assert!(
-        !pending.contains("你：") && !pending.contains("→ developer"),
-        "a submission still in flight drew a user block:\n{pending}"
-    );
+    // Each clause is recorded, so a run on a build that breaks several shows all of them.
+    let mut failures = Vec::new();
+    std::thread::sleep(Duration::from_millis(400));
+    let pending = pty::snapshot(&a.session.pty.output(), 30, 100)?;
+    if pending.contains("你：") || pending.contains("→ developer") || !pending.contains("提交中")
+    {
+        failures.push(format!(
+            "M4T02S4-202: a submission still in flight drew a user block or no 提交中:\n{pending}"
+        ));
+    }
     a.session.pty.send(b"second")?;
     pty::screen_until(&a.session.pty, 30, 100, WAIT, |_| {
         s4_recorded_draft(&a.draft)["draft"] == "@developer firstsecond"
     })?;
     drop(holder);
     let accepted = pty::screen_until(&a.session.pty, 30, 100, Duration::from_secs(20), |s| {
-        s.contains("你：@developer first") && s4_recorded_draft(&a.draft)["draft"] == "second"
+        s.contains("你：@developer first") && !s.contains("提交中")
     })?;
-    assert_eq!(
-        accepted.matches("你：@developer first").count(),
-        1,
-        "{accepted}"
-    );
-    assert!(!accepted.contains("提交中"), "{accepted}");
+    std::thread::sleep(Duration::from_millis(300));
+    let editor = s4_recorded_draft(&a.draft)["draft"].clone();
+    if editor != "second" {
+        failures.push(format!(
+            "M4T02S4-103 (E2): after the 202 the editor is {editor}, not the edit `second`"
+        ));
+    }
+    if accepted.matches("你：@developer first").count() != 1 {
+        failures.push(format!("one user block after the 202:\n{accepted}"));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
     let sends = s4_sends(&a.log);
     assert_eq!(sends.len(), 1, "{sends:?}");
     assert_eq!(sends[0]["status"], 202, "{sends:?}");
@@ -5923,34 +5954,46 @@ fn test_010_03_a_refusal_keeps_the_edit_drops_the_tail_and_leaves_other_exchange
     let refused = pty::screen_until(&a.session.pty, 30, 100, Duration::from_secs(30), |s| {
         s.contains("未接受") && s.contains("DB_BUSY")
     })?;
+    // Each clause is recorded, so a run on a build that breaks several shows all of them.
+    let mut failures = Vec::new();
+    std::thread::sleep(Duration::from_millis(300));
     let recorded = s4_recorded_draft(&a.draft);
-    assert_eq!(
-        recorded["draft"], "@developer firstsecond",
-        "the refusal overwrote the edit typed in flight"
-    );
-    assert_eq!(recorded["target"], "developer", "the target was not kept");
-    assert!(
-        !refused.contains("你：@developer"),
-        "the refused input became a user block:\n{refused}"
-    );
-    assert!(
-        refused.contains("你：切换模式"),
-        "the refusal removed another exchange:\n{refused}"
-    );
+    if recorded["draft"] != "@developer firstsecond" {
+        failures.push(format!(
+            "M4T02S4-103 (E3): the refusal overwrote the edit typed in flight: {}",
+            recorded["draft"]
+        ));
+    }
+    if recorded["target"] != "developer" {
+        failures.push(format!("the target was not kept: {}", recorded["target"]));
+    }
+    if refused.contains("你：@developer") {
+        failures.push(format!(
+            "M4T02S4-202: the refused input became a user block:\n{refused}"
+        ));
+    }
+    if !refused.contains("你：切换模式") {
+        failures.push(format!(
+            "M4T02S4-106/202 (interleaved): the refusal removed another exchange:\n{refused}"
+        ));
+    }
     // The tail waited for the hold and was dropped with the refusal.
     std::thread::sleep(Duration::from_millis(1500));
     let sends = s4_sends(&a.log);
-    assert!(!sends.is_empty(), "no SendInput was posted");
-    let id = sends[0]["command_id"].clone();
-    for send in &sends {
-        assert_eq!(
-            send["command_id"], id,
-            "the tail became a new command: {sends:?}"
-        );
-        assert_eq!(send["status"], 503, "{sends:?}");
+    let ids: std::collections::BTreeSet<String> = sends
+        .iter()
+        .filter_map(|send| send["command_id"].as_str().map(str::to_owned))
+        .collect();
+    if ids.len() != 1 || sends.iter().any(|send| send["status"] != 503) {
+        failures.push(format!(
+            "M4T02S4-104 (E4): the tail became a new command: {sends:?}"
+        ));
     }
     let after = pty::snapshot(&a.session.pty.output(), 30, 100)?;
-    assert!(!after.contains("tail-text"), "the tail was typed:\n{after}");
+    if after.contains("tail-text") {
+        failures.push(format!("M4T02S4-104 (E4): the tail was typed:\n{after}"));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
     assert_eq!(
         s4_recorded_draft(&a.draft)["draft"],
         "@developer firstsecond"
@@ -5988,9 +6031,10 @@ fn test_010_03_a_worker_panic_is_reported_and_the_terminal_stays_in_the_tui() ->
         s.contains("结果未知")
     })?;
     assert!(!trigger.exists(), "the panic hook was not reached");
+    // The message is the refusal's reason. The panic hook's own output is not on the screen.
     assert!(
-        !reported.contains("HOH_DEBUG_TUI_WORKER_PANIC") && !reported.contains("panicked"),
-        "the panic text was printed over the TUI:\n{reported}"
+        !reported.contains("panicked at") && !reported.contains("RUST_BACKTRACE"),
+        "the panic hook printed over the TUI:\n{reported}"
     );
     assert!(!reported.contains("你：@developer boom"), "{reported}");
     assert_ne!(

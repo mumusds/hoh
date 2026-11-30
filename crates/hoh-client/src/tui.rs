@@ -909,17 +909,23 @@ fn perform(
                 load_inputs_history(app, conn, &run);
                 app.target(exchange_id, &name, &text, &draft, role_only);
             }
-            Some(Err(f)) => app.discard_unsent(
-                exchange_id,
-                Outcome::error(
-                    "输入未发送",
-                    format!("输入未发送：{}：{}", f.code, f.message),
-                ),
-            ),
-            _ => app.discard_unsent(
-                exchange_id,
-                Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
-            ),
+            Some(Err(f)) => {
+                app.discard_unsent(exchange_id);
+                app.outcome(
+                    exchange_id,
+                    Outcome::error(
+                        "输入未发送",
+                        format!("输入未发送：{}：{}", f.code, f.message),
+                    ),
+                );
+            }
+            _ => {
+                app.discard_unsent(exchange_id);
+                app.outcome(
+                    exchange_id,
+                    Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
+                );
+            }
         },
         other => apply_unattached(app, conn, exchange_id, other),
     }
@@ -941,10 +947,13 @@ fn apply_unattached(app: &mut App, conn: &Conn, exchange_id: &str, request: Requ
             answer_question(app, conn, exchange_id, &question_id, "reject", None, None);
         }
         Request::Input(_) | Request::InputTo { .. } => deliver_input(app, exchange_id, None),
-        Request::Start { .. } => app.discard_unsent(
-            exchange_id,
-            Outcome::error("未提交", "未提交：没有可提交的目标"),
-        ),
+        Request::Start { .. } => {
+            app.discard_unsent(exchange_id);
+            app.outcome(
+                exchange_id,
+                Outcome::error("未提交", "未提交：没有可提交的目标"),
+            );
+        }
         Request::Attach(_) | Request::ResolveTarget { .. } => {}
     }
 }
@@ -954,7 +963,8 @@ fn apply_unattached(app: &mut App, conn: &Conn, exchange_id: &str, request: Requ
 /// exchange; any refusal keeps the editor, the target and zero acceptance facts (M4T02S4-202).
 fn deliver_input(app: &mut App, exchange_id: &str, sent: Option<Sent>) {
     let Some(sent) = sent else {
-        app.discard_unsent(
+        app.discard_unsent(exchange_id);
+        app.outcome(
             exchange_id,
             Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
         );
