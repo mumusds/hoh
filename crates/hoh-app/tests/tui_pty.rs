@@ -4783,3 +4783,151 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
     let _ = host.child.wait();
     Ok(())
 }
+
+/// Unix millis on the `entered` line immediately before the last `waiting`.
+#[cfg(debug_assertions)]
+fn entered_before_last_waiting(text: &str) -> Option<u128> {
+    let mut pending = None;
+    let mut found = None;
+    for line in text.lines() {
+        if let Some(raw) = line.strip_prefix("entered ") {
+            pending = raw.parse().ok();
+        } else if line == "waiting" {
+            found = pending;
+        }
+    }
+    found
+}
+
+/// AC-010-03 W4/T5. Once the pause has entered the writer lock (`waiting`), detach returns
+/// before that attempt writes `released` or `timeout`, and the elapsed time is under
+/// `busy_timeout` (5s). One second is not this gate. The outside lock stays held until the
+/// host later writes `timeout`. No CancelRun.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_detach_completes_before_the_writer_releases_or_times_out() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s4-detach-")
+        .tempdir()?;
+    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
+    let probe = dir.path().join("writer.probe");
+    let commands = dir.path().join("tui-commands");
+    let command_log = dir.path().join("tui-command-log");
+    let mut host = start_probed_host(&project, &home, &probe)?;
+    sqlite(
+        &project.join(".hoh/state.db"),
+        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+         c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+        "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
+           ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
+    )?;
+    let commands_s = commands.to_str().ok_or("commands path")?;
+    let log_s = command_log.to_str().ok_or("command log path")?;
+    let mut session = open_attach_with(
+        &project,
+        &home,
+        &[
+            ("HOH_DEBUG_TUI_COMMANDS", commands_s),
+            ("HOH_DEBUG_TUI_COMMAND_LOG", log_s),
+        ],
+    )?;
+    let mut holder = hold_immediate(&project.join(".hoh/state.db"))?;
+    let from = session.pty.output().len();
+    session.pty.send(b"\x03")?;
+    session.pty.wait_for("暂停", from, WAIT)?;
+    session.pty.send(b"\x1b[B")?;
+    // A cell update moves `>` onto 暂停. The raw stream does not keep those two glyphs adjacent.
+    pty::screen_until(&session.pty, 30, 100, WAIT, |screen| {
+        screen.contains("> 暂停")
+    })?;
+    session.pty.send(b"\r")?;
+    let end = std::time::Instant::now() + Duration::from_secs(8);
+    let entered = loop {
+        let text = probe_text(&probe);
+        if let Some(millis) = entered_before_last_waiting(&text) {
+            if text.lines().any(|line| line == "timeout") {
+                return Err(format!("the writer timed out before detach:\n{text}").into());
+            }
+            break millis;
+        }
+        if std::time::Instant::now() >= end {
+            return Err(format!(
+                "writer never reported waiting while the lock was held:\n{}",
+                probe_text(&probe)
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // The editor is empty, so this Ctrl+C opens 脱离 at index 0.
+    assert_eq!(session.detach()?, Some(0));
+    let detach_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let elapsed = detach_ms.saturating_sub(entered);
+    let at_exit = probe_text(&probe);
+    let span = at_exit
+        .split_once(&format!("entered {entered}"))
+        .map(|(_, rest)| rest)
+        .ok_or("the entered line disappeared")?;
+    assert!(
+        !span
+            .lines()
+            .any(|line| line == "released" || line == "timeout"),
+        "detach returned after the writer released or timed out ({elapsed} ms):\n{at_exit}"
+    );
+    // Default busy_timeout is 5s. A 1s bound is a reference measurement, not this assertion.
+    assert!(
+        elapsed < 5_000,
+        "detach took {elapsed} ms from entered, which is not under busy_timeout"
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let text = probe_text(&probe);
+        if text.lines().any(|line| line == "timeout") {
+            assert!(
+                holder.try_wait()?.is_none(),
+                "the outside lock was gone when the writer timed out"
+            );
+            let head = text
+                .split_once(&format!("entered {entered}"))
+                .and_then(|(_, rest)| rest.split_once("timeout"))
+                .map(|(before, _)| before)
+                .ok_or("timeout was not after the contended entered line")?;
+            assert!(
+                !head.lines().any(|line| line == "released"),
+                "the writer took the lock before timing out:\n{text}"
+            );
+            break;
+        }
+        if std::time::Instant::now() >= until {
+            return Err(format!(
+                "the writer did not time out while the lock stayed held:\n{}",
+                probe_text(&probe)
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let trace = std::fs::read_to_string(&commands).unwrap_or_default();
+    let log = std::fs::read_to_string(&command_log).unwrap_or_default();
+    assert!(
+        !trace.lines().any(|line| line == "CancelRun") && !log.contains("CancelRun"),
+        "detach sent CancelRun:\n{trace}\n{log}"
+    );
+    assert_eq!(
+        scalar(
+            &project,
+            "SELECT count(*) FROM commands WHERE kind = 'CancelRun'",
+        )?,
+        "0",
+        "detach persisted a CancelRun"
+    );
+    let _ = holder.kill();
+    let _ = holder.wait();
+    let _ = host.child.kill();
+    let _ = host.child.wait();
+    Ok(())
+}
