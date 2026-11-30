@@ -3969,14 +3969,13 @@ fn m4a_050_pty_wrapped_message_keeps_command_error_visible() -> R {
             shown.contains("未知命令") && !shown.contains("OLD_HEAD"),
             "a wrapped message hid the command error or kept its head on screen:\n{shown}"
         );
-        // Exactly one PageUp (M4T02S4-115). With the `/nope` exchange reserved (2 rows), the
-        // 24-row frame leaves 19 scrollable rows. No question holds rows, so the last page is
-        // min(inputs, 19 / 2) = 9 input-state rows (31 queued inputs: the fixture's 30 and
-        // OLD_HEAD) and 10 dialogue rows. The replayed notices of the 30 inputs sit above
-        // OLD_HEAD's settled block. That block is 26 wrapped rows (3012 cells at 120) and its
-        // receipt row, so its first row is 27 - 10 = 17 rows above the last page's dialogue,
-        // plus the live notices of OLD_HEAD that arrived after it settled (none or one). One
-        // page of 19 rows therefore reaches it, and a second press is not needed.
+        // Exactly two PageUps (M4T02S4-115), computed from the fixture. The run is BLOCKED on
+        // its spec question, so the question block (5 rows) and the `/nope` exchange (2 rows)
+        // leave 14 of the 21 body rows to scroll: a page is 14 rows. OLD_HEAD's settled block
+        // is 26 rows (3012 cells at 120). Below it are R more rows: its receipt, the input rows
+        // the cap keeps (31 queued inputs: the fixture's 30 and OLD_HEAD) and OLD_HEAD's live
+        // notices, so 3 <= R <= 14 and its first row is 26 + R (29..40) rows above the end.
+        // After one PageUp the window holds rows 15..28 from the end, after two rows 29..42.
         let quiet: i64 = world
             .query(&format!(
                 "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}'"
@@ -3992,11 +3991,22 @@ fn m4a_050_pty_wrapped_message_keeps_command_error_visible() -> R {
             "31",
             "the fixture's input count the page arithmetic uses"
         );
+        let x_rows = |s: &str| {
+            s.lines()
+                .filter(|line| !line.is_empty() && line.chars().all(|c| c == 'x'))
+                .count()
+        };
+        pty.send_and_wait_until_read(&child, b"\x1b[5~", WAIT)?;
+        let one = pty::screen_until(&pty, rows, cols, WAIT, |s| x_rows(s) >= 14)?;
+        assert!(
+            !one.contains("OLD_HEAD"),
+            "one PageUp already reached the head, the count is not two:\n{one}"
+        );
         pty.send_and_wait_until_read(&child, b"\x1b[5~", WAIT)?;
         let older = pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("OLD_HEAD"))?;
         assert!(
             older.contains("OLD_HEAD"),
-            "one PageUp did not reach the wrapped message:\n{older}"
+            "two PageUps did not reach the wrapped message:\n{older}"
         );
         pty.send_and_wait_until_read(&child, b"\x1b[6~", WAIT)?;
         let tail = pty::screen_until(&pty, rows, cols, WAIT, |s| {
