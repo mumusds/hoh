@@ -373,13 +373,13 @@ class Wrap:
         env = dict(self.env, **{EXEC_ENV: self.exec_id, OUT_ENV: str(out)})
         gate = Gated(self.argv, prefix=self.scope_argv(), env=env, start_new_session=True)
         child = gate.child
-        cgroup, end = None, Deadline.after(SCOPE_REACH_S)
-        while not end.reached() and child.poll() is None:
+        def placed():
+            if child.poll() is not None:
+                return None
             cg = cgroup_of(child.pid)
-            if cg.endswith('/' + self.unit):
-                cgroup = cg if end.accept(clock_now()) else None   # M4T03R23-100 pattern a: late is not reached
-                break
-            end.sleep(0.01)
+            return cg if cg.endswith('/' + self.unit) else None
+        reached = Deadline.after(SCOPE_REACH_S).wait(placed, 0.01, until=lambda: child.poll() is not None)
+        cgroup = reached.value if reached.ok else None   # M4T03R23-100 pattern a: late is not reached
         state = show(self.unit, self.env) if cgroup else {}
         ident = lifecycle.cgroup_id(cgroup) if cgroup else None
         leader = {'pid': child.pid}

@@ -98,13 +98,13 @@ def run_helper(argv, timeout=HELPER_S):
     if bound.expired():
         raise ReadbackError(f'the budget ended before {argv[1:2]}')
     try:
-        result = owned.run([str(a) for a in argv], capture_output=True, text=True, timeout=bound.remaining())
+        got = bound.call(lambda: owned.run([str(a) for a in argv], capture_output=True, text=True,
+                                           timeout=bound.remaining()), success=lambda _result: True)
     except subprocess.TimeoutExpired:
         raise ReadbackError(f'{argv[1:2]} did not answer within its bound') from None
-    done = deadline.now()
-    if not bound.accept(done):
-        raise ReadbackError(f'{argv[1:2]} answered {round(bound.late(done), 3)} s after its bound')
-    return result
+    if not got.ok:
+        raise ReadbackError(f'{argv[1:2]} answered {round(got.late, 3)} s after its bound')
+    return got.value
 
 
 def select(helper, db, sql, mode='--immutable', columns=False, timeout=HELPER_S):

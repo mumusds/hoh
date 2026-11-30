@@ -24,11 +24,12 @@ LIMIT = 1048576
 
 
 class Client:
-    def __init__(self, project):
+    def __init__(self, project, ledger):
         self.err = open(Path(project).parent / 'client.stderr', 'w+b')
         hoh = Path(os.environ['HOME']) / '.local/bin/hoh'
-        self.p = subprocess.Popen([str(hoh), 'attach', 'r3-no-such-run', '--output', 'json'], cwd=project,
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=self.err)
+        # DC-R23c item 1: a duty of the clone ledger's child, so the clone stops it on every exit.
+        self.p = ledger.popen([str(hoh), 'attach', 'r3-no-such-run', '--output', 'json'], cwd=project,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=self.err)
 
     def poll(self):
         return self.p.poll()
@@ -65,7 +66,7 @@ def prefill(log):
 def main(variant, project, unit, out):
     project = Path(project)
     hoh = project / '.hoh'
-    launch = backfill.Launch(client=lambda: Client(project), unit=lambda pid: show(unit),
+    launch = backfill.Launch(client=lambda ledger: Client(project, ledger), unit=lambda pid: show(unit),
                              stop=lambda: systemctl('stop', unit))
     hooks = backfill.Hooks()
     if variant == 'delayed_signal':

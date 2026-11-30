@@ -16,7 +16,6 @@ import hashlib, http.client, json, os, shutil, subprocess, threading, time, trac
 from pathlib import Path
 
 import candidate_readback
-import deadline
 import lifecycle
 import owned
 import private
@@ -52,9 +51,11 @@ def check(step, cond, detail):
 
 class Chain:
     def __init__(self, priv: private.Private, path: str, candidate_hoh: Path, m4_measure: Path, helper: Path,
-                 developer: str = 'hold'):
+                 developer: str = 'hold', *, ledger: Owned):
         assert path in ('service', 'scope')
         self.p, self.path, self.developer = priv, path, developer
+        # DC-R23c item 1: the path's ledger (measure.run's): every client and the driver are children of it.
+        self.ledger = ledger
         self.candidate, self.m4_measure, self.helper = Path(candidate_hoh), Path(m4_measure), Path(helper)
         self.base = priv.root / path
         self.project = self.base / 'p'
@@ -149,8 +150,8 @@ class Chain:
         if resume:
             argv += ['--resume', resume]
         self.clients += 1
-        rec = self.p.client(self.p_client_number(), argv, cwd=self.project, path_env=self.search_path(),
-                            poll=self.register_host_early)
+        rec = self.p.client(self.p_client_number(), argv, cwd=self.project, ledger=self.ledger,
+                            path_env=self.search_path(), poll=self.register_host_early)
         rec['step'] = step
         self.record['clients'].append(rec)
         check(step, rec['exit_code'] == 0, {'client': rec['unit'], 'exit': rec['exit_code'], 'stderr': rec['stderr'][-2000:]})
@@ -303,14 +304,14 @@ class Chain:
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def wait(self, step, what, predicate, seconds=60):
-        bound = Deadline.after(seconds)
-        while not bound.expired():
+        def observed():
             if self.event_error:
                 raise StepFailed(step, {'events': self.event_error})
-            value = predicate()
-            if value and bound.accept(deadline.now()):   # M4T03R23-100 pattern a: judged when the observation completed
-                return value
-            bound.sleep(0.05)
+            return predicate()
+        # DC-R23c item 3: judged when the observation completed (an observation after the bound is none).
+        got = Deadline.after(seconds).wait(observed)
+        if got.ok:
+            return got.value
         raise StepFailed(step, f'{what}: not observed within {seconds}s; last events: {self.events[-5:]}')
 
     def caught_up(self, step, snapshot, what):
@@ -346,6 +347,8 @@ class Chain:
         draft = self.cli(3, 'm4 draft')['run_id']
         team = self.get(f'/v1/runs/{draft}/team')
         check(1, len(team['items']) == 6 and all(m['agent'] == 'claude' for m in team['items']), team)
+        # M4T03R23-503: the negative match only once this connection's stream reached what the projection reflects.
+        self.caught_up(1, self.snapshot(draft), 'the draft snapshot')
         check(1, not self.matching('config.invalid'), self.matching('config.invalid'))
         self.step(1, team)
         self.wait(2, 'compat suite', lambda: self.matching('compat.suite_completed'))
@@ -583,7 +586,7 @@ class Chain:
             if self.driver.streams.get('ok'):
                 self.load(proven['approved'], on_run=self.driver.load_run)
                 self.close()
-            self.driver.wait()
+            self.driver.wait_exit()
             self.record['status'] = 'PASS' if self.driver.streams.get('ok') else 'FAIL'
             if not self.driver.streams.get('ok'):
                 self.record.update(reason=self.driver.streams.get('reason', 'DRIVER_STREAMS'), step=14)
@@ -601,6 +604,16 @@ class Chain:
         if self.record['cancel_errors'] and self.record['status'] == 'PASS':
             self.record.update(status='FAIL', reason='SETUP_STEP_FAILED', step='end', detail=self.record['cancel_errors'])
         return self.record
+
+    def host_ended(self) -> bool:
+        """A fresh readback of the host's end (the path ledger's host duty, DC-R23c item 2): its unit inactive or
+        failed and its process gone; no host started is ended."""
+        unit = self.host_unit() if self.host is not None or self.path == 'service' else None
+        if unit is None:
+            return True
+        state = self.p.show(unit, 'ActiveState,SubState,MainPID')
+        gone = self.host is None or not alive_as(self.host['pid'], self.host['start_time'])
+        return state.get('ActiveState') in ('inactive', 'failed') and gone
 
     def stop_host(self) -> dict:
         """D-R2-4: the service path's host stops before the next path's load (group teardown proves it later). The stop
@@ -635,9 +648,10 @@ class Driver:
         self.rec = None
         self.streams = {}
         self.done = False
-        # DC-R23b item 2 (M4T03R23-301): the launcher service and its scope are this driver's from before their
-        # systemd-run; finish() stops them by name and reads back whether they ended.
-        self.owner = Owned(f'driver-{chain.path}')
+        # DC-R23b item 2, DC-R23c item 1 (M4T03R23-301, -400): the launcher service and its scope are duties of this
+        # driver's child of the path ledger from before their systemd-run; finish() stops them by name (the launcher
+        # first) and reads back whether they ended.
+        self.owner = chain.ledger.child(f'driver-{chain.path}')
 
     def start(self) -> None:
         c = self.chain
@@ -658,18 +672,18 @@ class Driver:
         self.rec['streams'] = self.streams
 
     def wait_file(self, name: str, seconds: float) -> dict:
-        bound = Deadline.after(seconds)
-        while not bound.expired():
+        def read():
             try:
-                value = json.loads((self.dir / name).read_text())
-                if bound.accept(deadline.now()):   # M4T03R23-100 pattern a: read only after the wait is not within it
-                    return value
+                return {'value': json.loads((self.dir / name).read_text())}
             except (OSError, ValueError):
                 pass
             if (self.dir / 'driver.exit').exists():
                 raise SetupError('DRIVER_ENDED', {'waiting_for': name, 'exit': (self.dir / 'driver.exit').read_text().strip(),
                                                   'stderr': self.stderr()})
-            bound.sleep(0.02)
+            return None
+        got = Deadline.after(seconds).wait(read, 0.02)   # DC-R23c item 3: read only after the wait is not within it
+        if got.ok:
+            return got.value['value']
         raise SetupError('DRIVER_TIMEOUT', {'waiting_for': name, 'stderr': self.stderr()})
 
     def stderr(self) -> str:
@@ -683,12 +697,9 @@ class Driver:
         tmp.write_text(json.dumps({'run_id': run}))
         tmp.rename(self.dir / 'load.json')
 
-    def wait(self, seconds: float = 1200) -> None:
-        bound = Deadline.after(seconds)
-        while not ((self.dir / 'driver.exit').exists() and bound.accept(deadline.now())):   # seen late is not seen
-            if bound.expired():
-                raise SetupError('DRIVER_TIMEOUT', {'waiting_for': 'driver.exit', 'stderr': self.stderr()})
-            bound.sleep(0.2)
+    def wait_exit(self, seconds: float = 1200) -> None:
+        if not Deadline.after(seconds).wait((self.dir / 'driver.exit').exists, 0.2):   # seen late is not seen
+            raise SetupError('DRIVER_TIMEOUT', {'waiting_for': 'driver.exit', 'stderr': self.stderr()})
         self.done = True
 
     def finish(self) -> dict:

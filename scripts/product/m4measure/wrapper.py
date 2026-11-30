@@ -83,12 +83,10 @@ def start_guardian(exec_id: str, state: Path, sock: Path, real_env: dict) -> dic
     r = owned.run(argv, env=real_env, capture_output=True, text=True, timeout=SYSTEMD_RUN_S)
     if r.returncode != 0:
         raise client.GuardianError(f'systemd-run of {unit} failed ({r.returncode}): {r.stderr.strip()}')
-    bound = Deadline.after(GUARDIAN_SOCKET_S)
-    while not sock.exists():
-        if bound.expired():
-            raise client.GuardianError(f'{unit} did not open {sock}')
-        bound.sleep(0.05)
-    if not bound.accept(clock_now()):   # M4T03R23-100 pattern a: seen only after the wait is not within it
+    opened = Deadline.after(GUARDIAN_SOCKET_S).wait(sock.exists, 0.05)
+    if not opened.value:
+        raise client.GuardianError(f'{unit} did not open {sock}')
+    if not opened.ok:   # M4T03R23-100 pattern a: seen only after the wait is not within it
         raise client.GuardianError(f'{unit} did not open {sock} within {GUARDIAN_SOCKET_S} s')
     show = owned.run(['systemctl', '--user', 'show', unit, '-p', 'MainPID,ControlGroup,InvocationID,ActiveState,RuntimeMaxUSec'],
                      env=real_env, capture_output=True, text=True, timeout=SHOW_S).stdout
