@@ -1827,8 +1827,8 @@ async fn m4t03s5_205_artifact_search_refuses_a_fifo_without_opening_it() -> R {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
-async fn m4low4_004_artifact_search_never_blocks_on_a_fifo_renamed_onto_the_path_after_its_checks() -> R
-{
+async fn m4low4_004_artifact_search_never_blocks_on_a_fifo_renamed_onto_the_path_after_its_checks()
+-> R {
     // M4LOW4-004: a check on the path before the open leaves a window in which a FIFO can take the file's place;
     // a blocking open would then wait for a writer on the begun-counted search thread. The file is opened
     // nonblocking without following a final symlink, and its type is checked on the open descriptor. The debug seam
