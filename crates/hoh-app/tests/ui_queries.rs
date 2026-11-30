@@ -3005,3 +3005,7 @@ mod ui_queries {
     mod cr044_world;
     mod s3_projection_ui;
 }
+
+#[cfg(debug_assertions)]
+#[path = "ui_queries/s3_one_h.rs"]
+mod s3_one_h;

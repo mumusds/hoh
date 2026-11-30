@@ -1019,11 +1019,16 @@ pub(super) fn run_projection(
 ) -> Result<Option<RunProjection>, PersistError> {
     conn.execute_batch("BEGIN").map_err(sqlite_error)?;
     let read = (|| {
+        let watermark = max_seq(conn)?;
+        #[cfg(debug_assertions)]
+        super::ui_projection::debug_pause_ui_projection(
+            run_id,
+            super::ui_projection::DebugUiProjectionReadPoint::AfterWatermark,
+        );
         let Some((run, _)) = snapshot_rows(conn, run_id)? else {
             return Ok(None);
         };
         let team = super::team::view(conn, run_id, &run.project_id, resource_version)?;
-        let watermark = max_seq(conn)?;
         let Some(acceptance) = super::snapshot::view_in(conn, run_id, watermark)? else {
             return Ok(None);
         };
