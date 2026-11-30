@@ -1277,13 +1277,13 @@ fn kind_registry_source_guard_rejects_bypasses() -> R {
     Ok(())
 }
 
-#[test]
-fn kind_registry_completeness_derived_from_code() -> R {
-    // Completeness derived from the production sources themselves, never a hand-written list.
-    let sources = product_sources()?;
+/// The `ProducedEventKind::<Variant>` names that product sources reference: the completeness scan of
+/// [`scan_registry_guard`] and `kind_registry_completeness_derived_from_code`, derived from the production sources
+/// themselves, never a hand-written list.
+fn referenced_variants(sources: &[(PathBuf, String)]) -> std::collections::BTreeSet<String> {
     let mut referenced = std::collections::BTreeSet::new();
     let needle = "ProducedEventKind::";
-    for (_, text) in &sources {
+    for (_, text) in sources {
         let mut cursor = 0;
         while let Some(rel) = text[cursor..].find(needle) {
             let start = cursor + rel + needle.len();
@@ -1298,6 +1298,139 @@ fn kind_registry_completeness_derived_from_code() -> R {
             }
         }
     }
+    referenced
+}
+
+/// The registry guard of AC-013-04 (M4-T06 S1): the produced-kind registry admits no unregistered variant, so no
+/// dynamic producer branch can output one.
+/// 1. No product source passes `extra:` to `define_produced_event_kinds!`: an `extra` variant is in the enum but in
+///    neither `ALL` nor `parse` (`product_sources` leaves doc comments out, so the compile-fail doctest is not scanned).
+/// 2. The macro's `class()` match has no wildcard arm: with one, an unclassified variant compiles.
+/// 3. No product source names a `ProducedEventKind::<Variant>` that `ALL` does not register.
+fn scan_registry_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
+    let mut violations = Vec::new();
+    let registered: std::collections::BTreeSet<String> = ProducedEventKind::ALL
+        .iter()
+        .map(|k| format!("{k:?}"))
+        .collect();
+    for variant in referenced_variants(sources) {
+        if !registered.contains(&variant) {
+            violations.push(format!("unregistered ProducedEventKind::{variant}"));
+        }
+    }
+    let macro_call = "define_produced_event_kinds!(";
+    let mut saw_class = false;
+    for (path, text) in sources {
+        let mut cursor = 0;
+        while let Some(rel) = text[cursor..].find(macro_call) {
+            let open = cursor + rel + macro_call.len() - 1;
+            cursor = open + 1;
+            let Some(close) = matching_paren(text, open) else {
+                violations.push(format!(
+                    "{}: unclosed define_produced_event_kinds! call",
+                    path.display()
+                ));
+                continue;
+            };
+            if has_ident(&text[open + 1..close], "extra") {
+                violations.push(format!(
+                    "{}: define_produced_event_kinds! with an extra (unregistered) variant",
+                    path.display()
+                ));
+            }
+        }
+        if text.contains("macro_rules! define_produced_event_kinds")
+            && let Some(class) = body(text, "class")
+        {
+            saw_class = true;
+            if has_wildcard_arm(class) {
+                violations.push(format!(
+                    "{}: the class() match of define_produced_event_kinds! has a wildcard arm",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if !saw_class {
+        violations.push(
+            "kinds.rs: the class() match of define_produced_event_kinds! not found".to_owned(),
+        );
+    }
+    violations
+}
+
+/// The index of the `)` matching the `(` at `open`, skipping literals and comments.
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut i = open;
+    let mut depth = 0usize;
+    while i < n {
+        if let Some(next) = skip_rust_literal_or_comment(text, i) {
+            i = next;
+            continue;
+        }
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `text` names the identifier `ident` as a token (not inside a longer identifier, a string or a comment).
+fn has_ident(text: &str, ident: &str) -> bool {
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = text.as_bytes();
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find(ident) {
+        let at = cursor + rel;
+        cursor = at + ident.len();
+        let before_ok = at == 0 || !is_ident(b[at - 1]);
+        let after_ok = cursor >= b.len() || !is_ident(b[cursor]);
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `text` has a wildcard match arm `_ =>` (outside strings and comments).
+fn has_wildcard_arm(text: &str) -> bool {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i < n {
+        if let Some(next) = skip_rust_literal_or_comment(text, i) {
+            i = next;
+            continue;
+        }
+        if b[i] == b'_' && (i + 1 >= n || !(b[i + 1].is_ascii_alphanumeric() || b[i + 1] == b'_')) {
+            let mut j = i + 1;
+            while j < n && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j + 1 < n && b[j] == b'=' && b[j + 1] == b'>' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[test]
+fn kind_registry_completeness_derived_from_code() -> R {
+    // Completeness derived from the production sources themselves, never a hand-written list.
+    let sources = product_sources()?;
+    let referenced = referenced_variants(&sources);
     assert!(
         !referenced.is_empty(),
         "expected production code to reference ProducedEventKind variants"
@@ -1367,6 +1500,142 @@ fn every_events_insert_is_the_insert_function() -> R {
         body(&writer, "insert").map(|b| b.matches("INSERT INTO events").count()),
         Some(1)
     );
+    Ok(())
+}
+
+/// AC-013-04 / TEST-013-04 (M4-T06 S1): the product is clean under the construction/INSERT guard and the registry
+/// guard, and each bypass negative is detected on its own: a raw kind string where a cancel branch's variant belongs,
+/// a second `INSERT INTO events`, and an unregistered dynamic branch (the unclassified variant itself is the
+/// `test_013_04_doctests` compile-fail negative in `kinds.rs`). A negative a guard lets through fails this test.
+#[test]
+fn test_013_04_source_guards_refuse_each_bypass_or_fail() -> R {
+    let base = product_sources()?;
+    assert_eq!(scan_event_write_guard(&base), Vec::<String>::new());
+    assert_eq!(scan_registry_guard(&base), Vec::<String>::new());
+
+    let mut detected: Vec<(&'static str, bool)> = Vec::new();
+    let mut check = |label: &'static str, needle: &str, hits: &[String]| {
+        let hit = hits.iter().any(|v| v.contains(needle));
+        if !hit {
+            eprintln!("NOT DETECTED {label}: the guard reported {hits:?}");
+        }
+        detected.push((label, hit));
+    };
+    let fake = |name: &str| PathBuf::from(format!("crates/hoh-core/src/persistence/{name}"));
+
+    // Negative 1: a cancel branch turned back into a string kind at a construction site, three spellings.
+    for (label, expr) in [
+        (
+            "raw_kind.format!",
+            "format!(\"cancel.{}\", signal.as_str())",
+        ),
+        ("raw_kind.literal.to_owned", "\"cancel.sigkill\".to_owned()"),
+        (
+            "raw_kind.replace",
+            "\"lease.inspected\".replace(\"lease\", \"cancel\")",
+        ),
+    ] {
+        let mut raw = base.clone();
+        raw.push((
+            fake("control_string.rs"),
+            format!(
+                "fn step(signal: Signal) -> NewEvent {{ NewEvent {{ project_id: p, event_id: id, run_id: None, kind: {expr}, payload: json!({{}}), intent: Intent::Progress }} }}"
+            ),
+        ));
+        check(
+            label,
+            "non-ProducedEventKind kind expression",
+            &scan_event_write_guard(&raw),
+        );
+    }
+
+    // Negative 2: a second INSERT INTO events outside writer::insert (plain and schema-qualified).
+    for (label, sql) in [
+        (
+            "bypass_insert.plain",
+            "INSERT INTO events(project_id) VALUES (?1)",
+        ),
+        (
+            "bypass_insert.schema_qualified",
+            "INSERT OR IGNORE INTO main.events(project_id) VALUES (?1)",
+        ),
+    ] {
+        let mut bypass = base.clone();
+        bypass.push((fake("bypass.rs"), format!("const SQL: &str = \"{sql}\";")));
+        check(
+            label,
+            "bypass INSERT INTO events",
+            &scan_event_write_guard(&bypass),
+        );
+    }
+
+    // Negative 3: an unregistered dynamic branch, three ways.
+    // (a) The production registry invocation gains an `extra:` variant: in the enum, in neither ALL nor parse.
+    let mut extra = base.clone();
+    {
+        let text = extra
+            .iter_mut()
+            .find(|(p, _)| p.ends_with("src/kinds.rs"))
+            .map(|(_, t)| t)
+            .ok_or("kinds.rs missing")?;
+        let before = text.clone();
+        *text = text.replacen(
+            "define_produced_event_kinds!(ProducedEventKind);",
+            "define_produced_event_kinds!(ProducedEventKind, extra: CancelZombie);",
+            1,
+        );
+        assert_ne!(&*text, &before, "the registry invocation was not rewritten");
+    }
+    check(
+        "unregistered_branch.extra_variant",
+        "extra (unregistered) variant",
+        &scan_registry_guard(&extra),
+    );
+    // (b) The class() match gains a wildcard arm, with which an unclassified variant compiles.
+    let mut wildcard = base.clone();
+    {
+        let text = wildcard
+            .iter_mut()
+            .find(|(p, _)| p.ends_with("src/kinds.rs"))
+            .map(|(_, t)| t)
+            .ok_or("kinds.rs missing")?;
+        let before = text.clone();
+        *text = text.replacen(
+            "$( Self::$variant => $layers, )*\n                }",
+            "$( Self::$variant => $layers, )*\n                    _ => &[],\n                }",
+            1,
+        );
+        assert_ne!(&*text, &before, "the class() match was not rewritten");
+    }
+    check(
+        "unregistered_branch.wildcard_class_arm",
+        "wildcard arm",
+        &scan_registry_guard(&wildcard),
+    );
+    // (c) A branch returns a variant the registry does not list.
+    let mut rogue = base.clone();
+    rogue.push((
+        fake("kinds_rogue.rs"),
+        "fn branch(step: SettleStep) -> ProducedEventKind { match step { _ => ProducedEventKind::CancelZombie } }"
+            .to_owned(),
+    ));
+    check(
+        "unregistered_branch.unlisted_variant",
+        "unregistered ProducedEventKind::CancelZombie",
+        &scan_registry_guard(&rogue),
+    );
+
+    let missed: Vec<&str> = detected
+        .iter()
+        .filter(|(_, hit)| !hit)
+        .map(|(label, _)| *label)
+        .collect();
+    assert_eq!(
+        missed,
+        Vec::<&str>::new(),
+        "bypass negatives the guards let through"
+    );
+    assert_eq!(detected.len(), 8);
     Ok(())
 }
 
