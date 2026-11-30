@@ -4559,4 +4559,22 @@ class R23bSetupStream(unittest.TestCase):
         c=self.chain(snap,early,[running])
         with self.assertRaises(self.Stop) as e:c.load([spec])
         self.assertEqual(e.exception.args,(13,));self.assertEqual([s['step'] for s in c.steps],[10,12,11])
+
+
+class R23bReconnectWindow(unittest.TestCase):
+    """M4T03R23-201: ADR-042 decision 2's reconnect disconnects in the middle of the load (around its count/2-th
+    marker); derive.evaluate requires the marker within count/10 of count/2, as the driver's self-report does
+    (crates/hoh-app/examples/m4_measure/parts.rs)."""
+    def test_the_disconnect_marker_lies_around_the_middle_of_the_load(self):
+        import derive
+        facts={'status':'PASS','committed_seqs':list(range(10000)),'received_seqs':list(range(10000)),
+               'last_seq':10100,'last_event_id':10100,'clock':{'agent_boot_id':'boot','driver_boot_id':'boot',
+               'agent_time_ns':1,'driver_time_ns':1},'auth':{'valid':200,'missing':403,'wrong':403,'host':403}}
+        for marker in (5000,4000,6000,5001):
+            self.assertEqual(derive.evaluate('sse_reconnect',[],dict(facts,marker_at_disconnect=marker))['status'],
+                             'PASS',marker)
+        for marker in (0,1,3999,6001,9999,10000):
+            self.assertEqual(derive.evaluate('sse_reconnect',[],dict(facts,marker_at_disconnect=marker)),
+                             {'status':'FAIL','reason':'RECONNECT'},marker)
+
 if __name__=='__main__':unittest.main()

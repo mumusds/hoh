@@ -27,6 +27,9 @@ def result(status, reason=None, **detail):
     return {'status': status, **({'reason': reason} if reason else {}), **detail}
 
 
+LOAD_COUNT = 10000   # the load's markers (decision 2): the reconnect window is LOAD_COUNT/2 +- LOAD_COUNT/10
+
+
 def evaluate(subscenario: str, samples: list[dict], facts: dict) -> dict:
     """Decide from observations; a driver's PASS cannot hide a slow, incomplete or malformed run."""
     try:
@@ -92,7 +95,11 @@ def _evaluate(subscenario, samples, f):
         if {s['seq'] for s in samples} - set(received):
             return result('FAIL', 'SAMPLE_SEQ')
     elif subscenario == 'sse_reconnect':
-        if f['last_seq'] != f['last_event_id'] or not 0 < f['marker_at_disconnect'] < 10000:
+        # ADR-042 decision 2: the disconnect lies in the middle of the load, within LOAD_COUNT/10 of its
+        # LOAD_COUNT/2-th marker (M4T03R23-201; the driver disconnects at the first marker >= LOAD_COUNT/2).
+        marker = f['marker_at_disconnect']
+        if f['last_seq'] != f['last_event_id'] or not isinstance(marker, int) or isinstance(marker, bool) \
+                or abs(marker - LOAD_COUNT // 2) > LOAD_COUNT // 10:
             return result('FAIL', 'RECONNECT')
     return result('PASS')
 
