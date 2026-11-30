@@ -99,6 +99,14 @@ pub(super) enum StmtId {
     ImmutableRunProject,
     ImmutableCandidateMeta,
     ImmutableEvidenceCandidate,
+    UiIndexSchemaReady,
+    LiveFailureProject,
+    LiveBoundaryInvalidate,
+    IterationBounds,
+    IterationRangeInsert,
+    IterationRangeClose,
+    AttemptRoleFacts,
+    SessionKnown,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

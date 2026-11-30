@@ -965,6 +965,11 @@ pub(super) fn assert_cr046_maintenance_registered() {
         !unregistered(include_str!("../ui/baseline.rs")),
         "CR046 maintenance must use registered, counted SQL on the writer connection"
     );
+    let live = cr046_501_live_path_raw_sql(include_str!("../ui.rs"));
+    assert!(
+        live.is_empty(),
+        "CR046-501: the per-event live path issues unregistered SQL: {live:?}"
+    );
     let counted = include_str!("counted.rs");
     for forbidden in [
         ".prepare(",
@@ -985,4 +990,90 @@ fn cr046_rev2_maintenance_sql_bypass_guard() {
     assert!(unregistered(
         "fn publish(conn: &Connection) { conn.prepare(\"SELECT count(*) FROM ui_project_baseline_runs\"); }"
     ));
+}
+
+/// The functions every live event runs before and around the reducer (CR046-501).
+const CR046_501_LIVE_PATH: [&str; 4] =
+    ["inserted", "insert_live", "iteration_bounds", "index_base"];
+
+/// The body of `fn name(` in `source`, braces matched outside string and char literals.
+fn cr046_501_fn_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let head = format!("fn {name}(");
+    let start = source
+        .find(&head)
+        .unwrap_or_else(|| panic!("CR046-501: missing {head}"));
+    let bytes = source.as_bytes();
+    let (mut depth, mut i, mut open) = (0usize, start, None);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
+            b'{' => {
+                open.get_or_insert(i);
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[open.unwrap_or(start)..=i];
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    panic!("CR046-501: unbalanced {head}")
+}
+
+/// Raw SQL in the live path: a string literal that starts like a statement, or a connection
+/// query method called on anything other than a registered `stmt(..)` result.
+fn cr046_501_live_path_raw_sql(source: &str) -> Vec<String> {
+    let literal = regex::Regex::new(
+        r#"(?i)"\s*(SELECT|INSERT|UPDATE|DELETE|REPLACE|WITH|PRAGMA|BEGIN|COMMIT)\b"#,
+    )
+    .unwrap();
+    let direct = regex::Regex::new(r"\b(conn|tx|c)\s*\.\s*(prepare|prepare_cached|execute|execute_batch|query_row|query_map|query)\s*\(").unwrap();
+    let mut found = Vec::new();
+    for name in CR046_501_LIVE_PATH {
+        let body = cr046_501_fn_body(source, name);
+        for m in literal.find_iter(body).chain(direct.find_iter(body)) {
+            found.push(format!("{name}: {}", m.as_str()));
+        }
+    }
+    found
+}
+
+#[test]
+fn cr046_501_live_path_statements_are_registered() {
+    assert_eq!(
+        cr046_501_live_path_raw_sql(include_str!("../ui.rs")),
+        Vec::<String>::new()
+    );
+    // Negative canaries: each raw shape is reported in each live-path function.
+    for raw in [
+        "conn.query_row(\"SELECT 1\", [], |r| r.get(0))",
+        "conn.execute(sql, [])",
+        "let s = conn.prepare(q)?;",
+        "let q = \" insert into ui_iteration_ranges VALUES(1)\";",
+    ] {
+        for name in CR046_501_LIVE_PATH {
+            let source =
+                format!("fn {name}(conn: &Connection) {{ let k = format!(\"x/{{n}}\"); {raw} }}");
+            let others: Vec<String> = CR046_501_LIVE_PATH
+                .iter()
+                .filter(|n| **n != name)
+                .map(|n| format!("fn {n}() {{}}"))
+                .collect();
+            let found = cr046_501_live_path_raw_sql(&format!("{source}\n{}", others.join("\n")));
+            assert!(
+                !found.is_empty() && found.iter().all(|f| f.starts_with(name)),
+                "{name}: {raw}: {found:?}"
+            );
+        }
+    }
 }
