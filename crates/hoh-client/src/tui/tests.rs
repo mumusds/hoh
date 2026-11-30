@@ -6490,17 +6490,13 @@ fn s4_a_host_error_resolving_the_target_keeps_the_draft_and_the_target() {
                 token: "t".to_owned(),
             },
         );
-        super::resolve_target(
-            &mut app,
-            &conn,
-            &id,
-            "developer".to_owned(),
-            "kept".to_owned(),
-            "@developer kept".to_owned(),
-            false,
-            Some(run),
-            Some("R"),
-        );
+        let request = Request::ResolveTarget {
+            name: "developer".to_owned(),
+            text: "kept".to_owned(),
+            draft: "@developer kept".to_owned(),
+            role_only: false,
+        };
+        super::resolve_target(&mut app, &conn, &id, request, Some(run), Some("R"));
         assert_eq!(app.submission_state(), Some(State::Refused));
         assert_eq!(app.editor_text(), "@developer kept");
         assert_eq!(app.target_debug(), "developer");
@@ -6524,15 +6520,6 @@ fn s4_a_host_error_resolving_the_target_keeps_the_draft_and_the_target() {
         .into_iter()
         .next()
         .expect("resolution");
-    let Request::ResolveTarget {
-        name,
-        text,
-        draft,
-        role_only,
-    } = request
-    else {
-        panic!("{request:?}")
-    };
     let conn = super::Conn::new(
         dir.path(),
         HostInfo {
@@ -6541,9 +6528,7 @@ fn s4_a_host_error_resolving_the_target_keeps_the_draft_and_the_target() {
             token: "t".to_owned(),
         },
     );
-    super::resolve_target(
-        &mut app, &conn, &id, name, text, draft, role_only, None, None,
-    );
+    super::resolve_target(&mut app, &conn, &id, request, None, None);
     assert_eq!(app.submission_state(), Some(State::Discarded));
     assert_eq!(app.editor_text(), "");
     assert_eq!(History::load(dir.path()).entries(), ["@developer kept"]);
@@ -6757,7 +6742,7 @@ fn s4_pending_unresolved(app: &mut App, text: &str) -> String {
 }
 
 /// One exchange as the tests compare it: user line, aliases, answer, error.
-type Ex = (String, Vec<String>, Option<String>, Option<String>);
+type Ex = super::app::ExchangeSummary;
 
 /// What the state machine's tests observe after a fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6987,7 +6972,8 @@ fn apply(app: &mut App, id: &str, act: Act) {
 /// a POST fails `Bound x LocalRefusal`.
 #[test]
 fn s4_the_submission_state_machine_each_state_by_each_fact() {
-    /// One expected observation.
+    /// One expected observation: every field of `Seen`, spelled out per row.
+    #[allow(clippy::too_many_arguments)]
     fn s(
         state: Option<State>,
         editor: &str,
@@ -7048,9 +7034,17 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                 (Start::None, Act::Failed | Act::LocalRefusal | Act::Withdrawn) => {
                     s(None, "", "", &[], 0, false, None, &[], &[])
                 }
-                (Start::None, Act::Control) => {
-                    s(None, "", "", &[], 1, false, None, &[], &[pause.clone()])
-                }
+                (Start::None, Act::Control) => s(
+                    None,
+                    "",
+                    "",
+                    &[],
+                    1,
+                    false,
+                    None,
+                    &[],
+                    std::slice::from_ref(&pause),
+                ),
                 // ---------------- pending, resolved, nothing bound
                 (Start::Unbound, Act::Bound) => s(
                     Some(State::Pending),
@@ -7152,7 +7146,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     true,
                     None,
                     &[],
-                    &[pause.clone()],
+                    std::slice::from_ref(&pause),
                 ),
                 // ---------------- pending, C bound and POSTed
                 (Start::Bound, Act::Bound) => s(
@@ -7274,7 +7268,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     true,
                     None,
                     &[C],
-                    &[pause.clone()],
+                    std::slice::from_ref(&pause),
                 ),
                 // ---------------- accepted by the 202 for C
                 (Start::Accepted202, Act::Bound) => s(
@@ -7616,7 +7610,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     false,
                     Some(FAILED),
                     &[C],
-                    &[pause.clone()],
+                    std::slice::from_ref(&pause),
                 ),
                 // ---------------- discarded by a local refusal
                 (Start::Discarded, Act::Bound) => s(

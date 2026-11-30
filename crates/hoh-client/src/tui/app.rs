@@ -280,6 +280,10 @@ struct Submission {
     state: State,
 }
 
+/// One exchange as the state machine's tests compare it: user line, aliases, answer, error.
+#[cfg(test)]
+pub(crate) type ExchangeSummary = (String, Vec<String>, Option<String>, Option<String>);
+
 /// An input event whose id no submission knew when it came: drawn as the host fact it is, and
 /// bound to the submission once a 202 links its id (DC-M4T02S4b item 2).
 #[derive(Debug, Clone)]
@@ -2228,9 +2232,7 @@ impl App {
     /// Every exchange's user line, aliases, answer and error, oldest first (tests of the state
     /// machine).
     #[cfg(test)]
-    pub(crate) fn exchange_aliases(
-        &self,
-    ) -> Vec<(String, Vec<String>, Option<String>, Option<String>)> {
+    pub(crate) fn exchange_aliases(&self) -> Vec<ExchangeSummary> {
         self.exchanges
             .iter()
             .map(|exchange| {
