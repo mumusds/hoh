@@ -1042,6 +1042,24 @@ pub struct App {
     frame_body: std::cell::RefCell<FrameBody>,
     /// Follow-up input-history page queued by body scroll (CTO Q6, not a user exchange).
     pending_inputs_page: Option<InputsPageRequest>,
+    /// Host-bound draft kept verbatim until 202 or a pre-acceptance 503 (ADR-041 S4 decision 35).
+    held_draft: Option<String>,
+    /// Role selected by `@` / `/agent`, updated when resolution picks one role.
+    input_target: Option<String>,
+    /// A host-bound submit is waiting. Another Enter is not a new user command.
+    submit_in_flight: bool,
+}
+
+/// `/agent`, `@role`, plain input and a new-run goal stay in the editor until 202.
+/// Other slash commands clear the line immediately, as they did before AC-010-03.
+fn keeps_draft_until_accepted(command: &str) -> bool {
+    let head = command.split_whitespace().next().unwrap_or("");
+    match head {
+        "/settings" | "/plan" | "/build" | "/auto" | "/resume" | "/status" | "/help" | "/team"
+        | "/model" => false,
+        "/agent" => true,
+        _ => !command.starts_with('/'),
+    }
 }
 
 impl App {
@@ -1093,6 +1111,9 @@ impl App {
             local_seq: 0,
             frame_body: std::cell::RefCell::new(FrameBody::default()),
             pending_inputs_page: None,
+            held_draft: None,
+            input_target: None,
+            submit_in_flight: false,
         }
     }
 
@@ -1496,7 +1517,12 @@ impl App {
     }
 
     /// What was asked of the host since the last call, in order, each with its exchange.
+    ///
+    /// The product loop keeps a host-bound draft until HTTP returns. Library tests drain the
+    /// queue instead of that result, and only those builds release the hold here.
     pub fn take_bound_requests(&mut self) -> Vec<(String, Request)> {
+        #[cfg(test)]
+        self.release_held_draft_for_tests();
         let requests = std::mem::take(&mut self.requests);
         let ids = std::mem::take(&mut self.exchange_ids);
         ids.into_iter().zip(requests).collect()
@@ -1508,8 +1534,26 @@ impl App {
     /// request keeps its exchange id.
     #[cfg(test)]
     pub fn take_requests(&mut self) -> Vec<Request> {
+        self.release_held_draft_for_tests();
         self.exchange_ids.clear();
         std::mem::take(&mut self.requests)
+    }
+
+    /// Library tests never receive the worker result. Releasing here is not the product path:
+    /// the `hoh` binary is built without `cfg(test)`, so a second Enter stays blocked until
+    /// 202 or a refusal.
+    #[cfg(test)]
+    fn release_held_draft_for_tests(&mut self) {
+        if !self.submit_in_flight {
+            return;
+        }
+        self.submit_in_flight = false;
+        if let Some(draft) = self.held_draft.clone()
+            && self.editor.text() == draft
+        {
+            self.editor.clear();
+        }
+        self.held_draft = None;
     }
 
     fn exchange_index(&self, key: &str) -> Option<usize> {
@@ -1863,6 +1907,69 @@ impl App {
     #[cfg(test)]
     pub fn editor_text(&self) -> &str {
         self.editor.text()
+    }
+
+    /// Editor bytes for `HOH_DEBUG_TUI_DRAFT`. The product loop writes them; tests do not.
+    pub(crate) fn draft_debug(&self) -> &str {
+        self.editor.text()
+    }
+
+    /// Selected target for `HOH_DEBUG_TUI_DRAFT`. Empty when the draft names none.
+    pub(crate) fn target_debug(&self) -> &str {
+        self.input_target.as_deref().unwrap_or("")
+    }
+
+    /// The in-flight host submit ended without a 202 and without a pre-acceptance 503.
+    /// The editor still holds the text when this submit did not `take` it.
+    pub(crate) fn release_submit_hold(&mut self) {
+        self.submit_in_flight = false;
+        self.held_draft = None;
+    }
+
+    /// 202 arrived. Clear the editor only when the user has not edited the held draft since.
+    pub(crate) fn accept_held_draft(&mut self) {
+        if let Some(draft) = self.held_draft.take()
+            && self.editor.text() == draft
+        {
+            self.editor.clear();
+        }
+        self.input_target = None;
+        self.submit_in_flight = false;
+    }
+
+    /// Pre-acceptance 503. Put the held bytes back, drop the optimistic `你：` line, keep the target.
+    pub(crate) fn restore_unaccepted_draft(&mut self) {
+        if let Some(draft) = self.held_draft.clone() {
+            self.editor.set(&draft);
+        }
+        self.submit_in_flight = false;
+        self.drop_latest_unsettled();
+    }
+
+    fn drop_latest_unsettled(&mut self) {
+        let Some(id) = self.latest_id.clone() else {
+            return;
+        };
+        let Some(index) = self
+            .exchanges
+            .iter()
+            .position(|exchange| exchange.id == id && !exchange.settled)
+        else {
+            return;
+        };
+        self.exchanges.remove(index);
+        self.latest_id = None;
+    }
+
+    fn note_selected_target(&mut self, command: &str) {
+        let target = if let Some(rest) = command.trim().strip_prefix("/agent") {
+            rest.split_whitespace().next()
+        } else if let Some(rest) = command.trim().strip_prefix('@') {
+            rest.split_whitespace().next()
+        } else {
+            None
+        };
+        self.input_target = target.filter(|name| !name.is_empty()).map(str::to_owned);
     }
 
     /// Handle one key; `Some` when the user leaves.
@@ -2512,10 +2619,20 @@ impl App {
     }
 
     fn submit(&mut self) {
-        if self.editor.text().trim().is_empty() {
+        if self.editor.text().trim().is_empty() || self.submit_in_flight {
             return;
         }
-        let text = self.editor.take();
+        let raw = self.editor.text().to_owned();
+        // Slash commands that never POST a user input still clear the line. Host-bound text
+        // (`/agent`, `@`, plain input, a new run) stays until 202 or a pre-acceptance 503.
+        let text = if keeps_draft_until_accepted(raw.trim()) {
+            self.held_draft = Some(raw.clone());
+            self.submit_in_flight = true;
+            self.note_selected_target(raw.trim());
+            raw
+        } else {
+            self.editor.take()
+        };
         self.slash = None;
         self.pop_layer(Layer::Slash);
         self.browsing = None;
@@ -2660,6 +2777,7 @@ impl App {
         role_only: bool,
     ) {
         let Some(snapshot) = self.run.as_ref().map(|run| run.snapshot.clone()) else {
+            self.release_submit_hold();
             self.outcome(
                 exchange_id,
                 Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
@@ -2667,6 +2785,7 @@ impl App {
             return;
         };
         if name.is_empty() || text.is_empty() {
+            self.release_submit_hold();
             self.outcome(
                 exchange_id,
                 Outcome::error(
@@ -2712,10 +2831,13 @@ impl App {
             }
         }
         match roles.as_slice() {
-            [] => self.outcome(
-                exchange_id,
-                Outcome::error("输入未发送", format!("输入未发送：未知目标 {name}")),
-            ),
+            [] => {
+                self.release_submit_hold();
+                self.outcome(
+                    exchange_id,
+                    Outcome::error("输入未发送", format!("输入未发送：未知目标 {name}")),
+                );
+            }
             [role] => self.send_to(exchange_id, role.clone(), text.to_owned()),
             _ => {
                 self.target_picker = Some(TargetPicker {
@@ -2731,8 +2853,9 @@ impl App {
     }
 
     fn send_to(&mut self, exchange_id: &str, role: String, text: String) {
-        let said = format!("→ {role}：{text}");
-        self.outcome(exchange_id, Outcome::answer(said));
+        // The body stays in the editor and the command. A 32KiB line would hide the refusal.
+        self.input_target = Some(role.clone());
+        self.outcome(exchange_id, Outcome::answer(format!("→ {role}")));
         self.push_request(exchange_id.to_owned(), Request::InputTo { role, text });
     }
 
@@ -2767,11 +2890,13 @@ impl App {
                 self.target_picker = None;
                 self.pop_layer(Layer::Target);
                 self.editor.set(&draft);
+                self.release_submit_hold();
             }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.target_picker = None;
                 self.pop_layer(Layer::Target);
                 self.editor.clear();
+                self.release_submit_hold();
             }
             _ => {}
         }

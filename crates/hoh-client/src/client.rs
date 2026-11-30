@@ -1273,7 +1273,7 @@ pub fn parse_stream_open(status: u16, body: &[u8]) -> StreamOpenError {
     let code = value["code"]
         .as_str()
         .filter(|code| !code.is_empty())
-        .unwrap_or_else(|| match status {
+        .unwrap_or(match status {
             409 => "CONFLICT",
             410 => "CURSOR_EXPIRED",
             _ => "ERROR",

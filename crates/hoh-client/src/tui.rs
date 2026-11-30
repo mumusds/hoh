@@ -431,7 +431,7 @@ fn input_to(port: &impl Port, run_id: &str, text: &str, role: Option<&str>) -> S
         },
     ) {
         Ok(accepted) => accepted,
-        Err(f) => return said(format!("输入未受理：{}：{}", f.code, f.message)),
+        Err(f) => return said(input_refusal(&f)),
     };
     let mut sent = Sent {
         said: Vec::new(),
@@ -734,6 +734,23 @@ fn refusal_mark(failure: &Failure) -> &'static str {
     }
 }
 
+/// SendInput refusal. `STORAGE_LOW_SPACE` names the three byte counts and is not a generic 503.
+fn input_refusal(failure: &Failure) -> String {
+    if failure.status == Some(503) && failure.code == "STORAGE_LOW_SPACE" {
+        let available = failure.details["available_bytes"].as_u64().unwrap_or(0);
+        let required = failure.details["required_bytes"].as_u64().unwrap_or(0);
+        let min_free = failure.details["min_free_bytes"].as_u64().unwrap_or(0);
+        format!(
+            "输入未接受：STORAGE_LOW_SPACE：{} available={available} required={required} min_free={min_free}",
+            failure.message
+        )
+    } else if failure.status == Some(503) {
+        format!("输入未接受：{}：{}", failure.code, failure.message)
+    } else {
+        format!("输入未受理：{}：{}", failure.code, failure.message)
+    }
+}
+
 /// Send PauseRun or CancelRun for the attached run at its current revision (once more on a stale one).
 fn control_line(port: &impl Port, run_id: &str, kind: &str) -> String {
     let mut said = String::new();
@@ -825,17 +842,23 @@ fn perform(
                 load_inputs_history(app, conn, &run);
                 app.target(exchange_id, &name, &text, &draft, role_only);
             }
-            Some(Err(f)) => app.outcome(
-                exchange_id,
-                Outcome::error(
-                    "输入未发送",
-                    format!("输入未发送：{}：{}", f.code, f.message),
-                ),
-            ),
-            _ => app.outcome(
-                exchange_id,
-                Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
-            ),
+            Some(Err(f)) => {
+                app.release_submit_hold();
+                app.outcome(
+                    exchange_id,
+                    Outcome::error(
+                        "输入未发送",
+                        format!("输入未发送：{}：{}", f.code, f.message),
+                    ),
+                );
+            }
+            _ => {
+                app.release_submit_hold();
+                app.outcome(
+                    exchange_id,
+                    Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
+                );
+            }
         },
         other => apply_unattached(app, conn, exchange_id, other),
     }
@@ -868,12 +891,22 @@ fn apply_unattached(app: &mut App, conn: &Conn, exchange_id: &str, request: Requ
 /// Record one input's worker result. `None` means there was no attached run, so nothing was sent.
 fn deliver_input(app: &mut App, exchange_id: &str, sent: Option<Sent>) {
     let Some(sent) = sent else {
+        app.release_submit_hold();
         app.outcome(
             exchange_id,
             Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
         );
         return;
     };
+    // 202 wins over a later ResumeRun refusal: the input itself was accepted.
+    if sent.awaiting.is_some() {
+        app.accept_held_draft();
+    } else if sent.said.iter().any(|line| line.contains("未接受")) {
+        // Drop the optimistic `你：` before the refusal is recorded, so it is a notice.
+        app.restore_unaccepted_draft();
+    } else {
+        app.release_submit_hold();
+    }
     if let Some(command) = sent.awaiting {
         app.bind_command(exchange_id, &command);
     }
@@ -1191,6 +1224,7 @@ fn apply_start(
 ) {
     match result {
         Ok(run_id) => {
+            app.accept_held_draft();
             if let Err(why) = attach_to(app, conn, link, &run_id) {
                 app.outcome(
                     exchange_id,
@@ -1206,10 +1240,24 @@ fn apply_start(
                 Outcome::answer(format!("已新建 Run {run_id}，已附着")),
             );
         }
-        Err(f) => app.outcome(
-            exchange_id,
-            Outcome::error("未提交", format!("未提交：{}：{}", f.code, f.message)),
-        ),
+        Err(f) => {
+            if f.status == Some(503) {
+                app.restore_unaccepted_draft();
+                app.outcome(
+                    exchange_id,
+                    Outcome::error(
+                        "未接受",
+                        format!("未提交：未接受：{}：{}", f.code, f.message),
+                    ),
+                );
+            } else {
+                app.release_submit_hold();
+                app.outcome(
+                    exchange_id,
+                    Outcome::error("未提交", format!("未提交：{}：{}", f.code, f.message)),
+                );
+            }
+        }
     }
 }
 
@@ -1394,6 +1442,7 @@ fn event_loop(
         }
         if dirty {
             terminal.draw(|f| app.draw(f))?;
+            write_debug_draft(app);
             dirty = false;
             debug_panic();
         }
@@ -1625,6 +1674,21 @@ fn trace_command(kind: &str) {
     }
     #[cfg(not(debug_assertions))]
     let _ = kind;
+}
+
+/// Debug builds only: `HOH_DEBUG_TUI_DRAFT=<path>` rewrites `{"draft","target"}` after each draw so a
+/// 32KiB draft can be compared verbatim (ADR-041 S4 decision 37). Release builds write nothing.
+fn write_debug_draft(app: &App) {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_DRAFT") {
+        let body = json!({
+            "draft": app.draft_debug(),
+            "target": app.target_debug(),
+        });
+        let _ = std::fs::write(path, body.to_string());
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = app;
 }
 
 /// Debug builds only: `HOH_DEBUG_TUI_PANIC` panics after a draw, so the PTY test can see the terminal restored

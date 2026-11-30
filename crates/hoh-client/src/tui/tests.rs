@@ -370,6 +370,9 @@ fn a_history_mode_warning_is_visible_and_does_not_prevent_input() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o333)).expect("mode");
     typed(&mut app, "first");
     app.key(key(KeyCode::Enter));
+    // The first Enter is still in flight. Draining it is the library stand-in for its result,
+    // so the next Enter is a separate user action (ADR-041 S4 decision 35).
+    assert!(!app.take_requests().is_empty());
     typed(&mut app, "second");
     app.key(key(KeyCode::Enter));
     drop(restore);
@@ -395,7 +398,8 @@ fn enter_records_the_input_and_asks_to_start_a_run() {
     assert_eq!(app.take_requests(), [], "and asks for nothing");
     typed(&mut app, "hi");
     assert_eq!(app.key(key(KeyCode::Enter)), None);
-    assert_eq!(app.editor_text(), "");
+    // A new-run goal stays in the editor until the host accepts it (ADR-041 S4 decision 35).
+    assert_eq!(app.editor_text(), "hi");
     assert_eq!(History::load(dir.path()).entries(), ["hi"]);
     let rows = screen(&app, 100, 30);
     assert!(rows.iter().any(|r| r.contains("你：hi")), "{rows:#?}");
@@ -903,14 +907,19 @@ fn a_signal_ends_a_batch_between_two_events() {
     );
     assert!(dirty);
     assert_eq!(History::load(dir.path()).entries(), ["x"]);
-    // Without a signal the batch is handled in full.
+    // The first Enter is still in flight. Draining it is this test's stand-in for the
+    // worker result, so the next batch is not the same user command (ADR-041 S4).
+    assert!(!app.take_requests().is_empty());
+    // Without a signal the batch is handled until the next Enter. That Enter is in
+    // flight, so `z` stays in the editor and is not a second command.
     let mut decoder = Decoder::default();
     decoder.feed(b"y\rz\r");
     assert_eq!(
         handle(&mut app, &mut decoder, false, || 0, &mut dirty),
         None
     );
-    assert_eq!(History::load(dir.path()).entries(), ["x", "y", "z"]);
+    assert_eq!(History::load(dir.path()).entries(), ["x", "y"]);
+    assert_eq!(app.editor_text(), "yz");
 }
 
 /// The cells a grapheme takes when ratatui draws it (a control character is not drawn).
@@ -1269,29 +1278,28 @@ fn attachs_selector_leaves_on_esc_or_on_the_ctrl_c_choice() {
 
 #[test]
 fn enter_after_start_sends_plain_text_as_input() {
-    // ADR-036: plain text is SendInput; an Enter after one that starts
-    // a run, before the loop has done it, goes to the run it starts.
+    // ADR-036 still sends plain text as SendInput once a run is attached. ADR-041 S4
+    // decision 35: a second Enter while that submit is in flight is not another command.
     let dir = tempfile::tempdir().expect("tempdir");
     let mut app = app_in(dir.path());
     typed(&mut app, "a");
     app.key(key(KeyCode::Enter));
     typed(&mut app, "followup");
     app.key(key(KeyCode::Enter));
+    assert_eq!(app.editor_text(), "afollowup");
     assert_eq!(
         app.take_requests(),
-        [
-            Request::Start {
-                goal: "a".to_owned(),
-                mode: "AUTO".to_owned()
-            },
-            Request::Input("followup".to_owned())
-        ]
+        [Request::Start {
+            goal: "a".to_owned(),
+            mode: "AUTO".to_owned()
+        }]
     );
     app.attach("R", "RUNNING");
+    app.key(ctrl('c'));
     typed(&mut app, "b");
     app.key(key(KeyCode::Enter));
     assert_eq!(app.take_requests(), [Request::Input("b".to_owned())]);
-    assert_eq!(History::load(dir.path()).entries(), ["a", "followup", "b"]);
+    assert_eq!(History::load(dir.path()).entries(), ["a", "b"]);
 }
 
 /// The status bar: the last row of a screen of `height` rows. Shorter than 12 is the compact shell, which has no bar.
@@ -2370,6 +2378,10 @@ fn a_key_batch_keeps_start_mode_and_ordered_cycles() {
     }
     app.key(key(KeyCode::BackTab));
     app.key(key(KeyCode::BackTab));
+    // `/plan` sets the local mode. `goal` starts a run and holds the editor. `/auto` is
+    // typed into that draft and its Enter is not a second command (ADR-041 S4 decision 35).
+    // BackTab still cycles because the start is queued.
+    assert_eq!(app.editor_text(), "goal/auto");
     assert_eq!(
         app.take_requests(),
         [
@@ -2377,7 +2389,6 @@ fn a_key_batch_keeps_start_mode_and_ordered_cycles() {
                 goal: "goal".to_owned(),
                 mode: "PLAN".to_owned()
             },
-            Request::SetMode("AUTO".to_owned()),
             Request::CycleMode,
             Request::CycleMode,
         ]
