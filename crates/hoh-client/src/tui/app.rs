@@ -3846,5 +3846,4 @@ pub(crate) fn trace_summary(trace: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-#[path = "input_store_tests.rs"]
 mod input_store_tests;
