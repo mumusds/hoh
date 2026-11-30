@@ -76,6 +76,49 @@ fn changed(before: &Rows, after: &Rows) -> BTreeSet<String> {
         .map(|(id, _)| id.clone())
         .collect()
 }
+/// CR046-700: the facts that make an event-less STALE of a judged ACCEPTED candidate legitimate.
+fn event_less_stale(
+    c: &Connection,
+    run: &str,
+    candidate: &str,
+    accepted_seq: i64,
+) -> Result<bool, PersistError> {
+    use rusqlite::OptionalExtension as _;
+    let accepted: Option<i64> = c
+        .query_row(
+            "SELECT seq FROM events WHERE event_id=?1 AND kind='candidate.accepted'",
+            [crate::ids::child_id(candidate, "accepted")],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_error)?;
+    if accepted != Some(accepted_seq) {
+        return Ok(false);
+    }
+    let judgment: Option<(i64, Option<String>)> = c
+        .query_row(
+            "SELECT seq,json_extract(payload_json,'$.reason') FROM events WHERE event_id=?1 AND kind='candidate.stale'",
+            [crate::ids::child_id(candidate, "stale")],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(sqlite_error)?;
+    let Some((judged, Some(reason))) = judgment else {
+        return Ok(false);
+    };
+    if judged <= accepted_seq || reason != "evidence_unrecoverable" {
+        return Ok(false);
+    }
+    let refrozen: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND kind='candidate.frozen' AND seq>?2)",
+            params![run, accepted_seq],
+            |r| r.get(0),
+        )
+        .map_err(sqlite_error)?;
+    Ok(!refrozen)
+}
+
 pub(in super::super) fn verify(c: &Connection) -> Result<(), PersistError> {
     let Some(before) = BEFORE.with(|b| b.borrow_mut().take()) else {
         return Ok(());
@@ -95,9 +138,12 @@ pub(in super::super) fn verify(c: &Connection) -> Result<(), PersistError> {
     // Per Run, `completed` equals the authority. The authority's ACCEPTED candidate (at most one) must be the
     // frontier's candidate, ACCEPTED, with accepted_seq equal to the seq of its `child_id(c,"accepted")` event
     // (CR046-400). A frontier ACCEPTED without an authority ACCEPTED candidate is refused, with one stated
-    // exclusion (CR046-401): on a Run that is not COMPLETED, recovery's spec_changed turns a judged ACCEPTED
-    // candidate STALE without an event, so there the frontier may stay ACCEPTED while the authority is STALE.
-    // Other candidate states are intentionally collapsed (REJECTED is not a frontier event).
+    // exclusion (CR046-401, narrowed by CR046-700): on a Run that is not COMPLETED, recovery's spec_changed
+    // turns a judged ACCEPTED candidate STALE without an event, so there the frontier may stay ACCEPTED while
+    // the authority is STALE. It holds only when the candidate's `child_id(c,"accepted")` event has the
+    // frontier's accepted_seq, its judgment `child_id(c,"stale")` is a later `evidence_unrecoverable` (which
+    // keeps ACCEPTED), and the Run has no `candidate.frozen` after the acceptance (which would replace the
+    // frontier). Other candidate states are intentionally collapsed (REJECTED is not a frontier event).
     let mut run_query = c.prepare("SELECT r.run_id, r.state='COMPLETED', coalesce(h.completed,0), coalesce(h.candidate_state='ACCEPTED',0), h.candidate_id, h.accepted_seq, (SELECT x.state FROM candidates x WHERE x.candidate_id=h.candidate_id) FROM runs r LEFT JOIN ui_project_baseline_runs h ON h.run_id=r.run_id AND h.generation=(SELECT generation FROM ui_index_generations WHERE active=1 AND index_ready=1 AND access_version=5) ORDER BY r.run_id").map_err(sqlite_error)?;
     type RunRow = (
         String,
@@ -168,7 +214,12 @@ pub(in super::super) fn verify(c: &Connection) -> Result<(), PersistError> {
                     frontier_id.as_ref() == Some(id) && seq.is_some() && seq == frontier_seq
                 }
                 (None, None) => accepted_seq.is_none(),
-                (None, Some(_)) => !completed && authority_state.as_deref() == Some("STALE"),
+                (None, Some((Some(frontier_id), Some(frontier_seq)))) => {
+                    !completed
+                        && authority_state.as_deref() == Some("STALE")
+                        && event_less_stale(c, &run, frontier_id, *frontier_seq)?
+                }
+                (None, Some(_)) => false,
                 (Some(_), None) => false,
             };
         if !equal {
