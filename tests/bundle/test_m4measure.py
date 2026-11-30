@@ -4510,4 +4510,53 @@ class R23bHostLog(unittest.TestCase):
         fds=[s.fd for s in reader.held];reader.close();self.assertEqual(reader.open_count(),0)
         for fd in fds:
             with self.assertRaises(OSError):os.fstat(fd)
+
+
+class R23bSetupStream(unittest.TestCase):
+    """M4T03R23-200: setup steps 3 and 11 match on the SSE buffer only once it reached the HTTP snapshot's watermark
+    (the projection can be ahead of this connection's stream). The SSE event arrives 0.3 s after the snapshot."""
+    class Stop(Exception):pass
+    def chain(self,snapshots,events,late):
+        import setup,threading
+        test=self
+        class C(setup.Chain):
+            def __init__(self):
+                self.events=list(events);self.event_error=None;self.steps=[];self.record={};self.path='service'
+                self.project=tmpdir(test)/'p';(self.project/'.hoh').mkdir(parents=True)
+                (self.project/'.hoh/compat-manifest.json').write_text(json.dumps(
+                    {'agents':{'claude':{'suite':{'status':'PASS'}}}}))
+            def cli(self,step,text,resume=None):
+                runs={3:'D',10:'L'}
+                if step not in runs:raise test.Stop(step)
+                return {'run_id':runs[step]}
+            def get(self,path):
+                if path.endswith('/team'):
+                    return {'items':[{'agent':'claude','blocked_reason':None} for _ in range(6)]}
+                return snapshots[path.rsplit('/',1)[1]]
+            def fixture_rows(self,name):
+                if name=='developer.jsonl':raise test.Stop(13)
+                return []
+        c=C()
+        timer=threading.Timer(0.3,lambda:c.events.extend(late));timer.start();self.addCleanup(timer.cancel)
+        return c
+    def test_step_3_waits_for_the_question_the_blocked_snapshot_reflects(self):
+        compat={'seq':5,'kind':'compat.suite_completed','run_id':None,'payload':{'agent':'claude','status':'PASS'}}
+        question={'seq':10,'kind':'question.asked','run_id':'D','payload':{'reason':'no_spec'}}
+        snap={'D':{'state':'BLOCKED','watermark':10,'revision':1,'projection':{'mode':'BUILD','questions':[{'q':1}]}}}
+        c=self.chain(snap,[compat],[question])
+        with self.assertRaises(self.Stop) as e:c.prove()
+        self.assertEqual(e.exception.args,(4,));self.assertEqual([s['step'] for s in c.steps],[1,2,3])
+    def test_step_11_waits_for_the_decision_the_running_snapshot_reflects(self):
+        spec={'payload':{'spec_id':'S1','cause':'adopted'}}
+        early=[{'seq':11,'kind':'spec.changed','run_id':'L','payload':{'spec_id':'S1','cause':'adopted'}},
+               {'seq':12,'kind':'plan.imported','run_id':'L','payload':{}},
+               {'seq':13,'kind':'spec_review.reported','run_id':'L','payload':{'state':'CURRENT','status':'PASS',
+                                                                                 'reasons':[],'spec_id':'S1'}},
+               {'seq':14,'kind':'decision.applied','run_id':'L','payload':{'kind':'create_tasks'}},
+               {'seq':15,'kind':'readiness.passed','run_id':'L','payload':{}}]
+        running={'seq':20,'kind':'decision.applied','run_id':'L','payload':{'kind':'run','run':{'from':'READY','to':'RUNNING'}}}
+        snap={'L':{'state':'RUNNING','watermark':20,'revision':3,'projection':{'mode':'BUILD','questions':[]}}}
+        c=self.chain(snap,early,[running])
+        with self.assertRaises(self.Stop) as e:c.load([spec])
+        self.assertEqual(e.exception.args,(13,));self.assertEqual([s['step'] for s in c.steps],[10,12,11])
 if __name__=='__main__':unittest.main()
