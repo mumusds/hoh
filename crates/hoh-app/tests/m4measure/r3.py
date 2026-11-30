@@ -8,8 +8,10 @@ Operations, each `r3.py <operation> <base>` where <base> is f2.py's prepared dir
   clone_project makes each the fixture's own project (D-R3-1); the candidate host (`HOH_R3_HOH`, the test target's hoh)
   upgrades one as that project (host.json and the store name only the fixture's project_id), its runner starts on it,
   it backfills to index_ready=true and stops; candidate_readback's invariants hold (authoritative rows unchanged, no
-  Attempt dispatched from the Commander's PENDING runtime notices: no FIXTURE_NOT_QUIESCENT) and its index digest at
-  the fixture's largest seq is complete.
+  Attempt dispatched from the Commander's PENDING runtime notices: no FIXTURE_NOT_QUIESCENT; the outbox compared row
+  by row against the clone step's snapshot, lead decision D-R23-1: the fixture's PENDING runtime notices settled by the
+  candidate's runner and listed apart, every other row unchanged) and its index digest at the fixture's largest seq is
+  complete.
 """
 import json
 import os
@@ -120,6 +122,11 @@ def upgrade(hoh, clone, t, home, helper, manifest, base):
     # D-R3-1: the production clone step, before the candidate host first starts on the clone.
     row = clone_project.rebind(helper, clone, fixture_root=base / 'root')
     print(json.dumps({'project_row': row}, default=str))
+    # D-R23-1: the clone step's per-row outbox snapshot, before the host first starts, tied to the manifest's counts.
+    before, mismatched = candidate_readback.outbox_before(helper, db, manifest['readback'])
+    assert not mismatched, mismatched
+    notices = [r['message_id'] for r in before['outbox'] if r['state'] == 'PENDING' and r['recipient_role'] == 'runtime']
+    assert notices, 'the small fixture holds no PENDING runtime notice (R0-4)'
     child = subprocess.Popen([hoh, '__host', str(clone)], cwd=clone, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=open(t / 'host.stderr', 'wb'),
                              env={'HOME': str(home), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
@@ -164,7 +171,7 @@ def upgrade(hoh, clone, t, home, helper, manifest, base):
     assert code == 0, (code, (t / 'host.stderr').read_text())
     ranges = candidate_readback.ranges_of(base / 'root/report/ranges.txt')
     bad, facts = candidate_readback.invariants(helper, db, clone / '.hoh/objects', manifest['readback'], ranges,
-                                               mode='--readonly')
+                                               mode='--readonly', before=before)
     index = candidate_readback.index_digest(helper, db, manifest['readback']['max_seq'], mode='--readonly')
     # D-R3-1: begin_host keys projects by repo_path; the upgraded clone still holds exactly the fixture's one project.
     projects = candidate_readback.select(helper, db, PROJECTS, '--readonly')
@@ -175,6 +182,9 @@ def upgrade(hoh, clone, t, home, helper, manifest, base):
     # Commander read) the project that holds the fixture's PENDING notices.
     assert info.get('project_id') == fixture_project[0][0], (info.get('project_id'), fixture_project)
     assert not bad, bad
+    # D-R23-1 item 3: every PENDING runtime notice of the fixture was settled by the candidate's runner (the behavioural
+    # evidence that it serves the fixture's project), each recorded apart by message_id.
+    assert [s['message_id'] for s in facts['outbox_settled']] == notices, (facts['outbox_settled'], notices)
     assert index['complete'], index
     return index['digest']
 

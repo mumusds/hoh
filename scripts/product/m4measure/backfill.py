@@ -17,6 +17,9 @@ systemd's Restart=on-failure after a crash):
 The release entry first makes each clone the fixture's own project (`rebind`, lead decision D-R3-1, clone_project.py):
 before the clone's host first starts, its one projects row is moved to the clone's path in one recorded UPDATE
 (`project_row` in the record); after each host start the store still holds only that project and host.json names it.
+Then, still before the first client call, the clone's outbox and receipts are read row by row (`outbox_before`, lead
+decision D-R23-1; its summary in the record): the invariants compare the stopped host's rows against it, and a
+snapshot whose counts are not the manifest's fails the clone without starting a host.
 
 The release dispatcher supplies the private manager's client service and unit readback (decision 1, private.Backfill);
 tests supply their own through `Launch`. Hooks exist only for tests (the delayed signal, the delayed reread, the rotation
@@ -243,6 +246,13 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
     try:
         if rebind:
             rec['project_row'] = clone_project.rebind(helper, project, fixture_root)
+        before = None
+        if helper is not None and fixture_readback is not None:
+            before, mismatched = candidate_readback.outbox_before(helper, project / '.hoh/state.db', fixture_readback)
+            rec['outbox_before'] = candidate_readback.snapshot_summary(before)
+            if mismatched:
+                bad += mismatched
+                return rec
         t0 = mono()
         rec['t0_mono'] = t0
         client = launch.client()
@@ -361,7 +371,7 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
         if helper is not None and fixture_readback is not None:
             db = project / '.hoh/state.db'
             inv, facts = candidate_readback.invariants(helper, db, project / '.hoh/objects', fixture_readback, ranges,
-                                                       mode='--readonly')
+                                                       mode='--readonly', before=before)
             rec['invariants'] = facts
             bad += inv
             rec['index'] = candidate_readback.index_digest(helper, db, fixture_readback['max_seq'], mode='--readonly')
