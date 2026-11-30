@@ -6499,7 +6499,7 @@ fn s4_a_host_error_resolving_the_target_keeps_the_draft_and_the_target() {
         super::resolve_target(&mut app, &conn, &id, request, Some(run), Some("R"));
         assert_eq!(app.submission_state(), Some(State::Refused));
         assert_eq!(app.editor_text(), "@developer kept");
-        assert_eq!(app.target_debug(), "developer");
+        assert_eq!(app.selected_target(), "developer");
         assert!(
             app.refusal_line()
                 .is_some_and(|line| line.starts_with("输入未发送"))
@@ -6765,7 +6765,7 @@ fn observe(app: &App, dir: &std::path::Path) -> Seen {
     Seen {
         state: app.submission_state(),
         editor: app.editor_text().to_owned(),
-        target: app.target_debug().to_owned(),
+        target: app.selected_target().to_owned(),
         history: History::load(dir).entries().to_vec(),
         user_blocks: shown
             .lines()

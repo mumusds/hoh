@@ -2211,6 +2211,12 @@ impl App {
         self.input_target.as_deref().unwrap_or("")
     }
 
+    /// The selected target, empty when the draft names none (the tests, in every profile).
+    #[cfg(test)]
+    pub(crate) fn selected_target(&self) -> &str {
+        self.input_target.as_deref().unwrap_or("")
+    }
+
     /// The state of the last host-bound submission, if any (tests of the state machine).
     #[cfg(test)]
     pub(crate) fn submission_state(&self) -> Option<State> {
