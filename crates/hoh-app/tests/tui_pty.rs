@@ -4150,10 +4150,27 @@ fn s4_seqs(path: &Path) -> R<Vec<i64>> {
 
 /// AC-010-03 G1/W1/T1/T6. Attach at H=100 with draft「继续核对」, apply 105, drop the stream,
 /// let the host reach 110 while the reader is held, then reconnect. 105 is delivered again and
-/// drawn once. The draft stays. Reconnect and the snapshot read do not POST a user command.
+/// drawn once. The reader is held again right after that redelivery: the stream is up and 105
+/// is applied, and the status must still say `#105 · stale` (M4T02S4-102). The draft stays.
+/// Reconnect and the snapshot read do not POST a user command.
 #[cfg(debug_assertions)]
 #[test]
 fn test_010_03_stale_keeps_the_draft_until_110_and_dedupes_105() -> R {
+    s4_stale_scenario(false)
+}
+
+/// AC-010-03 T1 with another run (M4T02S4-101, experiment E1). Run R2 commits seq 111 after R's
+/// last event 110, so getRun's project-wide watermark is 111. Stale still ends once R's own
+/// stream has delivered everything up to the reconnect point: `#110`, not stale.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_stale_clears_at_this_runs_110_when_another_run_commits_111() -> R {
+    s4_stale_scenario(true)
+}
+
+/// The stale scenario. `other_run_last` commits run R2's event at 111 after R's 110.
+#[cfg(debug_assertions)]
+fn s4_stale_scenario(other_run_last: bool) -> R {
     let _slot = s4_slot();
     let dir = tempfile::Builder::new()
         .prefix("m4t02-s4-stale-")
@@ -4167,13 +4184,15 @@ fn test_010_03_stale_keeps_the_draft_until_110_and_dedupes_105() -> R {
         .build()?;
     let _daemons = Daemons(project.clone());
     let host = runtime.block_on(hoh_app::host::Host::start(in_process(&project)))?;
-    let outcome = (|| -> R {
+    // An assertion that panics still shuts the in-process host down (M4T02S4-203).
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R {
         sqlite(
             &project.join(".hoh/state.db"),
             "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
              c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
             "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
-               ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
+               ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z'),
+               ('R2', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
         )?;
         let project_id = scalar(&project, "SELECT project_id FROM projects")?;
         let store = host.store();
@@ -4235,6 +4254,8 @@ fn test_010_03_stale_keeps_the_draft_until_110_and_dedupes_105() -> R {
         }
         let gate = dir.path().join("link.gate");
         std::fs::write(&gate, b"hold")?;
+        let replay_gate = dir.path().join("replay.gate");
+        let replay_s = replay_gate.display().to_string();
         let seqs = dir.path().join("seqs.txt");
         let commands = dir.path().join("commands.txt");
         let command_log = dir.path().join("command-log.txt");
@@ -4248,6 +4269,7 @@ fn test_010_03_stale_keeps_the_draft_until_110_and_dedupes_105() -> R {
             &[
                 ("HOH_DEBUG_TUI_DROP_AFTER_SEQ", "105"),
                 ("HOH_DEBUG_TUI_LINK_GATE", &gate_s),
+                ("HOH_DEBUG_TUI_REPLAY_GATE", &replay_s),
                 ("HOH_DEBUG_TUI_SEQS", &seqs_s),
                 ("HOH_DEBUG_TUI_COMMANDS", &commands_s),
                 ("HOH_DEBUG_TUI_COMMAND_LOG", &log_s),
@@ -4318,9 +4340,26 @@ fn test_010_03_stale_keeps_the_draft_until_110_and_dedupes_105() -> R {
         for next in 106..=110 {
             mark(next)?;
         }
+        let top = if other_run_last {
+            let committed = runtime.block_on(store.commit(hoh_core::persistence::Commit {
+                events: vec![hoh_core::persistence::NewEvent {
+                    project_id: project_id.clone(),
+                    event_id: "s4-other-run-111".to_owned(),
+                    run_id: Some("R2".to_owned()),
+                    kind: hoh_core::kinds::ProducedEventKind::PublicMessage,
+                    payload: serde_json::json!({"text": "other-111", "speaker": "system"}),
+                    intent: hoh_core::persistence::Intent::Progress,
+                }],
+                ..Default::default()
+            }))?;
+            assert_eq!(committed.event_seqs.first().copied(), Some(111));
+            "111"
+        } else {
+            "110"
+        };
         assert_eq!(
             scalar(&project, "SELECT coalesce(max(seq),0) FROM events")?,
-            "110"
+            top
         );
         std::thread::sleep(Duration::from_millis(400));
         let held = pty::snapshot(&s.pty.output(), 30, 100)?;
@@ -4341,7 +4380,34 @@ fn test_010_03_stale_keeps_the_draft_until_110_and_dedupes_105() -> R {
             s4_seqs(&seqs)?.iter().all(|seq| *seq <= 105),
             "no seq past 105 until the gate opens"
         );
+        // Hold the reconnected reader right after it passes on the redelivered 105.
+        std::fs::write(&replay_gate, b"hold")?;
         std::fs::remove_file(&gate)?;
+        let redelivered = std::time::Instant::now() + Duration::from_secs(20);
+        while s4_seqs(&seqs)?.iter().filter(|seq| **seq == 105).count() < 2 {
+            if std::time::Instant::now() >= redelivered {
+                return Err(format!("105 was not redelivered: {:?}", s4_seqs(&seqs)?).into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The stream is up and 105 is applied again. Wait a while for any frame that would
+        // drop stale on reconnect alone, then require stale at #105 (M4T02S4-102).
+        std::thread::sleep(Duration::from_millis(600));
+        let replaying = pty::snapshot(&s.pty.output(), 30, 100)?;
+        let replaying_status = s4_status_line(&replaying);
+        assert!(
+            replaying_status.contains("#105 · stale"),
+            "stale must stay at the redelivered 105 until 110 is applied:\n{replaying}"
+        );
+        assert!(
+            !replaying.contains("mark-106"),
+            "the held reader has not passed on 106:\n{replaying}"
+        );
+        assert!(
+            replaying.contains("继续核对"),
+            "draft stays during the replay:\n{replaying}"
+        );
+        std::fs::remove_file(&replay_gate)?;
         let caught = pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |screen| {
             let status = s4_status_line(screen);
             screen.contains("mark-110")
@@ -4356,6 +4422,10 @@ fn test_010_03_stale_keeps_the_draft_until_110_and_dedupes_105() -> R {
         );
         assert_eq!(caught.matches("mark-110").count(), 1, "{caught}");
         let replayed = s4_seqs(&seqs)?;
+        assert!(
+            !replayed.contains(&111),
+            "run R2's 111 is not on R's stream: {replayed:?}"
+        );
         assert_eq!(
             replayed.iter().filter(|seq| **seq == 105).count(),
             2,
@@ -4411,9 +4481,12 @@ fn test_010_03_stale_keeps_the_draft_until_110_and_dedupes_105() -> R {
         s.pty.send(b"\x03")?;
         assert_eq!(s.detach()?, Some(0));
         Ok(())
-    })();
+    }));
     runtime.block_on(host.shutdown());
-    outcome
+    match outcome {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -4425,9 +4498,11 @@ fn s4_anchor_line(screen: &str) -> Option<String> {
 }
 
 /// AC-010-03 G2/W2/T2/T6. Two inputs and a page size of 1 produce a real cursor at H=109.
-/// A live `run.waiting` at seq 110 refetches that page. Ctrl+N pins the folded block.
-/// `debug_rebuild_ui_index` expires the cursor. PageUp receives a real 410 whose top-level
-/// `snapshot_watermark` is 110. The anchor stays. No user command is posted.
+/// Seq 110 is committed on another run, so R's stream has nothing new and the cursor stays the
+/// one taken at H=109. Ctrl+N pins the folded block. `debug_rebuild_ui_index` expires the
+/// cursor. PageUp receives a real 410 whose top-level `snapshot_watermark` is 110: the request
+/// was at 109, so 110 can only come from that field (M4T02S4-108/201). The anchor stays. No
+/// user command is posted.
 #[cfg(debug_assertions)]
 #[test]
 fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> R {
@@ -4442,7 +4517,8 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
         .build()?;
     let _daemons = Daemons(project.clone());
     let host = runtime.block_on(hoh_app::host::Host::start(in_process(&project)))?;
-    let outcome = (|| -> R {
+    // An assertion that panics still shuts the in-process host down (M4T02S4-203).
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R {
         sqlite(
             &project.join(".hoh/state.db"),
             "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
@@ -4530,13 +4606,17 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
                 ("HOH_DEBUG_TUI_COMMAND_LOG", &log_s),
             ],
         )?;
+        // The first page at the attach-time H=109, with a real cursor.
+        let folded = pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |screen| {
+            screen.contains("PageUp 加载更多") && (screen.contains("s4a") || screen.contains("s4b"))
+        })?;
         let committed = runtime.block_on(store.commit(hoh_core::persistence::Commit {
             events: vec![hoh_core::persistence::NewEvent {
                 project_id: project_id.clone(),
-                event_id: "s4-410-live".to_owned(),
-                run_id: Some("R".to_owned()),
-                kind: hoh_core::kinds::ProducedEventKind::RunWaiting,
-                payload: serde_json::json!({"next_retry_at": "2026-11-30T00:00:00Z", "waiting": []}),
+                event_id: "s4-410-other".to_owned(),
+                run_id: Some("PAD".to_owned()),
+                kind: hoh_core::kinds::ProducedEventKind::PublicMessage,
+                payload: serde_json::json!({"text": "other-110", "speaker": "system"}),
                 intent: hoh_core::persistence::Intent::Progress,
             }],
             ..Default::default()
@@ -4547,13 +4627,17 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
                 &project,
                 "SELECT group_concat(seq || ':' || kind, ' ') FROM events WHERE seq > 100",
             )?;
-            return Err(format!("wanted live 110, committed {live}: {kinds}").into());
+            return Err(format!("wanted 110 on PAD, committed {live}: {kinds}").into());
         }
-        let folded = pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |screen| {
-            screen.contains("#110 run.waiting")
-                && screen.contains("PageUp 加载更多")
-                && (screen.contains("s4a") || screen.contains("s4b"))
-        })?;
+        assert!(
+            scalar(
+                &project,
+                "SELECT coalesce(max(seq),0) FROM events WHERE run_id='R'"
+            )?
+            .parse::<i64>()?
+                <= 109,
+            "R has no event past the cursor's H=109"
+        );
         s.pty.send(&[0x0e])?;
         let pinned = pty::screen_until(&s.pty, 30, 100, WAIT, |screen| {
             s4_anchor_line(screen).is_some()
@@ -4604,9 +4688,12 @@ fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> 
         );
         assert_eq!(s.detach()?, Some(0));
         Ok(())
-    })();
+    }));
     runtime.block_on(host.shutdown());
-    outcome
+    match outcome {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 /// AC-010-03 W3/T3. `after` and `Last-Event-ID` disagree, so the host's stream open is a real
@@ -4660,7 +4747,8 @@ fn test_010_03_sse_conflict_is_real_409_and_410_is_static_stub_only() -> R {
         .build()?;
     let _daemons = Daemons(project.clone());
     let host = runtime.block_on(hoh_app::host::Host::start(in_process(&project)))?;
-    let outcome = (|| -> R {
+    // An assertion that panics still shuts the in-process host down (M4T02S4-203).
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R {
         sqlite(
             &project.join(".hoh/state.db"),
             "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
@@ -4707,9 +4795,12 @@ fn test_010_03_sse_conflict_is_real_409_and_410_is_static_stub_only() -> R {
         );
         assert_eq!(s.detach()?, Some(0));
         Ok(())
-    })();
+    }));
     runtime.block_on(host.shutdown());
-    outcome
+    match outcome {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 /// `hoh __host` with `HOH_DEBUG_WRITER_WAIT` pointed at `probe`. The test process does not
@@ -4746,29 +4837,86 @@ fn start_probed_host(project: &Path, home: &Path, probe: &Path) -> R<ProbedHost>
         .stderr(err)
         .spawn()?;
     let mut host = ProbedHost { child };
+    wait_host_ready(&mut host, project, home, "probed host")?;
+    Ok(host)
+}
+
+/// `/healthz` of the host its `host.json` names answers 200.
+#[cfg(debug_assertions)]
+fn host_healthy(project: &Path) -> bool {
+    use std::io::{Read as _, Write as _};
+    let Ok(text) = std::fs::read_to_string(project.join(".hoh/host.json")) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    let Some(socket) = info["socket"].as_str() else {
+        return false;
+    };
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    if write!(
+        stream,
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let mut reply = String::new();
+    let _ = stream.read_to_string(&mut reply);
+    reply
+        .lines()
+        .next()
+        .is_some_and(|line| line.contains(" 200 "))
+}
+
+/// Until the host process has its project row, its `host.json` and a 200 `/healthz`
+/// (M4T02S4-112, M4T02S4-203). An exit or 20 s is a setup failure with the host's own words.
+#[cfg(debug_assertions)]
+fn wait_host_ready(host: &mut ProbedHost, project: &Path, home: &Path, what: &str) -> R {
     let end = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(status) = host.child.try_wait()? {
             let err = std::fs::read_to_string(home.join("host-start.err")).unwrap_or_default();
             let log = std::fs::read_to_string(project.join(".hoh/host.log")).unwrap_or_default();
-            return Err(format!("probed host exited {status}: {err} {log}").into());
+            return Err(format!("{what} exited {status}: {err} {log}").into());
         }
-        if scalar(project, "SELECT count(*) FROM projects").is_ok() {
-            return Ok(host);
+        let row = scalar(project, "SELECT count(*) FROM projects")
+            .ok()
+            .is_some_and(|count| !count.is_empty() && count != "0");
+        if row && host_healthy(project) {
+            return Ok(());
         }
         if std::time::Instant::now() >= end {
             let err = std::fs::read_to_string(home.join("host-start.err")).unwrap_or_default();
             let log = std::fs::read_to_string(project.join(".hoh/host.log")).unwrap_or_default();
-            return Err(format!("probed host did not open its database: {err} {log}").into());
+            return Err(format!("{what} was not ready (row={row}): {err} {log}").into());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
-/// Hold `BEGIN IMMEDIATE` on `db` until the child is killed or its stdin is closed.
+/// The outside `BEGIN IMMEDIATE` holder. Dropping it, on success or on an early failure,
+/// kills and reaps the process (M4T02S4-203).
 #[cfg(debug_assertions)]
-fn hold_immediate(db: &Path) -> R<std::process::Child> {
-    let mut child = std::process::Command::new("python3")
+struct Holder(std::process::Child);
+
+#[cfg(debug_assertions)]
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Hold `BEGIN IMMEDIATE` on `db` until the holder is dropped.
+#[cfg(debug_assertions)]
+fn hold_immediate(db: &Path) -> R<Holder> {
+    let child = std::process::Command::new("python3")
         .arg("-c")
         .arg(
             "import sqlite3,sys\n\
@@ -4784,6 +4932,8 @@ fn hold_immediate(db: &Path) -> R<std::process::Child> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
+    let mut holder = Holder(child);
+    let child = &mut holder.0;
     let mut stdout = child.stdout.take().ok_or("holder stdout")?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -4808,7 +4958,7 @@ fn hold_immediate(db: &Path) -> R<std::process::Child> {
             .unwrap_or_default();
         return Err(format!("outside lock: {line:?} {err}").into());
     }
-    Ok(child)
+    Ok(holder)
 }
 
 #[cfg(debug_assertions)]
@@ -4828,6 +4978,7 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
         .tempdir()?;
     let (project, home) = (dir.path().join("p"), dir.path().join("home"));
     let probe = dir.path().join("writer.probe");
+    let _daemons = Daemons(project.clone());
     let mut host = start_probed_host(&project, &home, &probe)?;
     sqlite(
         &project.join(".hoh/state.db"),
@@ -4842,7 +4993,7 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
         drawn.contains("run R") && s4_status_line(&drawn).contains("事件"),
         "the snapshot is on screen before the lock:\n{drawn}"
     );
-    let mut holder = hold_immediate(&project.join(".hoh/state.db"))?;
+    let holder = hold_immediate(&project.join(".hoh/state.db"))?;
     let from = session.pty.output().len();
     session.pty.send(b"\x03")?;
     session.pty.wait_for("暂停", from, WAIT)?;
@@ -4882,16 +5033,22 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
         s4_status_line(&refused).contains("事件"),
         "the run is still drawn after the refusal:\n{refused}"
     );
-    let commands = scalar(
-        &project,
-        "SELECT count(*) FROM commands WHERE kind = 'CancelRun'",
-    )?;
-    assert_eq!(commands, "0", "pause did not cancel");
+    // Before: only `CancelRun` was counted. Now no command of any kind was accepted, so the
+    // refused PauseRun left nothing, and the run is still RUNNING (M4T02S4-113/206).
+    assert_eq!(
+        scalar(&project, "SELECT count(*) FROM commands")?,
+        "0",
+        "the refused pause (or anything else) was accepted"
+    );
+    assert_eq!(
+        scalar(&project, "SELECT state FROM runs WHERE run_id = 'R'")?,
+        "RUNNING",
+        "the run state moved after a refused pause"
+    );
     // The editor is not empty: the first Ctrl+C clears `zxq`, the second opens 脱离.
     session.pty.send(b"\x03")?;
     assert_eq!(session.detach()?, Some(0));
-    let _ = holder.kill();
-    let _ = holder.wait();
+    drop(holder);
     let _ = host.child.kill();
     let _ = host.child.wait();
     Ok(())
@@ -4927,6 +5084,7 @@ fn test_010_03_detach_completes_before_the_writer_releases_or_times_out() -> R {
     let probe = dir.path().join("writer.probe");
     let commands = dir.path().join("tui-commands");
     let command_log = dir.path().join("tui-command-log");
+    let _daemons = Daemons(project.clone());
     let mut host = start_probed_host(&project, &home, &probe)?;
     sqlite(
         &project.join(".hoh/state.db"),
@@ -5001,7 +5159,7 @@ fn test_010_03_detach_completes_before_the_writer_releases_or_times_out() -> R {
         let text = probe_text(&probe);
         if text.lines().any(|line| line == "timeout") {
             assert!(
-                holder.try_wait()?.is_none(),
+                holder.0.try_wait()?.is_none(),
                 "the outside lock was gone when the writer timed out"
             );
             let head = text
@@ -5038,8 +5196,7 @@ fn test_010_03_detach_completes_before_the_writer_releases_or_times_out() -> R {
         "0",
         "detach persisted a CancelRun"
     );
-    let _ = holder.kill();
-    let _ = holder.wait();
+    drop(holder);
     let _ = host.child.kill();
     let _ = host.child.wait();
     Ok(())
@@ -5103,6 +5260,7 @@ fn test_010_03_storage_low_space_keeps_draft_and_target_with_no_retry() -> R {
     let probe = dir.path().join("writer.probe");
     let draft_path = dir.path().join("draft.json");
     let command_log = dir.path().join("command-log");
+    let _daemons = Daemons(project.clone());
     let mut host = start_probed_host(&project, &home, &probe)?;
     let ready = std::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -5163,9 +5321,23 @@ fn test_010_03_storage_low_space_keeps_draft_and_target_with_no_retry() -> R {
         !refused.contains("你："),
         "a pre-acceptance 503 added a user block:\n{refused}"
     );
-    let recorded: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&draft_path).unwrap_or_default())
-            .unwrap_or(serde_json::Value::Null);
+    // The three counts are the host's, not labels (M4T02S4-204).
+    let available = s4_screen_count(&refused, "available").ok_or("available missing")?;
+    let required = s4_screen_count(&refused, "required").ok_or("required missing")?;
+    let min_free = s4_screen_count(&refused, "min_free").ok_or("min_free missing")?;
+    assert_eq!(
+        min_free, 33_554_432,
+        "min_free is the 32 MiB default:\n{refused}"
+    );
+    assert!(
+        required > min_free,
+        "required {required} must exceed min_free {min_free}:\n{refused}"
+    );
+    assert!(
+        available > 0 && available < min_free,
+        "available {available} must be real and under min_free {min_free}:\n{refused}"
+    );
+    let recorded = s4_recorded_draft(&draft_path);
     assert_eq!(recorded["draft"], draft, "the draft was not kept verbatim");
     assert_eq!(
         recorded["target"], "developer",
@@ -5194,6 +5366,36 @@ fn test_010_03_storage_low_space_keeps_draft_and_target_with_no_retry() -> R {
     let _ = host.child.kill();
     let _ = host.child.wait();
     Ok(())
+}
+
+/// The AC's 32 KiB draft to `developer`, and its bracketed paste.
+#[cfg(debug_assertions)]
+fn s4_big_draft(fill: char) -> (String, Vec<u8>) {
+    let draft = format!("@developer {}", fill.to_string().repeat(32 * 1024));
+    let mut paste = Vec::with_capacity(draft.len() + 16);
+    paste.extend_from_slice(b"\x1b[200~");
+    paste.extend_from_slice(draft.as_bytes());
+    paste.extend_from_slice(b"\x1b[201~");
+    (draft, paste)
+}
+
+/// The `HOH_DEBUG_TUI_DRAFT` record: the editor bytes and the selected target of the last frame.
+#[cfg(debug_assertions)]
+fn s4_recorded_draft(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_default())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// `name=<digits>` on the screen, the digits read even when a wrapped row split the token.
+#[cfg(debug_assertions)]
+fn s4_screen_count(screen: &str, name: &str) -> Option<u64> {
+    let flat: String = screen.lines().map(str::trim_end).collect();
+    let at = flat.find(&format!("{name}="))? + name.len() + 1;
+    let digits: String = flat[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
 }
 
 /// `tests/support/io_fault.c` built into `dir`. A test artefact, not part of the product.
@@ -5247,26 +5449,8 @@ fn start_fault_host(
         .stderr(err)
         .spawn()?;
     let mut host = ProbedHost { child };
-    let end = std::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Some(status) = host.child.try_wait()? {
-            let err = std::fs::read_to_string(home.join("host-start.err")).unwrap_or_default();
-            let log = std::fs::read_to_string(project.join(".hoh/host.log")).unwrap_or_default();
-            return Err(format!("fault host exited {status}: {err} {log}").into());
-        }
-        if scalar(project, "SELECT count(*) FROM projects")
-            .ok()
-            .is_some_and(|count| count != "0")
-        {
-            return Ok(host);
-        }
-        if std::time::Instant::now() >= end {
-            let err = std::fs::read_to_string(home.join("host-start.err")).unwrap_or_default();
-            let log = std::fs::read_to_string(project.join(".hoh/host.log")).unwrap_or_default();
-            return Err(format!("fault host did not open its database: {err} {log}").into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_host_ready(&mut host, project, home, "fault host")?;
+    Ok(host)
 }
 
 /// AC-010-03 G4/W5/W6/T7/T9/T10. Fault injection, not a live full disk: `io_fault_shim` fails
@@ -5291,6 +5475,7 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
     let state = dir.path().join("io-fault-state");
     let draft_path = dir.path().join("draft.json");
     let command_log = dir.path().join("command-log");
+    let _daemons = Daemons(project.clone());
     let mut host = start_fault_host(&project, &home, &preload, &arm, &state)?;
     assert!(
         !state.exists(),
@@ -5316,25 +5501,56 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
         ],
     )?;
     std::fs::write(&arm, b"armed")?;
-    let draft = "@developer keep-this-draft";
-    session.pty.send(format!("{draft}\r").as_bytes())?;
-    let started = std::time::Instant::now();
-    // Past the 10 s same-key window. An immediate refusal would be the low-space rule.
-    let refused = pty::screen_until(&session.pty, 30, 100, Duration::from_secs(20), |screen| {
-        screen.contains("未接受") && screen.contains("DB_FULL")
+    // The AC's 32 KiB draft, so the object preflight runs and has room; only the state
+    // transaction fails (M4T02S4-107/200).
+    let (draft, paste) = s4_big_draft('k');
+    session.pty.send(&paste)?;
+    pty::screen_until(&session.pty, 30, 100, WAIT, |_| {
+        s4_recorded_draft(&draft_path)["draft"] == draft
     })?;
+    session.pty.send(b"\r")?;
+    let started = std::time::Instant::now();
+    // Through the 10 s same-key window the draft and target stay byte for byte, with no user
+    // block, until the refusal. An immediate refusal would be the low-space rule.
+    let mut kept = 0u32;
+    let refused = loop {
+        let screen = pty::snapshot(&session.pty.output(), 30, 100)?;
+        if screen.contains("未接受") && screen.contains("DB_FULL") {
+            break screen;
+        }
+        assert!(
+            !screen.contains("你："),
+            "a pending submission drew a user block:\n{screen}"
+        );
+        let recorded = s4_recorded_draft(&draft_path);
+        assert_eq!(
+            recorded["draft"], draft,
+            "the draft changed inside the window"
+        );
+        assert_eq!(
+            recorded["target"], "developer",
+            "the target changed inside the window"
+        );
+        kept += 1;
+        if started.elapsed() > Duration::from_secs(20) {
+            return Err(format!("DB_FULL was never shown:\n{screen}").into());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_secs(8),
         "DB_FULL was shown before the retry window ({elapsed:?})"
     );
     assert!(
+        kept >= 10,
+        "the draft was sampled {kept} times inside the window"
+    );
+    assert!(
         !refused.contains("你："),
         "a pre-acceptance 503 added a user block:\n{refused}"
     );
-    let recorded: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&draft_path).unwrap_or_default())
-            .unwrap_or(serde_json::Value::Null);
+    let recorded = s4_recorded_draft(&draft_path);
     assert_eq!(recorded["draft"], draft, "the draft was not kept verbatim");
     assert_eq!(
         recorded["target"], "developer",
@@ -5352,6 +5568,17 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
     );
     let id = sends[0]["command_id"].as_str().unwrap_or("");
     assert!(!id.is_empty(), "{log}");
+    // The first POST carries the id the draw thread bound before queueing it (M4T02S4-109).
+    let bound: Vec<String> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|line| line["bound"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        bound,
+        [id.to_owned()],
+        "the first POST did not use the bound id:\n{log}"
+    );
     for attempt in &sends {
         assert_eq!(attempt["command_id"], id, "retry minted a new id:\n{log}");
         assert_eq!(attempt["status"], 503, "{log}");
@@ -5393,6 +5620,7 @@ fn test_010_03_recovered_user_action_uses_a_new_uuid() -> R {
     let state = dir.path().join("io-fault-state");
     let draft_path = dir.path().join("draft.json");
     let command_log = dir.path().join("command-log");
+    let _daemons = Daemons(project.clone());
     let mut host = start_fault_host(&project, &home, &preload, &arm, &state)?;
     sqlite(
         &project.join(".hoh/state.db"),
@@ -5411,11 +5639,21 @@ fn test_010_03_recovered_user_action_uses_a_new_uuid() -> R {
     ];
     let mut session = open_attach_with(&project, &home, &env)?;
     std::fs::write(&arm, b"armed")?;
-    let draft = "@developer keep-this-draft";
-    session.pty.send(format!("{draft}\r").as_bytes())?;
+    // The same 32 KiB draft as the DB_FULL subcase (M4T02S4-107/200).
+    let (draft, paste) = s4_big_draft('u');
+    session.pty.send(&paste)?;
+    pty::screen_until(&session.pty, 30, 100, WAIT, |_| {
+        s4_recorded_draft(&draft_path)["draft"] == draft
+    })?;
+    session.pty.send(b"\r")?;
     pty::screen_until(&session.pty, 30, 100, Duration::from_secs(20), |screen| {
         screen.contains("未接受") && screen.contains("DB_FULL")
     })?;
+    assert_eq!(
+        s4_recorded_draft(&draft_path)["draft"],
+        draft,
+        "the refused draft was not kept verbatim"
+    );
     let log = std::fs::read_to_string(&command_log).unwrap_or_default();
     let refused: Vec<serde_json::Value> = log
         .lines()
@@ -5432,6 +5670,8 @@ fn test_010_03_recovered_user_action_uses_a_new_uuid() -> R {
     session.pty.send(b"\x03")?;
     // `detach` consumes the session and waits until that `hoh` has exited.
     assert_eq!(session.detach()?, Some(0));
+    // The new client writes its own draft record; the old one must not satisfy the wait below.
+    std::fs::remove_file(&draft_path)?;
     let mut again = open_attach_with(&project, &home, &env)?;
     let after_attach = std::fs::read_to_string(&command_log).unwrap_or_default();
     assert_eq!(
@@ -5439,7 +5679,12 @@ fn test_010_03_recovered_user_action_uses_a_new_uuid() -> R {
         lines_after_refusal,
         "reconnect posted a command:\n{after_attach}"
     );
-    again.pty.send(format!("{draft}\r").as_bytes())?;
+    // The user enters the draft and the target again and submits it explicitly.
+    again.pty.send(&paste)?;
+    pty::screen_until(&again.pty, 30, 100, WAIT, |_| {
+        s4_recorded_draft(&draft_path)["draft"] == draft
+    })?;
+    again.pty.send(b"\r")?;
     let end = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let accepted = scalar(
@@ -5503,7 +5748,7 @@ fn test_010_03_recovered_user_action_uses_a_new_uuid() -> R {
         "recovery wrote more than one user block"
     );
     again.pty.send(b"\x03")?;
-    let _ = again.detach();
+    assert_eq!(again.detach()?, Some(0));
     let _ = host.child.kill();
     let _ = host.child.wait();
     Ok(())
@@ -5513,4 +5758,262 @@ fn test_010_03_recovered_user_action_uses_a_new_uuid() -> R {
 #[cfg(debug_assertions)]
 fn sql_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
+}
+
+/// A probed host with run R and `developer` bound, and `hoh attach R` recording its draft and
+/// its command log. The project's daemons are stopped when the guard drops.
+#[cfg(debug_assertions)]
+struct S4Attached {
+    session: Session,
+    host: ProbedHost,
+    _daemons: Daemons,
+    project: std::path::PathBuf,
+    probe: std::path::PathBuf,
+    draft: std::path::PathBuf,
+    log: std::path::PathBuf,
+}
+
+#[cfg(debug_assertions)]
+fn s4_attached(dir: &Path, env: &[(&str, &str)]) -> R<S4Attached> {
+    let (project, home) = (dir.join("p"), dir.join("home"));
+    let probe = dir.join("writer.probe");
+    let draft = dir.join("draft.json");
+    let log = dir.join("command-log");
+    let daemons = Daemons(project.clone());
+    let host = start_probed_host(&project, &home, &probe)?;
+    sqlite(
+        &project.join(".hoh/state.db"),
+        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+         c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+        "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
+           ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');
+         INSERT INTO role_bindings(run_id, role, agent, role_epoch, config_revision, bound_at) VALUES
+           ('R', 'developer', 'claude', 1, 1, '2026-11-07T00:00:00Z');",
+    )?;
+    let draft_s = draft.to_str().ok_or("draft path")?.to_owned();
+    let log_s = log.to_str().ok_or("log path")?.to_owned();
+    let mut all = vec![
+        ("HOH_DEBUG_TUI_DRAFT", draft_s.as_str()),
+        ("HOH_DEBUG_TUI_COMMAND_LOG", log_s.as_str()),
+    ];
+    all.extend_from_slice(env);
+    let session = open_attach_with(&project, &home, &all)?;
+    Ok(S4Attached {
+        session,
+        host,
+        _daemons: daemons,
+        project,
+        probe,
+        draft,
+        log,
+    })
+}
+
+/// The SendInput lines of the command log.
+#[cfg(debug_assertions)]
+fn s4_sends(log: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("SendInput"))
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Wait until the writer probe has a `waiting` line past the first `seen` lines.
+#[cfg(debug_assertions)]
+fn s4_wait_writer_waiting(probe: &Path, seen: usize) -> R {
+    let end = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if probe_text(probe)
+            .lines()
+            .skip(seen)
+            .any(|line| line == "waiting")
+        {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= end {
+            return Err(format!("the writer never waited:\n{}", probe_text(probe)).into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// AC-010-03 T7/T10 with the 202 path (M4T02S4-103, M4T02S4-202, experiment E2). While the
+/// SendInput waits on the writer lock the screen has no user block, only `提交中…`. Text typed
+/// then belongs to the editor. The 202 opens the exchange once and removes only the accepted
+/// text: `second` stays and is not sent.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_an_edit_typed_in_flight_stays_and_the_202_removes_only_the_accepted_text() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new().prefix("m4t02-s4-e2-").tempdir()?;
+    let mut a = s4_attached(dir.path(), &[])?;
+    let holder = hold_immediate(&a.project.join(".hoh/state.db"))?;
+    a.session.pty.send(b"@developer first")?;
+    pty::screen_until(&a.session.pty, 30, 100, WAIT, |_| {
+        s4_recorded_draft(&a.draft)["draft"] == "@developer first"
+    })?;
+    let seen = probe_text(&a.probe).lines().count();
+    a.session.pty.send(b"\r")?;
+    s4_wait_writer_waiting(&a.probe, seen)?;
+    let pending = pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| s.contains("提交中"))?;
+    assert!(
+        !pending.contains("你：") && !pending.contains("→ developer"),
+        "a submission still in flight drew a user block:\n{pending}"
+    );
+    a.session.pty.send(b"second")?;
+    pty::screen_until(&a.session.pty, 30, 100, WAIT, |_| {
+        s4_recorded_draft(&a.draft)["draft"] == "@developer firstsecond"
+    })?;
+    drop(holder);
+    let accepted = pty::screen_until(&a.session.pty, 30, 100, Duration::from_secs(20), |s| {
+        s.contains("你：@developer first") && s4_recorded_draft(&a.draft)["draft"] == "second"
+    })?;
+    assert_eq!(
+        accepted.matches("你：@developer first").count(),
+        1,
+        "{accepted}"
+    );
+    assert!(!accepted.contains("提交中"), "{accepted}");
+    let sends = s4_sends(&a.log);
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0]["status"], 202, "{sends:?}");
+    assert_eq!(
+        scalar(
+            &a.project,
+            "SELECT count(*) FROM events WHERE kind='input.accepted'"
+        )?,
+        "1"
+    );
+    // `second` is the user's next draft, not a resend of the accepted text.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(s4_sends(&a.log).len(), 1);
+    a.session.pty.send(b"\x03")?;
+    assert_eq!(a.session.detach()?, Some(0));
+    let _ = a.host.child.kill();
+    let _ = a.host.child.wait();
+    Ok(())
+}
+
+/// AC-010-03 T7/T10 with a refusal (M4T02S4-103/104/106/202, experiments E3 and E4 and the
+/// interleaved exchange). `@developer first⏎tail-text⏎` arrives in one read while the writer is
+/// held. `second` is typed later and the mode is cycled, which opens its own exchange. The
+/// SendInput ends in a pre-acceptance 503 `DB_BUSY`: the editor keeps the user's edit, the
+/// target stays, the refused input never appears as `你：`, the mode exchange stays, the
+/// refusal is on screen, and the same-read tail does not become a command.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_a_refusal_keeps_the_edit_drops_the_tail_and_leaves_other_exchanges() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new().prefix("m4t02-s4-e3-").tempdir()?;
+    let mut a = s4_attached(dir.path(), &[])?;
+    let holder = hold_immediate(&a.project.join(".hoh/state.db"))?;
+    let seen = probe_text(&a.probe).lines().count();
+    a.session.pty.send(b"@developer first\rtail-text\r")?;
+    s4_wait_writer_waiting(&a.probe, seen)?;
+    a.session.pty.send(b"second")?;
+    pty::screen_until(&a.session.pty, 30, 100, WAIT, |_| {
+        s4_recorded_draft(&a.draft)["draft"] == "@developer firstsecond"
+    })?;
+    a.session.pty.send(b"\x1b[Z")?;
+    pty::screen_until(&a.session.pty, 30, 100, WAIT, |s| {
+        s.contains("你：切换模式")
+    })?;
+    let refused = pty::screen_until(&a.session.pty, 30, 100, Duration::from_secs(30), |s| {
+        s.contains("未接受") && s.contains("DB_BUSY")
+    })?;
+    let recorded = s4_recorded_draft(&a.draft);
+    assert_eq!(
+        recorded["draft"], "@developer firstsecond",
+        "the refusal overwrote the edit typed in flight"
+    );
+    assert_eq!(recorded["target"], "developer", "the target was not kept");
+    assert!(
+        !refused.contains("你：@developer"),
+        "the refused input became a user block:\n{refused}"
+    );
+    assert!(
+        refused.contains("你：切换模式"),
+        "the refusal removed another exchange:\n{refused}"
+    );
+    // The tail waited for the hold and was dropped with the refusal.
+    std::thread::sleep(Duration::from_millis(1500));
+    let sends = s4_sends(&a.log);
+    assert!(!sends.is_empty(), "no SendInput was posted");
+    let id = sends[0]["command_id"].clone();
+    for send in &sends {
+        assert_eq!(
+            send["command_id"], id,
+            "the tail became a new command: {sends:?}"
+        );
+        assert_eq!(send["status"], 503, "{sends:?}");
+    }
+    let after = pty::snapshot(&a.session.pty.output(), 30, 100)?;
+    assert!(!after.contains("tail-text"), "the tail was typed:\n{after}");
+    assert_eq!(
+        s4_recorded_draft(&a.draft)["draft"],
+        "@developer firstsecond"
+    );
+    assert_eq!(
+        scalar(
+            &a.project,
+            "SELECT count(*) FROM events WHERE kind IN ('input.accepted', 'public.message')"
+        )?,
+        "0",
+        "a refused input has an acceptance fact"
+    );
+    drop(holder);
+    a.session.pty.send(b"\x03")?;
+    assert_eq!(a.session.detach()?, Some(0));
+    let _ = a.host.child.kill();
+    let _ = a.host.child.wait();
+    Ok(())
+}
+
+/// M4T02S4-105, experiment P1. The worker's job panics. The panic is caught and comes back as
+/// that submission's unknown result; the terminal stays in TUI mode (raw, not the baseline),
+/// the panic text is not printed over the screen, and the next submission is sent and accepted.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_a_worker_panic_is_reported_and_the_terminal_stays_in_the_tui() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new().prefix("m4t02-s4-p1-").tempdir()?;
+    let trigger = dir.path().join("worker.panic");
+    std::fs::write(&trigger, b"once")?;
+    let trigger_s = trigger.to_str().ok_or("trigger path")?.to_owned();
+    let mut a = s4_attached(dir.path(), &[("HOH_DEBUG_TUI_WORKER_PANIC", &trigger_s)])?;
+    a.session.pty.send(b"@developer boom\r")?;
+    let reported = pty::screen_until(&a.session.pty, 30, 100, Duration::from_secs(10), |s| {
+        s.contains("结果未知")
+    })?;
+    assert!(!trigger.exists(), "the panic hook was not reached");
+    assert!(
+        !reported.contains("HOH_DEBUG_TUI_WORKER_PANIC") && !reported.contains("panicked"),
+        "the panic text was printed over the TUI:\n{reported}"
+    );
+    assert!(!reported.contains("你：@developer boom"), "{reported}");
+    assert_ne!(
+        a.session.pty.stty()?,
+        a.session.baseline,
+        "the terminal was restored while hoh still runs"
+    );
+    // The refused text is still the draft. Clear it and send another one.
+    a.session.pty.send(b"\x03")?;
+    pty::screen_until(&a.session.pty, 30, 100, WAIT, |_| {
+        s4_recorded_draft(&a.draft)["draft"] == ""
+    })?;
+    a.session.pty.send(b"@developer after\r")?;
+    pty::screen_until(&a.session.pty, 30, 100, Duration::from_secs(20), |s| {
+        s.contains("你：@developer after")
+    })?;
+    let sends = s4_sends(&a.log);
+    assert!(
+        sends.iter().any(|send| send["status"] == 202),
+        "the submission after the panic was not accepted: {sends:?}"
+    );
+    assert_eq!(a.session.detach()?, Some(0));
+    let _ = a.host.child.kill();
+    let _ = a.host.child.wait();
+    Ok(())
 }
