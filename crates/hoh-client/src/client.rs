@@ -2002,6 +2002,104 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// ADR-021 decision 4 / ADR-041 S4 decision 35. A retryable 503 `DB_FULL` is retried with the
+    /// same command bytes inside the 10 s window. Mock socket, not a live host and not fault injection.
+    #[test]
+    fn db_full_retries_the_same_bytes_inside_the_ten_second_window() -> R {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::Builder::new()
+            .prefix("s4-dbfull")
+            .tempdir_in("/home/ai/dev")?;
+        let socket = dir.path().join("s.sock");
+        let listener = UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        let bodies = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (bodies_srv, stop_srv) = (Arc::clone(&bodies), Arc::clone(&stop));
+        let body = json!({
+            "code": "DB_FULL",
+            "message": "the database's file system is full; nothing was written",
+            "retryable": true,
+            "current_revision": 1,
+            "details": {"reason": "DB_FULL"},
+        })
+        .to_string();
+        let served = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                        let mut length = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0
+                                || line == "\r\n"
+                                || line == "\n"
+                            {
+                                break;
+                            }
+                            if let Some(n) =
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                length = n.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        let mut req = vec![0; length];
+                        let _ = reader.read_exact(&mut req);
+                        if let Ok(mut got) = bodies_srv.lock() {
+                            got.push(req);
+                        }
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let host = HostInfo {
+            pid: 1,
+            socket,
+            token: "t".to_owned(),
+        };
+        let started = Instant::now();
+        let failure = submit(
+            dir.path(),
+            &host,
+            json!({"kind": "SendInput", "run_id": "R", "expected_revision": 1, "payload": {"text": "same"}}),
+        )
+        .err()
+        .ok_or("expected DB_FULL refusal")?;
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        served.join().map_err(|_| "server panicked")?;
+        let got = bodies.lock().map_err(|_| "poisoned")?.clone();
+        assert!(
+            got.len() > 1,
+            "DB_FULL must be retried inside the window, posts={}",
+            got.len()
+        );
+        assert!(
+            got.windows(2).all(|pair| pair[0] == pair[1]),
+            "retries must resend the same bytes"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(10) && elapsed < Duration::from_secs(13),
+            "the same-bytes window is 10 s, elapsed {elapsed:?}"
+        );
+        assert_eq!(failure.code, "DB_FULL");
+        assert_eq!(failure.status, Some(503));
+        Ok(())
+    }
+
     #[test]
     fn s3_inputs_page_follows_page_ref_and_surfaces_index_rebuilding() -> R {
         use std::io::Write as _;
