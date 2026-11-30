@@ -4063,6 +4063,19 @@ class R23RunCheckRows(unittest.TestCase):
                           cand['candidate_file'],'--out',str(out),'--','true'],cwd=root,capture_output=True,text=True,
                          env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1'))
         self.assertEqual(r.returncode,1);self.assertIn('differs from the frozen check plan',r.stderr)
+    def test_every_cell_output_is_absolute_whatever_the_cwd_of_the_workload(self):
+        # M4T03R23-103's first real run: run_check runs its command in the candidate root, so a relative --out sent the
+        # driver's ready file there and the rc cells never saw it.
+        from unittest import mock
+        d=tmpdir(self);seen=[]
+        def fake_case(release,path,mode,out,root_parent,rc_cand=None):
+            seen.append(out);return {'ok':True,'proof_s':0,'ending_to_proof_s':0,'checks':{},'mode':mode,'path':path}
+        cwd=os.getcwd();os.chdir(d);self.addCleanup(os.chdir,cwd)
+        argv=['m4_lifecycle_experiment.py','--hoh','h','--m4-measure','m','--helper','x','--out','rel/out',
+              '--root-parent',str(d),'--paths','service','--modes','normal']
+        with mock.patch.object(sys,'argv',argv),mock.patch.object(self.x,'case',side_effect=fake_case):
+            self.assertEqual(self.x.main(),0)
+        self.assertTrue(seen and all(Path(o).is_absolute() for o in seen),seen)
     def wrapper_record(self,d,child):
         start=proc.start_time(child.pid)
         (d/'wrapper.json').write_text(json.dumps({'workload':{'pid':child.pid,'start':start}}));return start
