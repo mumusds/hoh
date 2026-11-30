@@ -1,10 +1,11 @@
 //! M4-T05 S4 integration and PTY tests for the T05-owned parts of AC-012-03 (REQ-012).
 //!
-//! Deliberately NOT named `test_012_03*`: the 403 half of AC-012-03 (whole connection stale,
-//! stop retrying old token, explicit reconnect) belongs to M4-T02 S4, which is not written yet.
+//! Deliberately NOT named `test_012_03*`: S5 must drive the actual TUI block actions, observe the
+//! App editor, and connect block 403 errors to M4-T02 S4's connection stale/reconnect handling.
 //! Every test here uses an `s4_*` helper name.
 //!
-//! Self-test against the real host routes and real PTYs. Not acceptance.
+//! Self-test against real host routes. Most PTYs transport library-rendered strings; only the
+//! osc52 configuration test invokes the client. See docs/m4-t05-s4.md. Not acceptance.
 #![cfg(debug_assertions)]
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
@@ -15,8 +16,8 @@ use hoh_client::block_action::{BlockAction, BlockDescriptor, BlockKind};
 use hoh_client::block_cache::{BlockList, LoadError, LoadEvent, ReaderErrorKind};
 use hoh_client::block_export::{ExportError, export_segments, export_status_view, exports_usage};
 use hoh_client::block_ui::{
-    DraftAnchorSnapshot, EvidenceRef, block_error_view, block_ui_view, evidence_identity_view,
-    list_evidence, resolve_evidence_for_candidate,
+    EvidenceRef, block_error_view, block_ui_view, evidence_identity_view, list_evidence,
+    resolve_evidence_for_candidate,
 };
 use hoh_core::persistence::{
     AcceptanceRow, ArtifactRow, Freeze, Frozen, Recording, RecordingSource,
@@ -419,16 +420,12 @@ fn s4_block_ui_shows_real_host_404_409_503_permission_and_db_busy_with_retry_and
         );
     }
 
-    // Anchor on ev-404 with a non-zero offset and a draft snapshot that must stay untouched.
+    // Observe the real BlockList anchor. This library path has no App/editor access (S5).
     list.apply(BlockAction::Select("ev-404".to_owned()))
         .expect("select");
     list.apply(BlockAction::SetGraphemeOffset(3))
         .expect("set offset");
-    let draft_before = DraftAnchorSnapshot {
-        draft_text: "my pending draft 中文".to_owned(),
-        draft_cursor: 10,
-        anchor: list.state().anchor().cloned(),
-    };
+    let anchor_before = list.state().anchor().cloned();
 
     // 1. 404 ARTIFACT_NOT_FOUND
     list.apply(BlockAction::Expand).expect("expand");
@@ -453,7 +450,7 @@ fn s4_block_ui_shows_real_host_404_409_503_permission_and_db_busy_with_retry_and
     assert!(text_404.contains("retry"), "{text_404}");
     assert!(text_404.contains("return"), "{text_404}");
     list.apply(BlockAction::Return).expect("return");
-    assert_eq!(list.state().anchor().cloned(), draft_before.anchor);
+    assert_eq!(list.state().anchor().cloned(), anchor_before);
 
     // 2. 409 ARTIFACT_INVALID
     list.request_body("ev-409");
@@ -473,7 +470,7 @@ fn s4_block_ui_shows_real_host_404_409_503_permission_and_db_busy_with_retry_and
     assert!(text_409.contains("409 ARTIFACT_INVALID"), "{text_409}");
     assert!(!text_409.contains("TAMPERED_EVIL_BYTES"), "{text_409}");
     assert!(!text_409.contains("PASS"), "{text_409}");
-    assert_eq!(list.state().anchor().cloned(), draft_before.anchor);
+    assert_eq!(list.state().anchor().cloned(), anchor_before);
 
     // 3. 503 ARTIFACT_UNREADABLE (permission, from chmod 0o000), then restore + retry succeeds.
     {
@@ -513,7 +510,7 @@ fn s4_block_ui_shows_real_host_404_409_503_permission_and_db_busy_with_retry_and
         list.state().loaded_body("ev-perm"),
         Some("permission guarded text")
     );
-    assert_eq!(list.state().anchor().cloned(), draft_before.anchor);
+    assert_eq!(list.state().anchor().cloned(), anchor_before);
 
     // 4a. 503 DB_BUSY from the real host's evidence route while index_ready=0, then retry succeeds.
     let db = running.dir.path().join(".hoh/state.db");
@@ -617,7 +614,7 @@ fn s4_block_ui_shows_real_host_404_409_503_permission_and_db_busy_with_retry_and
         Some("db busy guarded text")
     );
     assert_eq!(busy_list.state().anchor().cloned(), busy_anchor_before);
-    assert_eq!(list.state().anchor().cloned(), draft_before.anchor);
+    assert_eq!(list.state().anchor().cloned(), anchor_before);
 
     running.shutdown();
     Ok(())
@@ -980,7 +977,7 @@ fn s4_export_65kib_over_real_host_unwritable_dir_and_removed_ignore_rule() -> R 
         },
     ];
 
-    // Hold a block anchor and draft snapshot: none of the export attempts may move them.
+    // Observe the actual block anchor; App draft/cursor proof requires S5 action wiring.
     let mut list = BlockList::new(ArtifactPageReader::new(host.clone()));
     list.upsert(
         BlockDescriptor {
@@ -1025,6 +1022,8 @@ fn s4_export_65kib_over_real_host_unwritable_dir_and_removed_ignore_rule() -> R 
         assert!(matches!(ro_res, Err(ExportError::Io { .. })), "{ro_res:?}");
         let view = export_status_view(&ro_res);
         assert!(view.contains("status error"), "{view}");
+        assert!(view.contains(&exports_dir.display().to_string()), "{view}");
+        assert!(view.contains("Permission denied"), "{view}");
         assert!(!view.contains("copied to file"), "{view}");
         assert!(!view.contains("PASS"), "{view}");
     }

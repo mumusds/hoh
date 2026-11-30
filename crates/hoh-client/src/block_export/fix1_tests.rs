@@ -1,0 +1,562 @@
+//! S4 round-1 reviewer reproductions. Real git/filesystem; hook spawners change one boundary.
+use super::*;
+use crate::block_export::{EXPORT_TEMP_SEQ, create_temp_export_file, open_exports_dir};
+use hoh_core::spawn::{Helper, HelperStderr, Spawner, WaitOnly};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+type Hook = dyn Fn(usize, &mut Command) -> std::io::Result<()> + Send + Sync;
+
+struct HookSpawner {
+    calls: AtomicUsize,
+    hook: Box<Hook>,
+}
+
+impl std::fmt::Debug for HookSpawner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookSpawner").finish_non_exhaustive()
+    }
+}
+
+impl Spawner for HookSpawner {
+    fn helper(&self, command: &mut Command, stderr: HelperStderr) -> std::io::Result<Helper> {
+        (self.hook)(self.calls.fetch_add(1, Ordering::SeqCst) + 1, command)?;
+        Direct::plain().helper(command, stderr)
+    }
+
+    fn host(&self, _: &mut Command) -> std::io::Result<WaitOnly> {
+        Err(std::io::Error::other("export must not start a host"))
+    }
+}
+
+fn hooked(
+    hook: impl Fn(usize, &mut Command) -> std::io::Result<()> + Send + Sync + 'static,
+) -> Arc<dyn Spawner> {
+    Arc::new(HookSpawner {
+        calls: AtomicUsize::new(0),
+        hook: Box::new(hook),
+    })
+}
+
+fn project(git: bool) -> R<tempfile::TempDir> {
+    let dir = tempfile::Builder::new().prefix("m4t05-s4fix1-").tempdir()?;
+    if git {
+        init_git_project(dir.path())?;
+    } else {
+        hoh_core::state_dir::ensure(&dir.path().join(".hoh"))?;
+    }
+    Ok(dir)
+}
+
+fn only_temp(dir: &Path) -> std::io::Result<PathBuf> {
+    let paths = std::fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(
+        paths.len(),
+        1,
+        "fixture owns exactly one export temp: {paths:?}"
+    );
+    assert!(
+        paths[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".export-")
+    );
+    Ok(paths[0].clone())
+}
+
+#[test]
+fn s4fix1_e03c_fourth_git_call_keeps_fd_and_foreign_temp_on_failure() -> R {
+    let dir = project(true)?;
+    let exports = dir.path().join(".hoh/exports");
+    let observed = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&observed);
+    let spawner = hooked(move |call, _| {
+        if call == 4 {
+            let temp = only_temp(&exports)?;
+            let before = std::fs::metadata(&temp)?;
+            // Observe the lifetime independently of inode allocator behaviour on this filesystem.
+            let held = std::fs::read_dir("/proc/self/fd")?
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    std::fs::metadata(entry.path())
+                        .is_ok_and(|m| m.dev() == before.dev() && m.ino() == before.ino())
+                });
+            std::fs::remove_file(&temp)?; // the hook replaces this test's recorded temp
+            std::fs::write(&temp, b"foreign file at the old temp name")?;
+            let after = std::fs::metadata(&temp)?;
+            *record.lock().unwrap() = Some((temp, held, before.ino() == after.ino()));
+            return Err(std::io::Error::other("E03c second ignore check fails"));
+        }
+        Ok(())
+    });
+    let result = export_plain_text(dir.path(), spawner, "file", "public text");
+    assert!(result.is_err(), "{result:?}");
+    let (temp, held, reused) = observed.lock().unwrap().clone().expect("fourth git call");
+    let remaining = std::fs::read(&temp).ok();
+    eprintln!(
+        "E03c held_fd={held}, inode_reused={reused}, foreign_survived={}",
+        remaining.is_some()
+    );
+    assert_eq!(
+        remaining.as_deref(),
+        Some(b"foreign file at the old temp name".as_slice())
+    );
+    assert!(
+        held,
+        "temp fd must remain open through the fourth git call even on filesystems that do not reuse the inode"
+    );
+    Ok(())
+}
+
+#[test]
+fn s4fix1_e03_swapped_temp_is_not_published() -> R {
+    let dir = project(true)?;
+    let exports = dir.path().join(".hoh/exports");
+    let observed = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&observed);
+    let spawner = hooked(move |call, _| {
+        if call == 4 {
+            let temp = only_temp(&exports)?;
+            std::fs::remove_file(&temp)?;
+            std::fs::write(&temp, b"USER FILE CONTENT")?;
+            *record.lock().unwrap() = Some(temp);
+        }
+        Ok(())
+    });
+    let result = export_plain_text(dir.path(), spawner, "file", "public text");
+    assert!(
+        result.is_err(),
+        "swapped temp must not yield a receipt: {result:?}"
+    );
+    assert!(
+        !dir.path()
+            .join(".hoh/exports")
+            .join(format!("{}.txt", sha256_hex(b"public text")))
+            .exists()
+    );
+    assert_eq!(
+        std::fs::read(observed.lock().unwrap().as_ref().expect("swapped"))?,
+        b"USER FILE CONTENT"
+    );
+    Ok(())
+}
+
+#[test]
+fn s4fix1_post_rename_checks_target_against_held_file() -> R {
+    let dir = project(false)?;
+    let target = dir
+        .path()
+        .join(".hoh/exports")
+        .join(format!("{}.txt", sha256_hex(b"public text")));
+    let result = export_plain_text_with_fault(
+        dir.path(),
+        Direct::shared(),
+        "file",
+        "public text",
+        &|step| {
+            if step == ExportStep::SyncDir {
+                // The export has renamed its own file; a different actor replaces the target.
+                std::fs::remove_file(&target)?;
+                std::fs::write(&target, b"foreign published target")?;
+            }
+            Ok(())
+        },
+    );
+    assert!(
+        result.is_err(),
+        "post-rename identity must not return a false receipt: {result:?}"
+    );
+    assert_eq!(
+        std::fs::read(target)?,
+        b"foreign published target",
+        "never unlink a published target on error"
+    );
+    Ok(())
+}
+
+fn swapped_directory(step_to_swap: ExportStep) -> R {
+    let dir = project(false)?;
+    let exports = dir.path().join(".hoh/exports");
+    let moved = dir.path().join("exports-moved-by-test");
+    let result = export_plain_text_with_fault(
+        dir.path(),
+        Direct::shared(),
+        "file",
+        "public text",
+        &|step| {
+            if step == step_to_swap {
+                std::fs::rename(&exports, &moved)?;
+                std::fs::create_dir(&exports)?;
+                std::fs::write(exports.join("user.txt"), b"keep user export")?;
+            }
+            Ok(())
+        },
+    );
+    assert!(
+        result.is_err(),
+        "directory replacement must not yield a receipt: {result:?}"
+    );
+    assert_eq!(
+        std::fs::read(exports.join("user.txt"))?,
+        b"keep user export"
+    );
+    assert_eq!(std::fs::read_dir(exports)?.count(), 1);
+    if step_to_swap == ExportStep::BeforeRename {
+        assert_eq!(
+            std::fs::read_dir(moved)?.count(),
+            0,
+            "refuse before publishing; clean only the held, unrenamed temp"
+        );
+    } else {
+        assert_eq!(
+            std::fs::read(moved.join(format!("{}.txt", sha256_hex(b"public text"))))?,
+            b"public text",
+            "never unlink the export after rename"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn s4fix1_e07_non_git_directory_swap_before_rename_is_refused() -> R {
+    swapped_directory(ExportStep::BeforeRename)
+}
+
+#[test]
+fn s4fix1_e07_non_git_directory_swap_after_rename_is_refused() -> R {
+    swapped_directory(ExportStep::SyncDir)
+}
+
+#[test]
+fn s4fix1_unlink_identity_does_not_follow_replacement_symlink() -> R {
+    let dir = project(true)?;
+    let exports = dir.path().join(".hoh/exports");
+    let observed = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&observed);
+    let spawner = hooked(move |call, _| {
+        if call == 4 {
+            let temp = only_temp(&exports)?;
+            let original = exports.join("original-held-by-test");
+            std::fs::rename(&temp, &original)?;
+            std::os::unix::fs::symlink(&original, &temp)?;
+            *record.lock().unwrap() = Some((temp, original));
+            return Err(std::io::Error::other(
+                "refuse after replacing temp with symlink",
+            ));
+        }
+        Ok(())
+    });
+    let result = export_plain_text(dir.path(), spawner, "file", "public text");
+    assert!(result.is_err());
+    let (temp, original) = observed.lock().unwrap().clone().expect("fourth git call");
+    assert!(
+        std::fs::symlink_metadata(temp)?.is_symlink(),
+        "do not unlink somebody else's symlink even when it points to our inode"
+    );
+    assert_eq!(std::fs::read(original)?, b"public text");
+    Ok(())
+}
+
+#[test]
+fn s4fix1_first_ignore_check_sees_an_existing_empty_exports_directory() -> R {
+    let dir = project(true)?;
+    let exports = dir.path().join(".hoh/exports");
+    let spawner = hooked(move |call, _| {
+        if call == 1 {
+            assert!(
+                exports.is_dir(),
+                "directory-only Git patterns need an existing directory"
+            );
+            assert_eq!(
+                std::fs::read_dir(&exports)?.count(),
+                0,
+                "no temp before the first ignore check"
+            );
+        }
+        Ok(())
+    });
+    export_plain_text(dir.path(), spawner, "file", "public text")?;
+    Ok(())
+}
+
+#[test]
+fn s4fix1_e02_inherited_git_repository_cannot_bypass_project_ignore() -> R {
+    let dir = project(true)?;
+    let other = project(true)?;
+    std::fs::remove_file(dir.path().join(".hoh/.gitignore"))?;
+    // Environment changes belong to this child only; the test harness stays parallel-safe.
+    let output = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "block_export::tests::fix1::s4fix1_e02_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("S4FIX1_PROJECT", dir.path())
+        .env("GIT_DIR", other.path().join(".git"))
+        .env("GIT_WORK_TREE", other.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "E02 child: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!git_status_porcelain(dir.path())?.contains("exports"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "process helper; invoked by s4fix1_e02_inherited_git_repository_cannot_bypass_project_ignore"]
+fn s4fix1_e02_child() -> R {
+    let dir = PathBuf::from(std::env::var_os("S4FIX1_PROJECT").ok_or("missing child project")?);
+    let result = export_plain_text(&dir, Direct::shared(), "file", "public text");
+    assert!(
+        matches!(result, Err(ExportError::IgnoreRuleMissing { .. })),
+        "foreign Git environment bypassed guard: {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn s4fix1_git_environment_and_locale_are_pinned_at_every_call() -> R {
+    let dir = project(true)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let spawner = hooked(move |_, command| {
+        let vars: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_CEILING_DIRECTORIES",
+            "LANGUAGE",
+        ] {
+            assert_eq!(
+                vars.get(std::ffi::OsStr::new(key)),
+                Some(&None),
+                "{key} must be cleared"
+            );
+        }
+        assert_eq!(
+            vars.get(std::ffi::OsStr::new("LC_ALL")),
+            Some(&Some(std::ffi::OsStr::new("C")))
+        );
+        seen.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    export_plain_text(dir.path(), spawner, "file", "public text")?;
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    Ok(())
+}
+
+#[test]
+fn s4fix1_git_toplevel_outside_project_is_refused() -> R {
+    let dir = project(true)?;
+    let other = project(true)?;
+    let other_path = other.path().to_owned();
+    let spawner = hooked(move |call, command| {
+        if call == 1 {
+            *command = Command::new("git");
+            command
+                .arg("-C")
+                .arg(&other_path)
+                .args(["rev-parse", "--show-toplevel"])
+                .stdout(std::process::Stdio::piped());
+        }
+        Ok(())
+    });
+    let result = check_exports_ignored(dir.path(), spawner, None);
+    assert!(
+        matches!(result, Err(ExportError::IgnoreRuleMissing { .. })),
+        "foreign top must refuse: {result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn s4fix1_e10h_directory_reinclude_refuses_before_writing_any_temp() -> R {
+    let dir = project(true)?;
+    std::fs::write(
+        dir.path().join(".hoh/.gitignore"),
+        "*\n!exports/\n!exports/.export-[0-9]*\n",
+    )?;
+    let writes = AtomicUsize::new(0);
+    let result = export_plain_text_with_fault(
+        dir.path(),
+        Direct::shared(),
+        "file",
+        "public text",
+        &|step| {
+            if step == ExportStep::WriteTemp {
+                writes.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(result, Err(ExportError::IgnoreRuleMissing { .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        writes.load(Ordering::SeqCst),
+        0,
+        "E10H: do not write body before knowing the real temp shape is ignored"
+    );
+    assert!(!git_status_porcelain(dir.path())?.contains("exports"));
+    Ok(())
+}
+
+#[test]
+fn s4fix1_e10_directory_only_ignore_allows_first_export() -> R {
+    let dir = project(true)?;
+    std::fs::remove_file(dir.path().join(".hoh/.gitignore"))?;
+    std::fs::write(dir.path().join(".git/info/exclude"), ".hoh/exports/\n")?;
+    let result = export_plain_text(dir.path(), Direct::shared(), "file", "public text")?;
+    assert_eq!(std::fs::read(result.path)?, b"public text");
+    assert!(git_status_porcelain(dir.path())?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn s4fix1_e01_unicode_git_subdirectory_uses_nul_paths() -> R {
+    let dir = project(true)?;
+    let project = dir.path().join("工具");
+    std::fs::create_dir(&project)?;
+    hoh_core::state_dir::ensure(&project.join(".hoh"))?;
+    let result = export_plain_text(&project, Direct::shared(), "file", "public text")?;
+    assert_eq!(std::fs::read(result.path)?, b"public text");
+    assert!(git_status_porcelain(dir.path())?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn s4fix1_e14_missing_hoh_is_refused_without_creating_state() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t05-s4fix1-missing-")
+        .tempdir()?;
+    let result = export_plain_text(dir.path(), Direct::shared(), "file", "public text");
+    assert!(
+        matches!(result, Err(ExportError::Io { .. })),
+        "state_dir::ensure owns .hoh creation: {result:?}"
+    );
+    assert!(!dir.path().join(".hoh").exists());
+    Ok(())
+}
+
+#[test]
+fn s4fix1_exports_created_with_private_mode() -> R {
+    let dir = project(false)?;
+    let (path, _) = open_exports_dir(dir.path())?;
+    assert_eq!(std::fs::metadata(path)?.mode() & 0o777, 0o700);
+    Ok(())
+}
+
+fn symlink_refused(component: &str) -> R {
+    let dir = project(false)?;
+    let victim = tempfile::Builder::new()
+        .prefix("m4t05-s4fix1-victim-")
+        .tempdir()?;
+    let link = dir.path().join(component);
+    if component == ".hoh" {
+        std::fs::rename(&link, dir.path().join("original-state"))?;
+        std::fs::create_dir(victim.path().join("exports"))?;
+    }
+    std::os::unix::fs::symlink(victim.path(), &link)?;
+    // Test only the directory-opening guard: Git and later identity checks cannot mask it.
+    assert!(
+        open_exports_dir(dir.path()).is_err(),
+        "{component} symlink was followed"
+    );
+    assert!(std::fs::symlink_metadata(link)?.is_symlink());
+    Ok(())
+}
+
+#[test]
+fn s4fix1_mr2_hoh_symlink_refused_by_open_chain() -> R {
+    symlink_refused(".hoh")
+}
+
+#[test]
+fn s4fix1_mr2_exports_symlink_refused_by_open_chain() -> R {
+    symlink_refused(".hoh/exports")
+}
+
+#[test]
+fn s4fix1_mr5_exclusive_temp_creation_preserves_colliding_files() -> R {
+    let dir = project(false)?;
+    let (path, fd) = open_exports_dir(dir.path())?;
+    let start = EXPORT_TEMP_SEQ.load(Ordering::Relaxed);
+    let mut owned = Vec::new();
+    // Cover every retry, including concurrent exports advancing the global name counter.
+    for seq in start..start + 1000 {
+        let p = path.join(format!(".export-{}-{seq}.tmp", std::process::id()));
+        std::fs::write(&p, b"already owned; never truncate")?;
+        owned.push((p.clone(), std::fs::metadata(p)?.ino()));
+    }
+    let result = create_temp_export_file(&path, &fd, &|_| Ok(()));
+    for (p, ino) in owned {
+        assert_eq!(
+            std::fs::read(&p)?,
+            b"already owned; never truncate",
+            "{}",
+            p.display()
+        );
+        assert_eq!(std::fs::metadata(p)?.ino(), ino);
+    }
+    if let Ok((name, _)) = result {
+        assert!(!name.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn s4fix1_mr4_check_ignore_error_is_not_permission_to_export() -> R {
+    let dir = project(true)?;
+    let spawner = hooked(|_, command| {
+        if command.get_args().any(|arg| arg == "check-ignore") {
+            // Appending an option after the old guard's `--` would only add a path. Make Git
+            // itself fail before evaluating paths, without bypassing the production spawner.
+            command.env("GIT_CONFIG_COUNT", "not-an-integer");
+        }
+        Ok(())
+    });
+    let result = export_plain_text(dir.path(), spawner, "file", "public text");
+    assert!(
+        matches!(result, Err(ExportError::IgnoreRuleMissing { .. })),
+        "failed check-ignore must refuse: {result:?}"
+    );
+    Ok(())
+}
+
+fn unwritable_error_view() -> R<(String, PathBuf)> {
+    let dir = project(true)?;
+    let exports = dir.path().join(".hoh/exports");
+    std::fs::create_dir(&exports)?;
+    let _restore = RestoreMode {
+        path: exports.clone(),
+        mode: 0o700,
+    };
+    std::fs::set_permissions(&exports, std::fs::Permissions::from_mode(0o500))?;
+    let result = export_plain_text(dir.path(), Direct::shared(), "file", "public text");
+    assert!(matches!(result, Err(ExportError::Io { .. })), "{result:?}");
+    Ok((export_status_view(&result), exports))
+}
+
+#[test]
+fn s4fix1_mr3_error_view_keeps_path() -> R {
+    let (view, path) = unwritable_error_view()?;
+    assert!(view.contains(&path.display().to_string()), "{view}");
+    Ok(())
+}
+
+#[test]
+fn s4fix1_mr3_error_view_keeps_reason() -> R {
+    let (view, _) = unwritable_error_view()?;
+    assert!(view.contains("Permission denied"), "{view}");
+    Ok(())
+}

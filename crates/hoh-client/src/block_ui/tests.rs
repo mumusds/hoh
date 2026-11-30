@@ -1,11 +1,12 @@
-//! Unit tests for block error UI views, candidate-bound evidence resolution, and draft+anchor
-//! invariance (M4-T05 S4, AC-012-03 parts owned by T05; self-test, not acceptance).
+//! Unit tests for block error UI views, candidate-bound evidence resolution, and observed block
+//! anchor invariance (M4-T05 S4; App editor preservation is required in S5; self-test, not acceptance).
 //!
-//! Connection-level 403 handling belongs to M4-T02 S4, so no test here is named `test_012_03*`.
+//! TUI action wiring and the block route into T02's 403 handling remain in S5, so no test here
+//! is named `test_012_03*`.
 
 use super::{
-    DraftAnchorSnapshot, EvidenceRef, block_error_view, block_ui_view, evidence_identity_view,
-    list_evidence, resolve_evidence_for_candidate,
+    EvidenceRef, block_error_view, block_ui_view, evidence_identity_view, list_evidence,
+    resolve_evidence_for_candidate,
 };
 use crate::artifact::failure_status;
 use crate::block_action::{BlockAction, BlockDescriptor, BlockKind};
@@ -326,7 +327,7 @@ fn s4_evidence_resolver_refuses_c2_swap_for_same_name_c1() -> R {
 }
 
 #[test]
-fn s4_editor_draft_and_block_anchor_stay_unchanged_on_error_and_retry() {
+fn s4_block_handler_preserves_observed_anchor_on_error_retry_and_return() {
     let mut list = BlockList::new(StubReader::failing(
         ReaderErrorKind::Unreadable,
         "HTTP 503 ARTIFACT_UNREADABLE (permission)",
@@ -344,26 +345,101 @@ fn s4_editor_draft_and_block_anchor_stay_unchanged_on_error_and_retry() {
         .expect("select");
     list.apply(BlockAction::SetGraphemeOffset(5))
         .expect("set offset");
-    let before = DraftAnchorSnapshot {
-        draft_text: "keep draft 中文".to_owned(),
-        draft_cursor: 11,
-        anchor: list.state().anchor().cloned(),
-    };
+    // This library handler has no editor parameter or App reference. Observe its real block
+    // state; App editor text/cursor preservation requires the S5 action wiring and its mutant.
+    let before = list.state().anchor().cloned();
 
     list.apply(BlockAction::Expand).expect("expand");
+    assert_eq!(list.state().anchor().cloned(), before);
     list.request_body("blk-1");
     let _ = list.poll();
     let view = block_ui_view(&list, "blk-1", Some("cand-1"));
     assert!(view.contains("503 ARTIFACT_UNREADABLE"), "{view}");
+    assert_eq!(list.state().anchor().cloned(), before);
     // Retry and return.
     list.request_body("blk-1");
     let _ = list.poll();
+    assert_eq!(list.state().anchor().cloned(), before);
     list.apply(BlockAction::Return).expect("return");
+    assert_eq!(list.state().anchor().cloned(), before);
+}
 
-    let after = DraftAnchorSnapshot {
-        draft_text: before.draft_text.clone(),
-        draft_cursor: before.draft_cursor,
-        anchor: list.state().anchor().cloned(),
+// One changed binding per response: neither of the other guards can mask the one under test.
+fn isolated_evidence_binding(candidate: &str, artifact: &str, sha: &str) -> R {
+    let body = serde_json::json!({
+        "items": [{"evidence_id":"ev-1", "candidate_id":candidate, "candidate_state":"FROZEN",
+            "attempt_id":"att-1", "check_id":"unit", "kind":"test", "outcome":"PASS", "mode":"product",
+            "created_at":"2026-11-29T00:00:00Z", "artifact":{"artifact_id":artifact, "sha256":sha,
+            "path":"report.txt", "bytes":12, "mime":"text/plain"}, "diagnostic":"current"}],
+        "next_cursor":null, "watermark":5
+    }).to_string();
+    let response = Box::leak(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+        .into_boxed_slice(),
+    );
+    let (_dir, host, _) = serve_once(response)?;
+    let expected = EvidenceRef {
+        run_id: "run-1".into(),
+        evidence_id: "ev-1".into(),
+        candidate_id: "cand-C1".into(),
+        name: "report.txt".into(),
+        artifact_id: "art-c1".into(),
+        sha256: "a".repeat(64),
+        text: true,
     };
-    assert_eq!(after, before);
+    let result = resolve_evidence_for_candidate(&host, &expected);
+    if candidate == "cand-C1" && artifact == "art-c1" && sha == "a".repeat(64) {
+        let resolved = result?;
+        assert_eq!(resolved.item.candidate_id, expected.candidate_id);
+        assert_eq!(resolved.segment.artifact_id, expected.artifact_id);
+        assert_eq!(resolved.segment.sha256, expected.sha256);
+    } else {
+        let err = result.expect_err("only the changed binding must be rejected");
+        assert_eq!(err.kind, ReaderErrorKind::BindingMismatch, "{err:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn s4fix1_r200_candidate_guard_with_identical_artifact_and_hash() -> R {
+    isolated_evidence_binding("cand-C1", "art-c1", &"a".repeat(64))?;
+    isolated_evidence_binding("cand-C2", "art-c1", &"a".repeat(64))
+}
+
+#[test]
+fn s4fix1_r201_artifact_guard_with_identical_candidate_and_hash() -> R {
+    isolated_evidence_binding("cand-C1", "art-c1", &"a".repeat(64))?;
+    isolated_evidence_binding("cand-C1", "wrong-artifact", &"a".repeat(64))
+}
+
+#[test]
+fn s4fix1_r201_sha256_guard_with_identical_candidate_and_artifact() -> R {
+    isolated_evidence_binding("cand-C1", "art-c1", &"a".repeat(64))?;
+    isolated_evidence_binding("cand-C1", "art-c1", &"b".repeat(64))
+}
+
+#[test]
+fn s4fix1_202_db_busy_without_details_shows_exact_host_message() {
+    // Exact store_error(PersistError::Busy) response shape (hoh-app/src/host/http.rs).
+    let body = br#"{"code":"DB_BUSY","message":"the database stayed locked for the busy timeout; nothing was written","retryable":true,"current_revision":null}"#;
+    let error = failure_status(503, body, false);
+    assert_eq!(error.kind, ReaderErrorKind::DbBusy);
+    let view = block_error_view("block-1", None, &LoadError::Reader(error.reader()));
+    assert!(view.contains("503 DB_BUSY"), "{view}");
+    assert!(
+        view.contains("the database stayed locked for the busy timeout; nothing was written"),
+        "{view}"
+    );
+    assert!(view.contains("retry return"), "{view}");
+    assert!(!view.contains("PASS"), "{view}");
+
+    let unsafe_message = br#"{"code":"DB_BUSY","message":"busy\u001b]52;bad\u0007\u0090hidden\nline","retryable":true,"current_revision":null}"#;
+    let error = failure_status(503, unsafe_message, false);
+    let view = block_error_view("block-1", None, &LoadError::Reader(error.reader()));
+    assert!(view.contains("busy"), "{view}");
+    assert_no_leaked_controls(view.as_bytes());
 }
