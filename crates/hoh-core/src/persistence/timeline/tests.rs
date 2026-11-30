@@ -922,3 +922,400 @@ fn s5_fix3_501_session_window_preserves_the_exact_union() -> R {
 }
 
 mod progress;
+
+// ------------------------------------------------------------------------------------------------
+// AC-013-04 / TEST-013-04 (M4-T06 S1).
+// ------------------------------------------------------------------------------------------------
+
+/// The handoff subset of a complete Timeline result, by kind only: independent of identity and class, so the H13
+/// assertions never drop the intervening events from the evidence they are checked against (CR-028 §2, H13).
+fn handoff_seqs(items: &[BlockDescriptor]) -> Vec<i64> {
+    items
+        .iter()
+        .filter(|b| b.kind.starts_with("handoff."))
+        .map(|b| b.seq)
+        .collect()
+}
+
+/// A block that is a diagnostic of the read: an unknown kind (`UI_UNKNOWN_EVENT`, CR-028 §2 last row) or a kind that is
+/// itself a diagnostic.
+fn is_diagnostic_block(block: &BlockDescriptor) -> bool {
+    block.summary.starts_with("UI_UNKNOWN_EVENT")
+        || block.kind.ends_with(".diagnostic")
+        || block.kind == "adapter.unknown_event"
+}
+
+/// AC-013-04 / TEST-013-04: the H13 member sets of CR-028 §2, read through the Timeline query over index rows that
+/// carry the producers' payload shapes (`handover.rs`: `handoff.prepared` with its `from`/`to` bindings as
+/// `team.binding_applied` records them and its top-level `role_epoch` the target epoch; `handoff.delivered` with its own
+/// `role`/`role_epoch`/`session_id`), with real team and session events between the two handoffs. role, role_epoch and
+/// session_id must match on one sender or receiver tuple; `from.session_id` is never spliced with `to.role_epoch`.
+#[test]
+fn test_013_04_h13_role_epoch_session_sets_equal_the_table() -> R {
+    let conn = seeded_db()?;
+    conn.execute_batch(
+        "INSERT INTO sessions(session_id, agent, role, agent_version, capabilities_json) VALUES
+           ('S1', 'claude', 'developer', '1', '{}'), ('S2', 'codex', 'developer', '1', '{}');",
+    )?;
+    conn.execute_batch("BEGIN")?;
+    let binding = |agent: &str, epoch: i64, session: Option<&str>| json!({"agent": agent, "model": "m", "role_epoch": epoch, "session_id": session});
+    // h1 = prepared, role = developer, from = {epoch 1, session S1}, to = {epoch 2, no session}.
+    let h1 = insert_indexed(
+        &conn,
+        "ev/h13/prepared",
+        Some("r1"),
+        "handoff.prepared",
+        &json!({
+            "run_id": "r1", "role": "developer", "role_epoch": 2,
+            "from": binding("claude", 1, Some("S1")), "to": binding("codex", 2, None),
+            "message_id": "r1/session-start/developer/2", "spec_revision": 1, "candidate_id": null, "state": {}
+        }),
+    )?;
+    let team = insert_indexed(
+        &conn,
+        "ev/team/applied",
+        Some("r1"),
+        "team.binding_applied",
+        &json!({
+            "run_id": "r1", "role": "developer", "config_revision": 1,
+            "from": binding("claude", 1, Some("S1")), "to": binding("codex", 2, None)
+        }),
+    )?;
+    let native = insert_indexed(
+        &conn,
+        "ev/session/native",
+        Some("r1"),
+        "session.native",
+        &json!({"role": "developer", "role_epoch": 2, "session_id": "S2"}),
+    )?;
+    // h2 = delivered, role = developer / epoch 2 / session S2.
+    let h2 = insert_indexed(
+        &conn,
+        "ev/h13/delivered",
+        Some("r1"),
+        "handoff.delivered",
+        &json!({
+            "run_id": "r1", "role": "developer", "message_id": "r1/session-start/developer/2",
+            "session_id": "S2", "role_epoch": 2
+        }),
+    )?;
+    conn.execute_batch("COMMIT")?;
+    assert!(
+        h1 < team && team < native && native < h2,
+        "the two handoffs are not adjacent: real team and session events keep their seq between them"
+    );
+
+    let complete = |filter: TimelineFilter| -> R<Vec<BlockDescriptor>> {
+        Ok(query(
+            &conn,
+            "run_timeline",
+            &TimelineFilter {
+                run_id: Some("r1".to_owned()),
+                watermark: Some(h2),
+                limit: 100,
+                ..filter
+            },
+        )
+        .expect("timeline query")
+        .items)
+    };
+    let seqs = |items: &[BlockDescriptor]| -> Vec<i64> { items.iter().map(|b| b.seq).collect() };
+    let level = |layer: Layer| TimelineFilter {
+        level: Some(layer),
+        ..TimelineFilter::default()
+    };
+
+    // The complete unfiltered result keeps every intervening event; its handoff subset is both handoffs.
+    let all = complete(TimelineFilter::default())?;
+    assert_eq!(seqs(&all), vec![h1, team, native, h2]);
+    assert_eq!(handoff_seqs(&all), vec![h1, h2]);
+    assert!(!all.iter().any(is_diagnostic_block), "{all:?}");
+    // Full I = [h1, h2], A = [h1, h2], P = [].
+    assert_eq!(
+        handoff_seqs(&complete(level(Layer::Iteration))?),
+        vec![h1, h2]
+    );
+    assert_eq!(handoff_seqs(&complete(level(Layer::Agent))?), vec![h1, h2]);
+    assert_eq!(
+        handoff_seqs(&complete(level(Layer::Project))?),
+        Vec::<i64>::new()
+    );
+    // The registry's classes of the intervening events, read through the same query: team.binding_applied is Project
+    // only; session.native with its explicit role/epoch is Agent only.
+    assert_eq!(seqs(&complete(level(Layer::Project))?), vec![team]);
+    assert_eq!(seqs(&complete(level(Layer::Agent))?), vec![h1, native, h2]);
+
+    // The H13 table's Agent-level sets: every filter matches on one tuple.
+    let identity = |role: Option<&str>, epoch: Option<i64>, session: Option<&str>| TimelineFilter {
+        level: Some(Layer::Agent),
+        role: role.map(str::to_owned),
+        role_epoch: epoch,
+        session_id: session.map(str::to_owned),
+        ..TimelineFilter::default()
+    };
+    for (label, filter, expected) in [
+        (
+            "developer",
+            identity(Some("developer"), None, None),
+            vec![h1, h2],
+        ),
+        (
+            "developer/epoch1",
+            identity(Some("developer"), Some(1), None),
+            vec![h1],
+        ),
+        (
+            "developer/epoch2",
+            identity(Some("developer"), Some(2), None),
+            vec![h1, h2],
+        ),
+        ("S1", identity(None, None, Some("S1")), vec![h1]),
+        ("S2", identity(None, None, Some("S2")), vec![h2]),
+        // Never from.session_id spliced with to.role_epoch.
+        (
+            "developer/epoch2/S1",
+            identity(Some("developer"), Some(2), Some("S1")),
+            vec![],
+        ),
+        ("qa/epoch3", identity(Some("qa"), Some(3), None), vec![]),
+        ("epoch3", identity(None, Some(3), None), vec![]),
+        ("S3", identity(None, None, Some("S3")), vec![]),
+    ] {
+        let items = complete(filter)?;
+        assert_eq!(handoff_seqs(&items), expected, "{label}");
+    }
+    // Any attempt filter: a handoff without attempt_id is never an Attempt's.
+    let by_attempt = TimelineFilter {
+        attempt_id: Some("A1".to_owned()),
+        ..level(Layer::Agent)
+    };
+    assert!(complete(by_attempt)?.is_empty());
+
+    // The member rules on the filter itself, for the shapes the producers have not written as events here.
+    let row = |kind: &str| RawIndexRow {
+        seq: 0,
+        run_id: Some("r1".to_owned()),
+        raw_iteration_key: None,
+        close_seq: None,
+        attempt_id: None,
+        role: None,
+        role_epoch: None,
+        session_id: None,
+        project_id: "p".to_owned(),
+        kind: kind.to_owned(),
+        payload_json: None,
+    };
+    let matches = |kind: &str, payload: &Value, filter: &TimelineFilter| {
+        matches_filters(&row(kind), Some("r1/iteration/1"), false, payload, filter)
+    };
+    let with = |role: Option<&str>, epoch: Option<i64>, session: Option<&str>| TimelineFilter {
+        role: role.map(str::to_owned),
+        role_epoch: epoch,
+        session_id: session.map(str::to_owned),
+        ..TimelineFilter::default()
+    };
+    // `session.start` is an outbox notice today (handover.rs: role, role_epoch, package; no session_id): its fields
+    // match role and role_epoch only, never a session or an attempt, and no event is injected for it here.
+    let notice = json!({
+        "notice": "runtime", "kind": "session.start", "run_id": "r1", "role": "developer", "role_epoch": 2, "package": {}
+    });
+    assert!(matches(
+        "session.start",
+        &notice,
+        &with(Some("developer"), Some(2), None)
+    ));
+    assert!(!matches(
+        "session.start",
+        &notice,
+        &with(Some("developer"), Some(1), None)
+    ));
+    assert!(!matches(
+        "session.start",
+        &notice,
+        &with(None, None, Some("S2"))
+    ));
+    assert!(!matches(
+        "session.start",
+        &notice,
+        &with(Some("qa"), Some(2), None)
+    ));
+    // A null side is no member: `from: null` gives nothing at the old epoch or old session.
+    let null_from = json!({"role": "developer", "role_epoch": 2, "from": null, "to": {"role_epoch": 2, "session_id": "S2"}});
+    assert!(!matches(
+        "handoff.prepared",
+        &null_from,
+        &with(Some("developer"), Some(1), None)
+    ));
+    assert!(!matches(
+        "handoff.prepared",
+        &null_from,
+        &with(None, None, Some("S1"))
+    ));
+    assert!(matches(
+        "handoff.prepared",
+        &null_from,
+        &with(Some("developer"), Some(2), Some("S2"))
+    ));
+    // A side without a session matches role/epoch only, never a session.
+    let no_session = json!({"role": "developer", "role_epoch": 2, "from": {"role_epoch": 1}, "to": {"role_epoch": 2}});
+    assert!(matches(
+        "handoff.prepared",
+        &no_session,
+        &with(Some("developer"), Some(1), None)
+    ));
+    assert!(!matches(
+        "handoff.prepared",
+        &no_session,
+        &with(None, None, Some("S1"))
+    ));
+    // The top-level role_epoch is the target's: the sender's older epoch is read from `from`, never overwritten.
+    assert!(!matches(
+        "handoff.prepared",
+        &null_from,
+        &with(Some("developer"), Some(1), None)
+    ));
+    Ok(())
+}
+
+/// AC-013-04 / TEST-013-04: the `candidate_ready` that `results.rs` writes for a Developer's COMPLETED TaskResult is an
+/// Iteration engineering fact of the Timeline read model: Project and Agent add nothing of it, no block of that read is
+/// a diagnostic, and its block keeps the producer's real task, candidate, attempt and round (read back by the block's
+/// seq, the same row the producer wrote, not recomputed here). Not "it has a class": this class.
+#[tokio::test]
+async fn test_013_04_results_candidate_ready_is_an_iteration_block_with_its_real_references() -> R {
+    use crate::ids::child_id;
+    use crate::persistence::WriterCompleted;
+    use crate::persistence::completion::tests::{completion, freeze, freeze_of, open, result};
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(dir.path())?;
+    let job = freeze_of('b');
+    let candidate_id = job.sealed.candidate_id.clone();
+    let done = store
+        .complete_writer_attempt(completion(freeze(job, result(None)?)))
+        .await?;
+    assert!(
+        matches!(&done, WriterCompleted::Verifying { candidate_id: accepted, .. } if *accepted == candidate_id),
+        "{done:?}"
+    );
+
+    // What the producer wrote, by its own row.
+    let conn = Connection::open(&path)?;
+    let payload_of = |where_sql: &str| -> R<(i64, Value)> {
+        Ok(conn.query_row(where_sql, [], |r| {
+            Ok((
+                r.get(0)?,
+                serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or(Value::Null),
+            ))
+        })?)
+    };
+    let (ready_seq, ready) =
+        payload_of("SELECT seq, payload_json FROM events WHERE kind = 'candidate_ready'")?;
+    assert_eq!(ready["task_id"], "D");
+    assert_eq!(ready["attempt_id"], "A");
+    assert_eq!(ready["candidate_id"], candidate_id);
+    let round_id = ready["round_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("candidate_ready has no round_id")?;
+    let task_of_attempt: String = conn.query_row(
+        "SELECT task_id FROM attempts WHERE attempt_id = 'A'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(task_of_attempt, "D", "A is D's attempt");
+    let (round_seq, round) = payload_of(&format!(
+        "SELECT seq, payload_json FROM events WHERE kind = 'verification.round_opened' AND json_extract(payload_json, '$.round_id') = '{round_id}'"
+    ))?;
+    assert_eq!(round["round_id"], round_id);
+    assert_eq!(
+        round_seq,
+        ready_seq + 1,
+        "the round opens in candidate_ready's transaction"
+    );
+
+    // The Timeline read model at H, the last committed seq.
+    let h: i64 = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+    let reader = store.reader()?;
+    let page = |route: &str, filter: TimelineFilter| -> R<TimelinePage> {
+        reader
+            .timeline_page(route, &filter)
+            .map_err(|e| format!("timeline query {route} {filter:?}: {e:?}").into())
+    };
+    let run_page = |level: Option<Layer>| -> R<TimelinePage> {
+        page(
+            "run_timeline",
+            TimelineFilter {
+                run_id: Some("R".to_owned()),
+                level,
+                watermark: Some(h),
+                limit: 500,
+                ..TimelineFilter::default()
+            },
+        )
+    };
+    fn of_kind<'a>(page: &'a TimelinePage, kind: &str) -> Vec<&'a BlockDescriptor> {
+        page.items.iter().filter(|b| b.kind == kind).collect()
+    }
+
+    // No diagnostic of any kind in the whole read: no UI_UNKNOWN_EVENT block and no diagnostic block.
+    let all = run_page(None)?;
+    assert!(!all.items.is_empty());
+    let diagnostics: Vec<i64> = all
+        .items
+        .iter()
+        .filter(|b| is_diagnostic_block(b))
+        .map(|b| b.seq)
+        .collect();
+    assert_eq!(
+        diagnostics,
+        Vec::<i64>::new(),
+        "diagnostic blocks at H in {all:?}"
+    );
+    assert!(
+        all.items.iter().all(|b| b.seq <= h),
+        "a block beyond the watermark"
+    );
+
+    // Iteration holds it, once, with the producer's identities.
+    let iteration = run_page(Some(Layer::Iteration))?;
+    let block = *of_kind(&iteration, "candidate_ready")
+        .first()
+        .ok_or("candidate_ready is not an Iteration block")?;
+    assert_eq!(of_kind(&iteration, "candidate_ready").len(), 1);
+    assert_eq!(block.seq, ready_seq);
+    assert!(!is_diagnostic_block(block), "{block:?}");
+    assert!(!block.summary.starts_with("UI_UNKNOWN_EVENT"));
+    assert_eq!(block.run_id.as_deref(), Some("R"));
+    assert_eq!(
+        block.iteration_id.as_deref(),
+        Some(child_id("R", "iteration/1").as_str())
+    );
+    assert_eq!(block.candidate_id.as_deref(), Some(candidate_id.as_str()));
+    assert_eq!(block.attempt_id.as_deref(), Some("A"));
+    // Project and Agent add nothing of it.
+    assert!(of_kind(&run_page(Some(Layer::Project))?, "candidate_ready").is_empty());
+    assert!(of_kind(&run_page(Some(Layer::Agent))?, "candidate_ready").is_empty());
+    // The block's seq leads back to the producer's row: task, candidate, attempt and round are the real ones.
+    let (by_seq, by_seq_payload) = payload_of(&format!(
+        "SELECT seq, payload_json FROM events WHERE seq = {ready_seq}"
+    ))?;
+    assert_eq!(by_seq, block.seq);
+    assert_eq!(by_seq_payload, ready);
+    // The project route lists it once too, under its run.
+    let project = page(
+        "project_timeline",
+        TimelineFilter {
+            watermark: Some(h),
+            limit: 500,
+            ..TimelineFilter::default()
+        },
+    )?;
+    assert_eq!(
+        of_kind(&project, "candidate_ready")
+            .into_iter()
+            .map(|b| b.seq)
+            .collect::<Vec<i64>>(),
+        vec![ready_seq]
+    );
+    Ok(())
+}
