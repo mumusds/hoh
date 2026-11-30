@@ -1304,7 +1304,8 @@ fn referenced_variants(sources: &[(PathBuf, String)]) -> std::collections::BTree
 /// The registry guard of AC-013-04 (M4-T06 S1): the produced-kind registry admits no unregistered variant, so no
 /// dynamic producer branch can output one.
 /// 1. No product source passes `extra:` to `define_produced_event_kinds!`: an `extra` variant is in the enum but in
-///    neither `ALL` nor `parse` (`product_sources` leaves doc comments out, so the compile-fail doctest is not scanned).
+///    neither `ALL` nor `parse` (`product_sources` leaves doc comments out, so the compile-fail doctest is not
+///    scanned; the macro's own definition forwards `$extra` between its rules and is not an invocation).
 /// 2. The macro's `class()` match has no wildcard arm: with one, an unclassified variant compiles.
 /// 3. No product source names a `ProducedEventKind::<Variant>` that `ALL` does not register.
 fn scan_registry_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
@@ -1319,12 +1320,22 @@ fn scan_registry_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
         }
     }
     let macro_call = "define_produced_event_kinds!(";
+    let definition = "macro_rules! define_produced_event_kinds";
     let mut saw_class = false;
     for (path, text) in sources {
+        // The macro definition's own block, if this file has it: calls inside it are its rules, not invocations.
+        let defined_here = text.find(definition);
+        let definition_body = defined_here.and_then(|start| {
+            let open = start + text[start..].find('{')?;
+            Some((open, matching_brace(text, open)?))
+        });
         let mut cursor = 0;
         while let Some(rel) = text[cursor..].find(macro_call) {
             let open = cursor + rel + macro_call.len() - 1;
             cursor = open + 1;
+            if definition_body.is_some_and(|(from, to)| open > from && open < to) {
+                continue;
+            }
             let Some(close) = matching_paren(text, open) else {
                 violations.push(format!(
                     "{}: unclosed define_produced_event_kinds! call",
@@ -1339,7 +1350,7 @@ fn scan_registry_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
                 ));
             }
         }
-        if text.contains("macro_rules! define_produced_event_kinds")
+        if defined_here.is_some()
             && let Some(class) = body(text, "class")
         {
             saw_class = true;
