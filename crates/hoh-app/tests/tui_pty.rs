@@ -5245,3 +5245,146 @@ fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
     let _ = host.child.wait();
     Ok(())
 }
+
+/// AC-010-03 W7/T11. After the injected quota is lifted, a new client does not resubmit on
+/// attach. The user retypes the draft and submits; that action has a new command id and is the
+/// only acceptance. The refused id still has none.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_recovered_user_action_uses_a_new_uuid() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s4-uuid-")
+        .tempdir()?;
+    let avail = hoh_core::space::available_bytes(dir.path())?;
+    assert!(
+        avail > 64 << 20,
+        "recovery must not start on a low disk (available {avail})"
+    );
+    let preload = io_fault_shim(dir.path())?;
+    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
+    let arm = dir.path().join("io-fault-arm");
+    let state = dir.path().join("io-fault-state");
+    let draft_path = dir.path().join("draft.json");
+    let command_log = dir.path().join("command-log");
+    let mut host = start_fault_host(&project, &home, &preload, &arm, &state)?;
+    sqlite(
+        &project.join(".hoh/state.db"),
+        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+         c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+        "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
+           ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');
+         INSERT INTO role_bindings(run_id, role, agent, role_epoch, config_revision, bound_at) VALUES
+           ('R', 'developer', 'claude', 1, 1, '2026-11-07T00:00:00Z');",
+    )?;
+    let draft_s = draft_path.to_str().ok_or("draft path")?;
+    let log_s = command_log.to_str().ok_or("command log path")?;
+    let env = [
+        ("HOH_DEBUG_TUI_DRAFT", draft_s),
+        ("HOH_DEBUG_TUI_COMMAND_LOG", log_s),
+    ];
+    let mut session = open_attach_with(&project, &home, &env)?;
+    std::fs::write(&arm, b"armed")?;
+    let draft = "@developer keep-this-draft";
+    session.pty.send(format!("{draft}\r").as_bytes())?;
+    pty::screen_until(&session.pty, 30, 100, Duration::from_secs(20), |screen| {
+        screen.contains("未接受") && screen.contains("DB_FULL")
+    })?;
+    let log = std::fs::read_to_string(&command_log).unwrap_or_default();
+    let refused: Vec<serde_json::Value> = log
+        .lines()
+        .filter(|line| line.contains("SendInput"))
+        .map(|line| serde_json::from_str(line).unwrap_or(serde_json::Value::Null))
+        .collect();
+    assert!(refused.len() >= 2, "fault injection did not retry:\n{log}");
+    let old_id = refused[0]["command_id"].as_str().unwrap_or("").to_owned();
+    assert!(!old_id.is_empty(), "{log}");
+    // Lift the injected quota. `fired` stays set, so deleting the sticky state stops the fault.
+    let _ = std::fs::remove_file(&arm);
+    let _ = std::fs::remove_file(&state);
+    let lines_after_refusal = log.lines().count();
+    session.pty.send(b"\x03")?;
+    // `detach` consumes the session and waits until that `hoh` has exited.
+    assert_eq!(session.detach()?, Some(0));
+    let mut again = open_attach_with(&project, &home, &env)?;
+    let after_attach = std::fs::read_to_string(&command_log).unwrap_or_default();
+    assert_eq!(
+        after_attach.lines().count(),
+        lines_after_refusal,
+        "reconnect posted a command:\n{after_attach}"
+    );
+    again.pty.send(format!("{draft}\r").as_bytes())?;
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let accepted = scalar(
+            &project,
+            "SELECT count(*) FROM events WHERE kind='input.accepted'",
+        )?;
+        if accepted == "1" {
+            break;
+        }
+        if std::time::Instant::now() >= end {
+            let log = std::fs::read_to_string(&command_log).unwrap_or_default();
+            return Err(format!("the recovered submit was not accepted:\n{log}").into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let log = std::fs::read_to_string(&command_log).unwrap_or_default();
+    let sends: Vec<serde_json::Value> = log
+        .lines()
+        .filter(|line| line.contains("SendInput"))
+        .map(|line| serde_json::from_str(line).unwrap_or(serde_json::Value::Null))
+        .collect();
+    let new_ids: Vec<_> = sends
+        .iter()
+        .filter(|line| line["command_id"] != old_id)
+        .collect();
+    assert_eq!(
+        new_ids.len(),
+        1,
+        "reconnect or retry minted extra ids:\n{log}"
+    );
+    assert_eq!(new_ids[0]["status"], 202, "{log}");
+    let new_id = new_ids[0]["command_id"].as_str().unwrap_or("");
+    assert_ne!(new_id, old_id);
+    assert_eq!(
+        scalar(
+            &project,
+            &format!(
+                "SELECT count(*) FROM events WHERE kind='input.accepted' AND json_extract(payload_json,'$.command_id')={old}",
+                old = sql_quote(&old_id)
+            ),
+        )?,
+        "0",
+        "the refused command was accepted"
+    );
+    assert_eq!(
+        scalar(
+            &project,
+            &format!(
+                "SELECT count(*) FROM events WHERE kind='input.accepted' AND json_extract(payload_json,'$.command_id')={new}",
+                new = sql_quote(new_id)
+            ),
+        )?,
+        "1"
+    );
+    assert_eq!(
+        scalar(
+            &project,
+            "SELECT count(*) FROM events WHERE kind='public.message'",
+        )?,
+        "1",
+        "recovery wrote more than one user block"
+    );
+    again.pty.send(b"\x03")?;
+    let _ = again.detach();
+    let _ = host.child.kill();
+    let _ = host.child.wait();
+    Ok(())
+}
+
+/// A SQL string literal. The command id is a UUID from this test, not user input.
+#[cfg(debug_assertions)]
+fn sql_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
