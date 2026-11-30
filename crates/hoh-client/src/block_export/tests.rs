@@ -1,7 +1,8 @@
 //! Unit tests for plain-text file export, exports ignore guard, temp-file unlink invariant,
 //! and `osc52` refusal (M4-T05 S4, AC-012-03 parts owned by T05; self-test, not acceptance).
 //!
-//! No test here is named `test_012_03*` because the 403 half belongs to M4-T02 S4.
+//! No test here is named `test_012_03*`: S5 must wire the TUI actions, observe the actual editor,
+//! and connect block 403 errors to M4-T02 S4.
 
 use super::{
     ClipboardMode, ExportError, ExportStep, check_exports_ignored, export_plain_text,
@@ -13,6 +14,9 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "fix1_tests.rs"]
+mod fix1;
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

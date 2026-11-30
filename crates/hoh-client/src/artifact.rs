@@ -177,6 +177,12 @@ fn error_code_and_reason(body: &[u8]) -> (String, Option<String>) {
         .and_then(|d| d.get("reason"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            value
+                .get("message")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        })
         .map(str::to_owned);
     (code, reason)
 }

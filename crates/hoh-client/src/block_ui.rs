@@ -74,8 +74,8 @@ pub struct ResolvedEvidence {
     pub historical: bool,
 }
 
-/// Snapshot of editor draft and block scroll anchor for verifying invariance across block errors,
-/// retries, returns, and exports (AC-012-03).
+/// Snapshot shape for the S5 App action tests (AC-012-03). S4 library handlers do not receive an
+/// editor; constructing this value alone does not prove preservation of the App's draft/cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftAnchorSnapshot {
     pub draft_text: String,

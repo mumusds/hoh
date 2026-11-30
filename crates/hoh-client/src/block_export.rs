@@ -13,17 +13,18 @@ use crate::block_action::MAX_PAGE_BYTES;
 use crate::block_cache::Utf8PageDecoder;
 use crate::client::HostInfo;
 use hoh_agents::probe::{ProbeEnv, find_on_path, run_status};
-use hoh_core::spawn::Spawner;
+use hoh_core::spawn::{Helper, HelperStderr, Spawner, WaitOnly};
 use rustix::fs::{
-    AtFlags, Mode, OFlags, RenameFlags, fsync, open, openat, renameat_with, statat, unlinkat,
+    AtFlags, MemfdFlags, Mode, OFlags, RenameFlags, fstat, fsync, memfd_create, mkdirat, open,
+    openat, renameat_with, statat, unlinkat,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{Read as _, Write as _};
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt as _;
+use std::io::{Read as _, Seek as _, Write as _};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -164,7 +165,49 @@ struct GitOutput {
     stderr: Vec<u8>,
 }
 
-fn run_git(dir: &Path, args: &[&str], spawner: Arc<dyn Spawner>) -> Result<GitOutput, String> {
+/// Keep the existing managed probe lifetime/timeout while pinning Git's repository, locale and
+/// input. A private memory file supplies NUL-delimited stdin without a writer thread or pipe wait.
+#[derive(Debug)]
+struct ExportGitSpawner {
+    inner: Arc<dyn Spawner>,
+    input: Option<Vec<u8>>,
+}
+
+impl Spawner for ExportGitSpawner {
+    fn helper(&self, command: &mut Command, stderr: HelperStderr) -> std::io::Result<Helper> {
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_CEILING_DIRECTORIES",
+            "LANGUAGE",
+        ] {
+            command.env_remove(key);
+        }
+        command.env("LC_ALL", "C");
+        if let Some(input) = &self.input {
+            let mut file = File::from(memfd_create("hoh-export-git-input", MemfdFlags::CLOEXEC)?);
+            file.write_all(input)?;
+            file.rewind()?;
+            command.stdin(Stdio::from(file));
+        }
+        self.inner.helper(command, stderr)
+    }
+
+    fn host(&self, _: &mut Command) -> std::io::Result<WaitOnly> {
+        Err(std::io::Error::other(
+            "export Git guard cannot start a host",
+        ))
+    }
+}
+
+fn run_git(
+    dir: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    spawner: Arc<dyn Spawner>,
+) -> Result<GitOutput, String> {
     let path_env = std::env::var_os("PATH").unwrap_or_default();
     let git = find_on_path("git", &path_env).ok_or_else(|| "git not found on PATH".to_owned())?;
     let dir_str = dir
@@ -181,7 +224,10 @@ fn run_git(dir: &Path, args: &[&str], spawner: Arc<dyn Spawner>) -> Result<GitOu
         log: None,
         deadline: None,
         cancel: None,
-        spawner,
+        spawner: Arc::new(ExportGitSpawner {
+            inner: spawner,
+            input: input.map(Vec::from),
+        }),
     };
     let captured = run_status(&git, &full_args, &env).map_err(|e| e.to_string())?;
     Ok(GitOutput {
@@ -193,12 +239,22 @@ fn run_git(dir: &Path, args: &[&str], spawner: Arc<dyn Spawner>) -> Result<GitOu
 
 /// Verify that `.hoh/exports/` (and optional `target_file`) is ignored and untracked in git.
 ///
-/// Never creates `.hoh/` or `.hoh/.gitignore` or `.hoh/exports/`: when the user removes the
-/// ignore rule, the export is refused before any file or directory is created (AC-012-03).
+/// Does not create state or restore ignore rules. The export pipeline first opens/creates the
+/// empty exports directory, so directory-only ignore patterns apply before it creates a file.
 pub fn check_exports_ignored(
     project: &Path,
     spawner: Arc<dyn Spawner>,
     target_file: Option<&str>,
+) -> Result<(), ExportError> {
+    let sample = format!(".export-{}-0.tmp", std::process::id());
+    check_exports_ignored_named(project, spawner, target_file, &sample)
+}
+
+fn check_exports_ignored_named(
+    project: &Path,
+    spawner: Arc<dyn Spawner>,
+    target_file: Option<&str>,
+    temp_name: &str,
 ) -> Result<(), ExportError> {
     let exports_dir = project.join(".hoh/exports");
     let GitOutput {
@@ -208,6 +264,7 @@ pub fn check_exports_ignored(
     } = run_git(
         project,
         &["rev-parse", "--show-toplevel"],
+        None,
         Arc::clone(&spawner),
     )
     .map_err(|detail| ExportError::IgnoreRuleMissing {
@@ -230,20 +287,24 @@ pub fn check_exports_ignored(
             ),
         });
     }
-    let top_raw = String::from_utf8_lossy(&stdout).trim().to_owned();
-    let top_canon = std::fs::canonicalize(&top_raw).map_err(|e| io_err(Path::new(&top_raw), e))?;
+    let top_raw = std::str::from_utf8(&stdout).map_err(|e| io_err(project, e))?;
+    let top_raw = top_raw.strip_suffix('\n').unwrap_or(top_raw);
+    let top_canon = std::fs::canonicalize(top_raw).map_err(|e| io_err(Path::new(top_raw), e))?;
     let project_canon = std::fs::canonicalize(project).map_err(|e| io_err(project, e))?;
-    let hoh_virtual = project_canon.join(".hoh");
-    let Ok(rel_hoh) = hoh_virtual.strip_prefix(&top_canon) else {
-        return Ok(());
+    let Ok(rel_project) = project_canon.strip_prefix(&top_canon) else {
+        return Err(ExportError::IgnoreRuleMissing {
+            path: exports_dir,
+            detail: "git toplevel does not contain the project".to_owned(),
+        });
     };
+    let rel_hoh = rel_project.join(".hoh");
     let rel_prefix = rel_hoh.to_string_lossy();
     let mut paths = vec![
         format!("{rel_prefix}/exports"),
         format!(
             "{rel_prefix}/exports/0000000000000000000000000000000000000000000000000000000000000000.txt"
         ),
-        format!("{rel_prefix}/exports/.export-check.tmp"),
+        format!("{rel_prefix}/exports/{temp_name}"),
     ];
     if let Some(file) = target_file {
         paths.push(format!("{rel_prefix}/exports/{file}"));
@@ -255,7 +316,7 @@ pub fn check_exports_ignored(
         code: ls_code,
         stdout: ls_out,
         stderr: ls_err,
-    } = run_git(&top_canon, &ls_args, Arc::clone(&spawner)).map_err(|detail| {
+    } = run_git(&top_canon, &ls_args, None, Arc::clone(&spawner)).map_err(|detail| {
         ExportError::IgnoreRuleMissing {
             path: exports_dir.clone(),
             detail: format!("git ls-files failed: {detail}"),
@@ -284,17 +345,24 @@ pub fn check_exports_ignored(
         });
     }
 
-    let mut ign_args = vec!["check-ignore", "--"];
-    ign_args.extend(paths.iter().map(String::as_str));
+    let mut input = Vec::new();
+    for path in &paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
     let GitOutput {
         code: ign_code,
         stdout: ign_out,
         stderr: ign_err,
-    } = run_git(&top_canon, &ign_args, spawner).map_err(|detail| {
-        ExportError::IgnoreRuleMissing {
-            path: exports_dir.clone(),
-            detail: format!("git check-ignore failed: {detail}"),
-        }
+    } = run_git(
+        &top_canon,
+        &["check-ignore", "--stdin", "-z"],
+        Some(&input),
+        spawner,
+    )
+    .map_err(|detail| ExportError::IgnoreRuleMissing {
+        path: exports_dir.clone(),
+        detail: format!("git check-ignore failed: {detail}"),
     })?;
     if ign_code != Some(0) && ign_code != Some(1) {
         return Err(ExportError::IgnoreRuleMissing {
@@ -306,12 +374,9 @@ pub fn check_exports_ignored(
             ),
         });
     }
-    let ignored: BTreeSet<String> = String::from_utf8_lossy(&ign_out)
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let ignored: BTreeSet<&[u8]> = ign_out.split(|b| *b == 0).collect();
     for required in &paths {
-        if !ignored.contains(required) {
+        if !ignored.contains(required.as_bytes()) {
             return Err(ExportError::IgnoreRuleMissing {
                 path: exports_dir,
                 detail: format!(
@@ -327,9 +392,26 @@ pub fn check_exports_ignored(
 struct TempExportGuard<'a> {
     dir_fd: &'a OwnedFd,
     temp_name: String,
-    dev: u64,
-    ino: u64,
+    file: File,
     renamed: bool,
+}
+
+fn same_file(dir_fd: &OwnedFd, name: &str, held: &impl AsFd) -> bool {
+    let Ok(held) = fstat(held) else {
+        return false;
+    };
+    statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|entry| entry.st_dev == held.st_dev && entry.st_ino == held.st_ino)
+}
+
+impl TempExportGuard<'_> {
+    fn verify_identity(&self, name: &str, path: &Path) -> Result<(), ExportError> {
+        if same_file(self.dir_fd, name, &self.file) {
+            Ok(())
+        } else {
+            Err(io_err(path, "export file identity changed"))
+        }
+    }
 }
 
 impl Drop for TempExportGuard<'_> {
@@ -337,58 +419,67 @@ impl Drop for TempExportGuard<'_> {
         // File deletion invariant (M4-T05 S4, CR-028 §4, docs/24 §2.6):
         // The ONLY unlink allowed here is of the temporary file this exact export action created
         // in the same `.hoh/exports/` directory (`O_CREAT | O_EXCL`) and has not yet renamed into
-        // place (`!self.renamed`). Before unlinking, verify via `statat(SYMLINK_NOFOLLOW)` that
-        // the directory entry still refers to the exact `(dev, ino)` created by this call. Never
+        // place (`!self.renamed`). Hold its File until this decision, preventing inode reuse.
+        // Compare fstat(held fd) to statat(SYMLINK_NOFOLLOW) of the directory entry. Never
         // delete a user's export file, never overwrite an existing target (`RENAME_NOREPLACE`),
         // and never add a GC for exports.
         if self.renamed {
             return;
         }
-        if let Ok(stat) = statat(self.dir_fd, &self.temp_name, AtFlags::SYMLINK_NOFOLLOW)
-            && stat.st_dev == self.dev
-            && stat.st_ino == self.ino
-        {
+        if same_file(self.dir_fd, &self.temp_name, &self.file) {
             let _ = unlinkat(self.dir_fd, &self.temp_name, AtFlags::empty());
         }
     }
 }
 
+fn directory_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+fn open_hoh_dir(project: &Path) -> Result<OwnedFd, ExportError> {
+    let project_fd = open(project, directory_flags(), Mode::empty())
+        .map_err(|e| io_err(project, std::io::Error::from(e)))?;
+    // `.hoh` belongs to state_dir::ensure. Do not create it or follow a symlink at any level.
+    openat(&project_fd, ".hoh", directory_flags(), Mode::empty())
+        .map_err(|e| io_err(&project.join(".hoh"), std::io::Error::from(e)))
+}
+
 fn open_exports_dir(project: &Path) -> Result<(PathBuf, OwnedFd), ExportError> {
+    let hoh_fd = open_hoh_dir(project)?;
     let hoh_dir = project.join(".hoh");
-    if let Ok(meta) = std::fs::symlink_metadata(&hoh_dir)
-        && meta.file_type().is_symlink()
-    {
-        return Err(io_err(
-            &hoh_dir,
-            "refusing to export through a .hoh symlink",
-        ));
-    }
     let exports_dir = hoh_dir.join("exports");
-    if let Ok(meta) = std::fs::symlink_metadata(&exports_dir)
-        && meta.file_type().is_symlink()
-    {
-        return Err(io_err(
-            &exports_dir,
-            "refusing to export through a .hoh/exports symlink",
-        ));
+    match mkdirat(&hoh_fd, "exports", Mode::RUSR | Mode::WUSR | Mode::XUSR) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => return Err(io_err(&exports_dir, std::io::Error::from(e))),
     }
-    std::fs::create_dir_all(&exports_dir).map_err(|e| io_err(&exports_dir, e))?;
-    let fd = open(
-        &exports_dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| io_err(&exports_dir, std::io::Error::from(e)))?;
+    let fd = openat(&hoh_fd, "exports", directory_flags(), Mode::empty())
+        .map_err(|e| io_err(&exports_dir, std::io::Error::from(e)))?;
     Ok((exports_dir, fd))
+}
+
+fn verify_exports_dir(
+    project: &Path,
+    exports_dir: &Path,
+    held: &OwnedFd,
+) -> Result<(), ExportError> {
+    let hoh_fd = open_hoh_dir(project)?;
+    if same_file(&hoh_fd, "exports", held) {
+        Ok(())
+    } else {
+        Err(io_err(exports_dir, "exports directory identity changed"))
+    }
 }
 
 fn create_temp_export_file(
     exports_dir: &Path,
     dir_fd: &OwnedFd,
-) -> Result<(String, File, u64, u64), ExportError> {
+    before_create: &dyn Fn(&str) -> Result<(), ExportError>,
+) -> Result<(String, File), ExportError> {
     for _ in 0..1_000 {
         let seq = EXPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let temp_name = format!(".export-{}-{seq}.tmp", std::process::id());
+        // Check this exact proposed name, including after an O_EXCL collision, before writing.
+        before_create(&temp_name)?;
         match openat(
             dir_fd,
             &temp_name,
@@ -396,11 +487,7 @@ fn create_temp_export_file(
             Mode::RUSR | Mode::WUSR,
         ) {
             Ok(fd) => {
-                let file = File::from(fd);
-                let meta = file
-                    .metadata()
-                    .map_err(|e| io_err(&exports_dir.join(&temp_name), e))?;
-                return Ok((temp_name, file, meta.dev(), meta.ino()));
+                return Ok((temp_name, File::from(fd)));
             }
             Err(rustix::io::Errno::EXIST) => continue,
             Err(err) => {
@@ -462,7 +549,7 @@ fn existing_target_matches(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    got == expected_sha256
+    got == expected_sha256 && same_file(dir_fd, target_name, &file)
 }
 
 /// Single-threaded streaming write -> fsync -> `RENAME_NOREPLACE` export pipeline.
@@ -480,15 +567,16 @@ where
         value: err.value,
         detail: err.detail,
     })?;
-    check_exports_ignored(project, Arc::clone(&spawner), None)?;
     let (exports_dir, dir_fd) = open_exports_dir(project)?;
-    let (temp_name, mut file, dev, ino) = create_temp_export_file(&exports_dir, &dir_fd)?;
+    let (temp_name, file) = create_temp_export_file(&exports_dir, &dir_fd, &|name| {
+        check_exports_ignored_named(project, Arc::clone(&spawner), None, name)?;
+        verify_exports_dir(project, &exports_dir, &dir_fd)
+    })?;
     let temp_path = exports_dir.join(&temp_name);
     let mut guard = TempExportGuard {
         dir_fd: &dir_fd,
         temp_name,
-        dev,
-        ino,
+        file,
         renamed: false,
     };
 
@@ -500,7 +588,10 @@ where
             fault(ExportStep::WriteTemp).map_err(|e| io_err(&temp_path, e))?;
             write_checked = true;
         }
-        file.write_all(chunk).map_err(|e| io_err(&temp_path, e))?;
+        guard
+            .file
+            .write_all(chunk)
+            .map_err(|e| io_err(&temp_path, e))?;
         hasher.update(chunk);
         total_bytes += chunk.len() as u64;
         Ok(())
@@ -510,8 +601,7 @@ where
         fault(ExportStep::WriteTemp).map_err(|e| io_err(&temp_path, e))?;
     }
     fault(ExportStep::FsyncTemp).map_err(|e| io_err(&temp_path, e))?;
-    file.sync_all().map_err(|e| io_err(&temp_path, e))?;
-    drop(file);
+    guard.file.sync_all().map_err(|e| io_err(&temp_path, e))?;
 
     let sha256: String = hasher
         .finalize()
@@ -522,9 +612,11 @@ where
     let target_path = exports_dir.join(&target_name);
 
     // Re-check with the concrete filename before publishing (catches file-specific `!sha.txt`).
-    check_exports_ignored(project, spawner, Some(&target_name))?;
+    check_exports_ignored_named(project, spawner, Some(&target_name), &guard.temp_name)?;
     fault(ExportStep::BeforeRename).map_err(|e| io_err(&target_path, e))?;
     fault(ExportStep::Rename).map_err(|e| io_err(&target_path, e))?;
+    verify_exports_dir(project, &exports_dir, &dir_fd)?;
+    guard.verify_identity(&guard.temp_name, &temp_path)?;
 
     match renameat_with(
         &dir_fd,
@@ -537,6 +629,8 @@ where
             guard.renamed = true;
             fault(ExportStep::SyncDir).map_err(|e| io_err(&exports_dir, e))?;
             fsync(&dir_fd).map_err(|e| io_err(&exports_dir, std::io::Error::from(e)))?;
+            guard.verify_identity(&target_name, &target_path)?;
+            verify_exports_dir(project, &exports_dir, &dir_fd)?;
             Ok(ExportReceipt {
                 path: target_path,
                 sha256,
@@ -547,6 +641,7 @@ where
             // `guard.renamed` stays false so Drop unlinks ONLY our unrenamed temp file; the
             // existing user file at `target_name` is never overwritten or unlinked.
             if existing_target_matches(&dir_fd, &target_name, &sha256, total_bytes) {
+                verify_exports_dir(project, &exports_dir, &dir_fd)?;
                 Ok(ExportReceipt {
                     path: target_path,
                     sha256,
