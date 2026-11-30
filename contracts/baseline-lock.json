@@ -1,11 +1,11 @@
 {
   "schema_version": "1.1",
   "baseline_id": "HOH-BASELINE-1.1",
-  "revision": 35,
+  "revision": 36,
   "change_policy": "Formal CR + new baseline; never lower required gates to pass",
   "previous": {
     "baseline_id": "HOH-BASELINE-1.1",
-    "lock_sha256": "7927efe0f232f8563b0596705687d033d1049007f7b5ca35b99f21a2ceac525d"
+    "lock_sha256": "a3e5f380b6859cad60bd2fb66524422be882b88cd6eaf25f464c88b123404d2c"
   },
   "change_requests": [
     {
@@ -177,6 +177,11 @@
       "id": "CR-045",
       "path": "docs/cr/CR-045-tui-acceptance-feature.md",
       "sha256": "103339905a6022a7a4f8de2eb4dca3bce241bb28f154b25d24d77353dd0d539d"
+    },
+    {
+      "id": "CR-046",
+      "path": "docs/cr/CR-046-m4t02-read-paths.md",
+      "sha256": "8ddd2967d71fd1b056a61250d7108aba9a8ba0cc1148fe0e7159fc30d040e1ec"
     }
   ],
   "files": {
@@ -190,7 +195,7 @@
     "contracts/independent-report.schema.json": "5d241c3689e29d9512402f1606701e2c555888eefcec681fafd64a5a709b1615",
     "contracts/live-session.schema.json": "06ee125373701d6569477be0396e6e11e6b28b7f89903a020f0f241e3ce32793",
     "contracts/native-attempt.schema.json": "34fce4de57f4dcf79a9023d66f546ef75f96a0bbccd569c982e8a4c300a25220",
-    "contracts/openapi.json": "3e8f2d32c39c2b2d39a0dba6abcf7a2339251893b79e998d31897572b60ccce0",
+    "contracts/openapi.json": "c730995ad6b3c71b35f42fca260c17cd4f6c16eb2119a619fed2da27fd955400",
     "contracts/protocol.schema.json": "b26d86f5687bd9adf65c0121d3f3f8a4eaf0a183b0ec4bcc144371e4bfd37447",
     "contracts/release-policy.json": "e54581614356ad310351994a6cdb94bfe5a170f8c9d06d852d92c3e9bbb03204",
     "contracts/release.schema.json": "c482028ebde16055ed00c4e3c2d1a86b27114fae447669c3dab17d1a5eb43ab7",
@@ -202,6 +207,7 @@
     "contracts/sql/002_spec_drafting.sql": "950b4e57403d8fca46625ff9def64987f0494134e1884b60d266ccab7174865b",
     "contracts/sql/003_ui_observability.sql": "7990fbb523074319334c08a361e6c68c3858a72db5ca3874f85b6b5c7d8b84fc",
     "contracts/sql/004_ui_query_identities.sql": "b1767c370846f7affd7423c35c8d99f749084835157a35c25fa869862eb9d2c6",
+    "contracts/sql/005_ui_projection_read_paths.sql": "907fb6094335c9b5e8caf8181e2889effe0c9cb8d29840b9788b74a833187ee3",
     "contracts/test-result.schema.json": "9bffa29e3bd9ed19c6b40de93bc15394c87d55d43f668b4e0083b5b6a1f8ed51",
     "docs/10-acceptance.md": "ccd6309ba74af59c33401039f9a1d660a1fcf168cffaa029bf083732f989615d",
     "tools/baseline.py": "2a402141ba6e810eb85613947be508a1e066a27de2f736cd15ef5891bb9380c2",

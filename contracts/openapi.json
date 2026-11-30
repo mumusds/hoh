@@ -1383,7 +1383,7 @@
           "commit",
           "source"
         ],
-        "description": "ADR-031 project baseline: latest ACCEPTED candidate from a COMPLETED project Run, otherwise null. Never replaced by the current Run discovery baseline."
+        "description": "ADR-031 project baseline: latest ACCEPTED candidate from a COMPLETED project Run. When index_status.state is ready, null commit and null source mean there is no such candidate. The baseline object is always retained. When index_status.state is rebuilding, null commit and null source mean unknown; the client shows rebuilding and must not show the ready-state absence. On a valid store this lasts for the recoverable backfill phase; the C5 time bound applies only to its valid reference fixture. Missing authoritative facts can prevent recovery indefinitely: the integrity refusal and its diagnostic persist, the value stays unknown, and no time bound is promised. Never replaced by the current Run discovery baseline."
       },
       "UiTask": {
         "type": "object",
@@ -1502,7 +1502,7 @@
             "minimum": 0
           },
           "index_status": {
-            "description": "CR-044: serviceability of the UI identities at the same getRun H. Rebuilding keeps getRun 200 and task null; paged references return DB_BUSY/index_rebuilding.",
+            "description": "CR-044/CR-046: serviceability of the UI identities at the same getRun H. While state is rebuilding, the baseline object remains present with commit and source set to JSON null; run_baseline, last_activity and task are themselves JSON null. These values mean unknown, not the absence they mean when state is ready; the client shows rebuilding and must not show that absence. On a valid store, this window is bounded by the recoverable backfill phase; the C5 time bound applies only to its valid reference fixture. If authoritative facts are missing, the integrity refusal and its diagnostic can persist indefinitely with rebuilding and unknown values; no time bound is promised for that case. getRun stays HTTP 200. Paged references return DB_BUSY/index_rebuilding.",
             "oneOf": [
               {
                 "type": "object",
