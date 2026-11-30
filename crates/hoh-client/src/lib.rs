@@ -38,6 +38,7 @@ mod prompt;
 mod session;
 mod signals;
 mod stderr;
+pub mod timeline;
 mod tui;
 
 /// REQ-015's input models (M4-T07 S0), pure and not yet part of the Workspace. They are declared here rather than from
