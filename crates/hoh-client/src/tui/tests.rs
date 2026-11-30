@@ -375,6 +375,8 @@ fn a_history_mode_warning_is_visible_and_does_not_prevent_input() {
     assert!(!app.take_requests().is_empty());
     typed(&mut app, "second");
     app.key(key(KeyCode::Enter));
+    // History is written on acceptance (M4T02S4-202); draining is that stand-in here too.
+    assert!(!app.take_requests().is_empty());
     drop(restore);
     assert_eq!(History::load(root.path()).entries(), ["first", "second"]);
     let rows = screen(&app, 180, 30).join("\n");
@@ -399,10 +401,12 @@ fn enter_records_the_input_and_asks_to_start_a_run() {
     typed(&mut app, "hi");
     assert_eq!(app.key(key(KeyCode::Enter)), None);
     // A new-run goal stays in the editor until the host accepts it (ADR-041 S4 decision 35).
+    // Before acceptance nothing is recorded or drawn as the user's (M4T02S4-202).
     assert_eq!(app.editor_text(), "hi");
-    assert_eq!(History::load(dir.path()).entries(), ["hi"]);
+    assert!(History::load(dir.path()).entries().is_empty());
     let rows = screen(&app, 100, 30);
-    assert!(rows.iter().any(|r| r.contains("你：hi")), "{rows:#?}");
+    assert!(!rows.iter().any(|r| r.contains("你：hi")), "{rows:#?}");
+    assert!(rows.iter().any(|r| r.contains("提交中")), "{rows:#?}");
     // Unattached, the text is the goal of a new run (docs/adr/ADR-031.md decision 13).
     assert_eq!(
         app.take_requests(),
@@ -411,6 +415,12 @@ fn enter_records_the_input_and_asks_to_start_a_run() {
             mode: "AUTO".to_owned()
         }]
     );
+    // Accepted (the library stand-in for the 202): recorded and drawn once.
+    assert_eq!(app.editor_text(), "");
+    assert_eq!(History::load(dir.path()).entries(), ["hi"]);
+    let rows = screen(&app, 100, 30);
+    assert!(rows.iter().any(|r| r.contains("你：hi")), "{rows:#?}");
+    assert!(!rows.iter().any(|r| r.contains("提交中")), "{rows:#?}");
 }
 
 #[test]
@@ -914,10 +924,11 @@ fn a_signal_ends_a_batch_between_two_events() {
         Some(End::Signal(15))
     );
     assert!(dirty);
-    assert_eq!(History::load(dir.path()).entries(), ["x"]);
     // The first Enter is still in flight. Draining it is this test's stand-in for the
     // worker result, so the next batch is not the same user command (ADR-041 S4).
+    // History is written on that acceptance (M4T02S4-202).
     assert!(!app.take_requests().is_empty());
+    assert_eq!(History::load(dir.path()).entries(), ["x"]);
     // The Enter that sends `y` holds the draft. `z` and the next Enter were already in
     // this read, so they wait instead of being glued onto `y` or becoming a command now.
     let mut decoder = Decoder::default();
@@ -933,9 +944,10 @@ fn a_signal_ends_a_batch_between_two_events() {
         ),
         None
     );
-    assert_eq!(History::load(dir.path()).entries(), ["x", "y"]);
     assert_eq!(app.editor_text(), "y");
     assert!(!deferred.is_empty());
+    assert!(!app.take_requests().is_empty());
+    assert_eq!(History::load(dir.path()).entries(), ["x", "y"]);
 }
 
 /// The cells a grapheme takes when ratatui draws it (a control character is not drawn).
@@ -1302,6 +1314,7 @@ fn enter_after_start_sends_plain_text_as_input() {
     app.key(key(KeyCode::Enter));
     typed(&mut app, "followup");
     app.key(key(KeyCode::Enter));
+    // The keys typed while `a` is in flight belong to the editor (M4T02S4-103).
     assert_eq!(app.editor_text(), "afollowup");
     assert_eq!(
         app.take_requests(),
@@ -1310,6 +1323,8 @@ fn enter_after_start_sends_plain_text_as_input() {
             mode: "AUTO".to_owned()
         }]
     );
+    // Acceptance removes only the accepted `a`; the edit stays and is not resent.
+    assert_eq!(app.editor_text(), "followup");
     app.attach("R", "RUNNING");
     app.key(ctrl('c'));
     typed(&mut app, "b");
@@ -2047,7 +2062,7 @@ fn an_event_the_link_cannot_read_is_said_with_its_id_and_nothing_after_it_is_fol
             token: "t".to_owned(),
         },
     );
-    let link = conn.link("R", 0);
+    let link = conn.link("R");
     let mut app = app_in(dir.path());
     app.attach("R", "RUNNING");
     let said = |app: &App| {
@@ -5929,4 +5944,368 @@ fn reviewer_r2_new_page_must_not_evict_seed_of_recent_live_input() {
         "latest live input loses its seeded QUEUED state when an older page arrives"
     );
     assert_eq!(proj.inputs["in-0001"].role.as_deref(), Some("commander"));
+}
+
+/// A link whose reader is this test: `send` is what the reader thread would hand the shell.
+/// The host is never asked (no run event is sent), so nothing is started or read.
+fn s4_manual_link(dir: &std::path::Path) -> (super::Link, std::sync::mpsc::Sender<super::Got>) {
+    let (send, events) = std::sync::mpsc::channel();
+    let link = super::Link {
+        host: std::sync::Arc::new(std::sync::Mutex::new(crate::client::HostInfo {
+            pid: 1,
+            socket: dir.join("no-host.sock"),
+            token: "t".to_owned(),
+        })),
+        project: dir.to_path_buf(),
+        run_id: "R".to_owned(),
+        events,
+        stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    (link, send)
+}
+
+fn s4_note(seq: i64) -> serde_json::Value {
+    serde_json::json!({
+        "seq": seq, "run_id": "R", "project_id": "p", "kind": "public.message",
+        "payload": {"text": format!("note-{seq}"), "speaker": "system"}
+    })
+}
+
+/// M4T02S4-101 / M4T02S4-205, the yield path. A key is waiting after every message, so the
+/// loop yields at `Up`, at the last catch-up event and at the host's `upto`. Stale is a pending
+/// re-check, so the yields only postpone it: once the stream has delivered everything up to
+/// the reconnect point, stale is gone, with no getRun and no project-wide watermark.
+#[test]
+fn s4_stale_clears_although_a_key_waits_at_up_and_at_the_last_catch_up_event() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (link, send) = s4_manual_link(dir.path());
+    let mut app = app_in(dir.path());
+    app.attach("R", "RUNNING");
+    for got in [
+        super::Got::Up,
+        super::Got::Event(s4_note(1)),
+        super::Got::Event(s4_note(2)),
+        super::Got::Caught(2),
+        super::Got::Down,
+    ] {
+        send.send(got).expect("send");
+    }
+    super::take_events(&mut app, &link);
+    assert!(app.is_stale(), "the drop marks stale");
+    // Reconnect: Up, 2 again, 3, then the host's `upto 9` (another run's events reach 9).
+    for got in [
+        super::Got::Up,
+        super::Got::Event(s4_note(2)),
+        super::Got::Event(s4_note(3)),
+    ] {
+        send.send(got).expect("send");
+    }
+    let one_then_yield = || {
+        let calls = std::cell::Cell::new(0u32);
+        move || {
+            let n = calls.get();
+            calls.set(n + 1);
+            n > 0
+        }
+    };
+    for _ in 0..3 {
+        super::take_events_until(&mut app, &link, one_then_yield());
+    }
+    assert!(
+        app.is_stale(),
+        "up and the replay alone do not end stale before the stream is caught up"
+    );
+    send.send(super::Got::Caught(9)).expect("send");
+    super::take_events_until(&mut app, &link, one_then_yield());
+    assert!(
+        !app.is_stale(),
+        "a key waiting at the catch-up point must not skip the stale re-check"
+    );
+    let rows = screen(&app, 100, 20);
+    assert!(
+        rows.last()
+            .is_some_and(|r| r.contains("#3") && !r.contains("stale")),
+        "{rows:#?}"
+    );
+}
+
+/// The pending submission of `text` on a role app, resolved to `developer`, drained the way
+/// the product loop drains it (no library acceptance). Returns its exchange id.
+fn s4_pending_to_developer(app: &mut App, text: &str) -> String {
+    app.paste(text);
+    app.key(key(KeyCode::Enter));
+    let taken = app.take_held_requests();
+    let (id, request) = taken.into_iter().next().expect("a target resolution");
+    let Request::ResolveTarget {
+        name,
+        text,
+        draft,
+        role_only,
+    } = request
+    else {
+        panic!("not a target resolution: {request:?}");
+    };
+    app.target(&id, &name, &text, &draft, role_only);
+    let queued = app.take_held_requests();
+    assert!(
+        matches!(queued.as_slice(), [(qid, Request::InputTo { role, .. })] if qid == &id && role == "developer"),
+        "{queued:?}"
+    );
+    id
+}
+
+/// M4T02S4-202 item 1. Before its 202 a submission is not in the transcript: no `你：`, no
+/// `→ role`, no history entry; only the neutral `提交中…`. The 202 opens it once.
+#[test]
+fn s4_a_pending_submission_has_no_user_block_history_or_target_line_before_202() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    let id = s4_pending_to_developer(&mut app, "@developer first");
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(!shown.contains("你："), "{shown}");
+    assert!(!shown.contains("→ developer"), "{shown}");
+    assert!(shown.contains("提交中"), "{shown}");
+    assert!(History::load(dir.path()).entries().is_empty());
+    assert_eq!(app.editor_text(), "@developer first");
+    super::deliver_input(
+        &mut app,
+        &id,
+        Some(super::Sent {
+            said: Vec::new(),
+            awaiting: Some("cmd-1".to_owned()),
+        }),
+    );
+    let shown = screen(&app, 120, 24).join("\n");
+    assert_eq!(shown.matches("你：@developer first").count(), 1, "{shown}");
+    assert!(shown.contains("→ developer"), "{shown}");
+    assert!(!shown.contains("提交中"), "{shown}");
+    assert_eq!(History::load(dir.path()).entries(), ["@developer first"]);
+    assert_eq!(app.editor_text(), "");
+}
+
+/// M4T02S4-103, experiment E2. Keys typed while the submission is in flight belong to the
+/// editor. The 202 removes only the accepted text, so nothing accepted is sent again.
+#[test]
+fn s4_e2_a_202_removes_only_the_accepted_text_and_keeps_the_edit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    let id = s4_pending_to_developer(&mut app, "@developer first");
+    typed(&mut app, "second");
+    app.key(key(KeyCode::Enter));
+    assert!(
+        app.take_held_requests().is_empty(),
+        "Enter while in flight is not a new command"
+    );
+    super::deliver_input(
+        &mut app,
+        &id,
+        Some(super::Sent {
+            said: Vec::new(),
+            awaiting: Some("cmd-1".to_owned()),
+        }),
+    );
+    assert_eq!(app.editor_text(), "second");
+}
+
+#[cfg(debug_assertions)]
+/// M4T02S4-103 / M4T02S4-202, experiment E3. A pre-acceptance 503 leaves the editor as the
+/// user left it: their in-flight edit stays, nothing is overwritten. The target stays, no user
+/// block or history entry is added, and the refusal is pinned so later events keep it on screen.
+#[test]
+fn s4_e3_a_503_keeps_the_edit_and_the_target_and_pins_the_refusal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    let id = s4_pending_to_developer(&mut app, "@developer first");
+    typed(&mut app, "second");
+    super::deliver_input(
+        &mut app,
+        &id,
+        Some(super::Sent {
+            said: vec!["输入未接受：DB_FULL：the database is full".to_owned()],
+            awaiting: None,
+        }),
+    );
+    assert_eq!(app.editor_text(), "@developer firstsecond");
+    assert_eq!(app.target_debug(), "developer");
+    for seq in 1..=40 {
+        app.event(&progress(seq));
+    }
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(shown.contains("输入未接受：DB_FULL"), "{shown}");
+    assert!(!shown.contains("你："), "{shown}");
+    assert!(!shown.contains("提交中"), "{shown}");
+    assert!(History::load(dir.path()).entries().is_empty());
+    // An unchanged editor still holds the draft verbatim.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    let id = s4_pending_to_developer(&mut app, "@developer first");
+    super::deliver_input(
+        &mut app,
+        &id,
+        Some(super::Sent {
+            said: vec!["输入未接受：DB_BUSY：busy".to_owned()],
+            awaiting: None,
+        }),
+    );
+    assert_eq!(app.editor_text(), "@developer first");
+}
+
+/// M4T02S4-106 / M4T02S4-202 (the interleaved exchange). While the input is in flight the user
+/// cycles the mode, which opens its own exchange. The refusal names the input by its exchange
+/// id: the mode exchange stays, and the refused input never appears as `你：`.
+#[test]
+fn s4_a_refusal_names_its_exchange_when_another_one_opened_meanwhile() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    let id = s4_pending_to_developer(&mut app, "@developer first");
+    app.key(key(KeyCode::BackTab));
+    super::deliver_input(
+        &mut app,
+        &id,
+        Some(super::Sent {
+            said: vec!["输入未接受：DB_FULL：full".to_owned()],
+            awaiting: None,
+        }),
+    );
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(shown.contains("你：切换模式"), "{shown}");
+    assert!(!shown.contains("你：@developer first"), "{shown}");
+    assert!(shown.contains("输入未接受：DB_FULL"), "{shown}");
+    assert_eq!(
+        app.take_held_requests()
+            .into_iter()
+            .map(|(_, request)| request)
+            .collect::<Vec<_>>(),
+        [Request::CycleMode]
+    );
+}
+
+/// M4T02S4-104, experiment E4. `@developer first⏎tail⏎` in one read: the tail waits. After a
+/// refusal it is dropped, so its Enter cannot carry the refused text into a new command. After
+/// an acceptance the same tail is typed and its Enter is the next command.
+#[test]
+fn s4_e4_the_same_read_tail_is_dropped_after_a_refusal_and_typed_after_a_202() {
+    use super::input::Decoder;
+    for accepted in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = role_app(dir.path(), serde_json::json!([]));
+        let mut decoder = Decoder::default();
+        decoder.feed(b"@developer first\rtail\r");
+        let mut deferred = std::collections::VecDeque::new();
+        let mut dirty = false;
+        assert_eq!(
+            super::handle(
+                &mut app,
+                &mut decoder,
+                false,
+                || 0,
+                &mut dirty,
+                &mut deferred
+            ),
+            None
+        );
+        assert!(!deferred.is_empty(), "the tail waits for the hold");
+        let taken = app.take_held_requests();
+        let (id, request) = taken.into_iter().next().expect("resolution");
+        let Request::ResolveTarget {
+            name,
+            text,
+            draft,
+            role_only,
+        } = request
+        else {
+            panic!("{request:?}");
+        };
+        app.target(&id, &name, &text, &draft, role_only);
+        let _ = app.take_held_requests();
+        let sent = if accepted {
+            super::Sent {
+                said: Vec::new(),
+                awaiting: Some("cmd-1".to_owned()),
+            }
+        } else {
+            super::Sent {
+                said: vec!["输入未接受：DB_BUSY：busy".to_owned()],
+                awaiting: None,
+            }
+        };
+        super::deliver_input(&mut app, &id, Some(sent));
+        let (jobs, _effects) = std::sync::mpsc::channel();
+        let mut in_flight = 0u64;
+        assert_eq!(
+            super::settle_tail(
+                &mut app,
+                &None,
+                &jobs,
+                &mut in_flight,
+                &mut deferred,
+                &mut dirty
+            ),
+            None
+        );
+        assert!(deferred.is_empty());
+        let next = app.take_held_requests();
+        if accepted {
+            assert_eq!(
+                next.into_iter().map(|(_, r)| r).collect::<Vec<_>>(),
+                [Request::Input("tail".to_owned())]
+            );
+        } else {
+            assert!(
+                next.is_empty(),
+                "the refused tail became a command: {next:?}"
+            );
+            assert_eq!(app.editor_text(), "@developer first");
+        }
+    }
+}
+
+/// M4T02S4-109. An echo with the pending text that was committed before Enter (a replayed old
+/// input) is not folded into the pending submission. One committed after Enter under an id the
+/// stale-revision retry minted is, once.
+#[test]
+fn s4_an_old_echo_with_the_same_text_is_not_folded_into_the_pending_submission() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = role_app(dir.path(), serde_json::json!([]));
+    app.projection(&serde_json::json!({
+        "state":"RUNNING", "revision":7, "watermark": 50,
+        "projection":{"mode":"AUTO", "active_roles":[], "team":[
+            {"role":"developer","agent":"claude","model":"model-d","role_epoch":2}
+        ]}
+    }));
+    typed(&mut app, "继续");
+    app.key(key(KeyCode::Enter));
+    let (id, request) = app.take_held_requests().into_iter().next().expect("input");
+    assert_eq!(request, Request::Input("继续".to_owned()));
+    app.bind_command(&id, "cmd-bound");
+    let echo = |seq: i64, input: &str| {
+        serde_json::json!({
+            "seq": seq, "run_id": "R", "project_id": "p", "kind": "public.message",
+            "payload": {"text": "继续", "speaker": "user", "input_id": input}
+        })
+    };
+    app.event(&echo(40, "old-input"));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("提交中"),
+        "the old echo was taken as this one:\n{shown}"
+    );
+    app.event(&echo(60, "retry-input"));
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(!shown.contains("提交中"), "{shown}");
+    super::deliver_input(
+        &mut app,
+        &id,
+        Some(super::Sent {
+            said: Vec::new(),
+            awaiting: Some("cmd-retry".to_owned()),
+        }),
+    );
+    let shown = screen(&app, 120, 24).join("\n");
+    assert_eq!(
+        shown.lines().filter(|l| l.contains("你：继续")).count(),
+        2,
+        "one old notice and one accepted exchange:\n{shown}"
+    );
+    assert!(shown.contains("已接受"), "{shown}");
 }

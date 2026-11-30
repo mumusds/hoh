@@ -3,7 +3,8 @@
 //! The draw loop sends a [`Job`] and keeps polling the terminal. It never joins this thread:
 //! joining would wait out `busy_timeout` or the ten-second retry window, and detach would miss
 //! its order against the writer lock. The worker does not touch the terminal, stdout, or stderr.
-//! A late [`Effect`] is discarded when the draw loop drops the receiver or the generation moved.
+//! Detach drops the receiver, so a late [`Effect`] is discarded unsent. A panicking job is
+//! caught here and comes back as [`Done::Panicked`]; the worker keeps serving (M4T02S4-105).
 
 use crate::client::{Failure, HostInfo};
 use std::path::PathBuf;
@@ -20,15 +21,14 @@ pub(super) struct Endpoint {
 }
 
 /// A host command, or Pause/Cancel, which is not a [`Request`].
+#[derive(Clone)]
 pub(super) enum Work {
     Bound(Request),
     Control(String),
 }
 
-/// One command submission. `generation` is the draw loop's epoch; a detach bumps it and drops
-/// the receiver so an effect from the old epoch cannot paint.
+/// One command submission, named by the exchange its effect answers.
 pub(super) struct Job {
-    pub(super) generation: u64,
     pub(super) exchange_id: String,
     pub(super) endpoint: Endpoint,
     pub(super) work: Work,
@@ -40,7 +40,6 @@ pub(super) struct Job {
 
 /// What the worker hands back. The draw thread turns it into `outcome` calls.
 pub(super) struct Effect {
-    pub(super) generation: u64,
     pub(super) exchange_id: String,
     pub(super) work: Work,
     pub(super) done: Done,
@@ -66,6 +65,8 @@ pub(super) enum Done {
         kind: String,
         line: String,
     },
+    /// The job panicked. Whether its POST reached the host is unknown.
+    Panicked(String),
 }
 
 pub(super) fn spawn() -> (Sender<Job>, Receiver<Effect>) {
@@ -77,13 +78,19 @@ pub(super) fn spawn() -> (Sender<Job>, Receiver<Effect>) {
 pub(super) fn spawn_with(
     run: impl Fn(Job) -> Effect + Send + 'static,
 ) -> (Sender<Job>, Receiver<Effect>) {
-    let (jobs_tx, jobs_rx) = mpsc::channel();
+    let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
     let (effects_tx, effects_rx) = mpsc::channel();
     // Detach by dropping `JoinHandle`. `event_loop` also drops both channels and does not join;
     // joining here would pin detach to the in-flight POST.
     std::thread::spawn(move || {
         while let Ok(job) = jobs_rx.recv() {
-            let effect = run(job);
+            let (exchange_id, work) = (job.exchange_id.clone(), job.work.clone());
+            let effect = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(job)))
+                .unwrap_or_else(|payload| Effect {
+                    exchange_id,
+                    work,
+                    done: Done::Panicked(panic_text(payload.as_ref())),
+                });
             if effects_tx.send(effect).is_err() {
                 break;
             }
@@ -92,16 +99,27 @@ pub(super) fn spawn_with(
     (jobs_tx, effects_rx)
 }
 
+/// The message a panic carried, or a generic one.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    /// Decision 30. Enqueueing returns while the job is still blocked, `try_recv` sees nothing,
-    /// and dropping the receiver (detach) does not wait for the job. The late effect is discarded.
+    /// Diagnostic for decision 30, not the product proof (M4T02S4-111): it drives the channel
+    /// pair, not `event_loop`. Enqueueing returns while the job is still blocked, `try_recv`
+    /// sees nothing, and dropping the receiver does not wait for the job. The PTY tests
+    /// `test_010_03_busy_control_*` and `test_010_03_detach_*` drive the real draw loop.
     #[test]
-    fn worker_draw_split_does_not_wait_and_detach_discards_the_result() {
+    fn diagnostic_worker_channel_enqueue_does_not_wait_and_drop_discards_the_result() {
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         let entered_job = Arc::clone(&entered);
@@ -116,7 +134,6 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Effect {
-                generation: job.generation,
                 exchange_id: job.exchange_id,
                 work: job.work,
                 done: Done::Control {
@@ -126,7 +143,6 @@ mod tests {
             }
         });
         let job = Job {
-            generation: 1,
             exchange_id: "ex".to_owned(),
             endpoint: Endpoint {
                 project: PathBuf::from("/nowhere"),
@@ -162,5 +178,55 @@ mod tests {
             waited < Duration::from_millis(200),
             "detach waited for the in-flight command: {waited:?}"
         );
+    }
+
+    /// M4T02S4-105. A job that panics comes back as `Done::Panicked` for its exchange, and the
+    /// worker serves the next job.
+    #[test]
+    fn a_panicking_job_is_an_effect_and_the_worker_keeps_serving() {
+        let (tx, rx) = spawn_with(|job| {
+            if job.exchange_id == "boom" {
+                panic!("worker job failed");
+            }
+            Effect {
+                exchange_id: job.exchange_id,
+                work: job.work,
+                done: Done::Control {
+                    kind: "PauseRun".to_owned(),
+                    line: "ok".to_owned(),
+                },
+            }
+        });
+        let endpoint = || Endpoint {
+            project: PathBuf::from("/nowhere"),
+            host: Arc::new(Mutex::new(HostInfo {
+                pid: 1,
+                socket: PathBuf::from("/nowhere/host.sock"),
+                token: "t".to_owned(),
+            })),
+            run_id: "R".to_owned(),
+        };
+        for id in ["boom", "next"] {
+            tx.send(Job {
+                exchange_id: id.to_owned(),
+                endpoint: endpoint(),
+                work: Work::Control("PauseRun".to_owned()),
+                command_id: None,
+            })
+            .expect("enqueue");
+        }
+        let first = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("panic effect");
+        assert_eq!(first.exchange_id, "boom");
+        assert!(
+            matches!(&first.done, Done::Panicked(text) if text.contains("worker job failed")),
+            "the panic was not returned as an effect"
+        );
+        let second = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("next effect");
+        assert_eq!(second.exchange_id, "next");
+        assert!(matches!(second.done, Done::Control { .. }));
     }
 }

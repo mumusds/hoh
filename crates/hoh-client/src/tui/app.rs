@@ -129,7 +129,11 @@ impl Listed {
 /// One typed block of the body (ADR-041 DC-M4T02c). The latest exchange is a
 /// [`BodyBlock::Exchange`], identified when it was written, not by where it sits in the list
 /// afterwards. Named apart from ratatui's `Block` widget.
+#[derive(Clone)]
 enum BodyBlock {
+    /// Rows kept at the very bottom, under the latest exchange: the neutral `提交中…` marker and
+    /// a refused submission's reason (M4T02S4-202 item 5). Later notices cannot push them off.
+    Pinned(String),
     /// Run list, anchor, focus and drawer rows. The layout cuts each to one line.
     Prefix(String),
     /// One live input-state fact. The layout cuts it to one line.
@@ -211,6 +215,27 @@ struct Exchange {
     /// Copied into `messages` when a newer submission opened. A result that arrives after that
     /// is one attributed line, not a bare answer (M4A-253).
     settled: bool,
+}
+
+/// A host-bound submission between Enter and its 202 (ADR-041 S4 decision 35; M4T02S4-202).
+/// It is outside the transcript: no `你：`, no `→ role` and no history entry until the host
+/// has accepted it. Effects name it by `exchange_id`, never by `latest_id` (M4T02S4-106).
+#[derive(Debug)]
+struct Pending {
+    /// The exchange id the accepted submission takes.
+    exchange_id: String,
+    /// The editor bytes at Enter: the user line and the history entry once accepted.
+    draft: String,
+    /// The SendInput text, matched against an echo whose id a stale-revision retry minted.
+    body: Option<String>,
+    /// Command ids bound before POST and their `input` child ids.
+    names: Vec<String>,
+    /// Events at or below this seq were committed before Enter, so none is this echo (M4T02S4-109).
+    floor: i64,
+    /// `→ role` once the target is resolved, drawn with the accepted exchange.
+    answer: Option<String>,
+    /// An acceptance fact (its echo or receipt) arrived before the worker's effect.
+    accepted: bool,
 }
 
 /// The window [`layout_body`] fills. `scroll_from_end` is how many rows above the tail the window
@@ -312,6 +337,37 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
             doc_len: 0,
         };
     }
+    // Pinned rows take the bottom first and leave the rest one row when there are two or more.
+    let pinned: Vec<String> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            BodyBlock::Pinned(text) => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    if !pinned.is_empty() {
+        let rows = wrap_blocks(&pinned, width);
+        let keep = rows
+            .len()
+            .min(height.saturating_sub(usize::from(height >= 2)).max(1));
+        let rest: Vec<BodyBlock> = blocks
+            .iter()
+            .filter(|block| !matches!(block, BodyBlock::Pinned(_)))
+            .cloned()
+            .collect();
+        let mut laid = layout_body(
+            &rest,
+            BodyWindow {
+                width,
+                height: height - keep,
+                scroll_from_end,
+                scroll_doc,
+            },
+        );
+        laid.lines
+            .extend(rows[rows.len() - keep..].iter().cloned().map(Line::from));
+        return laid;
+    }
     let mut prefix = Vec::new();
     let mut inputs = Vec::new();
     let mut notices = Vec::new();
@@ -323,6 +379,7 @@ fn layout_body(blocks: &[BodyBlock], window: BodyWindow) -> Laid {
             BodyBlock::Input(text) => inputs.push(cut(text, width)),
             BodyBlock::Notice(text) => notices.push(text.clone()),
             BodyBlock::Questions(lines) => questions.clone_from(lines),
+            BodyBlock::Pinned(_) => {}
             BodyBlock::Exchange {
                 user,
                 answer,
@@ -921,14 +978,18 @@ struct Attached {
     folded: super::fold::Projection,
     /// Active input-history pagination state at `folded.seed_watermark` (CTO Q6).
     input_paging: InputPaging,
-    /// Attach-time getRun watermark H. Later snapshots do not move it (ADR-041 S4, decision 31).
-    snapshot_h: i64,
-    /// Latest getRun watermark. Stale clears only once `last` has caught this and the stream is up.
-    host_watermark: i64,
     /// The event stream that had been up is down. The editor is not touched.
     stale: bool,
     /// The reader has an open stream.
     stream_up: bool,
+    /// That open stream's host said `: upto H`: every event of this run up to its reconnect
+    /// point H has been passed on. Reset by each new stream (ADR-041 S4, decision 31).
+    caught: bool,
+    /// A run event applied while stale (or while a key waited) still owes its getRun refresh.
+    refresh_pending: bool,
+    /// The newest getRun watermark seen. Every event committed before it was committed before
+    /// a later Enter, so it bounds the echo heuristic (M4T02S4-109). Not used for stale.
+    seen_watermark: i64,
 }
 
 /// A public block id is resolved. An event id is resolved only with a non-empty
@@ -1042,12 +1103,15 @@ pub struct App {
     frame_body: std::cell::RefCell<FrameBody>,
     /// Follow-up input-history page queued by body scroll (CTO Q6, not a user exchange).
     pending_inputs_page: Option<InputsPageRequest>,
-    /// Host-bound draft kept verbatim until 202 or a pre-acceptance 503 (ADR-041 S4 decision 35).
-    held_draft: Option<String>,
+    /// The host-bound submission waiting for its 202. Another Enter is not a new user command,
+    /// and the editor stays the user's (ADR-041 S4 decision 35).
+    pending: Option<Pending>,
     /// Role selected by `@` / `/agent`, updated when resolution picks one role.
     input_target: Option<String>,
-    /// A host-bound submit is waiting. Another Enter is not a new user command.
-    submit_in_flight: bool,
+    /// Why the last submission was refused, drawn pinned under the body until the next Enter.
+    refusal: Option<String>,
+    /// The refused submission's same-read tail is dropped, not typed (M4T02S4-104).
+    drop_tail: bool,
 }
 
 /// `/agent`, `@role`, plain input and a new-run goal stay in the editor until 202.
@@ -1111,9 +1175,10 @@ impl App {
             local_seq: 0,
             frame_body: std::cell::RefCell::new(FrameBody::default()),
             pending_inputs_page: None,
-            held_draft: None,
+            pending: None,
             input_target: None,
-            submit_in_flight: false,
+            refusal: None,
+            drop_tail: false,
         }
     }
 
@@ -1198,9 +1263,8 @@ impl App {
                     run.pending_mode = None;
                 }
             }
-            // A refetch moves the live watermark only. It does not clear stale or rewrite H.
             if let Some(watermark) = value["watermark"].as_i64() {
-                run.host_watermark = watermark;
+                run.seen_watermark = run.seen_watermark.max(watermark);
             }
         }
         if self.question_choice.as_ref().is_some_and(|selected| {
@@ -1294,8 +1358,11 @@ impl App {
 
     /// Say that a scrolled inputs page expired, naming the top-level `snapshot_watermark`
     /// (ADR-041 S4). The editor, the anchor and any held draft stay as they are.
-    pub fn note_expired_snapshot(&mut self, watermark: i64) {
-        self.say(format!("分页已过期，快照水位 {watermark}"));
+    pub fn note_expired_snapshot(&mut self, watermark: Option<i64>) {
+        match watermark {
+            Some(watermark) => self.say(format!("分页已过期，快照水位 {watermark}")),
+            None => self.say("分页已过期，410 未带快照水位".to_owned()),
+        }
     }
 
     /// Record a failed scroll-triggered page load without fabricating empty history.
@@ -1358,55 +1425,59 @@ impl App {
         }
     }
 
-    /// Record attach-time watermark H. Called once, immediately after [`Self::attach`].
-    pub fn bind_snapshot(&mut self, watermark: i64) {
-        if let Some(run) = self.run.as_mut() {
-            run.snapshot_h = watermark;
-            run.host_watermark = watermark;
-        }
-    }
-
     /// The stream that had been up is down. The draft stays in the editor.
     pub fn mark_stale(&mut self) {
         if let Some(run) = self.run.as_mut() {
             run.stale = true;
             run.stream_up = false;
+            run.caught = false;
         }
     }
 
-    /// The reader has an open stream again. Stale stays until the applied seq catches the host.
+    /// The reader has an open stream again. Stale stays until that stream is caught up.
     pub fn mark_stream_up(&mut self) {
         if let Some(run) = self.run.as_mut() {
             run.stream_up = true;
+            run.caught = false;
         }
     }
 
-    /// A getRun watermark. Does not clear stale and does not overwrite `snapshot_h`.
-    pub fn set_host_watermark(&mut self, watermark: i64) {
-        if let Some(run) = self.run.as_mut() {
-            run.host_watermark = watermark;
+    /// The open stream's `: upto H`. Its events up to H were passed on before this, in order,
+    /// so they are already applied. H is the host's reconnect point for this run's stream, not
+    /// getRun's project-wide watermark.
+    pub fn stream_caught_up(&mut self, _upto: i64) {
+        if let Some(run) = self.run.as_mut()
+            && run.stream_up
+        {
+            run.caught = true;
         }
     }
 
-    /// Drop stale once the stream is up and every seq after attach-time H is applied.
-    ///
-    /// Events at or before H are not replayed (`after=H`), so `last` stays 0 until a later seq
-    /// arrives. A quiet reconnect at the same watermark is already caught up.
-    pub fn maybe_clear_stale(&mut self) {
+    /// The pending re-check: drop stale once the stream is up and has caught up. Local, no HTTP,
+    /// so every turn may call it. True when stale was dropped.
+    pub fn maybe_clear_stale(&mut self) -> bool {
         let Some(run) = self.run.as_mut() else {
-            return;
+            return false;
         };
-        if !(run.stale && run.stream_up) {
-            return;
-        }
-        let caught = if run.last == 0 {
-            run.host_watermark <= run.snapshot_h
-        } else {
-            run.last >= run.host_watermark
-        };
-        if caught {
+        if run.stale && run.stream_up && run.caught {
             run.stale = false;
+            return true;
         }
+        false
+    }
+
+    /// A run event's getRun waits until stale has ended and no key is waiting.
+    pub fn defer_snapshot_refresh(&mut self) {
+        if let Some(run) = self.run.as_mut() {
+            run.refresh_pending = true;
+        }
+    }
+
+    /// The deferred refresh is owed now. Taking it clears it.
+    pub fn take_snapshot_refresh(&mut self) -> bool {
+        self.run
+            .as_mut()
+            .is_some_and(|run| std::mem::take(&mut run.refresh_pending))
     }
 
     pub fn is_stale(&self) -> bool {
@@ -1427,10 +1498,11 @@ impl App {
             project_id: None,
             folded: super::fold::Projection::default(),
             input_paging: InputPaging::default(),
-            snapshot_h: 0,
-            host_watermark: 0,
             stale: false,
             stream_up: false,
+            caught: false,
+            refresh_pending: false,
+            seen_watermark: 0,
         });
         self.pending_inputs_page = None;
         self.messages.clear();
@@ -1518,11 +1590,20 @@ impl App {
 
     /// What was asked of the host since the last call, in order, each with its exchange.
     ///
-    /// The product loop keeps a host-bound draft until HTTP returns. Library tests drain the
-    /// queue instead of that result, and only those builds release the hold here.
+    /// Test builds only. The product loop drains with [`Self::take_held_requests`] and keeps a
+    /// host-bound submission pending until the worker's effect.
+    /// Library tests that do not model the worker drain the queue here instead; only those builds
+    /// accept the drained host submission here, through the product's [`Self::accept_pending`].
+    /// Tests of the pending state itself use [`Self::take_held_requests`].
+    #[cfg(test)]
     pub fn take_bound_requests(&mut self) -> Vec<(String, Request)> {
-        #[cfg(test)]
-        self.release_held_draft_for_tests();
+        let taken = self.take_held_requests();
+        self.accept_taken_for_tests(&taken);
+        taken
+    }
+
+    /// Drain the queue without any acceptance: the product loop's view of it.
+    pub(crate) fn take_held_requests(&mut self) -> Vec<(String, Request)> {
         let requests = std::mem::take(&mut self.requests);
         let ids = std::mem::take(&mut self.exchange_ids);
         ids.into_iter().zip(requests).collect()
@@ -1534,26 +1615,25 @@ impl App {
     /// request keeps its exchange id.
     #[cfg(test)]
     pub fn take_requests(&mut self) -> Vec<Request> {
-        self.release_held_draft_for_tests();
-        self.exchange_ids.clear();
-        std::mem::take(&mut self.requests)
+        self.take_bound_requests()
+            .into_iter()
+            .map(|(_, request)| request)
+            .collect()
     }
 
-    /// Library tests never receive the worker result. Releasing here is not the product path:
-    /// the `hoh` binary is built without `cfg(test)`, so a second Enter stays blocked until
-    /// 202 or a refusal.
+    /// The library stand-in for a 202: a drained Input, InputTo or Start of the pending
+    /// submission is accepted. A target resolution is not a POST and accepts nothing. The
+    /// `hoh` binary is built without `cfg(test)`; there only the worker's effect accepts.
     #[cfg(test)]
-    fn release_held_draft_for_tests(&mut self) {
-        if !self.submit_in_flight {
-            return;
+    fn accept_taken_for_tests(&mut self, taken: &[(String, Request)]) {
+        for (exchange_id, request) in taken {
+            if matches!(
+                request,
+                Request::Input(_) | Request::InputTo { .. } | Request::Start { .. }
+            ) {
+                self.accept_pending(exchange_id);
+            }
         }
-        self.submit_in_flight = false;
-        if let Some(draft) = self.held_draft.clone()
-            && self.editor.text() == draft
-        {
-            self.editor.clear();
-        }
-        self.held_draft = None;
     }
 
     fn exchange_index(&self, key: &str) -> Option<usize> {
@@ -1584,11 +1664,24 @@ impl App {
     /// An intake rejection names only `child_id(command_id, "input")`, not the command
     /// (M4A-251), so that id is an alias from the moment the command is bound.
     pub fn bind_command(&mut self, exchange_id: &str, command_id: &str) {
-        self.alias(exchange_id, command_id);
         if command_id.is_empty() {
             return;
         }
-        self.alias(exchange_id, &hoh_core::ids::child_id(command_id, "input"));
+        let input = hoh_core::ids::child_id(command_id, "input");
+        if let Some(pending) = self
+            .pending
+            .as_mut()
+            .filter(|pending| pending.exchange_id == exchange_id && !pending.accepted)
+        {
+            for name in [command_id.to_owned(), input] {
+                if !pending.names.contains(&name) {
+                    pending.names.push(name);
+                }
+            }
+        } else {
+            self.alias(exchange_id, command_id);
+            self.alias(exchange_id, &input);
+        }
         if !self.awaiting.iter().any(|id| id == command_id) {
             self.awaiting.push(command_id.to_owned());
         }
@@ -1769,6 +1862,7 @@ impl App {
                 format!("#{seq} {kind}")
             };
             (
+                seq,
                 kind.to_owned(),
                 line,
                 user_echo,
@@ -1780,13 +1874,29 @@ impl App {
                 pending_mode,
             )
         };
-        let (kind, line, user_echo, command_id, input_id, answer, reason, question, pending_mode) =
-            applied;
+        let (
+            seq,
+            kind,
+            line,
+            user_echo,
+            command_id,
+            input_id,
+            answer,
+            reason,
+            question,
+            pending_mode,
+        ) = applied;
         if let Some(mode) = pending_mode {
             self.note(format!("模式 {mode} 待当前写任务结束后生效"));
         }
+        // A committed event that names the pending submission is its acceptance (M4T02S4-202).
+        if self.pending_named(command_id.as_deref().unwrap_or(""))
+            || self.pending_named(input_id.as_deref().unwrap_or(""))
+        {
+            self.promote_pending();
+        }
         if let Some(echo) = user_echo {
-            self.fold_user_public_message(&echo, input_id.as_deref());
+            self.fold_user_public_message(seq, &echo, input_id.as_deref());
         } else {
             self.note(line);
         }
@@ -1867,25 +1977,27 @@ impl App {
     /// delivery of the same id does not append `已接受` again. With no local exchange
     /// (another client, or history loaded after reopen) the visible text is one user
     /// message block, never `#seq public.message`.
-    fn fold_user_public_message(&mut self, echo: &str, input_id: Option<&str>) {
+    fn fold_user_public_message(&mut self, seq: i64, echo: &str, input_id: Option<&str>) {
         let Some(id) = input_id.filter(|id| !id.is_empty()) else {
             self.note(echo.to_owned());
             return;
         };
-        // The acceptance can be read before the worker effect returns. The draw thread
-        // binds the first id before POST, so this lookup usually hits. A stale-revision
-        // retry mints a second id; while that submit is in flight and this echo is the
-        // open exchange's own user line, fold it there. A different line (history still
-        // replaying) stays a notice.
+        // The draw thread binds the first id before POST, so the echo usually names the pending
+        // submission (handled in `event`). A stale-revision retry mints a second id. That echo
+        // joins the pending submission only when its text is the SendInput text and it was
+        // committed after Enter; an older echo with the same text, replayed now, stays a
+        // notice (M4T02S4-109).
         if self.exchange_index(id).is_none()
-            && self.submit_in_flight
-            && let Some(latest) = self.latest_id.clone()
-            && self
-                .exchanges
-                .iter()
-                .any(|exchange| exchange.id == latest && exchange.user == echo)
+            && let Some(pending) = self.pending.as_mut()
+            && !pending.accepted
+            && seq > pending.floor
+            && pending
+                .body
+                .as_deref()
+                .is_some_and(|body| echo.strip_prefix("你：") == Some(body))
         {
-            self.alias(&latest, id);
+            pending.names.push(id.to_owned());
+            self.promote_pending();
         }
         let Some(index) = self.exchange_index(id) else {
             self.note(echo.to_owned());
@@ -1940,60 +2052,160 @@ impl App {
     /// A host-bound submit is waiting on the worker. The draw thread uses this to tell a
     /// same-read burst from a later keystroke (ADR-041 S4 decision 35).
     pub(crate) fn submit_is_in_flight(&self) -> bool {
-        self.submit_in_flight
+        self.pending.is_some()
     }
 
-    /// The in-flight host submit ended without a 202 and without a pre-acceptance 503.
-    /// The editor still holds the text when this submit did not `take` it.
+    /// The target picker was closed without a choice. Nothing was sent; the caller set the editor.
     pub(crate) fn release_submit_hold(&mut self) {
-        self.submit_in_flight = false;
-        self.held_draft = None;
+        self.pending = None;
     }
 
-    /// A local refusal before any POST. Not a 503: the editor must not keep the bytes,
-    /// or the next key is appended to a command that was never sent.
-    pub(crate) fn discard_unsent_draft(&mut self) {
-        if let Some(draft) = self.held_draft.clone()
-            && self.editor.text() == draft
-        {
-            self.editor.clear();
+    /// Open the accepted exchange of `pending`: its user line, the resolved `→ role`, the history
+    /// entry, and only the accepted bytes leave the editor (M4T02S4-103).
+    fn open_accepted(&mut self, pending: &Pending) {
+        match self.history.append(&pending.draft) {
+            Err(e) => self.note(format!("输入历史未能保存：{e}")),
+            Ok(Some(diagnostic)) => self.note(format!("项目状态目录的权限未能收紧：{diagnostic}")),
+            Ok(None) => {}
         }
-        self.release_submit_hold();
+        self.settle_latest();
+        self.exchanges.push(Exchange {
+            id: pending.exchange_id.clone(),
+            aliases: pending.names.clone(),
+            user: format!("你：{}", pending.draft),
+            answer: pending.answer.clone(),
+            error_title: None,
+            error: None,
+            settled: false,
+        });
+        self.latest_id = Some(pending.exchange_id.clone());
+        let text = self.editor.text().to_owned();
+        if text == pending.draft {
+            self.editor.clear();
+        } else if let Some(rest) = text.strip_prefix(pending.draft.as_str()) {
+            let rest = rest.to_owned();
+            self.editor.set(&rest);
+        }
+        self.input_target = None;
+        self.body_scroll = 0;
+        self.scroll_doc = 0;
     }
 
-    /// 202 arrived. Clear the editor only when the user has not edited the held draft since.
-    pub(crate) fn accept_held_draft(&mut self) {
-        if let Some(draft) = self.held_draft.take()
-            && self.editor.text() == draft
+    /// The host accepted the pending submission `exchange_id` (202). An acceptance fact that
+    /// came first already opened the exchange; then this only ends the wait.
+    pub(crate) fn accept_pending(&mut self, exchange_id: &str) {
+        if !self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.exchange_id == exchange_id)
         {
+            return;
+        }
+        if let Some(pending) = self.pending.take()
+            && !pending.accepted
+        {
+            self.open_accepted(&pending);
+        }
+    }
+
+    /// A committed event names the pending submission (its echo, receipt or rejection): the
+    /// host has accepted it. Open its exchange now; the worker's effect only ends the wait.
+    fn promote_pending(&mut self) {
+        let Some(pending) = self.pending.as_mut().filter(|pending| !pending.accepted) else {
+            return;
+        };
+        pending.accepted = true;
+        let opened = Pending {
+            exchange_id: pending.exchange_id.clone(),
+            draft: pending.draft.clone(),
+            body: None,
+            names: pending.names.clone(),
+            floor: pending.floor,
+            answer: pending.answer.clone(),
+            accepted: true,
+        };
+        self.open_accepted(&opened);
+    }
+
+    /// `name` is a command or input id bound to the pending submission.
+    fn pending_named(&self, name: &str) -> bool {
+        !name.is_empty()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.names.iter().any(|known| known == name))
+    }
+
+    /// The host refused the pending submission `exchange_id`, or its result is unknown. No
+    /// exchange, no history entry and no acceptance fact are added. The editor is the user's:
+    /// unchanged it still holds the draft, edited it keeps the edit. The target stays. The
+    /// reason is pinned under the body, and the same-read tail is dropped (M4T02S4-103/104/202).
+    pub(crate) fn refuse_pending(&mut self, exchange_id: &str, line: String) {
+        match self.pending.as_ref() {
+            Some(pending) if pending.exchange_id == exchange_id && !pending.accepted => {
+                self.pending = None;
+                self.refusal = Some(line);
+                self.drop_tail = true;
+            }
+            Some(pending) if pending.exchange_id == exchange_id => {
+                // Accepted already (an event named it): this is that exchange's result.
+                self.pending = None;
+                self.outcome(exchange_id, super::said_outcome(line));
+            }
+            _ => self.outcome(exchange_id, super::said_outcome(line)),
+        }
+    }
+
+    /// A local refusal before any POST (no run, no or unknown target). Nothing reached the host.
+    /// The submission is recorded with its error and leaves the editor, as before AC-010-03;
+    /// an unchanged editor is cleared so the next key does not extend a command never sent.
+    pub(crate) fn discard_unsent(&mut self, exchange_id: &str, outcome: Outcome) {
+        let Some(pending) = self
+            .pending
+            .take_if(|pending| pending.exchange_id == exchange_id)
+        else {
+            self.outcome(exchange_id, outcome);
+            return;
+        };
+        match self.history.append(&pending.draft) {
+            Err(e) => self.note(format!("输入历史未能保存：{e}")),
+            Ok(Some(diagnostic)) => self.note(format!("项目状态目录的权限未能收紧：{diagnostic}")),
+            Ok(None) => {}
+        }
+        self.settle_latest();
+        self.exchanges.push(Exchange {
+            id: pending.exchange_id.clone(),
+            aliases: Vec::new(),
+            user: format!("你：{}", pending.draft),
+            answer: None,
+            error_title: None,
+            error: None,
+            settled: false,
+        });
+        self.latest_id = Some(pending.exchange_id.clone());
+        if self.editor.text() == pending.draft {
             self.editor.clear();
         }
         self.input_target = None;
-        self.submit_in_flight = false;
+        self.outcome(exchange_id, outcome);
     }
 
-    /// Pre-acceptance 503. Put the held bytes back, drop the optimistic `你：` line, keep the target.
-    pub(crate) fn restore_unaccepted_draft(&mut self) {
-        if let Some(draft) = self.held_draft.clone() {
-            self.editor.set(&draft);
+    /// The last refusal asked for its same-read tail to be dropped. Taking it clears it.
+    pub(crate) fn take_drop_tail(&mut self) -> bool {
+        std::mem::take(&mut self.drop_tail)
+    }
+
+    /// The worker is gone: the pending submission's result is unknown and cannot come.
+    pub(crate) fn lose_pending(&mut self, line: String) {
+        if let Some(id) = self
+            .pending
+            .as_ref()
+            .map(|pending| pending.exchange_id.clone())
+        {
+            self.refuse_pending(&id, line);
+        } else {
+            self.refusal = Some(line);
         }
-        self.submit_in_flight = false;
-        self.drop_latest_unsettled();
-    }
-
-    fn drop_latest_unsettled(&mut self) {
-        let Some(id) = self.latest_id.clone() else {
-            return;
-        };
-        let Some(index) = self
-            .exchanges
-            .iter()
-            .position(|exchange| exchange.id == id && !exchange.settled)
-        else {
-            return;
-        };
-        self.exchanges.remove(index);
-        self.latest_id = None;
     }
 
     fn note_selected_target(&mut self, command: &str) {
@@ -2654,20 +2866,17 @@ impl App {
     }
 
     fn submit(&mut self) {
-        if self.editor.text().trim().is_empty() || self.submit_in_flight {
+        if self.editor.text().trim().is_empty() || self.pending.is_some() {
             return;
         }
         let raw = self.editor.text().to_owned();
         // Slash commands that never POST a user input still clear the line. Host-bound text
-        // (`/agent`, `@`, plain input, a new run) stays until 202 or a pre-acceptance 503.
-        let text = if keeps_draft_until_accepted(raw.trim()) {
-            self.held_draft = Some(raw.clone());
-            self.submit_in_flight = true;
-            self.note_selected_target(raw.trim());
-            raw
-        } else {
-            self.editor.take()
-        };
+        // (`/agent`, `@`, plain input, a new run) is a pending submission until its 202.
+        if keeps_draft_until_accepted(raw.trim()) {
+            self.submit_pending(raw);
+            return;
+        }
+        let text = self.editor.take();
         self.slash = None;
         self.pop_layer(Layer::Slash);
         self.browsing = None;
@@ -2765,6 +2974,73 @@ impl App {
         }
     }
 
+    /// Enter on host-bound text. The editor keeps the bytes; nothing enters the transcript or
+    /// the history until the host accepts (ADR-041 S4 decision 35; M4T02S4-202).
+    fn submit_pending(&mut self, raw: String) {
+        self.refusal = None;
+        self.drop_tail = false;
+        self.slash = None;
+        self.pop_layer(Layer::Slash);
+        self.browsing = None;
+        self.body_scroll = 0;
+        self.scroll_doc = 0;
+        self.local_seq = self.local_seq.saturating_add(1);
+        let id = format!("local-{}", self.local_seq);
+        let floor = self
+            .run
+            .as_ref()
+            .map_or(0, |run| run.last.max(run.seen_watermark));
+        let command = raw.trim().to_owned();
+        self.note_selected_target(&command);
+        let body = (!command.starts_with('/') && !command.starts_with('@') && self.has_run())
+            .then(|| raw.clone());
+        self.pending = Some(Pending {
+            exchange_id: id.clone(),
+            draft: raw.clone(),
+            body,
+            names: Vec::new(),
+            floor,
+            answer: None,
+            accepted: false,
+        });
+        if command.split_whitespace().next() == Some("/agent") {
+            let rest = command.strip_prefix("/agent").unwrap_or_default().trim();
+            let (role, body) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            self.push_request(
+                id,
+                Request::ResolveTarget {
+                    name: role.into(),
+                    text: body.trim().into(),
+                    draft: raw,
+                    role_only: true,
+                },
+            );
+        } else if let Some(target) = command.strip_prefix('@') {
+            let (name, body) = target
+                .split_once(char::is_whitespace)
+                .unwrap_or((target, ""));
+            self.push_request(
+                id,
+                Request::ResolveTarget {
+                    name: name.into(),
+                    text: body.trim().into(),
+                    draft: raw,
+                    role_only: false,
+                },
+            );
+        } else if self.has_run() {
+            self.push_request(id, Request::Input(raw));
+        } else {
+            self.push_request(
+                id,
+                Request::Start {
+                    goal: raw,
+                    mode: self.mode.clone(),
+                },
+            );
+        }
+    }
+
     fn slash_items(&self) -> Vec<&'static str> {
         let Some(query) = self.editor.text().strip_prefix('/') else {
             return Vec::new();
@@ -2812,16 +3088,14 @@ impl App {
         role_only: bool,
     ) {
         let Some(snapshot) = self.run.as_ref().map(|run| run.snapshot.clone()) else {
-            self.discard_unsent_draft();
-            self.outcome(
+            self.discard_unsent(
                 exchange_id,
                 Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
             );
             return;
         };
         if name.is_empty() || text.is_empty() {
-            self.discard_unsent_draft();
-            self.outcome(
+            self.discard_unsent(
                 exchange_id,
                 Outcome::error(
                     "输入未发送",
@@ -2867,8 +3141,7 @@ impl App {
         }
         match roles.as_slice() {
             [] => {
-                self.discard_unsent_draft();
-                self.outcome(
+                self.discard_unsent(
                     exchange_id,
                     Outcome::error("输入未发送", format!("输入未发送：未知目标 {name}")),
                 );
@@ -2888,9 +3161,19 @@ impl App {
     }
 
     fn send_to(&mut self, exchange_id: &str, role: String, text: String) {
-        // The body stays in the editor and the command. A 32KiB line would hide the refusal.
+        // The body stays in the editor and the command. `→ role` is drawn with the accepted
+        // exchange, not before the 202 (M4T02S4-202).
         self.input_target = Some(role.clone());
-        self.outcome(exchange_id, Outcome::answer(format!("→ {role}")));
+        if let Some(pending) = self
+            .pending
+            .as_mut()
+            .filter(|pending| pending.exchange_id == exchange_id)
+        {
+            pending.answer = Some(format!("→ {role}"));
+            pending.body = Some(text.clone());
+        } else {
+            self.outcome(exchange_id, Outcome::answer(format!("→ {role}")));
+        }
         self.push_request(exchange_id.to_owned(), Request::InputTo { role, text });
     }
 
@@ -3404,6 +3687,17 @@ impl App {
                 error_title: exchange.error_title.clone(),
                 error: exchange.error.clone(),
             });
+        }
+        // Not a user block: the pending submission has no `你：` before its 202 (M4T02S4-202).
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !pending.accepted)
+        {
+            blocks.push(BodyBlock::Pinned("提交中…".to_owned()));
+        }
+        if let Some(refusal) = &self.refusal {
+            blocks.push(BodyBlock::Pinned(refusal.clone()));
         }
         blocks
     }
