@@ -10,19 +10,26 @@ project no runner waits on.
 - `rebind`: before the candidate host first starts on a clone (and after fixture_verify's copy verification), the clone
   store must hold exactly one projects row; that row's repo_path is rewritten to the clone's canonical project path in
   one UPDATE (one row changed), recorded with the before and after rows and the project_id. Only the clone is written:
-  the prepared fixture and its digest are never touched (a store under the fixture root is refused).
+  the prepared fixture and its digest are never touched (a store under the fixture root is refused). The UPDATE is
+  bounded and checked (lead decision D-R23-2): the database header's bytes 18 and 19 and its page count are recorded
+  before and after it, and after it the helper's read-only `integrity <db>` (PRAGMA integrity_check) must answer ok,
+  its result in the record; otherwise the clone fails and no host starts on it.
 - `after_start`: once the host announced itself, the store still holds exactly one projects row, with the original
   project_id, and the host's host.json names that project_id.
 
-Every read goes through the helper's read-only `select` (candidate_readback). The one write is this module's UPDATE,
+Every SQL read goes through the helper, read-only (`select` through candidate_readback, and `integrity`); the header
+facts are read from the file's bytes. The one write is this module's UPDATE,
 through Python's sqlite3 module: no other engine available to the check writes a row (the helper is read-only and part
 of the fixture identity set; the candidate has no command that moves a project). ADR-042 records it as the single
 SQL write of the release measurement.
 """
 from __future__ import annotations
+import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import time
 
 import candidate_readback
 
@@ -32,12 +39,43 @@ UPDATE = 'UPDATE projects SET repo_path = ?1 WHERE project_id = ?2 AND repo_path
 
 
 class ProjectError(Exception):
+    """The clone step failed; `record` is what it recorded when the UPDATE had already run."""
     code = CODE
+
+    def __init__(self, message, record=None):
+        super().__init__(message)
+        self.record = record
 
 
 def rows(helper, db) -> list[dict]:
     names, found = candidate_readback.select(helper, db, PROJECTS, '--readonly', columns=True, timeout=60)
     return [dict(zip(names, r)) for r in found]
+
+
+def header(db) -> dict:
+    """From the database file itself, no SQLite: header bytes 18 and 19 (file format write and read versions, 2 in WAL
+    mode), the page size and the page count (the in-header size where it is valid, else the file size by pages)."""
+    with open(db, 'rb') as f:
+        head = f.read(100)
+    page_size = int.from_bytes(head[16:18], 'big')
+    page_size = 65536 if page_size == 1 else page_size
+    size = os.stat(db).st_size
+    in_header = int.from_bytes(head[28:32], 'big')
+    count = in_header if in_header and head[92:96] == head[24:28] else size // page_size
+    return {'write_version': head[18], 'read_version': head[19], 'page_size': page_size, 'page_count': count,
+            'file_bytes': size}
+
+
+def integrity(helper, db) -> dict:
+    """The helper's `integrity <db>` (PRAGMA integrity_check, the store opened read-only): its JSON answer."""
+    result = subprocess.run([str(helper), 'integrity', str(db)], capture_output=True, text=True, timeout=1800)
+    try:
+        out = json.loads(result.stdout)
+    except ValueError:
+        out = None
+    if not isinstance(out, dict) or 'ok' not in out:
+        raise ProjectError(f'{db}: helper integrity exit {result.returncode}: {result.stderr.strip()[-500:]}')
+    return out
 
 
 def under(path: str, root: str) -> bool:
@@ -59,7 +97,7 @@ def rebind(helper, project, fixture_root=None) -> dict:
     row = before[0]
     parameters = [target, row['project_id'], row['repo_path']]
     rec = {'project_id': row['project_id'], 'before': row, 'statement': UPDATE, 'parameters': parameters,
-           'engine': f'python sqlite3 {sqlite3.sqlite_version}', 'db': str(db)}
+           'engine': f'python sqlite3 {sqlite3.sqlite_version}', 'db': str(db), 'header': {'before': header(db)}}
     conn = sqlite3.connect(db, isolation_level=None, timeout=30)
     try:
         conn.execute('BEGIN IMMEDIATE')
@@ -77,8 +115,17 @@ def rebind(helper, project, fixture_root=None) -> dict:
     rec['after'] = after[0] if len(after) == 1 else after
     if after != [dict(row, repo_path=target)]:
         raise ProjectError(f'{db}: after the UPDATE the projects rows are {after}, '
-                           f'expected {[dict(row, repo_path=target)]}')
+                           f'expected {[dict(row, repo_path=target)]}', rec)
     rec['sidecars_after'] = sorted(s for s in ('-wal', '-shm', '-journal') if Path(f'{db}{s}').exists())
+    rec['header']['after'] = header(db)
+    started = time.monotonic()
+    try:
+        rec['integrity'] = integrity(helper, db)
+    except ProjectError as exc:
+        raise ProjectError(str(exc), rec) from None
+    rec['integrity_s'] = time.monotonic() - started
+    if rec['integrity'].get('ok') is not True:
+        raise ProjectError(f'{db}: integrity_check after the UPDATE is not ok: {rec["integrity"]}', rec)
     return rec
 
 
