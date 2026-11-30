@@ -5758,3 +5758,136 @@ fn s3_m4t02s3_102_scrolling_past_1000_keeps_newest_and_shows_eviction_notice() {
         "cache eviction above 1000 must be surfaced explicitly, never silent:\n{tail}"
     );
 }
+
+// Independent reviewer diagnostics, synthetic pages; not live acceptance.
+#[test]
+fn reviewer_r2_refresh_must_keep_live_input_beyond_page_one() {
+    use std::sync::atomic::Ordering;
+    let items: Vec<_> = (1..=100)
+        .map(|i| s3_q6_item_json(&format!("old-{i:03}"), i))
+        .collect();
+    let Q6InputsServer {
+        dir,
+        host,
+        stop,
+        seen,
+        handle,
+    } = spawn_q6_inputs_server(vec![
+        (
+            "200 OK",
+            serde_json::json!({"items": items, "next_cursor": "h200-p2", "watermark": 200}),
+        ),
+        (
+            "200 OK",
+            serde_json::json!({"items": items, "next_cursor": "h202-p2", "watermark": 202}),
+        ),
+    ]);
+    let conn = super::Conn::new(dir.path(), host);
+    let mut app = App::open(dir.path());
+    app.attach("R-live", "RUNNING");
+    let first = s3_q6_run_json("R-live", 200);
+    app.projection(&first);
+    super::load_inputs_history(&mut app, &conn, &first);
+    app.event(&serde_json::json!({
+        "seq": 201, "project_id": "p", "kind": "input.queued",
+        "payload": {"input_id": "live-101", "to": "QUEUED", "target_role": "commander", "role_epoch": 1}
+    }));
+    let before = screen(&app, 180, 40).join("\n");
+    assert!(app.event(&serde_json::json!({"seq": 202, "project_id": "p", "kind": "run.mode_change_pending", "payload": {"to": "PLAN"}})));
+    let newer = s3_q6_run_json("R-live", 202);
+    app.projection(&newer);
+    super::load_inputs_history(&mut app, &conn, &newer);
+    let after = screen(&app, 180, 40).join("\n");
+    stop.store(true, Ordering::SeqCst);
+    handle.join().expect("server join");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert!(
+        before.contains("输入 live-101 QUEUED"),
+        "precondition: {before}"
+    );
+    assert!(
+        after.contains("输入 live-101 QUEUED"),
+        "new-H refresh silently removed the latest committed input, despite cache < 1000:\n{after}"
+    );
+}
+
+#[test]
+fn reviewer_r2_expired_cursor_same_h_refresh_must_restart_paging() {
+    use std::sync::atomic::Ordering;
+    let Q6InputsServer {
+        dir,
+        host,
+        stop,
+        seen,
+        handle,
+    } = spawn_q6_inputs_server(vec![
+        (
+            "200 OK",
+            serde_json::json!({"items": [s3_q6_item_json("old", 1)], "next_cursor": "generation1-page2", "watermark": 10}),
+        ),
+        (
+            "410 Gone",
+            serde_json::json!({"code": "CURSOR_EXPIRED", "message": "generation expired", "snapshot_watermark": 10}),
+        ),
+        (
+            "200 OK",
+            serde_json::json!({"items": [s3_q6_item_json("old", 1)], "next_cursor": "generation2-page2", "watermark": 10}),
+        ),
+    ]);
+    let conn = super::Conn::new(dir.path(), host);
+    let mut app = App::open(dir.path());
+    app.attach("R-expired", "RUNNING");
+    let mut snapshot = s3_q6_run_json("R-expired", 10);
+    app.projection(&snapshot);
+    super::load_inputs_history(&mut app, &conn, &snapshot);
+    let _ = screen(&app, 120, 24);
+    app.key(key(KeyCode::PageUp));
+    let req = app.take_pending_inputs_page().expect("first continuation");
+    super::load_next_inputs_page(&mut app, &conn, req);
+    snapshot["projection"]["ui"]["index_status"]["generation"] = serde_json::json!(2);
+    app.projection(&snapshot);
+    super::load_inputs_history(&mut app, &conn, &snapshot);
+    let _ = screen(&app, 120, 24);
+    app.key(key(KeyCode::PageUp));
+    let retry = app.take_pending_inputs_page();
+    stop.store(true, Ordering::SeqCst);
+    handle.join().expect("server join");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        3,
+        "fresh same-H snapshot after 410 must re-fetch the first page; history is otherwise permanently truncated"
+    );
+    assert_eq!(
+        retry.expect("new generation continuation").cursor,
+        "generation2-page2"
+    );
+}
+
+#[test]
+fn reviewer_r2_new_page_must_not_evict_seed_of_recent_live_input() {
+    use hoh_core::persistence::{InputStateItem, InputsPage};
+    let items: Vec<InputStateItem> = (1..=1000)
+        .map(|i| {
+            let mut value = s3_q6_item_json(&format!("in-{i:04}"), i);
+            value["state"] = serde_json::json!("QUEUED");
+            serde_json::from_value(value).unwrap()
+        })
+        .collect();
+    let mut proj = super::fold::Projection::default();
+    proj.seed_inputs(2000, &items);
+    proj.absorb_all(&[serde_json::json!({"seq": 2001, "kind": "input.delivered", "payload": {"input_id": "in-0001", "to": "DELIVERED"}})]);
+    assert_eq!(proj.inputs["in-0001"].path, vec!["QUEUED", "DELIVERED"]);
+    let page = InputsPage {
+        items: vec![serde_json::from_value(s3_q6_item_json("in-1001", 1001)).unwrap()],
+        next_cursor: None,
+        watermark: 2000,
+    };
+    assert!(proj.append_inputs_page(2000, &page));
+    assert_eq!(proj.inputs.len(), 1000);
+    assert_eq!(
+        proj.inputs["in-0001"].path,
+        vec!["QUEUED", "DELIVERED"],
+        "latest live input loses its seeded QUEUED state when an older page arrives"
+    );
+    assert_eq!(proj.inputs["in-0001"].role.as_deref(), Some("commander"));
+}
