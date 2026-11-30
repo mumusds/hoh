@@ -69,8 +69,8 @@ fn init_git_project(dir: &Path) -> R {
     run(&["init", "-q"])?;
     run(&["config", "user.email", "s4@example.invalid"])?;
     run(&["config", "user.name", "S4 Test"])?;
-    std::fs::write(dir.join("README.md"), "fixture\n")?;
-    run(&["add", "README.md"])?;
+    std::fs::write(dir.join("fixture.txt"), "fixture\n")?;
+    run(&["add", "fixture.txt"])?;
     run(&["commit", "-q", "-m", "init"])?;
     hoh_core::state_dir::ensure(&dir.join(".hoh"))?;
     Ok(())
