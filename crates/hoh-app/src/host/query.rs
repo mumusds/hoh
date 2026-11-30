@@ -72,11 +72,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-pub(super) fn invalid_query(
-    new_route: bool,
-    param: &'static str,
-    message: impl Into<String>,
-) -> Response {
+pub(super) fn invalid_query(new_route: bool, param: &str, message: impl Into<String>) -> Response {
     if new_route {
         (
             StatusCode::BAD_REQUEST,
