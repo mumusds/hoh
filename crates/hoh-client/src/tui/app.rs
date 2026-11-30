@@ -2157,14 +2157,14 @@ impl App {
     }
 
     /// A local refusal before any POST (no run, no or unknown target). Nothing reached the host.
-    /// The submission is recorded with its error and leaves the editor, as before AC-010-03;
-    /// an unchanged editor is cleared so the next key does not extend a command never sent.
-    pub(crate) fn discard_unsent(&mut self, exchange_id: &str, outcome: Outcome) {
+    /// The submission is recorded as an exchange, as before AC-010-03, and the caller records
+    /// its error with [`Self::outcome`]. An unchanged editor is cleared so the next key does not
+    /// extend a command never sent.
+    pub(crate) fn discard_unsent(&mut self, exchange_id: &str) {
         let Some(pending) = self
             .pending
             .take_if(|pending| pending.exchange_id == exchange_id)
         else {
-            self.outcome(exchange_id, outcome);
             return;
         };
         match self.history.append(&pending.draft) {
@@ -2182,12 +2182,11 @@ impl App {
             error: None,
             settled: false,
         });
-        self.latest_id = Some(pending.exchange_id.clone());
+        self.latest_id = Some(pending.exchange_id);
         if self.editor.text() == pending.draft {
             self.editor.clear();
         }
         self.input_target = None;
-        self.outcome(exchange_id, outcome);
     }
 
     /// The last refusal asked for its same-read tail to be dropped. Taking it clears it.
@@ -3088,14 +3087,16 @@ impl App {
         role_only: bool,
     ) {
         let Some(snapshot) = self.run.as_ref().map(|run| run.snapshot.clone()) else {
-            self.discard_unsent(
+            self.discard_unsent(exchange_id);
+            self.outcome(
                 exchange_id,
                 Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
             );
             return;
         };
         if name.is_empty() || text.is_empty() {
-            self.discard_unsent(
+            self.discard_unsent(exchange_id);
+            self.outcome(
                 exchange_id,
                 Outcome::error(
                     "输入未发送",
@@ -3141,7 +3142,8 @@ impl App {
         }
         match roles.as_slice() {
             [] => {
-                self.discard_unsent(
+                self.discard_unsent(exchange_id);
+                self.outcome(
                     exchange_id,
                     Outcome::error("输入未发送", format!("输入未发送：未知目标 {name}")),
                 );
