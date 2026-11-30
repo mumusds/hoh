@@ -4305,3 +4305,193 @@ fn test_010_03_stale_keeps_the_draft_until_110_and_dedupes_105() -> R {
     runtime.block_on(host.shutdown());
     outcome
 }
+
+#[cfg(debug_assertions)]
+fn s4_anchor_line(screen: &str) -> Option<String> {
+    screen
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.find("锚 ").map(|at| line[at..].to_owned()))
+}
+
+/// AC-010-03 G2/W2/T2/T6. Two inputs and a page size of 1 produce a real cursor at H=109.
+/// A live `run.waiting` at seq 110 refetches that page. Ctrl+N pins the folded block.
+/// `debug_rebuild_ui_index` expires the cursor. PageUp receives a real 410 whose top-level
+/// `snapshot_watermark` is 110. The anchor stays. No user command is posted.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_expired_inputs_page_410_refetches_snapshot_and_keeps_anchor() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new().prefix("m4t02-s4-410-").tempdir()?;
+    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
+    std::fs::create_dir_all(&project)?;
+    std::fs::create_dir_all(&home)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let _daemons = Daemons(project.clone());
+    let host = runtime.block_on(hoh_app::host::Host::start(in_process(&project)))?;
+    let outcome = (|| -> R {
+        sqlite(
+            &project.join(".hoh/state.db"),
+            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+             c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+            "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
+               ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');",
+        )?;
+        let project_id = scalar(&project, "SELECT project_id FROM projects")?;
+        let store = host.store();
+        let stable_max = |store: &hoh_core::persistence::Store| -> R<i64> {
+            let mut last = store.reader()?.max_seq()?;
+            let mut still = 0u32;
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(40));
+                let now = store.reader()?.max_seq()?;
+                if now == last {
+                    still += 1;
+                    if still >= 5 {
+                        return Ok(now);
+                    }
+                } else {
+                    last = now;
+                    still = 0;
+                }
+            }
+            Ok(last)
+        };
+        stable_max(store)?;
+        for id in ["s4a", "s4b"] {
+            runtime.block_on(store.enqueue_input(hoh_core::persistence::NewInput {
+                input_id: id.to_owned(),
+                run_id: "R".to_owned(),
+                kind: "STEER".to_owned(),
+                target_role: Some("developer".to_owned()),
+                payload: serde_json::json!({"text": id}),
+            }))?;
+        }
+        let mut now = stable_max(store)?;
+        let mut n = 0u32;
+        while now < 109 {
+            n += 1;
+            let committed = runtime.block_on(store.commit(hoh_core::persistence::Commit {
+                events: vec![hoh_core::persistence::NewEvent {
+                    project_id: project_id.clone(),
+                    event_id: format!("s4-410-pad-{now}-{n}"),
+                    run_id: Some("R".to_owned()),
+                    kind: hoh_core::kinds::ProducedEventKind::PublicMessage,
+                    payload: serde_json::json!({"text": format!("pad-{n}"), "speaker": "system"}),
+                    intent: hoh_core::persistence::Intent::Progress,
+                }],
+                ..Default::default()
+            }))?;
+            let seq = committed.event_seqs.first().copied().unwrap_or(0);
+            now = store.reader()?.max_seq()?;
+            if seq > 109 || now > 109 {
+                let kinds = scalar(
+                    &project,
+                    "SELECT group_concat(seq || ':' || kind, ' ') FROM events",
+                )?;
+                return Err(format!("pad overshot seq={seq} max={now}: {kinds}").into());
+            }
+        }
+        let h = stable_max(store)?;
+        if h != 109 {
+            let kinds = scalar(
+                &project,
+                "SELECT group_concat(seq || ':' || kind, ' ') FROM events",
+            )?;
+            return Err(format!("attach watermark moved to {h}: {kinds}").into());
+        }
+        let commands = dir.path().join("commands.txt");
+        let command_log = dir.path().join("command-log.txt");
+        let commands_s = commands.display().to_string();
+        let log_s = command_log.display().to_string();
+        let mut s = open_attach_with(
+            &project,
+            &home,
+            &[
+                ("HOH_DEBUG_TUI_INPUTS_LIMIT", "1"),
+                ("HOH_DEBUG_TUI_COMMANDS", &commands_s),
+                ("HOH_DEBUG_TUI_COMMAND_LOG", &log_s),
+            ],
+        )?;
+        let committed = runtime.block_on(store.commit(hoh_core::persistence::Commit {
+            events: vec![hoh_core::persistence::NewEvent {
+                project_id: project_id.clone(),
+                event_id: "s4-410-live".to_owned(),
+                run_id: Some("R".to_owned()),
+                kind: hoh_core::kinds::ProducedEventKind::RunWaiting,
+                payload: serde_json::json!({"next_retry_at": "2026-11-30T00:00:00Z", "waiting": []}),
+                intent: hoh_core::persistence::Intent::Progress,
+            }],
+            ..Default::default()
+        }))?;
+        let live = committed.event_seqs.first().copied().unwrap_or(0);
+        if live != 110 {
+            let kinds = scalar(
+                &project,
+                "SELECT group_concat(seq || ':' || kind, ' ') FROM events WHERE seq > 100",
+            )?;
+            return Err(format!("wanted live 110, committed {live}: {kinds}").into());
+        }
+        let folded = pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |screen| {
+            screen.contains("#110 run.waiting")
+                && screen.contains("PageUp 加载更多")
+                && (screen.contains("s4a") || screen.contains("s4b"))
+        })?;
+        s.pty.send(&[0x0e])?;
+        let pinned = pty::screen_until(&s.pty, 30, 100, WAIT, |screen| {
+            s4_anchor_line(screen).is_some()
+        })?;
+        let anchor = s4_anchor_line(&pinned).ok_or("anchor line missing after Ctrl+N")?;
+        assert!(
+            folded.contains("PageUp 加载更多"),
+            "the live refetch still has a cursor:\n{folded}"
+        );
+        let rebuilt = runtime.block_on(store.debug_rebuild_ui_index(true))?;
+        if !rebuilt.index_ready || rebuilt.generation <= 1 {
+            return Err(format!("rebuild did not switch generation: {rebuilt:?}").into());
+        }
+        let watermark = scalar(&project, "SELECT coalesce(max(seq),0) FROM events")?;
+        if watermark != "110" {
+            let kinds = scalar(
+                &project,
+                "SELECT group_concat(seq || ':' || kind, ' ') FROM events WHERE seq > 100",
+            )?;
+            return Err(format!("watermark moved to {watermark} before PageUp: {kinds}").into());
+        }
+        s.pty.send(b"\x1b[5~")?;
+        let expired = pty::screen_until(&s.pty, 30, 100, Duration::from_secs(20), |screen| {
+            screen.contains("分页已过期，快照水位 110")
+                && screen.contains(&anchor)
+                && screen.contains("PageUp 加载更多")
+        })?;
+        assert!(
+            expired.contains("分页已过期，快照水位 110"),
+            "410 must say the top-level snapshot watermark:\n{expired}"
+        );
+        assert!(
+            expired.contains(&anchor),
+            "the pin stays through the expired page and the refetch:\n{expired}"
+        );
+        assert_eq!(
+            scalar(&project, "SELECT count(*) FROM commands")?,
+            "0",
+            "the 410 refetch posted no user command"
+        );
+        assert!(
+            !commands.exists() || std::fs::read(&commands)?.is_empty(),
+            "command trace"
+        );
+        assert!(
+            !command_log.exists() || std::fs::read(&command_log)?.is_empty(),
+            "http command log"
+        );
+        assert_eq!(s.detach()?, Some(0));
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
