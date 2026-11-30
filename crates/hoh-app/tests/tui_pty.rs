@@ -4686,11 +4686,11 @@ fn hold_immediate(db: &Path) -> R<std::process::Child> {
         let err = child
             .stderr
             .take()
-            .and_then(|mut err| {
+            .map(|mut err| {
                 let mut text = String::new();
                 use std::io::Read as _;
                 let _ = err.read_to_string(&mut text);
-                Some(text)
+                text
             })
             .unwrap_or_default();
         return Err(format!("outside lock: {line:?} {err}").into());
