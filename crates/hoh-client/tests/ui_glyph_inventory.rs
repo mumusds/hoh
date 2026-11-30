@@ -532,8 +532,16 @@ const EXTERNAL_CONSTS: &[(&[&str], &str)] = &[
     (&["hyper", "StatusCode"], "HTTP status numbers; no text"),
     (&["hyper", "header"], "standard HTTP header names are ASCII"),
     (
+        &["rusqlite", "MAIN_DB"],
+        "the C string \"main\" (rusqlite 0.41.0 src/lib.rs:357); ASCII",
+    ),
+    (
         &["rusqlite", "OpenFlags"],
         "SQLite open-mode bit flags; no text",
+    ),
+    (
+        &["rusqlite", "config", "DbConfig"],
+        "SQLite configuration option numbers (rusqlite 0.41.0 src/config.rs); no text",
     ),
     (
         &["rusqlite", "StatementStatus"],
@@ -560,6 +568,10 @@ const EXTERNAL_CONSTS: &[(&[&str], &str)] = &[
     (
         &["rustix", "net"],
         "socket families, flags and timeout selectors; no text",
+    ),
+    (
+        &["rustix", "pipe"],
+        "pipe flag bits (PipeFlags::CLOEXEC is O_CLOEXEC); no text",
     ),
     (&["rustix", "process"], "signals and wait flags; no text"),
     (&["rustix", "time"], "clock identifier variants; no text"),
@@ -633,6 +645,11 @@ const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
         "hoh-core",
         "persistence::questions::choose::{closure#1}",
         "questions.rs:663: two sites normalize the runtime choice ID and label for reply matching; no generated UI text",
+    ),
+    (
+        "hoh-core",
+        "persistence::pages::b64url_encode",
+        "pages.rs:268-274: the base64url alphabet bytes (B64URL) of a page cursor, cast to char: ASCII only",
     ),
     (
         "hoh-core",
