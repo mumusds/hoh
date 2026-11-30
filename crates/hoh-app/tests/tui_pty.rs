@@ -5069,3 +5069,179 @@ fn test_010_03_storage_low_space_keeps_draft_and_target_with_no_retry() -> R {
     let _ = host.child.wait();
     Ok(())
 }
+
+/// `tests/support/io_fault.c` built into `dir`. A test artefact, not part of the product.
+#[cfg(debug_assertions)]
+fn io_fault_shim(dir: &Path) -> R<std::path::PathBuf> {
+    let so = dir.join("io_fault.so");
+    let out = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-o"])
+        .arg(&so)
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/io_fault.c"
+        ))
+        .arg("-ldl")
+        .output()?;
+    if !out.status.success() {
+        return Err(format!("cc io_fault.c: {}", String::from_utf8_lossy(&out.stderr)).into());
+    }
+    Ok(so)
+}
+
+/// `hoh __host` with the WAL-sync fault armed only while `arm` exists. Startup leaves `arm` absent.
+#[cfg(debug_assertions)]
+fn start_fault_host(
+    project: &Path,
+    home: &Path,
+    preload: &Path,
+    arm: &Path,
+    state: &Path,
+) -> R<ProbedHost> {
+    use std::os::unix::process::CommandExt as _;
+    std::fs::create_dir_all(project)?;
+    std::fs::create_dir_all(home)?;
+    let err = std::fs::File::create(home.join("host-start.err"))?;
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_hoh"));
+    pty::isolate(&mut cmd, home)?;
+    let child = cmd
+        .arg("__host")
+        .arg(project)
+        .env("LD_PRELOAD", preload)
+        .env("F7_IO_MATCH", "/.hoh/state.db")
+        .env("F7_IO_OP", "sync")
+        .env("F7_IO_SUFFIX", "state.db-wal")
+        .env("F7_IO_ERRNO", "122")
+        .env("F7_IO_ARM", arm)
+        .env("F7_IO_STATE", state)
+        .current_dir(project)
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(err)
+        .spawn()?;
+    let mut host = ProbedHost { child };
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = host.child.try_wait()? {
+            let err = std::fs::read_to_string(home.join("host-start.err")).unwrap_or_default();
+            let log = std::fs::read_to_string(project.join(".hoh/host.log")).unwrap_or_default();
+            return Err(format!("fault host exited {status}: {err} {log}").into());
+        }
+        if scalar(project, "SELECT count(*) FROM projects")
+            .ok()
+            .is_some_and(|count| count != "0")
+        {
+            return Ok(host);
+        }
+        if std::time::Instant::now() >= end {
+            let err = std::fs::read_to_string(home.join("host-start.err")).unwrap_or_default();
+            let log = std::fs::read_to_string(project.join(".hoh/host.log")).unwrap_or_default();
+            return Err(format!("fault host did not open its database: {err} {log}").into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// AC-010-03 G4/W5/W6/T7/T9/T10. Fault injection, not a live full disk: `io_fault_shim` fails
+/// `state.db-wal` sync with EDQUOT (122) and `F7_IO_STATE` keeps the later room probe out of
+/// space. Object preflight still has room. `DB_FULL` is retried with the same command id inside
+/// the 10 s window, then the draft and target stay and the screen says 未接受.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_db_full_retries_same_bytes_then_keeps_draft_and_target() -> R {
+    let _slot = s4_slot();
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-s4-dbfull-")
+        .tempdir()?;
+    let avail = hoh_core::space::available_bytes(dir.path())?;
+    assert!(
+        avail > 64 << 20,
+        "fault injection must not run on a low disk (available {avail}); that would be STORAGE_LOW_SPACE"
+    );
+    let preload = io_fault_shim(dir.path())?;
+    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
+    let arm = dir.path().join("io-fault-arm");
+    let state = dir.path().join("io-fault-state");
+    let draft_path = dir.path().join("draft.json");
+    let command_log = dir.path().join("command-log");
+    let mut host = start_fault_host(&project, &home, &preload, &arm, &state)?;
+    assert!(
+        !state.exists(),
+        "fault injection fired during startup, before the arm file existed"
+    );
+    sqlite(
+        &project.join(".hoh/state.db"),
+        "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+         c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit()",
+        "INSERT INTO runs(run_id, project_id, state, mode, revision, created_at) VALUES
+           ('R', :p, 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');
+         INSERT INTO role_bindings(run_id, role, agent, role_epoch, config_revision, bound_at) VALUES
+           ('R', 'developer', 'claude', 1, 1, '2026-11-07T00:00:00Z');",
+    )?;
+    let draft_s = draft_path.to_str().ok_or("draft path")?;
+    let log_s = command_log.to_str().ok_or("command log path")?;
+    let mut session = open_attach_with(
+        &project,
+        &home,
+        &[
+            ("HOH_DEBUG_TUI_DRAFT", draft_s),
+            ("HOH_DEBUG_TUI_COMMAND_LOG", log_s),
+        ],
+    )?;
+    std::fs::write(&arm, b"armed")?;
+    let draft = "@developer keep-this-draft";
+    session.pty.send(format!("{draft}\r").as_bytes())?;
+    let started = std::time::Instant::now();
+    // Past the 10 s same-key window. An immediate refusal would be the low-space rule.
+    let refused = pty::screen_until(&session.pty, 30, 100, Duration::from_secs(20), |screen| {
+        screen.contains("未接受") && screen.contains("DB_FULL")
+    })?;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(8),
+        "DB_FULL was shown before the retry window ({elapsed:?})"
+    );
+    assert!(
+        !refused.contains("你："),
+        "a pre-acceptance 503 added a user block:\n{refused}"
+    );
+    let recorded: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&draft_path).unwrap_or_default())
+            .unwrap_or(serde_json::Value::Null);
+    assert_eq!(recorded["draft"], draft, "the draft was not kept verbatim");
+    assert_eq!(
+        recorded["target"], "developer",
+        "the selected target was not kept"
+    );
+    let log = std::fs::read_to_string(&command_log).unwrap_or_default();
+    let sends: Vec<serde_json::Value> = log
+        .lines()
+        .filter(|line| line.contains("SendInput"))
+        .map(|line| serde_json::from_str(line).unwrap_or(serde_json::Value::Null))
+        .collect();
+    assert!(
+        sends.len() >= 2,
+        "fault injection: DB_FULL was not retried inside the window:\n{log}"
+    );
+    let id = sends[0]["command_id"].as_str().unwrap_or("");
+    assert!(!id.is_empty(), "{log}");
+    for attempt in &sends {
+        assert_eq!(attempt["command_id"], id, "retry minted a new id:\n{log}");
+        assert_eq!(attempt["status"], 503, "{log}");
+        assert_eq!(attempt["code"], "DB_FULL", "{log}");
+    }
+    assert_eq!(
+        scalar(
+            &project,
+            "SELECT count(*) FROM events WHERE kind IN ('input.accepted', 'public.message')",
+        )?,
+        "0",
+        "DB_FULL persisted an acceptance"
+    );
+    session.pty.send(b"\x03")?;
+    assert_eq!(session.detach()?, Some(0));
+    let _ = host.child.kill();
+    let _ = host.child.wait();
+    Ok(())
+}
