@@ -751,6 +751,11 @@ class Manifest:
                     steps['roots'].append({'path': r['path'], 'result': removed})
                     if removed not in ('removed', 'absent'):
                         problems.append(f'root {r["path"]}: {removed}')
+        # DC-R23c item 3: the last readbacks after the last interrupted() check count only if they completed by the
+        # deadline (as in cleanup); a late one leaves the group unproven for the full cleanup.
+        verified = bound.call(lambda: list(problems), success=lambda found: not found)
+        if not verified.ok and not problems:
+            problems.append(f'the group teardown completed {round(verified.late or 0, 3)} s after its deadline')
         return {'ok': not problems, 'problems': problems, 'steps': steps,
                 'elapsed_s': round(time.monotonic() - t0, 3)}
 
