@@ -252,14 +252,14 @@ class Scoped(Gated):
         super().__init__(argv, prefix=scope_argv(unit, runtime_max_s), **popen)
         self.unit = unit
         self.cgroup = None
-        bound = Deadline.after(limit)
-        while not bound.expired() and self.child.poll() is None:
+        def placed():
+            if self.child.poll() is not None:
+                return None
             cg = cgroup_of(self.child.pid)
-            if cg.endswith('/' + unit):
-                # M4T03R23-100 pattern a: reached only after `limit` is not reached (the caller aborts the gate).
-                self.cgroup = cg if bound.accept(deadline.now()) else None
-                break
-            bound.sleep(0.01)
+            return cg if cg.endswith('/' + unit) else None
+        # M4T03R23-100 pattern a: reached only after `limit` is not reached (the caller aborts the gate).
+        got = Deadline.after(limit).wait(placed, 0.01, until=lambda: self.child.poll() is not None)
+        self.cgroup = got.value if got.ok else None
 
     def abort(self, wait: float = ABORT_S) -> int | None:
         """The gate exits 125 unrun; a systemd-run that has not launched it yet is ended through a pidfd (our child)."""
@@ -504,52 +504,67 @@ class Manifest:
                 c['actions'].append({'cgroup.kill': cgroup_kill(c['path'], c['id'])})
         while not settled() and not bound.expired() and not interrupted():
             bound.sleep(0.05)
-        for t in procs:
-            r = t['row']
-            done = r.get('fd') is None or ended(r['fd'])
-            row = {'pid': r['pid'], 'start': r['start'], 'role': r.get('role', ''), 'signals': t['signals'],
-                   'result': 'ended' if r.get('fd') is not None and done else ('alive' if not done else 'not_held')}
-            steps['processes'].append(row)
-            if not done:
-                problems.append(f'process {row["pid"]} ({row["role"]}) did not end')
-        for c in cgs:
-            state = cgroup_state(c['path'], c['id'])
-            row = {'path': c['path'], 'role': c['role'], 'registered_id': list(c['id']), 'actions': c['actions'],
-                   'result': state}
-            if c['kind'] == 'scope':
-                row['name'] = c['name']
+        def readbacks() -> list:
+            """Every registered object read back after the stops; the problems found."""
+            for t in procs:
+                r = t['row']
+                done = r.get('fd') is None or ended(r['fd'])
+                row = {'pid': r['pid'], 'start': r['start'], 'role': r.get('role', ''), 'signals': t['signals'],
+                       'result': 'ended' if r.get('fd') is not None and done else ('alive' if not done else 'not_held')}
+                steps['processes'].append(row)
+                if not done:
+                    problems.append(f'process {row["pid"]} ({row["role"]}) did not end')
+            for c in cgs:
+                state = cgroup_state(c['path'], c['id'])
+                row = {'path': c['path'], 'role': c['role'], 'registered_id': list(c['id']), 'actions': c['actions'],
+                       'result': state}
+                if c['kind'] == 'scope':
+                    row['name'] = c['name']
+                    steps['scopes'].append(row)
+                else:
+                    steps['cgroups'].append(row)
+                if state == 'populated':
+                    problems.append(f'{c["kind"]} {c["name"] or c["path"]} cgroup {c["path"]} is still populated')
+            for s in self.scopes:
+                if s.get('cgroup') and s.get('ino') is not None:
+                    continue
+                # Registered before systemd-run made it: no cgroup of ours to look at. Only the manager answering that no
+                # such unit is loaded (it never started, or it stopped and its cgroup went with it) proves it empty.
+                last: dict = {}
+
+                def unloaded(name=s['name']):
+                    last['state'] = self.scope_state(name)
+                    return self.not_loaded(last['state'])
+                # DC-R23c item 3 (M4T03R23-403): a readback that completed after the bound is not proven unloaded.
+                got = Deadline.after(SCOPE_STOP_S).earliest(bound).wait(unloaded, 0.1)
+                state = last['state']
+                row = {'name': s['name'], 'role': s['role'], 'cgroup': None, 'stop': stops.get(s['name']), 'show': state}
+                if got.ok:
+                    row['result'] = 'not_loaded'
+                elif got.value:
+                    row['result'] = 'late'
+                    problems.append(f'scope {s["name"]} was read back unloaded only {round(got.late, 3)} s after the '
+                                    'cleanup deadline: not proven within it')
+                else:
+                    row['result'] = 'unconfirmed'
+                    problems.append(f'scope {s["name"]} was registered without its cgroup and the manager does not '
+                                    f'confirm that no such unit is loaded: {state}')
                 steps['scopes'].append(row)
-            else:
-                steps['cgroups'].append(row)
-            if state == 'populated':
-                problems.append(f'{c["kind"]} {c["name"] or c["path"]} cgroup {c["path"]} is still populated')
-        for s in self.scopes:
-            if s.get('cgroup') and s.get('ino') is not None:
-                continue
-            # Registered before systemd-run made it: no cgroup of ours to look at. Only the manager answering that no
-            # such unit is loaded (it never started, or it stopped and its cgroup went with it) proves it empty.
-            end = Deadline.after(SCOPE_STOP_S).earliest(bound)
-            state = self.scope_state(s['name'])
-            while not self.not_loaded(state) and not end.expired():
-                end.sleep(0.1)
-                state = self.scope_state(s['name'])
-            row = {'name': s['name'], 'role': s['role'], 'cgroup': None, 'stop': stops.get(s['name']), 'show': state}
-            if self.not_loaded(state):
-                row['result'] = 'not_loaded'
-            else:
-                row['result'] = 'unconfirmed'
-                problems.append(f'scope {s["name"]} was registered without its cgroup and the manager does not '
-                                f'confirm that no such unit is loaded: {state}')
-            steps['scopes'].append(row)
-        for u, step in zip(self.units, steps['units']):
-            if not u.get('group'):
-                continue
-            cg = u.get('cgroup')
-            state = cgroup_state(cg, (u['dev'], u['ino'])) if cg else 'unknown'
-            step['cgroup_result'] = state
-            # A dead private manager cannot answer stop. The recorded cgroup's empty/removal proof still can.
-            if state not in ('empty', 'removed', 'replaced'):
-                problems.append(f'unit {u["name"]}: stop unproven ({state}, {step.get("stderr")})')
+            for u, step in zip(self.units, steps['units']):
+                if not u.get('group'):
+                    continue
+                cg = u.get('cgroup')
+                state = cgroup_state(cg, (u['dev'], u['ino'])) if cg else 'unknown'
+                step['cgroup_result'] = state
+                # A dead private manager cannot answer stop. The recorded cgroup's empty/removal proof still can.
+                if state not in ('empty', 'removed', 'replaced'):
+                    problems.append(f'unit {u["name"]}: stop unproven ({state}, {step.get("stderr")})')
+            return problems
+        # DC-R23c item 3 (M4T03R23-403): the readbacks count only if they completed by the deadline; a pass whose
+        # readbacks came late is unproven, also without a cancel event, and the caller's retry runs another pass.
+        verified = bound.call(readbacks, success=lambda found: not found)
+        if not verified.ok and not problems:
+            problems.append(f'the cleanup readbacks completed {round(verified.late or 0, 3)} s after its deadline')
         if interrupted():
             return aborted()
         if not problems:
@@ -623,15 +638,22 @@ class Manifest:
                     problems.append(f'scope {s["name"]} cgroup {s["cgroup"]} is still populated')
             else:
                 stopped = self.systemctl(['stop', s['name']], rt)
-                end = Deadline.after(SCOPE_STOP_S).earliest(bound)
-                state = self.scope_state(s['name'])
-                while not self.not_loaded(state) and not end.expired() and not interrupted():
-                    end.sleep(0.1)
-                    state = self.scope_state(s['name'])
+                last: dict = {}
+
+                def unloaded():
+                    last['state'] = self.scope_state(s['name'])
+                    return self.not_loaded(last['state'])
+                # DC-R23c item 3 (M4T03R23-403): a readback that completed after the bound is not proven unloaded.
+                got = Deadline.after(SCOPE_STOP_S).earliest(bound).wait(unloaded, 0.1, until=interrupted)
+                state = last['state']
                 row = {'name': s['name'], 'role': s.get('role', ''), 'cgroup': None, 'stop': stopped,
                        'show': state, 'stopped_mono': time.monotonic()}
-                if self.not_loaded(state):
+                if got.ok:
                     row['result'] = 'not_loaded'
+                elif got.value:
+                    row['result'] = 'late'
+                    problems.append(f'scope {s["name"]} was read back unloaded only {round(got.late, 3)} s after the '
+                                    'teardown deadline: not proven within it')
                 else:
                     row['result'] = 'unconfirmed'
                     problems.append(f'scope {s["name"]} was registered without its cgroup and the manager does not '

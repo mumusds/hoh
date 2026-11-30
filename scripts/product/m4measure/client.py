@@ -31,24 +31,30 @@ def request(sock_path: Path | str, msg: dict, fds: list[int] | None = None, time
             socket.send_fds(s, [data], fds)
         else:
             s.sendall(data)
-        buf = b''
-        while not buf.endswith(b'\n'):
-            # M4T03R23-100 pattern a: every wait is clamped to what is left of `timeout`.
-            if bound.expired():
-                raise TimeoutError(f'no reply within {timeout} s')
-            s.settimeout(bound.remaining(piece))
-            try:
-                chunk = s.recv(1 << 16)
-            except TimeoutError:
-                if on_wait is None or bound.expired():
-                    raise
-                waits += 1
-                on_wait(waits)
-                continue
-            if not chunk:
-                break
-            buf += chunk
-        if buf and not bound.accept(deadline.now()):
+
+        def receive():
+            nonlocal waits
+            buf = b''
+            while not buf.endswith(b'\n'):
+                # M4T03R23-100 pattern a: every wait is clamped to what is left of `timeout`.
+                if bound.expired():
+                    raise TimeoutError(f'no reply within {timeout} s')
+                s.settimeout(bound.remaining(piece))
+                try:
+                    chunk = s.recv(1 << 16)
+                except TimeoutError:
+                    if on_wait is None or bound.expired():
+                        raise
+                    waits += 1
+                    on_wait(waits)
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+            return buf
+        got = bound.call(receive)   # DC-R23c item 3: a reply completed after the bound is no reply
+        buf = got.value
+        if buf and not got.ok:
             raise TimeoutError(f'the reply completed after {timeout} s')
     except OSError as exc:
         raise GuardianError(f'guardian {sock_path}: {exc}') from None

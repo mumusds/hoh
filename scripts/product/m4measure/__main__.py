@@ -196,18 +196,17 @@ def cmd_outer_scope(a) -> int:
     import deadline, owned
     env = wrapper.real_manager_env()
     child = subprocess.Popen([*lifecycle.scope_argv(unit, runtime_max, ['Delegate=yes']), *argv], env=env)
-    bound, cg = deadline.Deadline.after(OUTER_CGROUP_S), ''
-    while not cg and not bound.expired() and child.poll() is None:
+    bound = deadline.Deadline.after(OUTER_CGROUP_S)
+
+    def control_group():
         try:
-            cg = owned.run(['systemctl', '--user', 'show', unit, '-p', 'ControlGroup', '--value'], env=env,
-                           capture_output=True, text=True, timeout=bound.remaining(floor=0.01)).stdout.strip()
+            return owned.run(['systemctl', '--user', 'show', unit, '-p', 'ControlGroup', '--value'], env=env,
+                             capture_output=True, text=True, timeout=bound.remaining(floor=0.01)).stdout.strip()
         except subprocess.TimeoutExpired:
-            cg = ''
-        if cg and not bound.accept(deadline.now()):   # M4T03R23-100 pattern a: read only after the 10 s is not read
-            cg = ''
-            break
-        if not cg:
-            bound.sleep(0.05)
+            return ''
+    # M4T03R23-100 pattern a, DC-R23c item 3: read only after the 10 s is not read.
+    got = bound.wait(control_group, 0.05, until=lambda: child.poll() is not None)
+    cg = got.value if got.ok else ''
     if not cg:
         say(f'FAIL: {unit} has no cgroup')
         child.kill()

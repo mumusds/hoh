@@ -15,6 +15,11 @@ m4/sse/<path>.json and its sample files to samples/<subscenario>-<path>.jsonl. T
 before the scope path's load (D-R2-4); a stop that is not proven (stop exit, unit state, host process) fails the
 service path with HOST_STOP and the scope path is not started (M4T03R23-102). m4/units/record.json holds the real manager's units and `__host` processes
 before and after (decision 10's check, an observation off the reference machine: D-R2-3).
+
+Each path has one ledger (DC-R23c item 1, owned.Owned), made here before the path's first start and passed down: every
+client and the driver are its children, the service path's host one of its duties. The path's record carries every
+row (`resources`); the next path starts only when every one reads back ended (M4T03R23-400: a client of the first path
+that was not proven stopped blocks the second as a driver or a host does).
 """
 from __future__ import annotations
 import json, shutil
@@ -23,6 +28,7 @@ from pathlib import Path
 import collect
 import owned
 import private
+from owned import Owned, all_ended
 import setup
 from fixture import disk
 from proc import now, sha256_file
@@ -104,8 +110,18 @@ def run(evidence: Path, say, setup_only: bool) -> int:
             say(f'{exc.reason}: {exc.detail}')
             return 1
         for path in PATHS:
-            chain = setup.Chain(priv, path, hoh, m4, helper, developer='hold' if setup_only else 'load')
-            rec = chain.run_setup() if setup_only else chain.run_load()
+            host_stop: dict = {}
+            with Owned(f'measure-{path}') as ledger:
+                chain = setup.Chain(priv, path, hoh, m4, helper, developer='hold' if setup_only else 'load',
+                                    ledger=ledger)
+                if not setup_only and path != PATHS[-1]:
+                    # D-R2-4 (M4T03R23-102): this path's host stops before the next path's load; registered before the
+                    # first client, which starts it, and stopped after every client and the driver.
+                    ledger.register('host', path, stop=lambda: host_stop.setdefault('stop', chain.stop_host()),
+                                    ended=lambda: chain.host_ended())
+                rec = chain.run_setup() if setup_only else chain.run_load()
+            rows = ledger.rows()
+            rec['resources'] = rows
             identity = rec.pop('identity', None)
             blocked = False
             if not setup_only:
@@ -116,12 +132,17 @@ def run(evidence: Path, say, setup_only: bool) -> int:
                     blocked = True
                     rec.update(status='FAIL', reason='DRIVER_STOP', step='stop',
                                detail=rec['driver'].get('resources') or rec['driver'].get('stopped'))
-                if path != PATHS[-1]:
+                stop = host_stop.get('stop')
+                if path != PATHS[-1] and (stop or {}).get('ok') is not True:
                     # D-R2-4, checked (M4T03R23-102): a host not proven stopped fails the path and starts no next load.
-                    stop = chain.stop_host()
-                    if stop.get('ok') is not True:
-                        blocked = True
-                        rec.update(status='FAIL', reason='HOST_STOP', step='stop', detail=stop)
+                    blocked = True
+                    rec.update(status='FAIL', reason='HOST_STOP', step='stop', detail=stop)
+            if not all_ended(rows):
+                # DC-R23c item 1 (M4T03R23-400): any resource of the path not read back ended blocks the next path.
+                blocked = True
+                if rec.get('reason') not in ('DRIVER_STOP', 'HOST_STOP'):
+                    rec.update(status='FAIL', reason='PATH_STOP', step='stop', cause=rec.get('reason'),
+                               detail=[r for r in rows if r.get('ended') is not True])
             collect.bound_json(evidence, evidence / 'm4/setup' / f'{path}.json', rec)
             if identity is not None:
                 collect.bound_json(evidence, evidence / 'm4/identity' / f'{path}-1.json', identity)
@@ -129,7 +150,7 @@ def run(evidence: Path, say, setup_only: bool) -> int:
                 failed.append(path)
                 say(f'{path}: {rec.get("reason")} step={rec.get("step")}: {str(rec.get("detail"))[:2000]}')
             if blocked:
-                say(f'{path}: its host was not proven stopped; the paths after it are not started: '
+                say(f'{path}: not every resource of it was proven stopped; the paths after it are not started: '
                     f'{list(PATHS[PATHS.index(path) + 1:])}')
                 break
     finally:

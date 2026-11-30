@@ -50,16 +50,22 @@ def main() -> int:
     priv = private.Private(Path(os.environ['M4_ROOT_PARENT']), exec_id)
     priv.start()
     priv.start_slice()
-    chain = setup.Chain(priv, path, Path(os.environ['M4_HOH']), Path(os.environ['M4_MEASURE']),
-                        Path(os.environ['M4_HELPER']))
-    try:
-        chain.prepare()
-        approved = chain.prove()['approved']
-        chain.load(approved)
-        ident = chain.identity(1)
-    except (setup.StepFailed, private.SetupError) as exc:
-        (out / 'setup-failed.json').write_text(json.dumps({'error': str(exc), 'record': chain.record}, default=str))
-        raise
+    # DC-R23c item 1: the path's one ledger; it holds the synchronous clients (each a child closed by its own call).
+    # The host, the agent and the rest are the guardian's (decision 4), which this experiment proves.
+    with owned.Owned(f'lifecycle-{path}') as ledger:
+        chain = setup.Chain(priv, path, Path(os.environ['M4_HOH']), Path(os.environ['M4_MEASURE']),
+                            Path(os.environ['M4_HELPER']), ledger=ledger)
+        try:
+            chain.prepare()
+            approved = chain.prove()['approved']
+            chain.load(approved)
+            ident = chain.identity(1)
+        except (setup.StepFailed, private.SetupError) as exc:
+            (out / 'setup-failed.json').write_text(json.dumps({'error': str(exc), 'record': chain.record}, default=str))
+            raise
+    if not ledger.ended():
+        (out / 'setup-failed.json').write_text(json.dumps({'error': 'CLIENT_STOP', 'rows': ledger.rows()}, default=str))
+        raise private.SetupError('CLIENT_STOP', ledger.rows())
     developer = [s for s in chain.steps if s['step'] == 13][0]['facts']['developer']
     agent, descendant = developer['process'], developer['descendant']
     identities = {

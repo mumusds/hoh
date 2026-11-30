@@ -14,7 +14,7 @@ import time
 
 PKG = Path(__file__).resolve().parents[4] / 'scripts/product/m4measure'
 sys.path.insert(0, str(PKG))
-import locks, private  # noqa: E402
+import locks, owned, private  # noqa: E402
 from proc import alive_as, start_time  # noqa: E402
 
 
@@ -32,7 +32,7 @@ def client_identity(root):
         envelope = p.start_slice()
         say({'envelope': envelope})
         assert p.manager_affinity() == '0-3', p.manager_affinity()
-        rec = p.client(1, ['true'], cwd=root, observe_delay=2.0)
+        rec = p.client(1, ['true'], cwd=root, ledger=owned.Owned('r2-client'), observe_delay=2.0)
         say({'client': rec})
         barrier, after = rec['barrier'], rec['after']
         assert barrier['MainPID'] > 0 and barrier['start_time'], barrier

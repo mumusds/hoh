@@ -163,23 +163,24 @@ def _registry_lock(fd: int, path: Path, deadline: float) -> dict:
     """LOCK_EX on the registry, polled until `deadline`: its wait record, or RegistryBusy."""
     rec = {'lock': 'registry', 'path': str(path), 'requested_mono': time.monotonic(), 'acquired_mono': None,
            'waited_s': 0.0}
-    bound = Deadline(deadline)
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            at = clock_now()
-            if not bound.accept(at):   # M4T03R23-100 pattern a: taken only after the deadline is not taken by it
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                rec['waited_s'] = round(at - rec['requested_mono'], 3)
-                raise RegistryBusy(rec)
-            rec['acquired_mono'] = at
-            rec['waited_s'] = round(rec['acquired_mono'] - rec['requested_mono'], 3)
-            return rec
-        except BlockingIOError:
-            if bound.expired():
-                rec['waited_s'] = round(clock_now() - rec['requested_mono'], 3)
-                raise RegistryBusy(rec) from None
-            bound.sleep(POLL)
+    got = Deadline(deadline).wait(lambda: try_flock(fd), POLL)
+    if got.ok:
+        rec['acquired_mono'] = got.at
+        rec['waited_s'] = round(got.at - rec['requested_mono'], 3)
+        return rec
+    if got.value:   # M4T03R23-100 pattern a: taken only after the deadline is not taken by it
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    rec['waited_s'] = round(got.at - rec['requested_mono'], 3)
+    raise RegistryBusy(rec)
+
+
+def try_flock(fd: int) -> bool:
+    """One non-blocking LOCK_EX attempt."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
 
 
 def register_inode(ls: LockSet, lock: dict, deadline: float | None = None) -> dict:
@@ -252,27 +253,19 @@ def _take(path: Path, flags: int, deadline: float, name: str, records: list) -> 
            'requested_mono': time.monotonic(), 'requested_wall': time.time(), 'acquired_mono': None,
            'acquired_wall': None, 'waited_s': 0.0}
     records.append(rec)
-    while True:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            at = clock_now()
-            if bound.accept(at):
-                rec.update(acquired_mono=at, acquired_wall=time.time())
-                rec['waited_s'] = round(rec['acquired_mono'] - rec['requested_mono'], 3)
-                return fd
-            # M4T03R23-100 pattern a: an attempt that succeeded only after the deadline is no admission (closing the
-            # descriptor releases the lock again).
-            rec.update(waited_s=round(at - rec['requested_mono'], 3), taken_after_deadline_mono=at)
-            os.close(fd)
-            rec['fd'] = None
-            return None
-        except BlockingIOError:
-            if bound.expired():
-                rec['waited_s'] = round(clock_now() - rec['requested_mono'], 3)
-                os.close(fd)
-                rec['fd'] = None
-                return None
-            bound.sleep(POLL)
+    got = bound.wait(lambda: try_flock(fd), POLL)
+    if got.ok:
+        rec.update(acquired_mono=got.at, acquired_wall=time.time())
+        rec['waited_s'] = round(got.at - rec['requested_mono'], 3)
+        return fd
+    # M4T03R23-100 pattern a: an attempt that succeeded only after the deadline is no admission (closing the
+    # descriptor releases the lock again).
+    rec['waited_s'] = round(got.at - rec['requested_mono'], 3)
+    if got.value:
+        rec['taken_after_deadline_mono'] = got.at
+    os.close(fd)
+    rec['fd'] = None
+    return None
 
 
 def acquire_exclusive(ls: LockSet, cap: float | None = None, expect: dict | None = None,
