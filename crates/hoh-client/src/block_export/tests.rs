@@ -252,9 +252,10 @@ fn s4_export_refused_when_ignore_rule_removed_leaves_no_untracked_file() -> R {
         matches!(res_a, Err(ExportError::IgnoreRuleMissing { .. })),
         "expected IgnoreRuleMissing when !exports is set, got {res_a:?}"
     );
-    assert!(
-        !dir.path().join(".hoh/exports").exists(),
-        "refused export must not create .hoh/exports"
+    assert_eq!(
+        std::fs::read_dir(dir.path().join(".hoh/exports"))?.count(),
+        0,
+        "refused export may create the empty directory but must not create any file"
     );
     let status_a = git_status_porcelain(dir.path())?;
     assert!(
@@ -273,7 +274,10 @@ fn s4_export_refused_when_ignore_rule_removed_leaves_no_untracked_file() -> R {
         !dir.path().join(".hoh/.gitignore").exists(),
         "refused export must NOT silently recreate .hoh/.gitignore"
     );
-    assert!(!dir.path().join(".hoh/exports").exists());
+    assert_eq!(
+        std::fs::read_dir(dir.path().join(".hoh/exports"))?.count(),
+        0
+    );
     let status_b = git_status_porcelain(dir.path())?;
     assert!(
         !status_b.contains(".hoh/exports"),

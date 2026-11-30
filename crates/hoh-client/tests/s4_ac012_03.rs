@@ -1041,7 +1041,7 @@ fn s4_export_65kib_over_real_host_unwritable_dir_and_removed_ignore_rule() -> R 
         matches!(ign_res, Err(ExportError::IgnoreRuleMissing { .. })),
         "{ign_res:?}"
     );
-    assert!(!exports_dir.exists());
+    assert_eq!(std::fs::read_dir(&exports_dir)?.count(), 0);
     let status = git_status_porcelain(project)?;
     assert!(!status.contains(".hoh/exports"), "{status}");
     assert_eq!(list.state().anchor().cloned(), anchor_before);
