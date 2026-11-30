@@ -1,11 +1,11 @@
 //! `hoh` with a terminal on stdin and stdout: the Workspace shell (REQ-001; ADR-014; docs/adr/ADR-031.md decision 13).
 //! Signals are registered first; bare `hoh` then refuses an invalid configuration (78) and ensures the project's host
 //! on a worker thread while it looks at the signal flags (a host that cannot be had is 69), lists every run, and only
-//! then changes the terminal, so a SIGTERM, SIGHUP or SIGINT at any point after that restores it. One thread does the
-//! rest: the loop waits for input in poll(2), in short slices, looks at the signal flags between them, reads only what
-//! poll said is there and decodes it itself (`input`), does what Enter or the selector asked of the host in order, and
-//! ends when the terminal hangs up. Opening, listing, attaching and leaving write nothing (E11); leaving only closes
-//! this client.
+//! then changes the terminal, so a SIGTERM, SIGHUP or SIGINT at any point after that restores it. The draw thread waits
+//! for input in poll(2), in short slices, looks at the signal flags between them, reads only what poll said is there
+//! and decodes it itself (`input`). Command HTTP (`POST /v1/commands`) runs on one worker thread ([`worker`]); the
+//! draw thread never waits on it and never joins it (ADR-041 S4, decision 30). It ends when the terminal hangs up.
+//! Opening, listing, attaching and leaving write nothing (E11); leaving only closes this client.
 
 mod app;
 mod editor;
@@ -16,6 +16,7 @@ mod settings;
 mod terminal;
 #[cfg(test)]
 mod tests;
+mod worker;
 
 use crate::client::{Failure, HostInfo};
 use crate::exit::{ClientEvent, Ending, exit_code};
@@ -96,10 +97,6 @@ impl Conn {
         let host = self.host();
         crate::signals::wait(move || crate::client::runs(&host))
             .unwrap_or_else(|code| Err(Failure::unreachable(format!("收到信号（{code}）"))))
-    }
-
-    fn submit(&self, command: Value) -> Result<Value, Failure> {
-        crate::client::submit(&self.project, &self.host(), command)
     }
 
     /// One page of persisted input states (`GET /v1/runs/{run_id}/inputs`, CR-028 C3).
@@ -259,6 +256,36 @@ impl Port for Link {
 
     fn submit(&self, command: Value) -> Result<Value, Failure> {
         crate::client::submit(&self.project, &self.host(), command)
+    }
+}
+
+/// The worker's port. It talks to the host directly and does not consult the draw thread's signal flags:
+/// `signals::wait` would stall this thread on the same HTTP the draw loop must stay free of.
+struct CmdPort {
+    project: PathBuf,
+    host: Arc<std::sync::Mutex<HostInfo>>,
+    run_id: String,
+}
+
+impl Port for CmdPort {
+    fn run(&self) -> Result<Option<Value>, Failure> {
+        match get_from(
+            &self.project,
+            &self.host,
+            &format!("/v1/runs/{}", crate::client::encode(&self.run_id)),
+        ) {
+            Ok(reply) if reply.status == 200 => Ok(Some(reply.json())),
+            Ok(reply) if reply.status == 404 => Ok(None),
+            Ok(reply) => Err(Failure::unreachable(format!(
+                "the host answered {}",
+                reply.status
+            ))),
+            Err(e) => Err(Failure::unreachable(e)),
+        }
+    }
+
+    fn submit(&self, command: Value) -> Result<Value, Failure> {
+        crate::client::submit(&self.project, &current(&self.host), command)
     }
 }
 
@@ -564,40 +591,62 @@ fn take_events(app: &mut App, link: &Link) -> bool {
 }
 
 /// Pause or Cancel is a submission (M4A-254). The host's line is that exchange's outcome.
-fn control(app: &mut App, link: &Link, kind: &str) {
+/// `line` is already the worker's result: this runs on the draw thread and does not submit.
+fn control(app: &mut App, kind: &str, line: String) {
     let label = match kind {
         "PauseRun" => "暂停",
         "CancelRun" => "取消任务",
         other => other,
     };
     let id = app.open_control(label);
-    let line = control_line(link, kind);
     app.outcome(&id, said_outcome(line));
 }
 
+/// `未接受` for a pre-acceptance 503, `未受理` otherwise (ADR-041 S4, decisions 34 and 35).
+fn refusal_mark(failure: &Failure) -> &'static str {
+    if failure.status == Some(503) {
+        "未接受"
+    } else {
+        "未受理"
+    }
+}
+
 /// Send PauseRun or CancelRun for the attached run at its current revision (once more on a stale one).
-fn control_line(link: &Link, kind: &str) -> String {
+fn control_line(port: &impl Port, run_id: &str, kind: &str) -> String {
     let mut said = String::new();
     for _ in 0..2 {
-        let revision = match link.get(&format!("/v1/runs/{}", crate::client::encode(&link.run_id)))
-        {
-            Ok(reply) if reply.status == 200 => reply.json()["revision"].as_i64().unwrap_or(0),
-            Ok(reply) => return format!("{kind} 未发送：host 答 {}", reply.status),
-            Err(e) => return format!("{kind} 未发送：{e}"),
+        let revision = match port.run() {
+            Ok(Some(run)) => run["revision"].as_i64().unwrap_or(0),
+            Ok(None) => return format!("{kind} 未发送：没有 Run {run_id}"),
+            Err(failure) => {
+                return format!("{kind} 未发送：{}：{}", failure.code, failure.message);
+            }
         };
         let command = serde_json::json!({
             "expected_revision": revision,
             "kind": kind,
-            "run_id": link.run_id,
+            "run_id": run_id,
             "payload": {"reason": "TUI"},
         });
         trace_command(kind);
-        match crate::client::submit(&link.project, &link.host(), command) {
+        match port.submit(command) {
             Ok(_) => return format!("{kind} 已受理"),
             Err(failure) if failure.code == "STALE_REVISION" => {
-                said = format!("{kind} 未受理：{}：{}", failure.code, failure.message);
+                said = format!(
+                    "{kind} {}：{}：{}",
+                    refusal_mark(&failure),
+                    failure.code,
+                    failure.message
+                );
             }
-            Err(failure) => return format!("{kind} 未受理：{}：{}", failure.code, failure.message),
+            Err(failure) => {
+                return format!(
+                    "{kind} {}：{}：{}",
+                    refusal_mark(&failure),
+                    failure.code,
+                    failure.message
+                );
+            }
         }
     }
     said
@@ -607,6 +656,7 @@ fn control_line(link: &Link, kind: &str) -> String {
 fn said_outcome(line: String) -> Outcome {
     const MARKS: &[&str] = &[
         "未发送",
+        "未接受",
         "未受理",
         "未恢复",
         "未切换",
@@ -622,9 +672,10 @@ fn said_outcome(line: String) -> Outcome {
     }
 }
 
-/// Do what Enter or the selector asked of the host (docs/adr/ADR-031.md decision 13): a new run is started and
-/// attached, a chosen run attached, an input sent to the attached run. Every result of that submission goes
-/// through [`App::outcome`] (ADR-041 DC-M4T02d).
+/// Do what Enter or the selector asked that does not POST a command (attach, resolve a target).
+/// Command HTTP is [`execute`], on the worker. Every result still goes through [`App::outcome`]
+/// (ADR-041 DC-M4T02d). A follow-up `InputTo` stays queued for the draw loop to enqueue; this
+/// does not submit it.
 fn perform(
     app: &mut App,
     conn: &Conn,
@@ -633,74 +684,6 @@ fn perform(
     request: Request,
 ) {
     match request {
-        Request::Start { goal, mode } => {
-            let command = json!({
-                "expected_revision": 0,
-                "kind": "StartRun",
-                "run_id": null,
-                "payload": {"goal": goal, "mode": mode, "interactive": true},
-            });
-            trace_command("StartRun");
-            match conn.submit(command) {
-                Ok(accepted) => {
-                    let run_id = accepted["run_id"].as_str().unwrap_or_default().to_owned();
-                    if let Err(why) = attach_to(app, conn, link, &run_id) {
-                        app.outcome(
-                            exchange_id,
-                            Outcome::error(
-                                "未能附着",
-                                format!("已新建 Run {run_id}，但未能附着：{why}"),
-                            ),
-                        );
-                        return;
-                    }
-                    app.outcome(
-                        exchange_id,
-                        Outcome::answer(format!("已新建 Run {run_id}，已附着")),
-                    );
-                }
-                Err(f) => app.outcome(
-                    exchange_id,
-                    Outcome::error("未提交", format!("未提交：{}：{}", f.code, f.message)),
-                ),
-            }
-        }
-        Request::Answer {
-            question_id,
-            choice,
-        } => {
-            answer_question(
-                app,
-                conn,
-                link.as_ref(),
-                exchange_id,
-                &question_id,
-                &choice,
-                &choice,
-            );
-        }
-        Request::RejectDraft { question_id, note } => {
-            answer_question(
-                app,
-                conn,
-                link.as_ref(),
-                exchange_id,
-                &question_id,
-                "reject",
-                &note,
-            );
-        }
-        Request::SetMode(mode) => set_mode(app, conn, link.as_ref(), &mode, exchange_id),
-        Request::CycleMode => {
-            if let Some(link) = link.as_ref()
-                && let Ok(Some(run)) = link.run()
-            {
-                app.projection(&run);
-                load_inputs_history(app, conn, &run);
-            }
-            let mode = app.next_mode();
-            set_mode(app, conn, link.as_ref(), &mode, exchange_id);
-        }
         Request::Attach(run_id) => match attach_to(app, conn, link, &run_id) {
             Ok(()) => app.outcome(exchange_id, Outcome::answer(format!("已附着 Run {run_id}"))),
             Err(why) => app.outcome(
@@ -708,57 +691,65 @@ fn perform(
                 Outcome::error("未能附着", format!("未能附着 Run {run_id}：{why}")),
             ),
         },
-        Request::Input(text) => match link.as_ref() {
-            Some(link) => deliver_input(app, link, exchange_id, &text, None),
-            None => app.outcome(
-                exchange_id,
-                Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
-            ),
-        },
-        Request::InputTo { role, text } => match link.as_ref() {
-            Some(link) => deliver_input(app, link, exchange_id, &text, Some(&role)),
-            None => app.outcome(
-                exchange_id,
-                Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
-            ),
-        },
         Request::ResolveTarget {
             name,
             text,
             draft,
             role_only,
-        } => {
-            match link.as_ref().map(|l| l.run()) {
-                Some(Ok(Some(run))) => {
-                    app.projection(&run);
-                    load_inputs_history(app, conn, &run);
-                    app.target(exchange_id, &name, &text, &draft, role_only);
-                    // Finish this resolution before the next input in the same key batch.
-                    for (follow_id, resolved) in app.take_bound_requests() {
-                        perform(app, conn, link, &follow_id, resolved);
-                    }
-                }
-                Some(Err(f)) => app.outcome(
-                    exchange_id,
-                    Outcome::error(
-                        "输入未发送",
-                        format!("输入未发送：{}：{}", f.code, f.message),
-                    ),
-                ),
-                _ => app.outcome(
-                    exchange_id,
-                    Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
-                ),
+        } => match link.as_ref().map(|l| l.run()) {
+            Some(Ok(Some(run))) => {
+                app.projection(&run);
+                load_inputs_history(app, conn, &run);
+                app.target(exchange_id, &name, &text, &draft, role_only);
             }
-        }
+            Some(Err(f)) => app.outcome(
+                exchange_id,
+                Outcome::error(
+                    "输入未发送",
+                    format!("输入未发送：{}：{}", f.code, f.message),
+                ),
+            ),
+            _ => app.outcome(
+                exchange_id,
+                Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
+            ),
+        },
+        other => apply_unattached(app, conn, exchange_id, other),
     }
 }
 
-/// Send one input and bind its command id back to the submission. Each said line is that submission's outcome.
-fn deliver_input(app: &mut App, link: &Link, exchange_id: &str, text: &str, role: Option<&str>) {
-    let sent = match role {
-        Some(role) => input_to(link, &link.run_id, text, Some(role)),
-        None => input(link, &link.run_id, text),
+/// A command that needs an attached run reached the draw thread with no link. Say so. Do not POST.
+fn apply_unattached(app: &mut App, conn: &Conn, exchange_id: &str, request: Request) {
+    match request {
+        Request::SetMode(_) | Request::CycleMode => {
+            set_mode(app, conn, exchange_id, "", None, None);
+        }
+        Request::Answer {
+            question_id,
+            choice,
+        } => {
+            answer_question(app, conn, exchange_id, &question_id, &choice, None, None);
+        }
+        Request::RejectDraft { question_id, .. } => {
+            answer_question(app, conn, exchange_id, &question_id, "reject", None, None);
+        }
+        Request::Input(_) | Request::InputTo { .. } => deliver_input(app, exchange_id, None),
+        Request::Start { .. } => app.outcome(
+            exchange_id,
+            Outcome::error("未提交", "未提交：没有可提交的目标"),
+        ),
+        Request::Attach(_) | Request::ResolveTarget { .. } => {}
+    }
+}
+
+/// Record one input's worker result. `None` means there was no attached run, so nothing was sent.
+fn deliver_input(app: &mut App, exchange_id: &str, sent: Option<Sent>) {
+    let Some(sent) = sent else {
+        app.outcome(
+            exchange_id,
+            Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
+        );
+        return;
     };
     if let Some(command) = sent.awaiting {
         app.bind_command(exchange_id, &command);
@@ -768,35 +759,29 @@ fn deliver_input(app: &mut App, link: &Link, exchange_id: &str, text: &str, role
     }
 }
 
-/// The same SetMode command for Slash and Shift+Tab. A stale `expected_revision` is one refusal and does not
-/// submit again (AC-010-02). SendInput still refreshes, in [`input`].
-fn set_mode(app: &mut App, conn: &Conn, link: Option<&Link>, mode: &str, exchange_id: &str) {
-    let Some(link) = link else {
+/// Record a SetMode the worker already submitted. A stale `expected_revision` is one refusal and does not
+/// submit again (AC-010-02). `None` means there was no attached run.
+fn set_mode(
+    app: &mut App,
+    conn: &Conn,
+    exchange_id: &str,
+    mode: &str,
+    result: Option<Result<Value, Failure>>,
+    run: Option<Value>,
+) {
+    let Some(result) = result else {
         app.outcome(
             exchange_id,
             Outcome::error("模式未切换", "模式未切换：没有附着的 Run"),
         );
         return;
     };
-    let result = (|| {
-        let run = link
-            .run()?
-            .ok_or_else(|| Failure::unreachable("Run 不存在"))?;
-        let revision = debug_setmode_revision(run["revision"].as_i64().unwrap_or_default());
-        trace_command("SetMode");
-        link.submit(json!({
-            "expected_revision": revision,
-            "kind": "SetMode",
-            "run_id": link.run_id,
-            "payload": {"mode": mode},
-        }))
-    })();
     match result {
         Ok(_) => {
             app.mode_requested(mode);
-            if let Ok(Some(run)) = link.run() {
-                app.projection(&run);
-                load_inputs_history(app, conn, &run);
+            if let Some(run) = run.as_ref() {
+                app.projection(run);
+                load_inputs_history(app, conn, run);
             }
             app.outcome(
                 exchange_id,
@@ -899,6 +884,324 @@ fn load_next_inputs_page(app: &mut App, conn: &Conn, req: InputsPageRequest) {
     }
 }
 
+fn endpoint_of(link: &Link) -> worker::Endpoint {
+    worker::Endpoint {
+        project: link.project.clone(),
+        host: Arc::clone(&link.host),
+        run_id: link.run_id.clone(),
+    }
+}
+
+fn endpoint_of_conn(conn: &Conn) -> worker::Endpoint {
+    worker::Endpoint {
+        project: conn.project.clone(),
+        host: Arc::clone(&conn.host),
+        run_id: String::new(),
+    }
+}
+
+/// Command HTTP. Reads (attach, resolve, an inputs page) stay on the draw thread.
+fn blocks_on_submit(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Start { .. }
+            | Request::SetMode(_)
+            | Request::CycleMode
+            | Request::Input(_)
+            | Request::InputTo { .. }
+            | Request::Answer { .. }
+            | Request::RejectDraft { .. }
+    )
+}
+
+/// The worker's body. One job, then one effect. No terminal, no `say!`, no `signals::wait`.
+fn execute(job: worker::Job) -> worker::Effect {
+    let port = CmdPort {
+        project: job.endpoint.project.clone(),
+        host: Arc::clone(&job.endpoint.host),
+        run_id: job.endpoint.run_id.clone(),
+    };
+    let done = match &job.work {
+        worker::Work::Control(kind) => worker::Done::Control {
+            kind: kind.clone(),
+            line: control_line(&port, &job.endpoint.run_id, kind),
+        },
+        worker::Work::Bound(Request::Start { goal, mode }) => {
+            let command = json!({
+                "expected_revision": 0,
+                "kind": "StartRun",
+                "run_id": null,
+                "payload": {"goal": goal, "mode": mode, "interactive": true},
+            });
+            trace_command("StartRun");
+            worker::Done::Start(
+                crate::client::submit(&job.endpoint.project, &current(&job.endpoint.host), command)
+                    .map(|accepted| accepted["run_id"].as_str().unwrap_or_default().to_owned()),
+            )
+        }
+        worker::Work::Bound(Request::SetMode(mode)) => {
+            let mode = mode.clone();
+            let result = submit_set_mode(&port, &job.endpoint.run_id, &mode);
+            let run = if result.is_ok() {
+                port.run().ok().flatten()
+            } else {
+                None
+            };
+            worker::Done::SetMode { mode, result, run }
+        }
+        worker::Work::Bound(Request::Input(text)) => {
+            worker::Done::Input(input(&port, &job.endpoint.run_id, text))
+        }
+        worker::Work::Bound(Request::InputTo { role, text }) => {
+            worker::Done::Input(input_to(&port, &job.endpoint.run_id, text, Some(role)))
+        }
+        worker::Work::Bound(Request::Answer {
+            question_id,
+            choice,
+        }) => {
+            let (result, run) =
+                submit_answer(&port, &job.endpoint.run_id, question_id, choice, choice);
+            worker::Done::Answer {
+                question_id: question_id.clone(),
+                choice: choice.clone(),
+                result,
+                run,
+            }
+        }
+        worker::Work::Bound(Request::RejectDraft { question_id, note }) => {
+            let (result, run) =
+                submit_answer(&port, &job.endpoint.run_id, question_id, "reject", note);
+            worker::Done::Answer {
+                question_id: question_id.clone(),
+                choice: "reject".to_owned(),
+                result,
+                run,
+            }
+        }
+        worker::Work::Bound(
+            Request::CycleMode | Request::Attach(_) | Request::ResolveTarget { .. },
+        ) => worker::Done::Control {
+            kind: String::new(),
+            line: String::new(),
+        },
+    };
+    worker::Effect {
+        generation: job.generation,
+        exchange_id: job.exchange_id,
+        work: job.work,
+        done,
+    }
+}
+
+fn submit_set_mode(port: &impl Port, run_id: &str, mode: &str) -> Result<Value, Failure> {
+    let run = port
+        .run()?
+        .ok_or_else(|| Failure::unreachable("Run 不存在"))?;
+    let revision = debug_setmode_revision(run["revision"].as_i64().unwrap_or_default());
+    trace_command("SetMode");
+    port.submit(json!({
+        "expected_revision": revision,
+        "kind": "SetMode",
+        "run_id": run_id,
+        "payload": {"mode": mode},
+    }))
+}
+
+fn submit_answer(
+    port: &impl Port,
+    run_id: &str,
+    question_id: &str,
+    choice: &str,
+    answer: &str,
+) -> (Result<Value, Failure>, Option<Value>) {
+    let result = port.run().and_then(|run| {
+        let revision = run
+            .as_ref()
+            .and_then(|run| run["revision"].as_i64())
+            .unwrap_or_default();
+        crate::client::fresh(
+            |command| port.submit(command),
+            || port.run(),
+            run_id,
+            revision,
+            |revision| {
+                json!({
+                    "expected_revision": revision,
+                    "kind": "AnswerQuestion",
+                    "run_id": run_id,
+                    "payload": {
+                        "question_id": question_id,
+                        "choice_id": choice,
+                        "answer": answer,
+                    },
+                })
+            },
+        )
+    });
+    let run = port.run().ok().flatten();
+    (result, run)
+}
+
+fn apply_start(
+    app: &mut App,
+    conn: &Conn,
+    link: &mut Option<Link>,
+    exchange_id: &str,
+    result: Result<String, Failure>,
+) {
+    match result {
+        Ok(run_id) => {
+            if let Err(why) = attach_to(app, conn, link, &run_id) {
+                app.outcome(
+                    exchange_id,
+                    Outcome::error(
+                        "未能附着",
+                        format!("已新建 Run {run_id}，但未能附着：{why}"),
+                    ),
+                );
+                return;
+            }
+            app.outcome(
+                exchange_id,
+                Outcome::answer(format!("已新建 Run {run_id}，已附着")),
+            );
+        }
+        Err(f) => app.outcome(
+            exchange_id,
+            Outcome::error("未提交", format!("未提交：{}：{}", f.code, f.message)),
+        ),
+    }
+}
+
+fn apply_effect(app: &mut App, conn: &Conn, link: &mut Option<Link>, effect: worker::Effect) {
+    let exchange_id = effect.exchange_id;
+    match effect.work {
+        worker::Work::Control(_) => {
+            let worker::Done::Control { kind, line } = effect.done else {
+                return;
+            };
+            if kind.is_empty() {
+                return;
+            }
+            control(app, &kind, line);
+        }
+        worker::Work::Bound(request) => match (request, effect.done) {
+            (Request::Start { .. }, worker::Done::Start(result)) => {
+                apply_start(app, conn, link, &exchange_id, result);
+            }
+            (Request::SetMode(_), worker::Done::SetMode { mode, result, run }) => {
+                set_mode(app, conn, &exchange_id, &mode, Some(result), run);
+            }
+            (Request::Input(_), worker::Done::Input(sent))
+            | (Request::InputTo { .. }, worker::Done::Input(sent)) => {
+                deliver_input(app, &exchange_id, Some(sent));
+            }
+            (
+                Request::Answer { .. } | Request::RejectDraft { .. },
+                worker::Done::Answer {
+                    question_id,
+                    choice,
+                    result,
+                    run,
+                },
+            ) => {
+                answer_question(
+                    app,
+                    conn,
+                    &exchange_id,
+                    &question_id,
+                    &choice,
+                    Some(result),
+                    run,
+                );
+            }
+            _ => {}
+        },
+    }
+}
+
+/// Queue one command, or run a non-command request on the draw thread. True when the worker took it.
+fn dispatch_one(
+    app: &mut App,
+    conn: &Conn,
+    link: &mut Option<Link>,
+    jobs: &std::sync::mpsc::Sender<worker::Job>,
+    generation: u64,
+    exchange_id: String,
+    request: Request,
+) -> bool {
+    let send = |endpoint: worker::Endpoint, work: worker::Work| {
+        jobs.send(worker::Job {
+            generation,
+            exchange_id: exchange_id.clone(),
+            endpoint,
+            work,
+        })
+        .is_ok()
+    };
+    if matches!(request, Request::Start { .. }) {
+        return send(endpoint_of_conn(conn), worker::Work::Bound(request));
+    }
+    if matches!(request, Request::CycleMode) {
+        let Some(current) = link.as_ref() else {
+            set_mode(app, conn, &exchange_id, "", None, None);
+            return false;
+        };
+        if let Ok(Some(run)) = current.run() {
+            app.projection(&run);
+            load_inputs_history(app, conn, &run);
+        }
+        let mode = app.next_mode();
+        let endpoint = endpoint_of(current);
+        return send(endpoint, worker::Work::Bound(Request::SetMode(mode)));
+    }
+    if blocks_on_submit(&request) {
+        let Some(current) = link.as_ref() else {
+            apply_unattached(app, conn, &exchange_id, request);
+            return false;
+        };
+        let endpoint = endpoint_of(current);
+        return send(endpoint, worker::Work::Bound(request));
+    }
+    perform(app, conn, link, &exchange_id, request);
+    false
+}
+
+/// Start queued commands until one is in flight. A follow-up from resolving a target is queued
+/// ahead of whatever was already waiting, and before the next key.
+fn pump_requests(
+    app: &mut App,
+    conn: &Conn,
+    link: &mut Option<Link>,
+    jobs: &std::sync::mpsc::Sender<worker::Job>,
+    generation: u64,
+    held: &mut std::collections::VecDeque<(String, Request)>,
+    in_flight: &mut u64,
+) -> bool {
+    if *in_flight != 0 {
+        return false;
+    }
+    let mut dirty = false;
+    while *in_flight == 0 {
+        if held.is_empty() {
+            held.extend(app.take_bound_requests());
+        }
+        let Some((exchange_id, request)) = held.pop_front() else {
+            break;
+        };
+        let queued = dispatch_one(app, conn, link, jobs, generation, exchange_id, request);
+        for item in app.take_bound_requests().into_iter().rev() {
+            held.push_front(item);
+        }
+        dirty = true;
+        if queued {
+            *in_flight += 1;
+            break;
+        }
+    }
+    dirty
+}
+
 fn event_loop(
     app: &mut App,
     signal: &AtomicUsize,
@@ -911,6 +1214,12 @@ fn event_loop(
     let mut decoder = input::Decoder::default();
     let mut buf = [0u8; 4096];
     let mut dirty = true;
+    // `spawn` drops the `JoinHandle`. Returning from this loop drops both channels and does not
+    // join, so detach is not ordered behind an in-flight POST or `busy_timeout` (ADR-041 S4).
+    let (jobs, effects) = worker::spawn();
+    let generation = 1u64;
+    let mut in_flight = 0u64;
+    let mut held = std::collections::VecDeque::<(String, Request)>::new();
     loop {
         let sig = signal.load(Ordering::SeqCst);
         if sig != 0 {
@@ -919,6 +1228,25 @@ fn event_loop(
         if let Some(link) = link.as_ref()
             && take_events(app, link)
         {
+            dirty = true;
+        }
+        while let Ok(effect) = effects.try_recv() {
+            if effect.generation != generation {
+                continue;
+            }
+            in_flight = in_flight.saturating_sub(1);
+            apply_effect(app, conn, link, effect);
+            dirty = true;
+        }
+        if pump_requests(
+            app,
+            conn,
+            link,
+            &jobs,
+            generation,
+            &mut held,
+            &mut in_flight,
+        ) {
             dirty = true;
         }
         if resized.swap(false, Ordering::SeqCst) {
@@ -964,23 +1292,41 @@ fn event_loop(
             &mut dirty,
         ) {
             // Pause and cancel are sent and the shell stays (REQ-043 behaviour 6, ADR-021 decision 10).
+            // The worker submits. This thread keeps drawing.
             Some(End::Left(exit @ (Exit::Pause | Exit::Cancel))) => {
-                if let Some(link) = link.as_ref() {
+                if let Some(current) = link.as_ref() {
                     let kind = if exit == Exit::Pause {
                         "PauseRun"
                     } else {
                         "CancelRun"
                     };
-                    control(app, link, kind);
+                    if jobs
+                        .send(worker::Job {
+                            generation,
+                            exchange_id: String::new(),
+                            endpoint: endpoint_of(current),
+                            work: worker::Work::Control(kind.to_owned()),
+                        })
+                        .is_ok()
+                    {
+                        in_flight += 1;
+                    }
                 }
                 dirty = true;
             }
             Some(end) => return Ok(end),
             None => {}
         }
-        // What Enter and the selector asked of the host, in order, each on its own exchange.
-        for (exchange_id, request) in app.take_bound_requests() {
-            perform(app, conn, link, &exchange_id, request);
+        // Keys may have queued a command. Enqueue it before the next poll, still without waiting.
+        if pump_requests(
+            app,
+            conn,
+            link,
+            &jobs,
+            generation,
+            &mut held,
+            &mut in_flight,
+        ) {
             dirty = true;
         }
         if let Some(req) = app.take_pending_inputs_page() {
@@ -1137,47 +1483,24 @@ fn debug_panic() {
 }
 
 /// AnswerQuestion is a host submission. Acceptance and refusal are that submission's outcome
-/// (ADR-041 DC-M4T02d), never a loose notice.
+/// (ADR-041 DC-M4T02d), never a loose notice. The worker already submitted; `None` means there
+/// was no attached run.
 fn answer_question(
     app: &mut App,
     conn: &Conn,
-    link: Option<&Link>,
     exchange_id: &str,
     question_id: &str,
     choice: &str,
-    answer: &str,
+    result: Option<Result<Value, Failure>>,
+    run: Option<Value>,
 ) {
-    let Some(link) = link else {
+    let Some(result) = result else {
         app.outcome(
             exchange_id,
             Outcome::error("答复未受理", "答复未受理：没有附着的 Run"),
         );
         return;
     };
-    let result = link.run().and_then(|run| {
-        let revision = run
-            .as_ref()
-            .and_then(|r| r["revision"].as_i64())
-            .unwrap_or_default();
-        crate::client::fresh(
-            |c| link.submit(c),
-            || link.run(),
-            &link.run_id,
-            revision,
-            |revision| {
-                json!({
-                    "expected_revision": revision,
-                    "kind": "AnswerQuestion",
-                    "run_id": link.run_id,
-                    "payload": {
-                        "question_id": question_id,
-                        "choice_id": choice,
-                        "answer": answer,
-                    },
-                })
-            },
-        )
-    });
     match result {
         Ok(_) => app.outcome(
             exchange_id,
@@ -1191,9 +1514,9 @@ fn answer_question(
             ),
         ),
     }
-    if let Ok(Some(run)) = link.run() {
-        app.projection(&run);
-        load_inputs_history(app, conn, &run);
+    if let Some(run) = run.as_ref() {
+        app.projection(run);
+        load_inputs_history(app, conn, run);
     }
 }
 
