@@ -43,6 +43,7 @@ pub struct BodySegment {
 pub struct ArtifactFailure {
     pub status: Option<u16>,
     pub code: String,
+    pub reason: Option<String>,
     pub kind: ReaderErrorKind,
     pub detail: String,
 }
@@ -60,16 +61,17 @@ impl std::fmt::Display for ArtifactFailure {
 impl std::error::Error for ArtifactFailure {}
 
 impl ArtifactFailure {
-    fn new(kind: ReaderErrorKind, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ReaderErrorKind, detail: impl Into<String>) -> Self {
         Self {
             status: None,
             code: String::new(),
+            reason: None,
             kind,
             detail: detail.into(),
         }
     }
 
-    fn reader(&self) -> ReaderError {
+    pub(crate) fn reader(&self) -> ReaderError {
         ReaderError {
             kind: self.kind,
             detail: self.detail.clone(),
@@ -149,7 +151,7 @@ pub(crate) fn io_failure_kind(err: &std::io::Error) -> ReaderErrorKind {
     }
 }
 
-fn fail_io(err: std::io::Error) -> ArtifactFailure {
+pub(crate) fn fail_io(err: std::io::Error) -> ArtifactFailure {
     let kind = io_failure_kind(&err);
     ArtifactFailure::new(kind, err.to_string())
 }
@@ -161,15 +163,26 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-fn error_code(body: &[u8]) -> String {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("code")?.as_str().map(str::to_owned))
-        .unwrap_or_default()
+fn error_code_and_reason(body: &[u8]) -> (String, Option<String>) {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return (String::new(), None);
+    };
+    let code = value
+        .get("code")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let reason = value
+        .get("details")
+        .and_then(|d| d.get("reason"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (code, reason)
 }
 
-fn failure_status(status: u16, body: &[u8], search: bool) -> ArtifactFailure {
-    let code = error_code(body);
+pub(crate) fn failure_status(status: u16, body: &[u8], search: bool) -> ArtifactFailure {
+    let (code, reason) = error_code_and_reason(body);
     let kind = match (status, code.as_str(), search) {
         (403, _, _) => ReaderErrorKind::Forbidden,
         (404, _, _) => ReaderErrorKind::NotFound,
@@ -186,9 +199,15 @@ fn failure_status(status: u16, body: &[u8], search: bool) -> ArtifactFailure {
         detail.push(' ');
         detail.push_str(&code);
     }
+    if let Some(ref reason) = reason {
+        detail.push_str(" (");
+        detail.push_str(reason);
+        detail.push(')');
+    }
     ArtifactFailure {
         status: Some(status),
         code,
+        reason,
         kind,
         detail,
     }
@@ -242,6 +261,7 @@ pub fn get_range(
         return Err(ArtifactFailure {
             status: Some(206),
             code: String::new(),
+            reason: None,
             kind: ReaderErrorKind::BindingMismatch,
             detail: format!("ETag {etag} is not the bound sha256"),
         });
