@@ -371,7 +371,7 @@ class Wrap:
         while time.monotonic() < end and child.poll() is None:
             cg = cgroup_of(child.pid)
             if cg.endswith('/' + self.unit):
-                cgroup = cg
+                cgroup = cg if time.monotonic() <= end else None   # M4T03R23-100 pattern a: late is not reached
                 break
             time.sleep(0.01)
         state = show(self.unit, self.env) if cgroup else {}

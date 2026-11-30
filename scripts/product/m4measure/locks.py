@@ -165,14 +165,20 @@ def _registry_lock(fd: int, path: Path, deadline: float) -> dict:
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            rec['acquired_mono'] = time.monotonic()
+            at = time.monotonic()
+            if at > deadline:   # M4T03R23-100 pattern a: taken only after the deadline is not taken by it
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                rec['waited_s'] = round(at - rec['requested_mono'], 3)
+                raise RegistryBusy(rec)
+            rec['acquired_mono'] = at
             rec['waited_s'] = round(rec['acquired_mono'] - rec['requested_mono'], 3)
             return rec
         except BlockingIOError:
-            if time.monotonic() >= deadline:
-                rec['waited_s'] = round(time.monotonic() - rec['requested_mono'], 3)
+            now = time.monotonic()
+            if now >= deadline:
+                rec['waited_s'] = round(now - rec['requested_mono'], 3)
                 raise RegistryBusy(rec) from None
-            time.sleep(POLL)
+            time.sleep(min(POLL, deadline - now))
 
 
 def register_inode(ls: LockSet, lock: dict, deadline: float | None = None) -> dict:
@@ -241,16 +247,25 @@ def _take(path: Path, flags: int, deadline: float, name: str, records: list) -> 
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            rec.update(acquired_mono=time.monotonic(), acquired_wall=time.time())
-            rec['waited_s'] = round(rec['acquired_mono'] - rec['requested_mono'], 3)
-            return fd
+            at = time.monotonic()
+            if at <= deadline:
+                rec.update(acquired_mono=at, acquired_wall=time.time())
+                rec['waited_s'] = round(rec['acquired_mono'] - rec['requested_mono'], 3)
+                return fd
+            # M4T03R23-100 pattern a: an attempt that succeeded only after the deadline is no admission (closing the
+            # descriptor releases the lock again).
+            rec.update(waited_s=round(at - rec['requested_mono'], 3), taken_after_deadline_mono=at)
+            os.close(fd)
+            rec['fd'] = None
+            return None
         except BlockingIOError:
-            if time.monotonic() >= deadline:
-                rec['waited_s'] = round(time.monotonic() - rec['requested_mono'], 3)
+            now = time.monotonic()
+            if now >= deadline:
+                rec['waited_s'] = round(now - rec['requested_mono'], 3)
                 os.close(fd)
                 rec['fd'] = None
                 return None
-            time.sleep(POLL)
+            time.sleep(min(POLL, deadline - now))
 
 
 def acquire_exclusive(ls: LockSet, cap: float | None = None, expect: dict | None = None,

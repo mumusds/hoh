@@ -299,7 +299,7 @@ class Chain:
             if self.event_error:
                 raise StepFailed(step, {'events': self.event_error})
             value = predicate()
-            if value:
+            if value and time.monotonic() <= end:   # M4T03R23-100 pattern a: judged when the observation completed
                 return value
             time.sleep(0.05)
         raise StepFailed(step, f'{what}: not observed within {seconds}s; last events: {self.events[-5:]}')
@@ -640,7 +640,9 @@ class Driver:
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             try:
-                return json.loads((self.dir / name).read_text())
+                value = json.loads((self.dir / name).read_text())
+                if time.monotonic() <= end:   # M4T03R23-100 pattern a: read only after the wait is not within it
+                    return value
             except (OSError, ValueError):
                 pass
             if (self.dir / 'driver.exit').exists():
@@ -662,7 +664,7 @@ class Driver:
 
     def wait(self, seconds: float = 1200) -> None:
         end = time.monotonic() + seconds
-        while not (self.dir / 'driver.exit').exists():
+        while not (self.dir / 'driver.exit').exists() or time.monotonic() > end:   # pattern a: seen late is not seen
             if time.monotonic() > end:
                 raise SetupError('DRIVER_TIMEOUT', {'waiting_for': 'driver.exit', 'stderr': self.stderr()})
             time.sleep(0.2)
@@ -673,6 +675,8 @@ class Driver:
         out = {'dir': str(self.dir), 'launch': self.rec}
         if self.rec and not (self.dir / 'driver.exit').exists():
             out['stopped'] = [self.chain.p.stop_unit(self.rec['scope']), self.chain.p.stop_unit(self.rec['unit'])]
+            # M4T03R23-102 pattern c: checked; measure.run starts no further path after a driver not proven stopped.
+            out['stop_ok'] = all(private.unit_gone(s) for s in out['stopped'])
         try:
             out['exit'] = int((self.dir / 'driver.exit').read_text().strip())
         except (OSError, ValueError):

@@ -92,11 +92,20 @@ def open_gate(gate: Path, limit: float = 10.0) -> int:
     end = time.monotonic() + limit
     while True:
         try:
-            return os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
+            fd = os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
+            if time.monotonic() > end:   # M4T03R23-100 pattern a: opened only after the limit is not within it
+                os.close(fd)
+                raise SetupError('CLIENT_IDENTITY_UNREAD', {'gate': str(gate), 'error': f'opened after {limit} s'})
+            return fd
         except OSError as exc:
             if exc.errno != errno.ENXIO or time.monotonic() > end:
                 raise SetupError('CLIENT_IDENTITY_UNREAD', {'gate': str(gate), 'error': str(exc)}) from None
             time.sleep(0.01)
+
+
+def unit_gone(state: dict) -> bool:
+    """A stop_unit readback that proves the unit no longer runs: unloaded, or loaded but inactive or failed."""
+    return state.get('LoadState') == 'not-found' or state.get('ActiveState') in ('inactive', 'failed')
 
 
 def check_barrier(read: dict, slice_cgroup: str) -> None:
@@ -211,7 +220,7 @@ class Private:
             log.close()
         socket = self.runtime / 'systemd/private'
         end = time.monotonic() + MANAGER_WAIT
-        while not socket.exists():
+        while not socket.exists() or time.monotonic() > end:   # pattern a: an answer seen after the wait is none
             if self.child.poll() is not None or time.monotonic() > end:
                 raise SetupError('ENVELOPE_SETUP', {'manager': 'did not answer', 'exit': self.child.poll(),
                                                     'log': (self.root / 'manager.log').read_text()[-2000:]})
@@ -359,6 +368,8 @@ class Private:
             while time.monotonic() < end:
                 read = self.show(unit, 'Id,MainPID,ControlGroup,InvocationID,Slice,SubState')
                 if int(read.get('MainPID') or 0) > 0 and read.get('ControlGroup'):
+                    if time.monotonic() > end:   # M4T03R23-100 pattern a: read only after the 10 s is not read
+                        read = {'late': read}
                     break
                 time.sleep(0.02)
             pid = int(read.get('MainPID') or 0)
@@ -383,9 +394,10 @@ class Private:
             end = released + CLIENT_WAIT
             while True:
                 after = self.show(unit, 'SubState,Result,ExecMainPID,ExecMainCode,ExecMainStatus,ActiveState')
-                if after.get('SubState') in ('exited', 'failed'):
+                seen = time.monotonic()
+                if after.get('SubState') in ('exited', 'failed') and seen <= end:
                     break
-                if time.monotonic() > end:
+                if seen > end:   # M4T03R23-100 pattern a: an exit first seen after CLIENT_WAIT is not within it
                     raise SetupError('CLIENT_TIMEOUT', {'unit': unit, 'after': after})
                 if poll is not None:  # e.g. register the host unit this client starts, while it waits for it
                     poll()
@@ -403,6 +415,9 @@ class Private:
         finally:
             rec['stopped'] = self.stop_unit(unit)
             gate.unlink(missing_ok=True)
+        if not unit_gone(rec['stopped']):
+            # M4T03R23-102 pattern c: a client unit not proven stopped is a failed client, never a finished one.
+            raise SetupError('CLIENT_STOP', {'unit': unit, 'stopped': rec['stopped']})
         return rec
 
     def stop_unit(self, unit: str) -> dict:
@@ -551,10 +566,18 @@ class BarrierClient:
         self.thread = threading.Thread(target=run, daemon=True, name=f'm4-backfill-client-{n}')
         self.thread.start()
         if not self.released.wait(BARRIER_WAIT):
+            self.abandon()
             raise backfill.LaunchError('CLIENT_IDENTITY_UNREAD', f'client {n} not released within {BARRIER_WAIT} s')
         if self.error is not None:  # before (or at once after) the release: the barrier's own reason
+            self.abandon()
             reason = self.error.reason if isinstance(self.error, SetupError) else 'BACKFILL_CLIENT_FACILITY'
             raise backfill.LaunchError(reason, str(self.error))
+
+    def abandon(self) -> None:
+        """M4T03R23-101 pattern b: a constructor that fails hands its caller no object to clean up, so it waits here for
+        its client thread (whose own finally stops and unloads the client unit) to end, and records whether it did."""
+        self.thread.join(CLIENT_WAIT + BARRIER_WAIT + 120)
+        self.view['thread_ended'] = not self.thread.is_alive()
 
     def poll(self):
         if self.thread.is_alive():

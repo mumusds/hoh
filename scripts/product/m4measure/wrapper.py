@@ -81,6 +81,8 @@ def start_guardian(exec_id: str, state: Path, sock: Path, real_env: dict) -> dic
         if time.monotonic() > end:
             raise client.GuardianError(f'{unit} did not open {sock}')
         time.sleep(0.05)
+    if time.monotonic() > end:   # M4T03R23-100 pattern a: seen only after the wait is not within it
+        raise client.GuardianError(f'{unit} did not open {sock} within 10 s')
     show = subprocess.run(['systemctl', '--user', 'show', unit, '-p', 'MainPID,ControlGroup,InvocationID,ActiveState,RuntimeMaxUSec'],
                           env=real_env, capture_output=True, text=True, timeout=15).stdout
     props = dict(line.split('=', 1) for line in show.splitlines() if '=' in line)
@@ -422,6 +424,9 @@ class Run:
         while trigger is None:
             try:
                 rc = self.child.wait(timeout=0.2)
+                if time.monotonic() >= self.work_deadline():
+                    # M4T03R23-100 pattern a: an end first seen after the work deadline is not within it.
+                    trigger = 'CLEANUP_UNPROVEN' if self.rec.get('teardown_ack') else 'work_deadline'
                 break
             except subprocess.TimeoutExpired:
                 pass
@@ -509,12 +514,19 @@ class Run:
                 self.say('the cleanup deadline passed without the guardian\'s proof: cleaning up here')
                 return None
             try:
-                done = client.request(self.sock, {'op': 'cleanup', 'reason': reason}, timeout=max(1.0, left),
+                # M4T03R23-100 pattern a: the wait is clamped to the cleanup deadline, and a proof received after it
+                # is not the guardian's proof within it (this wrapper cleans up itself; the guardian's stays recorded).
+                done = client.request(self.sock, {'op': 'cleanup', 'reason': reason}, timeout=left,
                                       wait=self.deadlines['proof_s'], on_wait=unproven)
             except client.GuardianError as exc:
                 self.rec.setdefault('cleanup_errors', []).append({'error': str(exc), **now()})
-                time.sleep(0.5)
+                time.sleep(max(0.0, min(0.5, self.deadlines['cleanup_mono'] - time.monotonic())))
                 continue
+            if time.monotonic() > self.deadlines['cleanup_mono']:
+                self.rec.setdefault('cleanup_errors', []).append({'late_reply': {k: done.get(k) for k in ('ok', 'error')},
+                                                                  **now()})
+                self.say('the guardian\'s proof came after the cleanup deadline: cleaning up here')
+                return None
             if (done.get('proof') or {}).get('ok'):
                 return done
             self.rec.setdefault('cleanup_errors', []).append({'reply': {k: done.get(k) for k in ('ok', 'error')}, **now()})
