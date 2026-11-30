@@ -275,9 +275,21 @@ pub fn debug_restore_gate() {
 }
 
 /// Restore the terminal (with retries) before the current panic hook prints its message.
+///
+/// Only the draw thread (the one that called this) restores: its panic ends the shell. Another
+/// thread's panic leaves the terminal to the draw thread, which keeps drawing; printing it now
+/// would land on the TUI screen, so its message waits and is said after the shell has restored
+/// the terminal (M4T02S4-105). The command worker catches its own panics and reports them.
 pub fn restore_on_panic() {
+    let draw = std::thread::current().id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() != draw {
+            if let Ok(mut later) = LATER.lock() {
+                later.push(format!("hoh：后台线程出错：{info}"));
+            }
+            return;
+        }
         debug_restore_gate();
         if let Err(e) = with_retries(3, restore) {
             settle();
@@ -287,6 +299,17 @@ pub fn restore_on_panic() {
         }
         previous(info);
     }));
+}
+
+/// Panic messages of threads other than the draw thread, said once the terminal is restored.
+static LATER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The held background panic messages, oldest first. Taking them clears them.
+pub fn take_background_panics() -> Vec<String> {
+    LATER
+        .lock()
+        .map(|mut later| std::mem::take(&mut *later))
+        .unwrap_or_default()
 }
 
 /// Where the TUI draws: a duplicate of stdout with a buffer of its own, written out on `flush` (ratatui flushes

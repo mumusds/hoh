@@ -137,10 +137,11 @@ impl Conn {
 
     /// The link to run `run_id`. A fresh reader replays from seq 0 (REQ-005: attach sees
     /// events committed before it subscribed; the anchor resolves those folded blocks).
-    /// `snapshot_h` is the inputs snapshot and the stale watermark, not this cursor.
     /// A reconnect asks for `after = last - 1` so the boundary event is delivered again
-    /// and the shell drops `seq <= last` (ADR-041 S4, decision 31).
-    fn link(&self, run_id: &str, snapshot_h: i64) -> Link {
+    /// and the shell drops `seq <= last`. The host's `: upto H` after each replay is passed on
+    /// as [`Got::Caught`]: stale ends there, never against getRun's project-wide watermark
+    /// (ADR-041 S4, decision 31).
+    fn link(&self, run_id: &str) -> Link {
         let (send, events) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         {
@@ -149,12 +150,10 @@ impl Conn {
             std::thread::spawn(move || {
                 let mut last = 0i64;
                 let mut up = false;
-                // H is recorded on the shell for the inputs page and the stale watermark.
-                // This cursor starts at 0 so committed events are folded; a later pass uses
-                // the last applied seq, not H (REQ-005, ADR-041 decision 31).
-                let _ = snapshot_h;
                 // One debug drop per reader. `remove_var` is unsafe on edition 2024; this flag is the one-shot.
                 let mut drop_armed = true;
+                // Debug builds: the seq dropped once, held again when it is redelivered.
+                let mut redelivery: Option<i64> = None;
                 let mut trace = received_trace();
                 while !stop.load(Ordering::SeqCst) {
                     let after = if last > 0 { last.saturating_sub(1) } else { 0 };
@@ -187,8 +186,13 @@ impl Conn {
                     }
                     let mut dropped = false;
                     while !stop.load(Ordering::SeqCst) {
-                        match stream.next() {
-                            Ok(Some(event)) => {
+                        match stream.next_frame() {
+                            Ok(Some(crate::client::Frame::Upto(upto))) => {
+                                if send.send(Got::Caught(upto)).is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(Some(crate::client::Frame::Event(event))) => {
                                 if let Some(trace) = trace.as_mut() {
                                     use std::io::Write as _;
                                     let _ = writeln!(trace, "{}", event["seq"]);
@@ -198,8 +202,13 @@ impl Conn {
                                 if send.send(Got::Event(event)).is_err() {
                                     return;
                                 }
+                                if redelivery == Some(seq) {
+                                    redelivery = None;
+                                    debug_hold_replay();
+                                }
                                 if drop_armed && debug_drop_after_seq(seq) {
                                     drop_armed = false;
+                                    redelivery = Some(seq);
                                     dropped = true;
                                     up = false;
                                     let _ = send.send(Got::Down);
@@ -273,14 +282,30 @@ fn debug_hold_link() {
     }
 }
 
+/// Debug builds only: `HOH_DEBUG_TUI_REPLAY_GATE` holds the reader right after it passed on
+/// the redelivered drop seq, while the file exists (at most 30 s). The PTY test reads the
+/// screen there: the stream is up, 105 is applied again, and stale must still show.
+fn debug_hold_replay() {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_REPLAY_GATE") {
+        let path = PathBuf::from(path);
+        let started = std::time::Instant::now();
+        while path.exists() && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// What a link's reader thread hands the shell.
 enum Got {
     /// An event of the run.
     Event(Value),
     /// An event whose data could not be read, as the error names it (its SSE id): the reader follows no further.
     Unreadable(String),
-    /// The stream is open. The shell may clear stale once it has caught the host watermark.
+    /// The stream is open. Stale stays until this stream's [`Got::Caught`].
     Up,
+    /// The host's `: upto H`: this stream has delivered every event of the run up to H.
+    Caught(i64),
     /// The stream that had been up is down. The draft stays; the status shows stale.
     Down,
     /// SSE 409 or a parsed 410. Shown once. The reader does not reopen and does not POST.
@@ -543,10 +568,8 @@ pub fn attach(project: &Path, host: HostInfo, run: &Value, state: &State) -> u8 
     };
     let mut app = App::open(project);
     app.list(&runs);
-    let snapshot_h = run["watermark"].as_i64().unwrap_or(0);
-    let link = conn.link(&run_id, snapshot_h);
+    let link = conn.link(&run_id);
     app.attach(&run_id, &label);
-    app.bind_snapshot(snapshot_h);
     app.projection(run);
     load_inputs_history(&mut app, &conn, run);
     app.tracking(&run["projection"]["degraded_tracking"]);
@@ -624,8 +647,14 @@ fn run_with(mut app: App, state: &State, conn: &Conn, mut link: Option<Link>) ->
     let restored = guard.finish();
     // Loaded after the restore: a signal that came while restoring decides too (M1T08R-06).
     let (code, message) = outcome(end, restored, signal.load(Ordering::SeqCst));
-    if let Some(message) = message {
+    let background = terminal::take_background_panics();
+    if message.is_some() || !background.is_empty() {
         terminal::settle();
+    }
+    for line in background {
+        say!("{line}");
+    }
+    if let Some(message) = message {
         say!("hoh：{message}");
     }
     code
@@ -674,84 +703,81 @@ fn take_events(app: &mut App, link: &Link) -> bool {
 
 /// Like [`take_events`], but returns before the next event when `yield_now` is true so a waiting
 /// key is handled before another synchronous getRun.
+///
+/// Stale is a pending re-check, not an HTTP read. It is looked at on entry, before any yield,
+/// and after every message, so a key waiting at `Got::Up` or at the last catch-up event cannot
+/// skip it. While stale, an applied run event does not getRun; one refresh follows the catch-up
+/// (ADR-041 S4, decision 31; M4T02S4-101, M4T02S4-205).
 fn take_events_until(app: &mut App, link: &Link, yield_now: impl Fn() -> bool) -> bool {
+    let mut any = settle_stale(app, link, true);
     // A key already in the kernel buffer must not wait behind this batch's getRun.
     if yield_now() {
-        return false;
+        return any;
     }
-    let mut any = false;
+    any |= settle_stale(app, link, false);
     while let Ok(got) = link.events.try_recv() {
         any = true;
         match got {
-            Got::Up => {
-                app.mark_stream_up();
-                // A failed read must not clear stale against the watermark from before the gap.
-                // A waiting key skips that getRun; the next idle turn refreshes.
-                if !yield_now() && (!app.is_stale() || refresh_host_watermark(app, link)) {
-                    app.maybe_clear_stale();
-                }
-            }
+            Got::Up => app.mark_stream_up(),
+            Got::Caught(upto) => app.stream_caught_up(upto),
             Got::Down => app.mark_stale(),
             Got::Conflict(text) => app.say(text),
             Got::Unreadable(why) => {
                 app.say(format!("{why}；之后的事件不再跟随（脱离后重新附着可再试）"));
             }
             Got::Event(event) => {
-                let stale = app.is_stale();
                 let applied = app.event(&event);
-                // Ctrl+C or PageUp arrived while this event was queued. Apply it locally and
-                // let the draw loop read the key before getRun (ADR-041 decision 30).
-                if yield_now() {
-                    break;
-                }
-                // Stale clears only against a watermark read after the gap. A failed read keeps it.
-                let mut fresh = !stale;
                 if applied {
-                    if let Ok(reply) =
-                        link.get(&format!("/v1/runs/{}", crate::client::encode(&link.run_id)))
-                        && reply.status == 200
-                    {
-                        let run = reply.json();
-                        if let Some(label) = run["projection"]["label"].as_str() {
-                            app.relabel(label);
-                        }
-                        app.projection(&run);
-                        let conn = Conn {
-                            project: link.project.clone(),
-                            host: link.host.clone(),
-                        };
-                        load_inputs_history(app, &conn, &run);
-                        app.tracking(&run["projection"]["degraded_tracking"]);
-                        fresh = true;
+                    if app.is_stale() {
+                        app.defer_snapshot_refresh();
+                    } else if !yield_now() {
+                        refresh_snapshot(app, link);
+                    } else {
+                        // Ctrl+C or PageUp arrived while this event was queued. The key is
+                        // read first; the refresh waits for the next turn (ADR-041 decision 30).
+                        app.defer_snapshot_refresh();
                     }
-                } else if stale {
-                    // A replay or a non-run event still learns the new watermark.
-                    // This path does not refetch inputs or replace the snapshot.
-                    fresh = refresh_host_watermark(app, link);
-                }
-                if fresh {
-                    app.maybe_clear_stale();
                 }
             }
         }
+        let yielding = yield_now();
+        settle_stale(app, link, yielding);
         // A key already waiting (Ctrl+C during an event storm) is handled before the next getRun.
-        if yield_now() {
+        if yielding {
             break;
         }
     }
     any
 }
 
-/// GET the attached run and store its watermark. Not a command POST.
-fn refresh_host_watermark(app: &mut App, link: &Link) -> bool {
-    if let Ok(reply) = link.get(&format!("/v1/runs/{}", crate::client::encode(&link.run_id)))
-        && reply.status == 200
-        && let Some(watermark) = reply.json()["watermark"].as_i64()
-    {
-        app.set_host_watermark(watermark);
+/// The pending stale re-check, then a deferred snapshot refresh once not stale and not yielding.
+/// True when something changed on screen.
+fn settle_stale(app: &mut App, link: &Link, yielding: bool) -> bool {
+    let cleared = app.maybe_clear_stale();
+    if !yielding && !app.is_stale() && app.take_snapshot_refresh() {
+        refresh_snapshot(app, link);
         return true;
     }
-    false
+    cleared
+}
+
+/// getRun after a run event: label, projection, inputs page, degraded tracking. Not a POST.
+fn refresh_snapshot(app: &mut App, link: &Link) {
+    if let Ok(reply) = link.get(&format!("/v1/runs/{}", crate::client::encode(&link.run_id)))
+        && reply.status == 200
+    {
+        let run = reply.json();
+        if let Some(label) = run["projection"]["label"].as_str() {
+            app.relabel(label);
+        }
+        app.projection(&run);
+        let conn = Conn {
+            project: link.project.clone(),
+            host: link.host.clone(),
+        };
+        load_inputs_history(app, &conn, &run);
+        app.tracking(&run["projection"]["degraded_tracking"]);
+    }
 }
 
 /// Pause or Cancel is a submission (M4A-254). The host's line is that exchange's outcome.
@@ -883,23 +909,17 @@ fn perform(
                 load_inputs_history(app, conn, &run);
                 app.target(exchange_id, &name, &text, &draft, role_only);
             }
-            Some(Err(f)) => {
-                app.discard_unsent_draft();
-                app.outcome(
-                    exchange_id,
-                    Outcome::error(
-                        "输入未发送",
-                        format!("输入未发送：{}：{}", f.code, f.message),
-                    ),
-                );
-            }
-            _ => {
-                app.discard_unsent_draft();
-                app.outcome(
-                    exchange_id,
-                    Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
-                );
-            }
+            Some(Err(f)) => app.discard_unsent(
+                exchange_id,
+                Outcome::error(
+                    "输入未发送",
+                    format!("输入未发送：{}：{}", f.code, f.message),
+                ),
+            ),
+            _ => app.discard_unsent(
+                exchange_id,
+                Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
+            ),
         },
         other => apply_unattached(app, conn, exchange_id, other),
     }
@@ -921,7 +941,7 @@ fn apply_unattached(app: &mut App, conn: &Conn, exchange_id: &str, request: Requ
             answer_question(app, conn, exchange_id, &question_id, "reject", None, None);
         }
         Request::Input(_) | Request::InputTo { .. } => deliver_input(app, exchange_id, None),
-        Request::Start { .. } => app.outcome(
+        Request::Start { .. } => app.discard_unsent(
             exchange_id,
             Outcome::error("未提交", "未提交：没有可提交的目标"),
         ),
@@ -930,30 +950,26 @@ fn apply_unattached(app: &mut App, conn: &Conn, exchange_id: &str, request: Requ
 }
 
 /// Record one input's worker result. `None` means there was no attached run, so nothing was sent.
+/// The effect names its submission by `exchange_id` (M4T02S4-106). Only a 202 opens the
+/// exchange; any refusal keeps the editor, the target and zero acceptance facts (M4T02S4-202).
 fn deliver_input(app: &mut App, exchange_id: &str, sent: Option<Sent>) {
     let Some(sent) = sent else {
-        app.release_submit_hold();
-        app.outcome(
+        app.discard_unsent(
             exchange_id,
             Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
         );
         return;
     };
     // 202 wins over a later ResumeRun refusal: the input itself was accepted.
-    if sent.awaiting.is_some() {
-        app.accept_held_draft();
-    } else if sent.said.iter().any(|line| line.contains("未接受")) {
-        // Drop the optimistic `你：` before the refusal is recorded, so it is a notice.
-        app.restore_unaccepted_draft();
-    } else {
-        app.release_submit_hold();
-    }
     if let Some(command) = sent.awaiting {
+        app.accept_pending(exchange_id);
         app.bind_command(exchange_id, &command);
+        for line in sent.said {
+            app.outcome(exchange_id, said_outcome(line));
+        }
+        return;
     }
-    for line in sent.said {
-        app.outcome(exchange_id, said_outcome(line));
-    }
+    app.refuse_pending(exchange_id, sent.said.join("；"));
 }
 
 /// Record a SetMode the worker already submitted. A stale `expected_revision` is one refusal and does not
@@ -1013,10 +1029,8 @@ fn attach_to(
         .or(run["state"].as_str())
         .unwrap_or_default()
         .to_owned();
-    let snapshot_h = run["watermark"].as_i64().unwrap_or(0);
-    *link = Some(conn.link(run_id, snapshot_h));
+    *link = Some(conn.link(run_id));
     app.attach(run_id, &label);
-    app.bind_snapshot(snapshot_h);
     app.projection(&run);
     load_inputs_history(app, conn, &run);
     app.tracking(&run["projection"]["degraded_tracking"]);
@@ -1084,7 +1098,9 @@ fn load_next_inputs_page(app: &mut App, conn: &Conn, req: InputsPageRequest) {
             let expired = failure.status == Some(410) || failure.code == "CURSOR_EXPIRED";
             app.inputs_page_failed(&req, expired);
             if expired {
-                app.note_expired_snapshot(failure.snapshot_watermark.unwrap_or(req.watermark));
+                // The body's top-level `snapshot_watermark`, or that it is missing. The request's
+                // own H is not a stand-in (M4T02S4-108/201).
+                app.note_expired_snapshot(failure.snapshot_watermark);
                 if let Ok(reply) =
                     conn.get(&format!("/v1/runs/{}", crate::client::encode(&req.run_id)))
                     && reply.status == 200
@@ -1130,6 +1146,7 @@ fn blocks_on_submit(request: &Request) -> bool {
 
 /// The worker's body. One job, then one effect. No terminal, no `say!`, no `signals::wait`.
 fn execute(job: worker::Job) -> worker::Effect {
+    debug_worker_panic();
     let port = CmdPort {
         project: job.endpoint.project.clone(),
         host: Arc::clone(&job.endpoint.host),
@@ -1212,10 +1229,39 @@ fn execute(job: worker::Job) -> worker::Effect {
         },
     };
     worker::Effect {
-        generation: job.generation,
         exchange_id: job.exchange_id,
         work: job.work,
         done,
+    }
+}
+
+/// Debug builds only: `HOH_DEBUG_TUI_COMMAND_LOG=<path>` also gets `{"bound": id}` when the draw
+/// thread binds a command id before queueing it, so the PTY test can compare it with the id of
+/// the first POST (M4T02S4-109). Release builds write nothing.
+fn debug_bound_command(command_id: &str) {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_COMMAND_LOG")
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(file, "{}", json!({ "bound": command_id }));
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = command_id;
+}
+
+/// Debug builds only: `HOH_DEBUG_TUI_WORKER_PANIC=<path>` makes the next command job panic once
+/// while the file exists (the job removes it), so the PTY test sees the worker's panic caught
+/// and the terminal kept (M4T02S4-105). Release builds have no such entry.
+fn debug_worker_panic() {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_WORKER_PANIC")
+        && std::fs::remove_file(&path).is_ok()
+    {
+        panic!("HOH_DEBUG_TUI_WORKER_PANIC: a worker panic asked for by the PTY test");
     }
 }
 
@@ -1277,7 +1323,7 @@ fn apply_start(
 ) {
     match result {
         Ok(run_id) => {
-            app.accept_held_draft();
+            app.accept_pending(exchange_id);
             if let Err(why) = attach_to(app, conn, link, &run_id) {
                 app.outcome(
                     exchange_id,
@@ -1294,28 +1340,32 @@ fn apply_start(
             );
         }
         Err(f) => {
-            if f.status == Some(503) {
-                app.restore_unaccepted_draft();
-                app.outcome(
-                    exchange_id,
-                    Outcome::error(
-                        "未接受",
-                        format!("未提交：未接受：{}：{}", f.code, f.message),
-                    ),
-                );
+            let line = if f.status == Some(503) {
+                format!("未提交：未接受：{}：{}", f.code, f.message)
             } else {
-                app.release_submit_hold();
-                app.outcome(
-                    exchange_id,
-                    Outcome::error("未提交", format!("未提交：{}：{}", f.code, f.message)),
-                );
-            }
+                format!("未提交：{}：{}", f.code, f.message)
+            };
+            app.refuse_pending(exchange_id, line);
         }
     }
 }
 
 fn apply_effect(app: &mut App, conn: &Conn, link: &mut Option<Link>, effect: worker::Effect) {
     let exchange_id = effect.exchange_id;
+    if let worker::Done::Panicked(why) = effect.done {
+        // Whether the POST reached the host is unknown: no acceptance is claimed (M4T02S4-105).
+        let line = format!("结果未知：命令线程出错（{why}），未确认受理");
+        match effect.work {
+            worker::Work::Control(kind) => control(app, &kind, format!("{kind} 未能确认：{line}")),
+            worker::Work::Bound(
+                Request::Input(_) | Request::InputTo { .. } | Request::Start { .. },
+            ) => app.refuse_pending(&exchange_id, format!("输入{line}")),
+            worker::Work::Bound(_) => {
+                app.outcome(&exchange_id, Outcome::error("未能确认", line));
+            }
+        }
+        return;
+    }
     match effect.work {
         worker::Work::Control(_) => {
             let worker::Done::Control { kind, line } = effect.done else {
@@ -1367,26 +1417,40 @@ fn dispatch_one(
     conn: &Conn,
     link: &mut Option<Link>,
     jobs: &std::sync::mpsc::Sender<worker::Job>,
-    generation: u64,
     exchange_id: String,
     request: Request,
 ) -> bool {
-    let send = |endpoint: worker::Endpoint, work: worker::Work, command_id: Option<String>| {
-        jobs.send(worker::Job {
-            generation,
-            exchange_id: exchange_id.clone(),
-            endpoint,
-            work,
-            command_id,
-        })
-        .is_ok()
+    let send = |app: &mut App,
+                endpoint: worker::Endpoint,
+                work: worker::Work,
+                command_id: Option<String>| {
+        let queued = jobs
+            .send(worker::Job {
+                exchange_id: exchange_id.clone(),
+                endpoint,
+                work,
+                command_id,
+            })
+            .is_ok();
+        if !queued {
+            // The worker is gone (M4T02S4-105): nothing was sent.
+            let line = "未发送：命令线程已退出，脱离后重新附着可再试".to_owned();
+            if app.submit_is_in_flight() {
+                app.refuse_pending(&exchange_id, format!("输入{line}"));
+            } else {
+                app.outcome(&exchange_id, Outcome::error("未发送", line));
+            }
+        }
+        queued
     };
     if matches!(request, Request::Start { .. }) {
         // Bind before the worker POSTs. The acceptance echo can arrive on the next
         // poll, before this effect is applied, and must find this exchange.
         let command_id = crate::client::new_id();
         app.bind_command(&exchange_id, &command_id);
+        debug_bound_command(&command_id);
         return send(
+            app,
             endpoint_of_conn(conn),
             worker::Work::Bound(request),
             Some(command_id),
@@ -1403,7 +1467,12 @@ fn dispatch_one(
         }
         let mode = app.next_mode();
         let endpoint = endpoint_of(current);
-        return send(endpoint, worker::Work::Bound(Request::SetMode(mode)), None);
+        return send(
+            app,
+            endpoint,
+            worker::Work::Bound(Request::SetMode(mode)),
+            None,
+        );
     }
     if blocks_on_submit(&request) {
         let Some(current) = link.as_ref() else {
@@ -1415,11 +1484,12 @@ fn dispatch_one(
             Request::Input(_) | Request::InputTo { .. } => {
                 let command_id = crate::client::new_id();
                 app.bind_command(&exchange_id, &command_id);
+                debug_bound_command(&command_id);
                 Some(command_id)
             }
             _ => None,
         };
-        return send(endpoint, worker::Work::Bound(request), command_id);
+        return send(app, endpoint, worker::Work::Bound(request), command_id);
     }
     perform(app, conn, link, &exchange_id, request);
     false
@@ -1432,7 +1502,6 @@ fn pump_requests(
     conn: &Conn,
     link: &mut Option<Link>,
     jobs: &std::sync::mpsc::Sender<worker::Job>,
-    generation: u64,
     held: &mut std::collections::VecDeque<(String, Request)>,
     in_flight: &mut u64,
 ) -> bool {
@@ -1442,13 +1511,13 @@ fn pump_requests(
     let mut dirty = false;
     while *in_flight == 0 {
         if held.is_empty() {
-            held.extend(app.take_bound_requests());
+            held.extend(app.take_held_requests());
         }
         let Some((exchange_id, request)) = held.pop_front() else {
             break;
         };
-        let queued = dispatch_one(app, conn, link, jobs, generation, exchange_id, request);
-        for item in app.take_bound_requests().into_iter().rev() {
+        let queued = dispatch_one(app, conn, link, jobs, exchange_id, request);
+        for item in app.take_held_requests().into_iter().rev() {
             held.push_front(item);
         }
         dirty = true;
@@ -1475,10 +1544,10 @@ fn event_loop(
     // `spawn` drops the `JoinHandle`. Returning from this loop drops both channels and does not
     // join, so detach is not ordered behind an in-flight POST or `busy_timeout` (ADR-041 S4).
     let (jobs, effects) = worker::spawn();
-    let generation = 1u64;
     let mut in_flight = 0u64;
+    let mut worker_gone = false;
     let mut held = std::collections::VecDeque::<(String, Request)>::new();
-    // Keys already in the read that set `submit_in_flight`, applied once that hold ends.
+    // Keys already in the read that put a submission in flight, applied once it is accepted.
     let mut deferred = std::collections::VecDeque::<HeldInput>::new();
     loop {
         let sig = signal.load(Ordering::SeqCst);
@@ -1490,30 +1559,34 @@ fn event_loop(
         {
             dirty = true;
         }
-        while let Ok(effect) = effects.try_recv() {
-            if effect.generation != generation {
-                continue;
+        loop {
+            match effects.try_recv() {
+                Ok(effect) => {
+                    in_flight = in_flight.saturating_sub(1);
+                    apply_effect(app, conn, link, effect);
+                    dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // Fatal for what was in flight, not for the shell: the terminal stays in TUI
+                    // mode until a normal exit (M4T02S4-105).
+                    if !worker_gone {
+                        worker_gone = true;
+                        in_flight = 0;
+                        app.lose_pending(
+                            "结果未知：命令线程已退出，未确认受理；脱离后重新附着可再试".to_owned(),
+                        );
+                        dirty = true;
+                    }
+                    break;
+                }
             }
-            in_flight = in_flight.saturating_sub(1);
-            apply_effect(app, conn, link, effect);
-            dirty = true;
         }
-        // A same-read tail waits until this hold ends, then becomes the next command.
-        if !app.submit_is_in_flight() && !deferred.is_empty() {
-            if let Some(exit) = flush_deferred(app, &mut deferred) {
-                return Ok(End::Left(exit));
-            }
-            dirty = true;
+        if let Some(end) = settle_tail(app, link, &jobs, &mut in_flight, &mut deferred, &mut dirty)
+        {
+            return Ok(end);
         }
-        if pump_requests(
-            app,
-            conn,
-            link,
-            &jobs,
-            generation,
-            &mut held,
-            &mut in_flight,
-        ) {
+        if pump_requests(app, conn, link, &jobs, &mut held, &mut in_flight) {
             dirty = true;
         }
         if resized.swap(false, Ordering::SeqCst) {
@@ -1558,25 +1631,9 @@ fn event_loop(
         ) {
             // Pause and cancel are sent and the shell stays (REQ-043 behaviour 6, ADR-021 decision 10).
             // The worker submits. This thread keeps drawing.
-            Some(End::Left(exit @ (Exit::Pause | Exit::Cancel))) => {
-                if let Some(current) = link.as_ref() {
-                    let kind = if exit == Exit::Pause {
-                        "PauseRun"
-                    } else {
-                        "CancelRun"
-                    };
-                    if jobs
-                        .send(worker::Job {
-                            generation,
-                            exchange_id: String::new(),
-                            endpoint: endpoint_of(current),
-                            work: worker::Work::Control(kind.to_owned()),
-                            command_id: None,
-                        })
-                        .is_ok()
-                    {
-                        in_flight += 1;
-                    }
+            Some(End::Left(exit)) => {
+                if let Some(end) = leave_or_control(app, link, &jobs, &mut in_flight, exit) {
+                    return Ok(end);
                 }
                 dirty = true;
             }
@@ -1584,33 +1641,15 @@ fn event_loop(
             None => {}
         }
         // Keys may have queued a command. Enqueue it before the next poll, still without waiting.
-        if pump_requests(
-            app,
-            conn,
-            link,
-            &jobs,
-            generation,
-            &mut held,
-            &mut in_flight,
-        ) {
+        if pump_requests(app, conn, link, &jobs, &mut held, &mut in_flight) {
             dirty = true;
         }
-        // A local refusal can end the hold without a worker effect. Apply the tail, then send it.
-        if !app.submit_is_in_flight() && !deferred.is_empty() {
-            if let Some(exit) = flush_deferred(app, &mut deferred) {
-                return Ok(End::Left(exit));
-            }
-            dirty = true;
+        // A local refusal can end the hold without a worker effect. Settle the tail, then send it.
+        if let Some(end) = settle_tail(app, link, &jobs, &mut in_flight, &mut deferred, &mut dirty)
+        {
+            return Ok(end);
         }
-        if pump_requests(
-            app,
-            conn,
-            link,
-            &jobs,
-            generation,
-            &mut held,
-            &mut in_flight,
-        ) {
+        if pump_requests(app, conn, link, &jobs, &mut held, &mut in_flight) {
             dirty = true;
         }
         // Draw the key before a scroll-triggered inputs GET and before the next `take_events`.
@@ -1622,6 +1661,68 @@ fn event_loop(
             paint(&mut terminal, app, &mut dirty)?;
         }
     }
+}
+
+/// A Ctrl+C menu choice. Pause and Cancel go to the worker and the shell stays; Detach (or any
+/// other way out) ends the loop. The same for a key typed now and one from a same-read tail
+/// (M4T02S4-114).
+fn leave_or_control(
+    app: &mut App,
+    link: &Option<Link>,
+    jobs: &std::sync::mpsc::Sender<worker::Job>,
+    in_flight: &mut u64,
+    exit: Exit,
+) -> Option<End> {
+    let kind = match exit {
+        Exit::Pause => "PauseRun",
+        Exit::Cancel => "CancelRun",
+        other => return Some(End::Left(other)),
+    };
+    if let Some(current) = link.as_ref() {
+        let queued = jobs
+            .send(worker::Job {
+                exchange_id: String::new(),
+                endpoint: endpoint_of(current),
+                work: worker::Work::Control(kind.to_owned()),
+                command_id: None,
+            })
+            .is_ok();
+        if queued {
+            *in_flight += 1;
+        } else {
+            control(app, kind, format!("{kind} 未发送：命令线程已退出"));
+        }
+    }
+    None
+}
+
+/// The same-read tail once the submission is no longer pending. After an acceptance it is typed
+/// as if just read. After a refusal it is dropped: its Enter must not carry the refused text
+/// into a new command (M4T02S4-104).
+fn settle_tail(
+    app: &mut App,
+    link: &Option<Link>,
+    jobs: &std::sync::mpsc::Sender<worker::Job>,
+    in_flight: &mut u64,
+    deferred: &mut std::collections::VecDeque<HeldInput>,
+    dirty: &mut bool,
+) -> Option<End> {
+    if app.submit_is_in_flight() {
+        return None;
+    }
+    if app.take_drop_tail() {
+        if !deferred.is_empty() {
+            deferred.clear();
+            *dirty = true;
+        }
+        return None;
+    }
+    if deferred.is_empty() {
+        return None;
+    }
+    *dirty = true;
+    let exit = flush_deferred(app, deferred)?;
+    leave_or_control(app, link, jobs, in_flight, exit)
 }
 
 /// One input that arrived in the same read as the Enter that put a host submit in flight.
@@ -1924,16 +2025,24 @@ fn answer_question(
 
 #[cfg(test)]
 mod debug_hooks_guard {
-    /// CTO decision Q4: every `HOH_DEBUG_TUI_*` hook in production `hoh-client` source must be
-    /// gated under `#[cfg(debug_assertions)]` so release builds compile none of those entries.
+    /// CTO decision Q4: every `HOH_DEBUG_TUI_*` hook in production `hoh-client` source, and the
+    /// host's `HOH_DEBUG_WRITER_WAIT`, must be gated under `#[cfg(debug_assertions)]` so release
+    /// builds compile none of those entries. The names found are compared with the exact list,
+    /// so a new hook outside the scanned files, or one the scan misses, fails (M4T02S4-206).
     #[test]
     fn s3_debug_tui_hooks_are_cfg_debug_assertions_only() {
-        let mut found = 0usize;
+        let mut found = std::collections::BTreeSet::new();
         for (name, source) in [
             ("tui.rs", include_str!("tui.rs")),
             ("client.rs", include_str!("client.rs")),
             ("tui/app.rs", include_str!("tui/app.rs")),
             ("tui/fold.rs", include_str!("tui/fold.rs")),
+            ("tui/terminal.rs", include_str!("tui/terminal.rs")),
+            ("tui/worker.rs", include_str!("tui/worker.rs")),
+            (
+                "hoh-core persistence/writer.rs",
+                include_str!("../../hoh-core/src/persistence/writer.rs"),
+            ),
         ] {
             let prod = match source.find("\n#[cfg(test)]\nmod ") {
                 Some(pos)
@@ -1959,10 +2068,19 @@ mod debug_hooks_guard {
             let lines: Vec<&str> = prod.lines().collect();
             for (idx, line) in lines.iter().enumerate() {
                 let trimmed = line.trim();
-                if trimmed.starts_with("//") || !trimmed.contains("HOH_DEBUG_TUI_") {
+                if trimmed.starts_with("//")
+                    || !(trimmed.contains("HOH_DEBUG_TUI_")
+                        || trimmed.contains("HOH_DEBUG_WRITER_WAIT"))
+                {
                     continue;
                 }
-                found += 1;
+                for (at, _) in trimmed.match_indices("HOH_DEBUG_") {
+                    let hook: String = trimmed[at..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_uppercase() || *c == '_')
+                        .collect();
+                    found.insert(hook.trim_end_matches('_').to_owned());
+                }
                 let mut guarded = false;
                 for back in (0..idx).rev() {
                     let prev = lines[back].trim();
@@ -1982,14 +2100,34 @@ mod debug_hooks_guard {
                 }
                 assert!(
                     guarded,
-                    "Q4 violation in {name}:{}: HOH_DEBUG_TUI_* must be inside #[cfg(debug_assertions)]: {trimmed}",
+                    "Q4 violation in {name}:{}: the hook must be inside #[cfg(debug_assertions)]: {trimmed}",
                     idx + 1
                 );
             }
         }
-        assert!(
-            found >= 6,
-            "expected all six HOH_DEBUG_TUI_* hooks to be checked, saw {found}"
+        let expected: std::collections::BTreeSet<String> = [
+            "HOH_DEBUG_TUI_COMMANDS",
+            "HOH_DEBUG_TUI_COMMAND_LOG",
+            "HOH_DEBUG_TUI_DRAFT",
+            "HOH_DEBUG_TUI_DROP_AFTER_SEQ",
+            "HOH_DEBUG_TUI_INPUTS_LIMIT",
+            "HOH_DEBUG_TUI_LINK_GATE",
+            "HOH_DEBUG_TUI_PANIC",
+            "HOH_DEBUG_TUI_REPLAY_GATE",
+            "HOH_DEBUG_TUI_RESTORE_GATE",
+            "HOH_DEBUG_TUI_SENDINPUT_REVISION",
+            "HOH_DEBUG_TUI_SEQS",
+            "HOH_DEBUG_TUI_SETMODE_REVISION",
+            "HOH_DEBUG_TUI_SSE_LAST_EVENT_ID",
+            "HOH_DEBUG_TUI_WORKER_PANIC",
+            "HOH_DEBUG_WRITER_WAIT",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            found, expected,
+            "the debug hooks checked are not the known set"
         );
     }
 }
