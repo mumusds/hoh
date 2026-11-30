@@ -124,6 +124,54 @@ fn cr046_rev1_rebuilding_skips_facts_and_lower_h_errors() -> R {
     Ok(())
 }
 
+/// CR046-403: an active ready generation that has not indexed through H does not serve H.
+#[test]
+fn cr046_403_active_ready_index_behind_h_reads_as_rebuilding() -> R {
+    let conn = db()?;
+    add_run(&conn, "r0")?;
+    finish_winner(&conn, "r0", "c0", 1)?;
+    conn.execute_batch("BEGIN")?;
+    let max = crate::persistence::commands::max_seq(&conn)?;
+    let ready = status(&conn)?;
+    assert!(
+        ready.index_ready && ready.indexed_through == max,
+        "{ready:?}"
+    );
+    let mut stats = QueryStats::default();
+    let ui = read_in_tx_counted(&conn, "r0", "p", max, 0, &mut stats)?;
+    assert!(
+        ui.baseline.commit.is_some(),
+        "fixture serves H while indexed through H"
+    );
+    conn.execute(
+        "UPDATE ui_index_generations SET indexed_through=?1 WHERE generation=?2 AND active=1 AND index_ready=1",
+        params![max - 1, ready.generation],
+    )?;
+    let behind = status(&conn)?;
+    assert!(
+        behind.index_ready && behind.indexed_through == max - 1,
+        "{behind:?}"
+    );
+    let mut stats = QueryStats::default();
+    let ui = read_in_tx_counted(&conn, "r0", "p", max, 0, &mut stats)?;
+    let wire = serde_json::to_value(&ui)?;
+    assert_eq!(
+        wire["index_status"],
+        json!({"state":"rebuilding","generation":null,"indexed_through":null}),
+        "{wire}"
+    );
+    assert_eq!(wire["baseline"], json!({"commit":null,"source":null}));
+    for field in ["run_baseline", "last_activity", "task"] {
+        assert!(wire[field].is_null(), "{field}: {wire}");
+    }
+    assert_eq!(
+        stats.statements, 3,
+        "watermark + spec + serving, no fact query"
+    );
+    conn.execute_batch("ROLLBACK")?;
+    Ok(())
+}
+
 #[test]
 fn cr046_rev1_live_equals_backfill_on_the_review_sequences() -> R {
     let mut conn = db()?;
