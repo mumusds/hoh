@@ -621,3 +621,82 @@ fn s4fix1_mr4_nonzero_exit_refused_even_with_all_paths_on_stdout() -> R {
     );
     Ok(())
 }
+
+// M4T05S4-300 (round 2, reviewer 1): the guard's paths are relative to the project, so a project
+// directory whose name starts with ':' is never read as pathspec magic (':' -> the toplevel's own
+// `.hoh/exports`, '::x' -> the sibling `x/.hoh/exports`).
+#[test]
+fn s4fix1_r2_300_colon_project_directory_is_not_pathspec_magic() -> R {
+    let dir = project(true)?;
+    let sibling = dir.path().join("x");
+    std::fs::create_dir(&sibling)?;
+    hoh_core::state_dir::ensure(&sibling.join(".hoh"))?;
+    for name in [":", "::x"] {
+        let project = dir.path().join(name);
+        std::fs::create_dir(&project)?;
+        hoh_core::state_dir::ensure(&project.join(".hoh"))?;
+        let first = export_plain_text(&project, Direct::shared(), "file", "public text")?;
+        assert_eq!(std::fs::read(&first.path)?, b"public text", "{name}");
+        assert!(git_status_porcelain(dir.path())?.is_empty(), "{name}");
+
+        std::fs::remove_file(project.join(".hoh/.gitignore"))?;
+        let refused = export_plain_text(&project, Direct::shared(), "file", "other text");
+        assert!(
+            matches!(refused, Err(ExportError::IgnoreRuleMissing { .. })),
+            "{name}: another directory's ignore rule stood in for the project's: {refused:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(project.join(".hoh/exports"))?.count(),
+            1,
+            "{name}: only the first export exists"
+        );
+        hoh_core::state_dir::ensure(&project.join(".hoh"))?;
+    }
+    assert!(git_status_porcelain(dir.path())?.is_empty());
+    Ok(())
+}
+
+// M4T05S4-301 (round 2, reviewer 1): the exports-directory identity check that follows the first
+// ignore check has a negative of its own. The directory is moved to a place git does not ignore
+// while the third git call (check-ignore) runs; the export stops before it creates any file.
+#[test]
+fn s4fix1_r2_301_exports_moved_during_first_check_is_refused_before_create() -> R {
+    let dir = project(true)?;
+    let exports = dir.path().join(".hoh/exports");
+    std::fs::create_dir(&exports)?;
+    let moved = dir.path().join("moved-exports");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    let (from, to) = (exports.clone(), moved.clone());
+    let spawner = hooked(move |call, _| {
+        seen.store(call, Ordering::SeqCst);
+        if call == 3 {
+            std::fs::rename(&from, &to)?;
+            std::fs::create_dir(&from)?;
+        }
+        Ok(())
+    });
+    let steps = Mutex::new(Vec::new());
+    let result =
+        export_plain_text_with_fault(dir.path(), spawner, "file", "public text", &|step| {
+            steps.lock().unwrap().push(step);
+            Ok(())
+        });
+    assert!(
+        matches!(&result, Err(ExportError::Io { message, .. }) if message.contains("exports directory identity changed")),
+        "{result:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "refused before the second ignore check"
+    );
+    assert!(
+        steps.lock().unwrap().is_empty(),
+        "no write step was reached"
+    );
+    assert_eq!(std::fs::read_dir(&moved)?.count(), 0);
+    assert_eq!(std::fs::read_dir(&exports)?.count(), 0);
+    assert!(git_status_porcelain(dir.path())?.is_empty());
+    Ok(())
+}
