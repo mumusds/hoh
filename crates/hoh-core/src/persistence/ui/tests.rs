@@ -1470,3 +1470,125 @@ fn test_064_01_m4t03s5_956_version_1_checkpoint_carrying_handoff_tuple_is_refuse
     assert_eq!(resumed.pending_key, None);
     Ok(())
 }
+
+fn append_as(conn: &Connection, event_id: &str, kind: &str, payload: Value) -> R<i64> {
+    let seq: i64 = conn.query_row("SELECT coalesce(max(seq),0)+1 FROM events", [], |r| {
+        r.get(0)
+    })?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r',?2,?3,'now')",
+        params![event_id, kind, payload.to_string()],
+    )?;
+    inserted(conn, seq, Some("r"), kind, &payload)?;
+    Ok(seq)
+}
+
+fn indexed(conn: &Connection, seq: i64) -> R<(i64, Option<String>)> {
+    Ok(conn.query_row(
+        "SELECT effective,(SELECT payload_json->>'detail' FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.source_seq')=?1) FROM ui_event_index WHERE generation=1 AND seq=?1",
+        [seq],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+#[test]
+fn test_064_01_cr044_legacy_round_closed_closes_verifiers_by_opened_identity() -> R {
+    // M4T03S5-803 (Pi's probe): a `verification.round_closed` without the additive `tasks` object closes the
+    // round's verifiers through the identity of its `verification.round_opened` event.
+    let conn = db()?;
+    conn.execute_batch("INSERT INTO specs VALUES('s','p',printf('%064d',1),1);
+        INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('rnd/task/qa','r','s','READY','qa',0,1);
+        INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('rnd/task/reviewer','r','s','READY','reviewer',0,1);")?;
+    let opened = append_as(
+        &conn,
+        "rnd/opened",
+        "verification.round_opened",
+        json!({"round_id":"rnd","tasks":{"qa":"rnd/task/qa","reviewer":"rnd/task/reviewer"}}),
+    )?;
+    let births: Vec<String> = conn
+        .prepare("SELECT task_id FROM ui_task_facts WHERE generation=1 AND seq=?1 AND birth=1 ORDER BY task_id")?
+        .query_map([opened], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(births, ["rnd/task/qa", "rnd/task/reviewer"]);
+    for verifier in ["rnd/task/qa", "rnd/task/reviewer"] {
+        append(
+            &conn,
+            "task.implemented",
+            json!({"task_id":verifier,"task_transition":{"from":"READY","to":"IMPLEMENTED"}}),
+        )?;
+    }
+    let head = |id: &str| -> R<String> {
+        Ok(conn.query_row(
+            "SELECT state FROM ui_task_heads WHERE generation=1 AND task_id=?1",
+            [id],
+            |r| r.get(0),
+        )?)
+    };
+    assert_eq!(head("rnd/task/qa")?, "IMPLEMENTED");
+    let closed = append(
+        &conn,
+        "verification.round_closed",
+        json!({"round_id":"rnd","published":[]}),
+    )?;
+    assert_eq!(
+        indexed(&conn, closed)?,
+        (1, None),
+        "the legacy close is projected"
+    );
+    assert_eq!(head("rnd/task/qa")?, "ACCEPTED");
+    assert_eq!(head("rnd/task/reviewer")?, "ACCEPTED");
+    // Negative: a legacy close whose round was never opened is diagnosed, never a guessed acceptance.
+    let before: i64 = conn.query_row(
+        "SELECT count(*) FROM events WHERE kind='runner.diagnostic'",
+        [],
+        |r| r.get(0),
+    )?;
+    let unknown = append(
+        &conn,
+        "verification.round_closed",
+        json!({"round_id":"no-such-round","published":[]}),
+    )?;
+    assert_eq!(
+        indexed(&conn, unknown)?.0,
+        0,
+        "an unresolvable close is ineffective"
+    );
+    assert_eq!(
+        indexed(&conn, unknown)?.1.as_deref(),
+        Some("verification.round_closed: missing round no-such-round")
+    );
+    let after: i64 = conn.query_row(
+        "SELECT count(*) FROM events WHERE kind='runner.diagnostic'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(after, before + 1);
+    assert_eq!(
+        head("rnd/task/qa")?,
+        "ACCEPTED",
+        "the failed close changes nothing"
+    );
+    // The same source replayed by backfill into a new generation agrees with the live projection.
+    let mut conn = conn;
+    begin_new_generation(&conn, 1, unknown)?;
+    let mut rebuilt = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+    let mut batches = 1;
+    while !rebuilt.index_ready {
+        rebuilt = backfill(&mut conn, &super::super::writer::Ctx::quiet())?;
+        batches += 1;
+        assert!(batches < 10);
+    }
+    assert!(rebuilt.indexed_through >= unknown);
+    let facts = |c: &Connection, g: i64| -> R<Vec<String>> {
+        Ok(c.prepare("SELECT json_array(seq,task_id,birth,state) FROM ui_task_facts WHERE generation=?1 ORDER BY seq,task_id")?
+            .query_map([g], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    };
+    assert_eq!(facts(&conn, rebuilt.generation)?, facts(&conn, 1)?);
+    let replayed: i64 = conn.query_row(
+        "SELECT effective FROM ui_event_index WHERE generation=?1 AND seq=?2",
+        params![rebuilt.generation, closed],
+        |r| r.get(0),
+    )?;
+    assert_eq!(replayed, 1, "backfill projects the legacy close too");
+    Ok(())
+}
