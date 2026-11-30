@@ -409,12 +409,12 @@ fn content_range_end_must_be_before_total_length() -> R {
 #[test]
 fn content_range_rejects_a_mismatched_start() -> R {
     let sha = sha64();
-    // Asked 0-3 (4 bytes). The header starts at 1 and its total is still valid, so only the
-    // start/end check refuses it (M3).
-    let stub = ScriptedHost::start(vec![range_206(&sha, Some("bytes 1-4/100"), b"abcd")])?;
+    // Asked 0-3 (4 bytes). The header's end, total and the body length all agree with the request;
+    // only its start (1) differs, so only the start comparison can refuse it (M3, M4T05S3-200).
+    let stub = ScriptedHost::start(vec![range_206(&sha, Some("bytes 1-3/100"), b"abcd")])?;
     let err = get_range(&stub.host(), "obj", &sha, 0, 3).expect_err("mismatched start");
     assert_eq!(err.kind, ReaderErrorKind::UnexpectedResponse, "{err:?}");
-    assert!(err.detail.contains("Content-Range"), "{err:?}");
+    assert!(err.detail.contains("is not bytes 0-3"), "{err:?}");
     Ok(())
 }
 
