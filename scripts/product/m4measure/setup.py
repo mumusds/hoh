@@ -313,9 +313,15 @@ class Chain:
             bound.sleep(0.05)
         raise StepFailed(step, f'{what}: not observed within {seconds}s; last events: {self.events[-5:]}')
 
+    def caught_up(self, step, snapshot, what):
+        """Wait until this connection's SSE buffer reached the snapshot's watermark, so a match on the buffer sees
+        every event the snapshot reflects (M4T03R23-200: the projection can be ahead of this connection's stream)."""
+        self.wait(step, f'SSE caught up to {what}',
+                  lambda: self.events and self.events[-1]['seq'] >= snapshot['watermark'])
+
     def quiescent(self, step, run):
         snapshot = self.snapshot(run)
-        self.wait(step, 'SSE caught up to the cancellation', lambda: self.events and self.events[-1]['seq'] >= snapshot['watermark'])
+        self.caught_up(step, snapshot, 'the cancellation')
         tasks = self.tasks(run)
         # The task API joins the permanent lease slot (leases.rs:1-8): a historical lease is no live Attempt.
         check(step, all(t['state'] in TERMINAL_TASK for t in tasks), tasks)
@@ -352,6 +358,7 @@ class Chain:
         snapshot = self.snapshot(draft)
         check(3, snapshot['state'] == 'BLOCKED' and snapshot['projection']['mode'] == 'BUILD', snapshot)
         check(3, len(snapshot['projection']['questions']) == 1, snapshot)
+        self.caught_up(3, snapshot, 'the BLOCKED snapshot')
         questions = self.matching('question.asked', draft)
         check(3, len(questions) == 1 and questions[0]['payload']['reason'] == 'no_spec', questions)
         self.step(3, {'snapshot': snapshot, 'questions': questions})
@@ -421,7 +428,9 @@ class Chain:
         check(12, reports[0]['payload']['status'] == 'PASS' and not reports[0]['payload']['reasons'], reports)
         check(12, reports[0]['payload']['spec_id'] == approved[0]['payload']['spec_id'], reports)
         self.step(12, reports)
-        self.wait(11, 'load RUNNING', lambda: self.snapshot(load)['state'] == 'RUNNING')
+        running_snapshot = self.wait(11, 'load RUNNING',
+                                     lambda: (lambda s: s if s['state'] == 'RUNNING' else None)(self.snapshot(load)))
+        self.caught_up(11, running_snapshot, 'the RUNNING snapshot')
         applied = self.matching('decision.applied', load)
         imports = [e for e in applied if e['payload']['kind'] == 'create_tasks']
         check(11, len(imports) == 1 and len(self.matching('plan.imported', load)) == 1, applied)
