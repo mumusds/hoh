@@ -560,6 +560,8 @@ impl Host {
             sse_stats: http::SseHostStats::default(),
             #[cfg(debug_assertions)]
             collect_before_artifact_search_open: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            before_artifact_search_file_open: Mutex::new(None),
         });
         // What the host starts (super::begun) keeps its shared state, and with it the store whose writer holds the
         // project's lock (ADR-016 decision 12): the lock goes only once every counted task and step has ended
@@ -758,6 +760,20 @@ impl Host {
             .collect_before_artifact_search_open
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(grace);
+    }
+
+    /// Debug builds only (M4LOW4-004): the next `searchArtifact` request calls `hook` with the file's path on its
+    /// search thread after every path check and right before it opens the file, so a test can swap the file there.
+    #[cfg(debug_assertions)]
+    pub fn debug_before_artifact_search_file_open(
+        &self,
+        hook: impl FnOnce(&std::path::Path) + Send + 'static,
+    ) {
+        *self
+            .shared
+            .before_artifact_search_file_open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
     /// How many event streams are open now (docs/adr/ADR-021.md decision 6: an attach that does not pick a run

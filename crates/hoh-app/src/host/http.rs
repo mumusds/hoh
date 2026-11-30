@@ -93,7 +93,15 @@ pub(super) struct Shared {
     /// race the route must answer with `collected`. The product never sets it.
     #[cfg(debug_assertions)]
     pub(super) collect_before_artifact_search_open: Mutex<Option<std::time::Duration>>,
+    /// Debug builds only (M4LOW4-004): when set, the next `searchArtifact` request runs this hook with the file's
+    /// path right before it opens the file, after every path check. The product never sets it.
+    #[cfg(debug_assertions)]
+    pub(super) before_artifact_search_file_open: Mutex<Option<ArtifactSearchOpenHook>>,
 }
+
+/// A test's hook run once before a `searchArtifact` file open (debug builds only, M4LOW4-004).
+#[cfg(debug_assertions)]
+pub(super) type ArtifactSearchOpenHook = Box<dyn FnOnce(&std::path::Path) + Send>;
 
 /// One open event stream, counted while it lives.
 struct Subscribed(Arc<Shared>);

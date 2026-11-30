@@ -344,6 +344,20 @@ async fn debug_collect_before_open(shared: &Arc<Shared>) {
     }
 }
 
+/// Debug seam (M4LOW4-004): when a test asked for it, this one search runs the test's hook on its search thread with
+/// the file's path, after every path check and right before the open, so the file can be swapped in that window.
+#[cfg(debug_assertions)]
+fn debug_before_file_open(shared: &Shared, path: &Path) {
+    let hook = shared
+        .before_artifact_search_file_open
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(hook) = hook {
+        hook(path);
+    }
+}
+
 fn resolve_artifact_path(root: &Path, rel: &str) -> Option<PathBuf> {
     if rel.is_empty() {
         return None;
@@ -359,6 +373,16 @@ fn resolve_artifact_path(root: &Path, rel: &str) -> Option<PathBuf> {
         }
     }
     Some(root.join(p))
+}
+
+fn open_nonblocking(path: &Path) -> std::io::Result<File> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(File::from(fd))
 }
 
 fn map_open_err(err: std::io::Error) -> SearchError {
@@ -394,32 +418,28 @@ fn run_search(
         });
     };
 
-    // Refuse symlinks that escape the project root.
-    if let Ok(smeta) = std::fs::symlink_metadata(&full_path)
-        && smeta.file_type().is_symlink()
-    {
-        let root_canon = std::fs::canonicalize(&shared.root).map_err(map_open_err)?;
-        let target_canon = std::fs::canonicalize(&full_path).map_err(map_open_err)?;
-        if !target_canon.starts_with(&root_canon) {
-            return Err(SearchError::NotFound {
-                reason: "missing_file",
-                message: "artifact symlink escapes project root".to_owned(),
-            });
+    // Refuse symlinks that escape the project root; one inside it is opened at its resolved target.
+    let open_path = match std::fs::symlink_metadata(&full_path) {
+        Ok(smeta) if smeta.file_type().is_symlink() => {
+            let root_canon = std::fs::canonicalize(&shared.root).map_err(map_open_err)?;
+            let target_canon = std::fs::canonicalize(&full_path).map_err(map_open_err)?;
+            if !target_canon.starts_with(&root_canon) {
+                return Err(SearchError::NotFound {
+                    reason: "missing_file",
+                    message: "artifact symlink escapes project root".to_owned(),
+                });
+            }
+            target_canon
         }
-    }
+        _ => full_path,
+    };
 
-    // The type is checked before `File::open` (M4T03S5-205): opening a FIFO for reading blocks until a writer
-    // appears, which would pin this begun-counted thread and hang the host's shutdown. `metadata` follows a symlink
-    // already checked above and stats a FIFO without opening it.
-    let meta = std::fs::metadata(&full_path).map_err(map_open_err)?;
-    if !meta.is_file() {
-        return Err(SearchError::Unreadable {
-            reason: "io",
-            retryable: false,
-            message: "artifact path is not a regular file".to_owned(),
-        });
-    }
-    let mut file = File::open(&full_path).map_err(map_open_err)?;
+    // Opened as `GET /v1/artifacts/{id}` and `objects::open_relative` open (M4T03S5-205, M4LOW4-004): nonblocking,
+    // so a FIFO put at the path after the checks above never waits for a writer on this begun-counted thread, and
+    // without following a final symlink put there; the type is checked on the open descriptor.
+    #[cfg(debug_assertions)]
+    debug_before_file_open(shared, &open_path);
+    let mut file = open_nonblocking(&open_path).map_err(map_open_err)?;
     let meta = file.metadata().map_err(map_open_err)?;
     if !meta.is_file() {
         return Err(SearchError::Unreadable {
