@@ -5829,6 +5829,8 @@ fn reviewer_r2_expired_cursor_same_h_refresh_must_restart_paging() {
             "410 Gone",
             serde_json::json!({"code": "CURSOR_EXPIRED", "message": "generation expired", "snapshot_watermark": 10}),
         ),
+        // ADR-041 S4: the 410 handler getRuns, then refetches the first page at the same H.
+        ("200 OK", s3_q6_run_json("R-expired", 10)),
         (
             "200 OK",
             serde_json::json!({"items": [s3_q6_item_json("old", 1)], "next_cursor": "generation2-page2", "watermark": 10}),
@@ -5837,25 +5839,35 @@ fn reviewer_r2_expired_cursor_same_h_refresh_must_restart_paging() {
     let conn = super::Conn::new(dir.path(), host);
     let mut app = App::open(dir.path());
     app.attach("R-expired", "RUNNING");
-    let mut snapshot = s3_q6_run_json("R-expired", 10);
+    let snapshot = s3_q6_run_json("R-expired", 10);
     app.projection(&snapshot);
     super::load_inputs_history(&mut app, &conn, &snapshot);
     let _ = screen(&app, 120, 24);
     app.key(key(KeyCode::PageUp));
     let req = app.take_pending_inputs_page().expect("first continuation");
     super::load_next_inputs_page(&mut app, &conn, req);
-    snapshot["projection"]["ui"]["index_status"]["generation"] = serde_json::json!(2);
-    app.projection(&snapshot);
-    super::load_inputs_history(&mut app, &conn, &snapshot);
-    let _ = screen(&app, 120, 24);
+    let shown = screen(&app, 120, 24).join("\n");
+    assert!(
+        shown.contains("分页已过期，快照水位 10"),
+        "410 must name the top-level snapshot watermark:\n{shown}"
+    );
     app.key(key(KeyCode::PageUp));
     let retry = app.take_pending_inputs_page();
     stop.store(true, Ordering::SeqCst);
     handle.join().expect("server join");
+    let paths = seen.lock().unwrap().clone();
     assert_eq!(
-        seen.lock().unwrap().len(),
-        3,
-        "fresh same-H snapshot after 410 must re-fetch the first page; history is otherwise permanently truncated"
+        paths.len(),
+        4,
+        "410 must getRun and re-fetch the first page at the same H: {paths:?}"
+    );
+    assert!(
+        paths[2].contains("/v1/runs/") && !paths[2].contains("/inputs"),
+        "the refetch starts with getRun: {paths:?}"
+    );
+    assert!(
+        paths[3].contains("/inputs") && !paths[3].contains("cursor="),
+        "the same-H refresh restarts at the first page: {paths:?}"
     );
     assert_eq!(
         retry.expect("new generation continuation").cursor,

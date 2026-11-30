@@ -1271,6 +1271,12 @@ impl App {
         true
     }
 
+    /// Say that a scrolled inputs page expired, naming the top-level `snapshot_watermark`
+    /// (ADR-041 S4). The editor, the anchor and any held draft stay as they are.
+    pub fn note_expired_snapshot(&mut self, watermark: i64) {
+        self.say(format!("分页已过期，快照水位 {watermark}"));
+    }
+
     /// Record a failed scroll-triggered page load without fabricating empty history.
     /// On 410 `CURSOR_EXPIRED`, stop reusing the expired cursor until the next snapshot refresh;
     /// on transient errors (e.g. 503), retain the cursor so a later scroll can retry.

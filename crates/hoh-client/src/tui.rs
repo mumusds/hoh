@@ -980,9 +980,9 @@ fn load_inputs_history(app: &mut App, conn: &Conn, run: &Value) {
     if app.attached_run_id() == Some(run_id) && app.inputs_watermark() == Some(watermark) {
         return;
     }
-    let limit = usize::try_from(page_ref["limit"].as_u64().unwrap_or(100))
-        .unwrap_or(100)
-        .clamp(1, 500);
+    let limit = inputs_page_limit(
+        usize::try_from(page_ref["limit"].as_u64().unwrap_or(100)).unwrap_or(100),
+    );
     let cursor = page_ref["cursor"].as_str();
     let Ok(page) = conn.inputs_page(run_id, Some(watermark), limit, cursor) else {
         return;
@@ -992,6 +992,10 @@ fn load_inputs_history(app: &mut App, conn: &Conn, run: &Value) {
 
 /// Fetch one scroll-triggered continuation page at `req.watermark` (CTO Q6).
 /// Ignores pages whose returned watermark differs from `req.watermark`.
+///
+/// A 410 `CURSOR_EXPIRED` keeps the history, says the top-level `snapshot_watermark`,
+/// and refetches getRun plus the first inputs page. Decision 27 treats the paging
+/// identity as invalid, so that refetch runs even when H did not move (ADR-041 S4).
 fn load_next_inputs_page(app: &mut App, conn: &Conn, req: InputsPageRequest) {
     match conn.inputs_page(
         &req.run_id,
@@ -1005,6 +1009,17 @@ fn load_next_inputs_page(app: &mut App, conn: &Conn, req: InputsPageRequest) {
         Err(failure) => {
             let expired = failure.status == Some(410) || failure.code == "CURSOR_EXPIRED";
             app.inputs_page_failed(&req, expired);
+            if expired {
+                app.note_expired_snapshot(failure.snapshot_watermark.unwrap_or(req.watermark));
+                if let Ok(reply) =
+                    conn.get(&format!("/v1/runs/{}", crate::client::encode(&req.run_id)))
+                    && reply.status == 200
+                {
+                    let run = reply.json();
+                    app.projection(&run);
+                    load_inputs_history(app, conn, &run);
+                }
+            }
         }
     }
 }
@@ -1545,6 +1560,20 @@ fn received_trace() -> Option<std::fs::File> {
             .ok();
     }
     None
+}
+
+/// Page size for `GET /v1/runs/{id}/inputs`.
+///
+/// Debug builds read `HOH_DEBUG_TUI_INPUTS_LIMIT` (clamped to 1..=500) so a PTY test can
+/// obtain a real `next_cursor` from two inputs. Release builds keep the projection's limit.
+fn inputs_page_limit(page_limit: usize) -> usize {
+    #[cfg(debug_assertions)]
+    if let Ok(raw) = std::env::var("HOH_DEBUG_TUI_INPUTS_LIMIT")
+        && let Ok(limit) = raw.trim().parse::<usize>()
+    {
+        return limit.clamp(1, 500);
+    }
+    page_limit.clamp(1, 500)
 }
 
 /// Debug builds only: `HOH_DEBUG_TUI_SETMODE_REVISION` forces the next SetMode's `expected_revision`.
