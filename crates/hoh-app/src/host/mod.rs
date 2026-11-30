@@ -40,6 +40,7 @@ mod suites;
 mod tests;
 mod watchdog;
 pub use http::SseMetrics;
+pub use http::sse_cursor_expired_field_names;
 pub use processes::ATTEMPT_ENV;
 pub use reconcile::ReconcileSettings;
 pub use runner::{Executor, Gate, Outcome, Refusal, RunnerConfig, RunnerPoint, Started, Work};

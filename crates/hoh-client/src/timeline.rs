@@ -308,5 +308,11 @@ impl TimelineFold {
     }
 }
 
+/// The trace-label priority shared with the host (REQ-013 AC-013-03): stale, then orphan, then broken, then current.
+/// The fold does not call this and does not order blocks by time.
+pub fn trace_label(facts: hoh_core::trace::ChainFacts) -> hoh_core::trace::TraceLabel {
+    hoh_core::trace::label(facts)
+}
+
 #[cfg(test)]
 mod tests;

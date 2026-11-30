@@ -429,19 +429,17 @@ fn query_in_tx(
                 Some(first) => (Some(first.spec_id.clone()), Some(first.spec_revision)),
                 None => (None, None),
             };
-            // Single deterministic diagnostic label (CR-028 AC-013-03 precedence: broken -> stale -> orphan -> current).
-            let diagnostic = if resolved_state.is_none() || row.artifact.is_none() {
-                "broken".to_owned()
-            } else if resolved_state.as_deref() == Some("STALE") || results.iter().any(|r| r.stale)
-            {
-                "stale".to_owned()
-            } else if current_candidate.as_deref() != Some(row.candidate_id.as_str())
-                || results.iter().any(|r| r.orphan)
-            {
-                "orphan".to_owned()
-            } else {
-                "current".to_owned()
-            };
+            // One label. Priority is stale, then orphan, then broken, then current (AC-013-03).
+            // A missing artifact or an unresolved candidate is broken, and still loses to stale or orphan.
+            let diagnostic = crate::trace::label(crate::trace::ChainFacts {
+                stale: resolved_state.as_deref() == Some("STALE")
+                    || results.iter().any(|r| r.stale),
+                orphan: current_candidate.as_deref() != Some(row.candidate_id.as_str())
+                    || results.iter().any(|r| r.orphan),
+                broken: resolved_state.is_none() || row.artifact.is_none(),
+            })
+            .as_str()
+            .to_owned();
 
             selected.push((
                 row.rowid,

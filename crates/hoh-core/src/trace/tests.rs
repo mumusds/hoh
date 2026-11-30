@@ -174,3 +174,73 @@ fn an_ac_without_a_test_is_broken_for_its_missing_test() {
         json!({"node": "acceptance", "id": "AC-B-01", "missing": "test"})
     );
 }
+
+#[test]
+fn s2_trace_label_priority_stale_over_orphan_over_broken() {
+    let cases = [
+        (true, true, true, TraceLabel::Stale),
+        (true, true, false, TraceLabel::Stale),
+        (true, false, true, TraceLabel::Stale),
+        (true, false, false, TraceLabel::Stale),
+        (false, true, true, TraceLabel::Orphan),
+        (false, true, false, TraceLabel::Orphan),
+        (false, false, true, TraceLabel::Broken),
+        (false, false, false, TraceLabel::Current),
+    ];
+    for (stale, orphan, broken, want) in cases {
+        let got = label(ChainFacts {
+            stale,
+            orphan,
+            broken,
+        });
+        assert_eq!(got, want, "{stale} {orphan} {broken}");
+        assert_eq!(got.counts_as_accepted(), want == TraceLabel::Current);
+        assert_eq!(got.as_str(), want.as_str());
+    }
+}
+
+#[test]
+fn s2_label_node_preserves_id_and_seq() {
+    let node = label_node(
+        "AC-OR@1/c-old",
+        42,
+        ChainFacts {
+            stale: true,
+            orphan: true,
+            broken: false,
+        },
+    );
+    assert_eq!(node.id, "AC-OR@1/c-old");
+    assert_eq!(node.seq, 42);
+    assert_eq!(node.label, TraceLabel::Stale);
+}
+
+#[test]
+fn s2_labelled_nodes_keep_export_and_label_stale_once() {
+    let mut input = input();
+    input.spec_revision = Some(2);
+    input.candidate_id = Some("c-new".to_owned());
+    input.candidates.push(CandidateRow {
+        candidate_id: "c-new".to_owned(),
+        state: "FROZEN".to_owned(),
+    });
+    input.results[0].spec_revision = 1;
+    let exported = export(&input);
+    let before = exported.clone();
+    let nodes = labelled_nodes(&exported);
+    assert_eq!(exported, before, "labelling must not rewrite the M3 export");
+    assert!(
+        exported["orphan"].as_array().is_some_and(|a| !a.is_empty()),
+        "the old PASS stays in the M3 orphan array"
+    );
+    assert!(
+        exported["stale"].as_array().is_some_and(|a| !a.is_empty()),
+        "the old revision stays in the M3 stale array"
+    );
+    let old: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.id.starts_with("AC-A-01@"))
+        .collect();
+    assert_eq!(old.len(), 1, "one label, not a second orphan/history row");
+    assert_eq!(old[0].label, TraceLabel::Stale);
+}
