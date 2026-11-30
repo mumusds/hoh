@@ -358,9 +358,8 @@ class Guardian:
         self.log('cleanup_triggered', **self.trigger)
         if self.teardown_thread is not None and self.teardown_thread.is_alive():
             self.teardown_cancel.set()
-            self.teardown_thread.join(Deadline(self.hello['deadlines']['cleanup_mono']).remaining())
             # Each step is bounded by the segment deadline. Never run two cleanup passes concurrently.
-            if self.teardown_thread.is_alive():
+            if not Deadline(self.hello['deadlines']['cleanup_mono']).join(self.teardown_thread):
                 self.log('teardown_join_overdue')
                 self.teardown_thread.join()
             if self.teardown_proof is not None:

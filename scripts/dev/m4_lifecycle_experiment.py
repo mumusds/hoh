@@ -227,8 +227,8 @@ def signal_run_check(mode: str, wrapper_out: Path, wrapper_pid: int, out: Path) 
         rec['refused'] = f'run_check not read or not alive: {type(exc).__name__}: {exc}'
         (out / f'{mode}.json').write_text(json.dumps(rec, indent=2) + '\n')
         return rec
-    rec['run_check'] = {'pid': pid, 'start': start}
     try:
+        rec['run_check'] = {'pid': pid, 'start': start}
         if not alive(pid, start):
             rec['refused'] = 'the pid is no longer the recorded run_check'
         elif mode == 'rc_cancel':
@@ -331,9 +331,8 @@ def case(release: dict, path: str, mode: str, out: Path, root_parent: Path, rc_c
             (out / 'gkill.json').write_text(json.dumps(victim) + '\n')
         elif not got_ready and p.poll() is None:
             p.send_signal(signal.SIGTERM)
-        try:
-            rc = p.wait(timeout=Deadline.after(limit + WRAPPER_EXIT_S).remaining())
-        except subprocess.TimeoutExpired:
+        rc = Deadline.after(limit + WRAPPER_EXIT_S).exit(p).value
+        if rc is None:
             p.kill()
             rc = p.wait()
         wrapper_exit_mono = time.monotonic()  # an observation only, never an interval's endpoint (decision 10)

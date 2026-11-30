@@ -631,7 +631,7 @@ class BarrierClient:
         import backfill
         n = self.n
         self.thread.start()
-        if not self.released.wait(BARRIER_WAIT):
+        if not Deadline.after(BARRIER_WAIT).event(self.released):
             self.abandon()
             raise backfill.LaunchError('CLIENT_IDENTITY_UNREAD', f'client {n} not released within {BARRIER_WAIT} s')
         if self.error is not None:  # before (or at once after) the release: the barrier's own reason
@@ -643,15 +643,12 @@ class BarrierClient:
     def abandon(self) -> None:
         """M4T03R23-101 pattern b: a start that fails waits here for its client thread (whose own finally stops and
         unloads the client unit) to end, and records whether it did; its owner's stop reads the unit back by name."""
-        self.thread.join(ABANDON_S)
-        self.view['thread_ended'] = not self.thread.is_alive()
+        self.view['thread_ended'] = Deadline.after(ABANDON_S).join(self.thread).ok
 
     def stop(self) -> dict:
         """End the client's wait and wait for its thread; the unit is stopped by the thread's finally."""
         self.stopping = True
-        if self.thread.is_alive():
-            self.thread.join(CLIENT_STOP_S)
-        self.view['thread_ended'] = not self.thread.is_alive()
+        self.view['thread_ended'] = Deadline.after(CLIENT_STOP_S).join(self.thread).ok
         return {'thread_ended': self.view['thread_ended']}
 
     def poll(self):
@@ -734,7 +731,7 @@ class Backfill:
         def client(ledger: Owned):
             view: dict = {}
             rec['clients'].append(view)
-            made.append(BarrierClient(self.p, n, argv, project, register_host, view, ledger))
+            made.append(BarrierClient(self.p, n, argv, project, register_host, view, ledger=ledger))
             return made[-1].start()
 
         def client_stop(_client) -> dict:

@@ -1,43 +1,78 @@
-"""The lifetime and deadline guard of the M4 measurement (lead design correction DC-R23b item 3; docs/24).
+"""The lifetime and deadline guard of the M4 measurement (DC-R23b item 3, DC-R23c items 1, 3 and 5; docs/24).
 
-A parser guard, never text matching: every file of scripts/product/m4measure/*.py and scripts/dev/m4_lifecycle_*.py is
-read with Python's `ast` and three rules are applied.
+A parser guard, never text matching: every file of scripts/product/m4measure/*.py, its fixture package
+(scripts/product/m4measure/fixture/*.py), scripts/dev/m4_lifecycle_*.py and the backfill component helpers
+(crates/hoh-app/tests/m4_backfill/*.py) is read with Python's `ast` and these rules are applied.
 
-1. Ownership. Every subprocess start (Popen, run, call, check_call, check_output, a fork or spawn) goes through
-   owned.py: `Owned.popen`, or `owned.run` / `owned.check_output` for a synchronous command (subprocess.run kills and
-   waits for its child on every exit of the call). A systemd-run of a unit, a `systemctl start`, a client or driver
-   launch (`.client(`, `.launcher(`, `BarrierClient(`) runs inside the `start` of an `Owned.own(...)` registration,
-   whose stop finds the resource by an identity known before the start. A held `os.open` is closed by the `try` right
-   after it, or is inside such a registration.
-2. Timeouts. Every `timeout=` argument (and the one positional timeout of `.settimeout(`, `.wait(`, a thread's
-   `.join(` and a poll object's `.poll(`) is a `Deadline.remaining()` call or a named constant of the allowlist.
-3. The clock. `time.monotonic()` (or a value derived from it in the same function, or a name that says `mono`) is
+1. Ownership. Every subprocess start (subprocess.*, os.fork/system/popen/posix_spawn/spawn*, pty, asyncio's and
+   multiprocessing's process starts) goes through owned.py: `Owned.popen`, or `owned.run` / `owned.check_output` for
+   a synchronous command. A unit start (an argv whose command is systemd-run, also with --scope, behind sudo or env
+   or by its absolute path, or systemctl start/restart, a verb not a constant included), whatever object it is called
+   on (`owned.run`, `children.run`, `o.popen`, `p.systemctl`), and a client or driver launch (`.client(`,
+   `.launcher(`, `BarrierClient` however it is imported) run directly inside the `start` callable of an
+   `.own(...)` registration (no function in between), or hand their ledger in (`owner=`/`ledger=`, never None).
+   `Owned(` is constructed only at the listed entry points (one ledger per path, clone or experiment cell, DC-R23c
+   item 1); everything else takes `ledger.child()`. A held descriptor (os.open, os.pipe, os.dup, os.pidfd_open,
+   socket.socket, a builtin open kept on an attribute) is closed by a top-level close in the finally of the try right
+   after it, or is inside a registration. Dynamic access to any of these is refused outright and has no allowlist:
+   a start or wait callable or a start module referred to without calling it (`Popen = subprocess.Popen`,
+   `sp = subprocess`, `partial(subprocess.Popen, ...)`, `c = p.client`), getattr or __dict__ on a start module, a
+   getattr naming a start, launch, wait or timeout method, __import__ and importlib.
+2. Timeouts. Every `timeout=` argument and every positional timeout of the stdlib calls that take one
+   (`.settimeout`, `socket.create_connection`, `http.client.HTTP(S)Connection`, `urlopen`, `sqlite3.connect`,
+   `Queue.get(block, t)`, `Lock.acquire(b, t)`, `signal.alarm`, `signal.setitimer`, `socket.setdefaulttimeout`) is a
+   `Deadline.remaining()` call (times 1000 for milliseconds) or a named constant of the allowlist; `**kwargs` into a
+   command (which could carry a timeout) is refused; a function's or lambda's `timeout` default likewise.
+3. The clock. `time.monotonic()` (or a value derived from it: in the same function, in an enclosing one, at module
+   level, or returned by a function of the module) or a name that says `mono` in a module that reads the clock is
    compared only inside deadline.py.
+4. Waits (DC-R23c item 3). `accept(...)` is called only inside deadline.py; a blocking wait (`.wait(`, `.join(` on
+   anything but a string, `.communicate(`, `.poll(<timeout>)`, `.select(<timeout>)`, `select.*`, `selectors.*`) is
+   refused outside deadline.py unless its receiver is a Deadline (the primitives `wait`, `call`, `exit`, `join`,
+   `event`, `readable`) or a method of the enclosing class, or it is allowlisted with its reason.
 
-Each exception is an allowlist entry with its reason; an entry that no longer matches a site fails the guard, so the
-list stays what the reviewers check. Each refusal has a negative below."""
+Each exception is an allowlist entry with its reason; an entry that no longer matches a site, or whose reason is
+shorter than six words, fails the guard (`allowlist_problems`), so the list stays what the reviewers check. Each
+refusal has a negative below; Pi's 72-spelling corpus (M4T03R23-502) is EVASIONS, each refused or listed in
+OUT_OF_REACH with its reason."""
 import ast, glob, sys, textwrap, unittest
 from pathlib import Path
 from helpers import ROOT
 
-SCOPE = ('scripts/product/m4measure/*.py', 'scripts/dev/m4_lifecycle_*.py')
+SCOPE = ('scripts/product/m4measure/*.py', 'scripts/product/m4measure/fixture/*.py', 'scripts/dev/m4_lifecycle_*.py',
+         'crates/hoh-app/tests/m4_backfill/*.py')
 DEADLINE_MODULE = 'scripts/product/m4measure/deadline.py'
 OWNED_MODULE = 'scripts/product/m4measure/owned.py'
 START_CALLS = {'subprocess.Popen', 'subprocess.run', 'subprocess.call', 'subprocess.check_call',
                'subprocess.check_output', 'subprocess.getoutput', 'subprocess.getstatusoutput', 'os.fork', 'os.forkpty',
                'os.system', 'os.popen', 'os.posix_spawn', 'os.posix_spawnp', 'os.spawnv', 'os.spawnve', 'os.spawnl',
-               'pty.fork', 'pty.spawn'}   # os.exec* replaces this process: it starts nothing beside it
-OWNED_RUNS = {'owned.run', 'owned.check_output'}
-STARTER_ATTRS = {'client', 'launcher'}
-STARTER_NAMES = {'BarrierClient'}
-CLOCK_CALLS = {'time.monotonic', 'time.monotonic_ns', 'deadline.now'}
+               'os.spawnle', 'os.spawnlp', 'os.spawnvp', 'os.spawnvpe', 'pty.fork', 'pty.spawn',
+               'asyncio.create_subprocess_exec', 'asyncio.create_subprocess_shell',
+               'asyncio.subprocess.create_subprocess_exec', 'asyncio.subprocess.create_subprocess_shell',
+               'multiprocessing.Process', 'multiprocessing.Pool', 'multiprocessing.get_context',
+               'multiprocessing.pool.Pool', 'concurrent.futures.ProcessPoolExecutor'}
+# os.exec* replaces this process: it starts nothing beside it.
+START_MODULES = {'subprocess', 'multiprocessing', 'asyncio', 'pty', 'os', 'concurrent.futures', 'importlib'}
+COMMAND_METHODS = {'run', 'check_output', 'popen', 'call', 'check_call'}   # any receiver: the argv decides (502)
+LAUNCH_ATTRS = {'client', 'launcher'}
+LAUNCH_CLASSES = {'BarrierClient'}
+SENSITIVE_ATTRS = LAUNCH_ATTRS | {'systemctl', 'settimeout', 'Popen', 'popen', 'check_output', 'fork', 'system',
+                                  'posix_spawn', 'posix_spawnp', 'create_subprocess_exec', 'create_subprocess_shell',
+                                  'wait', 'join', 'communicate', 'accept', 'acquire', 'select', 'open'}
+HELD_OPENS = {'os.open', 'os.pipe', 'os.pipe2', 'os.dup', 'os.pidfd_open', 'os.openpty', 'os.eventfd',
+              'socket.socket'}
+CLOCK_CALLS = {'time.monotonic', 'time.monotonic_ns', 'deadline.now', 'time.time', 'time.time_ns'}
 CLOCK_LOCAL_CALLS = {'mono'}          # backfill.mono: an alias of deadline.now kept for the component tests
+DEADLINE_MAKERS = {'Deadline', 'deadline.Deadline'}
+PRIMITIVES = {'wait', 'call', 'exit', 'join', 'event', 'readable'}
+# Positional timeouts of stdlib calls: qualified name (or '.method') -> index of the timeout argument.
+POSITIONAL_TIMEOUTS = {'socket.create_connection': 1, 'http.client.HTTPConnection': 2, 'http.client.HTTPSConnection': 2,
+                       'urllib.request.urlopen': 1, 'sqlite3.connect': 1, 'signal.alarm': 0, 'signal.setitimer': 1,
+                       'socket.setdefaulttimeout': 0, '.settimeout': 0}
+SYSTEMCTL_STARTS = {'start', 'restart', 'reload-or-restart', 'try-restart', 'try-reload-or-restart', 'isolate',
+                    'enable', 'reenable', 'link', 'set-property'}
 
-# Rule 2's named constants and rule 1's exceptions, each with its reason. Keys: '<file>:<function>:<rule>:<detail>'
-# (function '' is module level). A key that matches no site fails test_every_allowlist_entry_still_matches_a_site.
 ALLOWLIST = {
-    'scripts/product/m4measure/owned.py:Owned.popen.stop:raw-timeout:stop_s':
-        "the stop of an owned child: terminate, then kill after the duty's own stop_s; its end is read back by ended()",
     'scripts/product/m4measure/owned.py:run:raw-timeout:timeout':
         "owned.run forwards its caller's timeout, which this guard checks at every call site (no default)",
     'scripts/product/m4measure/owned.py:check_output:raw-timeout:timeout':
@@ -48,10 +83,6 @@ ALLOWLIST = {
         "forwards the caller's timeout= to request(), which clamps every wait and judges the reply by completion",
     'scripts/product/m4measure/candidate_readback.py:attempt_registrations:raw-timeout:timeout':
         'forwards to select() -> run_helper(), which takes the tighter of it and the budget and judges the answer after it',
-    'scripts/product/m4measure/lifecycle.py:Scoped.abort:raw-timeout:wait':
-        "an aborted gate's systemd-run: waited `wait` s (default ABORT_S), then killed through its pidfd",
-    'scripts/dev/m4_lifecycle_experiment.py:case:raw-timeout:limit + WRAPPER_EXIT_S':
-        "the cell's wrapper waited its phase limit plus WRAPPER_EXIT_S, then killed; the intervals are judged from the records",
     'scripts/product/m4measure/private.py:*:raw-timeout:SYSTEMCTL_S':
         'one systemctl call to a manager: a readback or a stop whose state is read back and judged after it',
     'scripts/product/m4measure/private.py:*:raw-timeout:SYSTEMD_RUN_S':
@@ -62,20 +93,12 @@ ALLOWLIST = {
         'component tests only (close): the private manager asked to exit, its cgroup proven gone after',
     'scripts/product/m4measure/private.py:*:raw-timeout:MANAGER_WAIT':
         'component tests only (close): the manager process waited, killed after it; the cgroup is proven gone',
-    'scripts/product/m4measure/private.py:*:raw-timeout:BARRIER_WAIT':
-        'a barrier client released within BARRIER_WAIT, else its start fails and abandon() waits for it',
-    'scripts/product/m4measure/private.py:*:raw-timeout:ABANDON_S':
-        'a failed client start waits for its thread, whose finally stops the unit; the owner reads the unit back by name',
-    'scripts/product/m4measure/private.py:*:raw-timeout:CLIENT_STOP_S':
-        "a stopped client's thread joined; its ended() reads the thread and the unit back, unknown blocks",
     'scripts/product/m4measure/setup.py:*:raw-timeout:COMMAND_S':
         'one preparation command (git, the approval at the sudo boundary); its exit is checked after it',
     'scripts/product/m4measure/setup.py:*:raw-timeout:HTTP_S':
         "one request to the host's API; the step judges the answer, its waits are Deadline-bounded",
     'scripts/product/m4measure/setup.py:*:raw-timeout:SSE_S':
         "the SSE connection's socket timeout: a stream silent this long is a failed stream (event_error)",
-    'scripts/product/m4measure/setup.py:*:raw-timeout:SSE_JOIN_S':
-        'the SSE reader thread after its connection was closed; nothing is judged from it',
     'scripts/product/m4measure/setup.py:*:raw-timeout:HOST_STOP_S':
         "D-R2-4: the service host's systemctl stop; its exit, the unit state and the host process are read back",
     'scripts/product/m4measure/measure.py:*:raw-timeout:LIST_UNITS_S':
@@ -98,8 +121,6 @@ ALLOWLIST = {
         "a timed-out phase leader's end after SIGTERM; its scope is then cgroup.killed and read back",
     'scripts/product/m4measure/guardian.py:*:raw-timeout:REQUEST_S':
         "one client connection of the guardian's socket; a request that does not arrive is a bad request",
-    'scripts/product/m4measure/guardian.py:*:raw-timeout:SERVE_POLL_S':
-        "the serve loop's select: a pacing step between its Deadline checks, never a bound itself",
     'scripts/product/m4measure/wrapper.py:*:raw-timeout:SYSTEMD_RUN_S':
         "the guardian unit's systemd-run; its socket and unit are read back after it",
     'scripts/product/m4measure/wrapper.py:*:raw-timeout:SHOW_S':
@@ -138,12 +159,6 @@ ALLOWLIST = {
         'the private manager in its outer scope: the scope is registered with the guardian by name before this Popen (decision 4 group teardown stops and proves it; close() in component tests)',
     'scripts/product/m4measure/private.py:Private.start_slice:unowned-unit:systemctl start':
         'the common slice inside the private manager, whose outer scope the guardian owns by name from before its start; the slice dies with it',
-    'scripts/product/m4measure/private.py:BarrierClient.__init__.run:unowned-launch:client':
-        'Private.client is synchronous: its own Owned registers the unit before the systemd-run and it returns only once the unit is stopped and read back gone (CLIENT_STOP)',
-    'scripts/product/m4measure/setup.py:Chain.cli:unowned-launch:client':
-        'Private.client is synchronous: its own Owned registers the unit before the systemd-run and it returns only once the unit is stopped and read back gone (CLIENT_STOP)',
-    'scripts/product/m4measure/private.py:Backfill.launch.client:unowned-launch:BarrierClient':
-        "the start of backfill._subcase's client duty (owner.own start=launch.client); client_stop finds the client by the unit name known before it",
     'scripts/product/m4measure/proc.py:Gated.__init__:unowned-start:subprocess.Popen':
         'the gated child execs nothing until release(); every caller registers it (pid, start time, scope) before release and abort()s it otherwise; the gate exits 125 if this process dies',
     'scripts/product/m4measure/__main__.py:cmd_outer_scope:unowned-start:subprocess.Popen':
@@ -162,13 +177,99 @@ ALLOWLIST = {
         'the fixture root descriptor every read goes beneath; Source owns it for the verification and closes it at its end',
     'scripts/product/m4measure/fixture_verify.py:Source.file:held-open:part':
         'a path walk: each child descriptor replaces its parent, which is closed at once; the last one is closed by the try around the read',
-    'scripts/product/m4measure/private.py:open_gate:held-open:gate':
-        "the FIFO's write end, returned to its one caller (Private.client), which writes and closes it in the try right after",
+    # -- DC-R23c item 1: the entry points of a ledger (one per path, clone, experiment cell and phase command) -------
+    'scripts/product/m4measure/measure.py:run:owned-entry:Owned':
+        "the path ledger: made before the path's first start, passed to the chain; the next path waits for all True",
+    'scripts/product/m4measure/backfill.py:_subcase:owned-entry:Owned':
+        "the clone ledger: made before the clone's first start; release_phase starts the next clone only when every row is True",
+    'scripts/dev/m4_lifecycle_experiment.py:case:owned-entry:Owned':
+        "the experiment cell's ledger: its wrapper is owned from before its start and stopped on every early end",
+    'scripts/dev/m4_lifecycle_driver.py:main:owned-entry:Owned':
+        "the experiment phase command's path ledger: its synchronous clients are children; the host is the guardian's (decision 4)",
+    # -- forwarders: their callers' verbs are checked at each `.systemctl(`/`systemctl(` call site --------------------
+    'scripts/product/m4measure/private.py:Private.systemctl:unowned-unit:systemctl <verb>':
+        "forwards its caller's verb; a constant start verb at a call site must be inside an own(start=), any other verb refused",
+    'scripts/product/m4measure/lifecycle.py:Manifest.systemctl:unowned-unit:systemctl <verb>':
+        "forwards its caller's argv list; the call sites pass stop and reset-failed lists, checked at each call",
+    'scripts/product/m4measure/prepare_wrap.py:systemctl:unowned-unit:systemctl <verb>':
+        "forwards its caller's argv list; the preparation cleanup's call sites pass stop/kill lists, checked at each call",
+    'crates/hoh-app/tests/m4_backfill/resume.py:systemctl:unowned-unit:systemctl <verb>':
+        "forwards its caller's verb (stop, show of the test's own host unit); each call site is checked by this guard",
+    'scripts/product/m4measure/owned.py:run:raw-timeout:**kw':
+        'kw cannot hold a timeout: timeout is a required keyword-only parameter of owned.run, forwarded explicitly',
+    'scripts/product/m4measure/owned.py:check_output:raw-timeout:**kw':
+        'kw cannot hold a timeout: timeout is a required keyword-only parameter of owned.check_output, forwarded explicitly',
+    'crates/hoh-app/tests/m4_backfill/resume.py:*:raw-timeout:SYSTEMCTL_S':
+        "one systemctl call to the test's user manager (a stop or a show); its result is checked after it",
+    # -- held descriptors (DC-R23c item 5: os.pipe, os.dup, os.pidfd_open, socket.socket too) ------------------------
+    'scripts/product/m4measure/private.py:open_gate.opened:held-open:gate':
+        "the FIFO's write end, returned through open_gate to its one caller (Private.client), which writes and closes it in the try right after",
+    'scripts/product/m4measure/lifecycle.py:pidfd_for:held-open:pid':
+        "a registered process's pidfd, returned into its manifest row; forget_group() and close() close every row's fd",
+    'scripts/product/m4measure/lifecycle.py:Manifest.group_snapshot:held-open:r[\'fd\']':
+        "the group snapshot's own duplicate of each row's pidfd, closed by the snapshot's close() after the teardown",
+    'scripts/product/m4measure/phases.py:run_phase:held-open:child.pid':
+        "the phase leader's pidfd for signalling it by identity; each of run_phase's four exits closes it (os.close(leader))",
+    'scripts/product/m4measure/proc.py:Gated.__init__:held-open:os.pipe':
+        "the gate pipe: the read end is passed to the child and closed here at once, the write end kept until release() or abort() closes it",
+    'scripts/product/m4measure/wrapper.py:Run.run:held-open:self.child.pid':
+        "the workload's pidfd for signalling it by identity; closed with the guardian's at the end of run()",
+    'scripts/product/m4measure/guardian.py:Guardian.serve:held-open:socket.AF_UNIX':
+        "the guardian's listening socket, held by the serve loop for this process's whole life (its unit ends with it)",
+    'crates/hoh-app/tests/m4_backfill/resume.py:Client.__init__:held-open:Path(project).parent / \'client.stderr\'':
+        "the component test client's stderr file, read back by result(); it lives as long as the one-shot test process",
+    # -- blocking waits (DC-R23c item 3: every other wait goes through a Deadline primitive) -------------------------
+    'scripts/product/m4measure/__main__.py:cmd_outer_scope:blocking-wait:.wait':
+        "our own child after SIGKILL (the kernel reaps it at once), and the outer scope's main work, bounded by the scope's RuntimeMaxSec",
+    'scripts/product/m4measure/guardian.py:Guardian.start_cleanup:blocking-wait:.join':
+        'the teardown thread after its bounded join was overdue: every step of it is bounded by the segment deadline; two passes never run together',
+    'scripts/product/m4measure/guardian.py:Guardian.serve:blocking-wait:select.select':
+        "the serve loop's select with SERVE_POLL_S: a pacing step between its Deadline checks, never a bound itself",
+    'scripts/product/m4measure/lifecycle.py:Scoped.abort:blocking-wait:.wait':
+        'our own unreaped child after SIGKILL through its pidfd: the kernel reaps it at once',
+    'scripts/product/m4measure/phases.py:run_phase:blocking-wait:.wait':
+        "a timed-out phase leader's end after SIGTERM within STOP_GRACE; its scope is then cgroup.killed and read back",
+    'scripts/product/m4measure/prepare_wrap.py:Wrap.run:blocking-wait:.wait':
+        'one WAIT_STEP_S pacing wait between the forwarded signals and the scans, and the reap after the proof ended the scope',
+    'scripts/product/m4measure/private.py:Private.close:blocking-wait:.wait':
+        "component tests only: the private manager asked to exit, killed after MANAGER_WAIT; its cgroup is proven gone after",
+    'scripts/product/m4measure/private.py:BarrierClient.result:blocking-wait:.join':
+        'called by client_result only once poll() saw the thread ended (its end observed within its bound): returns at once',
+    'scripts/product/m4measure/wrapper.py:Run.run:blocking-wait:.wait':
+        'one WAIT_STEP_S pacing wait between the work deadline, guardian and cancel checks, and the reap after the proof',
+    'scripts/dev/m4_lifecycle_experiment.py:case:blocking-wait:.wait':
+        "the cell's wrapper after SIGKILL (our own child, reaped at once); the bounded wait before it is Deadline.exit",
+    'crates/hoh-app/tests/m4_backfill/resume.py:Client.result:blocking-wait:.wait':
+        "called by client_result only once poll() saw the client process ended: returns at once",
+    'scripts/product/m4measure/lifecycle.py:bounded:clock-compare:left < 1':
+        "a RuntimeMaxSec from the work scope's end, handed between processes in epoch seconds; it bounds a scope's life, judges no observation",
+    # -- the fixture package: standard library only (CR-042: it runs outside the measurement too) -----------------
+    'scripts/product/m4measure/fixture/build.py:Children.run:unowned-start:subprocess.Popen':
+        "build.Children owns each child: the finally stops it (SIGTERM, SIGKILL after TERM_GRACE) and waits on every exit; standard library only (CR-042)",
+    'scripts/product/m4measure/fixture/build.py:Children.run:blocking-wait:.wait':
+        "a build runs to its end inside the phase scope, whose limit bounds it; an exception stops the child in the finally",
+    'scripts/product/m4measure/fixture/build.py:Children.stop:raw-timeout:TERM_GRACE':
+        "a stopped build child's end after SIGTERM; SIGKILL and an unbounded reap of our own child follow",
+    'scripts/product/m4measure/fixture/build.py:Children.stop:blocking-wait:.wait':
+        "a stopped build child's end after SIGTERM within TERM_GRACE, then after SIGKILL (our own child, reaped at once)",
+    'scripts/product/m4measure/fixture/build.py:*:unowned-start:subprocess.run':
+        "a git read of local objects with timeout=GIT_S: subprocess.run kills and waits its child on the timeout; standard library only (CR-042)",
+    'scripts/product/m4measure/fixture/build.py:*:raw-timeout:GIT_S':
+        'one git read of the local object store (ls-tree, cat-file); its output is used only after it returned',
+    'scripts/product/m4measure/fixture/prepare.py:git:unowned-start:subprocess.run':
+        "one git command of the preparation with timeout=build.GIT_S: subprocess.run kills and waits its child; standard library only (CR-042)",
+    'scripts/product/m4measure/fixture/prepare.py:git:raw-timeout:build.GIT_S':
+        "one git command of the preparation; its exit is checked after it",
 }
 
 
 class Violation(tuple):
     """(file, line, rule, detail, key)"""
+
+
+# Rules whose refusal has no allowlist (dynamic access, DC-R23c item 5).
+STRICT = {'dynamic-access'}
+FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 
 
 def dotted(node):
@@ -185,16 +286,15 @@ class Scanner(ast.NodeVisitor):
         self.rel, self.allow, self.found, self.used = rel, allow, [], set()
         self.tree = ast.parse(source, rel)
         self.aliases = {}             # local name -> qualified name (imports)
-        self.stack = []               # enclosing function names
-        self.owned_start = 0          # depth inside an Owned.own(start=...) callable
-        self.tainted = [set()]        # per function: names derived from the clock
+        self.stack = []               # enclosing function and class names
+        self.classes = []             # enclosing classes' method names
+        self.tainted = [set()]        # per function: names derived from the clock (enclosing scopes' included)
+        self.deadlines = [set()]      # per function: names bound to a Deadline
         self.parents = {}
         for parent in ast.walk(self.tree):
             for child in ast.iter_child_nodes(parent):
                 self.parents[child] = parent
-        # A module that never reads the clock judges recorded data only (derive.py): the naming rule applies to the
-        # modules that do, the clock calls and their derived names everywhere.
-        self.reads_clock = False
+        self.annotations = set()      # nodes inside an annotation (a type, never a call or a value)
         for node in ast.walk(self.tree):
             if isinstance(node, ast.Import):
                 for a in node.names:
@@ -202,6 +302,17 @@ class Scanner(ast.NodeVisitor):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 for a in node.names:
                     self.aliases[a.asname or a.name] = f'{node.module}.{a.name}'
+            roots = []
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                roots = [node.returns] + [a.annotation for a in (*node.args.args, *node.args.kwonlyargs,
+                                                                 *node.args.posonlyargs)]
+            elif isinstance(node, ast.AnnAssign):
+                roots = [node.annotation]
+            for r in roots:
+                if r is not None:
+                    self.annotations.update(ast.walk(r))
+        self.reads_clock = False
+        self.clock_funcs = set()
 
     # -- naming -----------------------------------------------------------------------------------------------
     def qual(self, func):
@@ -217,32 +328,62 @@ class Scanner(ast.NodeVisitor):
 
     def report(self, node, rule, detail):
         key = f'{self.rel}:{self.where()}:{rule}:{detail}'
-        for k in (key, f'{self.rel}:*:{rule}:{detail}'):
-            if k in self.allow:
-                self.used.add(k)
-                return
+        if rule not in STRICT:
+            for k in (key, f'{self.rel}:*:{rule}:{detail}'):
+                if k in self.allow:
+                    self.used.add(k)
+                    return
         self.found.append(Violation((self.rel, node.lineno, rule, detail, key)))
 
+    def is_called(self, node):
+        parent = self.parents.get(node)
+        return isinstance(parent, ast.Call) and parent.func is node
+
+    def in_annotation(self, node):
+        return node in self.annotations
+
     # -- scopes -----------------------------------------------------------------------------------------------
-    def visit_FunctionDef(self, node):
-        self.check_timeout_default(node)
-        self.stack.append(node.name)
-        self.tainted.append(self.taint(node))
+    def visit_Module(self, node):
+        self.reads_clock = any(self.is_clock_call(n) for n in ast.walk(node))
+        # Functions of this module whose return value is derived from the clock, to a fixpoint (rule 3, E63/E69).
+        defs = [n for n in ast.walk(node) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        changed = True
+        while changed:
+            changed = False
+            for f in defs:
+                if f.name in self.clock_funcs:
+                    continue
+                tainted = self.taint(f)
+                if any(isinstance(r, ast.Return) and r.value is not None and self.clocky(r.value, tainted)
+                       for r in ast.walk(f)):
+                    self.clock_funcs.add(f.name)
+                    changed = True
+        self.tainted = [self.taint(node, module=True)]
+        self.deadlines = [self.deadline_names(node, set(), module=True)]
         self.generic_visit(node)
+
+    def visit_FunctionDef(self, node):
+        self.check_timeout_default(node, node.name)
+        self.stack.append(node.name)
+        self.tainted.append(self.taint(node, inherited=self.tainted[-1]))
+        self.deadlines.append(self.deadline_names(node, self.deadlines[-1]))
+        self.generic_visit(node)
+        self.deadlines.pop()
         self.tainted.pop()
         self.stack.pop()
 
     visit_AsyncFunctionDef = visit_FunctionDef
 
+    def visit_Lambda(self, node):
+        self.check_timeout_default(node, None)
+        self.generic_visit(node)
+
     def visit_ClassDef(self, node):
         self.stack.append(node.name)
+        self.classes.append({n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))})
         self.generic_visit(node)
+        self.classes.pop()
         self.stack.pop()
-
-    def visit_Module(self, node):
-        self.reads_clock = any(self.is_clock_call(n) for n in ast.walk(node))
-        self.tainted = [self.taint(node, module=True)]
-        self.generic_visit(node)
 
     # -- rule 3: the clock --------------------------------------------------------------------------------------
     def is_clock_call(self, node):
@@ -252,6 +393,11 @@ class Scanner(ast.NodeVisitor):
         if q in CLOCK_CALLS or (isinstance(node.func, ast.Name) and node.func.id in CLOCK_LOCAL_CALLS):
             return True
         if q and q.endswith('.now') and self.aliases.get(q.split('.')[0]) == 'deadline':
+            return True
+        if isinstance(node.func, ast.Name) and node.func.id in self.clock_funcs:
+            return True
+        if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) \
+                and node.func.value.id == 'self' and node.func.attr in self.clock_funcs:
             return True
         return isinstance(node.func, ast.Attribute) and node.func.attr == 'remaining'
 
@@ -281,9 +427,10 @@ class Scanner(ast.NodeVisitor):
                 return True
         return False
 
-    def taint(self, scope, module=False):
-        """The names (and self.attributes) assigned from the clock in this function, to a fixpoint."""
-        out = set()
+    def taint(self, scope, module=False, inherited=frozenset()):
+        """The names (and self.attributes) assigned from the clock in this scope, to a fixpoint; a function inherits
+        its enclosing scopes' (closures and module-level names, E64/E66)."""
+        out = set(inherited)
         body = list(ast.walk(scope)) if not module else [n for s in scope.body for n in ast.walk(s)
                                                           if not isinstance(s, (ast.FunctionDef, ast.ClassDef))]
         changed = True
@@ -313,75 +460,276 @@ class Scanner(ast.NodeVisitor):
             self.report(node, 'clock-compare', ast.unparse(node)[:120])
         self.generic_visit(node)
 
-    # -- rules 1 and 2 --------------------------------------------------------------------------------------------
+    # -- Deadline receivers (rule 4) ---------------------------------------------------------------------------
+    def is_deadline(self, expr, names):
+        if isinstance(expr, ast.Name):
+            return expr.id in names
+        if isinstance(expr, ast.Call):
+            if self.qual(expr.func) in DEADLINE_MAKERS:
+                return True
+            f = expr.func
+            if isinstance(f, ast.Attribute) and f.attr in ('after', 'earliest'):
+                return self.qual(f.value) in DEADLINE_MAKERS or self.is_deadline(f.value, names)
+        return False
+
+    def deadline_names(self, scope, inherited, module=False):
+        names = set(inherited)
+        if not module:
+            for a in (*scope.args.args, *scope.args.kwonlyargs):
+                if a.annotation is not None and 'Deadline' in ast.unparse(a.annotation):
+                    names.add(a.arg)
+        nodes = list(ast.walk(scope)) if not module else [n for s in scope.body for n in ast.walk(s)
+                                                           if not isinstance(s, (ast.FunctionDef, ast.ClassDef))]
+        changed = True
+        while changed:
+            changed = False
+            for n in nodes:
+                if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None \
+                        and self.is_deadline(n.value, names):
+                    for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                        if isinstance(t, ast.Name) and t.id not in names:
+                            names.add(t.id)
+                            changed = True
+        return names
+
+    # -- rule 1: ownership -------------------------------------------------------------------------------------
     def in_owned_start(self, node):
-        """`node` is inside the `start` callable of an `<x>.own(...)` call."""
+        """`node` is directly inside the `start` callable of an `<x>.own(...)` call: the first function boundary above
+        it is that callable (a function nested in it may be called later, outside the start: E32)."""
         child, parent = node, self.parents.get(node)
         while parent is not None:
-            if isinstance(parent, ast.Call) and isinstance(parent.func, ast.Attribute) and parent.func.attr == 'own':
-                if any(k.arg == 'start' and k is child for k in parent.keywords):
-                    return True
+            if isinstance(child, FUNCS):
+                if isinstance(parent, ast.keyword) and parent.arg == 'start':
+                    call = self.parents.get(parent)
+                    return isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == 'own'
+                return False
+            if isinstance(parent, ast.keyword) and parent.arg == 'start' and not isinstance(child, FUNCS):
+                call = self.parents.get(parent)
+                # start=<a call expression> runs before own() registers: never a registration of the start.
+                return False
             child, parent = parent, self.parents.get(parent)
         return False
 
-    def argv_list(self, node):
-        """The list literal a call's first argument is, directly or through one assignment in this function."""
-        if not node.args:
+    def scope_of(self, node):
+        scope = self.parents.get(node)
+        while scope is not None and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+            scope = self.parents.get(scope)
+        return scope
+
+    def words(self, arg, node, depth=0):
+        """The argv an expression is, as words (a str, or None where it is not a constant), or None when its shape is
+        not one this guard reads: a list or tuple literal, a concatenation of them, a name assigned (or annotated) one
+        in this function, shlex.split of a constant or f-string, a call of a module function returning one."""
+        if depth > 4:
             return None
-        arg = node.args[0]
         if isinstance(arg, (ast.List, ast.Tuple)):
-            return arg
+            out = []
+            for e in arg.elts:
+                if isinstance(e, ast.Starred):
+                    inner = self.words(e.value, node, depth + 1)
+                    out += inner if inner is not None else [None]
+                else:
+                    out.append(e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else None)
+            return out
+        if isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Add):
+            left, right = self.words(arg.left, node, depth + 1), self.words(arg.right, node, depth + 1)
+            return None if left is None else left + (right if right is not None else [None])
         if isinstance(arg, ast.Name):
-            scope = self.parents.get(node)
-            while scope is not None and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
-                scope = self.parents.get(scope)
+            scope = self.scope_of(node)
             for n in ast.walk(scope) if scope is not None else ():
                 if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == arg.id for t in n.targets) \
-                        and isinstance(n.value, (ast.List, ast.Tuple)):
-                    return n.value
+                        or isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id == arg.id \
+                        and n.value is not None:
+                    got = self.words(n.value, node, depth + 1)
+                    if got is not None:
+                        return got
+            return None
+        if isinstance(arg, ast.Call):
+            q = self.qual(arg.func)
+            if q == 'shlex.split' and arg.args:
+                text = arg.args[0]
+                if isinstance(text, ast.Constant) and isinstance(text.value, str):
+                    return text.value.split()
+                if isinstance(text, ast.JoinedStr):
+                    head = ''.join(v.value for v in text.values if isinstance(v, ast.Constant))
+                    return head.split() + [None]
+            if isinstance(arg.func, ast.Name):
+                for f in self.tree.body:
+                    if isinstance(f, ast.FunctionDef) and f.name == arg.func.id:
+                        for r in ast.walk(f):
+                            if isinstance(r, ast.Return) and r.value is not None:
+                                got = self.words(r.value, r, depth + 1)
+                                if got is not None:
+                                    return got
+        return None
+
+    @staticmethod
+    def command(words):
+        """'systemd-run', 'systemctl start' or 'systemctl <verb>' when an argv starts a unit (behind sudo, env or an
+        absolute path too); None otherwise."""
+        for i, w in enumerate(words[:8]):
+            base = w.rsplit('/', 1)[-1] if isinstance(w, str) else None
+            if base == 'systemd-run':
+                return None if '--version' in words else 'systemd-run'
+            if base == 'systemctl':
+                for v in words[i + 1:]:
+                    if v is None:
+                        return 'systemctl <verb>'
+                    if not v.startswith('-'):
+                        return 'systemctl start' if v in SYSTEMCTL_STARTS else None
+                return None
+            if base not in ('sudo', 'env', 'nice', 'ionice', 'setsid', 'exec') and not (isinstance(w, str) and (
+                    w.startswith('-') or '=' in w)) and i > 0 and words[0] not in ('sudo', 'env'):
+                return None
         return None
 
     def starts_unit(self, node, q):
-        if q in OWNED_RUNS:
-            argv = self.argv_list(node)
-            if argv is not None and argv.elts:
-                words = [e.value for e in argv.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
-                first = argv.elts[0]
-                if isinstance(first, ast.Constant) and first.value == 'systemd-run' and '--version' not in words \
-                        and '--scope' not in words:
-                    return 'systemd-run'
-                if words[:1] == ['systemctl'] and any(w in ('start', 'restart') for w in words):
-                    return 'systemctl start'
-        if isinstance(node.func, ast.Attribute) and node.func.attr == 'systemctl' and node.args \
-                and isinstance(node.args[0], ast.Constant) and node.args[0].value in ('start', 'restart'):
-            return 'systemctl start'
+        f = node.func
+        attr = f.attr if isinstance(f, ast.Attribute) else None
+        if (attr in COMMAND_METHODS or q in START_CALLS) and node.args:
+            words = self.words(node.args[0], node)
+            if words:
+                kind = self.command(words)
+                if kind:
+                    return kind
+        if (attr == 'systemctl' or isinstance(f, ast.Name) and f.id == 'systemctl') and node.args:
+            first = node.args[0]
+            verb = first.value if isinstance(first, ast.Constant) and isinstance(first.value, str) else None
+            if isinstance(first, (ast.List, ast.Tuple)):
+                w = self.words(first, node)
+                verb = w[0] if w else None
+            if verb is None:
+                return 'systemctl <verb>'
+            if verb in SYSTEMCTL_STARTS:
+                return 'systemctl start'
         return None
 
+    def launch(self, node):
+        f = node.func
+        if isinstance(f, ast.Attribute) and f.attr in LAUNCH_ATTRS:
+            return f.attr
+        q = self.qual(f) or ''
+        if q.rsplit('.', 1)[-1] in LAUNCH_CLASSES:
+            return q.rsplit('.', 1)[-1]
+        return None
+
+    def hands_ledger(self, node):
+        return any(k.arg in ('owner', 'ledger') and not (isinstance(k.value, ast.Constant) and k.value.value is None)
+                   for k in node.keywords)
+
+    # -- dynamic access (refused outright) ---------------------------------------------------------------------
+    def visit_Name(self, node):
+        if isinstance(node.ctx, ast.Load) and not self.in_annotation(node) and node.id in self.aliases:
+            q = self.aliases[node.id]
+            parent = self.parents.get(node)
+            used_as_base = isinstance(parent, ast.Attribute) and parent.value is node
+            if q in START_MODULES and not used_as_base:
+                self.report(node, 'dynamic-access', f'the module {q} as a value')
+            elif (q in START_CALLS or q.rsplit('.', 1)[-1] in LAUNCH_CLASSES) and not self.is_called(node):
+                self.report(node, 'dynamic-access', f'{q} as a value')
+        self.generic_visit(node)
+
+    def imported(self, expr):
+        """`expr` names an imported module (or a dotted path in one): `http.client`, `os.path`, `select`."""
+        name = dotted(expr)
+        return name is not None and name.split('.')[0] in self.aliases
+
+    def visit_Attribute(self, node):
+        if isinstance(node.ctx, ast.Load) and not self.in_annotation(node):
+            q = self.qual(node)
+            base = self.qual(node.value)
+            if node.attr == '__dict__' and base in START_MODULES:
+                self.report(node, 'dynamic-access', f'{base}.__dict__')
+            elif not self.is_called(node) and (q in START_CALLS or (
+                    node.attr in SENSITIVE_ATTRS and not (self.imported(node.value) and base not in START_MODULES))):
+                # A submodule (`http.client`) is no attribute of an object; a start module's start is.
+                if not (base == 'os' and node.attr not in ('open', 'fork', 'system', 'popen', 'posix_spawn',
+                                                            'posix_spawnp')):
+                    self.report(node, 'dynamic-access', f'.{node.attr} as a value')
+        self.generic_visit(node)
+
+    def dynamic_call(self, node, q):
+        if q == 'getattr' and node.args:
+            target = self.qual(node.args[0])
+            name = node.args[1] if len(node.args) > 1 else None
+            if target in START_MODULES:
+                return f'getattr({target}, ...)'
+            if isinstance(name, ast.Constant) and name.value in SENSITIVE_ATTRS:
+                return f'getattr(..., {name.value!r})'
+        if q in ('__import__', 'importlib.import_module', 'importlib.__import__'):
+            return q
+        return None
+
+    # -- rules 1, 2 and 4 on calls -----------------------------------------------------------------------------
     def visit_Call(self, node):
         q = self.qual(node.func)
+        f = node.func
+        attr = f.attr if isinstance(f, ast.Attribute) else None
+        dyn = self.dynamic_call(node, q)
+        if dyn:
+            self.report(node, 'dynamic-access', dyn)
         if q in START_CALLS and self.rel != OWNED_MODULE:
             self.report(node, 'unowned-start', q)
+        if q in ('owned.Owned', 'Owned') and self.rel != OWNED_MODULE and \
+                (q == 'owned.Owned' or self.aliases.get('Owned') == 'owned.Owned'):
+            self.report(node, 'owned-entry', 'Owned')
         unit = self.starts_unit(node, q)
         if unit and not self.in_owned_start(node):
             self.report(node, 'unowned-unit', unit)
-        starter = (node.func.attr if isinstance(node.func, ast.Attribute) and node.func.attr in STARTER_ATTRS else
-                   node.func.id if isinstance(node.func, ast.Name) and node.func.id in STARTER_NAMES else None)
-        # A launch that hands its owner in (`owner=`) registers with it inside the callee, where rule 1 is checked again.
-        if starter and not self.in_owned_start(node) and not any(k.arg == 'owner' for k in node.keywords):
+        starter = self.launch(node)
+        # A launch that hands its ledger in (`owner=`/`ledger=`) registers with it inside the callee, checked there.
+        if starter and not self.in_owned_start(node) and not self.hands_ledger(node):
             self.report(node, 'unowned-launch', starter)
-        if q == 'os.open' and not self.in_owned_start(node) and not self.closed_by_next_try(node):
-            self.report(node, 'held-open', ast.unparse(node.args[0]) if node.args else '')
+        if (q in HELD_OPENS or (q == 'open' and self.assigned_to_attribute(node))) and not self.in_owned_start(node) \
+                and not self.closed_by_next_try(node) and not isinstance(self.parents.get(node), ast.withitem):
+            self.report(node, 'held-open', ast.unparse(node.args[0]) if node.args else q)
+        # Rule 2: timeouts.
         for k in node.keywords:
             if k.arg == 'timeout':
                 self.check_timeout(node, k.value)
-        if q == 'select.select' and len(node.args) == 4:
-            self.check_timeout(node, node.args[3])
-        if isinstance(node.func, ast.Attribute) and len(node.args) == 1 and not node.keywords:
-            attr, recv = node.func.attr, dotted(node.func.value) or ''
-            if attr in ('settimeout', 'wait') or (attr == 'join' and 'thread' in recv.lower()) \
-                    or (attr == 'poll' and recv not in ('', 'self')):
-                self.check_timeout(node, node.args[0])
+            if k.arg is None and (q in START_CALLS or attr in ('run', 'check_output')) \
+                    and q != 'subprocess.Popen':
+                self.report(node, 'raw-timeout', '**' + ast.unparse(k.value))
+        index = POSITIONAL_TIMEOUTS.get(q, POSITIONAL_TIMEOUTS.get('.' + attr) if attr else None)
+        if index is not None and len(node.args) > index:
+            self.check_timeout(node, node.args[index])
+        if attr == 'get' and len(node.args) == 2 and isinstance(node.args[0], ast.Constant) \
+                and isinstance(node.args[0].value, bool):
+            self.check_timeout(node, node.args[1])   # Queue.get(block, timeout)
+        if attr == 'acquire' and len(node.args) == 2:
+            self.check_timeout(node, node.args[1])   # Lock.acquire(blocking, timeout)
+        # Rule 4: waits.
+        if self.rel != DEADLINE_MODULE:
+            self.check_wait(node, q, attr)
         self.generic_visit(node)
+
+    def check_wait(self, node, q, attr):
+        recv = node.func.value if isinstance(node.func, ast.Attribute) else None
+        if attr == 'accept' and node.args:
+            self.report(node, 'accept-outside', ast.unparse(node)[:80])
+            return
+        if q and (q.startswith('select.') or q.startswith('selectors.')):
+            if q == 'select.select' and len(node.args) == 4 and isinstance(node.args[3], ast.Constant) \
+                    and node.args[3].value == 0:
+                return   # a non-blocking probe (timeout 0): no wait at all
+            self.report(node, 'blocking-wait', q)
+            return
+        if attr is None or (self.imported(recv) and self.qual(recv) not in ('select', 'selectors')):
+            return   # a module's own function of that name (candidate_readback.select), not an object's wait
+        blocking = attr in ('wait', 'communicate') or (attr == 'join' and not (
+            isinstance(recv, ast.Constant) or self.qual(recv) in ('os.path', 'posixpath'))) \
+            or (attr in ('poll', 'select') and bool(node.args or node.keywords))
+        if not blocking:
+            return
+        if self.is_deadline(recv, self.deadlines[-1]) and attr in PRIMITIVES:
+            return   # the primitives: the completion time is taken and judged in deadline.py
+        if isinstance(recv, ast.Name) and recv.id == 'self' and self.classes and attr in self.classes[-1]:
+            return   # a method of the enclosing class (its own body is checked)
+        self.report(node, 'blocking-wait', f'.{attr}')
+
+    def assigned_to_attribute(self, node):
+        stmt = self.parents.get(node)
+        return isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Attribute) for t in stmt.targets)
 
     @staticmethod
     def is_remaining(value):
@@ -395,10 +743,10 @@ class Scanner(ast.NodeVisitor):
                     and inner.args:
                 self.check_timeout(node, inner.args[0])
             return
-        # A unit conversion of what is left (seconds to milliseconds for poll) is still what is left.
+        # Seconds to milliseconds (poll): what is left times 1000 is still what is left.
         if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Mult) and (
-                (self.is_remaining(value.left) and isinstance(value.right, ast.Constant))
-                or (self.is_remaining(value.right) and isinstance(value.left, ast.Constant))):
+                (self.is_remaining(value.left) and isinstance(value.right, ast.Constant) and value.right.value == 1000)
+                or (self.is_remaining(value.right) and isinstance(value.left, ast.Constant) and value.left.value == 1000)):
             return
         if isinstance(value, ast.Constant) and value.value is None:
             self.report(node, 'raw-timeout', 'None')
@@ -407,15 +755,17 @@ class Scanner(ast.NodeVisitor):
             return   # a non-blocking probe (select's 0): no wait at all, so no bound to clamp
         self.report(node, 'raw-timeout', ast.unparse(value)[:80])
 
-    def check_timeout_default(self, node):
+    def check_timeout_default(self, node, name):
         args = node.args
         pairs = list(zip(args.args[len(args.args) - len(args.defaults):], args.defaults)) + \
             [(a, d) for a, d in zip(args.kwonlyargs, args.kw_defaults) if d is not None]
         for a, d in pairs:
             if a.arg == 'timeout':
-                self.stack.append(node.name)
+                if name is not None:
+                    self.stack.append(name)
                 self.check_timeout(d, d)
-                self.stack.pop()
+                if name is not None:
+                    self.stack.pop()
 
     def following(self, stmt):
         """The statement after `stmt` in its block; for the last statement of a try body whose handlers all leave
@@ -434,16 +784,23 @@ class Scanner(ast.NodeVisitor):
         return None
 
     def closed_by_next_try(self, node):
-        """`fd = os.open(...)` followed at once by a try whose finally closes fd."""
+        """`fd = <open>(...)` followed at once by a try whose finally closes fd with a top-level statement
+        (`os.close(fd)` or `fd.close()`; a close under a condition is no close: E37)."""
         stmt = self.parents.get(node)
         if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)):
             return False
         name = stmt.targets[0].id
         nxt = self.following(stmt)
         if isinstance(nxt, ast.Try):
-            for n in (x for s in nxt.finalbody for x in ast.walk(s)):
-                if isinstance(n, ast.Call) and self.qual(n.func) == 'os.close' and n.args \
-                        and isinstance(n.args[0], ast.Name) and n.args[0].id == name:
+            for s in nxt.finalbody:
+                call = s.value if isinstance(s, ast.Expr) and isinstance(s.value, ast.Call) else None
+                if call is None:
+                    continue
+                if self.qual(call.func) == 'os.close' and call.args and isinstance(call.args[0], ast.Name) \
+                        and call.args[0].id == name:
+                    return True
+                if isinstance(call.func, ast.Attribute) and call.func.attr == 'close' \
+                        and isinstance(call.func.value, ast.Name) and call.func.value.id == name:
                     return True
         return False
 
@@ -471,6 +828,111 @@ def scan_all():
     return found, used
 
 
+def allowlist_problems(allow, used):
+    """Entries that match no site (stale) and entries whose reason is shorter than six words (M4T03R23-501)."""
+    return {'stale': sorted(set(allow) - set(used)),
+            'short_reason': sorted(k for k, why in allow.items() if len(str(why).split()) < 6)}
+
+# Pi's 72-spelling corpus (M4T03R23-502, evasions.json): each spelling is refused, or listed in OUT_OF_REACH.
+EVASIONS = {
+ # --- rule 1: unowned start ---
+ 'E01 alias import (listed)':        'import subprocess\ndef f():\n    P = __import__("subprocess").Popen\n    P(["sleep","1"])\n',
+ 'E02 getattr(subprocess,"Popen")':  'import subprocess\ndef f():\n    getattr(subprocess, "Popen")(["sleep","1"])\n',
+ 'E03 local rebinding sp = subprocess': 'import subprocess\ndef f():\n    sp = subprocess\n    sp.Popen(["sleep","1"])\n',
+ 'E04 module rebinding Popen = subprocess.Popen': 'import subprocess\nPopen = subprocess.Popen\ndef f():\n    Popen(["sleep","1"])\n',
+ 'E05 partial(subprocess.Popen)':    'import subprocess, functools\ndef f():\n    start = functools.partial(subprocess.Popen, ["sleep","1"])\n    start()\n',
+ 'E06 subprocess.__dict__["Popen"]': 'import subprocess\ndef f():\n    subprocess.__dict__["Popen"](["sleep","1"])\n',
+ 'E07 asyncio.create_subprocess_exec': 'import asyncio\nasync def f():\n    await asyncio.create_subprocess_exec("sleep","1")\n',
+ 'E08 multiprocessing.Process':      'import multiprocessing\ndef f():\n    multiprocessing.Process(target=print).start()\n',
+ 'E09 helper outside scope (tools/x.py)': 'from tools import x\ndef f():\n    x.popen(["sleep","1"])\n',
+ 'E10 helper inside scope, Popen in helper': 'import subprocess\ndef helper(argv):\n    return subprocess.Popen(argv)\ndef f():\n    return helper(["sleep","1"])\n',
+ 'E11 start via Owned-like name o.own(start=)': 'import subprocess\nclass O:\n    pass\ndef f():\n    o = O()\n    o.own("p", 1, start=lambda: subprocess.Popen(["sleep","1"]), stop=None, ended=None)\n',
+ 'E12 start= bound method (Popen in method)': 'import subprocess\nclass C:\n    def _start(self):\n        return subprocess.Popen(["sleep","1"])\n    def f(self, o):\n        return o.own("p", 1, start=self._start, stop=None, ended=None)\n',
+ # --- rule 1: unowned unit ---
+ 'E13 owned.run systemd-run argv concatenated': 'import owned\ndef f(extra, dl):\n    owned.run(["systemd-run","--user", *extra, "true"], timeout=dl.remaining())\n',
+ 'E14 owned.run systemd-run argv via shlex.split': 'import owned, shlex\ndef f(u, dl):\n    owned.run(shlex.split(f"systemd-run --user --unit={u} true"), timeout=dl.remaining())\n',
+ 'E15 owned.run systemd-run argv AnnAssign': 'import owned\ndef f(dl):\n    run: list = ["systemd-run", "--user", "true"]\n    owned.run(run, timeout=dl.remaining())\n',
+ 'E16 owned.run systemd-run argv built in other function': 'import owned\ndef build():\n    return ["systemd-run", "--user", "true"]\ndef f(dl):\n    owned.run(build(), timeout=dl.remaining())\n',
+ 'E17 owned.run absolute /usr/bin/systemd-run': 'import owned\ndef f(dl):\n    owned.run(["/usr/bin/systemd-run", "--user", "true"], timeout=dl.remaining())\n',
+ 'E18 owned.run sudo systemd-run': 'import owned\ndef f(dl):\n    owned.run(["sudo", "systemd-run", "--user", "true"], timeout=dl.remaining())\n',
+ 'E19 o.run (Owned under another name) systemd-run': 'import owned\ndef f(o, dl):\n    o.run(["systemd-run", "--user", "true"], timeout=dl.remaining())\n',
+ 'E20 self.children.run systemd-run': 'import owned\ndef f(self, dl):\n    self.children.run(["systemd-run", "--user", "true"], timeout=dl.remaining())\n',
+ 'E21 owned.run systemctl start verb variable': 'import owned\ndef f(verb, dl):\n    owned.run(["systemctl", "--user", verb, "x.slice"], timeout=dl.remaining())\n',
+ 'E22 systemctl start via absolute path': 'import owned\ndef f(dl):\n    owned.run(["/usr/bin/systemctl", "--user", "start", "x.slice"], timeout=dl.remaining())\n',
+ 'E23 systemctl start via getattr': 'import owned\ndef f(p, dl):\n    getattr(p, "systemctl")("start", "x.slice")\n',
+ 'E24 systemd-run --scope (list says not a unit)': 'import owned\ndef f(dl):\n    owned.run(["systemd-run", "--user", "--scope", "--quiet", "sleep", "100"], timeout=dl.remaining())\n',
+ 'E25 systemctl restart via owned.check_output': 'import owned\ndef f(dl):\n    owned.check_output(["systemctl", "restart", "x.service"], timeout=dl.remaining())\n',
+ # --- rule 1: unowned launch ---
+ 'E26 launch via local rebinding c = p.client': 'def f(p):\n    c = p.client\n    return c()\n',
+ 'E27 launch via getattr(p,"client")': 'def f(p):\n    return getattr(p, "client")()\n',
+ 'E28 launch via renamed method start_client': 'def f(p):\n    return p.start_client()\n',
+ 'E29 BarrierClient aliased BC': 'from private import BarrierClient as BC\ndef f(p):\n    return BC(p)\n',
+ 'E30 private.BarrierClient (attribute)': 'import private\ndef f(p):\n    return private.BarrierClient(p)\n',
+ 'E31 launch via owner=None keyword': 'def f(p):\n    return p.launcher("service", ["x"], owner=None)\n',
+ 'E32 launch inside own() start=lambda: (lambda: launch.client())()': 'def f(o, launch):\n    return o.own("client", "u", start=lambda: (lambda: launch.client())(), stop=None, ended=None)\n',
+ # --- rule 1: held-open ---
+ 'E33 getattr(os,"open")': 'import os\ndef f(p):\n    fd = getattr(os, "open")(p, os.O_RDONLY)\n    return fd\n',
+ 'E34 local rebinding o = os; o.open': 'import os\ndef f(p):\n    o = os\n    fd = o.open(p, os.O_RDONLY)\n    return fd\n',
+ 'E35 os.pipe held': 'import os\ndef f():\n    r, w = os.pipe()\n    return r, w\n',
+ 'E36 builtin open() held as attribute': 'def f(self, p):\n    self.log = open(p, "rb")\n    return self.log\n',
+ 'E37 os.open finally closes only if ok': 'import os\ndef f(p, ok):\n    fd = os.open(p, os.O_RDONLY)\n    try:\n        pass\n    finally:\n        if ok:\n            os.close(fd)\n',
+ 'E38 os.open then nested try inside if (close in finally of inner)': 'import os\ndef f(p, c):\n    fd = os.open(p, 0)\n    if c:\n        try:\n            pass\n        finally:\n            os.close(fd)\n',
+ # --- rule 2: raw timeouts ---
+ 'E39 socket.create_connection positional timeout': 'import socket\ndef f(a):\n    return socket.create_connection(a, 30)\n',
+ 'E40 HTTPConnection positional timeout': 'import http.client\ndef f(h):\n    return http.client.HTTPConnection(h, 80, 30)\n',
+ 'E41 urlopen positional timeout': 'import urllib.request\ndef f(u):\n    return urllib.request.urlopen(u, 30)\n',
+ 'E42 Queue.get positional timeout': 'import queue\ndef f(q):\n    return q.get(True, 30)\n',
+ 'E43 Lock.acquire positional timeout': 'import threading\ndef f(l):\n    return l.acquire(False, 30)\n',
+ 'E44 selectors select(5)': 'import selectors\ndef f(s):\n    return s.select(5)\n',
+ 'E45 select.poll().poll(500) inline': 'import select\ndef f():\n    return select.poll().poll(500)\n',
+ 'E46 thread under short name th.join(5)': 'import threading\ndef f():\n    th = threading.Thread(target=print)\n    th.start()\n    th.join(5)\n',
+ 'E47 reader.join(5) (no thread in name)': 'def f(reader):\n    reader.join(5)\n',
+ 'E48 sqlite3.connect positional timeout': 'import sqlite3\ndef f(p):\n    return sqlite3.connect(p, 30)\n',
+ 'E49 Popen.communicate positional timeout': 'import subprocess\ndef f(c):\n    return c.communicate(None, 30)\n',
+ 'E50 signal.alarm(30)': 'import signal\ndef f():\n    signal.alarm(30)\n',
+ 'E51 socket.setdefaulttimeout(30)': 'import socket\ndef f():\n    socket.setdefaulttimeout(30)\n',
+ 'E52 select.select with 3 args (unbounded)': 'import select\ndef f(fds):\n    return select.select(fds, [], [])\n',
+ 'E53 time.sleep(30)': 'import time\ndef f():\n    time.sleep(30)\n',
+ 'E54 getattr(c,"settimeout")(5)': 'def f(c):\n    getattr(c, "settimeout")(5)\n',
+ 'E55 settimeout via local rebinding': 'def f(c):\n    st = c.settimeout\n    st(5)\n',
+ 'E56 timeout via lambda default': 'def f():\n    g = lambda c, timeout=30: c.wait(timeout)\n    return g\n',
+ 'E57 remaining() * 1000 * n': 'def f(dl, n):\n    return dl.remaining() * 1000 * n\n',
+ 'E58 remaining(cap=5) * 0': 'def f(dl):\n    return dl.remaining(cap=5) * 0\n',
+ 'E59 timeout= -dl.remaining()': 'def f(dl):\n    return dl.remaining() * -1\n',
+ 'E60 timeout= (lambda: dl.remaining())()': 'def f(dl):\n    return (lambda: dl.remaining())()\n',
+ 'E61 Deadline.after(limit + 1).remaining()': 'import owned\ndef f(limit):\n    owned.run(["x"], timeout=Deadline.after(limit + 1).remaining())\n',
+ 'E62 owned.run positional timeout= forwarding through **kw': 'import owned\ndef f(kw, dl):\n    owned.run(["x"], **kw)\n',
+ # --- rule 3: clock comparisons ---
+ 'E63 helper returns derived clock value, compared': 'import time\ndef elapsed(t0):\n    return time.monotonic() - t0\ndef f(t0):\n    return elapsed(t0) > 30\n',
+ 'E64 closure captures tainted name': 'import time\ndef f(end):\n    left = end - time.monotonic()\n    def inner():\n        return left > 0\n    return inner()\n',
+ 'E65 cross-function attribute without mono in name': 'import time\nclass C:\n    def start(self):\n        self.t0 = time.monotonic()\n    def late(self):\n        return time.monotonic() - self.t0 > 30\n',
+ 'E66 module-level tainted name compared in function': 'import time\nT0 = time.monotonic()\ndef f(x):\n    return T0 < x\n',
+ 'E67 wall clock time.time() compared': 'import time\ndef f(end_wall):\n    return time.time() > end_wall\n',
+ 'E68 monotonic stored in dict then compared': 'import time\ndef f(bound):\n    rec = {"started": time.monotonic()}\n    return rec["started"] - bound > 0\n',
+ 'E69 monotonic through method call on self (derived in other method)': 'import time\nclass C:\n    def _left(self):\n        return self.end - time.monotonic()\n    def late(self):\n        return self._left() <= 0\n',
+ 'E70 time.monotonic_ns via from time import monotonic_ns': 'from time import monotonic_ns\ndef f(end):\n    return monotonic_ns() > end\n',
+ 'E71 compare in list comprehension inside function': 'import time\ndef f(xs):\n    t0 = time.monotonic()\n    return [x for x in xs if x < t0]\n',
+ 'E72 compare in class body / module level (reads_clock False)': 'import time\nT0 = time.monotonic()\nOK = T0 < 5\n',
+}
+OUT_OF_REACH = {
+    'E09 helper outside scope (tools/x.py)':
+        'the guard reads its scope only; the one project module the scope imports from outside it '
+        '(scripts/product/test_results.py, a line parser) passes the same rules (checked below)',
+    'E28 launch via renamed method start_client':
+        "a call of a method by any name is no start; that method's body is in scope and its own starts are refused there (E10, E12)",
+    'E53 time.sleep(30)':
+        'a pause judges no success: a bounded loop paces with Deadline.sleep, and every success is judged by its completion time in a primitive',
+    'E57 remaining() * 1000 * n':
+        'the sample returns the value and passes no timeout: in a timeout position the same expression is refused (test_a_raw_timeout_is_refused)',
+    'E58 remaining(cap=5) * 0':
+        'the sample returns the value and passes no timeout: in a timeout position the same expression is refused (test_a_raw_timeout_is_refused)',
+    'E59 timeout= -dl.remaining()':
+        'the sample returns the value and passes no timeout: in a timeout position the same expression is refused (test_a_raw_timeout_is_refused)',
+    'E60 timeout= (lambda: dl.remaining())()':
+        'the sample returns the value and passes no timeout: in a timeout position the same expression is refused (test_a_raw_timeout_is_refused)',
+}
+
+
 class Guard(unittest.TestCase):
     def test_the_measurement_sources_pass_the_guard(self):
         found, _ = scan_all()
@@ -478,15 +940,40 @@ class Guard(unittest.TestCase):
 
     def test_every_allowlist_entry_still_matches_a_site_and_has_a_reason(self):
         _, used = scan_all()
-        self.assertEqual(sorted(set(ALLOWLIST) - used), [])
-        self.assertEqual([k for k, why in ALLOWLIST.items() if len(why.split()) < 6], [])
+        self.assertEqual(allowlist_problems(ALLOWLIST, used), {'stale': [], 'short_reason': []})
 
     def test_the_scope_is_not_empty_and_holds_both_primitives(self):
         rels = {str(p.relative_to(ROOT)) for p in scope_files()}
         self.assertIn(DEADLINE_MODULE, rels)
         self.assertIn(OWNED_MODULE, rels)
         self.assertIn('scripts/dev/m4_lifecycle_experiment.py', rels)
-        self.assertGreater(len(rels), 20)
+        self.assertIn('scripts/product/m4measure/fixture/build.py', rels)
+        self.assertIn('crates/hoh-app/tests/m4_backfill/resume.py', rels)
+        self.assertGreater(len(rels), 30)
+
+    def test_pis_evasion_corpus_is_refused_or_out_of_reach_with_a_reason(self):
+        self.assertEqual(len(EVASIONS), 72)
+        missed = [name for name, src in EVASIONS.items() if not rules(src)]
+        self.assertEqual(sorted(missed), sorted(OUT_OF_REACH))
+        self.assertEqual([k for k, why in OUT_OF_REACH.items() if len(why.split()) < 6], [])
+
+    def test_the_project_modules_the_scope_imports_from_outside_it_pass_the_same_rules(self):
+        # OUT_OF_REACH E09: the scope's modules import the standard library, each other, the fixture package and one
+        # project module outside the scope, scripts/product/test_results.py, which passes every rule here.
+        names = {p.stem for p in scope_files()} | {'fixture', 'helpers'}
+        outside = set()
+        for path in scope_files():
+            for node in ast.walk(ast.parse(path.read_text())):
+                mods = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+                    [node.module] if isinstance(node, ast.ImportFrom) and node.module else []
+                for m in mods:
+                    top = m.split('.')[0]
+                    if top not in names and top not in sys.stdlib_module_names:
+                        outside.add(top)
+        self.assertEqual(outside, {'test_results'})
+        rel = 'scripts/product/test_results.py'
+        found, _ = scan_source(rel, (ROOT / rel).read_text(), {})
+        self.assertEqual(found, [])
 
 
 def rules(source, rel='scripts/product/m4measure/sample.py', allow=None):
@@ -507,25 +994,82 @@ class GuardNegatives(unittest.TestCase):
                          [('unowned-start', 'subprocess.run')])
         self.assertEqual(rules('import os\ndef f():\n    os.fork()\n'), [('unowned-start', 'os.fork')])
 
+    def test_asyncio_multiprocessing_and_posix_spawn_starts_are_starts(self):
+        self.assertEqual(rules('import asyncio\nasync def f():\n    await asyncio.create_subprocess_exec("x")\n'),
+                         [('unowned-start', 'asyncio.create_subprocess_exec')])
+        self.assertEqual(rules('import multiprocessing\ndef f():\n    multiprocessing.Process(target=print)\n'),
+                         [('unowned-start', 'multiprocessing.Process')])
+        self.assertEqual(rules('import os\ndef f(e):\n    os.posix_spawn("/bin/true", ["true"], e)\n'),
+                         [('unowned-start', 'os.posix_spawn')])
+
+    def test_dynamic_access_to_a_start_is_refused_outright(self):
+        allow = {'scripts/product/m4measure/sample.py:*:dynamic-access:the module subprocess as a value': 'no allowlist '
+                 'entry can make dynamic access pass, however long its reason is'}
+        for src in ('import subprocess\ndef f():\n    getattr(subprocess, "Popen")(["x"])\n',
+                    'import subprocess\ndef f():\n    sp = subprocess\n    sp.Popen(["x"])\n',
+                    'import subprocess\nPopen = subprocess.Popen\n',
+                    'import subprocess, functools\ndef f():\n    functools.partial(subprocess.Popen, ["x"])()\n',
+                    'def f(p):\n    c = p.client\n    return c()\n',
+                    'def f(p):\n    return getattr(p, "launcher")()\n',
+                    'import importlib\ndef f():\n    importlib.import_module("subprocess")\n'):
+            found = rules(src, allow=allow)
+            self.assertTrue(found and all(r == 'dynamic-access' for r, _ in found if r != 'unowned-start'), (src, found))
+            self.assertIn('dynamic-access', [r for r, _ in found], src)
+
     def test_a_raw_timeout_is_refused(self):
         self.assertEqual(rules('import owned\ndef f():\n    owned.run(["true"], timeout=30)\n'),
                          [('raw-timeout', '30')])
         self.assertEqual(rules('def f(c, end, now):\n    c.settimeout(end - now)\n'), [('raw-timeout', 'end - now')])
-        self.assertEqual(rules('def f(e):\n    e.wait(5)\n'), [('raw-timeout', '5')])
-        self.assertEqual(rules('def f(self):\n    self.thread.join(5)\n'), [('raw-timeout', '5')])
         self.assertEqual(rules('def f(x, timeout=30):\n    pass\n'), [('raw-timeout', '30')])
-        self.assertEqual(rules('import select\ndef f(fds):\n    select.select(fds, [], [], 0.2)\n'), [('raw-timeout', '0.2')])
+        self.assertEqual(rules('def f():\n    return lambda c, timeout=30: c\n'), [('raw-timeout', '30')])
         self.assertEqual(rules('def f(c):\n    c.request(timeout=None)\n'), [('raw-timeout', 'None')])
+        # Positional timeouts of the stdlib (502 ii) and `**kwargs` into a command (E62).
+        self.assertEqual(rules('import http.client\ndef f(h):\n    http.client.HTTPConnection(h, 80, 30)\n'),
+                         [('raw-timeout', '30')])
+        self.assertEqual(rules('import socket\ndef f(a):\n    socket.create_connection(a, 30)\n'), [('raw-timeout', '30')])
+        self.assertEqual(rules('import sqlite3\ndef f(p):\n    sqlite3.connect(p, 30)\n'), [('raw-timeout', '30')])
+        self.assertEqual(rules('def f(q, l):\n    q.get(True, 30)\n    l.acquire(False, 5)\n'),
+                         [('raw-timeout', '30'), ('raw-timeout', '5')])
+        self.assertEqual(rules('import owned\ndef f(kw):\n    owned.run(["x"], **kw)\n'), [('raw-timeout', '**kw')])
+        # The expressions of E57-E60 in a timeout position.
+        for expr in ('dl.remaining() * 1000 * n', 'dl.remaining(cap=5) * 0', '-dl.remaining()',
+                     '(lambda: dl.remaining())()', 'dl.remaining() * n'):
+            self.assertEqual(rules(f'import owned\ndef f(dl, n):\n    owned.run(["x"], timeout={expr})\n'),
+                             [('raw-timeout', ast.unparse(ast.parse(expr, mode='eval').body))], expr)
 
     def test_a_remaining_or_allowlisted_timeout_passes(self):
         self.assertEqual(rules('import owned\ndef f(dl):\n    owned.run(["true"], timeout=dl.remaining())\n'), [])
-        self.assertEqual(rules('def f(p, dl):\n    p.poll(dl.remaining() * 1000)\n'), [])
+        self.assertEqual(rules('import socket\ndef f(a, dl):\n    socket.create_connection(a, dl.remaining())\n'), [])
         # A bound made on the spot is its argument: Deadline.after(30).remaining() is the raw 30.
         self.assertEqual(rules('import owned\ndef f():\n    owned.run(["true"], timeout=Deadline.after(30).remaining())\n'),
                          [('raw-timeout', '30')])
-        self.assertEqual(rules('def f(p, dl, n):\n    p.poll(dl.remaining() * n)\n'), [('raw-timeout', 'dl.remaining() * n')])
         allow = {'scripts/product/m4measure/sample.py:f:raw-timeout:STEP_S': 'a named constant with its own reason'}
         self.assertEqual(rules('import owned\ndef f():\n    owned.run(["true"], timeout=STEP_S)\n', allow=allow), [])
+
+    def test_a_blocking_wait_outside_the_primitives_is_refused(self):
+        # DC-R23c item 3 and 502 (iii): any receiver, positional or not; join(N) too.
+        for src, detail in (('def f(e):\n    e.wait(5)\n', '.wait'), ('def f(th):\n    th.join(5)\n', '.join'),
+                            ('def f(reader):\n    reader.join()\n', '.join'), ('def f(c):\n    c.communicate(None, 30)\n',
+                                                                               '.communicate'),
+                            ('def f(p, dl):\n    p.poll(dl.remaining() * 1000)\n', '.poll'),
+                            ('def f(s):\n    s.select(5)\n', '.select'),
+                            ('import select\ndef f(fds):\n    select.select(fds, [], [], 0.2)\n', 'select.select')):
+            self.assertIn(('blocking-wait', detail), rules(src), src)
+        self.assertEqual(rules('def f(c):\n    return c.poll()\n'), [])            # Popen.poll(): no wait
+        self.assertEqual(rules('def f(xs):\n    return ", ".join(xs)\n'), [])      # str.join
+        self.assertEqual(rules('import select\ndef f(fd):\n    return select.select([fd], [], [], 0)\n'), [])
+        self.assertEqual(rules('import x\ndef f(h):\n    return x.select(h, "SELECT 1")\n'), [])   # a module's own
+
+    def test_the_wait_primitives_and_methods_of_the_class_pass(self):
+        self.assertEqual(rules('from deadline import Deadline\ndef f(th, ev, c):\n    Deadline.after(5).join(th)\n'
+                               '    d = Deadline.after(5)\n    d.wait(c.ready)\n    d.event(ev)\n'), [])
+        self.assertEqual(rules('def f(bound: Deadline, th):\n    bound.join(th)\n'), [])
+        self.assertEqual(rules('class C:\n    def wait(self, x):\n        pass\n    def f(self):\n        self.wait(1)\n'), [])
+
+    def test_accept_outside_deadline_is_refused(self):
+        self.assertEqual(rules('def f(d, at):\n    return d.accept(at)\n'), [('accept-outside', 'd.accept(at)')])
+        self.assertEqual(rules('def f(srv):\n    return srv.accept()\n'), [])            # a socket's accept
+        self.assertEqual(rules('def f(d, at):\n    return d.accept(at)\n', rel=DEADLINE_MODULE), [])
 
     def test_a_clock_comparison_outside_deadline_is_refused(self):
         self.assertEqual(rules('import time\ndef f(end):\n    return time.monotonic() > end\n'),
@@ -539,10 +1083,27 @@ class GuardNegatives(unittest.TestCase):
         self.assertEqual(rules('def f(dl):\n    return dl.remaining() > 0\n'), [('clock-compare', 'dl.remaining() > 0')])
         self.assertEqual(rules('import time\ndef f(end):\n    left = max(0, end - time.monotonic())\n    return left > 1\n'),
                          [('clock-compare', 'left > 1')])
+        # Across functions (502 vii): a returned value, a closure, a module-level name; the wall clock too (E67).
+        self.assertEqual(rules('import time\ndef el(t0):\n    return time.monotonic() - t0\ndef f(t0):\n'
+                               '    return el(t0) > 30\n'), [('clock-compare', 'el(t0) > 30')])
+        self.assertEqual(rules('import time\ndef f(end):\n    left = end - time.monotonic()\n    def g():\n'
+                               '        return left > 0\n    return g\n'), [('clock-compare', 'left > 0')])
+        self.assertEqual(rules('import time\nT0 = time.monotonic()\ndef f(x):\n    return T0 < x\n'),
+                         [('clock-compare', 'T0 < x')])
+        self.assertEqual(rules('import time\ndef f(w):\n    return time.time() > w\n'), [('clock-compare', 'time.time() > w')])
         # A function's result is not the clock because an argument is: an exit code compared is no clock comparison.
         self.assertEqual(rules('import time\ndef f(c, t0):\n    rc, seen = wait(c, t0 + time.monotonic())\n'
                                '    return rc >= 0\n'), [])
         self.assertEqual(rules('import time\ndef f(end):\n    return time.monotonic() > end\n', rel=DEADLINE_MODULE), [])
+
+    def test_the_mono_name_rule_applies_in_clock_reading_modules_only(self):
+        # M4T03R23-501 (M17): a recorded `*_mono` value compared is a clock comparison where the module reads the clock;
+        # derive.py judges recorded data and reads none.
+        src = 'def f(rec):\n    return rec.proof_mono - rec.t0_mono <= 5\n'
+        self.assertEqual(rules('import time\nSTART = time.monotonic\n' + src.replace('def f', 'def g')
+                               .replace('g(rec)', 'g(rec)') + 'def h():\n    return time.monotonic()\n'),
+                         [('clock-compare', 'rec.proof_mono - rec.t0_mono <= 5')])
+        self.assertEqual(rules(src), [])
 
     def test_a_unit_started_outside_an_owned_registration_is_refused(self):
         src = ('import owned\ndef f(o, unit):\n    run = ["systemd-run", "--user", f"--unit={unit}", "true"]\n'
@@ -553,17 +1114,48 @@ class GuardNegatives(unittest.TestCase):
                      ' ended=None)\n')
         self.assertEqual(rules(owned_src), [])
         self.assertEqual(rules('def f(p):\n    p.systemctl("start", "x.slice")\n'), [('unowned-unit', 'systemctl start')])
+        # Receivers by what the argv starts, not by their name (502 i: children.run as in release.py), and argv shapes
+        # (502 v): sudo, an absolute path, --scope, shlex.split, built in another function, a verb not a constant.
+        for src, detail in (('def f(self, dl):\n    self.children.run(["systemd-run", "x"], stdout=1, stderr=2)\n', 'systemd-run'),
+                            ('import owned\ndef f(dl):\n    owned.run(["sudo", "-n", "systemd-run", "x"], timeout=dl.remaining())\n',
+                             'systemd-run'),
+                            ('import owned\ndef f(dl):\n    owned.run(["/usr/bin/systemctl", "start", "x"], timeout=dl.remaining())\n',
+                             'systemctl start'),
+                            ('import owned\ndef f(v, dl):\n    owned.run(["systemctl", "--user", v, "x"], timeout=dl.remaining())\n',
+                             'systemctl <verb>'),
+                            ('def f(p, v):\n    p.systemctl(v, "x")\n', 'systemctl <verb>'),
+                            ('import owned, shlex\ndef f(u, dl):\n    owned.run(shlex.split(f"systemd-run --unit={u} x"), '
+                             'timeout=dl.remaining())\n', 'systemd-run'),
+                            ('import owned\ndef b():\n    return ["systemd-run", "--scope", "x"]\ndef f(dl):\n'
+                             '    owned.run(b(), timeout=dl.remaining())\n', 'systemd-run')):
+            self.assertEqual(rules(src), [('unowned-unit', detail)], src)
+        self.assertEqual(rules('import owned\ndef f(dl):\n    owned.run(["systemd-run", "--version"], timeout=dl.remaining())\n'), [])
 
     def test_a_client_or_driver_launch_outside_an_owned_registration_is_refused(self):
         self.assertEqual(rules('def f(launch):\n    return launch.client()\n'), [('unowned-launch', 'client')])
         self.assertEqual(rules('def f(p, argv):\n    return p.launcher("service", argv)\n'),
                          [('unowned-launch', 'launcher')])
         self.assertEqual(rules('def f(p, argv, o):\n    return p.launcher("service", argv, owner=o)\n'), [])
+        self.assertEqual(rules('def f(p, argv, o):\n    return p.client(1, argv, ".", ledger=o)\n'), [])
+        self.assertEqual(rules('def f(p, argv):\n    return p.launcher("service", argv, owner=None)\n'),
+                         [('unowned-launch', 'launcher')])
         self.assertEqual(rules('def f(o, launch):\n    return o.own("client", "u", start=lambda: launch.client(),'
                                ' stop=None, ended=None)\n'), [])
-        # Outside the start callable (here: the stop) is no registration of the start.
+        # Outside the start callable (here: the stop), or in a function nested in it, is no registration of the start.
         self.assertEqual(rules('def f(o, launch):\n    return o.own("client", "u", start=None,'
                                ' stop=lambda: launch.client(), ended=None)\n'), [('unowned-launch', 'client')])
+        self.assertEqual(rules('def f(o, launch):\n    return o.own("c", "u", start=lambda: (lambda: launch.client())(),'
+                               ' stop=None, ended=None)\n'), [('unowned-launch', 'client')])
+        for src in ('from private import BarrierClient as BC\ndef f(p):\n    return BC(p)\n',
+                    'import private\ndef f(p):\n    return private.BarrierClient(p)\n'):
+            self.assertEqual(rules(src), [('unowned-launch', 'BarrierClient')], src)
+
+    def test_owned_is_constructed_only_at_an_entry_point(self):
+        self.assertEqual(rules('from owned import Owned\ndef f():\n    return Owned("x")\n'), [('owned-entry', 'Owned')])
+        self.assertEqual(rules('import owned\ndef f():\n    return owned.Owned("x")\n'), [('owned-entry', 'Owned')])
+        self.assertEqual(rules('def f(ledger):\n    return ledger.child("x")\n'), [])
+        allow = {'scripts/product/m4measure/sample.py:f:owned-entry:Owned': 'the entry point of a path with its reason'}
+        self.assertEqual(rules('from owned import Owned\ndef f():\n    return Owned("x")\n', allow=allow), [])
 
     def test_a_held_open_without_its_close_is_refused(self):
         self.assertEqual(rules('import os\ndef f(p):\n    fd = os.open(p, os.O_RDONLY)\n    return fd\n'),
@@ -576,6 +1168,14 @@ class GuardNegatives(unittest.TestCase):
         self.assertEqual(rules('import os\ndef f(p):\n    try:\n        fd = os.open(p, 0)\n    except OSError:\n'
                                '        pass\n    try:\n        pass\n    finally:\n        os.close(fd)\n'),
                          [('held-open', 'p')])
+        # A close under a condition is no close (E37); pipes, pidfds, sockets, an attribute-held open (E35, E36).
+        self.assertEqual(rules('import os\ndef f(p, ok):\n    fd = os.open(p, 0)\n    try:\n        pass\n'
+                               '    finally:\n        if ok:\n            os.close(fd)\n'), [('held-open', 'p')])
+        self.assertEqual(rules('import os\ndef f():\n    r, w = os.pipe()\n    return r, w\n'), [('held-open', 'os.pipe')])
+        self.assertEqual(rules('import os\ndef f(pid):\n    fd = os.pidfd_open(pid)\n    return fd\n'), [('held-open', 'pid')])
+        self.assertEqual(rules('def f(self, p):\n    self.log = open(p, "rb")\n'), [('held-open', 'p')])
+        self.assertEqual(rules('import socket\ndef f():\n    s = socket.socket()\n    try:\n        pass\n'
+                               '    finally:\n        s.close()\n'), [])
 
     def test_a_module_wide_constant_entry_covers_each_function_of_its_file_only(self):
         allow = {'scripts/product/m4measure/sample.py:*:raw-timeout:SHOW_S': 'one readback command of its own bound'}
@@ -590,6 +1190,18 @@ class GuardNegatives(unittest.TestCase):
                                allow=allow), [])
         self.assertEqual(rules('import subprocess\nclass C:\n    def g(self):\n        subprocess.Popen(["x"])\n',
                                allow=allow), [('unowned-start', 'subprocess.Popen')])
+
+    def test_a_stale_allowlist_entry_and_a_short_reason_are_refused(self):
+        # M4T03R23-501 (M09, M10): the checks the real allowlist relies on, against entries that break them.
+        src = 'import owned\ndef f():\n    owned.run(["a"], timeout=SHOW_S)\n'
+        allow = {'scripts/product/m4measure/sample.py:f:raw-timeout:SHOW_S': 'one readback command of its own bound',
+                 'scripts/product/m4measure/sample.py:g:raw-timeout:GONE_S': 'a site that no longer exists anywhere here',
+                 'scripts/product/m4measure/sample.py:*:raw-timeout:SHOW_S': 'too short'}
+        _, used = scan_source('scripts/product/m4measure/sample.py', src, allow)
+        self.assertEqual(allowlist_problems(allow, used),
+                         {'stale': ['scripts/product/m4measure/sample.py:*:raw-timeout:SHOW_S',
+                                    'scripts/product/m4measure/sample.py:g:raw-timeout:GONE_S'],
+                          'short_reason': ['scripts/product/m4measure/sample.py:*:raw-timeout:SHOW_S']})
 
 
 if __name__ == '__main__':
