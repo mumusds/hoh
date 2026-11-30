@@ -4,10 +4,12 @@ Operations, each `r3.py <operation> <base>` where <base> is f2.py's prepared dir
 
 - m4_candidate_readback_matches_fixture_readback: candidate_readback.py's fields of an un-upgraded copy of the fixture
   equal the manifest's readback (the helper's own), field by field.
-- m4_backfill_upgraded_clone_does_not_dispatch: production fixture_verify makes the two clones; the candidate host
-  (`HOH_R3_HOH`, the test target's hoh) upgrades one, backfills it to index_ready=true and stops; candidate_readback's
-  invariants hold (authoritative rows unchanged, no Attempt dispatched from the Commander's PENDING runtime notices:
-  no FIXTURE_NOT_QUIESCENT) and its index digest at the fixture's largest seq is complete.
+- m4_backfill_upgraded_clone_does_not_dispatch: production fixture_verify makes the two clones; production
+  clone_project makes each the fixture's own project (D-R3-1); the candidate host (`HOH_R3_HOH`, the test target's hoh)
+  upgrades one as that project (host.json and the store name only the fixture's project_id), its runner starts on it,
+  it backfills to index_ready=true and stops; candidate_readback's invariants hold (authoritative rows unchanged, no
+  Attempt dispatched from the Commander's PENDING runtime notices: no FIXTURE_NOT_QUIESCENT) and its index digest at
+  the fixture's largest seq is complete.
 """
 import json
 import os
@@ -24,6 +26,7 @@ REPO = Path(__file__).resolve().parents[4]
 PKG = REPO / 'scripts/product/m4measure'
 sys.path.insert(0, str(PKG))
 import candidate_readback  # noqa: E402
+import clone_project  # noqa: E402
 
 DB = Path('project/.hoh/state.db')
 
@@ -107,7 +110,16 @@ def upgraded_clone(base):
                           'digests_equal': True, 'mode': 'component'}))
 
 
+PROJECTS = 'SELECT project_id, repo_path, host_epoch FROM projects ORDER BY rowid'
+
+
 def upgrade(hoh, clone, t, home, helper, manifest, base):
+    db = clone / '.hoh/state.db'
+    fixture_project = candidate_readback.select(helper, db, PROJECTS, '--readonly')
+    assert len(fixture_project) == 1, fixture_project
+    # D-R3-1: the production clone step, before the candidate host first starts on the clone.
+    row = clone_project.rebind(helper, clone, fixture_root=base / 'root')
+    print(json.dumps({'project_row': row}, default=str))
     child = subprocess.Popen([hoh, '__host', str(clone)], cwd=clone, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=open(t / 'host.stderr', 'wb'),
                              env={'HOME': str(home), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
@@ -121,6 +133,14 @@ def upgrade(hoh, clone, t, home, helper, manifest, base):
                 return False
             return info.get('pid') == child.pid and healthz(info['port'])
         wait('the upgraded host ready', 60, ready)
+        bad = clone_project.after_start(helper, clone, row, host=info)
+        assert not bad, bad
+        # The runner of that project ran: its start's verification reconcile read runner_waiting(project_id) for
+        # this host epoch (host/runner.rs verification_start) before the ticks the wait below gives it.
+        reconciled = f"hoh host: verification reconciled host_epoch={info['host_epoch']}"
+        wait('the runner of the fixture project', 30, lambda: any(
+            reconciled in f.read_text(errors='replace') for f in (t / 'host.stderr', clone / '.hoh/host.log')
+            if f.exists()))
         log = clone / '.hoh/host.log'
         wait('index_ready=true', 120, lambda: log.exists() and any(
             l.startswith('ui.backfill.progress ') and l.endswith(' index_ready=true')
@@ -142,17 +162,18 @@ def upgrade(hoh, clone, t, home, helper, manifest, base):
         child.send_signal(signal.SIGTERM)
         code = child.wait(timeout=60)
     assert code == 0, (code, (t / 'host.stderr').read_text())
-    db = clone / '.hoh/state.db'
     ranges = candidate_readback.ranges_of(base / 'root/report/ranges.txt')
     bad, facts = candidate_readback.invariants(helper, db, clone / '.hoh/objects', manifest['readback'], ranges,
                                                mode='--readonly')
     index = candidate_readback.index_digest(helper, db, manifest['readback']['max_seq'], mode='--readonly')
-    # Observation for the lead (recorded, not judged): begin_host keys projects by repo_path, so a clone at another
-    # path than the fixture's project may hold a second project row after the upgrade.
-    projects = candidate_readback.select(helper, db, 'SELECT project_id, repo_path, host_epoch FROM projects ORDER BY rowid',
-                                         '--readonly')
-    print(json.dumps({'facts': facts, 'projects': projects, 'clone': str(clone),
+    # D-R3-1: begin_host keys projects by repo_path; the upgraded clone still holds exactly the fixture's one project.
+    projects = candidate_readback.select(helper, db, PROJECTS, '--readonly')
+    print(json.dumps({'facts': facts, 'projects': projects, 'fixture_project': fixture_project, 'clone': str(clone),
                       'index': {k: v for k, v in index.items() if k != 'tables'}}, default=str))
+    assert [p[0] for p in projects] == [fixture_project[0][0]], (projects, fixture_project)
+    # D-R3-1 (R3B-001): the candidate host ran as the fixture's own project, so its runner waited on (and its
+    # Commander read) the project that holds the fixture's PENDING notices.
+    assert info.get('project_id') == fixture_project[0][0], (info.get('project_id'), fixture_project)
     assert not bad, bad
     assert index['complete'], index
     return index['digest']

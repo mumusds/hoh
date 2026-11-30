@@ -14,6 +14,10 @@ systemd's Restart=on-failure after a crash):
   stream and applies the resume criteria;
 - after the host stopped, candidate_readback's invariants and index digest at the fixture's largest seq.
 
+The release entry first makes each clone the fixture's own project (`rebind`, lead decision D-R3-1, clone_project.py):
+before the clone's host first starts, its one projects row is moved to the clone's path in one recorded UPDATE
+(`project_row` in the record); after each host start the store still holds only that project and host.json names it.
+
 The release dispatcher supplies the private manager's client service and unit readback (decision 1, private.Backfill);
 tests supply their own through `Launch`. Hooks exist only for tests (the delayed signal, the delayed reread, the rotation
 prefill, the first-attach barrier); the release entry passes none.
@@ -31,6 +35,7 @@ from typing import Callable, Optional
 
 import backfill_log
 import candidate_readback
+import clone_project
 
 POLL_S = 0.05
 FIRST_READY_S = 30.0
@@ -211,8 +216,10 @@ def records_of(log):
 
 
 def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readback=None, ranges=None,
-            deadline=None, hooks=None):
-    """Run one clone. Returns its record (also written to `out`, the m4/backfill/<clone>.json path)."""
+            deadline=None, hooks=None, rebind=False, fixture_root=None):
+    """Run one clone. Returns its record (also written to `out`, the m4/backfill/<clone>.json path). With `rebind`
+    (the release entry; needs `helper`), the clone step of D-R3-1 runs before the first client call and its checks
+    after each host start; `fixture_root` is the prepared fixture's root, which the step refuses to write under."""
     hooks = hooks or Hooks()
     project = Path(project)
     segment_bytes, segments = observability(project)
@@ -234,6 +241,8 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
     hosts = []
     stopped = [False]
     try:
+        if rebind:
+            rec['project_row'] = clone_project.rebind(helper, project, fixture_root)
         t0 = mono()
         rec['t0_mono'] = t0
         client = launch.client()
@@ -249,6 +258,8 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
         rec['identities'] = [{'pid': ident[0], 'start_time': ident[1], 'boot_id': ident[2],
                               'unit': launch.unit(ident[0])}]
         bad += unit_mismatch(ident, rec['identities'][-1]['unit'], restarts=0)
+        if rebind:
+            bad += clone_project.after_start(helper, project, rec['project_row'], host=first['host'])
         poll_log()
         trigger = ready_line = None
         while mono() < deadline:
@@ -298,6 +309,8 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
             rec['identities'].append({'pid': restarted[0], 'start_time': restarted[1], 'boot_id': restarted[2],
                                       'unit': launch.unit(restarted[0])})
             bad += unit_mismatch(restarted, rec['identities'][-1]['unit'], restarts=1)
+            if rebind:
+                bad += clone_project.after_start(helper, project, rec['project_row'], host=second['host'])
             rec['kill_ready_s'] = second['ready_mono'] - kill_mono
             got = sse_reconcile(second['host'], trigger.target_watermark,
                                 max(0.1, kill_mono + RECONCILE_S - mono()))
@@ -355,7 +368,8 @@ def subcase(name, project, launch, *, kill_it, out, helper=None, fixture_readbac
             if not rec['index']['complete']:
                 bad.append({'code': 'BACKFILL_INVARIANT', 'detail': 'the index at the fixture watermark is incomplete'})
         return rec
-    except (OSError, ValueError, backfill_log.LogError, candidate_readback.ReadbackError) as exc:
+    except (OSError, ValueError, backfill_log.LogError, candidate_readback.ReadbackError,
+            clone_project.ProjectError) as exc:
         bad.append({'code': getattr(exc, 'code', 'BACKFILL_FACILITY'), 'detail': str(exc)})
         return rec
     finally:
@@ -419,7 +433,7 @@ def release_phase(evidence, limit_s, say):
             for name, project in clones:
                 rec = subcase(name, project, service.launch(name, project, run_id), kill_it=name == 'backfill-kill',
                               out=None, helper=helper, fixture_readback=manifest['readback'], ranges=ranges,
-                              deadline=deadline)
+                              deadline=deadline, rebind=True, fixture_root=fixture['root'])
                 collect.bound_json(evidence, evidence / 'm4/backfill' / f'{name}.json', {'backfill': rec})
                 results.append(rec)
         finally:

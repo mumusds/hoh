@@ -2892,7 +2892,8 @@ class BackfillRelease(unittest.TestCase):
         record=put('m4/fixture/record.json',{'record':{'status':'PASS','clones':clones}})
         manifest=put('m4/fixture/manifest.json',{'readback':{'iterations':[['run-1',1,'c',
             'repair',1,2,'i']],'max_seq':2}})
-        collect.bound_json(ev,ev/'m4/fixture.json',{'fixture':{'record':record,'manifest':manifest}})
+        collect.bound_json(ev,ev/'m4/fixture.json',{'fixture':{'record':record,'manifest':manifest,
+                                                             'root':'/prepared/fixture-root'}})
         collect.bound_json(ev,ev/'m4/builds.json',{'builds':{'helper':{'binary':str(ev/'no-helper')},
             'candidate':{'binaries':{'hoh':{'path':str(ev/'no-hoh')}}}}})
         (ev/'m4/fixture/ranges.txt').write_text('0 2\n')
@@ -3312,6 +3313,108 @@ class R2Measure(unittest.TestCase):
         self.assertEqual(rec['changed_other_units'],{'a.service':['active/running','inactive/dead']})
         self.assertEqual(rec['hoh_host_units_before'],['hoh-host@x.service'])
         self.assertEqual(rec['old_hosts_before'],[[1,'5']])
+
+
+# ---- ADR-042 decision 3 backfill, lead decision D-R3-1 (R3B-001): the clone runs as the fixture's own project. ----
+class CloneProject(unittest.TestCase):
+    """clone_project.py on synthetic stores: the projects table of contracts/sql/001_initial.sql, the helper's select
+    stood in by a read-only script. Not the fixture, not the candidate host."""
+    HELPER=("#!/usr/bin/env python3\nimport json,sqlite3,sys\n_,cmd,mode,db,sql=sys.argv\n"
+            "assert cmd=='select' and mode in ('--readonly','--immutable')\n"
+            "c=sqlite3.connect('file:'+db+'?mode=ro',uri=True);cur=c.execute(sql)\n"
+            "print(json.dumps({'columns':[d[0] for d in cur.description],'rows':[list(r) for r in cur.fetchall()]}))\n")
+    def store(self,rows):
+        import sqlite3
+        root=tmpdir(self);helper=root/'helper';helper.write_text(self.HELPER);helper.chmod(0o755)
+        project=root/'clone/project';(project/'.hoh').mkdir(parents=True)
+        ddl=next(l for l in (ROOT/'contracts/sql/001_initial.sql').read_text().splitlines()
+                 if l.startswith('CREATE TABLE projects('))
+        c=sqlite3.connect(project/'.hoh/state.db');c.execute('PRAGMA journal_mode=wal');c.execute(ddl)
+        c.executemany('INSERT INTO projects(project_id,repo_path,host_epoch,created_at) VALUES (?,?,?,?)',rows)
+        c.commit();c.close()
+        return root,helper,project
+    def projects(self,project):
+        import sqlite3
+        c=sqlite3.connect(f'file:{project}/.hoh/state.db?mode=ro',uri=True)
+        try:return c.execute('SELECT project_id,repo_path,host_epoch FROM projects ORDER BY rowid').fetchall()
+        finally:c.close()
+    def test_rebind_moves_the_one_project_row_to_the_clone_path_in_one_recorded_update(self):
+        import clone_project
+        _root,helper,project=self.store([('p-fixture','/prepared/R/project',1,'now')])
+        rec=clone_project.rebind(helper,project)
+        here=os.path.realpath(project)
+        self.assertEqual(self.projects(project),[('p-fixture',here,1)])
+        self.assertEqual(rec['project_id'],'p-fixture');self.assertEqual(rec['changes'],1)
+        self.assertEqual(rec['before'],{'project_id':'p-fixture','repo_path':'/prepared/R/project','host_epoch':1})
+        self.assertEqual(rec['after'],{'project_id':'p-fixture','repo_path':here,'host_epoch':1})
+        self.assertEqual(rec['statement'],clone_project.UPDATE)
+        self.assertEqual(rec['parameters'],[here,'p-fixture','/prepared/R/project'])
+        self.assertTrue(rec['engine'].startswith('python sqlite3 '))
+    def test_rebind_refuses_a_store_without_exactly_one_project_and_writes_nothing(self):
+        import clone_project
+        for rows in ([],[('p-fixture','/prepared/R/project',1,'now'),('p-new','/clone/project',1,'now')]):
+            _root,helper,project=self.store(rows)
+            with self.assertRaises(clone_project.ProjectError) as e:clone_project.rebind(helper,project)
+            self.assertEqual(e.exception.code,'BACKFILL_CLONE_PROJECT')
+            self.assertIn(f'{len(rows)} projects rows',str(e.exception))
+            self.assertEqual(self.projects(project),[r[:3] for r in rows])
+    def test_rebind_never_writes_under_the_fixture_root(self):
+        import clone_project
+        root,helper,project=self.store([('p-fixture','/prepared/R/project',1,'now')])
+        with self.assertRaises(clone_project.ProjectError) as e:clone_project.rebind(helper,project,fixture_root=root/'clone')
+        self.assertIn('never written',str(e.exception))
+        self.assertEqual(self.projects(project),[('p-fixture','/prepared/R/project',1)])
+    def test_after_start_fails_a_second_project_and_a_host_of_another_project(self):
+        import clone_project,sqlite3
+        _root,helper,project=self.store([('p-fixture','/prepared/R/project',1,'now')])
+        rec=clone_project.rebind(helper,project)
+        self.assertEqual(clone_project.after_start(helper,project,rec,host={'project_id':'p-fixture','host_epoch':2}),[])
+        bad=clone_project.after_start(helper,project,rec,host={'project_id':'p-new','host_epoch':1})
+        self.assertEqual([b['code'] for b in bad],['BACKFILL_CLONE_PROJECT'])
+        self.assertIn('host.json names project p-new',bad[0]['detail'])
+        # What begin_host does for a path it does not know: a second project row.
+        c=sqlite3.connect(project/'.hoh/state.db')
+        c.execute("INSERT INTO projects(project_id,repo_path,host_epoch,created_at) VALUES ('p-new','/x',1,'now')")
+        c.commit();c.close()
+        bad=clone_project.after_start(helper,project,rec,host={'project_id':'p-fixture','host_epoch':2})
+        self.assertEqual([b['code'] for b in bad],['BACKFILL_CLONE_PROJECT'])
+        self.assertEqual([[r['project_id'] for r in a['rows']] for a in rec['after_start']],
+                         [['p-fixture'],['p-fixture'],['p-fixture','p-new']])
+    def test_subcase_rebinds_before_the_first_client_and_fails_two_projects_without_starting_one(self):
+        import backfill,types
+        _root,helper,project=self.store([('p-fixture','/prepared/R/project',1,'now'),('p-new','/clone/project',1,'now')])
+        clients=[]
+        launch=backfill.Launch(client=lambda:clients.append(1),unit=lambda pid:{},stop=lambda:{})
+        rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True,
+                             deadline=backfill.mono()+5)
+        self.assertEqual((rec['status'],rec['reason']),('FAIL','BACKFILL_CLONE_PROJECT'),rec)
+        self.assertEqual(clients,[]);self.assertNotIn('project_row',rec)
+    def test_subcase_records_the_rebind_and_checks_the_started_host(self):
+        import backfill,types
+        from unittest import mock
+        _root,helper,project=self.store([('p-fixture','/prepared/R/project',1,'now')])
+        stops=[]
+        launch=backfill.Launch(client=lambda:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
+                               unit=lambda pid:{'MainPID':str(pid)},stop=lambda:stops.append(1) or {'exit':0})
+        ready={'identity':(os.getpid(),'1','b'),'host':{'project_id':'p-other','host_epoch':1},'ready_mono':backfill.mono()}
+        with mock.patch.object(backfill,'wait_ready',return_value=ready):
+            rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True,
+                                 deadline=backfill.mono()+0.3)
+        self.assertEqual(rec['project_row']['after']['repo_path'],os.path.realpath(project))
+        self.assertIn('BACKFILL_CLONE_PROJECT',[b['code'] for b in rec['failures']],rec['failures'])
+        self.assertEqual(rec['project_row']['after_start'][0]['host_project_id'],'p-other');self.assertEqual(stops,[1])
+    def test_the_release_phase_rebinds_each_clone_outside_the_fixture_root(self):
+        import backfill,types
+        from unittest import mock
+        ev=BackfillRelease.evidence(self);calls=[]
+        fake=types.SimpleNamespace(Backfill=BackfillRelease.service())
+        def sub(name,project,launch,**kw):
+            calls.append((name,kw['rebind'],kw['fixture_root'],kw['helper']))
+            return {'clone':name,'status':'PASS','reason':None,'failures':[],'index':{'digest':'d'}}
+        with mock.patch.dict(sys.modules,{'private':fake}),mock.patch.object(backfill,'subcase',side_effect=sub):
+            self.assertEqual(backfill.release_phase(ev,500,lambda t:None),0)
+        self.assertEqual(calls,[(n,True,'/prepared/fixture-root',str(ev/'no-helper'))
+                                for n in ('backfill-normal','backfill-kill')])
 
 
 # ---- ADR-042 R2 decision 1, lead decision D-R3-2 (R3B-004, the FLK-21 class): the driver's exit file is whole. ----
