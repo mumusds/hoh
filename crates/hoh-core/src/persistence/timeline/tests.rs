@@ -953,9 +953,14 @@ fn is_diagnostic_block(block: &BlockDescriptor) -> bool {
 #[test]
 fn test_013_04_h13_role_epoch_session_sets_equal_the_table() -> R {
     let conn = seeded_db()?;
+    // S2's turn A2 is the Developer's attempt at epoch 2: the index resolves session.native's role and epoch from it.
     conn.execute_batch(
         "INSERT INTO sessions(session_id, agent, role, agent_version, capabilities_json) VALUES
-           ('S1', 'claude', 'developer', '1', '{}'), ('S2', 'codex', 'developer', '1', '{}');",
+           ('S1', 'claude', 'developer', '1', '{}'), ('S2', 'codex', 'developer', '1', '{}');
+         INSERT INTO specs VALUES('s', 'p', printf('%064d', 1), 1);
+         INSERT INTO tasks(task_id, run_id, spec_id, state, role, created_seq) VALUES('T2', 'r1', 's', 'RUNNING', 'developer', 1);
+         INSERT INTO attempts(attempt_id, task_id, session_id, state, role_epoch, host_epoch, config_revision)
+           VALUES('A2', 'T2', 'S2', 'SETTLED', 2, 1, 1);",
     )?;
     conn.execute_batch("BEGIN")?;
     let binding = |agent: &str, epoch: i64, session: Option<&str>| json!({"agent": agent, "model": "m", "role_epoch": epoch, "session_id": session});
@@ -981,12 +986,13 @@ fn test_013_04_h13_role_epoch_session_sets_equal_the_table() -> R {
             "from": binding("claude", 1, Some("S1")), "to": binding("codex", 2, None)
         }),
     )?;
+    // session.native as its only writer records it (writer.rs `write_session_native`): session, native id, attempt.
     let native = insert_indexed(
         &conn,
         "ev/session/native",
         Some("r1"),
         "session.native",
-        &json!({"role": "developer", "role_epoch": 2, "session_id": "S2"}),
+        &json!({"session_id": "S2", "native_id": "native-S2", "attempt_id": "A2"}),
     )?;
     // h2 = delivered, role = developer / epoch 2 / session S2.
     let h2 = insert_indexed(
@@ -1005,91 +1011,116 @@ fn test_013_04_h13_role_epoch_session_sets_equal_the_table() -> R {
         "the two handoffs are not adjacent: real team and session events keep their seq between them"
     );
 
-    let complete = |filter: TimelineFilter| -> R<Vec<BlockDescriptor>> {
-        Ok(query(
-            &conn,
-            "run_timeline",
-            &TimelineFilter {
-                run_id: Some("r1".to_owned()),
-                watermark: Some(h2),
-                limit: 100,
-                ..filter
-            },
-        )
-        .expect("timeline query")
-        .items)
-    };
     let seqs = |items: &[BlockDescriptor]| -> Vec<i64> { items.iter().map(|b| b.seq).collect() };
     let level = |layer: Layer| TimelineFilter {
         level: Some(layer),
         ..TimelineFilter::default()
     };
+    // Every set through both Timeline routes: the Run's (`run_timeline`) and the project's (`project_timeline`, no
+    // run), whose role/epoch/session filters read the H13 member indexes (TimelineH13Session/FromSession/ToSession,
+    // TimelineH13FromEpoch/ToEpoch) rather than the Run's rows.
+    for (route, run_id) in [("run_timeline", Some("r1")), ("project_timeline", None)] {
+        let complete = |filter: TimelineFilter| -> R<Vec<BlockDescriptor>> {
+            Ok(query(
+                &conn,
+                route,
+                &TimelineFilter {
+                    run_id: run_id.map(str::to_owned),
+                    watermark: Some(h2),
+                    limit: 100,
+                    ..filter
+                },
+            )
+            .expect("timeline query")
+            .items)
+        };
 
-    // The complete unfiltered result keeps every intervening event; its handoff subset is both handoffs.
-    let all = complete(TimelineFilter::default())?;
-    assert_eq!(seqs(&all), vec![h1, team, native, h2]);
-    assert_eq!(handoff_seqs(&all), vec![h1, h2]);
-    assert!(!all.iter().any(is_diagnostic_block), "{all:?}");
-    // Full I = [h1, h2], A = [h1, h2], P = [].
-    assert_eq!(
-        handoff_seqs(&complete(level(Layer::Iteration))?),
-        vec![h1, h2]
-    );
-    assert_eq!(handoff_seqs(&complete(level(Layer::Agent))?), vec![h1, h2]);
-    assert_eq!(
-        handoff_seqs(&complete(level(Layer::Project))?),
-        Vec::<i64>::new()
-    );
-    // The registry's classes of the intervening events, read through the same query: team.binding_applied is Project
-    // only; session.native with its explicit role/epoch is Agent only.
-    assert_eq!(seqs(&complete(level(Layer::Project))?), vec![team]);
-    assert_eq!(seqs(&complete(level(Layer::Agent))?), vec![h1, native, h2]);
+        // The complete unfiltered result keeps every intervening event; its handoff subset is both handoffs.
+        let all = complete(TimelineFilter::default())?;
+        assert_eq!(seqs(&all), vec![h1, team, native, h2], "{route}");
+        assert_eq!(handoff_seqs(&all), vec![h1, h2], "{route}");
+        assert!(!all.iter().any(is_diagnostic_block), "{route}: {all:?}");
+        // Full I = [h1, h2], A = [h1, h2], P = [].
+        assert_eq!(
+            handoff_seqs(&complete(level(Layer::Iteration))?),
+            vec![h1, h2],
+            "{route}"
+        );
+        assert_eq!(
+            handoff_seqs(&complete(level(Layer::Agent))?),
+            vec![h1, h2],
+            "{route}"
+        );
+        assert_eq!(
+            handoff_seqs(&complete(level(Layer::Project))?),
+            Vec::<i64>::new(),
+            "{route}"
+        );
+        // The registry's classes of the intervening events, read through the same query: team.binding_applied is
+        // Project only; session.native, with the role and epoch of its attempt, is Agent only.
+        assert_eq!(
+            seqs(&complete(level(Layer::Project))?),
+            vec![team],
+            "{route}"
+        );
+        assert_eq!(
+            seqs(&complete(level(Layer::Agent))?),
+            vec![h1, native, h2],
+            "{route}"
+        );
 
-    // The H13 table's Agent-level sets: every filter matches on one tuple.
-    let identity = |role: Option<&str>, epoch: Option<i64>, session: Option<&str>| TimelineFilter {
-        level: Some(Layer::Agent),
-        role: role.map(str::to_owned),
-        role_epoch: epoch,
-        session_id: session.map(str::to_owned),
-        ..TimelineFilter::default()
-    };
-    for (label, filter, expected) in [
-        (
-            "developer",
-            identity(Some("developer"), None, None),
-            vec![h1, h2],
-        ),
-        (
-            "developer/epoch1",
-            identity(Some("developer"), Some(1), None),
-            vec![h1],
-        ),
-        (
-            "developer/epoch2",
-            identity(Some("developer"), Some(2), None),
-            vec![h1, h2],
-        ),
-        ("S1", identity(None, None, Some("S1")), vec![h1]),
-        ("S2", identity(None, None, Some("S2")), vec![h2]),
-        // Never from.session_id spliced with to.role_epoch.
-        (
-            "developer/epoch2/S1",
-            identity(Some("developer"), Some(2), Some("S1")),
-            vec![],
-        ),
-        ("qa/epoch3", identity(Some("qa"), Some(3), None), vec![]),
-        ("epoch3", identity(None, Some(3), None), vec![]),
-        ("S3", identity(None, None, Some("S3")), vec![]),
-    ] {
-        let items = complete(filter)?;
-        assert_eq!(handoff_seqs(&items), expected, "{label}");
+        // The H13 table's Agent-level sets: every filter matches on one tuple.
+        let identity =
+            |role: Option<&str>, epoch: Option<i64>, session: Option<&str>| TimelineFilter {
+                level: Some(Layer::Agent),
+                role: role.map(str::to_owned),
+                role_epoch: epoch,
+                session_id: session.map(str::to_owned),
+                ..TimelineFilter::default()
+            };
+        for (label, filter, expected) in [
+            (
+                "developer",
+                identity(Some("developer"), None, None),
+                vec![h1, h2],
+            ),
+            (
+                "developer/epoch1",
+                identity(Some("developer"), Some(1), None),
+                vec![h1],
+            ),
+            (
+                "developer/epoch2",
+                identity(Some("developer"), Some(2), None),
+                vec![h1, h2],
+            ),
+            ("S1", identity(None, None, Some("S1")), vec![h1]),
+            ("S2", identity(None, None, Some("S2")), vec![h2]),
+            // Never from.session_id spliced with to.role_epoch.
+            (
+                "developer/epoch2/S1",
+                identity(Some("developer"), Some(2), Some("S1")),
+                vec![],
+            ),
+            ("qa/epoch3", identity(Some("qa"), Some(3), None), vec![]),
+            ("epoch3", identity(None, Some(3), None), vec![]),
+            ("S3", identity(None, None, Some("S3")), vec![]),
+            // An epoch alone (the fixture's one role): h1 at epoch 1 by its sender's `from.role_epoch` only.
+            ("epoch1", identity(None, Some(1), None), vec![h1]),
+            ("epoch2", identity(None, Some(2), None), vec![h1, h2]),
+        ] {
+            let items = complete(filter)?;
+            assert_eq!(handoff_seqs(&items), expected, "{route}: {label}");
+        }
+        // Any attempt filter: a handoff without attempt_id is never an Attempt's, not even the attempt of the session
+        // it was delivered to (A2 of S2 has session.native, and no handoff).
+        let by_attempt = |attempt: &str| TimelineFilter {
+            attempt_id: Some(attempt.to_owned()),
+            ..level(Layer::Agent)
+        };
+        assert!(complete(by_attempt("A1"))?.is_empty(), "{route}");
+        assert_eq!(seqs(&complete(by_attempt("A2"))?), vec![native], "{route}");
     }
-    // Any attempt filter: a handoff without attempt_id is never an Attempt's.
-    let by_attempt = TimelineFilter {
-        attempt_id: Some("A1".to_owned()),
-        ..level(Layer::Agent)
-    };
-    assert!(complete(by_attempt)?.is_empty());
 
     // The member rules on the filter itself, for the shapes the producers have not written as events here.
     let row = |kind: &str| RawIndexRow {
@@ -1139,6 +1170,25 @@ fn test_013_04_h13_role_epoch_session_sets_equal_the_table() -> R {
         &notice,
         &with(Some("qa"), Some(2), None)
     ));
+    // Never an attempt: not on its own, and not with the role/epoch tuple the notice does match.
+    for attempt in ["A1", "A2"] {
+        assert!(!matches(
+            "session.start",
+            &notice,
+            &TimelineFilter {
+                attempt_id: Some(attempt.to_owned()),
+                ..TimelineFilter::default()
+            }
+        ));
+        assert!(!matches(
+            "session.start",
+            &notice,
+            &TimelineFilter {
+                attempt_id: Some(attempt.to_owned()),
+                ..with(Some("developer"), Some(2), None)
+            }
+        ));
+    }
     // A null side is no member: `from: null` gives nothing at the old epoch or old session.
     let null_from = json!({"role": "developer", "role_epoch": 2, "from": null, "to": {"role_epoch": 2, "session_id": "S2"}});
     assert!(!matches(
@@ -1168,10 +1218,36 @@ fn test_013_04_h13_role_epoch_session_sets_equal_the_table() -> R {
         &no_session,
         &with(None, None, Some("S1"))
     ));
-    // The top-level role_epoch is the target's: the sender's older epoch is read from `from`, never overwritten.
+    // Both sides null: no member at all, not even for the role alone.
+    let both_null = json!({"role": "developer", "role_epoch": 2, "from": null, "to": null});
+    for filter in [
+        with(Some("developer"), None, None),
+        with(Some("developer"), Some(2), None),
+        with(None, Some(2), None),
+        with(None, None, Some("S2")),
+    ] {
+        assert!(
+            !matches("handoff.prepared", &both_null, &filter),
+            "{filter:?}"
+        );
+    }
+    // The top-level role_epoch is the target's: with `to: null` it is no member's epoch, and the sender's older epoch
+    // is read from `from`, never overwritten by it.
+    let top_epoch_only =
+        json!({"role": "developer", "role_epoch": 2, "from": {"role_epoch": 1}, "to": null});
     assert!(!matches(
         "handoff.prepared",
-        &null_from,
+        &top_epoch_only,
+        &with(Some("developer"), Some(2), None)
+    ));
+    assert!(!matches(
+        "handoff.prepared",
+        &top_epoch_only,
+        &with(None, Some(2), None)
+    ));
+    assert!(matches(
+        "handoff.prepared",
+        &top_epoch_only,
         &with(Some("developer"), Some(1), None)
     ));
     Ok(())
