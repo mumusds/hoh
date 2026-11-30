@@ -537,22 +537,68 @@ fn product_sources() -> R<Vec<(PathBuf, String)>> {
                 && path.file_name().is_some_and(|n| n != "tests.rs")
             {
                 let text = std::fs::read_to_string(&path)?;
-                let product = match text.find("#[cfg(test)]\nmod tests {") {
-                    Some(at) => &text[..at],
-                    None => &text,
-                };
-                // Code only: comments that name the SQL are not SQL.
-                let product = product
-                    .lines()
-                    .filter(|line| !line.trim_start().starts_with("//"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                found.push((path, product));
+                found.push((path, product_view(&text)));
             }
         }
     }
     found.sort();
     Ok(found)
+}
+
+/// The product part of one source file as the source guards read it: from its inline test module on, the
+/// `#[cfg(test)]` items are left out and any product item after them stays (M4T06S1-106: the view used to end at the
+/// test module); and the lines that start with a comment are left out. Both read the code through the guards' one lexer
+/// ([`skip_rust_literal_or_comment`]): a test-module header or a `//` inside a string literal is text, not code.
+fn product_view(text: &str) -> String {
+    let product = match code_find(text, "#[cfg(test)]\nmod tests {") {
+        Some(at) => format!(
+            "{}{}",
+            &text[..at],
+            strip_cfg_items(&text[at..], &["cfg(test)"])
+        ),
+        None => text.to_owned(),
+    };
+    // Code only: comments that name the SQL are not SQL.
+    let mut line_comments = std::collections::BTreeSet::new();
+    let mut i = 0;
+    while i < product.len() {
+        match skip_rust_literal_or_comment(&product, i) {
+            Some(next) => {
+                if product[i..].starts_with("//") {
+                    line_comments.insert(i);
+                }
+                i = next;
+            }
+            None => i += product[i..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    let mut start = 0;
+    let mut kept = Vec::new();
+    for raw in product.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if !line_comments.contains(&(start + (line.len() - line.trim_start().len()))) {
+            kept.push(line);
+        }
+        start += raw.len();
+    }
+    kept.join("\n")
+}
+
+/// The byte offset of the first `needle` in `text` that starts in code: never inside a literal or a comment.
+fn code_find(text: &str, needle: &str) -> Option<usize> {
+    let mut i = 0;
+    while i < text.len() {
+        if let Some(next) = skip_rust_literal_or_comment(text, i) {
+            i = next;
+            continue;
+        }
+        if text[i..].starts_with(needle) {
+            return Some(i);
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
 }
 
 /// Skip a Rust string, raw string, char literal, or comment starting at `i` in `text`.
@@ -683,6 +729,12 @@ fn matching_brace(text: &str, open: usize) -> Option<usize> {
 /// `#[cfg(debug_assertions)]` or `#[cfg(test)]` with spaces (preserving newlines).
 /// This produces the exact release-compiled view of a Rust source file.
 fn strip_cfg_debug_items(text: &str) -> String {
+    strip_cfg_items(text, &["cfg(debug_assertions)", "cfg(test)"])
+}
+
+/// Replace all items, enum variants, match arms, and statements annotated directly with one of `cfgs` (each written
+/// without whitespace, e.g. `cfg(test)`) with spaces (preserving newlines).
+fn strip_cfg_items(text: &str, cfgs: &[&str]) -> String {
     let b = text.as_bytes();
     let n = b.len();
     let mut out = Vec::with_capacity(n);
@@ -723,7 +775,7 @@ fn strip_cfg_debug_items(text: &str) -> String {
             continue;
         }
         if let Some((after_attr, compact)) = parse_attr(i)
-            && (compact == "cfg(debug_assertions)" || compact == "cfg(test)")
+            && cfgs.contains(&compact.as_str())
         {
             let start = i;
             let mut j = after_attr;
@@ -811,17 +863,19 @@ fn strip_cfg_debug_items(text: &str) -> String {
     String::from_utf8(out).expect("valid utf-8 preserved")
 }
 
-/// Extract a named item's full text (`struct Name { ... }`, `enum Name { ... }`, `impl... Name... { ... }`).
+/// Extract a named item's full text (`struct Name { ... }`, `enum Name { ... }`, `impl... Name... { ... }`), found in
+/// code: never in a literal or comment.
 fn braced_item<'a>(text: &'a str, needle: &str) -> Option<&'a str> {
-    let start = text.find(needle)?;
+    let start = code_find(text, needle)?;
     let open = start + text[start..].find('{')?;
     let close = matching_brace(text, open)?;
     Some(&text[start..=close])
 }
 
-/// The body of function `name` in `text` (from its `fn` to the matching close brace).
+/// The body of function `name` in `text` (from its `fn` to the matching close brace), found in code: never in a
+/// literal or comment.
 fn body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    let start = text.find(&format!("fn {name}("))?;
+    let start = code_find(text, &format!("fn {name}("))?;
     let open = start + text[start..].find('{')?;
     let close = matching_brace(text, open)?;
     Some(&text[start..=close])
@@ -905,7 +959,13 @@ fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
         if path.ends_with("persistence/writer.rs") {
             if let Some(block) = braced_item(&release, "pub struct NewEvent") {
                 saw_new_event_struct = true;
-                if !block.contains("pub kind: ProducedEventKind") {
+                // The field's type, read from tokens: exactly `ProducedEventKind` (a comment or a longer name is not).
+                let fields = rust_tokens(block);
+                let typed = fields.windows(5).any(|w| {
+                    token_shape(&w[..4]) == "pub kind : ProducedEventKind"
+                        && matches!(w[4].tok, Tok::Punct(',' | '}'))
+                });
+                if !typed {
                     violations.push(format!(
                         "{}: NewEvent.kind is not typed ProducedEventKind",
                         path.display()
@@ -1002,48 +1062,88 @@ fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
             ));
         }
 
-        // Check every `NewEvent { ... }` construction's `kind:` expression.
-        let mut cursor = 0;
-        while let Some(rel) = text[cursor..].find("NewEvent") {
-            let at = cursor + rel;
-            cursor = at + "NewEvent".len();
-            // Skip `struct NewEvent`, `-> NewEvent {` return types, or identifiers like `MyNewEvent`.
-            if at > 0 && text.as_bytes()[at - 1].is_ascii_alphanumeric() {
+        // Check every `NewEvent { ... }` construction's top-level `kind` field, read from tokens (M4T06S1-106): its
+        // expression has no literal of any kind (a string, raw string, byte string or char; so no `concat!` or
+        // `String::from` of one either) and none of the string builders; a shorthand `kind` is typed by the compiler.
+        let tokens = rust_tokens(text);
+        for (k, token) in tokens.iter().enumerate() {
+            if token.tok != Tok::Ident("NewEvent")
+                || tokens.get(k + 1).map(|t| t.tok) != Some(Tok::Punct('{'))
+            {
                 continue;
             }
-            let before = text[..at].trim_end();
-            if before.ends_with("->") || before.ends_with("struct") {
+            // Skip `struct NewEvent {` and the `-> NewEvent {` of a function's body.
+            if k > 0
+                && (tokens[k - 1].tok == Tok::Ident("struct")
+                    || (k > 1
+                        && tokens[k - 1].tok == Tok::Punct('>')
+                        && tokens[k - 2].tok == Tok::Punct('-')))
+            {
                 continue;
             }
-            let rest = text[cursor..].trim_start();
-            if !rest.starts_with('{') {
-                continue;
-            }
-            let open = cursor + (text[cursor..].len() - rest.len());
-            let Some(close) = matching_brace(text, open) else {
+            let line_no = line_of(text, token.at);
+            let Some(close) = group_end(&tokens, k + 1) else {
                 violations.push(format!("{}: unclosed NewEvent literal", path.display()));
                 continue;
             };
-            let literal = &text[open..=close];
-            let line_no = text[..at].bytes().filter(|&b| b == b'\n').count() + 1;
-            if let Some(kpos) = literal.find("kind:") {
-                let after = literal[kpos + 5..].trim_start();
-                let expr = after.split([',', '}']).next().unwrap_or("").trim();
-                let bad = expr.starts_with('"')
-                    || expr.contains("format!(")
-                    || expr.contains(".replace(")
-                    || expr.contains(".to_owned()")
-                    || expr.contains(".to_string()");
+            let fields = &tokens[k + 2..close];
+            let mut depth = 0usize;
+            let mut kind_expr: Option<&[Token<'_>]> = None;
+            let mut shorthand = false;
+            for (j, field) in fields.iter().enumerate() {
+                match field.tok {
+                    Tok::Punct('(' | '[' | '{') => depth += 1,
+                    Tok::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                    Tok::Ident("kind")
+                        if depth == 0 && (j == 0 || fields[j - 1].tok == Tok::Punct(',')) =>
+                    {
+                        let next = fields.get(j + 1).map(|t| t.tok);
+                        if next == Some(Tok::Punct(':'))
+                            && fields.get(j + 2).map(|t| t.tok) != Some(Tok::Punct(':'))
+                        {
+                            let mut d = 0usize;
+                            let end = fields[j + 2..]
+                                .iter()
+                                .position(|t| {
+                                    match t.tok {
+                                        Tok::Punct('(' | '[' | '{') => d += 1,
+                                        Tok::Punct(')' | ']' | '}') => d = d.saturating_sub(1),
+                                        _ => {}
+                                    }
+                                    d == 0 && t.tok == Tok::Punct(',')
+                                })
+                                .map_or(fields.len(), |p| j + 2 + p);
+                            kind_expr = Some(&fields[j + 2..end]);
+                        } else if matches!(next, None | Some(Tok::Punct(','))) {
+                            shorthand = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(expr) = kind_expr {
+                let bad = expr.iter().any(|t| {
+                    matches!(
+                        t.tok,
+                        Tok::Literal(_)
+                            | Tok::Ident(
+                                "format"
+                                    | "replace"
+                                    | "to_owned"
+                                    | "to_string"
+                                    | "String"
+                                    | "concat"
+                            )
+                    )
+                });
                 if bad {
                     violations.push(format!(
-                        "{}:{line_no}: non-ProducedEventKind kind expression `{expr}`",
-                        path.display()
+                        "{}:{line_no}: non-ProducedEventKind kind expression `{}`",
+                        path.display(),
+                        token_shape(expr)
                     ));
                 }
-            } else if !literal.contains("kind,")
-                && !literal.contains("kind\n")
-                && !literal.contains("kind ")
-            {
+            } else if !shorthand {
                 violations.push(format!(
                     "{}:{line_no}: NewEvent literal with unanalysable kind field",
                     path.display()
@@ -1277,38 +1377,230 @@ fn kind_registry_source_guard_rejects_bypasses() -> R {
     Ok(())
 }
 
-/// The `ProducedEventKind::<Variant>` names that product sources reference: the completeness scan of
-/// [`scan_registry_guard`] and `kind_registry_completeness_derived_from_code`, derived from the production sources
-/// themselves, never a hand-written list.
+/// One token of Rust source as the source guards read it (D-S1-1): an identifier, keyword or number, one punctuation
+/// character, or a literal (string, raw string, byte string, char) kept whole and never read as code. Comments are no
+/// tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tok<'a> {
+    Ident(&'a str),
+    Punct(char),
+    Literal(&'a str),
+}
+
+/// A token and its byte offset in the text.
+#[derive(Debug, Clone, Copy)]
+struct Token<'a> {
+    tok: Tok<'a>,
+    at: usize,
+}
+
+/// The tokens of `text`: the source guards' one lexer, whose literals and comments are those of
+/// [`skip_rust_literal_or_comment`].
+fn rust_tokens(text: &str) -> Vec<Token<'_>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(c) = text[i..].chars().next() {
+        if let Some(next) = skip_rust_literal_or_comment(text, i) {
+            if !(text[i..].starts_with("//") || text[i..].starts_with("/*")) {
+                out.push(Token {
+                    tok: Tok::Literal(&text[i..next]),
+                    at: i,
+                });
+            }
+            i = next;
+        } else if c.is_alphanumeric() || c == '_' {
+            let start = i;
+            while let Some(c) = text[i..].chars().next()
+                && (c.is_alphanumeric() || c == '_')
+            {
+                i += c.len_utf8();
+            }
+            out.push(Token {
+                tok: Tok::Ident(&text[start..i]),
+                at: start,
+            });
+        } else {
+            if !c.is_whitespace() {
+                out.push(Token {
+                    tok: Tok::Punct(c),
+                    at: i,
+                });
+            }
+            i += c.len_utf8();
+        }
+    }
+    out
+}
+
+/// `tokens` as one comparable string: single spaces between tokens, every literal as `<literal>`.
+fn token_shape(tokens: &[Token<'_>]) -> String {
+    tokens
+        .iter()
+        .map(|t| match t.tok {
+            Tok::Ident(s) => s.to_owned(),
+            Tok::Punct(c) => c.to_string(),
+            Tok::Literal(_) => "<literal>".to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The token shape of Rust source `text`.
+fn shape_of(text: &str) -> String {
+    token_shape(&rust_tokens(text))
+}
+
+/// The index of the token that closes the group `tokens[open]` opens (`(`, `[` or `{`), by the nesting of all three.
+fn group_end(tokens: &[Token<'_>], open: usize) -> Option<usize> {
+    if !matches!(tokens.get(open)?.tok, Tok::Punct('(' | '[' | '{')) {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (k, token) in tokens.iter().enumerate().skip(open) {
+        match token.tok {
+            Tok::Punct('(' | '[' | '{') => depth += 1,
+            Tok::Punct(')' | ']' | '}') => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The 1-based line of byte offset `at` in `text`.
+fn line_of(text: &str, at: usize) -> usize {
+    text[..at].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+/// The `impl` blocks of `tokens` at item position, as (first body token, closing brace, whether the implementing type is
+/// `ProducedEventKind`, read as the last path segment before any generic arguments, after `for` if there is one).
+fn impl_blocks(tokens: &[Token<'_>]) -> Vec<(usize, usize, bool)> {
+    let mut blocks = Vec::new();
+    for (k, token) in tokens.iter().enumerate() {
+        let item_position = k == 0
+            || matches!(
+                tokens[k - 1].tok,
+                Tok::Punct(';' | '}' | '{' | ']') | Tok::Ident("unsafe" | "default")
+            );
+        if token.tok != Tok::Ident("impl") || !item_position {
+            continue;
+        }
+        let Some(open) = (k + 1..tokens.len()).find(|&j| tokens[j].tok == Tok::Punct('{')) else {
+            continue;
+        };
+        let Some(close) = group_end(tokens, open) else {
+            continue;
+        };
+        let header = &tokens[k + 1..open];
+        let mut angle = 0i64;
+        let mut self_type_from = 0;
+        for (j, t) in header.iter().enumerate() {
+            match t.tok {
+                Tok::Punct('<') => angle += 1,
+                Tok::Punct('>') if j == 0 || header[j - 1].tok != Tok::Punct('-') => angle -= 1,
+                Tok::Ident("for")
+                    if angle == 0 && header.get(j + 1).map(|n| n.tok) != Some(Tok::Punct('<')) =>
+                {
+                    self_type_from = j + 1;
+                }
+                _ => {}
+            }
+        }
+        // The implementing type's path: after `for`, or after the impl's own generic parameters.
+        let mut path = &header[self_type_from..];
+        if self_type_from == 0 && path.first().map(|t| t.tok) == Some(Tok::Punct('<')) {
+            let mut depth = 0i64;
+            let end = path.iter().position(|t| {
+                match t.tok {
+                    Tok::Punct('<') => depth += 1,
+                    Tok::Punct('>') => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            });
+            path = &path[end.map_or(path.len(), |e| e + 1)..];
+        }
+        let last = path
+            .iter()
+            .take_while(|t| !matches!(t.tok, Tok::Punct('<') | Tok::Ident("where")))
+            .filter_map(|t| match t.tok {
+                Tok::Ident(s) => Some(s),
+                _ => None,
+            })
+            .last();
+        blocks.push((open + 1, close, last == Some("ProducedEventKind")));
+    }
+    blocks
+}
+
+/// The variant names product sources reference (D-S1-1): every `ProducedEventKind::<Variant>`, and every
+/// `Self::<Variant>` whose innermost `impl` block is one of `ProducedEventKind` (inherent or trait). Read from tokens:
+/// a name in a string or comment is not a reference. The completeness scan of [`scan_registry_guard`] and
+/// `kind_registry_completeness_derived_from_code`, derived from the production sources themselves, never a hand-written
+/// list.
 fn referenced_variants(sources: &[(PathBuf, String)]) -> std::collections::BTreeSet<String> {
     let mut referenced = std::collections::BTreeSet::new();
-    let needle = "ProducedEventKind::";
     for (_, text) in sources {
-        let mut cursor = 0;
-        while let Some(rel) = text[cursor..].find(needle) {
-            let start = cursor + rel + needle.len();
-            let ident: String = text[start..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            cursor = start + ident.len();
-            // Variant names start with an uppercase ASCII letter (methods/ALL start with lowercase or are ALL).
-            if ident.chars().next().is_some_and(|c| c.is_ascii_uppercase()) && ident != "ALL" {
-                referenced.insert(ident);
+        let tokens = rust_tokens(text);
+        let impls = impl_blocks(&tokens);
+        for (k, window) in tokens.windows(4).enumerate() {
+            let [
+                owner,
+                Token {
+                    tok: Tok::Punct(':'),
+                    ..
+                },
+                Token {
+                    tok: Tok::Punct(':'),
+                    ..
+                },
+                Token {
+                    tok: Tok::Ident(name),
+                    ..
+                },
+            ] = window
+            else {
+                continue;
+            };
+            // Variant names start with an uppercase ASCII letter (methods start lowercase; ALL is the registry).
+            if !name.starts_with(|c: char| c.is_ascii_uppercase()) || *name == "ALL" {
+                continue;
+            }
+            let ours = match owner.tok {
+                Tok::Ident("ProducedEventKind") => true,
+                Tok::Ident("Self") => impls
+                    .iter()
+                    .filter(|(from, to, _)| *from <= k && k < *to)
+                    .min_by_key(|(from, to, _)| to - from)
+                    .is_some_and(|(_, _, of_kinds)| *of_kinds),
+                _ => false,
+            };
+            if ours {
+                referenced.insert((*name).to_owned());
             }
         }
     }
     referenced
 }
 
-/// The registry guard of AC-013-04 (M4-T06 S1): the produced-kind registry admits no unregistered variant, so no
-/// dynamic producer branch can output one.
-/// 1. No product source passes `extra:` to `define_produced_event_kinds!`: an `extra` variant is in the enum but in
-///    neither `ALL` nor `parse` (`product_sources` leaves doc comments out, so the compile-fail doctest is not
-///    scanned; the macro's own definition forwards `$extra` between its rules and is not an invocation).
-/// 2. The macro's `class()` match has no wildcard arm: with one, an unclassified variant compiles.
-/// 3. No product source names a `ProducedEventKind::<Variant>` that `ALL` does not register.
+/// The registry guard of AC-013-04 (M4-T06 S1, D-S1-1): a token-level whitelist of the one production form of the
+/// produced-kind registry, so it admits no unregistered variant and no dynamic producer branch can output one. Strings,
+/// raw strings, char literals and comments never count as code.
+/// 1. Exactly one `macro_rules! define_produced_event_kinds`, with no `cfg`/`cfg_attr` anywhere in it and exactly its
+///    two rules: the `@impl` rule, whose `class()` match is token-equal to `$( Self::$variant => $layers, )*` and which
+///    keeps its `ALL` count check, and the public rule, which forwards to the `@impl` rule with its own `extra:` list
+///    and nothing else.
+/// 2. Outside that definition the name occurs exactly once in the product: one invocation (whatever its delimiter,
+///    spacing or path prefix) whose arguments are exactly `ProducedEventKind`, at the top level of a file with no
+///    inner attribute, with no attribute on it. No other `macro_rules!` body names it, nothing imports or renames it,
+///    and nothing invokes its `@impl` rule.
+/// 3. No product source names a variant `ALL` does not register ([`referenced_variants`]).
 fn scan_registry_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
+    const NAME: &str = "define_produced_event_kinds";
     let mut violations = Vec::new();
     let registered: std::collections::BTreeSet<String> = ProducedEventKind::ALL
         .iter()
@@ -1319,122 +1611,241 @@ fn scan_registry_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
             violations.push(format!("unregistered ProducedEventKind::{variant}"));
         }
     }
-    let macro_call = "define_produced_event_kinds!(";
-    let definition = "macro_rules! define_produced_event_kinds";
-    let mut saw_class = false;
+    let mut definitions = Vec::new();
+    let mut invocations = Vec::new();
     for (path, text) in sources {
-        // The macro definition's own block, if this file has it: calls inside it are its rules, not invocations.
-        let defined_here = text.find(definition);
-        let definition_body = defined_here.and_then(|start| {
-            let open = start + text[start..].find('{')?;
-            Some((open, matching_brace(text, open)?))
-        });
-        let mut cursor = 0;
-        while let Some(rel) = text[cursor..].find(macro_call) {
-            let open = cursor + rel + macro_call.len() - 1;
-            cursor = open + 1;
-            if definition_body.is_some_and(|(from, to)| open > from && open < to) {
+        let tokens = rust_tokens(text);
+        let at = |k: usize| format!("{}:{}", path.display(), line_of(text, tokens[k].at));
+        // The brace/bracket/paren depth before each token.
+        let mut depth = Vec::with_capacity(tokens.len());
+        let mut d = 0usize;
+        for token in &tokens {
+            if matches!(token.tok, Tok::Punct(')' | ']' | '}')) {
+                d = d.saturating_sub(1);
+            }
+            depth.push(d);
+            if matches!(token.tok, Tok::Punct('(' | '[' | '{')) {
+                d += 1;
+            }
+        }
+        // Every macro_rules! body: the definition, or another that names it.
+        let mut definition = None;
+        let mut k = 0;
+        while k + 3 < tokens.len() {
+            let (Tok::Ident("macro_rules"), Tok::Punct('!'), Tok::Ident(name)) =
+                (tokens[k].tok, tokens[k + 1].tok, tokens[k + 2].tok)
+            else {
+                k += 1;
+                continue;
+            };
+            let Some(close) = group_end(&tokens, k + 3) else {
+                violations.push(format!("{}: unclosed macro_rules! {name}", at(k)));
+                break;
+            };
+            let body = &tokens[k + 4..close];
+            if name == NAME {
+                definitions.push(at(k));
+                definition = Some((k, close));
+                check_registry_definition(body, &|j| at(k + 4 + j), &mut violations);
+            } else if body.iter().any(|t| t.tok == Tok::Ident(NAME)) {
+                violations.push(format!(
+                    "{}: another macro_rules! body ({name}) names {NAME}: no forwarding macro",
+                    at(k)
+                ));
+            }
+            k = close + 1;
+        }
+        // Every other occurrence of the name: the one invocation, or a violation.
+        for (k, token) in tokens.iter().enumerate() {
+            if token.tok != Tok::Ident(NAME)
+                || definition.is_some_and(|(from, to)| from <= k && k <= to)
+            {
                 continue;
             }
-            let Some(close) = matching_paren(text, open) else {
+            let invoked = tokens.get(k + 1).map(|t| t.tok) == Some(Tok::Punct('!'));
+            let Some(close) = invoked.then(|| group_end(&tokens, k + 2)).flatten() else {
                 violations.push(format!(
-                    "{}: unclosed define_produced_event_kinds! call",
-                    path.display()
+                    "{}: names {NAME} outside its definition and its one invocation (an import, a rename or a path)",
+                    at(k)
                 ));
                 continue;
             };
-            if has_ident(&text[open + 1..close], "extra") {
+            invocations.push(at(k));
+            let args = &tokens[k + 3..close];
+            if token_shape(args) != "ProducedEventKind" {
+                if token_shape(args).starts_with("@ impl") {
+                    violations.push(format!("{}: invokes the @impl rule of {NAME}", at(k)));
+                }
                 violations.push(format!(
-                    "{}: define_produced_event_kinds! with an extra (unregistered) variant",
-                    path.display()
+                    "{}: {NAME}! with arguments `{}`, not exactly `ProducedEventKind` (an extra (unregistered) variant or another rule)",
+                    at(k),
+                    token_shape(args)
                 ));
             }
-        }
-        if defined_here.is_some()
-            && let Some(class) = body(text, "class")
-        {
-            saw_class = true;
-            if has_wildcard_arm(class) {
+            // The path's first token: back over `::segment`, a leading `::` and `$crate`.
+            let mut start = k;
+            while start >= 2
+                && tokens[start - 1].tok == Tok::Punct(':')
+                && tokens[start - 2].tok == Tok::Punct(':')
+            {
+                start -= 2;
+                if start >= 1 && matches!(tokens[start - 1].tok, Tok::Ident(_)) {
+                    start -= 1;
+                    if start >= 1 && tokens[start - 1].tok == Tok::Punct('$') {
+                        start -= 1;
+                    }
+                }
+            }
+            if start > 0 && tokens[start - 1].tok == Tok::Punct(']') {
                 violations.push(format!(
-                    "{}: the class() match of define_produced_event_kinds! has a wildcard arm",
-                    path.display()
+                    "{}: the {NAME}! invocation carries an attribute",
+                    at(k)
+                ));
+            }
+            if depth[start] != 0 {
+                violations.push(format!(
+                    "{}: the {NAME}! invocation is not at the top level of its file (an item around it)",
+                    at(k)
+                ));
+            }
+            if tokens.windows(3).any(|w| {
+                w[0].tok == Tok::Punct('#')
+                    && w[1].tok == Tok::Punct('!')
+                    && w[2].tok == Tok::Punct('[')
+            }) {
+                violations.push(format!(
+                    "{}: the file of the {NAME}! invocation has an inner attribute",
+                    at(k)
                 ));
             }
         }
     }
-    if !saw_class {
-        violations.push(
-            "kinds.rs: the class() match of define_produced_event_kinds! not found".to_owned(),
-        );
+    if definitions.len() != 1 {
+        violations.push(format!(
+            "{} definitions of {NAME}: exactly one ({definitions:?})",
+            definitions.len()
+        ));
+    }
+    if invocations.len() != 1 {
+        violations.push(format!(
+            "{} invocations of {NAME} outside its definition: exactly one ({invocations:?})",
+            invocations.len()
+        ));
     }
     violations
 }
 
-/// The index of the `)` matching the `(` at `open`, skipping literals and comments.
-fn matching_paren(text: &str, open: usize) -> Option<usize> {
-    let b = text.as_bytes();
-    let n = b.len();
-    let mut i = open;
-    let mut depth = 0usize;
-    while i < n {
-        if let Some(next) = skip_rust_literal_or_comment(text, i) {
-            i = next;
-            continue;
-        }
-        match b[i] {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Whether `text` names the identifier `ident` as a token (not inside a longer identifier, a string or a comment).
-fn has_ident(text: &str, ident: &str) -> bool {
-    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let b = text.as_bytes();
-    let mut cursor = 0;
-    while let Some(rel) = text[cursor..].find(ident) {
-        let at = cursor + rel;
-        cursor = at + ident.len();
-        let before_ok = at == 0 || !is_ident(b[at - 1]);
-        let after_ok = cursor >= b.len() || !is_ident(b[cursor]);
-        if before_ok && after_ok {
-            return true;
+/// The whitelist of the definition of the produced-kind registry macro (`body`: the tokens inside its braces; `at`
+/// names a body token's place), see [`scan_registry_guard`] 1.
+fn check_registry_definition(
+    body: &[Token<'_>],
+    at: &dyn Fn(usize) -> String,
+    violations: &mut Vec<String>,
+) {
+    for (j, token) in body.iter().enumerate() {
+        if matches!(token.tok, Tok::Ident("cfg" | "cfg_attr")) {
+            violations.push(format!(
+                "{}: cfg in the definition of define_produced_event_kinds!",
+                at(j)
+            ));
         }
     }
-    false
-}
-
-/// Whether `text` has a wildcard match arm `_ =>` (outside strings and comments).
-fn has_wildcard_arm(text: &str) -> bool {
-    let b = text.as_bytes();
-    let n = b.len();
-    let mut i = 0;
-    while i < n {
-        if let Some(next) = skip_rust_literal_or_comment(text, i) {
-            i = next;
-            continue;
+    // The rules: matcher group `=>` transcriber group, separated by `;`.
+    let mut rules = Vec::new();
+    let mut j = 0;
+    while j < body.len() {
+        let Some(matcher_end) = group_end(body, j) else {
+            violations.push(format!(
+                "{}: define_produced_event_kinds! has a rule that is not `(matcher) => {{ transcriber }}`",
+                at(j)
+            ));
+            return;
+        };
+        let arrow = matcher_end + 1;
+        let is_arrow = body.get(arrow).map(|t| t.tok) == Some(Tok::Punct('='))
+            && body.get(arrow + 1).map(|t| t.tok) == Some(Tok::Punct('>'));
+        let Some(transcriber_end) = is_arrow.then(|| group_end(body, arrow + 2)).flatten() else {
+            violations.push(format!(
+                "{}: define_produced_event_kinds! has a rule that is not `(matcher) => {{ transcriber }}`",
+                at(j)
+            ));
+            return;
+        };
+        rules.push((j, matcher_end, arrow + 2, transcriber_end));
+        j = transcriber_end + 1;
+        if body.get(j).map(|t| t.tok) == Some(Tok::Punct(';')) {
+            j += 1;
         }
-        if b[i] == b'_' && (i + 1 >= n || !(b[i + 1].is_ascii_alphanumeric() || b[i + 1] == b'_')) {
-            let mut j = i + 1;
-            while j < n && b[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j + 1 < n && b[j] == b'=' && b[j + 1] == b'>' {
-                return true;
-            }
-        }
-        i += 1;
     }
-    false
+    let impl_rules: Vec<_> = rules
+        .iter()
+        .filter(|(m, ..)| token_shape(&body[m + 1..(m + 3).min(body.len())]) == "@ impl")
+        .collect();
+    let public_matcher = shape_of("($enum_name:ident $(, extra: $( $extra:ident ),+ $(,)? )?)");
+    let public_rules: Vec<_> = rules
+        .iter()
+        .filter(|(m, me, ..)| token_shape(&body[*m..=*me]) == public_matcher)
+        .collect();
+    if rules.len() != 2 || impl_rules.len() != 1 || public_rules.len() != 1 {
+        violations.push(format!(
+            "{}: define_produced_event_kinds! must have exactly its @impl rule and its public rule `{public_matcher}`, found {} rules",
+            at(0),
+            rules.len()
+        ));
+        return;
+    }
+    // The @impl rule: one class() whose match is the expected arms, and the ALL count check.
+    let &(_, _, from, to) = impl_rules[0];
+    let transcriber = &body[from..=to];
+    let classes: Vec<usize> = (0..transcriber.len().saturating_sub(1))
+        .filter(|&i| {
+            transcriber[i].tok == Tok::Ident("fn") && transcriber[i + 1].tok == Tok::Ident("class")
+        })
+        .collect();
+    let arms = classes.first().and_then(|&class| {
+        let m = (class..transcriber.len().saturating_sub(2)).find(|&i| {
+            transcriber[i].tok == Tok::Ident("match")
+                && transcriber[i + 1].tok == Tok::Ident("self")
+                && transcriber[i + 2].tok == Tok::Punct('{')
+        })?;
+        let end = group_end(transcriber, m + 2)?;
+        Some(token_shape(&transcriber[m + 3..end]))
+    });
+    let expected_arms = shape_of("$( Self::$variant => $layers, )*");
+    if classes.len() != 1 || arms.as_deref() != Some(expected_arms.as_str()) {
+        violations.push(format!(
+            "{}: the class() match of define_produced_event_kinds! is not exactly `{expected_arms}` (a wildcard arm, a named or guarded catch-all, a cfg or another arm): {} fn class, arms `{}`",
+            at(from),
+            classes.len(),
+            arms.unwrap_or_default()
+        ));
+    }
+    let count_check = shape_of(
+        "const _: () = assert!($enum_name::ALL.len() == [$( $enum_name::$variant, )* $( $enum_name::$extra, )*].len(), \"\");",
+    );
+    if !token_shape(transcriber).contains(&count_check) {
+        violations.push(format!(
+            "{}: the @impl rule of define_produced_event_kinds! lacks its ALL count check `{count_check}`",
+            at(from)
+        ));
+    }
+    // The public rule: the @impl rule with the registry's arms and its own `extra:` list, nothing else.
+    let &(_, _, from, to) = public_rules[0];
+    let transcriber = &body[from + 1..to];
+    let head = shape_of("$crate::define_produced_event_kinds!(@impl $enum_name [");
+    let tail = shape_of("] [ $( $( $extra ),+ )? ]);");
+    let shape = token_shape(transcriber);
+    let calls = transcriber
+        .iter()
+        .filter(|t| t.tok == Tok::Ident("define_produced_event_kinds"))
+        .count();
+    if calls != 1 || !shape.starts_with(&head) || !shape.ends_with(&tail) {
+        violations.push(format!(
+            "{}: the public rule of define_produced_event_kinds! passes extras other than its own `extra:` list, or more than its one @impl call: `{}`",
+            at(from),
+            shape.get(shape.len().saturating_sub(80)..).unwrap_or(&shape)
+        ));
+    }
 }
 
 #[test]
@@ -1545,6 +1956,10 @@ fn test_013_04_source_guards_refuse_each_bypass_or_fail() -> R {
             "raw_kind.replace",
             "\"lease.inspected\".replace(\"lease\", \"cancel\")",
         ),
+        // M4T06S1-106: the spellings a text match of the expression missed.
+        ("raw_kind.raw_string", "r#\"cancel.sigkill\"#"),
+        ("raw_kind.string_from", "String::from(\"cancel.sigkill\")"),
+        ("raw_kind.concat", "concat!(\"cancel.\", \"sigkill\")"),
     ] {
         let mut raw = base.clone();
         raw.push((
@@ -1646,58 +2061,391 @@ fn test_013_04_source_guards_refuse_each_bypass_or_fail() -> R {
         Vec::<&str>::new(),
         "bypass negatives the guards let through"
     );
-    assert_eq!(detected.len(), 8);
+    assert_eq!(detected.len(), 11);
     Ok(())
 }
 
-/// The Rust string literals of `text` (with their line continuations), roughly: enough for SQL.
+/// `base` with the text of `kinds.rs` rewritten by `edit` (a negative whose anchor is gone leaves the clean base, which
+/// the guard passes: the negative then counts as not detected, never as a vacuous pass).
+fn with_kinds(base: &[(PathBuf, String)], edit: &dyn Fn(&str) -> String) -> Vec<(PathBuf, String)> {
+    let mut sources = base.to_vec();
+    for (path, text) in &mut sources {
+        if path.ends_with("hoh-core/src/kinds.rs") {
+            let edited = edit(text);
+            if edited == *text {
+                eprintln!("the edit left kinds.rs unchanged");
+            }
+            *text = edited;
+        }
+    }
+    sources
+}
+
+/// `base` plus one more product file with `text`.
+fn with_file(base: &[(PathBuf, String)], name: &str, text: &str) -> Vec<(PathBuf, String)> {
+    let mut sources = base.to_vec();
+    sources.push((
+        PathBuf::from(format!("crates/hoh-core/src/{name}")),
+        text.to_owned(),
+    ));
+    sources
+}
+
+/// AC-013-04 (D-S1-1, M4T06S1-101): the registry guard reads tokens and whitelists the one production form, so each
+/// way an unregistered variant could compile past it is detected for its own reason, and registry text inside a string,
+/// raw string or comment is never code. A negative the guard lets through, or a false positive, fails this test.
+#[test]
+fn test_013_04_registry_guard_whitelist_refuses_each_bypass_or_fails() -> R {
+    let base = product_sources()?;
+    assert_eq!(scan_registry_guard(&base), Vec::<String>::new());
+
+    const CLASS_ARMS: &str = "$( Self::$variant => $layers, )*\n                }";
+    const INVOCATION: &str = "define_produced_event_kinds!(ProducedEventKind);";
+    const IMPL: &str = "impl ProducedEventKind {\n";
+    let arm = |extra: &str| -> String {
+        format!("$( Self::$variant => $layers, )*\n                    {extra}\n                }}")
+    };
+    let invocation = |with: &str| -> Box<dyn Fn(&str) -> String> {
+        let with = with.to_owned();
+        Box::new(move |text: &str| text.replacen(INVOCATION, &with, 1))
+    };
+
+    let mut detected: Vec<(String, bool)> = Vec::new();
+    let mut check = |label: &str, needle: &str, sources: &[(PathBuf, String)]| {
+        let hits = scan_registry_guard(sources);
+        let hit = hits.iter().any(|v| v.contains(needle));
+        if !hit {
+            eprintln!("NOT DETECTED {label}: the guard reported {hits:?}");
+        }
+        detected.push((label.to_owned(), hit));
+    };
+
+    // The reviewer's R1, whole and by its three parts: a cfg(not(doctest)) named catch-all arm in class(), a `[...]`
+    // invocation with `extra: RogueBypass` beside the cfg(doctest) one, and `Self::RogueBypass` in an impl helper.
+    let r1_arm = arm("#[cfg(not(doctest))]\n                    other => &[Layer::Project],");
+    let r1_invocation = "#[cfg(doctest)]\ndefine_produced_event_kinds!(ProducedEventKind);\n#[cfg(not(doctest))]\ndefine_produced_event_kinds![ProducedEventKind, extra: RogueBypass];";
+    let r1_helper = "impl ProducedEventKind {\n    pub const fn rogue_helper() -> Self {\n        Self::RogueBypass\n    }\n";
+    let r1 = with_kinds(&base, &|text| {
+        text.replacen(CLASS_ARMS, &r1_arm, 1)
+            .replacen(INVOCATION, r1_invocation, 1)
+            .replacen(IMPL, r1_helper, 1)
+    });
+    check("R1.whole.class", "class() match", &r1);
+    check("R1.whole.invocation", "extra (unregistered) variant", &r1);
+    check(
+        "R1.whole.self_variant",
+        "unregistered ProducedEventKind::RogueBypass",
+        &r1,
+    );
+    check(
+        "R1.class_cfg_other_arm",
+        "class() match",
+        &with_kinds(&base, &|text| text.replacen(CLASS_ARMS, &r1_arm, 1)),
+    );
+    check(
+        "R1.class_cfg",
+        "cfg in the definition",
+        &with_kinds(&base, &|text| text.replacen(CLASS_ARMS, &r1_arm, 1)),
+    );
+    check(
+        "R1.bracket_invocation_beside_cfg_doctest",
+        "invocations of define_produced_event_kinds",
+        &with_kinds(&base, &invocation(r1_invocation)),
+    );
+    check(
+        "R1.self_variant_in_impl_helper",
+        "unregistered ProducedEventKind::RogueBypass",
+        &with_kinds(&base, &|text| text.replacen(IMPL, r1_helper, 1)),
+    );
+
+    // The one invocation with an extra variant, by each delimiter, spacing and path prefix.
+    for (label, with) in [
+        (
+            "extra.paren",
+            "define_produced_event_kinds!(ProducedEventKind, extra: RogueBypass);",
+        ),
+        (
+            "extra.bracket",
+            "define_produced_event_kinds![ProducedEventKind, extra: RogueBypass];",
+        ),
+        (
+            "extra.brace",
+            "define_produced_event_kinds! {ProducedEventKind, extra: RogueBypass}",
+        ),
+        (
+            "extra.spaced",
+            "define_produced_event_kinds ! ( ProducedEventKind , extra : RogueBypass ) ;",
+        ),
+        (
+            "extra.newlines",
+            "define_produced_event_kinds\n!\n[\nProducedEventKind,\nextra:\nRogueBypass\n];",
+        ),
+        (
+            "extra.crate_path",
+            "crate::define_produced_event_kinds!(ProducedEventKind, extra: RogueBypass);",
+        ),
+        (
+            "extra.hoh_core_path",
+            "::hoh_core::define_produced_event_kinds!(ProducedEventKind, extra: RogueBypass);",
+        ),
+    ] {
+        check(
+            label,
+            "extra (unregistered) variant",
+            &with_kinds(&base, &invocation(with)),
+        );
+    }
+    // An attribute on the one invocation, or an item around it.
+    check(
+        "invocation.attribute",
+        "attribute",
+        &with_kinds(
+            &base,
+            &invocation("#[cfg(not(doctest))]\ndefine_produced_event_kinds!(ProducedEventKind);"),
+        ),
+    );
+    check(
+        "invocation.inside_an_item",
+        "top level",
+        &with_kinds(
+            &base,
+            &invocation(
+                "#[cfg(not(doctest))]\nmod registry {\n    define_produced_event_kinds!(ProducedEventKind);\n}\npub use registry::ProducedEventKind;",
+            ),
+        ),
+    );
+    // A second exact invocation elsewhere.
+    check(
+        "invocation.second",
+        "invocations of define_produced_event_kinds",
+        &with_file(
+            &base,
+            "second_registry.rs",
+            "crate::define_produced_event_kinds!(ProducedEventKind);\n",
+        ),
+    );
+    // A forwarding macro, and a renamed import of the macro.
+    check(
+        "forwarding_macro",
+        "another macro_rules! body",
+        &with_file(
+            &base,
+            "forward.rs",
+            "macro_rules! forward {\n    ($($t:tt)*) => { $crate::define_produced_event_kinds!($($t)*); };\n}\nforward!(RogueKinds, extra: RogueBypass);\n",
+        ),
+    );
+    check(
+        "renamed_import",
+        "names define_produced_event_kinds",
+        &with_file(
+            &base,
+            "renamed.rs",
+            "use crate::define_produced_event_kinds as registry;\nregistry!(RogueKinds, extra: RogueBypass);\n",
+        ),
+    );
+    // A direct call of the @impl rule.
+    check(
+        "direct_impl_rule",
+        "@impl rule",
+        &with_file(
+            &base,
+            "impl_rule.rs",
+            "crate::define_produced_event_kinds!(@impl RogueKinds [ RogueA => (\"rogue.a\", &[Layer::Project]) ] [ RogueBypass ]);\n",
+        ),
+    );
+    // Catch-all arms in class(): wildcard, named, underscore-named and guarded.
+    for (label, extra) in [
+        ("class.wildcard", "_ => &[],"),
+        ("class.named_catch_all", "other => &[],"),
+        ("class.underscore_named", "_other => &[],"),
+        ("class.guarded", "_ if true => &[],"),
+        (
+            "class.named_variant_arm",
+            "Self::RogueBypass => &[Layer::Project],",
+        ),
+    ] {
+        check(
+            label,
+            "class() match",
+            &with_kinds(&base, &|text| text.replacen(CLASS_ARMS, &arm(extra), 1)),
+        );
+    }
+    // A cfg anywhere in the definition, its count check removed, or its own extras list widened.
+    check(
+        "definition.cfg_attr",
+        "cfg in the definition",
+        &with_kinds(&base, &|text| {
+            text.replacen(
+                "        impl $enum_name {",
+                "        #[cfg_attr(all(), allow(dead_code))]\n        impl $enum_name {",
+                1,
+            )
+        }),
+    );
+    check(
+        "definition.count_check_removed",
+        "count check",
+        &with_kinds(&base, &|text| {
+            let Some(start) = text.find("        const _: () = assert!(") else {
+                return text.to_owned();
+            };
+            let Some(len) = text[start..].find(");\n") else {
+                return text.to_owned();
+            };
+            format!("{}{}", &text[..start], &text[start + len + 3..])
+        }),
+    );
+    check(
+        "definition.extras_widened",
+        "extras",
+        &with_kinds(&base, &|text| {
+            text.replacen(
+                "] [ $( $( $extra ),+ )? ]);",
+                "] [ RogueBypass $( $( , $extra ),+ )? ]);",
+                1,
+            )
+        }),
+    );
+    // Unregistered variants named by path: in a function, in an impl of a trait for ProducedEventKind.
+    check(
+        "variant.path",
+        "unregistered ProducedEventKind::RogueBypass",
+        &with_file(
+            &base,
+            "rogue_path.rs",
+            "fn f() -> ProducedEventKind { ProducedEventKind::RogueBypass }\n",
+        ),
+    );
+    check(
+        "variant.self_in_trait_impl",
+        "unregistered ProducedEventKind::RogueDefault",
+        &with_file(
+            &base,
+            "rogue_default.rs",
+            "impl Default for crate::kinds::ProducedEventKind {\n    fn default() -> Self {\n        Self::RogueDefault\n    }\n}\n",
+        ),
+    );
+
+    // No false positive: registry text in a string, raw string, byte string or comment is no code, and `Self::X` in an
+    // impl of another type is that type's.
+    let mut clean: Vec<(String, Vec<String>)> = Vec::new();
+    for (label, text) in [
+        (
+            "string",
+            "const S: &str = \"define_produced_event_kinds![ProducedEventKind, extra: RogueBypass]; ProducedEventKind::RogueBypass\";\n",
+        ),
+        (
+            "raw_string",
+            "const S: &str = r#\"define_produced_event_kinds!{ProducedEventKind, extra: RogueBypass} \"_ => &[]\" ProducedEventKind::RogueBypass macro_rules! f { () => { define_produced_event_kinds!(@impl X [] [Y]); } }\"#;\n",
+        ),
+        (
+            "byte_string",
+            "const B: &[u8] = b\"define_produced_event_kinds!(ProducedEventKind, extra: RogueBypass);\";\n",
+        ),
+        (
+            "line_comment",
+            "fn f() {} // define_produced_event_kinds!(ProducedEventKind, extra: RogueBypass); ProducedEventKind::RogueBypass\n",
+        ),
+        (
+            "block_comment",
+            "/* define_produced_event_kinds![ProducedEventKind, extra: RogueBypass];\n   impl ProducedEventKind { fn g() -> Self { Self::RogueBypass } } */\nfn g() {}\n",
+        ),
+        (
+            "other_type_impl",
+            "impl From<ProducedEventKind> for OtherKind {\n    fn from(_: ProducedEventKind) -> Self {\n        Self::Produced\n    }\n}\n",
+        ),
+    ] {
+        clean.push((
+            label.to_owned(),
+            scan_registry_guard(&with_file(&base, "fp.rs", text)),
+        ));
+    }
+    clean.push((
+        "kinds_raw_string_before_the_macro".to_owned(),
+        scan_registry_guard(&with_kinds(&base, &|text| {
+            format!("const _CLASS: &str = r#\"fn class(self) {{ match self {{ _ => &[] }} }} define_produced_event_kinds!(ProducedEventKind, extra: X);\"#;\n{text}")
+        })),
+    ));
+    let false_positives: Vec<&(String, Vec<String>)> =
+        clean.iter().filter(|(_, hits)| !hits.is_empty()).collect();
+
+    let missed: Vec<&str> = detected
+        .iter()
+        .filter(|(_, hit)| !hit)
+        .map(|(label, _)| label.as_str())
+        .collect();
+    assert_eq!(
+        (missed, false_positives),
+        (Vec::<&str>::new(), Vec::new()),
+        "registry bypasses the guard let through, and registry text in literals or comments it took for code"
+    );
+    assert_eq!(detected.len(), 30);
+    assert_eq!(clean.len(), 7);
+    Ok(())
+}
+
+/// AC-013-04 (D-S1-1 item 5, M4T06S1-106): the product view of a source leaves out its inline test module and the
+/// `#[cfg(test)]` items after it, and nothing else: product code after the test module is scanned.
+#[test]
+fn test_013_04_product_view_keeps_product_code_after_the_test_module() {
+    let text = "fn before() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let s = \"}\"; }\n}\n#[cfg(test)]\n#[test]\nfn later_test() {}\npub fn after() { let _ = \"INSERT INTO events(project_id) VALUES (1)\"; }\n";
+    let view = product_view(text);
+    assert!(view.contains("fn before()"), "{view}");
+    assert!(!view.contains("fn t()"), "{view}");
+    assert!(!view.contains("fn later_test()"), "{view}");
+    assert!(
+        view.contains("pub fn after()"),
+        "product code after the test module was cut: {view}"
+    );
+    // The event-write guard sees the second INSERT there.
+    let sources = vec![(
+        PathBuf::from("crates/hoh-core/src/persistence/after.rs"),
+        view,
+    )];
+    assert!(
+        scan_event_write_guard(&sources)
+            .iter()
+            .any(|v| v.contains("bypass INSERT INTO events")),
+        "the INSERT after the test module was not scanned"
+    );
+}
+
+/// The Rust string literals of `text` (with their line continuations), roughly: enough for SQL. Read through the source
+/// guards' one lexer (D-S1-1 item 5): raw strings whole, whatever quotes they hold; nothing from a comment or a char
+/// literal. An escaped character is kept without its backslash.
 fn literals(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut chars = text.chars().peekable();
-    let mut in_comment = false;
-    let mut prev = ' ';
-    while let Some(c) = chars.next() {
-        if in_comment {
-            if c == '\n' {
-                in_comment = false;
-            }
-            prev = c;
+    for token in rust_tokens(text) {
+        let Tok::Literal(literal) = token.tok else {
             continue;
-        }
-        if c == '/' && chars.peek() == Some(&'/') {
-            in_comment = true;
-            continue;
-        }
-        if c == '\'' && prev != '\\' {
-            // A char literal: '"' is not a string.
-            let ahead: String = chars.clone().take(3).collect();
-            if ahead.starts_with("\"'") {
-                chars.next();
-                chars.next();
-                prev = '\'';
-                continue;
-            }
-        }
-        if c == '"' {
+        };
+        let literal = literal.strip_prefix('b').unwrap_or(literal);
+        if let Some(raw) = literal.strip_prefix('r') {
+            let hashes = raw.len() - raw.trim_start_matches('#').len();
+            let inner = &raw[hashes..raw.len() - hashes];
+            out.push(
+                inner
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(inner)
+                    .to_owned(),
+            );
+        } else if let Some(inner) = literal.strip_prefix('"') {
+            let inner = inner.strip_suffix('"').unwrap_or(inner);
             let mut s = String::new();
             let mut escaped = false;
-            for d in chars.by_ref() {
+            for c in inner.chars() {
                 if escaped {
                     escaped = false;
-                    s.push(d);
-                    continue;
-                }
-                match d {
-                    '\\' => escaped = true,
-                    '"' => break,
-                    _ => s.push(d),
+                    s.push(c);
+                } else if c == '\\' {
+                    escaped = true;
+                } else {
+                    s.push(c);
                 }
             }
             out.push(s);
-            prev = '"';
-            continue;
         }
-        prev = c;
     }
     out
 }

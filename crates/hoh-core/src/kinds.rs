@@ -31,7 +31,8 @@ impl Layer {
 
 /// Generates the closed produced-event-kind enum, `ALL`, `as_str`, `parse`, and `class() -> &'static [Layer]`
 /// with no wildcard arm. Pass `, extra: VariantName` in compile-fail tests to prove that any unclassified variant
-/// triggers `E0004` on this exact production definition.
+/// triggers `E0004` on this exact production definition; a count check also refuses (`E0080`) any build whose enum has a
+/// variant `ALL` does not register, so an `extra` variant compiles nowhere.
 ///
 /// ```compile_fail,E0004
 /// hoh_core::define_produced_event_kinds!(UnclassifiedKind, extra: MissingClassification);
@@ -76,6 +77,13 @@ macro_rules! define_produced_event_kinds {
                 }
             }
         }
+
+        // Every variant of the enum is in ALL: no build carries an `extra` variant (E0080 here, besides class()'s
+        // E0004), whatever arms class() might be given.
+        const _: () = assert!(
+            $enum_name::ALL.len() == [$( $enum_name::$variant, )* $( $enum_name::$extra, )*].len(),
+            "every variant of the produced-kind enum is registered in ALL"
+        );
     };
     ($enum_name:ident $(, extra: $( $extra:ident ),+ $(,)? )?) => {
         $crate::define_produced_event_kinds!(@impl $enum_name [
