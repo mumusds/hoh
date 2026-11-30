@@ -311,10 +311,12 @@ fn seqs_of(items: &[Value]) -> Vec<i64> {
     items.iter().filter_map(|i| i["seq"].as_i64()).collect()
 }
 
+#[cfg(debug_assertions)]
 fn pick(seqs: &[i64], idx: &[usize]) -> Vec<i64> {
     idx.iter().map(|n| seqs[n - 1]).collect()
 }
 
+#[cfg(debug_assertions)]
 const F13_KINDS: [&str; 12] = [
     "spec.changed",
     "attempt.created",
@@ -330,6 +332,7 @@ const F13_KINDS: [&str; 12] = [
     "fixture.unknown",
 ];
 
+#[cfg(debug_assertions)]
 async fn expect_levels(
     host: &Host,
     path: &str,
