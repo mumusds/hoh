@@ -323,8 +323,12 @@ async fn m4t03i2_200_startup_transient_errors_back_off_log_once_and_recover() ->
             "retry {i} came too early: {gap} ms < {floor} ms (no backoff): {result}"
         );
     }
+    // Growth (M4LOW4-006): a scheduling delay only lengthens a gap, so each comparison leaves 15 ms of its expected
+    // difference as slack: the last backoff exceeds the first by more than 15 of its 30 ms, and the second by more
+    // than 5 of its 20 ms. A constant backoff fails both (one of 40 ms or more passes the floors above); none at
+    // all fails the floors and both comparisons.
     assert!(
-        gaps[1] > gaps[0] + 5.0 && gaps[2] > gaps[1] + 10.0,
+        gaps[2] > gaps[0] + 15.0 && gaps[2] > gaps[1] + 5.0,
         "backoff must grow: {gaps:?}"
     );
     // One line per distinct error: four identical failures, one line on stderr.
