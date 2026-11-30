@@ -178,7 +178,7 @@ pub(super) async fn search_artifact(
         Err(e) => return store_error(&shared, "", e).await,
     };
     #[cfg(debug_assertions)]
-    debug_collect_before_open(&shared).await;
+    debug_collect(&shared, SearchGcSeam::BeforePin).await;
 
     if record.tombstoned {
         return artifact_error(
@@ -236,6 +236,8 @@ pub(super) async fn search_artifact(
         }
         Err(e) => return store_error(&shared, "", e).await,
     }
+    #[cfg(debug_assertions)]
+    debug_collect(&shared, SearchGcSeam::AfterReread).await;
 
     let shared_clone = shared.clone();
     let art_id_for_err = artifact_id.clone();
@@ -318,17 +320,32 @@ fn search_failure(artifact_id: &str, error: SearchError) -> Response {
     }
 }
 
-/// Debug seam (M4T03INT2-R1): when a test asked for it, this one request collects unreferenced objects here,
-/// between its tombstone lookup and its read pin, which is where the GC race of the finding lies.
+/// Where the debug collection of one `searchArtifact` request runs (debug builds only).
 #[cfg(debug_assertions)]
-async fn debug_collect_before_open(shared: &Arc<Shared>) {
-    let Some(grace) = shared
-        .collect_before_artifact_search_open
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    else {
-        return;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchGcSeam {
+    /// Between the tombstone lookup and the read pin, where the GC race of M4T03INT2-R1 lies.
+    BeforePin,
+    /// After the read pin and the tombstone re-read, before the open: the pin must keep the object (M4LOW4-002).
+    AfterReread,
+}
+
+/// Debug seam (M4T03INT2-R1, M4LOW4-002): when a test asked for it at `at`, this one request collects unreferenced
+/// objects here.
+#[cfg(debug_assertions)]
+async fn debug_collect(shared: &Arc<Shared>, at: SearchGcSeam) {
+    let grace = {
+        let mut armed = shared
+            .collect_in_artifact_search
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match *armed {
+            Some((seam, grace)) if seam == at => {
+                *armed = None;
+                grace
+            }
+            _ => return,
+        }
     };
     let owner = shared.clone();
     let collected = super::begun::spawn_blocking(move || {

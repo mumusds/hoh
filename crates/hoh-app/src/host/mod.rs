@@ -559,7 +559,7 @@ impl Host {
             search_cache: artifact_search::SearchValidationCache::new(),
             sse_stats: http::SseHostStats::default(),
             #[cfg(debug_assertions)]
-            collect_before_artifact_search_open: Mutex::new(None),
+            collect_in_artifact_search: Mutex::new(None),
             #[cfg(debug_assertions)]
             before_artifact_search_file_open: Mutex::new(None),
         });
@@ -757,9 +757,22 @@ impl Host {
     pub fn debug_collect_objects_before_artifact_search_open(&self, grace: std::time::Duration) {
         *self
             .shared
-            .collect_before_artifact_search_open
+            .collect_in_artifact_search
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(grace);
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((artifact_search::SearchGcSeam::BeforePin, grace));
+    }
+
+    /// Debug builds only (M4LOW4-002): the next `searchArtifact` request collects unreferenced objects older than
+    /// `grace` after its read pin and its tombstone re-read, before it opens the file; the pin must keep the object.
+    #[cfg(debug_assertions)]
+    pub fn debug_collect_objects_after_artifact_search_reread(&self, grace: std::time::Duration) {
+        *self
+            .shared
+            .collect_in_artifact_search
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((artifact_search::SearchGcSeam::AfterReread, grace));
     }
 
     /// Debug builds only (M4LOW4-004): the next `searchArtifact` request calls `hook` with the file's path on its
