@@ -1627,6 +1627,64 @@ async fn artifact_search_reads_a_retained_in_place_log_whose_canonical_object_wa
     Ok(())
 }
 
+#[tokio::test]
+async fn m4t03s5_205_artifact_search_refuses_a_fifo_without_opening_it() -> R {
+    // M4T03S5-205: the file type is checked before `File::open`. Opening a FIFO for reading blocks until a writer
+    // appears, which would pin the begun-counted search thread and hang the host's shutdown.
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let bytes = b"fifo text";
+    let sha = hoh_core::objects::put(dir.path(), bytes)?.to_string();
+    let rel = ".hoh/attempts/m4t03-s5-205/stdout.fifo";
+    std::fs::create_dir_all(dir.path().join(".hoh/attempts/m4t03-s5-205"))?;
+    let fifo = dir.path().join(rel);
+    let mkfifo = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(mkfifo.success(), "mkfifo");
+    seed_sql(
+        &dir.path().join(".hoh/state.db"),
+        &format!(
+            "INSERT INTO artifacts(artifact_id, sha256, path, bytes, mime) \
+             VALUES('art-fifo', '{sha}', '{rel}', {}, 'text/plain');",
+            bytes.len()
+        ),
+    )?;
+    let began = std::time::Instant::now();
+    let reply = match tokio::time::timeout(
+        Duration::from_secs(10),
+        get(&host, "/v1/artifacts/art-fifo/search?query=fifo"),
+    )
+    .await
+    {
+        Ok(reply) => reply?,
+        Err(_) => {
+            // Unfixed behaviour: the search thread is blocked in open(). Release it (a nonblocking writer) so this
+            // process can exit, then fail.
+            let _ = rustix::fs::open(
+                &fifo,
+                rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::NONBLOCK,
+                rustix::fs::Mode::empty(),
+            );
+            return Err("artifact search opened the FIFO and blocked for 10 s (file type checked after open)".into());
+        }
+    };
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "the refusal must not wait on the FIFO"
+    );
+    assert_eq!(
+        reply.status,
+        503,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    let body = reply.json()?;
+    assert_eq!(body["code"], json!("ARTIFACT_UNREADABLE"));
+    assert_eq!(body["details"]["reason"], json!("io"));
+    assert!(!body["retryable"].as_bool().unwrap_or(true));
+    assert!(host.shutdown().await, "no search thread is left blocked");
+    Ok(())
+}
+
 /// Synchronous barrier on `FaultHooks::before_commit` so a test can observe state strictly before COMMIT.
 #[derive(Debug)]
 struct CommitBarrier {
