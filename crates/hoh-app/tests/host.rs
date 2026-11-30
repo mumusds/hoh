@@ -2355,6 +2355,283 @@ async fn events_follow_the_openapi_contract() -> R {
     Ok(())
 }
 
+/// One open SSE stream read raw, comments included: frame by frame, the chunked transfer decoded.
+struct Frames {
+    reader: tokio::io::BufReader<tokio::net::TcpStream>,
+    pending: Vec<u8>,
+}
+
+impl Frames {
+    async fn open(to: &To, path: &str, token: &str, headers: &[(&str, String)]) -> R<Self> {
+        use tokio::io::AsyncBufReadExt as _;
+        let To::Tcp(port) = to else {
+            return Err("Frames reads a TCP stream".into());
+        };
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", *port)).await?;
+        let headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        socket
+            .write_all(&request_bytes(to, "GET", path, Some(token), &headers, b""))
+            .await?;
+        let mut reader = tokio::io::BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        assert!(line.contains("200"), "{line}");
+        loop {
+            line.clear();
+            reader.read_line(&mut line).await?;
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        Ok(Self {
+            reader,
+            pending: Vec::new(),
+        })
+    }
+
+    /// The next frame (up to and including its blank line), or an error at the end of the stream.
+    async fn frame(&mut self) -> R<String> {
+        use tokio::io::AsyncBufReadExt as _;
+        loop {
+            if let Some(end) = self.pending.windows(2).position(|w| w == b"\n\n") {
+                return Ok(String::from_utf8(self.pending.drain(..end + 2).collect())?);
+            }
+            let mut size = String::new();
+            self.reader.read_line(&mut size).await?;
+            let n = usize::from_str_radix(size.trim().split(';').next().ok_or("chunk")?, 16)?;
+            if n == 0 {
+                return Err("end of stream".into());
+            }
+            let mut buf = vec![0; n + 2];
+            self.reader.read_exact(&mut buf).await?;
+            self.pending.extend_from_slice(&buf[..n]);
+        }
+    }
+}
+
+/// M4T02S4-301 (ADR-041 S4 decision 39). The host ends each stream's replay with one comment,
+/// `: upto H`, where H is the high-watermark the connection captured: after the last replayed
+/// event, before any live one, once, for every filter and cursor entry; and also when the
+/// client's cursor (`after` or Last-Event-ID, or both agreeing) is beyond H and nothing is
+/// replayed. Before fix2 the comment named the client's cursor then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_events_stream_ends_its_replay_with_the_connect_high_watermark() -> R {
+    use hoh_core::kinds::ProducedEventKind as K;
+    let dir = tempfile::tempdir()?;
+    let host = Host::start(config(dir.path())).await?;
+    seed_runs(&host, dir.path(), &["r1".to_owned(), "r2".to_owned()])?;
+    let to = To::Tcp(host.port);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    async fn commit(
+        host: &Host,
+        name: String,
+        run: Option<&'static str>,
+        kind: hoh_core::kinds::ProducedEventKind,
+    ) -> R<i64> {
+        let committed = host
+            .store()
+            .commit(hoh_core::persistence::Commit {
+                events: vec![hoh_core::persistence::NewEvent {
+                    project_id: host.project_id.clone(),
+                    event_id: name.to_owned(),
+                    run_id: run.map(str::to_owned),
+                    kind,
+                    payload: json!({"speaker":"system","text":name,"summary":name}),
+                    intent: hoh_core::persistence::Intent::Progress,
+                }],
+                ..Default::default()
+            })
+            .await?;
+        Ok(committed.event_seqs[0])
+    }
+    // More than a page of rows (PAGE = 500), with rows of other runs and other kinds at both ends.
+    let mut expected: Vec<(i64, Option<&'static str>, &'static str)> = Vec::new();
+    for n in 0..510 {
+        let run = match n % 3 {
+            0 => Some("r1"),
+            1 => Some("r2"),
+            _ => None,
+        };
+        let kind = if n % 2 == 0 {
+            K::PublicMessage
+        } else {
+            K::PublicActivity
+        };
+        let seq = commit(&host, format!("seed-{n}"), run, kind).await?;
+        expected.push((
+            seq,
+            run,
+            if n % 2 == 0 {
+                "public.message"
+            } else {
+                "public.activity"
+            },
+        ));
+    }
+    let base = expected[0].0 - 1;
+    // (filter, cursor entry): every filter by `after`, by Last-Event-ID, and by both.
+    for filter in [
+        "",
+        "&run_id=r1",
+        "&kinds=public.message",
+        "&run_id=r1&kinds=public.message",
+        "&run_id=missing",
+    ] {
+        for cursor in ["after", "header", "both"] {
+            let h = host.store().reader()?.max_seq()?;
+            let path = if cursor == "header" {
+                format!("/v1/events?{}", filter.trim_start_matches('&'))
+            } else {
+                format!("/v1/events?after={base}{filter}")
+            };
+            let headers = if cursor == "after" {
+                vec![]
+            } else {
+                vec![("Last-Event-ID", base.to_string())]
+            };
+            let mut stream = Frames::open(&to, &path, &host.token, &headers).await?;
+            // Committed after the headers: necessarily beyond the captured H, so live, after the comment.
+            let live = commit(
+                &host,
+                format!("live-{filter}-{cursor}"),
+                Some("r1"),
+                K::PublicMessage,
+            )
+            .await?;
+            let mut seen = Vec::new();
+            let upto = loop {
+                let frame = tokio::time::timeout(Duration::from_secs(10), stream.frame()).await??;
+                if frame.starts_with(": upto") {
+                    assert!(
+                        !frame.contains("id:") && !frame.contains("data:"),
+                        "{frame:?}"
+                    );
+                    break frame;
+                }
+                let id = frame
+                    .lines()
+                    .find_map(|l| l.strip_prefix("id:"))
+                    .ok_or("replay id")?
+                    .trim()
+                    .parse::<i64>()?;
+                assert!(
+                    id <= h,
+                    "live before the comment: {filter} {cursor} {frame}"
+                );
+                seen.push(id);
+            };
+            assert_eq!(
+                upto.trim(),
+                format!(": upto {h}"),
+                "{filter} {cursor}: H mismatch"
+            );
+            let wanted: Vec<i64> = expected
+                .iter()
+                .filter(|(_, run, kind)| {
+                    (!filter.contains("run_id=")
+                        || *run
+                            == Some(if filter.contains("missing") {
+                                "missing"
+                            } else {
+                                "r1"
+                            }))
+                        && (!filter.contains("kinds=") || *kind == "public.message")
+                })
+                .map(|(seq, _, _)| *seq)
+                .collect();
+            assert_eq!(seen, wanted, "replay filter={filter} cursor={cursor}");
+            if !filter.contains("missing") {
+                let frame = tokio::time::timeout(Duration::from_secs(10), stream.frame()).await??;
+                assert!(
+                    frame.contains(&format!("id: {live}\n")),
+                    "first live frame {frame}"
+                );
+                let next = commit(
+                    &host,
+                    format!("live2-{filter}-{cursor}"),
+                    Some("r1"),
+                    K::PublicMessage,
+                )
+                .await?;
+                let frame = tokio::time::timeout(Duration::from_secs(10), stream.frame()).await??;
+                assert!(
+                    frame.contains(&format!("id: {next}\n")),
+                    "the comment was emitted twice: {frame}"
+                );
+                expected.push((live, Some("r1"), "public.message"));
+                expected.push((next, Some("r1"), "public.message"));
+            } else {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(80), stream.frame())
+                        .await
+                        .is_err(),
+                    "a no-match filter emitted a frame"
+                );
+                expected.push((live, Some("r1"), "public.message"));
+            }
+        }
+    }
+    // A cursor beyond H: nothing is replayed, and the comment still names the connection's H.
+    let h = host.store().reader()?.max_seq()?;
+    let future = h + 1000;
+    for (path, headers) in [
+        (format!("/v1/events?after={future}"), vec![]),
+        (
+            "/v1/events".to_owned(),
+            vec![("Last-Event-ID", future.to_string())],
+        ),
+        (
+            format!("/v1/events?after={future}"),
+            vec![("Last-Event-ID", future.to_string())],
+        ),
+        (format!("/v1/events?after={future}&run_id=r1"), vec![]),
+    ] {
+        let mut stream = Frames::open(&to, &path, &host.token, &headers).await?;
+        let frame = tokio::time::timeout(Duration::from_secs(5), stream.frame()).await??;
+        assert_eq!(
+            frame.trim(),
+            format!(": upto {h}"),
+            "{path} {headers:?}: the comment is the client's cursor, not the connect H"
+        );
+        assert!(
+            !frame.contains("id:") && !frame.contains("data:"),
+            "{frame:?}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), stream.frame())
+                .await
+                .is_err(),
+            "a second frame after the comment"
+        );
+    }
+    // The 409 paths carry no comment.
+    for (path, headers) in [
+        (
+            "/v1/events?after=1".to_owned(),
+            vec![("Last-Event-ID", "2".to_owned())],
+        ),
+        ("/v1/events?after=-1".to_owned(), vec![]),
+    ] {
+        let headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let reply = send(&to, "GET", &path, Some(&host.token), &headers, b"")
+            .await?
+            .ok_or("response")?;
+        assert_eq!(reply.status, 409);
+        assert!(
+            !String::from_utf8_lossy(&reply.body).contains(": upto"),
+            "{path}"
+        );
+    }
+    host.shutdown().await;
+    Ok(())
+}
+
 /// An event's `attempt_id` is its payload's when that is a string, else null (docs/adr/ADR-031.md decision 10): what
 /// a client's stderr forwarding collects the attempts of a run by.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

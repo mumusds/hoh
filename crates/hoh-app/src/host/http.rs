@@ -1896,6 +1896,7 @@ async fn stream_events(
         watermark,
         cursor: after,
         target: high,
+        high,
         pending: std::collections::VecDeque::new(),
         pending_bytes: 0,
         in_flight_items: 0,
@@ -1923,6 +1924,9 @@ struct Stream_ {
     cursor: i64,
     /// The seq to read up to before waiting for the next commit.
     target: i64,
+    /// The project's high-watermark when the stream opened: the H of `: upto H`, also when the
+    /// client's cursor is beyond it and nothing is replayed (M4T02S4-301).
+    high: i64,
     pending: std::collections::VecDeque<QueuedSse>,
     pending_bytes: usize,
     /// Accounting for the single yielded item currently in flight to the HTTP writer.
@@ -2000,10 +2004,12 @@ fn events(state: Stream_) -> impl Stream<Item = Result<SseEvent, Infallible>> {
             }
             // The replay (after, H] is complete. One SSE comment names H, so a filtered
             // stream can say it has delivered everything of its run up to H. Comments carry
-            // no id and no data; event consumers skip them (ADR-041 S4, decision 31).
+            // no id and no data; event consumers skip them (ADR-041 S4, decision 31). H is
+            // the high-watermark this connection captured, never the client's cursor, which
+            // may be beyond it (M4T02S4-301).
             if !s.replayed {
                 s.replayed = true;
-                let upto = SseEvent::default().comment(format!("upto {}", s.cursor));
+                let upto = SseEvent::default().comment(format!("upto {}", s.high));
                 return Some((Ok(upto), s));
             }
             if *s.stop.borrow() {
