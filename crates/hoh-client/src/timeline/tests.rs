@@ -950,8 +950,9 @@ fn s2_trace_label_agrees_with_core() {
     };
     assert_eq!(
         super::trace_label(facts),
-        hoh_core::trace::label(facts),
+        hoh_core::trace::TraceLabel::Orphan,
         "orphan wins over broken"
     );
+    assert_eq!(super::trace_label(facts), hoh_core::trace::label(facts));
     assert!(!super::trace_label(facts).counts_as_accepted());
 }
