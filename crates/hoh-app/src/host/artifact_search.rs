@@ -326,6 +326,17 @@ fn run_search(
         }
     }
 
+    // The type is checked before `File::open` (M4T03S5-205): opening a FIFO for reading blocks until a writer
+    // appears, which would pin this begun-counted thread and hang the host's shutdown. `metadata` follows a symlink
+    // already checked above and stats a FIFO without opening it.
+    let meta = std::fs::metadata(&full_path).map_err(map_open_err)?;
+    if !meta.is_file() {
+        return Err(SearchError::Unreadable {
+            reason: "io",
+            retryable: false,
+            message: "artifact path is not a regular file".to_owned(),
+        });
+    }
     let mut file = File::open(&full_path).map_err(map_open_err)?;
     let meta = file.metadata().map_err(map_open_err)?;
     if !meta.is_file() {
