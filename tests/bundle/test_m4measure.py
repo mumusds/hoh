@@ -3313,4 +3313,24 @@ class R2Measure(unittest.TestCase):
         self.assertEqual(rec['hoh_host_units_before'],['hoh-host@x.service'])
         self.assertEqual(rec['old_hosts_before'],[[1,'5']])
 
+
+# ---- ADR-042 R2 decision 1, lead decision D-R3-2 (R3B-004, the FLK-21 class): the driver's exit file is whole. ----
+class DriverExitFile(unittest.TestCase):
+    """The launcher shell's exit record (private.EXIT_RECORD) against its reader (setup.Driver.wait and finish): a
+    writer slow between creating and writing a file must never let the reader take an empty or partial driver.exit."""
+    SLOW=('echo() { sleep 0.5; builtin echo "$@"; }; printf() { sleep 0.5; builtin printf "$@"; }; ')
+    def test_a_slow_exit_write_is_never_read_partial(self):
+        import private,setup
+        d=tmpdir(self)/'driver';d.mkdir()
+        # A command exiting 7, then the launcher's own record of it; every echo/printf writes 0.5 s after its file
+        # was created (shell functions shadowing the builtins, the delay FLK-21's red used).
+        writer=subprocess.Popen(['bash','-c',self.SLOW+'(exit 7); '+private.EXIT_RECORD],
+                                env={'EXIT_FILE':str(d/'driver.exit'),'PATH':'/usr/bin:/bin'})
+        self.addCleanup(writer.wait,30)
+        driver=setup.Driver.__new__(setup.Driver);driver.dir=d;driver.rec=None;driver.done=False
+        driver.wait(30)
+        self.assertEqual(driver.finish()['exit'],7)
+        self.assertEqual(writer.wait(30),0)
+        self.assertEqual(sorted(p.name for p in d.iterdir()),['driver.exit'])
+
 if __name__=='__main__':unittest.main()
