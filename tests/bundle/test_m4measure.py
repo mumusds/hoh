@@ -4150,4 +4150,89 @@ class R23PatternSitesMore(unittest.TestCase):
         self.assertEqual(seen,[end]);self.assertEqual(rec['status'],'FAIL')
         self.assertIsNone(candidate_readback.budget_end())
 
+
+# ---- Fix round 2 (lead design correction DC-R23b): the shared primitives, and the round-2 reviewers' injections ----
+# (Codex new-injections-v2.py: M4T03R23-300..304; Grok: M4T03R23-200, -201) as bundle tests. Synthetic.
+class R23bHostLog(unittest.TestCase):
+    """M4T03R23-304: the snapshot's descriptors are held, identity is the fstat of the held descriptor, an observed
+    segment's length never decreases; the true replacement is refused whether or not its inode is reused."""
+    class Reused:
+        """os for backfill_log, except that stat and fstat report `alias` (a real (dev, ino)) as `as_ino`: the
+        filesystem reusing the unlinked inode for the replacement, forced (what ext4 did in the reviewer's run)."""
+        def __init__(self):self.alias={}
+        def __getattr__(self,name):return getattr(os,name)
+        def fix(self,st):
+            ino=self.alias.get((st.st_dev,st.st_ino))
+            return st if ino is None else os.stat_result((st.st_mode,ino,*tuple(st)[2:10]))
+        def stat(self,*a,**k):return self.fix(os.stat(*a,**k))
+        def fstat(self,fd):return self.fix(os.fstat(fd))
+    def replaced(self,root,reused):
+        """B (32 bytes, listed at host.log) unlinked and C (8 bytes) made in its place."""
+        before=os.stat(root/'host.log');(root/'host.log').unlink();(root/'host.log').write_bytes(b'c'*8)
+        after=os.stat(root/'host.log')
+        if reused is not None:reused.alias[(after.st_dev,after.st_ino)]=before.st_ino
+        return before,after
+    def test_a_replacement_that_reuses_the_listed_inode_is_replaced(self):
+        import backfill_log
+        from unittest import mock
+        root=tmpdir(self);(root/'host.log').write_bytes(b'a'*32);reader=backfill_log.HostLog(root,32,5)
+        self.addCleanup(reader.close);reader.poll()
+        (root/'host.log').rename(root/'host.log.1');(root/'host.log').write_bytes(b'b'*32)
+        shim=self.Reused();original=reader._open;fired=[]
+        def replace_before_open(name):
+            if not fired:fired.append(self.replaced(root,shim))
+            return original(name)
+        with mock.patch.object(backfill_log,'os',shim),mock.patch.object(reader,'_open',side_effect=replace_before_open):
+            with self.assertRaises(backfill_log.LogError) as e:reader.poll()
+        self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED')
+        self.assertTrue(fired)
+    def test_a_replacement_between_the_listing_and_the_open_is_replaced_every_time(self):
+        # The reviewer's real-disk experiment repeated: whether ext4 reuses the inode or not, never accepted.
+        import backfill_log
+        from unittest import mock
+        reuse=[]
+        for attempt in range(20):
+            root=tmpdir(self);(root/'host.log').write_bytes(b'a'*32);reader=backfill_log.HostLog(root,32,5)
+            try:
+                reader.poll()
+                (root/'host.log').rename(root/'host.log.1');(root/'host.log').write_bytes(b'b'*32)
+                original=reader._open;fired=[]
+                def replace_before_open(name):
+                    if not fired:fired.append(self.replaced(root,None))
+                    return original(name)
+                with mock.patch.object(reader,'_open',side_effect=replace_before_open):
+                    with self.assertRaises(backfill_log.LogError,msg=f'attempt {attempt}') as e:reader.poll()
+                self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED')
+                reuse.append(fired[0][0].st_ino==fired[0][1].st_ino)
+            finally:
+                reader.close()
+        self.assertEqual(len(reuse),20)
+    def test_a_replacement_after_the_open_cannot_take_the_held_inode(self):
+        import backfill_log
+        from unittest import mock
+        root=tmpdir(self);(root/'host.log').write_bytes(b'a'*32);reader=backfill_log.HostLog(root,32,5)
+        self.addCleanup(reader.close);reader.poll()
+        (root/'host.log').rename(root/'host.log.1');(root/'host.log').write_bytes(b'b'*32)
+        original=reader._open;fired=[]
+        def replace_after_open(name):
+            seg=original(name)
+            if name=='host.log' and not fired:fired.append(self.replaced(root,None))
+            return seg
+        with mock.patch.object(reader,'_open',side_effect=replace_after_open):
+            with self.assertRaises(backfill_log.LogError) as e:reader.poll()
+        self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED')
+        before,after=fired[0]
+        self.assertNotEqual(before.st_ino,after.st_ino,'a held inode is never reused')
+    def test_the_held_snapshot_follows_two_rotations_and_leaves_no_descriptor(self):
+        import backfill_log
+        root=tmpdir(self);(root/'host.log').write_bytes(b'a'*32);reader=backfill_log.HostLog(root,32,5);reader.poll()
+        (root/'host.log').rename(root/'host.log.1');(root/'host.log').write_bytes(b'b'*32)
+        (root/'host.log.1').rename(root/'host.log.2');(root/'host.log').rename(root/'host.log.1')
+        (root/'host.log').write_bytes(b'c'*3)
+        reader.poll()
+        self.assertEqual(reader.stream(),b'a'*32+b'b'*32+b'c'*3);self.assertEqual(reader.open_count(),3)
+        self.assertEqual(reader.pending,{})
+        fds=[s.fd for s in reader.held];reader.close();self.assertEqual(reader.open_count(),0)
+        for fd in fds:
+            with self.assertRaises(OSError):os.fstat(fd)
 if __name__=='__main__':unittest.main()
