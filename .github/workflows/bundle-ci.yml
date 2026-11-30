@@ -38,8 +38,10 @@ jobs:
     runs-on: ubuntu-24.04
     # The workspace tests alone now take 25-30 min on the runner (2300+ tests); 30 cancelled runs mid-test (2026-11-22).
     # The whole job took 40.5-41.8 min on the M4-T03 PRs and one run was cancelled at 50 (2026-11-29); CR-045 adds two
-    # clippy runs to the static step. 75 min leaves room without hiding a hang (no test or gate changes).
-    timeout-minutes: 75
+    # clippy runs to the static step. On the M4-T07 S0 PR (2026-11-30) the UI glyph inventory test (rustc MIR of every
+    # shipped target, dev and release) took the workspace test step to 42.8 and 58.5 min and the job to 53 and 73 min,
+    # 2 min under the 75 limit. 100 min leaves room without hiding a hang (no test or gate changes).
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: rustup toolchain install  # installs the channel and components from rust-toolchain.toml
