@@ -80,11 +80,12 @@ pub(super) fn inserted(
 ) -> Result<(), PersistError> {
     let result = insert_live(conn, seq, run, kind, payload);
     if let Err(error) = &result {
-        let captured = conn
-            .query_row("SELECT project_id FROM events WHERE seq=?1", [seq], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional();
+        let captured = stmt(conn, StmtId::LiveFailureProject).and_then(|mut found| {
+            found
+                .query_row([seq], |r| r.get::<_, String>(0))
+                .optional()
+                .map_err(sqlite_error)
+        });
         let (project, detail) = match captured {
             Ok(project) => (project, error.to_string()),
             Err(probe) => (
@@ -104,13 +105,10 @@ fn insert_live(
     kind: &str,
     payload: &Value,
 ) -> Result<(), PersistError> {
-    // A migration test can deliberately open an older schema. Production opens migration 004.
-    let exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='ui_index_generations')",
-            [],
-            |r| r.get(0),
-        )
+    // Production opens the newest migration (005). A migration test can deliberately open a
+    // schema older than 004, which has no UI index; 004 created ui_index_generations.
+    let exists: bool = stmt(conn, StmtId::UiIndexSchemaReady)?
+        .query_row([], |r| r.get(0))
         .map_err(sqlite_error)?;
     if !exists {
         return Ok(());
@@ -131,11 +129,8 @@ fn insert_live(
                 // CR-028: a missing authoritative close is a distinct domain condition.
                 // Keep the engineering event, diagnose it and refuse a complete index.
                 // SQL errors in any of these operations still propagate and roll back.
-                let changed = conn
-                    .execute(
-                        "UPDATE ui_index_generations SET active=0,index_ready=0 WHERE generation=?1 AND active=1 AND index_ready=1",
-                        [active.generation],
-                    )
+                let changed = stmt(conn, StmtId::LiveBoundaryInvalidate)?
+                    .execute([active.generation])
                     .map_err(sqlite_error)?;
                 exact_one(changed, "invalidate iteration boundary")?;
                 diagnose(
@@ -177,7 +172,9 @@ fn iteration_bounds(
     generation: i64,
     run: &str,
 ) -> Result<(i64, i64), PersistError> {
-    conn.query_row("SELECT coalesce(max(number),0)+1,coalesce(max(close_seq),0) FROM ui_iteration_ranges WHERE generation=?1 AND run_id=?2 AND close_seq IS NOT NULL",params![generation,run],|r|Ok((r.get(0)?,r.get(1)?))).map_err(sqlite_error)
+    stmt(conn, StmtId::IterationBounds)?
+        .query_row(params![generation, run], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(sqlite_error)
 }
 
 fn index_base(
@@ -192,14 +189,18 @@ fn index_base(
     let iteration = if let Some(run) = run {
         let (number, start) = iteration_bounds(conn, generation, run)?;
         let key = child_id(run, &format!("iteration/{number}"));
-        conn.execute("INSERT OR IGNORE INTO ui_iteration_ranges(generation,run_id,number,iteration_key,start_seq) VALUES(?1,?2,?3,?4,?5)",params![generation,run,number,key,start]).map_err(sqlite_error)?;
+        stmt(conn, StmtId::IterationRangeInsert)?
+            .execute(params![generation, run, number, key, start])
+            .map_err(sqlite_error)?;
         if kind == "iteration.completed" {
             if payload["iteration"].as_i64() != Some(number) {
                 return Err(PersistError::IntegrityViolation(format!(
                     "UI iteration boundary at {seq}: expected {number}"
                 )));
             }
-            conn.execute("UPDATE ui_iteration_ranges SET close_seq=?1 WHERE generation=?2 AND run_id=?3 AND number=?4",params![seq,generation,run,number]).map_err(sqlite_error)?;
+            stmt(conn, StmtId::IterationRangeClose)?
+                .execute(params![seq, generation, run, number])
+                .map_err(sqlite_error)?;
         }
         Some(key)
     } else {
@@ -210,13 +211,10 @@ fn index_base(
     // mutable attempts.session_id (updated via COALESCE in move_attempt) is never read so online
     // indexing and forced rebuild produce identical rows field by field (M4T09R-002).
     let facts: Option<(String, Option<i64>)> = if let Some(id) = attempt {
-        conn.query_row(
-            "SELECT t.role,a.role_epoch FROM attempts a JOIN tasks t USING(task_id) WHERE a.attempt_id=?1 AND (?2 IS NULL OR t.run_id=?2)",
-            params![id, run],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()
-        .map_err(sqlite_error)?
+        stmt(conn, StmtId::AttemptRoleFacts)?
+            .query_row(params![id, run], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .map_err(sqlite_error)?
     } else {
         None
     };
@@ -230,13 +228,10 @@ fn index_base(
         .filter(|n| *n > 0);
     let named = payload["session_id"].as_str();
     let session: Option<String> = if let Some(id) = named {
-        conn.query_row(
-            "SELECT session_id FROM sessions WHERE session_id=?1",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sqlite_error)?
+        stmt(conn, StmtId::SessionKnown)?
+            .query_row([id], |r| r.get(0))
+            .optional()
+            .map_err(sqlite_error)?
     } else {
         None
     };

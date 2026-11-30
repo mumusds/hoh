@@ -698,111 +698,168 @@ fn real_maintenance_batch(
     let c1 = format!("{run}-c1");
     let c2 = format!("{run}-c2");
     let evidence = format!("{run}-invalid");
+    let evidence_c1 = format!("{run}-invalid-c1");
     add_run(conn, &run)?;
     prepare(conn, &run, &c1, 1001)?;
     add_candidate(conn, &run, &c2, 1002)?;
     evidence_row(conn, &evidence, &c2, &run)?;
+    evidence_row(conn, &evidence_c1, &c1, &run)?;
     let process = child_id(&run, "baseline/process");
-    // (event id, kind, payload, names the frontier's current candidate, fact rows it writes).
-    // The run is not COMPLETED during these events, so the project winner does not change.
+    let some = Some(run.as_str());
+    // (run, event id, kind, payload, expected multiset). The run is not COMPLETED during these
+    // events, so the project winner does not change and no fact row is written.
     let events = [
         (
+            some,
             format!("{run}/f1"),
             "candidate.frozen",
             frozen(&c1, &[]),
-            true,
-            0,
+            Expect::current("candidate.frozen", 0),
         ),
         (
+            some,
             format!("{run}/v1"),
             "verification.round_opened",
             round(&run, &c1),
-            true,
-            0,
+            Expect::current("verification.round_opened", 0),
         ),
         (
-            format!("{run}/a1"),
+            some,
+            child_id(&c1, "accepted"),
             "candidate.accepted",
             accepted(&c1),
-            true,
-            0,
+            Expect::current("candidate.accepted", 0),
         ),
         (
+            some,
             process.clone(),
             "run.baseline_process",
             json!({"process":process}),
-            false,
-            0,
+            Expect::plain("run.baseline_process"),
         ),
         (
+            some,
             child_id(&process, "ended"),
             "run.baseline_process_ended",
             json!({"process":process}),
-            false,
-            0,
+            Expect::plain("run.baseline_process_ended"),
+        ),
+        // CR046-701: an invalid end leaves screen at the canonical-id check, diagnoses it and
+        // changes no count.
+        (
+            some,
+            child_id(&process, "late"),
+            "run.baseline_process_ended",
+            json!({"process":process}),
+            Expect {
+                branch: Branch::InvalidEnd,
+                ..Expect::plain("run.baseline_process_ended")
+            },
         ),
         (
+            some,
             format!("{run}/act"),
             "public.activity",
             json!({"current":true}),
-            false,
-            0,
+            Expect::plain("public.activity"),
         ),
         (
+            some,
             format!("{run}/use"),
             "public.usage",
             json!({"current":false}),
-            false,
-            0,
+            Expect::plain("public.usage"),
+        ),
+        // CR046-701: a late frame of a stopped run (run_id NULL) and any other kind reach no
+        // CR-046 statement.
+        (
+            None,
+            format!("{run}/late-act"),
+            "public.activity",
+            json!({"current":true}),
+            Expect {
+                branch: Branch::NullRun,
+                ..Expect::plain("public.activity")
+            },
         ),
         (
+            some,
+            format!("{run}/item"),
+            "adapter.item",
+            json!({"item":"fill"}),
+            Expect::plain("adapter.item"),
+        ),
+        (
+            some,
             format!("{run}/f2"),
             "candidate.frozen",
             frozen(&c2, &[&c1]),
-            true,
-            0,
+            Expect {
+                superseded: 1,
+                ..Expect::current("candidate.frozen", 0)
+            },
         ),
         (
+            some,
             format!("{run}/v2"),
             "verification.round_opened",
             round(&run, &c2),
-            true,
-            0,
+            Expect::current("verification.round_opened", 0),
         ),
         (
+            some,
             format!("{run}/old"),
             "candidate.stale",
             json!({"candidate_id":c1,"reason":"evidence_unrecoverable"}),
-            false,
-            0,
+            Expect::plain("candidate.stale"),
+        ),
+        // CR046-701: INVALID evidence of a candidate that is no longer current keeps only its
+        // Publication.
+        (
+            some,
+            format!("{run}/invalid-c1"),
+            "evidence.recorded",
+            json!({"evidence_id":evidence_c1,"outcome":"INVALID","deferred_rows":false}),
+            Expect::plain("evidence.recorded"),
         ),
         (
-            format!("{run}/a2"),
+            some,
+            child_id(&c2, "accepted"),
             "candidate.accepted",
             accepted(&c2),
-            true,
-            0,
+            Expect::current("candidate.accepted", 0),
+        ),
+        // CR046-701: a judgment of the current candidate takes the whole winner path.
+        (
+            some,
+            child_id(&c2, "stale"),
+            "candidate.stale",
+            json!({"candidate_id":c2,"reason":"evidence_unrecoverable"}),
+            Expect::current("candidate.stale", 0),
         ),
     ];
     let ctx = Ctx::quiet();
     let tx = writer::begin(conn, &ctx)?;
     let capture = Capture::start(&tx);
-    for (event_id, kind, payload, current, fact) in events {
+    for (run_id, event_id, kind, payload, expect) in events {
         let before = capture.snapshot();
-        let superseded = payload["superseded"].as_array().map_or(0, Vec::len);
         writer::insert_event(
             &tx,
             &NewEvent {
                 project_id: "p".into(),
-                run_id: Some(run.clone()),
+                run_id: run_id.map(str::to_owned),
                 event_id,
                 kind: ProducedEventKind::parse(kind).ok_or("unknown kind")?,
                 payload,
-                intent: Intent::Progress,
+                intent: if run_id.is_some() {
+                    Intent::Progress
+                } else {
+                    Intent::Record
+                },
             },
         )?;
         let after = capture.snapshot();
-        rev2_write_delta(name, kind, superseded, current, fact, &before, &after);
+        rev2_write_delta(name, &expect, &before, &after);
     }
     let before_result = capture.snapshot();
     writer::write(
@@ -826,7 +883,12 @@ fn real_maintenance_batch(
     )?;
     writer::commit(tx, &ctx)?; // This emits the real run.result and calls the same maintenance path.
     let mut total = capture.snapshot();
-    rev2_write_delta(name, "run.result", 0, true, 1, &before_result, &total);
+    rev2_write_delta(
+        name,
+        &Expect::current("run.result", 1),
+        &before_result,
+        &total,
+    );
     drop(capture);
     let tx = writer::begin(conn, &ctx)?;
     let capture = Capture::start(&tx);
@@ -845,10 +907,7 @@ fn real_maintenance_batch(
     let late = capture.snapshot();
     rev2_write_delta(
         name,
-        "evidence.recorded",
-        0,
-        true,
-        1,
+        &Expect::current("evidence.recorded", 1),
         &Default::default(),
         &late,
     );
@@ -862,12 +921,52 @@ fn real_maintenance_batch(
     Ok(total)
 }
 
-fn rev2_write_delta(
-    name: &str,
-    kind: &str,
-    superseded: usize,
+/// Which section 4.3-C path one measured live event takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Branch {
+    /// The row of its kind.
+    Normal,
+    /// CR046-701: `run.baseline_process_ended` refused at the canonical-id check.
+    InvalidEnd,
+    /// CR046-701: `public.activity` / `public.usage` whose run_id is NULL.
+    NullRun,
+}
+
+/// The expected multiset of one event: its kind, how many ids `superseded` lists, whether it
+/// names the frontier's current candidate, how many fact rows it writes, and its branch.
+#[derive(Clone, Copy, Debug)]
+struct Expect {
+    kind: &'static str,
+    superseded: u64,
     current: bool,
     fact: u64,
+    branch: Branch,
+}
+
+impl Expect {
+    fn current(kind: &'static str, fact: u64) -> Self {
+        Self {
+            kind,
+            superseded: 0,
+            current: true,
+            fact,
+            branch: Branch::Normal,
+        }
+    }
+    fn plain(kind: &'static str) -> Self {
+        Self {
+            kind,
+            superseded: 0,
+            current: false,
+            fact: 0,
+            branch: Branch::Normal,
+        }
+    }
+}
+
+fn rev2_write_delta(
+    name: &str,
+    expect: &Expect,
     before: &super::super::super::query_sql::counted::Totals,
     after: &super::super::super::query_sql::counted::Totals,
 ) {
@@ -880,28 +979,26 @@ fn rev2_write_delta(
         })
         .collect();
     eprintln!(
-        "CR046_WRITE_EVENT batch={name} kind={kind} statements={} vm={} compiled={} by_id={delta:?}",
+        "CR046_WRITE_EVENT batch={name} kind={} branch={:?} statements={} vm={} compiled={} by_id={delta:?}",
+        expect.kind,
+        expect.branch,
         after.stats.statements - before.stats.statements,
         after.stats.vm_steps - before.stats.vm_steps,
         after.stats.compiled_statements - before.stats.compiled_statements
     );
-    let expected = rev3_event_multiset(kind, superseded as u64, current, fact);
+    let expected = rev3_event_multiset(expect);
     assert_eq!(
         delta, expected,
-        "{name} {kind}: the registered statements of one event are exactly the CR-046 section 4.3-C budget plus the existing CR-044 path"
+        "{name} {expect:?}: the registered statements of one event are exactly the CR-046 section 4.3-C budget plus the existing CR-044 path"
     );
 }
 
-/// CR046-502: the complete multiset of registered statement executions of one live event.
+/// CR046-502/701: the complete multiset of registered statement executions of one live event.
 /// Every indexed event first takes the existing CR-044 path (outside section 4.3-C and unchanged
-/// by CR-046); the rest is the section 4.3-C row of its kind. One more execution of any
-/// registered statement, or a statement not listed here, fails the assertion.
-fn rev3_event_multiset(
-    kind: &str,
-    superseded: u64,
-    current: bool,
-    fact: u64,
-) -> std::collections::BTreeMap<String, u64> {
+/// by CR-046), including the live-path statements CR046-501 registered; the rest is the section
+/// 4.3-C row of its kind. One more execution of any registered statement, or a statement not
+/// listed here, fails the assertion.
+fn rev3_event_multiset(expect: &Expect) -> std::collections::BTreeMap<String, u64> {
     fn bump(m: &mut std::collections::BTreeMap<String, u64>, id: &str, n: u64) {
         if n > 0 {
             *m.entry(id.to_owned()).or_default() += n;
@@ -917,15 +1014,44 @@ fn rev3_event_multiset(
         }
         bump(m, "ProjectBaselineFactInsert", fact);
     }
+    /// One live event's CR-044 frame: the schema probe, the build and serving status, the
+    /// iteration range of its run, the projection row and the generation advance; `applied`
+    /// when its classification succeeded (the winners page of `reducer::apply`).
+    fn frame(m: &mut std::collections::BTreeMap<String, u64>, run: bool, applied: bool) {
+        for id in [
+            "UiIndexSchemaReady",
+            "BuildStatus",
+            "ServingGeneration",
+            "ProjectionInsert",
+            "LiveGenerationAdvance",
+        ] {
+            bump(m, id, 1);
+        }
+        if run {
+            bump(m, "IterationBounds", 1);
+            bump(m, "IterationRangeInsert", 1);
+        }
+        if applied {
+            bump(m, "PendingRunPage", 1);
+        }
+    }
+    let (kind, superseded, current, fact) =
+        (expect.kind, expect.superseded, expect.current, expect.fact);
     let mut m = std::collections::BTreeMap::new();
-    for id in [
-        "BuildStatus",
-        "ServingGeneration",
-        "PendingRunPage",
-        "ProjectionInsert",
-        "LiveGenerationAdvance",
-    ] {
-        bump(&mut m, id, 1);
+    match expect.branch {
+        Branch::NullRun => {
+            frame(&mut m, false, true);
+            return m;
+        }
+        Branch::InvalidEnd => {
+            // Screen reads the end's event_id, then refuses it: no count change, no apply.
+            frame(&mut m, true, false);
+            bump(&mut m, "BackfillSourceAt", 1);
+            // `diagnose` writes one runner.diagnostic (run_id NULL), indexed in the same transaction.
+            frame(&mut m, false, true);
+            return m;
+        }
+        Branch::Normal => frame(&mut m, true, true),
     }
     match kind {
         "candidate.frozen" => {
@@ -995,6 +1121,8 @@ fn rev3_event_multiset(
             bump(&mut m, "ImmutableRunProject", 1);
             bump(&mut m, "RunLastActivityFactInsert", 1);
         }
+        // Any other kind: no CR-046 statement.
+        "adapter.item" => {}
         _ => panic!("unmeasured event {kind}"),
     }
     m
