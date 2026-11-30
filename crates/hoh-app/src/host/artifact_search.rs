@@ -7,6 +7,7 @@ use super::query::{invalid_query, parse_raw_query};
 use axum::extract::{Path as UrlPath, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use hoh_core::objects::pins::Pins;
 use hoh_core::persistence::{ArtifactRecord, Cursor, query_digest};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -178,6 +179,8 @@ pub(super) async fn search_artifact(
         }
         Err(e) => return store_error(&shared, "", e).await,
     };
+    #[cfg(debug_assertions)]
+    debug_collect_before_open(&shared).await;
 
     if record.tombstoned {
         return artifact_error(
@@ -189,9 +192,57 @@ pub(super) async fn search_artifact(
         );
     }
 
+    // Slice 4's read pin, as `GET /v1/artifacts/{id}` takes it (M4T03INT2-R1): acquiring it may wait behind a GC
+    // sweep, so the tombstone is read again after it and never trusted from the first lookup; held through the
+    // search, it keeps a collection from removing the file between the lookup and the open.
+    let pin_root = shared.root.clone();
+    let pin_sha = record.sha256.clone();
+    let pin = match super::begun::spawn_blocking(move || {
+        Pins::for_project(&pin_root).map(|pins| pins.pin(&pin_sha))
+    })
+    .await
+    {
+        Ok(Ok(pin)) => pin,
+        Ok(Err(e)) => return search_failure(&artifact_id, map_open_err(e)),
+        Err(e) => {
+            return search_failure(
+                &artifact_id,
+                SearchError::Unreadable {
+                    reason: "io",
+                    retryable: true,
+                    message: format!("artifact pin task aborted: {e}"),
+                },
+            );
+        }
+    };
+    let lookup_id = artifact_id.clone();
+    match read(&shared, move |r| r.artifact_record(&lookup_id)).await {
+        Ok(Some(now)) if now.tombstoned => {
+            return artifact_error(
+                StatusCode::NOT_FOUND,
+                "ARTIFACT_NOT_FOUND",
+                format!("artifact {artifact_id} has been collected"),
+                false,
+                json!({"artifact_id": artifact_id, "reason": "collected"}),
+            );
+        }
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return artifact_error(
+                StatusCode::NOT_FOUND,
+                "ARTIFACT_NOT_FOUND",
+                format!("artifact {artifact_id} is not registered"),
+                false,
+                json!({"artifact_id": artifact_id, "reason": "unknown_id"}),
+            );
+        }
+        Err(e) => return store_error(&shared, "", e).await,
+    }
+
     let shared_clone = shared.clone();
     let art_id_for_err = artifact_id.clone();
     let result = super::begun::spawn_blocking(move || {
+        let _pin = pin;
         run_search(&shared_clone, &record, &query, limit, cursor.as_deref())
     })
     .await;
@@ -218,48 +269,80 @@ pub(super) async fn search_artifact(
             )
                 .into_response()
         }
-        Ok(Err(SearchError::InvalidQuery { param, message })) => {
-            invalid_query(true, param, message)
-        }
-        Ok(Err(SearchError::NotFound { reason, message })) => artifact_error(
+        Ok(Err(error)) => search_failure(&art_id_for_err, error),
+        Err(join_err) => search_failure(
+            &art_id_for_err,
+            SearchError::Unreadable {
+                reason: "io",
+                retryable: true,
+                message: format!("artifact search task aborted: {join_err}"),
+            },
+        ),
+    }
+}
+
+/// The error envelope of a failed search (OpenAPI `searchArtifact`): the locked shape, the reason in `details`.
+fn search_failure(artifact_id: &str, error: SearchError) -> Response {
+    match error {
+        SearchError::InvalidQuery { param, message } => invalid_query(true, param, message),
+        SearchError::NotFound { reason, message } => artifact_error(
             StatusCode::NOT_FOUND,
             "ARTIFACT_NOT_FOUND",
             message,
             false,
-            json!({"artifact_id": art_id_for_err, "reason": reason}),
+            json!({"artifact_id": artifact_id, "reason": reason}),
         ),
-        Ok(Err(SearchError::InvalidArtifact { reason, message })) => artifact_error(
+        SearchError::InvalidArtifact { reason, message } => artifact_error(
             StatusCode::CONFLICT,
             "ARTIFACT_INVALID",
             message,
             false,
-            json!({"artifact_id": art_id_for_err, "reason": reason}),
+            json!({"artifact_id": artifact_id, "reason": reason}),
         ),
-        Ok(Err(SearchError::NotText)) => artifact_error(
+        SearchError::NotText => artifact_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "ARTIFACT_NOT_TEXT",
-            format!("artifact {art_id_for_err} is not valid UTF-8 text"),
+            format!("artifact {artifact_id} is not valid UTF-8 text"),
             false,
-            json!({"artifact_id": art_id_for_err, "reason": "not_text"}),
+            json!({"artifact_id": artifact_id, "reason": "not_text"}),
         ),
-        Ok(Err(SearchError::Unreadable {
+        SearchError::Unreadable {
             reason,
             retryable,
             message,
-        })) => artifact_error(
+        } => artifact_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "ARTIFACT_UNREADABLE",
             message,
             retryable,
-            json!({"artifact_id": art_id_for_err, "reason": reason}),
+            json!({"artifact_id": artifact_id, "reason": reason}),
         ),
-        Err(join_err) => artifact_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ARTIFACT_UNREADABLE",
-            format!("artifact search task aborted: {join_err}"),
-            true,
-            json!({"artifact_id": art_id_for_err, "reason": "io"}),
-        ),
+    }
+}
+
+/// Debug seam (M4T03INT2-R1): when a test asked for it, this one request collects unreferenced objects here,
+/// between its tombstone lookup and its read pin, which is where the GC race of the finding lies.
+#[cfg(debug_assertions)]
+async fn debug_collect_before_open(shared: &Arc<Shared>) {
+    let Some(grace) = shared
+        .collect_before_artifact_search_open
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    else {
+        return;
+    };
+    let owner = shared.clone();
+    let collected = super::begun::spawn_blocking(move || {
+        owner
+            .store
+            .collect_objects_blocking(&owner.root, grace, &tokio::runtime::Handle::current())
+    })
+    .await;
+    match collected {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => eprintln!("hoh host: artifact search debug collection failed: {e}"),
+        Err(e) => eprintln!("hoh host: artifact search debug collection aborted: {e}"),
     }
 }
 

@@ -88,6 +88,11 @@ pub(super) struct Shared {
     pub(super) search_cache: super::artifact_search::SearchValidationCache,
     /// Aggregated per-stream SSE gauge roll-up recorded on stream drop (CR-028 Q8).
     pub(super) sse_stats: SseHostStats,
+    /// Debug builds only, like `Store::debug_*` (M4T03INT2-R1): when set, the next `searchArtifact` request runs
+    /// an object collection with this grace after its tombstone lookup and before its read pin, which is the GC
+    /// race the route must answer with `collected`. The product never sets it.
+    #[cfg(debug_assertions)]
+    pub(super) collect_before_artifact_search_open: Mutex<Option<std::time::Duration>>,
 }
 
 /// One open event stream, counted while it lives.
