@@ -1876,7 +1876,9 @@ fn cr046_700_audit_outcome(
     Ok((!right).then(|| format!("audit must {verb} {label}: {result:?}")))
 }
 
-/// Run `sql` in a rolled-back transaction between the oracle's begin and verify.
+/// Run `sql` in a rolled-back transaction between the oracle's begin and verify. Its one user is
+/// the debug-only real-producer equivalence test.
+#[cfg(debug_assertions)]
 fn cr046_rev3_audit_outcome(db: &Connection, label: &str, sql: &str, accepted: bool) -> R {
     db.execute_batch("BEGIN")?;
     super::audit::begin(db, true)?;
