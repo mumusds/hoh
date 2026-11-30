@@ -62,7 +62,8 @@ run.started，R0-4）不判失败，写入 record 的 `runtime_notices_undeliver
 inode 读取（`scripts/product/m4measure/backfill_log.py`）。每个克隆在候选 host 第一次启动之前先走克隆步骤
 （`scripts/product/m4measure/clone_project.py`，lead 裁定 D-R3-1）：库中必须恰好一行 projects，用一条记录下来的 UPDATE
 把它的 repo_path 改为克隆项目目录的规范路径（改前改后的行与 project_id 写入记录的 `project_row`），准备好的 fixture
-从不写入；每次 host 启动之后仍须恰好这一行，host.json 的 `project_id` 等于它，于是候选 host 以 fixture 自己的项目运行。kill 克隆在第一行 `0 < indexed_through < target_watermark` 的
+从不写入；UPDATE 前后记下库文件头第 18、19 字节与页数，之后经 helper 只读 `integrity <db>`，结果写入 `project_row`，
+不是 `ok` 即失败、不启动 host（lead 裁定 D-R23-2）；每次 host 启动之后仍须恰好这一行，host.json 的 `project_id` 等于它，于是候选 host 以 fixture 自己的项目运行。kill 克隆在第一行 `0 < indexed_through < target_watermark` 的
 `ui.backfill.progress` 时经 pidfd 对已核对身份的 host 发 SIGKILL，等待 systemd 重启，按断点判据核对重启后的第一行
 `ui.backfill.begin`；两个克隆在 host 停止后由 `candidate_readback.py` 经 helper 的 `select` 读回不变量与索引摘要。
 outbox 与 receipts 逐行比较（lead 裁定 D-R23-1）：克隆步骤之后、host 第一次启动之前逐行读出快照，其计数须等于 manifest
