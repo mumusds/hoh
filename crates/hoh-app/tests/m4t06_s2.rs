@@ -25,8 +25,14 @@ impl Drop for Tmp {
 }
 
 fn tmp_dir() -> R<Tmp> {
+    // Cargo's target temp dir is on the worktree disk. A literal home path is rejected by
+    // scripts/product/machine_path_scan.py, and the system /tmp is not used.
+    let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(parent)?;
     let out = std::process::Command::new("mktemp")
-        .args(["-d", "-p", "/home/ai/dev", "m4t06-s2-XXXXXX"])
+        .args(["-d", "-p"])
+        .arg(parent)
+        .arg("m4t06-s2-XXXXXX")
         .output()?;
     if !out.status.success() {
         return Err(format!("mktemp: {}", String::from_utf8_lossy(&out.stderr)).into());
