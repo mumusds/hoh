@@ -92,6 +92,75 @@ impl InputView {
     }
 }
 
+/// Received facts for one input. A page covers only this ID through its own H; unrelated
+/// refreshes cannot advance that coverage. Facts survive display-cache eviction (DC-M4T02S3a).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+struct InputFacts {
+    base: Option<(i64, hoh_core::persistence::InputStateItem)>,
+    deltas: BTreeMap<i64, InputDelta>,
+}
+
+/// Retain only input-state fields, without duplicating timeline text or public-block bodies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InputDelta {
+    input_state: Option<String>,
+    role: Option<String>,
+    role_epoch: Option<i64>,
+    boundary: Option<String>,
+    reason: Option<String>,
+}
+
+impl From<&SeqView> for InputDelta {
+    fn from(fact: &SeqView) -> Self {
+        Self {
+            input_state: fact.input_state.clone(),
+            role: fact.role.clone(),
+            role_epoch: fact.role_epoch,
+            boundary: fact.boundary.clone(),
+            // Reservation release is routing activity, never a rejection.
+            reason: if fact.kind == "input.rejected" {
+                fact.reason.clone()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+impl InputFacts {
+    fn view(&self, cached_base: Option<&InputView>) -> InputView {
+        let mut input = cached_base
+            .cloned()
+            .or_else(|| {
+                self.base
+                    .as_ref()
+                    .map(|(_, item)| InputView::from_page_item(item))
+            })
+            .unwrap_or_default();
+        for (seq, fact) in &self.deltas {
+            input.last_seq = input.last_seq.max(*seq);
+            if let Some(state) = &fact.input_state
+                && input.path.last() != Some(state)
+            {
+                input.path.push(state.clone());
+            }
+            if fact.role.is_some() {
+                input.role.clone_from(&fact.role);
+            }
+            if fact.role_epoch.is_some() {
+                input.role_epoch = fact.role_epoch;
+            }
+            if fact.boundary.is_some() {
+                input.boundary.clone_from(&fact.boundary);
+            }
+            if fact.reason.is_some() {
+                input.reason.clone_from(&fact.reason);
+            }
+        }
+        input
+    }
+}
+
 /// The projection of every seq folded so far. Pending mode does not replace the applied mode.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Projection {
@@ -100,11 +169,17 @@ pub struct Projection {
     pub seqs: BTreeMap<i64, SeqView>,
     pub inputs: BTreeMap<String, InputView>,
     pub seed_watermark: Option<i64>,
+    /// Latest received base and post-base-H deltas, including IDs outside the visible cache.
+    /// These compact facts grow with received IDs, just as the event seq log does. Dropping
+    /// them would violate the full-received-fact invariant when an evicted ID gets a new delta.
+    input_facts: BTreeMap<String, InputFacts>,
+    /// Materialized bases for visible inputs only (at most MAX_INPUT_CACHE). Reused across SSE
+    /// folds; a covering page invalidates its cached base before the next fold.
     pub seeded_inputs: BTreeMap<String, InputView>,
-    /// Count of older seeded entries evicted to keep `seeded_inputs` within [`MAX_INPUT_CACHE`].
-    seeded_evicted: usize,
-    /// Total count of older input descriptions evicted from the bounded cache (never silent).
+    /// Count of received inputs outside the bounded description cache (never silent).
     pub evicted_inputs: usize,
+    #[cfg(test)]
+    input_capacity: Option<usize>,
 }
 
 /// Evict the oldest entries (smallest `(last_seq, input_id)`) so `map` stays within `limit`
@@ -126,18 +201,35 @@ fn trim_oldest(map: &mut BTreeMap<String, InputView>, limit: usize) -> usize {
 }
 
 impl Projection {
-    /// Seed committed input history from `GET /v1/runs/{run_id}/inputs` at watermark `watermark`
-    /// (CR-028 C3 / Q6). Events at `seq <= watermark` do not re-append to seeded input paths;
-    /// events at `seq > watermark` fold incrementally on top. Keeps at most [`MAX_INPUT_CACHE`]
-    /// entries, evicting the oldest first so newest inputs are never dropped.
+    /// Exercise the same store with small caps in model tests; production always uses 1000.
+    #[cfg(test)]
+    pub(super) fn set_input_capacity_for_test(&mut self, capacity: usize) {
+        assert!((1..=MAX_INPUT_CACHE).contains(&capacity));
+        self.input_capacity = Some(capacity);
+        self.recompute();
+    }
+
+    /// Merge an input page into the received facts (DC-M4T02S3a). Covered IDs take the page's
+    /// base at H and retain deltas above H; omitted IDs keep their own base and all deltas.
+    /// Rank only after folding, so a recent delta protects its input's historical base too.
     pub fn seed_inputs(&mut self, watermark: i64, items: &[hoh_core::persistence::InputStateItem]) {
         self.seed_watermark = Some(watermark);
-        self.seeded_inputs.clear();
+        self.merge_input_page(watermark, items);
+    }
+
+    fn merge_input_page(
+        &mut self,
+        watermark: i64,
+        items: &[hoh_core::persistence::InputStateItem],
+    ) {
         for item in items {
-            self.seeded_inputs
-                .insert(item.input_id.clone(), InputView::from_page_item(item));
+            let facts = self.input_facts.entry(item.input_id.clone()).or_default();
+            if facts.base.as_ref().is_none_or(|(h, _)| watermark >= *h) {
+                facts.base = Some((watermark, item.clone()));
+                facts.deltas.retain(|seq, _| *seq > watermark);
+                self.seeded_inputs.remove(&item.input_id);
+            }
         }
-        self.seeded_evicted = trim_oldest(&mut self.seeded_inputs, MAX_INPUT_CACHE);
         self.recompute();
     }
 
@@ -167,14 +259,7 @@ impl Projection {
         {
             return false;
         }
-        for item in &page.items {
-            self.seeded_inputs
-                .insert(item.input_id.clone(), InputView::from_page_item(item));
-        }
-        self.seeded_evicted = self
-            .seeded_evicted
-            .saturating_add(trim_oldest(&mut self.seeded_inputs, MAX_INPUT_CACHE));
-        self.recompute();
+        self.merge_input_page(requested_watermark, &page.items);
         true
     }
 
@@ -188,7 +273,9 @@ impl Projection {
             if self.seqs.contains_key(&seq) {
                 continue;
             }
-            self.seqs.insert(seq, view_of(event));
+            let view = view_of(event);
+            self.remember_input(seq, &view);
+            self.seqs.insert(seq, view);
             changed = true;
         }
         if changed {
@@ -203,6 +290,7 @@ impl Projection {
             if self.seqs.contains_key(seq) {
                 continue;
             }
+            self.remember_input(*seq, view);
             self.seqs.insert(*seq, view.clone());
             changed = true;
         }
@@ -211,11 +299,22 @@ impl Projection {
         }
     }
 
+    fn remember_input(&mut self, seq: i64, fact: &SeqView) {
+        if let Some(id) = &fact.input_id {
+            let facts = self.input_facts.entry(id.clone()).or_default();
+            if facts.base.as_ref().is_none_or(|(h, _)| seq > *h) {
+                facts
+                    .deltas
+                    .entry(seq)
+                    .or_insert_with(|| InputDelta::from(fact));
+            }
+        }
+    }
+
     fn recompute(&mut self) {
         self.applied_mode = None;
         self.pending_mode = None;
-        self.inputs = self.seeded_inputs.clone();
-        for (seq, fact) in &self.seqs {
+        for fact in self.seqs.values() {
             if let Some(mode) = &fact.mode_to {
                 self.applied_mode = Some(mode.clone());
                 if self.pending_mode.as_ref() == Some(mode) {
@@ -225,36 +324,34 @@ impl Projection {
             if let Some(pending) = &fact.pending_to {
                 self.pending_mode = Some(pending.clone());
             }
-            if self.seed_watermark.is_some_and(|h| *seq <= h) {
-                continue;
-            }
-            let Some(id) = &fact.input_id else {
-                continue;
-            };
-            let input = self.inputs.entry(id.clone()).or_default();
-            input.last_seq = input.last_seq.max(*seq);
-            if let Some(state) = &fact.input_state
-                && input.path.last() != Some(state)
+        }
+        self.inputs = self
+            .input_facts
+            .iter()
+            .map(|(id, facts)| (id.clone(), facts.view(self.seeded_inputs.get(id))))
+            .collect();
+        let capacity = {
+            #[cfg(test)]
             {
-                input.path.push(state.clone());
+                self.input_capacity.unwrap_or(MAX_INPUT_CACHE)
             }
-            if fact.role.is_some() {
-                input.role.clone_from(&fact.role);
+            #[cfg(not(test))]
+            {
+                MAX_INPUT_CACHE
             }
-            if fact.role_epoch.is_some() {
-                input.role_epoch = fact.role_epoch;
-            }
-            if fact.boundary.is_some() {
-                input.boundary.clone_from(&fact.boundary);
-            }
-            // A release records why a reservation ended. That is not a rejection, so it
-            // must not stick to a later APPLIED. Only input.rejected sets the reason.
-            if fact.kind == "input.rejected" && fact.reason.is_some() {
-                input.reason.clone_from(&fact.reason);
+        };
+        self.evicted_inputs = trim_oldest(&mut self.inputs, capacity);
+        // Evict descriptions after folding by effective last_seq. Keep the received facts
+        // so an old ID that becomes recent again retains all its known base state/metadata.
+        self.seeded_inputs
+            .retain(|id, _| self.inputs.contains_key(id));
+        for id in self.inputs.keys() {
+            if let Some((_, base)) = self.input_facts[id].base.as_ref() {
+                self.seeded_inputs
+                    .entry(id.clone())
+                    .or_insert_with(|| InputView::from_page_item(base));
             }
         }
-        let live_evicted = trim_oldest(&mut self.inputs, MAX_INPUT_CACHE);
-        self.evicted_inputs = self.seeded_evicted.saturating_add(live_evicted);
     }
 }
 

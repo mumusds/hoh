@@ -896,6 +896,8 @@ struct Member {
 #[derive(Debug, Clone, Default)]
 struct InputPaging {
     watermark: Option<i64>,
+    generation: Option<i64>,
+    invalid: bool,
     limit: usize,
     next_cursor: Option<String>,
     in_flight: bool,
@@ -1194,7 +1196,15 @@ impl App {
 
     /// Snapshot watermark H for which the first input-history page is currently seeded.
     pub fn inputs_watermark(&self) -> Option<i64> {
-        self.run.as_ref().and_then(|r| r.input_paging.watermark)
+        self.run.as_ref().and_then(|r| {
+            let paging = &r.input_paging;
+            let generation = r.snapshot["projection"]["ui"]["index_status"]["generation"].as_i64();
+            if paging.invalid || paging.generation != generation {
+                None
+            } else {
+                paging.watermark
+            }
+        })
     }
 
     /// Apply the first `GET /v1/runs/{run_id}/inputs` page at `requested_watermark` (CTO Q6).
@@ -1214,6 +1224,8 @@ impl App {
         }
         run.input_paging = InputPaging {
             watermark: Some(requested_watermark),
+            generation: run.snapshot["projection"]["ui"]["index_status"]["generation"].as_i64(),
+            invalid: false,
             limit: limit.clamp(1, 500),
             next_cursor: page.next_cursor.clone(),
             in_flight: false,
@@ -1259,6 +1271,7 @@ impl App {
         }
         run.input_paging.in_flight = false;
         if expired {
+            run.input_paging.invalid = true;
             run.input_paging.next_cursor = None;
         } else if run.input_paging.next_cursor.is_none() {
             run.input_paging.next_cursor = Some(req.cursor.clone());
@@ -3831,3 +3844,7 @@ pub(crate) fn trace_summary(trace: &Value) -> Option<String> {
         count("stale")
     ))
 }
+
+#[cfg(test)]
+#[path = "input_store_tests.rs"]
+mod input_store_tests;
