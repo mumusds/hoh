@@ -88,11 +88,13 @@ pub(super) struct Shared {
     pub(super) search_cache: super::artifact_search::SearchValidationCache,
     /// Aggregated per-stream SSE gauge roll-up recorded on stream drop (CR-028 Q8).
     pub(super) sse_stats: SseHostStats,
-    /// Debug builds only, like `Store::debug_*` (M4T03INT2-R1): when set, the next `searchArtifact` request runs
-    /// an object collection with this grace after its tombstone lookup and before its read pin, which is the GC
-    /// race the route must answer with `collected`. The product never sets it.
+    /// Debug builds only, like `Store::debug_*` (M4T03INT2-R1, M4LOW4-002): when set, the next `searchArtifact`
+    /// request runs an object collection with this grace at this seam: before its read pin (the GC race the route
+    /// must answer with `collected`) or after the pin and the tombstone re-read (the pin must keep the object). The
+    /// product never sets it.
     #[cfg(debug_assertions)]
-    pub(super) collect_before_artifact_search_open: Mutex<Option<std::time::Duration>>,
+    pub(super) collect_in_artifact_search:
+        Mutex<Option<(super::artifact_search::SearchGcSeam, std::time::Duration)>>,
     /// Debug builds only (M4LOW4-004): when set, the next `searchArtifact` request runs this hook with the file's
     /// path right before it opens the file, after every path check. The product never sets it.
     #[cfg(debug_assertions)]

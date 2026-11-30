@@ -1970,6 +1970,66 @@ async fn m4t03int2_r1_artifact_search_answers_collected_when_gc_runs_between_loo
     Ok(())
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn m4low4_002_artifact_search_read_pin_keeps_the_object_through_a_gc_after_the_reread() -> R {
+    // M4LOW4-002: the read pin itself, not only the tombstone re-read. The debug seam runs the real GC after the pin
+    // and the re-read, before the open: the pinned object survives and the search answers 200 (without the pin the
+    // file is deleted and the reply is 404 missing_file). A second unreferenced object, unpinned, shows that this
+    // GC ran and collected what it could.
+    let dir = tempfile::tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let old = std::fs::FileTimes::new()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
+    let (_, path) = register_raw_artifact(
+        dir.path(),
+        "art-gc-pinned",
+        b"needle kept by the read pin",
+        "text/plain",
+    )?;
+    let (_, decoy) = register_raw_artifact(
+        dir.path(),
+        "art-gc-decoy",
+        b"an unpinned object the same collection removes",
+        "text/plain",
+    )?;
+    for file in [&path, &decoy] {
+        std::fs::File::options()
+            .write(true)
+            .open(file)?
+            .set_times(old)?;
+    }
+    host.debug_collect_objects_after_artifact_search_reread(Duration::from_secs(48 * 3600));
+    let reply = get(&host, "/v1/artifacts/art-gc-pinned/search?query=needle").await?;
+    assert!(
+        !decoy.exists(),
+        "the seam's collection ran during the request and removed the unpinned object"
+    );
+    assert!(
+        path.exists(),
+        "a GC after the pin and the re-read must spare the pinned object"
+    );
+    assert_eq!(
+        reply.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    let page = reply.json()?;
+    assert_eq!(page["items"][0]["byte_offset"], json!(0), "{page}");
+    let decoy_reply = get(&host, "/v1/artifacts/art-gc-decoy/search?query=object").await?;
+    assert_eq!(decoy_reply.status, 404);
+    assert_eq!(decoy_reply.json()?["details"]["reason"], json!("collected"));
+    // The pin ended with the request: the next collection removes the object, and the reply is collected.
+    host.debug_collect_objects_before_artifact_search_open(Duration::from_secs(48 * 3600));
+    let after = get(&host, "/v1/artifacts/art-gc-pinned/search?query=needle").await?;
+    assert!(!path.exists(), "the released object is collected");
+    assert_eq!(after.status, 404);
+    assert_eq!(after.json()?["details"]["reason"], json!("collected"));
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
 /// Synchronous barrier on `FaultHooks::before_commit` so a test can observe state strictly before COMMIT.
 #[derive(Debug)]
 struct CommitBarrier {
