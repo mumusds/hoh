@@ -37,6 +37,9 @@ struct Cursor {
     last_run: String,
     diagnostic: Option<String>,
 }
+/// The checkpoint format's version: 2 since `Shape::HandoffTuple` joined the persisted parser state (M4T03S5-956).
+/// `check` accepts only the current value, so a checkpoint written by another build is refused, never resumed.
+const CURSOR_VERSION: u8 = 2;
 impl Cursor {
     fn encode(&self) -> Result<String, PersistError> {
         serde_json::to_string(self).map_err(|e| PersistError::Storage(e.to_string()))
@@ -48,7 +51,7 @@ impl Cursor {
         kind: &str,
         size: u64,
     ) -> Result<(), PersistError> {
-        if self.version != 1
+        if self.version != CURSOR_VERSION
             || self.seq != seq
             || &self.run != run
             || self.kind != kind
@@ -188,7 +191,7 @@ pub(super) fn run(
             c.check(seq, &run, &kind, size)?
         } else {
             cursor = Some(Cursor {
-                version: 1,
+                version: CURSOR_VERSION,
                 phase: "tasks".into(),
                 seq,
                 run,
