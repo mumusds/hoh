@@ -361,6 +361,46 @@ macro_rules! define_produced_event_kinds {
 
 define_produced_event_kinds!(ProducedEventKind);
 
+/// The `test_013_04` doctests of AC-013-04 (CR-028 §2, REQ-013): the unclassified-variant negative and its compiling
+/// twin both come from the one production definition above. `cfg(doctest)` keeps this module out of every build but
+/// `cargo test --doc`, so it is never product code; its name carries the TEST id `test_results.py` looks for.
+#[cfg(doctest)]
+#[doc(hidden)]
+pub mod test_013_04_doctests {
+    //! The production definition plus one variant that has no classification arm does not compile: `class()` has no
+    //! wildcard arm, so the match is non-exhaustive (`E0004`).
+    //!
+    //! ```compile_fail,E0004
+    //! hoh_core::define_produced_event_kinds!(KindWithAnUnclassifiedVariant, extra: NotClassified);
+    //! ```
+    //!
+    //! The twin: the same production definition on its own compiles, registers exactly the produced kinds with the
+    //! same names and classes as `hoh_core::kinds::ProducedEventKind`, and refuses the unclassified name.
+    //!
+    //! ```
+    //! hoh_core::define_produced_event_kinds!(KindFromTheProductionDefinition);
+    //!
+    //! use hoh_core::kinds::{Layer, ProducedEventKind};
+    //! let all = KindFromTheProductionDefinition::ALL;
+    //! assert_eq!(all.len(), ProducedEventKind::ALL.len());
+    //! for (&mine, &production) in all.iter().zip(ProducedEventKind::ALL) {
+    //!     assert_eq!(mine.as_str(), production.as_str());
+    //!     assert_eq!(mine.class(), production.class());
+    //!     assert!(!mine.class().is_empty());
+    //!     assert_eq!(KindFromTheProductionDefinition::parse(mine.as_str()), Some(mine));
+    //! }
+    //! assert_eq!(
+    //!     KindFromTheProductionDefinition::CandidateReady.class(),
+    //!     &[Layer::Iteration]
+    //! );
+    //! assert_eq!(
+    //!     KindFromTheProductionDefinition::parse("candidate_ready"),
+    //!     Some(KindFromTheProductionDefinition::CandidateReady)
+    //! );
+    //! assert_eq!(KindFromTheProductionDefinition::parse("NotClassified"), None);
+    //! ```
+}
+
 impl std::fmt::Display for ProducedEventKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
