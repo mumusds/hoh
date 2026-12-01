@@ -326,8 +326,15 @@ mod debug_barrier {
     /// `AfterWatermark` the run row read right after H is fixed, `BeforeTeamRevision` the
     /// `team::view` read in `run_projection`, the others the key read inside `read_in_tx`.
     /// `input_states` reads nothing (it is built from the run id and H), so it has no point.
+    ///
+    /// DC-CR046e adds the two hugging points around the whole read, which no caller code can
+    /// step between: `BeforeBegin` (B-pre) in `commands::run_projection` immediately before its
+    /// `BEGIN`, and `AfterH` (B-post) inside the H read itself (`commands::max_seq` on the getRun
+    /// connection), immediately after the H statement returned its row.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum DebugUiProjectionReadPoint {
+        BeforeBegin,
+        AfterH,
         AfterWatermark,
         BeforeTeamRevision,
         BeforeSpec,
@@ -339,6 +346,9 @@ mod debug_barrier {
     }
 
     impl DebugUiProjectionReadPoint {
+        /// The two hugging points (DC-CR046e).
+        pub const HUGGING: [Self; 2] = [Self::BeforeBegin, Self::AfterH];
+        /// The eight named-read points.
         pub const ALL: [Self; 8] = [
             Self::AfterWatermark,
             Self::BeforeTeamRevision,
@@ -403,6 +413,69 @@ mod debug_barrier {
         DebugUiProjectionReadBarrierGuard { run_id }
     }
 
+    /// Register one hook for every point of the getRuns of `run_id`, the hugging pair included.
+    pub fn install_each(
+        run_id: impl Into<String>,
+        hook: impl Fn(DebugUiProjectionReadPoint) + Send + Sync + 'static,
+    ) -> DebugUiProjectionReadBarrierGuard {
+        let run_id = run_id.into();
+        hooks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(run_id.clone(), Arc::new(hook));
+        DebugUiProjectionReadBarrierGuard { run_id }
+    }
+
+    /// The getRun connections (by address) whose next H read is B-post, with their Run.
+    fn armed() -> &'static Mutex<HashMap<usize, String>> {
+        static ARMED: OnceLock<Mutex<HashMap<usize, String>>> = OnceLock::new();
+        ARMED.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Disarms B-post on its connection when the getRun ends, whether or not H was read.
+    #[derive(Debug)]
+    pub(in crate::persistence) struct DebugAfterHArmed(Option<usize>);
+
+    impl Drop for DebugAfterHArmed {
+        fn drop(&mut self) {
+            if let Some(connection) = self.0 {
+                armed()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&connection);
+            }
+        }
+    }
+
+    /// B-pre for a hooked Run: pause at `BeforeBegin`, then arm B-post for the next H read on
+    /// the getRun connection at `connection`.
+    pub(super) fn before_begin(run_id: &str, connection: usize) -> DebugAfterHArmed {
+        let hooked = hooks()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(run_id);
+        if !hooked {
+            return DebugAfterHArmed(None);
+        }
+        pause(run_id, DebugUiProjectionReadPoint::BeforeBegin);
+        armed()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(connection, run_id.to_owned());
+        DebugAfterHArmed(Some(connection))
+    }
+
+    /// B-post: the first H read on an armed getRun connection pauses at `AfterH`, once.
+    pub(super) fn after_h(connection: usize) {
+        let run_id = armed()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&connection);
+        if let Some(run_id) = run_id {
+            pause(&run_id, DebugUiProjectionReadPoint::AfterH);
+        }
+    }
+
     pub(super) fn pause(run_id: &str, point: DebugUiProjectionReadPoint) {
         let hook = hooks()
             .lock()
@@ -420,9 +493,25 @@ pub use debug_barrier::{
     DebugUiProjectionReadBarrierGuard, DebugUiProjectionReadPoint,
     install as debug_install_ui_projection_read_barrier,
     install_at as debug_install_ui_projection_read_barrier_at,
+    install_each as debug_install_ui_projection_read_barrier_each,
 };
 
 #[cfg(debug_assertions)]
 pub(super) fn debug_pause_ui_projection(run_id: &str, point: DebugUiProjectionReadPoint) {
     debug_barrier::pause(run_id, point);
+}
+
+#[cfg(debug_assertions)]
+use debug_barrier::DebugAfterHArmed;
+
+/// DC-CR046e B-pre (see [`DebugUiProjectionReadPoint`]); the returned value disarms B-post.
+#[cfg(debug_assertions)]
+pub(super) fn debug_before_begin(run_id: &str, connection: usize) -> DebugAfterHArmed {
+    debug_barrier::before_begin(run_id, connection)
+}
+
+/// DC-CR046e B-post (see [`DebugUiProjectionReadPoint`]).
+#[cfg(debug_assertions)]
+pub(super) fn debug_after_h(connection: usize) {
+    debug_barrier::after_h(connection);
 }
