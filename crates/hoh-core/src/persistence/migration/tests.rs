@@ -118,6 +118,191 @@ fn test_064_01_cr044_failed_004_restores_003_rows_schema_and_version() -> R {
     Ok(())
 }
 
+// CR046I-200 (CR-046 §5.3): a populated 004 database whose v4 generation is active and ready
+// upgrades to 005. Its child rows and their foreign keys stay, the v4 generation stops serving,
+// a building v5 generation opens over all events and the backfill makes it ready; a 004 binary
+// is refused, and a failed 005 restores the 004 rows, schema and version exactly.
+#[test]
+fn test_064_01_cr046_upgrade_004_with_active_ready_v4_generation_to_005() -> R {
+    let mut conn = Connection::open_in_memory()?;
+    assert_eq!(migrate(&conn, &MIGRATIONS[..4])?, 4);
+    conn.execute_batch(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','now');
+         INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s','p',printf('%064d',1),1);
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r0','p','s','COMPLETED','AUTO','now');
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('r0-qa','r0','s','READY','qa',0,0);
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('r0-rv','r0','s','READY','reviewer',0,0);
+         INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at)
+           VALUES('c0','r0',printf('%040d',7),printf('%040d',7),printf('%064d',7),printf('%064d',7),printf('%064d',7),'/c','ACCEPTED','now');",
+    )?;
+    let process = crate::ids::child_id("r0", "baseline/process/1");
+    for (event_id, kind, payload) in [
+        (
+            "r0/frozen".to_owned(),
+            "candidate.frozen",
+            serde_json::json!({"candidate_id":"c0","superseded":[],"source_path":"/c"}),
+        ),
+        (
+            "r0/round".to_owned(),
+            "verification.round_opened",
+            serde_json::json!({"round_id":"r0/round","candidate_id":"c0","tasks":{"qa":"r0-qa","reviewer":"r0-rv"}}),
+        ),
+        (
+            crate::ids::child_id("c0", "accepted"),
+            "candidate.accepted",
+            serde_json::json!({"candidate_id":"c0","join_id":"c0/join"}),
+        ),
+        (
+            "r0/result".to_owned(),
+            "run.result",
+            serde_json::json!({"state":"COMPLETED"}),
+        ),
+        (
+            crate::ids::child_id("r0", "baseline"),
+            "run.baseline",
+            serde_json::json!({"root":true}),
+        ),
+        (
+            process.clone(),
+            "run.baseline_process",
+            serde_json::json!({"process":process}),
+        ),
+        (
+            "r0/act".to_owned(),
+            "public.activity",
+            serde_json::json!({"current":true,"activity":"work","role":"qa"}),
+        ),
+    ] {
+        conn.execute(
+            "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'r0',?2,?3,'now')",
+            rusqlite::params![event_id, kind, payload.to_string()],
+        )?;
+    }
+    let max: i64 = conn.query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+    // The v4 generation serves every event, with rows in each child table that references it.
+    assert_eq!(
+        conn.execute(
+            "UPDATE ui_index_generations SET indexed_through=?1,target_watermark=?1,index_ready=1,active=1 WHERE generation=1 AND access_version=4",
+            [max],
+        )?,
+        1
+    );
+    let key = crate::ids::child_id("r0", "iteration/1");
+    conn.execute(
+        "INSERT INTO ui_iteration_ranges(generation,run_id,number,iteration_key,start_seq,close_seq) VALUES(1,'r0',1,?1,0,NULL)",
+        [&key],
+    )?;
+    conn.execute(
+        "INSERT INTO ui_event_index(generation,seq,run_id,iteration_key,kind,effective) SELECT 1,seq,run_id,?1,kind,1 FROM events",
+        [&key],
+    )?;
+    conn.execute_batch(
+        "INSERT INTO ui_task_heads VALUES(1,'r0-qa','r0','READY',0,0,0);
+         INSERT INTO ui_task_facts VALUES(1,2,'r0-qa','r0',1,'READY',0,NULL,0,0,0);
+         INSERT INTO ui_run_winner_facts VALUES(1,'r0',2,NULL);",
+    )?;
+    let v4 = snapshot(&conn)?;
+    // A failed 005 restores the 004 database exactly.
+    let broken = format!(
+        "{}\nSELECT cr046i_200_injected_missing_function();",
+        MIGRATIONS[4].1
+    );
+    let migrations = [
+        MIGRATIONS[0],
+        MIGRATIONS[1],
+        MIGRATIONS[2],
+        MIGRATIONS[3],
+        (5, broken.as_str()),
+    ];
+    let err = migrate(&conn, &migrations).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cr046i_200_injected_missing_function"),
+        "{err}"
+    );
+    assert_eq!(user_version(&conn)?, 4);
+    assert_eq!(snapshot(&conn)?, v4, "a failed 005 restores 004");
+    fk_on(&conn)?;
+    // The real upgrade.
+    assert_eq!(migrate(&conn, MIGRATIONS)?, 5);
+    fk_on(&conn)?;
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r
+            .get::<_, i64>(
+            0
+        ))?,
+        0
+    );
+    let v5 = snapshot(&conn)?;
+    for table in [
+        "events",
+        "ui_iteration_ranges",
+        "ui_event_index",
+        "ui_task_heads",
+        "ui_task_facts",
+        "ui_run_winner_facts",
+    ] {
+        assert_eq!(v5[table], v4[table], "{table} keeps its v4 rows");
+    }
+    let generations: Vec<(i64, i64, i64, i64, i64, i64)> = conn
+        .prepare("SELECT generation,access_version,indexed_through,target_watermark,index_ready,active FROM ui_index_generations ORDER BY generation")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(
+        generations,
+        [(1, 4, max, max, 1, 0), (2, 5, 0, max, 0, 0)],
+        "the v4 generation stops serving and a building v5 generation opens"
+    );
+    assert!(matches!(
+        migrate(&conn, &MIGRATIONS[..4]),
+        Err(PersistError::SchemaTooNew {
+            found: 5,
+            supported: 4
+        })
+    ));
+    // Until the backfill finishes, getRun at H reads as rebuilding; then generation 2 serves.
+    let at_h = |conn: &Connection| -> Result<ui_projection::UiProjection, PersistError> {
+        conn.execute_batch("BEGIN").map_err(sqlite_error)?;
+        let read = ui_projection::read_in_tx(conn, "r0", "p", max, 0);
+        conn.execute_batch("ROLLBACK").map_err(sqlite_error)?;
+        read
+    };
+    assert!(matches!(
+        at_h(&conn)?.index_status,
+        ui_projection::UiServingIndexStatus::Rebuilding { .. }
+    ));
+    let mut ready = ui::status(&conn)?;
+    for _ in 0..50 {
+        ready = ui::backfill(&mut conn, &writer::Ctx::quiet())?;
+        if ready.index_ready {
+            break;
+        }
+    }
+    assert!(
+        ready.index_ready && ready.generation == 2 && ready.indexed_through == max,
+        "{ready:?}"
+    );
+    let ui = at_h(&conn)?;
+    assert_eq!(
+        ui.index_status,
+        ui_projection::UiServingIndexStatus::Ready {
+            generation: 2,
+            indexed_through: max
+        }
+    );
+    let accepted: i64 = conn.query_row(
+        "SELECT seq FROM events WHERE event_id=?1",
+        [crate::ids::child_id("c0", "accepted")],
+        |r| r.get(0),
+    )?;
+    assert_eq!(ui.baseline.commit, Some(format!("{:040}", 7)));
+    assert_eq!(
+        ui.baseline.source,
+        Some(format!("run:r0/candidate:c0/seq:{accepted}"))
+    );
+    Ok(())
+}
+
 #[test]
 fn test_008_02_existing_transaction_refusal_does_not_claim_or_perform_rollback() -> R {
     let conn = Connection::open_in_memory()?;
