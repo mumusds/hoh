@@ -383,14 +383,17 @@ fn check(script: &str) -> Value {
         "timeout_seconds": 60})
 }
 
-/// The check that passes `test_id`, unless the file `veto` exists: then it observes nothing (INSUFFICIENT, so
-/// INVALID, which vetoes its candidate).
-fn check_passing(test_id: &str, veto: &Path) -> Value {
+/// The check that passes `test_id`.
+fn check_passing(test_id: &str) -> Value {
     check(&format!(
-        "if [ -f '{}' ]; then : > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"; else printf '%s\\n' '{}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"; fi",
-        veto.display(),
+        "printf '%s\\n' '{}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"",
         result_line(test_id, "PASS")
     ))
+}
+
+/// The check that observes nothing (INSUFFICIENT, so INVALID: it vetoes its candidate). No AC names it.
+fn check_vetoing() -> Value {
+    check(": > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"")
 }
 
 struct Project {
@@ -407,11 +410,6 @@ impl Project {
     /// The git checkout and the project's root.
     fn root(&self) -> PathBuf {
         self.tmp.0.join("repo")
-    }
-
-    /// Beside the checkout: the file whose presence makes [`check_passing`] observe nothing.
-    fn veto(&self) -> PathBuf {
-        self.tmp.0.join("veto")
     }
 
     fn git(&self, args: &[&str]) -> R<String> {
@@ -463,7 +461,7 @@ impl Project {
     fn small(&self) -> R<Index> {
         self.commit(
             &requirement("903", &[("result 1", "unit")]),
-            &json!({"unit": check_passing("TEST-903-01", &self.veto())}),
+            &json!({"unit": check_passing("TEST-903-01")}),
             "pub fn small() {}\n",
         )
     }
@@ -674,7 +672,7 @@ async fn test_013_02_f13_pages_match_the_table() -> R {
     let project = Project::new()?;
     let index = project.commit(
         &requirement("901", &[("result 1", "unit")]),
-        &json!({"unit": check_passing("TEST-901-01", &project.veto())}),
+        &json!({"unit": check_passing("TEST-901-01")}),
         "pub fn f13() {}\n",
     )?;
     let host = start_host(&project.root()).await?;
@@ -1739,9 +1737,8 @@ async fn test_013_03_four_chains_round_trip_labels_before_and_after_revision() -
     );
     let index = project.commit(
         &spec,
-        &json!({"br": check_passing("TEST-902-01", &project.veto()),
-            "or": check_passing("TEST-902-02", &project.veto()),
-            "cu": check_passing("TEST-902-03", &project.veto())}),
+        &json!({"br": check_passing("TEST-902-01"), "or": check_passing("TEST-902-02"),
+            "cu": check_passing("TEST-902-03"), "veto": check_vetoing()}),
         "pub fn chains() {}\n",
     )?;
     let host = start_host(&project.root()).await?;
@@ -1851,14 +1848,12 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
         .create_attempt(new_attempt("A-qa", "T-qa", None))
         .await?;
 
-    // orphan: TEST-902-02's PASS on c-old, then a vetoing record of the same check makes c-old INVALID (not STALE),
-    // and c-cur is frozen from a later commit.
+    // orphan: TEST-902-02's PASS on c-old, then a vetoing record (a check that observes nothing) makes c-old INVALID
+    // (not STALE), and c-cur is frozen from a later commit.
     let c_old = project.freeze(host, &run).await?;
     let (ev_or, outcome, why) = project.check(host, &c_old, "or", "A-qa").await?;
     assert_eq!(outcome, "PASS", "{why}");
-    std::fs::write(project.veto(), b"")?;
-    let (ev_veto, outcome, why) = project.check(host, &c_old, "or", "A-qa").await?;
-    std::fs::remove_file(project.veto())?;
+    let (ev_veto, outcome, why) = project.check(host, &c_old, "veto", "A-qa").await?;
     assert_eq!(outcome, "INVALID", "{why}");
     std::fs::write(
         project.root().join("src/lib.rs"),
@@ -2077,9 +2072,10 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
         .collect();
     assert_eq!(accepted2, vec![current2.id.as_str()]);
     let all2 = evidence(host, &run, "").await?;
+    // The vetoing record has no result of any revision and its candidate is INVALID, not STALE: still broken.
     for (ev, want) in [
         (&ev_or, "stale"),
-        (&ev_veto, "stale"),
+        (&ev_veto, "broken"),
         (&ev_cu, "stale"),
         (&ev_cu2, "current"),
     ] {
