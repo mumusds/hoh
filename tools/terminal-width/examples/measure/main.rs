@@ -63,17 +63,29 @@ fn main() {
 
 fn run() -> Result {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("workspace root")?;
+    // The remote probe needs only its control socket; its SSH login directory is not a checkout.
+    if args.first().map(String::as_str) == Some("probe") && args.len() == 2 {
+        return transport::probe(Path::new(&args[1]));
+    }
+    let root = repository_root(&std::env::current_dir()?)?;
+    let root = root.as_path();
     match args.first().map(String::as_str) {
-        Some("probe") if args.len() == 2 => transport::probe(Path::new(&args[1])),
         Some("measure") => measure(root, &args[1..]),
         Some("compare") if args.len() == 3 => compare_dirs(root, Path::new(&args[1]), Path::new(&args[2])),
         Some("identity") if args.len() == 1 => { println!("{}", serde_json::to_string_pretty(&identity(root)?)?); Ok(()) },
         _ => Err("usage: hoh-terminal-width measure --path direct|ssh|tmux|ssh-tmux --out FRESH_DIR [--items HEX[,HEX]...] [--offset N --count N] | compare EXPECTED ACTUAL | identity".into()),
     }
+}
+
+fn repository_root(start: &Path) -> Result<PathBuf> {
+    start
+        .ancestors()
+        .find(|path| {
+            path.join("Cargo.lock").is_file()
+                && path.join("tools/terminal-width/gen_corpus.py").is_file()
+        })
+        .map(Path::to_path_buf)
+        .ok_or_else(|| "run from the repository root or one of its subdirectories".into())
 }
 
 fn identity(root: &Path) -> Result<Value> {
@@ -116,7 +128,7 @@ fn identity(root: &Path) -> Result<Value> {
         return Err("C.UTF-8 locale unavailable".into());
     }
     let ssh = isolation::output(Command::new("ssh").arg("-V"))?;
-    let infra: Value = serde_json::from_slice(&fs::read(root.join(".hoh-dev/test-infra.json"))?)?;
+    let infra = isolation::test_infra(root)?;
     let infra = &infra["test_sshd"];
     let mut binaries = BTreeMap::new();
     for name in ["tmux", "ssh", "ssh-keygen", "setsid", "sh", "gzip"] {
@@ -172,7 +184,7 @@ fn identity(root: &Path) -> Result<Value> {
             "system_packages":isolation::string(Command::new("dpkg-query").args(["-W", "-f=${Package}=${Version}\n", "tmux", "openssh-client", "libc6", "libtinfo6", "util-linux", "gzip", "dash", "ncurses-bin"]))?,
         },
         "executables_sha256":binaries,
-        "measurer":{"sources_sha256":sources,"executable_sha256":isolation::digest(&std::env::current_exe()?)?},
+        "measurer":{"sources_sha256":sources},
         "generator_sha256":isolation::digest(&root.join("tools/terminal-width/gen_corpus.py"))?,
         "regenerator_sha256":isolation::digest(&root.join("tools/terminal-width/regenerate.py"))?,
         "corpus_sha256":isolation::digest(&root.join("tests/fixtures/terminal-width/corpus.json"))?,
@@ -313,6 +325,7 @@ fn measure(root: &Path, args: &[String]) -> Result {
         .map_err(|error| format!("client rejects measured table: {error:?}"))?;
     fs::write(out.join(format!("{path}.json")), bytes)?;
     let summary = json!({"path":path,"items":items.len(),"elapsed_seconds":start.elapsed().as_secs_f64(),
+        "measurer_executable_sha256":isolation::digest(&std::env::current_exe()?)?,
         "raw_sha256":isolation::digest(&out.join(format!("raw/{path}.jsonl.gz")))?,
         "safe":safe});
     fs::write(out.join("run.json"), serde_json::to_vec_pretty(&summary)?)?;
@@ -366,4 +379,44 @@ fn compare_dirs(root: &Path, expected: &Path, actual: &Path) -> Result {
     }
     println!("version/config/corpus and every expanded observation match");
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_binds_sources_and_toolchain_instead_of_the_build_path() {
+        let cwd = std::env::current_dir().unwrap();
+        let root = cwd
+            .ancestors()
+            .find(|p| p.join("Cargo.lock").is_file())
+            .unwrap();
+        let actual = identity(root).unwrap();
+        assert!(
+            actual["measurer"].get("executable_sha256").is_none(),
+            "build-path-dependent executable digest must belong only to run.json"
+        );
+        assert_eq!(
+            actual["measurer"]["sources_sha256"]
+                .as_object()
+                .unwrap()
+                .len(),
+            SOURCES.len()
+        );
+        assert!(actual["versions"]["rustc"].is_string());
+        assert!(actual["versions"]["cargo"].is_string());
+        assert_eq!(actual["vt100_lock"]["version"], "0.18.1");
+    }
+
+    #[test]
+    fn repository_root_is_found_at_runtime_from_nested_directories() {
+        let root = repository_root(&std::env::current_dir().unwrap()).unwrap();
+        assert_eq!(
+            repository_root(&root.join("tools/terminal-width")).unwrap(),
+            root
+        );
+        assert!(repository_root(Path::new("/")).is_err());
+    }
 }
