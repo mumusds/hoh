@@ -3,19 +3,28 @@
 //!
 //! Every event of these fixtures is written by the producer that writes it in the product (the Store or HTTP entry it
 //! is reached through), or, where that producer cannot run at the table's position, with the payload built by that
-//! producer's own payload function and committed through the Store's writer (`commit_event`). Rows no producer reachable
-//! here writes (tasks outside a plan), the F13 timestamps and the damaged artifact row are SQL through python3's
-//! sqlite3: rusqlite is refused outside hoh-core::persistence (clippy.toml, AC-062-05) and the Store writes neither.
+//! producer's own payload function and committed through the Store's writer (`commit_event`). What no producer writes
+//! goes through the Store's debug-only fixture seams on the same writer, which a release build does not compile and the
+//! production call graph may not reference (CR-028 §5.1; the source guard in hoh-core's hold tests): a task outside a
+//! plan (`debug_insert_unplanned_task`; a planned task waits for its revision's review, and the host's runner takes it
+//! itself), F13's repeated and reversed timestamps (`debug_restamp_event`) and the lost artifact row of a broken
+//! evidence (`debug_drop_evidence_artifact`). So the tests that need one are debug-only; a release build lists them as
+//! ignored.
 
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
 use hoh_app::host::{Host, HostConfig, cursor_expired_body};
+#[cfg(debug_assertions)]
 use hoh_app::verify::check::{Request, run as run_check};
+#[cfg(debug_assertions)]
 use hoh_app::verify::freeze::{Inputs, freeze};
+#[cfg(debug_assertions)]
 use hoh_core::ids::child_id;
 use hoh_core::persistence::selftest::{PROBE_ARG, ProbeCommand};
+#[cfg(debug_assertions)]
 use hoh_core::persistence::{Frozen, NewAttempt};
+#[cfg(debug_assertions)]
 use hoh_core::specindex::{self, Index, Source};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -181,6 +190,7 @@ async fn start_run(host: &Host, key: &str) -> R<String> {
 }
 
 /// A command of `kind` for run `run` at its current revision, accepted (202).
+#[cfg(debug_assertions)]
 async fn run_command(host: &Host, run: &str, key: &str, kind: &str, payload: Value) -> R<Value> {
     let snapshot = get(host, &format!("/v1/runs/{run}")).await?.json()?;
     let (status, body) = post_command(
@@ -195,6 +205,7 @@ async fn run_command(host: &Host, run: &str, key: &str, kind: &str, payload: Val
 
 /// The user's approval of the project's specification `sha256` for run `run` (ApproveSpec, the product's producer of
 /// the spec rows and `spec.changed`).
+#[cfg(debug_assertions)]
 async fn approve(host: &Host, run: &str, key: &str, sha256: &str) -> R {
     run_command(
         host,
@@ -217,34 +228,6 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
-}
-
-/// SQL on the project's database through python3's sqlite3 (see the module comment for why and for what).
-fn sql_exec(db: &Path, sql: &str) -> R {
-    let out = std::process::Command::new("python3")
-        .arg("-B")
-        .arg("-c")
-        .arg(
-            "import sqlite3,sys\n\
-             conn=sqlite3.connect(sys.argv[1], timeout=30)\n\
-             conn.executescript(sys.argv[2])\n\
-             conn.commit()\n",
-        )
-        .arg(db)
-        .arg(sql)
-        .output()?;
-    if !out.status.success() {
-        return Err(format!("sql_exec: {}", String::from_utf8_lossy(&out.stderr)).into());
-    }
-    Ok(())
-}
-
-fn lit(s: &str) -> String {
-    s.replace('\'', "''")
-}
-
-fn db_path(project: &Path) -> PathBuf {
-    project.join(".hoh/state.db")
 }
 
 /// Commit one event whose payload a producer's own payload function built, through the Store's writer; its seq.
@@ -280,6 +263,7 @@ async fn commit_event(
 }
 
 /// The one event a producer step after `before` wrote: exactly one, of `kind`; its seq.
+#[cfg(debug_assertions)]
 fn one_event(host: &Host, before: i64, kind: &str) -> R<i64> {
     let events = host.store().reader()?.events_after(before, 50)?;
     let got: Vec<(i64, &str)> = events.iter().map(|e| (e.seq, e.kind.as_str())).collect();
@@ -292,6 +276,7 @@ fn one_event(host: &Host, before: i64, kind: &str) -> R<i64> {
 }
 
 /// Follow `next_cursor` until it is null. An empty page must not carry a cursor.
+#[cfg(debug_assertions)]
 async fn pages(host: &Host, path: &str) -> R<Vec<Value>> {
     let mut items: Vec<Value> = Vec::new();
     let mut cursor: Option<String> = None;
@@ -339,11 +324,13 @@ async fn pages(host: &Host, path: &str) -> R<Vec<Value>> {
     Ok(items)
 }
 
+#[cfg(debug_assertions)]
 fn seqs_of(items: &[Value]) -> Vec<i64> {
     items.iter().filter_map(|i| i["seq"].as_i64()).collect()
 }
 
 /// The handoff subset of a full result, by kind (H13: the full result is never trimmed).
+#[cfg(debug_assertions)]
 fn handoffs(items: &[Value]) -> Vec<i64> {
     items
         .iter()
@@ -355,10 +342,12 @@ fn handoffs(items: &[Value]) -> Vec<i64> {
 // ---------------------------------------------------------------------------------------------------------------
 // The committed project the producers read: its specification, check plan and environment, in a git repository.
 
+#[cfg(debug_assertions)]
 const PREFIX: &str =
     "# 用户\n用户\n# 范围\n范围\n# 非目标\n无\n# 决策\n无\n# 开放问题\n无\n# 需求\n";
 
 /// Requirement `id` with one AC per (then, check) of `acs`, numbered from 01; each AC's TEST is `TEST-<id>-<n>`.
+#[cfg(debug_assertions)]
 fn requirement(id: &str, acs: &[(&str, &str)]) -> String {
     let mut text = format!("## REQ-{id} Requirement {id}\n");
     for (n, (then, check)) in acs.iter().enumerate() {
@@ -371,6 +360,7 @@ fn requirement(id: &str, acs: &[(&str, &str)]) -> String {
 }
 
 /// A check's results line for `test_id` with `status`.
+#[cfg(debug_assertions)]
 fn result_line(test_id: &str, status: &str) -> String {
     json!({"schema_version": "1.0", "test_id": test_id,
         "name": format!("{}_s2", test_id.to_lowercase().replace('-', "_")), "status": status})
@@ -378,12 +368,14 @@ fn result_line(test_id: &str, status: &str) -> String {
 }
 
 /// A product check whose command writes `script`'s results file.
+#[cfg(debug_assertions)]
 fn check(script: &str) -> Value {
     json!({"mode": "product", "argv": ["sh", "-c", script], "artifacts": ["test-results.jsonl"],
         "timeout_seconds": 60})
 }
 
 /// The check that passes `test_id`.
+#[cfg(debug_assertions)]
 fn check_passing(test_id: &str) -> Value {
     check(&format!(
         "printf '%s\\n' '{}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"",
@@ -393,14 +385,17 @@ fn check_passing(test_id: &str) -> Value {
 
 /// The check that observes nothing: no result line and no artifact to fall back on (INSUFFICIENT, so INVALID: it
 /// vetoes its candidate). No AC names it.
+#[cfg(debug_assertions)]
 fn check_vetoing() -> Value {
     json!({"mode": "product", "argv": ["sh", "-c", "true"], "timeout_seconds": 60})
 }
 
+#[cfg(debug_assertions)]
 struct Project {
     tmp: Tmp,
 }
 
+#[cfg(debug_assertions)]
 impl Project {
     fn new() -> R<Project> {
         let tmp = tmp_dir()?;
@@ -547,6 +542,7 @@ fn session(id: &str, agent: &str, role: &str) -> hoh_core::persistence::Session 
     }
 }
 
+#[cfg(debug_assertions)]
 fn new_attempt(attempt: &str, task: &str, session: Option<&str>) -> NewAttempt {
     NewAttempt {
         attempt_id: attempt.to_owned(),
@@ -559,21 +555,18 @@ fn new_attempt(attempt: &str, task: &str, session: Option<&str>) -> NewAttempt {
     }
 }
 
-/// Tasks of `run` outside any plan (`(task_id, role)`), at the run's specification: the only rows no producer writes
-/// here (a planned task waits for its specification review before an attempt).
-fn seed_tasks(project: &Path, run: &str, tasks: &[(&str, &str)]) -> R {
-    let mut sql = String::new();
-    for (n, (task, role)) in tasks.iter().enumerate() {
-        sql.push_str(&format!(
-            "INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) \
-             SELECT '{task}',run_id,spec_id,'LEASED','{role}',0,{} FROM runs WHERE run_id='{run}';\n",
-            n + 100,
-            task = lit(task),
-            role = lit(role),
-            run = lit(run)
-        ));
+/// Tasks of `run` outside any plan (`(task_id, role)`), LEASED at the run's specification, through the Store's
+/// debug-only seam: no producer writes one (a planned task waits for its revision's independent review before an
+/// attempt, and the host's runner settles, reviews and dispatches planned tasks itself).
+#[cfg(debug_assertions)]
+async fn seed_tasks(host: &Host, run: &str, tasks: &[(&str, &str)]) -> R {
+    for (task, role) in tasks {
+        host.store()
+            .debug_insert_unplanned_task(run, task, role)
+            .await
+            .map_err(|e| format!("task {task}: {e}"))?;
     }
-    sql_exec(&db_path(project), &sql)
+    Ok(())
 }
 
 /// A public part of `kind` with `text` (and tool `name`), complete, as a native stream gives it.
@@ -699,12 +692,8 @@ async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
         .upsert_session(session("S1", "claude", "developer"))
         .await?;
     store.upsert_session(session("S2", "pi", "qa")).await?;
-    seed_tasks(
-        &project.root(),
-        &r1,
-        &[("T1", "developer"), ("T-rev", "reviewer")],
-    )?;
-    seed_tasks(&project.root(), &r2, &[("T2", "qa")])?;
+    seed_tasks(host, &r1, &[("T1", "developer"), ("T-rev", "reviewer")]).await?;
+    seed_tasks(host, &r2, &[("T2", "qa")]).await?;
     store
         .create_attempt(new_attempt("A2", "T2", Some("S2")))
         .await?;
@@ -877,8 +866,11 @@ async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
         listed.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(),
         F13_KINDS.to_vec()
     );
-    // The producers' identities the index reads: event 2 names its creation session (CR-028 F13 row 2); event 6 is
-    // the reviewer attempt's, which no F13 filter row selects.
+    // The producers' identities the index reads: event 2 names its creation session (CR-028 F13 row 2). Event 6 keeps
+    // the real producer's identity, the reviewing attempt's (A-rev, reviewer), where CR-028's F13 row 6 writes null: the
+    // check runner records evidence for the attempt that ran the check. evidence.recorded is I-layer only, so no F13
+    // filter row selects it by identity and every expected set holds; the row's identity cell is a table imprecision the
+    // lead recorded for the next refinement CR (LEAD-LOW-5, M4 low package), not a fixture to bend to null.
     let w12 = seqs[11];
     let ids = store.reader()?.ui_identities(&r1, w12)?;
     let of = |seq: i64| ids.iter().find(|i| i.seq == seq).cloned();
@@ -895,7 +887,8 @@ async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
     let recorded = of(seqs[5]).ok_or("event 6 identity")?;
     assert_eq!(
         (recorded.attempt_id.as_deref(), recorded.role.as_deref()),
-        (Some("A-rev"), Some("reviewer"))
+        (Some("A-rev"), Some("reviewer")),
+        "event 6 carries the real producer's identity, not CR-028 F13 row 6's null"
     );
     let event13 = commit_event(
         host,
@@ -927,13 +920,9 @@ async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
         (seqs[3], "2026-01-02T00:00:05Z"),
         (seqs[10], "2026-01-02T00:00:01Z"),
     ];
-    let mut updates = String::new();
     for (seq, at) in stamp {
-        updates.push_str(&format!(
-            "UPDATE events SET created_at='{at}' WHERE seq={seq};\n"
-        ));
+        store.debug_restamp_event(seq, at).await?;
     }
-    sql_exec(&db_path(&project.root()), &updates)?;
     let stamped: Vec<(i64, String)> = store
         .reader()?
         .events_after(after, 50)?
@@ -1242,18 +1231,28 @@ async fn test_013_02_repeated_cursor_is_the_same_page() -> R {
     Ok(())
 }
 
+/// A release build does not compile the debug-only fixture seams (CR-028 §5.1): the test is listed, not run.
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+#[ignore = "the cross-Run attempt needs a task outside a plan from the debug-only fixture seam (CR-028 §5.1); run the debug integration check"]
+async fn test_013_02_illegal_is_400_on_project_timeline_and_404_on_run_timeline() -> R {
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn test_013_02_illegal_is_400_on_project_timeline_and_404_on_run_timeline() -> R {
     let project = Project::new()?;
     let index = project.small()?;
     let host = start_host(&project.root()).await?;
-    let outcome = illegal_body(&host, &project.root(), &index).await;
+    let outcome = illegal_body(&host, &index).await;
     let shut = host.shutdown().await;
     outcome?;
     assert!(shut);
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 async fn assert_illegal(host: &Host, path: &str, status: u16, code: &str) -> R {
     let reply = get(host, path).await?;
     let body = reply.json().unwrap_or(Value::Null);
@@ -1262,12 +1261,13 @@ async fn assert_illegal(host: &Host, path: &str, status: u16, code: &str) -> R {
     Ok(())
 }
 
-async fn illegal_body(host: &Host, project: &Path, index: &Index) -> R {
+#[cfg(debug_assertions)]
+async fn illegal_body(host: &Host, index: &Index) -> R {
     let r1 = start_run(host, "bad-r1").await?;
     approve(host, &r1, "bad-approve", &index.sha256()).await?;
     let r2 = start_run(host, "bad-r2").await?;
     // T-bad of R1 (outside a plan), and its attempt by the store's producer.
-    seed_tasks(project, &r1, &[("T-bad", "developer")])?;
+    seed_tasks(host, &r1, &[("T-bad", "developer")]).await?;
     host.store()
         .create_attempt(new_attempt("A-bad", "T-bad", None))
         .await?;
@@ -1492,12 +1492,21 @@ fn test_013_02_sse_410_openapi_shape_is_static() -> R {
 // ---------------------------------------------------------------------------------------------------------------
 // AC-013-02: H13 over both timeline routes, from a real rebind.
 
+/// A release build does not compile the debug-only fixture seams (CR-028 §5.1): the test is listed, not run.
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+#[ignore = "the qa attempt needs a task outside a plan from the debug-only fixture seam (CR-028 §5.1); run the debug integration check"]
+async fn test_013_02_h13_handoff_membership() -> R {
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn test_013_02_h13_handoff_membership() -> R {
     let project = Project::new()?;
     let index = project.small()?;
     let host = start_host(&project.root()).await?;
-    let outcome = h13_body(&host, &project.root(), &index).await;
+    let outcome = h13_body(&host, &index).await;
     let shut = host.shutdown().await;
     outcome?;
     assert!(shut);
@@ -1505,6 +1514,7 @@ async fn test_013_02_h13_handoff_membership() -> R {
 }
 
 /// The developer's binding of `run` (agent, epoch, session) as the run's projection shows it, and the team revision.
+#[cfg(debug_assertions)]
 async fn developer(host: &Host, run: &str) -> R<(String, i64, Option<String>, i64)> {
     let snapshot = get(host, &format!("/v1/runs/{run}")).await?.json()?;
     let member = snapshot["projection"]["team"]
@@ -1524,6 +1534,7 @@ async fn developer(host: &Host, run: &str) -> R<(String, i64, Option<String>, i6
     ))
 }
 
+#[cfg(debug_assertions)]
 fn grant(run: &str, agent: &str, epoch: i64) -> hoh_core::persistence::SessionGrant {
     hoh_core::persistence::SessionGrant {
         run_id: run.to_owned(),
@@ -1544,12 +1555,13 @@ fn grant(run: &str, agent: &str, epoch: i64) -> hoh_core::persistence::SessionGr
 /// H13 (CR-028 REQ-013): the developer bound to session S1 at epoch 1, the team changed, the checkpoint hands the role
 /// to epoch 2 (h1 = handoff.prepared, no session yet), S2 bound (team.session_bound between), the package delivered to
 /// S2 (h2 = handoff.delivered). Every event by its producer.
-async fn h13_body(host: &Host, project: &Path, index: &Index) -> R {
+#[cfg(debug_assertions)]
+async fn h13_body(host: &Host, index: &Index) -> R {
     let store = host.store();
     let run = start_run(host, "h13").await?;
     approve(host, &run, "h13-approve", &index.sha256()).await?;
     // A qa attempt of the run, for the "any attempt" filter.
-    seed_tasks(project, &run, &[("T-qa", "qa")])?;
+    seed_tasks(host, &run, &[("T-qa", "qa")]).await?;
     store
         .create_attempt(new_attempt("A-qa", "T-qa", None))
         .await?;
@@ -1729,6 +1741,15 @@ async fn h13_body(host: &Host, project: &Path, index: &Index) -> R {
 // ---------------------------------------------------------------------------------------------------------------
 // AC-013-03: the four chains, through refs, before and after a new revision.
 
+/// A release build does not compile the debug-only fixture seams (CR-028 §5.1): the test is listed, not run.
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+#[ignore = "the chains need a task outside a plan and the broken evidence's fault injection from the debug-only fixture seams (CR-028 §5.1); run the debug integration check"]
+async fn test_013_03_four_chains_round_trip_labels_before_and_after_revision() -> R {
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn test_013_03_four_chains_round_trip_labels_before_and_after_revision() -> R {
     let project = Project::new()?;
@@ -1751,6 +1772,7 @@ async fn test_013_03_four_chains_round_trip_labels_before_and_after_revision() -
 }
 
 /// What a read could have written: evidence rows (by the evidence route), evidence events and the last seq.
+#[cfg(debug_assertions)]
 async fn written(host: &Host, run: &str) -> R<(usize, usize, i64)> {
     let evidence = pages(host, &format!("/v1/runs/{run}/evidence?limit=1"))
         .await
@@ -1768,6 +1790,7 @@ async fn written(host: &Host, run: &str) -> R<(usize, usize, i64)> {
 }
 
 /// The evidence route's items of `run` filtered by `query` (`candidate_id=…`, `test_id=…`), as (id, diagnostic).
+#[cfg(debug_assertions)]
 async fn evidence(host: &Host, run: &str, query: &str) -> R<Vec<(String, String)>> {
     let join = if query.is_empty() { "" } else { "&" };
     let reply = get(
@@ -1791,6 +1814,7 @@ async fn evidence(host: &Host, run: &str, query: &str) -> R<Vec<(String, String)
         .collect())
 }
 
+#[cfg(debug_assertions)]
 fn diag<'a>(rows: &'a [(String, String)], id: &str) -> &'a str {
     rows.iter()
         .find(|row| row.0 == id)
@@ -1799,6 +1823,7 @@ fn diag<'a>(rows: &'a [(String, String)], id: &str) -> &'a str {
 }
 
 /// The seq of each evidence's `evidence.recorded` in `timeline`, by the item's evidence ref.
+#[cfg(debug_assertions)]
 fn recorded_seqs(timeline: &[Value]) -> std::collections::BTreeMap<String, i64> {
     let mut out = std::collections::BTreeMap::new();
     for item in timeline.iter().filter(|i| i["kind"] == "evidence.recorded") {
@@ -1814,6 +1839,7 @@ fn recorded_seqs(timeline: &[Value]) -> std::collections::BTreeMap<String, i64> 
 }
 
 /// The labels of `trace` with each node's seq from `timeline`'s events.
+#[cfg(debug_assertions)]
 fn labels(trace: &Value, timeline: &[Value]) -> Vec<hoh_core::trace::LabelledNode> {
     let seqs = recorded_seqs(timeline);
     hoh_core::trace::labelled_nodes(trace, |kind, id| match kind {
@@ -1822,6 +1848,7 @@ fn labels(trace: &Value, timeline: &[Value]) -> Vec<hoh_core::trace::LabelledNod
     })
 }
 
+#[cfg(debug_assertions)]
 fn node<'a>(
     nodes: &'a [hoh_core::trace::LabelledNode],
     kind: hoh_core::trace::NodeKind,
@@ -1839,12 +1866,13 @@ fn node<'a>(
         })
 }
 
+#[cfg(debug_assertions)]
 async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) -> R {
     use hoh_core::trace::{NodeKind, TraceLabel};
     let store = host.store();
     let run = start_run(host, "chains").await?;
     approve(host, &run, "chains-approve-1", &index.sha256()).await?;
-    seed_tasks(&project.root(), &run, &[("T-qa", "qa")])?;
+    seed_tasks(host, &run, &[("T-qa", "qa")]).await?;
     store
         .create_attempt(new_attempt("A-qa", "T-qa", None))
         .await?;
@@ -1865,14 +1893,10 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     // current: TEST-902-03's PASS on c-cur. broken: TEST-902-01 has no evidence at all.
     let (ev_cu, outcome, why) = project.check(host, &c_cur, "cu", "A-qa").await?;
     assert_eq!(outcome, "PASS", "{why}");
-    // A broken evidence row: the vetoing record's artifact row lost (fault injection; no producer deletes it).
-    sql_exec(
-        &db_path(&project.root()),
-        &format!(
-            "DELETE FROM artifacts WHERE artifact_id=(SELECT artifact_id FROM evidence WHERE evidence_id='{}');",
-            lit(&ev_veto)
-        ),
-    )?;
+    // A broken evidence row: the vetoing record's artifact row lost (fault injection through the Store's debug-only
+    // seam; no producer removes an artifact an evidence row names).
+    let lost = store.debug_drop_evidence_artifact(&ev_veto).await?;
+    assert!(!lost.is_empty(), "the vetoing record named an artifact");
 
     let h0 = store.reader()?.max_seq()?;
     let before_counts = written(host, &run).await?;
