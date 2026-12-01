@@ -21,6 +21,16 @@ start runs:
   created; otherwise newest first. Every stop runs even when an earlier one raised. After every stop has run, `ended`
   of every resource is a fresh readback (`ended()` called again), so a cached readback never decides; each row says
   True, False or None (unknown: the readback failed or did not answer). An interrupt is raised again at the end.
+- Absence after the creators (DC-R23d items 1-3, M4T03R23-600). A resource others can create reads ended=True only
+  when every creator's own latest readback was True and completed before this readback started (both CLOCK_MONOTONIC
+  moments are recorded in the rows, `ended_start_mono` and `ended_mono`, and compared by deadline.ordered: the
+  completion moment is taken after the readback returned, so one not after the start completed before it); otherwise
+  its row is None: not found before its creators' proven end is "not yet created", never "ended". A child ledger
+  created by a duty has every row of it judged so. A created resource's stop counts only if every creator was proven
+  ended before that stop started; else (a creator's end-wait failed, or `end()` stopped it first) close() keeps the
+  creator's row as read, still runs every other stop, and makes one more bounded pass (a wait of at most the longest
+  `stop_s` of the creators not proven): a creator proven ended then has everything it could create stopped again, in
+  dependency order. The final readback reads creators first; `all_ended` of the final rows is the only verdict.
 
 `all_ended(rows)` is True only when every row is True: unknown blocks as False does, so callers test `is not True`,
 never `is False` (M4T03R23-300, -301, -400, -401).
@@ -33,25 +43,38 @@ from __future__ import annotations
 import subprocess
 import threading
 
-from deadline import Deadline, now
+from deadline import Deadline, now, ordered
 
 STOP_S = 10.0       # one resource's stop and wait, unless its own duty bounds it
 CLOSE_WAIT_S = 600.0   # a second closer waits this long for the first one (a client thread and its owner)
 
 
 class Duty:
-    __slots__ = ('kind', 'identity', 'stop', 'ended', 'creates', 'stop_s', 'started', 'value', 'stopped', 'row',
-                 'child')
+    __slots__ = ('kind', 'identity', 'stop', 'ended', 'creates', 'creators', 'stop_s', 'started', 'value', 'stopped',
+                 'stop_proven', 'proof', 'row', 'child')
 
     def __init__(self, kind, identity, stop, ended, creates=(), stop_s=STOP_S, child=None):
         self.kind, self.identity, self.stop, self.ended = kind, identity, stop, ended
-        self.creates = list(creates)   # the duties this one can create: stopped only once it reads back ended
+        self.creates: list[Duty] = []    # the duties this one can create: stopped only once it reads back ended
+        self.creators: list[Duty] = []   # the duties that can create this one (DC-R23d item 1)
+        for made in creates:
+            link(self, made)
         self.stop_s = stop_s
         self.started = False     # the start returned (it may still have failed partway when this stays False)
         self.value = None
         self.stopped = False     # its stop ran (whatever it returned or raised)
+        self.stop_proven = False   # that stop started after every creator was proven ended
+        self.proof = None        # completion moment of the latest readback, when it proved the end (else None)
         self.row = None
         self.child = child       # a child ledger's place in its parent: its rows are the child's
+
+
+def link(creator: Duty, made: Duty) -> None:
+    """`creator` can create `made`."""
+    if made not in creator.creates:
+        creator.creates.append(made)
+    if creator not in made.creators:
+        made.creators.append(creator)
 
 
 def all_ended(rows) -> bool:
@@ -102,7 +125,7 @@ class Owned:
         kid = Owned(label, parent=self)
         place = kid.place = self._add(Duty('ledger', label, kid.close, kid.ended, child=kid))
         if created_by is not None:
-            created_by.creates.append(place)
+            link(created_by, place)
         return kid
 
     def popen(self, argv, *, kind: str = 'process', stop_s: float = STOP_S, **popen) -> subprocess.Popen:
@@ -128,48 +151,89 @@ class Owned:
         return held[0]
 
     # -- ending ------------------------------------------------------------------------------------------------
-    def _stop(self, duty: Duty) -> None:
-        """Run one duty's stop once; an error is recorded (the readback decides), an interrupt raised after it."""
-        if duty.stopped:
+    def _stop(self, duty: Duty, again: bool = False) -> None:
+        """Run one duty's stop (once, unless `again`); an error is recorded (the readback decides), an interrupt
+        raised after it. The stop counts as following its creators' end only if each was proven ended before it
+        started (DC-R23d item 2)."""
+        if duty.stopped and not again:
             return
+        started = now()
         duty.stopped = True
+        duty.stop_proven = all(ordered(c.proof, started) for c in duty.creators)
         if duty.child is not None:
-            duty.child.close()
+            if not again:
+                duty.child.close()
+                return
+            interrupted = duty.child._halt(again=True)
+            if interrupted is not None:
+                raise interrupted
             return
-        row = duty.row = base_row(duty)
+        if duty.row is None or not again:
+            duty.row = base_row(duty)
+        row, key = duty.row, ('restop' if again else 'stop')
         try:
-            row['stop'] = duty.stop()
+            row[key] = duty.stop()
         except Exception as exc:  # noqa: BLE001 -- recorded; the readback decides
-            row['stop_error'] = f'{type(exc).__name__}: {exc}'[-2000:]
+            row[f'{key}_error'] = f'{type(exc).__name__}: {exc}'[-2000:]
         except BaseException as exc:
-            row['stop_error'] = f'{type(exc).__name__}: {exc}'[-2000:]
+            row[f'{key}_error'] = f'{type(exc).__name__}: {exc}'[-2000:]
             raise
 
     def _read(self, duty: Duty):
-        """A fresh readback of one duty's end into its row: True, False or None (unknown)."""
+        """A fresh readback of one duty's end into its row: True, False or None (unknown). A resource others can
+        create reads True only when every creator's latest readback proved it ended and completed before this one
+        started (DC-R23d item 1); else None: its absence may be "not yet created"."""
+        started = now()
         if duty.child is not None:
             duty.child.readback()
-            return duty.child.ended()
-        row = duty.row if duty.row is not None else base_row(duty)
-        duty.row = row
-        try:
-            value = duty.ended()
-            row['ended'] = value if value is True or value is False else None
-            row.pop('ended_error', None)
-        except Exception as exc:  # noqa: BLE001 -- an unreadable end is unknown, which blocks like False
-            row['ended'] = None
-            row['ended_error'] = f'{type(exc).__name__}: {exc}'[-2000:]
-        row['ended_mono'] = now()
-        return row['ended']
+            value = duty.child.ended()
+        else:
+            row = duty.row if duty.row is not None else base_row(duty)
+            duty.row = row
+            try:
+                value = duty.ended()
+                value = value if value is True or value is False else None
+                row.pop('ended_error', None)
+            except Exception as exc:  # noqa: BLE001 -- an unreadable end is unknown, which blocks like False
+                value = None
+                row['ended_error'] = f'{type(exc).__name__}: {exc}'[-2000:]
+        done = now()
+        unproven = [c.identity for c in duty.creators if not ordered(c.proof, started)] if value is True else []
+        if unproven:
+            value = None
+            why = f'not yet created? its creators {unproven} were not proven ended before this readback'
+            if duty.child is not None:
+                duty.child._unprove(why)
+        duty.proof = done if value is True else None
+        if duty.child is None:
+            row.update(ended=value, ended_start_mono=started, ended_mono=done)
+            if unproven:
+                row['ended_unproven'] = why
+            else:
+                row.pop('ended_unproven', None)
+        return value
+
+    def _unprove(self, why: str) -> None:
+        """Every row of this ledger (children included) that read True is unknown: its creator is not proven ended."""
+        with self.lock:
+            duties = list(self.duties)
+        for duty in duties:
+            duty.proof = None
+            if duty.child is not None:
+                duty.child._unprove(why)
+            elif duty.row is not None and duty.row.get('ended') is True:
+                duty.row.update(ended=None, ended_unproven=why)
 
     def end(self, duty: Duty) -> dict | None:
-        """Stop one duty now and read its end back; its row (read back again when the ledger closes)."""
+        """Stop one duty now and read its end back; its row (read back again when the ledger closes, and stopped
+        again there when its creators were not proven ended before this stop)."""
         self._stop(duty)
         self._read(duty)
         return duty.row
 
     def stop_order(self) -> list[Duty]:
-        """Newest first, except that a creator comes before everything it can create."""
+        """Newest first, except that a creator comes before everything it can create (the dependency order of the
+        stops and of the final readback, DC-R23d item 3)."""
         with self.lock:
             order = list(reversed(self.duties))
         for _ in range(len(order) ** 2 + 1):
@@ -185,16 +249,51 @@ class Owned:
         return order
 
     def readback(self) -> None:
-        """A fresh readback of every duty, children included."""
-        with self.lock:
-            duties = list(self.duties)
-        for duty in duties:
+        """A fresh readback of every duty, children included, creators first (DC-R23d item 3)."""
+        for duty in self.stop_order():
             self._read(duty)
 
+    def _halt(self, again: bool = False):
+        """Every stop, in dependency order; each creator waited for (`stop_s`) until it reads back ended before what
+        it can create is stopped. A creator whose end-wait failed keeps its row as read; every other stop still runs;
+        then one more bounded pass: the creators not proven are waited for again (at most the longest of their
+        `stop_s`), and what a creator proven ended could create is stopped again, in order (DC-R23d item 2). Returns
+        the first interrupt (raised by the caller after the readback)."""
+        interrupted = None
+        order = self.stop_order()
+        unproven = []
+        for duty in order:
+            try:
+                self._stop(duty, again=again or (duty.stopped and not duty.stop_proven))
+                if duty.creates and not Deadline.after(duty.stop_s).wait(lambda d=duty: self._read(d) is True):
+                    unproven.append(duty)
+            except BaseException as exc:  # noqa: BLE001 -- every other duty is still stopped first
+                interrupted = interrupted or exc
+                if duty.creates and duty not in unproven:
+                    unproven.append(duty)
+        if not unproven:
+            return interrupted
+        bound = Deadline.after(max(d.stop_s for d in unproven))
+        for creator in unproven:
+            try:
+                bound.wait(lambda d=creator: self._read(d) is True)
+            except BaseException as exc:  # noqa: BLE001
+                interrupted = interrupted or exc
+        for duty in order:
+            if duty.stop_proven or not duty.creators or not all(c.proof is not None for c in duty.creators):
+                continue   # stopped after its creators' end already, or a creator still not proven: stays unknown
+            try:
+                self._stop(duty, again=True)
+                if duty.creates:
+                    bound.wait(lambda d=duty: self._read(d) is True)
+            except BaseException as exc:  # noqa: BLE001
+                interrupted = interrupted or exc
+        return interrupted
+
     def close(self) -> list[dict]:
-        """Stop every duty (creators first and waited for, else newest first; each stop runs even when an earlier
-        one raised), then read every resource back. Returns the rows in registration order. A second caller (the
-        parent of a child its own thread is closing) waits for the first and returns the same rows."""
+        """Stop every duty (`_halt`), then read every resource back, creators first. Returns the rows in registration
+        order: the final rows, the only ones `all_ended` judges. A second caller (the parent of a child its own thread
+        is closing) waits for the first and returns the same rows."""
         with self.lock:
             first = self.state == 'open'
             if first:
@@ -205,14 +304,7 @@ class Owned:
             return self.rows()
         interrupted = None
         try:
-            for duty in self.stop_order():
-                try:
-                    self._stop(duty)
-                    if duty.creates:
-                        # A creator is ended before what it can create is stopped (M4T03R23-401).
-                        Deadline.after(duty.stop_s).wait(lambda d=duty: self._read(d) is True)
-                except BaseException as exc:  # noqa: BLE001 -- every other duty is still stopped first
-                    interrupted = interrupted or exc
+            interrupted = self._halt()
             try:
                 self.readback()
             except BaseException as exc:  # noqa: BLE001
