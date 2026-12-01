@@ -97,6 +97,21 @@ The boundary is enforced by the compiler, and this scan checks that nothing swit
    upsert's DO UPDATE of acceptance_results or evidence is a hit, unless the whitelist's append_only_allow names its
    file, the function it is in and its statement, with a reason; an entry without a reason or no longer used is a hit.
    The database refuses such writes too (per-connection TEMP triggers); this check keeps the code from relying on it.
+8. rusqlite's `trace` feature (CR-047; `Connection::trace_v2`, `trace::log`, the unsafe `trace::config_log` and the
+   trace event types; none opens a database or executes SQL) has one use: the debug-only getRun statement observer
+   crates/hoh-core/src/persistence/get_run_trace.rs. clippy.toml disallows the three functions in the whole workspace
+   (REQUIRED; the canary calls trace_v2 and log). In every other .rs file of the members, test code included, these
+   names, the `rusqlite::trace` path, `trace::log`, a `use` naming both rusqlite and trace or importing `log` or
+   `config_log` from a `trace` module, and a renamed rusqlite (`rusqlite as`) are `trace-boundary` hits. The observer
+   starts with exactly `#![cfg(debug_assertions)]` (release builds compile none of it) and
+   `#![deny(clippy::disallowed_methods)]` (it re-enables the lint the Persistence module allows), allows the lint once,
+   on its one trace_v2 statement, imports only std, `rusqlite::{Connection, Error}` and the trace event types, names
+   rusqlite nowhere else and the crate nowhere (`super`/`crate` only in a `pub(..)` visibility; no `mod`, `extern` or
+   `unsafe`), and names Connection once, as one `&mut Connection` parameter used once in its function: as the
+   receiver of that trace_v2 call. An alias of it, a pragma or any other method on it is a hit. Out of reach, as
+   for the other source rules: a rusqlite dependency renamed in Cargo.toml, and a path to the trace module built
+   from renamed nested imports inside persistence (deliberate circumvention; outside persistence clippy resolves
+   every call).
 Out of reach of any of this (docs/22-tooling.md): a program, script or SQL that exists only at run time (a name or
 text assembled from pieces, read from the environment or a file outside the candidate), conditional compilation
 produced by a macro (M2T01R-53/54), and product code that uses a whitelisted development file (a kit test or tool)
@@ -170,7 +185,21 @@ TRAIT_METHODS = {
         'skip_while', 'step_by', 'take', 'take_while', 'try_fold', 'unwrap', 'unzip', 'zip'],
 }
 REQUIRED = CANARY_REQUIRED | {f'{trait}::{m}' for trait, ms in TRAIT_METHODS.items() for m in ms}
-KNOWN_RUSQLITE_FEATURES = {'bundled', 'cache', 'default', 'modern_sqlite', 'ffi-sqlite-wasm-rs', 'hashlink', 'blob'}
+KNOWN_RUSQLITE_FEATURES = {'bundled', 'cache', 'default', 'modern_sqlite', 'ffi-sqlite-wasm-rs', 'hashlink', 'blob',
+                           'trace'}
+# CR-047: what rusqlite's `trace` feature adds. None of it opens a database or executes SQL; clippy.toml still
+# disallows the three functions everywhere, and the scan confines every name to the one debug-only observer.
+TRACE_REQUIRED = {'rusqlite::Connection::trace_v2', 'rusqlite::trace::log', 'rusqlite::trace::config_log'}
+REQUIRED |= TRACE_REQUIRED
+# `config_log` is an `unsafe fn` (forbid(unsafe_code) refuses every call): the canary calls the other two.
+CANARY_REQUIRED |= TRACE_REQUIRED - {'rusqlite::trace::config_log'}
+TRACE_OBSERVER = PERSISTENCE + 'get_run_trace.rs'
+# Outside the observer and the canary, in code with comments and literals blanked: any name of the trace API, the
+# module path, `trace::log`, and a renamed rusqlite (which could reach the module under another name).
+TRACE_NAMES = re.compile(r'\b(?:trace_v2|config_log|TraceEvent|TraceEventCodes|StmtRef|ConnRef|SQLITE_TRACE_\w+)\b'
+                         r'|\brusqlite\s*::\s*trace\b|\btrace\s*::\s*log\b|\brusqlite\s+as\b')
+TRACE_OBSERVER_INNER = ['#![cfg(debug_assertions)]', '#![deny(clippy::disallowed_methods)]']
+TRACE_OBSERVER_USES = {'userusqlite::{Connection,Error};', 'userusqlite::trace::{TraceEvent,TraceEventCodes};'}
 BLOB_HELPER = PERSISTENCE + 'ui_payload.rs'
 # This intentionally small capability adapter is closed: no raw Blob escapes, no Write/Deref impl,
 # no extra method or import can widen it. Only comments, formatting and inline tests may differ.
@@ -1062,6 +1091,99 @@ def blob_boundary_checks(rel: str, code: str, literals: list, hits: list) -> Non
         hits.append({'path': rel, 'kind': 'blob-boundary', 'match': 'read-only adapter changed: require one literal true open and only Read/Seek, with no raw Blob escape'})
 
 
+def statement_end(code: str, start: int) -> int:
+    """The end of the statement or expression starting at `start`: the first `;` or `,` outside brackets, or the
+    bracket that closes an enclosing one."""
+    depth, i = 0, start
+    while i < len(code):
+        c = code[i]
+        if c in '([{':
+            depth += 1
+        elif c in ')]}':
+            if depth == 0:
+                return i
+            depth -= 1
+        elif c in ';,' and depth == 0:
+            return i + 1
+        i += 1
+    return i
+
+
+def trace_observer_problems(code: str) -> list[str]:
+    """CR-047: the observer file (comments and literals blanked) compiles only into debug builds, denies the SQLite
+    lint, and holds exactly one SQLite capability: a `&mut Connection` parameter used once, as the receiver of the one
+    `trace_v2` call, the one statement that allows the lint. It names nothing else of rusqlite and nothing of the
+    crate (`super`/`crate` only in a `pub(..)` visibility), so no other connection, statement or SQL can reach it."""
+    out = []
+    if leading_inner_attributes(code) != TRACE_OBSERVER_INNER:
+        out.append('the observer must start with exactly #![cfg(debug_assertions)] and '
+                   '#![deny(clippy::disallowed_methods)] (debug builds only; the lint in force)')
+    uses = [(m.start(), m.end(), re.sub(r'\s+', '', m.group(0))) for m in re.finditer(r'\buse\b[^;]*;', code)]
+    for _, _, use in uses:
+        if use not in TRACE_OBSERVER_USES and not use.startswith('usestd::'):
+            out.append(f'the observer imports {use[:120]}: only std, rusqlite::{{Connection, Error}} and the trace event types')
+    in_use = lambda at: any(a <= at < b for a, b, _ in uses)
+    visibility = [(m.start(), m.end()) for m in re.finditer(r'\bpub\s*\([^)]*\)', code)]
+    tokens = identifier_tokens(code)
+    for start, _, name in tokens:
+        if name == 'rusqlite' and not in_use(start):
+            out.append('the observer names rusqlite outside its two imports')
+        elif name in ('super', 'crate') and not any(a <= start < b for a, b in visibility):
+            out.append(f'the observer reaches the crate through `{name}`: it may only receive a connection')
+        elif name in ('mod', 'extern', 'unsafe'):
+            out.append(f'the observer declares `{name}`')
+    if sum(name == 'trace_v2' for _, _, name in tokens) != 1:
+        out.append('the observer calls trace_v2 other than once')
+    suppressing = []
+    for a, b in attribute_spans(code):
+        text = re.sub(r'\br#', '', re.sub(r'\s+', '', code[a:b])).replace('-', '_')
+        if text not in TRACE_OBSERVER_INNER and SUPPRESSING.search(text):
+            suppressing.append((a, b, text))
+    allowed = None
+    if [text for _, _, text in suppressing] != ['#[allow(clippy::disallowed_methods)]']:
+        out.append('the observer must allow clippy::disallowed_methods exactly once, on its trace_v2 statement')
+    else:
+        _, b, _ = suppressing[0]
+        allowed = (b, statement_end(code, b))
+        if not re.search(r'\.\s*trace_v2\s*\(', code[allowed[0]:allowed[1]]):
+            out.append('the observer allows clippy::disallowed_methods on a statement that is not its trace_v2 call')
+    connections = [start for start, _, name in tokens if name == 'Connection' and not in_use(start)]
+    params = list(re.finditer(r'\b(\w+)\s*:\s*&\s*mut\s+Connection\b', code))
+    if len(connections) != 1 or len(params) != 1 or params[0].end() - len('Connection') != connections[0]:
+        out.append('the observer must name Connection once, as one `&mut Connection` parameter')
+        return out
+    param = params[0].group(1)
+    body = next(((s, e) for s, e, _ in function_bodies(code) if s > params[0].end()), None)
+    if body is None:
+        out.append('the observer\'s connection parameter has no function body')
+        return out
+    uses_of = [start for start, _, name in tokens if name == param and body[0] <= start < body[1]]
+    if (len(uses_of) != 1 or not re.match(r'\s*\.\s*trace_v2\s*\(', code[uses_of[0] + len(param):])
+            or allowed is None or not allowed[0] <= uses_of[0] < allowed[1]):
+        out.append(f'the observer uses its connection `{param}` other than once, as the receiver of the allowed '
+                   f'trace_v2 call (an alias, a pragma or any other method is refused)')
+    return out
+
+
+def trace_boundary_checks(rel: str, code: str, hits: list) -> None:
+    """CR-047: rusqlite's trace API at one registered debug-only site, the getRun statement observer. Test code is
+    not exempt: any other use, in a test or not, is a hit."""
+    if rel == CANARY:
+        return  # static.sh requires clippy to refuse each of its calls.
+    if rel == TRACE_OBSERVER:
+        hits.extend({'path': rel, 'kind': 'trace-boundary', 'match': p} for p in trace_observer_problems(code))
+        return
+    found = [m.group(0) for m in TRACE_NAMES.finditer(code)]
+    for m in re.finditer(r'\buse\b[^;]*;', code):
+        use = m.group(0)
+        if ((re.search(r'\brusqlite\b', use) and re.search(r'\btrace\b', use))
+                or re.search(r'\btrace\s*::\s*\{[^;]*\b(?:log|config_log)\b', use)):
+            found.append(' '.join(use.split()))
+    for match in found:
+        hits.append({'path': rel, 'kind': 'trace-boundary',
+                     'match': f'{match[:120]}: rusqlite trace API outside the debug-only observer {TRACE_OBSERVER}'})
+
+
 def scan(root: Path, metadata: dict) -> dict:
     hits = []
     feature_allow, feature_allow_problem = load_feature_allow(root)
@@ -1094,6 +1216,7 @@ def scan(root: Path, metadata: dict) -> dict:
             hits.append({'path': rel, 'kind': 'tui-acceptance-cfg', 'match': problem})
         code, literals = split_rust(raw, doc_comments)
         blob_boundary_checks(rel, code, literals, hits)
+        trace_boundary_checks(rel, code, hits)
         # Whitespace removed and raw identifiers read as plain ones (M2T01R-23, -27).
         compact = [re.sub(r'\br#', '', re.sub(r'\s+', '', attr)) for attr in attributes(code)]
         if any(re.search(r'[\[(,]path=', attr) for attr in compact) or re.search(r'\binclude\s*!\s*[(\[{]', code):
