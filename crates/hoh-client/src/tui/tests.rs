@@ -3481,8 +3481,12 @@ fn test_m4a_250_accepted_receipt_stays_on_the_exchange() {
     let mut app = role_app(dir.path(), serde_json::json!([]));
     typed(&mut app, "adopt plan A");
     app.key(key(KeyCode::Enter));
-    let id = app.take_bound_requests()[0].0.clone();
+    // The product's order (fix3, M4T02S4-500): the draw thread binds the id before the POST,
+    // then the worker's 202 opens the exchange. A `Bound` after the acceptance only records
+    // an alias, so a bind after the 202 stand-in would leave nothing awaiting the receipt.
+    let (id, _) = app.take_held_requests().into_iter().next().expect("input");
     app.bind_command(&id, "cmd-1");
+    app.settle(&id, Fact::Accepted { command_id: None });
     app.event(&serde_json::json!({
         "seq": 1,
         "kind": "input.accepted",
@@ -3750,7 +3754,9 @@ fn test_dc_m4t02d_source_pin_say_not_in_submission_paths() {
             failures.push(format!("fn {name} records a notice"));
         }
     }
-    for name in ["submit", "target", "information", "event", "send_to"] {
+    // `target` reports its local refusals to the machine and writes nothing itself (fix3,
+    // M4T02S4-600): the refusal's text is written in `settle` only.
+    for name in ["submit", "information", "event", "send_to"] {
         match fn_named(&app_fns, name) {
             Some(item) if !item.interior.contains(".outcome(") => {
                 failures.push(format!("fn {name} does not call outcome"));
@@ -3758,6 +3764,16 @@ fn test_dc_m4t02d_source_pin_say_not_in_submission_paths() {
             Some(_) => {}
             None => {}
         }
+    }
+    if let Some(item) = fn_named(&app_fns, "target")
+        && (!item.interior.contains(".settle(") || item.interior.contains(".outcome("))
+    {
+        failures.push("fn target does not go through settle alone".to_owned());
+    }
+    if let Some(item) = fn_named(&app_fns, "settle")
+        && !item.interior.contains(".outcome(")
+    {
+        failures.push("fn settle does not write the machine's results".to_owned());
     }
     for name in [
         "perform",
@@ -3777,7 +3793,14 @@ fn test_dc_m4t02d_source_pin_say_not_in_submission_paths() {
                 if item.interior.contains("note(") {
                     failures.push(format!("fn {name} records a notice"));
                 }
-                if !item.interior.contains(".outcome(") {
+                // The target resolution reports facts to the machine only (fix3, M4T02S4-600):
+                // a refusal's text is written by `settle`, never a second time by the caller.
+                if name == "resolve_target" {
+                    if !item.interior.contains(".settle(") || item.interior.contains(".outcome(") {
+                        failures
+                            .push("fn resolve_target does not go through settle alone".to_owned());
+                    }
+                } else if !item.interior.contains(".outcome(") {
                     failures.push(format!("fn {name} does not call outcome"));
                 }
                 // A draft submission's handlers go through the state machine (fix2).
@@ -4818,8 +4841,12 @@ fn probe_acceptance_receipt(failures: &mut Vec<String>, width: u16, height: u16)
     let mut app = role_app(dir.path(), serde_json::json!([]));
     typed(&mut app, "adopt plan A");
     app.key(key(KeyCode::Enter));
-    let id = app.take_bound_requests()[0].0.clone();
+    // The product's order (fix3, M4T02S4-500): the draw thread binds the id before the POST,
+    // then the worker's 202 opens the exchange. A `Bound` after the acceptance only records
+    // an alias, so a bind after the 202 stand-in would leave nothing awaiting the receipt.
+    let (id, _) = app.take_held_requests().into_iter().next().expect("input");
     app.bind_command(&id, "cmd-1");
+    app.settle(&id, Fact::Accepted { command_id: None });
     app.event(&serde_json::json!({
         "seq": 1,
         "kind": "input.accepted",

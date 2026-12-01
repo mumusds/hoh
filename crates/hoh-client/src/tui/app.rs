@@ -2288,19 +2288,22 @@ impl App {
                 }
             }
             Fact::LocalRefusal { line } => {
+                // (where, pending, posted)
                 let found = self.submission_at(exchange_id).map(|at| {
                     (
                         at,
                         self.submissions[at].state == State::Pending,
-                        self.submissions[at].unposted(),
+                        !self.submissions[at].unposted(),
                     )
                 });
                 match found {
+                    // Never POSTed: discarded, and the machine writes the exchange's error once
+                    // (M4T02S4-600).
                     Some((at, true, false)) => {
                         self.discard(at);
-                        // The discarded exchange's error, written once, here (M4T02S4-600).
                         self.outcome(exchange_id, super::said_outcome(line));
                     }
+                    // A POST was made after all: a failure, the draft kept.
                     Some((_, true, true)) => self.settle(exchange_id, Fact::Failed { line }),
                     _ => self.outcome(exchange_id, super::said_outcome(line)),
                 }
