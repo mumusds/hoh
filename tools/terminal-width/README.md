@@ -147,7 +147,7 @@ records it. The inventory's earlier "data/tools absent" state is superseded by t
 
 `tests/fixtures/terminal-width/ubuntu-26.04-x86_64/` contains all four measured tables and their common identity.
 Each table expands to all 158,821 corpus items (154,998 single code points and 3,823 sequences), with two actual
-probes per item. The manifest records table and raw-report digests. The original full raw reports remain under
-`.hoh-dev/self-tests/m4t07/s4a-full-2/raw/`; they are local evidence, not source fixtures. A fresh regeneration
+probes per item. The manifest records table and raw-report digests. The fix-round-1 full raw reports remain under
+`.hoh-dev/self-tests/m4t07/s4af1-full/raw/`; they are local evidence, not source fixtures. A fresh regeneration
 creates its own independent raw reports. All 95 printable ASCII characters measured safely as one cell on all
 four paths. The table's `cells: null` plus nonempty `unsafe_reasons` is the explicit Unsafe representation.
