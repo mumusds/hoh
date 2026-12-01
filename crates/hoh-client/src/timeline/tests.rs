@@ -956,3 +956,32 @@ fn s2_trace_label_agrees_with_core() {
     assert_eq!(super::trace_label(facts), hoh_core::trace::label(facts));
     assert!(!super::trace_label(facts).counts_as_accepted());
 }
+
+/// M4T06S2-104: every (stale, orphan, broken) combination has the one label of AC-013-03's priority
+/// (stale > orphan > broken > current), written out here so a change to the shared classifier cannot pass by
+/// changing both sides; the client's answer is core's answer.
+#[test]
+fn s2_fix1_trace_label_all_eight_combinations() {
+    use hoh_core::trace::{ChainFacts, TraceLabel};
+    let table = [
+        (false, false, false, TraceLabel::Current),
+        (false, false, true, TraceLabel::Broken),
+        (false, true, false, TraceLabel::Orphan),
+        (false, true, true, TraceLabel::Orphan),
+        (true, false, false, TraceLabel::Stale),
+        (true, false, true, TraceLabel::Stale),
+        (true, true, false, TraceLabel::Stale),
+        (true, true, true, TraceLabel::Stale),
+    ];
+    for (stale, orphan, broken, want) in table {
+        let facts = ChainFacts {
+            stale,
+            orphan,
+            broken,
+        };
+        let got = super::trace_label(facts);
+        assert_eq!(got, want, "stale={stale} orphan={orphan} broken={broken}");
+        assert_eq!(got, hoh_core::trace::label(facts));
+        assert_eq!(got.counts_as_accepted(), want == TraceLabel::Current);
+    }
+}
