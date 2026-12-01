@@ -33,6 +33,12 @@ pub struct Table {
     pub sequences: Vec<Sequence>,
 }
 
+pub fn encode(table: &Table) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(table)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
 pub struct Builder {
     table: Table,
     profiles: BTreeMap<String, usize>,
@@ -262,6 +268,25 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+
+    #[test]
+    fn canonical_encoding_is_compact_and_lossless() {
+        let table = compress(
+            "synthetic",
+            "direct",
+            &[Record {
+                item: vec![65],
+                observation: json!({"cells":1,"cases":[{"cursor":[1,1]}]}),
+            }],
+        )
+        .unwrap();
+        let encoded = encode(&table).unwrap();
+        assert_eq!(serde_json::from_slice::<Table>(&encoded).unwrap(), table);
+        assert!(
+            encoded.len() <= serde_json::to_vec(&table).unwrap().len() + 1,
+            "canonical tables still contain pretty-print whitespace"
+        );
+    }
 
     proptest! {
         #![proptest_config(ProptestConfig {

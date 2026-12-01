@@ -320,7 +320,7 @@ fn measure(root: &Path, args: &[String]) -> Result {
     drop(transport);
     raw.finish()?;
     let table = builder.finish()?;
-    let bytes = serde_json::to_vec_pretty(&table)?;
+    let bytes = table::encode(&table)?;
     hoh_client::width::PathTable::from_measurements_json(&bytes)
         .map_err(|error| format!("client rejects measured table: {error:?}"))?;
     fs::write(out.join(format!("{path}.json")), bytes)?;
