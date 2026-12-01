@@ -7093,6 +7093,10 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
     for start in [
         Start::None,
         start_of(State::Pending),
+        // The same `Pending` state with `C` bound and POSTed. `start_of` names one start per
+        // state, so this one is listed here: from 9fbcf947 (the table built from the variants)
+        // to 09843aaa it was left out, and the twelve `Bound` rows were written but never run.
+        Start::Bound,
         start_of(State::Accepted),
         start_of(State::Refused),
         start_of(State::Discarded),
@@ -8100,6 +8104,12 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
             }
         }
     }
+    // 7 starts x 13 facts. A start left out of the list above is 13 rows nobody runs: from
+    // 9fbcf947 to 09843aaa `Bound` was (fix4), and the table still reported only one red row.
+    assert_eq!(
+        rows, 91,
+        "a start or a fact is missing from the table's lists"
+    );
     assert!(
         reds.is_empty(),
         "{} of {rows} rows of the transition table are red:\n{}",
