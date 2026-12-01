@@ -284,6 +284,20 @@ pub fn classify(cases: Vec<Case>, item: &[u32]) -> Result<Observation> {
         {
             reasons.insert("occupied-cells-exceed-span".into());
         }
+        for stage in [&before, &after] {
+            if stage.outer.cells.iter().any(|cell| {
+                let at = position([cell.0, cell.1]);
+                let start = position(case.start);
+                at < start
+                    && !(case.start[1] > 0
+                        && at == start - 1
+                        && !cell.3
+                        && !cell.4
+                        && decode(&cell.2, item).is_ok_and(|value| value == "L"))
+            }) {
+                reasons.insert("occupied-cells-before-start".into());
+            }
+        }
         let stored = segment(&before.outer, position(case.start), end, item)?;
         if stored != original.repeat(usize::from(case.copies)) {
             reasons.insert("input-not-preserved-in-cells".into());
@@ -526,6 +540,31 @@ mod tests {
             .unwrap()
             .rows[1] = vec![88];
         assert_eq!(classify(observation.cases, &[65]).unwrap().cells, None);
+    }
+
+    #[test]
+    fn occupied_cells_before_start_are_unsafe_in_both_snapshots() {
+        for ruler_only in [false, true] {
+            for at in [[0, 0], [1, 0], [1, 3]] {
+                let (mut observation, _) = direct(&[65]).unwrap();
+                let case = &mut observation.cases[1];
+                let stray = Cell(at[0], at[1], vec![88], false, false);
+                if !ruler_only {
+                    case.before_ruler.outer.cells.push(stray.clone());
+                }
+                case.after_ruler.outer.cells.push(stray);
+                let actual = classify(observation.cases, &[65]).unwrap();
+                assert_eq!(
+                    actual.cells, None,
+                    "stray cell {at:?}, ruler_only={ruler_only}"
+                );
+                assert!(
+                    actual
+                        .unsafe_reasons
+                        .contains(&"occupied-cells-before-start".into())
+                );
+            }
+        }
     }
 
     #[test]
