@@ -911,9 +911,9 @@ fn has_struct_literal(text: &str, ident: &str) -> bool {
 /// 4. `InsertRow` / `InsertKind` in release view: `InsertKind` must only carry `Produced(ProducedEventKind)`,
 ///    `InsertRow.kind` must be `InsertKind`, and `InsertRow` may only be constructed in `InsertRow::produced`
 ///    (and in `#[cfg(debug_assertions)] fn debug_insert_unknown_event`).
-/// 5. Any reference to the debug-only unknown-kind helper outside `#[cfg(debug_assertions)]`/`#[cfg(test)]`
-///    items (including inside `persistence/writer.rs` and `persistence/mod.rs`), or anywhere in other
-///    production files.
+/// 5. Any reference to the debug-only unknown-kind helper or the S2 fixture seams outside
+///    `#[cfg(debug_assertions)]`/`#[cfg(test)]` items (including inside `persistence/writer.rs` and
+///    `persistence/mod.rs`), or anywhere in other production files.
 fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
     let mut violations = Vec::new();
     let insert_sql_re = regex::Regex::new(
@@ -931,11 +931,19 @@ fn scan_event_write_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
         insert_sql_re.find_iter(&collapsed).count()
     };
 
+    // The unknown-kind helper, and the S2 fixture seams on its compile boundary (their writer functions are named
+    // `<seam>_in`/`<seam>_tx`, so each seam's name covers them).
     let debug_symbols = [
         "debug_insert_unknown_event",
         "debug_commit_unknown_event",
         "DebugUnknownEvent",
         "DebugUnknown",
+        "debug_insert_unplanned_task",
+        "DebugUnplannedTask",
+        "debug_restamp_event",
+        "DebugRestampEvent",
+        "debug_drop_evidence_artifact",
+        "DebugDropEvidenceArtifact",
     ];
 
     let mut saw_new_event_struct = false;
@@ -1383,6 +1391,98 @@ fn kind_registry_source_guard_rejects_bypasses() -> R {
             .any(|v| v.contains("debug_insert_unknown_event")),
         "guard must reject unguarded debug_insert_unknown_event"
     );
+    Ok(())
+}
+
+/// The debug-only fixture seams the M4-T06 S2 fixtures need where no producer writes the fact (a task outside a plan, an
+/// event's timestamp, an evidence's lost artifact row) sit on debug_commit_unknown_event's compile boundary (CR-028
+/// REQ-013 and §5.1): a production caller of any of them, in another file or in a release-compiled item of their home,
+/// fails the guard, and so does a seam left without its `#[cfg(debug_assertions)]`.
+#[test]
+fn debug_fixture_seams_stay_out_of_the_production_call_graph() -> R {
+    let base = product_sources()?;
+    assert_eq!(scan_event_write_guard(&base), Vec::<String>::new());
+    for (symbol, call) in [
+        (
+            "debug_insert_unplanned_task",
+            "s.debug_insert_unplanned_task(\"r\", \"t\", \"qa\").await",
+        ),
+        (
+            "debug_restamp_event",
+            "s.debug_restamp_event(1, \"2026-01-01T00:00:00Z\").await",
+        ),
+        (
+            "debug_drop_evidence_artifact",
+            "s.debug_drop_evidence_artifact(\"e\").await",
+        ),
+    ] {
+        // A production file elsewhere calls it.
+        let mut elsewhere = base.clone();
+        elsewhere.push((
+            PathBuf::from("crates/hoh-app/src/host/sneaky.rs"),
+            format!("async fn f(s: &Store) {{ let _ = {call}; }}"),
+        ));
+        assert!(
+            scan_event_write_guard(&elsewhere)
+                .iter()
+                .any(|v| v.contains("sneaky.rs") && v.contains(symbol)),
+            "guard must reject a production call of {symbol} from another file"
+        );
+        // A release-compiled item of its home calls it.
+        let mut home = base.clone();
+        let mod_entry = home
+            .iter_mut()
+            .find(|(p, _)| p.ends_with("persistence/mod.rs"))
+            .ok_or("mod.rs missing")?;
+        mod_entry.1.push_str(&format!(
+            "\nasync fn prod_caller(s: &Store) {{ let _ = {call}; }}\n"
+        ));
+        assert!(
+            scan_event_write_guard(&home)
+                .iter()
+                .any(|v| v.contains("non-cfg(debug)") && v.contains(symbol)),
+            "guard must reject a release-compiled call of {symbol} in persistence/mod.rs"
+        );
+        // The seam itself without its cfg: its release view names it.
+        let mut unguarded = base.clone();
+        let mod_entry = unguarded
+            .iter_mut()
+            .find(|(p, _)| p.ends_with("persistence/mod.rs"))
+            .ok_or("mod.rs missing")?;
+        let guarded = format!("#[cfg(debug_assertions)]\n    pub async fn {symbol}(");
+        assert_eq!(
+            mod_entry.1.matches(&guarded).count(),
+            1,
+            "{symbol}'s Store entry"
+        );
+        mod_entry.1 = mod_entry
+            .1
+            .replacen(&guarded, &format!("pub async fn {symbol}("), 1);
+        assert!(
+            scan_event_write_guard(&unguarded)
+                .iter()
+                .any(|v| v.contains("non-cfg(debug)") && v.contains(symbol)),
+            "guard must reject {symbol} compiled into release"
+        );
+    }
+    // Their writer jobs, named from production code.
+    for job in [
+        "DebugUnplannedTask",
+        "DebugRestampEvent",
+        "DebugDropEvidenceArtifact",
+    ] {
+        let mut elsewhere = base.clone();
+        elsewhere.push((
+            PathBuf::from("crates/hoh-core/src/persistence/sneaky.rs"),
+            format!("fn f() -> &'static str {{ stringify!(Job::{job}) }}"),
+        ));
+        assert!(
+            scan_event_write_guard(&elsewhere)
+                .iter()
+                .any(|v| v.contains("sneaky.rs") && v.contains(job)),
+            "guard must reject a production reference to Job::{job}"
+        );
+    }
     Ok(())
 }
 

@@ -1375,6 +1375,47 @@ impl Store {
         self.writer.debug_commit_unknown_event(event).await
     }
 
+    /// Debug-only fixture seam: task `task_id` of run `run_id` for `role`, LEASED at the run's specification outside any
+    /// plan, without an event (no producer writes such a task; CR-028 §5.1; not compiled in release builds, forbidden in
+    /// the production call graph).
+    #[cfg(debug_assertions)]
+    pub async fn debug_insert_unplanned_task(
+        &self,
+        run_id: &str,
+        task_id: &str,
+        role: &str,
+    ) -> Result<(), PersistError> {
+        self.writer
+            .debug_insert_unplanned_task(run_id.to_owned(), task_id.to_owned(), role.to_owned())
+            .await
+    }
+
+    /// Debug-only fixture seam: event `seq` stamped `created_at` (F13's repeated and reversed timestamps; CR-028 §5.1;
+    /// not compiled in release builds, forbidden in the production call graph).
+    #[cfg(debug_assertions)]
+    pub async fn debug_restamp_event(
+        &self,
+        seq: i64,
+        created_at: &str,
+    ) -> Result<(), PersistError> {
+        self.writer
+            .debug_restamp_event(seq, created_at.to_owned())
+            .await
+    }
+
+    /// Debug-only fault injection: the artifact row evidence `evidence_id` names removed, the evidence kept; the
+    /// artifact's id (AC-013-03's broken evidence; CR-028 §5.1; not compiled in release builds, forbidden in the
+    /// production call graph).
+    #[cfg(debug_assertions)]
+    pub async fn debug_drop_evidence_artifact(
+        &self,
+        evidence_id: &str,
+    ) -> Result<String, PersistError> {
+        self.writer
+            .debug_drop_evidence_artifact(evidence_id.to_owned())
+            .await
+    }
+
     /// Commit events and CAS of values not copied by the UI reducer. Task state changes belong to
     /// the audited producers, which use the internal writer directly (CR-044 Appendix E / Addendum 6).
     pub async fn commit(&self, commit: Commit) -> Result<Committed, PersistError> {
