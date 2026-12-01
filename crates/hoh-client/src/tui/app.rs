@@ -2490,9 +2490,12 @@ impl App {
         let mut input_id = None;
         if let Some(command_id) = new.filter(|id| !id.is_empty()) {
             // Every other command id of this submission was refused (409 `STALE_REVISION` on the
-            // first POST): no event will name it, so its receipt is not awaited.
+            // first POST): no event will name it, so its receipt is not awaited. The named id
+            // itself keeps its state, or joins.
             for attempt in &mut self.submissions[at].attempts {
-                attempt.receipt = Receipt::Retired;
+                if attempt.command_id != command_id {
+                    attempt.receipt = Receipt::Retired;
+                }
             }
             self.submissions[at].bind(command_id, &self.seen_receipts);
             input_id = Some(hoh_core::ids::child_id(command_id, "input"));
