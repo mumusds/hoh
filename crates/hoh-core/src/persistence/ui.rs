@@ -105,8 +105,11 @@ fn insert_live(
     kind: &str,
     payload: &Value,
 ) -> Result<(), PersistError> {
-    // Production opens the newest migration (005). A migration test can deliberately open a
-    // schema older than 004, which has no UI index; 004 created ui_index_generations.
+    // Production opens the newest migration (005) before it writes. A migration test may write
+    // on an older schema. The probe asks whether the 004 structure is in place: 003 creates
+    // ui_index_generations and 004 restructures it. On databases the Persistence sequence
+    // migrated it agrees with the old sqlite_master probe except at 003, where the old probe
+    // answered yes and this one answers no (CR046I-102).
     let exists: bool = stmt(conn, StmtId::UiIndexSchemaReady)?
         .query_row([], |r| r.get(0))
         .map_err(sqlite_error)?;
