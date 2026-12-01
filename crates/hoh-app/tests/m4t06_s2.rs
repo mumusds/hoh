@@ -383,11 +383,12 @@ fn check_passing(test_id: &str) -> Value {
     ))
 }
 
-/// The check that fails `test_id`.
+/// The check that fails `test_id`: its FAIL line and a failing exit (a record that exits 0 with a FAIL line is vetoed
+/// as EXIT_INCONSISTENT, which would make its candidate INVALID).
 #[cfg(debug_assertions)]
 fn check_failing(test_id: &str) -> Value {
     check(&format!(
-        "printf '%s\\n' '{}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"",
+        "printf '%s\\n' '{}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"; exit 1",
         result_line(test_id, "FAIL")
     ))
 }
