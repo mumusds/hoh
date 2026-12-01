@@ -189,7 +189,7 @@ fn identity(root: &Path) -> Result<Value> {
                 "ssh-tmux":"probe remote pane -> private tmux 3.6 -> SSH application PTY -> ssh client PTY -> vt100"
             },
             "ssh_config":"ListenAddress 127.0.0.1; free port; temporary ed25519 host/user keys, known_hosts, AuthorizedKeysFile and PidFile; PasswordAuthentication no; KbdInteractiveAuthentication no; UsePAM no; StrictModes no; PermitUserRC no; PermitUserEnvironment no; PrintMotd no; PrintLastLog no; UseDNS no; LogLevel ERROR; registered test SshdSessionPath/SshdAuthPath",
-            "ssh_client":"-F /dev/null -tt; BatchMode=yes; IdentityAgent=none; IdentitiesOnly=yes; GlobalKnownHostsFile=/dev/null; StrictHostKeyChecking=yes; temporary UserKnownHostsFile and identity",
+            "ssh_client":"-F /dev/null -tt; BatchMode=yes; ObscureKeystrokeTiming=no (machine probe, no keystrokes); IdentityAgent=none; IdentitiesOnly=yes; GlobalKnownHostsFile=/dev/null; StrictHostKeyChecking=yes; temporary UserKnownHostsFile and identity",
             "dsr":"Application sends CSI 6n. For SSH, vt100 Callbacks::unhandled_csi reads current screen.cursor_position() and returns CSI row+1;col+1 R. tmux answers pane DSR itself; capture-pane and display-message are independent pane observations. Remote probe calls no width function.",
             "outer_barrier":"tmux refresh-client completion then a DCS tmux passthrough CSI 999n marker; snapshot when vt100 unhandled_csi observes it; never wait for cursor equality",
             "raw_reference":"raw/<path>.jsonl.gz, keyed by uppercase code points joined by '-'; both repetitions with exact outer bytes; cells use reversible code point references, never width estimates"
@@ -234,6 +234,12 @@ fn measure(root: &Path, args: &[String]) -> Result {
     let out = out.ok_or("--out required")?;
     fs::create_dir(&out)?;
     fs::create_dir(out.join("raw"))?;
+    fs::write(
+        out.join("measurer.owner.json"),
+        serde_json::to_vec(
+            &json!({"pid":std::process::id(),"start":isolation::start(std::process::id())?}),
+        )?,
+    )?;
     let identity = identity(root)?;
     let corpus: Value = serde_json::from_slice(&fs::read(
         root.join("tests/fixtures/terminal-width/corpus.json"),
