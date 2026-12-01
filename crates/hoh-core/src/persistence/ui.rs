@@ -167,14 +167,21 @@ pub(super) fn index_event(
     index_base(conn, generation, seq, run, kind, payload, true)
 }
 
+/// The next iteration number of `run` and the start of its range: the highest closed range's
+/// number + 1 and close_seq, or (1, 0) before the first close. CR046I-101: one end-point read of
+/// the primary key. It equals max(number) + 1 and max(close_seq) because `index_base` closes only
+/// range K+1, so closed ranges are 1..K with rising close_seq and K+1 is the only open one
+/// (`cr046i_101_writer_keeps_iteration_ranges_in_number_order`).
 fn iteration_bounds(
     conn: &Connection,
     generation: i64,
     run: &str,
 ) -> Result<(i64, i64), PersistError> {
-    stmt(conn, StmtId::IterationBounds)?
+    Ok(stmt(conn, StmtId::IterationBounds)?
         .query_row(params![generation, run], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map_err(sqlite_error)
+        .optional()
+        .map_err(sqlite_error)?
+        .unwrap_or((1, 0)))
 }
 
 fn index_base(
