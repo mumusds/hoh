@@ -548,6 +548,10 @@ const EXTERNAL_CONSTS: &[(&[&str], &str)] = &[
         "SQLite statement counter selectors; no text",
     ),
     (
+        &["rusqlite", "trace", "TraceEventCodes"],
+        "SQLite trace event bit flags (rusqlite 0.41.0 src/trace.rs; CR-047's debug-only getRun observer); no text",
+    ),
+    (
         &["rusqlite", "TransactionBehavior"],
         "SQLite transaction mode variants; no text",
     ),
