@@ -205,7 +205,7 @@ fn position(cursor: [u16; 2]) -> i32 {
 pub fn classify(cases: Vec<Case>, item: &[u32]) -> Result<Observation> {
     let mut reasons = std::collections::BTreeSet::new();
     let first = cases.first().ok_or("no measurement cases")?;
-    let span = position(first.before_ruler.outer.cursor) - position(first.start);
+    let span = position(local_stage(&first.before_ruler).outer.cursor) - position(first.start);
     if span <= 0 {
         reasons.insert("zero-or-negative-span".to_owned());
     }
@@ -219,14 +219,23 @@ pub fn classify(cases: Vec<Case>, item: &[u32]) -> Result<Observation> {
                     pane.cursor[0] + pane.origin[0],
                     pane.cursor[1] + pane.origin[1],
                 ];
+                let visible = |cursor: [u16; 2]| {
+                    [
+                        cursor[0],
+                        cursor[1].min(pane.origin[1].saturating_add(COLS - 1)),
+                    ]
+                };
                 if visible(stage.outer.cursor) != visible(absolute)
                     || stage.dsr != Some(pane.cursor)
                 {
                     reasons.insert("layer-cursors-disagree".into());
                 }
                 // Compare the actual displayed row contents, including truncation or replacement by a wrapper.
+                if pane.rows.len() != usize::from(ROWS) {
+                    reasons.insert("layer-cells-disagree".into());
+                }
                 for (row, captured) in pane.rows.iter().enumerate() {
-                    let line = outer_line(&stage.outer, row as u16, item)?;
+                    let line = outer_line(&stage.outer, row as u16, pane.origin, item)?;
                     if line.trim_end_matches(' ') != decode(captured, item)?.trim_end_matches(' ') {
                         reasons.insert("layer-cells-disagree".into());
                     }
@@ -235,7 +244,10 @@ pub fn classify(cases: Vec<Case>, item: &[u32]) -> Result<Observation> {
                 reasons.insert("dsr-cursor-disagrees".into());
             }
         }
-        let delta = position(logical_cursor(before)) - position(case.start);
+        // Geometry below is pane-relative. Keep the original absolute snapshots in the returned observation.
+        let before = local_stage(before);
+        let after = local_stage(after);
+        let delta = position(logical_cursor(&before)) - position(case.start);
         if index < 3 {
             if delta != span * i32::from(case.copies) {
                 reasons.insert("neighbour-dependent-span".into());
@@ -258,8 +270,8 @@ pub fn classify(cases: Vec<Case>, item: &[u32]) -> Result<Observation> {
                 reasons.insert("last-column-span-drift".into());
             }
         }
-        let end = position(logical_cursor(before));
-        let after_end = position(logical_cursor(after));
+        let end = position(logical_cursor(&before));
+        let after_end = position(logical_cursor(&after));
         if after_end - end != RULER.len() as i32 {
             reasons.insert("ruler-cursor-drift".into());
         }
@@ -328,8 +340,33 @@ pub fn classify(cases: Vec<Case>, item: &[u32]) -> Result<Observation> {
     })
 }
 
-fn visible(cursor: [u16; 2]) -> [u16; 2] {
-    [cursor[0], cursor[1].min(COLS - 1)]
+fn local_stage(stage: &Stage) -> std::borrow::Cow<'_, Stage> {
+    let Some(pane) = &stage.pane else {
+        return std::borrow::Cow::Borrowed(stage);
+    };
+    if pane.origin == [0, 0] {
+        return std::borrow::Cow::Borrowed(stage);
+    }
+    let mut local = stage.clone();
+    local.outer.cursor = [
+        stage.outer.cursor[0].saturating_sub(pane.origin[0]),
+        stage.outer.cursor[1].saturating_sub(pane.origin[1]),
+    ];
+    local.outer.cells.retain_mut(|cell| {
+        let Some(row) = cell.0.checked_sub(pane.origin[0]) else {
+            return false;
+        };
+        let Some(col) = cell.1.checked_sub(pane.origin[1]) else {
+            return false;
+        };
+        cell.0 = row;
+        cell.1 = col;
+        row < ROWS && col < COLS
+    });
+    if let Some(pane) = &mut local.pane {
+        pane.origin = [0, 0];
+    }
+    std::borrow::Cow::Owned(local)
 }
 
 fn logical_cursor(stage: &Stage) -> [u16; 2] {
@@ -368,10 +405,13 @@ fn segment(screen: &Screen, start: i32, end: i32, item: &[u32]) -> Result<String
     Ok(result)
 }
 
-fn outer_line(screen: &Screen, row: u16, item: &[u32]) -> Result<String> {
+fn outer_line(screen: &Screen, row: u16, origin: [u16; 2], item: &[u32]) -> Result<String> {
     let mut out = String::new();
     for col in 0..COLS {
-        match screen.cells.iter().find(|c| c.0 == row && c.1 == col) {
+        match screen.cells.iter().find(|c| {
+            u32::from(c.0) == u32::from(row) + u32::from(origin[0])
+                && u32::from(c.1) == u32::from(col) + u32::from(origin[1])
+        }) {
             Some(cell) if cell.4 => {}
             Some(cell) => out.push_str(&decode(&cell.2, item)?),
             None => out.push(' '),
@@ -408,6 +448,84 @@ mod tests {
     #[test]
     fn last_column_widening_is_unsafe() {
         last_column_fault(65, 0x4e2d);
+    }
+
+    fn with_pane() -> Observation {
+        let item = [65];
+        let (mut observation, _) = direct(&item).unwrap();
+        for case in &mut observation.cases {
+            for stage in [&mut case.before_ruler, &mut case.after_ruler] {
+                stage.dsr = Some(stage.outer.cursor);
+                stage.pane = Some(Pane {
+                    origin: [0, 0],
+                    cursor: stage.outer.cursor,
+                    rows: (0..ROWS)
+                        .map(|r| {
+                            encode(&outer_line(&stage.outer, r, [0, 0], &item).unwrap(), &item)
+                        })
+                        .collect(),
+                });
+            }
+        }
+        observation
+    }
+
+    fn incomplete_pane(rows: usize) {
+        let mut observation = with_pane();
+        // Remove trailing blank rows: checking only the rows that remain cannot detect this fault.
+        observation.cases[0]
+            .before_ruler
+            .pane
+            .as_mut()
+            .unwrap()
+            .rows
+            .truncate(rows);
+        let actual = classify(observation.cases, &[65]).unwrap();
+        assert_eq!(actual.cells, None, "incomplete pane capture was accepted");
+        assert!(
+            actual
+                .unsafe_reasons
+                .contains(&"layer-cells-disagree".into())
+        );
+    }
+
+    #[test]
+    fn empty_pane_capture_is_unsafe() {
+        incomplete_pane(0);
+    }
+
+    #[test]
+    fn truncated_pane_capture_is_unsafe() {
+        incomplete_pane(usize::from(ROWS - 1));
+    }
+
+    #[test]
+    fn pane_origin_aligns_both_rows_and_columns() {
+        let mut observation = with_pane();
+        for case in &mut observation.cases {
+            for stage in [&mut case.before_ruler, &mut case.after_ruler] {
+                let pane = stage.pane.as_mut().unwrap();
+                pane.origin = [2, 3];
+                stage.outer.cursor[0] += 2;
+                stage.outer.cursor[1] += 3;
+                for cell in &mut stage.outer.cells {
+                    cell.0 += 2;
+                    cell.1 += 3;
+                }
+            }
+        }
+        assert_eq!(
+            classify(observation.cases.clone(), &[65]).unwrap().cells,
+            Some(1)
+        );
+        // A shifted capture with the right cursor but changed text must still fail.
+        observation.cases[0]
+            .before_ruler
+            .pane
+            .as_mut()
+            .unwrap()
+            .rows[1] = vec![88];
+        assert_eq!(classify(observation.cases, &[65]).unwrap().cells, None);
     }
 
     #[test]
@@ -465,7 +583,9 @@ mod tests {
                     origin: [0, 0],
                     cursor,
                     rows: (0..ROWS)
-                        .map(|r| encode(&outer_line(&stage.outer, r, &item).unwrap(), &item))
+                        .map(|r| {
+                            encode(&outer_line(&stage.outer, r, [0, 0], &item).unwrap(), &item)
+                        })
                         .collect(),
                 });
                 stage.outer.cursor[1] = stage.outer.cursor[1].min(COLS - 1);
