@@ -6851,6 +6851,8 @@ enum Act {
     AcceptedNone,
     /// `input.accepted` carrying the command id.
     EventCommand,
+    /// The intake's rejection naming the input child id (M4A-251).
+    EventRejected,
     /// The user echo carrying the input child id.
     EventEcho,
     /// A user echo under an id no submission knows, with the same text.
@@ -6986,6 +6988,12 @@ fn apply(app: &mut App, id: &str, act: Act) {
                 "payload": {"command_id": C, "input_id": CI}
             }));
         }
+        Act::EventRejected => {
+            app.event(&serde_json::json!({
+                "seq": 20, "run_id": "R", "project_id": "p", "kind": "input.rejected",
+                "payload": {"input_id": CI, "reason": "no such role"}
+            }));
+        }
         Act::EventEcho => {
             app.event(&serde_json::json!({
                 "seq": 20, "run_id": "R", "project_id": "p", "kind": "public.message",
@@ -7029,7 +7037,8 @@ fn apply(app: &mut App, id: &str, act: Act) {
 /// body equality fails `Unbound x EventUnknown` and `Bound x EventUnknown`; re-inserting a
 /// consumed id (401, 500) fails `AcceptedEvent x AcceptedBound` and `AcceptedEvent x Bound`; a
 /// local refusal that discards after a POST fails `Bound x LocalRefusal`; a refusal that leaves
-/// its ids awaited (601) fails `Bound x Failed`.
+/// its ids awaited (601) fails `Bound x Failed`; an intake rejection of a retired id said as an
+/// unattributed notice (601, decision 49) fails `Refused x EventRejected`.
 #[test]
 fn s4_the_submission_state_machine_each_state_by_each_fact() {
     /// One expected observation: every field of `Seen`, spelled out per row.
@@ -7073,6 +7082,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
     // the event that opened the exchange, and like every committed event of the run it has its
     // own row in the transcript (the user echo alone is folded into its exchange instead).
     let accepting_row = "#10 input.accepted";
+    let rejection_row = "#20 input.rejected";
+    let rejected = "输入未应用：no such role";
     let fact = 1;
     // Every mismatching row is collected and the test fails once with the whole list (fix4):
     // stopping at the first red row left the rows after it unjudged, and a fix of that row
@@ -7103,6 +7114,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                 command_id: None,
                 input_id: None,
             }),
+            Act::EventRejected,
             act_of(Fact::Failed {
                 line: String::new(),
             }),
@@ -7137,6 +7149,20 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     None,
                     false,
                     &[receipt_row],
+                    &[],
+                    &[],
+                ),
+                // The id is nobody's: the intake's reason is a host fact, said once.
+                (Start::None, Act::EventRejected) => s(
+                    None,
+                    "",
+                    "",
+                    &[],
+                    0,
+                    false,
+                    None,
+                    false,
+                    &[rejection_row, rejected],
                     &[],
                     &[],
                 ),
@@ -7238,6 +7264,20 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     None,
                     false,
                     &[receipt_row],
+                    &[],
+                    &[],
+                ),
+                // No id is bound, so the rejected id is nobody's: as with no submission.
+                (Start::Unbound, Act::EventRejected) => s(
+                    Some(State::Pending),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    true,
+                    None,
+                    false,
+                    &[rejection_row, rejected],
                     &[],
                     &[],
                 ),
@@ -7358,6 +7398,21 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     &[receipt_row],
                     &[],
                     &queued,
+                ),
+                // The rejection names the bound id: it opens the exchange with its error, and
+                // the id is no longer awaited (M4A-251).
+                (Start::Bound, Act::EventRejected) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    false,
+                    &[rejection_row],
+                    &[],
+                    &[ex(USER, &[C, CI], arrow, Some(rejected))],
                 ),
                 (Start::Bound, Act::EventEcho) => s(
                     Some(State::Accepted),
@@ -7502,6 +7557,20 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     &[receipt_row],
                     &[],
                     &queued,
+                ),
+                // The open exchange takes the error; the rejected id is retired with it.
+                (Start::Accepted202, Act::EventRejected) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    false,
+                    &[rejection_row],
+                    &[],
+                    &[ex(USER, &[C, CI], arrow, Some(rejected))],
                 ),
                 (Start::Accepted202, Act::EventEcho) => s(
                     Some(State::Accepted),
@@ -7662,6 +7731,24 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     &[],
                     &queued,
                 ),
+                (Start::AcceptedEvent, Act::EventRejected) => s(
+                    Some(State::Accepted),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    false,
+                    &[accepting_row, rejection_row],
+                    &[],
+                    &[ex(
+                        USER,
+                        &[C, CI],
+                        Some("→ developer · 已排队"),
+                        Some(rejected),
+                    )],
+                ),
                 (Start::AcceptedEvent, Act::EventEcho) => s(
                     Some(State::Accepted),
                     "",
@@ -7803,6 +7890,22 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     &[],
                     &[],
                 ),
+                // A retired id's intake rejection is its own event row, like its receipt (601,
+                // decision 49: an event naming a retired id is only a host fact): never an
+                // unattributed `输入未应用` beside the pinned refusal.
+                (Start::Refused, Act::EventRejected) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    false,
+                    Some(FAILED),
+                    true,
+                    &[rejection_row],
+                    &[],
+                    &[],
+                ),
                 (Start::Refused, Act::EventRetry) => s(
                     Some(State::Refused),
                     DRAFT,
@@ -7920,6 +8023,21 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     None,
                     false,
                     &[receipt_row],
+                    &[],
+                    &discarded,
+                ),
+                // Nothing was POSTed, so the rejected id is nobody's (the discarded exchange has
+                // no alias for it): the reason is said, as with no submission.
+                (Start::Discarded, Act::EventRejected) => s(
+                    Some(State::Discarded),
+                    "",
+                    "",
+                    &[DRAFT],
+                    1,
+                    false,
+                    None,
+                    false,
+                    &[rejection_row, rejected],
                     &[],
                     &discarded,
                 ),
@@ -8168,6 +8286,44 @@ fn s4_a_refusal_retires_its_ids_and_a_retired_receipt_is_no_notice() {
         "the refused submission is not retired:\n{}",
         broken.join("\n")
     );
+}
+
+/// M4T02S4-601 (fix4). An event that names an id a refusal retired is only a host fact, on its
+/// own event row: the intake's rejection of such an id, like its receipt, is never an
+/// unattributed notice beside the pinned refusal (ADR-041 decision 49: "an event naming a retired
+/// id is only a host fact"). The outcome was unknown to the client (a transport failure after the
+/// host committed), so the host may still reject the input at intake; the user has the pinned
+/// refusal and the event row, not a second `输入未应用` that answers no exchange.
+#[test]
+fn s4_an_intake_rejection_of_a_retired_id_is_its_own_event_row_not_a_notice() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, _id) = build(Start::Refused, dir.path());
+    for (seq, kind, payload) in [
+        (
+            20,
+            "input.rejected",
+            serde_json::json!({"input_id": CI, "reason": "no such role"}),
+        ),
+        (
+            21,
+            "input.applied",
+            serde_json::json!({"command_id": C, "input_id": CI, "answer": "done"}),
+        ),
+    ] {
+        app.event(&serde_json::json!({
+            "seq": seq, "run_id": "R", "project_id": "p", "kind": kind,
+            "payload": payload
+        }));
+    }
+    assert_eq!(app.submission_state(), Some(State::Refused));
+    assert!(app.awaiting_ids().is_empty());
+    assert_eq!(
+        app.notices(),
+        ["#20 input.rejected", "#21 input.applied"],
+        "an intake result of a retired id was said as a notice"
+    );
+    assert_eq!(app.exchange_aliases(), Vec::<Ex>::new());
+    assert_eq!(app.refusal_line(), Some(FAILED));
 }
 
 /// M4T02S4-600 (agy's PROBE1). The target resolution's host error, or a run the host no longer
