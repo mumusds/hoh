@@ -181,6 +181,13 @@ enum Job {
         DebugUnknownEvent,
         oneshot::Sender<Result<i64, PersistError>>,
     ),
+    /// Run, task and role of [`debug_insert_unplanned_task_in`].
+    #[cfg(debug_assertions)]
+    DebugUnplannedTask(Box<[String; 3]>, oneshot::Sender<Result<(), PersistError>>),
+    #[cfg(debug_assertions)]
+    DebugRestampEvent(i64, String, oneshot::Sender<Result<(), PersistError>>),
+    #[cfg(debug_assertions)]
+    DebugDropEvidenceArtifact(String, oneshot::Sender<Result<String, PersistError>>),
     Commit(Commit, oneshot::Sender<Result<Committed, PersistError>>),
     EnsureProject(String, String, oneshot::Sender<Result<(), PersistError>>),
     /// Project, run and task ids (and the repo path) for [`scratch_task`].
@@ -713,6 +720,12 @@ impl Job {
             Job::DebugRebuildUiIndex(..) => "DebugRebuildUiIndex",
             #[cfg(debug_assertions)]
             Job::DebugUnknownEvent(..) => "DebugUnknownEvent",
+            #[cfg(debug_assertions)]
+            Job::DebugUnplannedTask(..) => "DebugUnplannedTask",
+            #[cfg(debug_assertions)]
+            Job::DebugRestampEvent(..) => "DebugRestampEvent",
+            #[cfg(debug_assertions)]
+            Job::DebugDropEvidenceArtifact(..) => "DebugDropEvidenceArtifact",
             Job::Commit(..) => "Commit",
             Job::EnsureProject(..) => "EnsureProject",
             Job::ScratchTask(..) => "ScratchTask",
@@ -946,6 +959,31 @@ impl Writer {
                                 &ctx,
                                 reply,
                                 debug_insert_unknown_event(&mut conn, &event, &ctx),
+                            ));
+                        }
+                        #[cfg(debug_assertions)]
+                        Job::DebugUnplannedTask(task, reply) => {
+                            let [run, task, role] = *task;
+                            deferred = Some(answer(
+                                &ctx,
+                                reply,
+                                debug_insert_unplanned_task_in(&mut conn, &run, &task, &role, &ctx),
+                            ));
+                        }
+                        #[cfg(debug_assertions)]
+                        Job::DebugRestampEvent(seq, created_at, reply) => {
+                            deferred = Some(answer(
+                                &ctx,
+                                reply,
+                                debug_restamp_event_in(&mut conn, seq, &created_at, &ctx),
+                            ));
+                        }
+                        #[cfg(debug_assertions)]
+                        Job::DebugDropEvidenceArtifact(evidence, reply) => {
+                            deferred = Some(answer(
+                                &ctx,
+                                reply,
+                                debug_drop_evidence_artifact_in(&mut conn, &evidence, &ctx),
                             ));
                         }
                         Job::Commit(commit, reply) => {
@@ -1363,6 +1401,36 @@ impl Writer {
         event: DebugUnknownEvent,
     ) -> Result<i64, PersistError> {
         self.submit(|tx| Job::DebugUnknownEvent(event, tx)).await
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) async fn debug_insert_unplanned_task(
+        &self,
+        run_id: String,
+        task_id: String,
+        role: String,
+    ) -> Result<(), PersistError> {
+        self.submit(|tx| Job::DebugUnplannedTask(Box::new([run_id, task_id, role]), tx))
+            .await
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) async fn debug_restamp_event(
+        &self,
+        seq: i64,
+        created_at: String,
+    ) -> Result<(), PersistError> {
+        self.submit(|tx| Job::DebugRestampEvent(seq, created_at, tx))
+            .await
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) async fn debug_drop_evidence_artifact(
+        &self,
+        evidence_id: String,
+    ) -> Result<String, PersistError> {
+        self.submit(|tx| Job::DebugDropEvidenceArtifact(evidence_id, tx))
+            .await
     }
 
     pub(super) async fn commit(&self, commit: Commit) -> Result<Committed, PersistError> {
@@ -2036,6 +2104,118 @@ fn debug_insert_unknown_event(
     )?;
     commit(tx, ctx)?;
     Ok(seq)
+}
+
+/// Debug-only fixture seam (M4-T06 S2): task `task_id` of run `run`, LEASED at the run's specification for `role`,
+/// outside any plan and without an event. No producer writes one: a planned task waits for its revision's
+/// independent review before an attempt (the dispatch admission), and the host's runner settles, reviews and
+/// dispatches planned tasks itself. Not compiled in release builds; production code may never reference it.
+#[cfg(debug_assertions)]
+fn debug_insert_unplanned_task_in(
+    conn: &mut Connection,
+    run: &str,
+    task_id: &str,
+    role: &str,
+    ctx: &Ctx<'_>,
+) -> Result<(), PersistError> {
+    let tx = begin(conn, ctx)?;
+    let written = tx
+        .execute(
+            "INSERT INTO tasks(task_id, run_id, spec_id, state, role, writer, created_seq) \
+             SELECT ?1, run_id, spec_id, 'LEASED', ?2, 0, \
+             (SELECT coalesce(max(created_seq), 0) + 1 FROM tasks WHERE run_id = ?3) \
+             FROM runs WHERE run_id = ?3 AND spec_id IS NOT NULL",
+            params![task_id, role, run],
+        )
+        .map_err(sqlite_error)?;
+    if written != 1 {
+        return Err(PersistError::IntegrityViolation(format!(
+            "debug_insert_unplanned_task: run {run} has no specification"
+        )));
+    }
+    commit(tx, ctx)
+}
+
+/// Debug-only fixture seam (M4-T06 S2, F13's repeated and reversed timestamps): event `seq`'s `created_at` set to
+/// `created_at`; the writer stamps every event with the time of its insert. Not compiled in release builds; production
+/// code may never reference it.
+#[cfg(debug_assertions)]
+fn debug_restamp_event_in(
+    conn: &mut Connection,
+    seq: i64,
+    created_at: &str,
+    ctx: &Ctx<'_>,
+) -> Result<(), PersistError> {
+    let tx = begin(conn, ctx)?;
+    let written = tx
+        .execute(
+            "UPDATE events SET created_at = ?2 WHERE seq = ?1",
+            params![seq, created_at],
+        )
+        .map_err(sqlite_error)?;
+    if written != 1 {
+        return Err(PersistError::IntegrityViolation(format!(
+            "debug_restamp_event: no event {seq}"
+        )));
+    }
+    commit(tx, ctx)
+}
+
+/// Debug-only fault injection (M4-T06 S2, AC-013-03's broken evidence): the artifact row evidence `evidence_id` names
+/// removed, the evidence row kept; its artifact id. No producer removes an artifact an evidence row names, so its
+/// foreign key is off for this one transaction and on again before the writer's next job. Not compiled in release
+/// builds; production code may never reference it.
+#[cfg(debug_assertions)]
+fn debug_drop_evidence_artifact_in(
+    conn: &mut Connection,
+    evidence_id: &str,
+    ctx: &Ctx<'_>,
+) -> Result<String, PersistError> {
+    conn.pragma_update(None, "foreign_keys", false)
+        .map_err(sqlite_error)?;
+    let dropped = debug_drop_evidence_artifact_tx(conn, evidence_id, ctx);
+    let restored = conn
+        .pragma_update(None, "foreign_keys", true)
+        .map_err(sqlite_error);
+    let artifact = dropped?;
+    restored?;
+    Ok(artifact)
+}
+
+/// The transaction of [`debug_drop_evidence_artifact_in`], run with the connection's foreign keys off.
+#[cfg(debug_assertions)]
+fn debug_drop_evidence_artifact_tx(
+    conn: &mut Connection,
+    evidence_id: &str,
+    ctx: &Ctx<'_>,
+) -> Result<String, PersistError> {
+    let tx = begin(conn, ctx)?;
+    let artifact: String = tx
+        .query_row(
+            "SELECT artifact_id FROM evidence WHERE evidence_id = ?1",
+            params![evidence_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sqlite_error)?
+        .ok_or_else(|| {
+            PersistError::IntegrityViolation(format!(
+                "debug_drop_evidence_artifact: no evidence {evidence_id}"
+            ))
+        })?;
+    let written = tx
+        .execute(
+            "DELETE FROM artifacts WHERE artifact_id = ?1",
+            params![artifact],
+        )
+        .map_err(sqlite_error)?;
+    if written != 1 {
+        return Err(PersistError::IntegrityViolation(format!(
+            "debug_drop_evidence_artifact: evidence {evidence_id}'s artifact {artifact} has no row"
+        )));
+    }
+    commit(tx, ctx)?;
+    Ok(artifact)
 }
 
 /// The only `INSERT INTO events` of the product (docs/adr/ADR-031.md correction D, rule 1, E17); every writer's events
