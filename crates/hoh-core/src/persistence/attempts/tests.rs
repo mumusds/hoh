@@ -495,3 +495,56 @@ async fn a_turn_can_end_with_an_unknown_effect() -> R {
     assert_eq!(store.end_attempt(unknown("A2"), &latch).await?, Cancelled);
     Ok(())
 }
+
+/// M4T06S2-102 (CR-028 F13 row 2): attempt.created carries the session the attempt is created bound to, so the UI
+/// index, which reads identities only from immutable event facts (M4T09R-002), files the event under that session.
+/// The role and role_epoch stay the immutable task/attempt facts the index joins.
+#[tokio::test]
+async fn s2_fix1_attempt_created_names_its_creation_session() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    seed(&path)?;
+    Connection::open(&path)?.execute_batch(
+        "INSERT INTO tasks(task_id, run_id, spec_id, state, role, created_seq) VALUES ('T2', 'R', 's1', 'LEASED', 'developer', 2);",
+    )?;
+    store.upsert_session(session(None)).await?;
+    store.create_attempt(attempt()).await?;
+    store
+        .create_attempt(NewAttempt {
+            attempt_id: "A2".to_owned(),
+            task_id: "T2".to_owned(),
+            session_id: None,
+            ..attempt()
+        })
+        .await?;
+    let reader = store.reader()?;
+    let created: Vec<_> = reader
+        .events_after(0, 100)?
+        .into_iter()
+        .filter(|e| e.kind.as_str() == "attempt.created")
+        .collect();
+    assert_eq!(created.len(), 2);
+    assert_eq!(created[0].payload["attempt_id"], "A1");
+    assert_eq!(created[0].payload["session_id"], "S1");
+    assert_eq!(created[1].payload["attempt_id"], "A2");
+    assert!(
+        created[1].payload.get("session_id").is_none(),
+        "no session at creation: none is named"
+    );
+    let watermark = reader.max_seq()?;
+    let ids = reader.ui_identities("R", watermark)?;
+    let a1 = ids
+        .iter()
+        .find(|i| i.seq == created[0].seq)
+        .ok_or("A1 index row")?;
+    assert_eq!(a1.session_id.as_deref(), Some("S1"));
+    assert_eq!(a1.attempt_id.as_deref(), Some("A1"));
+    assert_eq!(a1.role.as_deref(), Some("developer"));
+    assert_eq!(a1.role_epoch, Some(1));
+    let a2 = ids
+        .iter()
+        .find(|i| i.seq == created[1].seq)
+        .ok_or("A2 index row")?;
+    assert_eq!(a2.session_id, None);
+    Ok(())
+}
