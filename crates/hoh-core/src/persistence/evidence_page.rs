@@ -430,12 +430,13 @@ fn query_in_tx(
                 None => (None, None),
             };
             // One label. Priority is stale, then orphan, then broken, then current (AC-013-03).
-            // A missing artifact or an unresolved candidate is broken, and still loses to stale or orphan.
+            // Orphan is a PASS/DEGRADED result bound to a candidate that is not the current one (one of another
+            // revision is stale first); a row is not orphan because its candidate differs. A missing artifact or
+            // an unresolved candidate is broken, and still loses to stale or orphan.
             let diagnostic = crate::trace::label(crate::trace::ChainFacts {
                 stale: resolved_state.as_deref() == Some("STALE")
                     || results.iter().any(|r| r.stale),
-                orphan: current_candidate.as_deref() != Some(row.candidate_id.as_str())
-                    || results.iter().any(|r| r.orphan),
+                orphan: results.iter().any(|r| r.orphan),
                 broken: resolved_state.is_none() || row.artifact.is_none(),
             })
             .as_str()

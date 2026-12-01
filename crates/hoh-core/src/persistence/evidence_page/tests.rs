@@ -1552,3 +1552,144 @@ fn cr044_publication_whole_page_deep_limit_500_n16_all_h() -> R {
 }
 
 mod cache;
+
+/// (evidence, candidate, artifact, outcome, acceptance status or none, expected diagnostic)
+type Row<'a> = (&'a str, &'a str, &'a str, &'a str, Option<&'a str>, &'a str);
+
+/// M4T06S2-100: broken (unresolved candidate, missing artifact) is reachable under the one priority
+/// stale > orphan > broken > current, and a row on another candidate is orphan only through a
+/// current-revision PASS/DEGRADED result (CR-028 AC-013-03), never because its candidate differs.
+#[test]
+fn s2_fix1_broken_is_reachable_and_orphan_needs_a_current_revision_pass() -> R {
+    let conn = Connection::open_in_memory()?;
+    crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?;
+    let sha1 = "a".repeat(64);
+    let sha_art = "c".repeat(64);
+    let commit = "1".repeat(40);
+    // Dangling references (a candidate with no row, an artifact with no row) are the state under
+    // test; the schema's foreign keys are switched off only for this fixture.
+    conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
+    conn.execute_batch(&format!(
+        "INSERT INTO projects(project_id,repo_path,created_at) VALUES('p','/repo','2026-11-26T00:00:00Z');
+         INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s1','p','{sha1}',1);
+         INSERT INTO requirements(requirement_id,spec_id,title,required_release,release_class) VALUES('REQ-1','s1','r1',1,'required');
+         INSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id) VALUES('AC-1','REQ-1','s1','{{\"test_id\":\"TEST-1\"}}','unit');
+         INSERT INTO runs(run_id,project_id,spec_id,state,mode,created_at) VALUES('r1','p','s1','RUNNING','BUILD','2026-11-26T00:00:00Z');
+         INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES('t1','r1','s1','RUNNING','qa',0,0);
+         INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision) VALUES('a1','t1','RUNNING',1,1,1);
+         INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at)
+           VALUES('c-prev','r1','{commit}','{commit}','{sha1}','{sha1}','{sha1}','/repo','FROZEN','2026-11-26T00:00:00Z');
+         INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at)
+           VALUES('c-cur','r1','{commit}','{commit}','{sha1}','{sha1}','{sha1}','/repo','FROZEN','2026-11-26T00:00:01Z');
+         INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime) VALUES('art-1','{sha_art}','.hoh/objects/sha256/cc/{sha_art}',42,'application/json');
+         INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at)
+           VALUES('p','c-prev/frozen','r1','candidate.frozen','{{\"candidate_id\":\"c-prev\",\"superseded\":[]}}','2026-11-26T00:00:00Z');"
+    ))?;
+    // c-prev leaves the current states by a vetoed record before c-cur is frozen, so the later freeze does not make
+    // it STALE (the product's replay: Frozen, InvalidEvidence, then SupersededOrStale keeps INVALID).
+    let rows: [Row<'_>; 7] = [
+        (
+            "ev-prev-veto",
+            "c-prev",
+            "art-1",
+            "INVALID",
+            None,
+            "current",
+        ),
+        // The reviewer's probe E2: a FAIL on a candidate that has no row is broken, not orphan.
+        (
+            "ev-dangling-fail",
+            "c-missing",
+            "art-1",
+            "FAIL",
+            None,
+            "broken",
+        ),
+        // The current candidate's PASS whose artifact row is missing is broken.
+        (
+            "ev-no-artifact",
+            "c-cur",
+            "art-missing",
+            "PASS",
+            Some("PASS"),
+            "broken",
+        ),
+        // A FAIL on a resolved, not current candidate has no current-revision PASS: not orphan.
+        (
+            "ev-prev-fail",
+            "c-prev",
+            "art-1",
+            "FAIL",
+            Some("FAIL"),
+            "current",
+        ),
+        // A current-revision PASS on the old candidate is orphan.
+        (
+            "ev-prev-pass",
+            "c-prev",
+            "art-1",
+            "PASS",
+            Some("PASS"),
+            "orphan",
+        ),
+        // Orphan wins over broken: a current-revision PASS bound to a candidate that has no row.
+        (
+            "ev-dangling-pass",
+            "c-missing",
+            "art-1",
+            "PASS",
+            Some("PASS"),
+            "orphan",
+        ),
+        // The whole chain is current.
+        ("ev-cur", "c-cur", "art-1", "PASS", Some("PASS"), "current"),
+    ];
+    for (n, (ev, cand, art, outcome, status, _)) in rows.iter().enumerate() {
+        if n == 1 {
+            conn.execute_batch(
+                "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                 VALUES('p','c-cur/frozen','r1','candidate.frozen','{\"candidate_id\":\"c-cur\",\"superseded\":[]}','2026-11-26T00:00:59Z');",
+            )?;
+        }
+        let at = format!("2026-11-26T00:01:{n:02}Z");
+        conn.execute(
+            "INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at) \
+             VALUES(?1,?2,'a1',?3,'unit','check',?4,'product',?5)",
+            params![ev, cand, art, outcome, at],
+        )?;
+        if let Some(status) = status {
+            conn.execute(
+                "INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason) \
+                 VALUES('AC-1','s1',?1,?2,?3,'fixture')",
+                params![cand, ev, status],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+             VALUES('p',?1,'r1','evidence.recorded',?2,?3)",
+            params![
+                child_id(ev, "evidence"),
+                json!({"evidence_id": ev, "record_id": ev, "outcome": outcome, "deferred_rows": false})
+                    .to_string(),
+                at
+            ],
+        )?;
+    }
+    index_fixture_events(&conn)?;
+    let page = query(&conn, "r1", None, None, 50, None).expect("page");
+    let got: Vec<(&str, &str)> = page
+        .items
+        .iter()
+        .map(|i| (i.evidence_id.as_str(), i.diagnostic.as_str()))
+        .collect();
+    let want: Vec<(&str, &str)> = rows.iter().map(|r| (r.0, r.5)).collect();
+    assert_eq!(got, want);
+    assert_eq!(page.items[0].candidate_state.as_deref(), Some("INVALID"));
+    assert_eq!(page.items[3].candidate_state.as_deref(), Some("INVALID"));
+    assert_eq!(
+        page.items[1].candidate_state, None,
+        "c-missing does not resolve"
+    );
+    assert!(page.items[2].artifact.is_none(), "art-missing has no row");
+    Ok(())
+}
