@@ -209,7 +209,9 @@ class HostLog:
             return
         active = self.held[-1]
         now = self._first('host.log')   # held from this first observation (M4T03R23-402)
-        if now is active:
+        if now is active and not (self.pending or self.observed or self.orders or self.newer_seen):
+            # DC-R23d item 4 (M4T03R23-601): only with no pending, observed or ordering state; else the active inode
+            # back at host.log goes through the snapshot and continuity checks below.
             self._read()
             return
         for _ in range(LISTING_TRIES):

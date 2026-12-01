@@ -3795,17 +3795,28 @@ class R23LifecycleEdges(unittest.TestCase):
         with mock.patch.object(backfill,'wait_ready',return_value={'identity':None,'host':None,'ready_mono':None}):
             rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None)
         self.assertEqual((rec['status'],rec['reason']),('FAIL','BACKFILL_FIRST_READY_BOUND'),rec)
-        self.assertEqual(stops,[1]);self.assertIsNotNone(children[0].poll())
+        # The host's stop ran while the client (ended only by it here) was not yet proven ended, and once more after
+        # its end was proven (DC-R23d item 2: what a creator proven ended later could create is stopped again).
+        self.assertEqual(stops,[1,1]);self.assertIsNotNone(children[0].poll())
         self.assertTrue(waited);self.assertIn('client',rec);self.assertTrue(rec['host_down'],rec)
     def test_a_client_call_that_fails_still_stops_the_host_it_may_have_started(self):
         # M4T03R23-101: responsibility is registered before the first step that can fail (the client call itself).
         import backfill
         project=tmpdir(self);(project/'.hoh').mkdir();stops=[]
         def client(ledger):raise backfill.LaunchError('CLIENT_IDENTITY_UNREAD','client 1 not released')
-        launch=backfill.Launch(client,lambda pid:{},lambda:stops.append(1) or {'exit':0})
+        # The client's end read back by its identity (as the private manager's launch does: its unit is gone).
+        launch=backfill.Launch(client,lambda pid:{},lambda:stops.append(1) or {'exit':0},client_identity='u',
+                               client_ended=lambda c:True)
         rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,deadline=backfill.mono()+5)
         self.assertEqual((rec['status'],rec['reason']),('FAIL','CLIENT_IDENTITY_UNREAD'),rec)
         self.assertEqual(stops,[1]);self.assertTrue(rec['host_down'])
+        # Without a readback of the client's end, the host it may have started is stopped but never proven ended
+        # (DC-R23d item 1: its absence may be "not yet created").
+        stops.clear();launch=backfill.Launch(client,lambda pid:{},lambda:stops.append(1) or {'exit':0})
+        FakeClock(self);rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,deadline=backfill.mono()+5)
+        self.assertEqual(stops,[1]);self.assertFalse(rec['host_down'])
+        host=next(r for r in rec['resources'] if r['kind']=='host')
+        self.assertIsNone(host['ended']);self.assertIn('not proven ended',host['ended_unproven'])
     def test_a_host_still_alive_after_its_stop_fails_the_clone_and_blocks_the_next(self):
         # M4T03R23-102 in the backfill: a stop that returned but left the host running, or a stop that failed, is
         # BACKFILL_STOP; the phase starts no further clone.
@@ -4749,9 +4760,11 @@ class R23cOrder(unittest.TestCase):
         o.register('unit','c',stop=c_stop,ended=lambda:state['c']=='gone',creates=[a])
         o.end(o.duties[-1]);self.assertIs(o.duties[-1].row['ended'],True)
         state['c']='running'
-        rows=o.close()
+        FakeClock(self);rows=o.close()
         self.assertEqual(log,['c','b','a'])
-        self.assertEqual([r['ended'] for r in rows],[True,False,False]);self.assertIn('injected',rows[1]['stop_error'])
+        # DC-R23d item 1: a, which c can create, reads None (not proven ended) while c is not proven ended.
+        self.assertEqual([r['ended'] for r in rows],[None,False,False]);self.assertIn('injected',rows[1]['stop_error'])
+        self.assertIn('not proven ended',rows[0]['ended_unproven'])
     def test_a_creator_is_waited_for_before_what_it_created_is_stopped(self):
         import owned
         from unittest import mock
@@ -4929,5 +4942,185 @@ class R23cSetupStep1(unittest.TestCase):
         c=R23bSetupStream.chain(self,snap,[compat],[invalid])
         with self.assertRaises(setup.StepFailed) as e:c.prove()
         self.assertEqual(e.exception.step,1,e.exception)
+
+
+class FakeClock:
+    """CLOCK_MONOTONIC for owned.py and deadline.py as a counter: every reading advances it 1 ms, a pacing sleep by its
+    step; nothing waits for real (DC-R23d item 7's deterministic tests)."""
+    def __init__(self,test,start=1000.0):
+        import owned,deadline
+        from unittest import mock
+        self.t=start
+        for patch in (mock.patch.object(deadline,'now',side_effect=self.now),mock.patch.object(owned,'now',side_effect=self.now),
+                      mock.patch.object(deadline.Deadline,'sleep',lambda dl,step:self.advance(dl.remaining(step)))):
+            patch.start();test.addCleanup(patch.stop)
+    def now(self):
+        self.t+=0.001;return self.t
+    def advance(self,step):
+        self.t+=max(step,0.001)
+
+
+class R23dCreator(unittest.TestCase):
+    """DC-R23d items 1-3 (M4T03R23-600): absence is an end only after every creator was proven ended by a readback that
+    completed before; close() keeps a creator's failed end-wait, still runs every other stop, makes one more bounded
+    pass and stops again what a creator proven ended later could have created; the final readback reads creators
+    first. Codex's creator-timeout-race as a fake manager: the launcher's stop transport times out, the scope is read
+    before the launcher creates it, and appears after."""
+    def manager(self,d,clock,*,launcher_ends_at=None):
+        """A fake private manager. The launcher's `systemctl stop` times out (the stop job is never applied). With
+        `launcher_ends_at=None` the launcher is held until the scope is read after its stop (the reviewer's gate): then
+        it creates the scope and ends, and that read still answers 'not-found'. With a time, the launcher creates the
+        scope and ends on its own at that moment of the clock."""
+        import private
+        p=private.Private.__new__(private.Private);p.exec_id='r23d-race';p.slice='owned.slice';p.root=d
+        p.env=lambda *a:{};p.no_expansion=lambda:[];p.register=lambda item:None
+        states={'scope':'not-found','unit':'active'};events=[]
+        def kind(u):return 'scope' if u.endswith('.scope') else 'unit'
+        def tick():
+            if launcher_ends_at is not None and states['unit']=='active' and clock.t>=launcher_ends_at:
+                states.update(scope='active',unit='not-found');events.append(('created-and-ended',clock.t))
+        def state(k):
+            return {'LoadState':'not-found'} if states[k]=='not-found' else \
+                {'LoadState':'loaded','ActiveState':states[k],'SubState':'running'}
+        def show(u,*a):
+            tick();k=kind(u);before=state(k);events.append(('show',k,states[k]))
+            if k=='scope' and launcher_ends_at is None and ('stop','scope') in [e[:2] for e in events] \
+                    and states['unit']=='active':
+                states.update(scope='active',unit='not-found');events.append(('created-and-ended',clock.t))
+            return before
+        def stop(u):
+            tick();k=kind(u);events.append(('stop',k))
+            if k=='unit':
+                raise subprocess.TimeoutExpired(['systemctl','--user','stop',u],30)
+            states['scope']='not-found';return {'LoadState':'not-found'}
+        p.show=show;p.stop_unit=stop
+        return p,states,events
+    def launch(self,p,d,owner):
+        import owned,types
+        from unittest import mock
+        with mock.patch.object(owned,'run',return_value=types.SimpleNamespace(returncode=0,stderr='')):
+            return p.launcher('service',['dummy'],d,d,owner)
+    def finish(self,owner,rec,d):
+        import setup
+        driver=object.__new__(setup.Driver);driver.dir=d;driver.rec=rec;driver.owner=owner
+        return driver.finish()
+    def test_a_scope_read_before_its_launcher_created_it_is_never_proven_ended(self):
+        # Codex's creator-timeout-race.py on a fake manager: 51cd0bf2 returned stop_ok=True while the scope ran.
+        import owned
+        d=tmpdir(self);clock=FakeClock(self);p,states,events=self.manager(d,clock);o=owned.Owned('driver-service')
+        rec=self.launch(p,d,o);out=self.finish(o,rec,d)
+        self.assertEqual(states['scope'],'active',events)   # the race happened: created after its readback
+        rows={r['identity']:r for r in out['resources']}
+        self.assertIs(out['stop_ok'],False,out['resources'])
+        self.assertIsNot(rows[rec['unit']]['ended'],True)
+        self.assertIsNone(rows[rec['scope']]['ended'],rows[rec['scope']])
+        self.assertIn('TimeoutExpired',rows[rec['unit']].get('stop_error',''))
+        self.assertIn(('stop','scope'),[e[:2] for e in events])   # the other stop still ran
+    def test_a_launcher_proven_ended_in_the_second_pass_has_its_scope_stopped_again(self):
+        # The launcher's stop times out; it ends on its own 15 s later (after its 10 s end-wait), creating the scope
+        # just before. close() proves it ended in its second pass, stops the scope again and reads it back: all ended.
+        import owned
+        d=tmpdir(self);clock=FakeClock(self);p,states,events=self.manager(d,clock,launcher_ends_at=clock.t+15)
+        o=owned.Owned('driver-service');rec=self.launch(p,d,o);out=self.finish(o,rec,d)
+        self.assertIn('created-and-ended',[e[0] for e in events])
+        self.assertEqual(states,{'scope':'not-found','unit':'not-found'},events)
+        self.assertIs(out['stop_ok'],True,out['resources'])
+        self.assertEqual([e[:2] for e in events if e[0]=='stop'],[('stop','unit'),('stop','scope'),('stop','scope')])
+    def test_a_launcher_never_proven_ended_leaves_its_scope_unknown_and_close_is_bounded(self):
+        import owned
+        d=tmpdir(self);clock=FakeClock(self);p,states,events=self.manager(d,clock,launcher_ends_at=clock.t+10**6)
+        o=owned.Owned('driver-service');rec=self.launch(p,d,o);t0=clock.t;out=self.finish(o,rec,d)
+        rows={r['identity']:r for r in out['resources']}
+        self.assertIs(rows[rec['unit']]['ended'],False);self.assertIsNone(rows[rec['scope']]['ended'])
+        self.assertIs(out['stop_ok'],False)
+        self.assertLess(clock.t-t0,2*owned.STOP_S+1,'one end-wait and one more bounded pass')
+    def test_absence_counts_only_after_every_creator_was_proven_ended_before_the_readback(self):
+        import owned
+        o=owned.Owned('t');state={'launcher':'active'};reads=[]
+        made=o.register('scope','s',stop=lambda:None,ended=lambda:reads.append('scope') or True)
+        maker=o.register('unit','l',stop=lambda:None,ended=lambda:reads.append('launcher') or state['launcher']=='gone',
+                         creates=[made])
+        o.readback()
+        self.assertEqual(reads,['launcher','scope'],'creators are read back first (DC-R23d item 3)')
+        self.assertIs(maker.row['ended'],False);self.assertIsNone(made.row['ended'],made.row)
+        self.assertFalse(o.ended())
+        state['launcher']='gone';o.readback()
+        self.assertIs(maker.row['ended'],True);self.assertIs(made.row['ended'],True);self.assertTrue(o.ended())
+    def test_a_creator_proof_completed_after_the_readback_started_does_not_count(self):
+        # The creator is read back ended only while the scope's readback runs (a concurrent reader): not before it.
+        import owned
+        o=owned.Owned('t');box=[]
+        made=o.register('scope','s',stop=lambda:None,ended=lambda:(o._read(box[0]),True)[1])
+        box.append(o.register('unit','l',stop=lambda:None,ended=lambda:True,creates=[made]))
+        o.readback()
+        self.assertIs(box[0].row['ended'],True);self.assertIsNone(made.row['ended'],made.row)
+    def test_a_created_resource_stopped_before_its_creator_was_proven_is_stopped_again_on_close(self):
+        # Owned.end() of a created duty while its creator still runs (backfill's end(client), end(host) when the
+        # client's readback is not yet True): close() stops it again once the creator is proven ended.
+        import owned
+        o=owned.Owned('t');log=[];state={'client':'running'}
+        host=o.register('host','h',stop=lambda:log.append('host'),ended=lambda:True)
+        def client_stop():
+            log.append('client');state['client']='gone'
+        client=o.register('client','c',stop=client_stop,ended=lambda:state['client']=='gone',creates=[host])
+        state_before=dict(state);o.end(host)
+        self.assertIsNone(host.row['ended'],'its creator is not proven ended')
+        o.end(client);rows=o.close()
+        self.assertEqual(log,['host','client','host'],(state_before,log))
+        self.assertTrue(owned.all_ended(rows),rows)
+    def test_a_child_ledger_created_by_a_client_counts_only_after_the_client_is_proven_ended(self):
+        # The backfill's client creates its child ledger's unit: the child's rows are unknown until the client ended.
+        import owned
+        o=owned.Owned('clone');state={'client':'running','unit':'gone'}
+        kid=o.child('client-x')
+        o.register('client','c',stop=lambda:None,ended=lambda:state['client']=='gone',creates=[kid.place])
+        kid.register('unit','u',stop=lambda:None,ended=lambda:state['unit']=='gone')
+        o.readback()
+        self.assertEqual([r['ended'] for r in o.rows()],[None,False])
+        state['client']='gone';o.readback()
+        self.assertEqual([r['ended'] for r in o.rows()],[True,True])
+
+
+class R23dHostLog(unittest.TestCase):
+    """DC-R23d item 4 (M4T03R23-601): the active inode back at host.log returns at once only without pending, observed or
+    ordering state; otherwise the full snapshot and continuity checks run. Codex's log-boundaries.py, real files."""
+    def test_an_observed_pending_segment_that_vanishes_when_the_old_active_returns_fails_the_follow(self):
+        import backfill_log
+        root=disk_tmpdir(self);(root/'host.log').write_bytes(b'a'*32);r=backfill_log.HostLog(root,32,5)
+        self.addCleanup(r.close);r.poll()
+        (root/'host.log').rename(root/'host.log.2');(root/'host.log.1').write_bytes(b'b'*32)
+        r.poll()   # between two renames: A held, B pending and observed, no host.log
+        self.assertTrue(r.pending,'the boundary did not observe a pending segment')
+        (root/'host.log.1').unlink();(root/'host.log.2').rename(root/'host.log')
+        try:
+            r.poll();outcome=('accepted',r.stream())
+        except backfill_log.LogError as exc:
+            outcome=(exc.code,str(exc))
+        self.assertEqual(outcome[0],'BACKFILL_LOG_REPLACED',f'B lost, accepted {outcome[1]!r}')
+    def test_a_pending_segment_shortened_across_a_failed_snapshot_fails_the_follow(self):
+        # Codex's second boundary (correctly refused on 51cd0bf2; kept as a regression).
+        import backfill_log
+        from unittest import mock
+        root=disk_tmpdir(self);(root/'host.log').write_bytes(b'a'*32);r=backfill_log.HostLog(root,32,5)
+        self.addCleanup(r.close);r.poll()
+        (root/'host.log').rename(root/'host.log.2');(root/'host.log.1').write_bytes(b'b'*32);(root/'host.log').write_bytes(b'c'*24)
+        original=r.snapshot;fired=[]
+        def inconsistent_once():
+            snap=original()
+            if not fired:
+                fired.append(1)
+                with (root/'host.log').open('r+b') as f:f.truncate(8)
+                return None
+            return snap
+        with mock.patch.object(r,'snapshot',side_effect=inconsistent_once):
+            with self.assertRaises(backfill_log.LogError) as e:r.poll()
+        self.assertEqual(e.exception.code,'BACKFILL_LOG_REPLACED')
+    def test_the_active_inode_still_at_host_log_without_pending_state_reads_on(self):
+        import backfill_log
+        root=tmpdir(self);(root/'host.log').write_bytes(b'a'*10);r=backfill_log.HostLog(root,32,5)
+        self.addCleanup(r.close);r.poll()
+        with (root/'host.log').open('ab') as f:f.write(b'b'*5)
+        r.poll();self.assertEqual(r.stream(),b'a'*10+b'b'*5);self.assertEqual(r.pending,{})
+
 
 if __name__=='__main__':unittest.main()
