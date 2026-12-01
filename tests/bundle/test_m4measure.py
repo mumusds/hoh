@@ -5142,6 +5142,32 @@ class R23dSettle(unittest.TestCase):
             proof=prepare_wrap.reap_pass(prepare_wrap.Tracked('/hoh-m4-prepare-bundle-absent.scope',(1,2),None),
                                          PrepareReap.UNIT,'ours',{},0)
         self.assertFalse(proof['ok'],proof);self.assertIn('after its',' '.join(proof['problems']))
+    def test_a_reap_pass_whose_settle_expired_stays_unproven_when_the_cgroup_reads_removed_after(self):
+        # M4T03R23-800 (Codex's settle-last-read-v2): the settle wait expires with the cgroup still populated
+        # (ok=False, value=False, late=None); the final readback then reads it removed. That readback only describes
+        # what is left, it never clears the expired settle.
+        import prepare_wrap,lifecycle
+        from unittest import mock
+        clock=FakeClock(self);shows=[];reads={'settling':False,'n':0}
+        def show(unit,env):
+            shows.append(clock.t)
+            if len(shows)==2:   # the settle loop's first read: it answers after the 30 s bound
+                reads['settling']=True;clock.advance(prepare_wrap.SETTLE_S+1)
+            return {'exit':0,'Id':unit,'LoadState':'not-found','ActiveState':'inactive','ControlGroup':'',
+                    'InvocationID':''}
+        def cgroup_state(*a):
+            if not reads['settling']:return 'populated'
+            reads['n']+=1;return 'populated' if reads['n']==1 else 'removed'
+        with mock.patch.object(prepare_wrap,'show',side_effect=show),\
+             mock.patch.object(prepare_wrap,'systemctl',return_value={'exit':0}),\
+             mock.patch.object(prepare_wrap,'DRAIN_S',0),\
+             mock.patch.object(lifecycle,'cgroup_state',side_effect=cgroup_state),\
+             mock.patch.object(lifecycle,'cgroup_kill',return_value='killed'),\
+             mock.patch.object(lifecycle,'cgroup_signal',return_value='signalled'):
+            proof=prepare_wrap.reap_pass(prepare_wrap.Tracked('/hoh-m4-prepare-bundle-absent.scope',(1,2),None),
+                                         PrepareReap.UNIT,'ours',{},0)
+        self.assertEqual(reads['n'],2,reads);self.assertEqual(proof['steps']['cgroup'],'removed',proof)
+        self.assertFalse(proof['ok'],proof);self.assertIn('not settled within',' '.join(proof['problems']))
     def test_private_close_judges_the_outer_cgroup_gone_within_its_bound(self):
         import private,lifecycle,owned,types
         from unittest import mock
