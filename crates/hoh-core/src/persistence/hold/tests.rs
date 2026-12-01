@@ -3963,7 +3963,7 @@ fn the_recovery_facts_are_named_only_by_their_module() -> R {
 /// (DC-T06S2c item 3), pinned token for token: the export's copied broken shape (a `broken` entry's node, broken by the
 /// export's own statement), and the merge of one node's facts (each fact either holds), which derives nothing.
 const LISTED_BROKEN: &str = "const LISTED_BROKEN : ChainFacts = ChainFacts { stale : false , orphan : false , broken : true , } ;";
-const MERGED: &str = "fn merged ( self , other : Self ) -> Self { Self { stale : self . stale | | other . stale , \
+const MERGED: &str = "fn merged ( self , other : Self ) - > Self { Self { stale : self . stale | | other . stale , \
     orphan : self . orphan | | other . orphan , broken : self . broken | | other . broken , } }";
 
 /// The offsets in `tokens` where a value with ChainFacts' fields is built or one of its fields changed, whatever the
