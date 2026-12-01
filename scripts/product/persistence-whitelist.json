@@ -7,7 +7,7 @@
   "README.md": "documentation index",
   "clippy.toml": "the disallowed-methods boundary itself (check 2)",
   "contracts/acceptance-scenarios.json": "acceptance scenarios describing the store",
-  "contracts/baseline-lock.json": "the contract baseline lock: it lists each approved CR's path, and CR-047's file name names rusqlite (docs/cr/CR-047-rusqlite-trace-debug-observer.md); data, read only by tools/baseline.py and the release gate",
+  "contracts/baseline-lock.json": "the contract baseline lock: it lists each approved CR's path, and CR-047's file name names rusqlite (docs/cr/CR-047-rusqlite-trace-debug-observer.md); data, read only by tools/baseline.py, tools/bundle_manifest.py and the release gate",
   "contracts/development-tasks.json": "task list describing the store",
   "contracts/requirements.json": "requirements describing the store",
   "contracts/sql/001_initial.sql": "the schema; embedded and run only by the Persistence module (MIGRATIONS)",

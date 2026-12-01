@@ -1852,6 +1852,15 @@ impl Sink {
             (outside,'fn f() { let _ = unsafe { rusqlite::trace::config_log(None) }; }'),
             (outside,'use rusqlite as r;\nfn f() { r::Connection::open_in_memory(); }'),
             ('crates/hoh-agents/src/lib.rs','pub fn f(e: &rusqlite::trace::TraceEvent<\'_>) {}'),
+            # CR046I-500: one negative per rule that it alone catches (each other rule passes it).
+            # The config_log name, reached through a glob import (no rusqlite::trace path, no trace::log):
+            (outside,'use rusqlite::*;\nfn f() { let _ = unsafe { trace::config_log(None) }; }'),
+            # a trace type name, imported from a trace module named without rusqlite:
+            (outside,'use rusqlite::*;\nuse trace::StmtRef;\nfn f(r: StmtRef<\'_>) {}'),
+            # the rusqlite::trace path to an item no other rule names:
+            (outside,'fn f() { rusqlite::trace::unlisted(1); }'),
+            # a use naming rusqlite and trace that imports nothing the other rules name:
+            (outside,'use rusqlite::{Connection, trace};\nfn f(t: trace::Unlisted) {}'),
         ]:
             with self.subTest(outside=text):
                 rc,res=self.run_scan({observer:safe,path:text},features=trace)
