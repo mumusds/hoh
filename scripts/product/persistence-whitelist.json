@@ -26,6 +26,7 @@
   "resources/skills/architecture/SKILL.md": "built-in skill text naming SQLite as a technology",
   "resources/skills/recovery/SKILL.md": "built-in skill text naming SQLite busy as a failure class",
   "resources/skills/requirements/SKILL.md": "built-in skill text naming SQLite as a technology",
+  "scripts/dev/cr046_one_h_mutants.py": "development tool (DC-CR046e): injects the CR-046 one-H mutation probes (second connections, split read transactions, a no-op UPDATE) into an exported copy of a commit, never the candidate, and runs the one-H tests of a binary built from it; run by no product code or check",
   "scripts/dev/m4_r0_spike.py": "M4-T03 R0 development spike (docs/adr/ADR-042.md decision 3): builds and runs the m4-sqlite helper on old-schema fixture copies; never product code",
   "scripts/dev/test-infra.sh": "development setup installing the sqlite3 shell for external-connection tests",
   "scripts/product/m4measure/candidate_readback.py": "M4-T03 R2/R3 candidate-side readback (docs/adr/ADR-042.md decisions 1 and 3, M4T03R-706): read-only SELECT text run by the frozen m4-sqlite helper's select subcommand on measured projects, fixture copies and upgraded clones; opens no database itself and writes nothing",
