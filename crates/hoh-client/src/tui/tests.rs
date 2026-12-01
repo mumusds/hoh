@@ -7070,6 +7070,11 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
     let discarded = [ex(USER, &[], None, Some(LOCAL))];
     let receipt_row = "#20 input.accepted";
     let fact = 1;
+    // Every mismatching row is collected and the test fails once with the whole list (fix4):
+    // stopping at the first red row left the rows after it unjudged, and a fix of that row
+    // revealed the next one only after another slot session.
+    let mut reds = Vec::new();
+    let mut rows = 0;
     for start in [
         Start::None,
         start_of(State::Pending),
@@ -7962,9 +7967,44 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     &[discarded[0].clone(), pause.clone()],
                 ),
             };
-            assert_eq!(after, want, "{start:?} x {act:?}");
+            rows += 1;
+            for gap in gaps(&after, &want) {
+                reds.push(format!("{start:?} x {act:?}: {gap}"));
+            }
         }
     }
+    assert!(
+        reds.is_empty(),
+        "{} of {rows} rows of the transition table are red:\n{}",
+        reds.len(),
+        reds.join("\n")
+    );
+}
+
+/// The fields in which the observed and the expected row of the transition table differ, each
+/// with both values (fix4: the whole list of red rows is reported, field by field).
+fn gaps(after: &Seen, want: &Seen) -> Vec<String> {
+    let field = |name: &str, observed: &dyn std::fmt::Debug, expected: &dyn std::fmt::Debug| {
+        (format!("{observed:?}") != format!("{expected:?}")).then(|| {
+            format!("{name}: observed {observed:?}, expected {expected:?}")
+        })
+    };
+    [
+        field("state", &after.state, &want.state),
+        field("editor", &after.editor, &want.editor),
+        field("target", &after.target, &want.target),
+        field("history", &after.history, &want.history),
+        field("user_blocks", &after.user_blocks, &want.user_blocks),
+        field("marker", &after.marker, &want.marker),
+        field("refusal", &after.refusal, &want.refusal),
+        field("drop_tail", &after.drop_tail, &want.drop_tail),
+        field("notices", &after.notices, &want.notices),
+        field("awaiting", &after.awaiting, &want.awaiting),
+        field("exchanges", &after.exchanges, &want.exchanges),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// M4T02S4-500, 601 (Codex's terminal-rebind-probe, agy's PROBE4). `Accepted`, `Refused` and
