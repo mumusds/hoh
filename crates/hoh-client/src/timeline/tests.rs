@@ -941,13 +941,40 @@ fn test_013_04_timeline_fold_a_diagnostic_is_the_kind_never_the_summary() {
     }
 }
 
+/// Facts (`stale`, `orphan`, `broken`) as the trace derives them: only `trace::evidence_facts` (and
+/// `trace::result_facts`) build a ChainFacts outside the trace module (DC-T06S2c item 3), so each combination comes from
+/// an evidence row whose chain has exactly those facts, checked through the accessors.
+fn facts(stale: bool, orphan: bool, broken: bool) -> hoh_core::trace::ChainFacts {
+    use hoh_core::trace::{Binding, EvidenceChain, evidence_facts};
+    // Stale: its result is of revision 1 (the run's is 2); orphan: a PASS on a candidate that is not the current one;
+    // broken: its outcome is FAIL.
+    let results: &[(i64, &str)] = match (stale, orphan) {
+        (true, true) => &[(1, "PASS")],
+        (true, false) => &[(1, "FAIL")],
+        (false, true) => &[(2, "PASS")],
+        (false, false) => &[],
+    };
+    let facts = evidence_facts(&EvidenceChain {
+        binding: Binding {
+            revision: Some(2),
+            candidate_state: Some("FROZEN"),
+            current: !orphan,
+        },
+        outcome: if broken { "FAIL" } else { "PASS" },
+        artifact: true,
+        results,
+    });
+    assert_eq!(
+        (facts.stale(), facts.orphan(), facts.broken()),
+        (stale, orphan, broken),
+        "the chain has the wanted facts"
+    );
+    facts
+}
+
 #[test]
 fn s2_trace_label_agrees_with_core() {
-    let facts = hoh_core::trace::ChainFacts {
-        stale: false,
-        orphan: true,
-        broken: true,
-    };
+    let facts = facts(false, true, true);
     assert_eq!(
         super::trace_label(facts),
         hoh_core::trace::TraceLabel::Orphan,
@@ -962,7 +989,7 @@ fn s2_trace_label_agrees_with_core() {
 /// changing both sides; the client's answer is core's answer.
 #[test]
 fn s2_fix1_trace_label_all_eight_combinations() {
-    use hoh_core::trace::{ChainFacts, TraceLabel};
+    use hoh_core::trace::TraceLabel;
     let table = [
         (false, false, false, TraceLabel::Current),
         (false, false, true, TraceLabel::Broken),
@@ -974,11 +1001,7 @@ fn s2_fix1_trace_label_all_eight_combinations() {
         (true, true, true, TraceLabel::Stale),
     ];
     for (stale, orphan, broken, want) in table {
-        let facts = ChainFacts {
-            stale,
-            orphan,
-            broken,
-        };
+        let facts = facts(stale, orphan, broken);
         let got = super::trace_label(facts);
         assert_eq!(got, want, "stale={stale} orphan={orphan} broken={broken}");
         assert_eq!(got, hoh_core::trace::label(facts));

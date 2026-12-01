@@ -921,11 +921,14 @@ fn binding_plan(path: &Path, candidate: &str) -> R<Vec<String>> {
         .collect::<Result<Vec<_>, _>>()?)
 }
 
+/// Each counted AC as (AC, counts in `passing`, its result current), and `passing`.
+type ChainCounts = (Vec<(String, Option<bool>, bool)>, usize);
+
 /// DC-T06S2c item 2 on run R at one read (getRun's: the snapshot and the trace export together): each counted AC as
 /// (AC, whether it counts in `passing` as the serialised snapshot says, whether its result nodes on the snapshot's
 /// candidate under its revision are all labelled current by the trace and it has one), and `passing`. Each evidence's
 /// ArtifactRef as the database resolves it.
-fn chain_counts(store: &Store, path: &Path) -> R<(Vec<(String, Option<bool>, bool)>, usize)> {
+fn chain_counts(store: &Store, path: &Path) -> R<ChainCounts> {
     let projection = store.reader()?.run_projection("R")?.ok_or("no run R")?;
     let (view, trace) = (&projection.2, &projection.10);
     let conn = Connection::open(path)?;

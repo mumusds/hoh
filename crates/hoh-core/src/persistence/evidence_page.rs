@@ -410,11 +410,22 @@ fn query_in_tx(
                 candidate_state: resolved_state.as_deref(),
                 current: current_candidate.as_deref() == Some(row.candidate_id.as_str()),
             };
+            // This row's own link: what its results are bound to.
+            let link = crate::trace::EvidenceChain {
+                binding,
+                outcome: &row.outcome,
+                artifact: row.artifact.is_some(),
+                results: &[],
+            };
             let results: Vec<EvidenceAcceptanceRow> = visible_acc
                 .into_iter()
                 .map(|ar| {
-                    let facts =
-                        crate::trace::result_facts(&binding, ar.spec_revision, &ar.status, true);
+                    let facts = crate::trace::result_facts(
+                        &binding,
+                        ar.spec_revision,
+                        &ar.status,
+                        std::slice::from_ref(&link),
+                    );
                     EvidenceAcceptanceRow {
                         ac_id: ar.ac_id,
                         test_id: ar.test_id,
@@ -422,8 +433,8 @@ fn query_in_tx(
                         spec_revision: ar.spec_revision,
                         status: ar.status,
                         reason: ar.reason,
-                        stale: facts.stale,
-                        orphan: facts.orphan,
+                        stale: facts.stale(),
+                        orphan: facts.orphan(),
                     }
                 })
                 .collect();
@@ -440,10 +451,8 @@ fn query_in_tx(
                 .collect();
             let diagnostic =
                 crate::trace::label(crate::trace::evidence_facts(&crate::trace::EvidenceChain {
-                    binding,
-                    outcome: &row.outcome,
-                    artifact: row.artifact.is_some(),
                     results: &revisions,
+                    ..link
                 }))
                 .as_str()
                 .to_owned();

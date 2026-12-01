@@ -212,17 +212,19 @@ pub fn export(input: &Input) -> Value {
             candidate_state: states.get(r.candidate_id.as_str()).copied(),
             current: input.candidate_id.as_deref() == Some(r.candidate_id.as_str()),
         };
-        let facts = result_facts(&binding, r.spec_revision, &r.status, true);
+        // The export writes a result's stale and orphan (ADR-039 decision 2), neither of which reads its evidence; it
+        // lists no ArtifactRef, so it binds none here and writes no broken result.
+        let facts = result_facts(&binding, r.spec_revision, &r.status, &[]);
         let node = json!({"ac_id": r.ac_id, "spec_revision": r.spec_revision, "candidate_id": r.candidate_id,
             "evidence_id": r.evidence_id, "status": r.status});
-        if facts.orphan {
+        if facts.orphan() {
             orphan.push(node.clone());
         }
-        if facts.stale {
+        if facts.stale() {
             stale_nodes.push(node.clone());
         }
         let mut node = node;
-        node["stale"] = json!(facts.stale);
+        node["stale"] = json!(facts.stale());
         results.push(node);
     }
     json!({
@@ -288,10 +290,43 @@ pub fn export(input: &Input) -> Value {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainFacts {
-    pub stale: bool,
-    pub orphan: bool,
-    pub broken: bool,
+    stale: bool,
+    orphan: bool,
+    broken: bool,
 }
+
+impl ChainFacts {
+    /// Under another revision than the run's, or on a STALE candidate.
+    pub fn stale(self) -> bool {
+        self.stale
+    }
+
+    /// A PASS or DEGRADED bound to a candidate that is not the current one, or to another revision.
+    pub fn orphan(self) -> bool {
+        self.orphan
+    }
+
+    /// A link of the chain is missing or unusable.
+    pub fn broken(self) -> bool {
+        self.broken
+    }
+
+    /// One node's facts with another's of the same node: each fact either holds. Derives nothing.
+    fn merged(self, other: Self) -> Self {
+        Self {
+            stale: self.stale || other.stale,
+            orphan: self.orphan || other.orphan,
+            broken: self.broken || other.broken,
+        }
+    }
+}
+
+/// An export `broken` entry's node: broken by the export's own statement, copied as it is.
+const LISTED_BROKEN: ChainFacts = ChainFacts {
+    stale: false,
+    orphan: false,
+    broken: true,
+};
 
 /// The one trace label (REQ-013 AC-013-03). Priority is stale, then orphan, then broken, then current.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,29 +378,36 @@ pub struct Binding<'a> {
     pub current: bool,
 }
 
-/// The facts of one acceptance result of spec revision `spec_revision` with `status` under `binding`: the one rule of
-/// the trace export's `stale` and `orphan`, the evidence route's per-result flags and the result nodes'
-/// labels (DC-T06S2b). Stale: under another revision than the run's, or on a STALE candidate (REQ-032 behaviour 5,
-/// every acceptance node of an old revision). Orphan: a PASS or DEGRADED bound to a candidate that is not the current
-/// one, or to another revision. Broken: a status that is not PASS or DEGRADED (CR-028 §3 rule 2: only PASS, or a
-/// compliant DEGRADED, counts), or its evidence row missing (`evidence` false).
+/// The facts of one acceptance result of spec revision `spec_revision` with `status` under `binding`, bound to the
+/// evidence rows `evidence` (its row's evidence_id: one, or none when that row is missing): the one rule of the trace
+/// export's `stale` and `orphan`, the evidence route's per-result flags, the result nodes' labels (DC-T06S2b) and the
+/// acceptance count (DC-T06S2c). Stale: under another revision than the run's, or on a STALE candidate (REQ-032
+/// behaviour 5, every acceptance node of an old revision). Orphan: a PASS or DEGRADED bound to a candidate that is not
+/// the current one, or to another revision. Broken: a status that is not PASS or DEGRADED (CR-028 §3 rule 2: only PASS,
+/// or a compliant DEGRADED, counts), no evidence row, or a bound evidence row broken by its own facts
+/// ([`evidence_facts`]: its candidate unknown or INVALID, its outcome not PASS or DEGRADED, its ArtifactRef unresolved):
+/// a result's chain is its evidence's too (AC-013-03, CR-028 §3: a broken reference is no usable evidence). Stale and
+/// orphan read only the result's own row.
 pub fn result_facts(
     binding: &Binding<'_>,
     spec_revision: i64,
     status: &str,
-    evidence: bool,
+    evidence: &[EvidenceChain<'_>],
 ) -> ChainFacts {
     let passing = matches!(status, "PASS" | "DEGRADED");
     let other_revision = Some(spec_revision) != binding.revision;
     ChainFacts {
         stale: other_revision || binding.candidate_state == Some("STALE"),
         orphan: passing && (!binding.current || other_revision),
-        broken: !passing || !evidence,
+        broken: !passing
+            || evidence.is_empty()
+            || evidence.iter().any(|e| evidence_facts(e).broken),
     }
 }
 
 /// An evidence row as its chain is made: its candidate's binding, its outcome, whether its ArtifactRef resolves, and
-/// the (spec revision, status) of each of its acceptance results.
+/// the (spec revision, status) of each of its acceptance results (none when only its own facts are wanted: a result's
+/// bound evidence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvidenceChain<'a> {
     pub binding: Binding<'a>,
@@ -388,11 +430,24 @@ pub fn evidence_facts(chain: &EvidenceChain<'_>) -> ChainFacts {
             || !chain.artifact,
     };
     for &(spec_revision, status) in chain.results {
-        let result = result_facts(&chain.binding, spec_revision, status, true);
+        // Its results' stale and orphan, which read only their rows; their broken is this row's own (above), so they
+        // are bound to no evidence here.
+        let result = result_facts(&chain.binding, spec_revision, status, &[]);
         facts.stale |= result.stale;
         facts.orphan |= result.orphan;
     }
     facts
+}
+
+/// Evidence row `row` of an export as its own link: its candidate's binding, its outcome and whether its ArtifactRef
+/// resolves (`artifact`), with no results.
+fn evidence_link<'a>(row: &'a Value, binding: Binding<'a>, artifact: bool) -> EvidenceChain<'a> {
+    EvidenceChain {
+        binding,
+        outcome: row["outcome"].as_str().unwrap_or_default(),
+        artifact,
+        results: &[],
+    }
 }
 
 /// The node of [`export`] a label is for.
@@ -466,15 +521,16 @@ pub fn result_id(result: &Value) -> String {
 
 /// One label per node of `export` (REQ-013 AC-013-03), one node per (kind, id): its result rows, every `broken` entry
 /// (test, acceptance, evidence, task) and every evidence row. Reads only: `export` is not modified, and a row that
-/// [`export`] lists in both `orphan` and `stale` is labelled stale once. A result's facts are [`result_facts`]' and an
-/// evidence row's [`evidence_facts`]', the derivations the evidence route calls: so a result that is not PASS or
-/// DEGRADED is broken unless stale (orphan needs a PASS), never current, and never counts as accepted (CR-028 §3 rule
-/// 2). `seq_of(kind, id)` is the seq of the event that recorded a node, from the caller's events; a result's is its
-/// evidence's (`seq_of(Evidence, evidence_id)`), the event that wrote the row. `artifact_of(evidence_id)` is whether
+/// [`export`] lists in both `orphan` and `stale` is labelled stale once. A result's facts are [`result_facts`]' over
+/// its evidence row, and an evidence row's [`evidence_facts`]', the derivations the evidence route and the acceptance
+/// count call: so a result that is not PASS or DEGRADED, or whose evidence is broken, is broken unless stale or orphan,
+/// never current, and never counts as accepted (CR-028 §3 rule 2; DC-T06S2c). `seq_of(kind, id)` is the seq of the
+/// event that recorded a node, from the caller's events; a result's is its evidence's (`seq_of(Evidence,
+/// evidence_id)`), the event that wrote the row. `artifact_of(evidence_id)` is whether
 /// that evidence's ArtifactRef resolves, from the caller's detail read: the export lists no artifact (ADR-039
 /// decision 2), as it lists no seq.
-pub fn labelled_nodes(
-    export: &Value,
+pub fn labelled_nodes<'e>(
+    export: &'e Value,
     seq_of: impl Fn(NodeKind, &str) -> Option<i64>,
     artifact_of: impl Fn(&str) -> bool,
 ) -> Vec<LabelledNode> {
@@ -495,20 +551,21 @@ pub fn labelled_nodes(
         candidate_state: states.get(candidate).copied(),
         current: current == Some(candidate),
     };
-    let evidence: BTreeSet<&str> = list("evidence")
-        .filter_map(|e| e["evidence_id"].as_str())
-        .collect();
+    // Each evidence row's own link, as a result binds it.
+    let link = |row: &'e Value| {
+        evidence_link(
+            row,
+            binding(row["candidate_id"].as_str().unwrap_or_default()),
+            artifact_of(row["evidence_id"].as_str().unwrap_or_default()),
+        )
+    };
     // (kind, id) -> (seq, facts), in first-seen order.
     let mut order: Vec<(NodeKind, String)> = Vec::new();
     let mut facts: BTreeMap<(NodeKind, String), (Option<i64>, ChainFacts)> = BTreeMap::new();
     let mut add = |kind: NodeKind, id: String, seq: Option<i64>, f: ChainFacts| {
         let key = (kind, id);
         match facts.get_mut(&key) {
-            Some((_, have)) => {
-                have.stale |= f.stale;
-                have.orphan |= f.orphan;
-                have.broken |= f.broken;
-            }
+            Some((_, have)) => *have = have.merged(f),
             None => {
                 order.push(key.clone());
                 facts.insert(key, (seq, f));
@@ -517,6 +574,10 @@ pub fn labelled_nodes(
     };
     for result in list("results") {
         let evidence_id = result["evidence_id"].as_str().unwrap_or_default();
+        let bound: Vec<EvidenceChain<'_>> = list("evidence")
+            .filter(|e| e["evidence_id"].as_str() == Some(evidence_id))
+            .map(link)
+            .collect();
         add(
             NodeKind::Result,
             result_id(result),
@@ -525,7 +586,7 @@ pub fn labelled_nodes(
                 &binding(result["candidate_id"].as_str().unwrap_or_default()),
                 result["spec_revision"].as_i64().unwrap_or_default(),
                 result["status"].as_str().unwrap_or_default(),
-                evidence.contains(evidence_id),
+                &bound,
             ),
         );
     }
@@ -536,16 +597,7 @@ pub fn labelled_nodes(
         let Some(id) = node["id"].as_str().filter(|id| !id.is_empty()) else {
             continue;
         };
-        add(
-            kind,
-            id.to_owned(),
-            seq_of(kind, id),
-            ChainFacts {
-                stale: false,
-                orphan: false,
-                broken: true,
-            },
-        );
+        add(kind, id.to_owned(), seq_of(kind, id), LISTED_BROKEN);
     }
     for row in list("evidence") {
         let Some(evidence_id) = row["evidence_id"].as_str() else {
@@ -565,10 +617,8 @@ pub fn labelled_nodes(
             evidence_id.to_owned(),
             seq_of(NodeKind::Evidence, evidence_id),
             evidence_facts(&EvidenceChain {
-                binding: binding(row["candidate_id"].as_str().unwrap_or_default()),
-                outcome: row["outcome"].as_str().unwrap_or_default(),
-                artifact: artifact_of(evidence_id),
                 results: &results,
+                ..link(row)
             }),
         );
     }

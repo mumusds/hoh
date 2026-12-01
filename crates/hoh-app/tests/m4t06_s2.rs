@@ -1977,15 +1977,15 @@ async fn route_agrees_with_trace(
     Ok(ids)
 }
 
+/// Each counted AC as (AC, counts in `passing`, its result current), and `passing`.
+#[cfg(debug_assertions)]
+type ChainCounts = (Vec<(String, Option<bool>, bool)>, i64);
+
 /// DC-T06S2c item 2 at one read: each counted AC of `run`'s acceptance snapshot as (AC, whether it counts in `passing`
 /// as the serialised snapshot says, whether its result nodes in `nodes` on the snapshot's candidate under its revision
 /// are all labelled current and it has one), and the snapshot's `passing`.
 #[cfg(debug_assertions)]
-fn chain_counts(
-    host: &Host,
-    run: &str,
-    nodes: &[hoh_core::trace::LabelledNode],
-) -> R<(Vec<(String, Option<bool>, bool)>, i64)> {
+fn chain_counts(host: &Host, run: &str, nodes: &[hoh_core::trace::LabelledNode]) -> R<ChainCounts> {
     use hoh_core::trace::{NodeKind, TraceLabel};
     let view = host.store().reader()?.acceptance(run)?.ok_or("no run")?;
     let view = serde_json::to_value(&view)?;
@@ -2018,7 +2018,7 @@ fn chain_counts(
 /// DC-T06S2c item 2: an AC counts in `passing` exactly when its result is current (`chain_counts`), and `passing` is
 /// their number. The ACs that count.
 #[cfg(debug_assertions)]
-fn counts_follow_trace(counts: &(Vec<(String, Option<bool>, bool)>, i64), at: &str) -> Vec<String> {
+fn counts_follow_trace(counts: &ChainCounts, at: &str) -> Vec<String> {
     let (acs, passing) = counts;
     let current: Vec<String> = acs.iter().filter(|a| a.2).map(|a| a.0.clone()).collect();
     assert_eq!(
@@ -2374,12 +2374,20 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     ] {
         assert_eq!(diag(&all2, ev), want, "{ev}");
     }
+    // A chain with every fact (a revision-1 PASS on c-old, a FAIL record whose ArtifactRef is lost): stale first.
+    let all_facts = hoh_core::trace::evidence_facts(&hoh_core::trace::EvidenceChain {
+        binding: hoh_core::trace::Binding {
+            revision: Some(2),
+            candidate_state: Some("INVALID"),
+            current: false,
+        },
+        outcome: "FAIL",
+        artifact: false,
+        results: &[(1, "PASS")],
+    });
+    assert!(all_facts.stale() && all_facts.orphan() && all_facts.broken());
     assert_eq!(
-        hoh_client::timeline::trace_label(hoh_core::trace::ChainFacts {
-            stale: true,
-            orphan: true,
-            broken: true,
-        }),
+        hoh_client::timeline::trace_label(all_facts),
         TraceLabel::Stale
     );
     assert_eq!(
@@ -2441,9 +2449,9 @@ async fn broken_current_chain_body(
         let nodes = labels(
             &snapshot["projection"]["trace"],
             &timeline,
-            &artifact_refs(host, &run).await?,
+            &artifact_refs(host, run).await?,
         );
-        let counts = chain_counts(host, &run, &nodes)?;
+        let counts = chain_counts(host, run, &nodes)?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
             at,
             snapshot["projection"]["acceptance"].clone(),

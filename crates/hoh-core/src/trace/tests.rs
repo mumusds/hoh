@@ -476,23 +476,110 @@ fn s2_fix3_evidence_facts_each_broken_cause_and_the_trace_labels_by_it() {
         }));
         assert_eq!(got, want, "{name}");
     }
-    // A result's own facts: its status and its evidence row.
+    // A result's own facts: its status and its evidence row, whose own facts it takes (DC-T06S2c).
+    let whole = EvidenceChain {
+        binding: frozen,
+        outcome: "PASS",
+        artifact: true,
+        results: &[],
+    };
     assert_eq!(
-        label(result_facts(&frozen, 2, "PASS", true)),
+        label(result_facts(&frozen, 2, "PASS", &[whole])),
         TraceLabel::Current
     );
     assert_eq!(
-        label(result_facts(&frozen, 2, "FAIL", true)),
+        label(result_facts(&frozen, 2, "FAIL", &[whole])),
         TraceLabel::Broken
     );
     assert_eq!(
-        label(result_facts(&frozen, 2, "PASS", false)),
+        label(result_facts(&frozen, 2, "PASS", &[])),
         TraceLabel::Broken
     );
     assert_eq!(
-        label(result_facts(&bound(Some("FROZEN"), false), 2, "PASS", true)),
+        label(result_facts(
+            &bound(Some("FROZEN"), false),
+            2,
+            "PASS",
+            &[whole]
+        )),
         TraceLabel::Orphan
     );
+    for (name, evidence) in [
+        (
+            "vetoed",
+            EvidenceChain {
+                binding: bound(Some("INVALID"), true),
+                ..whole
+            },
+        ),
+        (
+            "unknown candidate",
+            EvidenceChain {
+                binding: bound(None, false),
+                ..whole
+            },
+        ),
+        (
+            "fail outcome",
+            EvidenceChain {
+                outcome: "FAIL",
+                ..whole
+            },
+        ),
+        (
+            "artifact gone",
+            EvidenceChain {
+                artifact: false,
+                ..whole
+            },
+        ),
+    ] {
+        let facts = result_facts(&frozen, 2, "PASS", &[evidence]);
+        assert_eq!(label(facts), TraceLabel::Broken, "{name}");
+        assert!(
+            facts.broken() && !facts.stale() && !facts.orphan(),
+            "{name}"
+        );
+    }
+    // M4T06S2-302: a compliant DEGRADED is a passing result, as PASS is.
+    let degraded = EvidenceChain {
+        outcome: "DEGRADED",
+        ..whole
+    };
+    assert_eq!(
+        label(result_facts(&frozen, 2, "DEGRADED", &[degraded])),
+        TraceLabel::Current
+    );
+    assert_eq!(
+        label(result_facts(
+            &bound(Some("FROZEN"), false),
+            2,
+            "DEGRADED",
+            &[degraded]
+        )),
+        TraceLabel::Orphan
+    );
+    assert_eq!(
+        label(result_facts(
+            &bound(Some("FROZEN"), false),
+            1,
+            "DEGRADED",
+            &[degraded]
+        )),
+        TraceLabel::Stale
+    );
+    // Stale and orphan read only the result's own row: the same with any evidence or none.
+    for status in ["PASS", "DEGRADED", "FAIL", "UNKNOWN"] {
+        for (b, revision) in [(frozen, 2), (bound(Some("FROZEN"), false), 2), (frozen, 1)] {
+            let with = result_facts(&b, revision, status, &[whole]);
+            let without = result_facts(&b, revision, status, &[]);
+            assert_eq!(
+                (with.stale(), with.orphan()),
+                (without.stale(), without.orphan()),
+                "{status} {revision}"
+            );
+        }
+    }
 
     // The trace's evidence nodes: E1 is the current chain's record until the caller reads its artifact as gone.
     let mut i = input();
