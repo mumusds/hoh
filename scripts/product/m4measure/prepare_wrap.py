@@ -21,10 +21,13 @@ function, which takes any argv (the lifecycle tests run a stub through `componen
    the scope's first process), and only then the gate opens. Every second the scope's cgroup is read again: each new
    process gets a pidfd (its start time checked after the open) and a line in `<W>/descendants.jsonl` (pid, start time,
    and the observed ppid, pgid and sid, recorded only).
-3. **Signals.** SIGTERM, SIGINT or SIGHUP is forwarded as `systemctl --user kill --kill-whom=cgroup --signal=<sig>
-   <unit>` (every process of the scope's cgroup) once the unit's ControlGroup and InvocationID still equal the record;
-   otherwise, or should systemctl fail, nothing is sent, the reason goes to `<W>/unproven.jsonl` and the scope is reaped
-   at once. After a forward the command has FORWARD_GRACE to end.
+3. **Signals.** SIGTERM, SIGINT or SIGHUP is forwarded as `systemctl --user kill --kill-whom=all --signal=<sig>
+   <unit>`. `all` is accepted by systemd 252 and later and, for a scope, reaches every process in its control group.
+   systemd 255 (GitHub ubuntu-24.04, run 46713695514) rejects `--kill-whom=cgroup` with `Invalid who argument: cgroup`
+   (exit 1); it accepts `main`, `control` and `all`. systemd 259 on this VM lists `main`, `control`, `cgroup` and
+   `all`, and the default is `all`. The forward runs once the unit's ControlGroup and InvocationID still equal the
+   record; otherwise, or should systemctl fail, nothing is sent, the reason goes to `<W>/unproven.jsonl` and the scope
+   is reaped at once. After a forward the command has FORWARD_GRACE to end.
 4. **Reaping.** Once the command ended (however: SIGKILL included) or the grace ran out: SIGTERM through each pidfd, then
    after KILL_GRACE `cgroup.kill` on the cgroup whose inode was checked, then a stop of the scope through the real
    manager (the three steps and their times recorded in order: `reap.steps.order`). The proof: every registered pidfd
@@ -434,14 +437,17 @@ class Wrap:
         return self.finish(code, result='DONE' if code == 0 else 'FAIL')
 
     def forward(self, sig: int, at: float) -> bool:
-        """`sig` to every process of the scope's cgroup, once the unit is still the recorded one; False otherwise."""
+        """`sig` to every process of the scope via `--kill-whom=all`, once the unit is still the recorded one.
+
+        False otherwise. For a scope, `all` reaches every process in its control group (systemd 252 and later).
+        """
         name = signal.Signals(sig).name
         row = {'signal': name, 'received_mono': at, 'forwarded': False}
         scope = self.rec.get('scope') or {}
         state = show(self.unit, self.env)
         if scope.get('cgroup') and state.get('ControlGroup') == scope['cgroup'] \
                 and state.get('InvocationID') == scope.get('invocation_id'):
-            r = systemctl(['kill', '--kill-whom=cgroup', f'--signal={name}', self.unit], self.env)
+            r = systemctl(['kill', '--kill-whom=all', f'--signal={name}', self.unit], self.env)
             row.update(systemctl=r, forwarded=r['exit'] == 0, sent_mono=time.monotonic())
         else:
             row['why'] = f'the unit is not the recorded one: {state}'
