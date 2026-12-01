@@ -197,7 +197,7 @@ ALLOWLIST = {
     'scripts/product/m4measure/private.py:Private.systemctl:unowned-unit:systemctl <verb>':
         "forwards its caller's verb; a constant start verb at a call site must be inside an own(start=), any other verb refused",
     'scripts/product/m4measure/lifecycle.py:Manifest.systemctl:unowned-unit:systemctl <verb>':
-        "forwards its caller's argv list; the call sites pass stop and reset-failed lists, checked at each call",
+        "forwards its caller's argv list; every call site passes a stop list (`stop`, `stop --no-block`), checked at each call",
     'scripts/product/m4measure/prepare_wrap.py:systemctl:unowned-unit:systemctl <verb>':
         "forwards its caller's argv list; the preparation cleanup's call sites pass stop/kill lists, checked at each call",
     'crates/hoh-app/tests/m4_backfill/resume.py:systemctl:unowned-unit:systemctl <verb>':
