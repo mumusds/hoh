@@ -439,13 +439,17 @@ pub fn evidence_facts(chain: &EvidenceChain<'_>) -> ChainFacts {
     facts
 }
 
-/// Evidence row `row` of an export as its own link: its candidate's binding, its outcome and whether its ArtifactRef
-/// resolves (`artifact`), with no results.
-fn evidence_link<'a>(row: &'a Value, binding: Binding<'a>, artifact: bool) -> EvidenceChain<'a> {
+/// Evidence row `row` of an export as its own link, as a result binds it: its candidate's binding (`binding` of its
+/// candidate), its outcome and whether its ArtifactRef resolves (`artifact_of` its id), with no results.
+fn evidence_link<'a>(
+    row: &'a Value,
+    binding: impl Fn(&str) -> Binding<'a>,
+    artifact_of: impl Fn(&str) -> bool,
+) -> EvidenceChain<'a> {
     EvidenceChain {
-        binding,
+        binding: binding(row["candidate_id"].as_str().unwrap_or_default()),
         outcome: row["outcome"].as_str().unwrap_or_default(),
-        artifact,
+        artifact: artifact_of(row["evidence_id"].as_str().unwrap_or_default()),
         results: &[],
     }
 }
@@ -529,8 +533,8 @@ pub fn result_id(result: &Value) -> String {
 /// evidence_id)`), the event that wrote the row. `artifact_of(evidence_id)` is whether
 /// that evidence's ArtifactRef resolves, from the caller's detail read: the export lists no artifact (ADR-039
 /// decision 2), as it lists no seq.
-pub fn labelled_nodes<'e>(
-    export: &'e Value,
+pub fn labelled_nodes(
+    export: &Value,
     seq_of: impl Fn(NodeKind, &str) -> Option<i64>,
     artifact_of: impl Fn(&str) -> bool,
 ) -> Vec<LabelledNode> {
@@ -551,14 +555,6 @@ pub fn labelled_nodes<'e>(
         candidate_state: states.get(candidate).copied(),
         current: current == Some(candidate),
     };
-    // Each evidence row's own link, as a result binds it.
-    let link = |row: &'e Value| {
-        evidence_link(
-            row,
-            binding(row["candidate_id"].as_str().unwrap_or_default()),
-            artifact_of(row["evidence_id"].as_str().unwrap_or_default()),
-        )
-    };
     // (kind, id) -> (seq, facts), in first-seen order.
     let mut order: Vec<(NodeKind, String)> = Vec::new();
     let mut facts: BTreeMap<(NodeKind, String), (Option<i64>, ChainFacts)> = BTreeMap::new();
@@ -576,7 +572,7 @@ pub fn labelled_nodes<'e>(
         let evidence_id = result["evidence_id"].as_str().unwrap_or_default();
         let bound: Vec<EvidenceChain<'_>> = list("evidence")
             .filter(|e| e["evidence_id"].as_str() == Some(evidence_id))
-            .map(link)
+            .map(|e| evidence_link(e, &binding, &artifact_of))
             .collect();
         add(
             NodeKind::Result,
@@ -618,7 +614,7 @@ pub fn labelled_nodes<'e>(
             seq_of(NodeKind::Evidence, evidence_id),
             evidence_facts(&EvidenceChain {
                 results: &results,
-                ..link(row)
+                ..evidence_link(row, &binding, &artifact_of)
             }),
         );
     }
