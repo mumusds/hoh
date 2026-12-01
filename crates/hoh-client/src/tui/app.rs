@@ -2235,6 +2235,20 @@ impl App {
         self.refusal.as_deref()
     }
 
+    /// Whether the last refusal still asks for its same-read tail to be dropped, without taking
+    /// it (tests of the state machine).
+    #[cfg(test)]
+    pub(crate) fn drop_tail_pending(&self) -> bool {
+        self.drop_tail
+    }
+
+    /// The transcript's notices, oldest first (tests of the state machine: a refusal written a
+    /// second time into the transcript is seen here, M4T02S4-602).
+    #[cfg(test)]
+    pub(crate) fn notices(&self) -> Vec<String> {
+        self.messages.clone()
+    }
+
     /// Every exchange's user line, aliases, answer and error, oldest first (tests of the state
     /// machine).
     #[cfg(test)]

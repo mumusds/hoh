@@ -2099,16 +2099,19 @@ fn answer_question(
 
 #[cfg(test)]
 mod debug_hooks_guard {
-    /// CTO decision Q4: every `HOH_DEBUG_TUI_*` hook in production `hoh-client` source, and the
-    /// host's `HOH_DEBUG_WRITER_WAIT`, must be gated under `#[cfg(debug_assertions)]` so release
-    /// builds compile none of those entries. The names found are compared with the exact list,
-    /// so a new hook outside the scanned files, or one the scan misses, fails (M4T02S4-206).
+    /// CTO decision Q4: every `HOH_DEBUG_` hook in production `hoh-client` source (the TUI's
+    /// `HOH_DEBUG_TUI_*` family, the host's `HOH_DEBUG_WRITER_WAIT`, and the hold points'
+    /// `HOH_DEBUG_HOLD_DIR` in `debug_hold.rs`) must be gated under `#[cfg(debug_assertions)]`
+    /// so release builds compile none of those entries. The names found are compared with the
+    /// exact list, so a new hook outside the scanned files, or one the scan misses, fails
+    /// (M4T02S4-206, 603).
     #[test]
     fn s3_debug_tui_hooks_are_cfg_debug_assertions_only() {
         let mut found = std::collections::BTreeSet::new();
         for (name, source) in [
             ("tui.rs", include_str!("tui.rs")),
             ("client.rs", include_str!("client.rs")),
+            ("debug_hold.rs", include_str!("debug_hold.rs")),
             ("tui/app.rs", include_str!("tui/app.rs")),
             ("tui/fold.rs", include_str!("tui/fold.rs")),
             ("tui/terminal.rs", include_str!("tui/terminal.rs")),
@@ -2142,10 +2145,7 @@ mod debug_hooks_guard {
             let lines: Vec<&str> = prod.lines().collect();
             for (idx, line) in lines.iter().enumerate() {
                 let trimmed = line.trim();
-                if trimmed.starts_with("//")
-                    || !(trimmed.contains("HOH_DEBUG_TUI_")
-                        || trimmed.contains("HOH_DEBUG_WRITER_WAIT"))
-                {
+                if trimmed.starts_with("//") || !trimmed.contains("HOH_DEBUG_") {
                     continue;
                 }
                 for (at, _) in trimmed.match_indices("HOH_DEBUG_") {
@@ -2195,6 +2195,7 @@ mod debug_hooks_guard {
             "HOH_DEBUG_TUI_SSE_LAST_EVENT_ID",
             "HOH_DEBUG_TUI_WORKER_PANIC",
             "HOH_DEBUG_WRITER_WAIT",
+            "HOH_DEBUG_HOLD_DIR",
         ]
         .into_iter()
         .map(str::to_owned)

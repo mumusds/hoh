@@ -5097,6 +5097,51 @@ fn entered_before_last_waiting(text: &str) -> Option<u128> {
     found
 }
 
+/// M4T02S4-502 (Codex's detach-probe-analysis, `clean-pty-s4.log`). The detach test waits until
+/// the pause has entered the writer lock: the probe's `entered` before the last `waiting`. The
+/// host had already waited and released many times before this attempt, so the last `waiting`
+/// of the whole history was an earlier one, released long ago. The helper named that section at
+/// once, before this attempt had entered the lock; the exit probe then showed this attempt's own
+/// `entered`/`waiting` after a `released`, and the assertion counted the old release as this
+/// attempt's ("detach returned after the writer released or timed out (703 ms)").
+#[cfg(debug_assertions)]
+#[test]
+fn a_detach_probe_names_this_attempts_waiting_section() {
+    let history = "entered 1796089650787\nreleased\n\
+                 entered 1796089650795\nreleased\n\
+                 entered 1796089650805\nreleased\n\
+                 entered 1796089650809\nreleased\n\
+                 entered 1796089650810\nreleased\n\
+                 entered 1796089650812\nreleased\n\
+                 entered 1796089650824\nwaiting\nreleased\n\
+                 entered 1796089650845\nreleased\n\
+                 entered 1796089650853\nreleased\n\
+                 entered 1796089650855\nreleased\n\
+                 entered 1796089650859\nreleased\n\
+                 entered 1796089650860\nreleased\n\
+                 entered 1796089650864\nreleased\n\
+                 entered 1796089650864\nreleased\n\
+                 entered 1796089650865\nreleased\n\
+                 entered 1796089650865\nreleased\n";
+    let attempt = "entered 1796089650953\nwaiting\n";
+    let mut broken = Vec::new();
+    // Before this attempt entered the lock: nothing of it is in the probe yet.
+    if entered_before_last_waiting(history) != None {
+        broken.push(format!(
+            "a stale waiting section of the history was taken for this attempt's: {:?}",
+            entered_before_last_waiting(history)
+        ));
+    }
+    // Once it entered: its own `entered`.
+    if entered_before_last_waiting(&format!("{history}{attempt}")) != Some(1_796_089_650_953) {
+        broken.push(format!(
+            "this attempt's entered was not found: {:?}",
+            entered_before_last_waiting(&format!("{history}{attempt}"))
+        ));
+    }
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
+}
+
 /// AC-010-03 W4/T5. Once the pause has entered the writer lock (`waiting`), detach returns
 /// before that attempt writes `released` or `timeout`, and the elapsed time is under
 /// `busy_timeout` (5s). One second is not this gate. The outside lock stays held until the
