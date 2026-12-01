@@ -1616,6 +1616,57 @@ fn cr046_rev2_process_end_validation_live_and_backfill() -> R {
         }
         eprintln!("CR046_EQ process_case={case} live=backfill effective=0 a={expected} b=1");
     }
+    // CR046I-202: the end of a start that is not effective at seq-1 is refused even while
+    // another process of the same Run is open, so the count check alone would pass it. No
+    // producer writes a start with a run that classification refuses, so its index row is
+    // written as screen or resolve would leave it (effective=0); a backfill of the same events
+    // would index that start, so this case is live only.
+    let conn = db()?;
+    add_run(&conn, "a")?;
+    let open = child_id("a", "baseline/process/open");
+    ev(
+        &conn,
+        Some("a"),
+        &open,
+        "run.baseline_process",
+        json!({"process":open}),
+    )?;
+    let ineffective = child_id("a", "baseline/process/ineffective");
+    let start: i64 = conn.query_row("SELECT coalesce(max(seq),0)+1 FROM events", [], |r| {
+        r.get(0)
+    })?;
+    conn.execute(
+        "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) VALUES('p',?1,'a','run.baseline_process',?2,'now')",
+        params![ineffective, json!({"process": ineffective}).to_string()],
+    )?;
+    conn.execute(
+        "INSERT INTO ui_event_index(generation,seq,run_id,kind,effective) VALUES(1,?1,'a','run.baseline_process',0)",
+        [start],
+    )?;
+    conn.execute(
+        "UPDATE ui_index_generations SET indexed_through=?1,target_watermark=?1 WHERE generation=1",
+        [start],
+    )?;
+    assert_eq!(rev2_count(&conn, 1, "a")?, 1, "ineffective_start: one open");
+    let end = ev(
+        &conn,
+        Some("a"),
+        &child_id(&ineffective, "ended"),
+        "run.baseline_process_ended",
+        json!({"process": ineffective}),
+    )?;
+    let effective: i64 = conn.query_row(
+        "SELECT effective FROM ui_event_index WHERE generation=1 AND seq=?1",
+        [end],
+        |r| r.get(0),
+    )?;
+    assert_eq!(effective, 0, "ineffective_start: the end is refused");
+    assert_eq!(
+        rev2_count(&conn, 1, "a")?,
+        1,
+        "ineffective_start: the open process stays counted"
+    );
+    eprintln!("CR046_EQ process_case=ineffective_start live effective=0 a=1");
     Ok(())
 }
 
