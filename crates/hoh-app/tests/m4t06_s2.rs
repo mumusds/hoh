@@ -1856,12 +1856,40 @@ fn recorded_seqs(timeline: &[Value]) -> std::collections::BTreeMap<String, i64> 
 
 /// The labels of `trace` with each node's seq from `timeline`'s events.
 #[cfg(debug_assertions)]
-fn labels(trace: &Value, timeline: &[Value]) -> Vec<hoh_core::trace::LabelledNode> {
+fn labels(
+    trace: &Value,
+    timeline: &[Value],
+    artifacts: &std::collections::BTreeMap<String, bool>,
+) -> Vec<hoh_core::trace::LabelledNode> {
     let seqs = recorded_seqs(timeline);
-    hoh_core::trace::labelled_nodes(trace, |kind, id| match kind {
-        hoh_core::trace::NodeKind::Evidence => seqs.get(id).copied(),
-        _ => None,
-    })
+    hoh_core::trace::labelled_nodes(
+        trace,
+        |kind, id| match kind {
+            hoh_core::trace::NodeKind::Evidence => seqs.get(id).copied(),
+            _ => None,
+        },
+        |id| artifacts.get(id).copied().unwrap_or(false),
+    )
+}
+
+/// Whether each evidence of `run` has its ArtifactRef, as its detail (the evidence route) shows it: what the trace
+/// export does not list (ADR-039 decision 2) and the trace's evidence labels read from the caller.
+#[cfg(debug_assertions)]
+async fn artifact_refs(host: &Host, run: &str) -> R<std::collections::BTreeMap<String, bool>> {
+    let reply = get(host, &format!("/v1/runs/{run}/evidence?limit=50")).await?;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    let page = reply.json()?;
+    Ok(page["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .filter_map(|item| {
+            Some((
+                item["evidence_id"].as_str()?.to_owned(),
+                !item["artifact"].is_null(),
+            ))
+        })
+        .collect())
 }
 
 #[cfg(debug_assertions)]
@@ -1986,6 +2014,11 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     // seam; no producer removes an artifact an evidence row names).
     let lost = store.debug_drop_evidence_artifact(&ev_veto).await?;
     assert!(!lost.is_empty(), "the vetoing record named an artifact");
+    let gone = get(host, &format!("/v1/artifacts/{}", url_encode(&lost))).await?;
+    assert_eq!(
+        gone.status, 404,
+        "the artifact route agrees the row is gone"
+    );
 
     let h0 = store.reader()?.max_seq()?;
     let before_counts = written(host, &run).await?;
@@ -2009,7 +2042,17 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     );
     let trace = snapshot["projection"]["trace"].clone();
     let exported = trace.clone();
-    let nodes = labels(&trace, &timeline0);
+    let artifacts0 = artifact_refs(host, &run).await?;
+    assert_eq!(
+        artifacts0.get(&ev_veto),
+        Some(&false),
+        "the vetoing record's ArtifactRef is gone"
+    );
+    assert_eq!(
+        artifacts0.values().filter(|resolves| !**resolves).count(),
+        1
+    );
+    let nodes = labels(&trace, &timeline0, &artifacts0);
     assert_eq!(trace, exported, "labelling must not rewrite the export");
     // DC-T06S2b: the evidence route and the trace label every evidence of the fixture alike.
     let listed = route_agrees_with_trace(host, &run, &trace, &nodes, "before the revision").await?;
@@ -2054,7 +2097,11 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
         .filter(|n| n.label.counts_as_accepted())
         .map(|n| n.id.as_str())
         .collect();
-    assert_eq!(accepted, vec![current.id.as_str()], "only current counts");
+    assert_eq!(
+        accepted,
+        vec![current.id.as_str(), ev_cu.as_str()],
+        "only the current chain counts: its result and its evidence"
+    );
     // Each result's seq is its evidence.recorded event's, through the timeline's refs.
     let seqs0 = recorded_seqs(&timeline0);
     assert_eq!(orphan.seq, seqs0.get(&ev_or).copied());
@@ -2167,7 +2214,7 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     assert_eq!(acceptance["accepted"], 0, "{acceptance}");
     let trace2 = snapshot["projection"]["trace"].clone();
     assert_eq!(trace2["spec_revision"], 2);
-    let nodes2 = labels(&trace2, &timeline1);
+    let nodes2 = labels(&trace2, &timeline1, &artifact_refs(host, &run).await?);
     let listed2 =
         route_agrees_with_trace(host, &run, &trace2, &nodes2, "after the revision").await?;
     assert_eq!(
@@ -2250,7 +2297,7 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
         .filter(|n| n.label.counts_as_accepted())
         .map(|n| n.id.as_str())
         .collect();
-    assert_eq!(accepted2, vec![current2.id.as_str()]);
+    assert_eq!(accepted2, vec![current2.id.as_str(), ev_cu2.as_str()]);
     let all2 = evidence(host, &run, "").await?;
     // The vetoing record has no result of any revision and its candidate is INVALID, not STALE: still broken.
     for (ev, want) in [

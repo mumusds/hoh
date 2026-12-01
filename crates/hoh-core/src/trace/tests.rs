@@ -229,7 +229,7 @@ fn s2_labelled_nodes_keep_export_and_label_stale_once() {
     input.results[0].spec_revision = 1;
     let exported = export(&input);
     let before = exported.clone();
-    let nodes = labelled_nodes(&exported, |_, _| None);
+    let nodes = labelled_nodes(&exported, |_, _| None, |_| true);
     assert_eq!(exported, before, "labelling must not rewrite the M3 export");
     assert!(
         exported["orphan"].as_array().is_some_and(|a| !a.is_empty()),
@@ -258,6 +258,9 @@ fn s2_fix1_labelled_nodes_one_node_per_kind_and_id_with_real_seq() {
         {"id": "TEST-A-02", "check_id": "unit"},
     ]);
     i.results[0].status = "FAIL".to_owned();
+    // As the producer writes them: a FAIL result comes with a FAIL record, and a record's results are on its candidate.
+    i.evidence[0].outcome = "FAIL".to_owned();
+    i.evidence[1].candidate_id = "C1".to_owned();
     let e = export(&i);
     let before = e.clone();
     let seqs: BTreeMap<(NodeKind, &str), i64> = [
@@ -268,7 +271,7 @@ fn s2_fix1_labelled_nodes_one_node_per_kind_and_id_with_real_seq() {
     ]
     .into_iter()
     .collect();
-    let nodes = labelled_nodes(&e, |kind, id| seqs.get(&(kind, id)).copied());
+    let nodes = labelled_nodes(&e, |kind, id| seqs.get(&(kind, id)).copied(), |_| true);
     assert_eq!(e, before, "labelling must not rewrite the M3 export");
     let got: Vec<(NodeKind, &str, Option<i64>, TraceLabel)> = nodes
         .iter()
@@ -299,18 +302,29 @@ fn s2_fix1_labelled_nodes_one_node_per_kind_and_id_with_real_seq() {
             ),
             // Missing its check and its evidence: one node, and no event records it.
             (NodeKind::Test, "TEST-B-01", None, TraceLabel::Broken),
-            (NodeKind::Evidence, "E9", Some(19), TraceLabel::Broken),
+            // E9's candidate has no row (broken), and its only result is revision 1's: stale first, as the evidence
+            // route labels it (DC-T06S2b).
+            (NodeKind::Evidence, "E9", Some(19), TraceLabel::Stale),
             (NodeKind::Task, "T2", Some(7), TraceLabel::Broken),
+            // Every evidence row is a node, labelled by evidence_facts: the FAIL record is broken, the record on the
+            // STALE candidate stale.
+            (NodeKind::Evidence, "E1", Some(11), TraceLabel::Broken),
+            (NodeKind::Evidence, "E2", Some(12), TraceLabel::Stale),
         ]
     );
     assert!(nodes.iter().all(|n| !n.label.counts_as_accepted()));
 
     // An AC without a TEST is the acceptance node; the current PASS is the only accepted node.
     let mut j = input();
+    j.evidence[1].candidate_id = "C1".to_owned();
     j.spec["requirements"][1]["acceptance"][0]
         .as_object_mut()
         .map(|a| a.remove("test_id"));
-    let nodes = labelled_nodes(&export(&j), |kind, id| seqs.get(&(kind, id)).copied());
+    let nodes = labelled_nodes(
+        &export(&j),
+        |kind, id| seqs.get(&(kind, id)).copied(),
+        |_| true,
+    );
     let acceptance: Vec<_> = nodes
         .iter()
         .filter(|n| n.kind == NodeKind::Acceptance)
@@ -322,10 +336,178 @@ fn s2_fix1_labelled_nodes_one_node_per_kind_and_id_with_real_seq() {
         .filter(|n| n.label.counts_as_accepted())
         .map(|n| n.id.as_str())
         .collect();
-    assert_eq!(accepted, vec!["AC-A-01@2/C2/E1"]);
+    // The current chain: its result and its evidence.
+    assert_eq!(accepted, vec!["AC-A-01@2/C2/E1", "E1"]);
     let mut keys: Vec<(NodeKind, &str)> = nodes.iter().map(|n| (n.kind, n.id.as_str())).collect();
     let all = keys.len();
     keys.sort();
     keys.dedup();
     assert_eq!(keys.len(), all, "one node per (kind, id)");
+}
+
+/// (name, binding, outcome, artifact resolves, results, expected label)
+type Case<'a> = (
+    &'a str,
+    Binding<'a>,
+    &'a str,
+    bool,
+    &'a [(i64, &'a str)],
+    TraceLabel,
+);
+
+/// DC-T06S2b: an evidence row's facts have one derivation, `evidence_facts`, built on `result_facts`. Each cause of
+/// broken (an unknown or INVALID candidate, an outcome that is not PASS or DEGRADED, an ArtifactRef that does not
+/// resolve) breaks the chain alone; stale and orphan come from its results and win over broken; a whole chain is
+/// current. And the trace labels each evidence row of an export with it, the artifact as the caller read it.
+#[test]
+fn s2_fix3_evidence_facts_each_broken_cause_and_the_trace_labels_by_it() {
+    let bound = |state: Option<&'static str>, current: bool| Binding {
+        revision: Some(2),
+        candidate_state: state,
+        current,
+    };
+    let frozen = bound(Some("FROZEN"), true);
+    let pass: &[(i64, &str)] = &[(2, "PASS")];
+    let cases: [Case<'_>; 13] = [
+        ("whole", frozen, "PASS", true, pass, TraceLabel::Current),
+        (
+            "degraded",
+            frozen,
+            "DEGRADED",
+            true,
+            &[(2, "DEGRADED")],
+            TraceLabel::Current,
+        ),
+        (
+            "fail outcome",
+            frozen,
+            "FAIL",
+            true,
+            &[(2, "FAIL")],
+            TraceLabel::Broken,
+        ),
+        (
+            "invalid outcome, no result",
+            frozen,
+            "INVALID",
+            true,
+            &[],
+            TraceLabel::Broken,
+        ),
+        (
+            "invalid candidate",
+            bound(Some("INVALID"), true),
+            "PASS",
+            true,
+            pass,
+            TraceLabel::Broken,
+        ),
+        (
+            "unknown candidate",
+            bound(None, false),
+            "PASS",
+            true,
+            &[],
+            TraceLabel::Broken,
+        ),
+        (
+            "artifact gone",
+            frozen,
+            "PASS",
+            false,
+            pass,
+            TraceLabel::Broken,
+        ),
+        (
+            "PASS on a vetoed older candidate",
+            bound(Some("INVALID"), false),
+            "PASS",
+            true,
+            pass,
+            TraceLabel::Orphan,
+        ),
+        (
+            "FAIL on an older candidate",
+            bound(Some("FROZEN"), false),
+            "FAIL",
+            true,
+            &[(2, "FAIL")],
+            TraceLabel::Broken,
+        ),
+        (
+            "PASS on an unknown candidate",
+            bound(None, false),
+            "PASS",
+            false,
+            pass,
+            TraceLabel::Orphan,
+        ),
+        (
+            "another revision",
+            bound(Some("INVALID"), false),
+            "PASS",
+            false,
+            &[(1, "PASS")],
+            TraceLabel::Stale,
+        ),
+        (
+            "stale candidate",
+            bound(Some("STALE"), false),
+            "FAIL",
+            true,
+            &[],
+            TraceLabel::Stale,
+        ),
+        (
+            "no result on the current candidate",
+            frozen,
+            "PASS",
+            true,
+            &[],
+            TraceLabel::Current,
+        ),
+    ];
+    for (name, binding, outcome, artifact, results, want) in cases {
+        let got = label(evidence_facts(&EvidenceChain {
+            binding,
+            outcome,
+            artifact,
+            results,
+        }));
+        assert_eq!(got, want, "{name}");
+    }
+    // A result's own facts: its status and its evidence row.
+    assert_eq!(
+        label(result_facts(&frozen, 2, "PASS", true)),
+        TraceLabel::Current
+    );
+    assert_eq!(
+        label(result_facts(&frozen, 2, "FAIL", true)),
+        TraceLabel::Broken
+    );
+    assert_eq!(
+        label(result_facts(&frozen, 2, "PASS", false)),
+        TraceLabel::Broken
+    );
+    assert_eq!(
+        label(result_facts(&bound(Some("FROZEN"), false), 2, "PASS", true)),
+        TraceLabel::Orphan
+    );
+
+    // The trace's evidence nodes: E1 is the current chain's record until the caller reads its artifact as gone.
+    let mut i = input();
+    i.evidence[1].candidate_id = "C1".to_owned();
+    let e = export(&i);
+    let evidence_label = |artifact_of: &dyn Fn(&str) -> bool, id: &str| {
+        labelled_nodes(&e, |_, _| None, artifact_of)
+            .into_iter()
+            .find(|n| n.kind == NodeKind::Evidence && n.id == id)
+            .map(|n| n.label)
+    };
+    assert_eq!(evidence_label(&|_| true, "E1"), Some(TraceLabel::Current));
+    assert_eq!(
+        evidence_label(&|id| id != "E1", "E1"),
+        Some(TraceLabel::Broken)
+    );
+    assert_eq!(evidence_label(&|_| true, "E2"), Some(TraceLabel::Stale));
 }

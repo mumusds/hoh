@@ -404,14 +404,17 @@ fn query_in_tx(
             } else {
                 Vec::new()
             };
+            // The chain's binding at H: the trace's one rule reads the facts from it (DC-T06S2b).
+            let binding = crate::trace::Binding {
+                revision: current_revision,
+                candidate_state: resolved_state.as_deref(),
+                current: current_candidate.as_deref() == Some(row.candidate_id.as_str()),
+            };
             let results: Vec<EvidenceAcceptanceRow> = visible_acc
                 .into_iter()
                 .map(|ar| {
-                    let stale = Some(ar.spec_revision) != current_revision
-                        || resolved_state.as_deref() == Some("STALE");
-                    let orphan = matches!(ar.status.as_str(), "PASS" | "DEGRADED")
-                        && (current_candidate.as_deref() != Some(row.candidate_id.as_str())
-                            || Some(ar.spec_revision) != current_revision);
+                    let facts =
+                        crate::trace::result_facts(&binding, ar.spec_revision, &ar.status, true);
                     EvidenceAcceptanceRow {
                         ac_id: ar.ac_id,
                         test_id: ar.test_id,
@@ -419,8 +422,8 @@ fn query_in_tx(
                         spec_revision: ar.spec_revision,
                         status: ar.status,
                         reason: ar.reason,
-                        stale,
-                        orphan,
+                        stale: facts.stale,
+                        orphan: facts.orphan,
                     }
                 })
                 .collect();
@@ -429,18 +432,21 @@ fn query_in_tx(
                 Some(first) => (Some(first.spec_id.clone()), Some(first.spec_revision)),
                 None => (None, None),
             };
-            // One label. Priority is stale, then orphan, then broken, then current (AC-013-03).
-            // Orphan is a PASS/DEGRADED result bound to a candidate that is not the current one (one of another
-            // revision is stale first); a row is not orphan because its candidate differs. A missing artifact or
-            // an unresolved candidate is broken, and still loses to stale or orphan.
-            let diagnostic = crate::trace::label(crate::trace::ChainFacts {
-                stale: resolved_state.as_deref() == Some("STALE")
-                    || results.iter().any(|r| r.stale),
-                orphan: results.iter().any(|r| r.orphan),
-                broken: resolved_state.is_none() || row.artifact.is_none(),
-            })
-            .as_str()
-            .to_owned();
+            // One label (AC-013-03), from the facts the trace's evidence nodes have: one derivation,
+            // `trace::evidence_facts` (DC-T06S2b). Priority is stale, then orphan, then broken, then current.
+            let revisions: Vec<(i64, &str)> = results
+                .iter()
+                .map(|r| (r.spec_revision, r.status.as_str()))
+                .collect();
+            let diagnostic =
+                crate::trace::label(crate::trace::evidence_facts(&crate::trace::EvidenceChain {
+                    binding,
+                    outcome: &row.outcome,
+                    artifact: row.artifact.is_some(),
+                    results: &revisions,
+                }))
+                .as_str()
+                .to_owned();
 
             selected.push((
                 row.rowid,
