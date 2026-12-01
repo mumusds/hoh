@@ -2094,7 +2094,7 @@ fn cr046i_101_writer_keeps_iteration_ranges_in_number_order() -> R {
     add_run(&conn, "rd")?;
     conn.execute_batch(&format!(
         "INSERT INTO ui_iteration_ranges(generation,run_id,number,iteration_key,start_seq,close_seq)
-           VALUES({g},'rd',1,'rd/iteration/1',0,9),({g},'rd',2,'rd/iteration/2',9,5);"
+           VALUES({g},'rd',1,'rd/iteration/1',0,9),({g},'rd',2,'rd/iteration/2',2,5);"
     ))?;
     let oracle: (i64, i64) = conn.query_row(ITERATION_BOUNDS_AGGREGATE, params![g, "rd"], |r| {
         Ok((r.get(0)?, r.get(1)?))
