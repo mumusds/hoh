@@ -81,6 +81,7 @@ pub use ui::{UiIdentity, UiIndexStatus};
 pub use ui_projection::{
     DebugUiProjectionReadBarrierGuard, DebugUiProjectionReadPoint,
     debug_install_ui_projection_read_barrier, debug_install_ui_projection_read_barrier_at,
+    debug_install_ui_projection_read_barrier_each,
 };
 pub use ui_projection::{UiBaseline, UiProjection, UiServingIndexStatus, UiSpecIdentity};
 pub use ui_task::UiTask;

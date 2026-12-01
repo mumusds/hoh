@@ -896,8 +896,14 @@ pub(super) fn begin_host(
 
 /// The highest event seq, 0 before the first event.
 pub(super) fn max_seq(conn: &Connection) -> Result<i64, PersistError> {
-    conn.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))
-        .map_err(sqlite_error)
+    let watermark = conn
+        .query_row("SELECT coalesce(max(seq), 0) FROM events", [], |r| r.get(0))
+        .map_err(sqlite_error);
+    // DC-CR046e B-post: when this is a hooked getRun's H read, a test commits here, after the H
+    // statement returned and before control returns to any caller; no part of the answer may show it.
+    #[cfg(debug_assertions)]
+    super::ui_projection::debug_after_h(conn as *const Connection as usize);
+    watermark
 }
 
 /// The run `run_id` and the highest event seq, read in one read transaction.
@@ -1017,6 +1023,11 @@ pub(super) fn run_projection(
     run_id: &str,
     resource_version: &str,
 ) -> Result<Option<RunProjection>, PersistError> {
+    // DC-CR046e B-pre: a test commits here, immediately before the read transaction begins; the
+    // whole answer must show it. It also arms B-post for this connection's H read.
+    #[cfg(debug_assertions)]
+    let _hugging =
+        super::ui_projection::debug_before_begin(run_id, conn as *const Connection as usize);
     conn.execute_batch("BEGIN").map_err(sqlite_error)?;
     let read = (|| {
         let watermark = max_seq(conn)?;
