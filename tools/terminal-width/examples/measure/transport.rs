@@ -368,8 +368,8 @@ pub struct Transport {
 }
 
 impl Transport {
-    pub fn new(path: &str, root: &Path, stop: Arc<AtomicBool>) -> Result<Self> {
-        let temp = Temp::new()?;
+    pub fn new(path: &str, root: &Path, out: &Path, stop: Arc<AtomicBool>) -> Result<Self> {
+        let temp = Temp::new(out.parent().ok_or("output parent")?)?;
         writeln!(
             std::io::stderr(),
             "owned infrastructure directory: {}",
