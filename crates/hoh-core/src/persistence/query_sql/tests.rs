@@ -996,53 +996,62 @@ fn cr046_rev2_maintenance_sql_bypass_guard() {
 const CR046_501_LIVE_PATH: [&str; 4] =
     ["inserted", "insert_live", "iteration_bounds", "index_base"];
 
-/// The body of `fn name(` in `source`, braces matched outside string and char literals.
-fn cr046_501_fn_body<'a>(source: &'a str, name: &str) -> &'a str {
+/// The span of `fn name(..) { .. }`, signature included, in `code` (the output of
+/// `call_chain::code_only`, so braces in comments and literals do not count).
+fn cr046_501_fn_span(code: &str, name: &str) -> std::ops::Range<usize> {
     let head = format!("fn {name}(");
-    let start = source
+    let start = code
         .find(&head)
         .unwrap_or_else(|| panic!("CR046-501: missing {head}"));
-    let bytes = source.as_bytes();
-    let (mut depth, mut i, mut open) = (0usize, start, None);
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    i += if bytes[i] == b'\\' { 2 } else { 1 };
-                }
-            }
-            b'\'' if bytes.get(i + 2) == Some(&b'\'') => i += 2,
-            b'{' => {
-                open.get_or_insert(i);
-                depth += 1;
-            }
+    let mut depth = 0usize;
+    for (at, byte) in code.bytes().enumerate().skip(start) {
+        match byte {
+            b'{' => depth += 1,
             b'}' => {
                 depth -= 1;
                 if depth == 0 {
-                    return &source[open.unwrap_or(start)..=i];
+                    return start..at + 1;
                 }
             }
             _ => {}
         }
-        i += 1;
     }
     panic!("CR046-501: unbalanced {head}")
 }
 
-/// Raw SQL in the live path: a string literal that starts like a statement, or a connection
-/// query method called on anything other than a registered `stmt(..)` result.
+/// Raw SQL in the live path: a string literal that starts like a statement, a connection query
+/// method called on anything other than a registered `stmt(..)` result, or any Connection
+/// method outside `forbidden_connection_method`'s allowlist on a connection or an alias of one
+/// (CR046I-201). Comments are stripped first, so a comment can neither end a body early nor
+/// report SQL it only mentions.
 fn cr046_501_live_path_raw_sql(source: &str) -> Vec<String> {
     let literal = regex::Regex::new(
         r#"(?i)"\s*(SELECT|INSERT|UPDATE|DELETE|REPLACE|WITH|PRAGMA|BEGIN|COMMIT)\b"#,
     )
     .unwrap();
     let direct = regex::Regex::new(r"\b(conn|tx|c)\s*\.\s*(prepare|prepare_cached|execute|execute_batch|query_row|query_map|query)\s*\(").unwrap();
+    let code = call_chain::code_only(source);
+    // Comments blanked, literal contents kept: code_only fills a comment with spaces and a
+    // literal with letters, and leaves every other byte as it is.
+    let text = String::from_utf8(
+        source
+            .bytes()
+            .zip(code.bytes())
+            .map(|(raw, blank)| if blank == b' ' { b' ' } else { raw })
+            .collect(),
+    )
+    .unwrap();
     let mut found = Vec::new();
     for name in CR046_501_LIVE_PATH {
-        let body = cr046_501_fn_body(source, name);
-        for m in literal.find_iter(body).chain(direct.find_iter(body)) {
+        let span = cr046_501_fn_span(&code, name);
+        for m in literal
+            .find_iter(&text[span.clone()])
+            .chain(direct.find_iter(&code[span.clone()]))
+        {
             found.push(format!("{name}: {}", m.as_str()));
+        }
+        if forbidden_connection_method(&code[span]) {
+            found.push(format!("{name}: a Connection method outside the allowlist"));
         }
     }
     found
@@ -1054,12 +1063,16 @@ fn cr046_501_live_path_statements_are_registered() {
         cr046_501_live_path_raw_sql(include_str!("../ui.rs")),
         Vec::<String>::new()
     );
-    // Negative canaries: each raw shape is reported in each live-path function.
+    // Negative canaries: each raw shape is reported in each live-path function, including an
+    // alias of the connection calling a pragma (agy's OWN5) and a stray brace in a comment that
+    // used to end the body before the query (CR046I-201).
     for raw in [
         "conn.query_row(\"SELECT 1\", [], |r| r.get(0))",
         "conn.execute(sql, [])",
         "let s = conn.prepare(q)?;",
         "let q = \" insert into ui_iteration_ranges VALUES(1)\";",
+        "let db = conn; let _: i64 = db.pragma_query_value(None, \"user_version\", |r| r.get(0))?;",
+        "// a stray } in a comment\n let s = conn.prepare(q)?;",
     ] {
         for name in CR046_501_LIVE_PATH {
             let source =
@@ -1076,4 +1089,15 @@ fn cr046_501_live_path_statements_are_registered() {
             );
         }
     }
+    // A comment that only mentions SQL is not raw SQL.
+    let quiet: Vec<String> = CR046_501_LIVE_PATH
+        .iter()
+        .map(|n| {
+            format!("fn {n}(conn: &Connection) {{\n    // \"SELECT 1\" {{ conn.prepare(q) }}\n}}")
+        })
+        .collect();
+    assert_eq!(
+        cr046_501_live_path_raw_sql(&quiet.join("\n")),
+        Vec::<String>::new()
+    );
 }
