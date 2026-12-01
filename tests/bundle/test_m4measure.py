@@ -2494,6 +2494,32 @@ class DryRunAdmission(unittest.TestCase):
         self.assertEqual(json.loads((state/'noise-verdict.json').read_text()),verdict)
         self.assertEqual(g.handle({'op':'verdict','final':True},[])['verdict'],verdict)
 
+class PrepareForward(unittest.TestCase):
+    """Pins the argv of a forwarded signal. systemd 255 rejects --kill-whom=cgroup."""
+    def test_forward_pins_kill_whom_all(self):
+        import prepare_wrap
+        from unittest import mock
+        out=tmpdir(self)
+        w=prepare_wrap.Wrap(out,locks.LockSet.fixture(out/'locks'),['true'],None,lambda text:None)
+        unit=w.unit
+        cgroup='/app.slice/'+unit
+        invocation='inv-1'
+        w.rec['scope']={'name':unit,'cgroup':cgroup,'invocation_id':invocation}
+        show={'exit':0,'Id':unit,'ControlGroup':cgroup,'InvocationID':invocation,'LoadState':'loaded'}
+        seen=[]
+        def fake_systemctl(args,env):
+            seen.append(list(args))
+            return {'argv':['systemctl','--user',*args],'exit':0,'stderr':''}
+        with mock.patch.object(prepare_wrap,'show',return_value=show), \
+                mock.patch.object(prepare_wrap,'systemctl',side_effect=fake_systemctl):
+            for sig in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
+                self.assertTrue(w.forward(sig,time.monotonic()))
+        self.assertEqual(seen,[
+            ['kill','--kill-whom=all','--signal=SIGTERM',unit],
+            ['kill','--kill-whom=all','--signal=SIGINT',unit],
+            ['kill','--kill-whom=all','--signal=SIGHUP',unit],
+        ])
+
 class PrepareReap(unittest.TestCase):
     """M4T03F1-003, fault injection (no process, scope or systemd call; `show` and `systemctl` are replaced): the
     preparation wrapper's reaping proof takes "not ours to stop" only from a successful read of the unit, not loaded or
