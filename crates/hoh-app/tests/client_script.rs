@@ -258,11 +258,55 @@ fn finish(child: Child) -> R<Output> {
     }
 }
 
-fn project() -> R<(tempfile::TempDir, PathBuf)> {
+/// The project directory. Drop stops every `hoh __host <project>` before the directory is removed (DC-ATTACH-HOST).
+/// The scripted [`Fake`] is not that command line, so it is left to its own guard.
+struct Project {
+    _dir: tempfile::TempDir,
+    at: PathBuf,
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        stop_hosts(&self.at);
+    }
+}
+
+fn project() -> R<(Project, PathBuf)> {
     let dir = tempfile::Builder::new().prefix("hohc").tempdir_in("/tmp")?;
     let project = dir.path().join("p");
     std::fs::create_dir_all(&project)?;
-    Ok((dir, project))
+    Ok((
+        Project {
+            _dir: dir,
+            at: project.clone(),
+        },
+        project,
+    ))
+}
+
+/// SIGTERM, then SIGKILL after 10 s, for every `hoh __host <project>`. A failed listing stops nothing.
+fn stop_hosts(project: &Path) {
+    let wanted = format!("{HOH}\0__host\0{}\0", project.display());
+    let listed =
+        || hoh_agents::identity::running_with(|c| c == wanted.as_bytes()).unwrap_or_default();
+    let signal = |pid: u32, signal: rustix::process::Signal| {
+        if let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, signal);
+        }
+    };
+    for pid in listed() {
+        signal(pid, rustix::process::Signal::TERM);
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    while !listed().is_empty() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for pid in listed() {
+        signal(pid, rustix::process::Signal::KILL);
+    }
 }
 
 /// The history of a run before the client's commands: seqs 1..=10, one an older result.

@@ -38,6 +38,44 @@ impl Env {
     }
 }
 
+impl Drop for Env {
+    /// A `hoh __host <project>` this command started is stopped before the directory is removed (DC-ATTACH-HOST).
+    /// These tests do not start one; the stop is the owner's guarantee when one is left behind.
+    fn drop(&mut self) {
+        stop_hosts(self.project.path());
+    }
+}
+
+/// SIGTERM, then SIGKILL after 10 s, for every `hoh __host <project>` (the same command line attach.rs uses).
+/// A failed listing stops nothing.
+fn stop_hosts(project: &Path) {
+    let wanted = format!(
+        "{}\0__host\0{}\0",
+        env!("CARGO_BIN_EXE_hoh"),
+        project.display()
+    );
+    let listed =
+        || hoh_agents::identity::running_with(|c| c == wanted.as_bytes()).unwrap_or_default();
+    let signal = |pid: u32, signal: rustix::process::Signal| {
+        if let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, signal);
+        }
+    };
+    for pid in listed() {
+        signal(pid, rustix::process::Signal::TERM);
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !listed().is_empty() && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for pid in listed() {
+        signal(pid, rustix::process::Signal::KILL);
+    }
+}
+
 /// Every path under `dir` with its contents, sorted: equal before and after means nothing was written.
 fn tree(dir: &Path) -> R<Vec<(PathBuf, Vec<u8>)>> {
     let mut out = Vec::new();

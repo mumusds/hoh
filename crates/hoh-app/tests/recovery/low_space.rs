@@ -25,6 +25,47 @@ use std::time::{Duration, SystemTime};
 const HOH: &str = env!("CARGO_BIN_EXE_hoh");
 const MIN_FREE: u64 = 32 << 20;
 
+/// The project of [`test_064_04_cli_no_retry_exit_69`]. Drop stops a `hoh __host <project>` the client may have
+/// started before the directory is removed (DC-ATTACH-HOST). The in-process host is not that command line.
+struct CliProject {
+    _dir: tempfile::TempDir,
+    project: std::path::PathBuf,
+}
+
+impl CliProject {
+    fn new() -> R<CliProject> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("p");
+        Ok(CliProject { _dir: dir, project })
+    }
+}
+
+impl Drop for CliProject {
+    fn drop(&mut self) {
+        let wanted = format!("{HOH}\0__host\0{}\0", self.project.display());
+        let listed =
+            || hoh_agents::identity::running_with(|c| c == wanted.as_bytes()).unwrap_or_default();
+        let signal = |pid: u32, signal: rustix::process::Signal| {
+            if let Some(pid) = i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process(pid, signal);
+            }
+        };
+        for pid in listed() {
+            signal(pid, rustix::process::Signal::TERM);
+        }
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !listed().is_empty() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for pid in listed() {
+            signal(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SpaceFault {
     /// `u64::MAX` means no override (real statvfs); any other value injects available_bytes.
@@ -446,8 +487,8 @@ async fn test_064_04_cli_no_retry_exit_69() -> R {
     // [fault injection] CR-028 §5 / M4A-2003 (SpaceFault available_override): hoh -p --resume in text, json, and stream-json under low space:
     // exit 69, 0 stdout bytes, explicit text + STORAGE_LOW_SPACE + details on stderr,
     // zero auto-retry, no run.result, no Run state change.
-    let dir = tempfile::tempdir()?;
-    let project = dir.path().join("p");
+    let owned = CliProject::new()?;
+    let project = owned.project.clone();
     init_git(&project)?;
     let fault = SpaceFault::new(None);
     let host = start_host_with(&project, Arc::clone(&fault)).await?;
@@ -468,7 +509,7 @@ async fn test_064_04_cli_no_retry_exit_69() -> R {
         "SELECT count(*) FROM events WHERE kind = 'run.result'",
     )?;
     let text = large_input_text(32 << 10);
-    let home = dir.path().join("home");
+    let home = project.parent().ok_or("project parent")?.join("home");
     std::fs::create_dir_all(&home)?;
 
     for mode in ["text", "json", "stream-json"] {

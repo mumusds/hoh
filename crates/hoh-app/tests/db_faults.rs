@@ -242,18 +242,34 @@ impl Project {
 }
 
 impl Drop for Project {
-    /// A host the test's commands started is killed however the test ends, and waited for (a while): a test on a
-    /// mount of its own unmounts it next, which a host still there would keep busy.
+    /// Every `hoh __host <project>` is stopped before the directory goes (DC-ATTACH-HOST): SIGTERM, SIGKILL after
+    /// 10 s, then waited out so a mount this project sits on can be unmounted. [`Project::stop_host`] is the same
+    /// stop, earlier. A failed listing stops nothing.
     fn drop(&mut self) {
-        let Some(pid) = self.host_pid() else {
-            return;
+        let wanted = format!("{HOH}\0__host\0{}\0", self.path().display());
+        let listed =
+            || hoh_agents::identity::running_with(|c| c == wanted.as_bytes()).unwrap_or_default();
+        let signal = |pid: u32, signal: rustix::process::Signal| {
+            if let Some(pid) = i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process(pid, signal);
+            }
         };
-        if let Some(pid) = rustix::process::Pid::from_raw(pid) {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        for pid in listed() {
+            signal(pid, rustix::process::Signal::TERM);
         }
         let end = Instant::now() + Duration::from_secs(10);
-        while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
+        while !listed().is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for pid in listed() {
+            signal(pid, rustix::process::Signal::KILL);
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while !listed().is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }

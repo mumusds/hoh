@@ -1,7 +1,7 @@
 //! The TUI shell in a real pseudo-terminal (check tui-pty; ADR-014). Each test records `stty -g` before `hoh` starts
 //! and compares it after `hoh` has exited:
-//! - the Workspace opens with the project's host connected (bare `hoh` starts one if none runs; each test stops it
-//!   with `Daemons`, docs/adr/ADR-031.md decision 13), and opening it without pressing Enter writes no row;
+//! - the Workspace opens with the project's host connected (bare `hoh` starts one if none runs; the project owner
+//!   stops it on Drop, and `Daemons` is only an explicit early stop), and opening it without pressing Enter writes no row;
 //! - an input submitted with Enter is in the project's history and Ctrl+R finds it in the next session, without
 //!   sending anything more;
 //! - Ctrl+C then "脱离" exits 0;
@@ -115,9 +115,8 @@ fn a_project_whose_host_socket_would_not_fit_is_refused_before_hoh_starts() -> R
 
 #[test]
 fn the_workspace_opens_connected_and_writes_nothing_until_enter() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let before = tree(project.path())?;
     let mut s = open(project.path(), home.path(), &[])?;
     s.pty.send("草稿 draft".as_bytes())?;
@@ -157,8 +156,8 @@ fn the_workspace_opens_connected_and_writes_nothing_until_enter() -> R {
 fn wide_glyphs_typed_into_the_editor_take_two_cells_and_are_erased_whole() -> R {
     // M2QA-003: Chinese and an emoji typed into the editor are drawn whole, each in two cells, the cursor after them;
     // Backspace erases the emoji as one glyph, both of its cells, and leaves the rest as it was.
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let mut s = open(project.path(), home.path(), &[])?;
     s.pty.send("中文😀ab".as_bytes())?;
     // The editor's row is the cursor's: "> " and then the glyphs, 中 文 😀 two cells each, a and b one each.
@@ -226,9 +225,8 @@ fn wide_screen(pty: &Pty, want: impl Fn(&vt100::Screen) -> bool) -> R<vt100::Scr
 
 #[test]
 fn submitted_input_is_kept_and_found_again_in_the_next_session() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let history = project.path().join(".hoh/input-history.jsonl");
     let mut s = open(project.path(), home.path(), &[])?;
     s.pty.send(b"hello\r")?;
@@ -262,9 +260,8 @@ fn submitted_input_is_kept_and_found_again_in_the_next_session() -> R {
 
 #[test]
 fn sigterm_restores_the_terminal_and_exits_143() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let mut s = open(project.path(), home.path(), &[])?;
     s.pty.send(b"draft")?;
     s.pty.wait_for("draft", 0, WAIT)?;
@@ -279,9 +276,8 @@ fn sigterm_restores_the_terminal_and_exits_143() -> R {
 
 #[test]
 fn sighup_restores_the_terminal_and_exits_129() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let s = open(project.path(), home.path(), &[])?;
     signal(&s.child, Signal::HUP)?;
     assert_eq!(s.ended()?, Some(129));
@@ -292,9 +288,8 @@ fn sighup_restores_the_terminal_and_exits_129() -> R {
 /// comes (M1T08R-12 moved its wait from crossterm to poll(2)).
 #[test]
 fn a_resize_redraws_the_workspace_without_a_key() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let s = open(project.path(), home.path(), &[])?;
     std::thread::sleep(Duration::from_millis(300));
     let from = s.pty.output().len();
@@ -331,9 +326,8 @@ fn type_into_the_restore_window(
 #[test]
 fn a_restore_gate_left_shut_aborts_hoh() -> R {
     use std::os::unix::process::ExitStatusExt;
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let gate = home.path().join("gate");
     let gate_env = gate.to_str().ok_or("gate path")?;
     let mut s = open(
@@ -356,9 +350,8 @@ fn a_restore_gate_left_shut_aborts_hoh() -> R {
 /// so input typed while it restores the terminal stays unread (M1T08R-12).
 #[test]
 fn input_typed_while_the_tui_restores_the_terminal_is_left_for_the_shell() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let gate = home.path().join("gate");
     let gate_env = gate.to_str().ok_or("gate path")?;
     let mut s = open(
@@ -384,9 +377,8 @@ fn input_typed_while_the_tui_restores_the_terminal_is_left_for_the_shell() -> R 
 /// hoh at once, and what is typed while it restores the terminal stays for the shell (M1T08R-13).
 #[test]
 fn an_unfinished_escape_sequence_holds_up_neither_the_exit_nor_the_next_input() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let gate = home.path().join("gate");
     let gate_env = gate.to_str().ok_or("gate path")?;
     let mut s = open(
@@ -410,9 +402,8 @@ fn an_unfinished_escape_sequence_holds_up_neither_the_exit_nor_the_next_input() 
 /// does) ends it before it reads anything typed after the signal (M1T08R-19).
 #[test]
 fn a_signal_while_output_is_held_leaves_later_input_for_the_shell() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let mut s = open(project.path(), home.path(), &[])?;
     // `open` returns once "host 已连接" appears from the first write(2) of the initial frame, before ratatui's
     // follow-up cursor-placement write(2) has necessarily returned; wait until the loop is polling stdin so
@@ -445,9 +436,8 @@ fn a_signal_while_output_is_held_leaves_later_input_for_the_shell() -> R {
 /// for (M1T08R-30, -33).
 #[test]
 fn a_sequence_split_by_a_slow_link_is_still_one_key() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let history = project.path().join(".hoh/input-history.jsonl");
     let mut s = open(project.path(), home.path(), &[])?;
     s.pty.send(b"one\r")?;
@@ -491,9 +481,8 @@ fn the_read_handshake_fails_when_nothing_reads() -> R {
 /// more, so what is typed while the hook restores it stays for the shell (M1T08R-14).
 #[test]
 fn input_typed_while_a_panic_restores_the_terminal_is_left_for_the_shell() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let gate = home.path().join("gate");
     let gate_env = gate.to_str().ok_or("gate path")?;
     let s = open(
@@ -517,9 +506,8 @@ fn input_typed_while_a_panic_restores_the_terminal_is_left_for_the_shell() -> R 
 /// A lone ESC is the Esc key once no more input follows it: Esc ends the reverse search (ADR-014 decision 1).
 #[test]
 fn a_lone_esc_is_the_esc_key() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let mut s = open(project.path(), home.path(), &[])?;
     let from = s.pty.output().len();
     s.pty.send(b"\x12")?;
@@ -534,9 +522,8 @@ fn a_lone_esc_is_the_esc_key() -> R {
 /// line in the history, with nothing left behind waiting for another key (M1T08R-25).
 #[test]
 fn a_burst_of_keys_is_taken_in_full() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let history = project.path().join(".hoh/input-history.jsonl");
     let mut s = open(project.path(), home.path(), &[])?;
     let line = "x".repeat(5000);
@@ -559,9 +546,8 @@ fn a_burst_of_keys_is_taken_in_full() -> R {
 /// signal flags; M1T08R-31).
 #[test]
 fn a_long_paste_is_drawn_at_once() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let mut s = open(project.path(), home.path(), &[])?;
     let from = s.pty.output().len();
     s.pty
@@ -580,9 +566,8 @@ fn a_long_paste_is_drawn_at_once() -> R {
 #[test]
 fn a_terminal_closed_under_the_tui_ends_it() -> R {
     for ctty in [true, false] {
-        let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-        // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-        let _daemons = Daemons(project.path().to_path_buf());
+        let home = tempfile::tempdir()?;
+        let project = Project::bare()?;
         let mut pty = Pty::new(30, 100)?;
         // Declared after the PTY, so dropped before it: a failure stops `hoh` first.
         let mut child = if ctty {
@@ -605,9 +590,8 @@ fn a_terminal_closed_under_the_tui_ends_it() -> R {
 
 #[test]
 fn a_panic_restores_the_terminal_before_its_message() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let s = open(project.path(), home.path(), &[("HOH_DEBUG_TUI_PANIC", "1")])?;
     s.pty.wait_for("HOH_DEBUG_TUI_PANIC", 0, WAIT)?;
     let out = s.pty.output();
@@ -624,9 +608,8 @@ fn a_panic_restores_the_terminal_before_its_message() -> R {
 #[test]
 fn sigint_from_outside_restores_the_terminal_and_exits_130() -> R {
     // In raw mode Ctrl+C is a key; a SIGINT can still come from another process.
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let s = open(project.path(), home.path(), &[])?;
     signal(&s.child, Signal::INT)?;
     assert_eq!(s.ended()?, Some(130));
@@ -649,8 +632,8 @@ fn the_tui_restores_the_terminal_before_it_says_what_its_stop_left_unfinished() 
     else {
         return prerequisites::missing("no linger record for this user, or no cgroup v2, here");
     };
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     // On the isolated PATH (`<home>/agents`): it knows only --version, so a scope is refused and the host is started
     // directly; the isolated XDG_RUNTIME_DIR (`<home>/run`) gets the manager's socket path.
     let agents = home.path().join("agents");
@@ -735,9 +718,8 @@ fn the_tui_restores_the_terminal_before_it_says_what_its_stop_left_unfinished() 
 
 #[test]
 fn a_test_that_fails_early_leaves_no_hoh_behind() -> R {
-    let (home, project) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    // Bare `hoh` starts the project's host if none runs: stopped however the test ends.
-    let _daemons = Daemons(project.path().to_path_buf());
+    let home = tempfile::tempdir()?;
+    let project = Project::bare()?;
     let s = open(project.path(), home.path(), &[])?;
     let pid = s.child.0.id();
     assert!(
@@ -873,10 +855,8 @@ fn open_attach(project: &Path, home: &Path) -> R<Session> {
 fn test_043_03_the_tui_leaves_on_sighup_sigterm_and_detach_with_the_host_and_agent_alive_and_the_run_unchanged()
 -> R {
     // AC-043-03: hoh's TUI attached to run R in a PTY while its FakeAgent works 60 s; the host and Agent pids recorded.
-    let dir = tempfile::Builder::new().prefix("hoh").tempdir()?;
-    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
-    std::fs::create_dir_all(&project)?;
-    std::fs::create_dir_all(&home)?;
+    let (project_owner, home) = Project::with_home()?;
+    let project = project_owner.path().to_path_buf();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -991,43 +971,217 @@ fn hosts_of(project: &Path) -> std::io::Result<Vec<u32>> {
     hoh_agents::identity::running_with(|c| c == wanted.as_bytes())
 }
 
-/// Stops the hosts the product started for a project when dropped, however the test ends (docs/adr/ADR-021.md
-/// decision 11, M2T06R-62, -154): each found by its command line, SIGTERM, then SIGKILL after 10 s.
+/// Stops every `hoh __host <project>` found by its command line: SIGTERM, then SIGKILL after 10 s. A failed
+/// listing stops nothing and asserts nothing. Idempotent (DC-ATTACH-HOST).
+fn stop_hosts(project: &Path) {
+    let signal = |pid: u32, signal: Signal| {
+        if let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, signal);
+        }
+    };
+    for pid in hosts_of(project).unwrap_or_default() {
+        signal(pid, Signal::TERM);
+    }
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while hosts_of(project).is_ok_and(|h| !h.is_empty()) && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for pid in hosts_of(project).unwrap_or_default() {
+        signal(pid, Signal::KILL);
+    }
+}
+
+/// An explicit early stop, where a test needs the host gone before the project owner drops. Its Drop is the same
+/// [`stop_hosts`] the owner runs.
 struct Daemons(std::path::PathBuf);
 
 impl Drop for Daemons {
     fn drop(&mut self) {
-        let signal = |pid: u32, signal: Signal| {
+        stop_hosts(&self.0);
+    }
+}
+
+/// Owns a project directory the product may start a host for. Drop stops every `hoh __host <project>` before the
+/// directory is removed (DC-ATTACH-HOST). [`Daemons`] is the same stop, earlier, where a test needs the host gone first.
+struct Project {
+    _dir: tempfile::TempDir,
+    at: std::path::PathBuf,
+}
+
+impl Project {
+    fn path(&self) -> &Path {
+        &self.at
+    }
+
+    /// The temporary directory is the project (the short path `tempfile` gives the PTY tests).
+    fn bare() -> R<Project> {
+        let dir = tempfile::tempdir()?;
+        let at = dir.path().to_path_buf();
+        Ok(Project { _dir: dir, at })
+    }
+
+    /// A short `hoh*` root so the host socket path fits: the project is `<root>/p`, the home `<root>/home`.
+    fn with_home() -> R<(Project, std::path::PathBuf)> {
+        let dir = tempfile::Builder::new().prefix("hoh").tempdir()?;
+        let at = dir.path().join("p");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&at)?;
+        std::fs::create_dir_all(&home)?;
+        Ok((Project { _dir: dir, at }, home))
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        stop_hosts(&self.at);
+    }
+}
+
+/// `hoh args…` with the PTY harness's isolated home, no terminal, to its end within 30 s (a host start is at most
+/// 10 s). Past that the child is killed and this is an error.
+fn hoh_out(project: &Path, home: &Path, args: &[&str]) -> R<std::process::Output> {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_hoh"));
+    pty::isolate(&mut command, home)?;
+    let child = command
+        .args(args)
+        .current_dir(project)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let (sent, got) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(child.wait_with_output());
+    });
+    let limit = Duration::from_secs(30);
+    match got.recv_timeout(limit) {
+        Ok(out) => Ok(out?),
+        Err(_) => {
             if let Some(pid) = i32::try_from(pid)
                 .ok()
                 .and_then(rustix::process::Pid::from_raw)
             {
-                let _ = rustix::process::kill_process(pid, signal);
+                let _ = rustix::process::kill_process(pid, Signal::KILL);
             }
-        };
-        // Cleanup only: a failed listing stops nothing and asserts nothing.
-        for pid in hosts_of(&self.0).unwrap_or_default() {
-            signal(pid, Signal::TERM);
-        }
-        let end = std::time::Instant::now() + Duration::from_secs(10);
-        while hosts_of(&self.0).is_ok_and(|h| !h.is_empty()) && std::time::Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        for pid in hosts_of(&self.0).unwrap_or_default() {
-            signal(pid, Signal::KILL);
+            let _ = got.recv_timeout(Duration::from_secs(5));
+            Err(format!("hoh {args:?} did not end within {limit:?}").into())
         }
     }
+}
+
+/// `hoh attach` starts the product host of `project`. No [`Daemons`] is constructed.
+fn attach_starts_a_host(project: &Project, home: &Path) -> R {
+    let out = hoh_out(
+        project.path(),
+        home,
+        &["-p", "x", "--detach", "--output", "json"],
+    )?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let run_id = run["run_id"].as_str().ok_or("no run_id")?.to_owned();
+    stop_hosts(project.path());
+    assert!(
+        hosts_of(project.path())?.is_empty(),
+        "the detach's host remains"
+    );
+    let attached = hoh_out(
+        project.path(),
+        home,
+        &["attach", &run_id, "--output", "json"],
+    )?;
+    assert_eq!(
+        attached.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&attached.stderr)
+    );
+    assert!(
+        !hosts_of(project.path())?.is_empty(),
+        "attach started no host"
+    );
+    Ok(())
+}
+
+fn assert_no_host_after(project: &Path, how: &str) -> R {
+    let left = hosts_of(project)?;
+    assert!(
+        left.is_empty(),
+        "hoh __host {} still running after the project owner dropped ({how}): {left:?}",
+        project.display()
+    );
+    Ok(())
+}
+
+#[test]
+fn an_error_before_any_daemons_guard_leaves_no_host_after_the_project_owner_drops() -> R {
+    // DC-ATTACH-HOST, the PTY harness: `hoh attach` starts the host, then Err before any Daemons. The project
+    // owner must stop it. No Daemons is constructed on this path.
+    let mut project_path = None;
+    let result = (|| -> R {
+        let (project, home) = Project::with_home()?;
+        project_path = Some(project.path().to_path_buf());
+        attach_starts_a_host(&project, &home)?;
+        Err("before any Daemons guard".into())
+    })();
+    match &result {
+        Err(error) if error.to_string() == "before any Daemons guard" => {}
+        other => return Err(format!("setup failed before a host was started: {other:?}").into()),
+    }
+    assert_no_host_after(&project_path.ok_or("the project was created")?, "Err")
+}
+
+#[test]
+fn a_panic_before_any_daemons_guard_leaves_no_host_after_the_project_owner_drops() -> R {
+    // The same when the test panics before any Daemons. The owner's Drop runs during unwind.
+    let project_path = std::sync::Mutex::new(None);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R {
+        let (project, home) = Project::with_home()?;
+        *project_path
+            .lock()
+            .map_err(|e| format!("lock poisoned: {e}"))? = Some(project.path().to_path_buf());
+        attach_starts_a_host(&project, &home)?;
+        panic!("before any Daemons guard");
+    }));
+    let message = match panicked {
+        Err(message) => message,
+        Ok(other) => {
+            return Err(format!("the path must panic before a Daemons guard: {other:?}").into());
+        }
+    };
+    let text = message
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| message.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("");
+    assert!(
+        text.contains("before any Daemons guard"),
+        "unexpected panic: {text}"
+    );
+    assert_no_host_after(
+        &project_path
+            .lock()
+            .map_err(|e| format!("lock poisoned: {e}"))?
+            .clone()
+            .ok_or("project")?,
+        "panic",
+    )
 }
 
 #[test]
 fn a_host_started_by_a_detach_in_a_terminal_outlives_its_hang_up() -> R {
     // CR-010 decision 2 (REQ-005 behaviour 2): supplementary detach evidence, no TEST id (AC-005-01 is M2-T13's).
-    let dir = tempfile::Builder::new().prefix("hoh").tempdir()?;
-    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
-    std::fs::create_dir_all(&project)?;
-    std::fs::create_dir_all(&home)?;
+    let (project_owner, home) = Project::with_home()?;
+    let project = project_owner.path().to_path_buf();
     // The host the detach starts is stopped however the test ends, found by its command line (M2T06R-257).
-    let _daemons = Daemons(project.clone());
     let mut pty = Pty::new(30, 100)?;
     let mut client = spawn_in(
         &pty,
@@ -1124,11 +1278,8 @@ impl Drop for WriteLock {
 /// ends at once with `code`, the terminal as it was (the Workspace never entered), and the host goes on in the
 /// background and becomes ready once the lock goes.
 fn a_signal_while_the_attachs_host_starts_ends_it(sig: Signal, code: i32) -> R {
-    let dir = tempfile::Builder::new().prefix("hoh").tempdir()?;
-    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
-    std::fs::create_dir_all(&project)?;
-    std::fs::create_dir_all(&home)?;
-    let _daemons = Daemons(project.clone());
+    let (project_owner, home) = Project::with_home()?;
+    let project = project_owner.path().to_path_buf();
     // A run, and its host stopped: the attach starts the next one.
     let detach_pty = Pty::new(30, 100)?;
     let mut detach = spawn_in(
@@ -1234,11 +1385,8 @@ fn a_signal_while_the_attach_waits_behind_the_start_lock_ends_it_with_the_termin
     // ADR-031's design correction (client signals), rules 2 and 3 (CLT-100): `hoh attach <run>` with a terminal, its
     // host's start held behind the project's start lock another client holds, takes SIGTERM: 143 within 2 s, said as
     // REQ-004 says it (nothing was attached), the Workspace never entered, the terminal's attributes as they were.
-    let dir = tempfile::Builder::new().prefix("hoh").tempdir()?;
-    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
-    std::fs::create_dir_all(&project)?;
-    std::fs::create_dir_all(&home)?;
-    let _daemons = Daemons(project.clone());
+    let (project_owner, home) = Project::with_home()?;
+    let project = project_owner.path().to_path_buf();
     let detach_pty = Pty::new(30, 100)?;
     let mut detach = spawn_in(
         &detach_pty,
@@ -1359,16 +1507,13 @@ fn choose(s: &mut Session, down: usize, said: &str) -> R {
 fn the_tuis_pause_and_cancel_choices_send_their_own_commands_and_it_stays_attached() -> R {
     // M2T06R-55 (ADR-021 decision 10): R RUNNING with nothing running. 暂停 sends PauseRun (R reaches PAUSED), then
     // 取消任务 sends CancelRun (R reaches CANCELLED); the TUI stays attached through both and shows the run's events.
-    let dir = tempfile::Builder::new().prefix("hoh").tempdir()?;
-    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
-    std::fs::create_dir_all(&project)?;
-    std::fs::create_dir_all(&home)?;
+    let (project_owner, home) = Project::with_home()?;
+    let project = project_owner.path().to_path_buf();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
     // The TUI starts a product host if it finds none: stopped however the test ends.
-    let _daemons = Daemons(project.clone());
     let host = runtime.block_on(hoh_app::host::Host::start(in_process(&project)))?;
     sqlite(
         &project.join(".hoh/state.db"),
@@ -1409,10 +1554,8 @@ fn an_attached_tui_goes_on_with_its_run_through_a_host_started_again() -> R {
     // M2T06R-04 (REQ-005 behaviour 3, ADR-021 decisions 4 and 10): the TUI attached to R (PAUSED), its host stopped
     // normally and another started (another token). The TUI shows the run's next event, received from the new host,
     // and its pause is accepted there.
-    let dir = tempfile::Builder::new().prefix("hoh").tempdir()?;
-    let (project, home) = (dir.path().join("p"), dir.path().join("home"));
-    std::fs::create_dir_all(&project)?;
-    std::fs::create_dir_all(&home)?;
+    let (project_owner, home) = Project::with_home()?;
+    let project = project_owner.path().to_path_buf();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1429,7 +1572,6 @@ fn an_attached_tui_goes_on_with_its_run_through_a_host_started_again() -> R {
         config
     };
     // The TUI starts a product host if it finds none (its host stopped): stopped however the test ends.
-    let _daemons = Daemons(project.clone());
     let first = runtime.block_on(hoh_app::host::Host::start(config()))?;
     sqlite(
         &project.join(".hoh/state.db"),

@@ -192,6 +192,14 @@ impl Env {
     }
 }
 
+impl Drop for Env {
+    /// Every `hoh __host <project>` of this project is stopped before the directory is removed (DC-ATTACH-HOST).
+    /// [`Daemons`] is the same stop, used only where a test needs the host gone before this Drop.
+    fn drop(&mut self) {
+        stop_hosts(&self.project());
+    }
+}
+
 /// The `hoh __host <project>` processes of `project`, by their command lines; a copy a process forked and that has not
 /// exec'd yet is none, and a failed listing is an error (`identity::running_with`; ADR-022 decision 10, v2).
 fn hosts_of(project: &Path) -> R<Vec<u32>> {
@@ -201,32 +209,137 @@ fn hosts_of(project: &Path) -> R<Vec<u32>> {
     })?)
 }
 
-/// Stops the hosts the product started for a project when dropped, however the test ends: each checked by its
-/// command line first, SIGTERM, then SIGKILL after 10 s.
+/// Stops every `hoh __host <project>` found by its command line: SIGTERM, then SIGKILL after 10 s. A failed
+/// listing stops nothing and asserts nothing. Idempotent (DC-ATTACH-HOST): a second call finds nothing left.
+fn stop_hosts(project: &Path) {
+    let signal = |pid: u32, signal: rustix::process::Signal| {
+        if let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, signal);
+        }
+    };
+    for pid in hosts_of(project).unwrap_or_default() {
+        signal(pid, rustix::process::Signal::TERM);
+    }
+    let end = Instant::now() + Duration::from_secs(10);
+    while hosts_of(project).is_ok_and(|h| !h.is_empty()) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for pid in hosts_of(project).unwrap_or_default() {
+        signal(pid, rustix::process::Signal::KILL);
+    }
+}
+
+/// An explicit early stop, where a test needs the host gone before [`Env`] drops (for example
+/// `assert!(hosts_of(...).is_empty())`). Its Drop is the same [`stop_hosts`] the project owner runs.
 struct Daemons(PathBuf);
 
 impl Drop for Daemons {
     fn drop(&mut self) {
-        let signal = |pid: u32, signal: rustix::process::Signal| {
-            if let Some(pid) = i32::try_from(pid)
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-            {
-                let _ = rustix::process::kill_process(pid, signal);
-            }
-        };
-        // Cleanup only: a failed listing stops nothing and asserts nothing.
-        for pid in hosts_of(&self.0).unwrap_or_default() {
-            signal(pid, rustix::process::Signal::TERM);
-        }
-        let end = Instant::now() + Duration::from_secs(10);
-        while hosts_of(&self.0).is_ok_and(|h| !h.is_empty()) && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        for pid in hosts_of(&self.0).unwrap_or_default() {
-            signal(pid, rustix::process::Signal::KILL);
-        }
+        stop_hosts(&self.0);
     }
+}
+
+/// A run from `hoh -p --detach`, its host stopped here so a later `hoh attach` is what starts the one left behind.
+/// The stop is [`stop_hosts`], not a [`Daemons`] value that outlives this call.
+fn run_whose_host_was_stopped(env: &Env) -> R<String> {
+    let out = env.hoh(&["-p", "x", "--detach", "--output", "json"])?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run: Value = serde_json::from_slice(&out.stdout)?;
+    let run_id = run["run_id"].as_str().ok_or("no run_id")?.to_owned();
+    stop_hosts(&env.project());
+    assert!(
+        hosts_of(&env.project())?.is_empty(),
+        "the detach's host is still running"
+    );
+    Ok(run_id)
+}
+
+/// `hoh attach <run> --output json` starts the project's product host and then exits. No [`Daemons`].
+fn attach_starts_a_host(env: &Env) -> R {
+    let run_id = run_whose_host_was_stopped(env)?;
+    let attached = env.hoh(&["attach", &run_id, "--output", "json"])?;
+    assert_eq!(
+        attached.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&attached.stderr)
+    );
+    assert!(
+        !hosts_of(&env.project())?.is_empty(),
+        "attach started no host"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_error_before_any_daemons_guard_leaves_no_host_after_the_project_owner_drops() -> R {
+    // DC-ATTACH-HOST: a host `hoh attach` started, then `Err` before any Daemons, must be gone once Env drops.
+    let mut project = None;
+    let result = (|| -> R {
+        let env = Env::new()?;
+        project = Some(env.project());
+        attach_starts_a_host(&env)?;
+        Err("before any Daemons guard".into())
+    })();
+    match &result {
+        Err(error) if error.to_string() == "before any Daemons guard" => {}
+        other => return Err(format!("setup failed before a host was started: {other:?}").into()),
+    }
+    let project = project.ok_or("the project was created")?;
+    let left = hosts_of(&project)?;
+    assert!(
+        left.is_empty(),
+        "hoh __host {} still running after Env dropped: {left:?}",
+        project.display()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_panic_before_any_daemons_guard_leaves_no_host_after_the_project_owner_drops() -> R {
+    // DC-ATTACH-HOST: the same when the test panics before any Daemons. Env's Drop runs during unwind.
+    let project = std::sync::Mutex::new(None);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R {
+        let env = Env::new()?;
+        *project.lock().map_err(|e| format!("lock poisoned: {e}"))? = Some(env.project());
+        attach_starts_a_host(&env)?;
+        panic!("before any Daemons guard");
+    }));
+    let message = match panicked {
+        Err(message) => message,
+        Ok(other) => {
+            return Err(format!("the path must panic before a Daemons guard: {other:?}").into());
+        }
+    };
+    let text = message
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| message.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("");
+    assert!(
+        text.contains("before any Daemons guard"),
+        "unexpected panic: {text}"
+    );
+    let project = project
+        .lock()
+        .map_err(|e| format!("lock poisoned: {e}"))?
+        .clone()
+        .ok_or("project")?;
+    let left = hosts_of(&project)?;
+    assert!(
+        left.is_empty(),
+        "hoh __host {} still running after Env dropped on panic: {left:?}",
+        project.display()
+    );
+    Ok(())
 }
 
 fn python(db: &Path, script: &str, stdin: &str) -> R<String> {
@@ -542,7 +655,6 @@ fn a_signal_while_an_attach_waits_for_its_host_ends_it_at_once_with_its_code() -
     // not attach, nothing on stdout.
     for (signal, code) in ENDING {
         let env = Env::new()?;
-        let _daemons = Daemons(env.project());
         let run = paused_run(&env)?;
         let lock = StartLock::take(&env.project())?;
         let client = Kid(Some(
@@ -576,7 +688,6 @@ fn a_signal_while_the_follower_reconnects_ends_it_at_once_with_its_code() -> R {
     // with 143 or 130 and the REQ-004 hint naming R. Before, the reconnect's error after its 10 s ended it 69.
     for (signal, code) in ENDING {
         let env = Env::new()?;
-        let _daemons = Daemons(env.project());
         let run = paused_run(&env)?;
         let mut client = Kid(Some(
             env.command(&["attach", &run, "--output", "stream-json"])
@@ -847,7 +958,6 @@ fn a_signal_while_the_start_asks_systemd_run_leaves_no_probe_behind() -> R {
     };
     for (signal, code) in ENDING {
         let env = Env::new()?;
-        let _daemons = Daemons(env.project());
         let bin = env.dir.path().join("bin");
         std::fs::create_dir_all(&bin)?;
         let pid_file = env.dir.path().join("probe.pid");
@@ -918,7 +1028,6 @@ fn an_error_exit_says_its_whole_diagnostic_when_its_writer_was_held_until_the_ex
     // found (64), an invalid configuration's place (78), and the detach's hint to attach again. The design before C
     // dropped them at the exit (its red is shown by a writer that drops its own words at the exit).
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let holds = env.dir.path().join("holds");
     std::fs::create_dir_all(&holds)?;
     let held = |args: &[&str]| -> R<Output> {
@@ -1042,7 +1151,6 @@ fn an_attachs_candidate_list_and_a_held_start_lock_are_said_whole_after_a_held_w
     // from and no terminal ends 64 with its whole candidate list (both runs named); `-p` behind a start lock another
     // client holds ends 69 with its whole diagnostic. A writer that drops its own words at the exit makes this red.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let holds = env.dir.path().join("holds");
     std::fs::create_dir_all(&holds)?;
     let held = |args: &[&str]| -> R<Output> {
@@ -1100,7 +1208,6 @@ fn an_attachs_signal_exit_says_rule_twos_sentence_whole_to_a_reader_that_reads()
     // (so nothing but the client's own words goes to stderr) takes SIGTERM while its reader keeps reading: rule 2's
     // sentence, whole, is all it says, and it ends 143.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let out = env.hoh(&["-p", "x", "--detach"])?;
     assert_eq!(
         out.status.code(),
@@ -1184,7 +1291,6 @@ fn a_signal_between_a_helpers_spawn_and_its_registration_leaves_it_ended() -> R 
         return prerequisites::missing("no linger record for this user, or no cgroup v2, here");
     };
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let (path, runtime, pid_file) = sleeping_systemd_run(&env)?;
     let holds = env.dir.path().join("holds");
     std::fs::create_dir_all(&holds)?;
@@ -1239,7 +1345,6 @@ fn a_helper_spawn_that_failed_is_not_held_as_spawned() -> R {
         return prerequisites::missing("no linger record for this user, or no cgroup v2, here");
     };
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let (path, runtime, pid_file) = sleeping_systemd_run(&env)?;
     let busy = std::fs::OpenOptions::new()
         .append(true)
@@ -1300,7 +1405,6 @@ fn a_helper_start_in_flight_past_the_stops_bound_is_said_and_the_client_ends() -
         return prerequisites::missing("no linger record for this user, or no cgroup v2, here");
     };
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let (path, runtime, _) = sleeping_systemd_run(&env)?;
     let holds = env.dir.path().join("holds");
     std::fs::create_dir_all(&holds)?;
@@ -1363,7 +1467,6 @@ fn a_host_start_that_comes_after_the_stop_starts_no_host() -> R {
     // stop began before it asked for its ticket), so no host is started, and the client ends with 143. Before, the
     // start's own check had passed before the stop, so it spawned a host after the client let go of its helpers.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let holds = env.dir.path().join("holds");
     std::fs::create_dir_all(&holds)?;
     std::fs::write(holds.join("before-launch"), "")?;
@@ -1549,7 +1652,6 @@ fn a_host_an_attach_started_is_reaped_when_it_ends_while_the_attach_lives() -> R
     // attach starts the host and follows R; the host is ended by its recorded identity (its number and start time,
     // ADR-022 decision 10); while the attach still runs, /proc has no entry for it any more.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let out = env.hoh(&["-p", "x", "--detach", "--output", "json"])?;
     assert_eq!(
         out.status.code(),
@@ -1670,7 +1772,6 @@ fn detach_starts_a_host_of_its_own_session_and_prints_one_object_after_the_commi
     // no approved specification: its first run is BLOCKED on its question runtime:no_spec in StartRun's own commit, the
     // 202 body's revision 1 (docs/adr/ADR-031.md decision 1).
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let started = Instant::now();
     let out = env.hoh(&["-p", "完成fixture目标", "--detach", "--output", "json"])?;
     assert!(
@@ -1799,7 +1900,6 @@ fn test_005_02_concurrent_attaches_start_exactly_one_host_and_see_the_same_event
     // AC-005-02: R PAUSED with nothing running, its host stopped normally (host_epoch N), the agents fakes (Env); three
     // attaches without a TTY start within 50 ms and stay 10 s.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let out = env.hoh(&["-p", "x", "--detach", "--output", "json"])?;
     assert_eq!(
         out.status.code(),
@@ -2098,8 +2198,6 @@ async fn test_005_03_an_attach_without_a_tty_lists_two_runs_and_an_unknown_id_is
 {
     // AC-005-03: a host with two runs not ended; stdin and stdout are pipes.
     let env = Env::new()?;
-    // A product host this test's commands would start is stopped however the test ends (M2T06R-62).
-    let _daemons = Daemons(env.project());
     let host = Host::start(config(&env.project())).await?;
     execute(
         &env.project(),
@@ -2261,8 +2359,6 @@ async fn an_attach_to_a_run_that_ended_shows_every_event_of_it_before_it_exits()
     // between another run's, its run.result its last. The follow replays all of R's events, in order, each marked a
     // replay (all are at or before the watermark), and exits with the result's code at the result, not after a wait.
     let env = Env::new()?;
-    // A product host this test's commands would start is stopped however the test ends (M2T06R-62).
-    let _daemons = Daemons(env.project());
     let host = Host::start(config(&env.project())).await?;
     execute(
         &env.project(),
@@ -2314,7 +2410,6 @@ async fn an_attach_to_a_run_that_ended_with_no_result_ends_after_the_quiet_wait(
     // Decision 12: a run that ended before run results were written keeps the quiet fallback: after its replay and a
     // quiet wait, its state ends the follow (text: the run and its state on stdout).
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let host = Host::start(config(&env.project())).await?;
     execute(
         &env.project(),
@@ -2376,7 +2471,6 @@ async fn an_attach_ends_at_a_result_past_its_watermark_never_at_an_older_stop() 
     // Resumed and paused again, its new result (past W0) does, with 6. Lines up to W0 replay history; later ones not.
     // An INCOMPLETE run's old result does not end it either; a signal ends that follow, which sends nothing.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let host = Host::start(config(&env.project())).await?;
     execute(
         &env.project(),
@@ -2472,7 +2566,6 @@ async fn an_attach_in_json_prints_the_runs_result_as_of_now_and_exits_0() -> R {
     // exit code null for a run at work and the state's for a stopped one; last_event_seq the watermark. A snapshot:
     // 0 whatever the state.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let host = Host::start(config(&env.project())).await?;
     execute(
         &env.project(),
@@ -2574,7 +2667,6 @@ async fn an_attach_forwards_its_runs_native_stderr_to_stderr_only_and_a_full_std
     // `*stderr.log` forwarded to the client's stderr, never its stdout; with 10 MiB of it and a stderr nobody reads, the
     // follow still shows every event and exits at the result, the forwarding given at most its bound.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let host = Host::start(config(&env.project())).await?;
     execute(
         &env.project(),
@@ -2652,8 +2744,6 @@ async fn an_attach_without_a_run_id_looks_at_every_page_of_runs() -> R {
     // M2T06R-05 (REQ-005 failure mode 3): 501 runs, only the oldest and the newest not ended, a page holding 500. The
     // two are listed on stderr and none is picked.
     let env = Env::new()?;
-    // A product host this test's commands would start is stopped however the test ends (M2T06R-62).
-    let _daemons = Daemons(env.project());
     let host = Host::start(config(&env.project())).await?;
     execute(
         &env.project(),
@@ -2685,7 +2775,6 @@ async fn an_attach_to_an_id_that_names_no_run_is_run_not_found_whatever_its_char
     // M2T06R-54 (REQ-005 failure mode 2): R1 exists; ids that are R1 with URL syntax after it, or have a space, name no
     // run: RUN_NOT_FOUND, 64, nothing printed on stdout.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let host = Host::start(config(&env.project())).await?;
     execute(
         &env.project(),
@@ -2711,7 +2800,6 @@ async fn doctor_reports_how_the_running_host_tracks_attempts_not_what_a_start_wo
     // delegated here (a test run from a login session or CI); the user's systemd manager may well answer, so a check
     // before a start would expect a cgroup, but doctor reports the running host's own record: proc, with a warning.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let host = Host::start(config(&env.project())).await?;
     let record: Value = serde_json::from_str(&std::fs::read_to_string(
         env.project().join(".hoh/host.json"),
@@ -2835,7 +2923,6 @@ fn a_host_the_client_starts_runs_in_a_delegated_scope_when_it_can_and_records_it
     // the user's manager answers and the user lingers; the host is then in a scope of its own, delegated, and records
     // cgroup tracking. Where that cannot be had it is started directly and records the proc scan.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let path = std::env::var_os("PATH").unwrap_or_default();
     let out = finish(
         with_manager(&env, &["-p", "x", "--detach", "--output", "json"], &path)
@@ -2876,7 +2963,6 @@ fn a_host_started_in_a_scope_lives_on_when_its_client_takes_a_signal() -> R {
         return prerequisites::missing("no user manager with linger and systemd-run here");
     }
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let holds = env.dir.path().join("holds");
     std::fs::create_dir_all(&holds)?;
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -2925,7 +3011,6 @@ fn a_host_whose_scope_is_refused_is_started_directly_and_records_the_proc_scan()
     // M2T06R-454 (decision 2): systemd-run fails (here a stand-in that knows only --version); the client starts the
     // host directly, which records the degraded tracking; the detach still succeeds.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let bin = env.dir.path().join("bin");
     std::fs::create_dir_all(&bin)?;
     let fake = bin.join("systemd-run");
@@ -2967,7 +3052,6 @@ fn a_host_is_not_started_in_the_users_manager_when_the_user_does_not_linger() ->
     // last session. Here a user name with no linger record: the host is started directly and records the proc scan;
     // doctor says why.
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut command = with_manager(&env, &["-p", "x", "--detach", "--output", "json"], &path);
     command.env("USER", "hoh-test-no-such-user");
@@ -3009,7 +3093,8 @@ fn a_host_is_not_started_in_the_users_manager_when_the_user_does_not_linger() ->
             .any(|w| w.as_str().is_some_and(|w| w.contains("does not linger")))
     });
     assert!(said, "{}", report["summary"]);
-    drop(_daemons);
+    // The host doctor just read is stopped here, before the project owner drops (the same stop).
+    drop(Daemons(env.project()));
     Ok(())
 }
 
@@ -3146,7 +3231,6 @@ fn a_host_start_does_not_wait_on_a_systemd_run_that_does_not_answer() -> R {
         return prerequisites::missing("no user systemd manager or no linger here");
     }
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let path = hanging_systemd_run(&env)?;
     let started = Instant::now();
     let out = finish(
@@ -3201,7 +3285,6 @@ fn doctor_and_the_hosts_record_say_how_systemd_run_failed() -> R {
         return prerequisites::missing("no user systemd manager, no linger or no cgroup v2 here");
     }
     let env = Env::new()?;
-    let _daemons = Daemons(env.project());
     let path = failing_systemd_run(&env)?;
     let said = |why: &str| {
         why.contains("systemd-run --version failed: ")
@@ -3333,8 +3416,6 @@ async fn test_005_05_a_startrun_whose_commit_fails_prints_nothing_and_leaves_no_
     let env = Env::new()?;
     let mut config = config(&env.project());
     config.store.faults = std::sync::Arc::new(FullDisk);
-    // A product host this test's commands would start is stopped however the test ends (M2T06R-62).
-    let _daemons = Daemons(env.project());
     let host = Host::start(config).await?;
     let mut command = env.isolated(&["-p", "目标", "--detach", "--output", "json"])?;
     let out = tokio::task::spawn_blocking(move || -> Result<Output, String> {
