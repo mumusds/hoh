@@ -14,7 +14,10 @@ jobs:
         python-version: ['3.11', '3.12', '3.13', '3.14']
     steps:
       # Pinned to reviewed commits (checkout v7.0.1, setup-python v7.1.0).
+      # The m4measure tests read blobs of the pinned old commit (fixture/pin.py).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: ${{ matrix.python-version }}
@@ -43,7 +46,10 @@ jobs:
     # 2 min under the 75 limit. 100 min leaves room without hiding a hang (no test or gate changes).
     timeout-minutes: 100
     steps:
+      # The m4measure tests read blobs of the pinned old commit (fixture/pin.py).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
       - run: rustup toolchain install  # installs the channel and components from rust-toolchain.toml
       # The Rust tests cross-check shapes with Python's jsonschema, date-time formats included (requirements-dev.txt);
       # the static check's persistence scan runs on this Python too.
