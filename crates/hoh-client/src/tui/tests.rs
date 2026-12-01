@@ -7069,6 +7069,10 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
     let pause = ex(PAUSE, &[], Some("PauseRun 已受理"), None);
     let discarded = [ex(USER, &[], None, Some(LOCAL))];
     let receipt_row = "#20 input.accepted";
+    // The row the `AcceptedEvent` start itself wrote: `input.accepted` (seq 10) naming `C` is
+    // the event that opened the exchange, and like every committed event of the run it has its
+    // own row in the transcript (the user echo alone is folded into its exchange instead).
+    let accepting_row = "#10 input.accepted";
     let fact = 1;
     // Every mismatching row is collected and the test fails once with the whole list (fix4):
     // stopping at the first red row left the rows after it unjudged, and a fix of that row
@@ -7591,6 +7595,11 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     &[accepted[0].clone(), pause.clone()],
                 ),
                 // ---------------- accepted by input.accepted naming C before the 202
+                // The start itself wrote the accepting event's row, `#10 input.accepted`: every
+                // committed event of the run has its own row (`Bound x EventCommand` expects
+                // the same row for the same event one step earlier), and a retired id's receipt
+                // "is only its own event row" (ADR-041 decision 49). Each row below is that row
+                // and then exactly what the fact adds: a second receipt row, or none.
                 (Start::AcceptedEvent, Act::Bound) => s(
                     Some(State::Accepted),
                     "",
@@ -7600,7 +7609,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     false,
                     None,
                     false,
-                    &[],
+                    &[accepting_row],
                     &[],
                     &[ex(
                         USER,
@@ -7618,7 +7627,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     false,
                     None,
                     false,
-                    &[],
+                    &[accepting_row],
                     &[],
                     &queued,
                 ),
@@ -7631,7 +7640,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     false,
                     None,
                     false,
-                    &[],
+                    &[accepting_row],
                     &[CR],
                     &[ex(
                         USER,
@@ -7649,7 +7658,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     false,
                     None,
                     false,
-                    &[receipt_row],
+                    &[accepting_row, receipt_row],
                     &[],
                     &queued,
                 ),
@@ -7662,7 +7671,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     false,
                     None,
                     false,
-                    &[],
+                    &[accepting_row],
                     &[],
                     &[ex(
                         USER,
@@ -7680,7 +7689,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     false,
                     None,
                     false,
-                    &[ECHO_ROW],
+                    &[accepting_row, ECHO_ROW],
                     &[],
                     &queued,
                 ),
@@ -7693,7 +7702,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     false,
                     None,
                     false,
-                    &[receipt_row],
+                    &[accepting_row, receipt_row],
                     &[],
                     &queued,
                 ),
@@ -7706,7 +7715,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     false,
                     None,
                     false,
-                    &[],
+                    &[accepting_row],
                     &[],
                     &[ex(USER, &[C, CI], Some("→ developer · 已排队"), Some(full))],
                 ),
@@ -7719,7 +7728,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     false,
                     None,
                     false,
-                    &[],
+                    &[accepting_row],
                     &[],
                     &[ex(
                         USER,
@@ -7737,7 +7746,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     false,
                     None,
                     false,
-                    &[],
+                    &[accepting_row],
                     &[],
                     &queued,
                 ),
@@ -7750,7 +7759,7 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     false,
                     None,
                     false,
-                    &[USER, "→ developer · 已排队"],
+                    &[accepting_row, USER, "→ developer · 已排队"],
                     &[],
                     &[queued[0].clone(), pause.clone()],
                 ),
@@ -7985,9 +7994,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
 /// with both values (fix4: the whole list of red rows is reported, field by field).
 fn gaps(after: &Seen, want: &Seen) -> Vec<String> {
     let field = |name: &str, observed: &dyn std::fmt::Debug, expected: &dyn std::fmt::Debug| {
-        (format!("{observed:?}") != format!("{expected:?}")).then(|| {
-            format!("{name}: observed {observed:?}, expected {expected:?}")
-        })
+        (format!("{observed:?}") != format!("{expected:?}"))
+            .then(|| format!("{name}: observed {observed:?}, expected {expected:?}"))
     };
     [
         field("state", &after.state, &want.state),
