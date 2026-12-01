@@ -335,13 +335,32 @@ pub(super) fn open_acceptance(
             run_id,
             &child_id(&issue_id, "opened"),
             crate::kinds::ProducedEventKind::IssueOpened,
-            &json!({"issue_id": issue_id, "candidate_id": candidate, "severity": "high", "fingerprint": fingerprint,
-                "source": "acceptance", "ac_id": ac, "test": test, "evidence_id": evidence}),
+            &acceptance_issue_payload(
+                &issue_id,
+                candidate,
+                &fingerprint,
+                ac,
+                test.as_deref(),
+                evidence.as_deref(),
+            ),
             super::writer::Intent::Progress,
         )?;
         opened.push(issue_id);
     }
     Ok(opened)
+}
+
+/// The payload of an acceptance Issue's `issue.opened` (see [`open_acceptance`]): no report and no attempt.
+pub fn acceptance_issue_payload(
+    issue_id: &str,
+    candidate: &str,
+    fingerprint: &str,
+    ac: &str,
+    test: Option<&str>,
+    evidence: Option<&str>,
+) -> Value {
+    json!({"issue_id": issue_id, "candidate_id": candidate, "severity": "high", "fingerprint": fingerprint,
+        "source": "acceptance", "ac_id": ac, "test": test, "evidence_id": evidence})
 }
 
 /// The evidence of the first FAIL row of AC `ac` on candidate `candidate` whose failing tests hold `test` (any FAIL
