@@ -59,6 +59,15 @@ fn blob(c: &Connection, b: &mut rusqlite::blob::Blob<'_>) {
     let _ = b.write_all_at(b"x", 0);
 }
 
+// CR-047: `trace::config_log` is an `unsafe fn`; forbid(unsafe_code) refuses any call of it.
+fn trace(m: &mut Connection) {
+    let _ = m.trace_v2(
+        rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+        None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+    );
+    rusqlite::trace::log(0, "canary");
+}
+
 fn rows(
     a: &mut Rows<'_>,
     b: Rows<'_>,

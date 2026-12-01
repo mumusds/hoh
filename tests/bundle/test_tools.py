@@ -1766,6 +1766,123 @@ impl Seek for ReadEventPayload<'_> {
     def test_new_rusqlite_features_need_the_boundary_extended(self):
         rc,res=self.run_scan({},features=['bundled','default','backup'])
         self.assertEqual(self.kinds(res),[('Cargo.lock','rusqlite-feature')])
+    CR047_OBSERVER='''//! The debug-only getRun statement observer (CR-047).
+#![cfg(debug_assertions)]
+#![deny(clippy::disallowed_methods)]
+
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use rusqlite::{Connection, Error};
+use std::sync::{Arc, Mutex, PoisonError};
+
+#[derive(Debug, Default)]
+pub(super) struct Sink(Arc<Mutex<Option<Vec<String>>>>);
+
+/// Install the statement trace on a read connection (a trace_v2 call in a comment is not one).
+pub(super) fn install(conn: &mut Connection) -> Result<Sink, Error> {
+    let sink = Sink::default();
+    let record = sink.0.clone();
+    #[allow(clippy::disallowed_methods)]
+    conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(move |event: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(_, sql) = event {
+                if let Some(statements) = record.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+                    statements.push(sql.to_owned());
+                }
+            }
+        }),
+    )?;
+    Ok(sink)
+}
+
+impl Sink {
+    pub(in crate::persistence) fn arm(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
+    }
+}
+'''
+    def test_cr047_trace_api_is_confined_to_the_debug_only_observer(self):
+        observer='crates/hoh-core/src/persistence/get_run_trace.rs'
+        safe=self.CR047_OBSERVER
+        trace=['bundled','default','trace']
+        rc,res=self.run_scan({observer:safe},features=trace)
+        self.assertEqual((rc,res['hits']),(0,[]))
+        pragma='let _: Result<i64, Error> = conn.pragma_query_value(None, "user_version", |r| r.get(0));\n    '
+        for label,text in {
+            # The observer outside #[cfg(debug_assertions)]: in a release cfg, or with no cfg at all.
+            'release-cfg':safe.replace('#![cfg(debug_assertions)]','#![cfg(not(debug_assertions))]'),
+            'no-cfg':safe.replace('#![cfg(debug_assertions)]\n',''),
+            'always-cfg':safe.replace('#![cfg(debug_assertions)]','#![cfg(any(debug_assertions, not(debug_assertions)))]'),
+            'no-deny':safe.replace('#![deny(clippy::disallowed_methods)]\n',''),
+            'allow-all':safe.replace('#![deny(clippy::disallowed_methods)]','#![deny(clippy::disallowed_methods)]\n#![allow(clippy::all)]'),
+            'second-allow':safe.replace('    pub(in crate::persistence) fn arm','    #[allow(clippy::disallowed_methods)]\n    pub(in crate::persistence) fn arm'),
+            'allow-elsewhere':safe.replace('    #[allow(clippy::disallowed_methods)]\n    conn.trace_v2','    conn.trace_v2').replace('    let record =','    #[allow(clippy::disallowed_methods)]\n    let record ='),
+            # A second trace_v2 site in the observer, on its own connection parameter or another.
+            'second-trace-site':safe+'fn again(c: &mut Connection) { let _ = c.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<\'_>)>); }\n',
+            'removal-call':safe.replace('    Ok(sink)','    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<\'_>)>)?;\n    Ok(sink)'),
+            # CR046I-301 canaries: a pragma on the connection, and on an alias of it.
+            'pragma':safe.replace('    let sink = Sink::default();','    '+pragma+'let sink = Sink::default();'),
+            'aliased-pragma':safe.replace('    let sink = Sink::default();','    let c = &*conn;\n    '+pragma.replace('conn.','c.')+'let sink = Sink::default();'),
+            'aliased-trace':safe.replace('    let sink = Sink::default();','    let c = conn;\n    let sink = Sink::default();').replace('    conn.trace_v2','    c.trace_v2'),
+            'other-method':safe.replace('    let sink = Sink::default();','    let _ = conn.is_autocommit();\n    let sink = Sink::default();'),
+            'second-connection':safe+'fn other(c: &Connection) -> bool { c.is_autocommit() }\n',
+            'crate-path':safe+'fn reader(r: &super::Reader) {}\n',
+            'crate-import':safe.replace('use std::sync','use super::sqlite_error;\nuse std::sync'),
+            'ffi-import':safe.replace('use std::sync','use rusqlite::ffi;\nuse std::sync'),
+            'rusqlite-path':safe+'fn log() { rusqlite::trace::log(0, "x"); }\n',
+            'module':safe+'mod inner { pub fn f() {} }\n',
+        }.items():
+            with self.subTest(label=label):
+                rc,res=self.run_scan({observer:text},features=trace)
+                self.assertEqual(rc,1,res)
+                self.assertIn((observer,'trace-boundary'),self.kinds(res))
+        outside='crates/hoh-core/src/persistence/other.rs'
+        for path,text in [
+            # A second trace_v2 site, in persistence, in its inline tests, in another member and in a test target.
+            (outside,'fn f(c: &mut rusqlite::Connection) { let _ = c.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, None::<fn(rusqlite::trace::TraceEvent<\'_>)>); }'),
+            (outside,'fn f() {}\n#[cfg(test)]\nmod tests {\n    fn t(c: &mut Connection) { let _ = c.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<\'_>)>); }\n}'),
+            ('crates/hoh-app/src/main.rs','fn main() { let mut c = open(); let _ = c.trace_v2(Default::default(), None::<fn(_)>); }'),
+            ('crates/hoh-app/tests/t.rs','#[test] fn t() { let _ = conn().trace_v2(Default::default(), None::<fn(_)>); }'),
+            # trace::log and trace::config_log, however imported.
+            (outside,'fn f() { rusqlite::trace::log(0, "x"); }'),
+            (outside,'use rusqlite::trace::log;\nfn f() { log(0, "x"); }'),
+            (outside,'use rusqlite::{Connection, trace};\nfn f() { trace::log(0, "x"); }'),
+            (outside,'use rusqlite::*;\nfn f() { trace::log(0, "x"); }'),
+            (outside,'use rusqlite::*;\nuse trace::{log as write_log};\nfn f() { write_log(0, "x"); }'),
+            (outside,'fn f() { let _ = unsafe { rusqlite::trace::config_log(None) }; }'),
+            (outside,'use rusqlite as r;\nfn f() { r::Connection::open_in_memory(); }'),
+            ('crates/hoh-agents/src/lib.rs','pub fn f(e: &rusqlite::trace::TraceEvent<\'_>) {}'),
+        ]:
+            with self.subTest(outside=text):
+                rc,res=self.run_scan({observer:safe,path:text},features=trace)
+                self.assertEqual(rc,1,res)
+                self.assertIn((path,'trace-boundary'),self.kinds(res))
+        # Not the trace API: persistence's own trace module, names that only contain the word, comments, literals.
+        rc,res=self.run_scan({observer:safe,
+                              outside:'pub use trace::{TaskItem, TasksPage};\nfn f(c: &Connection) { let _ = trace::tasks_page(c); let _ = super::trace::export(c); }\n'
+                                      '// conn.trace_v2(..) and rusqlite::trace::log are named only in this comment\n'
+                                      '#[cfg(debug_assertions)]\nmod get_run_trace;\npub use get_run_trace::{DebugGetRunTrace, observe as debug_observe_get_run_trace};\n'
+                                      'fn g() -> &\'static str { "trace_v2" }\n'},features=trace)
+        self.assertEqual((rc,res['hits']),(0,[]))
+        # The canary calls trace_v2 and trace::log on purpose: static.sh requires clippy to refuse each.
+        rc,res=self.run_scan({observer:safe,'crates/hoh-core/src/clippy_canary.rs':'fn t(m: &mut Connection) { let _ = m.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, None::<fn(rusqlite::trace::TraceEvent<\'_>)>); rusqlite::trace::log(0, "canary"); }'},features=trace)
+        self.assertEqual((rc,res['hits']),(0,[]))
+    def test_cr047_trace_functions_are_required_in_clippy_toml_and_the_canary(self):
+        sys.path.insert(0,str(ROOT/'scripts/product'))
+        import persistence_scan as ps
+        self.assertIn('trace',ps.KNOWN_RUSQLITE_FEATURES)
+        for path in ['rusqlite::Connection::trace_v2','rusqlite::trace::log','rusqlite::trace::config_log']:
+            with self.subTest(path=path):
+                self.assertIn(path,ps.REQUIRED)
+                rc,res=self.run_scan({},clippy=clippy_toml(skip=(path,)))
+                self.assertEqual(rc,1)
+                self.assertIn(('clippy.toml','clippy-config'),self.kinds(res))
+        # The canary must call trace_v2 and log; config_log is unsafe and refused by forbid(unsafe_code).
+        self.assertLessEqual({'rusqlite::Connection::trace_v2','rusqlite::trace::log'},ps.CANARY_REQUIRED)
+        self.assertNotIn('rusqlite::trace::config_log',ps.CANARY_REQUIRED)
+        canary=(ROOT/'crates/hoh-core/src/clippy_canary.rs').read_text()
+        self.assertIn('.trace_v2(',canary)
+        self.assertIn('rusqlite::trace::log(',canary)
     def test_members_are_found_from_metadata_and_path_or_include_are_hits(self):
         # M2T01R-14/-21: a member outside crates/, a module compiled through #[path], and include!.
         dirs={'hoh-core':'engine/hoh-core'}
