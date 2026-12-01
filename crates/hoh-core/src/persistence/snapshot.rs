@@ -24,7 +24,7 @@ pub struct AcceptanceView {
     pub candidate: Option<CandidateShown>,
     /// Every AC of the run's current approved revision, by id (ADR-033 Q4).
     pub acs: Vec<AcShown>,
-    /// The counted ACs whose label satisfies them.
+    /// The ACs that count in it ([`AcShown::passing`]).
     pub passing: usize,
     /// `passing` when the candidate is ACCEPTED, else 0.
     pub accepted: usize,
@@ -56,6 +56,10 @@ pub struct AcShown {
     pub why: Option<Why>,
     pub rows: Vec<RowShown>,
     pub counted: bool,
+    /// It counts in the view's `passing` (and so `accepted`): counted, its label satisfied, and each of its rows a
+    /// current chain by the trace's one result rule (`trace::result_facts` over the row's evidence; AC-013-03 "非current
+    /// 不计accepted", DC-T06S2c). Display only: the candidate's state and the round's decision do not read it.
+    pub passing: bool,
 }
 
 /// One acceptance row as a snapshot shows it.
@@ -336,8 +340,76 @@ fn scenario_checks(
     rows.collect::<Result<_, _>>().map_err(sqlite_error)
 }
 
+/// An evidence row's own link as a result binds it (DC-T06S2c): its candidate and that candidate's state (none without
+/// its row), its outcome, and whether its ArtifactRef resolves.
+struct EvidenceLink {
+    candidate: String,
+    state: Option<String>,
+    outcome: String,
+    artifact: bool,
+}
+
+/// Evidence `evidence_id`'s [`EvidenceLink`]; none without the evidence row.
+fn evidence_link(
+    conn: &Connection,
+    evidence_id: &str,
+) -> Result<Option<EvidenceLink>, PersistError> {
+    conn.query_row(
+        "SELECT e.candidate_id, c.state, e.outcome, a.artifact_id IS NOT NULL FROM evidence e \
+         LEFT JOIN candidates c ON c.candidate_id = e.candidate_id \
+         LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id WHERE e.evidence_id = ?1",
+        params![evidence_id],
+        |r| {
+            Ok(EvidenceLink {
+                candidate: r.get(0)?,
+                state: r.get(1)?,
+                outcome: r.get(2)?,
+                artifact: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(sqlite_error)
+}
+
+/// Whether every row of `rows` (results of revision `revision` on the run's current candidate `c`) is a current chain
+/// by the trace's one result rule over its evidence (`trace::result_facts`, DC-T06S2c item 2), and there is one.
+fn chains_current(
+    conn: &Connection,
+    revision: i64,
+    c: &Frozen,
+    rows: &[RowShown],
+) -> Result<bool, PersistError> {
+    let mut current = !rows.is_empty();
+    for row in rows {
+        let link = evidence_link(conn, &row.evidence_id)?;
+        let bound: Vec<crate::trace::EvidenceChain<'_>> = link
+            .iter()
+            .map(|e| crate::trace::EvidenceChain {
+                binding: crate::trace::Binding {
+                    revision: Some(revision),
+                    candidate_state: e.state.as_deref(),
+                    current: e.candidate == c.id,
+                },
+                outcome: &e.outcome,
+                artifact: e.artifact,
+                results: &[],
+            })
+            .collect();
+        let binding = crate::trace::Binding {
+            revision: Some(revision),
+            candidate_state: Some(&c.state),
+            current: true,
+        };
+        let facts = crate::trace::result_facts(&binding, revision, &row.status, &bound);
+        current &= crate::trace::label(facts) == crate::trace::TraceLabel::Current;
+    }
+    Ok(current)
+}
+
 /// The ACs of `scope` on candidate `c` as the display projection shows them (decision 2, no profile), with an
-/// unobserved claim where decision 3 finds one.
+/// unobserved claim where decision 3 finds one. None counts in `passing` yet: only [`view_in`] counts, on the run's
+/// current candidate.
 fn shown(
     conn: &Connection,
     run_id: &str,
@@ -373,6 +445,7 @@ fn shown(
             why: projected.why,
             rows,
             counted: a.counted,
+            passing: false,
         });
     }
     Ok(out)
@@ -456,7 +529,8 @@ fn checks(conn: &Connection, candidate: &str) -> Result<Vec<CheckShown>, Persist
 }
 
 /// [`AcceptanceView`] of run `run_id` inside the caller's read transaction, at `watermark` (decision 5): its latest
-/// candidate's labels for every AC in its scope; `passing` the counted ones satisfied, `accepted` that when the
+/// candidate's labels for every AC in its scope; `passing` the counted ones satisfied whose chains are current
+/// ([`AcShown::passing`]), `accepted` that when the
 /// candidate is ACCEPTED, `total` the counted ones; QA and the reviewer by `report_status`; each check's label. Without a
 /// candidate every AC is NOT_RUN and nothing passes. None when there is no such run.
 pub(super) fn view_in(
@@ -489,15 +563,15 @@ pub(super) fn view_in(
     let current = latest
         .as_ref()
         .filter(|c| current_digest.as_deref() == Some(c.spec_sha256.as_str()));
-    let (acs, qa, review, checks) = match (current, &spec_id) {
-        (Some(c), Some(spec_id)) => {
+    let (acs, qa, review, checks) = match (current, spec_id.as_deref().zip(spec_revision)) {
+        (Some(c), Some((spec_id, revision))) => {
             let (qa, review) = reports(conn, &c.id, Some(spec_id), &rounds)?;
-            (
-                shown(conn, run_id, spec_id, c, &scope, &rounds)?,
-                qa,
-                review,
-                checks(conn, &c.id)?,
-            )
+            let mut acs = shown(conn, run_id, spec_id, c, &scope, &rounds)?;
+            for a in &mut acs {
+                a.passing =
+                    a.counted && a.label.satisfied() && chains_current(conn, revision, c, &a.rows)?;
+            }
+            (acs, qa, review, checks(conn, &c.id)?)
         }
         (Some(c), None) => {
             let (qa, review) = reports(conn, &c.id, None, &rounds)?;
@@ -513,6 +587,7 @@ pub(super) fn view_in(
                     why: None,
                     rows: Vec::new(),
                     counted: a.counted,
+                    passing: false,
                 })
                 .collect(),
             Report::NotRun,
@@ -520,10 +595,7 @@ pub(super) fn view_in(
             Vec::new(),
         ),
     };
-    let passing = acs
-        .iter()
-        .filter(|a| a.counted && a.label.satisfied())
-        .count();
+    let passing = acs.iter().filter(|a| a.passing).count();
     let accepted = if latest.as_ref().is_some_and(|c| c.state == "ACCEPTED") {
         passing
     } else {
