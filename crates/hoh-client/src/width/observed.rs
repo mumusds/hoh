@@ -7,6 +7,9 @@ struct Input {
     schema_version: String,
     platform: String,
     path: String,
+    repetitions: u16,
+    raw_file: String,
+    raw_key: String,
     observations: Vec<Observation>,
     ranges: Vec<InputRange>,
     sequences: Vec<InputSequence>,
@@ -15,6 +18,55 @@ struct Input {
 struct Observation {
     cells: Option<u16>,
     unsafe_reasons: Vec<String>,
+    cases: Vec<Case>,
+}
+// Deserialize the observation shape, without reimplementing the terminal's safety classifier in the client.
+#[derive(Deserialize)]
+struct Case {
+    start: [u16; 2],
+    copies: u16,
+    #[serde(rename = "before_ruler")]
+    _before: Stage,
+    #[serde(rename = "after_ruler")]
+    _after: Stage,
+}
+#[derive(Deserialize)]
+struct Stage {
+    #[serde(rename = "outer")]
+    _outer: Screen,
+    #[serde(rename = "pane")]
+    _pane: Option<Pane>,
+    #[serde(rename = "dsr")]
+    _dsr: Option<[u16; 2]>,
+}
+#[derive(Deserialize)]
+struct Screen {
+    #[serde(rename = "cursor")]
+    _cursor: [u16; 2],
+    #[serde(rename = "cells")]
+    _cells: Vec<(u16, u16, Vec<i64>, bool, bool)>,
+}
+#[derive(Deserialize)]
+struct Pane {
+    #[serde(rename = "origin")]
+    _origin: [u16; 2],
+    #[serde(rename = "cursor")]
+    _cursor: [u16; 2],
+    #[serde(rename = "rows")]
+    _rows: Vec<Vec<i64>>,
+}
+
+fn check_cases(cases: &[Case]) -> Result<(), TableError> {
+    let expected = [([1, 0], 1), ([1, 5], 1), ([1, 5], 2), ([1, 127], 1)];
+    if cases.len() != expected.len()
+        || cases
+            .iter()
+            .zip(expected)
+            .any(|(case, (start, copies))| case.start != start || case.copies != copies)
+    {
+        return Err(invalid("missing or invalid measurement cases"));
+    }
+    Ok(())
 }
 #[derive(Deserialize)]
 struct InputRange {
@@ -40,6 +92,15 @@ impl PathTable {
         if input.schema_version != "1.0" || input.platform.is_empty() {
             return Err(invalid("invalid table identity"));
         }
+        if input.repetitions < 2
+            || input.raw_file != format!("raw/{}.jsonl.gz", input.path)
+            || input.raw_key.trim().is_empty()
+        {
+            return Err(invalid("missing repetitions or raw record reference"));
+        }
+        if input.ranges.is_empty() && input.sequences.is_empty() {
+            return Err(invalid("empty measurement table"));
+        }
         let path = match input.path.as_str() {
             "direct" => TerminalPath::Direct,
             "ssh" => TerminalPath::Ssh,
@@ -50,17 +111,20 @@ impl PathTable {
         let observations = input
             .observations
             .into_iter()
-            .map(
-                |value| match (value.cells, value.unsafe_reasons.is_empty()) {
+            .map(|value| {
+                check_cases(&value.cases)?;
+                match (value.cells, value.unsafe_reasons.is_empty()) {
                     (Some(cells), true) if cells > 0 => Ok(Measure::Cells(cells)),
                     (None, false) if value.unsafe_reasons.iter().all(|s| !s.is_empty()) => {
                         Ok(Measure::Unsafe)
                     }
                     _ => Err(invalid("inconsistent safe measurement or Unsafe reason")),
-                },
-            )
+                }
+            })
             .collect::<Result<Vec<_>, _>>()?;
-        let measure = |reference: usize| {
+        let mut used = std::collections::BTreeSet::new();
+        let mut measure = |reference: usize| {
+            used.insert(reference);
             observations
                 .get(reference)
                 .copied()
@@ -95,6 +159,9 @@ impl PathTable {
                 return Err(invalid("duplicate sequence"));
             }
         }
+        if used.len() != observations.len() {
+            return Err(invalid("unreferenced observation"));
+        }
         Ok(Self {
             platform: input.platform,
             path,
@@ -112,12 +179,20 @@ mod tests {
     use serde_json::{Value, json};
 
     fn fixture() -> Value {
-        json!({"schema_version":"1.0","platform":"synthetic","path":"direct",
+        let mut value = json!({"schema_version":"1.0","platform":"synthetic","path":"direct",
             "observations":[{"cells":1,"unsafe_reasons":[]},{"cells":null,"unsafe_reasons":["zero-span"]}],
             "ranges":[{"first":32,"last":126,"observation":0}],
             "sequences":[{"item":[101,769],"observation":1}],
             "raw_file":"raw/direct.jsonl.gz", "repetitions":2,
-            "raw_key":"hex code points"})
+            "raw_key":"hex code points"});
+        let stage = json!({"outer":{"cursor":[1,1],"cells":[]},"pane":null,"dsr":null});
+        let cases: Vec<_> = [(0,1),(5,1),(5,2),(127,1)].into_iter().map(|(col,copies)| {
+            json!({"start":[1,col],"copies":copies,"before_ruler":stage,"after_ruler":stage})
+        }).collect();
+        for observation in value["observations"].as_array_mut().unwrap() {
+            observation["cases"] = json!(cases);
+        }
+        value
     }
 
     #[test]
@@ -162,4 +237,67 @@ mod tests {
             );
         }
     }
+
+    fn reject_mutation(fault: &str) {
+        let mut value: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
+        ))
+        .unwrap();
+        match fault {
+            "repetitions" => value["repetitions"] = json!(1),
+            "raw-file" => {
+                value.as_object_mut().unwrap().remove("raw_file");
+            }
+            "raw-key" => {
+                value.as_object_mut().unwrap().remove("raw_key");
+            }
+            "empty-raw-file" => value["raw_file"] = json!(""),
+            "empty-raw-key" => value["raw_key"] = json!(" "),
+            "cases" => value["observations"][0]["cases"] = json!([]),
+            "missing-cases" => {
+                value["observations"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("cases");
+            }
+            "truncated-cases" => {
+                value["observations"][0]["cases"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
+            }
+            "empty" => {
+                value["ranges"] = json!([]);
+                value["sequences"] = json!([]);
+            }
+            "unreferenced" => {
+                let extra = value["observations"][0].clone();
+                value["observations"].as_array_mut().unwrap().push(extra);
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            PathTable::from_measurements_json(&serde_json::to_vec(&value).unwrap()).is_err(),
+            "accepted malformed committed table: {fault}"
+        );
+    }
+
+    macro_rules! mutation_test {
+        ($name:ident, $fault:literal) => {
+            #[test]
+            fn $name() {
+                reject_mutation($fault);
+            }
+        };
+    }
+    mutation_test!(reject_repetitions_below_two, "repetitions");
+    mutation_test!(reject_missing_raw_file, "raw-file");
+    mutation_test!(reject_missing_raw_key, "raw-key");
+    mutation_test!(reject_empty_raw_file, "empty-raw-file");
+    mutation_test!(reject_empty_raw_key, "empty-raw-key");
+    mutation_test!(reject_empty_cases, "cases");
+    mutation_test!(reject_missing_cases, "missing-cases");
+    mutation_test!(reject_truncated_cases, "truncated-cases");
+    mutation_test!(reject_empty_table, "empty");
+    mutation_test!(reject_unreferenced_observations, "unreferenced");
 }
