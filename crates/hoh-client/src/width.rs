@@ -17,6 +17,8 @@
 use std::collections::BTreeMap;
 use unicode_segmentation::UnicodeSegmentation;
 
+mod observed;
+
 /// The terminal paths every platform is measured on (CR-028 §4 four-path table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TerminalPath {
@@ -63,6 +65,8 @@ pub struct PathTable {
 /// Why tables were refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableError {
+    /// A malformed canonical observation table, including inconsistent safety or an invalid dictionary reference.
+    InvalidMeasurements(String),
     /// A range whose last code point is before its first.
     Reversed {
         first: u32,

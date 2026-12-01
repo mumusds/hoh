@@ -601,6 +601,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "hoh-terminal-width"
+version = "0.0.0"
+dependencies = [
+ "hoh-client",
+ "proptest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "signal-hook",
+ "vt100",
+]
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
