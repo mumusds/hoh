@@ -65,6 +65,10 @@ pub use commands::{sse_event_bytes, sse_event_json};
 pub use evidence_page::{EvidenceAcceptanceRow, EvidenceArtifactRef, EvidenceItem, EvidencePage};
 pub use input_page::{InputSourceRef, InputStateItem, InputsPage};
 pub use pages::{Cursor, CursorError, InputStatePageRef, QueryError, query_digest};
+#[cfg(debug_assertions)]
+pub use query_sql::counted::get_run_reads::{
+    DebugGetRunRead, DebugGetRunReadsGuard, install as debug_observe_get_run_reads,
+};
 pub use readiness::SpecQuestion;
 pub use timeline::{BlockDescriptor, BlockRef, TimelineFilter, TimelinePage};
 pub use ui::{UiIdentity, UiIndexStatus};
