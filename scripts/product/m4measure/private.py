@@ -553,11 +553,13 @@ class Private:
             except subprocess.TimeoutExpired:
                 self.child.kill()
                 self.child.wait()
-        bound = Deadline.after(MANAGER_WAIT)
-        while self.cgroup and lifecycle.cgroup_id(self.cgroup) and not bound.expired():
-            bound.sleep(0.05)
-        if self.cgroup and lifecycle.cgroup_id(self.cgroup):
-            out['problems'].append(f'outer scope cgroup {self.cgroup} still exists')
+        if self.cgroup:
+            # DC-R23d item 6 (M4T03R23-704): the cgroup gone within MANAGER_WAIT, judged by the wait primitive (a read
+            # that answers after the bound proves nothing).
+            gone = Deadline.after(MANAGER_WAIT).wait(lambda: not lifecycle.cgroup_id(self.cgroup), 0.05)
+            if not gone.ok:
+                out['problems'].append(f'outer scope cgroup {self.cgroup} still exists' if not gone.value else
+                                       f'outer scope cgroup {self.cgroup} gone only {gone.late:.3f} s after its bound')
         st = os.lstat(self.root) if self.root.exists() else None
         if st and (st.st_dev, st.st_ino) == self.root_id:
             out['root'] = lifecycle.remove_root(self.root)

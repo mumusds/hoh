@@ -268,15 +268,19 @@ def reap_pass(t: Tracked, unit: str, invocation: str, env: dict, kill_grace: flo
         steps['stop'] = systemctl(['stop', unit], env)
         stop.update(issued=True, systemctl=steps['stop'])
     order.append(stop)
-    end = Deadline.after(SETTLE_S)
-    while True:
+    last: dict = {}
+
+    def settled() -> bool:
         t.update()
-        state = show(unit, env)
-        settled = t.all_ended() and cgroup_empty() and not_ours(state, invocation)
-        if settled or end.reached():
-            break
-        end.sleep(0.05)
+        last['state'] = show(unit, env)
+        return t.all_ended() and cgroup_empty() and not_ours(last['state'], invocation)
+    # DC-R23d item 6 (M4T03R23-704): judged by the wait primitive, so a state read settled only after SETTLE_S is no
+    # settled state; what is still running is listed from the last read below.
+    settle = Deadline.after(SETTLE_S).wait(settled, 0.05)
+    state = last['state']
     problems = []
+    if settle.value and not settle.ok:
+        problems.append(f'{unit}: settled only {settle.late:.3f} s after its {SETTLE_S} s bound: unproven within it')
     if not t.all_ended():
         problems += [f'process {r["pid"]} did not end' for r in t.rows.values() if r['ended_mono'] is None]
     cg_state = lifecycle.cgroup_state(t.cgroup, t.ident)

@@ -5123,4 +5123,41 @@ class R23dHostLog(unittest.TestCase):
         r.poll();self.assertEqual(r.stream(),b'a'*10+b'b'*5);self.assertEqual(r.pending,{})
 
 
+class R23dSettle(unittest.TestCase):
+    """DC-R23d item 6 (M4T03R23-704): the two settle loops judge through the wait primitive, so a state first seen
+    settled after the bound (or only read after it) is no settled state: the preparation's reap pass and Private.close."""
+    def test_a_reap_pass_that_settles_only_after_its_bound_is_unproven(self):
+        import prepare_wrap
+        from unittest import mock
+        clock=FakeClock(self);calls=[]
+        settled={'exit':0,'Id':PrepareReap.UNIT,'LoadState':'not-found','ActiveState':'inactive','ControlGroup':'',
+                 'InvocationID':''}
+        def show(unit,env):
+            calls.append(clock.t)
+            if len(calls)>=2:   # the settle loop's read: it answers after the 30 s bound
+                clock.advance(prepare_wrap.SETTLE_S+1)
+            return settled
+        with mock.patch.object(prepare_wrap,'show',side_effect=show),\
+             mock.patch.object(prepare_wrap,'systemctl',return_value={'exit':0}):
+            proof=prepare_wrap.reap_pass(prepare_wrap.Tracked('/hoh-m4-prepare-bundle-absent.scope',(1,2),None),
+                                         PrepareReap.UNIT,'ours',{},0)
+        self.assertFalse(proof['ok'],proof);self.assertIn('after its',' '.join(proof['problems']))
+    def test_private_close_judges_the_outer_cgroup_gone_within_its_bound(self):
+        import private,lifecycle,owned,types
+        from unittest import mock
+        clock=FakeClock(self);calls=[]
+        p=private.Private.__new__(private.Private);p.child=None;p.cgroup='/hoh-m4-r23d.scope';p.scope='r23d.scope'
+        p.real_env={};p.root=tmpdir(self)/'absent';p.root_id=(0,0)
+        def cgroup_id(cg):
+            calls.append(clock.t)
+            if len(calls)<3:return 7   # the cgroup.kill step's two reads
+            if len(calls)==3:
+                clock.advance(private.MANAGER_WAIT+1)   # the first read of the settle loop answers after its bound
+            return None
+        with mock.patch.object(lifecycle,'cgroup_id',side_effect=cgroup_id),\
+             mock.patch.object(lifecycle,'cgroup_kill',return_value='killed'),\
+             mock.patch.object(owned,'run',return_value=types.SimpleNamespace(returncode=0)):
+            out=p.close()
+        self.assertFalse(out['ok'],out);self.assertIn('outer scope cgroup',' '.join(out['problems']))
+
 if __name__=='__main__':unittest.main()
