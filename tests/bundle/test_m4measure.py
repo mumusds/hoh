@@ -1733,6 +1733,124 @@ class ReferenceComparison(unittest.TestCase):
             finally:
                 if saved is not None:os.environ['HOH_M4_OUT']=saved
 
+class BlockBackend(unittest.TestCase):
+    """Fake sysfs trees for reference.block_backend. A plain disk or partition stays the disk's
+    device class. A device-mapper or md device with slaves is a stack. The CI shape (dm-0 over a
+    partition and a whole disk) is null on the pre-fix walk."""
+    def module(self):
+        import importlib
+        return importlib.import_module('reference')
+    def sysfs(self):
+        root=tmpdir(self)/'sys';(root/'dev'/'block').mkdir(parents=True);return root
+    def plain(self,model,vendor=None,typ=None):
+        return {'vendor':vendor,'model':model,'type':typ}
+    def link(self,path,target):
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.symlink_to(os.path.relpath(target,path.parent))
+    def dev(self,root,number,target):
+        self.link(root/'dev'/'block'/number,target)
+    def slave(self,stack,name,target):
+        self.link(stack/'slaves'/name,target)
+    def disk(self,root,rel,model,rotational='0',vendor=None,typ=None):
+        base=root/rel;base.mkdir(parents=True,exist_ok=True)
+        (base/'device').mkdir(exist_ok=True);(base/'device'/'model').write_text(model+'\n')
+        if vendor is not None:(base/'device'/'vendor').write_text(vendor+'\n')
+        if typ is not None:(base/'device'/'type').write_text(typ+'\n')
+        (base/'queue').mkdir(exist_ok=True);(base/'queue'/'rotational').write_text(str(rotational)+'\n')
+        return base
+    def stack_dev(self,root,name,rotational='0',mapper=None,level=None):
+        base=root/'devices'/'virtual'/'block'/name;base.mkdir(parents=True,exist_ok=True)
+        (base/'queue').mkdir(exist_ok=True);(base/'queue'/'rotational').write_text(str(rotational)+'\n')
+        if mapper is not None:
+            (base/'dm').mkdir(exist_ok=True);(base/'dm'/'name').write_text(mapper+'\n')
+        if level is not None:
+            (base/'md').mkdir(exist_ok=True);(base/'md'/'level').write_text(level+'\n')
+        return base
+    def nest(self,root,levels):
+        disk=self.disk(root,'devices/pci/sda','DISK',rotational='0',vendor='V',typ='0')
+        child=disk
+        for i in range(levels):
+            node=self.stack_dev(root,f'dm-{i}',rotational='1' if i==levels-1 else '0',mapper=f'n{i}')
+            self.slave(node,child.name,child);child=node
+        self.dev(root,'252:0',child)
+    def test_a_partition_of_a_plain_disk_is_the_parent(self):
+        r=self.module();root=self.sysfs()
+        disk=self.disk(root,'devices/pci/sda','QEMU HARDDISK',rotational='1',vendor='QEMU',typ='0')
+        part=disk/'sda2';part.mkdir();(part/'queue').mkdir();(part/'queue'/'rotational').write_text('0\n')
+        self.dev(root,'8:2',part)
+        self.assertEqual(r.block_backend(root,'8:2'),(self.plain('QEMU HARDDISK','QEMU','0'),'1'))
+    def test_mount_reads_the_given_sysfs_root(self):
+        r=self.module();root=self.sysfs()
+        _source,fs,dev=r._mount_fields(Path('/'))
+        disk=self.disk(root,'devices/pci/sentinel','SENTINEL-MODEL',rotational='0',vendor='SENTINEL',typ='0')
+        self.dev(root,dev,disk)
+        info,rotational=r.mount(Path('/'),root)
+        self.assertEqual(info['fs_type'],fs)
+        self.assertEqual(info['backend_class'],self.plain('SENTINEL-MODEL','SENTINEL','0'))
+        self.assertEqual(rotational,'0')
+    def test_ci_device_mapper_over_a_partition_and_a_whole_disk(self):
+        # Slave names sort nvme0n1p1 before nvme1n1. Canonical JSON sorts the EC2 disk first.
+        r=self.module();root=self.sysfs()
+        nvme0=self.disk(root,'devices/pci/nvme0n1','Amazon Elastic Block Store',rotational='0')
+        part=nvme0/'nvme0n1p1';part.mkdir();(part/'queue').mkdir();(part/'queue'/'rotational').write_text('9\n')
+        nvme1=self.disk(root,'devices/pci/nvme1n1','Amazon EC2 NVMe Instance Storage',rotational='0')
+        dm=self.stack_dev(root,'dm-0',rotational='1',mapper='cow-root')
+        self.slave(dm,'nvme0n1p1',part);self.slave(dm,'nvme1n1',nvme1)
+        self.dev(root,'252:0',dm)
+        elastic={'vendor':None,'model':'Amazon Elastic Block Store','type':None}
+        ec2={'vendor':None,'model':'Amazon EC2 NVMe Instance Storage','type':None}
+        backend,rotational=r.block_backend(root,'252:0')
+        self.assertEqual(rotational,'1')
+        self.assertEqual(backend,{'stack':'dm-0','name':'cow-root','members':[ec2,elastic]})
+    def test_nested_device_mapper_over_a_disk(self):
+        r=self.module();root=self.sysfs();self.nest(root,2)
+        disk=self.plain('DISK','V','0')
+        inner={'stack':'dm-0','name':'n0','members':[disk]}
+        self.assertEqual(r.block_backend(root,'252:0'),({'stack':'dm-1','name':'n1','members':[inner]},'1'))
+    def test_a_member_without_a_device_is_null(self):
+        r=self.module();root=self.sysfs()
+        orphan=root/'devices'/'virtual'/'block'/'loop0';orphan.mkdir(parents=True)
+        (orphan/'queue').mkdir();(orphan/'queue'/'rotational').write_text('0\n')
+        dm=self.stack_dev(root,'dm-0',rotational='1',mapper='bad')
+        self.slave(dm,'loop0',orphan);self.dev(root,'252:0',dm)
+        self.assertEqual(r.block_backend(root,'252:0'),(None,'1'))
+    def test_a_device_mapper_without_slaves_is_null(self):
+        r=self.module();root=self.sysfs()
+        dm=self.stack_dev(root,'dm-0',rotational='1',mapper='empty');(dm/'slaves').mkdir()
+        self.dev(root,'252:0',dm)
+        self.assertEqual(r.block_backend(root,'252:0'),(None,None))
+    def test_a_loop_device_is_null(self):
+        r=self.module();root=self.sysfs()
+        loop=root/'devices'/'virtual'/'block'/'loop0';loop.mkdir(parents=True)
+        (loop/'queue').mkdir();(loop/'queue'/'rotational').write_text('1\n')
+        self.dev(root,'7:0',loop)
+        self.assertEqual(r.block_backend(root,'7:0'),(None,None))
+    def test_eight_stack_levels_resolve_and_a_ninth_is_null(self):
+        r=self.module();root=self.sysfs();self.nest(root,8)
+        backend,rotational=r.block_backend(root,'252:0')
+        self.assertEqual(rotational,'1');node=backend
+        for i in range(7,-1,-1):
+            self.assertEqual(node['stack'],f'dm-{i}');self.assertEqual(node['name'],f'n{i}')
+            self.assertEqual(len(node['members']),1);node=node['members'][0]
+        self.assertEqual(node,self.plain('DISK','V','0'))
+        root=self.sysfs();self.nest(root,9)
+        backend,rotational=r.block_backend(root,'252:0')
+        self.assertIsNone(backend);self.assertEqual(rotational,'1')
+    def test_md_level_is_the_name_and_a_missing_name_is_null(self):
+        r=self.module();root=self.sysfs()
+        disk=self.disk(root,'devices/pci/sda','DISK',vendor='V',typ='0')
+        md=self.stack_dev(root,'md0',rotational='0',level='raid1')
+        self.slave(md,'sda',disk);self.dev(root,'9:0',md)
+        backend,rotational=r.block_backend(root,'9:0')
+        self.assertEqual(backend,{'stack':'md0','name':'raid1','members':[self.plain('DISK','V','0')]})
+        self.assertEqual(rotational,'0')
+        root=self.sysfs()
+        disk=self.disk(root,'devices/pci/sda','DISK',vendor='V',typ='0')
+        dm=self.stack_dev(root,'dm-0',rotational='0')
+        self.slave(dm,'sda',disk);self.dev(root,'252:0',dm)
+        backend,_rot=r.block_backend(root,'252:0')
+        self.assertEqual(backend['stack'],'dm-0');self.assertIsNone(backend['name'])
+
 class GroupTeardown(unittest.TestCase):
     def guardian(self):
         import guardian

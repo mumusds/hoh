@@ -1,7 +1,9 @@
 """ADR-042 decision 6: preflight hard matching, observation-only software versions and reference merge.
 
 Runtime affinities and cgroup limits are required reference keys, compared by the runtime envelope sampler (R2).
-No unobserved backend class is guessed: a missing sysfs readback fails closed. C5 records it without comparing.
+No unobserved backend class is guessed: a missing sysfs readback fails closed. A device-mapper or md
+device with slaves is a stack of those slaves, at most eight levels deep; a null member fails closed.
+C5 records it without comparing.
 """
 from __future__ import annotations
 import json, os, platform, re, subprocess, tomllib
@@ -81,8 +83,25 @@ def version(argv):
         return {'error': str(exc)}
 
 
-def mount(root):
-    root = root.resolve()
+# The outermost stack is level 1. One more level (depth index 8) fails closed.
+_STACK_LEVELS = 8
+
+
+def mount(root, sysfs=None):
+    """Mount identity of `root` and the block device's rotational.
+
+    `sysfs` defaults to `/sys`. A plain disk, or a partition of one, is that disk's `device`
+    vendor, model and type, as before. A device with no `device/` directory and a non-empty
+    `slaves/` directory (device-mapper or md) is a stack; its rotational is its own
+    `queue/rotational`.
+    """
+    source, fs_type, dev = _mount_fields(root)
+    backend, rotational = block_backend(Path('/sys') if sysfs is None else Path(sysfs), dev)
+    return {'mount_source': source, 'fs_type': fs_type, 'backend_class': backend}, rotational
+
+
+def _mount_fields(root):
+    root = Path(root).resolve()
     choices = []
     for line in Path('/proc/self/mountinfo').read_text().splitlines():
         before, after = line.split(' - ', 1)
@@ -94,12 +113,79 @@ def mount(root):
     if not choices:
         raise ValueError(f'no mount readback for {root}')
     _, source, fs_type, dev = max(choices)
-    block = Path('/sys/dev/block') / dev
-    block = block.resolve()
-    while block.parent != block and not (block / 'device').exists():
-        block = block.parent
+    return source, fs_type, dev
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'))
+
+
+def block_backend(sysfs, dev, depth=0):
+    """Backend class and rotational of block device `dev` (`major:minor`) under `sysfs`."""
+    root = Path(sysfs).resolve()
+    try:
+        block = (root / 'dev' / 'block' / str(dev)).resolve()
+    except OSError:
+        return None, None
+    if not block.is_relative_to(root):
+        return None, None
+    return _backend_at(block, root, depth)
+
+
+def _slaves(block):
+    """Resolved slave directories, `[]` when there are none, or None when one cannot be read."""
+    directory = block / 'slaves'
+    if not directory.is_dir():
+        return []
+    found = []
+    for entry in directory.iterdir():
+        try:
+            resolved = entry.resolve()
+        except OSError:
+            return None
+        if not resolved.exists():
+            return None
+        found.append(resolved)
+    return found
+
+
+def _disk_backend(block):
     backend = {k: read(block / 'device' / k) for k in ('vendor', 'model', 'type')}
-    return {'mount_source': source, 'fs_type': fs_type, 'backend_class': backend if any(v is not None for v in backend.values()) else None}, read(block / 'queue/rotational')
+    return backend if any(v is not None for v in backend.values()) else None
+
+
+def _stack_name(block):
+    name = read(block / 'dm' / 'name')
+    if name is None:
+        name = read(block / 'md' / 'level')
+    return name
+
+
+def _backend_at(block, root, depth):
+    while True:
+        if (block / 'device').exists():
+            return _disk_backend(block), read(block / 'queue/rotational')
+        slaves = _slaves(block)
+        rotational = read(block / 'queue/rotational')
+        if slaves is None:
+            return None, rotational
+        if slaves:
+            if depth >= _STACK_LEVELS:
+                return None, rotational
+            members = []
+            for slave in slaves:
+                if not slave.is_relative_to(root):
+                    return None, rotational
+                member, _member_rotational = _backend_at(slave, root, depth + 1)
+                if member is None:
+                    return None, rotational
+                members.append(member)
+            members.sort(key=_canonical)
+            return {'stack': block.name, 'name': _stack_name(block), 'members': members}, rotational
+        parent = block.parent
+        if parent == block or not parent.is_relative_to(root):
+            return None, None
+        block = parent
 
 
 def observe(repo: Path, root: Path):
