@@ -49,11 +49,11 @@ pub struct Temp {
 }
 
 impl Temp {
-    pub fn new() -> Result<Self> {
+    pub fn new(fallback_parent: &Path) -> Result<Self> {
         let path = PathBuf::from(string(
             Command::new("mktemp")
                 .args(["-d", "-p"])
-                .arg(development_parent()?)
+                .arg(development_parent(fallback_parent)?)
                 .arg("m4t07-s4a-XXXXXXXX"),
         )?);
         let meta = fs::symlink_metadata(&path)?;
@@ -73,15 +73,20 @@ impl Temp {
     }
 }
 
-pub fn development_parent() -> Result<PathBuf> {
+pub fn development_parent(fallback_parent: &Path) -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("HOH_WIDTH_TEMP_PARENT") {
         return Ok(PathBuf::from(path));
     }
-    let common = PathBuf::from(string(Command::new("git").args([
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-    ]))?);
+    let common = Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output();
+    let Ok(common) = common else {
+        return Ok(fallback_parent.to_owned());
+    };
+    if !common.status.success() {
+        return Ok(fallback_parent.to_owned());
+    }
+    let common = PathBuf::from(String::from_utf8(common.stdout)?.trim());
     Ok(common
         .parent()
         .and_then(Path::parent)
@@ -254,7 +259,8 @@ mod tests {
 
     #[test]
     fn an_error_preserves_completed_raw_records_and_the_gzip_trailer() {
-        let temp = Temp::new().unwrap();
+        let root = crate::repository_root(&std::env::current_dir().unwrap()).unwrap();
+        let temp = Temp::new(root.parent().unwrap()).unwrap();
         fs::create_dir(temp.path.join("raw")).unwrap();
         let failed = (|| -> Result {
             let mut raw = RawReport::new(&temp.path, "synthetic").unwrap();
