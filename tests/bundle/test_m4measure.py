@@ -1850,6 +1850,57 @@ class BlockBackend(unittest.TestCase):
         self.slave(dm,'sda',disk);self.dev(root,'252:0',dm)
         backend,_rot=r.block_backend(root,'252:0')
         self.assertEqual(backend['stack'],'dm-0');self.assertIsNone(backend['name'])
+    def test_sysfs_symlink_loop_in_slaves_is_null(self):
+        # M4T03CI-100, sysfs_probe case 02: slaves/a -> b -> a. Python 3.12 resolve() raises
+        # RuntimeError; the read fails closed to a null backend and this stack's rotational.
+        r=self.module();root=self.sysfs()
+        dm=self.stack_dev(root,'dm-0',rotational='1',mapper='loop')
+        slaves=dm/'slaves';slaves.mkdir();(slaves/'a').symlink_to('b');(slaves/'b').symlink_to('a')
+        self.dev(root,'252:0',dm)
+        self.assertEqual(r.block_backend(root,'252:0'),(None,'1'))
+    def test_sysfs_unreadable_slave_is_null(self):
+        # M4T03CI-100, sysfs_probe case 09: the slave directory is mode 000. Python 3.12
+        # Path.exists() raises PermissionError while walking that slave.
+        r=self.module();root=self.sysfs()
+        hidden=self.disk(root,'devices/private/unreadable','disk',vendor='vendor',typ='0')
+        dm=self.stack_dev(root,'dm-0',rotational='1',mapper='stack')
+        self.slave(dm,'unreadable',hidden);self.dev(root,'252:0',dm)
+        self.addCleanup(hidden.chmod,0o755);hidden.chmod(0)
+        self.assertEqual(r.block_backend(root,'252:0'),(None,'1'))
+    def test_sysfs_unreadable_slaves_directory_is_null(self):
+        # M4T03CI-100, sysfs_probe case 14: slaves/ is mode 000, so iterdir() raises
+        # PermissionError on 3.12 and 3.14. The top device's rotational is kept.
+        r=self.module();root=self.sysfs()
+        disk=self.disk(root,'devices/pci/good','disk',vendor='vendor',typ='0')
+        dm=self.stack_dev(root,'dm-0',rotational='1',mapper='stack')
+        self.slave(dm,'good',disk);slaves=dm/'slaves'
+        self.addCleanup(slaves.chmod,0o755);slaves.chmod(0)
+        self.dev(root,'252:0',dm)
+        self.assertEqual(r.block_backend(root,'252:0'),(None,'1'))
+    def test_members_follow_canonical_order_when_enumeration_is_reversed(self):
+        # M4T03CI-101: inject slaves/ in the reverse of the canonical member order. Readdir is
+        # not the oracle. Removing members.sort(key=_canonical) leaves the injected order.
+        from unittest.mock import patch
+        r=self.module();root=self.sysfs()
+        earlier=self.disk(root,'devices/pci/sda','A-model',vendor='V',typ='0')
+        later=self.disk(root,'devices/pci/sdb','B-model',vendor='V',typ='0')
+        dm=self.stack_dev(root,'dm-0',rotational='1',mapper='ordered')
+        self.slave(dm,'earlier',earlier);self.slave(dm,'later',later);self.dev(root,'252:0',dm)
+        member_a=self.plain('A-model','V','0');member_b=self.plain('B-model','V','0')
+        self.assertLess(r._canonical(member_a),r._canonical(member_b))
+        seen=[]
+        original=r.Path.iterdir
+        def iterdir(path):
+            entries=list(original(path))
+            if path.name=='slaves':
+                entries.sort(key=lambda entry: 0 if entry.name=='later' else 1)
+                seen.extend(entry.name for entry in entries)
+            return iter(entries)
+        with patch.object(r.Path,'iterdir',iterdir):
+            backend,rotational=r.block_backend(root,'252:0')
+        self.assertEqual(seen,['later','earlier'])
+        self.assertEqual(rotational,'1')
+        self.assertEqual(backend,{'stack':'dm-0','name':'ordered','members':[member_a,member_b]})
 
 class GroupTeardown(unittest.TestCase):
     def guardian(self):

@@ -3,6 +3,8 @@
 Runtime affinities and cgroup limits are required reference keys, compared by the runtime envelope sampler (R2).
 No unobserved backend class is guessed: a missing sysfs readback fails closed. A device-mapper or md
 device with slaves is a stack of those slaves, at most eight levels deep; a null member fails closed.
+A sysfs read in the block backend that raises OSError or RuntimeError fails closed the same way,
+keeping the top device's rotational once that device is known.
 C5 records it without comparing.
 """
 from __future__ import annotations
@@ -75,6 +77,14 @@ def read(path):
         return None
 
 
+def _sysfs_text(path):
+    """One sysfs file, or None when the read raises OSError or RuntimeError."""
+    try:
+        return Path(path).read_text().strip()
+    except (OSError, RuntimeError):
+        return None
+
+
 def version(argv):
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=10)
@@ -122,10 +132,10 @@ def _canonical(value):
 
 def block_backend(sysfs, dev, depth=0):
     """Backend class and rotational of block device `dev` (`major:minor`) under `sysfs`."""
-    root = Path(sysfs).resolve()
     try:
+        root = Path(sysfs).resolve()
         block = (root / 'dev' / 'block' / str(dev)).resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return None, None
     if not block.is_relative_to(root):
         return None, None
@@ -135,38 +145,42 @@ def block_backend(sysfs, dev, depth=0):
 def _slaves(block):
     """Resolved slave directories, `[]` when there are none, or None when one cannot be read."""
     directory = block / 'slaves'
-    if not directory.is_dir():
-        return []
-    found = []
-    for entry in directory.iterdir():
-        try:
+    try:
+        if not directory.is_dir():
+            return []
+        found = []
+        for entry in directory.iterdir():
             resolved = entry.resolve()
-        except OSError:
-            return None
-        if not resolved.exists():
-            return None
-        found.append(resolved)
-    return found
+            if not resolved.exists():
+                return None
+            found.append(resolved)
+        return found
+    except (OSError, RuntimeError):
+        return None
 
 
 def _disk_backend(block):
-    backend = {k: read(block / 'device' / k) for k in ('vendor', 'model', 'type')}
+    backend = {k: _sysfs_text(block / 'device' / k) for k in ('vendor', 'model', 'type')}
     return backend if any(v is not None for v in backend.values()) else None
 
 
 def _stack_name(block):
-    name = read(block / 'dm' / 'name')
+    name = _sysfs_text(block / 'dm' / 'name')
     if name is None:
-        name = read(block / 'md' / 'level')
+        name = _sysfs_text(block / 'md' / 'level')
     return name
 
 
 def _backend_at(block, root, depth):
     while True:
-        if (block / 'device').exists():
-            return _disk_backend(block), read(block / 'queue/rotational')
+        try:
+            has_device = (block / 'device').exists()
+        except (OSError, RuntimeError):
+            return None, _sysfs_text(block / 'queue/rotational')
+        if has_device:
+            return _disk_backend(block), _sysfs_text(block / 'queue/rotational')
         slaves = _slaves(block)
-        rotational = read(block / 'queue/rotational')
+        rotational = _sysfs_text(block / 'queue/rotational')
         if slaves is None:
             return None, rotational
         if slaves:
