@@ -322,9 +322,8 @@ pub(super) fn decide_in(
                 &effect,
                 &payload,
                 lease.as_ref(),
+                &crate::time::rfc3339_utc(context.now()),
             )?;
-            commit.events[0].payload["causation_id"] = json!(proposal.causation_id);
-            commit.events[0].payload["decided_at"] = json!(crate::time::rfc3339_utc(context.now()));
             if let Some(output_id) = output_id {
                 commit.events[0].payload["output_id"] = json!(output_id);
             }
@@ -506,6 +505,25 @@ fn resolve(
     }
 }
 
+/// The payload of `decision.applied` before its effect's own fields (the task, run, attempt or lease it moved; see
+/// [`applied`]) and its output id: decision `decision_id` of `kind` with its `payload`, answering `causation_id`,
+/// decided at `decided_at`.
+pub fn decision_applied_payload(
+    decision_id: &str,
+    kind: &str,
+    payload: &Value,
+    causation_id: Option<&str>,
+    decided_at: &str,
+) -> Value {
+    json!({
+        "decision_id": decision_id,
+        "kind": kind,
+        "payload": payload,
+        "causation_id": causation_id,
+        "decided_at": decided_at,
+    })
+}
+
 /// The task/run changes, the `decision.applied` event and the dispatch message of an accepted proposal. The run's
 /// compare-and-set comes first: every applied decision moves the revision the next proposal must name.
 fn applied(
@@ -515,6 +533,7 @@ fn applied(
     effect: &Effect,
     payload: &Value,
     lease: Option<&Leased>,
+    decided_at: &str,
 ) -> Result<Commit, PersistError> {
     let run_revision = to_i64(snapshot.run.revision, "run revision")?;
     let run = |change| StateCas {
@@ -529,11 +548,13 @@ fn applied(
             change: Change::Task(to),
         })
     };
-    let mut details = json!({
-        "decision_id": proposal.decision_id,
-        "kind": proposal.kind(),
-        "payload": payload,
-    });
+    let mut details = decision_applied_payload(
+        &proposal.decision_id,
+        proposal.kind(),
+        payload,
+        proposal.causation_id.as_deref(),
+        decided_at,
+    );
     let mut outbox = Vec::new();
     let cas = match effect {
         Effect::Dispatch {

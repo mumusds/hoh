@@ -25,9 +25,9 @@ mod consult;
 mod draft_approval;
 mod drafting;
 mod progress;
-pub use closing::{Reconciled, RecoveryOutcome};
+pub use closing::{Reconciled, RecoveryOutcome, iteration_completed_payload};
 pub use context::ReworkContext;
-pub use issues::Traced;
+pub use issues::{Traced, acceptance_issue_payload};
 mod commands;
 mod completion;
 mod context;
@@ -98,7 +98,7 @@ mod snapshot;
 mod spec;
 mod spec_review;
 mod spec_sources;
-pub use spec::{SpecAction, SpecFiles, SpecReadError, SpecRequest};
+pub use spec::{SpecAction, SpecFiles, SpecReadError, SpecRequest, spec_changed_payload};
 mod staffing;
 mod stall;
 mod suites;
@@ -161,7 +161,7 @@ pub use commands::{
     AcceptedCandidate, CommandOutcome, DegradedTracking, EventRow, HostStart, Input, ListedRun,
     RunProjection, RunRow, RunTarget, RunsPage, SubmitCommand,
 };
-pub use decide::{Decided, Fenced};
+pub use decide::{Decided, Fenced, decision_applied_payload};
 pub use inputs::runtime::{ChangeInput, ChangedInput};
 pub use inputs::{InputMove, InputRow, NewInput};
 #[cfg(debug_assertions)]

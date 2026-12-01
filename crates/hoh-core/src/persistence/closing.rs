@@ -1874,6 +1874,11 @@ pub(super) fn block_flaky(
     .map(drop)
 }
 
+/// The payload of `iteration.completed`: iteration `number` closed on `candidate` with `verdict` (see [`iteration`]).
+pub fn iteration_completed_payload(number: i64, candidate: &str, verdict: &str) -> Value {
+    json!({"iteration": number, "candidate_id": candidate, "verdict": verdict})
+}
+
 /// Candidate `candidate`'s one iteration, at its first conclusive result (decision 11, M2T16D-362, -657): a round closed
 /// `repair` or `invalidated`, or its join passable or failed (docs/adr/ADR-029.md decision 13; an inconclusive or flaky
 /// one is none); `iteration.completed` and an `iterations` row, the run's iteration usage counted (ADR-020). Nothing
@@ -1927,7 +1932,7 @@ pub(super) fn iteration(
                 event_id: id,
                 run_id: Some(run_id.to_owned()),
                 kind: crate::kinds::ProducedEventKind::IterationCompleted,
-                payload: json!({"iteration": number, "candidate_id": candidate, "verdict": verdict}),
+                payload: iteration_completed_payload(number, candidate, verdict),
             }],
             ..Commit::default()
         },

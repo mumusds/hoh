@@ -522,8 +522,14 @@ fn approve(
         tx.execute("UPDATE change_requests SET state='APPLIED',result_spec_id=?1,decided_by=?2 WHERE cr_id=?3 AND state='PROPOSED'",params![id,command.command_id,cr]).map_err(sqlite_error)?;
     }
     event.kind = crate::kinds::ProducedEventKind::SpecChanged;
-    event.payload = json!({"command_id":command.command_id,"run_id":command.run_id,"spec_id":id,"spec_revision":revision,
-        "spec_sha256":index.sha256(),"cause":if base.is_some() {"changed"} else {"approved"},"from":base.map(|b| b.revision)});
+    event.payload = spec_changed_payload(
+        &command.command_id,
+        Some(&command.run_id),
+        &id,
+        revision,
+        &index.sha256(),
+        base.map(|b| b.revision),
+    );
     if let Some(cr) = cr {
         event.payload["cr_id"] = json!(cr);
         event.payload["to"] = json!(revision);
@@ -533,6 +539,20 @@ fn approve(
     let questions =
         super::readiness::open_questions_event(&event, &id, revision, index.questions());
     Ok(std::iter::once(event).chain(questions).collect())
+}
+
+/// The payload of an approval's `spec.changed`: revision `spec_revision` of spec `spec_id` approved by command
+/// `command_id` of run `run_id`, changed from revision `from` (none: the first approval).
+pub fn spec_changed_payload(
+    command_id: &str,
+    run_id: Option<&str>,
+    spec_id: &str,
+    spec_revision: i64,
+    spec_sha256: &str,
+    from: Option<i64>,
+) -> Value {
+    json!({"command_id":command_id,"run_id":run_id,"spec_id":spec_id,"spec_revision":spec_revision,
+        "spec_sha256":spec_sha256,"cause":if from.is_some() {"changed"} else {"approved"},"from":from})
 }
 
 /// A parse failure commits only a diagnostic. The rejected command gets no accepted row or Run touch.
