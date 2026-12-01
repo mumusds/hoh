@@ -922,12 +922,14 @@ fn binding_plan(path: &Path, candidate: &str) -> R<Vec<String>> {
 }
 
 /// Each counted AC as (AC, counts in `passing`, its result current), and `passing`.
+#[cfg(debug_assertions)]
 type ChainCounts = (Vec<(String, Option<bool>, bool)>, usize);
 
 /// DC-T06S2c item 2 on run R at one read (getRun's: the snapshot and the trace export together): each counted AC as
 /// (AC, whether it counts in `passing` as the serialised snapshot says, whether its result nodes on the snapshot's
 /// candidate under its revision are all labelled current by the trace and it has one), and `passing`. Each evidence's
 /// ArtifactRef as the database resolves it.
+#[cfg(debug_assertions)]
 fn chain_counts(store: &Store, path: &Path) -> R<ChainCounts> {
     let projection = store.reader()?.run_projection("R")?.ok_or("no run R")?;
     let (view, trace) = (&projection.2, &projection.10);
@@ -974,6 +976,7 @@ fn chain_counts(store: &Store, path: &Path) -> R<ChainCounts> {
 /// record's ArtifactRef is lost (the debug-only fault seam). Its AC's chain is broken: it counts in neither `passing`
 /// nor `accepted`, while the candidate's recorded state stays ACCEPTED and the display label is the projection's. Each
 /// AC counts exactly when its result node is current, before and after.
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn s2_fix4_an_accepted_candidates_lost_artifact_is_counted_no_more() -> R {
     let dir = tempfile::tempdir()?;
@@ -1015,5 +1018,14 @@ async fn s2_fix4_an_accepted_candidates_lost_artifact_is_counted_no_more() -> R 
             "{at}: an AC counts in passing exactly when its result is current: {differ:?}"
         );
     }
+    Ok(())
+}
+
+/// A release build does not compile the debug-only fault seam that loses the artifact (CR-028 §5.1): the test is listed,
+/// not run.
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+#[ignore = "the lost artifact needs the debug-only fault seam (CR-028 §5.1); run the debug build's tests"]
+async fn s2_fix4_an_accepted_candidates_lost_artifact_is_counted_no_more() -> R {
     Ok(())
 }
