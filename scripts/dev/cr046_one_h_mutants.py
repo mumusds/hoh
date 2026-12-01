@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""CR-046 one-H mutation probes (DC-CR046c item 3, DC-CR046e items 1 and 3). Development tool, not part of the
+product or of any check: it never edits the working tree, only an exported copy of a commit.
+
+`prepare` exports COMMIT (git archive) into a fresh directory and injects every mutant below into the export's
+persistence sources, each switched on at run time by HOH_CR046_MUTANT=<id> (unset: the export behaves as the commit).
+`run` runs the one-H tests of a ui_queries test binary built from such an export once per mutant (and once as the
+control) and records, per mutant and test, the exit code and every barrier's verdict line.
+
+Mutants (the review rounds' reproductions, anchors unchanged):
+- S01..S18: `COMMIT; BEGIN` before each read of the one-H inventory after H (Codex r1).
+- O4-status, task-inner, R2-task (task read on a second connection), R4-baseline (baseline read on a second
+  connection), DCa-lower, DCa-M1, DCa-key-after, DCa-between (Codex r1, DC-CR046a).
+- NEW-prepared-rework, NEW-H-gap, NEW-observer-pragma (Codex r2, fix4's red set; the pragma runs at each registered
+  prepare on a read-only connection).
+- confirm-team-other (Codex r3, CR046I-400): after H a second read-only connection begins a read; team::view still
+  runs on the getRun connection, and the returned team is read again on the second connection.
+- OWN-cached-other (Codex r3): a registered UiProjectBaselineAtH statement prepared on a second connection before the
+  getRun, run after it at the getRun's G and H; its row replaces projection.ui.baseline.
+- OWN-second-reader (Codex r3): inside read_in_tx the baseline read runs again on a second connection and its row is
+  used.
+- OWN-write-other (Codex r3, a documented limit): a no-op `UPDATE runs SET revision=revision` on a second connection
+  between two named reads; no answer changes.
+- NEW-dup-other (fix5 control): TaskRework also runs on a second connection and that answer is used.
+
+usage:
+  cr046_one_h_mutants.py prepare --commit REV --export FRESH_DIR
+  cr046_one_h_mutants.py run --binary UI_QUERIES_TEST_BINARY --out FRESH_DIR [--mutants ID,..] [--tests NAME,..]
+The `run` subcommand runs tests: take the development test slot around it.
+"""
+from __future__ import annotations
+import argparse, difflib, json, os, re, subprocess, sys, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+ENV = 'HOH_CR046_MUTANT'
+PERSISTENCE = 'crates/hoh-core/src/persistence'
+ONE_H = 'crates/hoh-app/tests/ui_queries/s3_one_h.rs'
+TESTS = (
+    'ui_queries::s3_one_h::s3_m4t02s3_200_every_named_read_keeps_the_fixture_answer_at_h',
+    'ui_queries::s3_one_h::s3_cr046e_hugging_barriers_show_b_pre_and_none_of_b_post',
+)
+
+HELPER = '''
+// CR-046 mutation probes (scripts/dev/cr046_one_h_mutants.py): exported copy only, never the candidate.
+pub(super) fn reviewer_mutant(id: &str) -> bool {
+    std::env::var("HOH_CR046_MUTANT").as_deref() == Ok(id)
+}
+pub(super) fn reviewer_split(conn: &Connection, id: &str) -> Result<(), PersistError> {
+    if reviewer_mutant(id) && conn.is_readonly("main").map_err(super::sqlite_error)? && !conn.is_autocommit() {
+        eprintln!("REVIEW_MUTATION_APPLIED {id}");
+        conn.execute_batch("COMMIT; BEGIN").map_err(super::sqlite_error)?;
+    }
+    Ok(())
+}
+pub(super) fn reviewer_other(conn: &Connection) -> Result<Connection, PersistError> {
+    let other = Connection::open_with_flags(conn.path().unwrap(), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(super::sqlite_error)?;
+    other.busy_timeout(std::time::Duration::from_secs(10)).map_err(super::sqlite_error)?;
+    Ok(other)
+}
+'''
+
+
+class Export:
+    def __init__(self, root: Path):
+        self.root, self.orig, self.out = root, {}, {}
+
+    def edit(self, rel: str, anchor: str, new: str) -> None:
+        if rel not in self.out:
+            self.orig[rel] = (self.root / rel).read_text()
+            self.out[rel] = self.orig[rel]
+        count = self.out[rel].count(anchor)
+        if count != 1:
+            raise SystemExit(f'{rel}: anchor found {count} times: {anchor!r}')
+        self.out[rel] = self.out[rel].replace(anchor, new)
+
+    def before(self, file: str, anchor: str, text: str) -> None:
+        self.edit(f'{PERSISTENCE}/{file}', anchor, text + anchor)
+
+    def after(self, file: str, anchor: str, text: str) -> None:
+        self.edit(f'{PERSISTENCE}/{file}', anchor, anchor + text)
+
+    def write(self) -> str:
+        patch = ''
+        for rel, text in self.out.items():
+            (self.root / rel).write_text(text)
+            patch += ''.join(difflib.unified_diff(self.orig[rel].splitlines(True), text.splitlines(True),
+                                                  fromfile='a/' + rel, tofile='b/' + rel))
+        return patch
+
+
+def inventory(root: Path) -> list[tuple[str, str, str, str]]:
+    body = (root / ONE_H).read_text().split('const INVENTORY: &[Read] = &[', 1)[1].split('];', 1)[0]
+    entries = re.findall(r'Read \{\s*key: "([^"]+)",\s*file: "([^"]+)",\s*at: ("(?:[^"\\]|\\.)*"),\s*stmt: "([^"]+)"',
+                         body, re.S)
+    if len(entries) != 19:
+        raise SystemExit(f'expected the 19-read inventory, found {len(entries)}')
+    return entries
+
+
+def inject(x: Export) -> list[dict]:
+    mutants = []
+    # S01..S18: split the read transaction before every inventory read after H.
+    for i, (key, file, anchor, stmt) in enumerate(inventory(x.root)[1:], 1):
+        mid = f'S{i:02d}'
+        x.before(file, json.loads(anchor), f'    super::ui_projection::reviewer_split(conn, "{mid}")?;\n')
+        mutants.append({'id': mid, 'what': f'COMMIT; BEGIN before inventory read {i}: {key}/{stmt}'})
+    x.after('ui.rs', '''pub(super) fn status_counted(
+    conn: &Connection,
+    stats: &mut super::pages::QueryStats,
+) -> Result<UiIndexStatus, PersistError> {
+''', '    super::ui_projection::reviewer_split(conn, "O4-status")?;\n')
+    mutants.append({'id': 'O4-status', 'what': 'COMMIT; BEGIN at the start of every status_counted'})
+    x.before('ui_task.rs', '    let current_max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;\n',
+             '    super::ui_projection::reviewer_split(conn, "task-inner")?;\n')
+    mutants.append({'id': 'task-inner', 'what': "COMMIT; BEGIN before ui_task's Watermark read"})
+    x.after('ui_task.rs', '''pub(super) fn ui_task_in_counted(
+    conn: &Connection,
+    run_id: &str,
+    watermark: i64,
+    stats: &mut QueryStats,
+) -> Result<Option<UiTask>, PersistError> {
+''', '''    let other = if super::ui_projection::reviewer_mutant("R2-task") {
+        eprintln!("REVIEW_MUTATION_APPLIED R2-task");
+        let c = super::ui_projection::reviewer_other(conn)?;
+        c.execute_batch("BEGIN").map_err(super::sqlite_error)?;
+        Some(c)
+    } else { None };
+    let conn = other.as_ref().unwrap_or(conn);
+''')
+    mutants.append({'id': 'R2-task', 'what': 'the whole task read on a second connection'})
+    x.before('ui_projection.rs', '    type BaselineFactRow = (Option<String>, Option<String>, Option<String>, Option<i64>);',
+             '''    let other = if reviewer_mutant("R4-baseline") {
+        eprintln!("REVIEW_MUTATION_APPLIED R4-baseline");
+        Some(reviewer_other(conn)?)
+    } else { None };
+    let conn = other.as_ref().unwrap_or(conn);
+''')
+    mutants.append({'id': 'R4-baseline', 'what': 'the baseline read on a second connection'})
+    x.before('commands.rs', '        let ui = super::ui_projection::read_in_tx(', '''        if super::ui_projection::reviewer_mutant("DCa-lower") {
+            eprintln!("REVIEW_MUTATION_APPLIED DCa-lower");
+            conn.execute("commit", []).map_err(sqlite_error)?;
+            conn.execute("begin", []).map_err(sqlite_error)?;
+        }
+''')
+    mutants.append({'id': 'DCa-lower', 'what': 'lower-case commit/begin before read_in_tx'})
+    anchor = '    let spec = read_spec(conn, run_id, stats)?;\n'
+    x.edit(f'{PERSISTENCE}/ui_projection.rs', anchor, '''    if reviewer_mutant("DCa-M1") { eprintln!("REVIEW_MUTATION_APPLIED DCa-M1"); conn.execute_batch("COMMIT").map_err(super::sqlite_error)?; }
+''' + anchor + '''    if reviewer_mutant("DCa-M1") { conn.execute_batch("BEGIN").map_err(super::sqlite_error)?; }
+''')
+    mutants.append({'id': 'DCa-M1', 'what': 'the spec read outside the transaction'})
+    anchor = '    let last_activity = read_last_activity(conn, run_id, serving.generation, watermark, stats)?;\n'
+    x.edit(f'{PERSISTENCE}/ui_projection.rs', anchor, '''    if reviewer_mutant("DCa-key-after") { eprintln!("REVIEW_MUTATION_APPLIED DCa-key-after"); conn.execute_batch("COMMIT").map_err(super::sqlite_error)?; }
+''' + anchor + '''    if reviewer_mutant("DCa-key-after") { conn.execute_batch("BEGIN").map_err(super::sqlite_error)?; }
+''')
+    mutants.append({'id': 'DCa-key-after', 'what': 'the last_activity read outside the transaction'})
+    x.before('ui_projection.rs', '    let run_baseline = read_run_baseline(conn, run_id, serving.generation, watermark, stats)?;\n',
+             '    reviewer_split(conn, "DCa-between")?;\n')
+    mutants.append({'id': 'DCa-between', 'what': 'COMMIT; BEGIN between baseline and run_baseline'})
+    # Round 2 (fix4's red set).
+    x.after('commands.rs', '    let read = (|| {\n        let watermark = max_seq(conn)?;\n', '''        if super::ui_projection::reviewer_mutant("NEW-H-gap") {
+            eprintln!("REVIEW_MUTATION_APPLIED NEW-H-gap original H={watermark}");
+            conn.execute_batch("COMMIT; BEGIN").map_err(sqlite_error)?;
+            let reopened = max_seq(conn)?;
+            eprintln!("REVIEW_H_GAP reopened={reopened} original={watermark}");
+        }
+        let reviewer_team_conn = if super::ui_projection::reviewer_mutant("confirm-team-other") {
+            let other = super::ui_projection::reviewer_other(conn)?;
+            other.execute_batch("BEGIN").map_err(sqlite_error)?;
+            let other_h = max_seq(&other)?;
+            eprintln!("REVIEW_MUTATION_APPLIED confirm-team-other h={watermark} other_h={other_h}");
+            Some(other)
+        } else { None };
+''')
+    mutants.append({'id': 'NEW-H-gap', 'what': 'max_seq(H), COMMIT; BEGIN, max_seq again'})
+    x.before('pages.rs', '        let result = statement.query_row(params, f).optional();', '''        if matches!(id, super::query_sql::StmtId::TaskRework) {
+            super::ui_projection::reviewer_split(conn, "NEW-prepared-rework")?;
+        }
+''')
+    mutants.append({'id': 'NEW-prepared-rework', 'what': 'COMMIT; BEGIN between preparing and running TaskRework'})
+    x.before('query_sql/counted.rs', '        get_run_trace::prepared(_conn as *const Connection as usize, || format!("{_id:?}"));\n', '''        if super::super::ui_projection::reviewer_mutant("NEW-observer-pragma") && _conn.is_readonly("main").unwrap_or(false) {
+            let version: i64 = _conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+            eprintln!("REVIEW_MUTATION_APPLIED NEW-observer-pragma user_version={version}");
+        }
+''')
+    mutants.append({'id': 'NEW-observer-pragma', 'what': 'the per-prepare observation hook runs a pragma'})
+    # Round 3 (DC-CR046e item 3).
+    x.before('commands.rs', '        let Some(acceptance) = super::snapshot::view_in(conn, run_id, watermark)? else {', '''        let team = if let Some(other) = &reviewer_team_conn {
+            let _ = team;
+            super::team::view(other, run_id, &run.project_id, resource_version)?
+        } else { team };
+''')
+    mutants.append({'id': 'confirm-team-other', 'what': 'CR046I-400: team::view runs on the getRun connection, the '
+                    'returned team comes from a second connection whose read began after H'})
+    x.edit(f'{PERSISTENCE}/mod.rs', '''        #[cfg(debug_assertions)]
+        let _traced = self
+            .trace
+            .record(&self.conn as *const Connection as usize, run_id);
+        commands::run_projection(&self.conn, run_id, &self.resource_version)''', '''        let reviewer_other = if ui_projection::reviewer_mutant("OWN-cached-other") {
+            Some(ui_projection::reviewer_other(&self.conn)?)
+        } else { None };
+        let mut reviewer_cached = reviewer_other.as_ref()
+            .map(|c| query_sql::stmt(c, query_sql::StmtId::UiProjectBaselineAtH)).transpose()?;
+        #[cfg(debug_assertions)]
+        let _traced = self
+            .trace
+            .record(&self.conn as *const Connection as usize, run_id);
+        let mut result = commands::run_projection(&self.conn, run_id, &self.resource_version)?;
+        if let (Some(stmt), Some(value)) = (reviewer_cached.as_mut(), result.as_mut())
+            && let ui_projection::UiServingIndexStatus::Ready { generation, .. } = value.12.index_status
+        {
+            type Row = (Option<String>, Option<String>, Option<String>, Option<i64>);
+            let row: Option<Row> = rusqlite::OptionalExtension::optional(stmt
+                .query_row(rusqlite::params![generation, value.0.project_id, value.4],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))
+                .map_err(sqlite_error)?;
+            eprintln!("REVIEW_MUTATION_APPLIED OWN-cached-other");
+            if let Some((Some(run), Some(candidate), Some(commit), Some(seq))) = row {
+                value.12.baseline = ui_projection::UiBaseline {
+                    commit: Some(commit),
+                    source: Some(format!("run:{run}/candidate:{candidate}/seq:{seq}")),
+                };
+            }
+        }
+        Ok(result)''')
+    mutants.append({'id': 'OWN-cached-other', 'what': 'a baseline statement prepared on a second connection before '
+                    'the getRun runs after it; its row replaces projection.ui.baseline'})
+    x.before('ui_projection.rs', '''    Ok(match found {
+        Some((Some(run_id), Some(candidate_id), Some(commit), Some(seq))) => UiBaseline {''', '''    let found = if reviewer_mutant("OWN-second-reader") {
+        eprintln!("REVIEW_MUTATION_APPLIED OWN-second-reader");
+        let other = reviewer_other(conn)?;
+        stats.registered_row_optional(&other, StmtId::UiProjectBaselineAtH,
+            params![generation, project_id, watermark], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+    } else { found };
+''')
+    mutants.append({'id': 'OWN-second-reader', 'what': 'the baseline read runs again on a second connection and '
+                    'its row is used'})
+    x.before('ui_projection.rs', '    if reviewer_mutant("DCa-key-after") { eprintln!', '''    if reviewer_mutant("OWN-write-other") {
+        let c = Connection::open(conn.path().unwrap()).map_err(super::sqlite_error)?;
+        c.busy_timeout(std::time::Duration::from_secs(10)).map_err(super::sqlite_error)?;
+        let changed = c.execute("UPDATE runs SET revision=revision WHERE run_id=?1", [run_id]).map_err(super::sqlite_error)?;
+        eprintln!("REVIEW_MUTATION_APPLIED OWN-write-other rows={changed}");
+    }
+''')
+    mutants.append({'id': 'OWN-write-other', 'what': 'a no-op write on a second connection between two named '
+                    'reads (documented limit: no answer changes)', 'expected': 'undetected'})
+    x.before('ui_task.rs', '    stats.rows_read += usize::from(rework.is_some());', '''    let rework: Option<i64> = if super::ui_projection::reviewer_mutant("NEW-dup-other") {
+        eprintln!("REVIEW_MUTATION_APPLIED NEW-dup-other");
+        let other = super::ui_projection::reviewer_other(conn)?;
+        stats.registered_row_optional(&other, StmtId::TaskRework,
+            params![serving.generation, task.task_id, "task.rework", 0, watermark], |row| row.get(0))?
+    } else { rework };
+''')
+    mutants.append({'id': 'NEW-dup-other', 'what': 'TaskRework also runs on a second connection and that answer is '
+                    'used'})
+    rel = f'{PERSISTENCE}/ui_projection.rs'
+    x.out[rel] += HELPER
+    return mutants
+
+
+def prepare(args: argparse.Namespace) -> None:
+    export = Path(args.export)
+    if export.exists() and any(export.iterdir()):
+        raise SystemExit(f'{export}: not empty')
+    export.mkdir(parents=True, exist_ok=True)
+    commit = subprocess.run(['git', '-C', str(ROOT), 'rev-parse', args.commit], check=True, capture_output=True,
+                            text=True).stdout.strip()
+    archive = subprocess.Popen(['git', '-C', str(ROOT), 'archive', commit], stdout=subprocess.PIPE)
+    subprocess.run(['tar', '-x', '-C', str(export)], stdin=archive.stdout, check=True)
+    if archive.wait() != 0:
+        raise SystemExit('git archive failed')
+    x = Export(export)
+    mutants = inject(x)
+    patch = x.write()
+    (export / 'cr046-mutants.json').write_text(json.dumps({'commit': commit, 'env': ENV, 'mutants': mutants},
+                                                          indent=2) + '\n')
+    (export / 'cr046-mutants.patch').write_text(patch)
+    print(f'prepared {len(mutants)} mutants of {commit} in {export}')
+
+
+VERDICT = re.compile(r'^(one-H \w+|hug \w+[^:]*): (PASS|FAIL)(.*)$')
+
+
+def run(args: argparse.Namespace) -> None:
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=False)
+    meta = json.loads((Path(args.export) / 'cr046-mutants.json').read_text()) if args.export else None
+    ids = ['control'] + (args.mutants.split(',') if args.mutants else [m['id'] for m in meta['mutants']])
+    tests = args.tests.split(',') if args.tests else list(TESTS)
+    rows = []
+    for mid in ids:
+        for test in tests:
+            env = {k: v for k, v in os.environ.items() if k != ENV}
+            if mid != 'control':
+                env[ENV] = mid
+            log = out / f'{mid}--{test.rsplit("::", 1)[-1]}.log'
+            start = time.time()
+            with log.open('w') as f:
+                f.write(f'COMMAND {args.binary} --exact {test} --nocapture --test-threads=1\n{ENV}={env.get(ENV, "")}\n')
+                f.flush()
+                proc = subprocess.run(['timeout', str(args.timeout), args.binary, '--exact', test, '--nocapture',
+                                       '--test-threads=1'], env=env, stdout=f, stderr=subprocess.STDOUT)
+            text = log.read_text(errors='replace')
+            verdicts = [m.groups() for m in map(VERDICT.match, text.splitlines()) if m]
+            row = {'mutant': mid, 'test': test, 'exit': proc.returncode, 'seconds': round(time.time() - start, 1),
+                   'applied': text.count('REVIEW_MUTATION_APPLIED'), 'ran': 'running 1 test' in text,
+                   'verdicts': [{'barrier': b, 'verdict': v, 'detail': d.strip()[:400]} for b, v, d in verdicts],
+                   'log': log.name}
+            rows.append(row)
+            print(json.dumps({k: row[k] for k in ('mutant', 'test', 'exit', 'applied', 'seconds')}), flush=True)
+    (out / 'results.json').write_text(json.dumps(rows, indent=2) + '\n')
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split('\n', 1)[0])
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('prepare')
+    p.add_argument('--commit', required=True)
+    p.add_argument('--export', required=True)
+    r = sub.add_parser('run')
+    r.add_argument('--binary', required=True)
+    r.add_argument('--out', required=True)
+    r.add_argument('--export', help='the prepared export (its mutant list)')
+    r.add_argument('--mutants')
+    r.add_argument('--tests')
+    r.add_argument('--timeout', type=int, default=300)
+    args = parser.parse_args()
+    {'prepare': prepare, 'run': run}[args.cmd](args)
+
+
+if __name__ == '__main__':
+    main()
