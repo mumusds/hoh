@@ -398,13 +398,20 @@ pub(super) fn create(
         return Err(refusal.error(&a.task_id, &state));
     }
     insert_prepared(tx, a)?;
+    // The session the attempt is created bound to is an immutable creation fact: the UI index reads identities only
+    // from the event (M4T09R-002), never from the mutable attempts row (CR-028 F13 row 2: developer/A1/S1).
+    let mut payload =
+        json!({"attempt_id": a.attempt_id, "task_id": a.task_id, "state": "PREPARED"});
+    if let Some(session) = &a.session_id {
+        payload["session_id"] = json!(session);
+    }
     event(
         tx,
         ctx,
         &a.task_id,
         child_id(&a.attempt_id, "PREPARED"),
         crate::kinds::ProducedEventKind::AttemptCreated,
-        json!({"attempt_id": a.attempt_id, "task_id": a.task_id, "state": "PREPARED"}),
+        payload,
     )
 }
 
