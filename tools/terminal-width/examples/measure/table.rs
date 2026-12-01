@@ -333,8 +333,10 @@ mod tests {
 
     #[test]
     fn generated_shape_is_loadable_by_the_clients_checked_path_table() {
+        let observation = crate::terminal::direct(&[65]).unwrap().0;
         let value = json!({"schema_version":"1.0", "platform":"synthetic", "path":"direct",
-            "observations":[{"cells":1,"unsafe_reasons":[]}],
+            "raw_file":"raw/direct.jsonl.gz", "raw_key":"hex code points", "repetitions":2,
+            "observations":[observation],
             "ranges":[{"first":32,"last":126,"observation":0}], "sequences":[]});
         let loaded = hoh_client::width::PathTable::from_measurements_json(
             &serde_json::to_vec(&value).unwrap(),
