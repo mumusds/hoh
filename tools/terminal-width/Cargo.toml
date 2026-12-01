@@ -1,0 +1,28 @@
+[package]
+name = "hoh-terminal-width"
+description = "Development terminal measurement parameters and example (CR-028)"
+# This development tool is not one of the four versioned product release packages (deployment's v2 fixture).
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+autoexamples = false
+
+[lints]
+workspace = true
+
+[[example]]
+name = "terminal-width"
+path = "examples/measure/main.rs"
+test = true
+
+[dev-dependencies]
+hoh-client = { path = "../../crates/hoh-client" }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "event", "fs", "process", "pty", "termios"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+signal-hook = "0.3.18"
+vt100 = "=0.18.1"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
