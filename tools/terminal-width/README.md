@@ -93,3 +93,17 @@ register or modify the tui-pty check plan. All these results are developer self-
 Cancellation of the regeneration driver signals the PID/start-time-registered measurer first, so its owned gzip
 process can finish the raw report. A queued wrapper with no measurer is stopped as its registered process group.
 Three Python seam tests (`python3 -B tools/terminal-width/tests/test_regenerate.py`) exercise these cases and PID reuse.
+
+The inventory's section 8.4 writes the combining example as precomposed `é`; CR-028 rule 1 names the raw decomposed
+`é`. The locked corpus and these tables retain U+0065 U+0301 independently of U+00E9, with no normalisation. Section
+8.1 reports `en_US.UTF-8` as available; the binding CR requires a fixed UTF-8 locale, so this tool fixes `C.UTF-8` and
+records it. The inventory's earlier "data/tools absent" state is superseded by the S0 files already on this baseline.
+
+## Committed platform
+
+`tests/fixtures/terminal-width/ubuntu-26.04-x86_64/` contains all four measured tables and their common identity.
+Each table expands to all 158,821 corpus items (154,998 single code points and 3,823 sequences), with two actual
+probes per item. The manifest records table and raw-report digests. The original full raw reports remain under
+`.hoh-dev/self-tests/m4t07/s4a-full-2/raw/`; they are local evidence, not source fixtures. A fresh regeneration
+creates its own independent raw reports. All 95 printable ASCII characters measured safely as one cell on all
+four paths. The table's `cells: null` plus nonempty `unsafe_reasons` is the explicit Unsafe representation.
