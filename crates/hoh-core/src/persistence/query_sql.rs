@@ -145,6 +145,16 @@ pub(super) static REGISTER: LazyLock<Vec<AccessPath>> = LazyLock::new(|| {
     paths
 });
 
+/// The SQL text of the registered statement whose `StmtId` is `name`: a test matches getRun's statement trace
+/// against the register with it (CR-047, DC-CR046d). Reads the register only; issues no SQL.
+#[cfg(debug_assertions)]
+pub fn debug_registered_sql(name: &str) -> Option<String> {
+    REGISTER
+        .iter()
+        .find(|path| format!("{:?}", path.id) == name)
+        .map(|path| path.sql.clone())
+}
+
 pub(super) fn stmt(
     conn: &Connection,
     id: StmtId,

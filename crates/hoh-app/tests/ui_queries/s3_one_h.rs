@@ -1,12 +1,13 @@
 //! DC-M4T02S3a / M4T02S3-200, DC-M4T02S3b / M4T02S3-300: behavioural one-H proof, product +
-//! synthetic SQL fixture. Every barrier write changes the answer at the SAME H, and every named
-//! read reports its connection and read transaction from that connection (CR046I-100).
+//! synthetic SQL fixture. Every barrier write changes the answer at the SAME H, and the read
+//! connection's statement trace shows every named read inside the one read transaction H opened
+//! (CR046I-100, CR046I-300: DC-CR046c, DC-CR046d; CR-047).
 use super::s3_projection_ui::{s3_candidate_events, s3_seed_candidate_tasks};
 use super::*;
 use hoh_core::ids::child_id;
 use hoh_core::persistence::{
-    Change, DebugGetRunRead, DebugUiProjectionReadPoint, Entity, StateCas,
-    debug_install_ui_projection_read_barrier_at, debug_observe_get_run_reads,
+    Change, DebugGetRunTrace, DebugUiProjectionReadPoint, Entity, StateCas,
+    debug_install_ui_projection_read_barrier_at, debug_observe_get_run_trace, debug_registered_sql,
 };
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -447,9 +448,9 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
                 assert!(released.is_ok(), "reader release: {released:?}");
             }
         });
-        // CR046I-100: each named read's connection and read transaction, as the connection
-        // itself reported them (a runtime observation, not the source text).
-        let owner = debug_observe_get_run_reads(run.clone());
+        // CR046I-300: every statement the getRun's read connection runs, as SQLite reported it
+        // (a runtime observation of the execution stream, not the source text or a sample).
+        let traced = debug_observe_get_run_trace(run.clone());
         let path = format!("/v1/runs/{run}");
         let reader = get(&host, &path);
         let writer = async {
@@ -482,13 +483,13 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
         };
         let (reply, wrote) = tokio::join!(reader, writer);
         drop(barrier);
-        let reads = owner.take();
-        drop(owner);
+        let traces = traced.take();
+        drop(traced);
         wrote?;
         let reply = reply?;
         if reply.status != 200 { return Err(format!("HTTP {}: {:?}", reply.status, String::from_utf8_lossy(&reply.body)).into()); }
         let body = reply.json()?;
-        let ownership = one_connection_one_transaction(&reads);
+        let ownership = one_read_transaction(&traces);
         // Verify the writer actually changed EVERY key's answer in a subsequent snapshot.
         let after = get(&host, &path).await?;
         assert_eq!(after.status, 200);
@@ -510,53 +511,140 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
     outcome
 }
 
-/// CR046I-100: the one getRun read ran every named read of the inventory, in order, on the
-/// connection of its H read and inside the read transaction that H read opened. Each record
-/// comes from the connection the read used: a read moved to another connection shows another
-/// connection (and no open transaction); `COMMIT; BEGIN` before a read leaves no transaction
-/// open when the read starts; a new read transaction after the barrier's commit has another
-/// data version.
-fn one_connection_one_transaction(records: &[Vec<DebugGetRunRead>]) -> Result<(), String> {
-    let [reads] = records else {
+/// The H read's SQL (commands.rs `max_seq`) and team_revision's (team.rs `team::view`), as the
+/// statement trace reports them; the anchor test keeps them in step with the source.
+const H_SQL: &str = "SELECT coalesce(max(seq), 0) FROM events";
+const TEAM_REVISION_SQL: &str = "SELECT revision, config_json FROM team_revisions WHERE project_id = ?1 AND state = 'APPLIED' ORDER BY revision DESC LIMIT 1";
+
+/// A traced statement as compared: whitespace collapsed, a trailing `;` dropped (`execute_batch`
+/// reports `COMMIT;` for the first statement of `COMMIT; BEGIN`).
+fn normalised(sql: &str) -> String {
+    let collapsed = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.trim_end_matches(';').trim_end().to_owned()
+}
+
+fn first_keyword(sql: &str) -> String {
+    sql.split(|c: char| !c.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+        .unwrap_or("")
+        .to_ascii_uppercase()
+}
+
+/// The text a named read of the inventory runs: H and team_revision are inline SQL, the others
+/// registered statements.
+fn inventory_sql(read: &Read) -> Result<String, String> {
+    match read.stmt {
+        "max_seq" => Ok(H_SQL.to_owned()),
+        "team::view inline SQL" => Ok(TEAM_REVISION_SQL.to_owned()),
+        name => debug_registered_sql(name)
+            .map(|sql| normalised(&sql))
+            .ok_or_else(|| format!("{name}: not a registered statement")),
+    }
+}
+
+/// CR046I-300 (DC-CR046c, DC-CR046d item 2): the statement trace of the one getRun on its read
+/// connection, from just before its read transaction began until just after it ended.
+/// - exactly one transaction: the first statement is `BEGIN`, the last ends it (`COMMIT`, `END`
+///   or `ROLLBACK`), and no other statement is transaction control;
+/// - the H read is the first statement inside it;
+/// - every other statement inside it is a read: it starts with `SELECT` (or a `WITH` without a
+///   write), so no `PRAGMA`/`ATTACH`/`DETACH`/`VACUUM`, no `SAVEPOINT`/`RELEASE` and no write;
+/// - every named read of the inventory runs inside it, in inventory order (registered text);
+///   other getRun SELECTs may come in between;
+/// - every registered statement prepared during the getRun was prepared, and so runs, on this
+///   connection: a named read that also runs on another connection is not in this trace.
+fn one_read_transaction(traces: &[DebugGetRunTrace]) -> Result<(), String> {
+    let [trace] = traces else {
         return Err(format!(
             "expected one observed getRun, got {}",
-            records.len()
+            traces.len()
         ));
     };
-    let names: Vec<&str> = reads.iter().map(|read| read.read.as_str()).collect();
-    let named: Vec<&str> = INVENTORY
-        .iter()
-        .map(|read| read.stmt.trim_end_matches(" inline SQL"))
-        .collect();
+    let statements: Vec<String> = trace.statements.iter().map(|s| normalised(s)).collect();
     let mut wrong = Vec::new();
-    if names != named {
-        wrong.push(format!("named reads {names:?}, inventory {named:?}"));
-    }
-    let Some(h) = reads.first().filter(|first| first.read == "max_seq") else {
-        return Err(format!("no H read first: {reads:?}"));
+    let control = |sql: &str| {
+        matches!(
+            first_keyword(sql).as_str(),
+            "BEGIN" | "COMMIT" | "END" | "ROLLBACK" | "SAVEPOINT" | "RELEASE"
+        )
     };
-    if h.autocommit || h.transaction != "Read" || h.data_version.is_none() {
-        wrong.push(format!("H read outside a read transaction: {h:?}"));
+    let controls: Vec<(usize, &String)> = statements
+        .iter()
+        .enumerate()
+        .filter(|(_, sql)| control(sql))
+        .collect();
+    let ends = statements.last().map(|sql| first_keyword(sql));
+    if statements.len() < 3
+        || first_keyword(&statements[0]) != "BEGIN"
+        || !matches!(ends.as_deref(), Some("COMMIT" | "END" | "ROLLBACK"))
+        || controls.len() != 2
+    {
+        wrong.push(format!(
+            "not exactly one read transaction: transaction control {controls:?} in {} statements",
+            statements.len()
+        ));
     }
-    for read in &reads[1..] {
-        if read.connection != h.connection {
-            wrong.push(format!("{} on another connection: {read:?}", read.read));
-        } else if read.autocommit || read.transaction != "Read" {
+    let inner = statements
+        .get(1..statements.len().saturating_sub(1))
+        .unwrap_or(&[]);
+    if inner.first().map(String::as_str) != Some(H_SQL) {
+        wrong.push(format!(
+            "the first statement inside the transaction is not H: {:?}",
+            inner.first()
+        ));
+    }
+    for sql in inner {
+        let keyword = first_keyword(sql);
+        let write = sql.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
+            matches!(
+                word.to_ascii_uppercase().as_str(),
+                "INSERT" | "UPDATE" | "DELETE" | "REPLACE"
+            )
+        });
+        if !(keyword == "SELECT" || (keyword == "WITH" && !write)) {
+            wrong.push(format!("not a read inside the transaction: {sql}"));
+        }
+    }
+    let mut at = 0;
+    for read in INVENTORY {
+        let sql = inventory_sql(read)?;
+        match inner[at..].iter().position(|statement| *statement == sql) {
+            Some(found) => at += found + 1,
+            None => wrong.push(format!(
+                "{} {} does not run inside the transaction after the reads before it",
+                read.key, read.stmt
+            )),
+        }
+    }
+    let registered: Vec<&str> = INVENTORY
+        .iter()
+        .filter(|read| debug_registered_sql(read.stmt).is_some())
+        .map(|read| read.stmt)
+        .collect();
+    let prepared: Vec<&str> = trace
+        .prepared
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let mut from = 0;
+    for name in &registered {
+        match prepared[from..].iter().position(|seen| seen == name) {
+            Some(found) => from += found + 1,
+            None => wrong.push(format!("{name} was not prepared during the getRun")),
+        }
+    }
+    for (name, connection) in &trace.prepared {
+        if *connection != trace.connection {
             wrong.push(format!(
-                "{} outside the open read transaction: {read:?}",
-                read.read
-            ));
-        } else if read.data_version != h.data_version {
-            wrong.push(format!(
-                "{} in a later read transaction: {read:?}, H {h:?}",
-                read.read
+                "{name} prepared on connection {connection:#x}, not the traced {:#x}",
+                trace.connection
             ));
         }
     }
     if wrong.is_empty() {
         Ok(())
     } else {
-        Err(format!("ownership: {}", wrong.join("; ")))
+        Err(format!("trace: {}", wrong.join("; ")))
     }
 }
 
