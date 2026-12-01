@@ -19,8 +19,9 @@ struct Item {
 }
 
 /// Replace comment bytes and string/char literal contents with ASCII filler, keeping offsets,
-/// so braces, calls and keywords are searched in code only.
-fn code_only(src: &str) -> String {
+/// so braces, calls and keywords are searched in code only. Comments become spaces, literal
+/// contents `s` (strings) or `c` (chars); newlines stay.
+pub(super) fn code_only(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = b.to_vec();
     let mut i = 0;
