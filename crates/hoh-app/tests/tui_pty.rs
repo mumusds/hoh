@@ -5082,12 +5082,17 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
     Ok(())
 }
 
-/// Unix millis on the `entered` line immediately before the last `waiting`.
+/// Unix millis on the `entered` line immediately before the last `waiting` the probe gained
+/// after `before`, the probe as it was when the pause was sent. Only this attempt's section is
+/// read: an earlier `waiting`, released long ago, is never taken for the current one
+/// (M4T02S4-502). `None` while this attempt has not entered the lock, or when the probe no
+/// longer starts with `before`.
 #[cfg(debug_assertions)]
-fn entered_before_last_waiting(text: &str) -> Option<u128> {
+fn entered_before_last_waiting(text: &str, before: &str) -> Option<u128> {
+    let rest = text.strip_prefix(before)?;
     let mut pending = None;
     let mut found = None;
-    for line in text.lines() {
+    for line in rest.lines() {
         if let Some(raw) = line.strip_prefix("entered ") {
             pending = raw.parse().ok();
         } else if line == "waiting" {
@@ -5095,6 +5100,13 @@ fn entered_before_last_waiting(text: &str) -> Option<u128> {
         }
     }
     found
+}
+
+/// The part of `text` the probe gained after `before`; the whole text when it no longer starts
+/// with `before` (the file was recreated).
+#[cfg(debug_assertions)]
+fn probe_after<'a>(text: &'a str, before: &'a str) -> &'a str {
+    text.strip_prefix(before).unwrap_or(text)
 }
 
 /// M4T02S4-502 (Codex's detach-probe-analysis, `clean-pty-s4.log`). The detach test waits until
@@ -5125,18 +5137,20 @@ fn a_detach_probe_names_this_attempts_waiting_section() {
                  entered 1796089650865\nreleased\n";
     let attempt = "entered 1796089650953\nwaiting\n";
     let mut broken = Vec::new();
-    // Before this attempt entered the lock: nothing of it is in the probe yet.
-    if entered_before_last_waiting(history) != None {
+    // Before this attempt entered the lock: nothing of it is in the probe yet. The offset is
+    // the probe as it was when the pause was sent.
+    if entered_before_last_waiting(history, history).is_some() {
         broken.push(format!(
             "a stale waiting section of the history was taken for this attempt's: {:?}",
-            entered_before_last_waiting(history)
+            entered_before_last_waiting(history, history)
         ));
     }
     // Once it entered: its own `entered`.
-    if entered_before_last_waiting(&format!("{history}{attempt}")) != Some(1_796_089_650_953) {
+    let text = format!("{history}{attempt}");
+    if entered_before_last_waiting(&text, history) != Some(1_796_089_650_953) {
         broken.push(format!(
             "this attempt's entered was not found: {:?}",
-            entered_before_last_waiting(&format!("{history}{attempt}"))
+            entered_before_last_waiting(&text, history)
         ));
     }
     assert!(broken.is_empty(), "{}", broken.join("\n"));
@@ -5186,11 +5200,16 @@ fn test_010_03_detach_completes_before_the_writer_releases_or_times_out() -> R {
         screen.contains("> 暂停")
     })?;
     session.pty.send(b"\r")?;
+    // This attempt's section of the probe is what it gains after this point (M4T02S4-502).
+    let before = probe_text(&probe);
     let end = std::time::Instant::now() + Duration::from_secs(8);
     let entered = loop {
         let text = probe_text(&probe);
-        if let Some(millis) = entered_before_last_waiting(&text) {
-            if text.lines().any(|line| line == "timeout") {
+        if let Some(millis) = entered_before_last_waiting(&text, &before) {
+            if probe_after(&text, &before)
+                .lines()
+                .any(|line| line == "timeout")
+            {
                 return Err(format!("the writer timed out before detach:\n{text}").into());
             }
             break millis;
