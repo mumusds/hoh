@@ -1882,6 +1882,73 @@ fn node<'a>(
         })
 }
 
+/// DC-T06S2b at one watermark: the evidence route lists the export's evidence, and every trace node on an evidence (its
+/// evidence node and its result node; each evidence of this fixture has at most one result) carries the route's
+/// diagnostic for it, and each evidence is a trace node of its own. The evidence ids in the route's order.
+#[cfg(debug_assertions)]
+async fn route_agrees_with_trace(
+    host: &Host,
+    run: &str,
+    trace: &Value,
+    nodes: &[hoh_core::trace::LabelledNode],
+    at: &str,
+) -> R<Vec<String>> {
+    use hoh_core::trace::NodeKind;
+    let rows = evidence(host, run, "").await?;
+    let ids: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    let exported: Vec<&str> = trace["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["evidence_id"].as_str())
+        .collect();
+    assert_eq!(ids, exported, "{at}: the route lists the trace's evidence");
+    let mut differ = Vec::new();
+    for (ev, diagnostic) in &rows {
+        let on: Vec<&hoh_core::trace::LabelledNode> = nodes
+            .iter()
+            .filter(|n| {
+                (n.kind == NodeKind::Evidence && n.id == *ev)
+                    || (n.kind == NodeKind::Result && n.id.ends_with(&format!("/{ev}")))
+            })
+            .collect();
+        assert!(
+            on.iter().filter(|n| n.kind == NodeKind::Result).count() <= 1,
+            "{at}: {ev} has at most one result"
+        );
+        for n in on {
+            if n.label.as_str() != diagnostic {
+                differ.push(format!(
+                    "{ev}: the route says {diagnostic}, the trace's {} node {} says {}",
+                    n.kind.as_str(),
+                    n.id,
+                    n.label.as_str()
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        differ,
+        Vec::<String>::new(),
+        "{at}: the evidence route and the trace label each evidence alike"
+    );
+    let unlabelled: Vec<&str> = ids
+        .iter()
+        .filter(|ev| {
+            !nodes
+                .iter()
+                .any(|n| n.kind == NodeKind::Evidence && n.id == **ev)
+        })
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        unlabelled,
+        Vec::<&str>::new(),
+        "{at}: every evidence is a trace node"
+    );
+    Ok(ids)
+}
+
 #[cfg(debug_assertions)]
 async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) -> R {
     use hoh_core::trace::{NodeKind, TraceLabel};
@@ -1899,6 +1966,9 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     let (ev_or, outcome, why) = project.check(host, &c_old, "or", "A-qa").await?;
     assert_eq!(outcome, "PASS", "{why}");
     let (ev_veto, outcome, why) = project.check(host, &c_old, "veto", "A-qa").await?;
+    assert_eq!(outcome, "INVALID", "{why}");
+    // A second vetoing record whose artifact stays: the evidence of an INVALID candidate, broken by its own facts.
+    let (ev_veto2, outcome, why) = project.check(host, &c_old, "veto", "A-qa").await?;
     assert_eq!(outcome, "INVALID", "{why}");
     std::fs::write(
         project.root().join("src/lib.rs"),
@@ -1941,6 +2011,19 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     let exported = trace.clone();
     let nodes = labels(&trace, &timeline0);
     assert_eq!(trace, exported, "labelling must not rewrite the export");
+    // DC-T06S2b: the evidence route and the trace label every evidence of the fixture alike.
+    let listed = route_agrees_with_trace(host, &run, &trace, &nodes, "before the revision").await?;
+    assert_eq!(
+        listed,
+        vec![
+            ev_or.clone(),
+            ev_veto.clone(),
+            ev_veto2.clone(),
+            ev_cu.clone(),
+            ev_fl.clone()
+        ],
+        "every evidence of the fixture, in its recording order"
+    );
     let broken = node(&nodes, NodeKind::Test, "TEST-902-01")?;
     assert_eq!((broken.label, broken.seq), (TraceLabel::Broken, None));
     let orphan = node(
@@ -1983,10 +2066,20 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     assert_eq!(diag(&all, &ev_or), "orphan");
     assert_eq!(diag(&all, &ev_cu), "current");
     assert_eq!(diag(&all, &ev_veto), "broken", "its artifact is gone");
+    assert_eq!(
+        diag(&all, &ev_veto2),
+        "broken",
+        "the evidence of a vetoed (INVALID) candidate is no complete chain"
+    );
+    assert_eq!(
+        diag(&all, &ev_fl),
+        "broken",
+        "a FAIL on the current candidate is no complete chain"
+    );
     let on_old = evidence(host, &run, &format!("candidate_id={}", url_encode(&c_old))).await?;
     assert_eq!(
         on_old.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
-        vec![ev_or.as_str(), ev_veto.as_str()]
+        vec![ev_or.as_str(), ev_veto.as_str(), ev_veto2.as_str()]
     );
     let by_test = evidence(host, &run, "test_id=TEST-902-03").await?;
     assert_eq!(by_test, vec![(ev_cu.clone(), "current".to_owned())]);
@@ -2075,6 +2168,20 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     let trace2 = snapshot["projection"]["trace"].clone();
     assert_eq!(trace2["spec_revision"], 2);
     let nodes2 = labels(&trace2, &timeline1);
+    let listed2 =
+        route_agrees_with_trace(host, &run, &trace2, &nodes2, "after the revision").await?;
+    assert_eq!(
+        listed2,
+        vec![
+            ev_or.clone(),
+            ev_veto.clone(),
+            ev_veto2.clone(),
+            ev_cu.clone(),
+            ev_fl.clone(),
+            ev_cu2.clone()
+        ],
+        "every evidence of the fixture, the revision's included"
+    );
     // stale: every node of revision 1, the old orphan included, once (M3 keeps it in both arrays).
     let orphan_ids: Vec<&str> = trace2["orphan"]
         .as_array()
@@ -2149,6 +2256,7 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     for (ev, want) in [
         (&ev_or, "stale"),
         (&ev_veto, "broken"),
+        (&ev_veto2, "broken"),
         (&ev_cu, "stale"),
         (&ev_fl, "stale"),
         (&ev_cu2, "current"),

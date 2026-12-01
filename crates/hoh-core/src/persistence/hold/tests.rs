@@ -3958,3 +3958,193 @@ fn the_recovery_facts_are_named_only_by_their_module() -> R {
     }
     Ok(())
 }
+
+/// The token shape of the one ChainFacts literal `trace.rs` may hold outside its two derivations: an export `broken`
+/// entry's node, broken by the export's own statement.
+const LISTED_BROKEN: &str = "ChainFacts { stale : false , orphan : false , broken : true , }";
+
+/// DC-T06S2b's guard: the trace facts of an evidence row and of an acceptance result have one derivation each,
+/// `trace::evidence_facts` and `trace::result_facts`, which the evidence route, the trace export and
+/// `trace::labelled_nodes` call. One line per violation:
+/// 1. A production file other than `hoh-core/src/trace.rs` constructs a `ChainFacts`.
+/// 2. `trace.rs` has no `fn result_facts` or `fn evidence_facts`; outside them it reads a status or a candidate state
+///    (`"PASS"`, `"DEGRADED"`, `"STALE"`, `"INVALID"`) or constructs a `ChainFacts` other than [`LISTED_BROKEN`];
+///    `export` does not call `result_facts`, or `labelled_nodes` does not call both.
+/// 3. `persistence/evidence_page.rs` does not call `evidence_facts` and `result_facts` exactly once each, or names a
+///    label, a status or a candidate state itself.
+fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
+    let calls = |text: &str, f: &str| {
+        let tokens = rust_tokens(text);
+        tokens
+            .windows(2)
+            .filter(|w| w[0].tok == Tok::Ident(f) && w[1].tok == Tok::Punct('('))
+            .count()
+    };
+    let mut out = Vec::new();
+    let mut seen = (false, false);
+    for (path, text) in sources {
+        let name = path.display();
+        if path.ends_with("hoh-core/src/trace.rs") {
+            seen.0 = true;
+            let mut rest = text.clone();
+            for f in ["result_facts", "evidence_facts"] {
+                match body(&rest, f).map(str::to_owned) {
+                    Some(b) => rest = rest.replacen(&b, "", 1),
+                    None => out.push(format!("{name}: no fn {f}")),
+                }
+            }
+            for lit in literals(&rest) {
+                if ["PASS", "DEGRADED", "STALE", "INVALID"].contains(&lit.as_str()) {
+                    out.push(format!(
+                        "{name}: \"{lit}\" outside result_facts/evidence_facts"
+                    ));
+                }
+            }
+            let tokens = rust_tokens(&rest);
+            for k in 0..tokens.len() {
+                // A definition, an impl or a return type is no construction.
+                let declared = k > 0
+                    && matches!(
+                        tokens[k - 1].tok,
+                        Tok::Ident("struct" | "impl") | Tok::Punct('>')
+                    );
+                if tokens[k].tok != Tok::Ident("ChainFacts")
+                    || declared
+                    || tokens.get(k + 1).map(|t| t.tok) != Some(Tok::Punct('{'))
+                {
+                    continue;
+                }
+                let shape = group_end(&tokens, k + 1)
+                    .map(|end| token_shape(&tokens[k..=end]))
+                    .unwrap_or_default();
+                if shape != LISTED_BROKEN {
+                    out.push(format!(
+                        "{name}:{}: a ChainFacts derived outside result_facts/evidence_facts: {shape}",
+                        line_of(&rest, tokens[k].at)
+                    ));
+                }
+            }
+            if body(text, "export").is_none_or(|b| calls(b, "result_facts") == 0) {
+                out.push(format!("{name}: export does not call result_facts"));
+            }
+            let labelled = body(text, "labelled_nodes").unwrap_or_default();
+            for f in ["result_facts", "evidence_facts"] {
+                if calls(labelled, f) == 0 {
+                    out.push(format!("{name}: labelled_nodes does not call {f}"));
+                }
+            }
+            continue;
+        }
+        if has_struct_literal(text, "ChainFacts") {
+            out.push(format!("{name}: constructs a ChainFacts"));
+        }
+        if path.ends_with("persistence/evidence_page.rs") {
+            seen.1 = true;
+            for f in ["evidence_facts", "result_facts"] {
+                let n = calls(text, f);
+                if n != 1 {
+                    out.push(format!("{name}: calls {f} {n} times, not once"));
+                }
+            }
+            for lit in literals(text) {
+                if [
+                    "broken", "orphan", "stale", "current", "PASS", "DEGRADED", "STALE", "INVALID",
+                ]
+                .contains(&lit.as_str())
+                {
+                    out.push(format!("{name}: names \"{lit}\" itself"));
+                }
+            }
+        }
+    }
+    if seen != (true, true) {
+        out.push(format!(
+            "trace.rs or evidence_page.rs not scanned: {seen:?}"
+        ));
+    }
+    out
+}
+
+/// DC-T06S2b (M4-T06 S2 fix round 3): one derivation of an evidence row's trace facts. The product's sources hold no
+/// third one, and the guard rejects each way back to two: the evidence route's own ChainFacts (its old broken rule) or
+/// its own labels, a ChainFacts derived elsewhere in `trace.rs` or in another crate, and a status read outside the two
+/// derivations.
+#[test]
+fn s2_fix3_chain_facts_have_one_derivation() -> R {
+    let base = product_sources()?;
+    assert_eq!(scan_chain_facts_guard(&base), Vec::<String>::new());
+    let edit = |file: &str, f: &dyn Fn(&str) -> String| -> R<Vec<(PathBuf, String)>> {
+        let mut sources = base.clone();
+        let entry = sources
+            .iter_mut()
+            .find(|(p, _)| p.ends_with(file))
+            .ok_or("source missing")?;
+        let changed = f(&entry.1);
+        if changed == entry.1 {
+            return Err(format!("the edit of {file} changed nothing").into());
+        }
+        entry.1 = changed;
+        Ok(sources)
+    };
+    let rejects = |sources: &[(PathBuf, String)], file: &str, what: &str| {
+        let found = scan_chain_facts_guard(sources);
+        assert!(
+            found.iter().any(|v| v.contains(file) && v.contains(what)),
+            "the guard must reject {what} in {file}: {found:?}"
+        );
+    };
+    // The evidence route derives its facts itself again (the old broken rule).
+    let old_rule = edit("persistence/evidence_page.rs", &|t| {
+        let at = t.find("crate::trace::evidence_facts(").unwrap_or(t.len());
+        let end = t[at..].find(";\n").map_or(t.len(), |e| at + e);
+        format!(
+            "{}crate::trace::ChainFacts {{ stale: false, orphan: false, broken: resolved_state.is_none() || row.artifact.is_none() }}){}",
+            &t[..at],
+            &t[end..]
+        )
+    })?;
+    rejects(&old_rule, "evidence_page.rs", "constructs a ChainFacts");
+    rejects(
+        &old_rule,
+        "evidence_page.rs",
+        "calls evidence_facts 0 times",
+    );
+    // Its own labels, as before S2.
+    let own_labels = edit("persistence/evidence_page.rs", &|t| {
+        format!(
+            "{t}\nfn d(broken: bool) -> &'static str {{ if broken {{ \"broken\" }} else {{ \"current\" }} }}\n"
+        )
+    })?;
+    rejects(&own_labels, "evidence_page.rs", "names \"broken\" itself");
+    // A status read outside the derivations of trace.rs, and a ChainFacts derived there.
+    let in_trace = edit("hoh-core/src/trace.rs", &|t| {
+        t.replacen(
+            "pub fn labelled_nodes(",
+            "fn sneaky(s: &str) -> ChainFacts { ChainFacts { stale: false, orphan: false, broken: s != \"PASS\" } }\n\npub fn labelled_nodes(",
+            1,
+        )
+    })?;
+    rejects(&in_trace, "trace.rs", "\"PASS\" outside");
+    rejects(&in_trace, "trace.rs", "a ChainFacts derived outside");
+    // labelled_nodes labels evidence by its own rule.
+    let no_call = edit("hoh-core/src/trace.rs", &|t| {
+        let Some(b) = body(t, "labelled_nodes") else {
+            return t.to_owned();
+        };
+        t.replacen(b, &b.replace("evidence_facts(", "evidence_rule("), 1)
+    })?;
+    rejects(
+        &no_call,
+        "trace.rs",
+        "labelled_nodes does not call evidence_facts",
+    );
+    // Another crate derives the facts.
+    let mut elsewhere = base.clone();
+    elsewhere.push((
+        PathBuf::from("crates/hoh-client/src/sneaky.rs"),
+        "fn f(a: bool) -> hoh_core::trace::ChainFacts { hoh_core::trace::ChainFacts { stale: a, orphan: a, broken: a } }"
+            .to_owned(),
+    ));
+    rejects(&elsewhere, "sneaky.rs", "constructs a ChainFacts");
+    Ok(())
+}
