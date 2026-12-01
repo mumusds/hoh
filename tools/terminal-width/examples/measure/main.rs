@@ -1,0 +1,363 @@
+//! Development tool, deliberately separate from the product's shell surface.
+#![forbid(unsafe_code)]
+#![forbid(clippy::disallowed_methods)]
+
+mod isolation;
+mod model;
+mod table;
+mod terminal;
+mod transport;
+use hoh_terminal_width::PATHS;
+pub use model::{Record, Result};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+const SOURCES: &[(&str, &[u8])] = &[
+    (
+        "tools/terminal-width/src/lib.rs",
+        include_bytes!("../../src/lib.rs"),
+    ),
+    (
+        "tools/terminal-width/Cargo.toml",
+        include_bytes!("../../Cargo.toml"),
+    ),
+    (
+        "tools/terminal-width/examples/measure/main.rs",
+        include_bytes!("main.rs"),
+    ),
+    (
+        "tools/terminal-width/examples/measure/model.rs",
+        include_bytes!("model.rs"),
+    ),
+    (
+        "tools/terminal-width/examples/measure/table.rs",
+        include_bytes!("table.rs"),
+    ),
+    (
+        "tools/terminal-width/examples/measure/terminal.rs",
+        include_bytes!("terminal.rs"),
+    ),
+    (
+        "tools/terminal-width/examples/measure/transport.rs",
+        include_bytes!("transport.rs"),
+    ),
+    (
+        "tools/terminal-width/examples/measure/isolation.rs",
+        include_bytes!("isolation.rs"),
+    ),
+];
+
+fn main() {
+    if let Err(error) = run() {
+        let _ = writeln!(std::io::stderr(), "terminal-width: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("workspace root")?;
+    match args.first().map(String::as_str) {
+        Some("probe") if args.len() == 2 => transport::probe(Path::new(&args[1])),
+        Some("measure") => measure(root, &args[1..]),
+        Some("compare") if args.len() == 3 => compare_dirs(root, Path::new(&args[1]), Path::new(&args[2])),
+        Some("identity") if args.len() == 1 => { println!("{}", serde_json::to_string_pretty(&identity(root)?)?); Ok(()) },
+        _ => Err("usage: hoh-terminal-width measure --path direct|ssh|tmux|ssh-tmux --out FRESH_DIR [--items HEX[,HEX]...] [--offset N --count N] | compare EXPECTED ACTUAL | identity".into()),
+    }
+}
+
+fn identity(root: &Path) -> Result<Value> {
+    let release = fs::read_to_string("/etc/os-release")?;
+    let os: BTreeMap<_, _> = release
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key, value.trim_matches('"')))
+        .collect();
+    let machine = isolation::string(Command::new("uname").arg("-m"))?;
+    let platform = format!(
+        "{}-{}-{machine}",
+        os.get("ID").ok_or("os ID")?,
+        os.get("VERSION_ID").ok_or("os version")?
+    );
+    let lock = fs::read_to_string(root.join("Cargo.lock"))?;
+    let vt100 = lock
+        .split("[[package]]")
+        .find(|block| block.lines().any(|line| line == "name = \"vt100\""))
+        .ok_or("vt100 missing from Cargo.lock")?;
+    let locked: BTreeMap<_, _> = vt100
+        .lines()
+        .filter_map(|line| line.split_once(" = "))
+        .filter(|(key, _)| ["name", "version", "checksum"].contains(key))
+        .map(|(key, value)| (key, value.trim_matches('"')))
+        .collect();
+    if locked.get("version") != Some(&"0.18.1") {
+        return Err("requires locked vt100 0.18.1".into());
+    }
+    let tmux = isolation::string(Command::new("tmux").arg("-V"))?;
+    if tmux != "tmux 3.6" {
+        return Err(format!("requires tmux 3.6, found {tmux}").into());
+    }
+    let locale = isolation::string(
+        Command::new("locale")
+            .arg("charmap")
+            .env("LC_ALL", "C.UTF-8"),
+    )?;
+    if locale != "UTF-8" {
+        return Err("C.UTF-8 locale unavailable".into());
+    }
+    let ssh = isolation::output(Command::new("ssh").arg("-V"))?;
+    let infra: Value = serde_json::from_slice(&fs::read(root.join(".hoh-dev/test-infra.json"))?)?;
+    let infra = &infra["test_sshd"];
+    let mut binaries = BTreeMap::new();
+    for name in ["tmux", "ssh", "ssh-keygen", "setsid", "sh", "gzip"] {
+        let found = std::env::split_paths(&std::env::var_os("PATH").ok_or("PATH")?)
+            .map(|dir| dir.join(name))
+            .find(|file| file.is_file())
+            .ok_or("executable not found")?;
+        binaries.insert(name.to_owned(), isolation::digest(&found)?);
+    }
+    for name in ["sshd", "sshd_session", "sshd_auth"] {
+        if let Some(path) = infra[name]["path"].as_str() {
+            binaries.insert(name.to_owned(), isolation::digest(Path::new(path))?);
+        }
+    }
+    let sshd = isolation::output(
+        Command::new(infra["sshd"]["path"].as_str().ok_or("test sshd path")?).arg("-V"),
+    )?;
+    let mut sources = BTreeMap::new();
+    for (name, compiled) in SOURCES {
+        let current = fs::read(root.join(name))?;
+        if current != *compiled {
+            return Err(format!(
+                "measurer executable is stale: {name}; rebuild before measurement"
+            )
+            .into());
+        }
+        sources.insert((*name).to_owned(), isolation::digest(&root.join(name))?);
+    }
+    for entry in fs::read_dir(root.join("tools/terminal-width/examples/measure"))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "rs")
+            && !sources.contains_key(path.strip_prefix(root)?.to_string_lossy().as_ref())
+        {
+            return Err(format!(
+                "measurer source is not embedded in the executable: {}",
+                path.display()
+            )
+            .into());
+        }
+    }
+    let manifest: Value = serde_json::from_slice(&fs::read(
+        root.join("tests/fixtures/terminal-width/manifest.json"),
+    )?)?;
+    Ok(json!({
+        "schema_version":"1.0", "platform":platform, "os_release":os, "machine":machine,
+        "vt100_lock":locked, "versions":{
+            "tmux":tmux, "ssh":String::from_utf8(ssh.stderr)?.trim(), "sshd":String::from_utf8(sshd.stderr)?.trim(),
+            "sshd_package":infra["version"],
+            "rustc":isolation::string(Command::new("rustc").arg("-vV"))?,
+            "cargo":isolation::string(Command::new("cargo").arg("-V"))?,
+            "setsid":isolation::string(Command::new("setsid").arg("--version"))?,
+            "gzip":isolation::string(Command::new("gzip").arg("--version"))?.lines().next().ok_or("gzip version")?,
+            "system_packages":isolation::string(Command::new("dpkg-query").args(["-W", "-f=${Package}=${Version}\n", "tmux", "openssh-client", "libc6", "libtinfo6", "util-linux", "gzip", "dash", "ncurses-bin"]))?,
+        },
+        "executables_sha256":binaries,
+        "measurer":{"sources_sha256":sources,"executable_sha256":isolation::digest(&std::env::current_exe()?)?},
+        "generator_sha256":isolation::digest(&root.join("tools/terminal-width/gen_corpus.py"))?,
+        "regenerator_sha256":isolation::digest(&root.join("tools/terminal-width/regenerate.py"))?,
+        "corpus_sha256":isolation::digest(&root.join("tests/fixtures/terminal-width/corpus.json"))?,
+        "unicode":manifest["unicode"],
+        "configuration":{
+            "rows":terminal::ROWS,"columns":terminal::COLS,"repetitions":2,"ruler":terminal::RULER,
+            "locale":"C.UTF-8","outer_term":"xterm-256color","pane_term":"tmux-256color",
+            "tmux_config":transport::TMUX_CONFIG,
+            "scenarios":["cleared screen at (1,0)","left neighbour L; start (1,5)","left neighbour L; two copies at (1,5)","left neighbour L; last-column start (1,127)"],
+            "paths":{
+                "direct":"raw bytes -> in-process locked vt100; read screen/cursor",
+                "ssh":"probe application PTY -> test sshd on 127.0.0.1/free port -> ssh client PTY -> vt100",
+                "tmux":"probe pane -> private tmux 3.6 socket/config -> attached client PTY -> vt100",
+                "ssh-tmux":"probe remote pane -> private tmux 3.6 -> SSH application PTY -> ssh client PTY -> vt100"
+            },
+            "ssh_config":"ListenAddress 127.0.0.1; free port; temporary ed25519 host/user keys, known_hosts, AuthorizedKeysFile and PidFile; PasswordAuthentication no; KbdInteractiveAuthentication no; UsePAM no; StrictModes no; PermitUserRC no; PermitUserEnvironment no; PrintMotd no; PrintLastLog no; UseDNS no; LogLevel ERROR; registered test SshdSessionPath/SshdAuthPath",
+            "ssh_client":"-F /dev/null -tt; BatchMode=yes; IdentityAgent=none; IdentitiesOnly=yes; GlobalKnownHostsFile=/dev/null; StrictHostKeyChecking=yes; temporary UserKnownHostsFile and identity",
+            "dsr":"Application sends CSI 6n. For SSH, vt100 Callbacks::unhandled_csi reads current screen.cursor_position() and returns CSI row+1;col+1 R. tmux answers pane DSR itself; capture-pane and display-message are independent pane observations. Remote probe calls no width function.",
+            "outer_barrier":"tmux refresh-client completion then a DCS tmux passthrough CSI 999n marker; snapshot when vt100 unhandled_csi observes it; never wait for cursor equality",
+            "raw_reference":"raw/<path>.jsonl.gz, keyed by uppercase code points joined by '-'; both repetitions with exact outer bytes; cells use reversible code point references, never width estimates"
+        }
+    }))
+}
+
+fn measure(root: &Path, args: &[String]) -> Result {
+    let mut path = None;
+    let mut out = None;
+    let mut selected = None;
+    let mut offset = 0usize;
+    let mut count = None;
+    for pair in args.chunks(2) {
+        if pair.len() != 2 {
+            return Err("measurement options need values".into());
+        }
+        match pair[0].as_str() {
+            "--path" => path = Some(pair[1].as_str()),
+            "--out" => out = Some(PathBuf::from(&pair[1])),
+            "--items" => {
+                selected = Some(
+                    pair[1]
+                        .split(',')
+                        .map(|item| {
+                            item.split('-')
+                                .map(|cp| u32::from_str_radix(cp, 16).map_err(Into::into))
+                                .collect::<Result<Vec<_>>>()
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                )
+            }
+            "--offset" => offset = pair[1].parse()?,
+            "--count" => count = Some(pair[1].parse::<usize>()?),
+            other => return Err(format!("unknown option {other}").into()),
+        }
+    }
+    let path = path.ok_or("--path required")?;
+    if !PATHS.contains(&path) {
+        return Err("invalid path".into());
+    }
+    let out = out.ok_or("--out required")?;
+    fs::create_dir(&out)?;
+    fs::create_dir(out.join("raw"))?;
+    let identity = identity(root)?;
+    let corpus: Value = serde_json::from_slice(&fs::read(
+        root.join("tests/fixtures/terminal-width/corpus.json"),
+    )?)?;
+    let all = table::corpus(&corpus)?;
+    let items = selected.unwrap_or_else(|| {
+        all.into_iter()
+            .skip(offset)
+            .take(count.unwrap_or(usize::MAX))
+            .collect()
+    });
+    if items.is_empty() {
+        return Err("empty measurement selection".into());
+    }
+    fs::write(
+        out.join("identity.json"),
+        serde_json::to_vec_pretty(&identity)?,
+    )?;
+    let stop = Arc::new(AtomicBool::new(false));
+    for signal in [
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+    ] {
+        signal_hook::flag::register(signal, stop.clone())?;
+    }
+    let start = Instant::now();
+    let mut transport = if path == "direct" {
+        None
+    } else {
+        Some(transport::Transport::new(path, root, stop.clone())?)
+    };
+    let mut raw = isolation::RawReport::new(&out, path)?;
+    let mut builder = table::Builder::new(identity["platform"].as_str().ok_or("platform")?, path);
+    let mut safe = 0usize;
+    for (index, item) in items.iter().enumerate() {
+        isolation::interrupted(&stop)?;
+        let mut repetitions = Vec::new();
+        for _ in 0..2 {
+            repetitions.push(match &mut transport {
+                Some(value) => value.measure(item)?,
+                None => terminal::direct(item)?,
+            });
+        }
+        let first = Record {
+            item: item.clone(),
+            observation: serde_json::to_value(&repetitions[0].0)?,
+        };
+        let second = Record {
+            item: item.clone(),
+            observation: serde_json::to_value(&repetitions[1].0)?,
+        };
+        raw.record(&json!({"key":table::key(item),"item":item,"repetitions":repetitions}))?;
+        let record = model::repeated(first, second)?;
+        safe += usize::from(record.observation["cells"].is_number());
+        builder.push(record)?;
+        if index % 1000 == 0 {
+            println!(
+                "{path}: {}/{} items, {:.3}s",
+                index + 1,
+                items.len(),
+                start.elapsed().as_secs_f64()
+            );
+        }
+    }
+    drop(transport);
+    raw.finish()?;
+    let table = builder.finish()?;
+    let bytes = serde_json::to_vec_pretty(&table)?;
+    hoh_client::width::PathTable::from_measurements_json(&bytes)
+        .map_err(|error| format!("client rejects measured table: {error:?}"))?;
+    fs::write(out.join(format!("{path}.json")), bytes)?;
+    let summary = json!({"path":path,"items":items.len(),"elapsed_seconds":start.elapsed().as_secs_f64(),
+        "raw_sha256":isolation::digest(&out.join(format!("raw/{path}.jsonl.gz")))?,
+        "safe":safe});
+    fs::write(out.join("run.json"), serde_json::to_vec_pretty(&summary)?)?;
+    println!("{}", serde_json::to_string(&summary)?);
+    Ok(())
+}
+
+fn compare_dirs(root: &Path, expected: &Path, actual: &Path) -> Result {
+    let a: Value = serde_json::from_slice(&fs::read(expected.join("identity.json"))?)?;
+    let b: Value = serde_json::from_slice(&fs::read(actual.join("identity.json"))?)?;
+    if let Some(diff) = model::difference(&a, &b, "identity") {
+        return Err(diff.into());
+    }
+    let corpus: Value = serde_json::from_slice(&fs::read(
+        root.join("tests/fixtures/terminal-width/corpus.json"),
+    )?)?;
+    let items = table::corpus(&corpus)?;
+    for dir in [expected, actual] {
+        let paths: Vec<_> = PATHS
+            .into_iter()
+            .filter(|path| dir.join(format!("{path}.json")).is_file())
+            .collect();
+        model::check_paths(paths.into_iter())?;
+    }
+    for path in PATHS {
+        let load = |dir: &Path| -> Result<table::Table> {
+            let bytes = fs::read(dir.join(format!("{path}.json")))?;
+            hoh_client::width::PathTable::from_measurements_json(&bytes)
+                .map_err(|error| format!("{path}: client rejects table: {error:?}"))?;
+            let table: table::Table = serde_json::from_slice(&bytes)?;
+            if table.path != path || Some(table.platform.as_str()) != a["platform"].as_str() {
+                return Err("table path/platform differs from identity".into());
+            }
+            Ok(table)
+        };
+        let left = load(expected)?;
+        let right = load(actual)?;
+        if left.raw_file != right.raw_file || left.raw_key != right.raw_key {
+            return Err(format!("{path}: raw record reference differs").into());
+        }
+        let left_index = table::index(&left)?;
+        let right_index = table::index(&right)?;
+        for index in [&left_index, &right_index] {
+            if !index.keys().eq(items.iter()) {
+                return Err(
+                    format!("{path}: expanded items differ from the complete corpus").into(),
+                );
+            }
+        }
+        model::compare_items(&left_index, &right_index, path)?;
+    }
+    println!("version/config/corpus and every expanded observation match");
+    Ok(())
+}
