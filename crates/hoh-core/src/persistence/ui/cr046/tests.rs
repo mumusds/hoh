@@ -1808,3 +1808,247 @@ fn cr046_rev3_unrecoverable_judgment_keeps_winner_and_accepted_seq() -> R {
     );
     Ok(())
 }
+
+/// CR046I-101, the eighth N/16N axis: one Run's own iteration history grows from 16 to 256
+/// closed iterations. The registered `IterationBounds` read and the real live maintenance of one
+/// more event of that Run stay flat: ratio <= 1.5, no full scan, nothing compiled when warm.
+#[test]
+fn cr046i_101_iteration_history_axis_n_over_16n() -> R {
+    use super::super::super::query_sql::counted::Capture;
+    let mut samples = Vec::new();
+    for n in [16usize, 256] {
+        let conn = db()?;
+        add_run(&conn, "r0")?;
+        let mut last_close = 0;
+        for i in 1..=n {
+            last_close = ev(
+                &conn,
+                Some("r0"),
+                &format!("r0/close-{i}"),
+                "iteration.completed",
+                json!({"iteration": i}),
+            )?;
+        }
+        let generation = status(&conn)?.generation;
+        // Warm: the live path runs this statement on every event of the Run.
+        for _ in 0..2 {
+            super::super::iteration_bounds(&conn, generation, "r0")?;
+        }
+        conn.execute_batch("BEGIN")?;
+        let capture = Capture::start(&conn);
+        let bounds = super::super::iteration_bounds(&conn, generation, "r0")?;
+        let query = capture.snapshot();
+        drop(capture);
+        assert_eq!(bounds, (n as i64 + 1, last_close), "n={n}");
+        ev(
+            &conn,
+            Some("r0"),
+            "r0/warm-activity",
+            "public.activity",
+            json!({"current": true}),
+        )?;
+        let capture = Capture::start(&conn);
+        ev(
+            &conn,
+            Some("r0"),
+            "r0/measured-activity",
+            "public.activity",
+            json!({"current": true}),
+        )?;
+        let live = capture.snapshot();
+        drop(capture);
+        conn.execute_batch("COMMIT")?;
+        assert_eq!(query.by_id.get("IterationBounds"), Some(&1), "n={n}");
+        assert_eq!(live.by_id.get("IterationBounds"), Some(&1), "n={n}");
+        samples.push((query, live));
+    }
+    let [(query16, live16), (query256, live256)] = &samples[..] else {
+        return Err("two samples".into());
+    };
+    assert_eq!(live16.by_id, live256.by_id, "same live statements");
+    for (name, small, large) in [
+        ("iteration_history_bounds", &query16.stats, &query256.stats),
+        ("iteration_history_live", &live16.stats, &live256.stats),
+    ] {
+        let ratio = large.vm_steps as f64 / small.vm_steps as f64;
+        eprintln!(
+            "CR046_AXIS axis={name} n16=16 vm16={} st16={} fs16={} comp16={} n256=256 vm256={} st256={} fs256={} comp256={} ratio={ratio:.4}",
+            small.vm_steps,
+            small.statements,
+            small.fullscan_steps,
+            small.compiled_statements,
+            large.vm_steps,
+            large.statements,
+            large.fullscan_steps,
+            large.compiled_statements,
+        );
+        assert!(
+            small.statements > 0 && large.statements as f64 / small.statements as f64 <= 1.5,
+            "{name} statement growth"
+        );
+        assert_eq!(small.fullscan_steps, 0, "{name} N fullscan");
+        assert_eq!(large.fullscan_steps, 0, "{name} 16N fullscan");
+        assert_eq!(small.compiled_statements, 0, "{name} N compiled");
+        assert_eq!(large.compiled_statements, 0, "{name} 16N compiled");
+        assert!(small.vm_steps > 0 && large.vm_steps > 0, "{name}");
+        assert!(
+            ratio <= 1.5,
+            "{name} ratio {ratio} ({} -> {})",
+            small.vm_steps,
+            large.vm_steps
+        );
+    }
+    Ok(())
+}
+
+/// The pre-CR046I-101 aggregate form of `IterationBounds`: the oracle the bounded read must equal.
+const ITERATION_BOUNDS_AGGREGATE: &str = "SELECT coalesce(max(number),0)+1,coalesce(max(close_seq),0) FROM ui_iteration_ranges WHERE generation=?1 AND run_id=?2 AND close_seq IS NOT NULL";
+
+/// The writer's iteration-range invariant for every Run of `generation`: its closed ranges are
+/// numbered 1..K and their close_seq rises with the number, its only open range is K+1, and the
+/// registered `IterationBounds` read equals the aggregate oracle. Returns the ranges it checked.
+fn iteration_invariant(
+    conn: &Connection,
+    generation: i64,
+) -> R<Vec<(String, i64, i64, Option<i64>)>> {
+    let mut statement = conn.prepare(
+        "SELECT run_id,number,start_seq,close_seq FROM ui_iteration_ranges WHERE generation=?1 ORDER BY run_id,number",
+    )?;
+    let ranges = statement
+        .query_map([generation], |r| {
+            Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<Vec<(String, i64, i64, Option<i64>)>, _>>()?;
+    let mut runs: Vec<&str> = ranges.iter().map(|r| r.0.as_str()).collect();
+    runs.dedup();
+    for run in runs {
+        let mine: Vec<_> = ranges.iter().filter(|r| r.0 == run).collect();
+        let closed: Vec<_> = mine.iter().filter(|r| r.3.is_some()).collect();
+        let open: Vec<_> = mine.iter().filter(|r| r.3.is_none()).collect();
+        let numbers: Vec<i64> = closed.iter().map(|r| r.1).collect();
+        assert_eq!(
+            numbers,
+            (1..=closed.len() as i64).collect::<Vec<_>>(),
+            "{run}: closed ranges are 1..K: {mine:?}"
+        );
+        assert!(
+            closed.windows(2).all(|w| w[0].3 < w[1].3),
+            "{run}: close_seq rises with the number: {mine:?}"
+        );
+        let k = closed.len() as i64;
+        assert!(
+            open.len() <= 1 && open.iter().all(|r| r.1 == k + 1),
+            "{run}: the only open range is K+1: {mine:?}"
+        );
+        let start = closed.last().and_then(|r| r.3).unwrap_or(0);
+        assert!(open.iter().all(|r| r.2 == start), "{run}: start: {mine:?}");
+        let oracle: (i64, i64) =
+            conn.query_row(ITERATION_BOUNDS_AGGREGATE, params![generation, run], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let bounded = super::super::iteration_bounds(conn, generation, run)?;
+        assert_eq!(
+            bounded, oracle,
+            "{run}: IterationBounds equals the aggregate"
+        );
+        assert_eq!(bounded, (k + 1, start), "{run}");
+    }
+    Ok(ranges)
+}
+
+/// CR046I-101: the bounded `IterationBounds` read relies on the writer's invariant that a Run's
+/// ranges close in number order. The live writer and the backfill run interleaved Runs with
+/// opening events, in-order closes and closes of the wrong number; after every event the ranges
+/// keep the invariant and the bounded read equals the aggregate. The writer refuses a close of
+/// any other number, and a range table that breaks the invariant makes the two reads differ.
+#[test]
+fn cr046i_101_writer_keeps_iteration_ranges_in_number_order() -> R {
+    let mut conn = db()?;
+    let runs = ["ra", "rb", "rc"];
+    for run in runs {
+        add_run(&conn, run)?;
+    }
+    let mut closed = [0i64; 3];
+    // A fixed pseudo-random walk: no clock, no seed from the environment.
+    let mut x: u64 = 0x5eed_cafe;
+    for step in 0..240 {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let pick = (x >> 33) as usize % 3;
+        let run = runs[pick];
+        if (x >> 40) % 3 == 0 {
+            ev(
+                &conn,
+                Some(run),
+                &format!("{run}/act-{step}"),
+                "public.activity",
+                json!({"current": true}),
+            )?;
+        } else {
+            closed[pick] += 1;
+            ev(
+                &conn,
+                Some(run),
+                &format!("{run}/close-{step}"),
+                "iteration.completed",
+                json!({"iteration": closed[pick]}),
+            )?;
+        }
+        iteration_invariant(&conn, 1)?;
+    }
+    assert!(closed.iter().all(|k| *k >= 20), "{closed:?}");
+    let live = iteration_invariant(&conn, 1)?;
+    // The backfill writes the same ranges through the same index_base, in seq order.
+    let g = rev2_rebuild(&mut conn)?;
+    assert_eq!(iteration_invariant(&conn, g)?, live, "backfill ranges");
+    // index_base refuses a close of any number but K+1; the writer's source transaction then
+    // rolls back, so no range changes.
+    let next = closed[0] + 1;
+    for wrong in [next + 1, next - 1, 0] {
+        conn.execute_batch("SAVEPOINT refuse")?;
+        let refused = super::super::index_event(
+            &conn,
+            g,
+            1,
+            Some("ra"),
+            "iteration.completed",
+            &json!({"iteration": wrong}),
+        );
+        conn.execute_batch("ROLLBACK TO refuse; RELEASE refuse")?;
+        assert!(refused.is_err(), "close of {wrong} with K+1={next}");
+        assert_eq!(
+            iteration_invariant(&conn, g)?,
+            live,
+            "after refusing {wrong}"
+        );
+    }
+    // The live path refuses it as a missing close: it diagnoses and stops serving that
+    // generation, and changes no range.
+    let seq = ev(
+        &conn,
+        Some("ra"),
+        "ra/close-skipped",
+        "iteration.completed",
+        json!({"iteration": next + 1}),
+    )?;
+    assert!(!status(&conn)?.index_ready, "missing close at {seq}");
+    assert_eq!(
+        iteration_invariant(&conn, g)?,
+        live,
+        "after the live refusal"
+    );
+    // Sensitivity: ranges that close out of number order make the bounded read and the
+    // aggregate differ, so the equality above depends on the writer's invariant.
+    add_run(&conn, "rd")?;
+    conn.execute_batch(&format!(
+        "INSERT INTO ui_iteration_ranges(generation,run_id,number,iteration_key,start_seq,close_seq)
+           VALUES({g},'rd',1,'rd/iteration/1',0,9),({g},'rd',2,'rd/iteration/2',9,5);"
+    ))?;
+    let oracle: (i64, i64) = conn.query_row(ITERATION_BOUNDS_AGGREGATE, params![g, "rd"], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    assert_eq!(oracle, (3, 9));
+    assert_ne!(super::super::iteration_bounds(&conn, g, "rd")?, oracle);
+    Ok(())
+}
