@@ -24,6 +24,12 @@ FIXTURES = ROOT / 'tests/fixtures/terminal-width'
 PATHS = ('direct', 'ssh', 'tmux', 'ssh-tmux')
 
 
+def output_allowed(out: Path):
+    out = out.resolve()
+    evidence = (ROOT / '.hoh-dev/self-tests', ROOT / '.hoh-dev/evidence')
+    return not out.is_relative_to(ROOT) or any(out != p and out.is_relative_to(p) for p in evidence)
+
+
 def read(path: Path):
     return json.loads(path.read_text(encoding='utf-8'))
 
@@ -93,8 +99,8 @@ def main(argv=None):
     parser.add_argument('--slot-held', action='store_true', help='caller already holds the machine test slot')
     args = parser.parse_args(argv)
     out = args.out.resolve()
-    if out == ROOT or out.is_relative_to(FIXTURES):
-        parser.error('output must be a fresh evidence directory outside the source fixtures')
+    if not output_allowed(out):
+        parser.error('output must be outside the checkout or beneath .hoh-dev/self-tests or .hoh-dev/evidence')
     out.mkdir()  # Exclusive: never resume by replacing a previous failed report.
     (out / 'raw').mkdir()
     binary = args.binary.resolve(strict=True)

@@ -88,6 +88,28 @@ fn repository_root(start: &Path) -> Result<PathBuf> {
         .ok_or_else(|| "run from the repository root or one of its subdirectories".into())
 }
 
+fn output_allowed(root: &Path, out: &Path) -> bool {
+    !out.starts_with(root)
+        || [".hoh-dev/self-tests", ".hoh-dev/evidence"]
+            .iter()
+            .any(|name| {
+                let evidence = root.join(name);
+                out != evidence && out.starts_with(evidence)
+            })
+}
+
+fn output_directory(root: &Path, out: &Path) -> Result<PathBuf> {
+    let out = out
+        .parent()
+        .ok_or("output parent")?
+        .canonicalize()?
+        .join(out.file_name().ok_or("output directory name")?);
+    if !output_allowed(&root.canonicalize()?, &out) {
+        return Err("output must be outside the checkout or beneath .hoh-dev/self-tests or .hoh-dev/evidence".into());
+    }
+    Ok(out)
+}
+
 fn identity(root: &Path) -> Result<Value> {
     let release = fs::read_to_string("/etc/os-release")?;
     let os: BTreeMap<_, _> = release
@@ -243,7 +265,7 @@ fn measure(root: &Path, args: &[String]) -> Result {
     if !PATHS.contains(&path) {
         return Err("invalid path".into());
     }
-    let out = out.ok_or("--out required")?;
+    let out = output_directory(root, &out.ok_or("--out required")?)?;
     fs::create_dir(&out)?;
     fs::create_dir(out.join("raw"))?;
     fs::write(
@@ -418,5 +440,24 @@ mod tests {
             root
         );
         assert!(repository_root(Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn output_is_confined_to_evidence_or_outside_the_checkout() {
+        let root = Path::new("/checkout");
+        for name in [
+            "",
+            "tools/new",
+            "crates/new",
+            ".hoh-dev/new",
+            ".hoh-dev/self-tests",
+            ".hoh-dev/evidence",
+        ] {
+            assert!(!output_allowed(root, &root.join(name)), "{name}");
+        }
+        for name in [".hoh-dev/self-tests/new", ".hoh-dev/evidence/new"] {
+            assert!(output_allowed(root, &root.join(name)), "{name}");
+        }
+        assert!(output_allowed(root, Path::new("/external/new")));
     }
 }
