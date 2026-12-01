@@ -235,10 +235,27 @@ pub fn classify(cases: Vec<Case>, item: &[u32]) -> Result<Observation> {
                 reasons.insert("dsr-cursor-disagrees".into());
             }
         }
+        let delta = position(logical_cursor(before)) - position(case.start);
         if index < 3 {
-            let delta = position(logical_cursor(before)) - position(case.start);
             if delta != span * i32::from(case.copies) {
                 reasons.insert("neighbour-dependent-span".into());
+            }
+        } else {
+            // A wide head cannot fit in the last column: its observed gap adds exactly one cell.
+            // A narrow head stays in that column. Neither geometry may change the measured span.
+            let at_start = before
+                .outer
+                .cells
+                .iter()
+                .find(|cell| [cell.0, cell.1] == case.start);
+            let wrapped_wide = at_start.is_none()
+                && before
+                    .outer
+                    .cells
+                    .iter()
+                    .any(|cell| [cell.0, cell.1] == [case.start[0] + 1, 0] && cell.3);
+            if !(at_start.is_some() || wrapped_wide) || delta != span + i32::from(wrapped_wide) {
+                reasons.insert("last-column-span-drift".into());
             }
         }
         let end = position(logical_cursor(before));
@@ -367,6 +384,31 @@ fn outer_line(screen: &Screen, row: u16, item: &[u32]) -> Result<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn last_column_fault(item: u32, replacement: u32) {
+        let (mut observation, _) = direct(&[item]).unwrap();
+        assert!(observation.cells.is_some());
+        let (other, _) = direct(&[replacement]).unwrap();
+        // Both glyphs are encoded as -1, so this changes geometry, preserving the original text.
+        observation.cases[3] = other.cases[3].clone();
+        let actual = classify(observation.cases, &[item]).unwrap();
+        assert_eq!(actual.cells, None, "last-column width drift was accepted");
+        assert!(
+            actual
+                .unsafe_reasons
+                .contains(&"last-column-span-drift".into())
+        );
+    }
+
+    #[test]
+    fn last_column_narrowing_is_unsafe() {
+        last_column_fault(0x4e2d, 65);
+    }
+
+    #[test]
+    fn last_column_widening_is_unsafe() {
+        last_column_fault(65, 0x4e2d);
+    }
 
     #[test]
     fn dsr_is_answered_from_the_actual_screen_after_raw_bytes() {
