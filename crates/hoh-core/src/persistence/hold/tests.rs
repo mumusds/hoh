@@ -3959,19 +3959,75 @@ fn the_recovery_facts_are_named_only_by_their_module() -> R {
     Ok(())
 }
 
-/// The token shape of the one ChainFacts literal `trace.rs` may hold outside its two derivations: an export `broken`
-/// entry's node, broken by the export's own statement.
-const LISTED_BROKEN: &str = "ChainFacts { stale : false , orphan : false , broken : true , }";
+/// The token shapes of the two items of `trace.rs` besides `result_facts` and `evidence_facts` that build a ChainFacts
+/// (DC-T06S2c item 3), pinned token for token: the export's copied broken shape (a `broken` entry's node, broken by the
+/// export's own statement), and the merge of one node's facts (each fact either holds), which derives nothing.
+const LISTED_BROKEN: &str = "const LISTED_BROKEN : ChainFacts = ChainFacts { stale : false , orphan : false , broken : true , } ;";
+const MERGED: &str = "fn merged ( self , other : Self ) -> Self { Self { stale : self . stale | | other . stale , \
+    orphan : self . orphan | | other . orphan , broken : self . broken | | other . broken , } }";
 
-/// DC-T06S2b's guard: the trace facts of an evidence row and of an acceptance result have one derivation each,
-/// `trace::evidence_facts` and `trace::result_facts`, which the evidence route, the trace export and
-/// `trace::labelled_nodes` call. One line per violation:
-/// 1. A production file other than `hoh-core/src/trace.rs` constructs a `ChainFacts`.
-/// 2. `trace.rs` has no `fn result_facts` or `fn evidence_facts`; outside them it reads a status or a candidate state
-///    (`"PASS"`, `"DEGRADED"`, `"STALE"`, `"INVALID"`) or constructs a `ChainFacts` other than [`LISTED_BROKEN`];
-///    `export` does not call `result_facts`, or `labelled_nodes` does not call both.
+/// The offsets in `tokens` where a value with ChainFacts' fields is built or one of its fields changed, whatever the
+/// type is called there (its name, `Self`, an alias by `use … as` or `type`, a path): a struct literal or functional
+/// update (`Name {` followed by `stale`, `orphan` or `broken` and `:`, `,` or `}`, or by `..`), an assignment to one of
+/// the fields (`.broken =`, `|=`, `&=`, `^=`), or a mutable borrow of one (`&mut f.broken`). A definition
+/// (`struct Name {`) is none.
+fn chain_facts_built(tokens: &[Token<'_>]) -> Vec<usize> {
+    let tok = |k: usize| tokens.get(k).map(|t| t.tok);
+    let punct = |k: usize, c: char| tok(k) == Some(Tok::Punct(c));
+    let field = |k: usize| matches!(tok(k), Some(Tok::Ident("stale" | "orphan" | "broken")));
+    let mut out = Vec::new();
+    for k in 0..tokens.len() {
+        let defined = k > 0 && matches!(tokens[k - 1].tok, Tok::Ident("struct" | "enum" | "union"));
+        let literal = matches!(tokens[k].tok, Tok::Ident(_))
+            && punct(k + 1, '{')
+            && !defined
+            && ((field(k + 2)
+                && ((punct(k + 3, ':') && !punct(k + 4, ':'))
+                    || punct(k + 3, ',')
+                    || punct(k + 3, '}')))
+                || (punct(k + 2, '.') && punct(k + 3, '.')));
+        let assigned = punct(k, '.')
+            && field(k + 1)
+            && ((punct(k + 2, '=') && !punct(k + 3, '='))
+                || (matches!(tok(k + 2), Some(Tok::Punct('|' | '&' | '^'))) && punct(k + 3, '=')));
+        let mut borrowed = false;
+        if punct(k, '&') && tok(k + 1) == Some(Tok::Ident("mut")) {
+            let mut j = k + 2;
+            while matches!(tok(j), Some(Tok::Ident(_))) && punct(j + 1, '.') {
+                borrowed |= field(j + 2);
+                j += 2;
+            }
+        }
+        if literal || assigned || borrowed {
+            out.push(tokens[k].at);
+        }
+    }
+    out
+}
+
+/// The text of item `head` (`const NAME`, `fn name(`) in `text`, from its start to the end of its braces and a `;`
+/// right after them, found in code.
+fn item_text<'a>(text: &'a str, head: &str) -> Option<&'a str> {
+    let start = code_find(text, head)?;
+    let open = start + text[start..].find('{')?;
+    let mut close = matching_brace(text, open)?;
+    if text[close + 1..].trim_start().starts_with(';') {
+        close += text[close + 1..].find(';')? + 1;
+    }
+    Some(&text[start..=close])
+}
+
+/// DC-T06S2b's guard as DC-T06S2c item 3 left it. Outside `trace.rs`, ChainFacts' private fields are the guard: no
+/// struct literal, functional update or field write compiles there under any name (the compile_fail doctests on
+/// `trace::ChainFacts`). Inside it, where privacy sees nothing, this scan is. One line per violation:
+/// 1. A production file other than `hoh-core/src/trace.rs` constructs a `ChainFacts` by its name.
+/// 2. `trace.rs` has no `fn result_facts` or `fn evidence_facts`; [`LISTED_BROKEN`] or [`MERGED`] is missing or not
+///    that shape; outside those four it reads a status or a candidate state (`"PASS"`, `"DEGRADED"`, `"STALE"`,
+///    `"INVALID"`) or builds or changes a ChainFacts under any name ([`chain_facts_built`]); `export` does not call
+///    `result_facts`, or `labelled_nodes` does not call both.
 /// 3. `persistence/evidence_page.rs` does not call `evidence_facts` and `result_facts` exactly once each, or names a
 ///    label, a status or a candidate state itself.
+/// 4. `persistence/snapshot.rs` (the acceptance count) does not call `result_facts` exactly once.
 fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
     let calls = |text: &str, f: &str| {
         let tokens = rust_tokens(text);
@@ -3981,7 +4037,7 @@ fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
             .count()
     };
     let mut out = Vec::new();
-    let mut seen = (false, false);
+    let mut seen = (false, false, false);
     for (path, text) in sources {
         let name = path.display();
         if path.ends_with("hoh-core/src/trace.rs") {
@@ -3993,6 +4049,19 @@ fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
                     None => out.push(format!("{name}: no fn {f}")),
                 }
             }
+            for (head, shape) in [
+                ("const LISTED_BROKEN", LISTED_BROKEN),
+                ("fn merged(", MERGED),
+            ] {
+                match item_text(&rest, head).map(str::to_owned) {
+                    Some(item) if shape_of(&item) == shape => rest = rest.replacen(&item, "", 1),
+                    Some(item) => out.push(format!(
+                        "{name}: {head} is not the pinned shape: {}",
+                        shape_of(&item)
+                    )),
+                    None => out.push(format!("{name}: no {head}")),
+                }
+            }
             for lit in literals(&rest) {
                 if ["PASS", "DEGRADED", "STALE", "INVALID"].contains(&lit.as_str()) {
                     out.push(format!(
@@ -4000,29 +4069,12 @@ fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
                     ));
                 }
             }
-            let tokens = rust_tokens(&rest);
-            for k in 0..tokens.len() {
-                // A definition, an impl or a return type is no construction.
-                let declared = k > 0
-                    && matches!(
-                        tokens[k - 1].tok,
-                        Tok::Ident("struct" | "impl") | Tok::Punct('>')
-                    );
-                if tokens[k].tok != Tok::Ident("ChainFacts")
-                    || declared
-                    || tokens.get(k + 1).map(|t| t.tok) != Some(Tok::Punct('{'))
-                {
-                    continue;
-                }
-                let shape = group_end(&tokens, k + 1)
-                    .map(|end| token_shape(&tokens[k..=end]))
-                    .unwrap_or_default();
-                if shape != LISTED_BROKEN {
-                    out.push(format!(
-                        "{name}:{}: a ChainFacts derived outside result_facts/evidence_facts: {shape}",
-                        line_of(&rest, tokens[k].at)
-                    ));
-                }
+            for at in chain_facts_built(&rust_tokens(&rest)) {
+                out.push(format!(
+                    "{name}:{}: builds or changes a ChainFacts outside result_facts/evidence_facts: {}",
+                    line_of(&rest, at),
+                    rest[at..].lines().next().unwrap_or_default().trim()
+                ));
             }
             if body(text, "export").is_none_or(|b| calls(b, "result_facts") == 0) {
                 out.push(format!("{name}: export does not call result_facts"));
@@ -4056,10 +4108,17 @@ fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
                 }
             }
         }
+        if path.ends_with("persistence/snapshot.rs") {
+            seen.2 = true;
+            let n = calls(text, "result_facts");
+            if n != 1 {
+                out.push(format!("{name}: calls result_facts {n} times, not once"));
+            }
+        }
     }
-    if seen != (true, true) {
+    if seen != (true, true, true) {
         out.push(format!(
-            "trace.rs or evidence_page.rs not scanned: {seen:?}"
+            "trace.rs, evidence_page.rs or snapshot.rs not scanned: {seen:?}"
         ));
     }
     out
@@ -4125,7 +4184,11 @@ fn s2_fix3_chain_facts_have_one_derivation() -> R {
         )
     })?;
     rejects(&in_trace, "trace.rs", "\"PASS\" outside");
-    rejects(&in_trace, "trace.rs", "a ChainFacts derived outside");
+    rejects(
+        &in_trace,
+        "trace.rs",
+        "builds or changes a ChainFacts outside",
+    );
     // labelled_nodes labels evidence by its own rule.
     let no_call = edit("hoh-core/src/trace.rs", &|t| {
         let Some(b) = body(t, "labelled_nodes") else {
@@ -4146,5 +4209,123 @@ fn s2_fix3_chain_facts_have_one_derivation() -> R {
             .to_owned(),
     ));
     rejects(&elsewhere, "sneaky.rs", "constructs a ChainFacts");
+    Ok(())
+}
+
+/// DC-T06S2c item 3 (M4T06S2-301): inside `trace.rs`, where ChainFacts' private fields hide nothing, no function but the
+/// two derivations, the copied broken shape and the merge builds or changes a ChainFacts, under any name: Codex's alias
+/// spelling (N5, `use … as ReviewerFacts`) and its relatives are each rejected. And the acceptance count calls the
+/// result rule rather than deriving a fourth one.
+#[test]
+fn s2_fix4_trace_builds_chain_facts_in_its_derivations_only() -> R {
+    let base = product_sources()?;
+    let in_trace = |code: &str| -> R<Vec<String>> {
+        let mut sources = base.clone();
+        let entry = sources
+            .iter_mut()
+            .find(|(p, _)| p.ends_with("hoh-core/src/trace.rs"))
+            .ok_or("trace.rs")?;
+        let changed = entry.1.replacen(
+            "pub fn labelled_nodes(",
+            &format!("{code}\n\npub fn labelled_nodes("),
+            1,
+        );
+        if changed == entry.1 {
+            return Err("the edit of trace.rs changed nothing".into());
+        }
+        entry.1 = changed;
+        Ok(scan_chain_facts_guard(&sources))
+    };
+    // Each spelling with the text of its build or change, which the violation quotes.
+    for (what, code, quoted) in [
+        (
+            "N5: an alias",
+            "use self::ChainFacts as ReviewerFacts;\nfn reviewer_alternate_facts(f: ReviewerFacts) -> ReviewerFacts {\n    ReviewerFacts { broken: false, ..f }\n}",
+            "ReviewerFacts { broken: false, ..f }",
+        ),
+        (
+            "a functional update by its name",
+            "fn again(f: ChainFacts) -> ChainFacts { ChainFacts { broken: false, ..f } }",
+            "ChainFacts { broken: false, ..f } }",
+        ),
+        (
+            "Self",
+            "impl ChainFacts { fn again(self) -> Self { Self { stale: false, orphan: false, broken: false } } }",
+            "Self { stale: false, orphan: false, broken: false } } }",
+        ),
+        (
+            "a type alias",
+            "type Facts = ChainFacts;\nfn again() -> Facts { Facts { stale: false, orphan: false, broken: false } }",
+            "Facts { stale: false, orphan: false, broken: false } }",
+        ),
+        (
+            "a path",
+            "fn again() -> ChainFacts { crate::trace::ChainFacts { broken: false, orphan: false, stale: false } }",
+            "ChainFacts { broken: false, orphan: false, stale: false } }",
+        ),
+        (
+            "a field assignment",
+            "fn again(mut f: ChainFacts) -> ChainFacts { f.broken = false; f }",
+            ".broken = false; f }",
+        ),
+        (
+            "a compound assignment",
+            "fn again(mut f: ChainFacts, x: bool) -> ChainFacts { f.broken &= x; f }",
+            ".broken &= x; f }",
+        ),
+        (
+            "a mutable borrow",
+            "fn again(f: &mut ChainFacts) { std::mem::take(&mut f.broken); }",
+            "&mut f.broken); }",
+        ),
+    ] {
+        let found = in_trace(code)?;
+        assert!(
+            found.iter().any(|v| v.contains("trace.rs")
+                && v.contains("builds or changes a ChainFacts")
+                && v.ends_with(quoted)),
+            "{what} must be rejected: {found:?}"
+        );
+    }
+    // A read is no build: the accessors and the label.
+    let read = in_trace("fn reads(f: ChainFacts) -> bool { f.stale == f.broken && !f.orphan }")?;
+    assert_eq!(read.len(), scan_chain_facts_guard(&base).len(), "{read:?}");
+    // The pinned merge cannot become a derivation.
+    let mut sources = base.clone();
+    let entry = sources
+        .iter_mut()
+        .find(|(p, _)| p.ends_with("hoh-core/src/trace.rs"))
+        .ok_or("trace.rs")?;
+    let merged = entry
+        .1
+        .replacen("broken: self.broken || other.broken", "broken: false", 1);
+    assert_ne!(merged, entry.1, "trace.rs has the merge");
+    entry.1 = merged;
+    let found = scan_chain_facts_guard(&sources);
+    assert!(
+        found
+            .iter()
+            .any(|v| v.contains("fn merged( is not the pinned shape")),
+        "{found:?}"
+    );
+    // A fourth derivation: the acceptance count without the result rule.
+    let mut sources = base.clone();
+    let entry = sources
+        .iter_mut()
+        .find(|(p, _)| p.ends_with("persistence/snapshot.rs"))
+        .ok_or("snapshot.rs")?;
+    let own = entry
+        .1
+        .replacen("crate::trace::result_facts(", "own_rule(", 1);
+    assert_ne!(own, entry.1, "snapshot.rs calls the result rule");
+    entry.1 = own;
+    let found = scan_chain_facts_guard(&sources);
+    assert!(
+        found
+            .iter()
+            .any(|v| v.contains("snapshot.rs: calls result_facts 0 times")),
+        "{found:?}"
+    );
+    assert_eq!(scan_chain_facts_guard(&base), Vec::<String>::new());
     Ok(())
 }

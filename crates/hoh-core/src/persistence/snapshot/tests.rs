@@ -920,3 +920,97 @@ fn binding_plan(path: &Path, candidate: &str) -> R<Vec<String>> {
         .query_map(params![candidate], |row| row.get(3))?
         .collect::<Result<Vec<_>, _>>()?)
 }
+
+/// DC-T06S2c item 2 on run R at one read (getRun's: the snapshot and the trace export together): each counted AC as
+/// (AC, whether it counts in `passing` as the serialised snapshot says, whether its result nodes on the snapshot's
+/// candidate under its revision are all labelled current by the trace and it has one), and `passing`. Each evidence's
+/// ArtifactRef as the database resolves it.
+fn chain_counts(store: &Store, path: &Path) -> R<(Vec<(String, Option<bool>, bool)>, usize)> {
+    let projection = store.reader()?.run_projection("R")?.ok_or("no run R")?;
+    let (view, trace) = (&projection.2, &projection.10);
+    let conn = Connection::open(path)?;
+    let resolves = |evidence: &str| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM evidence e JOIN artifacts a ON a.artifact_id = e.artifact_id \
+             WHERE e.evidence_id = ?1)",
+            params![evidence],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    };
+    let nodes = crate::trace::labelled_nodes(trace, |_, _| None, resolves);
+    let shown = serde_json::to_value(view)?;
+    let candidate = view.candidate.as_ref().map(|c| c.candidate_id.as_str());
+    let mut out = Vec::new();
+    for (a, json) in view.acs.iter().zip(shown["acs"].as_array().ok_or("acs")?) {
+        assert!(a.counted, "every AC of the fixture counts");
+        let prefix = format!(
+            "{}@{}/{}/",
+            a.ac_id,
+            view.spec_revision.unwrap_or_default(),
+            candidate.unwrap_or_default()
+        );
+        let results: Vec<crate::trace::TraceLabel> = nodes
+            .iter()
+            .filter(|n| n.kind == crate::trace::NodeKind::Result && n.id.starts_with(&prefix))
+            .map(|n| n.label)
+            .collect();
+        out.push((
+            a.ac_id.clone(),
+            json["passing"].as_bool(),
+            !results.is_empty()
+                && results
+                    .iter()
+                    .all(|l| *l == crate::trace::TraceLabel::Current),
+        ));
+    }
+    Ok((out, view.passing))
+}
+
+/// M4T06S2-300 (Codex's round-2 probe; DC-T06S2c items 1 and 2): C1 verified, joined and ACCEPTED, then its only
+/// record's ArtifactRef is lost (the debug-only fault seam). Its AC's chain is broken: it counts in neither `passing`
+/// nor `accepted`, while the candidate's recorded state stays ACCEPTED and the display label is the projection's. Each
+/// AC counts exactly when its result node is current, before and after.
+#[tokio::test]
+async fn s2_fix4_an_accepted_candidates_lost_artifact_is_counted_no_more() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(dir.path())?;
+    accepted_c1(&store, &path).await?;
+    let before = snapshot(&store)?;
+    assert_eq!(counts(&before), (1, 1, 1));
+    let chains_before = chain_counts(&store, &path)?;
+    let evidence = before.acs[0].rows[0].evidence_id.clone();
+    let artifact = store.debug_drop_evidence_artifact(&evidence).await?;
+    assert!(!artifact.is_empty(), "the record named an artifact");
+    let after = snapshot(&store)?;
+    assert_eq!(
+        counts(&after),
+        (0, 0, 1),
+        "the accepted candidate's only evidence no longer resolves: not counted"
+    );
+    assert_eq!(
+        texts(&path, "SELECT state FROM candidates")?,
+        ["ACCEPTED"],
+        "the recorded state is not changed"
+    );
+    assert_eq!(
+        shown(&after),
+        shown(&before),
+        "the display labels are unchanged"
+    );
+    let chains_after = chain_counts(&store, &path)?;
+    for (at, (acs, passing), want) in [
+        ("before", &chains_before, vec![before.acs[0].ac_id.clone()]),
+        ("after", &chains_after, Vec::new()),
+    ] {
+        let current: Vec<String> = acs.iter().filter(|a| a.2).map(|a| a.0.clone()).collect();
+        assert_eq!(current, want, "{at}: the ACs whose result is current");
+        assert_eq!(*passing, current.len(), "{at}: passing is their number");
+        let differ: Vec<_> = acs.iter().filter(|a| a.1 != Some(a.2)).collect();
+        assert!(
+            differ.is_empty(),
+            "{at}: an AC counts in passing exactly when its result is current: {differ:?}"
+        );
+    }
+    Ok(())
+}

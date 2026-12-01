@@ -250,6 +250,42 @@ pub fn export(input: &Input) -> Value {
 }
 
 /// Facts a chain already has. The classifier does not discover them and does not rewrite [`export`].
+///
+/// Its fields are private (DC-T06S2c): in this module only [`result_facts`], [`evidence_facts`], the export's copied
+/// broken shape and the merge of one node's facts build one (a source guard checks that); outside it, under any name,
+/// no struct literal, functional update or field write compiles. Codex's alias spelling (M4T06S2-301):
+///
+/// ```compile_fail,E0451
+/// use hoh_core::trace::ChainFacts as ReviewerFacts;
+/// fn reviewer_alternate_facts(f: ReviewerFacts) -> ReviewerFacts {
+///     ReviewerFacts { broken: false, ..f }
+/// }
+/// ```
+///
+/// ```compile_fail,E0451
+/// let _ = hoh_core::trace::ChainFacts { stale: false, orphan: false, broken: false };
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn again(mut f: hoh_core::trace::ChainFacts) -> hoh_core::trace::ChainFacts {
+///     f.broken = false;
+///     f
+/// }
+/// ```
+///
+/// Its facts are read through its accessors:
+///
+/// ```
+/// use hoh_core::trace::{Binding, EvidenceChain, TraceLabel, evidence_facts, label};
+/// let facts = evidence_facts(&EvidenceChain {
+///     binding: Binding { revision: Some(1), candidate_state: Some("FROZEN"), current: true },
+///     outcome: "PASS",
+///     artifact: false,
+///     results: &[(1, "PASS")],
+/// });
+/// assert!(facts.broken() && !facts.stale() && !facts.orphan());
+/// assert_eq!(label(facts), TraceLabel::Broken);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChainFacts {
     pub stale: bool,
