@@ -1765,11 +1765,18 @@ fn test_010_04_workspace_event_line_shows_unknown_code_and_inline_or_block_refer
 #[test]
 fn the_acceptance_of_an_input_says_whether_it_answered_a_question() {
     // Decision 13 (Enter, attached): once the acceptance event of the client's SendInput comes (its payload names the
-    // command), the message bar says "已答复 <question_id>", or "已排队" when it answered none.
+    // command), the exchange says "已答复 <question_id>", or "已排队" when it answered none. The awaited ids are
+    // the bound submissions' attempts (M4T02S4-500, 601): each input here is a submission with its command bound.
     let dir = tempfile::tempdir().expect("tempdir");
     let mut app = app_in(dir.path());
     app.attach("R", "BLOCKED");
-    app.awaiting("c1");
+    let bind = |app: &mut App, text: &str, command: &str| {
+        typed(app, text);
+        app.key(key(KeyCode::Enter));
+        let (id, _) = app.take_held_requests().into_iter().next().expect("input");
+        app.bind_command(&id, command);
+    };
+    bind(&mut app, "first", "c1");
     app.event(
         &serde_json::json!({"seq": 3, "kind": "run.result", "payload": {"command_id": "c1"}}),
     );
@@ -1781,7 +1788,7 @@ fn the_acceptance_of_an_input_says_whether_it_answered_a_question() {
             .iter()
             .any(|r| r.contains("已答复 q-7"))
     );
-    app.awaiting("c2");
+    bind(&mut app, "second", "c2");
     app.event(
         &serde_json::json!({"seq": 5, "kind": "input.accepted", "payload": {"command_id": "c2"}}),
     );
