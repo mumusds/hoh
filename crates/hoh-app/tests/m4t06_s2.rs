@@ -383,11 +383,12 @@ fn check(script: &str) -> Value {
         "timeout_seconds": 60})
 }
 
-/// The check that passes `test_id`, unless `../veto` exists beside the checkout: then it observes nothing
-/// (INSUFFICIENT, so INVALID, which vetoes its candidate).
-fn check_passing(test_id: &str) -> Value {
+/// The check that passes `test_id`, unless the file `veto` exists: then it observes nothing (INSUFFICIENT, so
+/// INVALID, which vetoes its candidate).
+fn check_passing(test_id: &str, veto: &Path) -> Value {
     check(&format!(
-        "if [ -f ../veto ]; then : > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"; else printf '%s\\n' '{}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"; fi",
+        "if [ -f '{}' ]; then : > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"; else printf '%s\\n' '{}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"; fi",
+        veto.display(),
         result_line(test_id, "PASS")
     ))
 }
@@ -408,7 +409,7 @@ impl Project {
         self.tmp.0.join("repo")
     }
 
-    /// Beside the checkout: where a check's `../veto` is.
+    /// Beside the checkout: the file whose presence makes [`check_passing`] observe nothing.
     fn veto(&self) -> PathBuf {
         self.tmp.0.join("veto")
     }
@@ -462,7 +463,7 @@ impl Project {
     fn small(&self) -> R<Index> {
         self.commit(
             &requirement("903", &[("result 1", "unit")]),
-            &json!({"unit": check_passing("TEST-903-01")}),
+            &json!({"unit": check_passing("TEST-903-01", &self.veto())}),
             "pub fn small() {}\n",
         )
     }
@@ -673,7 +674,7 @@ async fn test_013_02_f13_pages_match_the_table() -> R {
     let project = Project::new()?;
     let index = project.commit(
         &requirement("901", &[("result 1", "unit")]),
-        &json!({"unit": check_passing("TEST-901-01")}),
+        &json!({"unit": check_passing("TEST-901-01", &project.veto())}),
         "pub fn f13() {}\n",
     )?;
     let host = start_host(&project.root()).await?;
@@ -860,10 +861,12 @@ async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
             .await
             .map_err(|e| format!("f13/12: {e}"))?,
     );
+    // Through H=L+12: the host may write after it (a diagnostic of the unknown source, CR044-105).
     let listed: Vec<(i64, String)> = store
         .reader()?
         .events_after(after, 50)?
         .into_iter()
+        .filter(|e| e.seq <= seqs[11])
         .map(|e| (e.seq, e.kind))
         .collect();
     assert_eq!(
@@ -1736,8 +1739,9 @@ async fn test_013_03_four_chains_round_trip_labels_before_and_after_revision() -
     );
     let index = project.commit(
         &spec,
-        &json!({"br": check_passing("TEST-902-01"), "or": check_passing("TEST-902-02"),
-            "cu": check_passing("TEST-902-03")}),
+        &json!({"br": check_passing("TEST-902-01", &project.veto()),
+            "or": check_passing("TEST-902-02", &project.veto()),
+            "cu": check_passing("TEST-902-03", &project.veto())}),
         "pub fn chains() {}\n",
     )?;
     let host = start_host(&project.root()).await?;
