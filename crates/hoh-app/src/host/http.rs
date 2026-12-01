@@ -972,7 +972,7 @@ async fn submit_command(
                 },
                 hoh_core::kinds::ProducedEventKind::RunCreated,
                 None,
-                json!({"goal": start.goal, "mode": mode, "interactive": start.interactive}),
+                start_run_details(&start.goal, &mode, start.interactive),
             )
         }
         CommandBody::SetMode(change) => (
@@ -1169,10 +1169,7 @@ async fn submit_command(
         .collect();
     let event_id = super::new_id();
     let project_scoped = matches!(target, RunTarget::Team(_));
-    let mut payload = json!({"command_id": command.command_id});
-    if let (Some(all), Some(more)) = (payload.as_object_mut(), details.as_object()) {
-        all.extend(more.clone());
-    }
+    let payload = command_event_payload(&command.command_id, &details);
     let submit = SubmitCommand {
         command_id: command.command_id.clone(),
         idempotency_key: command.idempotency_key.clone(),
@@ -1226,6 +1223,20 @@ async fn submit_command(
         ),
         Err(e) => store_error(&shared, run_id, e).await,
     }
+}
+
+/// The payload of an accepted command's event: its `command_id` and the command's `details`.
+pub fn command_event_payload(command_id: &str, details: &Value) -> Value {
+    let mut payload = json!({ "command_id": command_id });
+    if let (Some(all), Some(more)) = (payload.as_object_mut(), details.as_object()) {
+        all.extend(more.clone());
+    }
+    payload
+}
+
+/// The details of a StartRun's `run.created` (see [`command_event_payload`]).
+pub fn start_run_details(goal: &str, mode: &str, interactive: bool) -> Value {
+    json!({"goal": goal, "mode": mode, "interactive": interactive})
 }
 
 async fn publish_spec(
@@ -1825,13 +1836,6 @@ impl Drop for StreamGauges {
             "sse.stream_ended max_pending_items={items} max_pending_bytes={bytes} events_sent={sent} oversized_events={oversized}"
         ));
     }
-}
-
-/// Top-level field names of the `streamEvents` 410 body, in the OpenAPI `required` order.
-/// v1 does not delete events, so the product does not produce this response; callers check the shape against
-/// the OpenAPI document instead of injecting an expiry.
-pub fn sse_cursor_expired_field_names() -> &'static [&'static str] {
-    &["code", "message", "snapshot_watermark"]
 }
 
 /// `GET /v1/events` (openapi `streamEvents`): the high watermark H is taken first, then (after, H] is replayed from

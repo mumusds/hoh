@@ -300,16 +300,58 @@ pub fn label(facts: ChainFacts) -> TraceLabel {
     }
 }
 
-/// `id` and `seq` kept as given, with the single label of `facts`.
+/// The node of [`export`] a label is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NodeKind {
+    /// An `acceptance_results` row (`results`).
+    Result,
+    /// A TEST of the spec.
+    Test,
+    /// An AC of the spec.
+    Acceptance,
+    /// An evidence row.
+    Evidence,
+    /// A task of the run.
+    Task,
+}
+
+impl NodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Result => "result",
+            Self::Test => "test",
+            Self::Acceptance => "acceptance",
+            Self::Evidence => "evidence",
+            Self::Task => "task",
+        }
+    }
+
+    /// The kind of an [`export`] `broken` entry's `node`.
+    fn of_broken(node: &str) -> Option<Self> {
+        match node {
+            "test" => Some(Self::Test),
+            "acceptance" => Some(Self::Acceptance),
+            "evidence" => Some(Self::Evidence),
+            "task" => Some(Self::Task),
+            _ => None,
+        }
+    }
+}
+
+/// One node's identity and original seq, kept as given, with the single label of its facts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabelledNode {
+    pub kind: NodeKind,
     pub id: String,
-    pub seq: i64,
+    /// The seq of the event that recorded the node; `None` when no event records it (a TEST without evidence, an AC
+    /// without a TEST). Never made up.
+    pub seq: Option<i64>,
     pub label: TraceLabel,
 }
 
-pub fn label_node(id: &str, seq: i64, facts: ChainFacts) -> LabelledNode {
+pub fn label_node(kind: NodeKind, id: &str, seq: Option<i64>, facts: ChainFacts) -> LabelledNode {
     LabelledNode {
+        kind,
         id: id.to_owned(),
         seq,
         label: label(facts),
@@ -330,32 +372,71 @@ fn listed(array: Option<&Vec<Value>>, result: &Value) -> bool {
         .any(|node| same_result(node, result))
 }
 
-/// Labels of `export`'s result rows and broken TEST nodes. Reads only: `export` is not modified, and a row that
-/// [`export`] lists in both `orphan` and `stale` is labelled stale once.
-pub fn labelled_nodes(export: &Value) -> Vec<LabelledNode> {
+/// The id of a result node: its AC, revision, candidate and evidence (the row's key).
+pub fn result_id(result: &Value) -> String {
+    format!(
+        "{}@{}/{}/{}",
+        result["ac_id"].as_str().unwrap_or_default(),
+        result["spec_revision"].as_i64().unwrap_or_default(),
+        result["candidate_id"].as_str().unwrap_or_default(),
+        result["evidence_id"].as_str().unwrap_or_default()
+    )
+}
+
+/// One label per node of `export` (REQ-013 AC-013-03), one node per (kind, id): its result rows and every `broken`
+/// entry (test, acceptance, evidence, task). Reads only: `export` is not modified, and a row that [`export`] lists in
+/// both `orphan` and `stale` is labelled stale once. A result that is not PASS or DEGRADED does not complete its
+/// chain: it is broken unless stale (orphan needs a PASS), never current, so it never counts as accepted (CR-028 §3
+/// rule 2: only PASS, or a compliant DEGRADED, counts). `seq_of(kind, id)` is the seq of the event that recorded a node, from the caller's events; a
+/// result's is its evidence's (`seq_of(Evidence, evidence_id)`), the event that wrote the row.
+pub fn labelled_nodes(
+    export: &Value,
+    seq_of: impl Fn(NodeKind, &str) -> Option<i64>,
+) -> Vec<LabelledNode> {
     let orphan = export.get("orphan").and_then(Value::as_array);
     let stale = export.get("stale").and_then(Value::as_array);
-    let mut out = Vec::new();
+    let evidence: BTreeSet<&str> = export
+        .get("evidence")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["evidence_id"].as_str())
+        .collect();
+    // (kind, id) -> (seq, facts), in first-seen order.
+    let mut order: Vec<(NodeKind, String)> = Vec::new();
+    let mut facts: BTreeMap<(NodeKind, String), (Option<i64>, ChainFacts)> = BTreeMap::new();
+    let mut add = |kind: NodeKind, id: String, seq: Option<i64>, f: ChainFacts| {
+        let key = (kind, id);
+        match facts.get_mut(&key) {
+            Some((_, have)) => {
+                have.stale |= f.stale;
+                have.orphan |= f.orphan;
+                have.broken |= f.broken;
+            }
+            None => {
+                order.push(key.clone());
+                facts.insert(key, (seq, f));
+            }
+        }
+    };
     for result in export
         .get("results")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
     {
-        let ac = result["ac_id"].as_str().unwrap_or_default();
-        let rev = result["spec_revision"].as_i64().unwrap_or(0);
-        let cand = result["candidate_id"].as_str().unwrap_or_default();
-        let id = format!("{ac}@{rev}/{cand}");
-        let seq = result["seq"].as_i64().unwrap_or(0);
-        out.push(label_node(
-            &id,
-            seq,
+        let evidence_id = result["evidence_id"].as_str().unwrap_or_default();
+        let passing = matches!(result["status"].as_str(), Some("PASS" | "DEGRADED"));
+        add(
+            NodeKind::Result,
+            result_id(result),
+            seq_of(NodeKind::Evidence, evidence_id),
             ChainFacts {
                 stale: result["stale"].as_bool() == Some(true) || listed(stale, result),
                 orphan: listed(orphan, result),
-                broken: false,
+                broken: !passing || !evidence.contains(evidence_id),
             },
-        ));
+        );
     }
     for node in export
         .get("broken")
@@ -363,24 +444,30 @@ pub fn labelled_nodes(export: &Value) -> Vec<LabelledNode> {
         .into_iter()
         .flatten()
     {
-        if node["node"] != "test" {
+        let Some(kind) = node["node"].as_str().and_then(NodeKind::of_broken) else {
             continue;
-        }
-        let id = node["id"].as_str().unwrap_or_default();
-        if id.is_empty() {
+        };
+        let Some(id) = node["id"].as_str().filter(|id| !id.is_empty()) else {
             continue;
-        }
-        out.push(label_node(
-            id,
-            node["seq"].as_i64().unwrap_or(0),
+        };
+        add(
+            kind,
+            id.to_owned(),
+            seq_of(kind, id),
             ChainFacts {
                 stale: false,
                 orphan: false,
                 broken: true,
             },
-        ));
+        );
     }
-    out
+    order
+        .into_iter()
+        .filter_map(|key| {
+            let (seq, f) = facts.remove(&key)?;
+            Some(label_node(key.0, &key.1, seq, f))
+        })
+        .collect()
 }
 
 #[cfg(test)]

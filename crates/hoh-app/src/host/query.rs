@@ -134,6 +134,16 @@ pub(super) fn invalid_query(new_route: bool, param: &str, message: impl Into<Str
     }
 }
 
+/// The 410 CURSOR_EXPIRED body of the page routes: top-level `snapshot_watermark`, the shape OpenAPI gives every 410
+/// (`streamEvents` too, which v1 does not produce: events are never deleted).
+pub fn cursor_expired_body(snapshot_watermark: i64, message: &str) -> serde_json::Value {
+    json!({
+        "code": "CURSOR_EXPIRED",
+        "message": message,
+        "snapshot_watermark": snapshot_watermark,
+    })
+}
+
 async fn query_error(
     shared: &Arc<Shared>,
     run_id: &str,
@@ -148,11 +158,7 @@ async fn query_error(
             message,
         } => (
             StatusCode::GONE,
-            axum::Json(json!({
-                "code": "CURSOR_EXPIRED",
-                "message": message,
-                "snapshot_watermark": snapshot_watermark,
-            })),
+            axum::Json(cursor_expired_body(snapshot_watermark, &message)),
         )
             .into_response(),
         QueryError::IndexRebuilding => (

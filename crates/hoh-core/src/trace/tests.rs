@@ -202,16 +202,18 @@ fn s2_trace_label_priority_stale_over_orphan_over_broken() {
 #[test]
 fn s2_label_node_preserves_id_and_seq() {
     let node = label_node(
+        NodeKind::Result,
         "AC-OR@1/c-old",
-        42,
+        Some(42),
         ChainFacts {
             stale: true,
             orphan: true,
             broken: false,
         },
     );
+    assert_eq!(node.kind, NodeKind::Result);
     assert_eq!(node.id, "AC-OR@1/c-old");
-    assert_eq!(node.seq, 42);
+    assert_eq!(node.seq, Some(42));
     assert_eq!(node.label, TraceLabel::Stale);
 }
 
@@ -227,7 +229,7 @@ fn s2_labelled_nodes_keep_export_and_label_stale_once() {
     input.results[0].spec_revision = 1;
     let exported = export(&input);
     let before = exported.clone();
-    let nodes = labelled_nodes(&exported);
+    let nodes = labelled_nodes(&exported, |_, _| None);
     assert_eq!(exported, before, "labelling must not rewrite the M3 export");
     assert!(
         exported["orphan"].as_array().is_some_and(|a| !a.is_empty()),
@@ -243,4 +245,87 @@ fn s2_labelled_nodes_keep_export_and_label_stale_once() {
         .collect();
     assert_eq!(old.len(), 1, "one label, not a second orphan/history row");
     assert_eq!(old[0].label, TraceLabel::Stale);
+}
+
+/// M4T06S2-103 (the reviewer's probe E3, red against the S2 classifier): a current FAIL result is never current and
+/// never accepted, a TEST missing both its check and its evidence is one node, every broken kind (test, acceptance,
+/// evidence, task) is a node, and each node's seq is the caller's event seq, never a constant.
+#[test]
+fn s2_fix1_labelled_nodes_one_node_per_kind_and_id_with_real_seq() {
+    let mut i = input();
+    i.spec["scenarios"] = json!([
+        {"id": "TEST-A-01", "check_id": "unit"},
+        {"id": "TEST-A-02", "check_id": "unit"},
+    ]);
+    i.results[0].status = "FAIL".to_owned();
+    let e = export(&i);
+    let before = e.clone();
+    let seqs: BTreeMap<(NodeKind, &str), i64> = [
+        ((NodeKind::Evidence, "E1"), 11),
+        ((NodeKind::Evidence, "E2"), 12),
+        ((NodeKind::Evidence, "E9"), 19),
+        ((NodeKind::Task, "T2"), 7),
+    ]
+    .into_iter()
+    .collect();
+    let nodes = labelled_nodes(&e, |kind, id| seqs.get(&(kind, id)).copied());
+    assert_eq!(e, before, "labelling must not rewrite the M3 export");
+    let got: Vec<(NodeKind, &str, Option<i64>, TraceLabel)> = nodes
+        .iter()
+        .map(|n| (n.kind, n.id.as_str(), n.seq, n.label))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            // The current FAIL: its chain has no passing evidence, so broken, not current.
+            (
+                NodeKind::Result,
+                "AC-A-01@2/C2/E1",
+                Some(11),
+                TraceLabel::Broken
+            ),
+            // On the STALE candidate C1, listed in both M3 arrays: stale once.
+            (
+                NodeKind::Result,
+                "AC-A-02@2/C1/E2",
+                Some(12),
+                TraceLabel::Stale
+            ),
+            (
+                NodeKind::Result,
+                "AC-B-01@1/C1/E9",
+                Some(19),
+                TraceLabel::Stale
+            ),
+            // Missing its check and its evidence: one node, and no event records it.
+            (NodeKind::Test, "TEST-B-01", None, TraceLabel::Broken),
+            (NodeKind::Evidence, "E9", Some(19), TraceLabel::Broken),
+            (NodeKind::Task, "T2", Some(7), TraceLabel::Broken),
+        ]
+    );
+    assert!(nodes.iter().all(|n| !n.label.counts_as_accepted()));
+
+    // An AC without a TEST is the acceptance node; the current PASS is the only accepted node.
+    let mut j = input();
+    j.spec["requirements"][1]["acceptance"][0]
+        .as_object_mut()
+        .map(|a| a.remove("test_id"));
+    let nodes = labelled_nodes(&export(&j), |kind, id| seqs.get(&(kind, id)).copied());
+    let acceptance: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Acceptance)
+        .map(|n| (n.id.as_str(), n.seq, n.label))
+        .collect();
+    assert_eq!(acceptance, vec![("AC-B-01", None, TraceLabel::Broken)]);
+    let accepted: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.label.counts_as_accepted())
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(accepted, vec!["AC-A-01@2/C2/E1"]);
+    let mut keys: Vec<(NodeKind, &str)> = nodes.iter().map(|n| (n.kind, n.id.as_str())).collect();
+    let all = keys.len();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), all, "one node per (kind, id)");
 }
