@@ -683,6 +683,12 @@ const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
         "the code points of the width table's ranges, as the keys of their measured widths (width.rs expand): none \
          is drawn",
     ),
+    (
+        "hoh-client",
+        "width::observed::<impl at crates/hoh-client/src/width/observed.rs:35:1: 35:15>::from_measurements_json::{closure#4}",
+        "the checked scalar values of a measured table's sequence keys (width/observed.rs): runtime input from \
+         the canonical table, not generated UI text; none is drawn by the loader",
+    ),
 ];
 
 // ---------------------------------------------------------------------------------------------------------------
