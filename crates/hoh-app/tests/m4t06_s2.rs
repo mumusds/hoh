@@ -391,9 +391,10 @@ fn check_passing(test_id: &str) -> Value {
     ))
 }
 
-/// The check that observes nothing (INSUFFICIENT, so INVALID: it vetoes its candidate). No AC names it.
+/// The check that observes nothing: no result line and no artifact to fall back on (INSUFFICIENT, so INVALID: it
+/// vetoes its candidate). No AC names it.
 fn check_vetoing() -> Value {
-    check(": > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"")
+    json!({"mode": "product", "argv": ["sh", "-c", "true"], "timeout_seconds": 60})
 }
 
 struct Project {
