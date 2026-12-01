@@ -383,6 +383,15 @@ fn check_passing(test_id: &str) -> Value {
     ))
 }
 
+/// The check that fails `test_id`.
+#[cfg(debug_assertions)]
+fn check_failing(test_id: &str) -> Value {
+    check(&format!(
+        "printf '%s\\n' '{}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"",
+        result_line(test_id, "FAIL")
+    ))
+}
+
 /// The check that observes nothing: no result line and no artifact to fall back on (INSUFFICIENT, so INVALID: it
 /// vetoes its candidate). No AC names it.
 #[cfg(debug_assertions)]
@@ -1755,12 +1764,18 @@ async fn test_013_03_four_chains_round_trip_labels_before_and_after_revision() -
     let project = Project::new()?;
     let spec = requirement(
         "902",
-        &[("result 1", "br"), ("result 2", "or"), ("result 3", "cu")],
+        &[
+            ("result 1", "br"),
+            ("result 2", "or"),
+            ("result 3", "cu"),
+            ("result 4", "fl"),
+        ],
     );
     let index = project.commit(
         &spec,
         &json!({"br": check_passing("TEST-902-01"), "or": check_passing("TEST-902-02"),
-            "cu": check_passing("TEST-902-03"), "veto": check_vetoing()}),
+            "cu": check_passing("TEST-902-03"), "fl": check_failing("TEST-902-04"),
+            "veto": check_vetoing()}),
         "pub fn chains() {}\n",
     )?;
     let host = start_host(&project.root()).await?;
@@ -1893,6 +1908,9 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     // current: TEST-902-03's PASS on c-cur. broken: TEST-902-01 has no evidence at all.
     let (ev_cu, outcome, why) = project.check(host, &c_cur, "cu", "A-qa").await?;
     assert_eq!(outcome, "PASS", "{why}");
+    // A FAIL on the current candidate: its result is on the chain but never current, never accepted.
+    let (ev_fl, outcome, why) = project.check(host, &c_cur, "fl", "A-qa").await?;
+    assert_eq!(outcome, "FAIL", "{why}");
     // A broken evidence row: the vetoing record's artifact row lost (fault injection through the Store's debug-only
     // seam; no producer removes an artifact an evidence row names).
     let lost = store.debug_drop_evidence_artifact(&ev_veto).await?;
@@ -1909,7 +1927,7 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     let acceptance = &snapshot["projection"]["acceptance"];
     assert_eq!(acceptance["candidate_id"], c_cur.as_str());
     assert_eq!(acceptance["spec_revision"], 1);
-    assert_eq!(acceptance["total"], 3, "{acceptance}");
+    assert_eq!(acceptance["total"], 4, "{acceptance}");
     assert_eq!(
         acceptance["passing"], 1,
         "only the current chain passes: the orphan PASS does not count: {acceptance}"
@@ -1937,6 +1955,16 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     )?;
     assert_eq!(current.label, TraceLabel::Current);
     assert!(current.label.counts_as_accepted());
+    let failing = node(
+        &nodes,
+        NodeKind::Result,
+        &format!("AC-902-04@1/{c_cur}/{ev_fl}"),
+    )?;
+    assert_eq!(
+        failing.label,
+        TraceLabel::Broken,
+        "a FAIL on the current candidate is no complete chain"
+    );
     let accepted: Vec<&str> = nodes
         .iter()
         .filter(|n| n.label.counts_as_accepted())
@@ -1947,7 +1975,8 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     let seqs0 = recorded_seqs(&timeline0);
     assert_eq!(orphan.seq, seqs0.get(&ev_or).copied());
     assert_eq!(current.seq, seqs0.get(&ev_cu).copied());
-    assert!(orphan.seq.is_some() && current.seq.is_some());
+    assert_eq!(failing.seq, seqs0.get(&ev_fl).copied());
+    assert!(orphan.seq.is_some() && current.seq.is_some() && failing.seq.is_some());
     // Through refs to the details: the evidence route by candidate and by TEST, and the artifact.
     let all = evidence(host, &run, "").await?;
     assert_eq!(diag(&all, &ev_or), "orphan");
@@ -2060,7 +2089,15 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
         .iter()
         .filter(|n| n.kind == NodeKind::Result && n.id.contains("@1/"))
         .collect();
-    assert!(old.len() >= 3, "{old:?}");
+    let mut old_ids: Vec<&str> = old.iter().map(|n| n.id.as_str()).collect();
+    old_ids.sort_unstable();
+    let mut want_old = vec![
+        format!("AC-902-02@1/{c_old}/{ev_or}"),
+        format!("AC-902-03@1/{c_cur}/{ev_cu}"),
+        format!("AC-902-04@1/{c_cur}/{ev_fl}"),
+    ];
+    want_old.sort_unstable();
+    assert_eq!(old_ids, want_old, "revision 1's result nodes, each once");
     assert!(old.iter().all(|n| n.label == TraceLabel::Stale), "{old:?}");
     assert_eq!(
         nodes2
@@ -2076,6 +2113,16 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
         &format!("AC-902-02@1/{c_old}/{ev_or}"),
     )?;
     assert_eq!(stale_or.seq, orphan.seq, "its original seq");
+    assert_eq!(
+        node(
+            &nodes2,
+            NodeKind::Result,
+            &format!("AC-902-04@1/{c_cur}/{ev_fl}"),
+        )?
+        .seq,
+        failing.seq,
+        "the old FAIL keeps its original seq"
+    );
     let current2 = node(
         &nodes2,
         NodeKind::Result,
@@ -2102,6 +2149,7 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
         (&ev_or, "stale"),
         (&ev_veto, "broken"),
         (&ev_cu, "stale"),
+        (&ev_fl, "stale"),
         (&ev_cu2, "current"),
     ] {
         assert_eq!(diag(&all2, ev), want, "{ev}");
