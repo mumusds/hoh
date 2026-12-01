@@ -120,16 +120,16 @@ def run(phase, environment, evidence, say, setup_only=False):
     if missing:
         say('REFERENCE_INCOMPLETE: ' + ', '.join(missing))
         return 1
-    owned = root(evidence)
+    owned_root = root(evidence)   # not `owned`: that name is the owned module (M4T03R23-701's guard)
     if phase == 'release_build':
-        build_release(REPO, owned, evidence)
+        build_release(REPO, owned_root, evidence)
         return 0
     if phase == 'fixture_verify':
         import fixture_verify
         source = Path(evidence) / 'm4/builds.json'
         builds = collect.read_bound(evidence, source)['builds'] if source.exists() else {}
         # Missing fixture is diagnosed even when there is no helper build: the manifest is step one.
-        result = fixture_verify.verify(ref, owned, builds.get('helper', {}), evidence)
+        result = fixture_verify.verify(ref, owned_root, builds.get('helper', {}), evidence)
         say(result['detail'])
         return 0 if result['status'] == 'PASS' else 1
     if phase == 'backfill':

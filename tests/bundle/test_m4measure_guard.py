@@ -12,7 +12,9 @@ A parser guard, never text matching: every file of scripts/product/m4measure/*.p
    `.launcher(`, `BarrierClient` however it is imported) run directly inside the `start` callable of an
    `.own(...)` registration (no function in between), or hand their ledger in (`owner=`/`ledger=`, never None).
    `Owned(` is constructed only at the listed entry points (one ledger per path, clone or experiment cell, DC-R23c
-   item 1); everything else takes `ledger.child()`. A held descriptor (os.open, os.pipe, os.dup, os.pidfd_open,
+   item 1); everything else takes `ledger.child()`. The ledger class is a sensitive callable like a start (DC-R23d
+   item 5, M4T03R23-701): referred to as a value (an alias, `partial(Owned, ...)`, a subclass's base), by getattr on
+   the owned module or naming 'Owned', or through __import__, it is refused outright, in every file of the scope. A held descriptor (os.open, os.pipe, os.dup, os.pidfd_open,
    socket.socket, a builtin open kept on an attribute) is closed by a top-level close in the finally of the try right
    after it, or is inside a registration. Dynamic access to any of these is refused outright and has no allowlist:
    a start or wait callable or a start module referred to without calling it (`Popen = subprocess.Popen`,
@@ -26,7 +28,8 @@ A parser guard, never text matching: every file of scripts/product/m4measure/*.p
 3. The clock. `time.monotonic()` (or a value derived from it: in the same function, in an enclosing one, at module
    level, or returned by a function of the module) or a name that says `mono` in a module that reads the clock is
    compared only inside deadline.py.
-4. Waits (DC-R23c item 3). `accept(...)` is called only inside deadline.py; a blocking wait (`.wait(`, `.join(` on
+4. Waits (DC-R23c item 3). `accept(...)` and the primitives' private judgement `_judged` (also by its old name
+   `judged`, M4T03R23-702) are called only inside deadline.py; a blocking wait (`.wait(`, `.join(` on
    anything but a string, `.communicate(`, `.poll(<timeout>)`, `.select(<timeout>)`, `select.*`, `selectors.*`) is
    refused outside deadline.py unless its receiver is a Deadline (the primitives `wait`, `call`, `exit`, `join`,
    `event`, `readable`) or a method of the enclosing class, or it is allowlisted with its reason.
@@ -52,13 +55,17 @@ START_CALLS = {'subprocess.Popen', 'subprocess.run', 'subprocess.call', 'subproc
                'multiprocessing.Process', 'multiprocessing.Pool', 'multiprocessing.get_context',
                'multiprocessing.pool.Pool', 'concurrent.futures.ProcessPoolExecutor'}
 # os.exec* replaces this process: it starts nothing beside it.
-START_MODULES = {'subprocess', 'multiprocessing', 'asyncio', 'pty', 'os', 'concurrent.futures', 'importlib'}
+START_MODULES = {'subprocess', 'multiprocessing', 'asyncio', 'pty', 'os', 'concurrent.futures', 'importlib', 'owned'}
+# The ledger class (DC-R23d item 5, M4T03R23-701): constructed only at the listed entry points, so it is a sensitive
+# callable like a start: refused as a value (an alias, partial, a subclass's base), by getattr or __import__.
+LEDGER_CLASSES = {'owned.Owned'}
 COMMAND_METHODS = {'run', 'check_output', 'popen', 'call', 'check_call'}   # any receiver: the argv decides (502)
 LAUNCH_ATTRS = {'client', 'launcher'}
 LAUNCH_CLASSES = {'BarrierClient'}
 SENSITIVE_ATTRS = LAUNCH_ATTRS | {'systemctl', 'settimeout', 'Popen', 'popen', 'check_output', 'fork', 'system',
                                   'posix_spawn', 'posix_spawnp', 'create_subprocess_exec', 'create_subprocess_shell',
-                                  'wait', 'join', 'communicate', 'accept', 'acquire', 'select', 'open'}
+                                  'wait', 'join', 'communicate', 'accept', 'acquire', 'select', 'open', 'Owned',
+                                  'judged', '_judged'}
 HELD_OPENS = {'os.open', 'os.pipe', 'os.pipe2', 'os.dup', 'os.pidfd_open', 'os.openpty', 'os.eventfd',
               'socket.socket'}
 CLOCK_CALLS = {'time.monotonic', 'time.monotonic_ns', 'deadline.now', 'time.time', 'time.time_ns'}
@@ -625,7 +632,8 @@ class Scanner(ast.NodeVisitor):
             used_as_base = isinstance(parent, ast.Attribute) and parent.value is node
             if q in START_MODULES and not used_as_base:
                 self.report(node, 'dynamic-access', f'the module {q} as a value')
-            elif (q in START_CALLS or q.rsplit('.', 1)[-1] in LAUNCH_CLASSES) and not self.is_called(node):
+            elif (q in START_CALLS or q in LEDGER_CLASSES or q.rsplit('.', 1)[-1] in LAUNCH_CLASSES) \
+                    and not self.is_called(node):
                 self.report(node, 'dynamic-access', f'{q} as a value')
         self.generic_visit(node)
 
@@ -705,7 +713,7 @@ class Scanner(ast.NodeVisitor):
 
     def check_wait(self, node, q, attr):
         recv = node.func.value if isinstance(node.func, ast.Attribute) else None
-        if attr == 'accept' and node.args:
+        if (attr == 'accept' and node.args) or attr in ('judged', '_judged'):
             self.report(node, 'accept-outside', ast.unparse(node)[:80])
             return
         if q and (q.startswith('select.') or q.startswith('selectors.')):
@@ -1202,6 +1210,80 @@ class GuardNegatives(unittest.TestCase):
                          {'stale': ['scripts/product/m4measure/sample.py:*:raw-timeout:SHOW_S',
                                     'scripts/product/m4measure/sample.py:g:raw-timeout:GONE_S'],
                           'short_reason': ['scripts/product/m4measure/sample.py:*:raw-timeout:SHOW_S']})
+
+
+
+class GuardR23d(unittest.TestCase):
+    """DC-R23d items 5 and 6 (M4T03R23-701, -702, -703): `owned.Owned` is a sensitive callable like a start, in every
+    spelling and in callees (Pi's P19b/c/d); `Deadline.judged` is refused outside deadline.py; the refusals and
+    permissions Pi's mutants M26, M39, M40, M62 and M63 removed unnoticed each have a test."""
+    OWNED_SPELLINGS = (
+        'from owned import Owned\ndef f():\n    L = Owned\n    return L("x")\n',
+        'import owned\ndef f():\n    return getattr(owned, "Owned")("x")\n',
+        'def f(m):\n    return getattr(m, "Owned")("x")\n',
+        'import functools\nfrom owned import Owned\ndef f():\n    return functools.partial(Owned, "x")()\n',
+        'from owned import Owned\nclass L(Owned):\n    pass\ndef f():\n    return L("x")\n',
+        'import owned\nclass L(owned.Owned):\n    pass\n',
+        'import owned\nLedger = owned.Owned\n',
+        'import owned\ndef f():\n    m = owned\n    return m.Owned("x")\n',
+        'def f():\n    return __import__("owned").Owned("x")\n',
+    )
+
+    def test_owned_is_refused_as_a_value_in_every_spelling(self):
+        allow = {'scripts/product/m4measure/sample.py:*:dynamic-access:owned.Owned as a value': 'no allowlist entry can '
+                 'make dynamic access to the ledger class pass, however long its reason is'}
+        for src in self.OWNED_SPELLINGS:
+            found = rules(src, allow=allow)
+            self.assertIn('dynamic-access', [r for r, _ in found], (src, found))
+
+    def test_pis_p19_mutations_of_a_callee_are_refused(self):
+        # Pi's P19b/c/d (M4T03R23-701): Private.client building its own top-level ledger (the 400 shape) by an alias,
+        # getattr or partial instead of ledger.child(...).
+        rel = 'scripts/product/m4measure/private.py'
+        text = (ROOT / rel).read_text()
+        anchor = "        owner = ledger.child(f'client-{n}')\n"
+        self.assertIn(anchor, text)
+        for name, repl in (('P19b', "        L = Owned\n        owner = L(f'client-{n}')\n"),
+                           ('P19c', "        owner = getattr(owned, 'Owned')(f'client-{n}')\n"),
+                           ('P19d', "        import functools\n        owner = functools.partial(Owned, f'client-{n}')()\n")):
+            found, _ = scan_source(rel, text.replace(anchor, repl, 1))
+            self.assertIn('dynamic-access', [v[2] for v in found], (name, found))
+
+    def test_judged_is_refused_outside_deadline(self):
+        # M4T03R23-702 (Pi's X01, X02): a success judged by a forged or stale moment.
+        for src in ('def f(dl):\n    return dl.judged(True, 1, dl.end)\n',
+                    'def f(dl, v, t0):\n    return dl._judged(True, v, t0)\n',
+                    'def f(dl):\n    j = dl._judged\n    return j(True, 1, 0)\n',
+                    'def f(dl):\n    return getattr(dl, "_judged")(True, 1, 0)\n'):
+            found = rules(src)
+            self.assertTrue(found and {r for r, _ in found} <= {'accept-outside', 'dynamic-access'}, (src, found))
+        self.assertEqual(rules('def f(dl, v, t):\n    return dl._judged(True, v, t)\n', rel=DEADLINE_MODULE), [])
+
+    def test_the_primitive_has_no_public_judged(self):
+        sys.path.insert(0, str(ROOT / 'scripts/product/m4measure'))
+        import deadline
+        self.assertFalse(hasattr(deadline.Deadline, 'judged'))
+
+    def test_m26_an_aliased_start_used_as_a_value_is_refused(self):
+        self.assertEqual(rules('from subprocess import Popen as P\ndef f():\n    X = P\n    return X\n'),
+                         [('dynamic-access', 'subprocess.Popen as a value')])
+
+    def test_m39_a_deadline_receiver_passes_only_with_a_primitive(self):
+        self.assertEqual(rules('from deadline import Deadline\ndef f(c):\n    d = Deadline.after(5)\n'
+                               '    return d.communicate(c)\n'), [('blocking-wait', '.communicate')])
+        self.assertEqual(rules('from deadline import Deadline\ndef f(c):\n    return Deadline.after(5).poll(c)\n'),
+                         [('blocking-wait', '.poll')])
+
+    def test_m40_only_a_method_of_the_enclosing_class_passes(self):
+        self.assertEqual(rules('class C:\n    def f(self):\n        self.wait(1)\n'), [('blocking-wait', '.wait')])
+        self.assertEqual(rules('class C:\n    def wait(self, x):\n        pass\nclass D:\n    def f(self):\n'
+                               '        self.wait(1)\n'), [('blocking-wait', '.wait')])
+
+    def test_m62_m63_milliseconds_of_what_is_left_and_a_zero_probe_pass(self):
+        self.assertEqual(rules('def f(c, dl):\n    c.request(timeout=dl.remaining() * 1000)\n'), [])
+        self.assertEqual(rules('def f(c, dl):\n    c.request(timeout=1000 * dl.remaining())\n'), [])
+        self.assertEqual(rules('def f(s):\n    s.settimeout(0)\n'), [])
+        self.assertEqual(rules('def f(s):\n    s.settimeout(False)\n'), [('raw-timeout', 'False')])
 
 
 if __name__ == '__main__':
