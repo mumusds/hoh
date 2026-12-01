@@ -34,6 +34,13 @@ pub fn quote(path: impl AsRef<std::ffi::OsStr>) -> String {
     )
 }
 
+pub fn test_infra(root: &Path) -> Result<serde_json::Value> {
+    let path = std::env::var_os("HOH_TEST_INFRA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join(".hoh-dev/test-infra.json"));
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
 #[derive(Debug)]
 pub struct Temp {
     pub path: PathBuf,

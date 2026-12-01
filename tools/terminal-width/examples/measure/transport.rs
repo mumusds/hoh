@@ -418,8 +418,7 @@ impl Transport {
                         .arg(temp.path.join(key)),
                 )?;
             }
-            let infra: serde_json::Value =
-                serde_json::from_slice(&fs::read(root.join(".hoh-dev/test-infra.json"))?)?;
+            let infra = isolation::test_infra(root)?;
             let infra = &infra["test_sshd"];
             let sshd_path = infra["sshd"]["path"].as_str().ok_or("missing test sshd")?;
             if isolation::digest(Path::new(sshd_path))?
