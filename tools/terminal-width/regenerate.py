@@ -37,6 +37,24 @@ def sha(path: Path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def stop_child(child, out: Path, name: str):
+    """Signal only the registered measurer so its raw compressor can finish before the wrappers exit."""
+    try:
+        owner = read(out / name / 'measurer.owner.json')
+    except FileNotFoundError:
+        # Still queued, or before the measurer creates any infrastructure. This is our Popen group.
+        os.killpg(child.pid, signal.SIGTERM)
+        return
+    try:
+        current = Path(f'/proc/{owner["pid"]}/stat').read_text().rsplit(') ', 1)[1].split()[19]
+        if current == owner['start']:
+            os.kill(owner['pid'], signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except FileNotFoundError:
+        pass
+
+
 def invoke(argv, out: Path, name: str):
     started = time.monotonic()
     print(f'{name}: starting (log {out / (name + ".log")})', flush=True)
@@ -51,7 +69,7 @@ def invoke(argv, out: Path, name: str):
             interrupted.append(signum)
             # This process group was created by our Popen and its unreaped leader cannot have its PID reused.
             if child.poll() is None:
-                os.killpg(child.pid, signal.SIGTERM)
+                stop_child(child, out, name)
 
         try:
             for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

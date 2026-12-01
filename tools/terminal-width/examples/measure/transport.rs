@@ -489,6 +489,8 @@ impl Transport {
                     "-o",
                     "BatchMode=yes",
                     "-o",
+                    "ObscureKeystrokeTiming=no",
+                    "-o",
                     "IdentityAgent=none",
                     "-o",
                     "IdentitiesOnly=yes",

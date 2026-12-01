@@ -20,7 +20,9 @@ right margin; the raw value remains in the record.
 
 - Direct: real bytes go into the locked vt100 0.18.1 parser; the tool reads its screen and cursor.
 - SSH: the same executable's probe runs in the PTY allocated by a private loopback test sshd. It writes the bytes,
-  sends `CSI 6n`, and reads the reply from that PTY. The local ssh client has a separate PTY. vt100 parses the actual
+  sends `CSI 6n`, and reads the reply from that PTY. The private client sets `ObscureKeystrokeTiming=no` so its
+  default 20ms interactive-input batching does not delay every machine-generated DSR reply; this is recorded in
+  the identity. The local ssh client has a separate PTY. vt100 parses the actual
   client output; `Callbacks::unhandled_csi` answers DSR from that parser's current cursor. No remote width API runs.
 - tmux: the probe runs in a pane of tmux 3.6, using a private socket and a private configuration. The pane replies to
   DSR; an independent control connection obtains `cursor_x/y`, `pane_left/top` and `capture-pane` rows. A normal
@@ -87,3 +89,7 @@ one shared test-slot session per path and never writes the source fixtures. The 
 the manifest identity and table digests, rebuilds the corpus from locked inputs, then compares every expanded field
 and complete item set. A future caller already holding the test slot can pass `--slot-held`; this slice does not
 register or modify the tui-pty check plan. All these results are developer self-tests, not acceptance.
+
+Cancellation of the regeneration driver signals the PID/start-time-registered measurer first, so its owned gzip
+process can finish the raw report. A queued wrapper with no measurer is stopped as its registered process group.
+Three Python seam tests (`python3 -B tools/terminal-width/tests/test_regenerate.py`) exercise these cases and PID reuse.
