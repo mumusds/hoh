@@ -87,15 +87,14 @@
         "generator_sha256": "ad7eae41dc2a711bf9e4db7b0809ccdeaed10d7c3838855a8f899c9f0e7faf1b",
         "machine": "x86_64",
         "measurer": {
-          "executable_sha256": "c796e17fe9025272e3c1fbc23be15e72ab31bc3d08efae7fb120f26f50d0c5d2",
           "sources_sha256": {
             "tools/terminal-width/Cargo.toml": "6c710dfaf5393cea18a8a6484ed93070c22c4d55d0a3a345e00eeda41a2d8f1b",
-            "tools/terminal-width/examples/measure/isolation.rs": "58cc4c4b482b06e4b8d83e8f9f038c31a439e0956ffddd4e975b972d915446e4",
-            "tools/terminal-width/examples/measure/main.rs": "62f6057fcb3decf5bea51515b4244c6b3292909247f0dbbbea071ee6081c7d24",
+            "tools/terminal-width/examples/measure/isolation.rs": "bbbaaf437ebe256caa4785575e593860d5943d7837f330c164e030fb80f66121",
+            "tools/terminal-width/examples/measure/main.rs": "07eaad7686f392198ab0206fc9393547cfdff311f555f8854ed4ef757836bcb6",
             "tools/terminal-width/examples/measure/model.rs": "289fdf474cc3b3cd026185605a67ffef0b3a7b00c997c3e1b52517c67dcb1e73",
-            "tools/terminal-width/examples/measure/table.rs": "48fac94056098911d231a9558dada93cccc601b0e6d6c3cd4a7da813463da947",
-            "tools/terminal-width/examples/measure/terminal.rs": "47f2d13e5ab2bb367047e5c197b323c59b371afb4711b519b89e795d688d920c",
-            "tools/terminal-width/examples/measure/transport.rs": "bfe98e053c19d948f175493926da3a436f852f3a22ab33eebb853d41cd69a80b",
+            "tools/terminal-width/examples/measure/table.rs": "3cc4110318c5be975aa332b3c45bcf4ab91a4c8c0dbe40a5a89685f532913962",
+            "tools/terminal-width/examples/measure/terminal.rs": "c51168dbd298c5cbca25f393adf922cb2b1d6ad0df9369663f2aa459bcec6a4f",
+            "tools/terminal-width/examples/measure/transport.rs": "255096344c8becbefe16ad2674f916291cd55f9e19dd69a615a715560471c407",
             "tools/terminal-width/src/lib.rs": "324e03b31ecf24656886150a33a2b4bff4a9c33e48b277105c12dd054f4c7014"
           }
         },
@@ -115,7 +114,7 @@
           "VERSION_ID": "26.04"
         },
         "platform": "ubuntu-26.04-x86_64",
-        "regenerator_sha256": "cc8a462003a35c137d0c70617e7a091e11c19d7ce700535c4d9392444881fdc9",
+        "regenerator_sha256": "39719bde748ab116330545bae4f25e1ed40eda6e6f5ca03601d3e7358da9b8d1",
         "schema_version": "1.0",
         "unicode": {
           "emoji_version": "16.0",
@@ -172,48 +171,48 @@
       "tables": {
         "direct": {
           "path": "tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json",
-          "sha256": "55d20eebbff17e56a35c798017abc22ef2ce3e3755beae4c6e01100475e504b0",
+          "sha256": "b787e29178f950866a1f1153d03c8581d3dfbc7827ff47b666032dcdeac7f112",
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4a-full-2/raw/direct.jsonl.gz",
-            "sha256": "47b9385b356a2e4f1557735a69e0d752e9d99f4eec6b291792b60fb2916e9861",
+            "path": ".hoh-dev/self-tests/m4t07/s4af1-full/raw/direct.jsonl.gz",
+            "sha256": "24c7be4dac8e37faae47e956258008ddc07010a58d7632a3c3b14943fd623c29",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
           }
         },
         "ssh": {
           "path": "tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json",
-          "sha256": "3bd041ff6575e9b091228727ca04e03e7271b078796e01a81720bce0531f6a7f",
+          "sha256": "8b231189f2eb22f04ecd068b5885e2dc4f83a2691a9eca2bb4dd6c1fc45cd8aa",
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4a-full-2/raw/ssh.jsonl.gz",
-            "sha256": "5ac711e6102f56818dbeae924ae3f803d89bd50d05ddade8d5aa6805a6a5acc8",
+            "path": ".hoh-dev/self-tests/m4t07/s4af1-full/raw/ssh.jsonl.gz",
+            "sha256": "aa2e216049a0f79710c1c6a3e0991330460a64c7454fb765d967bdfbcc4c0f49",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
           }
         },
         "tmux": {
           "path": "tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json",
-          "sha256": "d143eefb8fb36e53f081212e472c308edbab319e566bff1d69932781b14515aa",
+          "sha256": "2f2c8ef01a50bf25ea73fbeaa0a51df68ce51c135d05aac4b02cbe34e9fe4c30",
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4a-full-2/raw/tmux.jsonl.gz",
-            "sha256": "6a8fcf71aca33765ff03a3b0d5966e688d72fd5429d14c9e8f5b015c096e77a5",
+            "path": ".hoh-dev/self-tests/m4t07/s4af1-full/raw/tmux.jsonl.gz",
+            "sha256": "5b3f534f05050a85eefea23f6152cc8e87385b9771b18b220151feb5b3baa24f",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
           }
         },
         "ssh-tmux": {
           "path": "tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json",
-          "sha256": "862d61a155aabdb7a7b450dee74b36333e5af89a0e73a17c744de545a0634770",
+          "sha256": "db89b35db3944c30f4e2c13ff6d0413c422dbf85bbdb461e513ac1ad9f7fb5f4",
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4a-full-2/raw/ssh-tmux.jsonl.gz",
-            "sha256": "fe4ec47531ac322580e5b876208700f5e4e1f75dde528ed86ab3c34fb943a866",
+            "path": ".hoh-dev/self-tests/m4t07/s4af1-full/raw/ssh-tmux.jsonl.gz",
+            "sha256": "a5a13086152f1e2d30abdc029ff59dbf9bc9ca989b504c5f2532da863c2ca92e",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
           }
