@@ -265,7 +265,7 @@ pub(crate) enum Fact {
 /// One host-bound submission, from Enter to its final state (ADR-041 S4 decisions 35 and 40).
 /// While [`State::Pending`] it is outside the transcript: no `你：`, no `→ role` and no history
 /// entry. Effects name it by `exchange_id`, never by `latest_id` (M4T02S4-106).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Submission {
     /// The exchange id the accepted submission takes.
     exchange_id: String,
@@ -273,11 +273,89 @@ struct Submission {
     draft: String,
     /// `→ role` once the target is resolved, drawn with the accepted exchange.
     answer: Option<String>,
-    /// Every command id of every attempt, each with its `input` child id: the pre-bound id, and
-    /// the new UUID of a recovered retry once its 202 names it. An event carrying one of them is
-    /// this submission's acceptance, whatever its text; no other evidence is (DC-M4T02S4b item 1).
-    ids: Vec<String>,
+    /// Every attempt: the pre-bound command id, and the new UUID of a recovered retry once its
+    /// 202 names it, each with the state of its receipt. An event carrying a command id or its
+    /// `input` child id is this submission's acceptance, whatever its text; no other evidence is
+    /// (DC-M4T02S4b item 1). The receipt state lives here, with the id: a refused submission
+    /// retires its attempts, and an id whose receipt was seen is never awaited again
+    /// (M4T02S4-500, 601).
+    attempts: Vec<Attempt>,
     state: State,
+}
+
+impl Submission {
+    /// The attempt a command id or its `input` child id names.
+    fn attempt(&self, id: &str) -> Option<&Attempt> {
+        self.attempts.iter().find(|attempt| attempt.names(id))
+    }
+
+    /// Whether a command id or its `input` child id is one of this submission's attempts.
+    fn names(&self, id: &str) -> bool {
+        !id.is_empty() && self.attempt(id).is_some()
+    }
+
+    /// Whether no command was ever bound: no POST was made for this submission.
+    fn unposted(&self) -> bool {
+        self.attempts.is_empty()
+    }
+
+    /// Every id of every attempt, each with its `input` child id: the exchange's aliases.
+    fn aliases(&self) -> Vec<String> {
+        self.attempts
+            .iter()
+            .flat_map(|attempt| [attempt.command_id.clone(), attempt.input_id()])
+            .collect()
+    }
+
+    /// Add `command_id` as an attempt unless it is known. Its receipt is `Seen` when an event
+    /// already carried that id while no submission knew it: the id is then never awaited.
+    fn bind(&mut self, command_id: &str, seen: &[String]) {
+        if self.names(command_id) {
+            return;
+        }
+        let input = hoh_core::ids::child_id(command_id, "input");
+        let receipt = if seen.iter().any(|id| id == command_id || id == &input) {
+            Receipt::Seen
+        } else {
+            Receipt::Unseen
+        };
+        self.attempts.push(Attempt {
+            command_id: command_id.to_owned(),
+            receipt,
+        });
+    }
+}
+
+/// One command id of a submission, with the state of its receipt.
+#[derive(Debug, Clone)]
+struct Attempt {
+    command_id: String,
+    receipt: Receipt,
+}
+
+impl Attempt {
+    /// The input child id: the host names an accepted input and an intake rejection by it (M4A-251).
+    fn input_id(&self) -> String {
+        hoh_core::ids::child_id(&self.command_id, "input")
+    }
+
+    /// Whether `id` is this attempt's command id or its `input` child id.
+    fn names(&self, id: &str) -> bool {
+        id == self.command_id || id == self.input_id()
+    }
+}
+
+/// Whether a command id's acceptance event has come (M4T02S4-500, 601). The awaited ids are the
+/// `Unseen` attempts of the submissions: nothing outside the submissions keeps a set of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Receipt {
+    /// No event carried this id yet: its receipt is awaited.
+    Unseen,
+    /// An event carried this id: the receipt was recorded, and the id is never awaited again.
+    Seen,
+    /// The host refused this attempt (a 409 on the first POST), the intake, or the whole
+    /// submission. No event will name it; one that does is only a host fact.
+    Retired,
 }
 
 /// One exchange as the state machine's tests compare it: user line, aliases, answer, error.
@@ -289,8 +367,17 @@ pub(crate) type ExchangeSummary = (String, Vec<String>, Option<String>, Option<S
 #[derive(Debug, Clone)]
 struct Unlinked {
     input_id: String,
-    /// The row it was drawn as, removed from the transcript when the exchange binds to it.
-    line: String,
+    /// The transcript row it was drawn as, by identity: that row, not the last row with the same
+    /// text, leaves the transcript when the exchange binds to it (M4T02S4-501).
+    row: u64,
+}
+
+/// One row of the transcript (the message area), with the identity it was written under. Rows
+/// are removed by that identity, never by their text (M4T02S4-501).
+#[derive(Debug, Clone)]
+struct Row {
+    id: u64,
+    text: String,
 }
 
 /// The window [`layout_body`] fills. `scroll_from_end` is how many rows above the tail the window
@@ -1097,7 +1184,7 @@ pub struct App {
     search: Option<Search>,
     /// The Ctrl+C choice is open, with this item selected.
     menu: Option<usize>,
-    messages: Vec<String>,
+    messages: Vec<Row>,
     run: Option<Attached>,
     /// The project's runs, those not ended first and newest first (list_runs, every page).
     runs: Vec<Listed>,
@@ -1109,8 +1196,8 @@ pub struct App {
     requests: Vec<Request>,
     /// Parallel to `requests`: the exchange each request answers.
     exchange_ids: Vec<String>,
-    /// The commands of inputs sent whose acceptance event has not come yet.
-    awaiting: Vec<String>,
+    /// The next transcript row's identity.
+    next_row: u64,
     /// Bundle the settings screen diffs against. Production uses the binary's bundle (M3G-54).
     resources: hoh_core::resource_bundle::Bundle,
     global_root: Option<Option<std::path::PathBuf>>,
@@ -1158,11 +1245,17 @@ pub struct App {
     frame_body: std::cell::RefCell<FrameBody>,
     /// Follow-up input-history page queued by body scroll (CTO Q6, not a user exchange).
     pending_inputs_page: Option<InputsPageRequest>,
-    /// The last host-bound submission and its state (ADR-041 S4 decisions 35 and 44). While it is
-    /// pending, another Enter is not a new user command and the editor stays the user's.
-    submission: Option<Submission>,
+    /// Every host-bound submission of this shell and its state, oldest first (ADR-041 S4 decisions
+    /// 35 and 44); the last is the current one. While it is pending, another Enter is not a new
+    /// user command and the editor stays the user's. The awaited ids are the `Unseen` attempts of
+    /// these submissions (M4T02S4-500, 601).
+    submissions: Vec<Submission>,
     /// Input echoes drawn as host facts because no submission knew their id yet (DC-M4T02S4b item 2).
     unlinked: Vec<Unlinked>,
+    /// Command ids (and input child ids) an event already carried while no submission knew them:
+    /// a receipt seen before its id was linked. A 202 linking such an id never awaits it
+    /// (M4T02S4-500).
+    seen_receipts: Vec<String>,
     /// Role selected by `@` / `/agent`, updated when resolution picks one role.
     input_target: Option<String>,
     /// Why the last submission was refused, drawn pinned under the body until the next Enter.
@@ -1185,7 +1278,14 @@ fn keeps_draft_until_accepted(command: &str) -> bool {
 
 impl App {
     pub fn new(project: String, history: History) -> App {
-        let messages = history.notice().map(str::to_owned).into_iter().collect();
+        let messages = history
+            .notice()
+            .map(|text| Row {
+                id: 0,
+                text: text.to_owned(),
+            })
+            .into_iter()
+            .collect();
         App {
             root: None,
             settings: None,
@@ -1207,7 +1307,7 @@ impl App {
             slash: None,
             requests: Vec::new(),
             exchange_ids: Vec::new(),
-            awaiting: Vec::new(),
+            next_row: 1,
             resources: hoh_core::resource_bundle::Bundle::current(),
             global_root: None,
             view: View::Workspace,
@@ -1232,8 +1332,9 @@ impl App {
             local_seq: 0,
             frame_body: std::cell::RefCell::new(FrameBody::default()),
             pending_inputs_page: None,
-            submission: None,
+            submissions: Vec::new(),
             unlinked: Vec::new(),
+            seen_receipts: Vec::new(),
             input_target: None,
             refusal: None,
             drop_tail: false,
@@ -1647,7 +1748,7 @@ impl App {
     /// Open attach's selector (docs/adr/ADR-031.md decision 12): Esc leaves the shell.
     pub fn pick(&mut self) {
         if !self.open_picker(true, None) {
-            self.messages.push("没有可附着的 Run。".to_owned());
+            self.note("没有可附着的 Run。".to_owned());
         }
     }
 
@@ -1742,42 +1843,52 @@ impl App {
         );
     }
 
-    /// `command_id` is bound to `exchange_id`: an id of the pending submission, or an alias of
-    /// its exchange once that is open. Its acceptance event is awaited once.
+    /// The submission with this exchange id, if any.
+    fn submission_at(&self, exchange_id: &str) -> Option<usize> {
+        self.submissions
+            .iter()
+            .position(|submission| submission.exchange_id == exchange_id)
+    }
+
+    /// The pending submission: only the newest one can be pending.
+    fn pending(&self) -> Option<usize> {
+        self.submissions
+            .iter()
+            .rposition(|submission| submission.state == State::Pending)
+    }
+
+    /// `command_id` is bound to `exchange_id` before the worker POSTs it. While the submission
+    /// is pending the id joins its attempts (its receipt is awaited, unless an event already
+    /// carried it while no submission knew it). On a final state the fact only records the
+    /// alias of the open exchange: nothing is awaited after `Accepted`, `Refused` or
+    /// `Discarded` (M4T02S4-500, 601).
     fn bound(&mut self, exchange_id: &str, command_id: &str) {
         if command_id.is_empty() {
             return;
         }
         let input = hoh_core::ids::child_id(command_id, "input");
-        let pending = self.submission.as_mut().filter(|submission| {
+        if let Some(submission) = self.submissions.iter_mut().find(|submission| {
             submission.exchange_id == exchange_id && submission.state == State::Pending
-        });
-        match pending {
-            Some(submission) => {
-                for id in [command_id.to_owned(), input] {
-                    if !submission.ids.contains(&id) {
-                        submission.ids.push(id);
-                    }
-                }
-            }
-            None => {
-                self.alias(exchange_id, command_id);
-                self.alias(exchange_id, &input);
-            }
+        }) {
+            submission.bind(command_id, &self.seen_receipts);
+            return;
         }
-        if !self.awaiting.iter().any(|id| id == command_id) {
-            self.awaiting.push(command_id.to_owned());
-        }
+        self.alias(exchange_id, command_id);
+        self.alias(exchange_id, &input);
     }
 
-    /// The command ids of this exchange are no longer waiting for an acceptance receipt.
-    fn retire_awaiting(&mut self, index: usize) {
-        let exchange = &self.exchanges[index];
-        let names: Vec<String> = std::iter::once(exchange.id.clone())
-            .chain(exchange.aliases.iter().cloned())
-            .collect();
-        self.awaiting
-            .retain(|id| !names.iter().any(|name| name == id));
+    /// The intake of the exchange `exchange_id` was rejected (M4A-251): no acceptance of its
+    /// attempts will follow, so none is awaited.
+    fn retire_receipts(&mut self, exchange_id: &str) {
+        for submission in self
+            .submissions
+            .iter_mut()
+            .filter(|submission| submission.exchange_id == exchange_id)
+        {
+            for attempt in &mut submission.attempts {
+                attempt.receipt = Receipt::Retired;
+            }
+        }
     }
 
     /// Copy the latest exchange into the notice list once, so a newer submission can take the bottom.
@@ -1795,12 +1906,12 @@ impl App {
         let user = exchange.user.clone();
         let error = exchange.error.clone();
         let answer = exchange.answer.clone();
-        self.messages.push(user);
+        self.note(user);
         if let Some(error) = error {
-            self.messages.push(error);
+            self.note(error);
         }
         if let Some(answer) = answer {
-            self.messages.push(answer);
+            self.note(answer);
         }
     }
 
@@ -1860,7 +1971,7 @@ impl App {
         let settled = self.exchanges[index].settled;
         let user = self.exchanges[index].user.clone();
         if announce && (latest.as_deref() != Some(id.as_str()) || settled) {
-            self.messages.push(attribute_late(&user, &line));
+            self.note(attribute_late(&user, &line));
         }
     }
 
@@ -1872,15 +1983,6 @@ impl App {
     fn editor_on_screen(&self) -> bool {
         let (width, height) = self.drawn.get();
         width == 0 || height == 0 || (width >= 2 && height >= 3)
-    }
-
-    /// The acceptance event of input command `command_id` is to be said when it comes.
-    ///
-    /// Tests that only watch the acceptance notice use this. A submission that should receive
-    /// the answer calls [`Self::bind_command`] instead.
-    #[cfg(test)]
-    pub fn awaiting(&mut self, command_id: &str) {
-        self.awaiting.push(command_id.to_owned());
     }
 
     /// An event of the attached run: shown and counted once (its seq past the latest one's); the acceptance of an
@@ -1995,32 +2097,72 @@ impl App {
         if kind == "input.rejected"
             && let Some(index) = self.exchange_index(key)
         {
-            self.retire_awaiting(index);
+            let id = self.exchanges[index].id.clone();
+            self.retire_receipts(&id);
         }
         if kind != "run.result"
-            && let Some(command) = command_id.as_deref()
-            && let Some(at) = self.awaiting.iter().position(|c| c == command)
+            && let Some(command) = command_id.as_deref().filter(|id| !id.is_empty())
         {
-            self.awaiting.remove(at);
             let text = match question.as_deref() {
                 Some(question) => format!("已答复 {question}"),
                 None => "已排队".to_owned(),
             };
-            // A live exchange keeps the receipt in the reserved block. Once the submission has
-            // settled, restating it would quote the user text back onto the tail (M4A-250).
-            let announce = match self.exchange_index(command) {
-                Some(index) => {
-                    let exchange = &self.exchanges[index];
-                    !exchange.settled && self.latest_id.as_deref() == Some(exchange.id.as_str())
-                }
-                None => true,
-            };
-            self.record_outcome(command, Outcome::answer(text), announce);
+            self.receipt(command, &text);
         }
         kind.starts_with("question.")
             || kind.starts_with("run.")
             || kind.starts_with("team.")
             || matches!(kind.as_str(), "attempt.moved" | "attempt.ended")
+    }
+
+    /// The first event carrying `command_id` is its receipt (M4A-250). The id belongs to a
+    /// submission's attempt, or nobody linked it yet (M4T02S4-500, 601):
+    /// - an `Unseen` attempt takes the receipt: recorded on the submission's exchange as every
+    ///   result is. A live exchange keeps it in the reserved block; once the submission has
+    ///   settled, restating it would quote the user text back onto the tail (M4A-250);
+    /// - a `Seen` or `Retired` attempt records nothing: never a second receipt, and never an
+    ///   unattributed notice for an id a refusal retired;
+    /// - an id no submission knows is remembered as seen, so that a 202 linking it later never
+    ///   awaits the receipt that came already.
+    fn receipt(&mut self, command_id: &str, text: &str) {
+        let owner = self
+            .submissions
+            .iter()
+            .position(|submission| submission.names(command_id));
+        let Some(owner) = owner else {
+            for id in [
+                command_id.to_owned(),
+                hoh_core::ids::child_id(command_id, "input"),
+            ] {
+                if !self.seen_receipts.contains(&id) {
+                    self.seen_receipts.push(id);
+                }
+            }
+            return;
+        };
+        let unseen = self.submissions[owner]
+            .attempt(command_id)
+            .is_some_and(|attempt| attempt.receipt == Receipt::Unseen);
+        if !unseen {
+            return;
+        }
+        if let Some(k) = self.submissions[owner]
+            .attempts
+            .iter()
+            .position(|attempt| attempt.names(command_id))
+        {
+            self.submissions[owner].attempts[k].receipt = Receipt::Seen;
+        }
+        let announce = match self.exchange_index(command_id) {
+            Some(index) => {
+                let exchange = &self.exchanges[index];
+                !exchange.settled && self.latest_id.as_deref() == Some(exchange.id.as_str())
+            }
+            None => false,
+        };
+        if announce || self.exchange_index(command_id).is_some() {
+            self.record_outcome(command_id, Outcome::answer(text), announce);
+        }
     }
 
     /// The attached run's attempts tracked by the degraded /proc scan, as getRun's `projection.degraded_tracking`
@@ -2059,11 +2201,11 @@ impl App {
             return;
         };
         if self.exchange_index(id).is_none() {
+            let row = self.note_row(echo.to_owned());
             self.unlinked.push(Unlinked {
                 input_id: id.to_owned(),
-                line: echo.to_owned(),
+                row,
             });
-            self.note(echo.to_owned());
             return;
         }
         let index = self.exchange_index(id).unwrap_or(0);
@@ -2089,7 +2231,11 @@ impl App {
     ///   target stay as the user left them.
     /// - `Pending -> Discarded` by a local refusal, only while no command was POSTed.
     /// - `Accepted` and `Refused` are final: a later fact adds an alias to an open exchange or
-    ///   records its result; no handler re-inserts an id into `awaiting` (M4T02S4-401).
+    ///   records its result. The receipt state of every id lives in the submission: a refusal
+    ///   retires its attempts, a `Bound` fact after a final state only records the alias, and an
+    ///   id whose receipt was seen is never awaited again (M4T02S4-401, 500, 601).
+    /// - A refusal's text is written here only: a pending submission pins it, a discarded one's
+    ///   exchange takes its error, and no caller writes it a second time (M4T02S4-600).
     pub(crate) fn settle(&mut self, exchange_id: &str, fact: Fact) {
         match fact {
             Fact::Bound { command_id } => self.bound(exchange_id, &command_id),
@@ -2106,36 +2252,34 @@ impl App {
                 command_id,
                 input_id,
             } => {
-                let named = self.submission.as_ref().is_some_and(|submission| {
+                let named = self.submissions.iter().any(|submission| {
                     submission.state == State::Pending
                         && command_id
                             .iter()
                             .chain(input_id.iter())
-                            .any(|id| !id.is_empty() && submission.ids.contains(id))
+                            .any(|id| submission.names(id))
                 });
-                if named {
-                    let exchange_id = self
-                        .submission
-                        .as_ref()
-                        .map_or_else(String::new, |submission| submission.exchange_id.clone());
-                    self.accept_submission(&exchange_id, None);
+                if let Some(at) = self.pending().filter(|_| named) {
+                    self.accept_submission(at, None);
                 }
             }
             Fact::Accepted { command_id } => {
-                if self
-                    .submission
-                    .as_ref()
-                    .is_some_and(|submission| submission.exchange_id == exchange_id)
-                {
-                    self.accept(exchange_id, command_id.as_deref());
+                if let Some(at) = self.submission_at(exchange_id) {
+                    self.accept(at, command_id.as_deref());
                 }
             }
             Fact::Failed { line } => {
-                let pending = self.submission.as_ref().is_some_and(|submission| {
-                    submission.exchange_id == exchange_id && submission.state == State::Pending
-                });
-                if pending && let Some(submission) = self.submission.as_mut() {
+                if let Some(at) = self
+                    .pending()
+                    .filter(|at| self.submissions[*at].exchange_id == exchange_id)
+                {
+                    let submission = &mut self.submissions[at];
                     submission.state = State::Refused;
+                    // Retired with it: a later receipt under such an id is a host fact on its
+                    // own event row, never a notice (M4T02S4-601).
+                    for attempt in &mut submission.attempts {
+                        attempt.receipt = Receipt::Retired;
+                    }
                     self.refusal = Some(line);
                     self.drop_tail = true;
                 } else {
@@ -2144,32 +2288,31 @@ impl App {
                 }
             }
             Fact::LocalRefusal { line } => {
-                let (pending, posted) = self
-                    .submission
-                    .as_ref()
-                    .map(|submission| {
-                        (
-                            submission.exchange_id == exchange_id
-                                && submission.state == State::Pending,
-                            !submission.ids.is_empty(),
-                        )
-                    })
-                    .unwrap_or((false, false));
-                match (pending, posted) {
-                    (true, false) => self.discard(exchange_id),
-                    (true, true) => self.settle(exchange_id, Fact::Failed { line }),
-                    _ => {}
+                let found = self.submission_at(exchange_id).map(|at| {
+                    (
+                        at,
+                        self.submissions[at].state == State::Pending,
+                        self.submissions[at].unposted(),
+                    )
+                });
+                match found {
+                    Some((at, true, false)) => {
+                        self.discard(at);
+                        // The discarded exchange's error, written once, here (M4T02S4-600).
+                        self.outcome(exchange_id, super::said_outcome(line));
+                    }
+                    Some((_, true, true)) => self.settle(exchange_id, Fact::Failed { line }),
+                    _ => self.outcome(exchange_id, super::said_outcome(line)),
                 }
             }
             Fact::Withdrawn => {
                 // Only before any POST: once a command was sent, its effect must still find
                 // the submission, or an accepted input would never be shown.
-                if self.submission.as_ref().is_some_and(|submission| {
-                    submission.exchange_id == exchange_id
-                        && submission.state == State::Pending
-                        && submission.ids.is_empty()
+                if let Some(at) = self.pending().filter(|at| {
+                    self.submissions[*at].exchange_id == exchange_id
+                        && self.submissions[*at].unposted()
                 }) {
-                    self.submission = None;
+                    self.submissions.remove(at);
                 }
             }
         }
@@ -2182,7 +2325,16 @@ impl App {
 
     /// Append one notice. Submission, response and control paths do not call this.
     fn note(&mut self, line: String) {
-        self.messages.push(line);
+        self.note_row(line);
+    }
+
+    /// Append one transcript row under the next identity, and return that identity: a row is
+    /// removed by it, never by its text (M4T02S4-501).
+    fn note_row(&mut self, text: String) -> u64 {
+        let id = self.next_row;
+        self.next_row += 1;
+        self.messages.push(Row { id, text });
+        id
     }
 
     fn choices(&self) -> &'static [(&'static str, Exit)] {
@@ -2220,13 +2372,19 @@ impl App {
     /// The state of the last host-bound submission, if any (tests of the state machine).
     #[cfg(test)]
     pub(crate) fn submission_state(&self) -> Option<State> {
-        self.submission.as_ref().map(|submission| submission.state)
+        self.submissions.last().map(|submission| submission.state)
     }
 
-    /// The command ids whose acceptance event has not come yet (tests of the state machine).
+    /// The command ids whose acceptance event has not come yet: the `Unseen` attempts of the
+    /// submissions, oldest first (tests of the state machine).
     #[cfg(test)]
-    pub(crate) fn awaiting_ids(&self) -> &[String] {
-        &self.awaiting
+    pub(crate) fn awaiting_ids(&self) -> Vec<String> {
+        self.submissions
+            .iter()
+            .flat_map(|submission| submission.attempts.iter())
+            .filter(|attempt| attempt.receipt == Receipt::Unseen)
+            .map(|attempt| attempt.command_id.clone())
+            .collect()
     }
 
     /// The pinned refusal of the last submission (tests of the state machine).
@@ -2246,7 +2404,7 @@ impl App {
     /// second time into the transcript is seen here, M4T02S4-602).
     #[cfg(test)]
     pub(crate) fn notices(&self) -> Vec<String> {
-        self.messages.clone()
+        self.messages.iter().map(|row| row.text.clone()).collect()
     }
 
     /// Every exchange's user line, aliases, answer and error, oldest first (tests of the state
@@ -2269,8 +2427,8 @@ impl App {
     /// A host-bound submit is waiting on the worker. The draw thread uses this to tell a
     /// same-read burst from a later keystroke (ADR-041 S4 decision 35).
     pub(crate) fn submit_is_in_flight(&self) -> bool {
-        self.submission
-            .as_ref()
+        self.submissions
+            .last()
             .is_some_and(|submission| submission.state == State::Pending)
     }
 
@@ -2281,7 +2439,7 @@ impl App {
     fn open_accepted(&mut self, submission: &Submission, input_id: Option<&str>) {
         let echo = input_id.and_then(|id| self.take_unlinked(id));
         if let Some(echo) = &echo
-            && let Some(at) = self.messages.iter().rposition(|line| *line == echo.line)
+            && let Some(at) = self.messages.iter().position(|row| row.id == echo.row)
         {
             self.messages.remove(at);
         }
@@ -2294,7 +2452,7 @@ impl App {
         let bound = echo.is_some();
         self.exchanges.push(Exchange {
             id: submission.exchange_id.clone(),
-            aliases: submission.ids.clone(),
+            aliases: submission.aliases(),
             user: format!("你：{}", submission.draft),
             // An echo the host already published is the exchange's accepted fact, as it is when
             // it arrives after the 202.
@@ -2322,87 +2480,43 @@ impl App {
 
     /// `Pending -> Accepted`: the exchange opens with every id of the submission as its alias.
     /// `new` is a command id the 202 named that was not bound yet: its input child id joins,
-    /// an echo drawn under it binds, the ids of attempts the host refused (a stale revision's
-    /// first POST) are no longer awaited, and this one is awaited once (M4T02S4-401).
-    fn accept_submission(&mut self, exchange_id: &str, new: Option<&str>) {
+    /// an echo drawn under it binds, the other attempts were refused by the host (a stale
+    /// revision's first POST) and are retired with their receipts, and this one is awaited
+    /// once, unless its receipt was seen already while nobody knew the id (M4T02S4-401, 500).
+    fn accept_submission(&mut self, at: usize, new: Option<&str>) {
         let mut input_id = None;
-        let mut unbound = Vec::new();
-        let Some(submission) = self
-            .submission
-            .as_mut()
-            .filter(|submission| submission.exchange_id == exchange_id)
-            .filter(|submission| submission.state == State::Pending)
-        else {
-            return;
-        };
-        if let Some(command_id) = new {
+        if let Some(command_id) = new.filter(|id| !id.is_empty()) {
             // Every other command id of this submission was refused (409 `STALE_REVISION` on the
-            // first POST): no event will name it, so its receipt is no longer awaited.
-            unbound.extend(
-                submission
-                    .ids
-                    .iter()
-                    .filter(|id| **id != command_id && !id.ends_with("/input"))
-                    .cloned(),
-            );
-            let input = hoh_core::ids::child_id(command_id, "input");
-            for id in [command_id.to_owned(), input.clone()] {
-                if !submission.ids.contains(&id) {
-                    submission.ids.push(id);
-                }
+            // first POST): no event will name it, so its receipt is not awaited.
+            for attempt in &mut self.submissions[at].attempts {
+                attempt.receipt = Receipt::Retired;
             }
-            input_id = Some(input);
+            self.submissions[at].bind(command_id, &self.seen_receipts);
+            input_id = Some(hoh_core::ids::child_id(command_id, "input"));
         }
-        submission.state = State::Accepted;
-        self.awaiting.retain(|id| !unbound.contains(id));
-        if let Some(command_id) = new
-            && !self.awaiting.iter().any(|id| id == command_id)
-        {
-            self.awaiting.push(command_id.to_owned());
-        }
-        if let Some(submission) = self.submission.take() {
-            self.open_accepted(&submission, input_id.as_deref());
-            self.submission = Some(submission);
-        }
+        self.submissions[at].state = State::Accepted;
+        let submission = self.submissions[at].clone();
+        self.open_accepted(&submission, input_id.as_deref());
     }
 
     /// The 202 of `exchange_id`'s submission (DC-M4T02S4b item 1). A pending submission opens
-    /// its exchange; an exchange an event already opened only takes the new id as an alias
-    /// (`M4T02S4-401`: no id goes back into `awaiting`).
-    fn accept(&mut self, exchange_id: &str, command_id: Option<&str>) {
-        match self
-            .submission
-            .as_ref()
-            .filter(|submission| submission.exchange_id == exchange_id)
-            .map(|submission| submission.state)
-        {
-            Some(State::Pending) => self.accept_submission(exchange_id, command_id),
-            Some(State::Accepted) => {
+    /// its exchange; an exchange an event already opened only takes a new id as an alias and as
+    /// an attempt whose receipt is awaited (`M4T02S4-401`: an id the event consumed is not
+    /// awaited again). On `Refused` and `Discarded` the 202 changes nothing.
+    fn accept(&mut self, at: usize, command_id: Option<&str>) {
+        match self.submissions[at].state {
+            State::Pending => self.accept_submission(at, command_id),
+            State::Accepted => {
                 let Some(command_id) = command_id.filter(|id| !id.is_empty()) else {
                     return;
                 };
+                let exchange_id = self.submissions[at].exchange_id.clone();
                 let input = hoh_core::ids::child_id(command_id, "input");
-                let known = self
-                    .submission
-                    .as_ref()
-                    .is_some_and(|submission| submission.ids.contains(&command_id.to_owned()));
-                for id in [command_id.to_owned(), input] {
-                    self.alias(exchange_id, &id);
-                    if let Some(submission) = self
-                        .submission
-                        .as_mut()
-                        .filter(|submission| submission.exchange_id == exchange_id)
-                        && !submission.ids.contains(&id)
-                    {
-                        submission.ids.push(id);
-                    }
-                }
-                // An id an event already carried was consumed from `awaiting` then; a new one is awaited now.
-                if !known && !self.awaiting.iter().any(|id| id == command_id) {
-                    self.awaiting.push(command_id.to_owned());
-                }
+                self.alias(&exchange_id, command_id);
+                self.alias(&exchange_id, &input);
+                self.submissions[at].bind(command_id, &self.seen_receipts);
             }
-            _ => {}
+            State::Refused | State::Discarded => {}
         }
     }
 
@@ -2417,18 +2531,11 @@ impl App {
 
     /// `Pending -> Discarded`: a local refusal before any POST (no run, no or unknown target).
     /// Nothing reached the host. The submission is recorded as an exchange, as before AC-010-03,
-    /// and the caller records its error with [`Self::outcome`]. An unchanged editor is cleared so
-    /// the next key does not extend a command never sent.
-    fn discard(&mut self, exchange_id: &str) {
-        let Some(submission) = self.submission.as_mut().filter(|submission| {
-            submission.exchange_id == exchange_id && submission.state == State::Pending
-        }) else {
-            return;
-        };
-        submission.state = State::Discarded;
-        let Some(submission) = self.submission.take() else {
-            return;
-        };
+    /// and [`Self::settle`] records its error there. An unchanged editor is cleared so the next
+    /// key does not extend a command never sent.
+    fn discard(&mut self, at: usize) {
+        self.submissions[at].state = State::Discarded;
+        let submission = self.submissions[at].clone();
         match self.history.append(&submission.draft) {
             Err(e) => self.note(format!("输入历史未能保存：{e}")),
             Ok(Some(diagnostic)) => self.note(format!("项目状态目录的权限未能收紧：{diagnostic}")),
@@ -2449,7 +2556,6 @@ impl App {
             self.editor.clear();
         }
         self.input_target = None;
-        self.submission = Some(submission);
     }
 
     /// The last refusal asked for its same-read tail to be dropped. Taking it clears it.
@@ -2459,12 +2565,10 @@ impl App {
 
     /// The worker is gone: the pending submission's result is unknown and cannot come.
     pub(crate) fn lose_pending(&mut self, line: String) {
-        let pending = self
-            .submission
-            .as_ref()
-            .filter(|submission| submission.state == State::Pending)
-            .map(|submission| submission.exchange_id.clone());
-        if let Some(id) = pending {
+        if let Some(id) = self
+            .pending()
+            .map(|at| self.submissions[at].exchange_id.clone())
+        {
             self.settle(&id, Fact::Failed { line });
         } else {
             self.refusal = Some(line);
@@ -3254,11 +3358,12 @@ impl App {
         // An echo of an earlier input that no submission knew stays a host fact; it cannot be
         // bound to this new submission (DC-M4T02S4b item 2).
         self.unlinked.clear();
-        self.submission = Some(Submission {
+        self.seen_receipts.clear();
+        self.submissions.push(Submission {
             exchange_id: id.clone(),
             draft: raw.clone(),
             answer: None,
-            ids: Vec::new(),
+            attempts: Vec::new(),
             state: State::Pending,
         });
         if command.split_whitespace().next() == Some("/agent") {
@@ -3345,6 +3450,8 @@ impl App {
         draft: &str,
         role_only: bool,
     ) {
+        // Each local refusal is the machine's to write (M4T02S4-600): `settle` discards the
+        // unposted submission with its error, or refuses a posted one with the reason pinned.
         let Some(snapshot) = self.run.as_ref().map(|run| run.snapshot.clone()) else {
             self.settle(
                 exchange_id,
@@ -3352,17 +3459,12 @@ impl App {
                     line: "输入未发送：没有附着的 Run".to_owned(),
                 },
             );
-            self.outcome(
-                exchange_id,
-                Outcome::error("输入未发送", "输入未发送：没有附着的 Run"),
-            );
             return;
         };
         if name.is_empty() || text.is_empty() {
             let line =
                 "输入未发送：请指定目标和正文（@role 正文 或 /agent <role> <text>）".to_owned();
-            self.settle(exchange_id, Fact::LocalRefusal { line: line.clone() });
-            self.outcome(exchange_id, Outcome::error("输入未发送", line));
+            self.settle(exchange_id, Fact::LocalRefusal { line });
             return;
         }
         let members: Vec<_> = snapshot["projection"]["team"]
@@ -3403,8 +3505,7 @@ impl App {
         match roles.as_slice() {
             [] => {
                 let line = format!("输入未发送：未知目标 {name}");
-                self.settle(exchange_id, Fact::LocalRefusal { line: line.clone() });
-                self.outcome(exchange_id, Outcome::error("输入未发送", line));
+                self.settle(exchange_id, Fact::LocalRefusal { line });
             }
             [role] => self.send_to(exchange_id, role.clone(), text.to_owned()),
             _ => {
@@ -3425,9 +3526,9 @@ impl App {
         // exchange, not before the 202 (M4T02S4-202).
         self.input_target = Some(role.clone());
         if let Some(submission) = self
-            .submission
-            .as_mut()
-            .filter(|submission| submission.exchange_id == exchange_id)
+            .submissions
+            .iter_mut()
+            .find(|submission| submission.exchange_id == exchange_id)
         {
             submission.answer = Some(format!("→ {role}"));
         } else {
@@ -3933,8 +4034,8 @@ impl App {
         if !questions.is_empty() {
             blocks.push(BodyBlock::Questions(questions));
         }
-        for line in &self.messages {
-            blocks.push(BodyBlock::Notice(line.clone()));
+        for row in &self.messages {
+            blocks.push(BodyBlock::Notice(row.text.clone()));
         }
         if let Some(exchange) = self.latest_id.as_ref().and_then(|id| {
             self.exchanges
