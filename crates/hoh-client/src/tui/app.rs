@@ -2081,13 +2081,25 @@ impl App {
             self.alias(command_id, input_id);
         }
         let key = input_id.as_deref().or(command_id.as_deref()).unwrap_or("");
+        // An intake result of an id a refusal retired is only a host fact, on its own event row
+        // above: the submission has no exchange for it, and `outcome` would say it as an
+        // unattributed notice beside the pinned refusal (the rule of `receipt` below; M4T02S4-601,
+        // ADR-041 decision 49). The id of a pending or accepted submission has its exchange,
+        // and an id nobody linked is a host fact said with its reason, as before.
+        let retired = self.submissions.iter().any(|submission| {
+            submission
+                .attempt(key)
+                .is_some_and(|attempt| attempt.receipt == Receipt::Retired)
+        });
         if kind == "input.applied"
             && let Some(answer) = answer
+            && !retired
         {
             self.outcome(key, Outcome::answer(format!("Commander：{answer}")));
         }
         if kind == "input.rejected"
             && let Some(reason) = reason
+            && !retired
         {
             self.outcome(
                 key,
