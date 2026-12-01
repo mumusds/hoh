@@ -1977,6 +1977,65 @@ async fn route_agrees_with_trace(
     Ok(ids)
 }
 
+/// DC-T06S2c item 2 at one read: each counted AC of `run`'s acceptance snapshot as (AC, whether it counts in `passing`
+/// as the serialised snapshot says, whether its result nodes in `nodes` on the snapshot's candidate under its revision
+/// are all labelled current and it has one), and the snapshot's `passing`.
+#[cfg(debug_assertions)]
+fn chain_counts(
+    host: &Host,
+    run: &str,
+    nodes: &[hoh_core::trace::LabelledNode],
+) -> R<(Vec<(String, Option<bool>, bool)>, i64)> {
+    use hoh_core::trace::{NodeKind, TraceLabel};
+    let view = host.store().reader()?.acceptance(run)?.ok_or("no run")?;
+    let view = serde_json::to_value(&view)?;
+    let candidate = view["candidate"]["candidate_id"]
+        .as_str()
+        .unwrap_or_default();
+    let revision = view["spec_revision"].as_i64().unwrap_or_default();
+    let mut out = Vec::new();
+    for ac in view["acs"].as_array().ok_or("acs")? {
+        assert_eq!(
+            ac["counted"], true,
+            "every AC of these fixtures counts: {ac}"
+        );
+        let id = ac["ac_id"].as_str().unwrap_or_default();
+        let prefix = format!("{id}@{revision}/{candidate}/");
+        let results: Vec<TraceLabel> = nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Result && n.id.starts_with(&prefix))
+            .map(|n| n.label)
+            .collect();
+        out.push((
+            id.to_owned(),
+            ac["passing"].as_bool(),
+            !results.is_empty() && results.iter().all(|l| *l == TraceLabel::Current),
+        ));
+    }
+    Ok((out, view["passing"].as_i64().ok_or("passing")?))
+}
+
+/// DC-T06S2c item 2: an AC counts in `passing` exactly when its result is current (`chain_counts`), and `passing` is
+/// their number. The ACs that count.
+#[cfg(debug_assertions)]
+fn counts_follow_trace(counts: &(Vec<(String, Option<bool>, bool)>, i64), at: &str) -> Vec<String> {
+    let (acs, passing) = counts;
+    let current: Vec<String> = acs.iter().filter(|a| a.2).map(|a| a.0.clone()).collect();
+    assert_eq!(
+        *passing,
+        i64::try_from(current.len()).unwrap_or(-1),
+        "{at}: passing is the number of ACs whose result is current: {acs:?}"
+    );
+    let differ: Vec<&(String, Option<bool>, bool)> =
+        acs.iter().filter(|a| a.1 != Some(a.2)).collect();
+    assert_eq!(
+        differ,
+        Vec::<&(String, Option<bool>, bool)>::new(),
+        "{at}: an AC counts in passing exactly when its result is current"
+    );
+    current
+}
+
 #[cfg(debug_assertions)]
 async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) -> R {
     use hoh_core::trace::{NodeKind, TraceLabel};
@@ -2056,6 +2115,9 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     assert_eq!(trace, exported, "labelling must not rewrite the export");
     // DC-T06S2b: the evidence route and the trace label every evidence of the fixture alike.
     let listed = route_agrees_with_trace(host, &run, &trace, &nodes, "before the revision").await?;
+    // DC-T06S2c item 2: only the current chain's AC counts, and it counts because its result is current.
+    let counted = counts_follow_trace(&chain_counts(host, &run, &nodes)?, "before the revision");
+    assert_eq!(counted, vec!["AC-902-03".to_owned()]);
     assert_eq!(
         listed,
         vec![
@@ -2217,6 +2279,8 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
     let nodes2 = labels(&trace2, &timeline1, &artifact_refs(host, &run).await?);
     let listed2 =
         route_agrees_with_trace(host, &run, &trace2, &nodes2, "after the revision").await?;
+    let counted2 = counts_follow_trace(&chain_counts(host, &run, &nodes2)?, "after the revision");
+    assert_eq!(counted2, vec!["AC-902-03".to_owned()]);
     assert_eq!(
         listed2,
         vec![
@@ -2323,5 +2387,144 @@ async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) 
         after_counts,
         "the reads wrote nothing"
     );
+    Ok(())
+}
+
+/// M4T06S2-300 (Codex's round-2 probes; DC-T06S2c items 1 and 2): the current candidate's PASS, whose chain is then
+/// broken after the fact: the candidate vetoed INVALID by a real check, or the record's only ArtifactRef lost (the
+/// debug-only fault seam; no producer removes one). Its result node is broken like its evidence, never current, and its
+/// AC counts in neither `passing` nor `accepted`; each AC counts exactly when its result is current, before and after.
+/// The check output is the fixture's; freezing, checking, publishing, invalidation and the reads are the product's.
+#[cfg(debug_assertions)]
+async fn broken_current_chain(lost_artifact: bool) -> R {
+    let project = Project::new()?;
+    let index = project.commit(
+        &requirement("905", &[("one observable result", "unit")]),
+        &json!({"unit": check_passing("TEST-905-01"), "veto": check_vetoing()}),
+        "pub fn broken_chain() {}\n",
+    )?;
+    let host = start_host(&project.root()).await?;
+    let outcome = broken_current_chain_body(&host, &project, &index, lost_artifact).await;
+    let shut = host.shutdown().await;
+    outcome?;
+    assert!(shut);
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+async fn broken_current_chain_body(
+    host: &Host,
+    project: &Project,
+    index: &Index,
+    lost_artifact: bool,
+) -> R {
+    use hoh_core::trace::{NodeKind, TraceLabel};
+    let run = start_run(host, "broken-chain").await?;
+    approve(host, &run, "broken-chain-approve", &index.sha256()).await?;
+    seed_tasks(host, &run, &[("T-qa", "qa")]).await?;
+    host.store()
+        .create_attempt(new_attempt("A-qa", "T-qa", None))
+        .await?;
+    let candidate = project.freeze(host, &run).await?;
+    let (evidence_id, status, why) = project.check(host, &candidate, "unit", "A-qa").await?;
+    assert_eq!(status, "PASS", "{why}");
+    let result_id = format!("AC-905-01@1/{candidate}/{evidence_id}");
+    let run = run.as_str();
+    let read = |at: &'static str| async move {
+        let snapshot = get(host, &format!("/v1/runs/{run}")).await?.json()?;
+        let h = host.store().reader()?.max_seq()?;
+        let timeline = pages(
+            host,
+            &format!("/v1/runs/{run}/timeline?after_seq=0&watermark={h}&limit=2"),
+        )
+        .await?;
+        let nodes = labels(
+            &snapshot["projection"]["trace"],
+            &timeline,
+            &artifact_refs(host, &run).await?,
+        );
+        let counts = chain_counts(host, &run, &nodes)?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+            at,
+            snapshot["projection"]["acceptance"].clone(),
+            nodes,
+            counts,
+        ))
+    };
+    let before = read("before the break").await?;
+    assert_eq!(before.1["passing"], 1, "{}", before.1);
+    assert_eq!(
+        node(&before.2, NodeKind::Result, &result_id)?.label,
+        TraceLabel::Current
+    );
+    if lost_artifact {
+        let artifact = host
+            .store()
+            .debug_drop_evidence_artifact(&evidence_id)
+            .await?;
+        let gone = get(host, &format!("/v1/artifacts/{}", url_encode(&artifact))).await?;
+        assert_eq!(
+            gone.status, 404,
+            "the artifact route agrees the row is gone"
+        );
+    } else {
+        let (_, status, why) = project.check(host, &candidate, "veto", "A-qa").await?;
+        assert_eq!(status, "INVALID", "{why}");
+    }
+    let after = read("after the break").await?;
+    let rows = evidence(host, run, "").await?;
+    assert_eq!(diag(&rows, &evidence_id), "broken");
+    assert_eq!(
+        node(&after.2, NodeKind::Evidence, &evidence_id)?.label,
+        TraceLabel::Broken
+    );
+    let result = node(&after.2, NodeKind::Result, &result_id)?;
+    assert_eq!(
+        result.label,
+        TraceLabel::Broken,
+        "AC-013-03: a result whose only evidence is broken is broken, never current"
+    );
+    assert!(!result.label.counts_as_accepted());
+    assert_eq!(
+        (&after.1["passing"], &after.1["accepted"]),
+        (&json!(0), &json!(0)),
+        "a broken chain counts in neither: {}",
+        after.1
+    );
+    for (at, _, _, counts) in [&before, &after] {
+        let counted = counts_follow_trace(counts, at);
+        let want: Vec<String> = if *at == "before the break" {
+            vec!["AC-905-01".to_owned()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(counted, want, "{at}");
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn s2_fix4_a_vetoed_current_candidates_pass_is_broken_and_not_counted() -> R {
+    broken_current_chain(false).await
+}
+
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+#[ignore = "the qa attempt needs a task outside a plan from the debug-only fixture seam (CR-028 §5.1); run the debug integration check"]
+async fn s2_fix4_a_vetoed_current_candidates_pass_is_broken_and_not_counted() -> R {
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn s2_fix4_a_lost_artifacts_current_pass_is_broken_and_not_counted() -> R {
+    broken_current_chain(true).await
+}
+
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+#[ignore = "the lost artifact needs the debug-only fault seam (CR-028 §5.1); run the debug integration check"]
+async fn s2_fix4_a_lost_artifacts_current_pass_is_broken_and_not_counted() -> R {
     Ok(())
 }

@@ -511,3 +511,127 @@ fn s2_fix3_evidence_facts_each_broken_cause_and_the_trace_labels_by_it() {
     );
     assert_eq!(evidence_label(&|_| true, "E2"), Some(TraceLabel::Stale));
 }
+
+/// The label of node (`kind`, `id`) of `nodes`.
+fn label_of(nodes: &[LabelledNode], kind: NodeKind, id: &str) -> Option<TraceLabel> {
+    nodes
+        .iter()
+        .find(|n| n.kind == kind && n.id == id)
+        .map(|n| n.label)
+}
+
+/// M4T06S2-302 (DC-T06S2c item 4): a compliant DEGRADED result is a passing one, as PASS is. On the current candidate
+/// under the current revision it is current and counts; on an older candidate it is orphan; under an older revision
+/// stale. Each with its own expectation, so a result rule that only knows PASS is caught (Codex's mutant N4).
+#[test]
+fn s2_fix4_degraded_result_nodes_current_orphan_and_stale() {
+    let mut i = input();
+    // As the producer writes them: a DEGRADED row comes with a DEGRADED record on its own candidate.
+    for e in &mut i.evidence {
+        e.outcome = "DEGRADED".to_owned();
+    }
+    i.evidence[1].candidate_id = "C1".to_owned();
+    i.candidates[0].state = "FROZEN".to_owned();
+    for r in &mut i.results {
+        r.status = "DEGRADED".to_owned();
+    }
+    let nodes = labelled_nodes(&export(&i), |_, _| None, |_| true);
+    assert_eq!(
+        label_of(&nodes, NodeKind::Result, "AC-A-01@2/C2/E1"),
+        Some(TraceLabel::Current),
+        "a DEGRADED on the current candidate under the current revision"
+    );
+    assert_eq!(
+        label_of(&nodes, NodeKind::Result, "AC-A-02@2/C1/E2"),
+        Some(TraceLabel::Orphan),
+        "a DEGRADED on an older candidate"
+    );
+    assert_eq!(
+        label_of(&nodes, NodeKind::Result, "AC-B-01@1/C1/E9"),
+        Some(TraceLabel::Stale),
+        "a DEGRADED under an older revision"
+    );
+    let accepted: Vec<&str> = nodes
+        .iter()
+        .filter(|n| n.label.counts_as_accepted())
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(accepted, vec!["AC-A-01@2/C2/E1", "E1"]);
+}
+
+/// M4T06S2-300 (DC-T06S2c item 1): a result's chain is its evidence's too. A PASS result on the current candidate under
+/// the current revision is current only while the evidence row bound to it is whole; it is broken when that row's
+/// candidate is INVALID (vetoed) or unknown, its outcome is not PASS or DEGRADED, its ArtifactRef does not resolve, or
+/// it has none. Stale and orphan keep their priority over broken.
+#[test]
+fn s2_fix4_a_result_is_broken_when_its_bound_evidence_is() {
+    let base = || {
+        let mut i = input();
+        i.evidence[1].candidate_id = "C1".to_owned();
+        i
+    };
+    let result = |i: &Input, artifact_of: &dyn Fn(&str) -> bool| {
+        label_of(
+            &labelled_nodes(&export(i), |_, _| None, artifact_of),
+            NodeKind::Result,
+            "AC-A-01@2/C2/E1",
+        )
+    };
+    assert_eq!(result(&base(), &|_| true), Some(TraceLabel::Current));
+    assert_eq!(
+        result(&base(), &|id| id != "E1"),
+        Some(TraceLabel::Broken),
+        "its only ArtifactRef does not resolve"
+    );
+    let mut vetoed = base();
+    vetoed.candidates[1].state = "INVALID".to_owned();
+    assert_eq!(
+        result(&vetoed, &|_| true),
+        Some(TraceLabel::Broken),
+        "its evidence's candidate is INVALID"
+    );
+    let mut failed = base();
+    failed.evidence[0].outcome = "FAIL".to_owned();
+    assert_eq!(
+        result(&failed, &|_| true),
+        Some(TraceLabel::Broken),
+        "its evidence's outcome is FAIL"
+    );
+    let mut unknown = base();
+    unknown.evidence[0].candidate_id = "C-gone".to_owned();
+    assert_eq!(
+        result(&unknown, &|_| true),
+        Some(TraceLabel::Broken),
+        "its evidence's candidate is unknown"
+    );
+    let mut missing = base();
+    missing.evidence.remove(0);
+    assert_eq!(
+        result(&missing, &|_| true),
+        Some(TraceLabel::Broken),
+        "it has no evidence row"
+    );
+    // Stale and orphan still win: an older candidate's PASS whose ArtifactRef is lost stays orphan, revision 1's stale.
+    assert_eq!(
+        label_of(
+            &labelled_nodes(&export(&base()), |_, _| None, |_| false),
+            NodeKind::Result,
+            "AC-A-02@2/C1/E2"
+        ),
+        Some(TraceLabel::Stale),
+        "C1 is STALE: stale first"
+    );
+    let mut older = base();
+    older.candidates[0].state = "FROZEN".to_owned();
+    let nodes = labelled_nodes(&export(&older), |_, _| None, |_| false);
+    assert_eq!(
+        label_of(&nodes, NodeKind::Result, "AC-A-02@2/C1/E2"),
+        Some(TraceLabel::Orphan),
+        "orphan before broken"
+    );
+    assert_eq!(
+        label_of(&nodes, NodeKind::Result, "AC-B-01@1/C1/E9"),
+        Some(TraceLabel::Stale)
+    );
+    assert!(nodes.iter().all(|n| !n.label.counts_as_accepted()));
+}
