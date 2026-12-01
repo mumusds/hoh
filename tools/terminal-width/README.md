@@ -40,6 +40,9 @@ vt100 cells retain exact contents, wide/continuation flags and coordinates. tmux
 stored text; they are not re-parsed through another width model. Both its reported cursor and DSR remain available.
 Zero standalone spans, neighbour dependence, missing/truncated text, overwritten cells and layer disagreement are
 Unsafe. The original observations remain present even when the usable numeric value is absent.
+The last-column case must have the same span, plus exactly one empty margin cell only when a wide head wraps.
+Pane captures must include all eight rows; row/column comparisons subtract the pane origin. Occupied cells before
+the probe start are refused in both snapshots, except for the unchanged single-cell left neighbour.
 
 ## Canonical and raw records
 
@@ -48,6 +51,9 @@ entries. A range is created only after observing every member; it shares a dicti
 of the observations is equal. Text in observations is reversibly represented as scalar tokens: non-negative tokens
 are literal scalars, `-1` refers to the first scalar of the item, `-2` to its second, etc. This is text substitution,
 not inference about the unmeasured interior of a range. Expanded records must equal the original observations.
+Tables use compact JSON with a final newline; formatting never drops observation fields. The client loader checks
+at least two repetitions, a matching raw filename and nonempty key convention, all four case shapes, nonempty
+tables and complete use of the observation dictionary, in addition to the range/sequence and safety checks.
 
 Raw reports are separate gzip JSONL files, `raw/<path>.jsonl.gz`, keyed by the hexadecimal scalar sequence. They
 retain both repetitions and exact outer output bytes. Canonical references are that filename and the item key;
@@ -55,8 +61,20 @@ there are no clocks or temporary paths in canonical tables. Runtime and raw-file
 run report. Large raw reports stay in the ignored self-test/evidence output directory rather than the repository.
 
 The platform id comes from `/etc/os-release` ID/VERSION_ID and `uname -m`. The identity records full terminal and
-wrapper versions, executable digests, the vt100 lock record (name/version/checksum, not the whole Cargo.lock),
-the generator/measurer digests, Unicode data and corpus identity, the fixed locale/TERM/config, and DSR handling.
+wrapper versions and executable digests, the vt100 lock record (name/version/checksum, not the whole Cargo.lock),
+the generator/measurer source digests, Unicode data and corpus identity, the fixed locale/TERM/config, and DSR handling.
+The measurer executable's digest belongs only to `run.json`: rebuilding the same sources with the same toolchain
+in a different checkout must not create identity drift. The tool locates the repository at run time from its working
+directory (or an ancestor). `HOH_TEST_INFRA` can select an existing infrastructure registration; otherwise it reads
+`.hoh-dev/test-infra.json` in that repository. The remote `probe` requires only its explicit socket, not a repository.
+
+Temporary infrastructure uses `HOH_WIDTH_TEMP_PARENT` when set, otherwise the development directory beside the
+Git common directory. In a non-Git export it falls back to the `--out` parent; its unit tests use the export's parent.
+Choose that parent under `/home/ai/dev` on this VM. For long evidence paths, set `HOH_WIDTH_TEMP_PARENT` to a short
+existing directory (here `/home/ai/dev`) so the private Unix socket paths fit the OS limit.
+Non-Git regeneration uses `--slot-held` under the registered
+machine test slot. Both the Rust measurer and Python driver refuse output inside the checkout except fresh children
+of `.hoh-dev/self-tests` or `.hoh-dev/evidence`; resolved paths prevent a symlink or `..` from entering source directories.
 
 ## Scope boundary
 
@@ -92,7 +110,33 @@ register or modify the tui-pty check plan. All these results are developer self-
 
 Cancellation of the regeneration driver signals the PID/start-time-registered measurer first, so its owned gzip
 process can finish the raw report. A queued wrapper with no measurer is stopped as its registered process group.
-Three Python seam tests (`python3 -B tools/terminal-width/tests/test_regenerate.py`) exercise these cases and PID reuse.
+Python seam tests (`python3 -B tools/terminal-width/tests/test_regenerate.py`) exercise these cases, PID reuse and
+output isolation. The compressor has its own process group, so a foreground group SIGINT leaves it alive until the
+measurer closes its input and waits for its trailer. A subprocess regression sends SIGINT to the real driver group
+and then decompresses the completed record. Another regression loads all four committed tables and requires all
+65 unique named clusters, independently of the synthetic compression test.
+
+## Recovery after SIGKILL
+
+SIGKILL cannot run destructors: a private sshd listener can survive the driver, and its temporary directory can
+remain. Preserve the measurement log and raw reports before cleanup. The log names the exact infrastructure
+directory; do not find or kill processes by a name pattern. Reconcile only this attempt's registrations:
+
+1. Check the directory's `owner.json`: its path, device and inode must still match the directory. Check the creator's
+   PID and kernel start time against `/proc/<pid>/stat` (field 22, parsed after the last `) `). If that same creator is
+   still running, stop here and let its normal cancellation/guards finish.
+2. Read `tmux.owner.json`, `socket.owner.json`, `sshd.owner.json`, `client.owner.json`, `control.owner.json` and
+   `probe.owner.json` when present. Before signalling any PID, compare its current kernel start time with the exact
+   registered value. Missing processes need no signal; a different start time means a reused PID and must not be
+   signalled. For the private tmux server, verify the registered server PID/start time and use only that directory's
+   socket and configuration to stop the server. Never use the user's default tmux server or system sshd.
+3. End any surviving registered client, probe, control or sshd, verify their exit, and retain this reconciliation
+   in the evidence. `gzip.owner.json` is in the measurement output, not the infrastructure directory: EOF normally
+   lets gzip finish after SIGKILL. Wait for that registered process to finish and verify the gzip trailer before
+   archiving; a partial or corrupt raw report remains failure evidence, never a successful measurement.
+4. Recheck the directory's path/device/inode and that no registered resource remains live before deleting only
+   that owned directory. Keep the output reports. The lead archives raw reports with worktree evidence before
+   disposing of the worktree; this tool does not delete the evidence.
 
 The inventory's section 8.4 writes the combining example as precomposed `é`; CR-028 rule 1 names the raw decomposed
 `é`. The locked corpus and these tables retain U+0065 U+0301 independently of U+00E9, with no normalisation. Section

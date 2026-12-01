@@ -44,5 +44,25 @@ class Cancellation(unittest.TestCase):
         kill.assert_not_called()
         killpg.assert_not_called()
 
+
+class OutputIsolation(unittest.TestCase):
+    def test_only_fresh_evidence_children_or_external_paths_are_allowed(self):
+        for relative in ('.hoh-dev/self-tests/m4t07/run', '.hoh-dev/evidence/run'):
+            self.assertTrue(regenerate.output_allowed(regenerate.ROOT / relative))
+        for relative in ('', '.hoh-dev/self-tests', '.hoh-dev/evidence', 'tools',
+                         '.hoh-dev/evidence/../../tools/new'):
+            self.assertFalse(regenerate.output_allowed(regenerate.ROOT / relative))
+        self.assertTrue(regenerate.output_allowed(regenerate.ROOT.parent / 's4af1-external'))
+
+    def test_every_source_directory_is_refused_before_mkdir(self):
+        for relative in ('tools/terminal-width/s4af1-forbidden', 'crates/s4af1-forbidden',
+                         '.hoh-dev/s4af1-forbidden', 'tests/fixtures/s4af1-forbidden'):
+            with self.subTest(path=relative), \
+                 patch.object(Path, 'mkdir', side_effect=AssertionError('output creation reached source tree')):
+                with self.assertRaises(SystemExit) as caught:
+                    regenerate.main(['--out', str(regenerate.ROOT / relative)])
+                self.assertEqual(caught.exception.code, 2)
+
+
 if __name__ == '__main__':
     unittest.main()

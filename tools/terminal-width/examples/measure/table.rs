@@ -357,6 +357,45 @@ mod tests {
     }
 
     #[test]
+    fn all_65_named_clusters_exist_in_each_committed_table() {
+        let root = crate::repository_root(&std::env::current_dir().unwrap()).unwrap();
+        let fixtures = root.join("tests/fixtures/terminal-width");
+        let corpus: Value =
+            serde_json::from_slice(&std::fs::read(fixtures.join("corpus.json")).unwrap()).unwrap();
+        let mut named = BTreeSet::new();
+        for group in corpus["named_clusters"].as_array().unwrap() {
+            for cluster in group["clusters"].as_array().unwrap() {
+                let item: Vec<u32> = cluster["code_points"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|cp| u32::from_str_radix(cp.as_str().unwrap(), 16).unwrap())
+                    .collect();
+                named.insert(item);
+            }
+        }
+        assert_eq!(named.len(), 65);
+        for path in hoh_terminal_width::PATHS {
+            let bytes = std::fs::read(
+                fixtures
+                    .join("ubuntu-26.04-x86_64")
+                    .join(format!("{path}.json")),
+            )
+            .unwrap();
+            hoh_client::width::PathTable::from_measurements_json(&bytes).unwrap();
+            let table: Table = serde_json::from_slice(&bytes).unwrap();
+            let expanded = index(&table).unwrap();
+            for item in &named {
+                assert!(
+                    expanded.contains_key(item),
+                    "committed {path} table omits named cluster {}",
+                    key(item)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn generated_shape_is_loadable_by_the_clients_checked_path_table() {
         let observation = crate::terminal::direct(&[65]).unwrap().0;
         let value = json!({"schema_version":"1.0", "platform":"synthetic", "path":"direct",
