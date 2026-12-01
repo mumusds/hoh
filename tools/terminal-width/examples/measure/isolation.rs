@@ -3,6 +3,7 @@ use crate::Result;
 use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::Arc;
@@ -210,6 +211,8 @@ impl RawReport {
         let file = fs::File::create(out.join(format!("raw/{path}.jsonl.gz")))?;
         let mut child = Command::new("gzip")
             .args(["-n", "-1", "-c"])
+            // A foreground Ctrl+C belongs to the measurer; let its guard close gzip's input and trailer.
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(file)
             .spawn()?;
@@ -256,6 +259,82 @@ impl Drop for RawReport {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_sigint_preserves_completed_records_and_gzip_trailer() {
+        use std::time::{Duration, Instant};
+        const CHILD_OUT: &str = "HOH_WIDTH_SIGINT_CHILD_OUT";
+        if let Some(out) = std::env::var_os(CHILD_OUT) {
+            let out = PathBuf::from(out);
+            let stop = Arc::new(AtomicBool::new(false));
+            signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone()).unwrap();
+            let mut raw = RawReport::new(&out, "synthetic").unwrap();
+            raw.record(&serde_json::json!({"completed":true})).unwrap();
+            raw.input.as_mut().unwrap().flush().unwrap();
+            fs::write(out.join("ready"), b"ready").unwrap();
+            let started = Instant::now();
+            while !stop.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(stop.load(Ordering::SeqCst), "no group SIGINT received");
+            raw.finish().unwrap();
+            return;
+        }
+        let root = crate::repository_root(&std::env::current_dir().unwrap()).unwrap();
+        let temp = Temp::new(root.parent().unwrap()).unwrap();
+        fs::create_dir(temp.path.join("raw")).unwrap();
+        let child_log = temp.path.join("child.log");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "isolation::tests::group_sigint_preserves_completed_records_and_gzip_trailer",
+            ])
+            .env(CHILD_OUT, &temp.path)
+            .process_group(0)
+            .stdout(fs::File::create(&child_log).unwrap())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut child = Process::new(child, &temp.path, "test-driver").unwrap();
+        let started = Instant::now();
+        while !temp.path.join("ready").is_file() {
+            assert!(
+                child.child.try_wait().unwrap().is_none(),
+                "worker exited before ready"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "worker did not become ready"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        rustix::process::kill_process_group(
+            rustix::process::Pid::from_raw(child.child.id() as i32).unwrap(),
+            rustix::process::Signal::INT,
+        )
+        .unwrap();
+        let status = child.child.wait().unwrap();
+        let uncompressed = output(
+            Command::new("gzip")
+                .arg("-dc")
+                .arg(temp.path.join("raw/synthetic.jsonl.gz")),
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "invalid gzip after group SIGINT: {error}; worker: {}",
+                fs::read_to_string(&child_log).unwrap()
+            )
+        });
+        assert!(
+            status.success(),
+            "{}",
+            fs::read_to_string(child_log).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&uncompressed.stdout).unwrap(),
+            serde_json::json!({"completed":true})
+        );
+    }
 
     #[test]
     fn an_error_preserves_completed_raw_records_and_the_gzip_trailer() {
