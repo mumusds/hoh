@@ -572,7 +572,7 @@ pub fn labelled_nodes(
         let evidence_id = result["evidence_id"].as_str().unwrap_or_default();
         let bound: Vec<EvidenceChain<'_>> = list("evidence")
             .filter(|e| e["evidence_id"].as_str() == Some(evidence_id))
-            .map(|e| evidence_link(e, &binding, &artifact_of))
+            .map(|e| evidence_link(e, binding, &artifact_of))
             .collect();
         add(
             NodeKind::Result,
@@ -614,7 +614,7 @@ pub fn labelled_nodes(
             seq_of(NodeKind::Evidence, evidence_id),
             evidence_facts(&EvidenceChain {
                 results: &results,
-                ..evidence_link(row, &binding, &artifact_of)
+                ..evidence_link(row, binding, &artifact_of)
             }),
         );
     }
