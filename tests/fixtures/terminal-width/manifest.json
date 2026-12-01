@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "description": "Terminal width data manifest (CR-028 §4 rules 1, 2 and 6). This section locks the Unicode data the corpus is generated from: each file was fetched once over https from unicode.org and is committed byte-exact. The measurer, path configurations and per-path tables are added by the slice that measures them; nothing here is a width.",
+  "description": "Terminal width data manifest (CR-028 section 4 rules 1, 2 and 6). Unicode inputs and corpus are locked below; measurements bind the per-platform four-path tables, measurer/generator identity, full versions, fixed configurations and raw evidence. Developer self-test, not AC-015-01 acceptance.",
   "unicode": {
     "version": "16.0.0",
     "emoji_version": "16.0",
@@ -41,5 +41,185 @@
     "sha256": "29a513dc7de1d358cef6d4ebe69bc7656430636efae06b905c5949e51c85bb05",
     "generator_sha256": "ad7eae41dc2a711bf9e4db7b0809ccdeaed10d7c3838855a8f899c9f0e7faf1b",
     "items": 158821
+  },
+  "measurements": {
+    "ubuntu-26.04-x86_64": {
+      "identity": {
+        "configuration": {
+          "columns": 128,
+          "dsr": "Application sends CSI 6n. For SSH, vt100 Callbacks::unhandled_csi reads current screen.cursor_position() and returns CSI row+1;col+1 R. tmux answers pane DSR itself; capture-pane and display-message are independent pane observations. Remote probe calls no width function.",
+          "locale": "C.UTF-8",
+          "outer_barrier": "tmux refresh-client completion then a DCS tmux passthrough CSI 999n marker; snapshot when vt100 unhandled_csi observes it; never wait for cursor equality",
+          "outer_term": "xterm-256color",
+          "pane_term": "tmux-256color",
+          "paths": {
+            "direct": "raw bytes -> in-process locked vt100; read screen/cursor",
+            "ssh": "probe application PTY -> test sshd on 127.0.0.1/free port -> ssh client PTY -> vt100",
+            "ssh-tmux": "probe remote pane -> private tmux 3.6 -> SSH application PTY -> ssh client PTY -> vt100",
+            "tmux": "probe pane -> private tmux 3.6 socket/config -> attached client PTY -> vt100"
+          },
+          "raw_reference": "raw/<path>.jsonl.gz, keyed by uppercase code points joined by '-'; both repetitions with exact outer bytes; cells use reversible code point references, never width estimates",
+          "repetitions": 2,
+          "rows": 8,
+          "ruler": "0123456789",
+          "scenarios": [
+            "cleared screen at (1,0)",
+            "left neighbour L; start (1,5)",
+            "left neighbour L; two copies at (1,5)",
+            "left neighbour L; last-column start (1,127)"
+          ],
+          "ssh_client": "-F /dev/null -tt; BatchMode=yes; ObscureKeystrokeTiming=no (machine probe, no keystrokes); IdentityAgent=none; IdentitiesOnly=yes; GlobalKnownHostsFile=/dev/null; StrictHostKeyChecking=yes; temporary UserKnownHostsFile and identity",
+          "ssh_config": "ListenAddress 127.0.0.1; free port; temporary ed25519 host/user keys, known_hosts, AuthorizedKeysFile and PidFile; PasswordAuthentication no; KbdInteractiveAuthentication no; UsePAM no; StrictModes no; PermitUserRC no; PermitUserEnvironment no; PrintMotd no; PrintLastLog no; UseDNS no; LogLevel ERROR; registered test SshdSessionPath/SshdAuthPath",
+          "tmux_config": "set -g status off\nset -g default-terminal tmux-256color\nset -g history-limit 0\nset -g escape-time 0\nset -g allow-passthrough on\nset -g set-titles off\nset -g automatic-rename off\nset -g focus-events off\nset -g mouse off\nset -g remain-on-exit off\nset -g exit-empty on\nset -g default-shell /bin/sh\nset -g update-environment ''\n"
+        },
+        "corpus_sha256": "29a513dc7de1d358cef6d4ebe69bc7656430636efae06b905c5949e51c85bb05",
+        "executables_sha256": {
+          "gzip": "2ba6fd35db5f0b5561e56b97124a08b067464b795e8e08278367f23dc539d549",
+          "setsid": "e0247c69b5966f336155291c00153ee75e980fe526a1371ddf7445788671dc66",
+          "sh": "c626229526bb58ec2d0f585f3c3ae1412e6f973b4353385042d11c38d8426917",
+          "ssh": "af809334cc71603f0e27a53e2234e15bd3c36503b3af7d367d103d2db2ffc15f",
+          "ssh-keygen": "2dd834413c9d3f4c0e3535b9fcf2e96e14c11f3d36fd23b6c5fc24e50411d051",
+          "sshd": "e029de38facea6ff85a63db0d84c6e53f49185f34838093e9ddf4aaef4e509cb",
+          "sshd_auth": "d61881f0978c5c426438de3d437c91475bd8e5c1e8d54d326b577665852b2a5f",
+          "sshd_session": "9599ebe4a3095d95b9c9d777ddce65f4cbef7adb8215d548c2d837294e70079d",
+          "tmux": "79c1ab4e006c1e6829659443978d2db7303f5e3ab441c59b6abaf082557c658a"
+        },
+        "generator_sha256": "ad7eae41dc2a711bf9e4db7b0809ccdeaed10d7c3838855a8f899c9f0e7faf1b",
+        "machine": "x86_64",
+        "measurer": {
+          "executable_sha256": "c796e17fe9025272e3c1fbc23be15e72ab31bc3d08efae7fb120f26f50d0c5d2",
+          "sources_sha256": {
+            "tools/terminal-width/Cargo.toml": "6c710dfaf5393cea18a8a6484ed93070c22c4d55d0a3a345e00eeda41a2d8f1b",
+            "tools/terminal-width/examples/measure/isolation.rs": "58cc4c4b482b06e4b8d83e8f9f038c31a439e0956ffddd4e975b972d915446e4",
+            "tools/terminal-width/examples/measure/main.rs": "62f6057fcb3decf5bea51515b4244c6b3292909247f0dbbbea071ee6081c7d24",
+            "tools/terminal-width/examples/measure/model.rs": "289fdf474cc3b3cd026185605a67ffef0b3a7b00c997c3e1b52517c67dcb1e73",
+            "tools/terminal-width/examples/measure/table.rs": "48fac94056098911d231a9558dada93cccc601b0e6d6c3cd4a7da813463da947",
+            "tools/terminal-width/examples/measure/terminal.rs": "47f2d13e5ab2bb367047e5c197b323c59b371afb4711b519b89e795d688d920c",
+            "tools/terminal-width/examples/measure/transport.rs": "bfe98e053c19d948f175493926da3a436f852f3a22ab33eebb853d41cd69a80b",
+            "tools/terminal-width/src/lib.rs": "324e03b31ecf24656886150a33a2b4bff4a9c33e48b277105c12dd054f4c7014"
+          }
+        },
+        "os_release": {
+          "BUG_REPORT_URL": "https://bugs.launchpad.net/ubuntu/",
+          "HOME_URL": "https://www.ubuntu.com/",
+          "ID": "ubuntu",
+          "ID_LIKE": "debian",
+          "LOGO": "ubuntu-logo",
+          "NAME": "Ubuntu",
+          "PRETTY_NAME": "Ubuntu 26.04.1 LTS",
+          "PRIVACY_POLICY_URL": "https://www.ubuntu.com/legal/terms-and-policies/privacy-policy",
+          "SUPPORT_URL": "https://help.ubuntu.com/",
+          "UBUNTU_CODENAME": "resolute",
+          "VERSION": "26.04.1 LTS (Resolute Raccoon)",
+          "VERSION_CODENAME": "resolute",
+          "VERSION_ID": "26.04"
+        },
+        "platform": "ubuntu-26.04-x86_64",
+        "regenerator_sha256": "cc8a462003a35c137d0c70617e7a091e11c19d7ce700535c4d9392444881fdc9",
+        "schema_version": "1.0",
+        "unicode": {
+          "emoji_version": "16.0",
+          "files": [
+            {
+              "bytes": 2175362,
+              "name": "UnicodeData.txt",
+              "path": "tests/fixtures/terminal-width/ucd/16.0.0/UnicodeData.txt",
+              "sha256": "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
+              "source": "https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt"
+            },
+            {
+              "bytes": 38370,
+              "name": "emoji-variation-sequences.txt",
+              "path": "tests/fixtures/terminal-width/ucd/16.0.0/emoji-variation-sequences.txt",
+              "sha256": "71d93ec015011371a027ba2bc0a63155d381c6e0b94a586c1a88a49400cd6864",
+              "source": "https://www.unicode.org/Public/16.0.0/ucd/emoji/emoji-variation-sequences.txt"
+            },
+            {
+              "bytes": 640215,
+              "name": "emoji-test.txt",
+              "path": "tests/fixtures/terminal-width/ucd/16.0.0/emoji-test.txt",
+              "sha256": "24f0c534e86cf142e2496953e8f0e46a3e702392911eddcd29c6cced85139697",
+              "source": "https://www.unicode.org/Public/emoji/16.0/emoji-test.txt"
+            }
+          ],
+          "license": {
+            "name": "Unicode License v3",
+            "notice": "THIRD_PARTY_NOTICES.md",
+            "sha256": "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96",
+            "source": "https://www.unicode.org/license.txt"
+          },
+          "version": "16.0.0",
+          "version_basis": "CR-028 D10 names UCD 16.0 and its emoji data as the starting point (the round-5 probe); the version comes from the source paths and the emoji files' Version headers, never from a Unicode library of the machine. unicode-width 0.2.3 (the vt100 0.18.1 dependency) reports UNICODE_VERSION 18.0.0: a diagnostic only, it does not set this version."
+        },
+        "versions": {
+          "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+          "gzip": "gzip 1.14",
+          "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.1",
+          "setsid": "setsid from util-linux 2.41.3",
+          "ssh": "OpenSSH_10.2p1 Ubuntu-2ubuntu3.8, OpenSSL 3.5.5 27 Jan 2026",
+          "sshd": "OpenSSH_10.2p1 Ubuntu-2ubuntu3.8, OpenSSL 3.5.5 27 Jan 2026",
+          "sshd_package": "1:10.2p1-2ubuntu3.8",
+          "system_packages": "dash=0.5.12-12ubuntu3\ngzip=1.14-1~exp2ubuntu1.1\nlibc6=2.43-2ubuntu2.7\nlibtinfo6=6.6+20251231-1\nncurses-bin=6.6+20251231-1\nopenssh-client=1:10.2p1-2ubuntu3.8\ntmux=3.6a-2ubuntu0.2\nutil-linux=2.41.3-3ubuntu2.2",
+          "tmux": "tmux 3.6"
+        },
+        "vt100_lock": {
+          "checksum": "eb05cdd19ae8707bf6a0a269972c07e6358103a7079faec749dec318a5b3dc23",
+          "name": "vt100",
+          "version": "0.18.1"
+        }
+      },
+      "identity_path": "tests/fixtures/terminal-width/ubuntu-26.04-x86_64/identity.json",
+      "tables": {
+        "direct": {
+          "path": "tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json",
+          "sha256": "55d20eebbff17e56a35c798017abc22ef2ce3e3755beae4c6e01100475e504b0",
+          "items": 158821,
+          "repetitions": 2,
+          "raw_report": {
+            "path": ".hoh-dev/self-tests/m4t07/s4a-full-2/raw/direct.jsonl.gz",
+            "sha256": "47b9385b356a2e4f1557735a69e0d752e9d99f4eec6b291792b60fb2916e9861",
+            "committed": false,
+            "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
+          }
+        },
+        "ssh": {
+          "path": "tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json",
+          "sha256": "3bd041ff6575e9b091228727ca04e03e7271b078796e01a81720bce0531f6a7f",
+          "items": 158821,
+          "repetitions": 2,
+          "raw_report": {
+            "path": ".hoh-dev/self-tests/m4t07/s4a-full-2/raw/ssh.jsonl.gz",
+            "sha256": "5ac711e6102f56818dbeae924ae3f803d89bd50d05ddade8d5aa6805a6a5acc8",
+            "committed": false,
+            "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
+          }
+        },
+        "tmux": {
+          "path": "tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json",
+          "sha256": "d143eefb8fb36e53f081212e472c308edbab319e566bff1d69932781b14515aa",
+          "items": 158821,
+          "repetitions": 2,
+          "raw_report": {
+            "path": ".hoh-dev/self-tests/m4t07/s4a-full-2/raw/tmux.jsonl.gz",
+            "sha256": "6a8fcf71aca33765ff03a3b0d5966e688d72fd5429d14c9e8f5b015c096e77a5",
+            "committed": false,
+            "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
+          }
+        },
+        "ssh-tmux": {
+          "path": "tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json",
+          "sha256": "862d61a155aabdb7a7b450dee74b36333e5af89a0e73a17c744de545a0634770",
+          "items": 158821,
+          "repetitions": 2,
+          "raw_report": {
+            "path": ".hoh-dev/self-tests/m4t07/s4a-full-2/raw/ssh-tmux.jsonl.gz",
+            "sha256": "fe4ec47531ac322580e5b876208700f5e4e1f75dde528ed86ab3c34fb943a866",
+            "committed": false,
+            "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
+          }
+        }
+      },
+      "raw_reports": "Separate local diagnostic evidence, not committed because of size; regeneration produces new raw reports in its fresh output directory. Canonical tables refer to raw/<path>.jsonl.gz and the item key."
+    }
   }
 }
