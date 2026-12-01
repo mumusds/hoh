@@ -1,11 +1,12 @@
 //! DC-M4T02S3a / M4T02S3-200, DC-M4T02S3b / M4T02S3-300: behavioural one-H proof, product +
-//! synthetic SQL fixture. Every barrier write changes the answer at the SAME H.
+//! synthetic SQL fixture. Every barrier write changes the answer at the SAME H, and every named
+//! read reports its connection and read transaction from that connection (CR046I-100).
 use super::s3_projection_ui::{s3_candidate_events, s3_seed_candidate_tasks};
 use super::*;
 use hoh_core::ids::child_id;
 use hoh_core::persistence::{
-    Change, DebugUiProjectionReadPoint, Entity, StateCas,
-    debug_install_ui_projection_read_barrier_at,
+    Change, DebugGetRunRead, DebugUiProjectionReadPoint, Entity, StateCas,
+    debug_install_ui_projection_read_barrier_at, debug_observe_get_run_reads,
 };
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -446,6 +447,9 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
                 assert!(released.is_ok(), "reader release: {released:?}");
             }
         });
+        // CR046I-100: each named read's connection and read transaction, as the connection
+        // itself reported them (a runtime observation, not the source text).
+        let owner = debug_observe_get_run_reads(run.clone());
         let path = format!("/v1/runs/{run}");
         let reader = get(&host, &path);
         let writer = async {
@@ -478,10 +482,13 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
         };
         let (reply, wrote) = tokio::join!(reader, writer);
         drop(barrier);
+        let reads = owner.take();
+        drop(owner);
         wrote?;
         let reply = reply?;
         if reply.status != 200 { return Err(format!("HTTP {}: {:?}", reply.status, String::from_utf8_lossy(&reply.body)).into()); }
         let body = reply.json()?;
+        let ownership = one_connection_one_transaction(&reads);
         // Verify the writer actually changed EVERY key's answer in a subsequent snapshot.
         let after = get(&host, &path).await?;
         assert_eq!(after.status, 200);
@@ -490,13 +497,67 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
         for (key, value) in expected.as_object().ok_or("fixture UI object")? {
             assert_ne!(&after["projection"]["ui"][key], value, "fixture must change {key} at {point:?}: {after}");
         }
+        let mut failures = Vec::new();
         if body["watermark"] != h || body["projection"]["ui"] != expected {
-            return Err(format!("expected H={h} ui={expected}; observed H={} ui={}", body["watermark"], body["projection"]["ui"]).into());
+            failures.push(format!("expected H={h} ui={expected}; observed H={} ui={}", body["watermark"], body["projection"]["ui"]));
         }
-        Ok(())
+        if let Err(error) = ownership {
+            failures.push(error);
+        }
+        if failures.is_empty() { Ok(()) } else { Err(failures.join("; ").into()) }
     }.await;
     host.shutdown().await;
     outcome
+}
+
+/// CR046I-100: the one getRun read ran every named read of the inventory, in order, on the
+/// connection of its H read and inside the read transaction that H read opened. Each record
+/// comes from the connection the read used: a read moved to another connection shows another
+/// connection (and no open transaction); `COMMIT; BEGIN` before a read leaves no transaction
+/// open when the read starts; a new read transaction after the barrier's commit has another
+/// data version.
+fn one_connection_one_transaction(records: &[Vec<DebugGetRunRead>]) -> Result<(), String> {
+    let [reads] = records else {
+        return Err(format!(
+            "expected one observed getRun, got {}",
+            records.len()
+        ));
+    };
+    let names: Vec<&str> = reads.iter().map(|read| read.read.as_str()).collect();
+    let named: Vec<&str> = INVENTORY
+        .iter()
+        .map(|read| read.stmt.trim_end_matches(" inline SQL"))
+        .collect();
+    let mut wrong = Vec::new();
+    if names != named {
+        wrong.push(format!("named reads {names:?}, inventory {named:?}"));
+    }
+    let Some(h) = reads.first().filter(|first| first.read == "max_seq") else {
+        return Err(format!("no H read first: {reads:?}"));
+    };
+    if h.autocommit || h.transaction != "Read" || h.data_version.is_none() {
+        wrong.push(format!("H read outside a read transaction: {h:?}"));
+    }
+    for read in &reads[1..] {
+        if read.connection != h.connection {
+            wrong.push(format!("{} on another connection: {read:?}", read.read));
+        } else if read.autocommit || read.transaction != "Read" {
+            wrong.push(format!(
+                "{} outside the open read transaction: {read:?}",
+                read.read
+            ));
+        } else if read.data_version != h.data_version {
+            wrong.push(format!(
+                "{} in a later read transaction: {read:?}, H {h:?}",
+                read.read
+            ));
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("ownership: {}", wrong.join("; ")))
+    }
 }
 
 /// The same-H changes of the inventory's mutable inputs, committed by a second connection.
