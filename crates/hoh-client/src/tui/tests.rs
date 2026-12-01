@@ -6756,6 +6756,11 @@ struct Seen {
     /// The neutral `提交中…` marker is on screen.
     marker: bool,
     refusal: Option<String>,
+    /// The refusal asked for its same-read tail to be dropped (M4T02S4-602).
+    drop_tail: bool,
+    /// The transcript's notices, oldest first (M4T02S4-602: a refusal written a second time
+    /// into the transcript is a red row).
+    notices: Vec<String>,
     awaiting: Vec<String>,
     exchanges: Vec<Ex>,
 }
@@ -6773,6 +6778,8 @@ fn observe(app: &App, dir: &std::path::Path) -> Seen {
             .count(),
         marker: shown.contains("提交中"),
         refusal: app.refusal_line().map(str::to_owned),
+        drop_tail: app.drop_tail_pending(),
+        notices: app.notices().to_vec(),
         awaiting: app.awaiting_ids().to_vec(),
         exchanges: app.exchange_aliases(),
     }
@@ -6826,20 +6833,32 @@ enum Act {
     Control,
 }
 
-const ACTS: &[Act] = &[
-    Act::Bound,
-    Act::AcceptedBound,
-    Act::AcceptedRetry,
-    Act::AcceptedNone,
-    Act::EventCommand,
-    Act::EventEcho,
-    Act::EventUnknown,
-    Act::EventRetry,
-    Act::Failed,
-    Act::LocalRefusal,
-    Act::Withdrawn,
-    Act::Control,
-];
+const ECHO_ROW: &str = "你：first";
+
+/// M4T02S4-602. The table is built from the machine's own variants. No `_` arm: a new
+/// `app::State` fails to compile here until the table has a row for it.
+fn start_of(state: State) -> Start {
+    match state {
+        State::Pending => Start::Unbound,
+        State::Accepted => Start::Accepted202,
+        State::Refused => Start::Refused,
+        State::Discarded => Start::Discarded,
+    }
+}
+
+/// M4T02S4-602. No `_` arm: a new `app::Fact` fails to compile here until the table has a row
+/// for it.
+fn act_of(fact: Fact) -> Act {
+    match fact {
+        Fact::Bound { .. } => Act::Bound,
+        Fact::Accepted { .. } => Act::AcceptedBound,
+        Fact::Event { .. } => Act::EventCommand,
+        Fact::Failed { .. } => Act::Failed,
+        Fact::LocalRefusal { .. } => Act::LocalRefusal,
+        Fact::Withdrawn => Act::Withdrawn,
+        Fact::Control { .. } => Act::Control,
+    }
+}
 
 const DRAFT: &str = "@developer first";
 const USER: &str = "你：@developer first";
@@ -6962,14 +6981,21 @@ fn apply(app: &mut App, id: &str, act: Act) {
 
 /// DC-M4T02S4b item 3. The submission state machine, table-driven: each state by each effect,
 /// event and failure kind, with the transition, the draft and target, the history, the drawn
-/// user blocks, the `提交中…` marker, the pinned refusal, `awaiting` and the exchanges. Every
-/// fact goes through the handler that carries it in the product. Every (state, fact) pair has
-/// its own expected row: none falls through a default.
+/// user blocks, the `提交中…` marker, the pinned refusal, whether its same-read tail is dropped,
+/// the transcript's notices, `awaiting` and the exchanges. Every fact goes through the handler
+/// that carries it in the product. Every (state, fact) pair has its own expected row: none falls
+/// through a default.
+///
+/// M4T02S4-602: the iterated states and facts are the machine's own variants, through
+/// [`start_of`] and [`act_of`], which have no `_` arm. A new `State` or `Fact` fails to compile
+/// here until the table has a row for it. `Seen` carries the notices and `drop_tail`, so a
+/// refusal written twice (M4T02S4-600) is a red row, not an unseen one.
 ///
 /// Mutants: no promote (R2-M6) fails `Bound x EventCommand` and `Bound x EventEcho`; promoting on
 /// body equality fails `Unbound x EventUnknown` and `Bound x EventUnknown`; re-inserting a
-/// consumed id (401) fails `AcceptedEvent x AcceptedBound`; a local refusal that discards after
-/// a POST fails `Bound x LocalRefusal`.
+/// consumed id (401, 500) fails `AcceptedEvent x AcceptedBound` and `AcceptedEvent x Bound`; a
+/// local refusal that discards after a POST fails `Bound x LocalRefusal`; a refusal that leaves
+/// its ids awaited (601) fails `Bound x Failed`.
 #[test]
 fn s4_the_submission_state_machine_each_state_by_each_fact() {
     /// One expected observation: every field of `Seen`, spelled out per row.
@@ -6982,6 +7008,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
         user_blocks: usize,
         marker: bool,
         refusal: Option<&str>,
+        drop_tail: bool,
+        notices: &[&str],
         awaiting: &[&str],
         exchanges: &[Ex],
     ) -> Seen {
@@ -6993,6 +7021,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
             user_blocks,
             marker,
             refusal: refusal.map(str::to_owned),
+            drop_tail,
+            notices: notices.iter().map(|n| (*n).to_owned()).collect(),
             awaiting: ids(awaiting),
             exchanges: exchanges.to_vec(),
         }
@@ -7004,35 +7034,90 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
     let echo = [ex(USER, &[C, CI], Some("→ developer · 已接受"), None)];
     let pause = ex(PAUSE, &[], Some("PauseRun 已受理"), None);
     let discarded = [ex(USER, &[], None, Some(LOCAL))];
+    let receipt_row = "#20 input.accepted";
     let fact = 1;
     for start in [
         Start::None,
-        Start::Unbound,
-        Start::Bound,
-        Start::Accepted202,
+        start_of(State::Pending),
+        start_of(State::Accepted),
+        start_of(State::Refused),
+        start_of(State::Discarded),
+        // The other way a submission reaches `Accepted`: by the event before the 202.
         Start::AcceptedEvent,
-        Start::Refused,
-        Start::Discarded,
     ] {
-        for act in ACTS {
+        for act in [
+            act_of(Fact::Bound {
+                command_id: String::new(),
+            }),
+            act_of(Fact::Accepted { command_id: None }),
+            // The other ways the 202 and the event name a submission.
+            Act::AcceptedRetry,
+            Act::AcceptedNone,
+            Act::EventEcho,
+            Act::EventUnknown,
+            Act::EventRetry,
+            act_of(Fact::Event {
+                command_id: None,
+                input_id: None,
+            }),
+            act_of(Fact::Failed {
+                line: String::new(),
+            }),
+            act_of(Fact::LocalRefusal {
+                line: String::new(),
+            }),
+            act_of(Fact::Withdrawn),
+            act_of(Fact::Control {
+                kind: String::new(),
+                line: String::new(),
+            }),
+        ] {
             let dir = tempfile::tempdir().expect("tempdir");
             let (mut app, id) = build(start, dir.path());
-            apply(&mut app, &id, *act);
+            apply(&mut app, &id, act);
             let after = observe(&app, dir.path());
             let want = match (start, act) {
                 // ---------------- no submission in the shell
-                (Start::None, Act::Bound) => s(None, "", "", &[], 0, false, None, &[C2], &[]),
+                (Start::None, Act::Bound) => {
+                    s(None, "", "", &[], 0, false, None, false, &[], &[], &[])
+                }
                 (Start::None, Act::AcceptedBound | Act::AcceptedRetry | Act::AcceptedNone) => {
-                    s(None, "", "", &[], 0, false, None, &[], &[])
+                    s(None, "", "", &[], 0, false, None, false, &[], &[], &[])
                 }
-                (Start::None, Act::EventCommand | Act::EventRetry) => {
-                    s(None, "", "", &[], 0, false, None, &[], &[])
+                (Start::None, Act::EventCommand | Act::EventRetry) => s(
+                    None,
+                    "",
+                    "",
+                    &[],
+                    0,
+                    false,
+                    None,
+                    false,
+                    &[receipt_row],
+                    &[],
+                    &[],
+                ),
+                (Start::None, Act::EventEcho | Act::EventUnknown) => s(
+                    None,
+                    "",
+                    "",
+                    &[],
+                    fact,
+                    false,
+                    None,
+                    false,
+                    &[ECHO_ROW],
+                    &[],
+                    &[],
+                ),
+                (Start::None, Act::Failed) => {
+                    s(None, "", "", &[], 0, false, None, false, &[full], &[], &[])
                 }
-                (Start::None, Act::EventEcho | Act::EventUnknown) => {
-                    s(None, "", "", &[], fact, false, None, &[], &[])
+                (Start::None, Act::LocalRefusal) => {
+                    s(None, "", "", &[], 0, false, None, false, &[LOCAL], &[], &[])
                 }
-                (Start::None, Act::Failed | Act::LocalRefusal | Act::Withdrawn) => {
-                    s(None, "", "", &[], 0, false, None, &[], &[])
+                (Start::None, Act::Withdrawn) => {
+                    s(None, "", "", &[], 0, false, None, false, &[], &[], &[])
                 }
                 (Start::None, Act::Control) => s(
                     None,
@@ -7042,6 +7127,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[],
                     std::slice::from_ref(&pause),
                 ),
@@ -7054,6 +7141,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     true,
                     None,
+                    false,
+                    &[],
                     &[C2],
                     &[],
                 ),
@@ -7065,6 +7154,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[C],
                     &accepted,
                 ),
@@ -7076,6 +7167,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[CR],
                     &[ex(USER, &[CR, CRI], arrow, None)],
                 ),
@@ -7087,6 +7180,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[],
                     &[ex(USER, &[], arrow, None)],
                 ),
@@ -7098,6 +7193,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     true,
                     None,
+                    false,
+                    &[receipt_row],
                     &[],
                     &[],
                 ),
@@ -7109,6 +7206,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     fact,
                     true,
                     None,
+                    false,
+                    &[ECHO_ROW],
                     &[],
                     &[],
                 ),
@@ -7120,6 +7219,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     false,
                     Some(full),
+                    true,
+                    &[],
                     &[],
                     &[],
                 ),
@@ -7131,12 +7232,24 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[],
                     &discarded,
                 ),
-                (Start::Unbound, Act::Withdrawn) => {
-                    s(None, DRAFT, "developer", &[], 0, false, None, &[], &[])
-                }
+                (Start::Unbound, Act::Withdrawn) => s(
+                    None,
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    false,
+                    None,
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                ),
                 (Start::Unbound, Act::Control) => s(
                     Some(State::Pending),
                     DRAFT,
@@ -7145,6 +7258,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     true,
                     None,
+                    false,
+                    &[],
                     &[],
                     std::slice::from_ref(&pause),
                 ),
@@ -7157,6 +7272,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     true,
                     None,
+                    false,
+                    &[],
                     &[C, C2],
                     &[],
                 ),
@@ -7168,6 +7285,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[C],
                     &accepted,
                 ),
@@ -7179,6 +7298,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[CR],
                     &[ex(USER, &[C, CI, CR, CRI], arrow, None)],
                 ),
@@ -7190,6 +7311,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[receipt_row],
                     &[],
                     &queued,
                 ),
@@ -7201,6 +7324,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[C],
                     &echo,
                 ),
@@ -7212,6 +7337,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     fact,
                     true,
                     None,
+                    false,
+                    &[ECHO_ROW],
                     &[C],
                     &[],
                 ),
@@ -7223,6 +7350,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     true,
                     None,
+                    false,
+                    &[receipt_row],
                     &[C],
                     &[],
                 ),
@@ -7234,7 +7363,9 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     false,
                     Some(full),
-                    &[C],
+                    true,
+                    &[],
+                    &[],
                     &[],
                 ),
                 (Start::Bound, Act::LocalRefusal) => s(
@@ -7245,7 +7376,9 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     false,
                     Some(LOCAL),
-                    &[C],
+                    true,
+                    &[],
+                    &[],
                     &[],
                 ),
                 (Start::Bound, Act::Withdrawn) => s(
@@ -7256,6 +7389,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     true,
                     None,
+                    false,
+                    &[],
                     &[C],
                     &[],
                 ),
@@ -7267,6 +7402,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     true,
                     None,
+                    false,
+                    &[],
                     &[C],
                     std::slice::from_ref(&pause),
                 ),
@@ -7279,7 +7416,9 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
-                    &[C, C2],
+                    false,
+                    &[],
+                    &[C],
                     &[ex(USER, &[C, CI, C2, C2I], arrow, None)],
                 ),
                 (Start::Accepted202, Act::AcceptedBound | Act::AcceptedNone) => s(
@@ -7290,6 +7429,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[C],
                     &accepted,
                 ),
@@ -7301,6 +7442,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[C, CR],
                     &[ex(USER, &[C, CI, CR, CRI], arrow, None)],
                 ),
@@ -7312,6 +7455,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[receipt_row],
                     &[],
                     &queued,
                 ),
@@ -7323,6 +7468,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[C],
                     &echo,
                 ),
@@ -7334,6 +7481,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     2,
                     false,
                     None,
+                    false,
+                    &[ECHO_ROW],
                     &[C],
                     &accepted,
                 ),
@@ -7345,6 +7494,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[receipt_row],
                     &[C],
                     &accepted,
                 ),
@@ -7356,6 +7507,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[C],
                     &[ex(USER, &[C, CI], arrow, Some(full))],
                 ),
@@ -7367,6 +7520,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[C],
                     &[ex(USER, &[C, CI], arrow, Some(LOCAL))],
                 ),
@@ -7378,6 +7533,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[C],
                     &accepted,
                 ),
@@ -7389,6 +7546,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     2,
                     false,
                     None,
+                    false,
+                    &[USER, "→ developer"],
                     &[C],
                     &[accepted[0].clone(), pause.clone()],
                 ),
@@ -7401,7 +7560,9 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
-                    &[C2],
+                    false,
+                    &[],
+                    &[],
                     &[ex(
                         USER,
                         &[C, CI, C2, C2I],
@@ -7417,6 +7578,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[],
                     &queued,
                 ),
@@ -7428,6 +7591,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[CR],
                     &[ex(
                         USER,
@@ -7444,6 +7609,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[receipt_row],
                     &[],
                     &queued,
                 ),
@@ -7455,6 +7622,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[],
                     &[ex(
                         USER,
@@ -7471,6 +7640,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     2,
                     false,
                     None,
+                    false,
+                    &[ECHO_ROW],
                     &[],
                     &queued,
                 ),
@@ -7482,6 +7653,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[receipt_row],
                     &[],
                     &queued,
                 ),
@@ -7493,6 +7666,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[],
                     &[ex(USER, &[C, CI], Some("→ developer · 已排队"), Some(full))],
                 ),
@@ -7504,6 +7679,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[],
                     &[ex(
                         USER,
@@ -7520,6 +7697,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[],
                     &queued,
                 ),
@@ -7531,10 +7710,12 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     2,
                     false,
                     None,
+                    false,
+                    &[USER, "→ developer · 已排队"],
                     &[],
                     &[queued[0].clone(), pause.clone()],
                 ),
-                // ---------------- refused before acceptance
+                // ---------------- refused before acceptance: its ids are retired (601)
                 (Start::Refused, Act::Bound) => s(
                     Some(State::Refused),
                     DRAFT,
@@ -7543,7 +7724,9 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     false,
                     Some(FAILED),
-                    &[C, C2],
+                    true,
+                    &[],
+                    &[],
                     &[],
                 ),
                 (Start::Refused, Act::AcceptedBound | Act::AcceptedRetry | Act::AcceptedNone) => s(
@@ -7554,7 +7737,9 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     false,
                     Some(FAILED),
-                    &[C],
+                    true,
+                    &[],
+                    &[],
                     &[],
                 ),
                 (Start::Refused, Act::EventCommand) => s(
@@ -7565,6 +7750,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     false,
                     Some(FAILED),
+                    true,
+                    &[receipt_row],
                     &[],
                     &[],
                 ),
@@ -7576,7 +7763,9 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     false,
                     Some(FAILED),
-                    &[C],
+                    true,
+                    &[receipt_row],
+                    &[],
                     &[],
                 ),
                 (Start::Refused, Act::EventEcho | Act::EventUnknown) => s(
@@ -7587,10 +7776,12 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     fact,
                     false,
                     Some(FAILED),
-                    &[C],
+                    true,
+                    &[ECHO_ROW],
+                    &[],
                     &[],
                 ),
-                (Start::Refused, Act::Failed | Act::LocalRefusal | Act::Withdrawn) => s(
+                (Start::Refused, Act::Failed) => s(
                     Some(State::Refused),
                     DRAFT,
                     "developer",
@@ -7598,7 +7789,35 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     0,
                     false,
                     Some(FAILED),
-                    &[C],
+                    true,
+                    &[full],
+                    &[],
+                    &[],
+                ),
+                (Start::Refused, Act::LocalRefusal) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    false,
+                    Some(FAILED),
+                    true,
+                    &[LOCAL],
+                    &[],
+                    &[],
+                ),
+                (Start::Refused, Act::Withdrawn) => s(
+                    Some(State::Refused),
+                    DRAFT,
+                    "developer",
+                    &[],
+                    0,
+                    false,
+                    Some(FAILED),
+                    true,
+                    &[],
+                    &[],
                     &[],
                 ),
                 (Start::Refused, Act::Control) => s(
@@ -7609,7 +7828,9 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     Some(FAILED),
-                    &[C],
+                    true,
+                    &[],
+                    &[],
                     std::slice::from_ref(&pause),
                 ),
                 // ---------------- discarded by a local refusal
@@ -7621,7 +7842,9 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
-                    &[C2],
+                    false,
+                    &[],
+                    &[],
                     &[ex(USER, &[C2, C2I], None, Some(LOCAL))],
                 ),
                 (Start::Discarded, Act::AcceptedBound | Act::AcceptedRetry | Act::AcceptedNone) => {
@@ -7633,6 +7856,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                         1,
                         false,
                         None,
+                        false,
+                        &[],
                         &[],
                         &discarded,
                     )
@@ -7645,6 +7870,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[receipt_row],
                     &[],
                     &discarded,
                 ),
@@ -7656,6 +7883,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     2,
                     false,
                     None,
+                    false,
+                    &[ECHO_ROW],
                     &[],
                     &discarded,
                 ),
@@ -7667,6 +7896,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[],
                     &[ex(USER, &[], None, Some(full))],
                 ),
@@ -7678,6 +7909,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     1,
                     false,
                     None,
+                    false,
+                    &[],
                     &[],
                     &discarded,
                 ),
@@ -7689,6 +7922,8 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
                     2,
                     false,
                     None,
+                    false,
+                    &[USER, LOCAL],
                     &[],
                     &[discarded[0].clone(), pause.clone()],
                 ),
@@ -7696,6 +7931,325 @@ fn s4_the_submission_state_machine_each_state_by_each_fact() {
             assert_eq!(after, want, "{start:?} x {act:?}");
         }
     }
+}
+
+/// M4T02S4-500, 601 (Codex's terminal-rebind-probe, agy's PROBE4). `Accepted`, `Refused` and
+/// `Discarded` are final for the submission's ids: a `Bound` fact after the final state records
+/// the alias of an open exchange and nothing else, and an id whose receipt the event already
+/// carried is never awaited again.
+#[test]
+fn s4_a_bound_fact_on_a_final_submission_records_the_alias_and_awaits_nothing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, id) = build(Start::AcceptedEvent, dir.path());
+    assert!(app.awaiting_ids().is_empty());
+    app.bind_command(&id, C);
+    app.bind_command(&id, C2);
+    assert_eq!(app.submission_state(), Some(State::Accepted));
+    assert!(
+        app.awaiting_ids().is_empty(),
+        "a consumed id was awaited again, or the new one awaited after the final state: {:?}",
+        app.awaiting_ids()
+    );
+    assert_eq!(
+        app.exchange_aliases(),
+        [(
+            USER.to_owned(),
+            ids(&[C, CI, C2, C2I]),
+            Some("→ developer · 已排队".to_owned()),
+            None,
+        )],
+        "Bound after the acceptance records the alias only"
+    );
+    let (mut app, id) = build(Start::Refused, dir.path());
+    app.bind_command(&id, C2);
+    assert_eq!(app.submission_state(), Some(State::Refused));
+    assert!(
+        app.awaiting_ids().is_empty(),
+        "a refused submission's id is awaited: {:?}",
+        app.awaiting_ids()
+    );
+    assert!(app.exchange_aliases().is_empty());
+    let (mut app, id) = build(Start::Discarded, dir.path());
+    app.bind_command(&id, C2);
+    assert_eq!(app.submission_state(), Some(State::Discarded));
+    assert!(
+        app.awaiting_ids().is_empty(),
+        "a discarded submission's id is awaited: {:?}",
+        app.awaiting_ids()
+    );
+    assert_eq!(
+        app.exchange_aliases(),
+        [(
+            USER.to_owned(),
+            ids(&[C2, C2I]),
+            None,
+            Some(LOCAL.to_owned()),
+        )]
+    );
+}
+
+/// M4T02S4-500 (Codex's retry-receipt-probe). The retry's receipt and echo arrive before the
+/// worker's 202 names the retry's id. The 202 binds the exchange to that echo, and a receipt that
+/// was already seen is never awaited again.
+#[test]
+fn s4_a_retry_receipt_seen_before_its_id_is_linked_is_never_awaited_again() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, id) = build(Start::Bound, dir.path());
+    app.event(&serde_json::json!({
+        "seq": 20, "run_id": "R", "project_id": "p", "kind": "input.accepted",
+        "payload": {"command_id": CR, "input_id": CRI}
+    }));
+    app.event(&serde_json::json!({
+        "seq": 21, "run_id": "R", "project_id": "p", "kind": "public.message",
+        "payload": {"input_id": CRI, "speaker": "user", "text": "first"}
+    }));
+    assert_eq!(app.submission_state(), Some(State::Pending));
+    super::deliver_input(
+        &mut app,
+        &id,
+        Some(super::Sent {
+            said: Vec::new(),
+            awaiting: Some(CR.to_owned()),
+        }),
+    );
+    assert_eq!(app.submission_state(), Some(State::Accepted));
+    assert!(
+        app.awaiting_ids().is_empty(),
+        "the already-seen retry receipt was awaited again: {:?}",
+        app.awaiting_ids()
+    );
+    assert_eq!(
+        app.exchange_aliases(),
+        [(
+            USER.to_owned(),
+            ids(&[C, CI, CR, CRI]),
+            Some("→ developer · 已接受".to_owned()),
+            None,
+        )]
+    );
+}
+
+/// M4T02S4-601 (agy's PROBE3). A refusal retires the submission's ids: nothing of a refused
+/// submission stays awaited, and a later receipt under such an id (the outcome was unknown: the
+/// host may have committed it) is a host fact on its own event row, never an unattributed
+/// `已排队` notice. The refusal stays pinned.
+#[test]
+fn s4_a_refusal_retires_its_ids_and_a_retired_receipt_is_no_notice() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, id) = build(Start::Bound, dir.path());
+    super::deliver_input(
+        &mut app,
+        &id,
+        Some(super::Sent {
+            said: vec![FAILED.to_owned()],
+            awaiting: None,
+        }),
+    );
+    assert_eq!(app.submission_state(), Some(State::Refused));
+    let mut broken = Vec::new();
+    if !app.awaiting_ids().is_empty() {
+        broken.push(format!(
+            "a refused submission's ids are still awaited: {:?}",
+            app.awaiting_ids()
+        ));
+    }
+    app.event(&serde_json::json!({
+        "seq": 20, "run_id": "R", "project_id": "p", "kind": "input.accepted",
+        "payload": {"command_id": C, "input_id": CI}
+    }));
+    let shown = screen(&app, 120, 24).join("\n");
+    if shown.contains("已排队") {
+        broken.push(format!(
+            "a receipt for a retired id was an unattributed notice:\n{shown}"
+        ));
+    }
+    let notices: Vec<String> = app.notices().to_vec();
+    if notices.iter().any(|line| line.contains("已排队")) {
+        broken.push(format!(
+            "the retired receipt was written to the transcript: {notices:?}"
+        ));
+    }
+    if notices.iter().any(|line| line.contains(FAILED)) {
+        broken.push(format!(
+            "the refusal was written to the transcript instead of the pin only: {notices:?}"
+        ));
+    }
+    if app.refusal_line() != Some(FAILED) {
+        broken.push(format!(
+            "the refusal is no longer pinned: {:?}",
+            app.refusal_line()
+        ));
+    }
+    assert_eq!(app.submission_state(), Some(State::Refused));
+    assert!(
+        broken.is_empty(),
+        "the refused submission is not retired:\n{}",
+        broken.join("\n")
+    );
+}
+
+/// M4T02S4-600 (agy's PROBE1). The target resolution's host error, or a run the host no longer
+/// knows, is a refusal of the machine: its text is written once, pinned, and never again as a
+/// notice. After the next Enter clears the pin, nothing of it remains in the transcript.
+#[test]
+fn s4_a_host_error_resolving_the_target_writes_the_refusal_once() {
+    use crate::client::{Failure, HostInfo};
+    for run in [
+        Err(Failure::unreachable("the host did not answer")),
+        Ok(None),
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut app = role_app(dir.path(), serde_json::json!([]));
+        let id = s4_pending_unresolved(&mut app, "@developer kept");
+        let conn = super::Conn::new(
+            dir.path(),
+            HostInfo {
+                pid: 1,
+                socket: dir.path().join("no-host.sock"),
+                token: "t".to_owned(),
+            },
+        );
+        let request = Request::ResolveTarget {
+            name: "developer".to_owned(),
+            text: "kept".to_owned(),
+            draft: "@developer kept".to_owned(),
+            role_only: false,
+        };
+        super::resolve_target(&mut app, &conn, &id, request, Some(run), Some("R"));
+        assert_eq!(app.submission_state(), Some(State::Refused));
+        let refusal = app.refusal_line().unwrap_or_default().to_owned();
+        assert!(refusal.starts_with("输入未发送"), "{refusal}");
+        let mut broken = Vec::new();
+        let shown = screen(&app, 120, 24).join("\n");
+        let drawn = shown.matches(&refusal).count();
+        if drawn != 1 {
+            broken.push(format!("the refusal is drawn {drawn} times:\n{shown}"));
+        }
+        let notices: Vec<String> = app.notices().to_vec();
+        if notices.iter().any(|line| line.contains(&refusal)) {
+            broken.push(format!(
+                "the refusal was also written as a notice: {notices:?}"
+            ));
+        }
+        // The next Enter starts a new submission and clears the pin.
+        typed(&mut app, "@developer next");
+        app.key(key(KeyCode::Enter));
+        assert_eq!(app.refusal_line(), None);
+        let shown = screen(&app, 120, 24).join("\n");
+        if shown.contains(&refusal) {
+            broken.push(format!(
+                "after the next Enter the old refusal is still on screen:\n{shown}"
+            ));
+        }
+        let notices: Vec<String> = app.notices().to_vec();
+        if notices.iter().any(|line| line.contains(&refusal)) {
+            broken.push(format!(
+                "after the next Enter the refusal leaked into the transcript: {notices:?}"
+            ));
+        }
+        assert!(
+            broken.is_empty(),
+            "the refusal's text is not written only by the machine:\n{}",
+            broken.join("\n")
+        );
+    }
+}
+
+/// M4T02S4-600 (agy's PROBE2). A local refusal after a command was bound is a failure of the
+/// machine: written once, pinned, never again as a notice. The same for the local refusals the
+/// target resolution decides: the discarded exchange's error is written once.
+#[test]
+fn s4_a_local_refusal_after_a_post_writes_the_refusal_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, id) = build(Start::Bound, dir.path());
+    super::deliver_input(&mut app, &id, None);
+    assert_eq!(app.submission_state(), Some(State::Refused));
+    assert_eq!(app.refusal_line(), Some(LOCAL));
+    let mut broken = Vec::new();
+    let shown = screen(&app, 120, 24).join("\n");
+    let drawn = shown.matches(LOCAL).count();
+    if drawn != 1 {
+        broken.push(format!("the refusal is drawn {drawn} times:\n{shown}"));
+    }
+    let notices: Vec<String> = app.notices().to_vec();
+    if notices.iter().any(|line| line.contains(LOCAL)) {
+        broken.push(format!(
+            "the refusal was also written as a notice: {notices:?}"
+        ));
+    }
+    let (mut app, id) = build(Start::Unbound, dir.path());
+    super::deliver_input(&mut app, &id, None);
+    assert_eq!(app.submission_state(), Some(State::Discarded));
+    let shown = screen(&app, 120, 24).join("\n");
+    let drawn = shown.matches(LOCAL).count();
+    if drawn != 1 {
+        broken.push(format!(
+            "the discarded exchange's error is drawn {drawn} times:\n{shown}"
+        ));
+    }
+    let notices: Vec<String> = app.notices().to_vec();
+    if notices.iter().any(|line| line.contains(LOCAL)) {
+        broken.push(format!(
+            "the discarded exchange's error was also written as a notice: {notices:?}"
+        ));
+    }
+    assert!(
+        broken.is_empty(),
+        "a refusal's text was written outside the machine:\n{}",
+        broken.join("\n")
+    );
+}
+
+/// M4T02S4-501 (Codex's body-identity-probe). Two echoes with the same text under different
+/// ids, with a host event between. When the 202 links the earlier one, that row leaves the
+/// transcript by its identity; the later one, another client's fact, stays where it was.
+#[test]
+fn s4_linking_an_echo_removes_its_own_row_not_the_last_row_with_the_same_text() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, id) = build(Start::Bound, dir.path());
+    let echo = |seq: i64, input: &str| {
+        serde_json::json!({
+            "seq": seq, "run_id": "R", "project_id": "p", "kind": "public.message",
+            "payload": {"text": "first", "speaker": "user", "input_id": input}
+        })
+    };
+    app.event(&echo(20, CRI));
+    app.event(&serde_json::json!({
+        "seq": 21, "run_id": "R", "project_id": "p", "kind": "public.message",
+        "payload": {"text": "BETWEEN-ECHOES", "speaker": "system"}
+    }));
+    app.event(&echo(22, "other-client/input"));
+    super::deliver_input(
+        &mut app,
+        &id,
+        Some(super::Sent {
+            said: Vec::new(),
+            awaiting: Some(CR.to_owned()),
+        }),
+    );
+    let mut broken = Vec::new();
+    let shown = screen(&app, 120, 24).join("\n");
+    let drawn = shown.matches(ECHO_ROW).count();
+    if drawn != 1 {
+        broken.push(format!(
+            "the other client's host fact must remain, once; drawn {drawn} times:\n{shown}"
+        ));
+    } else if shown.find(ECHO_ROW) < shown.find("BETWEEN-ECHOES") {
+        broken.push(format!(
+            "binding CR removed the later other-client echo, leaving CR's earlier row:\n{shown}"
+        ));
+    }
+    let notices: Vec<String> = app.notices().to_vec();
+    if notices != ["#21 public.message BETWEEN-ECHOES", ECHO_ROW] {
+        broken.push(format!(
+            "the transcript after the bind is not the separator then the other client's fact: {notices:?}"
+        ));
+    }
+    assert!(
+        broken.is_empty(),
+        "a transcript row was removed by its text, not its identity:\n{}",
+        broken.join("\n")
+    );
 }
 
 #[test]
