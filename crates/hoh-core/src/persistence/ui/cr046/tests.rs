@@ -1955,13 +1955,13 @@ fn cr046i_101_iteration_history_axis_n_over_16n() -> R {
 /// The pre-CR046I-101 aggregate form of `IterationBounds`: the oracle the bounded read must equal.
 const ITERATION_BOUNDS_AGGREGATE: &str = "SELECT coalesce(max(number),0)+1,coalesce(max(close_seq),0) FROM ui_iteration_ranges WHERE generation=?1 AND run_id=?2 AND close_seq IS NOT NULL";
 
+/// One iteration range: run, number, start_seq, close_seq.
+type Range = (String, i64, i64, Option<i64>);
+
 /// The writer's iteration-range invariant for every Run of `generation`: its closed ranges are
 /// numbered 1..K and their close_seq rises with the number, its only open range is K+1, and the
 /// registered `IterationBounds` read equals the aggregate oracle. Returns the ranges it checked.
-fn iteration_invariant(
-    conn: &Connection,
-    generation: i64,
-) -> R<Vec<(String, i64, i64, Option<i64>)>> {
+fn iteration_invariant(conn: &Connection, generation: i64) -> R<Vec<Range>> {
     let mut statement = conn.prepare(
         "SELECT run_id,number,start_seq,close_seq FROM ui_iteration_ranges WHERE generation=?1 ORDER BY run_id,number",
     )?;
@@ -1969,7 +1969,7 @@ fn iteration_invariant(
         .query_map([generation], |r| {
             Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
-        .collect::<Result<Vec<(String, i64, i64, Option<i64>)>, _>>()?;
+        .collect::<Result<Vec<Range>, _>>()?;
     let mut runs: Vec<&str> = ranges.iter().map(|r| r.0.as_str()).collect();
     runs.dedup();
     for run in runs {
@@ -2028,7 +2028,7 @@ fn cr046i_101_writer_keeps_iteration_ranges_in_number_order() -> R {
             .wrapping_add(1442695040888963407);
         let pick = (x >> 33) as usize % 3;
         let run = runs[pick];
-        if (x >> 40) % 3 == 0 {
+        if (x >> 40).is_multiple_of(3) {
             ev(
                 &conn,
                 Some(run),
