@@ -1318,8 +1318,6 @@ pub(super) fn view(
     project_id: &str,
     resource_version: &str,
 ) -> Result<TeamView, PersistError> {
-    #[cfg(debug_assertions)]
-    super::query_sql::counted::get_run_reads::note(conn, || "team::view".to_owned());
     let latest: Option<(i64, String)> = conn
         .query_row(
             "SELECT revision, config_json FROM team_revisions WHERE project_id = ?1 AND state = 'APPLIED' \

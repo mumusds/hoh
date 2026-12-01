@@ -483,6 +483,8 @@ fn ui_task_in_runs_inside_caller_read_transaction_and_matches_wrapper() -> R {
     let reader = crate::persistence::Reader {
         conn,
         resource_version: String::new(),
+        #[cfg(debug_assertions)]
+        trace: Default::default(),
     };
     let via_reader = reader.ui_task("r1", h)?;
     reader.with(|c| c.execute_batch("BEGIN"))?;
@@ -509,6 +511,8 @@ fn ui_task_in_refuses_to_run_outside_read_transaction() -> R {
     let reader = crate::persistence::Reader {
         conn,
         resource_version: String::new(),
+        #[cfg(debug_assertions)]
+        trace: Default::default(),
     };
     assert!(
         reader.ui_task_in_tx("r1", h).is_err(),

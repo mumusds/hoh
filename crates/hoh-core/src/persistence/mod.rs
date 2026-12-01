@@ -35,6 +35,9 @@ mod control;
 mod decide;
 mod evidence;
 mod evidence_page;
+// CR-047: the debug-only statement trace of getRun's read connection (DC-CR046d).
+#[cfg(debug_assertions)]
+mod get_run_trace;
 mod handover;
 pub mod hold;
 mod input_page;
@@ -63,12 +66,14 @@ mod ui_task;
 pub use artifact_lookup::ArtifactRecord;
 pub use commands::{sse_event_bytes, sse_event_json};
 pub use evidence_page::{EvidenceAcceptanceRow, EvidenceArtifactRef, EvidenceItem, EvidencePage};
+#[cfg(debug_assertions)]
+pub use get_run_trace::{
+    DebugGetRunTrace, DebugGetRunTraceGuard, observe as debug_observe_get_run_trace,
+};
 pub use input_page::{InputSourceRef, InputStateItem, InputsPage};
 pub use pages::{Cursor, CursorError, InputStatePageRef, QueryError, query_digest};
 #[cfg(debug_assertions)]
-pub use query_sql::counted::get_run_reads::{
-    DebugGetRunRead, DebugGetRunReadsGuard, install as debug_observe_get_run_reads,
-};
+pub use query_sql::debug_registered_sql;
 pub use readiness::SpecQuestion;
 pub use timeline::{BlockDescriptor, BlockRef, TimelineFilter, TimelinePage};
 pub use ui::{UiIdentity, UiIndexStatus};
@@ -1133,9 +1138,18 @@ fn open_reader(path: &Path, options: &Options) -> Result<Reader, PersistError> {
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let conn = Connection::open_with_flags(path, flags).map_err(sqlite_error)?;
     configure(&conn, options, false)?;
+    // CR-047, DC-CR046d: debug builds trace the statements of an observed getRun on this connection.
+    #[cfg(debug_assertions)]
+    let (conn, trace) = {
+        let mut conn = conn;
+        let trace = get_run_trace::install(&mut conn).map_err(sqlite_error)?;
+        (conn, trace)
+    };
     Ok(Reader {
         conn,
         resource_version: options.resource_bundle.version(),
+        #[cfg(debug_assertions)]
+        trace,
     })
 }
 
@@ -2703,6 +2717,9 @@ pub struct Reader {
     conn: Connection,
     /// The host bundle this connection was opened with. Team views name a resource lag against it (M3G-100).
     resource_version: String,
+    /// Debug builds: this connection's statement trace, recording only an observed getRun (CR-047).
+    #[cfg(debug_assertions)]
+    trace: get_run_trace::Sink,
 }
 
 impl Reader {
@@ -3146,6 +3163,12 @@ impl Reader {
     /// [`Reader::run_view`] with the run's acceptance snapshot (getRun's projection, docs/adr/ADR-029.md decision 5)
     /// and its result as of the watermark (docs/adr/ADR-031.md decision 12), read together.
     pub fn run_projection(&self, run_id: &str) -> Result<Option<RunProjection>, PersistError> {
+        // CR-047, DC-CR046d: when a test observes the Run, every statement this connection runs from before the read
+        // transaction begins until after it ends.
+        #[cfg(debug_assertions)]
+        let _traced = self
+            .trace
+            .record(&self.conn as *const Connection as usize, run_id);
         commands::run_projection(&self.conn, run_id, &self.resource_version)
     }
 

@@ -1020,9 +1020,6 @@ pub(super) fn run_projection(
     conn.execute_batch("BEGIN").map_err(sqlite_error)?;
     let read = (|| {
         let watermark = max_seq(conn)?;
-        // CR046I-100: a test may record each named read's connection and read transaction.
-        #[cfg(debug_assertions)]
-        let _reads = super::query_sql::counted::get_run_reads::from_h(conn, run_id);
         #[cfg(debug_assertions)]
         super::ui_projection::debug_pause_ui_projection(
             run_id,
