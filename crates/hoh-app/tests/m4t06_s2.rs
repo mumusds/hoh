@@ -1,14 +1,22 @@
 //! M4-T06 S2: F13/H13 over the real timeline routes, and the trace-label round trip (REQ-013).
 //! Self-test, not acceptance. The TUI evidence detail view is M4-T05 and is not started here.
+//!
+//! Every event of these fixtures is written by the producer that writes it in the product (the Store or HTTP entry it
+//! is reached through), or, where that producer cannot run at the table's position, with the payload built by that
+//! producer's own payload function and committed through the Store's writer (`commit_event`). Rows no producer reachable
+//! here writes (tasks outside a plan), the F13 timestamps and the damaged artifact row are SQL through python3's
+//! sqlite3: rusqlite is refused outside hoh-core::persistence (clippy.toml, AC-062-05) and the Store writes neither.
 
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
-use hoh_app::host::{Host, HostConfig, sse_cursor_expired_field_names};
+use hoh_app::host::{Host, HostConfig, cursor_expired_body};
+use hoh_app::verify::check::{Request, run as run_check};
+use hoh_app::verify::freeze::{Inputs, freeze};
 use hoh_core::ids::child_id;
-use hoh_core::kinds::ProducedEventKind;
 use hoh_core::persistence::selftest::{PROBE_ARG, ProbeCommand};
-use hoh_core::persistence::{Commit, Intent, NewEvent};
+use hoh_core::persistence::{Frozen, NewAttempt};
+use hoh_core::specindex::{self, Index, Source};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -69,17 +77,32 @@ impl Reply {
     }
 }
 
-async fn http_req(host: &Host, path: &str, extra_headers: &[(&str, &str)]) -> R<Reply> {
+async fn http_req(
+    host: &Host,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> R<Reply> {
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", host.port)).await?;
     let mut req = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-HoH-Token: {}\r\nConnection: close\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-HoH-Token: {}\r\nConnection: close\r\n",
         host.port, host.token
     );
     for (k, v) in extra_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
+    if let Some(body) = body {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).await?;
+    if let Some(body) = body {
+        stream.write_all(body).await?;
+    }
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await?;
     let split = raw
@@ -129,49 +152,59 @@ fn decode_chunked(mut src: &[u8]) -> R<Vec<u8>> {
 }
 
 async fn get(host: &Host, path: &str) -> R<Reply> {
-    http_req(host, path, &[]).await
+    http_req(host, "GET", path, &[], None).await
+}
+
+/// `POST /v1/commands` with `body`: the status and the JSON body.
+async fn post_command(host: &Host, body: &Value) -> R<(u16, Value)> {
+    let bytes = serde_json::to_vec(body)?;
+    let reply = http_req(host, "POST", "/v1/commands", &[], Some(&bytes)).await?;
+    Ok((reply.status, reply.json().unwrap_or(Value::Null)))
 }
 
 async fn start_run(host: &Host, key: &str) -> R<String> {
-    let body = serde_json::to_vec(&json!({
-        "schema_version": "1.0",
-        "command_id": format!("cmd-{key}"),
-        "idempotency_key": key,
-        "expected_revision": 0,
-        "run_id": null,
-        "kind": "StartRun",
-        "payload": { "goal": key, "mode": "BUILD", "interactive": true }
-    }))?;
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", host.port)).await?;
-    let req = format!(
-        "POST /v1/commands HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-HoH-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        host.port,
-        host.token,
-        body.len()
-    );
-    stream.write_all(req.as_bytes()).await?;
-    stream.write_all(&body).await?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await?;
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("missing HTTP header terminator")?;
-    let head = std::str::from_utf8(&raw[..split])?;
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or("missing HTTP status")?;
-    assert_eq!(
-        status,
-        202,
-        "StartRun {key}: {}",
-        String::from_utf8_lossy(&raw)
-    );
-    let value: Value = serde_json::from_slice(&raw[split + 4..])?;
+    let (status, value) = post_command(
+        host,
+        &json!({
+            "schema_version": "1.0",
+            "command_id": format!("cmd-{key}"),
+            "idempotency_key": key,
+            "expected_revision": 0,
+            "run_id": null,
+            "kind": "StartRun",
+            "payload": { "goal": key, "mode": "BUILD", "interactive": true }
+        }),
+    )
+    .await?;
+    assert_eq!(status, 202, "StartRun {key}: {value}");
     Ok(value["run_id"].as_str().ok_or("missing run_id")?.to_owned())
+}
+
+/// A command of `kind` for run `run` at its current revision, accepted (202).
+async fn run_command(host: &Host, run: &str, key: &str, kind: &str, payload: Value) -> R<Value> {
+    let snapshot = get(host, &format!("/v1/runs/{run}")).await?.json()?;
+    let (status, body) = post_command(
+        host,
+        &json!({"schema_version": "1.0", "command_id": format!("cmd-{key}"), "idempotency_key": key,
+            "expected_revision": snapshot["revision"], "run_id": run, "kind": kind, "payload": payload}),
+    )
+    .await?;
+    assert_eq!(status, 202, "{kind} {key}: {body}");
+    Ok(body)
+}
+
+/// The user's approval of the project's specification `sha256` for run `run` (ApproveSpec, the product's producer of
+/// the spec rows and `spec.changed`).
+async fn approve(host: &Host, run: &str, key: &str, sha256: &str) -> R {
+    run_command(
+        host,
+        run,
+        key,
+        "ApproveSpec",
+        json!({"spec_sha256": sha256, "decision": "APPROVE_ONLY"}),
+    )
+    .await
+    .map(drop)
 }
 
 fn url_encode(s: &str) -> String {
@@ -186,8 +219,10 @@ fn url_encode(s: &str) -> String {
     out
 }
 
+/// SQL on the project's database through python3's sqlite3 (see the module comment for why and for what).
 fn sql_exec(db: &Path, sql: &str) -> R {
     let out = std::process::Command::new("python3")
+        .arg("-B")
         .arg("-c")
         .arg(
             "import sqlite3,sys\n\
@@ -204,24 +239,6 @@ fn sql_exec(db: &Path, sql: &str) -> R {
     Ok(())
 }
 
-fn sql_rows(db: &Path, sql: &str) -> R<Vec<Vec<String>>> {
-    let out = std::process::Command::new("python3")
-        .arg("-c")
-        .arg(
-            "import sqlite3,sys,json\n\
-             conn=sqlite3.connect(sys.argv[1], timeout=30)\n\
-             rows=[['' if v is None else str(v) for v in row] for row in conn.execute(sys.argv[2])]\n\
-             print(json.dumps(rows))\n",
-        )
-        .arg(db)
-        .arg(sql)
-        .output()?;
-    if !out.status.success() {
-        return Err(format!("sql_rows: {}", String::from_utf8_lossy(&out.stderr)).into());
-    }
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
-
 fn lit(s: &str) -> String {
     s.replace('\'', "''")
 }
@@ -230,13 +247,16 @@ fn db_path(project: &Path) -> PathBuf {
     project.join(".hoh/state.db")
 }
 
-async fn commit_one(
+/// Commit one event whose payload a producer's own payload function built, through the Store's writer; its seq.
+#[cfg(debug_assertions)]
+async fn commit_event(
     host: &Host,
     event_id: &str,
     run: Option<&str>,
-    kind: ProducedEventKind,
+    kind: hoh_core::kinds::ProducedEventKind,
     payload: Value,
 ) -> R<i64> {
+    use hoh_core::persistence::{Commit, Intent, NewEvent};
     let committed = host
         .store()
         .commit(Commit {
@@ -257,6 +277,18 @@ async fn commit_one(
         .first()
         .copied()
         .ok_or_else(|| format!("{event_id}: no seq").into())
+}
+
+/// The one event a producer step after `before` wrote: exactly one, of `kind`; its seq.
+fn one_event(host: &Host, before: i64, kind: &str) -> R<i64> {
+    let events = host.store().reader()?.events_after(before, 50)?;
+    let got: Vec<(i64, &str)> = events.iter().map(|e| (e.seq, e.kind.as_str())).collect();
+    assert_eq!(
+        got.iter().map(|g| g.1).collect::<Vec<_>>(),
+        vec![kind],
+        "one {kind} event after {before}: {got:?}"
+    );
+    Ok(events[0].seq)
 }
 
 /// Follow `next_cursor` until it is null. An empty page must not carry a cursor.
@@ -310,6 +342,273 @@ async fn pages(host: &Host, path: &str) -> R<Vec<Value>> {
 fn seqs_of(items: &[Value]) -> Vec<i64> {
     items.iter().filter_map(|i| i["seq"].as_i64()).collect()
 }
+
+/// The handoff subset of a full result, by kind (H13: the full result is never trimmed).
+fn handoffs(items: &[Value]) -> Vec<i64> {
+    items
+        .iter()
+        .filter(|item| item["kind"].as_str().unwrap_or("").starts_with("handoff."))
+        .filter_map(|item| item["seq"].as_i64())
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The committed project the producers read: its specification, check plan and environment, in a git repository.
+
+const PREFIX: &str =
+    "# 用户\n用户\n# 范围\n范围\n# 非目标\n无\n# 决策\n无\n# 开放问题\n无\n# 需求\n";
+
+/// Requirement `id` with one AC per (then, check) of `acs`, numbered from 01; each AC's TEST is `TEST-<id>-<n>`.
+fn requirement(id: &str, acs: &[(&str, &str)]) -> String {
+    let mut text = format!("## REQ-{id} Requirement {id}\n");
+    for (n, (then, check)) in acs.iter().enumerate() {
+        let n = n + 1;
+        text.push_str(&format!(
+            "### AC-{id}-{n:02}\ngiven: fixture {id}\nwhen: operation {n}\nthen: {then}\ncheck: {check}\n"
+        ));
+    }
+    text
+}
+
+/// A check's results line for `test_id` with `status`.
+fn result_line(test_id: &str, status: &str) -> String {
+    json!({"schema_version": "1.0", "test_id": test_id,
+        "name": format!("{}_s2", test_id.to_lowercase().replace('-', "_")), "status": status})
+    .to_string()
+}
+
+/// A product check whose command writes `script`'s results file.
+fn check(script: &str) -> Value {
+    json!({"mode": "product", "argv": ["sh", "-c", script], "artifacts": ["test-results.jsonl"],
+        "timeout_seconds": 60})
+}
+
+/// The check that passes `test_id`, unless `../veto` exists beside the checkout: then it observes nothing
+/// (INSUFFICIENT, so INVALID, which vetoes its candidate).
+fn check_passing(test_id: &str) -> Value {
+    check(&format!(
+        "if [ -f ../veto ]; then : > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"; else printf '%s\\n' '{}' > \"$HOH_EVIDENCE_DIR/test-results.jsonl\"; fi",
+        result_line(test_id, "PASS")
+    ))
+}
+
+struct Project {
+    tmp: Tmp,
+}
+
+impl Project {
+    fn new() -> R<Project> {
+        let tmp = tmp_dir()?;
+        std::fs::create_dir_all(tmp.0.join("repo"))?;
+        Ok(Project { tmp })
+    }
+
+    /// The git checkout and the project's root.
+    fn root(&self) -> PathBuf {
+        self.tmp.0.join("repo")
+    }
+
+    /// Beside the checkout: where a check's `../veto` is.
+    fn veto(&self) -> PathBuf {
+        self.tmp.0.join("veto")
+    }
+
+    fn git(&self, args: &[&str]) -> R<String> {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(self.root())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&out.stderr)).into());
+        }
+        Ok(String::from_utf8(out.stdout)?)
+    }
+
+    /// `spec` (Markdown after [`PREFIX`]) with its index, `plan`'s checks, an environment and a source, committed.
+    fn commit(&self, spec: &str, plan: &Value, source: &str) -> R<Index> {
+        let source_md = Source {
+            path: "docs/spec/spec.md".into(),
+            bytes: format!("{PREFIX}{spec}").into_bytes(),
+        };
+        let index = specindex::generate_index(std::slice::from_ref(&source_md))?;
+        let plan = json!({"schema_version": "1.0", "plan_id": "m4t06-s2", "checks": plan});
+        for (path, bytes) in [
+            (source_md.path.clone(), source_md.bytes.clone()),
+            (specindex::PATH.to_owned(), index.bytes().to_vec()),
+            (
+                "tests/check-plan.json".to_owned(),
+                format!("{}\n", serde_json::to_string_pretty(&plan)?).into_bytes(),
+            ),
+            ("environment.json".to_owned(), b"{}\n".to_vec()),
+            (".gitignore".to_owned(), b".hoh/\n".to_vec()),
+            ("src/lib.rs".to_owned(), source.as_bytes().to_vec()),
+        ] {
+            let file = self.root().join(path);
+            std::fs::create_dir_all(file.parent().ok_or("no parent")?)?;
+            std::fs::write(file, bytes)?;
+        }
+        if !self.root().join(".git").exists() {
+            self.git(&["init", "-q"])?;
+        }
+        self.git(&["add", "-A"])?;
+        self.git(&["commit", "-qm", "fixture"])?;
+        Ok(index)
+    }
+
+    /// A one-AC specification (REQ-903) and its check, committed.
+    fn small(&self) -> R<Index> {
+        self.commit(
+            &requirement("903", &[("result 1", "unit")]),
+            &json!({"unit": check_passing("TEST-903-01")}),
+            "pub fn small() {}\n",
+        )
+    }
+
+    /// The working tree committed as it is.
+    fn commit_tree(&self, message: &str) -> R {
+        self.git(&["add", "-A"])?;
+        self.git(&["commit", "-qm", message])?;
+        Ok(())
+    }
+
+    /// Run `run`'s candidate frozen by the product from the checkout's HEAD.
+    async fn freeze(&self, host: &Host, run: &str) -> R<String> {
+        let frozen = freeze(
+            host.store(),
+            &self.root(),
+            &self.root().join(".hoh"),
+            run,
+            &Inputs {
+                spec: specindex::PATH.into(),
+                environment: "environment.json".into(),
+                test_plan: "tests/check-plan.json".into(),
+            },
+        )
+        .await
+        .map_err(|e| format!("freeze: {e:?}"))?;
+        match frozen {
+            Frozen::New { candidate_id, .. } => Ok(candidate_id),
+            other => Err(format!("not a new candidate: {other:?}").into()),
+        }
+    }
+
+    /// Check `check_id` of the frozen plan run by the product on `candidate` for `producer` (a qa or reviewer attempt):
+    /// its evidence id, outcome and validity reasons.
+    async fn check(
+        &self,
+        host: &Host,
+        candidate: &str,
+        check_id: &str,
+        producer: &str,
+    ) -> R<(String, String, String)> {
+        let plan: Value =
+            serde_json::from_slice(&std::fs::read(self.root().join("tests/check-plan.json"))?)?;
+        let argv = plan["checks"][check_id]["argv"]
+            .as_array()
+            .ok_or("no argv")?
+            .iter()
+            .filter_map(|a| a.as_str().map(str::to_owned))
+            .collect();
+        let ran = run_check(
+            host.store(),
+            &self.root(),
+            &self.root().join(".hoh"),
+            &Request {
+                candidate_id: candidate.to_owned(),
+                check_id: check_id.to_owned(),
+                argv,
+                producer_attempt_id: producer.to_owned(),
+            },
+        )
+        .await
+        .map_err(|e| format!("check {check_id}: {e:?}"))?;
+        Ok((
+            ran.record_id,
+            ran.outcome.status.code().to_owned(),
+            format!("{:?}", ran.reasons),
+        ))
+    }
+}
+
+/// Session `id` of `agent` for `role`, as the store keeps it.
+#[cfg(debug_assertions)]
+fn session(id: &str, agent: &str, role: &str) -> hoh_core::persistence::Session {
+    hoh_core::persistence::Session {
+        session_id: id.to_owned(),
+        agent: agent.to_owned(),
+        role: role.to_owned(),
+        native_id: None,
+        native_path: None,
+        agent_version: "1".to_owned(),
+        capabilities: json!({}),
+    }
+}
+
+fn new_attempt(attempt: &str, task: &str, session: Option<&str>) -> NewAttempt {
+    NewAttempt {
+        attempt_id: attempt.to_owned(),
+        task_id: task.to_owned(),
+        session_id: session.map(str::to_owned),
+        role_epoch: 1,
+        host_epoch: 1,
+        config_revision: 1,
+        agent: None,
+    }
+}
+
+/// Tasks of `run` outside any plan (`(task_id, role)`), at the run's specification: the only rows no producer writes
+/// here (a planned task waits for its specification review before an attempt).
+fn seed_tasks(project: &Path, run: &str, tasks: &[(&str, &str)]) -> R {
+    let mut sql = String::new();
+    for (n, (task, role)) in tasks.iter().enumerate() {
+        sql.push_str(&format!(
+            "INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) \
+             SELECT '{task}',run_id,spec_id,'LEASED','{role}',0,{} FROM runs WHERE run_id='{run}';\n",
+            n + 100,
+            task = lit(task),
+            role = lit(role),
+            run = lit(run)
+        ));
+    }
+    sql_exec(&db_path(project), &sql)
+}
+
+/// A public part of `kind` with `text` (and tool `name`), complete, as a native stream gives it.
+#[cfg(debug_assertions)]
+fn public_part(
+    item: &str,
+    kind: hoh_core::public_output::PublicKind,
+    name: Option<&str>,
+    text: &str,
+) -> hoh_core::public_output::PublicPart {
+    hoh_core::public_output::PublicPart {
+        native_stream: "claude".into(),
+        native_item_id: item.into(),
+        part: 0,
+        received_offset: 0,
+        block_key: item.into(),
+        stream: "text".into(),
+        first_offset: 0,
+        kind,
+        speaker: Some("assistant".into()),
+        name: name.map(str::to_owned),
+        text: text.into(),
+        activity: None,
+        model: None,
+        usage: None,
+        redacted: false,
+        complete: true,
+        frame_kind: None,
+        count: None,
+        input_id: None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// AC-013-02: F13 over both timeline routes.
 
 #[cfg(debug_assertions)]
 fn pick(seqs: &[i64], idx: &[usize]) -> Vec<i64> {
@@ -368,202 +667,247 @@ async fn expect_levels(
     Ok(())
 }
 
-fn hex_repeat(byte: &str, chars: usize) -> String {
-    byte.repeat(chars / byte.len())
-}
-
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn test_013_02_f13_pages_match_the_table() -> R {
-    let dir = tmp_dir()?;
-    let host = start_host(&dir.0).await?;
-    let outcome = f13_body(&host, &dir.0).await;
+    let project = Project::new()?;
+    let index = project.commit(
+        &requirement("901", &[("result 1", "unit")]),
+        &json!({"unit": check_passing("TEST-901-01")}),
+        "pub fn f13() {}\n",
+    )?;
+    let host = start_host(&project.root()).await?;
+    let outcome = f13_body(&host, &project, &index).await;
     let shut = host.shutdown().await;
     outcome?;
     assert!(shut);
     Ok(())
 }
 
+/// The F13 table's twelve events (CR-028 REQ-013), each by its producer, one per step (seq k maps to L+k).
 #[cfg(debug_assertions)]
-async fn f13_body(host: &Host, project: &Path) -> R {
+async fn f13_body(host: &Host, project: &Project, index: &Index) -> R {
+    use hoh_core::kinds::ProducedEventKind;
     use hoh_core::persistence::DebugUnknownEvent;
+    use hoh_core::public_output::PublicKind;
+    let store = host.store();
     let r1 = start_run(host, "f13-r1").await?;
+    approve(host, &r1, "f13-approve", &index.sha256()).await?;
+    let spec_id = child_id("cmd-f13-approve", "spec");
     let r2 = start_run(host, "f13-r2").await?;
-    let after = host.store().reader()?.max_seq()?;
-    let db = db_path(project);
-    let sha = hex_repeat("33", 64);
-    let project_id = lit(&host.project_id);
-    sql_exec(
-        &db,
-        &format!(
-            "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s-f13','{project_id}','{sha}',1);
-             INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES
-               ('T1','{r1}','s-f13','RUNNING','developer',0,1),
-               ('T2','{r2}','s-f13','RUNNING','qa',0,1);
-             INSERT INTO sessions(session_id,agent,role,agent_version,capabilities_json) VALUES
-               ('S1','claude','developer','0','{{}}'),
-               ('S2','pi','qa','0','{{}}');
-             INSERT INTO attempts(attempt_id,task_id,session_id,state,role_epoch,host_epoch,config_revision) VALUES
-               ('A1','T1','S1','RUNNING',1,1,1),
-               ('A2','T2','S2','RUNNING',1,1,1);",
-            r1 = lit(&r1),
-            r2 = lit(&r2)
-        ),
+    store
+        .upsert_session(session("S1", "claude", "developer"))
+        .await?;
+    store.upsert_session(session("S2", "pi", "qa")).await?;
+    seed_tasks(
+        &project.root(),
+        &r1,
+        &[("T1", "developer"), ("T-rev", "reviewer")],
     )?;
+    seed_tasks(&project.root(), &r2, &[("T2", "qa")])?;
+    store
+        .create_attempt(new_attempt("A2", "T2", Some("S2")))
+        .await?;
+    store
+        .create_attempt(new_attempt("A-rev", "T-rev", None))
+        .await?;
+    let after = store.reader()?.max_seq()?;
 
-    let mut seqs = Vec::with_capacity(12);
+    let mut seqs: Vec<i64> = Vec::with_capacity(12);
+    // 1. A project spec.changed (no run): no producer writes one without a run, so the approval's payload function.
     seqs.push(
-        commit_one(
+        commit_event(
             host,
             "f13/01",
             None,
             ProducedEventKind::SpecChanged,
-            json!({"spec_id": "s-f13", "summary": "project spec"}),
+            hoh_core::persistence::spec_changed_payload(
+                "cmd-f13-project",
+                None,
+                &spec_id,
+                1,
+                &index.sha256(),
+                None,
+            ),
         )
         .await?,
     );
-    seqs.push(
-        commit_one(
-            host,
-            "f13/02",
-            Some(&r1),
-            ProducedEventKind::AttemptCreated,
-            json!({
-                "attempt_id": "A1", "task_id": "T1", "state": "RUNNING",
-                "session_id": "S1", "role": "developer", "role_epoch": 1
-            }),
-        )
-        .await?,
+    // 2. Dispatch of T1: the attempt created bound to S1.
+    let before = store.reader()?.max_seq()?;
+    store
+        .create_attempt(new_attempt("A1", "T1", Some("S1")))
+        .await?;
+    seqs.push(one_event(host, before, "attempt.created")?);
+    // 3, 4. A1's public message and tool result.
+    for (item, kind, name, text, want) in [
+        ("m3", PublicKind::Message, None, "msg-3", "public.message"),
+        (
+            "t4",
+            PublicKind::ToolEnd,
+            Some("tool-4"),
+            "tool-4",
+            "public.tool_completed",
+        ),
+    ] {
+        let before = store.reader()?.max_seq()?;
+        let recorded = store
+            .record_public("A1", 1, public_part(item, kind, name, text))
+            .await?;
+        let seq = one_event(host, before, want)?;
+        assert_eq!(recorded, Some(seq));
+        seqs.push(seq);
+    }
+    // 5. R1's candidate frozen from the commit.
+    let before = store.reader()?.max_seq()?;
+    let candidate = project.freeze(host, &r1).await?;
+    seqs.push(one_event(host, before, "candidate.frozen")?);
+    // 6. Its check's evidence, by the reviewer attempt.
+    let before = store.reader()?.max_seq()?;
+    let (evidence, outcome, why) = project.check(host, &candidate, "unit", "A-rev").await?;
+    assert_eq!(outcome, "PASS", "{why}");
+    seqs.push(one_event(host, before, "evidence.recorded")?);
+    // 7-10. No producer writes these at the table's position without other events between them (a report's findings,
+    // a Commander turn, a round's close, R2's start): their producers' payload functions, through the writer.
+    let fingerprint = hoh_core::verification::acceptance::fingerprint(
+        "high",
+        "ac-fail AC-901-01 TEST-901-01",
+        &[],
     );
+    let issue = child_id(&candidate, "acceptance/AC-901-01/TEST-901-01");
     seqs.push(
-        commit_one(
+        commit_event(
             host,
-            "f13/03",
-            Some(&r1),
-            ProducedEventKind::PublicMessage,
-            json!({
-                "block_id": "blk-3", "role": "developer", "role_epoch": 1,
-                "attempt_id": "A1", "session_id": "S1", "text": "msg-3"
-            }),
-        )
-        .await?,
-    );
-    seqs.push(
-        commit_one(
-            host,
-            "f13/04",
-            Some(&r1),
-            ProducedEventKind::PublicToolCompleted,
-            json!({
-                "role": "developer", "role_epoch": 1, "attempt_id": "A1",
-                "session_id": "S1", "name": "tool-4", "text": "tool-4"
-            }),
-        )
-        .await?,
-    );
-    seqs.push(
-        commit_one(
-            host,
-            "f13/05",
-            Some(&r1),
-            ProducedEventKind::CandidateFrozen,
-            json!({"candidate_id": "cand-f13", "spec_id": "s-f13", "note": "attempt mentioned only as text"}),
-        )
-        .await?,
-    );
-    seqs.push(
-        commit_one(
-            host,
-            "f13/06",
-            Some(&r1),
-            ProducedEventKind::EvidenceRecorded,
-            json!({"evidence_id": "ev-f13-6"}),
-        )
-        .await?,
-    );
-    seqs.push(
-        commit_one(
-            host,
-            "f13/07",
+            &child_id(&issue, "opened"),
             Some(&r1),
             ProducedEventKind::IssueOpened,
-            json!({"issue_id": "iss-7", "spec_id": "s-f13"}),
+            hoh_core::persistence::acceptance_issue_payload(
+                &issue,
+                &candidate,
+                &fingerprint,
+                "AC-901-01",
+                Some("TEST-901-01"),
+                Some(&evidence),
+            ),
         )
         .await?,
     );
+    let assumption =
+        hoh_core::protocol::encode(&hoh_core::protocol::DecisionPayload::RecordAssumption {
+            statement: "fixture".into(),
+            basis: "F13".into(),
+        })?;
     seqs.push(
-        commit_one(
+        commit_event(
             host,
-            "f13/08",
+            &child_id("f13-dec-8", "applied"),
             Some(&r1),
             ProducedEventKind::DecisionApplied,
-            json!({"decision_id": "dec-8"}),
+            hoh_core::persistence::decision_applied_payload(
+                "f13-dec-8",
+                "record_assumption",
+                &assumption,
+                None,
+                &hoh_core::time::now_rfc3339(),
+            ),
         )
         .await?,
     );
     seqs.push(
-        commit_one(
+        commit_event(
             host,
-            "f13/09",
+            &child_id(&candidate, "iteration"),
             Some(&r1),
             ProducedEventKind::IterationCompleted,
-            json!({"iteration": 1}),
+            hoh_core::persistence::iteration_completed_payload(1, &candidate, "passable"),
         )
         .await?,
     );
     seqs.push(
-        commit_one(
+        commit_event(
             host,
             "f13/10",
             Some(&r2),
             ProducedEventKind::RunCreated,
-            json!({"run_id": r2}),
+            hoh_app::host::command_event_payload(
+                "cmd-f13-r2",
+                &hoh_app::host::start_run_details("f13-r2", "BUILD", true),
+            ),
         )
         .await?,
     );
+    // 11. A2's public message in R2.
+    let before = store.reader()?.max_seq()?;
+    let recorded = store
+        .record_public(
+            "A2",
+            1,
+            public_part("m11", PublicKind::Message, None, "qa-11"),
+        )
+        .await?;
+    let seq = one_event(host, before, "public.message")?;
+    assert_eq!(recorded, Some(seq));
+    seqs.push(seq);
+    // 12. The fixture's unknown kind, through the debug-only entry to the same writer.
     seqs.push(
-        commit_one(
-            host,
-            "f13/11",
-            Some(&r2),
-            ProducedEventKind::PublicMessage,
-            json!({
-                "role": "qa", "role_epoch": 1, "attempt_id": "A2",
-                "session_id": "S2", "text": "qa-11"
-            }),
-        )
-        .await?,
+        store
+            .debug_commit_unknown_event(DebugUnknownEvent {
+                project_id: host.project_id.clone(),
+                event_id: "f13/12".to_owned(),
+                run_id: Some(r2.clone()),
+                kind: "fixture.unknown".to_owned(),
+                payload: json!({"note": "future kind"}),
+            })
+            .await
+            .map_err(|e| format!("f13/12: {e}"))?,
     );
-    let unknown = host
-        .store()
-        .debug_commit_unknown_event(DebugUnknownEvent {
-            project_id: host.project_id.clone(),
-            event_id: "f13/12".to_owned(),
-            run_id: Some(r2.clone()),
-            kind: "fixture.unknown".to_owned(),
-            payload: json!({"note": "future kind"}),
-        })
-        .await
-        .map_err(|e| format!("f13/12: {e}"))?;
-    seqs.push(unknown);
-    let listed = sql_rows(
-        &db,
-        &format!(
-            "SELECT seq, kind FROM events WHERE seq > {after} AND seq <= {} ORDER BY seq",
-            seqs[11]
-        ),
-    )?;
-    assert!(
-        seqs.windows(2).all(|w| w[1] == w[0] + 1),
-        "a diagnostic split the 12 fixture events: seqs={seqs:?} rows={listed:?}"
+    let listed: Vec<(i64, String)> = store
+        .reader()?
+        .events_after(after, 50)?
+        .into_iter()
+        .map(|e| (e.seq, e.kind))
+        .collect();
+    assert_eq!(
+        listed.iter().map(|l| l.0).collect::<Vec<_>>(),
+        seqs,
+        "the twelve events are seq L+1..L+12: {listed:?}"
     );
+    assert_eq!(
+        listed.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(),
+        F13_KINDS.to_vec()
+    );
+    // The producers' identities the index reads: event 2 names its creation session (CR-028 F13 row 2); event 6 is
+    // the reviewer attempt's, which no F13 filter row selects.
     let w12 = seqs[11];
-    let event13 = commit_one(
+    let ids = store.reader()?.ui_identities(&r1, w12)?;
+    let of = |seq: i64| ids.iter().find(|i| i.seq == seq).cloned();
+    let created = of(seqs[1]).ok_or("event 2 identity")?;
+    assert_eq!(
+        (
+            created.attempt_id.as_deref(),
+            created.role.as_deref(),
+            created.role_epoch,
+            created.session_id.as_deref()
+        ),
+        (Some("A1"), Some("developer"), Some(1), Some("S1"))
+    );
+    let recorded = of(seqs[5]).ok_or("event 6 identity")?;
+    assert_eq!(
+        (recorded.attempt_id.as_deref(), recorded.role.as_deref()),
+        (Some("A-rev"), Some("reviewer"))
+    );
+    let event13 = commit_event(
         host,
         "f13/13",
         None,
         ProducedEventKind::SpecChanged,
-        json!({"spec_id": "s-later", "summary": "after the watermark"}),
+        hoh_core::persistence::spec_changed_payload(
+            "cmd-f13-later",
+            None,
+            &spec_id,
+            1,
+            &index.sha256(),
+            None,
+        ),
     )
     .await?;
     assert!(event13 > w12, "event 13 must land after event 12");
@@ -587,38 +931,28 @@ async fn f13_body(host: &Host, project: &Path) -> R {
             "UPDATE events SET created_at='{at}' WHERE seq={seq};\n"
         ));
     }
-    sql_exec(&db, &updates)?;
-    let timed = sql_rows(
-        &db,
-        &format!(
-            "SELECT seq, created_at FROM events WHERE seq IN ({}) ORDER BY created_at, seq",
-            [
-                seqs[0], seqs[4], seqs[6], seqs[7], seqs[8], seqs[9], seqs[11]
-            ]
-            .map(|s| s.to_string())
-            .join(",")
-        ),
-    )?;
-    let by_time: Vec<i64> = timed
-        .iter()
-        .map(|row| row[0].parse().unwrap_or(0))
+    sql_exec(&db_path(&project.root()), &updates)?;
+    let stamped: Vec<(i64, String)> = store
+        .reader()?
+        .events_after(after, 50)?
+        .into_iter()
+        .map(|e| (e.seq, e.created_at))
         .collect();
+    let at = |seq: i64| {
+        stamped
+            .iter()
+            .find(|s| s.0 == seq)
+            .map(|s| s.1.clone())
+            .unwrap_or_default()
+    };
+    let mut by_time = pick(&seqs, &[1, 5, 7, 8, 9, 10, 12]);
+    by_time.sort_by_key(|seq| (at(*seq), *seq));
     let by_seq = pick(&seqs, &[1, 5, 7, 8, 9, 10, 12]);
     assert_ne!(
         by_time, by_seq,
         "timestamp order must differ from seq order"
     );
-    assert_eq!(
-        sql_rows(
-            &db,
-            &format!("SELECT created_at FROM events WHERE seq={}", seqs[6])
-        )?[0][0],
-        sql_rows(
-            &db,
-            &format!("SELECT created_at FROM events WHERE seq={}", seqs[7])
-        )?[0][0],
-        "events 7 and 8 share a timestamp"
-    );
+    assert_eq!(at(seqs[6]), at(seqs[7]), "events 7 and 8 share a timestamp");
 
     let p = &[1, 5, 7, 8, 9, 10, 12];
     let i = &[2, 5, 6, 7, 8, 9, 12];
@@ -652,6 +986,7 @@ async fn f13_body(host: &Host, project: &Path) -> R {
             vec![("role", "developer")],
         ),
         ("/v1/timeline".to_string(), vec![("role_epoch", "2")]),
+        (format!("/v1/runs/{r1}/timeline"), vec![("role_epoch", "2")]),
         (
             "/v1/timeline".to_string(),
             vec![("session_id", "S-missing")],
@@ -715,65 +1050,49 @@ async fn f13_body(host: &Host, project: &Path) -> R {
         "event 5 has no attempt identity"
     );
 
-    for (path, extra) in [
-        ("/v1/timeline".to_string(), vec![("run_id", r1.as_str())]),
-        (format!("/v1/runs/{r1}/timeline"), vec![]),
-    ] {
-        expect_levels(
-            host,
-            &path,
-            &extra,
-            after,
-            w12,
-            &seqs,
-            &[("project", r1p), ("iteration", r1i), ("agent", r1a)],
-        )
-        .await?;
-    }
-    for (path, extra) in [
-        ("/v1/timeline".to_string(), vec![("run_id", r2.as_str())]),
-        (format!("/v1/runs/{r2}/timeline"), vec![]),
-    ] {
-        expect_levels(
-            host,
-            &path,
-            &extra,
-            after,
-            w12,
-            &seqs,
-            &[("project", r2p), ("iteration", r2i), ("agent", r2a)],
-        )
-        .await?;
-    }
-    for (path, extra) in [
+    // R1 and R2, by run filter and by run route; I1 and I2 on both routes and without run_id.
+    for (path, extra, want) in [
+        (
+            "/v1/timeline".to_string(),
+            vec![("run_id", r1.as_str())],
+            [r1p.as_slice(), r1i, r1a],
+        ),
+        (format!("/v1/runs/{r1}/timeline"), vec![], [r1p, r1i, r1a]),
+        (
+            "/v1/timeline".to_string(),
+            vec![("run_id", r2.as_str())],
+            [r2p.as_slice(), r2i, r2a],
+        ),
+        (format!("/v1/runs/{r2}/timeline"), vec![], [r2p, r2i, r2a]),
         (
             "/v1/timeline".to_string(),
             vec![("run_id", r1.as_str()), ("iteration_id", i1.as_str())],
+            [r1p, r1i, r1a],
         ),
         (
             format!("/v1/runs/{r1}/timeline"),
             vec![("iteration_id", i1.as_str())],
+            [r1p, r1i, r1a],
         ),
-    ] {
-        expect_levels(
-            host,
-            &path,
-            &extra,
-            after,
-            w12,
-            &seqs,
-            &[("project", r1p), ("iteration", r1i), ("agent", r1a)],
-        )
-        .await?;
-    }
-    for (path, extra) in [
+        (
+            "/v1/timeline".to_string(),
+            vec![("iteration_id", i1.as_str())],
+            [r1p, r1i, r1a],
+        ),
         (
             "/v1/timeline".to_string(),
             vec![("run_id", r2.as_str()), ("iteration_id", i2.as_str())],
+            [r2p, r2i, r2a],
         ),
         (
             format!("/v1/runs/{r2}/timeline"),
             vec![("iteration_id", i2.as_str())],
+            [r2p, r2i, r2a],
+        ),
+        (
+            "/v1/timeline".to_string(),
+            vec![("iteration_id", i2.as_str())],
+            [r2p, r2i, r2a],
         ),
     ] {
         expect_levels(
@@ -783,14 +1102,21 @@ async fn f13_body(host: &Host, project: &Path) -> R {
             after,
             w12,
             &seqs,
-            &[("project", r2p), ("iteration", r2i), ("agent", r2a)],
+            &[
+                ("project", want[0]),
+                ("iteration", want[1]),
+                ("agent", want[2]),
+            ],
         )
         .await?;
     }
+    // A1 / S1 / developer / developer epoch 1, each alone and together; on the project route and R1's.
     let dev = [
         vec![("attempt_id", "A1")],
         vec![("session_id", "S1")],
+        vec![("role", "developer")],
         vec![("role", "developer"), ("role_epoch", "1")],
+        vec![("attempt_id", "A1"), ("session_id", "S1")],
         vec![
             ("attempt_id", "A1"),
             ("session_id", "S1"),
@@ -799,31 +1125,29 @@ async fn f13_body(host: &Host, project: &Path) -> R {
         ],
     ];
     for extra in dev {
-        expect_levels(
-            host,
-            "/v1/timeline",
-            &extra,
-            after,
-            w12,
-            &seqs,
-            &[("project", none), ("iteration", dev_i), ("agent", dev_a)],
-        )
-        .await?;
-        expect_levels(
-            host,
-            &format!("/v1/runs/{r1}/timeline"),
-            &extra,
-            after,
-            w12,
-            &seqs,
-            &[("project", none), ("iteration", dev_i), ("agent", dev_a)],
-        )
-        .await?;
+        for path in [
+            "/v1/timeline".to_string(),
+            format!("/v1/runs/{r1}/timeline"),
+        ] {
+            expect_levels(
+                host,
+                &path,
+                &extra,
+                after,
+                w12,
+                &seqs,
+                &[("project", none), ("iteration", dev_i), ("agent", dev_a)],
+            )
+            .await?;
+        }
     }
+    // A2 / S2 / qa / qa epoch 1, each alone and together; on the project route and R2's.
     let qa = [
         vec![("attempt_id", "A2")],
         vec![("session_id", "S2")],
+        vec![("role", "qa")],
         vec![("role", "qa"), ("role_epoch", "1")],
+        vec![("attempt_id", "A2"), ("session_id", "S2")],
         vec![
             ("attempt_id", "A2"),
             ("session_id", "S2"),
@@ -832,16 +1156,21 @@ async fn f13_body(host: &Host, project: &Path) -> R {
         ],
     ];
     for extra in qa {
-        expect_levels(
-            host,
-            "/v1/timeline",
-            &extra,
-            after,
-            w12,
-            &seqs,
-            &[("project", none), ("iteration", none), ("agent", qa_a)],
-        )
-        .await?;
+        for path in [
+            "/v1/timeline".to_string(),
+            format!("/v1/runs/{r2}/timeline"),
+        ] {
+            expect_levels(
+                host,
+                &path,
+                &extra,
+                after,
+                w12,
+                &seqs,
+                &[("project", none), ("iteration", none), ("agent", qa_a)],
+            )
+            .await?;
+        }
     }
 
     let later = pages(
@@ -865,6 +1194,14 @@ async fn f13_body(host: &Host, project: &Path) -> R {
         .all(|item| item["seq"].as_i64().unwrap_or(0) != event13),
         "event 13 stays out of the H12 page"
     );
+    Ok(())
+}
+
+/// A release build does not compile the debug-only writer entry (CR-028 §REQ-013): the test is listed, not run.
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+#[ignore = "F13's unknown event needs the debug-only writer entry (CR-028 REQ-013); run the debug integration check"]
+async fn test_013_02_f13_pages_match_the_table() -> R {
     Ok(())
 }
 
@@ -905,9 +1242,10 @@ async fn test_013_02_repeated_cursor_is_the_same_page() -> R {
 
 #[tokio::test]
 async fn test_013_02_illegal_is_400_on_project_timeline_and_404_on_run_timeline() -> R {
-    let dir = tmp_dir()?;
-    let host = start_host(&dir.0).await?;
-    let outcome = illegal_body(&host, &dir.0).await;
+    let project = Project::new()?;
+    let index = project.small()?;
+    let host = start_host(&project.root()).await?;
+    let outcome = illegal_body(&host, &project.root(), &index).await;
     let shut = host.shutdown().await;
     outcome?;
     assert!(shut);
@@ -922,22 +1260,15 @@ async fn assert_illegal(host: &Host, path: &str, status: u16, code: &str) -> R {
     Ok(())
 }
 
-async fn illegal_body(host: &Host, project: &Path) -> R {
+async fn illegal_body(host: &Host, project: &Path, index: &Index) -> R {
     let r1 = start_run(host, "bad-r1").await?;
+    approve(host, &r1, "bad-approve", &index.sha256()).await?;
     let r2 = start_run(host, "bad-r2").await?;
-    let sha = hex_repeat("44", 64);
-    sql_exec(
-        &db_path(project),
-        &format!(
-            "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s-bad','{p}','{sha}',1);
-             INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq)
-               VALUES('T-bad','{r1}','s-bad','RUNNING','developer',0,1);
-             INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision)
-               VALUES('A-bad','T-bad','RUNNING',1,1,1);",
-            p = lit(&host.project_id),
-            r1 = lit(&r1)
-        ),
-    )?;
+    // T-bad of R1 (outside a plan), and its attempt by the store's producer.
+    seed_tasks(project, &r1, &[("T-bad", "developer")])?;
+    host.store()
+        .create_attempt(new_attempt("A-bad", "T-bad", None))
+        .await?;
     let h = host.store().reader()?.max_seq()?;
     let i1 = child_id(&r1, "iteration/1");
     let new_cases = [
@@ -1074,12 +1405,27 @@ async fn test_013_02_both_page_routes_return_410_with_snapshot_watermark() -> R 
     Ok(())
 }
 
+/// A release build does not compile the debug-only index rebuild (CR-028 §5.1 seam): the test is listed, not run.
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+#[ignore = "generation expiry needs the debug-only index rebuild (CR-028 §5.1); run the debug integration check"]
+async fn test_013_02_both_page_routes_return_410_with_snapshot_watermark() -> R {
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_013_02_sse_409_is_real_http() -> R {
     let dir = tmp_dir()?;
     let host = start_host(&dir.0).await?;
     let outcome: R = async {
-        let reply = http_req(&host, "/v1/events?after=1", &[("Last-Event-ID", "2")]).await?;
+        let reply = http_req(
+            &host,
+            "GET",
+            "/v1/events?after=1",
+            &[("Last-Event-ID", "2")],
+            None,
+        )
+        .await?;
         let body = reply.json()?;
         assert_eq!(reply.status, 409, "{body}");
         assert_eq!(body["code"], "CONFLICT");
@@ -1096,260 +1442,351 @@ async fn test_013_02_sse_409_is_real_http() -> R {
     Ok(())
 }
 
+/// SSE 410 is not reachable in v1 (no event is deleted): the OpenAPI shape is checked statically, and the product's
+/// one 410 body builder (the page routes') is checked against it.
 #[test]
 fn test_013_02_sse_410_openapi_shape_is_static() -> R {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contracts/openapi.json");
     let spec: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     let schema = &spec["paths"]["/v1/events"]["get"]["responses"]["410"]["content"]["application/json"]
         ["schema"];
-    let required: Vec<String> = schema["required"]
+    let mut required: Vec<String> = schema["required"]
         .as_array()
         .ok_or("required")?
         .iter()
         .map(|v| v.as_str().unwrap_or("").to_owned())
         .collect();
-    let helper: Vec<&str> = sse_cursor_expired_field_names().to_vec();
-    assert_eq!(
-        required, helper,
-        "product field names must match OpenAPI required"
-    );
+    required.sort();
+    assert_eq!(schema["type"], "object");
     assert_eq!(schema["additionalProperties"], false);
-    assert_eq!(schema["properties"]["code"]["const"], "CURSOR_EXPIRED");
-    assert!(schema["properties"]["snapshot_watermark"].is_object());
-    assert!(schema["properties"].get("details").is_none());
-    assert!(
-        schema["properties"]["snapshot_watermark"]
-            .get("properties")
-            .is_none()
+    let props = schema["properties"].as_object().ok_or("properties")?;
+    let mut names: Vec<String> = props.keys().cloned().collect();
+    names.sort();
+    assert_eq!(names, required, "every property is required");
+    assert_eq!(props["code"]["const"], "CURSOR_EXPIRED");
+    assert_eq!(props["message"]["type"], "string");
+    assert_eq!(props["snapshot_watermark"]["type"], "integer");
+    assert_eq!(props["snapshot_watermark"]["minimum"], 0);
+    assert!(props.get("details").is_none());
+    assert!(props["snapshot_watermark"].get("properties").is_none());
+
+    let body = cursor_expired_body(110, "load the snapshot");
+    let mut keys: Vec<String> = body.as_object().ok_or("object")?.keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys, required,
+        "the product's 410 body has the required fields only"
     );
+    assert_eq!(body["code"], props["code"]["const"]);
+    assert!(body["message"].is_string());
+    let watermark = body["snapshot_watermark"]
+        .as_i64()
+        .ok_or("snapshot_watermark is an integer")?;
+    assert!(watermark >= props["snapshot_watermark"]["minimum"].as_i64().unwrap_or(0));
+    assert_eq!(watermark, 110);
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// AC-013-02: H13 over both timeline routes, from a real rebind.
+
 #[tokio::test]
 async fn test_013_02_h13_handoff_membership() -> R {
-    let dir = tmp_dir()?;
-    let host = start_host(&dir.0).await?;
-    let outcome = h13_body(&host, &dir.0).await;
+    let project = Project::new()?;
+    let index = project.small()?;
+    let host = start_host(&project.root()).await?;
+    let outcome = h13_body(&host, &project.root(), &index).await;
     let shut = host.shutdown().await;
     outcome?;
     assert!(shut);
     Ok(())
 }
 
-async fn h13_body(host: &Host, project: &Path) -> R {
+/// The developer's binding of `run` (agent, epoch, session) as the run's projection shows it, and the team revision.
+async fn developer(host: &Host, run: &str) -> R<(String, i64, Option<String>, i64)> {
+    let snapshot = get(host, &format!("/v1/runs/{run}")).await?.json()?;
+    let member = snapshot["projection"]["team"]
+        .as_array()
+        .ok_or("team")?
+        .iter()
+        .find(|m| m["role"] == "developer")
+        .cloned()
+        .ok_or("no developer")?;
+    Ok((
+        member["agent"].as_str().ok_or("agent")?.to_owned(),
+        member["role_epoch"].as_i64().ok_or("role_epoch")?,
+        member["session_id"].as_str().map(str::to_owned),
+        snapshot["projection"]["team_revision"]
+            .as_i64()
+            .unwrap_or(0),
+    ))
+}
+
+fn grant(run: &str, agent: &str, epoch: i64) -> hoh_core::persistence::SessionGrant {
+    hoh_core::persistence::SessionGrant {
+        run_id: run.to_owned(),
+        role: "developer".to_owned(),
+        role_epoch: epoch,
+        agent: agent.to_owned(),
+        agent_version: "1".to_owned(),
+        capabilities: json!({}),
+        identity: hoh_core::staffing::AgentIdentity {
+            launcher_path: format!("/opt/{agent}"),
+            launcher_sha256: "0".repeat(64),
+            implementation_path: format!("/opt/{agent}.js"),
+            implementation_sha256: "1".repeat(64),
+        },
+    }
+}
+
+/// H13 (CR-028 REQ-013): the developer bound to session S1 at epoch 1, the team changed, the checkpoint hands the role
+/// to epoch 2 (h1 = handoff.prepared, no session yet), S2 bound (team.session_bound between), the package delivered to
+/// S2 (h2 = handoff.delivered). Every event by its producer.
+async fn h13_body(host: &Host, project: &Path, index: &Index) -> R {
+    let store = host.store();
     let run = start_run(host, "h13").await?;
-    let after = host.store().reader()?.max_seq()?;
-    let sha = hex_repeat("55", 64);
-    sql_exec(
-        &db_path(project),
-        &format!(
-            "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s-h13','{p}','{sha}',1);
-             INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq)
-               VALUES('T-h13','{run}','s-h13','RUNNING','qa',0,1);
-             INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision)
-               VALUES('A-qa','T-h13','RUNNING',3,1,1);",
-            p = lit(&host.project_id),
-            run = lit(&run)
-        ),
-    )?;
-    let h1 = commit_one(
+    approve(host, &run, "h13-approve", &index.sha256()).await?;
+    // A qa attempt of the run, for the "any attempt" filter.
+    seed_tasks(project, &run, &[("T-qa", "qa")])?;
+    store
+        .create_attempt(new_attempt("A-qa", "T-qa", None))
+        .await?;
+    let (agent1, epoch1, none_yet, team_revision) = developer(host, &run).await?;
+    assert_eq!((epoch1, none_yet), (1, None));
+    let after = store.reader()?.max_seq()?;
+    assert!(store.bind_session(grant(&run, &agent1, 1)).await?);
+    let s1 = format!("{run}/session/developer/1");
+    assert_eq!(developer(host, &run).await?.2.as_deref(), Some(s1.as_str()));
+    let agent2 = ["codex", "claude", "pi"]
+        .into_iter()
+        .find(|a| *a != agent1)
+        .ok_or("another agent")?;
+    let (status, body) = post_command(
         host,
-        "h13/prepared",
-        Some(&run),
-        ProducedEventKind::HandoffPrepared,
-        json!({
-            "role": "developer",
-            "from": { "role_epoch": 1, "session_id": "S1" },
-            "to": { "role_epoch": 2, "session_id": null },
-            "message_id": "m-h1"
-        }),
+        &json!({"schema_version": "1.0", "command_id": "cmd-h13-team", "idempotency_key": "h13-team",
+            "expected_revision": team_revision, "kind": "ConfigureTeam", "run_id": null,
+            "payload": {"bindings": {"developer": {"agent": agent2}}, "apply_at": "checkpoint"}}),
     )
     .await?;
-    let mid = commit_one(
-        host,
-        "h13/between",
-        Some(&run),
-        ProducedEventKind::TeamSessionBound,
-        json!({"note": "between handoffs"}),
-    )
-    .await?;
-    let h2 = commit_one(
-        host,
-        "h13/delivered",
-        Some(&run),
-        ProducedEventKind::HandoffDelivered,
-        json!({
-            "role": "developer",
-            "role_epoch": 2,
-            "session_id": "S2",
-            "message_id": "m-h2"
-        }),
-    )
-    .await?;
+    assert_eq!(status, 202, "{body}");
+    assert!(
+        store
+            .team_checkpoint(&run, std::collections::BTreeSet::<String>::new())
+            .await?
+    );
+    let window = store.reader()?.events_after(after, 50)?;
+    let prepared = window
+        .iter()
+        .find(|e| e.kind == "handoff.prepared")
+        .ok_or("no handoff.prepared")?;
+    let h1 = prepared.seq;
+    // The producer's shape: target epoch on top, the sides as the binding change records them.
+    assert_eq!(prepared.payload["role"], "developer");
+    assert_eq!(prepared.payload["role_epoch"], 2);
+    assert_eq!(prepared.payload["from"]["role_epoch"], 1);
+    assert_eq!(prepared.payload["from"]["session_id"], s1.as_str());
+    assert_eq!(prepared.payload["to"]["role_epoch"], 2);
+    assert!(
+        prepared.payload["to"]
+            .get("session_id")
+            .is_none_or(Value::is_null)
+    );
+    let before = store.reader()?.max_seq()?;
+    assert!(store.bind_session(grant(&run, agent2, 2)).await?);
+    let s2 = format!("{run}/session/developer/2");
+    let mid = one_event(host, before, "team.session_bound")?;
+    assert!(
+        store
+            .deliver_session_start(&format!("{run}/session-start/developer/2"), &s2)
+            .await?
+    );
+    let h2 = one_event(host, mid, "handoff.delivered")?;
+    let delivered = store.reader()?.events_after(mid, 1)?;
+    assert_eq!(delivered[0].payload["session_id"], s2.as_str());
+    assert_eq!(delivered[0].payload["role_epoch"], 2);
     assert!(
         h1 < mid && mid < h2,
         "the real session bind stays between the handoffs"
     );
 
-    let both = [h1, h2];
-    let path = format!("/v1/runs/{run}/timeline");
-    let load = |extra: &[(&str, &str)], level: &str| {
-        let mut parts = vec![
-            format!("level={level}"),
-            format!("after_seq={after}"),
-            format!("watermark={h2}"),
-            "limit=2".to_owned(),
-        ];
-        for (k, v) in extra {
-            parts.push(format!("{k}={}", url_encode(v)));
+    let both = vec![h1, h2];
+    let empty: Vec<i64> = Vec::new();
+    // The run route, the project route filtered by run, and the project route without run_id (H13's index branches).
+    let routes = [
+        (format!("/v1/runs/{run}/timeline"), None),
+        ("/v1/timeline".to_owned(), Some(run.as_str())),
+        ("/v1/timeline".to_owned(), None),
+    ];
+    for (path, run_filter) in &routes {
+        let load = |extra: &[(&str, &str)], level: Option<&str>| {
+            let mut parts = vec![
+                format!("after_seq={after}"),
+                format!("watermark={h2}"),
+                "limit=2".to_owned(),
+            ];
+            if let Some(level) = level {
+                parts.push(format!("level={level}"));
+            }
+            if let Some(r) = run_filter {
+                parts.push(format!("run_id={}", url_encode(r)));
+            }
+            for (k, v) in extra {
+                parts.push(format!("{k}={}", url_encode(v)));
+            }
+            format!("{path}?{}", parts.join("&"))
+        };
+        let all = pages(host, &load(&[], None)).await?;
+        assert_eq!(handoffs(&all), both, "{path} handoff subset in seq order");
+        assert!(
+            seqs_of(&all).contains(&mid),
+            "{path}: the bind between keeps its seq"
+        );
+        for level in ["iteration", "agent"] {
+            assert_eq!(handoffs(&pages(host, &load(&[], Some(level))).await?), both);
         }
-        format!("{path}?{}", parts.join("&"))
-    };
-    assert_eq!(seqs_of(&pages(host, &load(&[], "iteration")).await?), both);
-    assert_eq!(seqs_of(&pages(host, &load(&[], "agent")).await?), both);
-    let project = pages(host, &load(&[], "project")).await?;
-    assert_eq!(seqs_of(&project), vec![mid]);
-    assert_eq!(project[0]["kind"], "team.session_bound");
-    assert!(
-        project
-            .iter()
-            .all(|item| !item["kind"].as_str().unwrap_or("").starts_with("handoff.")),
-        "handoffs are not project members"
-    );
-
-    let all = pages(
-        host,
-        &format!("/v1/runs/{run}/timeline?after_seq={after}&watermark={h2}&limit=2"),
-    )
-    .await?;
-    assert_eq!(seqs_of(&all), vec![h1, mid, h2]);
-    let handoff_only: Vec<i64> = all
-        .iter()
-        .filter(|item| item["kind"].as_str().unwrap_or("").starts_with("handoff."))
-        .filter_map(|item| item["seq"].as_i64())
-        .collect();
-    assert_eq!(
-        handoff_only, both,
-        "filtering the handoff subset keeps both, in seq order"
-    );
-
-    assert_eq!(
-        seqs_of(
-            &pages(
-                host,
-                &load(&[("role", "developer"), ("role_epoch", "1")], "agent")
-            )
-            .await?
-        ),
-        vec![h1]
-    );
-    assert_eq!(
-        seqs_of(
-            &pages(
-                host,
-                &load(&[("role", "developer"), ("role_epoch", "2")], "agent")
-            )
-            .await?
-        ),
-        both
-    );
-    assert_eq!(
-        seqs_of(&pages(host, &load(&[("session_id", "S1")], "agent")).await?),
-        vec![h1]
-    );
-    assert_eq!(
-        seqs_of(&pages(host, &load(&[("session_id", "S2")], "agent")).await?),
-        vec![h2]
-    );
-    assert_eq!(
-        seqs_of(
-            &pages(
-                host,
-                &load(&[("role", "developer"), ("role_epoch", "1")], "iteration")
-            )
-            .await?
-        ),
-        vec![h1]
-    );
-    assert_eq!(
-        seqs_of(
-            &pages(
-                host,
-                &load(&[("role", "developer"), ("role_epoch", "2")], "iteration")
-            )
-            .await?
-        ),
-        both
-    );
-    for extra in [
-        vec![
-            ("role", "developer"),
-            ("role_epoch", "2"),
-            ("session_id", "S1"),
-        ],
-        vec![("role", "qa")],
-        vec![("role_epoch", "3")],
-        vec![("attempt_id", "A-qa")],
-    ] {
-        for level in ["project", "iteration", "agent"] {
+        let project_level = pages(host, &load(&[], Some("project"))).await?;
+        assert_eq!(handoffs(&project_level), empty, "{path}: P has no handoff");
+        assert!(
+            project_level
+                .iter()
+                .any(|item| item["seq"].as_i64() == Some(mid)
+                    && item["kind"] == "team.session_bound"),
+            "{path}: the bind is a project fact"
+        );
+        for (extra, want) in [
+            (vec![("role", "developer"), ("role_epoch", "1")], vec![h1]),
+            (
+                vec![("role", "developer"), ("role_epoch", "2")],
+                both.clone(),
+            ),
+            (vec![("role_epoch", "1")], vec![h1]),
+            (vec![("role_epoch", "2")], both.clone()),
+            (vec![("session_id", s1.as_str())], vec![h1]),
+            (vec![("session_id", s2.as_str())], vec![h2]),
+            (
+                vec![
+                    ("role", "developer"),
+                    ("role_epoch", "1"),
+                    ("session_id", s1.as_str()),
+                ],
+                vec![h1],
+            ),
+            (
+                vec![
+                    ("role", "developer"),
+                    ("role_epoch", "2"),
+                    ("session_id", s2.as_str()),
+                ],
+                vec![h2],
+            ),
+            (vec![("role", "developer")], both.clone()),
+        ] {
+            for level in ["iteration", "agent"] {
+                assert_eq!(
+                    handoffs(&pages(host, &load(&extra, Some(level))).await?),
+                    want,
+                    "{path} {level} {extra:?}"
+                );
+            }
             assert_eq!(
-                seqs_of(&pages(host, &load(&extra, level)).await?),
-                Vec::<i64>::new(),
-                "{level} {extra:?} must be empty"
+                handoffs(&pages(host, &load(&extra, Some("project"))).await?),
+                empty,
+                "{path} project {extra:?}"
             );
+        }
+        // No splice of one side's epoch with the other's session, no Attempt from a session.
+        for extra in [
+            vec![
+                ("role", "developer"),
+                ("role_epoch", "2"),
+                ("session_id", s1.as_str()),
+            ],
+            vec![
+                ("role", "developer"),
+                ("role_epoch", "1"),
+                ("session_id", s2.as_str()),
+            ],
+            vec![("role", "qa")],
+            vec![("role", "qa"), ("role_epoch", "3")],
+            vec![("role_epoch", "3")],
+            vec![("attempt_id", "A-qa")],
+            vec![("role", "qa"), ("role_epoch", "3"), ("attempt_id", "A-qa")],
+        ] {
+            for level in [None, Some("project"), Some("iteration"), Some("agent")] {
+                assert_eq!(
+                    handoffs(&pages(host, &load(&extra, level)).await?),
+                    empty,
+                    "{path} {level:?} {extra:?} must have no handoff"
+                );
+            }
         }
     }
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// AC-013-03: the four chains, through refs, before and after a new revision.
+
 #[tokio::test]
 async fn test_013_03_four_chains_round_trip_labels_before_and_after_revision() -> R {
-    let dir = tmp_dir()?;
-    let host = start_host(&dir.0).await?;
-    let outcome = chains_body(&host, &dir.0).await;
+    let project = Project::new()?;
+    let spec = requirement(
+        "902",
+        &[("result 1", "br"), ("result 2", "or"), ("result 3", "cu")],
+    );
+    let index = project.commit(
+        &spec,
+        &json!({"br": check_passing("TEST-902-01"), "or": check_passing("TEST-902-02"),
+            "cu": check_passing("TEST-902-03")}),
+        "pub fn chains() {}\n",
+    )?;
+    let host = start_host(&project.root()).await?;
+    let outcome = chains_body(&host, &project, &index, &spec).await;
     let shut = host.shutdown().await;
     outcome?;
     assert!(shut);
     Ok(())
 }
 
-fn counts(db: &Path) -> R<(i64, i64, i64)> {
-    let rows = sql_rows(
-        db,
-        "SELECT (SELECT count(*) FROM evidence), \
-         (SELECT count(*) FROM events WHERE kind='evidence.recorded'), \
-         (SELECT coalesce(max(seq),0) FROM events)",
-    )?;
-    let row = rows.first().ok_or("counts")?;
+/// What a read could have written: evidence rows (by the evidence route), evidence events and the last seq.
+async fn written(host: &Host, run: &str) -> R<(usize, usize, i64)> {
+    let evidence = pages(host, &format!("/v1/runs/{run}/evidence?limit=1"))
+        .await
+        .map(|items| items.len());
+    let reader = host.store().reader()?;
+    let events = reader.events_after(0, 100_000)?;
     Ok((
-        row[0].parse().unwrap_or(0),
-        row[1].parse().unwrap_or(0),
-        row[2].parse().unwrap_or(0),
+        evidence.unwrap_or(usize::MAX),
+        events
+            .iter()
+            .filter(|e| e.kind == "evidence.recorded")
+            .count(),
+        reader.max_seq()?,
     ))
 }
 
-fn ids_of(trace: &Value, key: &str, field: &str) -> Vec<String> {
-    trace[key]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|node| node[field].as_str().map(str::to_owned))
-        .collect()
-}
-
-async fn evidence_diag(host: &Host, run: &str) -> R<Vec<(String, String)>> {
-    let reply = get(host, &format!("/v1/runs/{run}/evidence?limit=50")).await?;
+/// The evidence route's items of `run` filtered by `query` (`candidate_id=…`, `test_id=…`), as (id, diagnostic).
+async fn evidence(host: &Host, run: &str, query: &str) -> R<Vec<(String, String)>> {
+    let join = if query.is_empty() { "" } else { "&" };
+    let reply = get(
+        host,
+        &format!("/v1/runs/{run}/evidence?limit=50{join}{query}"),
+    )
+    .await?;
     assert_eq!(reply.status, 200, "{:?}", reply.json());
     let page = reply.json()?;
     assert!(page["next_cursor"].is_null(), "fixture fits one page");
-    let mut out = Vec::new();
-    for item in page["items"].as_array().ok_or("items")? {
-        out.push((
-            item["evidence_id"].as_str().unwrap_or("").to_owned(),
-            item["diagnostic"].as_str().unwrap_or("").to_owned(),
-        ));
-    }
-    Ok(out)
+    Ok(page["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .map(|item| {
+            (
+                item["evidence_id"].as_str().unwrap_or("").to_owned(),
+                item["diagnostic"].as_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect())
 }
 
 fn diag<'a>(rows: &'a [(String, String)], id: &str) -> &'a str {
@@ -1359,344 +1796,303 @@ fn diag<'a>(rows: &'a [(String, String)], id: &str) -> &'a str {
         .unwrap_or("")
 }
 
-async fn chains_body(host: &Host, project: &Path) -> R {
+/// The seq of each evidence's `evidence.recorded` in `timeline`, by the item's evidence ref.
+fn recorded_seqs(timeline: &[Value]) -> std::collections::BTreeMap<String, i64> {
+    let mut out = std::collections::BTreeMap::new();
+    for item in timeline.iter().filter(|i| i["kind"] == "evidence.recorded") {
+        for r in item["refs"].as_array().into_iter().flatten() {
+            if r["type"] == "evidence"
+                && let (Some(id), Some(seq)) = (r["id"].as_str(), item["seq"].as_i64())
+            {
+                out.insert(id.to_owned(), seq);
+            }
+        }
+    }
+    out
+}
+
+/// The labels of `trace` with each node's seq from `timeline`'s events.
+fn labels(trace: &Value, timeline: &[Value]) -> Vec<hoh_core::trace::LabelledNode> {
+    let seqs = recorded_seqs(timeline);
+    hoh_core::trace::labelled_nodes(trace, |kind, id| match kind {
+        hoh_core::trace::NodeKind::Evidence => seqs.get(id).copied(),
+        _ => None,
+    })
+}
+
+fn node<'a>(
+    nodes: &'a [hoh_core::trace::LabelledNode],
+    kind: hoh_core::trace::NodeKind,
+    id: &str,
+) -> R<&'a hoh_core::trace::LabelledNode> {
+    nodes
+        .iter()
+        .find(|n| n.kind == kind && n.id == id)
+        .ok_or_else(|| {
+            format!(
+                "no {kind:?} {id}: {:?}",
+                nodes.iter().map(|n| (&n.id, n.label)).collect::<Vec<_>>()
+            )
+            .into()
+        })
+}
+
+async fn chains_body(host: &Host, project: &Project, index: &Index, spec: &str) -> R {
+    use hoh_core::trace::{NodeKind, TraceLabel};
+    let store = host.store();
     let run = start_run(host, "chains").await?;
-    let db = db_path(project);
-    let sha1 = hex_repeat("11", 64);
-    let sha2 = hex_repeat("22", 64);
-    let commit = hex_repeat("ab", 40);
-    let tree = hex_repeat("cd", 40);
-    let p = lit(&host.project_id);
-    let r = lit(&run);
-    let ac = |id: &str, test: &str| {
-        serde_json::to_string(&json!({"id": id, "test_id": test})).unwrap_or_default()
-    };
+    approve(host, &run, "chains-approve-1", &index.sha256()).await?;
+    seed_tasks(&project.root(), &run, &[("T-qa", "qa")])?;
+    store
+        .create_attempt(new_attempt("A-qa", "T-qa", None))
+        .await?;
+
+    // orphan: TEST-902-02's PASS on c-old, then a vetoing record of the same check makes c-old INVALID (not STALE),
+    // and c-cur is frozen from a later commit.
+    let c_old = project.freeze(host, &run).await?;
+    let (ev_or, outcome, why) = project.check(host, &c_old, "or", "A-qa").await?;
+    assert_eq!(outcome, "PASS", "{why}");
+    std::fs::write(project.veto(), b"")?;
+    let (ev_veto, outcome, why) = project.check(host, &c_old, "or", "A-qa").await?;
+    std::fs::remove_file(project.veto())?;
+    assert_eq!(outcome, "INVALID", "{why}");
+    std::fs::write(
+        project.root().join("src/lib.rs"),
+        "pub fn chains() -> u8 { 2 }\n",
+    )?;
+    project.commit_tree("second")?;
+    let c_cur = project.freeze(host, &run).await?;
+    // current: TEST-902-03's PASS on c-cur. broken: TEST-902-01 has no evidence at all.
+    let (ev_cu, outcome, why) = project.check(host, &c_cur, "cu", "A-qa").await?;
+    assert_eq!(outcome, "PASS", "{why}");
+    // A broken evidence row: the vetoing record's artifact row lost (fault injection; no producer deletes it).
     sql_exec(
-        &db,
+        &db_path(&project.root()),
         &format!(
-            "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s1','{p}','{sha1}',1);
-             INSERT INTO requirements(requirement_id,spec_id,title,required_release,release_class)
-               VALUES('REQ-1','s1','trace',1,'required');
-             INSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id) VALUES
-               ('AC-BR','REQ-1','s1','{br}','check-br'),
-               ('AC-OR','REQ-1','s1','{or_}','check-or'),
-               ('AC-CU','REQ-1','s1','{cu}','check-cu');
-             INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq)
-               VALUES('T-trace','{r}','s1','RUNNING','qa',0,1);
-             INSERT INTO task_requirements(task_id,requirement_id,spec_id) VALUES('T-trace','REQ-1','s1');
-             INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision)
-               VALUES('AT-TRACE','T-trace','RUNNING',1,1,1);
-             INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at) VALUES
-               ('c-old','{r}','{commit}','{tree}','{sha1}','{sha1}','{sha1}','/repo','FROZEN','2026-11-26T00:00:00Z'),
-               ('c-cur','{r}','{commit}','{tree}','{sha1}','{sha1}','{sha1}','/repo','FROZEN','2026-11-26T00:00:01Z');
-             INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime)
-               VALUES('art-1','{sha1}','.hoh/objects/art-1',4,'application/json');
-             INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at) VALUES
-               ('ev-or','c-old','AT-TRACE','art-1','check-or','check','PASS','product','2026-11-26T00:00:02Z'),
-               ('ev-cu','c-cur','AT-TRACE','art-1','check-cu','check','PASS','product','2026-11-26T00:00:03Z');
-             INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason) VALUES
-               ('AC-OR','s1','c-old','ev-or','PASS','ok'),
-               ('AC-CU','s1','c-cur','ev-cu','PASS','ok');
-             UPDATE runs SET spec_id='s1' WHERE run_id='{r}';",
-            br = lit(&ac("AC-BR", "TEST-BR")),
-            or_ = lit(&ac("AC-OR", "TEST-OR")),
-            cu = lit(&ac("AC-CU", "TEST-CU"))
+            "DELETE FROM artifacts WHERE artifact_id=(SELECT artifact_id FROM evidence WHERE evidence_id='{}');",
+            lit(&ev_veto)
         ),
     )?;
-    let spec_seq = commit_one(
-        host,
-        "chains/spec-1",
-        Some(&run),
-        ProducedEventKind::SpecChanged,
-        json!({
-            "spec_id": "s1",
-            "spec_revision": 1,
-            "spec_sha256": sha1,
-            "requirement_id": "REQ-1"
-        }),
-    )
-    .await?;
-    commit_one(
-        host,
-        &child_id("c-cur", "frozen"),
-        Some(&run),
-        ProducedEventKind::CandidateFrozen,
-        json!({"candidate_id": "c-cur", "spec_sha256": sha1}),
-    )
-    .await?;
-    let ev_or_seq = commit_one(
-        host,
-        &child_id("ev-or", "evidence"),
-        Some(&run),
-        ProducedEventKind::EvidenceRecorded,
-        json!({"evidence_id": "ev-or", "candidate_id": "c-old"}),
-    )
-    .await?;
-    let ev_cu_seq = commit_one(
-        host,
-        &child_id("ev-cu", "evidence"),
-        Some(&run),
-        ProducedEventKind::EvidenceRecorded,
-        json!({"evidence_id": "ev-cu", "candidate_id": "c-cur"}),
-    )
-    .await?;
-    let h0 = host.store().reader()?.max_seq()?;
-    let before_counts = counts(&db)?;
-    let timeline = pages(
+
+    let h0 = store.reader()?.max_seq()?;
+    let before_counts = written(host, &run).await?;
+    let timeline0 = pages(
         host,
         &format!("/v1/runs/{run}/timeline?after_seq=0&watermark={h0}&limit=2"),
     )
     .await?;
-    let spec_block = timeline
+    let snapshot = get(host, &format!("/v1/runs/{run}")).await?.json()?;
+    let acceptance = &snapshot["projection"]["acceptance"];
+    assert_eq!(acceptance["candidate_id"], c_cur.as_str());
+    assert_eq!(acceptance["spec_revision"], 1);
+    assert_eq!(acceptance["total"], 3, "{acceptance}");
+    assert_eq!(
+        acceptance["passing"], 1,
+        "only the current chain passes: the orphan PASS does not count: {acceptance}"
+    );
+    assert_eq!(
+        acceptance["accepted"], 0,
+        "c-cur is not ACCEPTED: {acceptance}"
+    );
+    let trace = snapshot["projection"]["trace"].clone();
+    let exported = trace.clone();
+    let nodes = labels(&trace, &timeline0);
+    assert_eq!(trace, exported, "labelling must not rewrite the export");
+    let broken = node(&nodes, NodeKind::Test, "TEST-902-01")?;
+    assert_eq!((broken.label, broken.seq), (TraceLabel::Broken, None));
+    let orphan = node(
+        &nodes,
+        NodeKind::Result,
+        &format!("AC-902-02@1/{c_old}/{ev_or}"),
+    )?;
+    assert_eq!(orphan.label, TraceLabel::Orphan);
+    let current = node(
+        &nodes,
+        NodeKind::Result,
+        &format!("AC-902-03@1/{c_cur}/{ev_cu}"),
+    )?;
+    assert_eq!(current.label, TraceLabel::Current);
+    assert!(current.label.counts_as_accepted());
+    let accepted: Vec<&str> = nodes
         .iter()
-        .find(|item| item["seq"].as_i64() == Some(spec_seq))
-        .ok_or("spec block")?;
-    let requirement = spec_block["refs"]
+        .filter(|n| n.label.counts_as_accepted())
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(accepted, vec![current.id.as_str()], "only current counts");
+    // Each result's seq is its evidence.recorded event's, through the timeline's refs.
+    let seqs0 = recorded_seqs(&timeline0);
+    assert_eq!(orphan.seq, seqs0.get(&ev_or).copied());
+    assert_eq!(current.seq, seqs0.get(&ev_cu).copied());
+    assert!(orphan.seq.is_some() && current.seq.is_some());
+    // Through refs to the details: the evidence route by candidate and by TEST, and the artifact.
+    let all = evidence(host, &run, "").await?;
+    assert_eq!(diag(&all, &ev_or), "orphan");
+    assert_eq!(diag(&all, &ev_cu), "current");
+    assert_eq!(diag(&all, &ev_veto), "broken", "its artifact is gone");
+    let on_old = evidence(host, &run, &format!("candidate_id={}", url_encode(&c_old))).await?;
+    assert_eq!(
+        on_old.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+        vec![ev_or.as_str(), ev_veto.as_str()]
+    );
+    let by_test = evidence(host, &run, "test_id=TEST-902-03").await?;
+    assert_eq!(by_test, vec![(ev_cu.clone(), "current".to_owned())]);
+    assert_eq!(
+        evidence(host, &run, "test_id=TEST-902-01").await?,
+        Vec::new()
+    );
+    let recorded_cu = timeline0
+        .iter()
+        .find(|item| item["seq"].as_i64() == current.seq)
+        .ok_or("ev-cu's event")?;
+    let artifact = recorded_cu["refs"]
         .as_array()
         .ok_or("refs")?
         .iter()
-        .find(|r| r["type"] == "requirement")
-        .ok_or("requirement ref")?;
-    assert_eq!(requirement["id"], "REQ-1");
-    let evidence_refs: Vec<String> = timeline
-        .iter()
-        .flat_map(|item| item["refs"].as_array().into_iter().flatten())
-        .filter(|r| r["type"] == "evidence")
-        .filter_map(|r| r["id"].as_str().map(str::to_owned))
-        .collect();
-    assert!(evidence_refs.contains(&"ev-or".to_owned()));
-    assert!(evidence_refs.contains(&"ev-cu".to_owned()));
-
-    let run_body = get(host, &format!("/v1/runs/{run}")).await?;
-    assert_eq!(run_body.status, 200, "{:?}", run_body.json());
-    let trace = run_body.json()?["projection"]["trace"].clone();
-    let trace_snapshot = trace.clone();
-    let nodes = hoh_core::trace::labelled_nodes(&trace_snapshot);
+        .find(|r| r["type"] == "artifact")
+        .and_then(|r| r["id"].as_str())
+        .ok_or("an artifact ref")?;
+    let fetched = get(host, &format!("/v1/artifacts/{}", url_encode(artifact))).await?;
     assert_eq!(
-        trace_snapshot, trace,
-        "labelling must not rewrite the export"
-    );
-    let broken = ids_of(&trace, "broken", "id");
-    assert!(
-        broken.contains(&"TEST-BR".to_owned()),
-        "broken={:?}",
-        trace["broken"]
-    );
-    assert!(!broken.contains(&"TEST-OR".to_owned()), "{broken:?}");
-    assert!(!broken.contains(&"TEST-CU".to_owned()), "{broken:?}");
-    let orphan = ids_of(&trace, "orphan", "ac_id");
-    let stale = ids_of(&trace, "stale", "ac_id");
-    assert_eq!(
-        orphan,
-        vec!["AC-OR".to_owned()],
-        "orphan={:?}",
-        trace["orphan"]
-    );
-    assert!(
-        stale.is_empty(),
-        "before the new revision nothing is stale: {stale:?}"
-    );
-    let or_node = nodes
-        .iter()
-        .find(|n| n.id.starts_with("AC-OR@"))
-        .ok_or("AC-OR node")?;
-    assert_eq!(or_node.label, hoh_core::trace::TraceLabel::Orphan);
-    assert!(!or_node.label.counts_as_accepted());
-    let labelled = hoh_core::trace::label_node(
-        "ev-or",
-        ev_or_seq,
-        hoh_core::trace::ChainFacts {
-            stale: false,
-            orphan: true,
-            broken: true,
-        },
-    );
-    assert_eq!(labelled.id, "ev-or");
-    assert_eq!(labelled.seq, ev_or_seq);
-    assert_eq!(
-        hoh_client::timeline::trace_label(hoh_core::trace::ChainFacts {
-            stale: false,
-            orphan: true,
-            broken: true,
-        }),
-        labelled.label
-    );
-    let diags = evidence_diag(host, &run).await?;
-    assert_eq!(diag(&diags, "ev-or"), "orphan");
-    assert_eq!(diag(&diags, "ev-cu"), "current");
-    assert!(
-        hoh_client::timeline::trace_label(hoh_core::trace::ChainFacts {
-            stale: false,
-            orphan: false,
-            broken: false,
-        })
-        .counts_as_accepted()
+        fetched.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&fetched.body)
     );
     assert_eq!(
-        counts(&db)?,
+        written(host, &run).await?,
         before_counts,
-        "the before reads wrote evidence"
+        "the reads wrote nothing"
     );
 
-    // Approve revision 2. c-side is a same-revision PASS that is not the current freeze.
-    sql_exec(
-        &db,
-        &format!(
-            "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('s2','{p}','{sha2}',2);
-             INSERT INTO requirements(requirement_id,spec_id,title,required_release,release_class)
-               VALUES('REQ-1','s2','trace',1,'required');
-             INSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id) VALUES
-               ('AC-BR','REQ-1','s2','{br}','check-br'),
-               ('AC-OR2','REQ-1','s2','{or2}','check-or2'),
-               ('AC-CU2','REQ-1','s2','{cu2}','check-cu2');
-             INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at) VALUES
-               ('c-side','{r}','{commit}','{tree}','{sha2}','{sha2}','{sha2}','/repo','FROZEN','2026-11-26T00:00:04Z'),
-               ('c-new','{r}','{commit}','{tree}','{sha2}','{sha2}','{sha2}','/repo','FROZEN','2026-11-26T00:00:05Z');
-             INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at) VALUES
-               ('ev-or2','c-side','AT-TRACE','art-1','check-or2','check','PASS','product','2026-11-26T00:00:06Z'),
-               ('ev-cu2','c-new','AT-TRACE','art-1','check-cu2','check','PASS','product','2026-11-26T00:00:07Z');
-             INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason) VALUES
-               ('AC-OR2','s2','c-side','ev-or2','PASS','ok'),
-               ('AC-CU2','s2','c-new','ev-cu2','PASS','ok');
-             UPDATE runs SET spec_id='s2' WHERE run_id='{r}';",
-            br = lit(&ac("AC-BR", "TEST-BR")),
-            or2 = lit(&ac("AC-OR2", "TEST-OR2")),
-            cu2 = lit(&ac("AC-CU2", "TEST-CU2"))
-        ),
-    )?;
-    commit_one(
+    // Revision 2 (only AC-902-03's then changes), proposed and approved through the product.
+    let path = project.root().join("docs/spec/spec.md");
+    let text = format!("{PREFIX}{spec}").replacen("then: result 3", "then: result X", 1);
+    std::fs::write(&path, &text)?;
+    let next = specindex::generate_index(&[Source {
+        path: "docs/spec/spec.md".into(),
+        bytes: text.into_bytes(),
+    }])?;
+    run_command(
         host,
-        "chains/spec-2",
-        Some(&run),
-        ProducedEventKind::SpecChanged,
-        json!({
-            "spec_id": "s2",
-            "spec_revision": 2,
-            "spec_sha256": sha2,
-            "from": 1,
-            "requirement_id": "REQ-1"
-        }),
+        &run,
+        "chains-revise",
+        "ProposeSpecChange",
+        json!({"spec_sha256": next.sha256(), "reason": "revise REQ-902"}),
     )
     .await?;
-    commit_one(
-        host,
-        &child_id("c-new", "frozen"),
-        Some(&run),
-        ProducedEventKind::CandidateFrozen,
-        json!({"candidate_id": "c-new", "spec_sha256": sha2}),
-    )
-    .await?;
-    commit_one(
-        host,
-        &child_id("ev-or2", "evidence"),
-        Some(&run),
-        ProducedEventKind::EvidenceRecorded,
-        json!({"evidence_id": "ev-or2", "candidate_id": "c-side"}),
-    )
-    .await?;
-    commit_one(
-        host,
-        &child_id("ev-cu2", "evidence"),
-        Some(&run),
-        ProducedEventKind::EvidenceRecorded,
-        json!({"evidence_id": "ev-cu2", "candidate_id": "c-new"}),
-    )
-    .await?;
-    let kept = sql_rows(
-        &db,
-        "SELECT event_id, seq FROM events WHERE event_id IN ('chains/spec-1') \
-         OR event_id LIKE 'ev-or/evidence' OR event_id LIKE 'ev-cu/evidence' ORDER BY seq",
-    )?;
-    assert_eq!(kept[0][1], spec_seq.to_string());
-    assert!(kept.iter().any(|row| row[1] == ev_or_seq.to_string()));
-    assert!(kept.iter().any(|row| row[1] == ev_cu_seq.to_string()));
+    approve(host, &run, "chains-approve-2", &next.sha256()).await?;
+    project.commit_tree("revision 2")?;
+    let c_new = project.freeze(host, &run).await?;
+    let (ev_cu2, outcome, why) = project.check(host, &c_new, "cu", "A-qa").await?;
+    assert_eq!(outcome, "PASS", "{why}");
+
+    let h1 = store.reader()?.max_seq()?;
+    let after_counts = written(host, &run).await?;
+    // The H0 page is the same page: identity, original seq and refs kept.
     let again = pages(
         host,
         &format!("/v1/runs/{run}/timeline?after_seq=0&watermark={h0}&limit=2"),
     )
     .await?;
-    assert_eq!(again, timeline, "the H0 page keeps seq, refs and identity");
-
-    let after_counts_before_read = counts(&db)?;
-    let run_after = get(host, &format!("/v1/runs/{run}")).await?;
-    assert_eq!(run_after.status, 200, "{:?}", run_after.json());
-    let trace2 = run_after.json()?["projection"]["trace"].clone();
-    let frozen_export = trace2.clone();
-    let nodes2 = hoh_core::trace::labelled_nodes(&trace2);
-    assert_eq!(trace2, frozen_export);
-    assert_eq!(trace2["spec_revision"], 2);
-    assert_eq!(trace2["candidate_id"], "c-new");
-    let broken2 = ids_of(&trace2, "broken", "id");
-    assert!(broken2.contains(&"TEST-BR".to_owned()), "{broken2:?}");
-    assert!(!broken2.contains(&"TEST-CU2".to_owned()), "{broken2:?}");
-    let orphan2 = ids_of(&trace2, "orphan", "ac_id");
-    let stale2 = ids_of(&trace2, "stale", "ac_id");
-    assert!(
-        orphan2.contains(&"AC-OR".to_owned()),
-        "M3 keeps the old PASS in orphan: {orphan2:?}"
-    );
-    assert!(orphan2.contains(&"AC-CU".to_owned()), "{orphan2:?}");
-    assert!(orphan2.contains(&"AC-OR2".to_owned()), "{orphan2:?}");
-    assert!(!orphan2.contains(&"AC-CU2".to_owned()), "{orphan2:?}");
-    assert!(stale2.contains(&"AC-OR".to_owned()), "{stale2:?}");
-    assert!(stale2.contains(&"AC-CU".to_owned()), "{stale2:?}");
-    assert!(
-        !stale2.contains(&"AC-OR2".to_owned()),
-        "same-revision side chain is not stale: {stale2:?}"
-    );
-    assert!(!stale2.contains(&"AC-CU2".to_owned()), "{stale2:?}");
-    let old_labels: Vec<_> = nodes2
+    assert_eq!(again, timeline0, "the H0 page keeps seq, refs and identity");
+    // At the new watermark: the same items first, then the revision's events.
+    let timeline1 = pages(
+        host,
+        &format!("/v1/runs/{run}/timeline?after_seq=0&watermark={h1}&limit=2"),
+    )
+    .await?;
+    assert_eq!(&timeline1[..timeline0.len()], timeline0.as_slice());
+    let new_kinds: Vec<&str> = timeline1[timeline0.len()..]
         .iter()
-        .filter(|n| n.id.starts_with("AC-OR@1/") || n.id.starts_with("AC-CU@1/"))
+        .filter_map(|i| i["kind"].as_str())
         .collect();
+    assert!(new_kinds.contains(&"spec.changed"), "{new_kinds:?}");
+    assert!(new_kinds.contains(&"candidate.frozen"), "{new_kinds:?}");
+    assert!(new_kinds.contains(&"evidence.recorded"), "{new_kinds:?}");
+    let snapshot = get(host, &format!("/v1/runs/{run}")).await?.json()?;
+    let acceptance = &snapshot["projection"]["acceptance"];
+    assert_eq!(acceptance["candidate_id"], c_new.as_str());
+    assert_eq!(acceptance["spec_revision"], 2);
     assert_eq!(
-        old_labels.len(),
-        2,
-        "{:?}",
-        nodes2.iter().map(|n| (&n.id, n.label)).collect::<Vec<_>>()
+        acceptance["passing"], 1,
+        "revision 1's PASSes count no more: {acceptance}"
     );
+    assert_eq!(acceptance["accepted"], 0, "{acceptance}");
+    let trace2 = snapshot["projection"]["trace"].clone();
+    assert_eq!(trace2["spec_revision"], 2);
+    let nodes2 = labels(&trace2, &timeline1);
+    // stale: every node of revision 1, the old orphan included, once (M3 keeps it in both arrays).
+    let orphan_ids: Vec<&str> = trace2["orphan"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n["evidence_id"].as_str())
+        .collect();
     assert!(
-        old_labels
-            .iter()
-            .all(|n| n.label == hoh_core::trace::TraceLabel::Stale)
+        orphan_ids.contains(&ev_or.as_str()),
+        "M3 keeps it orphan: {orphan_ids:?}"
     );
-    assert!(old_labels.iter().all(|n| !n.label.counts_as_accepted()));
-    let side = nodes2
+    let old: Vec<_> = nodes2
         .iter()
-        .find(|n| n.id.starts_with("AC-OR2@"))
-        .ok_or("AC-OR2")?;
-    assert_eq!(side.label, hoh_core::trace::TraceLabel::Orphan);
-    let current = nodes2
+        .filter(|n| n.kind == NodeKind::Result && n.id.contains("@1/"))
+        .collect();
+    assert!(old.len() >= 3, "{old:?}");
+    assert!(old.iter().all(|n| n.label == TraceLabel::Stale), "{old:?}");
+    assert_eq!(
+        nodes2
+            .iter()
+            .filter(|n| n.id == format!("AC-902-02@1/{c_old}/{ev_or}"))
+            .count(),
+        1,
+        "the old orphan is one stale node, not another orphan or history row"
+    );
+    let stale_or = node(
+        &nodes2,
+        NodeKind::Result,
+        &format!("AC-902-02@1/{c_old}/{ev_or}"),
+    )?;
+    assert_eq!(stale_or.seq, orphan.seq, "its original seq");
+    let current2 = node(
+        &nodes2,
+        NodeKind::Result,
+        &format!("AC-902-03@2/{c_new}/{ev_cu2}"),
+    )?;
+    assert_eq!(current2.label, TraceLabel::Current);
+    assert_eq!(
+        current2.seq,
+        recorded_seqs(&timeline1).get(&ev_cu2).copied()
+    );
+    assert_eq!(
+        node(&nodes2, NodeKind::Test, "TEST-902-01")?.label,
+        TraceLabel::Broken
+    );
+    let accepted2: Vec<&str> = nodes2
         .iter()
-        .find(|n| n.id.starts_with("AC-CU2@"))
-        .ok_or("AC-CU2")?;
-    assert_eq!(current.label, hoh_core::trace::TraceLabel::Current);
-    assert!(current.label.counts_as_accepted());
-    let broken_node = nodes2
-        .iter()
-        .find(|n| n.id == "TEST-BR")
-        .ok_or("TEST-BR label")?;
-    assert_eq!(broken_node.label, hoh_core::trace::TraceLabel::Broken);
-    assert!(!broken_node.label.counts_as_accepted());
-
-    let diags2 = evidence_diag(host, &run).await?;
-    assert_eq!(diag(&diags2, "ev-or"), "stale");
-    assert_eq!(diag(&diags2, "ev-cu"), "stale");
-    assert_eq!(diag(&diags2, "ev-or2"), "orphan");
-    assert_eq!(diag(&diags2, "ev-cu2"), "current");
+        .filter(|n| n.label.counts_as_accepted())
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(accepted2, vec![current2.id.as_str()]);
+    let all2 = evidence(host, &run, "").await?;
+    for (ev, want) in [
+        (&ev_or, "stale"),
+        (&ev_veto, "stale"),
+        (&ev_cu, "stale"),
+        (&ev_cu2, "current"),
+    ] {
+        assert_eq!(diag(&all2, ev), want, "{ev}");
+    }
     assert_eq!(
         hoh_client::timeline::trace_label(hoh_core::trace::ChainFacts {
             stale: true,
             orphan: true,
             broken: true,
-        })
-        .as_str(),
-        "stale"
+        }),
+        TraceLabel::Stale
     );
     assert_eq!(
-        counts(&db)?,
-        after_counts_before_read,
-        "the after reads wrote evidence"
+        written(host, &run).await?,
+        after_counts,
+        "the reads wrote nothing"
     );
     Ok(())
 }
