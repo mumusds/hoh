@@ -1559,6 +1559,8 @@ type Row<'a> = (&'a str, &'a str, &'a str, &'a str, Option<&'a str>, &'a str);
 /// M4T06S2-100: broken (unresolved candidate, missing artifact) is reachable under the one priority
 /// stale > orphan > broken > current, and a row on another candidate is orphan only through a
 /// current-revision PASS/DEGRADED result (CR-028 AC-013-03), never because its candidate differs.
+/// DC-T06S2b: an evidence whose outcome is not PASS/DEGRADED, or whose candidate is INVALID, is no
+/// complete chain either: broken, as the trace labels it, never current.
 #[test]
 fn s2_fix1_broken_is_reachable_and_orphan_needs_a_current_revision_pass() -> R {
     let conn = Connection::open_in_memory()?;
@@ -1587,15 +1589,9 @@ fn s2_fix1_broken_is_reachable_and_orphan_needs_a_current_revision_pass() -> R {
     ))?;
     // c-prev leaves the current states by a vetoed record before c-cur is frozen, so the later freeze does not make
     // it STALE (the product's replay: Frozen, InvalidEvidence, then SupersededOrStale keeps INVALID).
-    let rows: [Row<'_>; 7] = [
-        (
-            "ev-prev-veto",
-            "c-prev",
-            "art-1",
-            "INVALID",
-            None,
-            "current",
-        ),
+    let rows: [Row<'_>; 8] = [
+        // The vetoing record of c-prev: an INVALID outcome on an INVALID candidate.
+        ("ev-prev-veto", "c-prev", "art-1", "INVALID", None, "broken"),
         // The reviewer's probe E2: a FAIL on a candidate that has no row is broken, not orphan.
         (
             "ev-dangling-fail",
@@ -1614,14 +1610,14 @@ fn s2_fix1_broken_is_reachable_and_orphan_needs_a_current_revision_pass() -> R {
             Some("PASS"),
             "broken",
         ),
-        // A FAIL on a resolved, not current candidate has no current-revision PASS: not orphan.
+        // A FAIL on a resolved, not current candidate has no current-revision PASS: not orphan, and broken.
         (
             "ev-prev-fail",
             "c-prev",
             "art-1",
             "FAIL",
             Some("FAIL"),
-            "current",
+            "broken",
         ),
         // A current-revision PASS on the old candidate is orphan.
         (
@@ -1643,6 +1639,15 @@ fn s2_fix1_broken_is_reachable_and_orphan_needs_a_current_revision_pass() -> R {
         ),
         // The whole chain is current.
         ("ev-cur", "c-cur", "art-1", "PASS", Some("PASS"), "current"),
+        // A FAIL on the current candidate, its artifact there: broken, not current.
+        (
+            "ev-cur-fail",
+            "c-cur",
+            "art-1",
+            "FAIL",
+            Some("FAIL"),
+            "broken",
+        ),
     ];
     for (n, (ev, cand, art, outcome, status, _)) in rows.iter().enumerate() {
         if n == 1 {
