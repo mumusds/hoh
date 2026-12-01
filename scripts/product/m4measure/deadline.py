@@ -88,7 +88,9 @@ class Deadline:
         return self if other is None or self.end <= other.end else other
 
     # -- the wait primitives (DC-R23c item 3): each takes the completion time and judges it itself ------------------
-    def judged(self, success: bool, value, at: float | None) -> Waited:
+    def _judged(self, success: bool, value, at: float | None) -> Waited:
+        """The one judgement of the primitives below (private: the guard refuses it outside this module, as
+        `accept`, M4T03R23-702)."""
         ok = bool(success) and self.accept(at)
         return Waited(ok, value, at, self.late(at) if success else None)
 
@@ -100,7 +102,7 @@ class Deadline:
             value = probe()
             at = now()
             if value:
-                return self.judged(True, value, at)
+                return self._judged(True, value, at)
             if self.expired(at) or (until is not None and until()):
                 return Waited(False, value, at, None)
             self.sleep(step)
@@ -110,7 +112,7 @@ class Deadline:
         completed by the end."""
         value = fn()
         at = now()
-        return self.judged(success(value), value, at)
+        return self._judged(success(value), value, at)
 
     def exit(self, child: subprocess.Popen) -> Waited:
         """A child process's exit within the bound: value is its exit code (None while it runs)."""
@@ -118,26 +120,26 @@ class Deadline:
             rc = child.wait(timeout=self.remaining())
         except subprocess.TimeoutExpired:
             return Waited(False, None, now(), None)
-        return self.judged(True, rc, now())
+        return self._judged(True, rc, now())
 
     def join(self, thread) -> Waited:
         """A thread's end within the bound: value is whether it ended."""
         thread.join(self.remaining())
         at = now()
         ended = not thread.is_alive()
-        return self.judged(ended, ended, at)
+        return self._judged(ended, ended, at)
 
     def event(self, ev) -> Waited:
         """A threading.Event set within the bound."""
         got = ev.wait(self.remaining())
-        return self.judged(got, got, now())
+        return self._judged(got, got, now())
 
     def readable(self, fd: int) -> Waited:
         """A descriptor readable (a pidfd: its process ended) within the bound."""
         p = select.poll()
         p.register(fd, select.POLLIN)
         events = p.poll(self.remaining() * 1000)
-        return self.judged(bool(events), events, now())
+        return self._judged(bool(events), events, now())
 
     def __repr__(self) -> str:
         return f'Deadline(end={self.end!r})'
