@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Re-record native protocol fixtures (M0-T04, hardened in M0-T06). Live: costs model calls for authenticated agents.
 
-Usage: python3 tests/fixtures/protocol/record.py [--agents claude,codex,pi]
+Usage: python3 tests/fixtures/protocol/record.py [--agents claude,codex,pi] [--cases <case>,...]
+
+With --cases only the named cases run (M4-T11 S1-b): the read-file-success case of each transport, recorded into a new
+version directory that must not exist yet; the legacy cases run only together, without --cases.
 
 Every case runs in a fresh temporary Git repository OUTSIDE this checkout (no project CLAUDE.md or
 AGENTS.md leaks in) with the parent agent session variables removed. The operator's user-level agent
@@ -18,7 +21,7 @@ failed re-recording never leaves older successes looking current (M0R3-01, M0R3-
 Child processes are stopped with bounded escalation: close stdin, SIGTERM, SIGKILL, reap (M0R3-03).
 """
 from __future__ import annotations
-import argparse, ctypes, errno, hashlib, json, os, selectors, shutil, signal, subprocess, sys, tempfile, time
+import argparse, ctypes, errno, hashlib, json, os, re, selectors, shutil, signal, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -763,6 +766,150 @@ VALIDATORS = {
 }
 
 
+# --- read-file-success (M4-T11 S1-b, docs/adr/ADR-043.md) -----------------------------------------------------------
+# One authenticated, read-only file-tool turn per transport. The file holds task-unique random content that is never in
+# the prompt, so only a tool that read the file can make the final reply equal it: an echo marker is not enough. Each
+# validator needs the tool's start and completion for that file and exactly one reply equal to the content, the last.
+
+def read_file_task(cwd: Path) -> tuple[str, str]:
+    """A file of task-unique random content in `cwd`: its name and its content (written with a trailing newline)."""
+    name = f'hoh-read-{os.urandom(4).hex()}.txt'
+    content = f'HOH-S1B-{os.urandom(16).hex()}'
+    (cwd / name).write_text(content + '\n')
+    return name, content
+
+
+READ_TOOL = {'claude': 'the Read tool', 'codex': 'a shell command', 'pi': 'the read tool'}
+
+
+def read_file_prompt(agent: str, name: str) -> str:
+    return (f'Use {READ_TOOL[agent]} to read the file {name} in the current directory, then reply with its exact content '
+            'and nothing else. Do not modify any file.')
+
+
+def names_file(path, name: str) -> bool:
+    return isinstance(path, str) and bool(name) and (path == name or path.endswith('/' + name))
+
+
+def read_file_problems(meta: dict) -> list[str]:
+    """The case's own claims: a task-unique content the prompt names the file of but does not carry."""
+    out: list[str] = []
+    content, name, prompt = meta.get('file_content') or '', meta.get('file_name') or '', str(meta.get('prompt') or '')
+    expect(out, len(content) >= 32 and bool(name), 'meta names no task-unique file and content')
+    expect(out, bool(name) and name in prompt, 'the prompt does not name the file')
+    expect(out, not content or content not in prompt, 'the prompt carries the file content: an echo is not a read')
+    return out
+
+
+def final_reply(out: list[str], replies: list[str], content: str) -> None:
+    final = replies[-1].strip() if replies else None
+    expect(out, bool(content) and final == content, f'final reply {str(final)[:120]!r} is not the file content')
+    same = sum(r.strip() == content for r in replies)
+    expect(out, same == 1, f'{same} replies equal the file content, expected exactly 1')
+
+
+def tool_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    return ''.join(str(b.get('text', '')) for b in content if isinstance(b, dict)) if isinstance(content, list) else ''
+
+
+def blocks(frame: dict) -> list[dict]:
+    c = (frame.get('message') or {}).get('content')
+    return [b for b in c if isinstance(b, dict)] if isinstance(c, list) else []
+
+
+def v_claude_read_file(fs, rc, meta, sent, ctx):
+    out = read_file_problems(meta)
+    content, name = meta.get('file_content') or '', meta.get('file_name') or ''
+    r = claude_result(fs, rc, out)
+    expect(out, rc == 0, f'exit code {rc}, expected 0')
+    expect(out, r.get('subtype') == 'success' and r.get('is_error') is False, f'result {r.get("subtype")!r} is_error={r.get("is_error")!r}')
+    expect(out, any(f.get('type') == 'system' and f.get('subtype') == 'init' and f.get('session_id') for f in fs), 'no system:init with session_id')
+    uses = [b for f in typed(fs, 'assistant') for b in blocks(f)
+            if b.get('type') == 'tool_use' and b.get('name') == 'Read' and names_file((b.get('input') or {}).get('file_path'), name)]
+    expect(out, bool(uses), f'no Read tool_use for {name}')
+    done = {b.get('tool_use_id'): b for f in typed(fs, 'user') for b in blocks(f) if b.get('type') == 'tool_result'}
+    ends = [done[u.get('id')] for u in uses if u.get('id') in done]
+    expect(out, any(e.get('is_error') is not True and content in tool_text(e.get('content')) for e in ends),
+           f'no successful tool_result of a Read of {name} that carries the file content')
+    final_reply(out, [str(b.get('text', '')) for f in typed(fs, 'assistant') for b in blocks(f) if b.get('type') == 'text'], content)
+    expect(out, str(r.get('result', '')).strip() == content, 'the result frame does not carry the file content as the reply')
+    return out
+
+
+def items_of(fs: list[dict], method: str) -> list[dict]:
+    return [f['params']['item'] for f in fs if f.get('method') == method and isinstance((f.get('params') or {}).get('item'), dict)]
+
+
+def reads_file(item: dict, name: str) -> bool:
+    """A command execution item that names the file in its command or in a parsed read action."""
+    actions = item.get('commandActions') if isinstance(item.get('commandActions'), list) else []
+    return item.get('type') == 'commandExecution' and (name in str(item.get('command', '')) or any(
+        isinstance(a, dict) and a.get('type') == 'read' and names_file(a.get('path'), name) for a in actions))
+
+
+def v_app_read_file(fs, rc, meta, sent, ctx):
+    out = read_file_problems(meta)
+    content, name = meta.get('file_content') or '', meta.get('file_name') or ''
+    for method in ('thread/start', 'turn/start'):
+        expect(out, 'result' in reply(fs, sent, method), f'no {method} result')
+    one_turn(fs, sent, out, 'completed')
+    started = [i for i in items_of(fs, 'item/started') if reads_file(i, name)]
+    expect(out, bool(started), f'no item/started of a command reading {name}')
+    done = {i.get('id'): i for i in items_of(fs, 'item/completed')}
+    ends = [done[i.get('id')] for i in started if i.get('id') in done]
+    expect(out, any(e.get('status') == 'completed' and e.get('exitCode') == 0 and content in str(e.get('aggregatedOutput') or '') for e in ends),
+           f'no item/completed of that command with status completed, exit code 0 and the file content in its output')
+    final_reply(out, [str(i.get('text', '')) for i in items_of(fs, 'item/completed') if i.get('type') == 'agentMessage'], content)
+    return out
+
+
+def v_exec_read_file(fs, rc, meta, sent, ctx):
+    out = read_file_problems(meta)
+    content, name = meta.get('file_content') or '', meta.get('file_name') or ''
+    expect(out, rc == 0, f'exit code {rc}, expected 0')
+    expect(out, len(typed(fs, 'turn.completed')) == 1 and not typed(fs, 'turn.failed'), 'not exactly one turn.completed, or a turn.failed')
+    def items(t: str) -> list[dict]:
+        return [f['item'] for f in typed(fs, t) if isinstance(f.get('item'), dict)]
+    started = [i for i in items('item.started') if i.get('type') == 'command_execution' and name in str(i.get('command', ''))]
+    expect(out, bool(started), f'no item.started of a command_execution reading {name}')
+    done = {i.get('id'): i for i in items('item.completed')}
+    ends = [done[i.get('id')] for i in started if i.get('id') in done]
+    expect(out, any(e.get('status') == 'completed' and e.get('exit_code') == 0 and content in str(e.get('aggregated_output') or '') for e in ends),
+           'no item.completed of that command with status completed, exit code 0 and the file content in its output')
+    final_reply(out, [str(i.get('text', '')) for i in items('item.completed') if i.get('type') == 'agent_message'], content)
+    return out
+
+
+def v_pi_read_file(fs, rc, meta, sent, ctx):
+    out = read_file_problems(meta)
+    content, name = meta.get('file_content') or '', meta.get('file_name') or ''
+    expect(out, pi_response(fs, 's1').get('success') is True, 'get_state failed')
+    expect(out, pi_response(fs, 'p1').get('success') is True, 'prompt p1 was not accepted')
+    starts = [f for f in typed(fs, 'tool_execution_start') if f.get('toolName') == 'read' and names_file((f.get('args') or {}).get('path'), name)]
+    expect(out, bool(starts), f'no tool_execution_start of read for {name}')
+    done = {f.get('toolCallId'): f for f in typed(fs, 'tool_execution_end')}
+    ends = [done[s.get('toolCallId')] for s in starts if s.get('toolCallId') in done]
+    expect(out, any(e.get('isError') is False and content in pi_text(e.get('result') or {}) for e in ends),
+           'no tool_execution_end of that read with isError false and the file content in its result')
+    msgs = pi_assistant(fs)
+    expect(out, (msgs[-1] if msgs else {}).get('stopReason') not in (None, 'error', 'aborted'),
+           'assistant stop reasons ' + ', '.join(str(m.get('stopReason')) for m in msgs))
+    final_reply(out, [pi_text(m) for m in msgs if pi_text(m).strip()], content)
+    expect(out, all(r.get('success') is not False for r in typed(fs, 'auto_retry_end')), 'a native retry was exhausted')
+    settled = typed(fs, 'agent_settled')
+    expect(out, len(settled) == 1 and settled[0].get('aborted') is False, f'agent_settled frames {settled}')
+    expect(out, not typed(fs, 'error') and not typed(fs, 'agent_error'), 'error frames present')
+    return out
+
+
+VALIDATORS.update({
+    ('claude', 'read-file-success'): v_claude_read_file, ('codex', 'app-server-read-file-success'): v_app_read_file,
+    ('codex', 'exec-read-file-success'): v_exec_read_file, ('pi', 'rpc-read-file-success'): v_pi_read_file,
+})
+
+
 def sent_messages(stdin: bytes) -> list[dict]:
     return frames(stdin)
 
@@ -1299,13 +1446,602 @@ def write_manifest(root: Path = HERE) -> None:
     os.replace(tmp, path)
 
 
+# --- selected cases: how each agent is started (M4-T11 S1-b) --------------------------------------------------------
+
+def file_sha256(path: Path | str) -> str:
+    return sha256(Path(path).read_bytes())
+
+
+def package_tree_sha256(pkg: Path) -> str:
+    """binaries()'s package hash: every file of the package, its own node_modules left out."""
+    files = [f for f in pkg.rglob('*') if f.is_file() and 'node_modules' not in f.relative_to(pkg).parts]
+    return sha256(''.join(sorted(f'{f.relative_to(pkg).as_posix()} {sha256(f.read_bytes())}\n' for f in files)).encode())
+
+
+def claude_case_env(base: dict[str, str]) -> dict[str, str]:
+    """Claude's own switches against updating itself (official setup docs; both literals are in the binary): no
+    background update and no update path at all while the recording runs."""
+    return dict(base) | {'DISABLE_AUTOUPDATER': '1', 'DISABLE_UPDATES': '1'}
+
+
+class Launch:
+    """How the --cases path starts one agent's children; legacy record() keeps its own probes."""
+    agent = ''
+    helps: tuple = ()
+
+    def __init__(self) -> None:
+        self.env = dict(ENV)
+        self.problems: list[str] = []
+
+    def argv(self, args: list[str]) -> list[str]:
+        return [self.agent, *args]
+
+    def run(self, args: list[str], stdin: bytes = b'', cwd: Path | None = None, timeout: float = 60) -> tuple[bytes, bytes, int | None, str]:
+        return run(self.argv(args), stdin, cwd or Path(tempfile.gettempdir()), timeout=timeout, env=self.env, descendant_grace=1)
+
+    def line(self, args: list[str]) -> str:
+        out = self.run(args)[0].decode('utf-8', 'replace').strip().splitlines()
+        return out[0] if out else 'unknown'
+
+    def identity(self) -> dict:
+        return binaries(self.agent)  # file hashes only for claude and codex
+
+    def help_hashes(self, into: Path | None) -> dict[str, str]:
+        """Each help output's SHA-256; written into `into` (the staging directory) the first time."""
+        hashes = {}
+        for name, args in self.helps:
+            data = self.run(args)[0]
+            if into is not None:
+                (into / name).write_bytes(data)
+            hashes[name] = sha256(data)
+        return hashes
+
+    def prepare(self, rec: 'Recording') -> bool:
+        """Probes before any model turn; False when the cases must not run (the reason is in rec.problems)."""
+        return True
+
+    def provenance(self) -> dict:
+        return {}
+
+    def shown(self, args: list[str]) -> list[str]:
+        return [self.agent, *args]
+
+
+class ClaudeLaunch(Launch):
+    agent = 'claude'
+    helps = (('help.txt', ['--help']),)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.env = claude_case_env(ENV)
+
+    def version(self) -> str:
+        return self.line(['--version']).split()[0]
+
+    def provenance(self) -> dict:
+        return {'entry': 'claude on PATH', 'env_set': {'DISABLE_AUTOUPDATER': '1', 'DISABLE_UPDATES': '1'},
+                'updater': 'disabled for every claude child of this recording (version, help, case)'}
+
+
+class CodexLaunch(Launch):
+    agent = 'codex'
+    helps = (('help.txt', ['--help']), ('help-exec.txt', ['exec', '--help']), ('help-app-server.txt', ['app-server', '--help']))
+
+    def version(self) -> str:
+        return self.line(['--version']).split()[-1]
+
+    def prepare(self, rec: 'Recording') -> bool:
+        out, err, rc, _ = self.run(['app-server', 'generate-json-schema', '--out', str(rec.dir / 'app-server-schema')], cwd=rec.dir, timeout=120)
+        if rc != 0:
+            raise RuntimeError(f'codex app-server generate-json-schema exited {rc}: {err.decode("utf-8", "replace")[-500:]}')
+        out, err, rc, _ = self.run(['login', 'status'], cwd=rec.dir)
+        rec.auth = 'AUTHENTICATED' if rc == 0 else 'BLOCKED_AUTH'
+        (rec.dir / 'auth-status.json').write_text(json.dumps({'checked_at': now(), 'command': ['codex', 'login', 'status'], 'exit_code': rc,
+                                                              'output': (out + err).decode('utf-8', 'replace').strip(), 'state': rec.auth}, indent=2) + '\n')
+        if rc != 0:
+            rec.fail('auth', 'BLOCKED_AUTH: codex login status failed; no turn was started')
+        return rc == 0
+
+    def provenance(self) -> dict:
+        return {'entry': 'codex on PATH (npm codex.js execve of the vendored native binary)', 'env_set': {}}
+
+
+# Pi in a private mount namespace (docs/adr/ADR-043.md CR049-104, .hoh-dev/self-tests/m4t11/s1b-launch-plan.md): the
+# user's auth.json is bound read-only onto the task's own agent dir (proper-lockfile then locks next to that mount
+# point, not in ~/.pi) and ~/.pi itself is read-only, so nothing a Pi child does can write the user's credentials,
+# install lock or staging. setpriv returns to the caller's uid before anything of Pi runs.
+PI_NAMESPACE = ('set -e; mount --bind "$1" "$2"; mount -o remount,bind,ro "$2"; mount --bind "$3" "$3"; '
+                'mount -o remount,bind,ro "$3"; uid=$4; gid=$5; shift 5; '
+                'exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"')
+# Runs as the caller inside that namespace: writes what it sees (pid, uid, the two mounts' options, the environment's
+# names), then replaces itself (same pid) with Pi's entry under exactly the environment the recorder wrote.
+PI_HELPER = r'''import json, os, sys
+spec_file, report_file, *argv = sys.argv[1:]
+with open(spec_file) as f:
+    spec = json.load(f)
+mounts = {}
+with open('/proc/self/mountinfo') as f:
+    for line in f:
+        fields = line.split()
+        if fields[4] in spec['watch']:
+            mounts[fields[4]] = fields[5]
+report = {'pid': os.getpid(), 'uid': os.getuid(), 'gid': os.getgid(), 'argv': argv, 'env_names': sorted(spec['env']),
+          'mounts': {path: mounts.get(path) for path in spec['watch']}}
+with open(report_file, 'w') as f:
+    json.dump(report, f)
+os.execve(argv[0], argv, spec['env'])
+'''
+PI_VERSION_CHARS = set('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._+-')
+
+
+def pi_entry(link: Path) -> tuple[Path, Path, str, Path]:
+    """What the managed launcher at `link` would exec, read without running it (the launcher script's own steps):
+    the launcher's real path, the package entry, the current version and the package directory."""
+    launcher = Path(link).resolve()
+    install = launcher.parent.parent / 'install'
+    try:
+        lines = (install / 'current-version').read_text().splitlines()
+    except OSError as exc:
+        raise RuntimeError(f'cannot read the managed pi version: {exc}') from exc
+    version = lines[0].strip() if lines else ''
+    if not version or version in ('.', '..') or not set(version) <= PI_VERSION_CHARS:
+        raise RuntimeError(f'invalid managed pi version {version!r} in {install / "current-version"}')
+    bin_ = install / 'releases' / version / 'node_modules/.bin/pi'
+    if not bin_.is_file():
+        raise RuntimeError(f'managed pi executable missing: {bin_}')
+    entry = bin_.resolve()
+    return launcher, entry, version, entry.parents[2]
+
+
+class PiIsolation:
+    """The task-own directories, environment and argv of every Pi child: `task` holds the agent dir (with the empty
+    auth.json mount point), TMPDIR, the environment file (0600) and one report per child."""
+
+    def __init__(self, task: Path, entry: Path, node: str, auth_source: Path, pi_home: Path, base: dict[str, str]):
+        self.task, self.entry, self.node, self.auth_source, self.pi_home = task, entry, node, auth_source, pi_home
+        self.agent_dir = task / 'pi-agent'
+        self.agent_dir.mkdir(mode=0o700)
+        self.auth_target = self.agent_dir / 'auth.json'
+        self.auth_target.touch()  # a mount point for the user's file: never a copy, never read by the recorder
+        (task / 'tmp').mkdir()
+        (task / 'reports').mkdir()
+        self.inherited = sorted(k for k in base if k.startswith('PI_'))  # PI_MANAGED_INSTALL_ROOT among them, if set
+        self.env = {k: v for k, v in base.items() if not k.startswith('PI_')} | {
+            'PI_CODING_AGENT_DIR': str(self.agent_dir), 'TMPDIR': str(task / 'tmp'),
+            'PI_SKIP_VERSION_CHECK': '1', 'PI_OFFLINE': '1', 'PI_TELEMETRY': '0'}
+        self.watched = [str(self.auth_target), str(pi_home)]
+        self.spec = task / 'pi-env.json'
+        with os.fdopen(os.open(self.spec, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
+            json.dump({'env': self.env, 'watch': self.watched}, f)
+        self.count = 0
+        self.last_report: Path | None = None
+
+    def argv(self, args: list[str]) -> list[str]:
+        self.count += 1
+        self.last_report = self.task / 'reports' / f'{self.count:03d}.json'
+        return ['sudo', '-n', 'unshare', '--mount', '--', 'sh', '-c', PI_NAMESPACE, 'sh', str(self.auth_source), str(self.auth_target),
+                str(self.pi_home), str(os.getuid()), str(os.getgid()), sys.executable, '-I', '-c', PI_HELPER, str(self.spec),
+                str(self.last_report), self.node, str(self.entry), *args]
+
+    def reports(self) -> list[dict]:
+        return [json.loads(p.read_text()) for p in sorted((self.task / 'reports').glob('*.json'))]
+
+    def provenance(self) -> dict:
+        return {'executed': [self.node, str(self.entry)], 'launcher_run': False, 'env_removed': self.inherited,
+                'env_set': {'PI_CODING_AGENT_DIR': '<task>/pi-agent', 'TMPDIR': '<task>/tmp', 'PI_SKIP_VERSION_CHECK': '1',
+                            'PI_OFFLINE': '1', 'PI_TELEMETRY': '0'},
+                'agent_dir': {'auth.json': f'read-only bind mount of {self.auth_source}; not copied, never read by the recorder'},
+                'namespace': f'sudo -n unshare --mount (private propagation); auth.json and {self.pi_home} bind-mounted read-only; '
+                             'setpriv back to the caller; every child reports its uid, mounts and environment names',
+                'children': [{k: r.get(k) for k in ('uid', 'argv', 'mounts')} | {'PI_MANAGED_INSTALL_ROOT_in_env': 'PI_MANAGED_INSTALL_ROOT' in r.get('env_names', [])}
+                             for r in self.reports()]}
+
+
+def pi_isolation_problems(report: dict, uid: int, watched: list[str]) -> list[str]:
+    out: list[str] = []
+    expect(out, report.get('uid') == uid, f'pi ran as uid {report.get("uid")}, expected {uid}')
+    expect(out, 'PI_MANAGED_INSTALL_ROOT' not in report.get('env_names', []), 'PI_MANAGED_INSTALL_ROOT is in the final entry environment')
+    for path in watched:
+        opts = (report.get('mounts') or {}).get(path)
+        expect(out, bool(opts) and 'ro' in str(opts).split(','), f'{path} is not mounted read-only for pi ({opts})')
+    return out
+
+
+def final_environ(pid: int, node: str) -> dict | None:
+    """The running entry's own environment names, read from the kernel once the helper has exec'd node (same pid)."""
+    try:
+        if Path(os.readlink(f'/proc/{pid}/exe')).resolve() != Path(node).resolve():
+            return None
+        names = sorted(e.split(b'=', 1)[0].decode('utf-8', 'replace') for e in Path(f'/proc/{pid}/environ').read_bytes().split(b'\0') if e)
+    except OSError:
+        return None
+    return {'pid': pid, 'exe': str(Path(node).resolve()), 'env_names': names, 'PI_MANAGED_INSTALL_ROOT_in_env': 'PI_MANAGED_INSTALL_ROOT' in names}
+
+
+class PiLaunch(Launch):
+    agent = 'pi'
+    helps = (('help.txt', ['--help']),)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.checked: list[dict] = []
+        link = shutil.which('pi', path=ENV.get('PATH'))
+        node = shutil.which('node', path=ENV.get('PATH'))  # what the launcher's `#!/usr/bin/env node` would find
+        if not link or not node:
+            raise RuntimeError('pi or node is not on PATH')
+        self.launcher, entry, self.release, self.package = pi_entry(Path(link))
+        agent = self.launcher.parent.parent
+        settings = json.loads((agent / 'settings.json').read_text())  # only the three defaults below are used
+        self.model = {k: settings.get(k) for k in ('defaultProvider', 'defaultModel', 'defaultThinkingLevel')}
+        if not all(isinstance(v, str) and v for v in self.model.values()):
+            raise RuntimeError(f'pi settings name no default provider, model and thinking level: {sorted(self.model)}')
+        self.iso = PiIsolation(tempdir('hoh-pi-task-').resolve(), entry, str(Path(node).resolve()), agent / 'auth.json', agent.parent, ENV)
+
+    def argv(self, args: list[str]) -> list[str]:
+        return self.iso.argv(args)
+
+    def run(self, args, stdin=b'', cwd=None, timeout=60):
+        result = super().run(args, stdin, cwd or self.iso.task, timeout)
+        self.check()
+        return result
+
+    def check(self) -> None:
+        for report in self.iso.reports()[len(self.checked):]:
+            self.checked.append(report)
+            self.problems += pi_isolation_problems(report, os.getuid(), self.iso.watched)
+
+    def version(self) -> str:
+        return self.line(['--version'])
+
+    def identity(self) -> dict:
+        return {'entry_path': str(self.launcher), 'entry_sha256': file_sha256(self.launcher), 'package_path': str(self.package),
+                'package_tree_sha256': package_tree_sha256(self.package), 'executed_entry_path': str(self.iso.entry),
+                'executed_entry_sha256': file_sha256(self.iso.entry), 'node_path': self.iso.node, 'node_sha256': file_sha256(self.iso.node),
+                'release': self.release}
+
+    def shown(self, args: list[str]) -> list[str]:
+        return ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', *args]
+
+    def flags(self) -> list[str]:
+        return ['--provider', self.model['defaultProvider'], '--model', self.model['defaultModel'], '--thinking', self.model['defaultThinkingLevel']]
+
+    def prepare(self, rec: 'Recording') -> bool:
+        """The gate before any turn: isolation proven for every child so far, and Pi's own read-only auth check (no
+        lock, no write, no refresh, no credential printed) reports an API key, which no turn refreshes or rewrites."""
+        command = ['auth', 'check', '--provider', self.model['defaultProvider'], '--json', '--no-refresh']
+        out, err, rc, _ = self.run(command)
+        try:
+            result = json.loads(out.decode('utf-8', 'replace').strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            result = {}
+        ready = isinstance(result, dict) and result.get('status') == 'ready' and result.get('authType') == 'api_key'
+        rec.auth = 'AUTHENTICATED (api_key, read-only check)' if ready else 'BLOCKED_AUTH'
+        (rec.dir / 'auth-status.json').write_text(json.dumps({'checked_at': now(), 'command': ['pi', *command], 'exit_code': rc,
+                                                              'result': result, 'state': rec.auth}, indent=2) + '\n')
+        if not ready:
+            rec.fail('auth', f'pi auth check gave {result}; a turn runs only with a ready api_key credential')
+        return ready and not self.problems
+
+    def provenance(self) -> dict:
+        return self.iso.provenance() | {'model_flags': self.flags(), 'model_source': f'{self.launcher.parent.parent}/settings.json '
+                                        'defaultProvider/defaultModel/defaultThinkingLevel, read at record time',
+                                        'case_flags': PI_READ_ONLY_FLAGS}
+
+
+PI_READ_ONLY_FLAGS = ['--tools', 'read,grep,find,ls', '--no-mcp', '--no-extensions']  # the product's read-only profile (pi.rs)
+
+
+# --- selected cases: the turns -----------------------------------------------------------------------------------------
+
+def claude_observed(fs: list[dict]) -> dict:
+    init = next((f for f in fs if f.get('type') == 'system' and f.get('subtype') == 'init'), {})
+    res = next((f for f in reversed(fs) if f.get('type') == 'result'), {})
+    return {'session_id': init.get('session_id'), 'requested_model': init.get('model'),
+            'resolved_models': sorted(res.get('modelUsage') or {}) or None, 'usage': res.get('usage'),
+            'total_cost_usd': res.get('total_cost_usd'), 'num_turns': res.get('num_turns'),
+            'native_retries': len([f for f in fs if f.get('type') == 'system' and f.get('subtype') == 'api_retry'])}
+
+
+def codex_app_observed(fs: list[dict], sent: list[dict]) -> dict:
+    started = reply(fs, sent, 'thread/start').get('result') or {}
+    usage = [f['params'].get('tokenUsage') for f in fs if f.get('method') == 'thread/tokenUsage/updated' and isinstance(f.get('params'), dict)]
+    done = turns_completed(fs)
+    return {'thread_id': (started.get('thread') or {}).get('id'), 'turn_id': done[-1].get('id') if done else None,
+            'model': started.get('model'), 'model_provider': started.get('modelProvider'), 'usage': usage[-1] if usage else None,
+            'native_retries': len([f for f in fs if f.get('method') == 'error' and (f.get('params') or {}).get('willRetry') is True])}
+
+
+def codex_exec_observed(fs: list[dict]) -> dict:
+    done = typed(fs, 'turn.completed')
+    return {'thread_id': next((f.get('thread_id') for f in typed(fs, 'thread.started')), None), 'model': None,
+            'model_note': 'exec --json reports no model', 'usage': done[-1].get('usage') if done else None,
+            'native_retries': len(typed(fs, 'error'))}
+
+
+def pi_observed(fs: list[dict]) -> dict:
+    state = pi_response(fs, 's1').get('data') or {}
+    msgs = pi_assistant(fs)
+    final = msgs[-1] if msgs else {}
+    return {'session_id': state.get('sessionId'), 'requested_model': state.get('model', {}).get('id') if isinstance(state.get('model'), dict) else None,
+            'thinking_level': state.get('thinkingLevel'), 'resolved_provider': final.get('provider'), 'resolved_model': final.get('model'),
+            'response_id': final.get('responseId'), 'usage': [m.get('usage') for m in msgs],
+            'native_retries': len(typed(fs, 'auto_retry_start'))}
+
+
+def read_file_extra(name: str, content: str, prompt: str, observed: dict, **more) -> dict:
+    return {'file_name': name, 'file_content': content, 'prompt': prompt, 'observed': observed, **more}
+
+
+def claude_read_file(rec: 'Recording', launch: Launch) -> dict:
+    cwd = workdir()
+    name, content = read_file_task(cwd)
+    prompt = read_file_prompt('claude', name)
+    argv = ['claude', '-p', '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions']
+    out, err, rc, how = run(argv, prompt.encode(), cwd, timeout=300, env=launch.env)
+    observed = claude_observed(frames(out))
+    rec.save('read-file-success', argv, prompt.encode(), out, err, rc, 'one turn: read a file of task-unique content with the Read tool and reply with it',
+             read_file_extra(name, content, prompt, observed, env_set=launch.provenance()['env_set']), stop=how)
+    if observed['session_id']:
+        rec.auth = 'AUTHENTICATED (live turn recorded)'
+    return observed
+
+
+def codex_app_read_file(rec: 'Recording', launch: Launch) -> dict:
+    cwd = workdir()
+    name, content = read_file_task(cwd)
+    prompt = read_file_prompt('codex', name)
+    s = AppServer(cwd)
+    s.start()
+    thread = s.thread({'approvalPolicy': 'never', 'sandbox': 'danger-full-access'})
+    s.send('turn/start', {'threadId': thread, 'input': text(prompt)})
+    s.wait(turn_done(thread), timeout=300)
+    how = s.p.stop(grace=20)
+    observed = codex_app_observed(s.p.frames(), sent_messages(s.p.sent))
+    rec.save('app-server-read-file-success', ['codex', 'app-server'], s.p.sent, s.p.out, s.p.err, s.p.returncode,
+             'thread/start, then one turn/start: read a file of task-unique content and reply with it, until turn/completed',
+             read_file_extra(name, content, prompt, observed), stop=how)
+    return observed
+
+
+def codex_exec_read_file(rec: 'Recording', launch: Launch) -> dict:
+    cwd = workdir()
+    name, content = read_file_task(cwd)
+    prompt = read_file_prompt('codex', name)
+    argv = ['codex', 'exec', '--json', '--dangerously-bypass-approvals-and-sandbox', '-']
+    out, err, rc, how = run(argv, prompt.encode(), cwd, timeout=300)
+    observed = codex_exec_observed(frames(out))
+    rec.save('exec-read-file-success', argv, prompt.encode(), out, err, rc, 'one exec turn: read a file of task-unique content and reply with it',
+             read_file_extra(name, content, prompt, observed), stop=how)
+    return observed
+
+
+def pi_read_file(rec: 'Recording', launch: PiLaunch) -> dict:
+    cwd = workdir()
+    name, content = read_file_task(cwd)
+    prompt = read_file_prompt('pi', name)
+    args = ['--mode', 'rpc', '--session-dir', str(cwd / 'pi-sessions'), *PI_READ_ONLY_FLAGS, *launch.flags()]
+    p = Proc(launch.argv(args), cwd, ENV)
+    report = launch.iso.last_report
+    p.write(b''.join(json.dumps(m).encode() + b'\n' for m in ({'id': 's1', 'type': 'get_state'}, {'id': 'p1', 'type': 'prompt', 'message': prompt})))
+    seen = None
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline and p.pump(1.0):
+        if seen is None and report is not None and report.exists():
+            try:
+                seen = final_environ(json.loads(report.read_text())['pid'], launch.iso.node)
+            except (ValueError, KeyError):
+                pass
+        if typed(p.frames(), 'agent_settled'):
+            break
+    how = p.stop(grace=20)
+    launch.check()
+    observed = pi_observed(p.frames())
+    shown = ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', '--mode', 'rpc', '--session-dir', '<temp>/pi-sessions', *PI_READ_ONLY_FLAGS, *launch.flags()]
+    rec.save('rpc-read-file-success', shown, p.sent, p.out, p.err, p.returncode,
+             'get_state, then one prompt: read a file of task-unique content with the read tool and reply with it, until agent_settled; '
+             "pi's package entry run directly in a private mount namespace (see provenance.json launch)",
+             read_file_extra(name, content, prompt, observed, final_entry_environ=seen,
+                             namespace_wrapper='sudo -n unshare --mount -- sh -c <bind mounts; setpriv> -- python3 -I -c <helper> -- <node> <entry>'), stop=how)
+    if seen is None:
+        rec.fail('pi-isolation', 'the running pi entry could not be observed: its environment is unproven')
+    elif seen['PI_MANAGED_INSTALL_ROOT_in_env']:
+        rec.fail('pi-isolation', 'PI_MANAGED_INSTALL_ROOT reached the running pi entry')
+    return observed | {'final_entry_environ': seen}
+
+
+CASES = {('claude', 'read-file-success'): claude_read_file, ('codex', 'app-server-read-file-success'): codex_app_read_file,
+         ('codex', 'exec-read-file-success'): codex_exec_read_file, ('pi', 'rpc-read-file-success'): pi_read_file}
+LAUNCHES = {'claude': ClaudeLaunch, 'codex': CodexLaunch, 'pi': PiLaunch}
+
+
+def selection(agents: list[str], cases: list[str]) -> dict[str, list[str]]:
+    """Each selected agent's cases, in the order given; ValueError for an empty or repeated list, a case that is not
+    selectable (the legacy cases depend on each other and run only together), one no selected agent has, or a
+    selected agent with none."""
+    owner = {case: agent for agent, case in CASES}
+    if not cases or len(set(cases)) != len(cases):
+        raise ValueError('--cases needs each case once')
+    unknown = [c for c in cases if c not in owner]
+    if unknown:
+        raise ValueError(f'not selectable: {", ".join(unknown)}; --cases takes {", ".join(sorted(owner))}')
+    stray = [c for c in cases if owner[c] not in agents]
+    if stray:
+        raise ValueError(f'no selected agent has {", ".join(stray)}')
+    picked = {a: [c for c in cases if owner[c] == a] for a in agents}
+    empty = [a for a, chosen in picked.items() if not chosen]
+    if empty:
+        raise ValueError(f'no case selected for {", ".join(empty)}')
+    return picked
+
+
+# --- selected cases: the known-frame registry of the version they record ----------------------------------------------
+
+CODEX_EXEC_TYPES = ('thread.started', 'turn.started', 'turn.completed', 'turn.failed', 'item.started', 'item.updated', 'item.completed', 'error')
+PI_RPC_RECORDS = ('response', 'extension_ui_request', 'extension_error')  # docs/rpc.md, docs/rpc-extension-ui.md, docs/json.md
+
+
+def recorded_frames(d: Path, prefix: str = '') -> list[dict]:
+    return [f for p in sorted(d.glob(f'{prefix}*/stdout.jsonl')) for f in frames(p.read_bytes())]
+
+
+def listing(keys: dict[str, list[str]]) -> list[dict]:
+    return [{'key': k, 'sources': v} for k, v in sorted(keys.items())]
+
+
+def codex_known_frames(d: Path, version: str) -> dict:
+    """App Server: every method of ServerNotification.json / ServerRequest.json of this version's exported schema;
+    exec: the documented event types (codex-rs/exec/src/exec_events.rs, byte-identical in rust-v0.166.0 and
+    rust-v0.171.0); both marked recorded when this version's recordings have them."""
+    def methods(name: str) -> set[str]:
+        schema = json.loads((d / 'app-server-schema' / name).read_text())
+        return {m for v in schema.get('oneOf', []) for m in ((v.get('properties') or {}).get('method') or {}).get('enum') or []}
+    seen = recorded_frames(d, 'app-server')
+    notified = {f['method'] for f in seen if isinstance(f.get('method'), str) and 'id' not in f}
+    asked = {f['method'] for f in seen if isinstance(f.get('method'), str) and 'id' in f}
+    notifications, requests = methods('ServerNotification.json') | notified, methods('ServerRequest.json') | asked
+    schema = methods('ServerNotification.json') | methods('ServerRequest.json')
+    def tag(k: str) -> list[str]:
+        return (['recorded'] if k in notified | asked else []) + (['schema'] if k in schema else [])
+    exec_seen = {f['type'] for f in recorded_frames(d, 'exec') if isinstance(f.get('type'), str)}
+    exec_keys = list(CODEX_EXEC_TYPES) + sorted(exec_seen - set(CODEX_EXEC_TYPES))
+    return {'schema_version': '1.0', 'agent': 'codex', 'cli_version': version,
+            'key': 'app-server: the JSON-RPC "method" of a server notification or server request (responses are matched by id); exec --json: "type"',
+            'sources': {'recorded': f'stdout.jsonl of the cases recorded for this version (tests/fixtures/protocol/codex/{version}/*)',
+                        'schema': 'ServerNotification.json and ServerRequest.json of app-server-schema (codex app-server generate-json-schema, recorded)',
+                        'docs': 'the exec --json event types of codex-rs/exec/src/exec_events.rs, as handled by crates/hoh-agents/src/codex/exec.rs'},
+            'app_server': {'notifications': listing({k: tag(k) for k in notifications}), 'requests': listing({k: tag(k) for k in requests})},
+            'exec': [{'key': k, 'sources': (['recorded'] if k in exec_seen else []) + (['docs'] if k in CODEX_EXEC_TYPES else [])} for k in exec_keys]}
+
+
+def pi_known_frames(package: Path, d: Path, version: str) -> dict:
+    """The event types of AgentSessionEvent (pi-coding-agent dist/core/agent-session.d.ts) and AgentEvent (pi-agent-core
+    dist/types.d.ts) plus RPC mode's own records; this rule gives exactly the 26 keys of the 1.6.0 registry when
+    applied to the 1.6.0 package."""
+    def literals(p: Path) -> set[str]:
+        return set(re.findall(r'type: "([a-z_]+)"', p.read_text()))
+    docs = literals(package / 'dist/core/agent-session.d.ts') | literals(package.parent / 'pi-agent-core/dist/types.d.ts') | set(PI_RPC_RECORDS)
+    seen = {f['type'] for f in recorded_frames(d) if isinstance(f.get('type'), str)}
+    return {'schema_version': '1.0', 'agent': 'pi', 'cli_version': version, 'key': '"type" of a stdout record in --mode rpc',
+            'sources': {'recorded': f'stdout.jsonl of the cases recorded for this version (tests/fixtures/protocol/pi/{version}/*)',
+                        'docs': f'type literals of dist/core/agent-session.d.ts (AgentSessionEvent) and @earendil-works/pi-agent-core '
+                                f'dist/types.d.ts (AgentEvent), plus {", ".join(PI_RPC_RECORDS)} (docs/rpc.md, docs/rpc-extension-ui.md, '
+                                f'docs/json.md) of pi-coding-agent {version}'},
+            'frames': listing({k: (['recorded'] if k in seen else []) + (['docs'] if k in docs else []) for k in docs | seen})}
+
+
+def claude_frame_key(f: dict) -> str | None:
+    t = f.get('type')
+    if not isinstance(t, str):
+        return None
+    return f'{t}/{f["subtype"]}' if t in ('system', 'result') and isinstance(f.get('subtype'), str) else t
+
+
+def claude_known_frames(binary: bytes, reference: list[str], d: Path, version: str) -> dict:
+    """Literals of the executable: every `type:"system",subtype:"X"`, every result subtype (`subtype:"success"` and
+    `subtype:"error_*"`), and each top-level type of the reference registry whose `type:"X"` literal is still there."""
+    found = {'system/' + m.decode() for m in re.findall(rb'type:"system",subtype:"([a-z_]+)"', binary)}
+    found |= {'result/' + m.decode() for m in re.findall(rb'subtype:"(success|error_[a-z_]+)"', binary)}
+    found |= {k for k in reference if '/' not in k and b'type:"' + k.encode() + b'"' in binary}
+    seen = {k for k in map(claude_frame_key, recorded_frames(d)) if k}
+    return {'schema_version': '1.0', 'agent': 'claude', 'cli_version': version,
+            'key': 'stdout records of --output-format stream-json: "type", or "type/subtype" for system and result records',
+            'sources': {'recorded': f'stdout.jsonl of the cases recorded for this version (tests/fixtures/protocol/claude/{version}/*)',
+                        'binary': f'literals of the {version} executable: type:"system",subtype:"..." records, result subtypes '
+                                  '(subtype:"success", subtype:"error_*"), and the top-level types of the 2.1.318 registry whose '
+                                  'type:"..." literal it still contains'},
+            'frames': listing({k: (['recorded'] if k in seen else []) + (['binary'] if k in found else []) for k in found | seen})}
+
+
+CLAUDE_REFERENCE_REGISTRY = HERE / 'claude/2.1.318/known-frames.json'
+
+
+def write_known_frames(rec: 'Recording', agent: str, ident: dict, version: str) -> None:
+    if agent == 'codex':
+        registry = codex_known_frames(rec.dir, version)
+    elif agent == 'pi':
+        registry = pi_known_frames(Path(ident['package_path']), rec.dir, version)
+    else:
+        binary = Path(ident['entry_path']).read_bytes()
+        if sha256(binary) != ident['entry_sha256']:
+            raise RuntimeError('the claude executable changed before its literals were read')
+        reference = [f['key'] for f in json.loads(CLAUDE_REFERENCE_REGISTRY.read_text())['frames']]
+        registry = claude_known_frames(binary, reference, rec.dir, version)
+    (rec.dir / 'known-frames.json').write_text(json.dumps(registry, ensure_ascii=False, indent=1) + '\n')
+
+
+def record_cases(agent: str, cases: list[str], root: Path = HERE) -> Path:
+    """Record only `cases` of `agent` into a new version directory and publish it like record(): staging, validators,
+    the implementation and help measured before and after, all-or-nothing rename. An existing version directory is
+    never replaced: legacy recordings stay byte-identical."""
+    previous = install_termination_handlers()
+    rec = None
+    version = '?'
+    try:
+        launch = LAUNCHES[agent]()
+        version = launch.version()
+        if (root / agent / version).exists():
+            raise RecordingFailed(f'{root / agent / version} exists; --cases records new version directories only')
+        before = launch.identity()
+        started = now()
+        rec = Recording(agent, version, root)
+        helps = launch.help_hashes(rec.dir)
+        observed = {}
+        if launch.prepare(rec):
+            for case in cases:
+                observed[case] = CASES[(agent, case)](rec, launch)
+        after = launch.identity()
+        helps_after = launch.help_hashes(None)
+        if launch.version() != version or after != before:
+            rec.fail('provenance', 'the installed implementation changed during the recording')
+        if helps_after != helps:
+            rec.fail('provenance', 'the help output changed during the recording')
+        for p in launch.problems:
+            rec.fail('isolation', p)
+        if not rec.problems:
+            write_known_frames(rec, agent, before, version)
+        name = HELP[agent][0]
+        rec.publish({'cli_version': version, 'auth': rec.auth, 'recording_started_at': started, 'recorded_at': now(),
+                     'help_argv': launch.shown(dict(launch.helps)[name]), 'help_sha256': helps[name], **before,
+                     'recorded_cases': cases, 'selection': '--cases ' + ','.join(cases),
+                     'identity_before': before, 'identity_after': after,
+                     'help_files': {n: {'sha256_before': helps[n], 'sha256_after': helps_after.get(n)} for n in helps},
+                     'launch': launch.provenance(), 'observed': observed})
+        return rec.final
+    except BaseException as exc:
+        stop_all()
+        where = rec.abandon() if rec is not None else 'nothing staged yet'
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, Terminated)):
+            raise
+        detail = str(exc) if isinstance(exc, RecordingFailed) else f'{type(exc).__name__}: {exc}'
+        raise RecordingFailed(f'{agent} {version}: {detail}; published fixtures unchanged; staging kept at {where}') from exc
+    finally:
+        try:
+            stop_all()
+        finally:
+            restore_handlers(previous)
+            if LIVE:
+                print('warning: keeping temporary directories of children that could not be stopped: '
+                      + ', '.join(map(str, TEMP_DIRS)), file=sys.stderr)
+                TEMP_DIRS.clear()
+            while TEMP_DIRS:
+                shutil.rmtree(TEMP_DIRS.pop(), ignore_errors=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--agents', default='claude,codex,pi')
-    selected = ap.parse_args().agents.split(',')
+    ap.add_argument('--cases', help='only these cases, into new version directories: ' + ', '.join(case for _, case in CASES))
+    args = ap.parse_args()
+    selected = args.agents.split(',')
     unknown = set(selected) - set(AGENTS)
     if unknown:
         ap.error('unknown agents: ' + ', '.join(sorted(unknown)))
+    picked = None
+    if args.cases is not None:
+        try:
+            picked = selection(selected, args.cases.split(','))
+        except ValueError as exc:
+            ap.error(str(exc))
     try:
         require_scopes()
     except RuntimeError as exc:
@@ -1317,7 +2053,7 @@ def main() -> int:
         for name in AGENTS:
             if name in selected:
                 try:
-                    print(f'recorded {name}: {record(name, HERE)}')
+                    print(f'recorded {name}: {record(name, HERE) if picked is None else record_cases(name, picked[name], HERE)}')
                 except (KeyboardInterrupt, Terminated) as exc:
                     print(f'interrupted while recording {name} ({type(exc).__name__} {exc}); its published fixtures are unchanged', file=sys.stderr)
                     return 128 + signal.Signals[str(exc)] if isinstance(exc, Terminated) else 130

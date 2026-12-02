@@ -19,11 +19,12 @@ def load_case(agent:str,version:str,case:str):
 def context(agent:str,version:str)->dict:
     """Identifiers the recorder passes from earlier cases, rebuilt from the committed fixtures."""
     d=FIXTURES/agent/version;ctx={}
-    if agent=='claude':
+    # A version recorded with --cases only (M4-T11 S1-b) has none of the cases the legacy ones pass identifiers from.
+    if agent=='claude' and (d/'success').is_dir():
         fs=record.frames((d/'success/stdout.jsonl').read_bytes())
         ctx['session_id']=next(f['session_id'] for f in fs if f.get('type')=='system' and f.get('subtype')=='init')
-    if agent=='codex':ctx['thread_id']=json.loads((d/'app-server-turn/meta.json').read_text())['thread_id']
-    if agent=='pi':
+    if agent=='codex' and (d/'app-server-turn').is_dir():ctx['thread_id']=json.loads((d/'app-server-turn/meta.json').read_text())['thread_id']
+    if agent=='pi' and (d/'rpc-prompt').is_dir():
         fs=record.frames((d/'rpc-prompt/stdout.jsonl').read_bytes())
         ctx['session_id']=record.pi_response(fs,'s1')['data']['sessionId']
     return ctx
@@ -156,6 +157,212 @@ class Validators(unittest.TestCase):
         self.assertTrue(self.check('codex','exec-unauthenticated',fs+[{'type':'turn.completed'}],meta))
         fs,meta,sent=load_case('pi','1.5.0','rpc-abort')
         self.assertTrue(self.check('pi','rpc-abort',[f for f in fs if f.get('type')!='agent_settled'],meta,sent))
+
+NAME='hoh-read-0a1b2c3d.txt';CONTENT='HOH-S1B-'+'ab'*16
+def read_meta(agent:str,**over)->dict:
+    return {'exit_code':0,'file_name':NAME,'file_content':CONTENT,'prompt':record.read_file_prompt(agent,NAME)}|over
+
+def claude_turn(reply=CONTENT,result=CONTENT,tool_error=False,tool_output=CONTENT)->list[dict]:
+    return [{'type':'system','subtype':'init','session_id':'s','model':'m'},
+            {'type':'assistant','message':{'content':[{'type':'text','text':'Reading it.'}]}},
+            {'type':'assistant','message':{'content':[{'type':'tool_use','id':'t1','name':'Read','input':{'file_path':'/w/'+NAME}}]}},
+            {'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'t1','is_error':tool_error,
+                                                   'content':[{'type':'text','text':'1\t'+tool_output+'\n'}]}]}},
+            {'type':'assistant','message':{'content':[{'type':'text','text':reply}]}},
+            {'type':'result','subtype':'success','is_error':False,'result':result,'session_id':'s'}]
+
+APP_SENT=[{'method':'initialize','id':0},{'method':'thread/start','id':1,'params':{}},
+          {'method':'turn/start','id':2,'params':{'threadId':'th','input':[{'type':'text','text':record.read_file_prompt('codex',NAME)}]}}]
+def app_turn(reply=CONTENT,status='completed',exit_code=0,output=CONTENT,turn='completed')->list[dict]:
+    cmd=f"/bin/bash -lc 'cat {NAME}'"
+    return [{'id':0,'result':{}},{'id':1,'result':{'thread':{'id':'th'}}},{'id':2,'result':{'turn':{'id':'tu'}}},
+            {'method':'item/completed','params':{'item':{'type':'agentMessage','id':'m0','text':'Reading it.','phase':'commentary'}}},
+            {'method':'item/started','params':{'item':{'type':'commandExecution','id':'c1','command':cmd,'status':'inProgress'}}},
+            {'method':'item/completed','params':{'item':{'type':'commandExecution','id':'c1','command':cmd,'status':status,
+                                                          'exitCode':exit_code,'aggregatedOutput':output+'\n'}}},
+            {'method':'item/completed','params':{'item':{'type':'agentMessage','id':'m1','text':reply,'phase':'final_answer'}}},
+            {'method':'turn/completed','params':{'threadId':'th','turn':{'id':'tu','status':turn}}}]
+
+def exec_turn(reply=CONTENT,exit_code=0,output=CONTENT,end='turn.completed')->list[dict]:
+    cmd=f"/bin/bash -lc 'cat {NAME}'"
+    return [{'type':'thread.started','thread_id':'th'},{'type':'turn.started'},
+            {'type':'item.started','item':{'id':'i0','type':'command_execution','command':cmd,'status':'in_progress','aggregated_output':''}},
+            {'type':'item.completed','item':{'id':'i0','type':'command_execution','command':cmd,'status':'completed' if exit_code==0 else 'failed',
+                                             'exit_code':exit_code,'aggregated_output':output+'\n'}},
+            {'type':'item.completed','item':{'id':'i1','type':'agent_message','text':reply}},{'type':end,'usage':{'input_tokens':1,'output_tokens':1}}]
+
+PI_SENT=[{'id':'s1','type':'get_state'},{'id':'p1','type':'prompt','message':record.read_file_prompt('pi',NAME)}]
+def pi_turn(reply=CONTENT,is_error=False,output=CONTENT,stop='stop',aborted=False)->list[dict]:
+    return [{'type':'response','id':'s1','command':'get_state','success':True,'data':{'sessionId':'S','model':{'provider':'p','id':'m'}}},
+            {'type':'response','id':'p1','command':'prompt','success':True},{'type':'agent_start'},
+            {'type':'message_end','message':{'role':'assistant','content':[{'type':'toolCall','id':'c1','name':'read','arguments':{'path':NAME}}],'stopReason':'toolUse'}},
+            {'type':'tool_execution_start','toolCallId':'c1','toolName':'read','args':{'path':NAME}},
+            {'type':'tool_execution_end','toolCallId':'c1','toolName':'read','isError':is_error,'result':{'content':[{'type':'text','text':output+'\n'}]}},
+            {'type':'message_end','message':{'role':'assistant','content':[{'type':'thinking','thinking':'x'},{'type':'text','text':reply}],'stopReason':stop}},
+            {'type':'agent_end'},{'type':'agent_settled','aborted':aborted}]
+
+class ReadFileCases(unittest.TestCase):
+    """M4-T11 S1-b (docs/adr/ADR-043.md): one read-only file-tool turn per transport, selected with --cases."""
+    def check(self,agent,case,fs,meta,sent=(),rc=0):return record.VALIDATORS[(agent,case)](fs,rc,meta,list(sent),{})
+    def test_selection_runs_only_the_named_new_cases(self):
+        self.assertEqual(record.selection(['claude'],['read-file-success']),{'claude':['read-file-success']})
+        self.assertEqual(record.selection(['codex','pi'],['exec-read-file-success','rpc-read-file-success','app-server-read-file-success']),
+                         {'codex':['exec-read-file-success','app-server-read-file-success'],'pi':['rpc-read-file-success']})
+        for agents,cases in ((['claude'],['nope']),(['codex'],['read-file-success']),(['claude','pi'],['read-file-success']),
+                             (['claude'],['success']),(['claude'],['read-file-success','read-file-success']),(['claude'],[])):
+            with self.subTest(agents=agents,cases=cases),self.assertRaises(ValueError):record.selection(agents,cases)
+    def test_main_with_cases_never_runs_the_legacy_recording(self):
+        calls=[]
+        with patch.object(record,'record',side_effect=AssertionError('legacy recording ran')),patch.object(record,'require_scopes',lambda:None),\
+             patch.object(record,'record_cases',lambda agent,cases,root:calls.append((agent,cases)) or root),patch.object(record,'write_manifest',lambda root:None),\
+             patch.object(sys,'argv',['record.py','--agents','codex','--cases','exec-read-file-success']):
+            self.assertEqual(record.main(),0)
+        self.assertEqual(calls,[('codex',['exec-read-file-success'])])
+        with patch.object(sys,'argv',['record.py','--agents','pi','--cases','read-file-success']),patch.object(record,'require_scopes',lambda:None),\
+             self.assertRaises(SystemExit):record.main()
+    def test_claude_read_file(self):
+        c='read-file-success';meta=read_meta('claude')
+        self.assertEqual(self.check('claude',c,claude_turn(),meta),[])
+        bad={'no tool use':[f for f in claude_turn() if f.get('type') not in ('user',) and 'tool_use' not in json.dumps(f)],
+             'tool failed':claude_turn(tool_error=True),'tool output lacks the content':claude_turn(tool_output='other'),
+             'wrong final reply':claude_turn(reply='other',result='other'),'result differs':claude_turn(result='other'),
+             'content twice':claude_turn()[:2]+[{'type':'assistant','message':{'content':[{'type':'text','text':CONTENT}]}}]+claude_turn()[2:],
+             'failed result':claude_turn()[:-1]+[{'type':'result','subtype':'error_during_execution','is_error':True,'result':CONTENT}]}
+        for why,fs in bad.items():
+            with self.subTest(why):self.assertTrue(self.check('claude',c,fs,meta),why)
+        self.assertTrue(self.check('claude',c,claude_turn(),meta,rc=1))
+        echo=read_meta('claude',prompt=f'Reply with {CONTENT} and nothing else.')  # an echo marker is not enough
+        self.assertTrue(any('prompt' in p for p in self.check('claude',c,claude_turn(),echo)))
+        self.assertTrue(self.check('claude',c,claude_turn(),read_meta('claude',file_content='')))
+    def test_codex_app_server_read_file(self):
+        c='app-server-read-file-success';meta=read_meta('codex')
+        self.assertEqual(self.check('codex',c,app_turn(),meta,APP_SENT),[])
+        bad={'no command':[f for f in app_turn() if f.get('params',{}).get('item',{}).get('type')!='commandExecution'],
+             'command failed':app_turn(status='failed',exit_code=1),'output lacks the content':app_turn(output='other'),
+             'wrong final reply':app_turn(reply='other'),'turn failed':app_turn(turn='failed'),
+             'content twice':app_turn()[:4]+[{'method':'item/completed','params':{'item':{'type':'agentMessage','id':'m9','text':CONTENT}}}]+app_turn()[4:],
+             'never started':[f for f in app_turn() if f.get('method')!='item/started']}
+        for why,fs in bad.items():
+            with self.subTest(why):self.assertTrue(self.check('codex',c,fs,meta,APP_SENT),why)
+        echo=read_meta('codex',prompt=record.read_file_prompt('codex',NAME)+' '+CONTENT)
+        self.assertTrue(any('prompt' in p for p in self.check('codex',c,app_turn(),echo,APP_SENT)))
+    def test_codex_exec_read_file(self):
+        c='exec-read-file-success';meta=read_meta('codex')
+        self.assertEqual(self.check('codex',c,exec_turn(),meta),[])
+        bad={'no command':[f for f in exec_turn() if (f.get('item') or {}).get('type')!='command_execution'],
+             'command failed':exec_turn(exit_code=1),'output lacks the content':exec_turn(output='other'),
+             'wrong final reply':exec_turn(reply='other'),'turn failed':exec_turn(end='turn.failed'),
+             'never started':[f for f in exec_turn() if f.get('type')!='item.started']}
+        for why,fs in bad.items():
+            with self.subTest(why):self.assertTrue(self.check('codex',c,fs,meta),why)
+        self.assertTrue(self.check('codex',c,exec_turn(),meta,rc=1))
+    def test_pi_read_file(self):
+        c='rpc-read-file-success';meta=read_meta('pi')
+        self.assertEqual(self.check('pi',c,pi_turn(),meta,PI_SENT),[])
+        bad={'no tool':[f for f in pi_turn() if not f.get('type','').startswith('tool_execution')],
+             'tool failed':pi_turn(is_error=True),'output lacks the content':pi_turn(output='other'),'wrong final reply':pi_turn(reply='other'),
+             'error stop':pi_turn(stop='error'),'aborted':pi_turn(aborted=True),
+             'rejected prompt':[f|{'success':False} if f.get('id')=='p1' else f for f in pi_turn()],
+             'content twice':pi_turn()[:3]+[{'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':CONTENT}],'stopReason':'toolUse'}}]+pi_turn()[3:],
+             'retry exhausted':pi_turn()[:-1]+[{'type':'auto_retry_end','success':False}]+pi_turn()[-1:]}
+        for why,fs in bad.items():
+            with self.subTest(why):self.assertTrue(self.check('pi',c,fs,meta,PI_SENT),why)
+    def test_read_file_task_is_unique_and_not_in_the_prompt(self):
+        t=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'));self.addCleanup(t.cleanup);d=Path(t.name)
+        a=record.read_file_task(d);b=record.read_file_task(d)
+        self.assertNotEqual(a,b)
+        for name,content in (a,b):
+            self.assertEqual((d/name).read_text(),content+'\n');self.assertGreaterEqual(len(content),32)
+            for agent in ('claude','codex','pi'):
+                p=record.read_file_prompt(agent,name);self.assertIn(name,p);self.assertNotIn(content,p)
+    def test_claude_children_run_with_the_updater_disabled(self):
+        env=record.claude_case_env({'PATH':'/usr/bin','DISABLE_AUTOUPDATER':'0'})
+        self.assertEqual((env['DISABLE_AUTOUPDATER'],env['DISABLE_UPDATES'],env['PATH']),('1','1','/usr/bin'))
+
+class PiIsolation(unittest.TestCase):
+    """ADR-043 CR049-104: Pi runs from its resolved package entry, never through the user's launcher, without
+    PI_MANAGED_INSTALL_ROOT, with its own TMPDIR and agent dir, the user's auth file bound read-only."""
+    def setUp(self):
+        t=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'));self.addCleanup(t.cleanup);self.d=Path(t.name)
+    def tree(self,version='1.6.1'):
+        agent=self.d/'home/.pi/agent';(agent/'bin').mkdir(parents=True);launcher=agent/'bin/pi';launcher.write_text('#!/bin/sh\n')
+        link=self.d/'home/.local/bin/pi';link.parent.mkdir(parents=True);link.symlink_to('../../.pi/agent/bin/pi')
+        (agent/'install').mkdir();(agent/'install/current-version').write_text(version+'\n')
+        rel=agent/'install/releases/1.6.1/node_modules';pkg=rel/'@earendil-works/pi-coding-agent';(pkg/'dist/bundle').mkdir(parents=True)
+        (pkg/'dist/bundle/cli.js').write_text('x');(rel/'.bin').mkdir();(rel/'.bin/pi').symlink_to('../@earendil-works/pi-coding-agent/dist/bundle/cli.js')
+        return link,launcher,pkg
+    def test_entry_is_resolved_as_the_launcher_would_without_running_it(self):
+        link,launcher,pkg=self.tree()
+        self.assertEqual(record.pi_entry(link),(launcher.resolve(),(pkg/'dist/bundle/cli.js').resolve(),'1.6.1',pkg.resolve()))
+        for bad in ('../x','','1.6.2'):
+            (self.d/'home/.pi/agent/install/current-version').write_text(bad+'\n')
+            with self.subTest(bad=bad),self.assertRaises(RuntimeError):record.pi_entry(link)
+    def isolation(self,base=None,node='/usr/bin/node',entry='/opt/pi/cli.js'):
+        task=self.d/'task';task.mkdir(exist_ok=True)
+        base=base or {'PATH':'/usr/bin','HOME':'/home/op','PI_MANAGED_INSTALL_ROOT':'/home/op/.pi/agent/install',
+                      'PI_CODING_AGENT_DIR':'/home/op/other','HTTPS_PROXY':'http://u:s3cret@proxy:3128'}
+        return record.PiIsolation(task,Path(entry),node,Path('/home/op/.pi/agent/auth.json'),Path('/home/op/.pi'),base)
+    def test_environment_drops_the_managed_root_and_sets_the_task_own_directories(self):
+        iso=self.isolation();env=iso.env;task=self.d/'task'
+        self.assertNotIn('PI_MANAGED_INSTALL_ROOT',env)
+        self.assertEqual({k:env[k] for k in ('PI_CODING_AGENT_DIR','TMPDIR','PI_SKIP_VERSION_CHECK','PI_OFFLINE','PI_TELEMETRY')},
+                         {'PI_CODING_AGENT_DIR':str(task/'pi-agent'),'TMPDIR':str(task/'tmp'),'PI_SKIP_VERSION_CHECK':'1','PI_OFFLINE':'1','PI_TELEMETRY':'0'})
+        self.assertEqual(env['HTTPS_PROXY'],'http://u:s3cret@proxy:3128')
+        self.assertEqual(json.loads((task/'pi-env.json').read_text())['env'],env);self.assertEqual((task/'pi-env.json').stat().st_mode&0o777,0o600)
+        target=task/'pi-agent/auth.json';self.assertTrue(target.is_file());self.assertEqual(target.read_bytes(),b'')  # a mount point, never a copy
+        self.assertEqual((task/'pi-agent').stat().st_mode&0o777,0o700)
+        prov=iso.provenance();self.assertEqual(prov['env_removed'],['PI_CODING_AGENT_DIR','PI_MANAGED_INSTALL_ROOT'])
+        self.assertNotIn('s3cret',json.dumps(prov))
+    def test_argv_runs_the_entry_in_a_private_read_only_mount_namespace_as_the_caller(self):
+        iso=self.isolation();argv=iso.argv(['--version'])
+        self.assertEqual(argv[:5],['sudo','-n','unshare','--mount','--']);self.assertEqual(argv[-3:],['/usr/bin/node','/opt/pi/cli.js','--version'])
+        script=argv[argv.index('-c')+1]
+        for step in ('mount --bind "$1" "$2"','mount -o remount,bind,ro "$2"','mount --bind "$3" "$3"','mount -o remount,bind,ro "$3"','exec setpriv'):
+            self.assertIn(step,script)
+        self.assertIn('/home/op/.pi/agent/auth.json',argv);self.assertIn(str(self.d/'task/pi-agent/auth.json'),argv);self.assertIn('/home/op/.pi',argv)
+        self.assertIn(str(os.getuid()),argv);self.assertNotIn('s3cret',' '.join(argv));self.assertNotIn('pi',[Path(a).name for a in argv])
+        self.assertNotEqual(iso.argv(['--version']),argv)  # each child writes its own report
+    def test_helper_execs_the_entry_with_exactly_the_recorded_environment(self):
+        entry=self.d/'entry.py';entry.write_text('import json,os,sys;print(json.dumps(dict(os.environ)));print(json.dumps(sys.argv[1:]))\n')
+        iso=self.isolation(base={'PATH':'/usr/bin','LANG':'C.UTF-8','PI_MANAGED_INSTALL_ROOT':'/x'},node=sys.executable,entry=str(entry))  # LANG: no locale coercion by the stand-in
+        argv=iso.argv(['--mode','rpc']);inner=argv[argv.index('-c')+8:]  # what setpriv execs, without the namespace
+        out=subprocess.run(inner,capture_output=True,text=True,check=True).stdout.splitlines()
+        self.assertEqual(json.loads(out[0]),iso.env);self.assertEqual(json.loads(out[1]),['--mode','rpc'])
+        report=iso.reports()[-1]
+        self.assertEqual((report['uid'],report['env_names']),(os.getuid(),sorted(iso.env)))
+        problems=record.pi_isolation_problems(report,os.getuid(),iso.watched)
+        self.assertTrue(any('not mounted read-only' in p for p in problems),problems)  # no namespace in this test
+        good=report|{'mounts':{p:'ro,relatime' for p in iso.watched}}
+        self.assertEqual(record.pi_isolation_problems(good,os.getuid(),iso.watched),[])
+        self.assertTrue(record.pi_isolation_problems(good|{'env_names':good['env_names']+['PI_MANAGED_INSTALL_ROOT']},os.getuid(),iso.watched))
+        self.assertTrue(record.pi_isolation_problems(good|{'uid':0},os.getuid(),iso.watched))
+        self.assertTrue(record.pi_isolation_problems(good|{'mounts':{iso.watched[0]:'rw,relatime',iso.watched[1]:'ro'}},os.getuid(),iso.watched))
+
+class KnownFrames(unittest.TestCase):
+    """The known-frames registry of a version recorded with --cases is derived from its own recordings and sources."""
+    def test_codex_rule_reproduces_the_0_166_0_registry(self):
+        d=FIXTURES/'codex/0.166.0';built=record.codex_known_frames(d,'0.166.0');committed=json.loads((d/'known-frames.json').read_text())
+        self.assertEqual((built['app_server'],built['exec']),(committed['app_server'],committed['exec']))
+        self.assertEqual(built['key'],committed['key'])
+    def test_pi_rule_reads_the_event_types_of_the_package(self):
+        t=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'));self.addCleanup(t.cleanup);mods=Path(t.name)/'@earendil-works'
+        pkg=mods/'pi-coding-agent';(pkg/'dist/core').mkdir(parents=True);(mods/'pi-agent-core/dist').mkdir(parents=True)
+        (pkg/'dist/core/agent-session.d.ts').write_text('export type E = { type: "agent_settled" } | { type: "auto_retry_start"; attempt: number };\n')
+        (mods/'pi-agent-core/dist/types.d.ts').write_text('{ type: "message_end"; message: M } | { type: "turn_start" }\n')
+        rec=Path(t.name)/'rec';(rec/'rpc-x').mkdir(parents=True);(rec/'rpc-x/stdout.jsonl').write_text('{"type":"response"}\n{"type":"turn_start"}\n{"type":"x_new"}\n')
+        reg=record.pi_known_frames(pkg,rec,'9.9.9')
+        self.assertEqual({f['key']:f['sources'] for f in reg['frames']},
+                         {'agent_settled':['docs'],'auto_retry_start':['docs'],'message_end':['docs'],'turn_start':['recorded','docs'],
+                          'response':['recorded','docs'],'extension_ui_request':['docs'],'extension_error':['docs'],'x_new':['recorded']})
+        self.assertEqual(reg['key'],json.loads((FIXTURES/'pi/1.6.0/known-frames.json').read_text())['key'])
+    def test_claude_rule_scans_the_binary_and_carries_reference_keys_still_present(self):
+        t=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'));self.addCleanup(t.cleanup);rec=Path(t.name)
+        (rec/'read-file-success').mkdir();(rec/'read-file-success/stdout.jsonl').write_text('{"type":"system","subtype":"init"}\n{"type":"assistant"}\n{"type":"brand_new"}\n')
+        binary=b'..type:"system",subtype:"init"..type:"system",subtype:"api_retry"..subtype:"success"..subtype:"error_max_turns"..type:"assistant"..type:"keep_alive"..'
+        reg=record.claude_known_frames(binary,['assistant','user','keep_alive','system/gone','result/success'],rec,'9.9.9')
+        self.assertEqual({f['key']:f['sources'] for f in reg['frames']},
+                         {'assistant':['recorded','binary'],'keep_alive':['binary'],'system/init':['recorded','binary'],'system/api_retry':['binary'],
+                          'result/success':['binary'],'result/error_max_turns':['binary'],'brand_new':['recorded']})
 
 SLEEPER=r"""import json,os,signal,sys,time
 mode=sys.argv[1]
