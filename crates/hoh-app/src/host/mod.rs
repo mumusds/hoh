@@ -32,6 +32,7 @@ mod processes;
 pub mod product;
 mod public_stream;
 mod query;
+mod reaper;
 mod reconcile;
 mod runner;
 pub(crate) mod spec;
@@ -101,6 +102,10 @@ pub struct HostConfig {
     /// `None`, a host [`Host::start`] alone started, writes them at once.
     #[doc(hidden)]
     pub backfill_after: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Whether the host makes itself a subreaper and reaps the orphans it adopts (DC-FLAKE35, docs/adr/ADR-021.md
+    /// decision 8d): false from every constructor; only the product's `main` sets it, the one path the product takes.
+    /// An in-process host (a test's) never is one: its process's own children are started outside the spawn ledger.
+    pub subreaper: bool,
 }
 
 /// The stop's bound unless another is configured: what is left to wait for is bounded work (file system, git with its
@@ -141,6 +146,7 @@ impl HostConfig {
             stop_bound: STOP_BOUND,
             watchdog: Watchdog::default(),
             backfill_after: None,
+            subreaper: false,
         }
     }
 
@@ -377,6 +383,8 @@ pub struct Host {
     host_files: HostFiles,
     /// How long the stop waits for what the host started (HostConfig::stop_bound).
     stop_bound: std::time::Duration,
+    /// The product host's reaper (super::reaper), stopped after what the host started.
+    reaper: Option<reaper::Reaper>,
 }
 
 impl std::fmt::Debug for Host {
@@ -402,6 +410,22 @@ pub struct Diagnostics {
 impl Host {
     /// Start the host of `config.project` (see the module text for the order).
     pub async fn start(config: HostConfig) -> Result<Host, StartError> {
+        // The product host is a subreaper before it starts anything (the store's WAL probe included), or records why
+        // not; then who it is, as the launcher of its attempts (DC-FLAKE35, docs/adr/ADR-021.md decision 8d).
+        let reaper = if config.subreaper {
+            reaper::start(reaper::TICK)
+                .map_err(|why| {
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "hoh host: it does not reap the orphans it would adopt: {why}"
+                    );
+                })
+                .ok()
+        } else {
+            None
+        };
+        let me = processes::Me::now(reaper.is_some());
         let files = config.project.join(".hoh");
         let mountinfo = match &config.mountinfo {
             Some(text) => text.clone(),
@@ -443,8 +467,8 @@ impl Host {
             ended.await;
             return Err(StartError::store(e));
         }
-        match Self::serve_store(config, files, store).await {
-            Ok(host) => Ok(host),
+        match Self::serve_store(config, files, store, me).await {
+            Ok(host) => Ok(Host { reaper, ..host }),
             Err(e) => {
                 ended.await;
                 Err(e)
@@ -458,6 +482,7 @@ impl Host {
         config: HostConfig,
         files: PathBuf,
         store: Store,
+        me: Option<processes::Me>,
     ) -> Result<Host, StartError> {
         let repo =
             std::fs::canonicalize(&config.project).map_err(|e| StartError::other(e.to_string()))?;
@@ -563,6 +588,7 @@ impl Host {
             artifact_cache: artifacts::Cache::default(),
             cgroups: delegated.as_ref().ok().cloned(),
             root: config.project.clone(),
+            me,
             search_cache: artifact_search::SearchValidationCache::new(),
             sse_stats: http::SseHostStats::default(),
             #[cfg(debug_assertions)]
@@ -770,6 +796,7 @@ impl Host {
             served,
             host_files,
             stop_bound: config.stop_bound,
+            reaper: None,
         })
     }
 
@@ -893,6 +920,7 @@ impl Host {
             served,
             mut host_files,
             stop_bound,
+            reaper,
             ..
         } = self;
         let _ = stop.send(true);
@@ -900,6 +928,12 @@ impl Host {
             let _ = task.await;
         }
         let left = begun.stop(stop_bound).await;
+        // The reaper outlives the stop's last group waits; with the stop incomplete it runs until the runtime ends.
+        if left == 0
+            && let Some(reaper) = reaper
+        {
+            reaper.stop().await;
+        }
         host_files.remove();
         let ended = shared.store.writer_ended();
         drop(shared);

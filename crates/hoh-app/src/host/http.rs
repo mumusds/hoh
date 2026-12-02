@@ -84,6 +84,9 @@ pub(super) struct Shared {
     pub(super) cgroups: Option<super::cgroup::Delegated>,
     /// The project's root (prompt override files are checked against it, docs/adr/ADR-022.md decision 11).
     pub(super) root: std::path::PathBuf,
+    /// This process as the launcher of the attempts its runner starts (DC-FLAKE35): `None` when its identity could not
+    /// be read (its attempts then record no launcher and use none of the rules).
+    pub(super) me: Option<super::processes::Me>,
     /// Per-process full-file validation cache for `searchArtifact` (CR-028 Q11).
     pub(super) search_cache: super::artifact_search::SearchValidationCache,
     /// Aggregated per-stream SSE gauge roll-up recorded on stream drop (CR-028 Q8).

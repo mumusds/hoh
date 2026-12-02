@@ -15,7 +15,7 @@
 //! so the product host runs no runner.
 
 use super::cgroup::{AttemptGroup, Tracking};
-use super::processes::{Outside, Proof};
+use super::processes::{Launcher, Outside, Proof};
 use super::watchdog::{Change, Watch};
 use super::{HostHooks, ReconcileSettings, http::Shared, reconcile};
 use hoh_agents::identity;
@@ -1342,6 +1342,13 @@ async fn attempt(
     let store = &common.shared.store;
     let hooks: &dyn HostHooks = common.shared.hooks.as_ref();
     let id = notice.attempt_id.clone();
+    // Its lower bound, read before anything starts for it (its review's or verifier's checkout, its draft's git init),
+    // with who launches it: its launcher record (DC-FLAKE35, docs/adr/ADR-021.md decision 8d).
+    let launcher = common
+        .shared
+        .me
+        .as_ref()
+        .map(|me| me.launcher(super::processes::floor_now()));
     hooks.runner_of(RunnerPoint::BeforeSend, &id);
     let ack = common.executor.deliver(&work);
     hooks.runner_of(RunnerPoint::AfterSend, &id);
@@ -1634,7 +1641,7 @@ async fn attempt(
                 verification_start: verifier.as_ref().map(|v| Box::new(v.started())),
                 ..identity::running(&who)
             },
-            tracking.json(&id),
+            recorded(&tracking, launcher.as_ref(), &id),
             started.prompt.clone(),
         )
         .await?
@@ -1962,6 +1969,15 @@ async fn attempt(
 }
 
 /// A refused gate still owns a real process. Prove its whole lifetime ended before releasing its slot.
+/// An attempt's `attempt.tracking` payload: how it is tracked and, when known, its launcher record.
+fn recorded(tracking: &Tracking, launcher: Option<&Launcher>, id: &str) -> Value {
+    let mut recorded = tracking.json(id);
+    if let (Some(launcher), Some(fields)) = (launcher, recorded.as_object_mut()) {
+        fields.insert("launcher".to_owned(), launcher.json());
+    }
+    recorded
+}
+
 async fn refuse_draft_gate(
     common: &Common,
     work: &Work,

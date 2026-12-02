@@ -94,6 +94,76 @@ pub(in crate::host) struct Identity {
     pub(in crate::host) boot_id: String,
 }
 
+/// This process as the launcher of the attempts it starts (DC-FLAKE35, "拉起者记录"): its identity, the ancestors it
+/// verified when the host started (`None`: not verified), and whether it became a verified subreaper before its first
+/// registered start (only the product host, `HostConfig::subreaper`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::host) struct Me {
+    pub(in crate::host) identity: Identity,
+    pub(in crate::host) ancestors: Option<Vec<Link>>,
+    pub(in crate::host) subreaper: bool,
+}
+
+impl Me {
+    /// This process now, read on `/proc`: `None` when its identity cannot be read (its attempts then have no launcher
+    /// record and use none of the rules).
+    pub(in crate::host) fn now(subreaper: bool) -> Option<Me> {
+        let root = Path::new("/proc");
+        let pid = std::process::id();
+        let Stat::Read(me) = stat(root, pid) else {
+            return None;
+        };
+        let identity = Identity {
+            pid,
+            start: me.start,
+            boot_id: boot_id()?,
+        };
+        // Its chain is verified only in its own pid namespace, as an unreadable process's is.
+        let ancestors = (ns_pids(&root.join("self/status")) == Some(vec![pid]))
+            .then(|| walk(root, &me, &Pidfds))
+            .flatten()
+            .map(|chain| chain.into_iter().skip(1).collect());
+        Some(Me {
+            identity,
+            ancestors,
+            subreaper,
+        })
+    }
+
+    /// The launcher record of an attempt this process launches, its lower bound `floor`.
+    pub(in crate::host) fn launcher(&self, floor: Option<u64>) -> Launcher {
+        Launcher {
+            pid: self.identity.pid,
+            start: self.identity.start,
+            boot_id: self.identity.boot_id.clone(),
+            ancestors: self.ancestors.clone(),
+            subreaper: self.subreaper,
+            floor,
+        }
+    }
+}
+
+/// This boot's id (`/proc/sys/kernel/random/boot_id`), if it can be read.
+pub(in crate::host) fn boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+}
+
+/// An attempt's lower bound read now: `CLOCK_BOOTTIME` in clock ticks, rounded down. Every process forked after this
+/// read starts no earlier (F4); `None` when the clock tick rate is unknown.
+pub(in crate::host) fn floor_now() -> Option<u64> {
+    let per_second = rustix::param::clock_ticks_per_second();
+    if per_second == 0 {
+        return None;
+    }
+    let now = hoh_core::delivery::boot_time();
+    now.as_secs()
+        .checked_mul(per_second)?
+        .checked_add(u64::from(now.subsec_nanos()) * per_second / 1_000_000_000)
+}
+
 /// A current registration of this process's spawn ledger: a child it started, with the start time read once it was
 /// spawned (`None`: not read, it never matches), and its owner (the `HOH_ATTEMPT_ID` it was started with, `None`: none).
 #[derive(Debug, Clone, PartialEq, Eq)]

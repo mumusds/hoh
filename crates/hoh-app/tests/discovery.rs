@@ -998,3 +998,115 @@ async fn test_028_02_a_baseline_test_command_killed_by_a_signal_is_incomplete() 
     host.shutdown().await;
     Ok(())
 }
+
+#[test]
+fn a_host_stop_with_a_member_the_host_adopted_ends_cleanly() -> R {
+    // DC-FLAKE35 (docs/adr/ADR-021.md decision 8d, "subreaper 与回收", DCF35R-407): the product's host (`hoh __host`
+    // through `main`, a user service) runs the confirmed `make test`, whose recipe leaves a member of its group behind
+    // a subshell that exits: the host, a subreaper, adopts it. A SIGTERM while it runs stops the host cleanly: the
+    // stop kills the group, and the member's zombie, the host's own, is reaped by the reaper that outlives the counted
+    // tasks, so the group is seen empty and nothing of the stop is left.
+    let world = World::new()?;
+    let member = world.root().join("member");
+    let index = brownfield(&world)?;
+    std::fs::remove_file(world.project().join("Cargo.toml"))?;
+    std::fs::write(
+        world.project().join("Makefile"),
+        format!(
+            "test:\n\t@sh -c '(sleep 600 </dev/null >/dev/null 2>&1 & echo $$! > {}.tmp; mv {}.tmp {}); \
+             sleep 600'\n",
+            member.display(),
+            member.display(),
+            member.display()
+        ),
+    )?;
+    world.git(&["add", "-A"])?;
+    world.git(&["commit", "-qm", "make test"])?;
+    // The product host has the world's PATH only: `make` linked into its tools.
+    let make = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("make"))
+        .find(|candidate| candidate.is_file())
+        .ok_or("no make on this machine's PATH")?;
+    std::os::unix::fs::symlink(make, world.tools().join("make"))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    // The run in DISCOVERING asks whether to run the tests, on an in-process host; the product host answers.
+    let run = runtime.block_on(async {
+        let (host, run) = approved(&world, &index).await?;
+        let entered = decide(
+            &world,
+            &host,
+            &run,
+            "discover",
+            world::transition("DISCOVERING"),
+        )
+        .await;
+        let asked = tests_question(&world, &host, &run).await;
+        host.shutdown().await;
+        assert!(
+            matches!(entered?, hoh_core::persistence::Decided::Applied { .. }),
+            "DISCOVERING"
+        );
+        asked?;
+        R::Ok(run)
+    })?;
+    let mut host = world::product_host::ProductHost::start(&world)?;
+    let (_, read) = host.call("GET", &format!("/v1/runs/{run}"), None)?;
+    let question = read["projection"]["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|q| q["reason"] == "baseline_tests")
+        .and_then(|q| q["question_id"].as_str())
+        .ok_or_else(|| format!("no baseline_tests question: {read}"))?
+        .to_owned();
+    host.command(
+        &run,
+        "answer-run",
+        "AnswerQuestion",
+        json!({"question_id": question, "answer": "run", "choice_id": "run"}),
+    )?;
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    let pid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&member)
+            && let Ok(pid) = text.trim().parse()
+        {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "the test command never left its member"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let parent = stat
+        .rsplit_once(") ")
+        .and_then(|(_, rest)| rest.split(' ').nth(1))
+        .ok_or("no parent")?
+        .to_owned();
+    assert_eq!(
+        parent,
+        host.pid.to_string(),
+        "premise: the member was adopted by the product host"
+    );
+    let code = host.terminate()?;
+    let log = host.log_text();
+    assert_eq!(code, Some(0), "the host's stop: {log}");
+    assert!(
+        !log.contains("the stop is incomplete")
+            && !log.contains("its process group was not seen empty"),
+        "{log}"
+    );
+    // The group was seen empty within the stop: the command's record is closed (the step that would say otherwise is
+    // the stop's to abort, so its line never reaches the log).
+    assert_eq!(
+        world.query(&format!(
+            "SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'run.baseline_process_ended'"
+        ))?,
+        "1",
+        "{log}"
+    );
+    Ok(())
+}
