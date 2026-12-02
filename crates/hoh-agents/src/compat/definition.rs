@@ -1,11 +1,14 @@
 //! The compat suite's definition (docs/adr/ADR-030.md decision 10, "套件集摘要"): the files whose tree digest is
 //! [`super::DEFINITION_SHA256`], beside the embedded fixtures ([`super::fixtures::FILES`]), each embedded here by a
 //! literal path and named by its path in the workspace. They are every other file under this crate's src/ (the request
-//! builders, the suite, the probe's validator, the adapters' replays, this file), the crate's Cargo.toml, the frame
-//! registries the replays judge by (src/known.rs) and `definition/cargo-lock.sha256`, the sha256 of the workspace's
-//! Cargo.lock, through which the dependencies count in. tests/compat_definition.rs fails on a file under src/ without
-//! an entry here (or, for a fixture, in fixtures.rs), on an entry that differs from its file and on a lock digest that
-//! is not the current lock's; refresh the digest, from the workspace root, with
+//! builders, the suite, the probe's validator, the adapters' replays, this file), the crate's Cargo.toml, the protocol
+//! family table (tests/fixtures/protocol/families.json), every known-frames.json under tests/fixtures/protocol and the
+//! reviewed definitions the table names (docs/adr/ADR-043.md decision 2, CR049-208), and
+//! `definition/cargo-lock.sha256`, the sha256 of the workspace's Cargo.lock, through which the dependencies count in.
+//! tests/compat_definition.rs fails on a file under src/ without an entry here (or, for a fixture, in fixtures.rs), on
+//! a missing or extra entry outside src/, on an entry that differs from its file, on a hash the family table records
+//! that is not its file's and on a lock digest that is not the current lock's; refresh the digest, from the workspace
+//! root, with
 //! `sha256sum Cargo.lock | cut -d' ' -f1 > crates/hoh-agents/src/compat/definition/cargo-lock.sha256`.
 
 /// The definition files but the embedded fixtures, by their path in the workspace.
@@ -73,6 +76,22 @@ pub(crate) const FILES: &[(&str, &[u8])] = &[
     (
         "crates/hoh-agents/src/compat/fixtures.rs",
         include_bytes!("fixtures.rs") as &[u8],
+    ),
+    (
+        "crates/hoh-agents/src/compat/public.rs",
+        include_bytes!("public.rs") as &[u8],
+    ),
+    (
+        "crates/hoh-agents/src/compat/public/keys.rs",
+        include_bytes!("public/keys.rs") as &[u8],
+    ),
+    (
+        "crates/hoh-agents/src/compat/public/tests.rs",
+        include_bytes!("public/tests.rs") as &[u8],
+    ),
+    (
+        "crates/hoh-agents/src/probe/closed.rs",
+        include_bytes!("../probe/closed.rs") as &[u8],
     ),
     (
         "crates/hoh-agents/src/compat/suite.rs",
@@ -183,5 +202,56 @@ pub(crate) const FILES: &[(&str, &[u8])] = &[
     (
         "tests/fixtures/protocol/pi/1.5.0/known-frames.json",
         include_bytes!("../../../../tests/fixtures/protocol/pi/1.5.0/known-frames.json") as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/families.json",
+        include_bytes!("../../../../tests/fixtures/protocol/families.json") as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
+        include_bytes!(
+            "../../../../tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json"
+        ) as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/families/codex-app-server-v1/reviewed-keys.json",
+        include_bytes!(
+            "../../../../tests/fixtures/protocol/families/codex-app-server-v1/reviewed-keys.json"
+        ) as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/families/codex-app-server-v1/schema-snapshot.json",
+        include_bytes!(
+            "../../../../tests/fixtures/protocol/families/codex-app-server-v1/schema-snapshot.json"
+        ) as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/families/codex-exec-v1/reviewed-keys.json",
+        include_bytes!(
+            "../../../../tests/fixtures/protocol/families/codex-exec-v1/reviewed-keys.json"
+        ) as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/families/pi-rpc-v1/reviewed-keys.json",
+        include_bytes!("../../../../tests/fixtures/protocol/families/pi-rpc-v1/reviewed-keys.json")
+            as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/claude/2.1.333/known-frames.json",
+        include_bytes!("../../../../tests/fixtures/protocol/claude/2.1.333/known-frames.json")
+            as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/codex/0.171.0/known-frames.json",
+        include_bytes!("../../../../tests/fixtures/protocol/codex/0.171.0/known-frames.json")
+            as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/pi/1.6.0/known-frames.json",
+        include_bytes!("../../../../tests/fixtures/protocol/pi/1.6.0/known-frames.json") as &[u8],
+    ),
+    (
+        "tests/fixtures/protocol/pi/1.6.1/known-frames.json",
+        include_bytes!("../../../../tests/fixtures/protocol/pi/1.6.1/known-frames.json") as &[u8],
     ),
 ];

@@ -15,6 +15,9 @@ use serde_json::Value;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Conformance {
     cases: BTreeMap<String, Vec<Finding>>,
+    /// What the tested App Server schema said for the public groups (docs/adr/ADR-043.md decisions 2 and 3): the
+    /// families it selects and their closed comparison; `None` without a schema reading.
+    pub public: Option<crate::compat::public::SchemaFacts>,
 }
 
 impl Conformance {
@@ -31,6 +34,9 @@ impl Conformance {
     pub(super) fn merge(&mut self, other: Conformance) {
         for (case, findings) in other.cases {
             self.cases.entry(case).or_default().extend(findings);
+        }
+        if other.public.is_some() {
+            self.public = other.public;
         }
     }
 }

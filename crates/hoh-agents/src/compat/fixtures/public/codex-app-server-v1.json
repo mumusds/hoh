@@ -1,0 +1,773 @@
+{
+ "synthetic": true,
+ "family": "codex-app-server-v1",
+ "derived_from": [
+  "tests/fixtures/protocol/codex/0.166.0/app-server-turn/stdout.jsonl",
+  "tests/fixtures/protocol/codex/0.166.0/app-server-interrupt/stdout.jsonl",
+  "tests/fixtures/protocol/codex/0.166.0/app-server-schema/ServerNotification.json"
+ ],
+ "cases": {
+  "message": {
+   "about": "item/started of an agentMessage is not public; its item/completed text is one complete message",
+   "frames": [
+    [
+     1,
+     {
+      "method": "item/started",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "agentMessage",
+        "id": "msg-1",
+        "text": "",
+        "phase": null
+       },
+       "startedAtMs": 1
+      },
+      "emittedAtMs": 1
+     }
+    ],
+    [
+     2,
+     {
+      "method": "item/completed",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "agentMessage",
+        "id": "msg-1",
+        "text": "Done.\nAll good",
+        "phase": null
+       },
+       "completedAtMs": 1
+      },
+      "emittedAtMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-app-server",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "item/started/agentMessage",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/item/started/agentMessage",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/item/started/agentMessage/first"
+    },
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/completed/msg-1",
+     "received_offset": 2,
+     "block_key": "message/msg-1",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "Done.\nAll good",
+     "complete": true
+    }
+   ]
+  },
+  "tool_start": {
+   "about": "commandExecution started: the command, input stream, named command",
+   "frames": [
+    [
+     1,
+     {
+      "method": "item/started",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "commandExecution",
+        "id": "call-1",
+        "command": "cat notes.txt",
+        "cwd": "/w",
+        "status": "inProgress",
+        "aggregatedOutput": null,
+        "exitCode": null,
+        "commandActions": []
+       },
+       "startedAtMs": 1
+      },
+      "emittedAtMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/started/call-1",
+     "received_offset": 1,
+     "block_key": "tool/call-1",
+     "stream": "input",
+     "kind": "tool_start",
+     "name": "command",
+     "text": "cat notes.txt"
+    }
+   ]
+  },
+  "tool_end": {
+   "about": "commandExecution completed: aggregatedOutput; a non-zero exitCode or failed status is tool_error, zero is none",
+   "frames": [
+    [
+     1,
+     {
+      "method": "item/completed",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "commandExecution",
+        "id": "call-1",
+        "command": "cat notes.txt",
+        "cwd": "/w",
+        "status": "failed",
+        "aggregatedOutput": "no such file\n",
+        "exitCode": 1,
+        "commandActions": []
+       },
+       "completedAtMs": 1
+      },
+      "emittedAtMs": 1
+     }
+    ],
+    [
+     2,
+     {
+      "method": "item/completed",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "commandExecution",
+        "id": "call-2",
+        "command": "cat notes.txt",
+        "cwd": "/w",
+        "status": "completed",
+        "aggregatedOutput": "body\n",
+        "exitCode": 0,
+        "commandActions": []
+       },
+       "completedAtMs": 1
+      },
+      "emittedAtMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/completed/call-1",
+     "received_offset": 1,
+     "block_key": "tool/call-1",
+     "stream": "output",
+     "kind": "tool_end",
+     "name": "command",
+     "text": "no such file\n",
+     "activity": "tool_error",
+     "complete": true
+    },
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/completed/call-2",
+     "received_offset": 2,
+     "block_key": "tool/call-2",
+     "stream": "output",
+     "kind": "tool_end",
+     "name": "command",
+     "text": "body\n",
+     "complete": true
+    }
+   ]
+  },
+  "error": {
+   "about": "an error notification: its message, redacted line by line; codexErrorInfo and details are not public",
+   "frames": [
+    [
+     1,
+     {
+      "method": "error",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "willRetry": false,
+       "error": {
+        "message": "stream disconnected\napi_key=sk-xxx",
+        "codexErrorInfo": "other",
+        "additionalDetails": null
+       }
+      },
+      "emittedAtMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "error/1",
+     "received_offset": 1,
+     "block_key": "error/1",
+     "kind": "diagnostic",
+     "activity": "error",
+     "text": "stream disconnected\n[redacted]",
+     "redacted": true
+    }
+   ]
+  },
+  "usage": {
+   "about": "thread/tokenUsage/updated: the total's input/output/total tokens and the context window; no cost; not final",
+   "frames": [
+    [
+     1,
+     {
+      "method": "thread/tokenUsage/updated",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "tokenUsage": {
+        "total": {
+         "inputTokens": 100,
+         "outputTokens": 20,
+         "totalTokens": 120,
+         "cachedInputTokens": 0,
+         "reasoningOutputTokens": 0,
+         "cacheWriteInputTokens": 0
+        },
+        "last": {
+         "inputTokens": 100,
+         "outputTokens": 20,
+         "totalTokens": 120,
+         "cachedInputTokens": 0,
+         "reasoningOutputTokens": 0,
+         "cacheWriteInputTokens": 0
+        },
+        "modelContextWindow": 258400
+       }
+      },
+      "emittedAtMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "usage/1",
+     "received_offset": 1,
+     "block_key": "usage/1",
+     "kind": "activity",
+     "activity": "usage",
+     "usage": {
+      "input_tokens": 100,
+      "output_tokens": 20,
+      "total_tokens": 120,
+      "cost_usd": null,
+      "context_limit": 258400
+     }
+    }
+   ]
+  },
+  "compaction": {
+   "about": "contextCompaction started is compacting, completed is compaction_completed",
+   "frames": [
+    [
+     1,
+     {
+      "method": "item/started",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "contextCompaction",
+        "id": "cmp-1"
+       },
+       "startedAtMs": 1
+      },
+      "emittedAtMs": 1
+     }
+    ],
+    [
+     2,
+     {
+      "method": "item/completed",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "contextCompaction",
+        "id": "cmp-1"
+       },
+       "completedAtMs": 1
+      },
+      "emittedAtMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/started/cmp-1",
+     "received_offset": 1,
+     "block_key": "activity/cmp-1",
+     "kind": "activity",
+     "activity": "compacting"
+    },
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/completed/cmp-1",
+     "received_offset": 2,
+     "block_key": "activity/cmp-1",
+     "kind": "activity",
+     "activity": "compaction_completed"
+    }
+   ]
+  },
+  "retry": {
+   "about": "an error with willRetry true is only the error diagnostic: no retry activity is made up",
+   "frames": [
+    [
+     1,
+     {
+      "method": "error",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "willRetry": true,
+       "error": {
+        "message": "Reconnecting... 1/5",
+        "codexErrorInfo": null,
+        "additionalDetails": null
+       }
+      },
+      "emittedAtMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "error/1",
+     "received_offset": 1,
+     "block_key": "error/1",
+     "kind": "diagnostic",
+     "activity": "error",
+     "text": "Reconnecting... 1/5"
+    }
+   ]
+  },
+  "malformed": {
+   "about": "a completed commandExecution without its id gives no part, one diagnostic",
+   "frames": [
+    [
+     1,
+     {
+      "method": "item/completed",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "completedAtMs": 1,
+       "item": {
+        "type": "commandExecution",
+        "command": "ls",
+        "status": "completed",
+        "aggregatedOutput": "x",
+        "exitCode": 0
+       }
+      },
+      "emittedAtMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-app-server",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "item/completed/commandExecution",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/item/completed/commandExecution",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/item/completed/commandExecution/first"
+    }
+   ]
+  },
+  "unknown": {
+   "about": "an unknown notification twice: the first diagnostic counts 1, the end summary 2",
+   "frames": [
+    [
+     1,
+     {
+      "method": "hoh/future",
+      "params": {},
+      "emittedAtMs": 1
+     }
+    ],
+    [
+     2,
+     {
+      "method": "hoh/future",
+      "params": {},
+      "emittedAtMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-app-server",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "hoh/future",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/hoh/future",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/hoh/future/first"
+    },
+    {
+     "native_stream": "codex-app-server",
+     "received_offset": 2,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "hoh/future",
+     "count": 2,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/hoh/future",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/hoh/future/summary/2",
+     "complete": true
+    }
+   ]
+  },
+  "interrupted": {
+   "about": "a delta and then the end: the line is published, the held tail at the end, never complete",
+   "frames": [
+    [
+     1,
+     {
+      "method": "item/agentMessage/delta",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "itemId": "msg-2",
+       "delta": "First line\nsecond"
+      },
+      "emittedAtMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "delta/msg-2/1",
+     "received_offset": 1,
+     "block_key": "message/msg-2",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "First line\n"
+    },
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "tail/message/msg-2/11",
+     "received_offset": 1,
+     "block_key": "message/msg-2",
+     "first_offset": 11,
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "second"
+    }
+   ]
+  },
+  "delta": {
+   "about": "deltas publish up to the last newline; the completion adds only the received text's continuation, complete",
+   "frames": [
+    [
+     1,
+     {
+      "method": "item/agentMessage/delta",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "itemId": "msg-3",
+       "delta": "Hel"
+      },
+      "emittedAtMs": 1
+     }
+    ],
+    [
+     2,
+     {
+      "method": "item/agentMessage/delta",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "itemId": "msg-3",
+       "delta": "lo\nWor"
+      },
+      "emittedAtMs": 1
+     }
+    ],
+    [
+     3,
+     {
+      "method": "item/completed",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "agentMessage",
+        "id": "msg-3",
+        "text": "Hello\nWorld",
+        "phase": null
+       },
+       "completedAtMs": 1
+      },
+      "emittedAtMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "delta/msg-3/2",
+     "received_offset": 2,
+     "block_key": "message/msg-3",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "Hello\n"
+    },
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/completed/msg-3",
+     "received_offset": 3,
+     "block_key": "message/msg-3",
+     "first_offset": 6,
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "World",
+     "complete": true
+    }
+   ]
+  },
+  "wait_absent": {
+   "about": "turn lifecycle notifications: diagnostics only, no wait activity",
+   "frames": [
+    [
+     1,
+     {
+      "method": "turn/started",
+      "params": {
+       "threadId": "t",
+       "turn": {
+        "id": "r",
+        "status": "inProgress",
+        "items": []
+       }
+      },
+      "emittedAtMs": 1
+     }
+    ],
+    [
+     2,
+     {
+      "method": "turn/completed",
+      "params": {
+       "threadId": "t",
+       "turn": {
+        "id": "r",
+        "status": "completed",
+        "items": []
+       }
+      },
+      "emittedAtMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-app-server",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "turn/started",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/turn/started",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn/started/first"
+    },
+    {
+     "native_stream": "codex-app-server",
+     "received_offset": 2,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "turn/completed",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/turn/completed",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn/completed/first"
+    }
+   ]
+  }
+ },
+ "reviewed_keys": {
+  "accept": [
+   {
+    "method": "item/completed",
+    "params": {
+     "threadId": "t",
+     "turnId": "r",
+     "item": {
+      "type": "agentMessage",
+      "id": "m",
+      "text": "x",
+      "phase": null,
+      "delivery": null,
+      "memoryCitation": null,
+      "questions": null,
+      "startedAtMs": 1,
+      "completedAtMs": 2
+     },
+     "completedAtMs": 1
+    },
+    "emittedAtMs": 1
+   },
+   {
+    "method": "item/started",
+    "params": {
+     "threadId": "t",
+     "turnId": "r",
+     "item": {
+      "type": "mcpToolCall",
+      "id": "m",
+      "tool": "t",
+      "server": "s",
+      "status": "inProgress",
+      "arguments": {
+       "path": "a",
+       "x_future_argument": 1
+      },
+      "result": null
+     },
+     "startedAtMs": 1
+    },
+    "emittedAtMs": 1
+   },
+   {
+    "method": "thread/tokenUsage/updated",
+    "params": {
+     "threadId": "t",
+     "turnId": "r",
+     "tokenUsage": {
+      "total": {
+       "inputTokens": 1,
+       "outputTokens": 1,
+       "totalTokens": 2,
+       "cachedInputTokens": 0,
+       "reasoningOutputTokens": 0,
+       "cacheWriteInputTokens": 0
+      },
+      "last": {
+       "inputTokens": 1,
+       "outputTokens": 1,
+       "totalTokens": 2,
+       "cachedInputTokens": 0,
+       "reasoningOutputTokens": 0,
+       "cacheWriteInputTokens": 0
+      },
+      "modelContextWindow": null
+     }
+    },
+    "emittedAtMs": 1
+   },
+   {
+    "method": "item/completed",
+    "params": {
+     "threadId": "t",
+     "turnId": "r",
+     "item": {
+      "type": "reasoning",
+      "id": "r",
+      "summary": [],
+      "x_private": 1
+     },
+     "completedAtMs": 1
+    },
+    "emittedAtMs": 1
+   }
+  ],
+  "reject": [
+   {
+    "method": "item/completed",
+    "params": {
+     "threadId": "t",
+     "turnId": "r",
+     "item": {
+      "type": "agentMessage",
+      "id": "m",
+      "text": "x",
+      "moderation": null
+     },
+     "completedAtMs": 1
+    },
+    "emittedAtMs": 1
+   },
+   {
+    "method": "item/completed",
+    "params": {
+     "threadId": "t",
+     "turnId": "r",
+     "completedAtMs": 1,
+     "contentTokenCount": 3,
+     "item": {
+      "type": "agentMessage",
+      "id": "m",
+      "text": "x"
+     }
+    },
+    "emittedAtMs": 1
+   },
+   {
+    "method": "item/started",
+    "params": {
+     "threadId": "t",
+     "turnId": "r",
+     "item": {
+      "type": "mcpToolCall",
+      "id": "m",
+      "tool": "t",
+      "arguments": {},
+      "environmentId": "e"
+     },
+     "startedAtMs": 1
+    },
+    "emittedAtMs": 1
+   },
+   {
+    "method": "item/agentMessage/delta",
+    "params": {
+     "threadId": "t",
+     "turnId": "r",
+     "itemId": "m",
+     "delta": "x",
+     "x_future": 1
+    },
+    "emittedAtMs": 1
+   },
+   {
+    "method": "item/completed",
+    "params": {
+     "threadId": "t",
+     "turnId": "r",
+     "item": {
+      "type": "commandExecution",
+      "id": "c",
+      "command": "cat notes.txt",
+      "cwd": "/w",
+      "status": "completed",
+      "aggregatedOutput": "x",
+      "exitCode": "0",
+      "commandActions": []
+     },
+     "completedAtMs": 1
+    },
+    "emittedAtMs": 1
+   }
+  ]
+ }
+}

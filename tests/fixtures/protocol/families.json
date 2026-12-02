@@ -1,0 +1,716 @@
+{
+ "schema_version": "1.0",
+ "sentinel": "_unselected",
+ "families": [
+  {
+   "id": "claude-stream-json-v1",
+   "agent": "claude",
+   "transport": "stream-json",
+   "mapping_revision": 1,
+   "active": true,
+   "normalizer_version": "2.1.318",
+   "reference_versions": [
+    {
+     "version": "2.1.317",
+     "role": "shared-history",
+     "provenance": {
+      "path": "tests/fixtures/protocol/claude/2.1.317/provenance.json",
+      "sha256": "f73e1f8e9ed6435fe14db64791b5c811a9f9ff3d84c3547142fcba1ebd2aff02"
+     },
+     "known_frames": null,
+     "recordings": [],
+     "evidence": "recorded with the same four cases as 2.1.318 (same frame types after SIGINT and in success, identical --help; tests/fixtures/protocol/README.md); no known-frames of its own"
+    },
+    {
+     "version": "2.1.318",
+     "role": "recorded-reference",
+     "provenance": {
+      "path": "tests/fixtures/protocol/claude/2.1.318/provenance.json",
+      "sha256": "487b3d12ed129f3abb071c089fcdc206fa261d43641d0648275f3671d1f2bf52"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/claude/2.1.318/known-frames.json",
+      "sha256": "e84b4674712ec92252f0c959ff44e9efb0fd17abf68bbeefdd5a2ee3a60f9c04"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/claude/2.1.318/tool-success/stdout.jsonl",
+       "sha256": "9d9ab0c73d6e2cb9b94d2be863427f6a9b43d97e824a03fa48a44ae50779d5d4"
+      },
+      {
+       "path": "tests/fixtures/protocol/claude/2.1.318/success/stdout.jsonl",
+       "sha256": "592ef8d162f4fa47194bcada7ae85ff8e849076c902916f9c024195c8747f8eb"
+      },
+      {
+       "path": "tests/fixtures/protocol/claude/2.1.318/max-turns-error/stdout.jsonl",
+       "sha256": "c3a3ea12ae7c1cc181c686827a2372aa588eff1bb39e58f76fd809a020425e4f"
+      },
+      {
+       "path": "tests/fixtures/protocol/claude/2.1.318/sigint-cancel/stdout.jsonl",
+       "sha256": "32bb60844fde66ad9bb384e2c54ed323022b3d4582b1fd1e1fd17a4c6fa23f5b"
+      }
+     ],
+     "evidence": "the reference recordings and the field table docs/m4-native-public-streams.md"
+    },
+    {
+     "version": "2.1.333",
+     "role": "joined",
+     "provenance": {
+      "path": "tests/fixtures/protocol/claude/2.1.333/provenance.json",
+      "sha256": "fdf2db5b8b1cfd87cccf55847dd024395c02e89b05a7b74e3591573f7bfbb5df"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/claude/2.1.333/known-frames.json",
+      "sha256": "559aa9589142236f791c9fad85148010632c7e95d68e706ca1e4a1cadc0bdb8d"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/claude/2.1.333/read-file-success/stdout.jsonl",
+       "sha256": "566c6888f74678e90e7f16a020c762985737155372982bfbcf94b602e5f4d082"
+      }
+     ],
+     "evidence": "M4-T11 S1-c: every projected object of read-file-success (assistant/user envelopes, message, text/tool_use/tool_result blocks, result, result.usage, modelUsage values) has 2.1.318's keys but result.written_at (a timestamp, reviewed_ignored) and the Read tool_result without the optional is_error (mapped; absent is no error and no success claim); --help option set equal to 2.1.318's; known-frames adds six system subtypes, drops system/hook_callback (kept known through 2.1.318)"
+    }
+   ],
+   "known_frames": [
+    {
+     "path": "tests/fixtures/protocol/claude/2.1.318/known-frames.json",
+     "sections": [
+      [
+       "frames"
+      ]
+     ]
+    },
+    {
+     "path": "tests/fixtures/protocol/claude/2.1.333/known-frames.json",
+     "sections": [
+      [
+       "frames"
+      ]
+     ]
+    }
+   ],
+   "fixtures": [
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/claude/success.jsonl",
+     "sha256": "d8a86a734e470abb4d5ad3c2e833fe53bc06c24ccb8a747254176de903dc9b16",
+     "transport": "stream-json",
+     "reference_version": "2.1.318",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/claude/failure.jsonl",
+     "sha256": "20ef389c8d50b611f734cdead3222bde1d1c3f3b176cde3c292226c0747fa0ec",
+     "transport": "stream-json",
+     "reference_version": "2.1.318",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/claude/cancel.jsonl",
+     "sha256": "cb1b7ad0542f7f876d9ad67e8deeacde65f4781248040beb3c6f00dfced1c63d",
+     "transport": "stream-json",
+     "reference_version": "2.1.318",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/claude/compaction.jsonl",
+     "sha256": "21ba340af24880e90274b7ce2885380932057ab2e5a70ee157e23f7251cfca07",
+     "transport": "stream-json",
+     "reference_version": "2.1.318",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/claude/tool.jsonl",
+     "sha256": "a7f06110e8bec9c9c12ce1c7b24cb8321082acc78155b896aad1f828fdbcf8c5",
+     "transport": "stream-json",
+     "reference_version": "2.1.318",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/claude/unknown_fields.jsonl",
+     "sha256": "9f7bc1af61bc2c649bf6a72359a8f5742b74a2a94369f1e712679cae81af36d6",
+     "transport": "stream-json",
+     "reference_version": "2.1.318",
+     "source": "synthetic"
+    }
+   ],
+   "public_fixture": {
+    "path": "crates/hoh-agents/src/compat/fixtures/public/claude-stream-json-v1.json",
+    "sha256": "aa7355d3240229ebfa0dfcb0fae96623128f158e485da1afb3e8c091b9b911c2"
+   },
+   "public_derived_from": [
+    {
+     "path": "tests/fixtures/protocol/claude/2.1.318/tool-success/stdout.jsonl",
+     "sha256": "9d9ab0c73d6e2cb9b94d2be863427f6a9b43d97e824a03fa48a44ae50779d5d4"
+    },
+    {
+     "path": "tests/fixtures/protocol/claude/2.1.318/max-turns-error/stdout.jsonl",
+     "sha256": "c3a3ea12ae7c1cc181c686827a2372aa588eff1bb39e58f76fd809a020425e4f"
+    },
+    {
+     "path": "tests/fixtures/protocol/claude/2.1.333/read-file-success/stdout.jsonl",
+     "sha256": "566c6888f74678e90e7f16a020c762985737155372982bfbcf94b602e5f4d082"
+    }
+   ],
+   "reviewed_keys": {
+    "path": "tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
+    "sha256": "48189ae2827a2150d1b268c57b0cc888a9298539945f6ac9e6cf6bbed7e6bc25"
+   },
+   "selection": {
+    "kind": "active"
+   },
+   "applicability": {
+    "message": "mapped",
+    "delta": "unmapped",
+    "tool": "mapped",
+    "error": "mapped",
+    "usage": "mapped",
+    "compaction": "mapped",
+    "retry": "unmapped",
+    "wait": "absent"
+   },
+   "cases": [
+    "family_selection",
+    "message",
+    "tool_start",
+    "tool_end",
+    "error",
+    "usage",
+    "compaction",
+    "retry",
+    "malformed",
+    "unknown",
+    "interrupted",
+    "delta_absent",
+    "wait_absent",
+    "reviewed_keys"
+   ]
+  },
+  {
+   "id": "codex-app-server-v1",
+   "agent": "codex",
+   "transport": "app-server",
+   "mapping_revision": 1,
+   "active": true,
+   "normalizer_version": "0.166.0",
+   "reference_versions": [
+    {
+     "version": "0.166.0",
+     "role": "recorded-reference",
+     "provenance": {
+      "path": "tests/fixtures/protocol/codex/0.166.0/provenance.json",
+      "sha256": "b3e627b65741891b5234dbc0c86d5ed4f27e6c93df4e46ffcc18ab9535d2187e"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/codex/0.166.0/known-frames.json",
+      "sha256": "c0f4938c1ab10ebde1047defcc24e3fbf68e0dbed5670b5de7e98ef58092d439"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/codex/0.166.0/app-server-turn/stdout.jsonl",
+       "sha256": "38d5136ed8e92a11c6b12c4b362a84185ff03af17154275532189034a06fd45a"
+      },
+      {
+       "path": "tests/fixtures/protocol/codex/0.166.0/app-server-interrupt/stdout.jsonl",
+       "sha256": "dbd80309f14e305c62b1a2d8881b13afca82ee2a9d95ca786ddac19480ec432e"
+      },
+      {
+       "path": "tests/fixtures/protocol/codex/0.166.0/app-server-schema/ServerNotification.json",
+       "sha256": "cc06d031345c7f1f08f0ac8ccb42d889b3246fadada1aabdf4688027975efad7"
+      }
+     ],
+     "evidence": "the reference recordings, the exported ServerNotification.json (the snapshot's source) and the field table"
+    }
+   ],
+   "known_frames": [
+    {
+     "path": "tests/fixtures/protocol/codex/0.166.0/known-frames.json",
+     "sections": [
+      [
+       "app_server",
+       "notifications"
+      ],
+      [
+       "app_server",
+       "requests"
+      ]
+     ]
+    }
+   ],
+   "fixtures": [
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/codex/success.jsonl",
+     "sha256": "35ba58d495f3f11c1c49b59911a67ccbec471b9105555ae242445e3b1a369047",
+     "transport": "app-server",
+     "reference_version": "0.166.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/codex/failure.jsonl",
+     "sha256": "03360fda9b5e123ba4a9bb78474bbed1665494486e51bfa02d4f6dc279414f6d",
+     "transport": "app-server",
+     "reference_version": "0.166.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/codex/cancel.jsonl",
+     "sha256": "bd46a1f28a175dbdc5f2f68053a0bdef904c1674ea9f194e240c2092e808ea0e",
+     "transport": "app-server",
+     "reference_version": "0.166.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/codex/compaction.jsonl",
+     "sha256": "80350617aaf4a283a253b3ce1c4b808148eabeb2d8ed691656ed74f585538fd0",
+     "transport": "app-server",
+     "reference_version": "0.166.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/codex/tool.jsonl",
+     "sha256": "b68ac4bddcd639c29836d0340f97d8755c76f9d5c54723acd3155e74b9eb3ccf",
+     "transport": "app-server",
+     "reference_version": "0.166.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/codex/unknown_fields.jsonl",
+     "sha256": "1018182954b77e89d66d8718ec7c5ef1ab55b51e8fb14cf287a1d4ff1695b113",
+     "transport": "app-server",
+     "reference_version": "0.166.0",
+     "source": "synthetic"
+    }
+   ],
+   "public_fixture": {
+    "path": "crates/hoh-agents/src/compat/fixtures/public/codex-app-server-v1.json",
+    "sha256": "5df747641880feed4bae0e4ce7d69909075dbdf7d27c9867c636894a31dae03b"
+   },
+   "public_derived_from": [
+    {
+     "path": "tests/fixtures/protocol/codex/0.166.0/app-server-turn/stdout.jsonl",
+     "sha256": "38d5136ed8e92a11c6b12c4b362a84185ff03af17154275532189034a06fd45a"
+    },
+    {
+     "path": "tests/fixtures/protocol/codex/0.166.0/app-server-interrupt/stdout.jsonl",
+     "sha256": "dbd80309f14e305c62b1a2d8881b13afca82ee2a9d95ca786ddac19480ec432e"
+    },
+    {
+     "path": "tests/fixtures/protocol/codex/0.166.0/app-server-schema/ServerNotification.json",
+     "sha256": "cc06d031345c7f1f08f0ac8ccb42d889b3246fadada1aabdf4688027975efad7"
+    }
+   ],
+   "reviewed_keys": {
+    "path": "tests/fixtures/protocol/families/codex-app-server-v1/reviewed-keys.json",
+    "sha256": "889ad61f49e09df0ade28e81b46d0adef3aeaab3b2444fc7876302543323a56b"
+   },
+   "schema_snapshot": {
+    "path": "tests/fixtures/protocol/families/codex-app-server-v1/schema-snapshot.json",
+    "sha256": "e74c5b416c3deec22e8667700a47a13cf260b57d358d5f804d9eab1afa61efc6"
+   },
+   "selection": {
+    "kind": "schema",
+    "file": "ServerNotification.json",
+    "methods": [
+     "error",
+     "item/agentMessage/delta",
+     "item/completed",
+     "item/started",
+     "thread/tokenUsage/updated"
+    ],
+    "methods_absent": [],
+    "thread_item_types": [
+     "agentMessage",
+     "collabAgentToolCall",
+     "commandExecution",
+     "contextCompaction",
+     "dynamicToolCall",
+     "mcpToolCall",
+     "userMessage"
+    ]
+   },
+   "applicability": {
+    "message": "mapped",
+    "delta": "mapped",
+    "tool": "mapped",
+    "error": "mapped",
+    "usage": "mapped",
+    "compaction": "mapped",
+    "retry": "unmapped",
+    "wait": "absent"
+   },
+   "cases": [
+    "family_selection",
+    "message",
+    "tool_start",
+    "tool_end",
+    "error",
+    "usage",
+    "compaction",
+    "retry",
+    "malformed",
+    "unknown",
+    "interrupted",
+    "delta",
+    "wait_absent",
+    "schema_closed",
+    "reviewed_keys"
+   ]
+  },
+  {
+   "id": "codex-exec-v1",
+   "agent": "codex",
+   "transport": "exec",
+   "mapping_revision": 1,
+   "active": true,
+   "normalizer_version": "0.166.0",
+   "reference_versions": [
+    {
+     "version": "0.166.0",
+     "role": "recorded-reference",
+     "provenance": {
+      "path": "tests/fixtures/protocol/codex/0.166.0/provenance.json",
+      "sha256": "b3e627b65741891b5234dbc0c86d5ed4f27e6c93df4e46ffcc18ab9535d2187e"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/codex/0.166.0/known-frames.json",
+      "sha256": "c0f4938c1ab10ebde1047defcc24e3fbf68e0dbed5670b5de7e98ef58092d439"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/codex/0.166.0/exec/stdout.jsonl",
+       "sha256": "e2dacf473d87de537150a0b7d38e45e02f32e9f6ffcaed7f3235678c7b127cd5"
+      },
+      {
+       "path": "tests/fixtures/protocol/codex/0.166.0/exec-turn-failed/stdout.jsonl",
+       "sha256": "6ecac0aef9f74aa01a4e9a0e47bf8b98ef2b43d1beba6b478d5cbb750b57476b"
+      }
+     ],
+     "evidence": "the reference recordings and the field table"
+    },
+    {
+     "version": "0.171.0",
+     "role": "joined",
+     "provenance": {
+      "path": "tests/fixtures/protocol/codex/0.171.0/provenance.json",
+      "sha256": "26fa8707f21268544d24bcf341801aa7168aa9d0b21118f2e32c26a96cc8d275"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/codex/0.171.0/known-frames.json",
+      "sha256": "235b55ed4de7a39a2c52388d6ed721f0106642c7ff86aef17faecf1998aefccb"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/codex/0.171.0/exec-read-file-success/stdout.jsonl",
+       "sha256": "78a5a81defdddbff67aa1e868504a0206e7a3ae49a994121b71b57c7568aacab"
+      }
+     ],
+     "evidence": "M4-T11 S1-c: agent_message, command_execution, error item, turn.completed and its usage have 0.166.0's keys; codex-rs/exec/src/exec_events.rs is byte-identical at rust-v0.166.0 and rust-v0.171.0 (sha256 dafa872d7e86a099e56e28a329dcb9c03db90ed768c3b88cca8c91d46dc1d0e5, research R section 4.2); exec --help adds only launch options (--remote, --remote-auth-token-env, --trust); the exec registry has the same eight types"
+    }
+   ],
+   "known_frames": [
+    {
+     "path": "tests/fixtures/protocol/codex/0.166.0/known-frames.json",
+     "sections": [
+      [
+       "exec"
+      ]
+     ]
+    },
+    {
+     "path": "tests/fixtures/protocol/codex/0.171.0/known-frames.json",
+     "sections": [
+      [
+       "exec"
+      ]
+     ]
+    }
+   ],
+   "fixtures": [
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/codex-exec/success.jsonl",
+     "sha256": "06691732af7bf9e374e1a9b4a4a9716907b96cf18e2d54c15df5a7e1ebd5c88e",
+     "transport": "exec",
+     "reference_version": "0.166.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/codex-exec/failure.jsonl",
+     "sha256": "0b1258ed9fbbe0c1960665835a5e8b9cc0826844a6ddaeec7c92bb009e6488c9",
+     "transport": "exec",
+     "reference_version": "0.166.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/codex-exec/cancel.jsonl",
+     "sha256": "c13691c5393abc6220f9e3636c2e5ab48016b0e92a39ce9cea01c21010b075e8",
+     "transport": "exec",
+     "reference_version": "0.166.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/codex-exec/compaction.jsonl",
+     "sha256": "e02dcabc0a47e04a9c866b8e0297591b1fb5651cbe46b7e299907ada37458018",
+     "transport": "exec",
+     "reference_version": "0.166.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/codex-exec/tool.jsonl",
+     "sha256": "c84f3f02ff65fd307a65a42f47f083276358f01f71a530347a0a5838e7aaebbe",
+     "transport": "exec",
+     "reference_version": "0.166.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/codex-exec/unknown_fields.jsonl",
+     "sha256": "6b7bc304f2dc5f7b0be3b2ec5be7660334b94c4f1faa768ae254e0ee7c83e8d1",
+     "transport": "exec",
+     "reference_version": "0.166.0",
+     "source": "synthetic"
+    }
+   ],
+   "public_fixture": {
+    "path": "crates/hoh-agents/src/compat/fixtures/public/codex-exec-v1.json",
+    "sha256": "29f436e6d5b77ab15ca8f9a6c19ee2057d0348f46b8d49ad596d1ab1eb703884"
+   },
+   "public_derived_from": [
+    {
+     "path": "tests/fixtures/protocol/codex/0.166.0/exec/stdout.jsonl",
+     "sha256": "e2dacf473d87de537150a0b7d38e45e02f32e9f6ffcaed7f3235678c7b127cd5"
+    },
+    {
+     "path": "tests/fixtures/protocol/codex/0.166.0/exec-turn-failed/stdout.jsonl",
+     "sha256": "6ecac0aef9f74aa01a4e9a0e47bf8b98ef2b43d1beba6b478d5cbb750b57476b"
+    },
+    {
+     "path": "tests/fixtures/protocol/codex/0.171.0/exec-read-file-success/stdout.jsonl",
+     "sha256": "78a5a81defdddbff67aa1e868504a0206e7a3ae49a994121b71b57c7568aacab"
+    }
+   ],
+   "reviewed_keys": {
+    "path": "tests/fixtures/protocol/families/codex-exec-v1/reviewed-keys.json",
+    "sha256": "9d42ff3dbcaa09f0283aca297730ca270b6472e5a9d9f242c22b2869fe294438"
+   },
+   "selection": {
+    "kind": "active"
+   },
+   "applicability": {
+    "message": "mapped",
+    "delta": "absent",
+    "tool": "mapped",
+    "error": "mapped",
+    "usage": "mapped",
+    "compaction": "absent",
+    "retry": "absent",
+    "wait": "absent"
+   },
+   "cases": [
+    "family_selection",
+    "message",
+    "tool_start",
+    "tool_end",
+    "error",
+    "usage",
+    "compaction",
+    "retry",
+    "malformed",
+    "unknown",
+    "interrupted",
+    "delta_absent",
+    "wait_absent",
+    "reviewed_keys"
+   ]
+  },
+  {
+   "id": "pi-rpc-v1",
+   "agent": "pi",
+   "transport": "rpc",
+   "mapping_revision": 1,
+   "active": true,
+   "normalizer_version": "1.6.0",
+   "reference_versions": [
+    {
+     "version": "1.5.0",
+     "role": "shared-history",
+     "provenance": {
+      "path": "tests/fixtures/protocol/pi/1.5.0/provenance.json",
+      "sha256": "6073c104de42690b6a2137f7963151f2fb7843beb8ef898f9676821d18e49c09"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/pi/1.5.0/known-frames.json",
+      "sha256": "35dee1f5b31044c9c2a6f59ad656379752f8bcf2e018ac6dd5d2543dae721aa1"
+     },
+     "recordings": [],
+     "evidence": "the built-in registry's source until M4-T11; its keys equal 1.6.0's (known.rs test)"
+    },
+    {
+     "version": "1.6.0",
+     "role": "recorded-reference",
+     "provenance": {
+      "path": "tests/fixtures/protocol/pi/1.6.0/provenance.json",
+      "sha256": "fcf4f67f5b7bb7eb2eb2a7734eeffbbf8d7b8a6a65aa0574f4d69f1960f35c3d"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/pi/1.6.0/known-frames.json",
+      "sha256": "475f948825f867a13345f08758faf24dd928616b56771cff6a630bbf3355a143"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/pi/1.6.0/rpc-prompt/stdout.jsonl",
+       "sha256": "d1c2f6c375e0a80010b1060fe49b0547eaa2f3a3f45b283f77a1eae9b5d7b3d7"
+      },
+      {
+       "path": "tests/fixtures/protocol/pi/1.6.0/rpc-abort/stdout.jsonl",
+       "sha256": "f2920cf60e8e27ed91688475d976379c6fb41e72a395732cf5123c23e000ed0b"
+      },
+      {
+       "path": "tests/fixtures/protocol/pi/1.6.0/rpc-invalid-model/stdout.jsonl",
+       "sha256": "2f9b888c2b529530326b7751769f844672be3fa3f191b18c73a23ef9442053de"
+      }
+     ],
+     "evidence": "the reference recordings and the field table"
+    },
+    {
+     "version": "1.6.1",
+     "role": "joined",
+     "provenance": {
+      "path": "tests/fixtures/protocol/pi/1.6.1/provenance.json",
+      "sha256": "5c8ed8f8b99be58dfeee2108c4343c5227a5ed9cb9a5e352decc614c3610c760"
+     },
+     "known_frames": {
+      "path": "tests/fixtures/protocol/pi/1.6.1/known-frames.json",
+      "sha256": "b9f25ac128a92603e66554ca97c67933d5cdc54ff1b670b89ee3f8bbe4e93af6"
+     },
+     "recordings": [
+      {
+       "path": "tests/fixtures/protocol/pi/1.6.1/rpc-read-file-success/stdout.jsonl",
+       "sha256": "91ad7cfc6dd127759b656f3eb0f361f3a9d9f30e1fdab187706a9fd065e23c44"
+      }
+     ],
+     "evidence": "M4-T11 S1-c: message_start/update/end, agent_* keys equal 1.6.0's; the first recorded tool frames' durationMs and result.structuredContent are reviewed_ignored from pi-agent-core dist/types.d.ts (AgentEvent, AgentToolResult), byte-identical in 1.6.0 and 1.6.1 (sha256 dbdda5a3f7d873b07c9aa0502ab165672d898c9114767a95c28e987daab0075d); known-frames equal 1.6.0's (26 keys); built-in --help options equal"
+    }
+   ],
+   "known_frames": [
+    {
+     "path": "tests/fixtures/protocol/pi/1.5.0/known-frames.json",
+     "sections": [
+      [
+       "frames"
+      ]
+     ]
+    },
+    {
+     "path": "tests/fixtures/protocol/pi/1.6.0/known-frames.json",
+     "sections": [
+      [
+       "frames"
+      ]
+     ]
+    },
+    {
+     "path": "tests/fixtures/protocol/pi/1.6.1/known-frames.json",
+     "sections": [
+      [
+       "frames"
+      ]
+     ]
+    }
+   ],
+   "fixtures": [
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/pi/success.jsonl",
+     "sha256": "42777c561955a624de97e090d49e795f5d648618c84dd91d1e8541438eb27a01",
+     "transport": "rpc",
+     "reference_version": "1.5.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/pi/failure.jsonl",
+     "sha256": "2040317d23ab6fdbeae3074fb113003fb11599234093027e43e34daee7fc5456",
+     "transport": "rpc",
+     "reference_version": "1.5.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/pi/cancel.jsonl",
+     "sha256": "72982d5ffe09e16af77dbf0cce208e70c8a191765d9a9e0e0f72a55377036fbc",
+     "transport": "rpc",
+     "reference_version": "1.5.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/pi/compaction.jsonl",
+     "sha256": "ea962ea2c52f31cf0caa2bfb873474e2caf7e346cb6aff8fa98d567f11a7413f",
+     "transport": "rpc",
+     "reference_version": "1.5.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/pi/tool.jsonl",
+     "sha256": "692491af0d6a4560f0c0fd67509f0fa0739ed5b23b8dd35256e0a13853d5de3e",
+     "transport": "rpc",
+     "reference_version": "1.5.0",
+     "source": "synthetic"
+    },
+    {
+     "path": "crates/hoh-agents/src/compat/fixtures/pi/unknown_fields.jsonl",
+     "sha256": "c1ae59a1a0c4d393b135aeb1bede1f84c44249cf031961eef3838fb0ac231f33",
+     "transport": "rpc",
+     "reference_version": "1.5.0",
+     "source": "synthetic"
+    }
+   ],
+   "public_fixture": {
+    "path": "crates/hoh-agents/src/compat/fixtures/public/pi-rpc-v1.json",
+    "sha256": "69bcef12b2ed13336aac6178ef1f406f3926a3553bc294f9ae9d1b77b429f445"
+   },
+   "public_derived_from": [
+    {
+     "path": "tests/fixtures/protocol/pi/1.6.0/rpc-prompt/stdout.jsonl",
+     "sha256": "d1c2f6c375e0a80010b1060fe49b0547eaa2f3a3f45b283f77a1eae9b5d7b3d7"
+    },
+    {
+     "path": "tests/fixtures/protocol/pi/1.6.0/rpc-invalid-model/stdout.jsonl",
+     "sha256": "2f9b888c2b529530326b7751769f844672be3fa3f191b18c73a23ef9442053de"
+    },
+    {
+     "path": "tests/fixtures/protocol/pi/1.6.1/rpc-read-file-success/stdout.jsonl",
+     "sha256": "91ad7cfc6dd127759b656f3eb0f361f3a9d9f30e1fdab187706a9fd065e23c44"
+    }
+   ],
+   "reviewed_keys": {
+    "path": "tests/fixtures/protocol/families/pi-rpc-v1/reviewed-keys.json",
+    "sha256": "a8fba247a015d2e47e4b8fe1a0af3990eb591dc91fc1376d9a78f95b58f9dd55"
+   },
+   "selection": {
+    "kind": "active"
+   },
+   "applicability": {
+    "message": "mapped",
+    "delta": "mapped",
+    "tool": "mapped",
+    "error": "mapped",
+    "usage": "mapped",
+    "compaction": "mapped",
+    "retry": "mapped",
+    "wait": "absent"
+   },
+   "cases": [
+    "family_selection",
+    "message",
+    "tool_start",
+    "tool_end",
+    "error",
+    "usage",
+    "compaction",
+    "retry",
+    "malformed",
+    "unknown",
+    "interrupted",
+    "delta",
+    "wait_absent",
+    "reviewed_keys"
+   ]
+  }
+ ]
+}

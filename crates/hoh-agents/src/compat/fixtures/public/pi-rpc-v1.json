@@ -1,0 +1,884 @@
+{
+ "synthetic": true,
+ "family": "pi-rpc-v1",
+ "derived_from": [
+  "tests/fixtures/protocol/pi/1.6.0/rpc-prompt/stdout.jsonl",
+  "tests/fixtures/protocol/pi/1.6.0/rpc-invalid-model/stdout.jsonl",
+  "tests/fixtures/protocol/pi/1.6.1/rpc-read-file-success/stdout.jsonl"
+ ],
+ "cases": {
+  "message": {
+   "about": "message_start (private), a text delta to the last newline, the end's continuation complete with its model, then its usage",
+   "frames": [
+    [
+     1,
+     {
+      "type": "message_start",
+      "message": {
+       "role": "assistant",
+       "content": [],
+       "api": "openai-completions",
+       "provider": "zai",
+       "model": "glm-5.4",
+       "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+         "input": 0,
+         "output": 0,
+         "cacheRead": 0,
+         "cacheWrite": 0,
+         "total": 0
+        }
+       },
+       "stopReason": "stop",
+       "timestamp": 1
+      }
+     }
+    ],
+    [
+     2,
+     {
+      "type": "message_update",
+      "assistantMessageEvent": {
+       "type": "text_delta",
+       "contentIndex": 0,
+       "delta": "Hi there\nfriend"
+      },
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "totalTokens": 0
+      }
+     }
+    ],
+    [
+     3,
+     {
+      "type": "message_end",
+      "message": {
+       "role": "assistant",
+       "responseId": "resp-1",
+       "content": [
+        {
+         "type": "text",
+         "text": "Hi there\nfriend"
+        }
+       ],
+       "model": "glm-5.4",
+       "usage": {
+        "input": 10,
+        "output": 4,
+        "totalTokens": 14,
+        "cost": {
+         "total": 0.001
+        }
+       },
+       "stopReason": "stop",
+       "timestamp": 2
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "pi",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "message_start",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/message_start",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/message_start/first"
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "receive/2",
+     "received_offset": 2,
+     "block_key": "message/1/text/0",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "Hi there\n",
+     "first_offset": 0,
+     "complete": false
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "message_end/resp-1",
+     "received_offset": 3,
+     "block_key": "message/1/text/0",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "friend",
+     "first_offset": 9,
+     "complete": true,
+     "model": "glm-5.4"
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "usage/message_end/resp-1",
+     "received_offset": 3,
+     "block_key": "usage/message_end/resp-1",
+     "part": 1,
+     "kind": "activity",
+     "activity": "usage",
+     "model": "glm-5.4",
+     "usage": {
+      "input_tokens": 10,
+      "output_tokens": 4,
+      "total_tokens": 14,
+      "cost_usd": 0.001,
+      "context_limit": null
+     }
+    }
+   ]
+  },
+  "tool_start": {
+   "about": "tool_execution_start: tool name and the whitelisted path only, input stream",
+   "frames": [
+    [
+     1,
+     {
+      "type": "tool_execution_start",
+      "toolCallId": "call_1",
+      "toolName": "read",
+      "args": {
+       "path": "notes.txt",
+       "offset": null,
+       "limit": null
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "pi",
+     "native_item_id": "tool_execution_start/call_1",
+     "received_offset": 1,
+     "block_key": "tool/call_1",
+     "stream": "input",
+     "kind": "tool_start",
+     "name": "read",
+     "text": "path: notes.txt"
+    }
+   ]
+  },
+  "tool_end": {
+   "about": "tool_execution_end: the text content only (structuredContent and durationMs are not public); isError is tool_error",
+   "frames": [
+    [
+     1,
+     {
+      "type": "tool_execution_end",
+      "toolCallId": "call_1",
+      "toolName": "read",
+      "result": {
+       "content": [
+        {
+         "type": "text",
+         "text": "file body\n"
+        }
+       ],
+       "structuredContent": "file body\n"
+      },
+      "isError": false,
+      "durationMs": 3
+     }
+    ],
+    [
+     2,
+     {
+      "type": "tool_execution_end",
+      "toolCallId": "call_2",
+      "toolName": "read",
+      "result": {
+       "content": [
+        {
+         "type": "text",
+         "text": "ENOENT"
+        }
+       ]
+      },
+      "isError": true,
+      "durationMs": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "pi",
+     "native_item_id": "tool_execution_end/call_1",
+     "received_offset": 1,
+     "block_key": "tool/call_1",
+     "stream": "output",
+     "kind": "tool_end",
+     "name": "read",
+     "text": "file body\n",
+     "complete": true
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "tool_execution_end/call_2",
+     "received_offset": 2,
+     "block_key": "tool/call_2",
+     "stream": "output",
+     "kind": "tool_end",
+     "name": "read",
+     "text": "ENOENT",
+     "activity": "tool_error",
+     "complete": true
+    }
+   ]
+  },
+  "error": {
+   "about": "a failed response and an assistant end with errorMessage: error diagnostics (the end keeps its usage)",
+   "frames": [
+    [
+     1,
+     {
+      "type": "response",
+      "id": "r1",
+      "command": "set_model",
+      "success": false,
+      "error": "Model not found: x/y"
+     }
+    ],
+    [
+     2,
+     {
+      "type": "message_end",
+      "message": {
+       "role": "assistant",
+       "responseId": "resp-e",
+       "content": [],
+       "model": "glm-5.4",
+       "usage": {
+        "input": 1,
+        "output": 0,
+        "totalTokens": 1,
+        "cost": {
+         "total": 0
+        }
+       },
+       "stopReason": "stop",
+       "timestamp": 2,
+       "errorMessage": "Request was aborted"
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "pi",
+     "native_item_id": "error/1",
+     "received_offset": 1,
+     "block_key": "error/1",
+     "kind": "diagnostic",
+     "activity": "error",
+     "text": "Model not found: x/y",
+     "complete": true
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "usage/message_end/resp-e",
+     "received_offset": 2,
+     "block_key": "usage/message_end/resp-e",
+     "part": 0,
+     "kind": "activity",
+     "activity": "usage",
+     "model": "glm-5.4",
+     "usage": {
+      "input_tokens": 1,
+      "output_tokens": 0,
+      "total_tokens": 1,
+      "cost_usd": 0.0,
+      "context_limit": null
+     }
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "error/2",
+     "received_offset": 2,
+     "block_key": "error/2",
+     "kind": "diagnostic",
+     "activity": "error",
+     "text": "Request was aborted",
+     "complete": true
+    }
+   ]
+  },
+  "usage": {
+   "about": "an assistant end without text: its usage (input/output/total/cost), no context window",
+   "frames": [
+    [
+     1,
+     {
+      "type": "message_end",
+      "message": {
+       "role": "assistant",
+       "responseId": "resp-u",
+       "content": [],
+       "model": "glm-5.4",
+       "usage": {
+        "input": 1318,
+        "output": 32,
+        "totalTokens": 1350,
+        "cost": {
+         "total": 0
+        }
+       },
+       "stopReason": "stop",
+       "timestamp": 2
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "pi",
+     "native_item_id": "usage/message_end/resp-u",
+     "received_offset": 1,
+     "block_key": "usage/message_end/resp-u",
+     "part": 0,
+     "kind": "activity",
+     "activity": "usage",
+     "model": "glm-5.4",
+     "usage": {
+      "input_tokens": 1318,
+      "output_tokens": 32,
+      "total_tokens": 1350,
+      "cost_usd": 0.0,
+      "context_limit": null
+     }
+    }
+   ]
+  },
+  "compaction": {
+   "about": "compaction_start and compaction_end are activities",
+   "frames": [
+    [
+     1,
+     {
+      "type": "compaction_start",
+      "reason": "threshold"
+     }
+    ],
+    [
+     2,
+     {
+      "type": "compaction_end",
+      "reason": "threshold",
+      "aborted": false,
+      "willRetry": false
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "pi",
+     "native_item_id": "receive/1",
+     "received_offset": 1,
+     "block_key": "receive/1",
+     "kind": "activity",
+     "activity": "compaction_start"
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "receive/2",
+     "received_offset": 2,
+     "block_key": "receive/2",
+     "kind": "activity",
+     "activity": "compaction_end"
+    }
+   ]
+  },
+  "retry": {
+   "about": "auto_retry_start and auto_retry_end are activities",
+   "frames": [
+    [
+     1,
+     {
+      "type": "auto_retry_start",
+      "attempt": 1,
+      "maxAttempts": 3,
+      "delayMs": 2000,
+      "errorMessage": "429"
+     }
+    ],
+    [
+     2,
+     {
+      "type": "auto_retry_end",
+      "success": true,
+      "attempt": 1
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "pi",
+     "native_item_id": "receive/1",
+     "received_offset": 1,
+     "block_key": "receive/1",
+     "kind": "activity",
+     "activity": "auto_retry_start"
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "receive/2",
+     "received_offset": 2,
+     "block_key": "receive/2",
+     "kind": "activity",
+     "activity": "auto_retry_end"
+    }
+   ]
+  },
+  "malformed": {
+   "about": "a tool_execution_end without toolCallId gives no part, one diagnostic",
+   "frames": [
+    [
+     1,
+     {
+      "type": "tool_execution_end",
+      "toolName": "read",
+      "result": {
+       "content": [
+        {
+         "type": "text",
+         "text": "x"
+        }
+       ]
+      },
+      "isError": false
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "pi",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "tool_execution_end",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/tool_execution_end",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/tool_execution_end/first"
+    }
+   ]
+  },
+  "unknown": {
+   "about": "an unknown type twice: the first diagnostic counts 1, the end summary 2",
+   "frames": [
+    [
+     1,
+     {
+      "type": "hoh_future"
+     }
+    ],
+    [
+     2,
+     {
+      "type": "hoh_future"
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "pi",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "hoh_future",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/hoh_future",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/hoh_future/first"
+    },
+    {
+     "native_stream": "pi",
+     "received_offset": 2,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "hoh_future",
+     "count": 2,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/hoh_future",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/hoh_future/summary/2",
+     "complete": true
+    }
+   ]
+  },
+  "interrupted": {
+   "about": "a delta and then the end: the line, then the held tail at the end, never complete",
+   "frames": [
+    [
+     1,
+     {
+      "type": "message_start",
+      "message": {
+       "role": "assistant",
+       "content": [],
+       "api": "openai-completions",
+       "provider": "zai",
+       "model": "glm-5.4",
+       "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+         "input": 0,
+         "output": 0,
+         "cacheRead": 0,
+         "cacheWrite": 0,
+         "total": 0
+        }
+       },
+       "stopReason": "stop",
+       "timestamp": 1
+      }
+     }
+    ],
+    [
+     2,
+     {
+      "type": "message_update",
+      "assistantMessageEvent": {
+       "type": "text_delta",
+       "contentIndex": 0,
+       "delta": "partial\nmore"
+      },
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "totalTokens": 0
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "pi",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "message_start",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/message_start",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/message_start/first"
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "receive/2",
+     "received_offset": 2,
+     "block_key": "message/1/text/0",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "partial\n",
+     "first_offset": 0,
+     "complete": false
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "tail/message/1/text/0/8",
+     "received_offset": 2,
+     "block_key": "message/1/text/0",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "more",
+     "first_offset": 8,
+     "complete": false
+    }
+   ]
+  },
+  "delta": {
+   "about": "several deltas: only whole lines early, offsets continuous; the end adds the rest, complete, then usage",
+   "frames": [
+    [
+     1,
+     {
+      "type": "message_start",
+      "message": {
+       "role": "assistant",
+       "content": [],
+       "api": "openai-completions",
+       "provider": "zai",
+       "model": "glm-5.4",
+       "usage": {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {
+         "input": 0,
+         "output": 0,
+         "cacheRead": 0,
+         "cacheWrite": 0,
+         "total": 0
+        }
+       },
+       "stopReason": "stop",
+       "timestamp": 1
+      }
+     }
+    ],
+    [
+     2,
+     {
+      "type": "message_update",
+      "assistantMessageEvent": {
+       "type": "text_delta",
+       "contentIndex": 0,
+       "delta": "a"
+      },
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "totalTokens": 0
+      }
+     }
+    ],
+    [
+     3,
+     {
+      "type": "message_update",
+      "assistantMessageEvent": {
+       "type": "text_delta",
+       "contentIndex": 0,
+       "delta": "b\nc"
+      },
+      "usage": {
+       "input": 0,
+       "output": 0,
+       "totalTokens": 0
+      }
+     }
+    ],
+    [
+     4,
+     {
+      "type": "message_end",
+      "message": {
+       "role": "assistant",
+       "responseId": "resp-d",
+       "content": [
+        {
+         "type": "text",
+         "text": "ab\nc"
+        }
+       ],
+       "model": "glm-5.4",
+       "usage": {
+        "input": 2,
+        "output": 2,
+        "totalTokens": 4,
+        "cost": {
+         "total": 0
+        }
+       },
+       "stopReason": "stop",
+       "timestamp": 2
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "pi",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "message_start",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/message_start",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/message_start/first"
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "receive/3",
+     "received_offset": 3,
+     "block_key": "message/1/text/0",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "ab\n",
+     "first_offset": 0,
+     "complete": false
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "message_end/resp-d",
+     "received_offset": 4,
+     "block_key": "message/1/text/0",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "c",
+     "first_offset": 3,
+     "complete": true,
+     "model": "glm-5.4"
+    },
+    {
+     "native_stream": "pi",
+     "native_item_id": "usage/message_end/resp-d",
+     "received_offset": 4,
+     "block_key": "usage/message_end/resp-d",
+     "part": 1,
+     "kind": "activity",
+     "activity": "usage",
+     "model": "glm-5.4",
+     "usage": {
+      "input_tokens": 2,
+      "output_tokens": 2,
+      "total_tokens": 4,
+      "cost_usd": 0.0,
+      "context_limit": null
+     }
+    }
+   ]
+  },
+  "wait_absent": {
+   "about": "agent_start, agent_end and agent_settled: diagnostics only, no wait activity",
+   "frames": [
+    [
+     1,
+     {
+      "type": "agent_start"
+     }
+    ],
+    [
+     2,
+     {
+      "type": "agent_end",
+      "messages": [],
+      "willRetry": false
+     }
+    ],
+    [
+     3,
+     {
+      "type": "agent_settled",
+      "aborted": false
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "pi",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "agent_start",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/agent_start",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/agent_start/first"
+    },
+    {
+     "native_stream": "pi",
+     "received_offset": 2,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "agent_end",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/agent_end",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/agent_end/first"
+    },
+    {
+     "native_stream": "pi",
+     "received_offset": 3,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "agent_settled",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/agent_settled",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/agent_settled/first"
+    }
+   ]
+  }
+ },
+ "reviewed_keys": {
+  "accept": [
+   {
+    "type": "tool_execution_start",
+    "toolCallId": "c",
+    "toolName": "grep",
+    "args": {
+     "pattern": "x",
+     "glob": "*.rs"
+    }
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c",
+    "toolName": "read",
+    "result": {
+     "content": [],
+     "structuredContent": {
+      "a": 1
+     },
+     "details": {}
+    },
+    "isError": false,
+    "durationMs": 3
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "toolResult",
+     "toolCallId": "c",
+     "toolName": "read",
+     "isError": false,
+     "durationMs": 3,
+     "content": [],
+     "timestamp": 1
+    }
+   }
+  ],
+  "reject": [
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c",
+    "toolName": "read",
+    "result": {
+     "content": []
+    },
+    "isError": false,
+    "x_future": 1
+   },
+   {
+    "type": "tool_execution_end",
+    "toolCallId": "c",
+    "toolName": "read",
+    "result": {
+     "content": [],
+     "x_extra": 1
+    },
+    "isError": false
+   },
+   {
+    "type": "message_end",
+    "message": {
+     "role": "assistant",
+     "content": [],
+     "usage": {
+      "input": 1,
+      "cost": {
+       "total": 0,
+       "x_cost": 1
+      }
+     }
+    }
+   },
+   {
+    "type": "message_update",
+    "assistantMessageEvent": {
+     "type": "text_delta",
+     "contentIndex": 0,
+     "delta": "x",
+     "x_more": 1
+    }
+   }
+  ]
+ }
+}

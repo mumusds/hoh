@@ -1,29 +1,34 @@
-//! The known frames of each supported CLI version (docs/13 "已知帧登记", M1-T07): the registries in
-//! `tests/fixtures/protocol/<agent>/<version>/known-frames.json`, gathered from the recordings and the CLI's own
-//! documentation, schema or executable, and built into the adapters. A frame whose key is not in its registry is kept
-//! as one `adapter.unknown_event` with the frame as received and the sha256 of its bytes (AC-027-02). A known frame
-//! the adapter does not act on is ignored without an event.
+//! The known frames of each transport's protocol family (docs/13 "已知帧登记", M1-T07; docs/adr/ADR-043.md decision 3,
+//! CR-049): the registries in `tests/fixtures/protocol/<agent>/<reference-version>/known-frames.json` that the reviewed
+//! family table (`tests/fixtures/protocol/families.json`) names, gathered from the recordings and the CLI's own
+//! documentation, schema or executable, and built into the adapters. A family classifies by the union of its
+//! registries; a transport by its one selected family, or by the keys all its families share when none or several are
+//! selected (CR049-204). Classification needs no manifest and no public verdict. A frame whose key is not in its
+//! registry is kept as one `adapter.unknown_event` with the frame as received and the sha256 of its bytes (AC-027-02).
+//! A known frame the adapter does not act on is ignored without an event.
 
+use crate::compat::Transport;
+use crate::compat::public::{self, Family, Table};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 /// The keys of one registry.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Registry {
     keys: BTreeSet<String>,
 }
 
 impl Registry {
     /// The `key` of every entry of the lists at `paths` in a registry file.
-    fn parse(text: &str, paths: &[&[&str]]) -> Registry {
+    fn parse(text: &str, paths: &[Vec<String>]) -> Registry {
         let doc: Value = serde_json::from_str(text).unwrap_or(Value::Null);
         let mut keys = BTreeSet::new();
         for path in paths {
             let mut list = &doc;
-            for step in *path {
-                list = &list[*step];
+            for step in path {
+                list = &list[step.as_str()];
             }
             keys.extend(
                 list.as_array()
@@ -52,49 +57,83 @@ impl Registry {
     }
 }
 
-static CLAUDE: LazyLock<Registry> = LazyLock::new(|| {
-    Registry::parse(
-        include_str!("../../../tests/fixtures/protocol/claude/2.1.318/known-frames.json"),
-        &[&["frames"]],
-    )
-});
-static PI: LazyLock<Registry> = LazyLock::new(|| {
-    Registry::parse(
-        include_str!("../../../tests/fixtures/protocol/pi/1.5.0/known-frames.json"),
-        &[&["frames"]],
-    )
-});
-static CODEX: &str =
-    include_str!("../../../tests/fixtures/protocol/codex/0.166.0/known-frames.json");
-static CODEX_APP_SERVER: LazyLock<Registry> = LazyLock::new(|| {
-    Registry::parse(
-        CODEX,
-        &[
-            &["app_server", "notifications"],
-            &["app_server", "requests"],
-        ],
-    )
-});
-static CODEX_EXEC: LazyLock<Registry> = LazyLock::new(|| Registry::parse(CODEX, &[&["exec"]]));
+/// The registry of `family`: the union of the sections of every known-frames file it names, read from the files this
+/// build embeds with the suite's definition (a file it does not embed counts nothing).
+pub fn family_registry(family: &Family) -> Registry {
+    let mut keys = BTreeSet::new();
+    for registry in &family.known_frames {
+        let text = crate::compat::embedded(&registry.path)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or_default();
+        keys.extend(Registry::parse(text, &registry.sections).keys);
+    }
+    Registry { keys }
+}
 
-/// claude 2.1.318, `--output-format stream-json` records.
+/// The table `transport` classifies by, given the families its selection hit (CR049-204): exactly one, that family's
+/// registry; none or several, only the keys every family of the transport knows (the rest stay unknown).
+pub fn classifier(table: &Table, transport: Transport, hits: &[String]) -> Registry {
+    if let [id] = hits
+        && let Some(family) = table.family(id).filter(|f| f.transport == transport)
+    {
+        return family_registry(family);
+    }
+    let mut shared: Option<BTreeSet<String>> = None;
+    for family in table.of(transport) {
+        let keys = family_registry(family).keys;
+        shared = Some(match shared {
+            None => keys,
+            Some(so_far) => so_far.intersection(&keys).cloned().collect(),
+        });
+    }
+    Registry {
+        keys: shared.unwrap_or_default(),
+    }
+}
+
+/// The table a transport's adapter classifies by before any selection is known: its one active family's (schema-less
+/// transports), or the keys its families share (the App Server). Empty when this build's family table is unreadable,
+/// which its unit tests rule out.
+fn built_in(transport: Transport) -> Registry {
+    match public::table() {
+        Ok(table) => classifier(table, transport, &public::select(table, transport, None)),
+        Err(_) => Registry::default(),
+    }
+}
+
+static CLAUDE: LazyLock<Registry> = LazyLock::new(|| built_in(Transport::StreamJson));
+static PI: LazyLock<Registry> = LazyLock::new(|| built_in(Transport::Rpc));
+static CODEX_APP_SERVER: LazyLock<Registry> = LazyLock::new(|| built_in(Transport::AppServer));
+static CODEX_EXEC: LazyLock<Registry> = LazyLock::new(|| built_in(Transport::Exec));
+
+/// claude stream-json records (`claude-stream-json-v1`: 2.1.318 and 2.1.333).
 pub fn claude() -> &'static Registry {
     &CLAUDE
 }
 
-/// pi 1.5.0, `--mode rpc` stdout records.
+/// pi `--mode rpc` stdout records (`pi-rpc-v1`: 1.5.0, 1.6.0, 1.6.1).
 pub fn pi() -> &'static Registry {
     &PI
 }
 
-/// codex 0.166.0 app-server: server notification and server request methods.
+/// codex app-server server notification and server request methods (`codex-app-server-v1`: 0.166.0).
 pub fn codex_app_server() -> &'static Registry {
     &CODEX_APP_SERVER
 }
 
-/// codex 0.166.0 `exec --json` event types.
+/// codex `exec --json` event types (`codex-exec-v1`: 0.166.0, 0.171.0).
 pub fn codex_exec() -> &'static Registry {
     &CODEX_EXEC
+}
+
+/// The built-in table of `transport` (the adapter's).
+pub fn of(transport: Transport) -> &'static Registry {
+    match transport {
+        Transport::StreamJson => claude(),
+        Transport::Rpc => pi(),
+        Transport::AppServer => codex_app_server(),
+        Transport::Exec => codex_exec(),
+    }
 }
 
 /// The registry key of a claude record: its type, with the subtype for system and result records.
@@ -135,7 +174,16 @@ mod tests {
 
     #[test]
     fn the_registries_are_built_in_and_keyed_as_recorded() {
-        assert_eq!(claude().len(), 92);
+        // claude-stream-json-v1 is the union of 2.1.318's 92 keys and 2.1.333's 97 (six new system subtypes, and
+        // system/hook_callback kept through 2.1.318).
+        assert_eq!(claude().len(), 98);
+        for key in [
+            "system/hook_callback",
+            "system/ui_notify",
+            "system/shell_cwd",
+        ] {
+            assert!(claude().contains(key), "{key}");
+        }
         assert_eq!(pi().len(), 26);
         assert_eq!(codex_app_server().len(), 95);
         assert_eq!(codex_exec().len(), 8);
@@ -186,7 +234,7 @@ mod tests {
         let registry = Registry::parse(
             &std::fs::read_to_string(format!("{root}/known-frames.json"))
                 .expect("pi 1.6.0 known-frames.json"),
-            &[&["frames"]],
+            &[vec!["frames".to_owned()]],
         );
         assert_eq!(
             registry.keys().collect::<Vec<_>>(),
@@ -210,5 +258,63 @@ mod tests {
             }
         }
         assert!(recorded > 0);
+    }
+
+    /// A table whose claude transport has two families, one per registry: `a` (2.1.318's) and `b` (2.1.333's).
+    fn split_claude() -> Table {
+        let mut value: Value = serde_json::from_slice(
+            crate::compat::embedded(public::TABLE_PATH).expect("the embedded table"),
+        )
+        .expect("JSON");
+        let families = value["families"].as_array_mut().expect("families");
+        let claude = families[0].clone();
+        let mut a = claude.clone();
+        a["id"] = json!("claude-a");
+        a["known_frames"] = json!([claude["known_frames"][0].clone()]);
+        let mut b = claude;
+        b["id"] = json!("claude-b");
+        b["known_frames"] = json!([families[0]["known_frames"][1].clone()]);
+        families[0] = a;
+        families.push(b);
+        Table::parse(&serde_json::to_vec(&value).expect("JSON")).expect("a table")
+    }
+
+    /// TEST-027-02 (CR049-204/303): classification needs no manifest or public verdict and is by family: the unique
+    /// selected family's registry (its own auxiliary frames are known), or with none or several selected only the
+    /// keys every family of the transport shares.
+    #[test]
+    fn test_027_02_classification_is_by_the_selected_family_or_the_shared_keys() {
+        let table = split_claude();
+        let a = classifier(&table, Transport::StreamJson, &["claude-a".to_owned()]);
+        let b = classifier(&table, Transport::StreamJson, &["claude-b".to_owned()]);
+        // An auxiliary frame known only to its own family is not unknown there...
+        assert!(a.contains("system/hook_callback") && !b.contains("system/hook_callback"));
+        assert!(b.contains("system/ui_notify") && !a.contains("system/ui_notify"));
+        // ...and with no unique family only the shared keys are known.
+        for hits in [vec![], vec!["claude-a".to_owned(), "claude-b".to_owned()]] {
+            let shared = classifier(&table, Transport::StreamJson, &hits);
+            assert!(
+                !shared.contains("system/hook_callback") && !shared.contains("system/ui_notify")
+            );
+            assert!(shared.contains("assistant") && shared.contains("result/success"));
+            assert_eq!(
+                shared.keys().collect::<Vec<_>>(),
+                a.keys().filter(|k| b.contains(k)).collect::<Vec<_>>()
+            );
+        }
+        // A hit of another transport is no selection of this one.
+        let exec = classifier(&table, Transport::Exec, &["claude-a".to_owned()]);
+        assert_eq!(exec.len(), codex_exec().len());
+        // The built-in tables are the families' (one per transport in this build).
+        let built = public::table().expect("the table");
+        for transport in [
+            Transport::StreamJson,
+            Transport::AppServer,
+            Transport::Exec,
+            Transport::Rpc,
+        ] {
+            let family = built.of(transport).next().expect("a family");
+            assert_eq!(*of(transport), family_registry(family), "{transport:?}");
+        }
     }
 }

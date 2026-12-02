@@ -1960,18 +1960,27 @@ fn read_schema_planned(
             Ok(None) => {}
         }
     }
-    // The plan's messages and frames, judged on the files as written, before their params are opened (decision 10).
+    // The plan's messages and frames, judged on the files as written, before their params are opened (decision 10);
+    // then, as written too and within the same budget, the families the export selects and their closed comparison
+    // (docs/adr/ADR-043.md decisions 2 and 3).
     let conformance = match plan {
-        Some((plan, conforming)) => conform::schema(
-            plan,
-            conform::Export {
-                client_requests: &parsed["ClientRequest.json"].0,
-                client_notifications: &parsed["ClientNotification.json"].0,
-                server_notifications: &parsed["ServerNotification.json"].0,
-                responses: &responses,
-            },
-            conforming,
-        ),
+        Some((plan, conforming)) => {
+            let mut conformance = conform::schema(
+                plan,
+                conform::Export {
+                    client_requests: &parsed["ClientRequest.json"].0,
+                    client_notifications: &parsed["ClientNotification.json"].0,
+                    server_notifications: &parsed["ServerNotification.json"].0,
+                    responses: &responses,
+                },
+                conforming,
+            );
+            conformance.public = Some(match crate::compat::public::table() {
+                Ok(table) => closed::facts(table, &parsed["ServerNotification.json"].0, conforming),
+                Err(_) => crate::compat::public::SchemaFacts::default(),
+            });
+            conformance
+        }
         None => Conformance::default(),
     };
     drop(responses);
@@ -3722,6 +3731,7 @@ fn wait_for_output(outputs: &[Output], wait: Duration) -> io::Result<()> {
     }
 }
 
+mod closed;
 mod conform;
 pub use conform::{Conformance, conform};
 

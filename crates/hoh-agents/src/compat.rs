@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 
 mod definition;
 pub mod fixtures;
+pub mod public;
 pub mod suite;
 
 #[cfg(test)]
@@ -69,6 +70,19 @@ pub fn definition_files() -> Vec<(String, &'static [u8])> {
         .collect();
     files.sort_unstable();
     files
+}
+
+/// The bytes this build embeds for the workspace file `path` with the suite's definition ([`definition_files`]), if it
+/// does: the only way the family table's references (docs/adr/ADR-043.md decision 3) reach product code, so a file the
+/// definition does not cover cannot be used.
+pub fn embedded(path: &str) -> Option<&'static [u8]> {
+    if let Some(name) = path.strip_prefix("crates/hoh-agents/src/compat/fixtures/") {
+        return fixtures::file(name);
+    }
+    definition::FILES
+        .iter()
+        .find(|(name, _)| *name == path)
+        .map(|(_, bytes)| *bytes)
 }
 
 /// The fixed inputs the request builders are given for the suite set, and the launch a replay judges
@@ -409,13 +423,14 @@ pub fn verdict(
             recorded.suite.fixture_set_sha256
         ));
     }
+    // The core cases only: the public groups never decide or explain the verdict (docs/adr/ADR-043.md decision 2).
     let cases = |status: SuiteStatus| {
         recorded
             .suite
             .cases
             .iter()
             .flatten()
-            .filter(|c| c.status == status)
+            .filter(|c| c.status == status && !public::is_public(&c.case))
             .map(|c| c.case.as_str())
             .collect::<Vec<_>>()
             .join(", ")

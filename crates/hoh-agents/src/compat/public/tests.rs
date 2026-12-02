@@ -1,0 +1,640 @@
+//! The public-stream case groups against docs/adr/ADR-043.md (decisions 1–3, the test plan's TEST-027-01/02 rows):
+//! the reviewed family table and its refusals, deterministic selection with the fixed sentinel, every family's cases
+//! against their hand-written expectations (and mutants of them that must fail), the reviewed key sets, and the summary
+//! a restart reads from the recorded `{case, status}` list alone.
+
+use super::*;
+use serde_json::json;
+
+fn table_json() -> Value {
+    serde_json::from_slice(crate::compat::embedded(TABLE_PATH).expect("the embedded table"))
+        .expect("JSON")
+}
+
+fn parse(value: &Value) -> Result<Table, String> {
+    Table::parse(&serde_json::to_vec(value).expect("JSON"))
+}
+
+fn built() -> &'static Table {
+    table().expect("this build's family table")
+}
+
+fn statuses(cases: &[CaseResult]) -> Vec<(String, SuiteStatus)> {
+    cases.iter().map(|c| (c.case.clone(), c.status)).collect()
+}
+
+fn recorded(cases: &[CaseResult]) -> Vec<SuiteCase> {
+    cases
+        .iter()
+        .map(|c| SuiteCase {
+            case: c.case.clone(),
+            status: c.status,
+        })
+        .collect()
+}
+
+const COMMON: [&str; 11] = [
+    "family_selection",
+    "message",
+    "tool_start",
+    "tool_end",
+    "error",
+    "usage",
+    "compaction",
+    "retry",
+    "malformed",
+    "unknown",
+    "interrupted",
+];
+
+/// Decision 2's table, written out: each transport's family and the cases its group requires.
+fn required(transport: Transport) -> (&'static str, Vec<&'static str>) {
+    let (family, extra): (&str, &[&str]) = match transport {
+        Transport::StreamJson => (
+            "claude-stream-json-v1",
+            &["delta_absent", "wait_absent", "reviewed_keys"],
+        ),
+        Transport::AppServer => (
+            "codex-app-server-v1",
+            &["delta", "wait_absent", "schema_closed", "reviewed_keys"],
+        ),
+        Transport::Exec => (
+            "codex-exec-v1",
+            &["delta_absent", "wait_absent", "reviewed_keys"],
+        ),
+        Transport::Rpc => ("pi-rpc-v1", &["delta", "wait_absent", "reviewed_keys"]),
+    };
+    (family, COMMON.iter().chain(extra).copied().collect())
+}
+
+const TRANSPORTS: [Transport; 4] = [
+    Transport::StreamJson,
+    Transport::AppServer,
+    Transport::Exec,
+    Transport::Rpc,
+];
+
+#[test]
+fn test_027_01_the_family_table_names_four_reviewed_families_and_their_required_cases() {
+    let table = built();
+    assert_eq!(table.sentinel, SENTINEL);
+    for transport in TRANSPORTS {
+        let (id, cases) = required(transport);
+        let families: Vec<&str> = table.of(transport).map(|f| f.id.as_str()).collect();
+        assert_eq!(families, [id], "{transport:?}");
+        let family = table.family(id).expect("the family");
+        assert_eq!(family.cases, cases, "{id}");
+        // Every reviewed definition and fixture it names is embedded with the hash it records.
+        resolve(&family.public_fixture).expect("public fixture");
+        keys::Table::parse(resolve(&family.reviewed_keys).expect("reviewed keys"))
+            .expect("a well-formed reviewed-key table");
+        if let Some(snapshot) = &family.schema_snapshot {
+            resolve(snapshot).expect("snapshot");
+        }
+        for registry in &family.known_frames {
+            assert!(
+                crate::compat::embedded(&registry.path).is_some(),
+                "{}",
+                registry.path
+            );
+        }
+    }
+    // One active family per schema-less transport (decision 3).
+    for transport in [Transport::StreamJson, Transport::Exec, Transport::Rpc] {
+        assert_eq!(select(table, transport, None).len(), 1, "{transport:?}");
+    }
+    // The S1-b recordings that joined, and the one that did not (0.171.0's App Server: unreviewed moderation).
+    let versions = |id: &str| -> Vec<(String, String)> {
+        table
+            .family(id)
+            .expect(id)
+            .reference_versions
+            .iter()
+            .map(|r| (r.version.clone(), r.role.clone()))
+            .collect()
+    };
+    assert!(versions("claude-stream-json-v1").contains(&("2.1.333".into(), "joined".into())));
+    assert!(versions("codex-exec-v1").contains(&("0.171.0".into(), "joined".into())));
+    assert!(versions("pi-rpc-v1").contains(&("1.6.1".into(), "joined".into())));
+    assert_eq!(
+        versions("codex-app-server-v1"),
+        [("0.166.0".to_owned(), "recorded-reference".to_owned())]
+    );
+}
+
+#[test]
+fn test_027_01_the_family_table_refuses_the_sentinel_duplicates_and_disagreements() {
+    let base = table_json();
+    parse(&base).expect("the table as built");
+    let mutate = |edit: &dyn Fn(&mut Value)| {
+        let mut value = base.clone();
+        edit(&mut value);
+        parse(&value)
+    };
+    let refused = [
+        (
+            "the sentinel as a family id",
+            mutate(&|v| v["families"][0]["id"] = json!(SENTINEL)),
+        ),
+        (
+            "another reserved id",
+            mutate(&|v| v["families"][0]["id"] = json!("_other")),
+        ),
+        (
+            "an id with a slash",
+            mutate(&|v| v["families"][0]["id"] = json!("a/b")),
+        ),
+        (
+            "a duplicate id",
+            mutate(&|v| v["families"][1]["id"] = v["families"][0]["id"].clone()),
+        ),
+        (
+            "another sentinel",
+            mutate(&|v| v["sentinel"] = json!("_none")),
+        ),
+        (
+            "a normaliser version that is no reference version",
+            mutate(&|v| v["families"][0]["normalizer_version"] = json!("9.9.9")),
+        ),
+        (
+            "no family_selection case",
+            mutate(&|v| {
+                v["families"][0]["cases"] = json!(["message"]);
+            }),
+        ),
+        (
+            "a case twice",
+            mutate(&|v| {
+                v["families"][0]["cases"] = json!(["family_selection", "message", "message"]);
+            }),
+        ),
+        (
+            "schema selection on a schema-less transport",
+            mutate(&|v| v["families"][0]["selection"] = v["families"][1]["selection"].clone()),
+        ),
+        (
+            "an App Server family without a snapshot",
+            mutate(&|v| {
+                v["families"][1]
+                    .as_object_mut()
+                    .expect("object")
+                    .remove("schema_snapshot");
+            }),
+        ),
+        (
+            "an unknown member",
+            mutate(&|v| v["families"][0]["x_future"] = json!(1)),
+        ),
+    ];
+    for (what, parsed) in refused {
+        assert!(parsed.is_err(), "{what} was accepted");
+    }
+}
+
+/// A table of two families of `transport` from the built one: the built family and a copy named `<id>-b`.
+fn two_families(transport: Transport) -> Value {
+    let mut value = table_json();
+    let families = value["families"].as_array_mut().expect("families");
+    let id = required(transport).0;
+    let mut copy = families
+        .iter()
+        .find(|f| f["id"] == id)
+        .expect("the family")
+        .clone();
+    copy["id"] = json!(format!("{id}-b"));
+    families.push(copy);
+    value
+}
+
+#[test]
+fn test_027_01_family_selection_with_zero_one_or_two_hits() {
+    let sentinel = |t: Transport| case_name(t, SENTINEL, FAMILY_SELECTION);
+    let hits_of = |cases: &[CaseResult]| -> Value {
+        let detail = &cases[0].findings[0].detail;
+        serde_json::from_str::<Value>(detail).expect("a JSON detail")["hits"].clone()
+    };
+    // Schema-less: zero, one and two active families.
+    let mut none = table_json();
+    for f in none["families"].as_array_mut().expect("families") {
+        f["active"] = json!(false);
+    }
+    let none = parse(&none).expect("a table");
+    let two = parse(&two_families(Transport::Rpc)).expect("a table");
+    for (table, want) in [
+        (&none, json!([])),
+        (built(), json!(["pi-rpc-v1"])),
+        (&two, json!(["pi-rpc-v1", "pi-rpc-v1-b"])),
+    ] {
+        let cases = group_in(Ok(table), Transport::Rpc, None, "impl", "suite");
+        assert_eq!(hits_of(&cases), want);
+        let unique = want.as_array().is_some_and(|h| h.len() == 1);
+        if unique {
+            assert_eq!(
+                cases[0].case,
+                case_name(Transport::Rpc, "pi-rpc-v1", FAMILY_SELECTION)
+            );
+            assert_eq!(cases[0].status, SuiteStatus::Pass);
+            assert_eq!(cases.len(), required(Transport::Rpc).1.len());
+        } else {
+            // Only the fixed sentinel case, NOT_RUN: no family's cases are made up.
+            assert_eq!(
+                statuses(&cases),
+                [(sentinel(Transport::Rpc), SuiteStatus::NotRun)]
+            );
+        }
+    }
+    // Schema transport: the probe's hits, sorted, decide.
+    let two = parse(&two_families(Transport::AppServer)).expect("a table");
+    for hits in [
+        vec![],
+        vec!["codex-app-server-v1".to_owned()],
+        vec![
+            "codex-app-server-v1-b".to_owned(),
+            "codex-app-server-v1".to_owned(),
+        ],
+    ] {
+        let facts = SchemaFacts {
+            hits: hits.clone(),
+            closed: BTreeMap::new(),
+        };
+        let cases = group_in(
+            Ok(&two),
+            Transport::AppServer,
+            Some(&facts),
+            "impl",
+            "suite",
+        );
+        let mut sorted = hits.clone();
+        sorted.sort();
+        assert_eq!(hits_of(&cases), json!(sorted));
+        if hits.len() == 1 {
+            assert_eq!(cases[0].status, SuiteStatus::Pass);
+            // No closed comparison came with the facts: schema_closed cannot be decided.
+            let closed = cases
+                .iter()
+                .find(|c| c.case.ends_with("/schema_closed"))
+                .expect("schema_closed");
+            assert_eq!(closed.status, SuiteStatus::NotRun);
+        } else {
+            assert_eq!(
+                statuses(&cases),
+                [(sentinel(Transport::AppServer), SuiteStatus::NotRun)]
+            );
+        }
+    }
+    // No schema reading at all on a schema transport: no hits.
+    let cases = group_in(Ok(built()), Transport::AppServer, None, "impl", "suite");
+    assert_eq!(
+        statuses(&cases),
+        [(sentinel(Transport::AppServer), SuiteStatus::NotRun)]
+    );
+    // No table: the sentinel, with why.
+    let cases = group_in(Err("broken"), Transport::Exec, None, "impl", "suite");
+    assert_eq!(
+        statuses(&cases),
+        [(sentinel(Transport::Exec), SuiteStatus::NotRun)]
+    );
+}
+
+fn fixture_of(family: &Family) -> PublicFixture {
+    serde_json::from_slice(resolve(&family.public_fixture).expect("fixture")).expect("a fixture")
+}
+
+#[test]
+fn test_027_01_every_public_case_matches_its_hand_written_expectation_field_by_field() {
+    let table = built();
+    for transport in TRANSPORTS {
+        let (id, cases) = required(transport);
+        let family = table.family(id).expect(id);
+        let fixture = fixture_of(family);
+        assert!(fixture.synthetic, "{id}");
+        assert_eq!(fixture.family, id);
+        // Every case decided by a fixture has one, and nothing else is in the file.
+        let fixture_cases: Vec<&str> = cases
+            .iter()
+            .copied()
+            .filter(|c| !matches!(*c, "family_selection" | "schema_closed" | "reviewed_keys"))
+            .collect();
+        let mut listed: Vec<&str> = fixture.cases.keys().map(String::as_str).collect();
+        listed.sort();
+        let mut want = fixture_cases.clone();
+        want.sort();
+        assert_eq!(listed, want, "{id}");
+        for name in fixture_cases {
+            let case = &fixture.cases[name];
+            assert!(!case.expected.is_empty(), "{id} {name}: nothing expected");
+            let (truth, why) = run_case(family, case);
+            assert_eq!(truth, Truth::Yes, "{id} {name}: {why}");
+        }
+    }
+}
+
+#[test]
+fn test_027_01_a_public_case_fails_on_one_changed_field_or_frame() {
+    // Mutants that must turn a case red: each changes one expected field or one frame.
+    let table = built();
+    for transport in TRANSPORTS {
+        let (id, _) = required(transport);
+        let family = table.family(id).expect(id);
+        let fixture = fixture_of(family);
+        for (name, case) in &fixture.cases {
+            type Edit = fn(&mut ExpectedPart);
+            let edits: [(&str, Edit); 7] = [
+                ("text", |p| p.text.push('x')),
+                ("received_offset", |p| p.received_offset += 1),
+                ("complete", |p| p.complete = !p.complete),
+                ("activity", |p| p.activity = Some("other".into())),
+                ("native_item_id", |p| p.native_item_id.push('x')),
+                ("block_key", |p| p.block_key.push('x')),
+                ("redacted", |p| p.redacted = !p.redacted),
+            ];
+            for (field, edit) in edits {
+                let mut mutant = case.clone();
+                edit(&mut mutant.expected[0]);
+                assert_eq!(
+                    run_case(family, &mutant).0,
+                    Truth::No,
+                    "{id} {name}: {field}"
+                );
+            }
+            let mut missing = case.clone();
+            missing.expected.pop();
+            assert_eq!(
+                run_case(family, &missing).0,
+                Truth::No,
+                "{id} {name}: a part missing"
+            );
+            let mut extra = case.clone();
+            extra.frames.push((1_000, case.frames[0].1.clone()));
+            extra
+                .frames
+                .push((1_001, json!({"type": "hoh_mutant", "method": "hoh/mutant"})));
+            assert_eq!(
+                run_case(family, &extra).0,
+                Truth::No,
+                "{id} {name}: an extra frame"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_027_01_reviewed_keys_close_the_projected_objects_but_not_maps_or_bags() {
+    let table = built();
+    for transport in TRANSPORTS {
+        let (id, _) = required(transport);
+        let family = table.family(id).expect(id);
+        let keys = keys::Table::parse(resolve(&family.reviewed_keys).expect("keys")).expect("keys");
+        let fixture = fixture_of(family);
+        let (truth, why) = reviewed_keys_case(&keys, &fixture);
+        assert_eq!(truth, Truth::Yes, "{id}: {why}");
+        // A reject probe that is accepted, or an accept probe that is reported, fails the case.
+        let mut broken = fixture.clone();
+        broken
+            .reviewed_keys
+            .reject
+            .push(broken.reviewed_keys.accept[0].clone());
+        assert_eq!(reviewed_keys_case(&keys, &broken).0, Truth::No, "{id}");
+        let mut empty = fixture.clone();
+        empty.reviewed_keys = KeyProbes::default();
+        assert_eq!(reviewed_keys_case(&keys, &empty).0, Truth::Unknown, "{id}");
+    }
+    // CR049-401 on claude's table: a new model name in modelUsage and a new tool argument are no findings; a new key
+    // in a modelUsage value, in the envelope, in the tool object around the bag, or a wrongly typed is_error are.
+    let claude = keys::Table::parse(
+        resolve(
+            &built()
+                .family("claude-stream-json-v1")
+                .expect("claude")
+                .reviewed_keys,
+        )
+        .expect("keys"),
+    )
+    .expect("keys");
+    let result = |usage: Value| json!({"type": "result", "subtype": "success", "uuid": "u", "modelUsage": usage});
+    assert!(
+        claude
+            .check(&result(
+                json!({"claude-new": {"canonicalModel": "c", "contextWindow": 1}})
+            ))
+            .is_empty()
+    );
+    assert_eq!(
+        claude.check(&result(
+            json!({"m": {"canonicalModel": "c", "futureTokens": 1}})
+        )),
+        [keys::Finding::Unreviewed {
+            path: "result/success/modelUsage/{m}".into(),
+            key: "futureTokens".into()
+        }]
+    );
+    let tool = |block: Value| json!({"type": "assistant", "uuid": "u", "message": {"id": "m", "model": "x", "content": [block]}});
+    assert!(
+        claude
+            .check(&tool(
+                json!({"type": "tool_use", "id": "t", "name": "R", "input": {"brand_new": 1}})
+            ))
+            .is_empty()
+    );
+    assert_eq!(
+        claude.check(&tool(
+            json!({"type": "tool_use", "id": "t", "name": "R", "input": {}, "x": 1})
+        )),
+        [keys::Finding::Unreviewed {
+            path: "assistant/message/content/0".into(),
+            key: "x".into()
+        }]
+    );
+    assert_eq!(
+        claude.check(&json!({"type": "assistant", "uuid": "u", "x_future": {}, "message": {}})),
+        [keys::Finding::Unreviewed {
+            path: "assistant".into(),
+            key: "x_future".into()
+        }]
+    );
+    assert_eq!(
+        claude.check(
+            &json!({"type": "user", "uuid": "u", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": "x", "is_error": "no"}]}})
+        ),
+        [keys::Finding::Type {
+            path: "user/message/content/0".into(),
+            key: "is_error".into(),
+            want: "boolean".into(),
+            got: "string".into()
+        }]
+    );
+    // A frame the projection never reads is not checked.
+    assert!(
+        claude
+            .check(&json!({"type": "system", "subtype": "init", "anything": 1}))
+            .is_empty()
+    );
+    // Malformed tables are refused.
+    for bad in [
+        json!({"schema_version": "1.0", "family": "f", "mapping_revision": 1, "frame_key": "type", "sources": "",
+               "frames": {"a": {"mapped": {"k": "string"}, "reviewed_ignored": ["k"]}}}),
+        json!({"schema_version": "1.0", "family": "f", "mapping_revision": 1, "frame_key": "type", "sources": "",
+               "frames": {"a": {"mapped": {"k": "text"}}}}),
+        json!({"schema_version": "1.0", "family": "f", "mapping_revision": 1, "frame_key": "type", "sources": "",
+               "frames": {"a": {"bags": {"k": []}}}}),
+        json!({"schema_version": "1.0", "family": "f", "mapping_revision": 1, "frame_key": "kind", "sources": "",
+               "frames": {}}),
+        json!({"schema_version": "1.0", "family": "f", "mapping_revision": 1, "frame_key": "type", "sources": "",
+               "frames": {"a": {"objects": {"o": {"$shared": "none"}}, "mapped": {"o": "object"}}}}),
+    ] {
+        assert!(
+            keys::Table::parse(&serde_json::to_vec(&bad).expect("JSON")).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn test_027_01_the_group_summary_reads_only_the_recorded_cases() {
+    let table = built();
+    for transport in [Transport::StreamJson, Transport::Exec, Transport::Rpc] {
+        let (id, cases) = required(transport);
+        let group = group(transport, None, "impl", "suite");
+        assert_eq!(
+            group.iter().map(|c| c.case.clone()).collect::<Vec<_>>(),
+            cases
+                .iter()
+                .map(|c| case_name(transport, id, c))
+                .collect::<Vec<_>>()
+        );
+        for c in &group {
+            assert_eq!(c.status, SuiteStatus::Pass, "{}: {:?}", c.case, c.findings);
+        }
+        let mut record = recorded(&group);
+        let summary = summarize_in(Ok(table), &record, transport);
+        assert_eq!(
+            (summary.status, summary.family.as_deref()),
+            (SuiteStatus::Pass, Some(id))
+        );
+        // Other transports' public cases and core cases are not this group's.
+        record.push(SuiteCase {
+            case: "success".into(),
+            status: SuiteStatus::Fail,
+        });
+        record.push(SuiteCase {
+            case: case_name(Transport::AppServer, SENTINEL, FAMILY_SELECTION),
+            status: SuiteStatus::NotRun,
+        });
+        assert_eq!(
+            summarize_in(Ok(table), &record, transport).status,
+            SuiteStatus::Pass
+        );
+        let status_with = |edit: &dyn Fn(&mut Vec<SuiteCase>)| {
+            let mut changed = recorded(&group);
+            edit(&mut changed);
+            summarize_in(Ok(table), &changed, transport)
+        };
+        let fail = status_with(&|r| r[2].status = SuiteStatus::Fail);
+        assert_eq!((fail.status, fail.failed.len()), (SuiteStatus::Fail, 1));
+        let not_run = status_with(&|r| r[3].status = SuiteStatus::NotRun);
+        assert_eq!(not_run.status, SuiteStatus::NotRun);
+        let missing = status_with(&|r| {
+            r.remove(4);
+        });
+        assert_eq!(
+            (missing.status, missing.missing.len()),
+            (SuiteStatus::NotRun, 1)
+        );
+        let duplicate = status_with(&|r| r.push(r[1].clone()));
+        assert!(duplicate.status == SuiteStatus::NotRun && duplicate.why.is_some());
+        let contradictory = status_with(&|r| {
+            let mut c = r[1].clone();
+            c.status = SuiteStatus::Fail;
+            r.push(c);
+        });
+        assert!(contradictory.status == SuiteStatus::NotRun && contradictory.why.is_some());
+        let extra = status_with(&|r| {
+            r.push(SuiteCase {
+                case: case_name(transport, id, "made_up"),
+                status: SuiteStatus::Pass,
+            })
+        });
+        assert!(extra.status == SuiteStatus::NotRun && extra.why.is_some());
+        let sentinel_too = status_with(&|r| {
+            r.push(SuiteCase {
+                case: case_name(transport, SENTINEL, FAMILY_SELECTION),
+                status: SuiteStatus::NotRun,
+            })
+        });
+        assert!(sentinel_too.status == SuiteStatus::NotRun && sentinel_too.why.is_some());
+        let other_family = status_with(&|r| {
+            for c in r.iter_mut() {
+                c.case = c.case.replace(id, "unknown-family-v9");
+            }
+        });
+        assert!(other_family.status == SuiteStatus::NotRun && other_family.family.is_none());
+    }
+    // The sentinel alone, or no case at all, never passes.
+    let sentinel = [SuiteCase {
+        case: case_name(Transport::Rpc, SENTINEL, FAMILY_SELECTION),
+        status: SuiteStatus::NotRun,
+    }];
+    assert_eq!(
+        summarize_in(Ok(built()), &sentinel, Transport::Rpc).status,
+        SuiteStatus::NotRun
+    );
+    assert_eq!(
+        summarize_in(Ok(built()), &[], Transport::Rpc).status,
+        SuiteStatus::NotRun
+    );
+    // A family of another transport named under this one is not this build's.
+    let wrong = [SuiteCase {
+        case: case_name(Transport::Rpc, "codex-exec-v1", FAMILY_SELECTION),
+        status: SuiteStatus::Pass,
+    }];
+    assert!(
+        summarize_in(Ok(built()), &wrong, Transport::Rpc)
+            .family
+            .is_none()
+    );
+}
+
+#[test]
+fn test_027_02_a_replay_fixture_is_bound_to_the_family_that_declares_it() {
+    let table = built();
+    for (suite, transport) in [
+        ("claude", Transport::StreamJson),
+        ("codex", Transport::AppServer),
+        ("codex-exec", Transport::Exec),
+        ("pi", Transport::Rpc),
+    ] {
+        for case in crate::compat::fixtures::CASES {
+            let path = format!("crates/hoh-agents/src/compat/fixtures/{suite}/{case}.jsonl");
+            let bytes = crate::compat::fixtures::case(suite, case).expect("the case");
+            let family = declared_family(table, transport, &path, bytes).expect(&path);
+            assert_eq!(family.id, required(transport).0);
+            // Another transport, other bytes or an undeclared path is refused before any replay.
+            let other = if transport == Transport::Exec {
+                Transport::Rpc
+            } else {
+                Transport::Exec
+            };
+            assert!(
+                declared_family(table, other, &path, bytes).is_err(),
+                "{path}"
+            );
+            let mut changed = bytes.to_vec();
+            changed.push(b'\n');
+            assert!(
+                declared_family(table, transport, &path, &changed).is_err(),
+                "{path}"
+            );
+            assert!(
+                declared_family(table, transport, "crates/hoh-agents/src/x.jsonl", bytes).is_err()
+            );
+        }
+    }
+    // A declared reference version the family does not have is refused.
+    let mut value = table_json();
+    value["families"][0]["fixtures"][0]["reference_version"] = json!("0.0.1");
+    let table = parse(&value).expect("a table");
+    let fixture = &table.families[0].fixtures[0];
+    let bytes = crate::compat::embedded(&fixture.path).expect("embedded");
+    assert!(declared_family(&table, Transport::StreamJson, &fixture.path, bytes).is_err());
+}
