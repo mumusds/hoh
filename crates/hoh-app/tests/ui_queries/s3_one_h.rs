@@ -1067,22 +1067,42 @@ fn body_of(reply: Reply) -> R<Value> {
     reply.json()
 }
 
-fn at<'a>(body: &'a Value, pointer: &str) -> &'a Value {
-    body.pointer(pointer).unwrap_or(&Value::Null)
+/// The value at `pointer`, `None` where the body has no such member: absent is not null
+/// (DC-CR046f item 4).
+fn at<'a>(body: &'a Value, pointer: &str) -> Option<&'a Value> {
+    body.pointer(pointer)
 }
 
-/// The JSON pointers of the leaves where `a` and `b` differ.
+/// A value at a pointer as a failure shows it: its JSON, or `absent`.
+fn shown(value: Option<&Value>) -> String {
+    value.map_or_else(|| "absent".to_owned(), Value::to_string)
+}
+
+/// DC-CR046f item 1 (CR046I-600): the hugging verdict. The measured answer is S1's iff its status
+/// is the reference's (200) and its body, parsed as JSON, is exactly equal to the reference body:
+/// `serde_json::Value` equality, so each object's key set, each array's length and order, each
+/// number's representation and null against absent all count. Nothing else decides.
+fn same_answer(reference: &Value, status: u16, observed: Option<&Value>) -> bool {
+    status == 200 && observed == Some(reference)
+}
+
+/// Explains an unequal answer, never decides it: each JSON pointer where `a` (expected) and `b`
+/// (observed) differ, with both sides; a member present on one side only shows `absent` on the
+/// other.
 fn differing(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
     match (a, b) {
         (Value::Object(x), Value::Object(y)) => {
             let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
             for key in keys {
-                differing(
-                    x.get(key).unwrap_or(&Value::Null),
-                    y.get(key).unwrap_or(&Value::Null),
-                    &format!("{path}/{key}"),
-                    out,
-                );
+                let path = format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"));
+                match (x.get(key), y.get(key)) {
+                    (Some(p), Some(q)) => differing(p, q, &path, out),
+                    (p, q) => out.push(format!(
+                        "{path}: expected {} observed {}",
+                        shown(p),
+                        shown(q)
+                    )),
+                }
             }
         }
         (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
@@ -1090,9 +1110,336 @@ fn differing(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
                 differing(p, q, &format!("{path}/{i}"), out);
             }
         }
-        _ if a != b => out.push(path.to_owned()),
+        _ if a != b => out.push(format!("{path}: expected {a} observed {b}")),
         _ => {}
     }
+}
+
+/// A step of a JSON path: an object member or an array element.
+#[derive(Clone, Debug)]
+enum Step {
+    Key(String),
+    Index(usize),
+}
+
+fn pointer_of(path: &[Step]) -> String {
+    path.iter()
+        .map(|step| match step {
+            Step::Key(key) => format!("/{}", key.replace('~', "~0").replace('/', "~1")),
+            Step::Index(i) => format!("/{i}"),
+        })
+        .collect()
+}
+
+/// Every path of `value`: the root, each object member and each array element, interior nodes
+/// included.
+fn json_paths(value: &Value, prefix: &mut Vec<Step>, out: &mut Vec<Vec<Step>>) {
+    out.push(prefix.clone());
+    match value {
+        Value::Object(map) => {
+            for (key, member) in map {
+                prefix.push(Step::Key(key.clone()));
+                json_paths(member, prefix, out);
+                prefix.pop();
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                prefix.push(Step::Index(i));
+                json_paths(item, prefix, out);
+                prefix.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn node_mut<'a>(value: &'a mut Value, path: &[Step]) -> Option<&'a mut Value> {
+    path.iter().try_fold(value, |node, step| match step {
+        Step::Key(key) => node.get_mut(key.as_str()),
+        Step::Index(i) => node.get_mut(*i),
+    })
+}
+
+/// The perturbations of `reference` at `path` (DC-CR046f item 2), each a body that differs from
+/// the reference there: the member removed, set null, changed keeping its type; for an object an
+/// extra key (null, and a value); for an array truncated, extended, reordered.
+fn perturbations(reference: &Value, path: &[Step]) -> Vec<(&'static str, Value)> {
+    fn edit(
+        reference: &Value,
+        path: &[Step],
+        change: impl FnOnce(&mut Value) -> bool,
+    ) -> Option<Value> {
+        let mut body = reference.clone();
+        let changed = node_mut(&mut body, path).is_some_and(change);
+        changed.then_some(body)
+    }
+    let mut out = Vec::new();
+    let mut push = |kind: &'static str, body: Option<Value>| {
+        if let Some(body) = body {
+            out.push((kind, body));
+        }
+    };
+    if let Some((last, parent)) = path.split_last() {
+        push(
+            "remove",
+            edit(reference, parent, |node| match (node, last) {
+                (Value::Object(map), Step::Key(key)) => map.remove(key).is_some(),
+                (Value::Array(items), Step::Index(i)) if *i < items.len() => {
+                    items.remove(*i);
+                    true
+                }
+                _ => false,
+            }),
+        );
+        push(
+            "null",
+            edit(reference, path, |node| {
+                !node.is_null() && {
+                    *node = Value::Null;
+                    true
+                }
+            }),
+        );
+    }
+    push(
+        "change",
+        edit(reference, path, |node| {
+            let changed = match node {
+                Value::String(text) => Some(Value::String(format!("{text}~"))),
+                Value::Bool(flag) => Some(Value::Bool(!*flag)),
+                Value::Number(n) => {
+                    if let Some(u) = n.as_u64() {
+                        Some(json!(u.checked_add(1).unwrap_or(u - 1)))
+                    } else if let Some(i) = n.as_i64() {
+                        Some(json!(i.checked_add(1).unwrap_or(i - 1)))
+                    } else {
+                        n.as_f64()
+                            .and_then(|f| serde_json::Number::from_f64(f + 1.0))
+                            .map(Value::Number)
+                    }
+                }
+                Value::Null | Value::Object(_) | Value::Array(_) => None,
+            };
+            changed.is_some_and(|value| {
+                *node = value;
+                true
+            })
+        }),
+    );
+    for (kind, extra) in [
+        ("extra-null", Value::Null),
+        ("extra-value", json!("cr046f")),
+    ] {
+        push(
+            kind,
+            edit(reference, path, |node| {
+                node.as_object_mut().is_some_and(|map| {
+                    !map.contains_key("cr046f-extra")
+                        && map.insert("cr046f-extra".to_owned(), extra).is_none()
+                })
+            }),
+        );
+    }
+    push(
+        "truncate",
+        edit(reference, path, |node| {
+            node.as_array_mut()
+                .is_some_and(|items| items.pop().is_some())
+        }),
+    );
+    push(
+        "extend",
+        edit(reference, path, |node| {
+            node.as_array_mut().is_some_and(|items| {
+                items.push(items.first().cloned().unwrap_or(Value::Null));
+                true
+            })
+        }),
+    );
+    // Reversed is a reordering iff some element differs from its mirror (compared as text).
+    push(
+        "reorder",
+        edit(reference, path, |node| {
+            node.as_array_mut().is_some_and(|items| {
+                let text: Vec<String> = items.iter().map(Value::to_string).collect();
+                let reorders = text.iter().zip(text.iter().rev()).any(|(p, q)| p != q);
+                if reorders {
+                    items.reverse();
+                }
+                reorders
+            })
+        }),
+    );
+    out
+}
+
+/// What the oracle meta-test tried.
+#[derive(Debug, Default)]
+struct MetaCounts {
+    paths: usize,
+    perturbations: usize,
+    kinds: std::collections::BTreeMap<&'static str, usize>,
+}
+
+/// DC-CR046f item 2: the oracle (`same_answer`, explained by `differing`) over the whole of
+/// `reference`. At every JSON path each perturbation must be judged a different answer and be
+/// explained; so must every non-200 status and a body that is not JSON; an unchanged clone
+/// (serialised and parsed back) must be judged the same answer with nothing to explain. Fails
+/// if it tried nothing.
+fn oracle_meta(reference: &Value) -> R<MetaCounts> {
+    let mut counts = MetaCounts::default();
+    let mut wrong = Vec::new();
+    let mut paths = Vec::new();
+    json_paths(reference, &mut Vec::new(), &mut paths);
+    counts.paths = paths.len();
+    let text = reference.to_string();
+    for path in &paths {
+        for (kind, body) in perturbations(reference, path) {
+            counts.perturbations += 1;
+            *counts.kinds.entry(kind).or_default() += 1;
+            let mut why = Vec::new();
+            differing(reference, &body, "", &mut why);
+            // Independent of the comparator under test: the perturbed body's JSON text differs.
+            let perturbed = serde_json::to_string(&body)?;
+            if perturbed == text {
+                wrong.push(format!("{kind} at {:?} changed nothing", pointer_of(path)));
+            } else if same_answer(reference, 200, Some(&body)) || why.is_empty() {
+                wrong.push(format!(
+                    "{kind} at {:?}: judged the same answer: {}, explained by {why:?}",
+                    pointer_of(path),
+                    same_answer(reference, 200, Some(&body))
+                ));
+            }
+        }
+    }
+    for status in [0, 100, 201, 204, 304, 400, 404, 409, 500, 503] {
+        counts.perturbations += 1;
+        *counts.kinds.entry("status").or_default() += 1;
+        if same_answer(reference, status, Some(reference)) {
+            wrong.push(format!(
+                "status {status} with the reference body judged the same answer"
+            ));
+        }
+    }
+    counts.perturbations += 1;
+    *counts.kinds.entry("not-json").or_default() += 1;
+    if same_answer(reference, 200, None) {
+        wrong.push("a body that is not JSON judged the same answer".to_owned());
+    }
+    for clone in [
+        serde_json::from_str::<Value>(&text)?,
+        serde_json::from_str::<Value>(&serde_json::to_string_pretty(reference)?)?,
+        serde_json::from_slice::<Value>(&serde_json::to_vec(reference)?)?,
+    ] {
+        let mut why = Vec::new();
+        differing(reference, &clone, "", &mut why);
+        if !same_answer(reference, 200, Some(&clone)) || !why.is_empty() {
+            wrong.push(format!(
+                "an unchanged clone judged a different answer: {why:?}"
+            ));
+        }
+    }
+    if counts.paths == 0 || counts.perturbations == 0 {
+        wrong.push(format!("tried nothing: {counts:?}"));
+    }
+    if wrong.is_empty() {
+        Ok(counts)
+    } else {
+        Err(format!(
+            "{} of {} perturbations misjudged: {}",
+            wrong.len(),
+            counts.perturbations,
+            wrong.join("; ")
+        )
+        .into())
+    }
+}
+
+#[test]
+fn s3_cr046f_oracle_absent_and_null_are_different_answers() -> R {
+    // CR046I-600's shape: H's answer has run_baseline.baseline_tests null, the measured one omits it.
+    let null = json!({"watermark": 56, "projection": {"ui": {"run_baseline": {"head": "c", "baseline_tests": null}}}});
+    let absent = json!({"watermark": 56, "projection": {"ui": {"run_baseline": {"head": "c"}}}});
+    let mut failures = Vec::new();
+    for (case, reference, observed, explained) in [
+        (
+            "null -> absent",
+            &null,
+            &absent,
+            "/projection/ui/run_baseline/baseline_tests: expected null observed absent",
+        ),
+        (
+            "absent -> null",
+            &absent,
+            &null,
+            "/projection/ui/run_baseline/baseline_tests: expected absent observed null",
+        ),
+    ] {
+        let mut why = Vec::new();
+        differing(reference, observed, "", &mut why);
+        if same_answer(reference, 200, Some(observed)) || why != [explained] {
+            failures.push(format!(
+                "{case}: judged the same answer {}, explained {why:?}",
+                same_answer(reference, 200, Some(observed))
+            ));
+        }
+    }
+    // A small body with every perturbation kind; each judged a different answer, each explained.
+    let small = json!({"a": {"b": null, "c": [1, "x", true, 2.5]}, "d": []});
+    let counts = oracle_meta(&small);
+    eprintln!("oracle meta-test (small body): {counts:?}");
+    match counts {
+        Ok(counts) => {
+            let kinds = [
+                "remove",
+                "null",
+                "change",
+                "extra-null",
+                "extra-value",
+                "truncate",
+                "extend",
+                "reorder",
+                "status",
+                "not-json",
+            ];
+            let missing: Vec<_> = kinds
+                .iter()
+                .filter(|kind| !counts.kinds.contains_key(*kind))
+                .collect();
+            if !missing.is_empty() {
+                failures.push(format!("perturbation kinds not tried: {missing:?}"));
+            }
+        }
+        Err(error) => failures.push(error.to_string()),
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_cr046f_oracle_meta_test_over_the_whole_reference_body() -> R {
+    // The hugging test's reference: S1's answer, B-pre's write over the one-H fixture, read by a
+    // quiescent getRun. The hugging test runs the same meta-test over its own reference.
+    let dir = tempfile::Builder::new()
+        .prefix("m4t02-cr046f-meta-")
+        .tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let db = dir.path().join(".hoh/state.db");
+    let outcome = async {
+        let f = one_h_fixture(&host, &db).await?;
+        b_pre_write(&host, &db, &f).await?;
+        let reference = body_of(get(&host, &format!("/v1/runs/{}", f.run)).await?)?;
+        let counts = oracle_meta(&reference)?;
+        eprintln!(
+            "oracle meta-test: {} paths, {} perturbations {:?}: every one judged a different answer, unchanged clones the same",
+            counts.paths, counts.perturbations, counts.kinds
+        );
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
 }
 
 /// A public.activity of the run that is not current: no getRun read selects it by kind.
@@ -1327,7 +1674,8 @@ async fn hugging(host: &Host, db: &Path) -> R {
     let path = format!("/v1/runs/{}", f.run);
     let before = body_of(get(host, &path).await?)?;
     assert_eq!(
-        before["projection"]["ui"], f.expected,
+        at(&before, "/projection/ui"),
+        Some(&f.expected),
         "the fixture answer at H"
     );
     // Only the first getRun to reach B-pre is the measured one; B-post is its own H read (the
@@ -1404,11 +1752,13 @@ async fn hugging(host: &Host, db: &Path) -> R {
             run: f.run.clone(),
             project: host.project_id.clone(),
             generation: at(&reference, "/projection/ui/index_status/generation")
-                .as_i64()
+                .and_then(Value::as_i64)
                 .ok_or("serving generation")?,
-            h: at(&reference, "/watermark").as_i64().ok_or("H")?,
+            h: at(&reference, "/watermark")
+                .and_then(Value::as_i64)
+                .ok_or("H")?,
             task: at(&reference, "/projection/ui/task/task_id")
-                .as_str()
+                .and_then(Value::as_str)
                 .ok_or("the Task")?
                 .to_owned(),
         };
@@ -1425,28 +1775,40 @@ async fn hugging(host: &Host, db: &Path) -> R {
     let (reference, post, s1, s2) = wrote?;
     let reply = reply?;
     let mut failures = Vec::new();
-    // The oracle: the whole response is S1's answer (status 200 and an equal body).
-    let observed = if reply.status == 200 {
-        reply.json()?
-    } else {
-        failures.push(format!(
-            "oracle: the answer is HTTP {} ({:?}), not the projection between B-pre and B-post",
-            reply.status,
-            String::from_utf8_lossy(&reply.body)
-        ));
-        Value::Null
-    };
-    let mut wrong = Vec::new();
-    if reply.status == 200 {
-        differing(&reference, &observed, "", &mut wrong);
+    // The oracle (DC-CR046f item 1): the whole response is S1's answer, (status, body as JSON)
+    // exactly equal to (200, the reference body). `differing` only explains a failure.
+    let observed: Option<Value> = serde_json::from_slice(&reply.body).ok();
+    if !same_answer(&reference, reply.status, observed.as_ref()) {
+        if reply.status != 200 {
+            failures.push(format!(
+                "oracle: the answer is HTTP {} ({:?}), not the projection between B-pre and B-post",
+                reply.status,
+                String::from_utf8_lossy(&reply.body)
+            ));
+        } else {
+            let mut wrong = Vec::new();
+            match &observed {
+                Some(body) => differing(&reference, body, "", &mut wrong),
+                None => wrong.push(format!(
+                    "the body is not JSON: {:?}",
+                    String::from_utf8_lossy(&reply.body)
+                )),
+            }
+            failures.push(format!(
+                "oracle: the answer differs from the projection between B-pre and B-post: {}",
+                wrong.join("; ")
+            ));
+        }
     }
-    if !wrong.is_empty() {
-        failures.push(format!(
-            "oracle: the answer differs from the projection between B-pre and B-post at {wrong:?}: {}",
-            wrong.iter().map(|p| format!("{p}: expected {} observed {}", at(&reference, p), at(&observed, p))).collect::<Vec<_>>().join("; ")
-        ));
+    // The oracle meta-test (DC-CR046f item 2) over this very reference.
+    match oracle_meta(&reference) {
+        Ok(counts) => eprintln!(
+            "hug oracle meta-test: {} paths, {} perturbations {:?}: every one judged a different answer",
+            counts.paths, counts.perturbations, counts.kinds
+        ),
+        Err(error) => failures.push(format!("oracle meta-test: {error}")),
     }
-    // Self-checks per component: each write changes each listed component.
+    // Self-checks per component: each write changes each listed component (absent counts).
     for c in COMPONENTS {
         let pre_changed = at(&reference, c.at) != at(&before, c.at);
         let post_changed = at(&post, c.at) != at(&reference, c.at);
@@ -1463,14 +1825,14 @@ async fn hugging(host: &Host, db: &Path) -> R {
             failures.push(format!(
                 "self-check: B-pre's write leaves {} unchanged: {}",
                 c.at,
-                at(&before, c.at)
+                shown(at(&before, c.at))
             ));
         }
         if !post_changed {
             failures.push(format!(
                 "self-check: B-post's write leaves {} unchanged: {}",
                 c.at,
-                at(&reference, c.at)
+                shown(at(&reference, c.at))
             ));
         }
     }
@@ -1515,7 +1877,9 @@ async fn hugging(host: &Host, db: &Path) -> R {
         Ok(())
     } else {
         eprintln!(
-            "hug before={before}\nhug reference={reference}\nhug post={post}\nhug observed={observed}"
+            "hug before={before}\nhug reference={reference}\nhug post={post}\nhug observed=HTTP {} {}",
+            reply.status,
+            String::from_utf8_lossy(&reply.body)
         );
         Err(failures.join("\n").into())
     }
