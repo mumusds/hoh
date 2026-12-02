@@ -26,6 +26,10 @@ Mutants (the review rounds' reproductions, anchors unchanged):
   index; X07 is inventory read 8 counting H as 1). The read still runs on the getRun connection (registered
   statement, same text in the trace); then a raw read-only connection opened after H runs the same SQL text at the
   same parameters (no registered prepare, no trace) and its answer replaces the read's.
+- NULL-probe (Codex r4, CR046I-600, null-probe.patch): a raw read-only connection opened after H reads the run's
+  baseline/commands event at seq <= H; when that later snapshot has it, the answer omits run_baseline.baseline_tests
+  where H's answer has it null (null -> absent). NULL-add: its twin, the answer gains an extra null key in
+  run_baseline (absent -> null).
 
 usage:
   cr046_one_h_mutants.py prepare --commit REV --export FRESH_DIR
@@ -68,6 +72,12 @@ pub(super) fn reviewer_raw_other(conn: &Connection, id: &str) -> Result<Option<C
         return Ok(None);
     }
     eprintln!("REVIEW_MUTATION_APPLIED {id}");
+    reviewer_other(conn).map(Some)
+}
+pub(super) fn reviewer_raw_other_quiet(conn: &Connection, id: &str) -> Result<Option<Connection>, PersistError> {
+    if !reviewer_mutant(id) {
+        return Ok(None);
+    }
     reviewer_other(conn).map(Some)
 }
 pub(super) fn reviewer_text(name: &str) -> String {
@@ -351,6 +361,45 @@ def inject(x: Export) -> list[dict]:
 ''')
     mutants.append({'id': 'NEW-dup-other', 'what': 'TaskRework also runs on a second connection and that answer is '
                     'used'})
+    # Round 4 (CR046I-600, DC-CR046f item 3): Codex's null-probe.patch (null -> absent) and its absent -> null twin.
+    # After every read, a raw read-only connection opened after H reads the run's baseline/commands event at seq <= H;
+    # only a later snapshot has it (B-post renames a decoy to it), and then the answer drops the null
+    # run_baseline.baseline_tests (NULL-probe) or gains an extra null key in run_baseline (NULL-add).
+    x.before('commands.rs', '''        Ok::<_, PersistError>(Some((
+            run,
+            team,
+            acceptance,
+''', '''        let mut ui = ui;
+        for reviewer_id in ["NULL-probe", "NULL-add"] {
+            let Some(other) = super::ui_projection::reviewer_raw_other_quiet(conn, reviewer_id)? else {
+                continue;
+            };
+            let later: Option<String> = other
+                .query_row(
+                    "SELECT payload_json FROM events WHERE event_id=?1 AND seq<=?2",
+                    params![crate::ids::child_id(run_id, "baseline/commands"), watermark],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sqlite_error)?;
+            if later.is_some()
+                && let Some(serde_json::Value::Object(map)) = ui.run_baseline.as_mut()
+            {
+                if reviewer_id == "NULL-probe" && map.get("baseline_tests").is_some_and(serde_json::Value::is_null) {
+                    map.remove("baseline_tests");
+                    eprintln!("REVIEW_MUTATION_APPLIED NULL-probe H={watermark}: null baseline_tests omitted using a later commands row");
+                }
+                if reviewer_id == "NULL-add" && !map.contains_key("cr046f_null_add") {
+                    map.insert("cr046f_null_add".to_owned(), serde_json::Value::Null);
+                    eprintln!("REVIEW_MUTATION_APPLIED NULL-add H={watermark}: an absent key added as null using a later commands row");
+                }
+            }
+        }
+''')
+    mutants.append({'id': 'NULL-probe', 'what': 'CR046I-600 (Codex null-probe.patch): a raw connection opened after H '
+                    'sees the later baseline/commands row and the answer omits the null run_baseline.baseline_tests'})
+    mutants.append({'id': 'NULL-add', 'what': 'NULL-probe\'s absent -> null twin: with the later row the answer gains '
+                    'an extra null key in run_baseline'})
     # Fix7 (CR046F6-01): CR046I-400's shape at every inventory read after H.
     reads = inventory(x.root)
     for index, file, anchor, code in OTHER_READS:
