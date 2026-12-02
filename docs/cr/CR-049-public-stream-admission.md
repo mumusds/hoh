@@ -1,11 +1,11 @@
 # CR-049 · 原生公开流按当前实现的兼容判定准入
 
 ID：CR-049
-状态：DRAFT
-批准：待独立审查后由 CTO 依 CR-003 D1 批准
-批准人：待独立审查后由 CTO 依 CR-003 D1 批准
-日期：2026-12-01
-基线：HOH-BASELINE-1.1 revision 36；本分支不 relock，批准后产生下一 revision。
+状态：APPROVED
+批准：CTO 依 CR-003 D1 预授权，2026-12-02（独立设计审查两轮：round 1 agy 会话 820ee960-20a8-4296-a553-cb18f8c57ecd FAIL、Claude 会话 c1e39094-d933-4f62-ad18-238d41f2ee5f FAIL；round 2 agy 会话 29b32772-0176-4c24-8c8b-8215265839d6 PASS、Claude 会话 37dce28d-7c4e-4d8f-a943-dc5ab620f4b3 PASS；round 2 的 medium CR049-300/301 与全部 low 由 fix round 2 落实，lead 核对。两位 reviewer 均判定行为 9 的语义变化是修正不一致，不是放宽证据规则）
+批准人：CTO 依 CR-003 D1 预授权（独立 Review 会话 29b32772-0176-4c24-8c8b-8215265839d6、37dce28d-7c4e-4d8f-a943-dc5ab620f4b3）
+日期：2026-12-01（批准 2026-12-02）
+基线：起草于 HOH-BASELINE-1.1 revision 36；批准时变基到 main（revision 37，CR-048），relock 为 revision 38。
 绑定提交：`178efb35516071bd04f9a6e768889474fce416c8`（`main`）；分支 `task/CR-049-public-stream-admission`。
 关联：M4-T11 S1、REQ-011 / AC-011-05、REQ-027 / AC-027-01..06；REQ-014 / AC-014-05 保持 S2 的独立 live 义务；[ADR-043](../adr/ADR-043.md)。
 
