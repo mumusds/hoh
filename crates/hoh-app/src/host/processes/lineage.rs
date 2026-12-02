@@ -1503,11 +1503,11 @@ mod tests {
         assert_eq!(holders.list.len(), 8);
         assert_eq!(holders.more, 1);
         let mut every = [
-            "\u{FFFD}[31mred",
-            "two\u{FFFD}lines",
-            "bad\u{FFFD}\u{FFFD}",
-            "rtl\u{FFFD}txt",
-            "\u{FFFD}del",
+            "?[31mred",
+            "two?lines",
+            "bad??",
+            "rtl?txt",
+            "?del",
             "a(b) c",
             "0123456789abcde",
             "plain",
