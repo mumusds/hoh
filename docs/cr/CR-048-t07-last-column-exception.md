@@ -1,11 +1,11 @@
 # CR-048 · T07 末列例外与按表决定的原字素（所有者选项 B）
 
 ID：CR-048
-状态：DRAFT
-批准人：项目所有者 2026-12-01 选择选项 B（措辞待审查后批准）
+状态：APPROVED
+批准人：项目所有者 2026-12-01 选择选项 B；措辞经独立审查（Codex，第 1 轮 PASS，CR048-001 已按建议改正）后由 CTO 按该决定定稿批准（2026-12-01）
 日期：2026-12-01
 关联：REQ-015（AC-015-01 / TEST-015-01），CR-028 §4“第 6 稿 CTO 设计修正”规则 3–5，M4-T07（S4b）
-基线：从基线第 36 版起草（main 提交 “tests: DC-ATTACH-HOST review record”）。本分支改受锁的 `contracts/requirements.json` 与 `contracts/acceptance-scenarios.json`，改不在锁内的 `contracts/development-tasks.json`，并重新生成 `docs/02-functional-spec.md`；不 relock，不改 `contracts/baseline-lock.json`、`tests/check-plan.json`、产品代码、`tools/terminal-width/` 与测量表
+基线：从基线第 36 版起草（main 提交 “tests: DC-ATTACH-HOST review record”）。改受锁的 `contracts/requirements.json` 与 `contracts/acceptance-scenarios.json`，改不在锁内的 `contracts/development-tasks.json`，重新生成 `docs/02-functional-spec.md`，批准提交 relock 到第 37 版（若 CR-047 先合入则在其上为第 38 版）；不改 `tests/check-plan.json`、产品代码、`tools/terminal-width/` 与测量表
 
 ## 背景
 
@@ -108,8 +108,8 @@ CR-028 是已批准的历史记录，本 CR 不改它的文字。它的下列条
   - 测试的期望分类都从表推出，不手写名单。
 - 本平台画面：采用例外时，✈️❤️⚠️▶️ 和其余 VS16 序列共 216 条原样显示，在行尾只剩一列时整簇换到下一行。🇺🇸 等 676 个区域指示符对、👍🏻 到 👍🏿 等 335 条只在拼接失败的修饰序列、👩‍💻、👨‍👩‍👧‍👦 及全部 ZWJ 序列，显示为唯一的 `<U+XXXX …>` 回退。中文、Ambiguous 标点与框线、🙂✅、四个 VS15 文本形、五个孤立肤色修饰符，以及在四条路径都安全的修饰序列，本来就原样显示。
 - M7：加入 24.04 的表后，交集与例外资格按两个平台的全部表重新判定。某簇只要在任一表的起始、非零起点或拼接 case 不安全，或各表跨度不一致，就回退。本平台的结论不沿用。
-- 已知界限：表的四个 case 不包括“剩余列正好等于跨度”的现场，即簇恰好占到最后一列。所有跨度至少为 2 的安全簇都有这一现场，它不是本例外带来的，仍由 AC-015-01 每条路径上的 HoH 实际绘制和光标观察来检查。本 CR 不加测量 case。
-- 批准提交要做、本分支不做的事：
+- 测试义务（审查 CR048-001）：表的四个 case 不包括“剩余列正好等于跨度”的现场，即簇恰好占到最后一列；所有跨度至少为 2 的安全簇都有这一现场，它不是本例外带来的。HoH 逐路径实际绘制验证必须覆盖它：对按原字素绘制且实测跨度 s≥2 的簇，在终端列数 C 下由 C−s 起笔，核对完整占用区间，并在输出后续标尺前后核对逐层 cells、HoH 逻辑光标与终端报告。该验证属于 HoH 输出验收，不新增测量表 case。
+- 批准提交做的事（本 CR 的批准提交已完成）：
   1. 把状态改为 APPROVED，批准人写所有者与批准日期（`tools/baseline.py relock` 对非 APPROVED 的 CR 报错退出）。
   2. `python3 tools/gen_spec_views.py`。
   3. `python3 tools/baseline.py relock --cr docs/cr/CR-048-t07-last-column-exception.md`。
