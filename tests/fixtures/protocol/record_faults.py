@@ -7,11 +7,14 @@ answers 429, 503 or a usage limit, recorded against a fake provider on 127.0.0.1
 The script re-executes itself as `sudo -n unshare -n` (loopback up, then back to the calling user with `setpriv`) and
 refuses to run any CLI unless the namespace has only `lo` and no route out. Every CLI runs with a fresh HOME (and
 CODEX_HOME, PI_CODING_AGENT_DIR) holding only the fake provider's configuration and a dummy key: no real provider,
-account, login or credential is involved. Processes, scopes, staging and publication are record.py's: each case is
-stored like a live case (stdin.txt, stdout.jsonl, stderr.log, meta.json with `mode: fake-provider` and the fake
-provider's log of every request it answered) under `_provider-faults/<agent>/<version>/<case>/`, and a version
-directory is published in one rename only when every case is valid. The leading `_` keeps these directories out of
-compat-manifest.json and of the live recorder's cases: they are not a CLI version's verification.
+account, login or credential is involved. Pi never runs through the user's launcher (ADR-043 CR049-104, T11S1B-102):
+with pi selected the namespace is also a private mount namespace in which ~/.pi is read-only, and each pi child is
+record.py's helper exec'ing pi's package entry under node with a recorder-written environment. Processes, scopes,
+staging and publication are record.py's: each case is stored like a live case (stdin.txt, stdout.jsonl, stderr.log,
+meta.json with `mode: fake-provider` and the fake provider's log of every request it answered) under
+`_provider-faults/<agent>/<version>/<case>/`, and a version directory is published in one rename only when every case
+is valid. The leading `_` keeps these directories out of compat-manifest.json and of the live recorder's cases: they
+are not a CLI version's verification.
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import sys
 import threading
@@ -414,12 +418,16 @@ KEEP = ('PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TZ', 'USER', 'LOGNAME', '
 PROBES = (('192.0.2.1', 443, socket.AF_INET), ('2001:db8::1', 443, socket.AF_INET6))
 
 
-def outer_command(argv: list[str], env: dict[str, str], uid: int, gid: int, python: str) -> list[str]:
-    """This script again, inside a new network namespace with only loopback up, as `uid`/`gid`."""
+def outer_command(argv: list[str], env: dict[str, str], uid: int, gid: int, python: str, pi_home: Path | None = None) -> list[str]:
+    """This script again, inside a new network namespace with only loopback up, as `uid`/`gid`. With `pi_home` (pi
+    selected) the namespace is also a private mount namespace in which pi_home is bind-mounted read-only."""
     passed = [f'{k}={v}' for k, v in sorted(env.items()) if k in KEEP]
     inner = ['env', '-i', *passed, python, '-I', str(Path(__file__).resolve()), '--inside', *argv]
-    script = f'ip link set lo up && exec setpriv --reuid={uid} --regid={gid} --init-groups -- "$@"'
-    return ['sudo', '-n', 'unshare', '-n', '--', 'sh', '-c', script, 'sh', *inner]
+    become = f'exec setpriv --reuid={uid} --regid={gid} --init-groups -- "$@"'
+    if pi_home is None:
+        return ['sudo', '-n', 'unshare', '-n', '--', 'sh', '-c', f'ip link set lo up && {become}', 'sh', *inner]
+    script = f'ip link set lo up && mount --bind "$1" "$1" && mount -o remount,bind,ro "$1" && shift && {become}'
+    return ['sudo', '-n', 'unshare', '-n', '--mount', '--propagation', 'private', '--', 'sh', '-c', script, 'sh', str(pi_home), *inner]
 
 
 def interfaces() -> list[str]:
@@ -551,28 +559,80 @@ def codex(rec) -> None:
          'exec --json; every request answered 429 usage_limit_reached with x-codex window headers', shown)
 
 
+def pi_path() -> str:
+    """PATH with pi's own node first, as the launcher's `#!/usr/bin/env node` would have found it."""
+    node = os.environ.get('HOH_FAULTS_PI_NODE')
+    return f'{node}:{record.ENV.get("PATH", "")}' if node else record.ENV.get('PATH', '')
+
+
+def pi_home(path: str) -> Path:
+    """The pi home (~/.pi) of the managed install the pi on `path` launches, found without running anything."""
+    link = shutil.which('pi', path=path)
+    if not link:
+        raise RuntimeError('pi is not on PATH')
+    return record.pi_entry(Path(link))[0].parent.parent.parent
+
+
+BUS = ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS')  # for systemd-run only; the CLIs run without them
+
+
+class PiEntry:
+    """Pi's package entry and node, resolved as the managed launcher would without running it; every pi child is
+    record.py's helper exec'ing the entry with a recorder-written environment, never the launcher (T11S1B-102)."""
+
+    def __init__(self) -> None:
+        self.path = pi_path()
+        link, node = shutil.which('pi', path=self.path), shutil.which('node', path=self.path)
+        if not link or not node:
+            raise RuntimeError('pi or node is not on PATH')
+        self.launcher, self.entry, self.release, self.package = record.pi_entry(Path(link))
+        self.node = str(Path(node).resolve())
+        self.home = self.launcher.parent.parent.parent
+
+    def isolation(self) -> tuple[record.PiIsolation, dict[str, str]]:
+        """A fresh task (agent dir, TMPDIR, reports) under a fresh HOME, and the environment its scope is started with."""
+        env, _ = isolated()
+        env['PATH'] = self.path
+        iso = record.PiIsolation(record.tempdir('hoh-fault-pi-'), self.entry, self.node, None, self.home,
+                                 {k: v for k, v in env.items() if k not in BUS})
+        return iso, env
+
+    def version(self) -> str:
+        iso, env = self.isolation()
+        out, err, rc, how = record.run(iso.local(['--version']), b'', iso.task, timeout=60, env=env, descendant_grace=1)
+        record.pi_reports_checked(iso, [])
+        lines = out.decode('utf-8', 'replace').strip().splitlines()
+        version = lines[0].strip() if lines else ''
+        if rc != 0 or version != self.release:
+            raise record.PiProbeError(f'pi --version exited {rc} ({how}) printing {version!r}; the resolved release is {self.release!r}')
+        return version
+
+    def identity(self) -> dict:
+        return record.pi_identity(self.launcher, self.package, self.entry, self.node, self.release)
+
+
 def pi(rec) -> None:
+    entry = PiEntry()
+
     def run(url: str):
-        env, home = isolated()
-        agent = home / 'pi-agent'
-        agent.mkdir()
-        (agent / 'models.json').write_text(json.dumps({'providers': {'fake': {
+        iso, env = entry.isolation()
+        (iso.agent_dir / 'models.json').write_text(json.dumps({'providers': {'fake': {
             'baseUrl': url, 'api': 'anthropic-messages', 'apiKey': 'fake-key-for-a-local-fake-provider',
             'models': [{'id': 'fake-model'}]}}}, indent=2) + '\n')
-        node = os.environ.get('HOH_FAULTS_PI_NODE')
-        env |= {'PI_CODING_AGENT_DIR': str(agent), 'PI_OFFLINE': '1'}
-        if node:
-            env['PATH'] = f'{node}:{env.get("PATH", "")}'
         cwd = record.workdir()
-        argv = ['pi', '--mode', 'rpc', '--session-dir', str(cwd / 'pi-sessions'), '--provider', 'fake', '--model', 'fake-model']
-        p, how = record.pi_session(record.claude_isolated_argv(argv), cwd,
+        args = ['--mode', 'rpc', '--session-dir', str(cwd / 'pi-sessions'), '--provider', 'fake', '--model', 'fake-model']
+        p, how = record.pi_session(iso.local(args), cwd,
                                    [{'id': 's1', 'type': 'get_state'}, {'id': 'p1', 'type': 'prompt', 'message': PROMPT}],
                                    until='agent_settled', timeout=120, env=env)
-        shown = ['pi', '--mode', 'rpc', '--session-dir', '<temp>/pi-sessions', '--provider', 'fake', '--model', 'fake-model']
+        record.pi_reports_checked(iso, [])  # the child's ids, no_new_privs, read-only ~/.pi and environment, or PiIsolationError
+        shown = ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', '--mode', 'rpc', '--session-dir', '<temp>/pi-sessions',
+                 '--provider', 'fake', '--model', 'fake-model']
         return shown, p.sent, p.out, p.err, p.returncode, how
 
-    shown = ['PI_CODING_AGENT_DIR=<fresh temp dir> holding only models.json', 'PI_OFFLINE=1',
-             'HOME, XDG_*_HOME and TMPDIR=<fresh empty temp dirs>', "PATH: pi's own node first"]
+    shown = ['PI_CODING_AGENT_DIR=<fresh task dir> holding only models.json', 'PI_OFFLINE=1', 'PI_SKIP_VERSION_CHECK=1',
+             'PI_TELEMETRY=0', 'TMPDIR=<fresh task dir>', 'HOME and XDG_*_HOME=<fresh empty temp dirs>', 'no inherited PI_*',
+             "pi's package entry under pi's own node through record.py's helper (setpriv --no-new-privs), never the launcher",
+             '~/.pi read-only in the private mount namespace']
     common = 'models.json provider "fake" (anthropic-messages) at the fake provider; '
     until = '; get_state then one prompt until agent_settled'
     case(rec, 'rpc-fault-429-retry-after', 'pi-429', run,
@@ -593,12 +653,17 @@ def record_agent(agent: str, namespace: dict) -> Path:
     rec = None
     version = '?'
     try:
-        version = record.INSTALLED_VERSION[agent]()
-        before = record.binaries(agent)
+        if agent == 'pi':  # never the launcher: record.py refuses its legacy pi probes (T11S1B-102)
+            entry = PiEntry()
+            installed, identity = entry.version, entry.identity
+        else:
+            installed, identity = record.INSTALLED_VERSION[agent], lambda: record.binaries(agent)
+        version = installed()
+        before = identity()
         started = record.now()
         rec = record.Recording(agent, version, ROOT)
         AGENTS[agent](rec)
-        if record.INSTALLED_VERSION[agent]() != version or record.binaries(agent) != before:
+        if installed() != version or identity() != before:
             rec.fail('provenance', 'the installed binary changed during the recording')
         rec.publish({'cli_version': version, 'recording_started_at': started, 'recorded_at': record.now(),
                      'recorder': 'tests/fixtures/protocol/record_faults.py', 'namespace': namespace,
@@ -626,6 +691,9 @@ def inside(agents: list[str]) -> int:
         return 69
     namespace = {'how': 'sudo -n unshare -n; ip link set lo up; setpriv back to the calling user', 'interfaces': names,
                  'route_out': 'ENETUNREACH', 'probed': [f'{h}:{p}' for h, p, _ in PROBES]}
+    if 'pi' in agents:
+        namespace['how'] = ('sudo -n unshare -n --mount --propagation private; ip link set lo up; ~/.pi bind-mounted read-only; '
+                            'setpriv back to the calling user')
     previous = record.install_termination_handlers()
     failures = []
     try:
@@ -669,8 +737,15 @@ def main() -> int:
     env = dict(os.environ)
     node = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'pi-node/current/bin'
     if (node / 'node').exists():
-        env['HOH_FAULTS_PI_NODE'] = str(node)  # pi's launcher finds its node under the HOME the runs replace
-    cmd = outer_command(['--agents', args.agents], env, os.getuid(), os.getgid(), sys.executable)
+        env['HOH_FAULTS_PI_NODE'] = str(node)  # pi's own node, which its launcher finds under the HOME the runs replace
+    home = None
+    if 'pi' in agents:
+        try:
+            home = pi_home(env.get('PATH', ''))
+        except RuntimeError as exc:
+            print(f'cannot record pi: {exc}', file=sys.stderr)
+            return 69
+    cmd = outer_command(['--agents', args.agents], env, os.getuid(), os.getgid(), sys.executable, home)
     return record.subprocess.run(cmd).returncode
 
 

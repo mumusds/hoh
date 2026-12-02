@@ -117,7 +117,10 @@ M4-T11 S1-b（ADR-043）为当前安装各录了一个已认证、只读文件�
 `DISABLE_AUTOUPDATER=1`、`DISABLE_UPDATES=1`；Codex 的全部进程在独占测试槽内运行；Pi 不经用户 launcher，直接以
 node 运行已解析的包入口，环境不含 `PI_MANAGED_INSTALL_ROOT`，自有 agent dir 与 TMPDIR，关闭版本检查与遥测，并在
 私有挂载命名空间内只读绑定用户 `auth.json`、只读挂载 `~/.pi`（每个 Pi 子进程的报告见 `provenance.json` 的
-`launch.children`，运行中入口的 `/proc/<pid>/environ` 见 `meta.json` 的 `final_entry_environ`）。实现与 help 的
+`launch.children`，运行中入口的 `/proc/<pid>/environ` 见 `meta.json` 的 `final_entry_environ`）。录制之后的 fix round 1
+（2026-12-02，T11S1B-100..104）只收紧了录制器：显式 `--propagation private`、`setpriv --no-new-privs`，子进程报告增记
+real/effective/saved uid 与 gid、有效能力和 `no_new_privs`，并核对运行中入口在该 case 的 scope 内；缺报告、隔离不符或探针
+非零退出立即按隔离/探针错误终止。上述录制早于这些检查，未重录，其校验器在收紧后仍全部通过。实现与 help 的
 SHA-256 在录制前后各测一次且相同（`identity_before/after`、`help_files`）；四份录制的 `stdout.jsonl` SHA-256 如下，其余文件（help、
 schema、known-frames）见来源清单与 `compat-manifest.json`。
 

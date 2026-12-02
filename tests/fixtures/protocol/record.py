@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse, ctypes, errno, hashlib, json, os, re, selectors, shutil, signal, subprocess, sys, tempfile, time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NoReturn
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -169,7 +170,9 @@ def write_control(cgroup: Path, name: str, value: str) -> None:
 
 def kill_pid(pid: int) -> bool:
     """SIGKILL one process through a pidfd (no PID-reuse race), the fallback when cgroup.kill cannot be written;
-    False when it was already gone. Not evidence of who ended a process (M0R10-02)."""
+    False when it was already gone or the caller may not signal it (a setuid-root sudo leading a pi child, T11S1B-101):
+    the other members are still killed and the caller confirms the scope empty or fails. Not evidence of who ended a
+    process (M0R10-02)."""
     if not alive(pid):
         return False
     try:
@@ -179,7 +182,7 @@ def kill_pid(pid: int) -> bool:
     try:
         signal.pidfd_send_signal(fd, signal.SIGKILL)
         return True
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return False
     finally:
         os.close(fd)
@@ -317,11 +320,14 @@ class Proc:
             if time.monotonic() >= deadline or not self.pump(min(1.0, max(0.0, deadline - time.monotonic()))):
                 return next((f for f in self.frames() if predicate(f)), None)
 
-    def signal(self, sig: int) -> None:
+    def signal(self, sig: int) -> bool:
+        """Signal the child's process group; False when it is gone or the caller may not signal it (EPERM: the leader
+        of a pi child is the setuid-root sudo, T11S1B-101), so stopping goes on with cgroup.kill."""
         try:
             os.killpg(self.p.pid, sig)
-        except ProcessLookupError:
-            pass
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
 
     def force_kill(self, wait: float) -> None:
         """Kill everything in the scope and wait until the kernel reports it empty; raises when it cannot be confirmed.
@@ -403,12 +409,15 @@ class Proc:
                     seen.setdefault(pid, cmdline(pid))
                     outlived.append(pid)
 
+        denied = False
         for stage, wait in (('', grace), ('SIGTERM', term_grace), ('SIGKILL', kill_grace)):
             if stage:
                 how = stage
                 self.close_stdin()
                 if stage == 'SIGTERM':
-                    self.signal(signal.SIGTERM)
+                    if not self.signal(signal.SIGTERM) and self.p.poll() is None:
+                        denied = True  # nothing to wait for: escalate to cgroup.kill at once (T11S1B-101)
+                        continue
                 else:
                     snapshot()
                     self.force_kill(kill_grace)
@@ -431,6 +440,8 @@ class Proc:
         if not finished and not self.drain(kill_grace):
             self.close_pipes()
             how += '+abandoned'
+        if denied:
+            how += '+SIGTERM-denied'
         self.close_stdin()
         result = Stopped(how)
         result.descendants, result.lingered = list(self.descendants), list(self.lingered)
@@ -703,6 +714,12 @@ def pi_turn_ok(fs, out: list[str], prompt_id: str) -> None:
     final = msgs[-1] if msgs else {}
     expect(out, final.get('stopReason') not in (None, 'error', 'aborted'), 'assistant stop reasons ' + ', '.join(str(m.get('stopReason')) for m in msgs))
     expect(out, TOKEN in pi_text(final), f'final assistant message lacks {TOKEN}')
+    pi_turn_ended_cleanly(fs, out, msgs)
+
+
+def pi_turn_ended_cleanly(fs, out: list[str], msgs: list[dict]) -> None:
+    """No exhausted native retry, no assistant error before the last message without a successful retry, one
+    agent_settled that was not aborted, no error frames."""
     retries = typed(fs, 'auto_retry_end')
     expect(out, all(r.get('success') is not False for r in retries), 'a native retry was exhausted')
     if any(m.get('stopReason') == 'error' for m in msgs[:-1]):
@@ -791,6 +808,12 @@ def names_file(path, name: str) -> bool:
     return isinstance(path, str) and bool(name) and (path == name or path.endswith('/' + name))
 
 
+def command_names_file(command, name: str) -> bool:
+    """`name` appears in a command line as a whole file name: no name character (letter, digit, `_`, `.`, `-`) right
+    before or after it, so `old-<name>`, `<name>.bak` or `x<name>` do not count (T11S1B-104)."""
+    return isinstance(command, str) and bool(name) and re.search(r'(?<![\w.-])' + re.escape(name) + r'(?![\w.-])', command) is not None
+
+
 def read_file_problems(meta: dict) -> list[str]:
     """The case's own claims: a task-unique content the prompt names the file of but does not carry."""
     out: list[str] = []
@@ -845,7 +868,7 @@ def items_of(fs: list[dict], method: str) -> list[dict]:
 def reads_file(item: dict, name: str) -> bool:
     """A command execution item that names the file in its command or in a parsed read action."""
     actions = item.get('commandActions') if isinstance(item.get('commandActions'), list) else []
-    return item.get('type') == 'commandExecution' and (name in str(item.get('command', '')) or any(
+    return item.get('type') == 'commandExecution' and (command_names_file(item.get('command'), name) or any(
         isinstance(a, dict) and a.get('type') == 'read' and names_file(a.get('path'), name) for a in actions))
 
 
@@ -872,7 +895,7 @@ def v_exec_read_file(fs, rc, meta, sent, ctx):
     expect(out, len(typed(fs, 'turn.completed')) == 1 and not typed(fs, 'turn.failed'), 'not exactly one turn.completed, or a turn.failed')
     def items(t: str) -> list[dict]:
         return [f['item'] for f in typed(fs, t) if isinstance(f.get('item'), dict)]
-    started = [i for i in items('item.started') if i.get('type') == 'command_execution' and name in str(i.get('command', ''))]
+    started = [i for i in items('item.started') if i.get('type') == 'command_execution' and command_names_file(i.get('command'), name)]
     expect(out, bool(started), f'no item.started of a command_execution reading {name}')
     done = {i.get('id'): i for i in items('item.completed')}
     ends = [done[i.get('id')] for i in started if i.get('id') in done]
@@ -894,13 +917,11 @@ def v_pi_read_file(fs, rc, meta, sent, ctx):
     expect(out, any(e.get('isError') is False and content in pi_text(e.get('result') or {}) for e in ends),
            'no tool_execution_end of that read with isError false and the file content in its result')
     msgs = pi_assistant(fs)
-    expect(out, (msgs[-1] if msgs else {}).get('stopReason') not in (None, 'error', 'aborted'),
-           'assistant stop reasons ' + ', '.join(str(m.get('stopReason')) for m in msgs))
-    final_reply(out, [pi_text(m) for m in msgs if pi_text(m).strip()], content)
-    expect(out, all(r.get('success') is not False for r in typed(fs, 'auto_retry_end')), 'a native retry was exhausted')
-    settled = typed(fs, 'agent_settled')
-    expect(out, len(settled) == 1 and settled[0].get('aborted') is False, f'agent_settled frames {settled}')
-    expect(out, not typed(fs, 'error') and not typed(fs, 'agent_error'), 'error frames present')
+    # The last assistant message is the reply: a normal stop carrying the content (a trailing tool call is not).
+    expect(out, (msgs[-1] if msgs else {}).get('stopReason') == 'stop',
+           'the last assistant message does not end with stopReason stop: ' + ', '.join(str(m.get('stopReason')) for m in msgs))
+    final_reply(out, [pi_text(m) for m in msgs], content)
+    pi_turn_ended_cleanly(fs, out, msgs)
     return out
 
 
@@ -1295,7 +1316,23 @@ def pi_session(argv: list[str], cwd: Path, msgs: list[dict], until: str, abort_o
     return p, p.stop(grace=20)
 
 
+class LegacyPiRefused(RuntimeError):
+    pass
+
+
+LEGACY_PI_REFUSAL = ("the legacy pi cases start pi through the user's launcher, which exports PI_MANAGED_INSTALL_ROOT and so makes "
+                     "pi clean the managed install's staging under its update lock (docs/adr/ADR-043.md CR049-104, T11S1B-102); "
+                     'they stay disabled until they run the package entry the way --cases does: record pi with --cases '
+                     'rpc-read-file-success')
+
+
+def refuse_legacy_pi(*_) -> NoReturn:
+    """The legacy pi version probe, hash probe and cases: refused before anything is started."""
+    raise LegacyPiRefused(LEGACY_PI_REFUSAL)
+
+
 def pi(rec: Recording) -> None:
+    refuse_legacy_pi()  # what follows is the legacy case list, kept for the port to the package entry
     help_file(rec, 'help.txt', ['pi', '--help'])
     cwd = workdir()
     argv = ['pi', '--mode', 'rpc', '--session-dir', str(cwd / 'pi-sessions')]
@@ -1347,26 +1384,20 @@ def tree_sha256(root: Path) -> str:
 
 
 def binaries(name: str) -> dict:
+    if name == 'pi':  # its package hash needed `pi --version` through the launcher; --cases uses pi_identity()
+        refuse_legacy_pi()
     wrapper = Path(shutil.which(name) or '').resolve()
     info = {'entry_path': str(wrapper), 'entry_sha256': sha256(wrapper.read_bytes()) if wrapper.is_file() else None}
     if name == 'codex':  # the npm entry is a JS wrapper; the protocol is implemented by the vendored native binary
         native = sorted(wrapper.parent.parent.glob('node_modules/@openai/codex-*/vendor/*/bin/codex'))
         if native:
             info |= {'native_path': str(native[0]), 'native_sha256': sha256(native[0].read_bytes())}
-    if name == 'pi':  # the entry is a shell launcher; hash the release package that implements Pi
-        pkg = sorted(wrapper.parent.parent.glob('install/releases/*/node_modules/@earendil-works/pi-coding-agent'))
-        version = first_line(['pi', '--version'])
-        pkg = [d for d in pkg if d.parts[-4] == version] or pkg
-        if pkg:
-            files = [f for f in pkg[0].rglob('*') if f.is_file() and 'node_modules' not in f.relative_to(pkg[0]).parts]
-            lines = sorted(f'{f.relative_to(pkg[0]).as_posix()} {sha256(f.read_bytes())}\n' for f in files)
-            info |= {'package_path': str(pkg[0]), 'package_tree_sha256': sha256(''.join(lines).encode())}
     return info
 
 
 INSTALLED_VERSION = {'claude': lambda: first_line(['claude', '--version']).split()[0],
                      'codex': lambda: first_line(['codex', '--version']).split()[-1],
-                     'pi': lambda: first_line(['pi', '--version'])}
+                     'pi': refuse_legacy_pi}
 HELP = {'claude': ('help.txt', ['claude', '--help']), 'codex': ('help-exec.txt', ['codex', 'exec', '--help']), 'pi': ('help.txt', ['pi', '--help'])}
 AGENTS = {'claude': claude, 'codex': codex, 'pi': pi}
 
@@ -1549,12 +1580,13 @@ class CodexLaunch(Launch):
 # Pi in a private mount namespace (docs/adr/ADR-043.md CR049-104, .hoh-dev/self-tests/m4t11/s1b-launch-plan.md): the
 # user's auth.json is bound read-only onto the task's own agent dir (proper-lockfile then locks next to that mount
 # point, not in ~/.pi) and ~/.pi itself is read-only, so nothing a Pi child does can write the user's credentials,
-# install lock or staging. setpriv returns to the caller's uid before anything of Pi runs.
+# install lock or staging. setpriv returns to the caller's uid, with no_new_privs, before anything of Pi runs.
 PI_NAMESPACE = ('set -e; mount --bind "$1" "$2"; mount -o remount,bind,ro "$2"; mount --bind "$3" "$3"; '
                 'mount -o remount,bind,ro "$3"; uid=$4; gid=$5; shift 5; '
-                'exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"')
-# Runs as the caller inside that namespace: writes what it sees (pid, uid, the two mounts' options, the environment's
-# names), then replaces itself (same pid) with Pi's entry under exactly the environment the recorder wrote.
+                'exec setpriv --reuid="$uid" --regid="$gid" --init-groups --no-new-privs -- "$@"')
+# Runs as the caller inside that namespace: writes what it sees (pid, its real/effective/saved ids, effective
+# capabilities, no_new_privs, the watched mounts' options, the environment's names), then replaces itself (same pid)
+# with Pi's entry under exactly the environment the recorder wrote.
 PI_HELPER = r'''import json, os, sys
 spec_file, report_file, *argv = sys.argv[1:]
 with open(spec_file) as f:
@@ -1565,13 +1597,30 @@ with open('/proc/self/mountinfo') as f:
         fields = line.split()
         if fields[4] in spec['watch']:
             mounts[fields[4]] = fields[5]
-report = {'pid': os.getpid(), 'uid': os.getuid(), 'gid': os.getgid(), 'argv': argv, 'env_names': sorted(spec['env']),
-          'mounts': {path: mounts.get(path) for path in spec['watch']}}
+status = {}
+with open('/proc/self/status') as f:
+    for line in f:
+        key, _, value = line.partition(':')
+        status[key] = value.strip()
+report = {'pid': os.getpid(), 'uid': os.getuid(), 'gid': os.getgid(), 'resuid': list(os.getresuid()), 'resgid': list(os.getresgid()),
+          'cap_eff': status.get('CapEff'), 'no_new_privs': int(status.get('NoNewPrivs', '-1')), 'argv': argv,
+          'env_names': sorted(spec['env']), 'mounts': {path: mounts.get(path) for path in spec['watch']}}
 with open(report_file, 'w') as f:
     json.dump(report, f)
 os.execve(argv[0], argv, spec['env'])
 '''
 PI_VERSION_CHARS = set('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._+-')
+PI_AUTH_EXIT = {0: 'ready', 1: 'not_ready', 2: 'invalid'}  # `pi auth --help`: "Print ready, not_ready, or invalid; exit with 0, 1, or 2"
+
+
+class PiIsolationError(RuntimeError):
+    """A pi child whose isolation is not proven: its report is missing, unreadable or shows a problem. The help and
+    the recording are then BLOCKED (ADR-043 CR049-104); raised at once, so no further pi child starts (T11S1B-100)."""
+
+
+class PiProbeError(RuntimeError):
+    """A pi probe (version, help, auth check) that did not give its documented answer: never read as a version or an
+    authentication state (T11S1B-100)."""
 
 
 def pi_entry(link: Path) -> tuple[Path, Path, str, Path]:
@@ -1593,35 +1642,59 @@ def pi_entry(link: Path) -> tuple[Path, Path, str, Path]:
     return launcher, entry, version, entry.parents[2]
 
 
+def pi_identity(launcher: Path, package: Path, entry: Path, node: str, release: str) -> dict:
+    """The managed launcher (hashed, never run), the release package, the entry that runs and the node that runs it."""
+    return {'entry_path': str(launcher), 'entry_sha256': file_sha256(launcher), 'package_path': str(package),
+            'package_tree_sha256': package_tree_sha256(package), 'executed_entry_path': str(entry),
+            'executed_entry_sha256': file_sha256(entry), 'node_path': node, 'node_sha256': file_sha256(node), 'release': release}
+
+
 class PiIsolation:
     """The task-own directories, environment and argv of every Pi child: `task` holds the agent dir (with the empty
-    auth.json mount point), TMPDIR, the environment file (0600) and one report per child."""
+    auth.json mount point when the user's auth file is bound), TMPDIR, the environment file (0600) and one report per
+    child, numbered in start order."""
 
-    def __init__(self, task: Path, entry: Path, node: str, auth_source: Path, pi_home: Path, base: dict[str, str]):
+    def __init__(self, task: Path, entry: Path, node: str, auth_source: Path | None, pi_home: Path, base: dict[str, str]):
         self.task, self.entry, self.node, self.auth_source, self.pi_home = task, entry, node, auth_source, pi_home
         self.agent_dir = task / 'pi-agent'
         self.agent_dir.mkdir(mode=0o700)
-        self.auth_target = self.agent_dir / 'auth.json'
-        self.auth_target.touch()  # a mount point for the user's file: never a copy, never read by the recorder
+        self.auth_target: Path | None = None
+        if auth_source is not None:
+            self.auth_target = self.agent_dir / 'auth.json'
+            self.auth_target.touch()  # a mount point for the user's file: never a copy, never read by the recorder
         (task / 'tmp').mkdir()
         (task / 'reports').mkdir()
         self.inherited = sorted(k for k in base if k.startswith('PI_'))  # PI_MANAGED_INSTALL_ROOT among them, if set
         self.env = {k: v for k, v in base.items() if not k.startswith('PI_')} | {
             'PI_CODING_AGENT_DIR': str(self.agent_dir), 'TMPDIR': str(task / 'tmp'),
             'PI_SKIP_VERSION_CHECK': '1', 'PI_OFFLINE': '1', 'PI_TELEMETRY': '0'}
-        self.watched = [str(self.auth_target), str(pi_home)]
+        self.watched = ([str(self.auth_target)] if self.auth_target else []) + [str(pi_home)]
         self.spec = task / 'pi-env.json'
         with os.fdopen(os.open(self.spec, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
             json.dump({'env': self.env, 'watch': self.watched}, f)
         self.count = 0
         self.last_report: Path | None = None
 
-    def argv(self, args: list[str]) -> list[str]:
+    def report_path(self, n: int) -> Path:
+        return self.task / 'reports' / f'{n:03d}.json'
+
+    def helper(self, args: list[str]) -> list[str]:
+        """One more child: the helper, which writes its report and then execs the entry with `args`."""
         self.count += 1
-        self.last_report = self.task / 'reports' / f'{self.count:03d}.json'
-        return ['sudo', '-n', 'unshare', '--mount', '--', 'sh', '-c', PI_NAMESPACE, 'sh', str(self.auth_source), str(self.auth_target),
-                str(self.pi_home), str(os.getuid()), str(os.getgid()), sys.executable, '-I', '-c', PI_HELPER, str(self.spec),
-                str(self.last_report), self.node, str(self.entry), *args]
+        self.last_report = self.report_path(self.count)
+        return [sys.executable, '-I', '-c', PI_HELPER, str(self.spec), str(self.last_report), self.node, str(self.entry), *args]
+
+    def argv(self, args: list[str]) -> list[str]:
+        if self.auth_target is None:
+            raise ValueError('no auth file to bind: use local() inside a namespace that already made pi_home read-only')
+        inner = self.helper(args)
+        return ['sudo', '-n', 'unshare', '--mount', '--propagation', 'private', '--', 'sh', '-c', PI_NAMESPACE, 'sh',
+                str(self.auth_source), str(self.auth_target), str(self.pi_home), str(os.getuid()), str(os.getgid()), *inner]
+
+    def local(self, args: list[str]) -> list[str]:
+        """For a caller already inside a namespace that made pi_home read-only (record_faults.py's): no sudo, the same
+        helper and entry, with no_new_privs."""
+        return ['setpriv', '--no-new-privs', '--', *self.helper(args)]
 
     def reports(self) -> list[dict]:
         return [json.loads(p.read_text()) for p in sorted((self.task / 'reports').glob('*.json'))]
@@ -1631,20 +1704,51 @@ class PiIsolation:
                 'env_set': {'PI_CODING_AGENT_DIR': '<task>/pi-agent', 'TMPDIR': '<task>/tmp', 'PI_SKIP_VERSION_CHECK': '1',
                             'PI_OFFLINE': '1', 'PI_TELEMETRY': '0'},
                 'agent_dir': {'auth.json': f'read-only bind mount of {self.auth_source}; not copied, never read by the recorder'},
-                'namespace': f'sudo -n unshare --mount (private propagation); auth.json and {self.pi_home} bind-mounted read-only; '
-                             'setpriv back to the caller; every child reports its uid, mounts and environment names',
-                'children': [{k: r.get(k) for k in ('uid', 'argv', 'mounts')} | {'PI_MANAGED_INSTALL_ROOT_in_env': 'PI_MANAGED_INSTALL_ROOT' in r.get('env_names', [])}
+                'namespace': f'sudo -n unshare --mount --propagation private; auth.json and {self.pi_home} bind-mounted read-only; '
+                             'setpriv back to the caller with no_new_privs; every child reports its ids, effective capabilities, '
+                             'no_new_privs, mounts and environment names',
+                'children': [{k: r.get(k) for k in ('uid', 'resuid', 'resgid', 'cap_eff', 'no_new_privs', 'argv', 'mounts')}
+                             | {'PI_MANAGED_INSTALL_ROOT_in_env': 'PI_MANAGED_INSTALL_ROOT' in r.get('env_names', [])}
                              for r in self.reports()]}
 
 
-def pi_isolation_problems(report: dict, uid: int, watched: list[str]) -> list[str]:
+def pi_isolation_problems(report: dict, uid: int, watched: list[str], gid: int) -> list[str]:
     out: list[str] = []
     expect(out, report.get('uid') == uid, f'pi ran as uid {report.get("uid")}, expected {uid}')
+    expect(out, report.get('resuid') == [uid] * 3, f'pi ran with real/effective/saved uids {report.get("resuid")}, expected {uid} for all')
+    expect(out, report.get('resgid') == [gid] * 3, f'pi ran with real/effective/saved gids {report.get("resgid")}, expected {gid} for all')
+    try:
+        caps = int(str(report.get('cap_eff')), 16)
+    except ValueError:
+        caps = None
+    expect(out, caps == 0, f'pi ran with effective capabilities {report.get("cap_eff")}, expected none')
+    expect(out, report.get('no_new_privs') == 1, f'pi ran without no_new_privs ({report.get("no_new_privs")})')
     expect(out, 'PI_MANAGED_INSTALL_ROOT' not in report.get('env_names', []), 'PI_MANAGED_INSTALL_ROOT is in the final entry environment')
     for path in watched:
         opts = (report.get('mounts') or {}).get(path)
         expect(out, bool(opts) and 'ro' in str(opts).split(','), f'{path} is not mounted read-only for pi ({opts})')
     return out
+
+
+def pi_reports_checked(iso: PiIsolation, checked: list[dict]) -> None:
+    """Every child `iso` started wrote its own report and no other report is there; each new report is appended to
+    `checked` and judged. The first gap, unreadable report or problem raises PiIsolationError (T11S1B-100)."""
+    expected = [iso.report_path(n) for n in range(1, iso.count + 1)]
+    stray = sorted(p.name for p in (iso.task / 'reports').iterdir() if p not in expected)
+    if stray:
+        raise PiIsolationError(f'pi isolation unproven: reports no child of this run wrote: {stray}')
+    for path in expected[len(checked):]:
+        try:
+            report = json.loads(path.read_text())
+            if not isinstance(report, dict):
+                raise ValueError('not an object')
+        except (OSError, ValueError) as exc:
+            raise PiIsolationError(f'pi child {path.stem} left no readable isolation report ({type(exc).__name__}): its namespace or '
+                                   'helper did not run as set up; no further pi child is started (ADR-043 CR049-104)') from exc
+        checked.append(report)
+        problems = pi_isolation_problems(report, os.getuid(), iso.watched, os.getgid())
+        if problems:
+            raise PiIsolationError(f'pi child {path.stem}: ' + '; '.join(problems) + ' (ADR-043 CR049-104)')
 
 
 def final_environ(pid: int, node: str) -> dict | None:
@@ -1656,6 +1760,13 @@ def final_environ(pid: int, node: str) -> dict | None:
     except OSError:
         return None
     return {'pid': pid, 'exe': str(Path(node).resolve()), 'env_names': names, 'PI_MANAGED_INSTALL_ROOT_in_env': 'PI_MANAGED_INSTALL_ROOT' in names}
+
+
+def pi_entry_observation(pid: int, node: str, cgroup: Path) -> dict | None:
+    """final_environ() of the running entry and whether it runs inside the case's scope, so the scope's cleanup covers
+    it (T11S1B-103); None until the helper has exec'd node."""
+    seen = final_environ(pid, node)
+    return None if seen is None else seen | {'in_case_cgroup': pid in members(cgroup)}
 
 
 class PiLaunch(Launch):
@@ -1680,24 +1791,27 @@ class PiLaunch(Launch):
     def argv(self, args: list[str]) -> list[str]:
         return self.iso.argv(args)
 
-    def run(self, args, stdin=b'', cwd=None, timeout=60):
-        result = super().run(args, stdin, cwd or self.iso.task, timeout)
+    def run(self, args, stdin=b'', cwd=None, timeout=60, ok=(0,)):
+        """One pi probe: its isolation report is checked first, then an exit code outside `ok` is a probe error."""
+        out, err, rc, how = super().run(args, stdin, cwd or self.iso.task, timeout)
         self.check()
-        return result
+        if rc not in ok:
+            raise PiProbeError(f'pi probe {" ".join(args[:2])} exited {rc} ({how}): {err.decode("utf-8", "replace").strip()[-300:]}')
+        return out, err, rc, how
 
     def check(self) -> None:
-        for report in self.iso.reports()[len(self.checked):]:
-            self.checked.append(report)
-            self.problems += pi_isolation_problems(report, os.getuid(), self.iso.watched)
+        pi_reports_checked(self.iso, self.checked)
 
     def version(self) -> str:
-        return self.line(['--version'])
+        """The entry's own --version, which must be the release the launcher would run."""
+        lines = self.run(['--version'])[0].decode('utf-8', 'replace').strip().splitlines()
+        version = lines[0].strip() if lines else ''
+        if version != self.release:
+            raise PiProbeError(f'pi --version printed {version!r}, but the resolved release is {self.release!r}')
+        return version
 
     def identity(self) -> dict:
-        return {'entry_path': str(self.launcher), 'entry_sha256': file_sha256(self.launcher), 'package_path': str(self.package),
-                'package_tree_sha256': package_tree_sha256(self.package), 'executed_entry_path': str(self.iso.entry),
-                'executed_entry_sha256': file_sha256(self.iso.entry), 'node_path': self.iso.node, 'node_sha256': file_sha256(self.iso.node),
-                'release': self.release}
+        return pi_identity(self.launcher, self.package, self.iso.entry, self.iso.node, self.release)
 
     def shown(self, args: list[str]) -> list[str]:
         return ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', *args]
@@ -1706,21 +1820,27 @@ class PiLaunch(Launch):
         return ['--provider', self.model['defaultProvider'], '--model', self.model['defaultModel'], '--thinking', self.model['defaultThinkingLevel']]
 
     def prepare(self, rec: 'Recording') -> bool:
-        """The gate before any turn: isolation proven for every child so far, and Pi's own read-only auth check (no
-        lock, no write, no refresh, no credential printed) reports an API key, which no turn refreshes or rewrites."""
+        """The gate before any turn: Pi's own read-only auth check (no lock, no write, no refresh, no credential
+        printed), isolated like every child, must report an API key, which no turn refreshes or rewrites. Only its
+        documented answers count, a ready, not_ready or invalid status with exit code 0, 1 or 2; anything else is a
+        probe error, not an authentication state (T11S1B-100)."""
         command = ['auth', 'check', '--provider', self.model['defaultProvider'], '--json', '--no-refresh']
-        out, err, rc, _ = self.run(command)
+        out, err, rc, _ = self.run(command, ok=tuple(PI_AUTH_EXIT))
         try:
             result = json.loads(out.decode('utf-8', 'replace').strip().splitlines()[-1])
         except (ValueError, IndexError):
-            result = {}
-        ready = isinstance(result, dict) and result.get('status') == 'ready' and result.get('authType') == 'api_key'
+            result = None
+        status = result.get('status') if isinstance(result, dict) else None
+        if status != PI_AUTH_EXIT[rc]:
+            raise PiProbeError(f'pi auth check exited {rc} with status {status!r}, not its documented answer {PI_AUTH_EXIT[rc]!r}')
+        ready = status == 'ready' and result.get('authType') == 'api_key'
         rec.auth = 'AUTHENTICATED (api_key, read-only check)' if ready else 'BLOCKED_AUTH'
         (rec.dir / 'auth-status.json').write_text(json.dumps({'checked_at': now(), 'command': ['pi', *command], 'exit_code': rc,
                                                               'result': result, 'state': rec.auth}, indent=2) + '\n')
         if not ready:
-            rec.fail('auth', f'pi auth check gave {result}; a turn runs only with a ready api_key credential')
-        return ready and not self.problems
+            rec.fail('auth', f'BLOCKED_AUTH: pi auth check reports {status!r} ({result.get("authType")!r}); a turn runs only with a '
+                             'ready api_key credential')
+        return ready
 
     def provenance(self) -> dict:
         return self.iso.provenance() | {'model_flags': self.flags(), 'model_source': f'{self.launcher.parent.parent}/settings.json '
@@ -1815,6 +1935,9 @@ def codex_exec_read_file(rec: 'Recording', launch: Launch) -> dict:
     return observed
 
 
+CASE_STOP_GRACE = 20  # seconds a pi case child gets to end by itself once its input is closed
+
+
 def pi_read_file(rec: 'Recording', launch: PiLaunch) -> dict:
     cwd = workdir()
     name, content = read_file_task(cwd)
@@ -1828,24 +1951,28 @@ def pi_read_file(rec: 'Recording', launch: PiLaunch) -> dict:
     while time.monotonic() < deadline and p.pump(1.0):
         if seen is None and report is not None and report.exists():
             try:
-                seen = final_environ(json.loads(report.read_text())['pid'], launch.iso.node)
+                seen = pi_entry_observation(json.loads(report.read_text())['pid'], launch.iso.node, p.cgroup)
             except (ValueError, KeyError):
                 pass
         if typed(p.frames(), 'agent_settled'):
             break
-    how = p.stop(grace=20)
-    launch.check()
+    how = p.stop(grace=CASE_STOP_GRACE)
     observed = pi_observed(p.frames())
     shown = ['<node>', '<pi-coding-agent>/dist/bundle/cli.js', '--mode', 'rpc', '--session-dir', '<temp>/pi-sessions', *PI_READ_ONLY_FLAGS, *launch.flags()]
     rec.save('rpc-read-file-success', shown, p.sent, p.out, p.err, p.returncode,
              'get_state, then one prompt: read a file of task-unique content with the read tool and reply with it, until agent_settled; '
              "pi's package entry run directly in a private mount namespace (see provenance.json launch)",
              read_file_extra(name, content, prompt, observed, final_entry_environ=seen,
-                             namespace_wrapper='sudo -n unshare --mount -- sh -c <bind mounts; setpriv> -- python3 -I -c <helper> -- <node> <entry>'), stop=how)
+                             namespace_wrapper='sudo -n unshare --mount --propagation private -- sh -c <bind mounts; setpriv '
+                                               '--no-new-privs> -- python3 -I -c <helper> -- <node> <entry>'), stop=how)
+    launch.check()  # after the save: a child without its report fails the recording with its frames kept as evidence
     if seen is None:
         rec.fail('pi-isolation', 'the running pi entry could not be observed: its environment is unproven')
-    elif seen['PI_MANAGED_INSTALL_ROOT_in_env']:
-        rec.fail('pi-isolation', 'PI_MANAGED_INSTALL_ROOT reached the running pi entry')
+    else:
+        if seen['PI_MANAGED_INSTALL_ROOT_in_env']:
+            rec.fail('pi-isolation', 'PI_MANAGED_INSTALL_ROOT reached the running pi entry')
+        if not seen['in_case_cgroup']:
+            rec.fail('pi-isolation', f'the running pi entry (pid {seen["pid"]}) was not in the case scope {p.unit}')
     return observed | {'final_entry_environ': seen}
 
 
