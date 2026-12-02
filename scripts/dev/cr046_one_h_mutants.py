@@ -8,7 +8,8 @@ persistence sources, each switched on at run time by HOH_CR046_MUTANT=<id> (unse
 control) and records, per mutant and test, the exit code and every barrier's verdict line.
 
 Mutants (the review rounds' reproductions, anchors unchanged):
-- S01..S18: `COMMIT; BEGIN` before each read of the one-H inventory after H (Codex r1).
+- S01..S19: `COMMIT; BEGIN` before each read of the one-H inventory after H (Codex r1; S02 is M4-T06 S2's evidence
+  links, registered in the inventory at the S2 integration, so the later ones moved up by one).
 - O4-status, task-inner, R2-task (task read on a second connection), R4-baseline (baseline read on a second
   connection), DCa-lower, DCa-M1, DCa-key-after, DCa-between (Codex r1, DC-CR046a).
 - NEW-prepared-rework, NEW-H-gap, NEW-observer-pragma (Codex r2, fix4's red set; the pragma runs at each registered
@@ -22,8 +23,9 @@ Mutants (the review rounds' reproductions, anchors unchanged):
 - OWN-write-other (Codex r3, a documented limit): a no-op `UPDATE runs SET revision=revision` on a second connection
   between two named reads; no answer changes.
 - NEW-dup-other (fix5 control): TaskRework also runs on a second connection and that answer is used.
-- X01..X18 (fix7, CR046F6-01): CR046I-400's shape at every inventory read after H, numbered as S01..S18 (inventory
-  index; X07 is inventory read 8 counting H as 1). The read still runs on the getRun connection (registered
+- X01..X19 (fix7, CR046F6-01): CR046I-400's shape at every inventory read after H, numbered as S01..S19 (inventory
+  index; X07 is inventory read 8 counting H as 1; X02, S2's evidence links, runs evidence_links again on the raw
+  connection). The read still runs on the getRun connection (registered
   statement, same text in the trace); then a raw read-only connection opened after H runs the same SQL text at the
   same parameters (no registered prepare, no trace) and its answer replaces the read's.
 - NULL-probe (Codex r4, CR046I-600, null-probe.patch): a raw read-only connection opened after H reads the run's
@@ -124,64 +126,69 @@ def other_read(mid: str, var: str, ty: str, sql: str, params: str, mapper: str, 
             f'    }};\n')
 
 
-# X01..X18: (inventory index, file, anchor the code goes before, code). The anchors follow each read's statement.
+# X01..X19: (inventory index, file, anchor the code goes before, code). The anchors follow each read's statement.
 OTHER_READS = [
     (1, 'team.rs', '    let (team_revision, config) = match latest {\n',
      other_read('X01', 'latest', 'Option<(i64, String)>', TEAM_SQL, 'params![project_id]',
                 '|r| Ok((r.get(0)?, r.get(1)?))')),
-    (2, 'ui_projection.rs', '    if watermark != max {\n',
-     other_read('X02', 'max', 'i64', 'Watermark', '[]', '|r| r.get(0)', optional=False)),
-    (3, 'ui_projection.rs', '    #[cfg(debug_assertions)]\n    debug_pause_ui_projection(run_id, '
+    (2, 'snapshot.rs', '            for a in &mut acs {\n',
+     '            let links = match super::ui_projection::reviewer_raw_other(conn, "X02")? {\n'
+     '                Some(other) => evidence_links(&other, acs.iter().flat_map(|a| &a.rows))?,\n'
+     '                None => links,\n'
+     '            };\n'),
+    (3, 'ui_projection.rs', '    if watermark != max {\n',
+     other_read('X03', 'max', 'i64', 'Watermark', '[]', '|r| r.get(0)', optional=False)),
+    (4, 'ui_projection.rs', '    #[cfg(debug_assertions)]\n    debug_pause_ui_projection(run_id, '
         'DebugUiProjectionReadPoint::BeforeIndexStatus);\n',
-     other_read('X03', 'spec', 'Option<UiSpecIdentity>', 'UiRunSpec', 'params![run_id]',
+     other_read('X04', 'spec', 'Option<UiSpecIdentity>', 'UiRunSpec', 'params![run_id]',
                 '|r| Ok(UiSpecIdentity { id: Some(r.get::<_, String>(0)?), revision: Some(r.get::<_, i64>(1)?), '
                 'sha256: Some(r.get::<_, String>(2)?) })')),
-    (4, 'ui_projection.rs', '    serving.index_ready &= serving.indexed_through >= watermark;\n',
-     other_read('X04', 'mut serving', '', 'ServingGeneration', '[]', SERVING, tail='.unwrap_or_default()')
+    (5, 'ui_projection.rs', '    serving.index_ready &= serving.indexed_through >= watermark;\n',
+     other_read('X05', 'mut serving', '', 'ServingGeneration', '[]', SERVING, tail='.unwrap_or_default()')
      .replace('None => mut serving', 'None => serving')),
-    (5, 'ui_projection.rs', '    Ok(match found {\n        Some((Some(run_id), Some(candidate_id), Some(commit), '
+    (6, 'ui_projection.rs', '    Ok(match found {\n        Some((Some(run_id), Some(candidate_id), Some(commit), '
         'Some(seq))) => UiBaseline {',
-     other_read('X05', 'found', 'Option<BaselineFactRow>', 'UiProjectBaselineAtH',
+     other_read('X06', 'found', 'Option<BaselineFactRow>', 'UiProjectBaselineAtH',
                 'params![generation, project_id, watermark]', '|r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))')),
-    (6, 'ui_projection.rs', '    let Some(raw) = raw else {\n',
-     other_read('X06', 'raw', 'Option<String>', 'UiEventPayloadAtH',
+    (7, 'ui_projection.rs', '    let Some(raw) = raw else {\n',
+     other_read('X07', 'raw', 'Option<String>', 'UiEventPayloadAtH',
                 'params![child_id(run_id, "baseline"), watermark]', '|r| r.get(0)')),
-    (7, 'ui_projection.rs', '    let tested: Option<Value> = tested_raw.and_then(',
-     other_read('X07', 'tested_raw', 'Option<String>', 'UiEventPayloadAtH',
+    (8, 'ui_projection.rs', '    let tested: Option<Value> = tested_raw.and_then(',
+     other_read('X08', 'tested_raw', 'Option<String>', 'UiEventPayloadAtH',
                 'params![child_id(run_id, "baseline/commands"), watermark]', '|r| r.get(0)')),
-    (8, 'ui_projection.rs', '    let any_unsettled = unsettled.unwrap_or(0) > 0;\n',
-     other_read('X08', 'unsettled', 'Option<i64>', 'UiRunBaselineUnsettledAtH',
+    (9, 'ui_projection.rs', '    let any_unsettled = unsettled.unwrap_or(0) > 0;\n',
+     other_read('X09', 'unsettled', 'Option<i64>', 'UiRunBaselineUnsettledAtH',
                 'params![generation, run_id, watermark]', '|r| r.get(0)')),
-    (9, 'ui_projection.rs', '            asked.is_none()\n',
-     other_read('X09', 'asked', 'Option<String>', 'UiEventPayloadAtH',
+    (10, 'ui_projection.rs', '            asked.is_none()\n',
+     other_read('X10', 'asked', 'Option<String>', 'UiEventPayloadAtH',
                 'params![child_id(run_id, "baseline_tests/question"), watermark]', '|r| r.get(0)')),
-    (10, 'ui_projection.rs', '    let Some((seq, kind, raw, created_at)) = latest else {\n',
-     other_read('X10', 'latest', 'Option<(i64, String, String, String)>', 'UiRunLastActivityAtH',
+    (11, 'ui_projection.rs', '    let Some((seq, kind, raw, created_at)) = latest else {\n',
+     other_read('X11', 'latest', 'Option<(i64, String, String, String)>', 'UiRunLastActivityAtH',
                 'params![generation, run_id, watermark]', '|r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))')),
-    (11, 'ui_task.rs', '    if watermark > current_max {\n',
-     other_read('X11', 'current_max', 'i64', 'Watermark', '[]', '|r| r.get(0)', optional=False)),
-    (12, 'ui_task.rs', '    stats.rows_read += usize::from(serving.generation != 0);\n',
-     other_read('X12', 'serving', '', 'ServingGeneration', '[]', SERVING, tail='.unwrap_or_default()')),
-    (13, 'ui_task.rs', '    stats.rows_read += usize::from(winner.is_some());\n',
-     other_read('X13', 'winner', 'Option<Option<String>>', 'TaskWinnerAtH',
+    (12, 'ui_task.rs', '    if watermark > current_max {\n',
+     other_read('X12', 'current_max', 'i64', 'Watermark', '[]', '|r| r.get(0)', optional=False)),
+    (13, 'ui_task.rs', '    stats.rows_read += usize::from(serving.generation != 0);\n',
+     other_read('X13', 'serving', '', 'ServingGeneration', '[]', SERVING, tail='.unwrap_or_default()')),
+    (14, 'ui_task.rs', '    stats.rows_read += usize::from(winner.is_some());\n',
+     other_read('X14', 'winner', 'Option<Option<String>>', 'TaskWinnerAtH',
                 'params![serving.generation, run_id, watermark]', '|r| r.get(0)')),
-    (14, 'ui_task.rs', '    stats.rows_read += usize::from(state.is_some());\n',
-     other_read('X14', 'state', 'Option<String>', 'TaskStateAtH', 'params![serving.generation, id, watermark]',
+    (15, 'ui_task.rs', '    stats.rows_read += usize::from(state.is_some());\n',
+     other_read('X15', 'state', 'Option<String>', 'TaskStateAtH', 'params![serving.generation, id, watermark]',
                 '|r| r.get(1)')),
-    (15, 'ui_task.rs', '    stats.rows_read += usize::from(task.is_some());\n',
+    (16, 'ui_task.rs', '    stats.rows_read += usize::from(task.is_some());\n',
      '    let reviewer_state = task.as_ref().map(|(_, t)| t.state.clone()).unwrap_or_default();\n'
-     + other_read('X15', 'task', 'Option<(String, TaskMeta)>', 'ImmutableTaskMeta', '[&id]',
+     + other_read('X16', 'task', 'Option<(String, TaskMeta)>', 'ImmutableTaskMeta', '[&id]',
                   '|r| Ok((r.get(0)?, TaskMeta { task_id: id.clone(), state: reviewer_state.clone(), '
                   'role: r.get(1)?, writer: r.get(2)?, kind: r.get(3)? }))')),
-    (16, 'ui_task.rs', '    if !serving.index_ready || serving.indexed_through < watermark {\n'
+    (17, 'ui_task.rs', '    if !serving.index_ready || serving.indexed_through < watermark {\n'
          '        return Err(PersistError::Busy("index_rebuilding".to_owned()));',
-     other_read('X16', 'serving', '', 'ServingGeneration', '[]', SERVING, tail='.unwrap_or_default()')),
-    (17, 'ui_task.rs', '    if let Some(raw) = work {\n',
-     other_read('X17', 'work', 'Option<String>', 'TaskWorkOf',
+     other_read('X17', 'serving', '', 'ServingGeneration', '[]', SERVING, tail='.unwrap_or_default()')),
+    (18, 'ui_task.rs', '    if let Some(raw) = work {\n',
+     other_read('X18', 'work', 'Option<String>', 'TaskWorkOf',
                 'params![serving.generation, task.task_id, super::spec_review::OPENED, 0, watermark]',
                 '|row| row.get(4)')),
-    (18, 'ui_task.rs', '    stats.rows_read += usize::from(rework.is_some());\n',
-     other_read('X18', 'rework', 'Option<i64>', 'TaskRework',
+    (19, 'ui_task.rs', '    stats.rows_read += usize::from(rework.is_some());\n',
+     other_read('X19', 'rework', 'Option<i64>', 'TaskRework',
                 'params![serving.generation, task.task_id, "task.rework", 0, watermark]', '|row| row.get(0)')),
 ]
 
@@ -218,14 +225,14 @@ def inventory(root: Path) -> list[tuple[str, str, str, str]]:
     body = (root / ONE_H).read_text().split('const INVENTORY: &[Read] = &[', 1)[1].split('];', 1)[0]
     entries = re.findall(r'Read \{\s*key: "([^"]+)",\s*file: "([^"]+)",\s*at: ("(?:[^"\\]|\\.)*"),\s*stmt: "([^"]+)"',
                          body, re.S)
-    if len(entries) != 19:
-        raise SystemExit(f'expected the 19-read inventory, found {len(entries)}')
+    if len(entries) != 20:
+        raise SystemExit(f'expected the 20-read inventory, found {len(entries)}')
     return entries
 
 
 def inject(x: Export, export_marker: str) -> list[dict]:
     mutants = []
-    # S01..S18: split the read transaction before every inventory read after H.
+    # S01..S19: split the read transaction before every inventory read after H.
     for i, (key, file, anchor, stmt) in enumerate(inventory(x.root)[1:], 1):
         mid = f'S{i:02d}'
         x.before(file, json.loads(anchor), f'    super::ui_projection::reviewer_split(conn, "{mid}")?;\n')

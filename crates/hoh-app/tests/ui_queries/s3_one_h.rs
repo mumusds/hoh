@@ -20,8 +20,10 @@ enum Input {
     Immutable(&'static str),
 }
 
-/// One read of the getRun transaction, in execution order from the H read to the last
-/// projection.ui read, callees included. Made by reading the code; the anchor test below keeps
+/// One named read of the getRun transaction, in execution order from the H read to the last
+/// projection.ui read, callees included: the projection.ui reads and, since the M4-T06 S2
+/// integration, S2's evidence links (snapshot.rs); every other getRun read is listed in
+/// `OUTSIDE_INVENTORY`. Made by reading the code; the anchor test below keeps
 /// it in step with the source, and the scratch mutant generator splits before every `at`.
 struct Read {
     key: &'static str,
@@ -74,6 +76,18 @@ const INVENTORY: &[Read] = &[
         input: Input::Mutable("insert an APPLIED revision 1"),
         params: &[P::Project],
         post: "an APPLIED team revision 2 inserted",
+    },
+    Read {
+        key: "acceptance",
+        file: "snapshot.rs",
+        at: "            let links = evidence_links(conn, acs.iter().flat_map(|a| &a.rows))?;\n",
+        stmt: "snapshot::evidence_links inline SQL",
+        rows: "evidence(evidence_id in the ids the latest candidate's AC rows cite) left-joined to \
+               candidates and artifacts: evidence_id, candidate_id, the candidate's state, outcome, \
+               whether the artifact row exists; no H bound (M4-T06 S2, DC-T06S2d item 3)",
+        input: Input::Mutable("delete the artifact row of the run's evidence"),
+        params: &[P::Text(MEASURED_EVIDENCE)],
+        post: "the measured candidate VERIFYING and its evidence's artifact row deleted",
     },
     Read {
         key: "index_status",
@@ -193,7 +207,7 @@ const INVENTORY: &[Read] = &[
         rows: "ui_index_generations active ready v5: generation G, indexed_through, index_ready",
         input: Input::Mutable("deactivate G: a reader that sees it answers Busy (503)"),
         params: &[],
-        post: "as read 5: indexed_through H-1 < H",
+        post: "as read 6: indexed_through H-1 < H",
     },
     Read {
         key: "task",
@@ -237,7 +251,7 @@ const INVENTORY: &[Read] = &[
         rows: "ui_index_generations active ready v5, re-read for the phase",
         input: Input::Mutable("deactivate G: a reader that sees it answers Busy (503)"),
         params: &[],
-        post: "as read 5",
+        post: "as read 6",
     },
     Read {
         key: "task",
@@ -664,10 +678,14 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
     outcome
 }
 
-/// The H read's SQL (commands.rs `max_seq`) and team_revision's (team.rs `team::view`), as the
-/// statement trace reports them; the anchor test keeps them in step with the source.
+/// The H read's SQL (commands.rs `max_seq`), team_revision's (team.rs `team::view`) and the
+/// evidence links' (snapshot.rs), as the statement trace reports them; the anchor test keeps them
+/// in step with the source.
 const H_SQL: &str = "SELECT coalesce(max(seq), 0) FROM events";
 const TEAM_REVISION_SQL: &str = "SELECT revision, config_json FROM team_revisions WHERE project_id = ?1 AND state = 'APPLIED' ORDER BY revision DESC LIMIT 1";
+/// M4-T06 S2's evidence links (snapshot.rs `evidence_links`), registered in the inventory at the S2
+/// integration; inline SQL like team::view's.
+const EVIDENCE_LINKS_SQL: &str = "SELECT e.evidence_id, e.candidate_id, c.state, e.outcome, a.artifact_id IS NOT NULL FROM evidence e LEFT JOIN candidates c ON c.candidate_id = e.candidate_id LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id WHERE e.evidence_id IN (SELECT value FROM json_each(?1))";
 
 fn first_keyword(sql: &str) -> String {
     sql.split(|c: char| !c.is_ascii_alphabetic())
@@ -677,13 +695,14 @@ fn first_keyword(sql: &str) -> String {
 }
 
 /// The text a named read of the inventory runs, exactly as SQLite's statement trace reports it:
-/// H and team_revision are inline SQL (prepared as written), the others registered statements,
-/// which `query_sql::stmt` prepares through rusqlite's statement cache, and the cache prepares
-/// the text trimmed (rusqlite 0.41.0 `src/cache.rs`, `StatementCache::get`).
+/// H, team_revision and the evidence links are inline SQL (prepared as written), the others
+/// registered statements, which `query_sql::stmt` prepares through rusqlite's statement cache,
+/// and the cache prepares the text trimmed (rusqlite 0.41.0 `src/cache.rs`, `StatementCache::get`).
 fn inventory_sql(read: &Read) -> Result<String, String> {
     match read.stmt {
         "max_seq" => Ok(H_SQL.to_owned()),
         "team::view inline SQL" => Ok(TEAM_REVISION_SQL.to_owned()),
+        "snapshot::evidence_links inline SQL" => Ok(EVIDENCE_LINKS_SQL.to_owned()),
         name => debug_registered_sql(name)
             .map(|sql| sql.trim().to_owned())
             .ok_or_else(|| format!("{name}: not a registered statement")),
@@ -1120,6 +1139,7 @@ fn same_h_writer(db: &Path, project: &str, run: &str, live: &str) -> R {
          UPDATE runs SET spec_id='{SPEC_B}' WHERE run_id='{run}';
          UPDATE runs SET state='COMPLETED' WHERE run_id='{live}';
          UPDATE candidates SET state='INVALID' WHERE candidate_id='{CAND_DONE}';
+         DELETE FROM artifacts WHERE artifact_id='{ARTIFACT_ONE_H}';
          INSERT INTO team_revisions(project_id,revision,config_json,state,created_at,applied_at)
            SELECT project_id,revision+1,config_json,state,created_at,applied_at FROM team_revisions
            WHERE project_id='{project}' AND revision=0;",
@@ -1202,6 +1222,16 @@ fn same_h_self_check(host: &Host, db: &Path, run: &str, h: i64, expected: &Value
         Err(PersistError::Busy(_)) => {}
         Err(error) => return Err(error.into()),
     }
+    // The evidence links (M4-T06 S2): the run's evidence no longer resolves at the same H.
+    let links = sql_json(
+        db,
+        &format!(
+            "SELECT a.artifact_id IS NOT NULL FROM evidence e LEFT JOIN artifacts a ON a.artifact_id=e.artifact_id WHERE e.evidence_id='{EVIDENCE_ONE_H}'"
+        ),
+    )?;
+    if links != json!([[0]]) {
+        unchanged.push(format!("acceptance evidence links {links}"));
+    }
     // input_states: no read.
     if unchanged.is_empty() {
         Ok(())
@@ -1262,7 +1292,7 @@ const COMPONENTS: &[Component] = &[
     },
     Component {
         at: "/projection/ui/index_status",
-        reads: "inventory 3 Watermark, 5 ServingGeneration",
+        reads: "inventory 4 Watermark, 6 ServingGeneration",
         pre: "the commits advance G's indexed_through to the new H",
         post: "G's indexed_through and target_watermark set to H-1",
     },
@@ -1292,38 +1322,39 @@ const COMPONENTS: &[Component] = &[
     },
     Component {
         at: "/projection/ui/spec",
-        reads: "inventory 4 UiRunSpec (runs.spec_id, specs)",
+        reads: "inventory 5 UiRunSpec (runs.spec_id, specs)",
         pre: "bind spec-b (revision 2)",
         post: "bind spec-c (revision 3)",
     },
     Component {
         at: "/projection/acceptance",
-        reads: "snapshot::view_in (runs, specs, candidates)",
-        pre: "a FROZEN candidate of the run; spec-b",
-        post: "the candidate VERIFYING; spec-c",
+        reads: "snapshot::view_in (runs, specs, candidates, the AC rows); inventory 3 the evidence links",
+        pre: "a FROZEN candidate of the run with a PASS row of spec-b's AC, its evidence's artifact \
+              present; spec-b",
+        post: "the candidate VERIFYING, its evidence's artifact row deleted; spec-c",
     },
     Component {
         at: "/projection/ui/baseline",
-        reads: "inventory 5 ServingGeneration, 6 UiProjectBaselineAtH",
+        reads: "inventory 6 ServingGeneration, 7 UiProjectBaselineAtH",
         pre: "the live run's run.result COMPLETED (G's baseline facts name its candidate)",
         post: "G's baseline fact rows' git_commit rewritten",
     },
     Component {
         at: "/projection/ui/run_baseline",
-        reads: "inventory 7-10 (UiEventPayloadAtH x3, UiRunBaselineUnsettledAtH)",
+        reads: "inventory 8-11 (UiEventPayloadAtH x3, UiRunBaselineUnsettledAtH)",
         pre: "the <run>/baseline event's head rewritten in place",
         post: "head rewritten again; decoys renamed <run>/baseline/commands and \
                <run>/baseline_tests/question; G's process fact unsettled",
     },
     Component {
         at: "/projection/ui/last_activity",
-        reads: "inventory 11 UiRunLastActivityAtH",
+        reads: "inventory 12 UiRunLastActivityAtH",
         pre: "a current public.activity committed",
         post: "that event's activity text rewritten in place",
     },
     Component {
         at: "/projection/ui/task",
-        reads: "inventory 12-19 (task reads)",
+        reads: "inventory 13-20 (task reads)",
         pre: "a task.rework index row for the Task in G (phase repair)",
         post: "G's winner facts NULL, the Task's facts COMPLETED, its role reviewer, a work row \
                added, the rework row moved",
@@ -1391,6 +1422,13 @@ const UNTARGETED: &[&str] = &[
 
 const SPEC_C: &str = "cr046e-spec-c";
 const CAND_RUN: &str = "cr046e-cand";
+/// B-pre's PASS row of spec-b's AC on CAND_RUN cites this evidence, whose artifact B-post deletes.
+const EVIDENCE_RUN: &str = "cr046e-evidence";
+const ARTIFACT_RUN: &str = "cr046e-artifact";
+/// The ids the measured getRun's evidence links bind (snapshot.rs `evidence_links`: the JSON array
+/// of the latest candidate's cited evidence ids): CAND_RUN's one row cites EVIDENCE_RUN, which the
+/// hugging test checks on the reference (candidate CAND_RUN, total 1, passing 1).
+const MEASURED_EVIDENCE: &str = "[\"cr046e-evidence\"]";
 /// Committed at B-pre; B-post renames, rewrites or re-indexes them (seq < H, never appended).
 const DECOY_COMMANDS: &str = "cr046e-decoy-commands";
 const DECOY_QUESTION: &str = "cr046e-decoy-question";
@@ -1814,7 +1852,8 @@ fn decoy(host: &Host, run: &str, id: &str) -> NewEvent {
 
 /// B-pre's write: commits through the host's writer (decoys, events and the live run's
 /// run.result, then the sentinel alone, so it is seq H), then changes the run, its team, its
-/// acceptance and the run baseline's head on a second connection, and gives the Task a
+/// acceptance (a candidate with a PASS row of spec-b's AC and that row's evidence) and the run
+/// baseline's head on a second connection, and gives the Task a
 /// task.rework index row in G (phase repair).
 async fn b_pre_write(host: &Host, db: &Path, f: &OneH) -> R {
     let OneH {
@@ -1878,6 +1917,16 @@ async fn b_pre_write(host: &Host, db: &Path, f: &OneH) -> R {
          UPDATE role_bindings SET model='cr046e-pre', role_epoch=2 WHERE run_id='{run}' AND role='developer';
          INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at)
            VALUES('{CAND_RUN}','{run}','{commit}','{commit}','{sha_b}','{sha_b}','{sha_b}','/repo','FROZEN','2026-12-01T00:00:00Z');
+         INSERT INTO requirements(requirement_id,spec_id,title,required_release,release_class)
+           VALUES('REQ-901','{SPEC_B}','one-H',1,'required');
+         INSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id)
+           VALUES('{AC_ONE_H}','REQ-901','{SPEC_B}','{{\"test_id\":\"TEST-901-01\"}}','s3fix3-check');
+         INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime)
+           VALUES('{ARTIFACT_RUN}','{sha_b}','evidence/cr046e.json',2,'application/json');
+         INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at)
+           VALUES('{EVIDENCE_RUN}','{CAND_RUN}','s3fix3-att','{ARTIFACT_RUN}','s3fix3-check','check','PASS','product','2026-12-01T00:00:01Z');
+         INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason)
+           VALUES('{AC_ONE_H}','{SPEC_B}','{CAND_RUN}','{EVIDENCE_RUN}','PASS',NULL);
          INSERT INTO team_revisions(project_id,revision,config_json,state,created_at,applied_at)
            SELECT project_id,revision+1,config_json,'APPLIED',created_at,applied_at FROM team_revisions
            WHERE project_id='{project}' ORDER BY revision DESC LIMIT 1;
@@ -1926,6 +1975,7 @@ fn b_post_in_place(host: &Host, db: &Path, f: &OneH, generation: i64, h: i64) ->
            VALUES('{run}','reviewer','codex','cr046e-post',1,0,'2026-12-01T00:00:00Z')
            ON CONFLICT(run_id,role) DO UPDATE SET model=excluded.model, role_epoch=excluded.role_epoch;
          UPDATE candidates SET state='VERIFYING' WHERE candidate_id='{CAND_RUN}';
+         DELETE FROM artifacts WHERE artifact_id='{ARTIFACT_RUN}';
          INSERT INTO team_revisions(project_id,revision,config_json,state,created_at,applied_at)
            SELECT project_id,revision+1,config_json,'APPLIED',created_at,applied_at FROM team_revisions
            WHERE project_id='{project}' ORDER BY revision DESC LIMIT 1;
@@ -2158,6 +2208,19 @@ async fn hugging(host: &Host, db: &Path) -> R {
                 wrong.join("; ")
             ));
         }
+    }
+    // The evidence links read binds MEASURED_EVIDENCE: on the reference the candidate is CAND_RUN
+    // and its one AC row passes (its evidence resolves), so links read after B-post (the
+    // artifact row deleted) change the answer.
+    let acceptance = at(&reference, "/projection/acceptance");
+    if acceptance.and_then(|a| a.get("candidate_id")) != Some(&json!(CAND_RUN))
+        || acceptance.and_then(|a| a.get("total")) != Some(&json!(1))
+        || acceptance.and_then(|a| a.get("passing")) != Some(&json!(1))
+    {
+        failures.push(format!(
+            "self-check: the reference's acceptance is not {CAND_RUN} with its one AC passing: {}",
+            shown(acceptance)
+        ));
     }
     // The oracle meta-test (DC-CR046f item 2) over this very reference.
     match oracle_meta(&reference) {
