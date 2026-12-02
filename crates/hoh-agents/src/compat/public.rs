@@ -1,4 +1,4 @@
-//! The public-stream case groups of the compat suite (docs/adr/ADR-043.md decisions 1–3, CR-049): the reviewed protocol
+//! The public-stream case groups of the compat suite (docs/adr/ADR-043.md decisions 1 to 3, CR-049): the reviewed protocol
 //! family table (`tests/fixtures/protocol/families.json`), deterministic family selection, and per transport the group
 //! of cases `public_stream/<transport>/<family_id>/<case>` that compare what the production normaliser
 //! ([`crate::public_stream::Normalizer`]) makes of the family's synthetic reference frames with independent, hand-written

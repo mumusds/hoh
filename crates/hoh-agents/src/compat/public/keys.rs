@@ -1,4 +1,4 @@
-//! The reviewed key sets of a protocol family (docs/adr/ADR-043.md decision 2, "无 schema 的边界", CR049-401): for
+//! The reviewed key sets of a protocol family (docs/adr/ADR-043.md decision 2, the boundary of the schema-less transports, CR049-401): for
 //! every object path the public projection reads, the complete key set split into `mapped` (read, with the JSON types
 //! it may have) and `reviewed_ignored` (never projected; not recursed, so an opaque object is ignored whole). A
 //! dynamic-key map (`maps`, e.g. claude's `result.modelUsage`) never reports a new key, only each value object against
