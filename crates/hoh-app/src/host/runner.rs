@@ -1274,7 +1274,7 @@ async fn inactivity(
         let bytes = executor.output_bytes(&held);
         let change =
             watch.look_with_backpressure(at, bytes, executor.local_backpressure(&held), || {
-                super::processes::tools(&root, leader, &held.marker())
+                super::processes::tools(&root, leader, &held.marker(), None)
             });
         (watch, change, at)
     })
