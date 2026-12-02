@@ -1,0 +1,1 @@
+[2m2026-12-02T12:45:12.084591Z[0m [31mERROR[0m [2mcodex_app_server[0m[2m:[0m `[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.

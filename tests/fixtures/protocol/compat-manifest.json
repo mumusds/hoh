@@ -1,6 +1,6 @@
 {
   "schema_version": "1.3",
-  "recorded_at": "2026-12-02T12:06:39.219519+00:00",
+  "recorded_at": "2026-12-02T12:45:40.502256+00:00",
   "recorder": "tests/fixtures/protocol/record.py",
   "hash_algorithms": {
     "tree_sha256": "sha256 over the sorted lines '<relative path> <sha256 of file>\\n' of every file under root.",
@@ -313,6 +313,119 @@
           }
         },
         "app_server_schema_tree_sha256": "0f23ed3da8d4fb919b3a70a6dcdd89bc07d79a854daff85dab8ede642de67a32"
+      },
+      "0.171.0": {
+        "cli_version": "0.171.0",
+        "auth": "AUTHENTICATED",
+        "recording_started_at": "2026-12-02T12:45:11.101555+00:00",
+        "recorded_at": "2026-12-02T12:45:40.488453+00:00",
+        "help_argv": [
+          "codex",
+          "exec",
+          "--help"
+        ],
+        "help_sha256": "34ddfe0641ace4caaad89106468d9121bfa81978990eba230dc810985d00310d",
+        "entry_path": "/home/ai/.nvm/versions/node/v26.13.0/lib/node_modules/@openai/codex/bin/codex.js",
+        "entry_sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+        "native_path": "/home/ai/.nvm/versions/node/v26.13.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+        "native_sha256": "b76a027d6b210f9a8da7aaf321dd235c700f0ef7a794d4a5314b9af6c134f0f0",
+        "recorded_cases": [
+          "app-server-read-file-success",
+          "exec-read-file-success"
+        ],
+        "selection": "--cases app-server-read-file-success,exec-read-file-success",
+        "identity_before": {
+          "entry_path": "/home/ai/.nvm/versions/node/v26.13.0/lib/node_modules/@openai/codex/bin/codex.js",
+          "entry_sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+          "native_path": "/home/ai/.nvm/versions/node/v26.13.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+          "native_sha256": "b76a027d6b210f9a8da7aaf321dd235c700f0ef7a794d4a5314b9af6c134f0f0"
+        },
+        "identity_after": {
+          "entry_path": "/home/ai/.nvm/versions/node/v26.13.0/lib/node_modules/@openai/codex/bin/codex.js",
+          "entry_sha256": "0e0c66f50074965a40cbd12f625b0a35963baf41bbd8c201a93e32fddbe2e073",
+          "native_path": "/home/ai/.nvm/versions/node/v26.13.0/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+          "native_sha256": "b76a027d6b210f9a8da7aaf321dd235c700f0ef7a794d4a5314b9af6c134f0f0"
+        },
+        "help_files": {
+          "help.txt": {
+            "sha256_before": "b69c5454449539e250b4d7f636e612e7a6686d60d1a9d2d50c8b82628af00dde",
+            "sha256_after": "b69c5454449539e250b4d7f636e612e7a6686d60d1a9d2d50c8b82628af00dde"
+          },
+          "help-exec.txt": {
+            "sha256_before": "34ddfe0641ace4caaad89106468d9121bfa81978990eba230dc810985d00310d",
+            "sha256_after": "34ddfe0641ace4caaad89106468d9121bfa81978990eba230dc810985d00310d"
+          },
+          "help-app-server.txt": {
+            "sha256_before": "d2854a3ad9c9733f8be8034feb198ba017ddce07d539d8e777167fc96dffbd10",
+            "sha256_after": "d2854a3ad9c9733f8be8034feb198ba017ddce07d539d8e777167fc96dffbd10"
+          }
+        },
+        "launch": {
+          "entry": "codex on PATH (npm codex.js execve of the vendored native binary)",
+          "env_set": {}
+        },
+        "observed": {
+          "app-server-read-file-success": {
+            "thread_id": "01a236c9-9c2b-7ef1-9c11-2c1bfb263130",
+            "turn_id": "01a236c9-a7e2-7c71-8138-3229d4742d2e",
+            "model": "gpt-6-astra",
+            "model_provider": "openai",
+            "usage": {
+              "total": {
+                "totalTokens": 36520,
+                "inputTokens": 36428,
+                "cachedInputTokens": 18048,
+                "cacheWriteInputTokens": 0,
+                "outputTokens": 92,
+                "reasoningOutputTokens": 0
+              },
+              "last": {
+                "totalTokens": 18301,
+                "inputTokens": 18270,
+                "cachedInputTokens": 18048,
+                "cacheWriteInputTokens": 0,
+                "outputTokens": 31,
+                "reasoningOutputTokens": 0
+              },
+              "modelContextWindow": 258400
+            },
+            "native_retries": 0
+          },
+          "exec-read-file-success": {
+            "thread_id": "01a236c9-d60e-78f3-b86d-801d76a2edeb",
+            "model": null,
+            "model_note": "exec --json reports no model",
+            "usage": {
+              "input_tokens": 36422,
+              "cached_input_tokens": 35200,
+              "cache_write_input_tokens": 0,
+              "output_tokens": 88,
+              "reasoning_output_tokens": 0
+            },
+            "native_retries": 0
+          }
+        },
+        "cases": {
+          "app-server-read-file-success": {
+            "valid": true,
+            "files": {
+              "meta.json": "ae860628e5a54dd0f034fb22c97bedae27116762889eb9f7cfc745931c7b19f2",
+              "stderr.log": "33aa35605408a65157d4a1f37cf5567d06d3c7fa0c859bbc3c8fae7fd82d4e6b",
+              "stdin.txt": "3f52cbd96e782cf398a6a3e8d7df5f35dbbadc40f5fbb19f35f31df273740225",
+              "stdout.jsonl": "29772de5d4abe9d112d08edccd820445ba809a22d74de31125180c83b1640e03"
+            }
+          },
+          "exec-read-file-success": {
+            "valid": true,
+            "files": {
+              "meta.json": "cb6271a5b780b599fa1252c55ddf8662a985d85302b8161964874f73f3aeb366",
+              "stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "stdin.txt": "68ca23553a02df9fe52ed353188fc14d51a1331eda6643d9f802d0dc54ab2c93",
+              "stdout.jsonl": "78a5a81defdddbff67aa1e868504a0206e7a3ae49a994121b71b57c7568aacab"
+            }
+          }
+        },
+        "app_server_schema_tree_sha256": "b42f63c060fe28d3a5330fa1e7ccdc02dbe4d187bf0ed8701e034c2e31786f18"
       }
     },
     "pi": {
