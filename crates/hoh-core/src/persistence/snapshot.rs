@@ -349,11 +349,19 @@ struct EvidenceLink {
     artifact: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The statements this thread ran to read evidence links for the acceptance count (M4T06S2-401; test builds only).
+    pub(super) static LINK_STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Evidence `evidence_id`'s [`EvidenceLink`]; none without the evidence row.
 fn evidence_link(
     conn: &Connection,
     evidence_id: &str,
 ) -> Result<Option<EvidenceLink>, PersistError> {
+    #[cfg(test)]
+    LINK_STATEMENTS.with(|n| n.set(n.get() + 1));
     conn.query_row(
         "SELECT e.candidate_id, c.state, e.outcome, a.artifact_id IS NOT NULL FROM evidence e \
          LEFT JOIN candidates c ON c.candidate_id = e.candidate_id \

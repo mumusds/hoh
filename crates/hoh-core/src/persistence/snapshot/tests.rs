@@ -1029,3 +1029,62 @@ async fn s2_fix4_an_accepted_candidates_lost_artifact_is_counted_no_more() -> R 
 async fn s2_fix4_an_accepted_candidates_lost_artifact_is_counted_no_more() -> R {
     Ok(())
 }
+
+/// M4T06S2-401 (DC-T06S2d item 3): getRun reads the bound evidence metadata of every row of its latest candidate in one
+/// statement, however often a check ran. The same AC's check is recorded 1, 4 and 8 times on one candidate through the
+/// evidence producer (`Store::record_evidence`, by a qa attempt outside any round, so each record writes its row at
+/// once); each getRun projection then runs one evidence-link statement, while the AC's rows keep the full history and
+/// it still counts (its chains are current).
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn s2_fix5_get_run_reads_the_evidence_links_in_one_statement() -> R {
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(dir.path())?;
+    let candidate = freeze_d(&store, &path, 0, 'b').await?;
+    store.debug_insert_unplanned_task("R", "T-qa", "qa").await?;
+    store
+        .create_attempt(crate::persistence::NewAttempt {
+            attempt_id: "A-qa".to_owned(),
+            task_id: "T-qa".to_owned(),
+            session_id: None,
+            role_epoch: 1,
+            host_epoch: 1,
+            config_revision: 1,
+            agent: None,
+        })
+        .await?;
+    let mut seen = Vec::new();
+    for n in 1..=8 {
+        let mut record =
+            crate::persistence::evidence::tests::recording(&format!("rec-{n}"), &candidate, "A-qa");
+        record.rows[0].ac_id = "AC-1-01".to_owned();
+        store.record_evidence(record).await?;
+        if [1, 4, 8].contains(&n) {
+            let before = super::LINK_STATEMENTS.with(std::cell::Cell::get);
+            let projection = store.reader()?.run_projection("R")?.ok_or("no run R")?;
+            let ran = super::LINK_STATEMENTS.with(std::cell::Cell::get) - before;
+            let view = &projection.2;
+            let ac = view
+                .acs
+                .iter()
+                .find(|a| a.ac_id == "AC-1-01")
+                .ok_or("AC-1-01 shown")?;
+            seen.push((n, ac.rows.len(), ac.passing, ran));
+        }
+    }
+    assert_eq!(
+        seen,
+        [(1, 1, true, 1), (4, 4, true, 1), (8, 8, true, 1)],
+        "(checks, rows of the AC, it counts, evidence-link statements of one getRun)"
+    );
+    Ok(())
+}
+
+/// A release build does not compile the debug-only seam for the qa task outside any plan (CR-028 §5.1): the test is
+/// listed, not run.
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+#[ignore = "the qa task outside any plan needs the debug-only fixture seam (CR-028 §5.1); run the debug build's tests"]
+async fn s2_fix5_get_run_reads_the_evidence_links_in_one_statement() -> R {
+    Ok(())
+}
