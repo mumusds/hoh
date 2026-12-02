@@ -558,6 +558,9 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
     let db = dir.path().join(".hoh/state.db");
     let outcome = async {
         let OneH { run, live, h, generation, expected } = one_h_fixture(&host, &db).await?;
+        // DC-CR046f item 3: the whole answer at H, by a quiescent getRun before the barrier.
+        let path = format!("/v1/runs/{run}");
+        let at_h = body_of(get(&host, &path).await?)?;
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let entered_tx = Mutex::new(Some(entered_tx));
         let (release_tx, release_rx) = mpsc::channel();
@@ -572,7 +575,6 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
         // CR046I-300: every statement the getRun's read connection runs, as SQLite reported it
         // (a runtime observation of the execution stream, not the source text or a sample).
         let traced = debug_observe_get_run_trace(run.clone());
-        let path = format!("/v1/runs/{run}");
         let reader = get(&host, &path);
         let writer = async {
             let release = ReleaseRead(Some(release_tx));
@@ -609,19 +611,30 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
         wrote?;
         let reply = reply?;
         if reply.status != 200 { return Err(format!("HTTP {}: {:?}", reply.status, String::from_utf8_lossy(&reply.body)).into()); }
-        let body = reply.json()?;
+        let body: Option<Value> = serde_json::from_slice(&reply.body).ok();
         let ownership = one_read_transaction(&traces);
         // Verify the writer actually changed EVERY key's answer in a subsequent snapshot.
         let after = get(&host, &path).await?;
         assert_eq!(after.status, 200);
         let after = after.json()?;
-        assert!(after["watermark"].as_i64().ok_or("new snapshot watermark")? > h);
+        assert!(at(&after, "/watermark").and_then(Value::as_i64).ok_or("new snapshot watermark")? > h);
         for (key, value) in expected.as_object().ok_or("fixture UI object")? {
-            assert_ne!(&after["projection"]["ui"][key], value, "fixture must change {key} at {point:?}: {after}");
+            assert_ne!(at(&after, &format!("/projection/ui/{key}")), Some(value), "fixture must change {key} at {point:?}: {after}");
         }
+        // Exact equality (DC-CR046f item 3): the whole answer is the quiescent answer at H, as the
+        // hugging oracle judges it; its watermark and projection.ui are the independent oracle's.
         let mut failures = Vec::new();
-        if body["watermark"] != h || body["projection"]["ui"] != expected {
-            failures.push(format!("expected H={h} ui={expected}; observed H={} ui={}", body["watermark"], body["projection"]["ui"]));
+        if !same_answer(&at_h, reply.status, body.as_ref()) {
+            let mut wrong = Vec::new();
+            match &body {
+                Some(body) => differing(&at_h, body, "", &mut wrong),
+                None => wrong.push(format!("the body is not JSON: {:?}", String::from_utf8_lossy(&reply.body))),
+            }
+            failures.push(format!("not the whole answer at H: {}", wrong.join("; ")));
+        }
+        let (observed_h, observed_ui) = body.as_ref().map_or((None, None), |body| (at(body, "/watermark"), at(body, "/projection/ui")));
+        if observed_h != Some(&json!(h)) || observed_ui != Some(&expected) {
+            failures.push(format!("expected H={h} ui={expected}; observed H={} ui={}", shown(observed_h), shown(observed_ui)));
         }
         if let Err(error) = ownership {
             failures.push(error);
@@ -637,13 +650,6 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
 const H_SQL: &str = "SELECT coalesce(max(seq), 0) FROM events";
 const TEAM_REVISION_SQL: &str = "SELECT revision, config_json FROM team_revisions WHERE project_id = ?1 AND state = 'APPLIED' ORDER BY revision DESC LIMIT 1";
 
-/// A traced statement as compared: whitespace collapsed, a trailing `;` dropped (`execute_batch`
-/// reports `COMMIT;` for the first statement of `COMMIT; BEGIN`).
-fn normalised(sql: &str) -> String {
-    let collapsed = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.trim_end_matches(';').trim_end().to_owned()
-}
-
 fn first_keyword(sql: &str) -> String {
     sql.split(|c: char| !c.is_ascii_alphabetic())
         .find(|word| !word.is_empty())
@@ -651,14 +657,16 @@ fn first_keyword(sql: &str) -> String {
         .to_ascii_uppercase()
 }
 
-/// The text a named read of the inventory runs: H and team_revision are inline SQL, the others
-/// registered statements.
+/// The text a named read of the inventory runs, exactly as SQLite's statement trace reports it:
+/// H and team_revision are inline SQL (prepared as written), the others registered statements,
+/// which `query_sql::stmt` prepares through rusqlite's statement cache, and the cache prepares
+/// the text trimmed (rusqlite 0.41.0 `src/cache.rs`, `StatementCache::get`).
 fn inventory_sql(read: &Read) -> Result<String, String> {
     match read.stmt {
         "max_seq" => Ok(H_SQL.to_owned()),
         "team::view inline SQL" => Ok(TEAM_REVISION_SQL.to_owned()),
         name => debug_registered_sql(name)
-            .map(|sql| normalised(&sql))
+            .map(|sql| sql.trim().to_owned())
             .ok_or_else(|| format!("{name}: not a registered statement")),
     }
 }
@@ -670,7 +678,7 @@ fn inventory_sql(read: &Read) -> Result<String, String> {
 /// - the H read is the first statement inside it;
 /// - every other statement inside it is a read: it starts with `SELECT` (or a `WITH` without a
 ///   write), so no `PRAGMA`/`ATTACH`/`DETACH`/`VACUUM`, no `SAVEPOINT`/`RELEASE` and no write;
-/// - every named read of the inventory runs inside it, in inventory order (registered text);
+/// - every named read of the inventory runs inside it, in inventory order (its exact text);
 ///   other getRun SELECTs may come in between;
 /// - every registered statement prepared during the getRun was prepared, and so runs, on this
 ///   connection: a named read that also runs on another connection is not in this trace.
@@ -681,7 +689,8 @@ fn one_read_transaction(traces: &[DebugGetRunTrace]) -> Result<(), String> {
             traces.len()
         ));
     };
-    let statements: Vec<String> = trace.statements.iter().map(|s| normalised(s)).collect();
+    // Exact text (DC-CR046f item 3): no statement is normalised before it is compared.
+    let statements: &[String] = &trace.statements;
     let mut wrong = Vec::new();
     let control = |sql: &str| {
         matches!(
@@ -804,7 +813,7 @@ fn same_h_self_check(host: &Host, db: &Path, run: &str, h: i64, expected: &Value
         .get(0)
         .map(|r| json!({"id": r[0], "revision": r[1], "sha256": r[2]}))
         .unwrap_or(Value::Null);
-    if spec_at_h == expected["spec"] {
+    if Some(&spec_at_h) == expected.get("spec") {
         unchanged.push(format!("spec {spec_at_h}"));
     }
     // The product's own index read at the same H, in a fresh read transaction. CR-046: the
@@ -824,7 +833,7 @@ fn same_h_self_check(host: &Host, db: &Path, run: &str, h: i64, expected: &Value
     } else {
         json!({"commit": null, "source": null})
     };
-    if baseline_at_h == expected["baseline"] {
+    if Some(&baseline_at_h) == expected.get("baseline") {
         unchanged.push(format!("baseline {baseline_at_h}"));
     }
     if serving.index_ready {
@@ -838,7 +847,7 @@ fn same_h_self_check(host: &Host, db: &Path, run: &str, h: i64, expected: &Value
         ),
     )?;
     let team_at_h = team.get(0).map_or(json!(0), |r| r[0].clone());
-    if team_at_h == expected["team_revision"] {
+    if Some(&team_at_h) == expected.get("team_revision") {
         unchanged.push(format!("team_revision {team_at_h}"));
     }
     let index_at_h = if serving.index_ready {
@@ -846,12 +855,12 @@ fn same_h_self_check(host: &Host, db: &Path, run: &str, h: i64, expected: &Value
     } else {
         json!({"state": "rebuilding", "generation": null, "indexed_through": null})
     };
-    if index_at_h == expected["index_status"] {
+    if Some(&index_at_h) == expected.get("index_status") {
         unchanged.push(format!("index_status {index_at_h}"));
     }
     match reader.ui_task(run, h) {
         Ok(task) => {
-            if serde_json::to_value(&task)? == expected["task"] {
+            if Some(&serde_json::to_value(&task)?) == expected.get("task") {
                 unchanged.push(format!("task {task:?}"));
             }
         }
