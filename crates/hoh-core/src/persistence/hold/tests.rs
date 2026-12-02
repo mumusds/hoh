@@ -4060,11 +4060,16 @@ fn derivation_violations(body: &[Token<'_>], text: &str) -> Vec<String> {
     for (k, token) in body.iter().enumerate() {
         let what = match token.tok {
             Tok::Ident(w) if !DERIVATION_WORDS.contains(&w) => Some(format!("`{w}`")),
+            // A macro call: a name, `!` and a group (`a != b` is none); `matches!` only with parentheses.
             Tok::Punct('!')
                 if k > 0
                     && matches!(body[k - 1].tok, Tok::Ident(_))
+                    && matches!(
+                        body.get(k + 1).map(|t| t.tok),
+                        Some(Tok::Punct('(' | '[' | '{'))
+                    )
                     && (body[k - 1].tok != Tok::Ident("matches")
-                        || body.get(k + 1).map(|t| t.tok) != Some(Tok::Punct('('))) =>
+                        || body[k + 1].tok != Tok::Punct('(')) =>
             {
                 Some(format!(
                     "the macro `{}!`",
@@ -4272,6 +4277,12 @@ fn s2_fix5_trace_facts_holds_exactly_its_items() -> R {
             "the macro `broken!`",
         ),
         (
+            "matches! by brackets",
+            "let _ = matches![state, None];",
+            "evidence_facts",
+            "the macro `matches!`",
+        ),
+        (
             "an attribute",
             "#[allow(unused)] let _x = 1;",
             "result_facts",
@@ -4286,6 +4297,14 @@ fn s2_fix5_trace_facts_holds_exactly_its_items() -> R {
     ] {
         facts_reject(what, &facts_with(code, Some(f))?, marker);
     }
+    // Within its vocabulary a derivation may change (its behaviour tests hold it): a comparison is no macro call.
+    assert_eq!(
+        facts_violations(&facts_with(
+            "let _ = facts != facts;",
+            Some("evidence_facts")
+        )?),
+        Vec::<String>::new()
+    );
     // It fails closed.
     facts_reject(
         "an unclosed group",
