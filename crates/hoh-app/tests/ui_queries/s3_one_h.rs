@@ -31,6 +31,27 @@ struct Read {
     stmt: &'static str,
     rows: &'static str,
     input: Input,
+    /// Its parameters as the measured getRun of the hugging test binds them (fix7 per-read self-check).
+    params: &'static [P],
+    /// What B-post writes in place so that this read's own rows at those parameters differ on a
+    /// snapshot taken after B-post (CR046F6-01).
+    post: &'static str,
+}
+
+/// A parameter of a named read at the measured getRun of the hugging test.
+#[derive(Clone, Copy, Debug)]
+enum P {
+    Run,
+    Project,
+    /// The serving generation G.
+    G,
+    H,
+    /// The winner Task.
+    Task,
+    /// `child_id(run, ..)`.
+    Child(&'static str),
+    Text(&'static str),
+    Zero,
 }
 
 const INVENTORY: &[Read] = &[
@@ -41,6 +62,8 @@ const INVENTORY: &[Read] = &[
         stmt: "max_seq",
         rows: "events: max(seq), fixes H (first read of the transaction)",
         input: Input::Mutable("not a key: every later read is bounded by this H"),
+        params: &[],
+        post: "the sentinel event committed last at B-pre (seq H) deleted: max(seq) is H-1",
     },
     Read {
         key: "team_revision",
@@ -49,6 +72,8 @@ const INVENTORY: &[Read] = &[
         stmt: "team::view inline SQL",
         rows: "team_revisions(project_id, state='APPLIED'): revision, config_json, newest first",
         input: Input::Mutable("insert an APPLIED revision 1"),
+        params: &[P::Project],
+        post: "an APPLIED team revision 2 inserted",
     },
     Read {
         key: "index_status",
@@ -57,6 +82,8 @@ const INVENTORY: &[Read] = &[
         stmt: "Watermark",
         rows: "events: max(seq), only the check H == max of the read snapshot (CR046-012)",
         input: Input::Mutable("events appended after H; the answer only needs H == max"),
+        params: &[],
+        post: "as H: max(seq) is H-1, not H",
     },
     Read {
         key: "spec",
@@ -65,6 +92,8 @@ const INVENTORY: &[Read] = &[
         stmt: "UiRunSpec",
         rows: "runs(run_id).spec_id joined to specs(spec_id): spec_id, revision, sha256; no H bound",
         input: Input::Mutable("bind spec-b (revision 2) to the run: UPDATE runs.spec_id"),
+        params: &[P::Run],
+        post: "spec-c (revision 3) bound to the run",
     },
     Read {
         key: "index_status",
@@ -75,6 +104,8 @@ const INVENTORY: &[Read] = &[
                indexed_through, target_watermark, index_ready; G also selects the fact rows that \
                baseline, run_baseline and last_activity read (CR-046)",
         input: Input::Mutable("commit after H (indexed_through advances), then deactivate G"),
+        params: &[],
+        post: "G's indexed_through and target_watermark set to H-1: G no longer covers H",
     },
     Read {
         key: "baseline",
@@ -86,6 +117,8 @@ const INVENTORY: &[Read] = &[
         input: Input::Immutable(
             "derived rows of G with seq <= indexed_through are never rewritten",
         ),
+        params: &[P::G, P::Project, P::H],
+        post: "G's baseline fact rows' git_commit rewritten",
     },
     Read {
         key: "run_baseline",
@@ -94,6 +127,8 @@ const INVENTORY: &[Read] = &[
         stmt: "UiEventPayloadAtH",
         rows: "events(event_id=<run>/baseline, seq<=H): payload_json",
         input: Input::Immutable("append-only event with seq <= H"),
+        params: &[P::Child("baseline"), P::H],
+        post: "the <run>/baseline event's head rewritten (B-pre rewrote it too)",
     },
     Read {
         key: "run_baseline",
@@ -102,6 +137,8 @@ const INVENTORY: &[Read] = &[
         stmt: "UiEventPayloadAtH",
         rows: "events(event_id=<run>/baseline/commands, seq<=H): payload_json",
         input: Input::Immutable("append-only event with seq <= H"),
+        params: &[P::Child("baseline/commands"), P::H],
+        post: "a B-pre decoy event renamed <run>/baseline/commands, its payload a commands record",
     },
     Read {
         key: "run_baseline",
@@ -112,6 +149,8 @@ const INVENTORY: &[Read] = &[
         input: Input::Immutable(
             "derived rows of G with seq <= indexed_through are never rewritten",
         ),
+        params: &[P::G, P::Run, P::H],
+        post: "G's process fact rows of the run: unsettled_count + 1",
     },
     Read {
         key: "run_baseline",
@@ -120,6 +159,8 @@ const INVENTORY: &[Read] = &[
         stmt: "UiEventPayloadAtH",
         rows: "events(event_id=<run>/baseline_tests/question, seq<=H): payload_json",
         input: Input::Immutable("append-only event with seq <= H"),
+        params: &[P::Child("baseline_tests/question"), P::H],
+        post: "a B-pre decoy event renamed <run>/baseline_tests/question",
     },
     Read {
         key: "last_activity",
@@ -131,6 +172,8 @@ const INVENTORY: &[Read] = &[
         input: Input::Immutable(
             "derived rows of G with seq <= indexed_through are never rewritten",
         ),
+        params: &[P::G, P::Run, P::H],
+        post: "B-pre's current activity event's text rewritten",
     },
     Read {
         key: "task",
@@ -139,6 +182,8 @@ const INVENTORY: &[Read] = &[
         stmt: "Watermark",
         rows: "events: max(seq), only the bound check H <= max",
         input: Input::Mutable("events appended after H; the answer only needs H <= max"),
+        params: &[],
+        post: "as H: max(seq) is H-1 < H",
     },
     Read {
         key: "task",
@@ -147,6 +192,8 @@ const INVENTORY: &[Read] = &[
         stmt: "ServingGeneration",
         rows: "ui_index_generations active ready v5: generation G, indexed_through, index_ready",
         input: Input::Mutable("deactivate G: a reader that sees it answers Busy (503)"),
+        params: &[],
+        post: "as read 5: indexed_through H-1 < H",
     },
     Read {
         key: "task",
@@ -157,6 +204,8 @@ const INVENTORY: &[Read] = &[
         input: Input::Immutable(
             "derived rows of G with seq <= indexed_through are never rewritten",
         ),
+        params: &[P::G, P::Run, P::H],
+        post: "G's winner fact rows of the run: task_id NULL",
     },
     Read {
         key: "task",
@@ -167,6 +216,8 @@ const INVENTORY: &[Read] = &[
         input: Input::Immutable(
             "derived rows of G with seq <= indexed_through are never rewritten",
         ),
+        params: &[P::G, P::Task, P::H],
+        post: "G's fact rows of the Task: state COMPLETED",
     },
     Read {
         key: "task",
@@ -175,6 +226,8 @@ const INVENTORY: &[Read] = &[
         stmt: "ImmutableTaskMeta",
         rows: "tasks(task_id): run_id, role, writer, kind, created_seq (birth columns only)",
         input: Input::Immutable("birth columns are written once; tasks.state is not read"),
+        params: &[P::Task],
+        post: "the Task's role reviewer",
     },
     Read {
         key: "task",
@@ -183,6 +236,8 @@ const INVENTORY: &[Read] = &[
         stmt: "ServingGeneration",
         rows: "ui_index_generations active ready v5, re-read for the phase",
         input: Input::Mutable("deactivate G: a reader that sees it answers Busy (503)"),
+        params: &[],
+        post: "as read 5",
     },
     Read {
         key: "task",
@@ -193,6 +248,8 @@ const INVENTORY: &[Read] = &[
         input: Input::Immutable(
             "derived rows of G with seq <= indexed_through are never rewritten",
         ),
+        params: &[P::G, P::Task, P::Text("spec_review.opened"), P::Zero, P::H],
+        post: "a B-pre decoy's G index row moved to the Task as spec_review.opened, its payload a work record",
     },
     Read {
         key: "task",
@@ -203,6 +260,8 @@ const INVENTORY: &[Read] = &[
         input: Input::Immutable(
             "derived rows of G with seq <= indexed_through are never rewritten",
         ),
+        params: &[P::G, P::Task, P::Text("task.rework"), P::Zero, P::H],
+        post: "B-pre's task.rework index row of the Task moved to another kind",
     },
 ];
 
@@ -250,6 +309,21 @@ fn s3_m4t02s3_300_inventory_names_every_registered_ui_read() -> R {
             );
         }
         last = Some((read.file, at));
+        // Fix7: each read says what B-post writes and binds one parameter per `?N` of its SQL.
+        assert!(
+            !read.post.is_empty(),
+            "{}: say what B-post writes",
+            read.key
+        );
+        let sql = inventory_sql(read)?;
+        let placeholders = (1..=9).filter(|i| sql.contains(&format!("?{i}"))).count();
+        assert_eq!(
+            read.params.len(),
+            placeholders,
+            "{} {}: one parameter per placeholder",
+            read.key,
+            read.stmt
+        );
         match read.input {
             Input::Mutable(why) | Input::Immutable(why) => {
                 assert!(
@@ -801,27 +875,24 @@ fn same_h_self_check(host: &Host, db: &Path, run: &str, h: i64, expected: &Value
 // projection at its H's snapshot. Two debug-only barriers hug the read so that no caller code
 // can step between: B-pre (`BeforeBegin`) in `commands::run_projection` immediately before its
 // BEGIN, and B-post (`AfterH`) inside the H read (`commands::max_seq`) immediately after the H
-// statement returned. At each, this test commits on other connections a write that changes the
-// components below. The answer must show all of B-pre's write and none of B-post's: a value
-// served from a snapshot taken after H (a second connection, a statement cached on one, a
-// second reader, another thread) shows B-post's write; one from a snapshot older than B-pre
-// misses B-pre's.
+// statement returned. At each, this test commits on other connections a write. The answer must
+// show all of B-pre's write and none of B-post's: a value served from a snapshot taken after H
+// (a second connection, a statement cached on one, a second reader, another thread) shows
+// B-post's write; one from a snapshot older than B-pre misses B-pre's.
 //
-// The oracle is the whole response body: it must equal the answer of a quiescent getRun of the
-// state right after B-pre's write (taken while the measured getRun waits at B-pre). The
-// self-checks show that each write changes each listed component where a misplaced read would
-// see it: B-pre's against the answer before it, B-post's in place at the same H (a quiescent
-// getRun while the measured one waits at B-post: no event is appended, so its H is the measured
-// H), and B-post's appended event in a getRun after it (the H-class components).
-
-/// How a B-post change of a component is seen by a read from a later snapshot.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Post {
-    /// Changed in place at the same H (no event appended).
-    SameH,
-    /// Only a later H shows it: B-post's appended event raises max(seq).
-    LaterH,
-}
+// Fix7 (CR046F6-01): B-post's write changes the own inputs of every named read of the inventory,
+// in place (`Read::post`), so that each read's rows at the parameters the measured getRun binds
+// differ between S1 (the snapshot between B-pre and B-post) and S2 (after B-post); and each change
+// reaches the answer, so a read that alone comes from S2 changes the response (an error status
+// counts: it is not the answer). Nothing is appended after H: B-post deletes the sentinel event
+// B-pre committed last (seq H), so max(seq) on S2 is H-1 and the H-bound reads change too.
+//
+// The oracle is the whole response: status 200 and a body equal to the answer of a quiescent
+// getRun of S1 (taken while the measured getRun waits at B-pre, after B-pre's write). The
+// self-checks show that each write is seen where a misplaced read would see it: per component,
+// B-pre's write against the answer before it and B-post's write in a quiescent getRun of S2
+// (taken while the measured one waits at B-post); per named read, its SQL text at its measured
+// parameters on S1 and on S2, each in one read transaction.
 
 /// One response component (a JSON pointer into the getRun body), the inventory read(s) or other
 /// getRun read behind it, and what B-pre's and B-post's writes change for it.
@@ -830,156 +901,136 @@ struct Component {
     reads: &'static str,
     pre: &'static str,
     post: &'static str,
-    seen: Post,
 }
 
 const COMPONENTS: &[Component] = &[
     Component {
         at: "/watermark",
         reads: "inventory 1 H (max_seq)",
-        pre: "events committed (activity, baseline tests, tracking, the live run's run.result)",
-        post: "one event appended after the in-place writes",
-        seen: Post::LaterH,
+        pre: "events committed (decoys, activity, tracking, the live run's run.result), the sentinel last",
+        post: "the sentinel (seq H) deleted: S2's max(seq) is H-1",
     },
     Component {
         at: "/projection/ui/input_states",
         reads: "none (built from H)",
         pre: "as /watermark",
         post: "as /watermark",
-        seen: Post::LaterH,
     },
     Component {
         at: "/projection/ui/index_status",
         reads: "inventory 3 Watermark, 5 ServingGeneration",
-        pre: "the commit advances G's indexed_through to the new H",
-        post: "G's indexed_through and target_watermark +1000 in place (restored before release)",
-        seen: Post::SameH,
+        pre: "the commits advance G's indexed_through to the new H",
+        post: "G's indexed_through and target_watermark set to H-1",
     },
     Component {
         at: "/projection/team_revision",
         reads: "inventory 2 team::view (team_revisions)",
         pre: "APPLIED team revision 1",
         post: "APPLIED team revision 2",
-        seen: Post::SameH,
     },
     Component {
         at: "/projection/ui/team_revision",
         reads: "inventory 2 team::view (team_revisions)",
         pre: "APPLIED team revision 1",
         post: "APPLIED team revision 2",
-        seen: Post::SameH,
     },
     Component {
         at: "/projection/team",
         reads: "team::view (team_revisions, role_bindings)",
-        pre: "qa bound (model cr046e-pre, epoch 1)",
-        post: "qa rebound (model cr046e-post, epoch 2)",
-        seen: Post::SameH,
+        pre: "developer rebound (model cr046e-pre, epoch 2)",
+        post: "developer rebound (model cr046e-post, epoch 3)",
     },
     Component {
         at: "/projection/active_roles",
         reads: "getRun's active-roles read (tasks, attempts, role_bindings)",
-        pre: "the task's role qa, bound at the attempt's epoch",
-        post: "the task's role reviewer, unbound",
-        seen: Post::SameH,
+        pre: "the developer binding's epoch 2 is not the attempt's: no active role",
+        post: "the task's role reviewer, bound at the attempt's epoch",
     },
     Component {
         at: "/projection/ui/spec",
         reads: "inventory 4 UiRunSpec (runs.spec_id, specs)",
         pre: "bind spec-b (revision 2)",
         post: "bind spec-c (revision 3)",
-        seen: Post::SameH,
     },
     Component {
         at: "/projection/acceptance",
         reads: "snapshot::view_in (runs, specs, candidates)",
         pre: "a FROZEN candidate of the run; spec-b",
         post: "the candidate VERIFYING; spec-c",
-        seen: Post::SameH,
     },
     Component {
         at: "/projection/ui/baseline",
         reads: "inventory 5 ServingGeneration, 6 UiProjectBaselineAtH",
         pre: "the live run's run.result COMPLETED (G's baseline facts name its candidate)",
-        post: "G's baseline fact rows' git_commit rewritten in place",
-        seen: Post::SameH,
+        post: "G's baseline fact rows' git_commit rewritten",
     },
     Component {
         at: "/projection/ui/run_baseline",
         reads: "inventory 7-10 (UiEventPayloadAtH x3, UiRunBaselineUnsettledAtH)",
-        pre: "<run>/baseline/commands committed (tests asked)",
-        post: "the <run>/baseline event's head rewritten in place; G's process fact unsettled",
-        seen: Post::SameH,
+        pre: "the <run>/baseline event's head rewritten in place",
+        post: "head rewritten again; decoys renamed <run>/baseline/commands and \
+               <run>/baseline_tests/question; G's process fact unsettled",
     },
     Component {
         at: "/projection/ui/last_activity",
         reads: "inventory 11 UiRunLastActivityAtH",
         pre: "a current public.activity committed",
         post: "that event's activity text rewritten in place",
-        seen: Post::SameH,
     },
     Component {
         at: "/projection/ui/task",
-        reads: "inventory 12-19 (task reads; ImmutableTaskMeta's role)",
-        pre: "the task's role qa (phase verify)",
-        post: "the task's role reviewer (phase review)",
-        seen: Post::SameH,
+        reads: "inventory 12-19 (task reads)",
+        pre: "a task.rework index row for the Task in G (phase repair)",
+        post: "G's winner facts NULL, the Task's facts COMPLETED, its role reviewer, a work row \
+               added, the rework row moved",
     },
     Component {
         at: "/state",
         reads: "the run row (snapshot_rows)",
         pre: "PAUSED",
         post: "WAITING_EXTERNAL",
-        seen: Post::SameH,
     },
     Component {
         at: "/revision",
         reads: "the run row",
         pre: "+1",
         post: "+1",
-        seen: Post::SameH,
     },
     Component {
         at: "/projection/mode",
         reads: "the run row",
         pre: "AUTO",
         post: "PLAN",
-        seen: Post::SameH,
     },
     Component {
         at: "/projection/resume_state",
         reads: "the run row",
         pre: "RUNNING",
         post: "PAUSED",
-        seen: Post::SameH,
     },
     Component {
         at: "/projection/blocked_reason",
         reads: "the run row",
         pre: "cr046e-pre",
         post: "cr046e-post",
-        seen: Post::SameH,
     },
     Component {
         at: "/projection/label",
         reads: "the run row",
         pre: "as /state",
         post: "as /state",
-        seen: Post::SameH,
     },
     Component {
         at: "/projection/result",
         reads: "results::view (runs, specs, requirements, candidates)",
         pre: "PAUSED, spec-b",
         post: "WAITING_EXTERNAL, spec-c",
-        seen: Post::SameH,
     },
     Component {
         at: "/projection/degraded_tracking",
         reads: "getRun's attempt.tracking read (events)",
         pre: "an attempt.tracking (proc) event committed",
         post: "its reason rewritten in place",
-        seen: Post::SameH,
     },
 ];
 
@@ -996,6 +1047,13 @@ const UNTARGETED: &[&str] = &[
 
 const SPEC_C: &str = "cr046e-spec-c";
 const CAND_RUN: &str = "cr046e-cand";
+/// Committed at B-pre; B-post renames, rewrites or re-indexes them (seq < H, never appended).
+const DECOY_COMMANDS: &str = "cr046e-decoy-commands";
+const DECOY_QUESTION: &str = "cr046e-decoy-question";
+const DECOY_WORK: &str = "cr046e-decoy-work";
+const DECOY_REWORK: &str = "cr046e-decoy-rework";
+/// B-pre's last event (seq H); B-post deletes it.
+const SENTINEL: &str = "cr046e-sentinel";
 
 fn body_of(reply: Reply) -> R<Value> {
     if reply.status != 200 {
@@ -1037,10 +1095,28 @@ fn differing(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
     }
 }
 
-/// B-pre's write: commits through the host's writer (events and the live run's run.result),
-/// then changes the run, its task, its team and its acceptance on a second connection.
+/// A public.activity of the run that is not current: no getRun read selects it by kind.
+fn decoy(host: &Host, run: &str, id: &str) -> NewEvent {
+    event(
+        host,
+        run,
+        id.to_owned(),
+        ProducedEventKind::PublicActivity,
+        json!({"run_id": run, "role": "developer", "role_epoch": 1, "attempt_id": "s3fix3-att", "activity": id, "current": false}),
+    )
+}
+
+/// B-pre's write: commits through the host's writer (decoys, events and the live run's
+/// run.result, then the sentinel alone, so it is seq H), then changes the run, its team, its
+/// acceptance and the run baseline's head on a second connection, and gives the Task a
+/// task.rework index row in G (phase repair).
 async fn b_pre_write(host: &Host, db: &Path, f: &OneH) -> R {
-    let OneH { run, live, .. } = f;
+    let OneH {
+        run,
+        live,
+        generation,
+        ..
+    } = f;
     seed_sql(
         db,
         &format!("UPDATE runs SET state='COMPLETED' WHERE run_id='{live}';"),
@@ -1052,19 +1128,16 @@ async fn b_pre_write(host: &Host, db: &Path, f: &OneH) -> R {
         .as_i64()
         .ok_or("live revision")?;
     let events = vec![
+        decoy(host, run, DECOY_COMMANDS),
+        decoy(host, run, DECOY_QUESTION),
+        decoy(host, run, DECOY_WORK),
+        decoy(host, run, DECOY_REWORK),
         event(
             host,
             run,
             "cr046e-activity-pre".to_owned(),
             ProducedEventKind::PublicActivity,
             json!({"run_id": run, "role": "developer", "role_epoch": 1, "attempt_id": "s3fix3-att", "activity": "cr046e-pre", "current": true}),
-        ),
-        event(
-            host,
-            run,
-            child_id(run, "baseline/commands"),
-            ProducedEventKind::RunBaselineTests,
-            json!({"run_id": run, "commands": [{"command": "cargo test", "incomplete": true}]}),
         ),
         event(
             host,
@@ -1086,70 +1159,138 @@ async fn b_pre_write(host: &Host, db: &Path, f: &OneH) -> R {
             ..Commit::default()
         })
         .await?;
+    host.store()
+        .commit(Commit {
+            events: vec![decoy(host, run, SENTINEL)],
+            ..Commit::default()
+        })
+        .await?;
     seed_sql(db, &format!(
         "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('{SPEC_B}','{project}','{sha_b}',2);
          UPDATE runs SET spec_id='{SPEC_B}', state='PAUSED', mode='AUTO', resume_state='RUNNING',
            blocked_reason='cr046e-pre', revision=revision+1 WHERE run_id='{run}';
-         UPDATE tasks SET role='qa' WHERE task_id='{TASK}';
-         INSERT INTO role_bindings(run_id,role,agent,model,role_epoch,config_revision,bound_at)
-           VALUES('{run}','qa','codex','cr046e-pre',1,0,'2026-12-01T00:00:00Z')
-           ON CONFLICT(run_id,role) DO UPDATE SET model=excluded.model, role_epoch=excluded.role_epoch;
+         UPDATE role_bindings SET model='cr046e-pre', role_epoch=2 WHERE run_id='{run}' AND role='developer';
          INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at)
            VALUES('{CAND_RUN}','{run}','{commit}','{commit}','{sha_b}','{sha_b}','{sha_b}','/repo','FROZEN','2026-12-01T00:00:00Z');
          INSERT INTO team_revisions(project_id,revision,config_json,state,created_at,applied_at)
            SELECT project_id,revision+1,config_json,'APPLIED',created_at,applied_at FROM team_revisions
-           WHERE project_id='{project}' ORDER BY revision DESC LIMIT 1;",
-        project = host.project_id, sha_b = "b".repeat(64), commit = "7".repeat(40)
-    ))
+           WHERE project_id='{project}' ORDER BY revision DESC LIMIT 1;
+         UPDATE events SET payload_json=json_set(payload_json,'$.head','{head}') WHERE event_id='{baseline}';
+         UPDATE ui_event_index SET task_id='{TASK}', kind='task.rework'
+           WHERE generation={generation} AND seq=(SELECT seq FROM events WHERE event_id='{DECOY_REWORK}');",
+        project = host.project_id, sha_b = "b".repeat(64), commit = "7".repeat(40), head = "6".repeat(40),
+        baseline = child_id(run, "baseline")
+    ))?;
+    let rework = sql_json(
+        db,
+        &format!(
+            "SELECT count(*) FROM ui_event_index WHERE generation={generation} AND task_id='{TASK}' AND kind='task.rework'"
+        ),
+    )?;
+    if rework != json!([[1]]) {
+        return Err(format!("B-pre: the Task's task.rework index row in G: {rework}").into());
+    }
+    Ok(())
 }
 
-/// B-post's in-place write (no event appended, so a later snapshot's H is the measured H).
-fn b_post_in_place(host: &Host, db: &Path, f: &OneH, generation: i64) -> R {
+/// B-post's write: every inventory read's own inputs changed in place (`Read::post`), one
+/// transaction on a second connection; nothing appended.
+fn b_post_in_place(host: &Host, db: &Path, f: &OneH, generation: i64, h: i64) -> R {
     let OneH { run, .. } = f;
+    let sentinel = sql_json(
+        db,
+        &format!("SELECT seq FROM events WHERE event_id='{SENTINEL}'"),
+    )?;
+    if sentinel != json!([[h]]) {
+        return Err(format!("B-post: the sentinel is not the measured H={h}: {sentinel}").into());
+    }
+    let commands = json!({"run_id": run, "commands": [{"command": "cargo test --cr046e-post", "incomplete": true}]});
+    let question =
+        json!({"question_id": child_id(run, "baseline_tests/question"), "text": "cr046e-post"});
+    let work = json!({"review_id": "cr046e-review", "spec_revision": 3, "spec_sha256": "c".repeat(64), "git_commit": "9".repeat(40)});
     seed_sql(db, &format!(
-        "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('{SPEC_C}','{project}','{sha_c}',3);
+        "BEGIN;
+         DELETE FROM events WHERE event_id='{SENTINEL}';
+         INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('{SPEC_C}','{project}','{sha_c}',3);
          UPDATE runs SET spec_id='{SPEC_C}', state='WAITING_EXTERNAL', mode='PLAN', resume_state='PAUSED',
            blocked_reason='cr046e-post', revision=revision+1 WHERE run_id='{run}';
          UPDATE tasks SET role='reviewer' WHERE task_id='{TASK}';
-         UPDATE role_bindings SET model='cr046e-post', role_epoch=2 WHERE run_id='{run}' AND role='qa';
+         UPDATE role_bindings SET model='cr046e-post', role_epoch=3 WHERE run_id='{run}' AND role='developer';
+         INSERT INTO role_bindings(run_id,role,agent,model,role_epoch,config_revision,bound_at)
+           VALUES('{run}','reviewer','codex','cr046e-post',1,0,'2026-12-01T00:00:00Z')
+           ON CONFLICT(run_id,role) DO UPDATE SET model=excluded.model, role_epoch=excluded.role_epoch;
          UPDATE candidates SET state='VERIFYING' WHERE candidate_id='{CAND_RUN}';
          INSERT INTO team_revisions(project_id,revision,config_json,state,created_at,applied_at)
            SELECT project_id,revision+1,config_json,'APPLIED',created_at,applied_at FROM team_revisions
            WHERE project_id='{project}' ORDER BY revision DESC LIMIT 1;
-         UPDATE ui_index_generations SET target_watermark=target_watermark+1000, indexed_through=indexed_through+1000
-           WHERE generation={generation};
+         UPDATE ui_index_generations SET indexed_through={below}, target_watermark={below} WHERE generation={generation};
          UPDATE ui_project_baseline_facts SET git_commit='{commit}' WHERE generation={generation} AND git_commit IS NOT NULL;
-         UPDATE ui_run_baseline_process_facts SET unsettled_count=unsettled_count+1 WHERE generation={generation} AND run_id='{run}';
          UPDATE events SET payload_json=json_set(payload_json,'$.head','{head}') WHERE event_id='{baseline}';
+         UPDATE events SET event_id='{commands_id}', payload_json='{commands}' WHERE event_id='{DECOY_COMMANDS}';
+         UPDATE ui_run_baseline_process_facts SET unsettled_count=unsettled_count+1 WHERE generation={generation} AND run_id='{run}';
+         UPDATE events SET event_id='{question_id}', payload_json='{question}' WHERE event_id='{DECOY_QUESTION}';
          UPDATE events SET payload_json=json_set(payload_json,'$.activity','cr046e-post') WHERE event_id='cr046e-activity-pre';
-         UPDATE events SET payload_json=json_set(payload_json,'$.reason','cr046e-post') WHERE event_id='cr046e-tracking';",
+         UPDATE ui_run_winner_facts SET task_id=NULL WHERE generation={generation} AND run_id='{run}';
+         UPDATE ui_task_facts SET state='COMPLETED' WHERE generation={generation} AND task_id='{TASK}';
+         UPDATE events SET payload_json='{work}' WHERE event_id='{DECOY_WORK}';
+         UPDATE ui_event_index SET task_id='{TASK}', kind='spec_review.opened'
+           WHERE generation={generation} AND seq=(SELECT seq FROM events WHERE event_id='{DECOY_WORK}');
+         UPDATE ui_event_index SET kind='cr046e.post'
+           WHERE generation={generation} AND seq=(SELECT seq FROM events WHERE event_id='{DECOY_REWORK}');
+         UPDATE events SET payload_json=json_set(payload_json,'$.reason','cr046e-post') WHERE event_id='cr046e-tracking';
+         COMMIT;",
         project = host.project_id, sha_c = "c".repeat(64), commit = "9".repeat(40), head = "8".repeat(40),
-        baseline = child_id(run, "baseline")
+        baseline = child_id(run, "baseline"), below = h - 1,
+        commands_id = child_id(run, "baseline/commands"), question_id = child_id(run, "baseline_tests/question"),
     ))
 }
 
-/// After the same-H answer is taken: G's serving bounds back (the writer's live path keeps
-/// working), then one event appended so that any later H differs from the measured one.
-async fn b_post_append(host: &Host, db: &Path, f: &OneH, generation: i64) -> R {
-    seed_sql(db, &format!(
-        "UPDATE ui_index_generations SET indexed_through=indexed_through-1000, target_watermark=target_watermark-1000
-           WHERE generation={generation};"
-    ))?;
-    // The run is not stopped (WAITING_EXTERNAL); a stopped run's progress is refused (hold.rs).
-    let events = vec![event(
-        host,
-        &f.run,
-        "cr046e-post-append".to_owned(),
-        ProducedEventKind::PublicActivity,
-        json!({"run_id": f.run, "role": "developer", "role_epoch": 1, "activity": "cr046e-post", "current": true}),
-    )];
-    host.store()
-        .commit(Commit {
-            events,
-            ..Commit::default()
+/// The measured getRun's parameters, from its answer (the oracle makes it the reference's).
+struct Measured {
+    run: String,
+    project: String,
+    generation: i64,
+    h: i64,
+    task: String,
+}
+
+fn bind(p: P, m: &Measured) -> Value {
+    match p {
+        P::Run => json!(m.run),
+        P::Project => json!(m.project),
+        P::G => json!(m.generation),
+        P::H => json!(m.h),
+        P::Task => json!(m.task),
+        P::Child(suffix) => json!(child_id(&m.run, suffix)),
+        P::Text(text) => json!(text),
+        P::Zero => json!(0),
+    }
+}
+
+/// Every inventory read's SQL text at its measured parameters, all in one read transaction (one
+/// snapshot), on a connection of its own.
+fn inventory_rows(db: &Path, m: &Measured) -> R<Vec<Value>> {
+    let reads = INVENTORY
+        .iter()
+        .map(|read| {
+            let params: Vec<Value> = read.params.iter().map(|p| bind(*p, m)).collect();
+            Ok(json!([inventory_sql(read)?, params]))
         })
-        .await?;
-    Ok(())
+        .collect::<Result<Vec<Value>, String>>()?;
+    let output = std::process::Command::new("python3")
+        .arg("-c")
+        .arg("import json,sqlite3,sys\nc=sqlite3.connect(sys.argv[1],timeout=10.0,isolation_level=None)\nc.execute('BEGIN')\nrows=[c.execute(s,p).fetchall() for s,p in json.loads(sys.argv[2])]\nc.execute('COMMIT')\nc.close()\nprint(json.dumps(rows))\n")
+        .arg(db)
+        .arg(serde_json::to_string(&reads)?)
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "inventory_rows failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1255,50 +1396,60 @@ async fn hugging(host: &Host, db: &Path) -> R {
         let release_post = ReleaseRead(Some(post_release_tx));
         tokio::time::timeout(Duration::from_secs(30), pre_rx).await??;
         b_pre_write(host, db, &f).await?;
-        // The answer of the state right after B-pre's write, by a quiescent getRun.
+        // S1's answer, by a quiescent getRun.
         let reference = body_of(get(host, &path).await?)?;
         drop(release_pre);
         tokio::time::timeout(Duration::from_secs(30), post_rx).await??;
-        let generation = reference["projection"]["ui"]["index_status"]["generation"]
-            .as_i64()
-            .ok_or("serving generation")?;
-        b_post_in_place(host, db, &f, generation)?;
-        // Every in-place component read from a snapshot after B-post, at the measured H.
-        let same_h = body_of(get(host, &path).await?)?;
-        b_post_append(host, db, &f, generation).await?;
+        let measured = Measured {
+            run: f.run.clone(),
+            project: host.project_id.clone(),
+            generation: at(&reference, "/projection/ui/index_status/generation")
+                .as_i64()
+                .ok_or("serving generation")?,
+            h: at(&reference, "/watermark").as_i64().ok_or("H")?,
+            task: at(&reference, "/projection/ui/task/task_id")
+                .as_str()
+                .ok_or("the Task")?
+                .to_owned(),
+        };
+        let s1 = inventory_rows(db, &measured)?;
+        b_post_in_place(host, db, &f, measured.generation, measured.h)?;
+        let s2 = inventory_rows(db, &measured)?;
+        // S2's answer, by a quiescent getRun.
+        let post = body_of(get(host, &path).await?)?;
         drop(release_post);
-        R::<(Value, Value)>::Ok((reference, same_h))
+        R::<_>::Ok((reference, post, s1, s2))
     };
     let (reply, wrote) = tokio::join!(reader, writer);
     drop(barrier);
-    let (reference, same_h) = wrote?;
-    let observed = body_of(reply?)?;
-    let after = body_of(get(host, &path).await?)?;
+    let (reference, post, s1, s2) = wrote?;
+    let reply = reply?;
     let mut failures = Vec::new();
-    // The oracle: the whole body equals the projection of the state after B-pre, before B-post.
+    // The oracle: the whole response is S1's answer (status 200 and an equal body).
+    let observed = if reply.status == 200 {
+        reply.json()?
+    } else {
+        failures.push(format!(
+            "oracle: the answer is HTTP {} ({:?}), not the projection between B-pre and B-post",
+            reply.status,
+            String::from_utf8_lossy(&reply.body)
+        ));
+        Value::Null
+    };
     let mut wrong = Vec::new();
-    differing(&reference, &observed, "", &mut wrong);
+    if reply.status == 200 {
+        differing(&reference, &observed, "", &mut wrong);
+    }
     if !wrong.is_empty() {
         failures.push(format!(
             "oracle: the answer differs from the projection between B-pre and B-post at {wrong:?}: {}",
             wrong.iter().map(|p| format!("{p}: expected {} observed {}", at(&reference, p), at(&observed, p))).collect::<Vec<_>>().join("; ")
         ));
     }
-    // Self-checks: each write changes each listed component where a misplaced read sees it.
-    if at(&same_h, "/watermark") != at(&reference, "/watermark") {
-        failures.push(format!(
-            "self-check: the same-H answer is at H={} not {}",
-            same_h["watermark"], reference["watermark"]
-        ));
-    }
+    // Self-checks per component: each write changes each listed component.
     for c in COMPONENTS {
         let pre_changed = at(&reference, c.at) != at(&before, c.at);
-        let later = if c.seen == Post::SameH {
-            &same_h
-        } else {
-            &after
-        };
-        let post_changed = at(later, c.at) != at(&reference, c.at);
+        let post_changed = at(&post, c.at) != at(&reference, c.at);
         eprintln!(
             "hug component {}: B-pre {} B-post {} ({}; pre: {}; post: {})",
             c.at,
@@ -1331,18 +1482,40 @@ async fn hugging(host: &Host, db: &Path) -> R {
             } else {
                 "unchanged"
             },
-            if at(&same_h, pointer) != at(&reference, pointer) {
+            if at(&post, pointer) != at(&reference, pointer) {
                 "changes"
             } else {
                 "unchanged"
             }
         );
     }
+    // Self-checks per named read (CR046F6-01): its own rows at the measured parameters differ
+    // between S1 and S2, so a read that alone comes from S2 sees B-post's write.
+    for (n, (read, (one, two))) in INVENTORY.iter().zip(s1.iter().zip(&s2)).enumerate() {
+        let changed = one != two;
+        eprintln!(
+            "hug read {} {}/{} {:?}: {} S1 {one} S2 {two} (post: {})",
+            n + 1,
+            read.key,
+            read.stmt,
+            read.params,
+            if changed { "changes" } else { "UNCHANGED" },
+            read.post
+        );
+        if !changed {
+            failures.push(format!(
+                "self-check: B-post's write leaves inventory read {} {}/{} unchanged at its measured parameters: {one}",
+                n + 1,
+                read.key,
+                read.stmt
+            ));
+        }
+    }
     if failures.is_empty() {
         Ok(())
     } else {
         eprintln!(
-            "hug before={before}\nhug reference={reference}\nhug same_h={same_h}\nhug observed={observed}\nhug after={after}"
+            "hug before={before}\nhug reference={reference}\nhug post={post}\nhug observed={observed}"
         );
         Err(failures.join("\n").into())
     }
