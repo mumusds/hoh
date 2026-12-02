@@ -100,6 +100,32 @@ pub fn next(
     }
 }
 
+/// What held an attempt's termination proof when a pass ended (DC-FLAKE35, docs/adr/ADR-021.md decision 8d, option 3):
+/// the holders as an event shows them (at most 8), how many more, and who each listed one is (its pid and start time;
+/// `None`: no process in particular, a scan that could not be completed), which is what tells two of them apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Held {
+    pub holders: Vec<serde_json::Value>,
+    pub more: usize,
+    pub who: std::collections::BTreeSet<Option<(u32, u64)>>,
+}
+
+impl Held {
+    /// Whether it names the same holders as `other` (by pid and start time) and as many more.
+    pub fn same(&self, other: &Held) -> bool {
+        self.who == other.who && self.more == other.more
+    }
+
+    /// Whether nothing holds the proof.
+    pub fn is_empty(&self) -> bool {
+        self.who.is_empty() && self.more == 0
+    }
+}
+
+/// How far apart two records of what holds an attempt's proof are at least: a change within it is merged into the
+/// next, recorded only if it still differs then (DC-FLAKE35; the proof itself is not throttled).
+pub const HELD_APART: Duration = Duration::from_secs(5);
+
 /// Looks at and signals one attempt's processes.
 pub trait ProcessControl {
     fn look(&mut self) -> Look;
@@ -109,6 +135,11 @@ pub trait ProcessControl {
     /// the subtree to the SIGKILL step (docs/adr/ADR-021.md decision 8d, CGW-50). The pass records it.
     fn sigterm_incomplete(&mut self) -> bool {
         false
+    }
+    /// What held its termination proof at the last look, when that look's scan counted for the proof and could not
+    /// complete it (DC-FLAKE35): `None` when nothing outside its group held it.
+    fn held(&mut self) -> Option<Held> {
+        None
     }
 }
 
@@ -129,6 +160,8 @@ pub struct Pass {
     pub term_incomplete: bool,
     pub end: PassEnd,
     pub progress: Progress,
+    /// What held its termination proof when it ended Unreaped ([`ProcessControl::held`]); `None` otherwise.
+    pub held: Option<Held>,
 }
 
 impl Pass {
@@ -140,8 +173,9 @@ impl Pass {
             term_incomplete,
             end: _,
             progress: _,
+            held,
         } = self;
-        sent.is_empty() && !term_incomplete
+        sent.is_empty() && !term_incomplete && held.is_none()
     }
 }
 
@@ -170,6 +204,7 @@ pub fn pass(
                     term_incomplete,
                     end: PassEnd::Empty,
                     progress,
+                    held: None,
                 };
             }
             Next::Ended(_) => {
@@ -178,6 +213,7 @@ pub fn pass(
                     term_incomplete,
                     end: PassEnd::Lost,
                     progress,
+                    held: None,
                 };
             }
             Next::Send(Signal::Kill) if killed => {
@@ -186,6 +222,7 @@ pub fn pass(
                     term_incomplete,
                     end: PassEnd::Unreaped,
                     progress,
+                    held: control.held(),
                 };
             }
             Next::Send(signal) => {
@@ -244,6 +281,9 @@ pub struct Canceller {
     /// The attempts whose last recorded pass found their group lost track of: another such pass with nothing else to
     /// record is not recorded again (one record per finding; CGW-101's rule).
     lost: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// What held each attempt's proof as last recorded (`PROOF_HELD`), and when (DC-FLAKE35): a pass records it again
+    /// only when it changed, at least [`HELD_APART`] after (CGW-101's rule: only what was committed is compared).
+    held: std::sync::Mutex<std::collections::BTreeMap<String, (Held, SystemTime)>>,
     pub graces: Graces,
     /// How often a pass looks at least.
     pub poll: Duration,
@@ -262,6 +302,7 @@ impl Canceller {
         Canceller {
             progress: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             lost: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+            held: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             graces,
             poll,
         }
@@ -377,14 +418,18 @@ impl Canceller {
             term_incomplete,
             end,
             progress: _,
+            held,
         } = done;
+        let at = clock.now();
+        let held = self.held_to_record(&attempt.attempt_id, end, held, at);
         let mut pass = crate::persistence::CancelPass {
             attempt_id: attempt.attempt_id.clone(),
             sent,
             term_incomplete,
             end,
-            at: clock.now(),
+            at,
             workspace: None,
+            held: held.clone(),
         };
         match store.cancel_pass(pass.clone()).await {
             // The pass ends the writer lease's RUNNING holder, its group proven empty: its lease goes only with the
@@ -406,7 +451,39 @@ impl Canceller {
                 lost.remove(&attempt.attempt_id);
             }
         }
+        if let Ok(mut recorded) = self.held.lock() {
+            if end == PassEnd::Empty {
+                recorded.remove(&attempt.attempt_id);
+            } else if let Some(held) = held {
+                recorded.insert(attempt.attempt_id.clone(), (held, at));
+            }
+        }
         Ok(AttemptPass::Passed(last_record))
+    }
+
+    /// What a pass of `attempt` that ended `end` at `at` with `held` records of what holds its proof (DC-FLAKE35): only
+    /// a pass that leaves the proof incomplete (Unreaped), only when the holders differ from those last recorded (by
+    /// pid and start time; none recorded: none), and at least [`HELD_APART`] after that record (a change within it is
+    /// merged: the next pass compares again). When nothing holds it any more while the proof is still incomplete, an
+    /// empty list. A wall clock stepped back counts as apart.
+    fn held_to_record(
+        &self,
+        attempt: &str,
+        end: PassEnd,
+        held: Option<Held>,
+        at: SystemTime,
+    ) -> Option<Held> {
+        if end != PassEnd::Unreaped {
+            return None;
+        }
+        let now = held.unwrap_or_default();
+        let last = self.held.lock().ok()?.get(attempt).cloned();
+        match last {
+            None if now.is_empty() => None,
+            Some((last, _)) if last.same(&now) => None,
+            Some((_, when)) if at.duration_since(when).is_ok_and(|d| d < HELD_APART) => None,
+            _ => Some(now),
+        }
     }
 }
 

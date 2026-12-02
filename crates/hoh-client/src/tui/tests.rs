@@ -8529,3 +8529,145 @@ fn cr046_rev2_baseline_rebuilding_and_ready_render_distinctly() {
         );
     }
 }
+
+#[test]
+fn the_attached_runs_status_counts_what_holds_its_attempts_proofs_and_says_which() {
+    // DC-FLAKE35 (docs/adr/ADR-021.md decision 8d, "用户看到什么"): beside 跟踪降级 the status bar shows 证明等待 N, the
+    // processes holding each attempt's termination proof (its holders and `more`), from getRun's `proof_held` at the
+    // attach, each event with `holders` replacing its attempt's; an event that ends its proof (cancel.reaped,
+    // runner.outside, runner.reaped, runner.cgroup_reaped, a reconcile.attempt without holders), `holders: []` or the
+    // run's end clears it. The event's line says which processes: pid, name (a control character shown as ?) and why.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "CANCELLING");
+    app.proof_held(&serde_json::json!([
+        {"attempt_id": "T1/attempt-1", "since": "2026-12-02T00:00:00Z", "observed_at": "2026-12-02T00:00:01Z",
+         "holders": [{"pid": 41, "comm": "codex", "start_ticks": 9, "started_at": null,
+                      "reason": "unreadable_not_excluded"}], "more": 0}
+    ]));
+    assert!(
+        status(&app, 10).contains("事件 0 · #0 · 证明等待 1 │"),
+        "{:?}",
+        status(&app, 10)
+    );
+    let held = |seq: i64, kind: &str, attempt: &str, holders: serde_json::Value, more: u64| {
+        serde_json::json!({"seq": seq, "run_id": "R", "kind": kind,
+            "payload": {"code": "PROOF_HELD", "attempt_id": attempt, "holders": holders, "more": more}})
+    };
+    let one = |pid: u64, comm: &str| {
+        serde_json::json!({"pid": pid, "comm": comm, "start_ticks": pid, "started_at": null,
+            "reason": "unreadable_not_excluded"})
+    };
+    app.event(&held(
+        1,
+        "cancel.diagnostic",
+        "T2/attempt-1",
+        serde_json::json!([one(52, "py\u{1b}thon3"), {"reason": "scan_incomplete"}]),
+        3,
+    ));
+    assert!(
+        status(&app, 10).contains("事件 1 · #1 · 证明等待 6 │"),
+        "{:?}",
+        status(&app, 10)
+    );
+    let rows = screen(&app, 200, 10);
+    assert!(
+        rows.iter().any(|r| r.contains("#1 cancel.diagnostic")
+            && r.contains("T2/attempt-1")
+            && r.contains("pid 52 py?thon3（unreadable_not_excluded）")
+            && r.contains("（scan_incomplete）")
+            && r.contains("另 3 个")),
+        "{rows:?}"
+    );
+    // Replaced by its attempt's next record; ended by its proof's end.
+    app.event(&held(
+        2,
+        "runner.unreaped",
+        "T2/attempt-1",
+        serde_json::json!([one(52, "python3")]),
+        0,
+    ));
+    assert!(
+        status(&app, 10).contains("证明等待 2 │"),
+        "{:?}",
+        status(&app, 10)
+    );
+    app.event(
+        &serde_json::json!({"seq": 3, "run_id": "R", "kind": "reconcile.attempt",
+        "payload": {"attempt_id": "T2/attempt-1", "disposition": "ended"}}),
+    );
+    assert!(
+        status(&app, 10).contains("证明等待 1 │"),
+        "{:?}",
+        status(&app, 10)
+    );
+    app.event(&held(
+        4,
+        "cancel.diagnostic",
+        "T1/attempt-1",
+        serde_json::json!([]),
+        0,
+    ));
+    assert!(
+        !status(&app, 10).contains("证明等待"),
+        "{:?}",
+        status(&app, 10)
+    );
+    for (seq, kind) in [
+        (5, "cancel.reaped"),
+        (6, "runner.outside"),
+        (7, "runner.reaped"),
+        (8, "runner.cgroup_reaped"),
+    ] {
+        app.event(&held(
+            seq * 10,
+            "cancel.diagnostic",
+            "T3/attempt-1",
+            serde_json::json!([one(7, "x")]),
+            0,
+        ));
+        assert!(
+            status(&app, 10).contains("证明等待 1 │"),
+            "{:?}",
+            status(&app, 10)
+        );
+        app.event(
+            &serde_json::json!({"seq": seq * 10 + 1, "run_id": "R", "kind": kind,
+            "payload": {"attempt_id": "T3/attempt-1"}}),
+        );
+        assert!(
+            !status(&app, 10).contains("证明等待"),
+            "{kind}: {:?}",
+            status(&app, 10)
+        );
+    }
+    app.event(&held(
+        90,
+        "cancel.diagnostic",
+        "T3/attempt-1",
+        serde_json::json!([one(7, "x")]),
+        0,
+    ));
+    app.event(
+        &serde_json::json!({"seq": 91, "run_id": "R", "kind": "run.cancelled", "payload": {}}),
+    );
+    assert!(
+        !status(&app, 10).contains("证明等待"),
+        "the run's end: {:?}",
+        status(&app, 10)
+    );
+    // Attached again: the count is the new run's.
+    app.event(&held(
+        92,
+        "cancel.diagnostic",
+        "T3/attempt-1",
+        serde_json::json!([one(7, "x")]),
+        0,
+    ));
+    app.attach("S", "RUNNING");
+    assert!(
+        !status(&app, 10).contains("证明等待"),
+        "{:?}",
+        status(&app, 10)
+    );
+}

@@ -87,6 +87,8 @@ pub(super) struct Shared {
     /// This process as the launcher of the attempts its runner starts (DC-FLAKE35): `None` when its identity could not
     /// be read (its attempts then record no launcher and use none of the rules).
     pub(super) me: Option<super::processes::Me>,
+    /// What holds each attempt's termination proof now, as getRun's `projection.proof_held` shows it (DC-FLAKE35).
+    pub(super) held: Arc<super::processes::HeldBook>,
     /// Per-process full-file validation cache for `searchArtifact` (CR-028 Q11).
     pub(super) search_cache: super::artifact_search::SearchValidationCache,
     /// Aggregated per-stream SSE gauge roll-up recorded on stream drop (CR-028 Q8).
@@ -1672,6 +1674,9 @@ async fn get_run(
             let mut shown = json!(result);
             shown["label"] = json!(label);
             shown["revision"] = json!(run.revision);
+            // What holds its attempts' termination proofs, as this host sees it when asked (DC-FLAKE35): not part of
+            // the snapshot at the watermark; an attempt that no longer starts or runs is dropped.
+            let proof_held = proof_held(&shared, &run_id).await;
             (
             StatusCode::OK,
             axum::Json(json!({
@@ -1717,6 +1722,9 @@ async fn get_run(
                     "degraded_tracking": degraded.iter()
                         .map(|d| json!({"attempt_id": d.attempt_id, "reason": d.reason}))
                         .collect::<Vec<_>>(),
+                    // What holds its attempts' termination proofs now (docs/adr/ADR-021.md decision 8d, DC-FLAKE35
+                    // option 3; a free object, no CR): [{attempt_id, since, observed_at, holders, more}].
+                    "proof_held": proof_held,
                     // Its requirement trace (REQ-032; docs/adr/ADR-039.md decision 2; a free object, no CR).
                     "trace": trace,
                     // Its latest candidate's regression judgement against its baseline (REQ-028; docs/adr/ADR-039.md
@@ -1738,6 +1746,35 @@ async fn get_run(
         ),
         Err(e) => store_error(&shared, &run_id, e).await,
     }
+}
+
+/// Run `run_id`'s entries of the host's [`super::processes::HeldBook`], those of attempts that no longer start or run
+/// dropped (all kept when their states cannot be read).
+async fn proof_held(shared: &Arc<Shared>, run_id: &str) -> Value {
+    let held = shared.held.attempts_of(run_id);
+    if held.is_empty() {
+        return json!([]);
+    }
+    let ids = held.clone();
+    let live: std::collections::BTreeSet<String> = read(shared, move |reader| {
+        let mut live = std::collections::BTreeSet::new();
+        for id in ids {
+            if reader.attempt(&id)?.is_some_and(|a| {
+                matches!(
+                    a.state,
+                    hoh_core::lifecycle::AttemptState::Prepared
+                        | hoh_core::lifecycle::AttemptState::Starting
+                        | hoh_core::lifecycle::AttemptState::Running
+                )
+            }) {
+                live.insert(id);
+            }
+        }
+        Ok(live)
+    })
+    .await
+    .unwrap_or_else(|_| held.into_iter().collect());
+    shared.held.of_run(run_id, |attempt| live.contains(attempt))
 }
 
 #[derive(serde::Deserialize)]

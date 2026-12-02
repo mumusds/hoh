@@ -509,6 +509,8 @@ impl Host {
                 u64::from_le_bytes(bytes)
             }
         }));
+        // What holds each attempt's termination proof, from the reconcile's scans on (DC-FLAKE35).
+        let held = Arc::new(processes::HeldBook::default());
         // Every unfinished attempt is settled before anything is served (REQ-041 b1: no write command before it).
         reconcile::run(
             &store,
@@ -518,7 +520,7 @@ impl Host {
             &config.reconcile,
             config.clock.0.as_ref(),
             &jitter,
-            me.as_ref(),
+            (me.as_ref(), &held),
         )
         .await
         .map_err(StartError::store)?;
@@ -590,6 +592,7 @@ impl Host {
             cgroups: delegated.as_ref().ok().cloned(),
             root: config.project.clone(),
             me,
+            held,
             search_cache: artifact_search::SearchValidationCache::new(),
             sse_stats: http::SseHostStats::default(),
             #[cfg(debug_assertions)]

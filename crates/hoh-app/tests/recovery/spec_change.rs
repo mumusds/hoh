@@ -159,6 +159,7 @@ impl Fixture {
                 end: hoh_core::cancel::PassEnd::Empty,
                 at: SystemTime::now(),
                 workspace: None,
+                held: None,
             })
             .await?;
         Ok(())

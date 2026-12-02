@@ -6,7 +6,9 @@
 //! the attempt's disposition is written with what was found, between `reconcile.started` and `reconcile.completed`.
 
 use super::cgroup::Tracking;
-use super::processes::{HostSource, Launcher, Lineage, Me, Outside, Proof, both};
+use super::processes::{
+    HeldBook, Holders, HostSource, Launcher, Lineage, Me, Outside, Proof, both,
+};
 use hoh_agents::identity::{self, Gone, Presence, StopStep};
 use hoh_core::lifecycle::AttemptState;
 use hoh_core::persistence::{PersistError, Store, UnfinishedRow};
@@ -142,19 +144,23 @@ fn seen(state: AttemptState, number: Option<u32>, found: std::io::Result<Presenc
 /// group must be seen empty (a group already empty gets no signal, M2T05R-259); then its processes outside the group
 /// are stopped the same way, the group stopped, gone or never started, and the attempt can end only with the
 /// termination proof (docs/adr/ADR-021.md decision 8d, M2T06R-100): else it is `Stopped { reaped: false }`, which
-/// leaves it and its slot.
+/// leaves it and its slot. With it, what held the proof when the stop outside the group ran (DC-FLAKE35; none held:
+/// empty), `None` when it did not run.
 pub(super) fn end(
     seen: Seen,
     row: &UnfinishedRow,
     tracking: &Tracking,
     settings: &ReconcileSettings,
     lineage: Option<Lineage>,
-) -> Process {
+) -> (Process, Option<Holders>) {
     // Recorded by a host that saw another world: nothing seen here is the attempt's (M2T06R-900).
     if let Tracking::Foreign(why) = tracking {
-        return Process::Uncertain {
-            basis: format!("recorded_in_another_world: {why}"),
-        };
+        return (
+            Process::Uncertain {
+                basis: format!("recorded_in_another_world: {why}"),
+            },
+            None,
+        );
     }
     let cgroup = tracking.cgroup();
     // Whose an unreadable process is: the rules the attempt's launcher record chooses (DC-FLAKE35).
@@ -168,9 +174,10 @@ pub(super) fn end(
         // stopped all the same, and its group looked at again (decision 8d v6, M2T06R-401).
         Seen::Uncertain(basis) => {
             let Some(cgroup) = cgroup else {
-                return Process::Uncertain { basis };
+                return (Process::Uncertain { basis }, None);
             };
-            return by_cgroup(&cgroup, &mut outside, row, (term, kill), Vec::new());
+            let process = by_cgroup(&cgroup, &mut outside, row, (term, kill), Vec::new());
+            return (process, Some(outside.holders().clone()));
         }
         Seen::NotStarted => Process::NotStarted,
         Seen::Ours(found) => {
@@ -184,13 +191,14 @@ pub(super) fn end(
             if let Some(cgroup) = &cgroup
                 && stop.steps.last() == Some(&StopStep::Lost)
             {
-                return by_cgroup(
+                let process = by_cgroup(
                     cgroup,
                     &mut outside,
                     row,
                     (term, kill),
                     step_names(&stop.steps),
                 );
+                return (process, Some(outside.holders().clone()));
             }
             stopped(&stop)
         }
@@ -206,7 +214,10 @@ pub(super) fn end(
         }
         None => outside.stop(term, kill),
     };
-    with_outside(group, steps, proof)
+    (
+        with_outside(group, steps, proof),
+        Some(outside.holders().clone()),
+    )
 }
 
 /// The end of a group that cannot be told apart, by its cgroup (decision 8d v6, M2T06R-401): no signal goes to the
@@ -259,7 +270,7 @@ fn process_of(
     tracking: &Tracking,
     settings: &ReconcileSettings,
     lineage: Option<Lineage>,
-) -> Result<Process, PersistError> {
+) -> Result<(Process, Option<Holders>), PersistError> {
     Ok(end(inspect(row), row, tracking, settings, lineage))
 }
 
@@ -381,7 +392,8 @@ async fn answer_left_messages(
 /// Reconcile the project's unfinished attempts (in `project`); done before the host serves anything.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the host's start hands over what its reconcile needs, this process (DC-FLAKE35) the eighth"
+    reason = "the host's start hands over what its reconcile needs: this process and where what holds an attempt's \
+              proof is kept (DC-FLAKE35) the eighth"
 )]
 pub(super) async fn run(
     store: &Store,
@@ -391,7 +403,7 @@ pub(super) async fn run(
     settings: &ReconcileSettings,
     clock: &dyn hoh_core::delivery::Clock,
     jitter: &super::runner::Jitter,
-    me: Option<&Me>,
+    (me, book): (Option<&Me>, &HeldBook),
 ) -> Result<(), PersistError> {
     let rows = store.reconcile_scan(project_id, clock.now()).await?;
     store
@@ -416,8 +428,8 @@ pub(super) async fn run(
         })
         .await
         .map_err(|e| PersistError::Storage(format!("the reconcile's look-up ended: {e}")))??;
-    for row in rows {
-        let (process, effects) = {
+    for mut row in rows {
+        let (process, held, effects) = {
             let row = row.clone();
             let settings = settings.clone();
             let project = project.to_path_buf();
@@ -435,7 +447,7 @@ pub(super) async fn run(
                 HostSource::reading(store.reader()?),
             );
             super::begun::spawn_blocking(move || -> Result<_, PersistError> {
-                let process = process_of(&row, &tracking, &settings, lineage)?;
+                let (process, held) = process_of(&row, &tracking, &settings, lineage)?;
                 let effects: Vec<Effect> = row
                     .effects
                     .iter()
@@ -453,11 +465,16 @@ pub(super) async fn run(
                         }),
                     })
                     .collect();
-                Ok((process, effects))
+                Ok((process, held, effects))
             })
             .await
             .map_err(|e| PersistError::Storage(format!("the reconcile's look-up ended: {e}")))??
         };
+        // What held its proof, kept for getRun and carried by an unreaped disposition's event (DC-FLAKE35).
+        if let Some(held) = &held {
+            book.saw(&row.run_id, &row.attempt_id, held);
+            row.held = (!held.is_empty()).then(|| held.payload());
+        }
         let disposition = super::drafting::disposition(
             store,
             &Unfinished {
@@ -678,8 +695,9 @@ mod tests {
             work_retry_at: None,
             cancel_requested: false,
             workspace: None,
+            held: None,
         };
-        let process = end(
+        let (process, _) = end(
             Seen::Gone("no_process".to_owned()),
             &row,
             &Tracking::Foreign("elsewhere".to_owned()),
