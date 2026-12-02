@@ -104,3 +104,78 @@ SendInput 在原接受事务中按 input_id 保存 CR/LF 规范化的原文，�
 并把带凭证行的大工具输出落到对象后核对去敏。它是 product fixture 自测，非 live 或独立验收。
 
 工具结束不隐去失败：Claude `is_error`、Pi `isError`、Codex `status=failed` / 非零 `exitCode`（exec 为 `exit_code`）映射为 `activity=tool_error`。`complete` 只表示该公开段已结束，不代表工具成功或验收通过。
+
+## S1-b：当前版本的只读文件工具录制（候选，待 S1-c 核对）
+
+M4-T11 S1-b（ADR-043）为当前安装各录了一个已认证、只读文件工具成功回合，并保存 help、provenance、known-frames
+（Codex 另存新 schema）。**本节只登记来源与候选，不改变上表的版本映射**：上表仍只描述原版本，`public_stream.rs` 的
+版本判断与 `known.rs` 未改。新版本能否共享已有族的字段映射，由 S1-c 的公开组按 ADR-043 决定 2 逐项核对，S1-d/e
+接线后才可能获得公开授权；录制只是产品回归输入，不是本候选的 live 验收（ADR-043 不变量 4）。
+
+录制方法：`record.py --cases`（见 `tests/fixtures/protocol/README.md`）。每个 case 在临时仓库写入本任务独有随机内容的
+文件，提示词不含该内容；校验要求该文件的工具开始与成功完成，且恰有一条、也是最后一条回复等于该内容。Claude 子进程设
+`DISABLE_AUTOUPDATER=1`、`DISABLE_UPDATES=1`；Codex 的全部进程在独占测试槽内运行；Pi 不经用户 launcher，直接以
+node 运行已解析的包入口，环境不含 `PI_MANAGED_INSTALL_ROOT`，自有 agent dir 与 TMPDIR，关闭版本检查与遥测，并在
+私有挂载命名空间内只读绑定用户 `auth.json`、只读挂载 `~/.pi`（每个 Pi 子进程的报告见 `provenance.json` 的
+`launch.children`，运行中入口的 `/proc/<pid>/environ` 见 `meta.json` 的 `final_entry_environ`）。实现与 help 的
+SHA-256 在录制前后各测一次且相同（`identity_before/after`、`help_files`）；四份录制的 `stdout.jsonl` SHA-256 如下，其余文件（help、
+schema、known-frames）见来源清单与 `compat-manifest.json`。
+
+| 录制（`tests/fixtures/protocol/…/stdout.jsonl`） | SHA-256 |
+| --- | --- |
+| `claude/2.1.333/read-file-success` | `566c6888f74678e90e7f16a020c762985737155372982bfbcf94b602e5f4d082` |
+| `codex/0.171.0/app-server-read-file-success` | `29772de5d4abe9d112d08edccd820445ba809a22d74de31125180c83b1640e03` |
+| `codex/0.171.0/exec-read-file-success` | `78a5a81defdddbff67aa1e868504a0206e7a3ae49a994121b71b57c7568aacab` |
+| `pi/1.6.1/rpc-read-file-success` | `91ad7cfc6dd127759b656f3eb0f361f3a9d9f30e1fdab187706a9fd065e23c44` |
+
+| transport / 版本 | 录制（有效性、尝试） | session / 实际模型 / 用量 | 候选族（待 S1-c 核对，非已验证） |
+| --- | --- | --- | --- |
+| Claude stream-json 2.1.333 | `claude/2.1.333/read-file-success`：valid，第 1 次，无重试 | session `31ae1ec1-18c1-49c7-9726-084d4366066f`；`claude-opus-5-5`（init 与 `modelUsage` 相同）；input 4、cache 创建 6345、cache 读 29502、output 135，`total_cost_usd` 0.0593764，`num_turns` 2，`system/api_retry` 0 | `claude-stream-json-v1` |
+| Pi RPC 1.6.1 | `pi/1.6.1/rpc-read-file-success`：valid，第 1 次，无重试 | session `01a236a6-43ab-7703-97bb-669204ce7120`；`zai-coding-cn` / `glm-5.4`，thinking `max`；两条 assistant 消息 input 1318/1381、output 32/28，cost 0，`auto_retry_*` 0 | `pi-rpc-v1` |
+| Codex App Server 0.171.0 | `codex/0.171.0/app-server-read-file-success`：valid，第 1 次，无重试 | thread `01a236c9-9c2b-7ef1-9c11-2c1bfb263130`；thread/start 报 `gpt-6-astra`（provider `openai`）；末次 `thread/tokenUsage/updated` total input 36428（cached 18048）、output 92，`modelContextWindow` 258400；`error` 通知 0 | `codex-app-server-v1` |
+| Codex exec 0.171.0 | `codex/0.171.0/exec-read-file-success`：valid，第 1 次，无重试 | thread `01a236c9-d60e-78f3-b86d-801d76a2edeb`；exec JSON 不报模型（unknown）；`turn.completed` usage input 36422（cached 35200）、output 88；顶层 `error` 帧 0 | `codex-exec-v1` |
+
+录制所见字段（与参考录制比较，供 S1-c 的 `reviewed_keys`/封闭比较；不是映射结论）：
+
+- Claude 2.1.333 对 2.1.318（`tool-success`、`success`）：assistant/user/result 信封键与 `message` 键相同；`result` 新增
+  `written_at`，`system/init` 新增 `sandbox_enabled`、`served_by_anthropic`、`written_at`；本次成功的 Read
+  `tool_result` 块不带 `is_error`（2.1.318 录到的是 Bash 结果，带 `false`；差异来自工具还是版本未区分，缺失时不能猜成功），
+  `content` 为字符串；`result.modelUsage.<model>` 值对象键集不变（含
+  `contextWindow`、`canonicalModel`）。`rate_limit_event` 仍在 `result` 之前；`--help` 的选项集合与 2.1.318 相同。
+- Pi 1.6.1：首次录到工具帧——`tool_execution_start {type, toolCallId, toolName, args}`、`tool_execution_end
+  {type, toolCallId, toolName, isError, durationMs, result{content, structuredContent}}`；`message_update` 的
+  `assistantMessageEvent` 含 `toolcall_start/delta/end`；`message_start/end` 含 `role=toolResult` 消息
+  （`toolCallId, toolName, isError, durationMs, content, timestamp`）；成功的 assistant `message_end` 无
+  `errorMessage`。上表的 Pi 工具映射原来自合成夹具，`durationMs`、`structuredContent` 等须在 S1-c 逐一归入 mapped
+  或 reviewed_ignored。隔离环境下的 `--help` 没有用户扩展的参数（未加载扩展），内置选项与 1.6.0 相同。
+- Codex App Server 0.171.0 对 0.166.0（`app-server-turn`、`app-server-interrupt`）：agentMessage 的 `item/started` 与
+  `item/completed` 都带 `moderation`（本回合为 `null`）及 `startedAtMs`/`completedAtMs`；`item/completed` 的 params 新增
+  `contentTokenCount`；commandExecution 项（0.171.0 首次录到完成帧）含 `commandActions`（`type=read`，带 `name`/`path`）、
+  `source`（`unifiedExecStartup`）、`startedAtMs`/`completedAtMs`、`durationMs`；`mcpServer/startupStatus/updated` 新增
+  `environmentId`，`account/updated` 新增 `reason`；操作者 `~/.codex/config.toml` 的弃用键使 App Server 发出 `configWarning`
+  与 `warning` 通知，另有 `remoteControl/status/changed`。`moderation`/展示语义仍须按 ADR-043 决定 4 先审定，本录制只说明
+  正常回合的 `moderation` 为 `null`。schema 导出 331 个文件（0.166.0 为 321），树 hash
+  `b42f63c060fe28d3a5330fa1e7ccdc02dbe4d187bf0ed8701e034c2e31786f18`（manifest 的 `app_server_schema_tree_sha256`）。
+- Codex exec 0.171.0：`turn.started` 之前有两条 `item.completed`，其 item 为 `type=error`，正文是上述配置弃用警告，回合随后
+  正常完成——exec 的 error item 不能一律当作回合失败。command_execution 的开始/完成字段（`command`、`aggregated_output`、
+  `exit_code`、`status`）与 `exec_events.rs` 类型源一致（两版字节相同，R §4.2）。`codex exec --help` 新增 `--remote`、
+  `--remote-auth-token-env`、`--trust`；`codex --help` 与 `codex app-server --help` 的选项集合不变。
+
+known-frames 由 `record.py` 的规则生成（`claude_known_frames`、`codex_known_frames`、`pi_known_frames`）：
+
+- Claude 2.1.333：97 键。相对 2.1.318 的 92 键新增 `system/late_allow_not_run`、`system/shell_cwd`、`system/ui_audio`、
+  `system/ui_notify`、`system/ui_notify_cancel`、`system/voice_call_talk`，缺 `system/hook_callback`（2.1.333 中
+  `hook_callback` 只作为 control_request 的 subtype 字面量出现）。2.1.318 的可执行文件已不在本机，规则无法在其上重放；
+  顶层类型沿用 2.1.318 表中仍以 `type:"…"` 字面量出现的键。
+- Pi 1.6.1：26 键，与 1.6.0 完全相同。同一规则作用于本机 1.6.0 包与 1.6.0 录制时逐项（含 sources）复现已提交的
+  1.6.0 表；两版的 `dist/core/agent-session.d.ts`、`pi-agent-core/dist/types.d.ts`、`docs/json.md`、`docs/rpc.md`、
+  `docs/rpc-extension-ui.md` 字节相同。
+- Codex 0.171.0：App Server 通知 87 个（0.166.0 为 85；新增 `thread/search/partial`、`thread/section/changed`，无删除），
+  服务端请求 10 个不变，exec 的 8 种类型不变；同一规则作用于已提交的 0.166.0 目录时逐项复现 0.166.0 表
+  （`tests/bundle/test_record.py` 的 `KnownFrames`）。`configWarning`、`warning`、`remoteControl/status/changed` 在 schema 中，
+  本次也已录到。
+
+未观测（NOT_OBSERVED，不能据此认定“不提供”）：这些回合都没有触发压缩、独立 wait、取消或错误；Claude 没有
+`stream_event`、`keep_alive`、`system/api_retry`，Pi 没有 `auto_retry_*`、`compaction_*`，Codex 没有
+`contextCompaction` 与 `error` 通知。它们仍按 ADR-043 决定 2
+由合成正反例与 schema/类型来源覆盖。
