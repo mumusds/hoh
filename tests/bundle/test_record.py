@@ -1,5 +1,5 @@
 """Protocol fixture recorder (M0-T06): case validators, bounded process stop, staged publication, manifest provenance."""
-import copy,importlib.util,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
+import copy,errno,importlib.util,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT
@@ -267,6 +267,37 @@ class ReadFileCases(unittest.TestCase):
              'retry exhausted':pi_turn()[:-1]+[{'type':'auto_retry_end','success':False}]+pi_turn()[-1:]}
         for why,fs in bad.items():
             with self.subTest(why):self.assertTrue(self.check('pi',c,fs,meta,PI_SENT),why)
+    def test_t11s1b_104_a_command_names_the_file_only_as_a_whole_name(self):
+        def app(cmd):
+            fs=app_turn()
+            for f in fs:
+                item=(f.get('params') or {}).get('item') or {}
+                if item.get('type')=='commandExecution':item['command']=cmd
+            return fs
+        def exe(cmd):
+            fs=exec_turn()
+            for f in fs:
+                if (f.get('item') or {}).get('type')=='command_execution':f['item']['command']=cmd
+            return fs
+        meta=read_meta('codex')
+        for cmd in (f"/bin/bash -lc 'cat x{NAME}'",f"/bin/bash -lc 'cat {NAME}.bak'",f"/bin/bash -lc 'cat {NAME}2'",f"/bin/bash -lc 'cat old-{NAME}'"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(any('no item/started' in p for p in self.check('codex','app-server-read-file-success',app(cmd),meta,APP_SENT)))
+                self.assertTrue(any('no item.started' in p for p in self.check('codex','exec-read-file-success',exe(cmd),meta)))
+        for cmd in (f"/bin/bash -lc 'cat ./{NAME}'",f'/bin/bash -lc "cat \\"{NAME}\\""',f"/bin/bash -lc 'sed -n 1p {NAME}'",f"/bin/bash -lc 'cat /w/{NAME};'"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.check('codex','app-server-read-file-success',app(cmd),meta,APP_SENT),[])
+                self.assertEqual(self.check('codex','exec-read-file-success',exe(cmd),meta),[])
+    def test_t11s1b_104_pi_ends_with_a_stop_carrying_the_reply_and_no_unrecovered_error(self):
+        c='rpc-read-file-success';meta=read_meta('pi');fs=pi_turn()
+        trailing=fs[:-2]+[{'type':'message_end','message':{'role':'assistant','content':[{'type':'toolCall','id':'c2','name':'read','arguments':{'path':NAME}}],'stopReason':'toolUse'}}]+fs[-2:]
+        self.assertTrue(self.check('pi',c,trailing,meta,PI_SENT))
+        self.assertTrue(self.check('pi',c,pi_turn(stop='length'),meta,PI_SENT))
+        failed={'type':'message_end','message':{'role':'assistant','content':[],'stopReason':'error','errorMessage':'429'}}
+        unrecovered=fs[:3]+[failed]+fs[3:]
+        self.assertTrue(any('successful retry' in p for p in self.check('pi',c,unrecovered,meta,PI_SENT)))
+        recovered=fs[:3]+[failed,{'type':'auto_retry_start','attempt':1},{'type':'auto_retry_end','success':True}]+fs[3:]
+        self.assertEqual(self.check('pi',c,recovered,meta,PI_SENT),[])
     def test_read_file_task_is_unique_and_not_in_the_prompt(self):
         t=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'));self.addCleanup(t.cleanup);d=Path(t.name)
         a=record.read_file_task(d);b=record.read_file_task(d)
@@ -315,9 +346,11 @@ class PiIsolation(unittest.TestCase):
         self.assertNotIn('s3cret',json.dumps(prov))
     def test_argv_runs_the_entry_in_a_private_read_only_mount_namespace_as_the_caller(self):
         iso=self.isolation();argv=iso.argv(['--version'])
-        self.assertEqual(argv[:5],['sudo','-n','unshare','--mount','--']);self.assertEqual(argv[-3:],['/usr/bin/node','/opt/pi/cli.js','--version'])
+        # T11S1B-103: private propagation stated, not left to unshare's default.
+        self.assertEqual(argv[:7],['sudo','-n','unshare','--mount','--propagation','private','--']);self.assertEqual(argv[-3:],['/usr/bin/node','/opt/pi/cli.js','--version'])
         script=argv[argv.index('-c')+1]
-        for step in ('mount --bind "$1" "$2"','mount -o remount,bind,ro "$2"','mount --bind "$3" "$3"','mount -o remount,bind,ro "$3"','exec setpriv'):
+        for step in ('mount --bind "$1" "$2"','mount -o remount,bind,ro "$2"','mount --bind "$3" "$3"','mount -o remount,bind,ro "$3"','exec setpriv',
+                     '--no-new-privs'):
             self.assertIn(step,script)
         self.assertIn('/home/op/.pi/agent/auth.json',argv);self.assertIn(str(self.d/'task/pi-agent/auth.json'),argv);self.assertIn('/home/op/.pi',argv)
         self.assertIn(str(os.getuid()),argv);self.assertNotIn('s3cret',' '.join(argv));self.assertNotIn('pi',[Path(a).name for a in argv])
@@ -330,13 +363,141 @@ class PiIsolation(unittest.TestCase):
         self.assertEqual(json.loads(out[0]),iso.env);self.assertEqual(json.loads(out[1]),['--mode','rpc'])
         report=iso.reports()[-1]
         self.assertEqual((report['uid'],report['env_names']),(os.getuid(),sorted(iso.env)))
-        problems=record.pi_isolation_problems(report,os.getuid(),iso.watched)
+        # T11S1B-103: the saved, real and effective ids, the effective capabilities and no_new_privs are reported too.
+        uid,gid=os.getuid(),os.getgid()
+        self.assertEqual((report['resuid'],report['resgid'],report['cap_eff']),([uid]*3,[gid]*3,'0'*16));self.assertIn(report['no_new_privs'],(0,1))
+        problems=record.pi_isolation_problems(report,uid,iso.watched,gid)
         self.assertTrue(any('not mounted read-only' in p for p in problems),problems)  # no namespace in this test
-        good=report|{'mounts':{p:'ro,relatime' for p in iso.watched}}
-        self.assertEqual(record.pi_isolation_problems(good,os.getuid(),iso.watched),[])
-        self.assertTrue(record.pi_isolation_problems(good|{'env_names':good['env_names']+['PI_MANAGED_INSTALL_ROOT']},os.getuid(),iso.watched))
-        self.assertTrue(record.pi_isolation_problems(good|{'uid':0},os.getuid(),iso.watched))
-        self.assertTrue(record.pi_isolation_problems(good|{'mounts':{iso.watched[0]:'rw,relatime',iso.watched[1]:'ro'}},os.getuid(),iso.watched))
+        good=report|{'mounts':{p:'ro,relatime' for p in iso.watched},'no_new_privs':1}
+        self.assertEqual(record.pi_isolation_problems(good,uid,iso.watched,gid),[])
+        self.assertTrue(record.pi_isolation_problems(good|{'env_names':good['env_names']+['PI_MANAGED_INSTALL_ROOT']},uid,iso.watched,gid))
+        self.assertTrue(record.pi_isolation_problems(good|{'uid':0},uid,iso.watched,gid))
+        self.assertTrue(record.pi_isolation_problems(good|{'mounts':{iso.watched[0]:'rw,relatime',iso.watched[1]:'ro'}},uid,iso.watched,gid))
+        for bad in ({'resuid':[uid,0,uid]},{'resgid':[gid,gid,0]},{'cap_eff':'0000000000200000'},{'no_new_privs':0},{'cap_eff':None}):
+            with self.subTest(bad=bad):self.assertTrue(record.pi_isolation_problems(good|bad,uid,iso.watched,gid))
+    def test_t11s1b_103_the_entry_must_run_in_the_case_scope(self):
+        cg=self.d/'scope';(cg/'child').mkdir(parents=True);(cg/'cgroup.procs').write_text('11\n');(cg/'child/cgroup.procs').write_text(f'{os.getpid()}\n')
+        seen=record.pi_entry_observation(os.getpid(),sys.executable,cg)
+        self.assertEqual((seen['pid'],seen['in_case_cgroup']),(os.getpid(),True))
+        (cg/'child/cgroup.procs').write_text('12\n')
+        self.assertFalse(record.pi_entry_observation(os.getpid(),sys.executable,cg)['in_case_cgroup'])
+        self.assertIsNone(record.pi_entry_observation(os.getpid(),'/usr/bin/true',cg))  # not (yet) the entry's node
+
+def pi_install(d:Path,version='1.6.1')->str:
+    """A managed pi install laid out like the operator's (PATH link, launcher, current-version, release, settings) and a
+    node; nothing in it is ever run (both executables exit 99). Returns the PATH that finds them."""
+    agent=d/'home/.pi/agent';(agent/'bin').mkdir(parents=True);launcher=agent/'bin/pi';launcher.write_text('#!/bin/sh\nexit 99\n');launcher.chmod(0o755)
+    bindir=d/'home/.local/bin';bindir.mkdir(parents=True);(bindir/'pi').symlink_to('../../.pi/agent/bin/pi')
+    (agent/'install').mkdir();(agent/'install/current-version').write_text(version+'\n')
+    rel=agent/'install/releases'/version/'node_modules';pkg=rel/'@earendil-works/pi-coding-agent';(pkg/'dist/bundle').mkdir(parents=True)
+    (pkg/'dist/bundle/cli.js').write_text('x');(rel/'.bin').mkdir();(rel/'.bin/pi').symlink_to('../@earendil-works/pi-coding-agent/dist/bundle/cli.js')
+    (agent/'settings.json').write_text(json.dumps({'defaultProvider':'prov','defaultModel':'mod','defaultThinkingLevel':'low'}))
+    nodedir=d/'node/bin';nodedir.mkdir(parents=True);(nodedir/'node').write_text('#!/bin/sh\nexit 99\n');(nodedir/'node').chmod(0o755)
+    return f'{bindir}:{nodedir}'
+
+def good_report(spec:str,args:list,node:str,entry:str)->dict:
+    """What the helper reports inside a correctly built namespace."""
+    s=json.loads(Path(spec).read_text());uid,gid=os.getuid(),os.getgid()
+    return {'pid':os.getpid(),'uid':uid,'gid':gid,'resuid':[uid]*3,'resgid':[gid]*3,'cap_eff':'0'*16,'no_new_privs':1,
+            'argv':[node,entry,*args],'env_names':sorted(s['env']),'mounts':{p:'ro,relatime' for p in s['watch']}}
+
+class FakeChildren:
+    """Stands in for record.run: answers each pi child as the helper and the entry would. `answer(args)` gives
+    (stdout, stderr, exit code, report overrides or None for no report at all)."""
+    def __init__(self,answer=None):self.calls=[];self.answer=answer or self.normal
+    @staticmethod
+    def normal(args):
+        if args==['--version']:return b'1.6.1\n',b'',0,{}
+        if args==['--help']:return b'usage: pi\n',b'',0,{}
+        if args[:2]==['auth','check']:return json.dumps({'status':'ready','provider':'prov','authType':'api_key'}).encode()+b'\n',b'',0,{}
+        raise AssertionError(f'unexpected pi child {args}')
+    def __call__(self,argv,stdin,cwd,timeout=300,env=None,descendant_grace=5):
+        i=argv.index(record.PI_HELPER);spec,report,node,entry,args=argv[i+1],argv[i+2],argv[i+3],argv[i+4],argv[i+5:]
+        self.calls.append(args);out,err,rc,over=self.answer(args)
+        if over is not None:Path(report).write_text(json.dumps(good_report(spec,args,node,entry)|over))
+        return out,err,rc,record.Stopped('exited')
+
+class PiProbes(unittest.TestCase):
+    """T11S1B-100: a pi child whose report is missing, or whose probe failed, stops the recording at once as an
+    isolation or probe error; it never becomes version 'unknown' or BLOCKED_AUTH. No sudo or real pi runs here."""
+    def setUp(self):
+        t=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'));self.addCleanup(t.cleanup);self.d=Path(t.name)
+        self.path=pi_install(self.d);self.env=patch.dict(record.ENV,{'PATH':self.path});self.env.start();self.addCleanup(self.env.stop)
+        self.addCleanup(lambda:[shutil.rmtree(record.TEMP_DIRS.pop(),ignore_errors=True) for _ in list(record.TEMP_DIRS)])
+    def launch(self):return record.PiLaunch()
+    def test_t11s1b_100_a_probe_without_its_report_is_an_isolation_error(self):
+        # sudo -n refused: the namespace never ran, so no report and exit 1.
+        fake=FakeChildren(lambda args:(b'',b'sudo: a password is required\n',1,None))
+        with patch.object(record,'run',fake),self.assertRaises(record.PiIsolationError) as cm:self.launch().version()
+        self.assertIn('001',str(cm.exception));self.assertEqual(fake.calls,[['--version']])
+        root=self.d/'protocol';root.mkdir();fake=FakeChildren(lambda args:(b'',b'sudo: a password is required\n',1,None))
+        with patch.object(record,'run',fake),patch.object(record,'REPO',self.d),self.assertRaises(record.RecordingFailed) as cm:
+            record.record_cases('pi',['rpc-read-file-success'],root)
+        msg=str(cm.exception)
+        self.assertIn('PiIsolationError',msg);self.assertNotIn('BLOCKED_AUTH',msg);self.assertNotIn('unknown',msg);self.assertIn('nothing staged yet',msg)
+        self.assertEqual(fake.calls,[['--version']]);self.assertFalse((root/'pi').exists());self.assertFalse((self.d/'.hoh-dev').exists())
+    def test_t11s1b_100_every_child_needs_its_own_report_and_no_other(self):
+        launch=self.launch();iso=launch.iso
+        argvs=[iso.argv(['--version']) for _ in range(3)]
+        i=argvs[2].index(record.PI_HELPER);Path(argvs[2][i+2]).write_text(json.dumps(good_report(argvs[2][i+1],['--version'],iso.node,str(iso.entry))))
+        with self.assertRaises(record.PiIsolationError) as cm:launch.check()  # two missing, the third present
+        self.assertIn('001',str(cm.exception))
+        launch=self.launch();iso=launch.iso;argv=iso.argv(['--version']);i=argv.index(record.PI_HELPER)
+        Path(argv[i+2]).write_text(json.dumps(good_report(argv[i+1],['--version'],iso.node,str(iso.entry))))
+        launch.check();self.assertEqual(len(launch.checked),1)
+        (iso.task/'reports/999.json').write_text('{}')
+        with self.assertRaises(record.PiIsolationError):launch.check()  # a report no child of this run wrote
+        launch=self.launch();argv=launch.iso.argv(['--version']);i=argv.index(record.PI_HELPER);Path(argv[i+2]).write_text('{"pid": 1')
+        with self.assertRaises(record.PiIsolationError):launch.check()  # cut short: not a report
+    def test_t11s1b_100_an_isolation_problem_fails_at_once(self):
+        for over in ({'mounts':{}},{'uid':0},{'env_names':['PI_MANAGED_INSTALL_ROOT']},{'no_new_privs':0}):
+            fake=FakeChildren(lambda args,over=over:(b'1.6.1\n',b'',0,over))
+            with self.subTest(over=over),patch.object(record,'run',fake),self.assertRaises(record.PiIsolationError):self.launch().version()
+            self.assertEqual(fake.calls,[['--version']])
+    def test_t11s1b_100_a_failed_probe_is_a_probe_error(self):
+        cases={'help exits 2':lambda args:(b'',b'boom\n',2,{}) if args==['--help'] else FakeChildren.normal(args),
+               'version differs from the resolved release':lambda args:(b'1.6.0\n',b'',0,{}) if args==['--version'] else FakeChildren.normal(args),
+               'no version printed':lambda args:(b'',b'',0,{}) if args==['--version'] else FakeChildren.normal(args)}
+        for why,answer in cases.items():
+            launch=self.launch()
+            with self.subTest(why),patch.object(record,'run',FakeChildren(answer)),self.assertRaises(record.PiProbeError):
+                launch.version();launch.help_hashes(None)
+    def test_t11s1b_100_auth_check_is_judged_only_by_its_documented_answers(self):
+        def auth(rc,body):
+            return lambda args:(body,b'',rc,{}) if args[:2]==['auth','check'] else FakeChildren.normal(args)
+        not_ready=json.dumps({'status':'not_ready','provider':'prov'}).encode()+b'\n'
+        rec=record.Recording('pi','1.6.1',self.d/'protocol',self.d/'failed');self.addCleanup(shutil.rmtree,rec.dir,True)
+        with patch.object(record,'run',FakeChildren(auth(1,not_ready))):self.assertFalse(self.launch().prepare(rec))
+        state=json.loads((rec.dir/'auth-status.json').read_text())
+        self.assertEqual((rec.auth,state['state'],state['exit_code']),('BLOCKED_AUTH','BLOCKED_AUTH',1));self.assertIn('auth',rec.problems)
+        with patch.object(record,'run',FakeChildren()):self.assertTrue(self.launch().prepare(rec))
+        bad={'exit 1 without a result':auth(1,b'Error: something\n'),'exit 0 but not ready':auth(0,not_ready),'undocumented exit':auth(7,not_ready)}
+        for why,answer in bad.items():
+            r=record.Recording('pi','1.6.1',self.d/'protocol',self.d/'failed');self.addCleanup(shutil.rmtree,r.dir,True)
+            with self.subTest(why),patch.object(record,'run',FakeChildren(answer)),self.assertRaises(record.PiProbeError):self.launch().prepare(r)
+            self.assertNotEqual(r.auth,'BLOCKED_AUTH')
+        r=record.Recording('pi','1.6.1',self.d/'protocol',self.d/'failed');self.addCleanup(shutil.rmtree,r.dir,True)
+        no_report=lambda args:(not_ready,b'',1,None) if args[:2]==['auth','check'] else FakeChildren.normal(args)
+        with patch.object(record,'run',FakeChildren(no_report)),self.assertRaises(record.PiIsolationError):self.launch().prepare(r)
+    def test_t11s1b_100_a_not_ready_answer_is_blocked_auth_and_no_turn_runs(self):
+        root=self.d/'protocol';root.mkdir();not_ready=json.dumps({'status':'not_ready','provider':'prov'}).encode()+b'\n'
+        fake=FakeChildren(lambda args:(not_ready,b'',1,{}) if args[:2]==['auth','check'] else FakeChildren.normal(args))
+        with patch.object(record,'run',fake),patch.object(record,'REPO',self.d),patch.dict(record.CASES,{('pi','rpc-read-file-success'):None}),\
+             self.assertRaises(record.RecordingFailed) as cm:record.record_cases('pi',['rpc-read-file-success'],root)
+        self.assertIn('BLOCKED_AUTH',str(cm.exception));self.assertFalse((root/'pi/1.6.1').exists())
+        self.assertEqual(fake.calls,[['--version'],['--help'],['auth','check','--provider','prov','--json','--no-refresh'],['--help'],['--version']])
+
+class LegacyPi(unittest.TestCase):
+    """T11S1B-102: the legacy pi cases still started pi through the user's launcher; they refuse before starting anything."""
+    def test_t11s1b_102_legacy_pi_refuses_before_starting_anything(self):
+        t=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'));self.addCleanup(t.cleanup);d=Path(t.name)
+        started=AssertionError('a pi child was started')
+        with patch.object(record,'Proc',side_effect=started),patch.object(record,'run',side_effect=started):
+            for what,call in (('version',record.INSTALLED_VERSION['pi']),('binaries',lambda:record.binaries('pi')),('cases',lambda:record.pi(None))):
+                with self.subTest(what),self.assertRaisesRegex(record.LegacyPiRefused,'CR049-104'):call()
+            with patch.object(record,'REPO',d),self.assertRaises(record.RecordingFailed) as cm:record.record('pi',d/'protocol')
+        self.assertIn('--cases rpc-read-file-success',str(cm.exception));self.assertIn('nothing staged yet',str(cm.exception))
+        self.assertFalse((d/'protocol/pi').exists())
 
 class KnownFrames(unittest.TestCase):
     """The known-frames registry of a version recorded with --cases is derived from its own recordings and sources."""
@@ -448,8 +609,79 @@ if mode=='escape-quiet':
     time.sleep(0.3);sys.exit(0)
 if mode=='chatty':
     sys.stderr.write('e'*1_000_000);sys.stderr.flush();print('done');sys.exit(0)
+if mode=='parent':
+    signal.signal(signal.SIGTERM,signal.SIG_IGN)
+    if os.fork()==0:
+        fd=os.open(os.devnull,os.O_RDWR)
+        for n in (0,1,2):os.dup2(fd,n)
+        open(sys.argv[2],'w').write(str(os.getpid()));time.sleep(30);os._exit(0)  # a descendant in the same group
 time.sleep(60)
 """
+
+FAKE_PI=r"""import json,os,re,signal,sys,time
+def emit(f):sys.stdout.write(json.dumps(f)+'\n');sys.stdout.flush()
+for line in sys.stdin:
+    m=json.loads(line)
+    if m['type']=='get_state':emit({'type':'response','id':m['id'],'command':'get_state','success':True,'data':{'sessionId':'S','model':{'provider':'p','id':'m'},'thinkingLevel':'low'}})
+    if m['type']=='prompt':
+        emit({'type':'response','id':m['id'],'command':'prompt','success':True});emit({'type':'agent_start'})
+        name=re.search(r'hoh-read-[0-9a-f]+[.]txt',m['message']).group(0);content=open(name).read().strip()
+        emit({'type':'message_end','message':{'role':'assistant','content':[{'type':'toolCall','id':'c1','name':'read','arguments':{'path':name}}],'stopReason':'toolUse'}})
+        emit({'type':'tool_execution_start','toolCallId':'c1','toolName':'read','args':{'path':name}})
+        emit({'type':'tool_execution_end','toolCallId':'c1','toolName':'read','isError':False,'result':{'content':[{'type':'text','text':content+'\n'}]}})
+        emit({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':content}],'stopReason':'stop','provider':'p','model':'m'}})
+        emit({'type':'agent_end'});emit({'type':'agent_settled','aborted':False})
+if os.environ.get('FAKE_PI_HANG'):signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(60)
+"""
+
+@needs_scopes
+class PiCaseChain(unittest.TestCase):
+    """pi_read_file end to end with a stand-in entry run by the real helper in a real scope (no sudo, no namespace: the
+    report's namespace fields are not judged here). T11S1B-101: a SIGTERM the caller may not send (the leader of a real
+    pi child is the root sudo) escalates to cgroup.kill and the case is still saved; T11S1B-100: a case child without
+    its report fails after the case was saved; T11S1B-103: the entry's pid is checked against the case's scope."""
+    def setUp(self):
+        t=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'));self.addCleanup(t.cleanup);self.d=Path(t.name)
+        self.addCleanup(record.stop_all)
+        self.addCleanup(lambda:[shutil.rmtree(record.TEMP_DIRS.pop(),ignore_errors=True) for _ in list(record.TEMP_DIRS)])
+        (self.d/'fake_pi.py').write_text(FAKE_PI)
+    def launch(self,hang=False,report=True):
+        base=dict(os.environ)|({'FAKE_PI_HANG':'1'} if hang else {})
+        task=self.d/'task';task.mkdir()
+        iso=record.PiIsolation(task,self.d/'fake_pi.py',sys.executable,None,self.d,base)
+        launch=record.PiLaunch.__new__(record.PiLaunch);record.Launch.__init__(launch)
+        launch.checked=[];launch.iso=iso;launch.model={'defaultProvider':'p','defaultModel':'m','defaultThinkingLevel':'low'}
+        if report:launch.argv=iso.local
+        else:  # the entry started without the helper: nothing reports it
+            def bare(args):
+                iso.local(args);return [sys.executable,str(self.d/'fake_pi.py'),*args]
+            launch.argv=bare
+        return launch
+    def recording(self):
+        return record.Recording('pi','1.6.1',self.d/'protocol',self.d/'failed')
+    def test_t11s1b_101_a_denied_sigterm_still_saves_the_case(self):
+        launch=self.launch(hang=True);rec=self.recording()
+        with patch.object(record.os,'killpg',side_effect=PermissionError(errno.EPERM,'Operation not permitted')),\
+             patch.object(record,'CASE_STOP_GRACE',0.5),patch.object(record,'pi_isolation_problems',lambda *a,**k:[]):
+            observed=record.pi_read_file(rec,launch)
+        meta=json.loads((rec.dir/'rpc-read-file-success/meta.json').read_text())
+        self.assertEqual(meta['stopped'],'SIGKILL+SIGTERM-denied');self.assertTrue(any('process cleanup' in p for p in meta['problems']),meta['problems'])
+        self.assertEqual([p for p in meta['problems'] if 'process cleanup' not in p],[])  # the turn itself was valid
+        self.assertTrue(observed['final_entry_environ']['in_case_cgroup']);self.assertEqual(len(launch.checked),1)
+        self.assertEqual(record.LIVE,set())
+    def test_t11s1b_100_a_case_child_without_its_report_fails_after_the_case_is_saved(self):
+        launch=self.launch(report=False);rec=self.recording()
+        with self.assertRaises(record.PiIsolationError):record.pi_read_file(rec,launch)
+        meta=json.loads((rec.dir/'rpc-read-file-success/meta.json').read_text());self.assertEqual(meta['stopped'],'exited')
+        self.assertIsNone(meta['final_entry_environ'])
+    def test_t11s1b_103_an_entry_outside_the_case_scope_fails_the_case(self):
+        launch=self.launch();rec=self.recording();real=record.pi_entry_observation
+        def elsewhere(pid,node,cg):
+            seen=real(pid,node,cg);return None if seen is None else seen|{'in_case_cgroup':False}
+        with patch.object(record,'pi_isolation_problems',lambda *a,**k:[]),patch.object(record,'pi_entry_observation',side_effect=elsewhere):
+            record.pi_read_file(rec,launch)
+        self.assertTrue(any('scope' in p for p in rec.problems.get('pi-isolation',[])),rec.problems)
+        self.assertEqual(rec.problems.get('rpc-read-file-success'),None)  # the turn itself was valid
 
 @needs_scopes
 class BoundedStop(unittest.TestCase):
@@ -561,6 +793,31 @@ class BoundedStop(unittest.TestCase):
         self.assertGreaterEqual(used['cgroup.kill'],1);self.assertGreaterEqual(used['kill_pid'],1)
         self.assertEqual(how,'exited+descendants-outlived');self.assertFalse(self.escaped_alive())
         self.assertFalse(record.populated(p.cgroup));self.assertNotIn(p,record.LIVE)
+    def test_t11s1b_101_a_denied_sigterm_escalates_to_cgroup_kill(self):
+        # The group leader of a pi child is the setuid-root sudo: killpg from the caller's uid fails with EPERM.
+        p=self.proc('ignore-term');time.sleep(0.3)
+        with patch.object(record.os,'killpg',side_effect=PermissionError(errno.EPERM,'Operation not permitted')):
+            how,took=self.timed_stop(p,grace=0.5,term_grace=30,kill_grace=5)
+        self.assertEqual(how,'SIGKILL+SIGTERM-denied');self.assertLess(took,10)  # no wait for a SIGTERM that never went out
+        self.assertEqual(p.returncode,-signal.SIGKILL);self.assertFalse(record.populated(p.cgroup));self.assertNotIn(p,record.LIVE)
+    def test_t11s1b_101_a_member_that_cannot_be_signalled_does_not_stop_the_fallback(self):
+        # Without cgroup.kill the members are killed one by one; one the caller may not signal is skipped, not fatal.
+        p=self.proc('parent');deadline=time.monotonic()+10
+        while not (self.dir/'escaped.pid').exists() and time.monotonic()<deadline:time.sleep(0.02)
+        leader=p.p.pid;real_open,real_send=os.pidfd_open,signal.pidfd_send_signal;opened={}
+        def pidfd_open(pid,*a):
+            fd=real_open(pid,*a);opened[fd]=pid;return fd
+        def denied(fd,sig,*a):  # the leader stands for the root sudo
+            if opened.get(fd)==leader:raise PermissionError(errno.EPERM,'Operation not permitted')
+            return real_send(fd,sig,*a)
+        def no_kill(cg,name,value):raise PermissionError(errno.EACCES,'Permission denied')
+        with patch.object(record.os,'killpg',side_effect=PermissionError(errno.EPERM,'Operation not permitted')),\
+             patch.object(record.os,'pidfd_open',side_effect=pidfd_open),patch.object(record.signal,'pidfd_send_signal',side_effect=denied),\
+             patch.object(record,'write_control',side_effect=no_kill),patch.object(record,'CONFIRM_SECONDS',0.5):
+            with self.assertRaises(RuntimeError) as cm:p.stop(grace=0.3,term_grace=5,kill_grace=0.5,descendant_grace=0.2)
+        self.assertNotIsInstance(cm.exception,PermissionError);self.assertIn('could not confirm',str(cm.exception))
+        self.assertFalse(self.escaped_alive());self.assertTrue(record.alive(leader));self.assertIn(p,record.LIVE)
+        p.terminate();self.assertFalse(record.alive(leader));self.assertNotIn(p,record.LIVE)
     def test_unkillable_scope_keeps_the_child_registered(self):
         def no_kill(cg,name,value):raise FileNotFoundError(2,'No such file or directory')
         p=self.proc('escape-quiet')

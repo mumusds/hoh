@@ -1,7 +1,10 @@
 """Provider-fault fixtures (M2T07R-256, REQ-042): the fake provider, the sealed-namespace entry, the case validators and
 the committed recordings under tests/fixtures/protocol/_provider-faults."""
-import copy,errno,importlib.util,json,unittest,urllib.error,urllib.request
+import copy,errno,importlib.util,json,os,shutil,sys,tempfile,unittest,urllib.error,urllib.request
+from pathlib import Path
+from unittest.mock import patch
 from helpers import ROOT
+from test_record import FakeChildren,good_report,pi_install
 
 spec=importlib.util.spec_from_file_location('record_faults',ROOT/'tests/fixtures/protocol/record_faults.py')
 faults=importlib.util.module_from_spec(spec);spec.loader.exec_module(faults)
@@ -155,5 +158,76 @@ class Namespace(unittest.TestCase):
         self.assertIn('PATH=/bin',passed);self.assertIn('XDG_RUNTIME_DIR=/run/user/1',passed)
         for name in ('ANTHROPIC_API_KEY','CODEX_HOME','HOME'):
             self.assertFalse([a for a in passed if a.startswith(name+'=')],name)
+
+class PiEntry(unittest.TestCase):
+    """T11S1B-102: pi's fault cases never start the user's launcher (it exports PI_MANAGED_INSTALL_ROOT, and pi then
+    cleans the managed install under its update lock: ADR-043 CR049-104). The composed command is
+
+        sudo -n unshare -n --mount --propagation private -- sh -c \
+          'ip link set lo up && mount --bind "$1" "$1" && mount -o remount,bind,ro "$1" && shift && exec setpriv --reuid=U --regid=G --init-groups -- "$@"' \
+          sh ~/.pi env -i <allow-listed variables> python3 -I record_faults.py --inside --agents pi
+        # inside, per child (in its own systemd scope):
+        setpriv --no-new-privs -- python3 -I -c <record.PI_HELPER> <spec> <report> <node> <pi package entry> --mode rpc ...
+
+    the helper writes the child's report (uid, ids, capabilities, mounts, environment names) and execs the entry with
+    exactly the recorder-written environment. Nothing here runs sudo, a namespace or a real pi."""
+    def setUp(self):
+        t=tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR'));self.addCleanup(t.cleanup);self.d=Path(t.name)
+        self.path=pi_install(self.d);self.pi_home=(self.d/'home/.pi').resolve()
+        for p in (patch.dict(faults.record.ENV,{'PATH':self.path,'PI_MANAGED_INSTALL_ROOT':str(self.pi_home/'agent/install'),
+                                                'XDG_RUNTIME_DIR':'/run/user/1','DBUS_SESSION_BUS_ADDRESS':'unix:path=/run/user/1/bus'}),
+                  patch.dict(os.environ,{}),patch.object(faults.record,'Proc',side_effect=AssertionError('no real child here')),
+                  patch.object(faults.record,'workdir',lambda:Path(tempfile.mkdtemp(dir=self.d)))):
+            p.start();self.addCleanup(p.stop)
+        os.environ.pop('HOH_FAULTS_PI_NODE',None)
+        self.addCleanup(lambda:[shutil.rmtree(faults.record.TEMP_DIRS.pop(),ignore_errors=True) for _ in list(faults.record.TEMP_DIRS)])
+    def test_t11s1b_102_the_outer_command_adds_a_private_mount_namespace_with_pi_home_read_only(self):
+        env={'PATH':'/bin','LANG':'C.UTF-8','ANTHROPIC_API_KEY':'k','HOME':'/home/x'}
+        cmd=faults.outer_command(['--agents','pi'],env,1000,1000,'/usr/bin/python3',pi_home=Path('/home/x/.pi'))
+        self.assertEqual(cmd[:8],['sudo','-n','unshare','-n','--mount','--propagation','private','--'])
+        i=cmd.index('-c');script=cmd[i+1]
+        steps=['ip link set lo up','mount --bind "$1" "$1"','mount -o remount,bind,ro "$1"','shift','exec setpriv --reuid=1000 --regid=1000 --init-groups -- "$@"']
+        self.assertEqual([script.index(s) for s in steps],sorted(script.index(s) for s in steps))
+        self.assertEqual(cmd[i+2:i+5],['sh','/home/x/.pi','env'])
+        self.assertEqual(cmd[-3:],['--inside','--agents','pi']);self.assertNotIn('ANTHROPIC_API_KEY=k',cmd)
+        self.assertEqual(faults.outer_command(['--agents','codex'],env,1000,1000,'/usr/bin/python3')[:5],['sudo','-n','unshare','-n','--'])
+        self.assertEqual(faults.pi_home(self.path),self.pi_home)
+    def test_t11s1b_102_a_pi_case_runs_the_package_entry_under_the_helper(self):
+        runs=[]
+        with patch.object(faults,'case',lambda rec,name,scenario,run,notes,env_overrides:runs.append((name,run,env_overrides))):faults.pi(None)
+        self.assertEqual([n for n,_,_ in runs],['rpc-fault-429-retry-after','rpc-fault-503-retry-after','rpc-fault-usage-limit','rpc-fault-billing-no-retry'])
+        seen={}
+        class Done:
+            sent=b'{}\n';out=b'';err=b'';returncode=0
+        def session(argv,cwd,msgs,until,abort_on=None,timeout=120,env=None,settle=0):
+            i=argv.index(faults.record.PI_HELPER);seen.update(argv=argv,env=env,spec=json.loads(Path(argv[i+1]).read_text()),cwd=cwd)
+            Path(argv[i+2]).write_text(json.dumps(good_report(argv[i+1],argv[i+5:],argv[i+3],argv[i+4])))
+            seen['models']=json.loads((Path(seen['spec']['env']['PI_CODING_AGENT_DIR'])/'models.json').read_text())
+            return Done(),faults.record.Stopped('exited')
+        with patch.object(faults.record,'pi_session',session):shown,sent,out,err,rc,how=runs[0][1]('http://127.0.0.1:9')
+        argv=seen['argv'];i=argv.index(faults.record.PI_HELPER);entry=(self.d/'home/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js').resolve()
+        self.assertEqual(argv[:i+1],['setpriv','--no-new-privs','--',sys.executable,'-I','-c',faults.record.PI_HELPER])
+        self.assertEqual(argv[i+3:],[str((self.d/'node/bin/node').resolve()),str(entry),'--mode','rpc','--session-dir',str(seen['cwd']/'pi-sessions'),'--provider','fake','--model','fake-model'])
+        self.assertNotIn('pi',[Path(a).name for a in argv])
+        env=seen['spec']['env'];self.assertEqual(seen['spec']['watch'],[str(self.pi_home)])
+        self.assertFalse({'PI_MANAGED_INSTALL_ROOT','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS'}&set(env))
+        self.assertEqual({k:env[k] for k in ('PI_OFFLINE','PI_SKIP_VERSION_CHECK','PI_TELEMETRY')},{'PI_OFFLINE':'1','PI_SKIP_VERSION_CHECK':'1','PI_TELEMETRY':'0'})
+        self.assertNotEqual(env['HOME'],os.environ.get('HOME'));self.assertEqual(seen['env']['XDG_RUNTIME_DIR'],'/run/user/1')  # systemd-run still reaches the bus
+        self.assertEqual(seen['models']['providers']['fake']['baseUrl'],'http://127.0.0.1:9')
+        self.assertEqual(shown[:2],['<node>','<pi-coding-agent>/dist/bundle/cli.js']);self.assertEqual(how,'exited')
+        def no_report(argv,cwd,msgs,until,abort_on=None,timeout=120,env=None,settle=0):return Done(),faults.record.Stopped('exited')
+        with patch.object(faults.record,'pi_session',no_report),self.assertRaises(faults.record.PiIsolationError):runs[1][1]('http://127.0.0.1:9')
+    def test_t11s1b_102_version_and_identity_come_from_the_entry(self):
+        fake=FakeChildren()
+        with patch.object(faults.record,'run',fake):
+            entry=faults.PiEntry();self.assertEqual(entry.version(),'1.6.1')
+        self.assertEqual(fake.calls,[['--version']]);ident=entry.identity()
+        self.assertEqual((ident['entry_path'],ident['release']),(str((self.d/'home/.pi/agent/bin/pi').resolve()),'1.6.1'))
+        with patch.object(faults.record,'run',FakeChildren(lambda args:(b'',b'',1,None))),self.assertRaises(faults.record.PiIsolationError):entry.version()
+        with patch.object(faults.record,'run',FakeChildren(lambda args:(b'1.6.0\n',b'',0,{}))),self.assertRaises(faults.record.PiProbeError):entry.version()
+        root=self.d/'faults';body=lambda rec:rec.fail('case','stand-in')
+        with patch.object(faults.record,'run',FakeChildren()),patch.object(faults,'ROOT',root),patch.object(faults.record,'REPO',self.d),\
+             patch.dict(faults.AGENTS,{'pi':body}),self.assertRaises(faults.record.RecordingFailed) as cm:faults.record_agent('pi',{})
+        self.assertIn('case: stand-in',str(cm.exception));self.assertNotIn('LegacyPiRefused',str(cm.exception))
 
 if __name__=='__main__':unittest.main()

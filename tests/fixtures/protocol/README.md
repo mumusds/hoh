@@ -48,10 +48,22 @@ writes `known-frames.json` from the version's own recordings and sources (rules 
 through the user's launcher, which exports `PI_MANAGED_INSTALL_ROOT` and so makes Pi clean the managed install's
 staging under its update lock at start: its package entry runs under `node` with an environment written by the recorder
 (no inherited `PI_*`; own `PI_CODING_AGENT_DIR` and `TMPDIR`; `PI_SKIP_VERSION_CHECK=1`, `PI_OFFLINE=1`,
-`PI_TELEMETRY=0`), inside `sudo -n unshare --mount` where the user's `auth.json` is bound read-only onto the task's
-agent dir (never copied or read by the recorder) and `~/.pi` is read-only, then `setpriv` back to the caller. Every Pi
-child reports its uid, those mounts and its environment's names; the turn runs only after Pi's own read-only
-`auth check --no-refresh` reports an API key (no refresh or rewrite path).
+`PI_TELEMETRY=0`), inside `sudo -n unshare --mount --propagation private` where the user's `auth.json` is bound
+read-only onto the task's agent dir (never copied or read by the recorder) and `~/.pi` is read-only, then
+`setpriv --no-new-privs` back to the caller. Every Pi child reports its real/effective/saved uids and gids, effective
+capabilities, `no_new_privs`, those mounts and its environment's names; a child without its own report, or with any
+of these wrong, stops the run at once as an isolation error (BLOCKED, never `unknown` or BLOCKED_AUTH), and so does a
+probe that exits non-zero or prints a version other than the resolved release. The turn runs only after Pi's own
+read-only `auth check --no-refresh` reports an API key (no refresh or rewrite path); only its documented answers
+count (`ready`/`not_ready`/`invalid` with exit 0/1/2), `not_ready` and `invalid` being BLOCKED_AUTH. The running
+entry's pid must be in the case's scope. A process group the recorder may not signal (the root `sudo` leading a Pi
+child) is killed through `cgroup.kill` at once, and the case is still saved (`stopped: SIGKILL+SIGTERM-denied`). The
+pi 1.6.1 recording predates these checks (2026-12-02 fix round: explicit propagation, `--no-new-privs`, the extra
+report fields and the scope check); it was not re-recorded, and its validators pass unchanged.
+
+The legacy pi cases (`record.py --agents pi` without `--cases`) still start pi through the user's launcher, so they
+refuse to run (`LegacyPiRefused`, nothing started) until they are ported to the package entry; their recordings stay
+as they are. Record pi with `--cases rpc-read-file-success` instead.
 
 Provenance limits: the operator's user-level agent configuration (plugins, hooks, account, rate-limit
 state) applies to live runs and appears in the raw frames (local paths, plugin inventory, rate-limit
@@ -103,7 +115,12 @@ against a fake provider (`FakeProvider`, 127.0.0.1) inside a sealed network name
 as `sudo -n unshare -n`, brings only `lo` up, returns to the calling user and refuses to start any CLI unless the
 namespace has no other interface and no route out. Every run has a fresh HOME (and CODEX_HOME or
 PI_CODING_AGENT_DIR) holding only the fake provider's configuration and a dummy key; no model, account or credential
-is involved, and no live verification is claimed. Processes, scopes, staging and all-or-nothing publication are
+is involved, and no live verification is claimed. Pi never runs through the user's launcher: with pi selected the
+namespace is also `--mount --propagation private` with `~/.pi` bind-mounted read-only, and each pi child is
+`setpriv --no-new-privs` and `record.py`'s helper exec'ing pi's package entry under pi's own node with a
+recorder-written environment (no inherited `PI_*`, own agent dir and TMPDIR); its report is checked like a `--cases`
+child's. The 1.5.0 and 1.6.0 sets below were recorded through the launcher before this change (2026-12-02, T11S1B-102)
+and are kept as they are. Processes, scopes, staging and all-or-nothing publication are
 `record.py`'s; each case keeps `stdin.txt`, `stdout.jsonl`, `stderr.log` and `meta.json` (`mode: fake-provider`, the
 scenario the provider answered with, and its log of every request: time, path, status, headers sent). The leading `_`
 keeps the directory out of `compat-manifest.json` and of the live recorder's cases. Validators: `VALIDATORS` in
