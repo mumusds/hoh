@@ -1999,6 +1999,17 @@ class SpawnScan(unittest.TestCase):
                                 ('crates/hoh-client/src/client.rs','hoh_core::spawn::Direct')])
         self.assertEqual(len(problems),1)
         self.assertIn('does not refer to a reachable function',problems[0])
+    def test_the_host_only_files_start_nothing_with_std_but_through_hoh_cores_spawn(self):
+        # DC-FLAKE35 (docs/adr/ADR-021.md decision 8d, the spawn ledger): a start in the host process goes through
+        # hoh-core's spawn.rs, so the ledger sees it; a std start in a host-only file fails even when listed.
+        s=self.scan()
+        for item in ('std::process::Command::spawn','std::process::Command::output','std::process::Command::status'):
+            host=('crates/hoh-app/src/host/control.rs',item)
+            self.assertIn('through hoh-core',' '.join(s.judge([host],self.manifest([(*host,1,'host-only','x')]))),item)
+        spawner=('crates/hoh-core/src/spawn.rs','std::process::Command::spawn')
+        self.assertEqual(s.judge([spawner],self.manifest([(*spawner,1,'spawner','x')])),[])
+        gate=('crates/hoh-app/src/gate.rs','std::os::unix::process::CommandExt::exec')
+        self.assertEqual(s.judge([gate],self.manifest([(*gate,1,'host-only','x')])),[])
     def test_the_plain_spawner_is_made_only_in_the_host_only_modules(self):
         s=self.scan()
         host=('crates/hoh-app/src/host/agents.rs','hoh_core::spawn::Direct')

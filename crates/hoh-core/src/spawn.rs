@@ -22,6 +22,15 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitSta
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+mod ledger;
+
+#[doc(hidden)]
+pub use ledger::hold;
+pub use ledger::{
+    OWNER_ENV, Pass, REAPER_WAIT, Registered, Registration, become_subreaper, is_subreaper, reap,
+    registrations,
+};
+
 /// Where a helper's stderr goes: every start names it, and the spawner sets it before the spawn, so a helper never
 /// inherits its starter's fd 2 (docs/adr/ADR-031.md, 设计修正 2, C and round 3: in a client only the writer writes fd 2,
 /// CLT-1400).
@@ -82,7 +91,71 @@ impl Spawner for Direct {
     }
 
     fn host(&self, command: &mut Command) -> io::Result<WaitOnly> {
-        command.spawn().map(WaitOnly)
+        let (child, registration) = registered_spawn(command)?;
+        Ok(WaitOnly(child, Some(registration)))
+    }
+}
+
+impl Direct {
+    /// Start `command` as a child of the host that its caller waits for itself (the host's bounded git, a run's baseline
+    /// test commands): registered in the spawn ledger until the wait that consumes its status (DC-FLAKE35).
+    pub fn child(&self, command: &mut Command) -> io::Result<Owned> {
+        let (mut child, registration) = registered_spawn(command)?;
+        Ok(Owned {
+            stdin: child.stdin.take(),
+            stdout: child.stdout.take(),
+            stderr: child.stderr.take(),
+            child,
+            registration: Some(registration),
+        })
+    }
+}
+
+/// Spawn `command` counted in flight and register the child at once, with the owner it starts with.
+fn registered_spawn(command: &mut Command) -> io::Result<(Child, Registration)> {
+    let owner = ledger::owner_of(command);
+    let start = ledger::begin();
+    let child = command.spawn()?;
+    let registration = start.register(child.id(), owner);
+    Ok((child, registration))
+}
+
+/// A child of the host its caller waits for ([`Direct::child`]): its standard streams, taken, and the std handle,
+/// registered until a wait consumes its status (then the registration goes) or the handle is dropped unwaited.
+#[derive(Debug)]
+pub struct Owned {
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+    child: Child,
+    registration: Option<Registration>,
+}
+
+impl Owned {
+    /// Its pid (its process group's id when it was started in a group of its own).
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// SIGKILL it (std's `kill`: nothing once it was waited for).
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+
+    /// Wait for it to exit and reap it; its registration goes with the status (or the error).
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        let status = self.child.wait();
+        self.registration = None;
+        status
+    }
+
+    /// Its exit status if it exited (reaping it, and its registration going), or the error.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait();
+        if !matches!(status, Ok(None)) {
+            self.registration = None;
+        }
+        status
     }
 }
 
@@ -138,7 +211,8 @@ impl Helper {
         open: &dyn Fn(Pid) -> io::Result<OwnedFd>,
         bound: Duration,
     ) -> io::Result<Helper> {
-        let mut child = command.process_group(0).spawn()?;
+        // Registered as soon as `spawn` returns, before anything else can happen to the child (DCF35R-203).
+        let (mut child, registration) = registered_spawn(command.process_group(0))?;
         let pid = Pid::from_child(&child);
         let pidfd = match open(pid) {
             Ok(fd) => fd,
@@ -146,26 +220,30 @@ impl Helper {
                 let _ = kill_process_group(pid, Signal::KILL);
                 let _ = child.kill();
                 let end = Instant::now() + bound;
-                while matches!(child.try_wait(), Ok(None)) && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(2));
+                // A wait that consumed its status ends its registration.
+                let mut reaped = false;
+                while !reaped && Instant::now() < end {
+                    reaped = !matches!(child.try_wait(), Ok(None));
+                    if !reaped {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                 }
                 // Not reaped in time: a thread of its own sees it exit, cleans its group while the zombie still holds the
                 // group's id, then reaps it, so it never stays a zombie of this process (CLT-1258, CLN4-54); with no
-                // thread for it, it does until this process ends (a stated residual).
-                if matches!(child.try_wait(), Ok(None)) {
-                    let _ = std::thread::Builder::new()
-                        .name("hoh-reap".to_owned())
-                        .spawn(move || reap_child_later(child));
+                // thread for it, it does until this process ends (a stated residual), and its registration goes with the
+                // thread's closure (nobody will wait for it).
+                if !reaped && matches!(child.try_wait(), Ok(None)) {
+                    let _ = spawn_thread(move || reap_child_later(child, registration));
                 }
                 return Err(e);
             }
         };
-        Ok(Helper::own(&mut child, pid, pidfd))
+        Ok(Helper::own(&mut child, pid, pidfd, registration))
     }
 
-    /// The handle of `child` (`pid`, with `pidfd`): its streams taken, and the std handle let go of (it neither
-    /// waits nor kills on drop; the leader is reaped through its pidfd).
-    fn own(child: &mut Child, pid: Pid, pidfd: OwnedFd) -> Helper {
+    /// The handle of `child` (`pid`, with `pidfd`, registered as `registration`): its streams taken, and the std handle
+    /// let go of (it neither waits nor kills on drop; the leader is reaped through its pidfd).
+    fn own(child: &mut Child, pid: Pid, pidfd: OwnedFd, registration: Registration) -> Helper {
         Helper {
             stdin: child.stdin.take(),
             stdout: child.stdout.take(),
@@ -176,6 +254,7 @@ impl Helper {
                 state: Mutex::new(Reaped {
                     status: None,
                     reaped: false,
+                    registration: Some(registration),
                 }),
             }),
         }
@@ -188,6 +267,9 @@ impl Helper {
 struct Reaped {
     status: Option<ExitStatus>,
     reaped: bool,
+    /// The leader's registration in the spawn ledger: it goes when the status is consumed, or with the duty to wait
+    /// (handed over), or when the last owner lets go with nobody to wait.
+    registration: Option<Registration>,
 }
 
 /// A helper's state, shared by whoever handles it (the library that started it, a client's gate): its pidfd, its
@@ -259,11 +341,17 @@ impl Shared {
             return Ok(state.status);
         }
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG;
-        let Some(status) = waitid(WaitId::PidFd(self.pidfd.as_fd()), options)? else {
-            return Ok(None);
+        let status = match waitid(WaitId::PidFd(self.pidfd.as_fd()), options) {
+            Ok(Some(status)) => status,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                state.registration = None;
+                return Err(e.into());
+            }
         };
         state.status = exit_status(&status);
         state.reaped = true;
+        state.registration = None;
         Ok(state.status)
     }
 
@@ -341,14 +429,28 @@ impl Shared {
             return false;
         };
         let pid = self.pid;
-        let made = std::thread::Builder::new()
-            .name("hoh-reap".to_owned())
-            .spawn(move || reap_later(pid, &pidfd));
-        if made.is_ok() {
-            self.locked().reaped = true;
+        // The registration goes with the duty to wait: into the thread, or, with no thread, nowhere (nobody waits).
+        let mut state = self.locked();
+        let registration = state.registration.take();
+        let made = spawn_thread(move || reap_later(pid, &pidfd, registration));
+        if made {
+            state.reaped = true;
         }
-        made.is_ok()
+        made
     }
+}
+
+/// A `hoh-reap` thread running `work`: whether it was made (when not, `work` and what it holds are dropped).
+fn spawn_thread(work: impl FnOnce() + Send + 'static) -> bool {
+    #[cfg(test)]
+    if tests::no_thread() {
+        drop(work);
+        return false;
+    }
+    std::thread::Builder::new()
+        .name("hoh-reap".to_owned())
+        .spawn(work)
+        .is_ok()
 }
 
 /// Wait, without consuming it, until the process `id` names has exited: whether it did (an error other than EINTR,
@@ -364,22 +466,32 @@ fn exited<'a>(id: impl Fn() -> WaitId<'a>) -> bool {
     }
 }
 
-/// The wrapping failure's reaper: keep the unreaped leader's group identity until its after-exit cleanup.
-fn reap_child_later(mut child: Child) {
+/// The wrapping failure's reaper: keep the unreaped leader's group identity until its after-exit cleanup. Its
+/// registration goes once the wait returns.
+fn reap_child_later(mut child: Child, registration: Registration) {
     let pid = Pid::from_child(&child);
     if exited(|| WaitId::Pid(pid)) {
+        hold::at(hold::Point::ChildSeen);
         let _ = kill_process_group(pid, Signal::KILL);
     }
     let _ = child.wait();
+    drop(registration);
 }
 
 /// A leader its handle let go of, still running: wait for its exit on `pidfd` without consuming it, kill what is left of
 /// its group (the zombie still holds the group's id), then reap it, consuming the status (A2's order).
-fn reap_later(pid: Pid, pidfd: &OwnedFd) {
+/// Its registration goes when this returns: after the wait, or at once when no exit is seen (nobody waits then).
+fn reap_later(pid: Pid, pidfd: &OwnedFd, registration: Option<Registration>) {
+    let _registration = registration;
+    #[cfg(test)]
+    if tests::not_exited() {
+        return;
+    }
     // Only once its exit is seen (and not consumed): its group's id is then still the zombie's (CLN4-53).
     if !exited(|| WaitId::PidFd(pidfd.as_fd())) {
         return;
     }
+    hold::at(hold::Point::LeaderSeen);
     let _ = kill_process_group(pid, Signal::KILL);
     while let Err(rustix::io::Errno::INTR) =
         waitid(WaitId::PidFd(pidfd.as_fd()), WaitIdOptions::EXITED)
@@ -389,7 +501,7 @@ fn reap_later(pid: Pid, pidfd: &OwnedFd) {
 /// A host, as its starter holds it: it can be waited for and its stderr read, nothing else; dropping it does
 /// nothing (docs/adr/ADR-031.md, 设计修正 2, A: the host is never killed by the client).
 #[derive(Debug)]
-pub struct WaitOnly(Child);
+pub struct WaitOnly(Child, Option<Registration>);
 
 impl WaitOnly {
     /// Its pid.
@@ -402,14 +514,20 @@ impl WaitOnly {
         self.0.stderr.take()
     }
 
-    /// Its exit status if it exited (reaping it then).
+    /// Its exit status if it exited (reaping it then, and its registration going).
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.0.try_wait()
+        let status = self.0.try_wait();
+        if !matches!(status, Ok(None)) {
+            self.1 = None;
+        }
+        status
     }
 
-    /// Wait for it to exit and reap it.
+    /// Wait for it to exit and reap it; its registration goes with the status.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.0.wait()
+        let status = self.0.wait();
+        self.1 = None;
+        status
     }
 }
 
