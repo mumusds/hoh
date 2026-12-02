@@ -12,7 +12,7 @@
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
-use hoh_core::spawn::{Direct, Pass, REAPER_WAIT, become_subreaper, hold, reap};
+use hoh_core::spawn::{Direct, Pass, REAPER_WAIT, become_subreaper, hold, on_main_thread, reap};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -223,10 +223,6 @@ fn scenario(name: &str) -> R {
 
 fn check(ok: bool, what: &str) -> R {
     if ok { Ok(()) } else { Err(what.to_owned()) }
-}
-
-fn on_main_thread() -> bool {
-    rustix::thread::gettid() == rustix::process::getpid()
 }
 
 fn main_list() -> Vec<u32> {

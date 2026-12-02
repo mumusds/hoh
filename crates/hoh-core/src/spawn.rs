@@ -24,12 +24,12 @@ use std::time::{Duration, Instant};
 
 mod ledger;
 
-#[doc(hidden)]
-pub use ledger::hold;
 pub use ledger::{
     OWNER_ENV, Pass, REAPER_WAIT, Registered, Registration, become_subreaper, is_subreaper, reap,
     registrations,
 };
+#[doc(hidden)]
+pub use ledger::{hold, on_main_thread};
 
 /// Where a helper's stderr goes: every start names it, and the spawner sets it before the spawn, so a helper never
 /// inherits its starter's fd 2 (docs/adr/ADR-031.md, 设计修正 2, C and round 3: in a client only the writer writes fd 2,
