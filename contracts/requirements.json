@@ -1958,13 +1958,13 @@
    "behavior": [
     "probe() 必须记录 launcher path 与 sha256，以及解析后的实际实现 path 与 sha256（如 pi 由 install/current-version 解析到 releases/<版本>，codex 由 npm 包装解析到 vendored 原生二进制）、--version 原文、相关 --help 的 sha256、原生 schema hash（Codex 用 `codex app-server generate-json-schema` 输出），写入符合 contracts/compat-manifest.schema.json 的 compat manifest（CR-003）。",
     "Capabilities（structured_events、resume、mid_turn_steer、custom_tools、images、browser、ui_dialogs、token_usage、command_execution、read_only_workspace）必须由探测与兼容套件结果得出，不按品牌硬编码，并写入 sessions.capabilities_json；command_execution 指适配器在 HoH 的全权限启动选项下可运行命令，由被测二进制的 help/schema 实测（ADR-030 决定 12）。（CR-024）read_only_workspace 指适配器能以只读工作区档启动该 Agent，会话记录里为下列三项之与：被测 help/schema 的探测规则；只读档的构建函数不拒绝；兼容清单的 read_only 用例为 PASS——该用例只核对只读档的请求，不计入 suite.status。选人时，codex 另须本机沙箱检查不为 unconfined 或 unavailable，且其 App Server 未在本 host 运行中降级为 exec；这些是主机的事实，不写入会话记录（ADR-032 决定 4、10）。",
-    "兼容套件 fixture 必须对每个 agent 覆盖成功、失败、取消、压缩、工具、未知字段6类，manifest 记录所用 fixture 集 hash（本构建的套件集摘要：覆盖嵌入 fixture、请求构建函数的实际输出与套件定义，ADR-030 决定 10）与结果。",
+    "兼容套件 fixture 必须对每个 agent 覆盖成功、失败、取消、压缩、工具、未知字段6类，manifest 记录所用 fixture 集 hash（本构建的套件集摘要：覆盖嵌入 fixture、请求构建函数的实际输出与套件定义，ADR-030 决定 10）与结果。（CR-049）原生公开流须按 transport 增加公共消息与增量、工具开始/结束、错误及该 transport 提供的用量/压缩/重试用例，逐项断言规范化公开部分与参考 fixture 一致；公开流映射、已知帧、用例及预期结果均进入本构建的套件集摘要。公开通道只由当前实现、当前套件摘要和实际 transport 的兼容判定 Verified 且必要公开流用例全 PASS 准入；Pending、Failed、Undecided、身份或摘要不符、以 App Server 判定代替 exec 判定时均为 unsupported，诊断须显示实际版本与待验/失败原因，不以裸版本字符串或补丁号白名单授权；未知或未解释形状不得公开为完整内容。",
     "实现 sha256、help 或 schema hash 与 manifest 不符时，新 attempt 不得使用该版本（COMPAT_UNVERIFIED），直到在无写租约时重跑兼容套件通过；运行中的 attempt 不受影响。",
     "未知事件类型与已知事件中的未知字段必须保存原始帧并产生 `adapter.unknown_event` 诊断，不 panic、不改变终态判定。",
     "请求不支持的能力必须返回 CAPABILITY_UNSUPPORTED（API 为422）或走文档化降级（如 steer 排到下一轮），不得静默伪装支持。",
     "协议帧超过1 MiB（初值）必须有界失败：缓冲不超过上限加一次读块，保存诊断并使该 attempt FAILED（PROTOCOL_FRAME_TOO_LARGE）。（CR-040）跳过例外：适配器凭帧的前4 KiB 按确切字节前缀认出的已知记录、且适配器不需要其载荷（白名单：pi 的 agent_end、turn_end、tool_execution_end、toolResult 的 message_start/message_end，claude 的 user，codex App Server 的 turn/diff/updated），读到其 LF 时跳过：边读边丢弃，缓冲同样不超过上限加一次读块，记 adapter.diagnostic（类型、长度、整帧 sha256、前4 KiB），之后继续成帧；被认出但在 LF 前流结束或超过 256 MiB 的帧仍按上限失败。（CR-041）另对确切前缀识别的 Codex 完成 item（及携带相同 changes 的 fileChange item/started）做有界字符串归约（App Server commandExecution/fileChange、exec command_execution）：所有字段与元素保留，超过4 KiB 前缀预算的字符串值改为带 truncated/prefix/original_bytes/sha256 的对象；键不截断。归约结构≤512 KiB，原始≤256 MiB，读到 LF 且完整 JSON/UTF-8 验证才交付；路由标识必须完整。无 LF、格式损坏、超预算或未知帧仍失败。判定事实被截断时只读判定器不得 PASS。",
     "能力为 false 或数据缺失的指标（如 token_usage）必须显示 unknown/null，不显示0。",
-    "每个适配器按 CLI 版本维护已知帧登记表 tests/fixtures/protocol/<agent>/<version>/known-frames.json（由录制样例与官方文档汇总，含已知但忽略的辅助帧，如 Claude 的 rate_limit_event、system/task_*，Codex 的 remoteControl/status/changed、deprecationNotice）；只有不在登记表中的帧才产生 adapter.unknown_event（CR-003）。"
+    "每个适配器按 transport 维护协议族已知帧登记表，协议族表记录参考 CLI 版本、tests/fixtures/protocol/<agent>/<reference-version>/known-frames.json 及录制/schema/字段映射的来源与 hash（由录制样例与官方文档汇总，含已知但忽略的辅助帧，如 Claude 的 rate_limit_event、system/task_*，Codex 的 remoteControl/status/changed、deprecationNotice）；只有不在登记表中的帧才产生 adapter.unknown_event（CR-003）。（CR-049）每个版本仅在其当前实现通过自身的兼容判定与该 transport 必要公开流用例后映射到协议族；可共享参考映射与 fixture，不继承另一实现的 PASS，不按 SemVer 范围放行未测试版本；参考录制保留原版本与来源，不改标为新版本。"
    ],
    "failure_modes": [
     "当安装脚本成功但兼容套件未运行时，protocol=unknown，不视为兼容。",
@@ -1995,7 +1995,7 @@
     },
     {
      "id": "AC-027-02",
-     "given": "三个适配器各1份 fixture：插入1条不在该版本已知帧登记表中的 method/type 帧，并在已知事件中加入未知字段 `x_future`；另备删除未知帧的对照 fixture",
+     "given": "三个适配器各1份 fixture：插入1条不在该版本经自身实现验证所映射的协议族已知帧登记表中的 method/type 帧，并在已知事件中加入未知字段 `x_future`；另备删除未知帧的对照 fixture",
      "when": "回放两组 fixture 至终态",
      "then": "无 panic；每份恰1条 adapter.unknown_event 且含原始帧 sha256；原始日志 sha256=输入字节 sha256；`x_future` 可从 raw 旁路取回；终态与对照回放一致",
      "test_id": "TEST-027-02"
