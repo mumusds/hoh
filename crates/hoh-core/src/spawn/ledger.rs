@@ -76,8 +76,18 @@ fn book() -> MutexGuard<'static, Book> {
     BOOK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn on_main_thread() -> bool {
-    rustix::thread::gettid() == getpid()
+/// Whether the calling thread is the process's main thread (its tid is the pid): `/proc/thread-self` names
+/// `<pid>/task/<tid>`. When that cannot be read the start counts as on the main thread, the side where a reaper waits
+/// for it (at most [`REAPER_WAIT`]), never the side where it could take an unregistered child.
+pub fn on_main_thread() -> bool {
+    std::fs::read_link("/proc/thread-self")
+        .ok()
+        .and_then(|link| {
+            let text = link.to_str()?.to_owned();
+            let (pid, tid) = text.split_once("/task/")?;
+            Some(pid == tid)
+        })
+        .unwrap_or(true)
 }
 
 /// A start counted in flight: [`InFlight::register`] once the child is spawned; dropped otherwise (the spawn failed,
