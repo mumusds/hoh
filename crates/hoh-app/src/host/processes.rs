@@ -7,13 +7,34 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-#[allow(
-    dead_code,
-    reason = "DC-FLAKE35 S1: the paths build lineages from S4 on"
-)]
 mod lineage;
+mod source;
 
-pub(super) use lineage::{Launcher, Lineage, Me, Reason, Verdict, floor_now};
+#[cfg(test)]
+pub(super) use lineage::Unread;
+pub(super) use lineage::{Launcher, Lineage, LineageSource, Me, Reason, Verdict, floor_now};
+pub(super) use source::HostSource;
+
+/// The lineage of attempt `attempt_id` of project `project_id` as this process `me` judges it (DC-FLAKE35): its
+/// launcher record `launcher` (filled in later when not known yet), the live `source` of the other owners' roots, held
+/// by pidfds. `None` when this process's identity is not known: then no rule is used, the process counts as before.
+pub(super) fn lineage_for(
+    me: Option<&Me>,
+    project_id: &str,
+    attempt_id: &str,
+    launcher: Option<Launcher>,
+    source: std::sync::Arc<dyn lineage::LineageSource>,
+) -> Option<Lineage> {
+    let mut lineage = Lineage::new(
+        project_id,
+        attempt_id,
+        me?.identity.clone(),
+        source,
+        std::sync::Arc::new(lineage::Pidfds),
+    );
+    lineage.set_launcher(launcher);
+    Some(lineage)
+}
 
 /// The environment variable an executor starts an attempt's leader with, its value [`super::Work::marker`] (the
 /// project's id and the attempt's). Every descendant inherits it, so the attempt's processes are found wherever they
@@ -703,7 +724,6 @@ impl Outside {
     }
 
     /// Whose an unreadable process is (DC-FLAKE35): the rules its launcher record chooses, the bound its `floor`.
-    #[allow(dead_code, reason = "DC-FLAKE35 S1: the paths use it from S4 on")]
     pub(super) fn lineage(mut self, lineage: Option<Lineage>) -> Outside {
         self.lineage = lineage;
         self
@@ -711,7 +731,6 @@ impl Outside {
 
     /// The attempt's launcher record, once known (an attempt may still be STARTING with none when its cancel begins):
     /// kept from then on (DCF35R-501).
-    #[allow(dead_code, reason = "DC-FLAKE35 S1: the paths use it from S4 on")]
     pub(super) fn set_launcher(&mut self, launcher: Option<Launcher>) {
         if let Some(lineage) = self.lineage.as_mut() {
             lineage.set_launcher(launcher);
@@ -1066,6 +1085,11 @@ mod dumpable_scan {
         (
             "hoh-app/tests/product.rs",
             "a comment on the watchdog test's residual; it starts no non-dumpable process",
+        ),
+        (
+            "hoh-app/tests/proof_holders.rs",
+            "DC-FLAKE35's decoys and an attempt's own non-dumpable orphan, each test holding the binary-wide lock \
+             (DCF35R-403) and ending them by pid and start time (DCF35R-606)",
         ),
     ];
 

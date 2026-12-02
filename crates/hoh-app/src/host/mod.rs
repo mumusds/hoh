@@ -518,6 +518,7 @@ impl Host {
             &config.reconcile,
             config.clock.0.as_ref(),
             &jitter,
+            me.as_ref(),
         )
         .await
         .map_err(StartError::store)?;

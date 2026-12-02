@@ -10,20 +10,38 @@
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
+mod common;
 mod pty;
 mod world;
 
 use serde_json::json;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use world::product_host::ProductHost;
 use world::{R, World};
 
-/// One test of this binary at a time.
-static ONE: Mutex<()> = Mutex::new(());
+/// One test of this binary at a time: taken while it is free, given back when its [`One`] is dropped, a panic's unwind
+/// included (no guard is held across a test's awaits, and a panic poisons nothing: DCF35R-606).
+static TAKEN: Mutex<bool> = Mutex::new(false);
+static FREED: std::sync::Condvar = std::sync::Condvar::new();
 
-fn one() -> MutexGuard<'static, ()> {
-    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+/// This test's turn.
+struct One;
+
+fn one() -> One {
+    let mut taken = TAKEN.lock().unwrap_or_else(PoisonError::into_inner);
+    while *taken {
+        taken = FREED.wait(taken).unwrap_or_else(PoisonError::into_inner);
+    }
+    *taken = true;
+    One
+}
+
+impl Drop for One {
+    fn drop(&mut self) {
+        *TAKEN.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        FREED.notify_all();
+    }
 }
 
 /// How long a test waits for the product to get where it looks.
@@ -173,4 +191,1162 @@ fn the_runners_first_path_ends_when_a_group_member_was_adopted_by_the_host() -> 
         std::thread::sleep(Duration::from_millis(100));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The decoys (DC-FLAKE35, "测试计划", 诱饵的做法): an unrelated non-dumpable process D forked, when told, by a holding
+// process K, a short-lived service of the user's systemd manager (forked by systemd --user, in no test process's
+// subtree). K starts before the attempt's lower bound; D only once the attempt's leader runs.
+
+/// The holding process: waits for its trigger, forks D (which makes itself non-dumpable and sleeps), writes D's pid,
+/// and waits for it.
+const HOLDER_PY: &str = "import ctypes, os, sys, time
+trigger, out = sys.argv[1], sys.argv[2]
+while not os.path.exists(trigger):
+    time.sleep(0.01)
+pid = os.fork()
+if pid == 0:
+    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+    time.sleep(600)
+    os._exit(0)
+with open(out + '.tmp', 'w') as f:
+    f.write(str(pid))
+os.rename(out + '.tmp', out)
+os.waitpid(pid, 0)
+";
+
+static DECOYS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A process as this test holds it: its pid and its start time.
+type Held = (u32, String);
+
+/// `name`'s path on this process's PATH.
+fn on_path(name: &str) -> R<std::path::PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .ok_or_else(|| format!("no {name} on PATH").into())
+}
+
+/// `pid`'s `stat` field `n` after the name (0: the state).
+fn stat_field(pid: u32, n: usize) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(") ")?;
+    rest.split(' ').nth(n).map(str::to_owned)
+}
+
+/// Whether `held` is still that process, running (not a zombie).
+fn runs(held: &Held) -> bool {
+    stat_field(held.0, 19).as_deref() == Some(held.1.as_str())
+        && stat_field(held.0, 0).is_some_and(|state| state != "Z" && state != "X")
+}
+
+/// SIGKILL to `held` through a pidfd, only while it is that process.
+fn kill_held(held: &Held) {
+    let Some(raw) = i32::try_from(held.0)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return;
+    };
+    let Ok(pidfd) = rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::empty()) else {
+        return;
+    };
+    if stat_field(held.0, 19).as_deref() == Some(held.1.as_str()) {
+        let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
+    }
+}
+
+/// A decoy: K running as a user service, D once forked.
+struct Decoy {
+    unit: String,
+    trigger: std::path::PathBuf,
+    out: std::path::PathBuf,
+    k: Held,
+    d: Option<Held>,
+}
+
+impl Decoy {
+    /// K started as a short-lived user service (the user's manager must be there: else the test fails), in `dir`.
+    fn start(dir: &std::path::Path) -> R<Decoy> {
+        let n = DECOYS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let unit = format!("hoh-test-{}-k{n}", std::process::id());
+        let (trigger, out) = (dir.join(format!("k{n}.go")), dir.join(format!("k{n}.d")));
+        let started = std::process::Command::new("systemd-run")
+            .args([
+                "--user",
+                "--quiet",
+                "--collect",
+                &format!("--unit={unit}"),
+                "--",
+            ])
+            .arg(on_path("python3")?)
+            .args(["-c", HOLDER_PY])
+            .arg(&trigger)
+            .arg(&out)
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        if !started.status.success() {
+            return Err(format!(
+                "systemd-run --user: {}",
+                String::from_utf8_lossy(&started.stderr)
+            )
+            .into());
+        }
+        let mut decoy = Decoy {
+            unit,
+            trigger,
+            out,
+            k: (0, String::new()),
+            d: None,
+        };
+        let shown = std::process::Command::new("systemctl")
+            .args(["--user", "show", "-p", "MainPID", "--value", &decoy.unit])
+            .output()?;
+        let pid: u32 = String::from_utf8(shown.stdout)?.trim().parse()?;
+        let start = stat_field(pid, 19).ok_or("K is not running")?;
+        decoy.k = (pid, start);
+        // The boot clock's tick moves past K's start before anything reads a lower bound.
+        std::thread::sleep(Duration::from_millis(50));
+        Ok(decoy)
+    }
+
+    /// K forks D now: D, once it is non-dumpable.
+    fn fork(&mut self) -> R<Held> {
+        std::fs::write(&self.trigger, "")?;
+        let pid = written_pid(&self.out)?;
+        let start = stat_field(pid, 19).ok_or("D is not running")?;
+        let end = Instant::now() + Duration::from_secs(10);
+        while std::fs::read(format!("/proc/{pid}/environ"))
+            .map_err(|e| e.kind())
+            .err()
+            != Some(std::io::ErrorKind::PermissionDenied)
+        {
+            assert!(
+                Instant::now() < end,
+                "premise: D's environment is refused (non-dumpable)"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.d = Some((pid, start.clone()));
+        Ok((pid, start))
+    }
+}
+
+impl Drop for Decoy {
+    fn drop(&mut self) {
+        if let Some(d) = &self.d {
+            kill_held(d);
+        }
+        kill_held(&self.k);
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "stop", &self.unit])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+/// The links of `pid`'s parent chain (pid, start), itself first, as `stat` shows them now.
+fn chain_of(pid: u32) -> Vec<(u32, u64)> {
+    let mut chain = Vec::new();
+    let mut at = pid;
+    while at != 0 && chain.len() < 4096 {
+        let (Some(parent), Some(start)) = (stat_field(at, 1), stat_field(at, 19)) else {
+            break;
+        };
+        chain.push((at, start.parse().unwrap_or(0)));
+        at = parent.parse().unwrap_or(0);
+    }
+    chain
+}
+
+/// An attempt's launcher record, as its `attempt.tracking` event has it.
+fn launcher_of(world_db: &dyn Fn(&str) -> R<String>, attempt: &str) -> R<serde_json::Value> {
+    let text = world_db(&format!(
+        "SELECT json_extract(payload_json, '$.launcher') FROM events WHERE kind = 'attempt.tracking' \
+         AND json_extract(payload_json, '$.attempt_id') = '{attempt}' ORDER BY seq LIMIT 1"
+    ))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// The premises a decoy test rests on (DC-FLAKE35, "每个测试先断言它依赖的前提"): D's environment is refused, D started no
+/// earlier than the leader (M2R-500 counts it), K before the attempt's `floor` and not among the launcher's recorded
+/// ancestors, the launcher no subreaper (an in-process host), and D's chain not through this test process.
+fn decoy_premises(decoy: &Decoy, d: &Held, leader_start: u64, launcher: &serde_json::Value) -> R {
+    let d_start: u64 = d.1.parse()?;
+    assert!(
+        d_start >= leader_start,
+        "premise: D started no earlier than the leader"
+    );
+    let floor = launcher["floor"].as_u64().ok_or("premise: a floor")?;
+    let k_start: u64 = decoy.k.1.parse()?;
+    assert!(
+        k_start < floor,
+        "premise: K started before the floor ({k_start} < {floor})"
+    );
+    let ancestors = launcher["ancestors"]
+        .as_array()
+        .ok_or("premise: recorded ancestors")?;
+    assert!(
+        !ancestors
+            .iter()
+            .any(|a| a[0].as_u64() == Some(u64::from(decoy.k.0)) && a[1].as_u64() == Some(k_start)),
+        "premise: K is not among the launcher's ancestors"
+    );
+    assert_eq!(launcher["subreaper"], json!(false), "premise: no subreaper");
+    let me = std::process::id();
+    assert!(
+        chain_of(d.0).iter().all(|(pid, _)| *pid != me),
+        "premise: D's chain does not pass through the test process"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The in-process host of tests/control.rs (`HostConfig::new` with the ProcOnly hook) and its executor, whose leaders
+// start through hoh-core's spawn ledger (registered, owned by their marker).
+
+mod inproc {
+    use super::*;
+    use hoh_app::host::{Host, HostConfig};
+    use hoh_core::persistence::selftest::{PROBE_ARG, ProbeCommand};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    fn probe() -> ProbeCommand {
+        ProbeCommand {
+            program: env!("CARGO_BIN_EXE_hoh").into(),
+            args: vec![PROBE_ARG.into()],
+            env: Vec::new(),
+            answer_timeout: Duration::from_secs(10),
+        }
+    }
+
+    /// A host that does not use a delegated cgroup even if it is in one: its attempts are tracked by the /proc scan.
+    #[derive(Debug)]
+    pub struct ProcOnly;
+
+    impl hoh_app::host::HostHooks for ProcOnly {
+        fn cgroups_allowed(&self) -> bool {
+            false
+        }
+    }
+
+    fn config(project: &Path) -> HostConfig {
+        let mut config = HostConfig::new(project);
+        config.port = 0;
+        config.store.wal_probe = Some(probe());
+        config.jitter_seed = Some(0x0035_0001);
+        config.hooks = Arc::new(ProcOnly);
+        config
+    }
+
+    fn python(db: &Path, script: &str, stdin: &str) -> R<String> {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("python3")
+            .args(["-c", script])
+            .arg(db)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or("no stdin")?
+            .write_all(stdin.as_bytes())?;
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+        }
+        Ok(String::from_utf8(out.stdout)?)
+    }
+
+    pub fn query(project: &Path, sql: &str) -> R<String> {
+        Ok(python(
+            &project.join(".hoh/state.db"),
+            "import sqlite3,sys; r=sqlite3.connect(sys.argv[1], timeout=10).execute(sys.stdin.read()).fetchone(); \
+             print('' if r is None or r[0] is None else r[0])",
+            sql,
+        )?
+        .trim()
+        .to_owned())
+    }
+
+    /// Wait until `sql` gives `want`, or fail after `limit`.
+    pub fn until(project: &Path, sql: &str, want: &str, limit: Duration) -> R {
+        let end = Instant::now() + limit;
+        loop {
+            let got = query(project, sql)?;
+            if got == want {
+                return Ok(());
+            }
+            if Instant::now() > end {
+                return Err(format!("{sql}: {got:?}, not {want:?} after {limit:?}").into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Run R RUNNING with writer tasks `tasks` READY (one writer slot, so one runs at a time), a developer bound.
+    fn world(tasks: &[&str]) -> String {
+        let rows: Vec<String> = tasks
+            .iter()
+            .enumerate()
+            .map(|(n, t)| {
+                // `<id>@reader` is a task of a reader slot (writer 0), which runs beside the writer.
+                let (t, writer) = t.split_once('@').map_or((*t, 1), |(t, _)| (t, 0));
+                format!(
+                    "('{t}', 'R', 's1', 'READY', 1, 'developer', {writer}, {}, 1)",
+                    n + 1
+                )
+            })
+            .collect();
+        format!(
+            "INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES ('s1', :p, printf('%064d', 1), 1);
+             INSERT INTO runs(run_id, project_id, spec_id, state, mode, revision, created_at) VALUES
+               ('R', :p, 's1', 'RUNNING', 'AUTO', 1, '2026-12-02T00:00:00Z');
+             INSERT INTO sessions(session_id, agent, role, agent_version, capabilities_json) VALUES
+               ('sd', 'claude', 'developer', '1', '{{\"structured_events\": true, \"command_exec\": true}}');
+             INSERT INTO role_bindings(run_id, role, agent, session_id, role_epoch, config_revision, bound_at) VALUES
+               ('R', 'developer', 'claude', 'sd', 1, 1, '2026-12-02T00:00:00Z');
+             INSERT INTO tasks(task_id, run_id, spec_id, state, revision, role, writer, created_seq, cost_estimate)
+               VALUES {};",
+            rows.join(", ")
+        )
+    }
+
+    /// Runs each task's script as its agent: the leader of its own process group, held at its start gate, started
+    /// through hoh-core's spawn ledger (`Direct::child`: registered, its owner the marker it starts with).
+    #[derive(Debug)]
+    pub struct Agents {
+        scripts: BTreeMap<String, String>,
+        pub leaders: Arc<Mutex<Vec<Held>>>,
+        /// Tasks whose leader starts with std's spawn, outside the ledger (as a test's executor may).
+        pub unregistered: Vec<String>,
+    }
+
+    impl Agents {
+        pub fn new(scripts: &[(&str, &str)]) -> Arc<Agents> {
+            Arc::new(Agents {
+                scripts: scripts
+                    .iter()
+                    .map(|(t, s)| ((*t).to_owned(), (*s).to_owned()))
+                    .collect(),
+                leaders: Arc::new(Mutex::new(Vec::new())),
+                unregistered: Vec::new(),
+            })
+        }
+
+        /// [`Agents::new`] whose `unregistered` tasks start their leader with std's spawn.
+        pub fn with_unregistered(scripts: &[(&str, &str)], unregistered: &[&str]) -> Arc<Agents> {
+            Arc::new(Agents {
+                scripts: scripts
+                    .iter()
+                    .map(|(t, s)| ((*t).to_owned(), (*s).to_owned()))
+                    .collect(),
+                leaders: Arc::new(Mutex::new(Vec::new())),
+                unregistered: unregistered.iter().map(|t| (*t).to_owned()).collect(),
+            })
+        }
+    }
+
+    impl hoh_app::host::Executor for Agents {
+        fn deliver(
+            &self,
+            _work: &hoh_app::host::Work,
+        ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+            let (answer, ack) = tokio::sync::oneshot::channel();
+            let _ = answer.send(Ok(()));
+            ack
+        }
+
+        fn start(
+            &self,
+            work: &hoh_app::host::Work,
+        ) -> Result<hoh_app::host::Started, hoh_app::host::Refusal> {
+            use std::os::unix::process::CommandExt as _;
+            let script = self
+                .scripts
+                .get(&work.task_id)
+                .cloned()
+                .unwrap_or_else(|| "sleep 60".to_owned());
+            let mut command = std::process::Command::new("sh");
+            command
+                .args([
+                    "-c",
+                    &format!("read -r go; [ \"$go\" = go ] || exit 0; {script}"),
+                ])
+                .process_group(0)
+                .env(hoh_app::host::ATTEMPT_ENV, work.marker())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let mut child = if self.unregistered.contains(&work.task_id) {
+                Leader::Std(command.spawn().map_err(|e| e.to_string())?)
+            } else {
+                Leader::Ledger(
+                    hoh_core::spawn::Direct::plain()
+                        .child(&mut command)
+                        .map_err(|e| e.to_string())?,
+                )
+            };
+            let pid = child.id();
+            let Some(start) = hoh_agents::identity::start_id(pid).ok().flatten() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("no start time for {pid}").into());
+            };
+            if let Ok(mut leaders) = self.leaders.lock() {
+                leaders.push((pid, start));
+            }
+            let stdin = child.stdin();
+            let gate = hoh_app::host::Gate::new(move || {
+                use std::io::Write as _;
+                stdin
+                    .ok_or("no stdin")?
+                    .write_all(b"go\n")
+                    .map_err(|e| e.to_string())
+            });
+            Ok(hoh_app::host::Started {
+                pid,
+                gate,
+                ended: reaping(child),
+                prompt: None,
+                ran: None,
+            })
+        }
+
+        fn cancel(&self, _work: &hoh_app::host::Work) -> bool {
+            true
+        }
+    }
+
+    /// A leader, started through the ledger or not.
+    enum Leader {
+        Ledger(hoh_core::spawn::Owned),
+        Std(std::process::Child),
+    }
+
+    impl Leader {
+        fn id(&self) -> u32 {
+            match self {
+                Leader::Ledger(c) => c.id(),
+                Leader::Std(c) => c.id(),
+            }
+        }
+
+        fn kill(&mut self) -> std::io::Result<()> {
+            match self {
+                Leader::Ledger(c) => c.kill(),
+                Leader::Std(c) => c.kill(),
+            }
+        }
+
+        fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+            match self {
+                Leader::Ledger(c) => c.wait(),
+                Leader::Std(c) => c.wait(),
+            }
+        }
+
+        fn stdin(&mut self) -> Option<std::process::ChildStdin> {
+            match self {
+                Leader::Ledger(c) => c.stdin.take(),
+                Leader::Std(c) => c.stdin.take(),
+            }
+        }
+    }
+
+    /// The executor's end of an agent's process, in the substrate's order: the leader's exit seen without reaping it,
+    /// a SIGKILL to its group while the zombie holds the group's number, the leader reaped, then up to 5 s for the
+    /// group to be empty.
+    fn reaping(mut child: Leader) -> tokio::sync::oneshot::Receiver<hoh_app::host::Outcome> {
+        let (end, ended) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let pid = child.id();
+            if let Some(raw) = i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::waitid(
+                    rustix::process::WaitId::Pid(raw),
+                    rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+                );
+                let _ = rustix::process::kill_process_group(raw, rustix::process::Signal::KILL);
+            }
+            let status = child.wait();
+            let group_gone = world::group_exit::group_gone_after_reap(pid);
+            let _ = end.send(hoh_app::host::Outcome {
+                success: status.as_ref().is_ok_and(std::process::ExitStatus::success),
+                detail: format!("{status:?}"),
+                group_gone,
+                class: hoh_core::retry::FailureClass::Transient { retry_after: None },
+                observed: Default::default(),
+                unknown_effect: false,
+                retry_at: None,
+            });
+        });
+        ended
+    }
+
+    /// SIGKILL to each leader's group while the leader is still the process started, however the test ends.
+    pub struct Leaders(pub Arc<Mutex<Vec<Held>>>);
+
+    impl Drop for Leaders {
+        fn drop(&mut self) {
+            let leaders = self.0.lock().map(|l| l.clone()).unwrap_or_default();
+            for (pid, start) in &leaders {
+                crate::common::end_group_of(*pid, start);
+            }
+        }
+    }
+
+    /// A project whose host database was made by a first start, seeded with run R and `tasks`; its host started with
+    /// `agents`.
+    pub async fn host(dir: &Path, agents: &Arc<Agents>, tasks: &[&str]) -> R<(PathBuf, Host)> {
+        let project = dir.join("p");
+        std::fs::create_dir_all(&project)?;
+        Host::start(config(&project)).await?.shutdown().await;
+        python(
+            &project.join(".hoh/state.db"),
+            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); \
+             p=c.execute('SELECT project_id FROM projects').fetchone()[0]; \
+             c.executescript(sys.stdin.read().replace(':p', repr(p))); c.commit(); c.close()",
+            &world(tasks),
+        )?;
+        let mut config = config(&project);
+        config.runner = Some(hoh_app::host::RunnerConfig {
+            executor: agents.clone(),
+            context: hoh_core::decision::Context {
+                required_capabilities: [(
+                    "developer".to_owned(),
+                    ["structured_events", "command_exec"]
+                        .map(str::to_owned)
+                        .into_iter()
+                        .collect(),
+                )]
+                .into(),
+                ..hoh_core::decision::Context::default()
+            },
+        });
+        let end = Instant::now() + Duration::from_secs(5);
+        let host = loop {
+            match Host::start(config.clone()).await {
+                Err(e) if e.exit_code == 69 && Instant::now() < end => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                other => break other?,
+            }
+        };
+        Ok((project, host))
+    }
+
+    /// CancelRun for run R at its current revision, accepted.
+    pub async fn cancel(host: &Host, project: &Path) -> R {
+        let revision: i64 =
+            query(project, "SELECT revision FROM runs WHERE run_id = 'R'")?.parse()?;
+        let (status, answer) = crate::common_fresh(host, revision).await?;
+        if status != 202 {
+            return Err(format!("CancelRun: {status} {answer}").into());
+        }
+        Ok(())
+    }
+
+    /// The RUNNING attempt of task `task` once its leader runs (60 s at most): its id and its leader's start.
+    pub fn running(project: &Path, task: &str) -> R<(String, u64)> {
+        let sql = format!(
+            "SELECT attempt_id || ' ' || process_start_id FROM attempts WHERE task_id = '{task}' \
+             AND state = 'RUNNING' AND process_start_id IS NOT NULL"
+        );
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let got = query(project, &sql)?;
+            if let Some((id, start)) = got.split_once(' ') {
+                return Ok((id.to_owned(), start.parse()?));
+            }
+            if Instant::now() > end {
+                return Err(format!("task {task} never ran").into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// CancelRun for run R at `revision`, again at the revision a 409 names (the runner moves R on meanwhile).
+async fn common_fresh(host: &hoh_app::host::Host, revision: i64) -> R<(u16, serde_json::Value)> {
+    let mut revision = json!(revision);
+    for _ in 0..20 {
+        let body = json!({
+            "schema_version": "1.0", "command_id": "c-cancel", "idempotency_key": "cancel",
+            "expected_revision": revision, "kind": "CancelRun", "run_id": "R", "payload": {"reason": "cancel"},
+        });
+        let (status, answer) = world::exchange(host, "POST", "/v1/commands", Some(&body)).await?;
+        if status == 409 && answer["code"] == "STALE_REVISION" {
+            revision = answer["current_revision"].clone();
+            continue;
+        }
+        return Ok((status, answer));
+    }
+    Err("CancelRun stayed stale".into())
+}
+
+/// The bound a cancel has to end in once nothing of its attempt is left (test_043_02's).
+const CANCEL_BOUND: Duration = Duration::from_secs(30);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_ends_while_a_later_non_dumpable_process_outside_the_test_process_runs() -> R {
+    // FLAKE-5 (DC-FLAKE35, rule (c)): an in-process ProcOnly host's attempt is cancelled while D, a non-dumpable
+    // process of this user started after its leader, runs. D's chain passes K, a user service started before the
+    // attempt's floor and not among the test process's ancestors: not the attempt's, it no longer holds the proof.
+    let _one = one();
+    let dir = tempfile::tempdir()?;
+    let mut decoy = Decoy::start(dir.path())?;
+    let agents = inproc::Agents::new(&[("T1", "sleep 60")]);
+    let _leaders = inproc::Leaders(agents.leaders.clone());
+    let (project, host) = inproc::host(dir.path(), &agents, &["T1"]).await?;
+    let outcome = async {
+        let (attempt, leader_start) = inproc::running(&project, "T1")?;
+        let d = decoy.fork()?;
+        let launcher = launcher_of(&|sql| inproc::query(&project, sql), &attempt)?;
+        decoy_premises(&decoy, &d, leader_start, &launcher)?;
+        inproc::cancel(&host, &project).await?;
+        inproc::until(
+            &project,
+            "SELECT state FROM runs WHERE run_id = 'R'",
+            "CANCELLED",
+            CANCEL_BOUND,
+        )?;
+        assert!(
+            runs(&d),
+            "D still runs: it was never waited for, nor signalled"
+        );
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draft_cancel_ends_while_a_later_non_dumpable_process_outside_the_test_process_runs() -> R
+{
+    // FLAKE-3 (DC-FLAKE35, rule (c)): a drafting run's cancel on an in-process ProcOnly host (drafting.rs's way) ends
+    // while D, started after the draft's leader from K (a user service older than the floor), runs.
+    let _one = one();
+    let world = World::named("dcf35-draft")?;
+    world.configure(&[], "")?;
+    let mut decoy = Decoy::start(world.root())?;
+    let team = world::Team::working(|_| Vec::new(), Duration::from_secs(60));
+    let host = world
+        .team_host_hooked(team, std::sync::Arc::new(inproc::ProcOnly))
+        .await?;
+    let outcome = async {
+        let run = world::start_run(&host, "draft-start", "起草规格").await?;
+        world.staff(&run)?;
+        let revision: i64 = world.query("SELECT revision FROM runs")?.parse()?;
+        let body = json!({"schema_version":"1.0","command_id":"draft","idempotency_key":"draft",
+            "expected_revision":revision,"kind":"SendInput","run_id":run,
+            "payload":{"text":"draft","target_role":null,"input_kind":"REPLY"}});
+        let (status, result) = world::exchange(&host, "POST", "/v1/commands", Some(&body)).await?;
+        assert_eq!(status, 202, "{result}");
+        let draft = "SELECT a.attempt_id || ' ' || a.process_start_id FROM attempts a JOIN tasks t \
+                     ON t.task_id = a.task_id WHERE t.kind = 'spec_draft' AND a.state = 'RUNNING' \
+                     AND a.process_start_id IS NOT NULL";
+        let end = Instant::now() + Duration::from_secs(30);
+        let (attempt, leader_start) = loop {
+            let got = world.query(draft)?;
+            if let Some((id, start)) = got.split_once(' ') {
+                break (id.to_owned(), start.parse::<u64>()?);
+            }
+            assert!(Instant::now() < end, "the draft never ran");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let d = decoy.fork()?;
+        let launcher = launcher_of(&|sql| world.query(sql), &attempt)?;
+        decoy_premises(&decoy, &d, leader_start, &launcher)?;
+        let revision: i64 = world
+            .query(&format!("SELECT revision FROM runs WHERE run_id='{run}'"))?
+            .parse()?;
+        let cancel = json!({"schema_version":"1.0","command_id":"cancel","idempotency_key":"cancel",
+            "expected_revision":revision,"kind":"CancelRun","run_id":run,"payload":{"reason":"test"}});
+        assert_eq!(
+            world::exchange(&host, "POST", "/v1/commands", Some(&cancel)).await?.0,
+            202
+        );
+        world
+            .until(
+                &format!("SELECT state FROM runs WHERE run_id='{run}'"),
+                "CANCELLED",
+                Duration::from_secs(15),
+            )
+            .await?;
+        assert!(runs(&d), "D still runs");
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+/// A non-dumpable, marked, setsid orphan of the attempt (its double fork's middle process gone): it writes its pid to
+/// `$1` and lives `$2` seconds.
+const ORPHAN_PY: &str = "import ctypes, os, sys, time
+if os.fork() == 0:
+    os.setsid()
+    if os.fork() == 0:
+        ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+        with open(sys.argv[1] + '.tmp', 'w') as f:
+            f.write(str(os.getpid()))
+        os.rename(sys.argv[1] + '.tmp', sys.argv[1])
+        time.sleep(float(sys.argv[2]))
+    os._exit(0)
+os.wait()
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_waits_for_a_non_dumpable_orphan_of_its_own_attempt() -> R {
+    // DC-FLAKE35's soundness, in process (no rule may exclude the attempt's own process): the agent double-forks a
+    // setsid, non-dumpable orphan O carrying its marker; the middle process has exited before the cancel. O's chain
+    // reaches whatever adopted it (a subreaper ancestor of this test process, or init), all among the recorded
+    // ancestors, and O starts after the floor: once the ladder has emptied the leader's group it still holds the proof;
+    // killed, the run is CANCELLED.
+    let _one = one();
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("orphan");
+    let python = on_path("python3")?;
+    let script = format!(
+        "'{}' -c \"$ORPHAN\" '{}' 120; sleep 60",
+        python.display(),
+        file.display()
+    );
+    // SAFETY of quoting: ORPHAN_PY goes through the environment, not the command line.
+    let agents = inproc::Agents::new(&[(
+        "T1",
+        &format!(
+            "ORPHAN='{}'; export ORPHAN; {script}",
+            ORPHAN_PY.replace('\'', "'\\''")
+        ),
+    )]);
+    let _leaders = inproc::Leaders(agents.leaders.clone());
+    let (project, host) = inproc::host(dir.path(), &agents, &["T1"]).await?;
+    let outcome = async {
+        let _ = inproc::running(&project, "T1")?;
+        let o = written_pid(&file)?;
+        let o: Held = (o, stat_field(o, 19).ok_or("O is not running")?);
+        let held = OrphanGuard(o.clone());
+        assert_ne!(
+            stat_field(o.0, 3),
+            stat_field(std::process::id(), 3),
+            "premise: O is in a session of its own"
+        );
+        let leader = agents
+            .leaders
+            .lock()
+            .map_err(|_| "the leaders' list")?
+            .first()
+            .cloned()
+            .ok_or("no leader")?;
+        inproc::cancel(&host, &project).await?;
+        // The ladder (native grace, SIGTERM, SIGKILL) empties the leader's group; then only O is left.
+        let end = Instant::now() + CANCEL_BOUND;
+        while !hoh_agents::identity::group_empty(leader.0) {
+            assert!(
+                Instant::now() < end,
+                "premise: the leader's group is emptied by the ladder"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(runs(&o), "premise: O still runs");
+        assert_eq!(
+            inproc::query(&project, "SELECT state FROM runs WHERE run_id = 'R'")?,
+            "CANCEL_REQUESTED",
+            "the cancel ended while the attempt's own orphan ran"
+        );
+        drop(held);
+        inproc::until(
+            &project,
+            "SELECT state FROM runs WHERE run_id = 'R'",
+            "CANCELLED",
+            CANCEL_BOUND,
+        )?;
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+/// SIGKILL to an orphan the test started, by pid and start time, however the test ends.
+struct OrphanGuard(Held);
+
+impl Drop for OrphanGuard {
+    fn drop(&mut self) {
+        kill_held(&self.0);
+    }
+}
+
+#[test]
+fn the_product_host_ends_a_cancel_while_a_non_dumpable_user_service_started_after_the_leader_runs()
+-> R {
+    // DC-FLAKE35 rule (a): the product host (a user service, a subreaper since before its first start) runs the
+    // developer's agent; only then K', a new user service, starts and forks the non-dumpable D. D's chain (D, K', the
+    // user's manager, init) never meets the host, every link but D and K' is among the host's recorded ancestors and K'
+    // is no older than the floor: neither (b) nor (c) can hold, only (a). The cancel ends; D runs on.
+    let _one = one();
+    let world = World::new()?;
+    let (host, run, attempt) = developing(&world, 600.0, "true")?;
+    let leader_start: u64 = world
+        .query(&format!(
+            "SELECT process_start_id FROM attempts WHERE attempt_id = '{attempt}'"
+        ))?
+        .parse()?;
+    let mut decoy = Decoy::start(world.root())?;
+    let d = decoy.fork()?;
+    let launcher = launcher_of(&|sql| world.query(sql), &attempt)?;
+    assert_eq!(launcher["subreaper"], json!(true), "premise: a subreaper");
+    assert_eq!(
+        launcher["pid"],
+        json!(host.pid),
+        "premise: launched by the product host"
+    );
+    assert!(
+        d.1.parse::<u64>()? >= leader_start,
+        "premise: D after the leader"
+    );
+    let floor = launcher["floor"].as_u64().ok_or("premise: a floor")?;
+    assert!(
+        decoy.k.1.parse::<u64>()? >= floor,
+        "premise: K' no older than the floor"
+    );
+    let ancestors: Vec<(u64, u64)> = launcher["ancestors"]
+        .as_array()
+        .ok_or("premise: recorded ancestors")?
+        .iter()
+        .filter_map(|a| Some((a[0].as_u64()?, a[1].as_u64()?)))
+        .collect();
+    let chain = chain_of(d.0);
+    assert_eq!(
+        chain.get(1).map(|l| l.0),
+        Some(decoy.k.0),
+        "premise: D's parent is K'"
+    );
+    assert!(
+        chain[2..]
+            .iter()
+            .all(|(pid, start)| ancestors.contains(&(u64::from(*pid), *start))),
+        "premise: D's chain past K' is the host's recorded ancestors: {chain:?} {ancestors:?}"
+    );
+    host.command(&run, "cancel", "CancelRun", json!({"reason": "cancel"}))?;
+    world.wait(
+        &format!("SELECT state FROM runs WHERE run_id = '{run}'"),
+        "CANCELLED",
+        CANCEL_BOUND,
+    )?;
+    assert!(runs(&d), "D still runs");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_runners_second_path_ends_while_an_unrelated_non_dumpable_process_runs() -> R {
+    // DC-FLAKE35 rule (c) on the runner's second path (its leader ended, its group emptied, then `Outside::stop`): D,
+    // forked from K (older than the floor) after the leader started, does not keep the attempt RUNNING.
+    let _one = one();
+    let dir = tempfile::tempdir()?;
+    let mut decoy = Decoy::start(dir.path())?;
+    let release = dir.path().join("release");
+    let agents = inproc::Agents::new(&[(
+        "T1",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done",
+            release.display()
+        ),
+    )]);
+    let _leaders = inproc::Leaders(agents.leaders.clone());
+    let (project, host) = inproc::host(dir.path(), &agents, &["T1"]).await?;
+    let outcome = async {
+        let (attempt, leader_start) = inproc::running(&project, "T1")?;
+        let d = decoy.fork()?;
+        let launcher = launcher_of(&|sql| inproc::query(&project, sql), &attempt)?;
+        decoy_premises(&decoy, &d, leader_start, &launcher)?;
+        std::fs::write(&release, "")?;
+        let end = Instant::now() + CANCEL_BOUND;
+        loop {
+            let state = inproc::query(
+                &project,
+                &format!("SELECT state FROM attempts WHERE attempt_id = '{attempt}'"),
+            )?;
+            if state != "RUNNING" && state != "STARTING" {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "attempt {attempt} is still {state}: {}",
+                inproc::query(
+                    &project,
+                    "SELECT group_concat(kind) FROM events WHERE kind LIKE 'runner.%'"
+                )?
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            inproc::query(
+                &project,
+                &format!(
+                    "SELECT count(*) FROM events WHERE kind = 'runner.unreaped' \
+                     AND json_extract(payload_json, '$.attempt_id') = '{attempt}'"
+                )
+            )?,
+            "0"
+        );
+        assert!(runs(&d), "D still runs");
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_reconcile_ends_while_an_unrelated_non_dumpable_process_runs() -> R {
+    // DC-FLAKE35 rule (c) at a host's start reconcile (DCF35R-205, -607): the product host that launched the developer's
+    // attempt crashes (SIGKILL, its unit's other processes left); the attempt's group is ended; a new host's reconcile
+    // finds the attempt with its leader gone while D, forked after the leader from K (a user service older than the
+    // floor, not among the dead launcher's recorded ancestors), runs: the reconcile is not held by it.
+    let _one = one();
+    let world = World::new()?;
+    let mut decoy = Decoy::start(world.root())?;
+    world.configure(&world::TEAM, "")?;
+    world.commit_project(&world::fixture_spec())?;
+    world.register()?;
+    world.developer(&world::Developer {
+        seconds: 600.0,
+        commit: false,
+        ..world::Developer::default()
+    })?;
+    let mut host = ProductHost::start_with(&world, &["KillMode=process"])?;
+    world.seed_spec()?;
+    let (status, accepted) = host.call(
+        "POST",
+        "/v1/commands",
+        Some(&json!({
+            "schema_version": "1.0", "command_id": "c-start", "idempotency_key": "start",
+            "expected_revision": 0, "kind": "StartRun", "run_id": null,
+            "payload": {"goal": "完成fixture目标", "mode": "AUTO", "interactive": false},
+        })),
+    )?;
+    assert_eq!(status, 202, "{accepted}");
+    let run = accepted["run_id"].as_str().ok_or("no run_id")?.to_owned();
+    let developer = format!(
+        "SELECT a.attempt_id || ' ' || a.pid || ' ' || a.process_start_id FROM attempts a JOIN tasks t \
+         ON t.task_id = a.task_id WHERE t.run_id = '{run}' AND t.role = 'developer' AND a.state = 'RUNNING' \
+         AND a.process_start_id IS NOT NULL LIMIT 1"
+    );
+    let end = Instant::now() + WAIT;
+    let (attempt, leader, leader_start) = loop {
+        let got = world.query(&developer)?;
+        let parts: Vec<&str> = got.split(' ').collect();
+        if let [attempt, pid, start] = parts[..] {
+            break (attempt.to_owned(), pid.parse::<u32>()?, start.to_owned());
+        }
+        assert!(Instant::now() < end, "the developer never ran");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let d = decoy.fork()?;
+    let launcher = launcher_of(&|sql| world.query(sql), &attempt)?;
+    assert_eq!(
+        launcher["pid"],
+        json!(host.pid),
+        "premise: launched by the product host"
+    );
+    let floor = launcher["floor"].as_u64().ok_or("premise: a floor")?;
+    let k_start: u64 = decoy.k.1.parse()?;
+    assert!(k_start < floor, "premise: K before the floor");
+    assert!(
+        !launcher["ancestors"]
+            .as_array()
+            .ok_or("premise: recorded ancestors")?
+            .iter()
+            .any(|a| a[0].as_u64() == Some(u64::from(decoy.k.0))),
+        "premise: K is not among the dead launcher's ancestors"
+    );
+    assert!(
+        d.1.parse::<u64>()? >= leader_start.parse::<u64>()?,
+        "premise: D after the leader"
+    );
+    host.crash()?;
+    common::end_group_of(leader, &leader_start);
+    common::until_ended(&[(leader, leader_start.clone())]);
+    // A new host of the project: its start reconcile settles the attempt before it serves.
+    let mut config = hoh_app::host::HostConfig::new(&world.project());
+    config.port = 0;
+    config.store.wal_probe = Some(world::probe());
+    config.hooks = std::sync::Arc::new(inproc::ProcOnly);
+    let next = hoh_app::host::Host::start(config).await?;
+    let state = world.query(&format!(
+        "SELECT state FROM attempts WHERE attempt_id = '{attempt}'"
+    ));
+    let disposition = world.query(&format!(
+        "SELECT group_concat(json_extract(payload_json, '$.disposition')) FROM events \
+         WHERE kind = 'reconcile.attempt' AND json_extract(payload_json, '$.attempt_id') = '{attempt}'"
+    ));
+    next.shutdown().await;
+    let (state, disposition) = (state?, disposition?);
+    assert!(
+        state != "RUNNING" && state != "STARTING",
+        "attempt {attempt} is still {state} after the start reconcile ({disposition})"
+    );
+    assert!(runs(&d), "D still runs");
+    Ok(())
+}
+
+/// A Python agent that forks a child, makes the child non-dumpable (it sleeps), writes the child's pid to `$1` and waits
+/// for it: the child stays its child. With `$2` = `leader`, the agent itself becomes non-dumpable instead and sleeps.
+const KEEPER_PY: &str = "import ctypes, os, sys, time
+if sys.argv[2] == 'leader':
+    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+    with open(sys.argv[1] + '.tmp', 'w') as f:
+        f.write(str(os.getpid()))
+    os.rename(sys.argv[1] + '.tmp', sys.argv[1])
+    time.sleep(600)
+    sys.exit(0)
+pid = os.fork()
+if pid == 0:
+    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+    time.sleep(600)
+    os._exit(0)
+with open(sys.argv[1] + '.tmp', 'w') as f:
+    f.write(str(pid))
+os.rename(sys.argv[1] + '.tmp', sys.argv[1])
+os.waitpid(pid, 0)
+";
+
+/// Attempt A (T1) ends by itself while attempt B (T2, a reader slot's) keeps a non-dumpable process `kept` describes:
+/// A ends without `runner.unreaped`; then the run's cancel waits for B's own process until it is killed.
+async fn another_attempts_process(kept: &str, unregistered: bool) -> R {
+    let _one = one();
+    let dir = tempfile::tempdir()?;
+    let (release, file) = (dir.path().join("release"), dir.path().join("kept"));
+    let python = on_path("python3")?;
+    let keeper = format!(
+        "KEEPER='{}'; export KEEPER; exec '{}' -c \"$KEEPER\" '{}' {kept}",
+        KEEPER_PY.replace('\'', "'\\''"),
+        python.display(),
+        file.display()
+    );
+    let scripts = [
+        (
+            "T1",
+            format!(
+                "while [ ! -e '{}' ]; do sleep 0.05; done",
+                release.display()
+            ),
+        ),
+        ("T2", keeper),
+    ];
+    let scripts: Vec<(&str, &str)> = scripts.iter().map(|(t, s)| (*t, s.as_str())).collect();
+    let agents = if unregistered {
+        inproc::Agents::with_unregistered(&scripts, &["T2"])
+    } else {
+        inproc::Agents::new(&scripts)
+    };
+    let _leaders = inproc::Leaders(agents.leaders.clone());
+    let (project, host) = inproc::host(dir.path(), &agents, &["T1", "T2@reader"]).await?;
+    let outcome = async {
+        let (a, _) = inproc::running(&project, "T1")?;
+        let (b, b_start) = inproc::running(&project, "T2")?;
+        let kept = written_pid(&file)?;
+        let kept: Held = (
+            kept,
+            stat_field(kept, 19).ok_or("the kept process is not running")?,
+        );
+        let _guard = OrphanGuard(kept.clone());
+        let end = Instant::now() + Duration::from_secs(10);
+        while std::fs::read(format!("/proc/{}/environ", kept.0))
+            .map_err(|e| e.kind())
+            .err()
+            != Some(std::io::ErrorKind::PermissionDenied)
+        {
+            assert!(
+                Instant::now() < end,
+                "premise: the kept process is non-dumpable"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            kept.1.parse::<u64>()? >= b_start,
+            "premise: started no earlier than B's leader"
+        );
+        std::fs::write(&release, "")?;
+        let end = Instant::now() + CANCEL_BOUND;
+        loop {
+            let state = inproc::query(
+                &project,
+                &format!("SELECT state FROM attempts WHERE attempt_id = '{a}'"),
+            )?;
+            if state != "RUNNING" && state != "STARTING" {
+                break;
+            }
+            assert!(Instant::now() < end, "attempt A ({a}) is still {state}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            inproc::query(
+                &project,
+                &format!(
+                    "SELECT count(*) FROM events WHERE kind = 'runner.unreaped' \
+                     AND json_extract(payload_json, '$.attempt_id') = '{a}'"
+                )
+            )?,
+            "0",
+            "A was held by B's process"
+        );
+        // B's own process holds B's proof.
+        inproc::cancel(&host, &project).await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(runs(&kept), "premise: B's process still runs");
+        assert_ne!(
+            inproc::query(
+                &project,
+                &format!("SELECT state FROM attempts WHERE attempt_id = '{b}'")
+            )?,
+            "CANCELLED",
+            "B's cancel ended while its own process ran"
+        );
+        kill_held(&kept);
+        inproc::until(
+            &project,
+            "SELECT state FROM runs WHERE run_id = 'R'",
+            "CANCELLED",
+            CANCEL_BOUND,
+        )?;
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attempt_ends_while_another_attempts_agent_keeps_a_non_dumpable_child() -> R {
+    // DC-FLAKE35 rule (b1): B's leader started through the ledger, owned by B; its agent keeps a non-dumpable child.
+    another_attempts_process("child", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attempt_ends_while_another_attempts_std_started_agent_keeps_a_non_dumpable_child() -> R
+{
+    // DC-FLAKE35 rule (b2): B's leader started with std's spawn (not in the ledger); B's recorded leader, launched by
+    // the same process, still names the root.
+    another_attempts_process("child", true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_non_dumpable_leader_holds_only_its_own_attempt() -> R {
+    // DC-FLAKE35 (DCF35R-107): B's leader itself becomes non-dumpable (P == L_B).
+    another_attempts_process("leader", false).await
 }

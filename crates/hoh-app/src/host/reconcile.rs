@@ -6,7 +6,7 @@
 //! the attempt's disposition is written with what was found, between `reconcile.started` and `reconcile.completed`.
 
 use super::cgroup::Tracking;
-use super::processes::{Outside, Proof, both};
+use super::processes::{HostSource, Launcher, Lineage, Me, Outside, Proof, both};
 use hoh_agents::identity::{self, Gone, Presence, StopStep};
 use hoh_core::lifecycle::AttemptState;
 use hoh_core::persistence::{PersistError, Store, UnfinishedRow};
@@ -148,6 +148,7 @@ pub(super) fn end(
     row: &UnfinishedRow,
     tracking: &Tracking,
     settings: &ReconcileSettings,
+    lineage: Option<Lineage>,
 ) -> Process {
     // Recorded by a host that saw another world: nothing seen here is the attempt's (M2T06R-900).
     if let Tracking::Foreign(why) = tracking {
@@ -156,9 +157,11 @@ pub(super) fn end(
         };
     }
     let cgroup = tracking.cgroup();
+    // Whose an unreadable process is: the rules the attempt's launcher record chooses (DC-FLAKE35).
     let mut outside = Outside::new(&super::runner::marker(&row.project_id, &row.attempt_id))
         .born(row.process_start_id.as_deref())
-        .by_cgroup(cgroup.is_some());
+        .by_cgroup(cgroup.is_some())
+        .lineage(lineage);
     let (term, kill) = (settings.term_grace, settings.kill_grace);
     let group = match seen {
         // Its group cannot be told apart: no signal may go to it (ADR-019 decision 8). Its cgroup, by membership, is
@@ -255,8 +258,9 @@ fn process_of(
     row: &UnfinishedRow,
     tracking: &Tracking,
     settings: &ReconcileSettings,
+    lineage: Option<Lineage>,
 ) -> Result<Process, PersistError> {
-    Ok(end(inspect(row), row, tracking, settings))
+    Ok(end(inspect(row), row, tracking, settings, lineage))
 }
 
 /// A stop as the reconcile records it.
@@ -375,6 +379,10 @@ async fn answer_left_messages(
 }
 
 /// Reconcile the project's unfinished attempts (in `project`); done before the host serves anything.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the host's start hands over what its reconcile needs, this process (DC-FLAKE35) the eighth"
+)]
 pub(super) async fn run(
     store: &Store,
     project_id: &str,
@@ -383,6 +391,7 @@ pub(super) async fn run(
     settings: &ReconcileSettings,
     clock: &dyn hoh_core::delivery::Clock,
     jitter: &super::runner::Jitter,
+    me: Option<&Me>,
 ) -> Result<(), PersistError> {
     let rows = store.reconcile_scan(project_id, clock.now()).await?;
     store
@@ -393,28 +402,40 @@ pub(super) async fn run(
     // (docs/adr/ADR-021.md decision 8d v5 to v7).
     let reader = store.reader()?;
     let ids: Vec<String> = rows.iter().map(|r| r.attempt_id.clone()).collect();
-    let trackings: BTreeMap<String, Tracking> = super::begun::spawn_blocking(move || {
-        ids.into_iter()
-            .map(|id| {
-                let event = reader.attempt_event("attempt.tracking", &id)?;
-                Ok((id, Tracking::of(event.as_ref())))
-            })
-            .collect::<Result<_, PersistError>>()
-    })
-    .await
-    .map_err(|e| PersistError::Storage(format!("the reconcile's look-up ended: {e}")))??;
+    let trackings: BTreeMap<String, (Tracking, Option<Launcher>)> =
+        super::begun::spawn_blocking(move || {
+            ids.into_iter()
+                .map(|id| {
+                    let event = reader.attempt_event("attempt.tracking", &id)?;
+                    Ok((
+                        id,
+                        (Tracking::of(event.as_ref()), Launcher::of(event.as_ref())),
+                    ))
+                })
+                .collect::<Result<_, PersistError>>()
+        })
+        .await
+        .map_err(|e| PersistError::Storage(format!("the reconcile's look-up ended: {e}")))??;
     for row in rows {
         let (process, effects) = {
             let row = row.clone();
             let settings = settings.clone();
             let project = project.to_path_buf();
             let draft = store.reader()?.draft_start(&row.attempt_id)?.is_some();
-            let tracking = trackings
+            let (tracking, launcher) = trackings
                 .get(&row.attempt_id)
                 .cloned()
-                .unwrap_or_else(|| Tracking::of(None));
+                .unwrap_or_else(|| (Tracking::of(None), None));
+            // The host's readers do not exist yet: the live source reads through a reader of its own (DCF35R-607).
+            let lineage = super::processes::lineage_for(
+                me,
+                &row.project_id,
+                &row.attempt_id,
+                launcher,
+                HostSource::reading(store.reader()?),
+            );
             super::begun::spawn_blocking(move || -> Result<_, PersistError> {
-                let process = process_of(&row, &tracking, &settings)?;
+                let process = process_of(&row, &tracking, &settings, lineage)?;
                 let effects: Vec<Effect> = row
                     .effects
                     .iter()
@@ -663,6 +684,7 @@ mod tests {
             &row,
             &Tracking::Foreign("elsewhere".to_owned()),
             &ReconcileSettings::default(),
+            None,
         );
         assert!(
             matches!(&process, Process::Uncertain { basis } if basis.starts_with("recorded_in_another_world")),
