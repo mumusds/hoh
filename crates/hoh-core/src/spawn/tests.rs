@@ -366,11 +366,13 @@ fn check_after_exit_reaper(wrapping_failure: bool) -> R {
         // The wrapping failure's actual reaper body, after the initial bounded kill/wait has expired.
         // Enter here with a live leader to deterministically expose the after-exit group kill, independent of
         // whether the kernel happened to process the initial SIGKILL before the zero-bound try_wait.
-        std::thread::spawn(move || reap_child_later(child));
+        let registration = ledger::begin().register(child.id(), None);
+        std::thread::spawn(move || reap_child_later(child, registration));
         None
     } else {
         let pidfd = pidfd_open(pid, PidfdFlags::empty())?;
-        let helper = Helper::own(&mut child, pid, pidfd);
+        let registration = ledger::begin().register(child.id(), None);
+        let helper = Helper::own(&mut child, pid, pidfd, registration);
         assert!(helper.shared.hand_over(), "no handle reaper thread");
         Some(helper)
     };
@@ -397,4 +399,570 @@ fn the_handle_reaper_ends_members_after_the_leader_exits() -> R {
 #[test]
 fn the_wrapping_failure_reaper_ends_members_after_the_leader_exits() -> R {
     check_after_exit_reaper(true)
+}
+
+// DC-FLAKE35 (docs/adr/ADR-021.md decision 8d): the spawn ledger and the reaper.
+
+static NO_THREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NOT_EXITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The thread construction's injection point: no `hoh-reap` thread can be made.
+pub(super) fn no_thread() -> bool {
+    NO_THREAD.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `reap_later`'s injection point: it sees no exit.
+pub(super) fn not_exited() -> bool {
+    NOT_EXITED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn registered(pid: u32) -> Option<Registered> {
+    registrations().into_iter().find(|r| r.pid == pid)
+}
+
+/// The start time of `pid` as /proc shows it.
+fn start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+#[test]
+fn every_start_is_registered_until_the_wait_that_consumes_its_status() -> R {
+    // DCF35R-100, -103, -404: each start of the host's (a helper, a host, a child it waits for itself) is in the ledger
+    // with its start time and its owner (the HOH_ATTEMPT_ID it starts with) from the moment `spawn` returns, and goes
+    // only with the wait that consumes its status.
+    let helper = Direct::plain().helper(
+        Command::new("sh")
+            .args(["-c", "read x"])
+            .env(OWNER_ENV, "p/A1")
+            .stdin(std::process::Stdio::piped()),
+        HelperStderr::Null,
+    )?;
+    let pid = helper.shared.pid();
+    let entry = registered(pid).ok_or("the helper is not registered")?;
+    assert_eq!(
+        (entry.start, entry.owner.as_deref()),
+        (start_ticks(pid), Some("p/A1"))
+    );
+    drop(helper.stdin);
+    assert!(helper.shared.exited_within(Duration::from_secs(10)));
+    assert!(
+        registered(pid).is_some(),
+        "seen exited, not consumed: still registered"
+    );
+    assert!(helper.shared.reap()?.is_some());
+    assert!(registered(pid).is_none(), "consumed: no longer registered");
+
+    let mut host = Direct::plain().host(Command::new("true").env_remove(OWNER_ENV))?;
+    let pid = host.id();
+    assert_eq!(
+        registered(pid).map(|r| r.owner),
+        Some(None),
+        "removed: no owner"
+    );
+    host.wait()?;
+    assert!(registered(pid).is_none());
+
+    let mut child = Direct::plain().child(Command::new("sh").args(["-c", "exit 3"]))?;
+    let pid = child.id();
+    let inherited = std::env::var(OWNER_ENV).ok();
+    assert_eq!(
+        registered(pid).map(|r| r.owner),
+        Some(inherited),
+        "inherited owner"
+    );
+    assert_eq!(child.wait()?.code(), Some(3));
+    assert!(registered(pid).is_none());
+    // A start that fails registers nothing.
+    let before = registrations().len();
+    assert!(
+        Direct::plain()
+            .child(&mut Command::new("/nonexistent/dcf35"))
+            .is_err()
+    );
+    assert!(registrations().len() <= before);
+    Ok(())
+}
+
+/// Run `name`, an ignored test of this binary, in a child process of its own (it becomes a subreaper, which cannot be
+/// undone): whether it passed, with its output when not.
+fn in_a_child(name: &str) -> R {
+    let dir = tempfile::tempdir()?;
+    let log = dir.path().join("out");
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["--exact", name, "--ignored", "--test-threads=1"])
+        .env(CHILD_TEST, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(&log)?)
+        .stderr(std::process::Stdio::from(std::fs::File::create(
+            dir.path().join("err"),
+        )?))
+        .spawn()?;
+    // At most 60 s: a pass that never ends fails here, not by hanging the run.
+    let end = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let text = format!(
+        "{}{}",
+        std::fs::read_to_string(&log).unwrap_or_default(),
+        std::fs::read_to_string(dir.path().join("err")).unwrap_or_default()
+    );
+    if !status.is_some_and(|s| s.success()) || !text.contains("test result: ok. 1 passed") {
+        return Err(format!("{name} in a child process: {status:?}\n{text}").into());
+    }
+    Ok(())
+}
+
+/// Set in the child process [`in_a_child`] runs: only there do the ignored tests below run.
+const CHILD_TEST: &str = "HOH_SPAWN_CHILD_TEST";
+
+fn in_child() -> bool {
+    std::env::var_os(CHILD_TEST).is_some()
+}
+
+/// Whether `pid` is on this process's main thread's `children` list (where the reaper looks, F3).
+fn on_main_list(pid: u32) -> bool {
+    let me = std::process::id();
+    std::fs::read_to_string(format!("/proc/self/task/{me}/children"))
+        .is_ok_and(|list| list.split_whitespace().any(|p| p == pid.to_string()))
+}
+
+fn is_zombie(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| rest.starts_with('Z')))
+        .unwrap_or(false)
+}
+
+/// Wait at most 10 s for `pid` to be a zombie on the main thread's list.
+fn zombie_on_main_list(pid: u32) -> bool {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !(is_zombie(pid) && on_main_list(pid)) {
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// A hold point the test controls: reached once, held until released.
+#[derive(Default)]
+struct Gate {
+    state: std::sync::Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+impl Gate {
+    fn hook(self: &Arc<Self>, at: hold::Point) -> hold::Hook {
+        let gate = self.clone();
+        Arc::new(move |point| {
+            if point == at {
+                let mut state = gate.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.0 = true;
+                gate.changed.notify_all();
+                let end = Instant::now() + Duration::from_secs(30);
+                while !state.1 && Instant::now() < end {
+                    state = gate
+                        .changed
+                        .wait_timeout(state, Duration::from_millis(50))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+            }
+        })
+    }
+
+    fn reached(&self) -> bool {
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.0 && Instant::now() < end {
+            state = self
+                .changed
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        state.0
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Run `start` on a helper thread that then exits (joined): what it started moves to the main thread's list (G1).
+fn on_a_thread_that_exits<T: Send + 'static>(start: impl FnOnce() -> T + Send + 'static) -> R<T> {
+    std::thread::spawn(start)
+        .join()
+        .map_err(|_| "the helper thread panicked".into())
+}
+
+#[test]
+fn a_start_whose_pidfd_cannot_be_opened_stays_registered_until_its_reaper_thread_waits() -> R {
+    in_a_child("spawn::tests::child_a_start_whose_pidfd_cannot_be_opened_stays_registered")
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_a_start_whose_pidfd_cannot_be_opened_stays_registered() -> R {
+    if !in_child() {
+        return Ok(());
+    }
+    become_subreaper()?;
+    let gate = Arc::new(Gate::default());
+    hold::set(Some(gate.hook(hold::Point::ChildSeen)));
+    let pid = on_a_thread_that_exits(|| {
+        let seen = std::sync::Mutex::new(0u32);
+        let refused = Helper::spawn_by(
+            Command::new("sleep")
+                .arg("0.2")
+                .stderr(std::process::Stdio::null()),
+            &|pid| {
+                *seen.lock().unwrap_or_else(PoisonError::into_inner) =
+                    pid.as_raw_pid().unsigned_abs();
+                Err(io::Error::from_raw_os_error(24))
+            },
+            Duration::ZERO,
+        );
+        (
+            refused.is_err(),
+            seen.into_inner().unwrap_or_else(PoisonError::into_inner),
+        )
+    })?;
+    let (refused, pid) = pid;
+    assert!(refused);
+    // Its reaper thread saw it exit and is held before its wait.
+    assert!(gate.reached(), "reap_child_later never saw it exit");
+    assert!(
+        zombie_on_main_list(pid),
+        "premise: a zombie on the main thread's list"
+    );
+    assert!(registered(pid).is_some(), "premise: still registered");
+    assert_eq!(
+        reap(),
+        Pass::NoCandidate,
+        "the pass took a registered child"
+    );
+    assert!(is_zombie(pid), "the pass reaped it");
+    gate.release();
+    let end = Instant::now() + Duration::from_secs(10);
+    while registered(pid).is_some() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    hold::set(None);
+    assert!(
+        registered(pid).is_none(),
+        "its registration outlived its wait"
+    );
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "its wait did not reap it"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_handed_over_leader_stays_registered_until_reap_later_reaps_it() -> R {
+    in_a_child("spawn::tests::child_a_handed_over_leader_stays_registered")
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_a_handed_over_leader_stays_registered() -> R {
+    if !in_child() {
+        return Ok(());
+    }
+    become_subreaper()?;
+    let gate = Arc::new(Gate::default());
+    hold::set(Some(gate.hook(hold::Point::LeaderSeen)));
+    let helper = on_a_thread_that_exits(|| {
+        Direct::plain().helper(Command::new("sleep").arg("0.2"), HelperStderr::Null)
+    })??;
+    let pid = helper.shared.pid();
+    assert!(helper.shared.hand_over(), "no reaper thread");
+    assert!(gate.reached(), "reap_later never saw it exit");
+    assert!(
+        zombie_on_main_list(pid),
+        "premise: a zombie on the main thread's list"
+    );
+    assert!(
+        registered(pid).is_some(),
+        "premise: still registered (the handle counts it reaped)"
+    );
+    assert_eq!(
+        reap(),
+        Pass::NoCandidate,
+        "the pass took a registered leader"
+    );
+    assert!(is_zombie(pid), "the pass reaped it");
+    gate.release();
+    let end = Instant::now() + Duration::from_secs(10);
+    while registered(pid).is_some() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    hold::set(None);
+    assert!(
+        registered(pid).is_none(),
+        "its registration outlived its wait"
+    );
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "reap_later did not reap it"
+    );
+    drop(helper);
+    Ok(())
+}
+
+#[test]
+fn a_registration_goes_when_nobody_will_wait() -> R {
+    in_a_child("spawn::tests::child_a_registration_goes_when_nobody_will_wait")
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_a_registration_goes_when_nobody_will_wait() -> R {
+    if !in_child() {
+        return Ok(());
+    }
+    become_subreaper()?;
+    let taken = |pid: u32, what: &str| -> R {
+        assert!(registered(pid).is_none(), "{what}: still registered");
+        assert!(
+            zombie_on_main_list(pid),
+            "{what}: premise, a zombie on the main thread's list"
+        );
+        assert!(
+            matches!(reap(), Pass::Reaped(n) if n >= 1),
+            "{what}: the next pass did not reap it"
+        );
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "{what}: left a zombie"
+        );
+        Ok(())
+    };
+    // No pidfd and no reaper thread: the thread's closure goes, with the registration.
+    NO_THREAD.store(true, std::sync::atomic::Ordering::SeqCst);
+    let pid = on_a_thread_that_exits(|| {
+        let seen = std::sync::Mutex::new(0u32);
+        let _ = Helper::spawn_by(
+            Command::new("sleep")
+                .arg("30")
+                .stderr(std::process::Stdio::null()),
+            &|pid| {
+                *seen.lock().unwrap_or_else(PoisonError::into_inner) =
+                    pid.as_raw_pid().unsigned_abs();
+                Err(io::Error::from_raw_os_error(24))
+            },
+            Duration::ZERO,
+        );
+        seen.into_inner().unwrap_or_else(PoisonError::into_inner)
+    })?;
+    NO_THREAD.store(false, std::sync::atomic::Ordering::SeqCst);
+    taken(pid, "no reaper thread")?;
+    // reap_later sees no exit: it returns, and the registration with it.
+    NOT_EXITED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let helper = on_a_thread_that_exits(|| {
+        Direct::plain().helper(Command::new("sleep").arg("0.1"), HelperStderr::Null)
+    })??;
+    let pid = helper.shared.pid();
+    assert!(helper.shared.hand_over());
+    let end = Instant::now() + Duration::from_secs(10);
+    while registered(pid).is_some() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    NOT_EXITED.store(false, std::sync::atomic::Ordering::SeqCst);
+    taken(pid, "reap_later saw no exit")?;
+    drop(helper);
+    // A child the host waits for itself, its handle dropped unwaited.
+    let child = on_a_thread_that_exits(|| {
+        Direct::plain().child(Command::new("true").env_remove(OWNER_ENV))
+    })??;
+    let pid = child.id();
+    drop(child);
+    taken(pid, "a handle dropped unwaited")?;
+    Ok(())
+}
+
+#[test]
+fn the_reaper_takes_an_adopted_zombie_and_never_a_registered_child() -> R {
+    in_a_child("spawn::tests::child_the_reaper_takes_an_adopted_zombie")
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_the_reaper_takes_an_adopted_zombie() -> R {
+    if !in_child() {
+        return Ok(());
+    }
+    become_subreaper()?;
+    // An orphan the subreaper adopts: sh starts a sleep in the background and exits; the sleep ends later.
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("orphan");
+    let mut sh = Direct::plain().child(
+        Command::new("sh")
+            .args([
+                "-c",
+                "sleep 0.2 & echo $! > \"$1.tmp\"; mv \"$1.tmp\" \"$1\"",
+                "orphan",
+            ])
+            .arg(&file),
+    )?;
+    sh.wait()?;
+    let orphan = u32::try_from(written_pid(&file)?)?;
+    // A registered child, started on a thread that exits, seen exited by its owner without consuming it.
+    let mut owned = on_a_thread_that_exits(|| {
+        Direct::plain().child(Command::new("sh").args(["-c", "exit 5"]))
+    })??;
+    let pid = owned.id();
+    assert!(
+        zombie_on_main_list(pid),
+        "premise: the registered child is a zombie on the main thread's list"
+    );
+    assert!(
+        zombie_on_main_list(orphan),
+        "premise: the adopted orphan is a zombie on the main thread's list"
+    );
+    assert!(
+        matches!(reap(), Pass::Reaped(1)),
+        "the pass did not take exactly the orphan"
+    );
+    assert!(
+        !std::path::Path::new(&format!("/proc/{orphan}")).exists(),
+        "the orphan's zombie stayed"
+    );
+    assert_eq!(
+        owned.wait()?.code(),
+        Some(5),
+        "the owner lost its child's status"
+    );
+    // Many starts and orphans at once while passes run: every owner gets its own status.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reaper = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = reap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+    };
+    let owners: Vec<_> = (0..16)
+        .map(|i| {
+            std::thread::spawn(move || -> Result<Vec<(i32, Option<i32>)>, String> {
+                let mut got = Vec::new();
+                for j in 0..8 {
+                    let code = (i * 8 + j) % 100;
+                    let mut child = Direct::plain()
+                        .child(
+                            Command::new("sh").args(["-c", &format!("(sleep 0.01) & exit {code}")]),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    got.push((code, child.wait().map_err(|e| e.to_string())?.code()));
+                }
+                Ok(got)
+            })
+        })
+        .collect();
+    let mut wrong = Vec::new();
+    for owner in owners {
+        let got = owner.join().map_err(|_| "an owner panicked")??;
+        wrong.extend(got.into_iter().filter(|(want, got)| Some(*want) != *got));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = reap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = reaper.join();
+    assert!(wrong.is_empty(), "owners got another status: {wrong:?}");
+    Ok(())
+}
+
+#[test]
+fn a_std_owner_gets_its_childs_exit_status_while_the_reaper_runs() -> R {
+    in_a_child("spawn::tests::child_a_std_owner_gets_its_childs_exit_status")
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_a_std_owner_gets_its_childs_exit_status() -> R {
+    if !in_child() {
+        return Ok(());
+    }
+    become_subreaper()?;
+    // git's and discovery's use: started in a group of its own, its exit seen without consuming it, its group killed,
+    // a pass, then the wait.
+    let mut child = on_a_thread_that_exits(|| {
+        Direct::plain().child(Command::new("sh").args(["-c", "exit 7"]).process_group(0))
+    })??;
+    let pid = child.id();
+    let group = Pid::from_raw(i32::try_from(pid)?).ok_or("pid")?;
+    assert!(
+        zombie_on_main_list(pid),
+        "premise: a zombie on the main thread's list"
+    );
+    assert!(matches!(
+        waitid(
+            WaitId::Pid(group),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG
+        ),
+        Ok(Some(_))
+    ));
+    let _ = kill_process_group(group, Signal::KILL);
+    let _ = reap();
+    assert_eq!(
+        child.wait()?.code(),
+        Some(7),
+        "the reaper took the owner's status"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_in_process_reaper_does_nothing_unless_a_subreaper() -> R {
+    // DCF35R-603: a pass in a process that is not a verified subreaper returns at once, reaping nothing.
+    if is_subreaper() {
+        return Err("the lib test process is a subreaper".into());
+    }
+    assert_eq!(reap(), Pass::NotSubreaper);
+    Ok(())
+}
+
+#[test]
+fn a_pass_with_no_candidate_lets_the_next_caller_run_within_two_passes() -> R {
+    in_a_child("spawn::tests::child_a_pass_with_no_candidate")
+}
+
+#[test]
+#[ignore = "run in a child process by its outer test"]
+fn child_a_pass_with_no_candidate() -> R {
+    if !in_child() {
+        return Ok(());
+    }
+    // DCF35R-602: "a pass is running" is cleared on every return, a pass with no candidate included.
+    become_subreaper()?;
+    assert_eq!(reap(), Pass::NoCandidate);
+    let at = Instant::now();
+    assert_eq!(reap(), Pass::NoCandidate);
+    assert!(
+        at.elapsed() < REAPER_WAIT * 2,
+        "a later caller waited {:?}",
+        at.elapsed()
+    );
+    Ok(())
 }

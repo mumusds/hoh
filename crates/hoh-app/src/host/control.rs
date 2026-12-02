@@ -934,18 +934,24 @@ fn git_run_limited<S: AsRef<std::ffi::OsStr>>(
     if let Some(marker) = ATTEMPT.with(|a| a.borrow().clone()) {
         command.env(super::processes::ATTEMPT_ENV, marker);
     }
-    let mut child = command
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
-        .args(args)
-        .current_dir(project)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .spawn()
+    // Registered in the host's spawn ledger with the owner it starts with (DC-FLAKE35).
+    let mut child = hoh_core::spawn::Direct::plain()
+        .child(
+            command
+                .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
+                .args(args)
+                .current_dir(project)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .process_group(0),
+        )
         .map_err(|e| format!("git {}: {e}", label))?;
-    let git = rustix::process::Pid::from_child(&child);
+    let git = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| format!("git {}: no pid", label))?;
     let mut stdout = match child.stdout.take() {
         Some(pipe) => match fcntl_getfl(pipe.as_fd())
             .and_then(|flags| fcntl_setfl(pipe.as_fd(), flags | OFlags::NONBLOCK))

@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 
 type R = Result<(), Box<dyn std::error::Error>>;
 
@@ -98,7 +98,9 @@ with subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[1:]], env={}) as ch
 "#;
 
 struct RealClient {
-    child: Child,
+    /// Started through the host's spawn ledger with no owner: an attempt's proof in this test binary does not count
+    /// its non-dumpable service parent (DC-FLAKE35 (b1)).
+    child: hoh_core::spawn::Owned,
     output: BufReader<ChildStdout>,
     identity: Identity,
 }
@@ -121,10 +123,8 @@ impl RealClient {
             command.arg(SERVICE_PARENT);
         }
         command.args([CLIENT, mode, address]);
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
+        let mut child = hoh_core::spawn::Direct::plain()
+            .child(command.stdin(Stdio::piped()).stdout(Stdio::piped()))?;
         let output = BufReader::new(child.stdout.take().ok_or("peer stdout")?);
         // Install the owner before any fallible handshake so failures/panics also close and reap it.
         let mut client = Self {

@@ -1659,16 +1659,23 @@ mod tests {
     }
 
     /// A python3 process with `marker` (if any) in its environment running `code`, once it printed its first line.
-    fn python(code: &str, marker: Option<&str>) -> std::io::Result<(std::process::Child, String)> {
+    /// Started through the host's spawn ledger (no owner unless `marker`): a real attempt's proof in this test binary
+    /// does not count its non-dumpable ones by (b1) (DC-FLAKE35); the `Outside` these tests build has no lineage, so it
+    /// counts them as before.
+    fn python(
+        code: &str,
+        marker: Option<&str>,
+    ) -> std::io::Result<(hoh_core::spawn::Owned, String)> {
         let mut command = std::process::Command::new("python3");
         command.args(["-c", code]).env_remove(ATTEMPT_ENV);
         if let Some(marker) = marker {
             command.env(ATTEMPT_ENV, marker);
         }
-        let mut child = command
-            .stdout(std::process::Stdio::piped())
-            .stdin(std::process::Stdio::null())
-            .spawn()?;
+        let mut child = hoh_core::spawn::Direct::plain().child(
+            command
+                .stdout(std::process::Stdio::piped())
+                .stdin(std::process::Stdio::null()),
+        )?;
         let mut line = String::new();
         if let Some(out) = child.stdout.take() {
             std::io::BufRead::read_line(&mut std::io::BufReader::new(out), &mut line)?;
