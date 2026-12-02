@@ -37,6 +37,7 @@ pub use pty::R;
 
 pub mod approval;
 pub mod group_exit;
+pub mod product_host;
 
 /// The product binary.
 pub const HOH: &str = env!("CARGO_BIN_EXE_hoh");
@@ -447,6 +448,8 @@ def developer(ident, cfg):
             sys.stderr.buffer.write(piece)
             left -= len(piece)
         sys.stderr.buffer.flush()
+    if d.get('shell'):
+        subprocess.run(['sh', '-c', d['shell']], check=True)
     time.sleep(float(d.get('seconds', 0)))
     if d.get('commit', True):
         with open('fake-work.txt', 'a', encoding='utf-8') as f:
@@ -1394,6 +1397,16 @@ impl World {
             json!({"seconds": d.seconds, "stderr_bytes": d.stderr_bytes, "stderr_marker": d.stderr_marker,
                 "status": d.status, "commit": d.commit}),
         )
+    }
+
+    /// A shell command the fake developer runs (and waits for) before it works [`Developer::seconds`] (DC-FLAKE35: one
+    /// that leaves a member of its group behind a parent that exits).
+    #[allow(
+        dead_code,
+        reason = "not every test binary that includes the world uses it"
+    )]
+    pub fn developer_shell(&self, shell: &str) -> R {
+        self.set(&["developer", "shell"], json!(shell))
     }
 
     /// The fake verifier `role`'s (qa or reviewer) settings.

@@ -618,9 +618,7 @@ impl Processes for HostProcesses {
             // Without a cgroup: Lost while its group number is in use; once no process has it, the rest of the proof
             // (decision 8d v7, M2T06R-600).
             _ => match number {
-                Some(pgid) if identity::number_free(pgid) => {
-                    (Box::new(control(Watch::Number(pgid))), false)
-                }
+                Some(pgid) if number_free(pgid) => (Box::new(control(Watch::Number(pgid))), false),
                 _ => (Box::new(Fixed(Look::Lost)), false),
             },
         })
@@ -682,7 +680,14 @@ struct AttemptControl {
 /// itself, alive in any group, which can make it again (M2T06R-700). Anything but ESRCH, EPERM included, means in use
 /// (M2T06R-558, [`identity::number_free`]).
 fn group_lives(pgid: u32) -> bool {
-    !identity::number_free(pgid)
+    !number_free(pgid)
+}
+
+/// [`identity::number_free`], after a pass of the product host's reaper: a member it adopted and that has died no
+/// longer holds the number (DC-FLAKE35; nothing in a process that is not a subreaper).
+pub(super) fn number_free(pgid: u32) -> bool {
+    super::reaper::before_observing();
+    identity::number_free(pgid)
 }
 
 impl ProcessControl for AttemptControl {

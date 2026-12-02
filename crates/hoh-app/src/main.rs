@@ -111,7 +111,9 @@ fn host(args: &[OsString]) -> u8 {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let segment_bytes = effective.observability.log_segment_bytes;
     let segments = effective.observability.log_segments;
-    let config = hoh_app::host::HostConfig::product(&project, effective, gate, path);
+    let mut config = hoh_app::host::HostConfig::product(&project, effective, gate, path);
+    // Only the product's host is a subreaper and reaps what it adopts (DC-FLAKE35, docs/adr/ADR-021.md decision 8d).
+    config.subreaper = true;
     let log = project.join(".hoh/host.log");
     let mut logging = None;
     let code = runtime.block_on(hoh_app::host::run_ready(config, || {

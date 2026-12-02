@@ -382,6 +382,20 @@ mod scan {
     /// lines, why).
     const ALLOWED: &[(&str, &str, usize, &str)] = &[
         (
+            "hoh-app/src/host/reaper.rs",
+            "let task = tokio::spawn(async move {",
+            1,
+            "the product host's reaper task (DC-FLAKE35, DCF35R-605): not counted on purpose, so the stop's last group \
+             waits still have it; Host::shutdown stops it after Begun::stop; it writes nothing, only reaps adopted zombies",
+        ),
+        (
+            "hoh-app/src/host/reaper.rs",
+            "tokio::task::spawn_blocking(hoh_core::spawn::reap)",
+            1,
+            "the reaper task's bounded pass (DC-FLAKE35, DCF35R-605): only reaps adopted zombies that have no \
+             registration, writes nothing, and the task awaits it",
+        ),
+        (
             "hoh-app/src/host/mod.rs",
             "http::serve(",
             2,

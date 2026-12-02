@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 )]
 mod lineage;
 
-pub(super) use lineage::{Launcher, Lineage, Reason, Verdict};
+pub(super) use lineage::{Launcher, Lineage, Me, Reason, Verdict, floor_now};
 
 /// The environment variable an executor starts an attempt's leader with, its value [`super::Work::marker`] (the
 /// project's id and the attempt's). Every descendant inherits it, so the attempt's processes are found wherever they
@@ -561,9 +561,8 @@ fn name_of(root: &Path, pid: u32) -> Vec<u8> {
 /// How many characters of a holder's name are shown at most (a name is at most 15 bytes).
 const NAME_AT_MOST: usize = 16;
 
-/// What a holder's name shows instead of a character it cannot show. The design note says U+FFFD, which the UI glyph
-/// inventory (REQ-015) does not list and no product text draws; ASCII until the lead decides
-/// (`.hoh-dev/self-tests/dc-flake35/impl-questions.md`, Q1).
+/// What a holder's name shows instead of a character it cannot show: ASCII `?`, not U+FFFD, which the UI glyph inventory
+/// (REQ-015) does not list (the lead's decision on Q1, 2026-12-02; docs/adr/ADR-021.md decision 8d, DC-FLAKE35).
 const UNSHOWN: char = '?';
 
 /// A name a process set itself, safe to show: each sequence of bytes that is not UTF-8, every control character (C0,

@@ -118,7 +118,9 @@ pub(super) fn inspect(row: &UnfinishedRow) -> Seen {
 /// looks again). An empty group alone is not enough: process `n`, alive in another group, can make it again (-700).
 fn seen(state: AttemptState, number: Option<u32>, found: std::io::Result<Presence>) -> Seen {
     let unconfirmed = |basis: &str, finding: String| match number {
-        Some(pgid) if identity::number_free(pgid) => Seen::Gone(format!("{basis}_group_empty")),
+        Some(pgid) if super::control::number_free(pgid) => {
+            Seen::Gone(format!("{basis}_group_empty"))
+        }
         _ => Seen::Uncertain(finding),
     };
     match found {
