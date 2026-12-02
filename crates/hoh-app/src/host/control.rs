@@ -5,7 +5,7 @@
 
 use super::cgroup::{AttemptGroup, Tracking};
 use super::http::Shared;
-use super::processes::{HostSource, Launcher, LineageSource, Me, Outside, Proof};
+use super::processes::{HeldBook, HostSource, Launcher, LineageSource, Me, Outside, Proof};
 use super::runner::{Entry, Executor, Work};
 use hoh_agents::identity::{self, Presence};
 use hoh_core::cancel::{Canceller, Look, ProcessControl, Processes, Signal};
@@ -481,6 +481,8 @@ async fn cancel(common: &Arc<Common>, run_id: &str) {
                 launchers,
                 me: common.shared.me.clone(),
                 source: HostSource::of(&common.shared),
+                run_id: run_id.to_owned(),
+                book: common.shared.held.clone(),
             });
             if !whole_run {
                 for attempt in &attempts {
@@ -546,6 +548,9 @@ struct HostProcesses {
     me: Option<Me>,
     /// The live source of the other owners' roots (DC-FLAKE35, DCF35R-300).
     source: Arc<dyn LineageSource>,
+    /// The run cancelled, and where what holds each attempt's proof is kept for getRun (DC-FLAKE35).
+    run_id: String,
+    book: Arc<HeldBook>,
 }
 
 impl Processes for HostProcesses {
@@ -614,6 +619,10 @@ impl Processes for HostProcesses {
                 outside: outside.clone(),
                 cgroup: cgroup.clone(),
                 term_incomplete: false,
+                counted: false,
+                run_id: self.run_id.clone(),
+                attempt_id: attempt.attempt_id.clone(),
+                book: self.book.clone(),
             }
         };
         // The recorded pid, which is the group's number while anything of the group is left.
@@ -697,6 +706,13 @@ struct AttemptControl {
     cgroup: Option<AttemptGroup>,
     /// Its last SIGTERM's walk of the cgroup did not reach the whole subtree (CGW-50).
     term_incomplete: bool,
+    /// Whether the last look's scan counted for the proof (made once the group and its cgroup were empty): only then
+    /// does what held it hold the proof (DC-FLAKE35).
+    counted: bool,
+    /// Its run and itself, and where what holds its proof is kept for getRun (DC-FLAKE35).
+    run_id: String,
+    attempt_id: String,
+    book: Arc<HeldBook>,
 }
 
 /// Whether group number `pgid` may still have a member, now or later: a process in that group, or process `pgid`
@@ -715,6 +731,7 @@ pub(super) fn number_free(pgid: u32) -> bool {
 
 impl ProcessControl for AttemptControl {
     fn look(&mut self) -> Look {
+        self.counted = false;
         // One look at a group watched by its leader's identity.
         let found = match &self.group {
             Watch::Found(found) => Some((found.look(), found.identity.pid)),
@@ -744,21 +761,25 @@ impl ProcessControl for AttemptControl {
         let Ok(mut outside) = self.outside.lock() else {
             return Look::Held;
         };
-        if let Some(cgroup) = &self.cgroup {
-            // The group empty, the cgroup empty, and then the marker scan's proof (decision 8d v6, v7).
-            let emptied = group == Look::Empty && cgroup.proof() == Proof::Done;
-            if !emptied {
-                return look_at(Look::Held, &mut outside);
-            }
-            return match look_at(Look::Empty, &mut outside) {
-                Look::Empty => {
-                    cgroup.remove();
-                    Look::Empty
-                }
-                other => other,
-            };
+        // With a cgroup: the group empty, the cgroup empty, and then the marker scan's proof (decision 8d v6, v7).
+        let group = match &self.cgroup {
+            Some(cgroup) if group == Look::Empty && cgroup.proof() == Proof::Done => Look::Empty,
+            Some(_) => Look::Held,
+            None => group,
+        };
+        let look = look_at(group, &mut outside);
+        if look == Look::Empty
+            && let Some(cgroup) = &self.cgroup
+        {
+            cgroup.remove();
         }
-        look_at(group, &mut outside)
+        // What holds the proof is said only of a scan that counted for it (DC-FLAKE35).
+        self.counted = group == Look::Empty;
+        if self.counted {
+            self.book
+                .saw(&self.run_id, &self.attempt_id, outside.holders());
+        }
+        look
     }
 
     fn send(&mut self, signal: Signal) -> bool {
@@ -802,6 +823,15 @@ impl ProcessControl for AttemptControl {
 
     fn sigterm_incomplete(&mut self) -> bool {
         self.term_incomplete
+    }
+
+    fn held(&mut self) -> Option<hoh_core::cancel::Held> {
+        if !self.counted {
+            return None;
+        }
+        let outside = self.outside.lock().ok()?;
+        let holders = outside.holders();
+        (!holders.is_empty()).then(|| holders.for_cancel())
     }
 }
 
@@ -1538,6 +1568,10 @@ mod tests {
                 outside: Arc::new(Mutex::new(Outside::new("p1/A1"))),
                 cgroup: None,
                 term_incomplete: false,
+                counted: false,
+                run_id: "R".to_owned(),
+                attempt_id: "A1".to_owned(),
+                book: Arc::default(),
             };
             assert_eq!(control.send(Signal::Native), reached, "reached: {reached}");
         }
@@ -1573,6 +1607,10 @@ mod tests {
             )),
             cgroup: Some(AttemptGroup::witnessed(cgroup.path(), &at)?),
             term_incomplete: false,
+            counted: false,
+            run_id: "R".to_owned(),
+            attempt_id: "A1".to_owned(),
+            book: Arc::default(),
         };
         std::fs::set_permissions(at.join("shut"), std::fs::Permissions::from_mode(0o000))?;
         control.send(Signal::Term);
@@ -1601,6 +1639,10 @@ mod tests {
             )),
             cgroup: Some(AttemptGroup::witnessed(cgroup.path(), cgroup.path())?),
             term_incomplete: false,
+            counted: false,
+            run_id: "R".to_owned(),
+            attempt_id: "A1".to_owned(),
+            book: Arc::default(),
         };
         assert_eq!(control.look(), Look::Held, "populated");
         std::fs::set_permissions(&events, std::fs::Permissions::from_mode(0o000))?;
@@ -1656,6 +1698,8 @@ mod tests {
             launchers: BTreeMap::new(),
             me: None,
             source: Arc::new(crate::host::processes::Unread),
+            run_id: "R".to_owned(),
+            book: Arc::default(),
         };
         let row = AttemptRow {
             attempt_id: "A1".to_owned(),
@@ -1771,6 +1815,8 @@ mod tests {
             launchers: BTreeMap::new(),
             me: None,
             source: Arc::new(crate::host::processes::Unread),
+            run_id: "R".to_owned(),
+            book: Arc::default(),
         };
         let mut row = running_row(None);
         row.state = AttemptState::Starting;
@@ -1807,6 +1853,8 @@ mod tests {
                 launchers: BTreeMap::new(),
                 me: None,
                 source: Arc::new(crate::host::processes::Unread),
+                run_id: "R".to_owned(),
+                book: Arc::default(),
             };
             for _ in 0..3 {
                 let (mut control, _) = processes.control(&running_row(None)).ok_or("no control")?;
@@ -1833,6 +1881,8 @@ mod tests {
             launchers: BTreeMap::new(),
             me: None,
             source: Arc::new(crate::host::processes::Unread),
+            run_id: "R".to_owned(),
+            book: Arc::default(),
         };
         let mut child = std::process::Command::new("sh")
             .args(["-c", "read -r x"])
@@ -1872,6 +1922,8 @@ mod tests {
             launchers: BTreeMap::new(),
             me: None,
             source: Arc::new(crate::host::processes::Unread),
+            run_id: "R".to_owned(),
+            book: Arc::default(),
         };
         let mut child = std::process::Command::new("sh")
             .args(["-c", "read -r x"])
@@ -1890,6 +1942,10 @@ mod tests {
             )),
             cgroup: Some(AttemptGroup::witnessed(cgroup.path(), cgroup.path())?),
             term_incomplete: false,
+            counted: false,
+            run_id: "R".to_owned(),
+            attempt_id: "A1".to_owned(),
+            book: Arc::default(),
         };
         let held: Vec<Look> = (0..3).map(|_| watched.look()).collect();
         drop(child.stdin.take());
@@ -1922,6 +1978,10 @@ mod tests {
             )),
             cgroup: Some(AttemptGroup::witnessed(cgroup.path(), cgroup.path())?),
             term_incomplete: false,
+            counted: false,
+            run_id: "R".to_owned(),
+            attempt_id: "A1".to_owned(),
+            book: Arc::default(),
         };
         let living: Vec<Look> = (0..3).map(|_| control.look()).collect();
         drop(child.stdin.take());

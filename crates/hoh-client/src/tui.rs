@@ -573,6 +573,7 @@ pub fn attach(project: &Path, host: HostInfo, run: &Value, state: &State) -> u8 
     app.projection(run);
     load_inputs_history(&mut app, &conn, run);
     app.tracking(&run["projection"]["degraded_tracking"]);
+    app.proof_held(&run["projection"]["proof_held"]);
     run_with(app, state, &conn, Some(link))
 }
 
@@ -777,6 +778,7 @@ fn refresh_snapshot(app: &mut App, link: &Link) {
         };
         load_inputs_history(app, &conn, &run);
         app.tracking(&run["projection"]["degraded_tracking"]);
+        app.proof_held(&run["projection"]["proof_held"]);
     }
 }
 
@@ -1087,6 +1089,7 @@ fn attach_to(
     app.projection(&run);
     load_inputs_history(app, conn, &run);
     app.tracking(&run["projection"]["degraded_tracking"]);
+    app.proof_held(&run["projection"]["proof_held"]);
     if let Ok(runs) = conn.runs() {
         app.list(&runs);
     }

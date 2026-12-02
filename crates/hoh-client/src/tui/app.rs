@@ -1102,8 +1102,9 @@ struct InputPaging {
     in_flight: bool,
 }
 
-/// The run a client is attached to, with how many of its events it received and the latest one's seq, and its attempts
-/// tracked by the degraded /proc scan (docs/adr/ADR-021.md decision 8d, M2T06R-560).
+/// The run a client is attached to, with how many of its events it received and the latest one's seq, its attempts
+/// tracked by the degraded /proc scan (docs/adr/ADR-021.md decision 8d, M2T06R-560), and how many processes hold each
+/// of its attempts' termination proof (DC-FLAKE35).
 #[derive(Debug)]
 struct Attached {
     snapshot: Value,
@@ -1132,6 +1133,7 @@ struct Attached {
     /// The newest getRun watermark seen. Every event committed before it was committed before
     /// a later Enter, so it bounds the echo heuristic (M4T02S4-109). Not used for stale.
     seen_watermark: i64,
+    held: std::collections::BTreeMap<String, usize>,
 }
 
 /// A public block id is resolved. An event id is resolved only with a non-empty
@@ -1154,6 +1156,46 @@ fn newest_resolved_block(run: &Attached) -> Option<String> {
 
 /// The built-in default mode (REQ-001; docs/adr/ADR-022.md decision 6).
 const DEFAULT_MODE: &str = "AUTO";
+
+/// How many processes `holders` and `more` of `value` name (DC-FLAKE35).
+fn holders_count(value: &Value) -> usize {
+    value["holders"].as_array().map_or(0, Vec::len)
+        + value["more"]
+            .as_u64()
+            .and_then(|m| usize::try_from(m).ok())
+            .unwrap_or(0)
+}
+
+/// What an event's `holders` and `more` say, as its message line shows them: each process's pid, name and reason, the
+/// host's cleaned name shown with any control character as `?` all the same (DC-FLAKE35).
+fn holders_line(payload: &Value) -> String {
+    let shown = |text: &str| -> String {
+        text.chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect()
+    };
+    let holders: Vec<String> = payload["holders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            let reason = shown(h["reason"].as_str().unwrap_or("原因未记录"));
+            match h["pid"].as_u64() {
+                Some(pid) => format!(
+                    "pid {pid} {}（{reason}）",
+                    shown(h["comm"].as_str().unwrap_or_default())
+                ),
+                None => format!("（{reason}）"),
+            }
+        })
+        .collect();
+    let more = payload["more"].as_u64().unwrap_or(0);
+    match (holders.is_empty(), more) {
+        (true, 0) => "不再在等具体的进程".to_owned(),
+        (_, 0) => format!("在等 {}", holders.join("、")),
+        _ => format!("在等 {} 等，另 {more} 个", holders.join("、")),
+    }
+}
 
 /// The mode the top bar shows for `project`: its configuration's `default_mode`, or the built-in one when it has no
 /// configuration file or an invalid one (ADR-014; docs/adr/ADR-022.md decision 6, M2T07R-355).
@@ -1662,6 +1704,7 @@ impl App {
             caught: false,
             refresh_pending: false,
             seen_watermark: 0,
+            held: std::collections::BTreeMap::new(),
         });
         self.pending_inputs_page = None;
         self.messages.clear();
@@ -2043,9 +2086,41 @@ impl App {
                     "#{seq} {kind}：{attempt} 的进程跟踪降级为 proc（{}）",
                     payload["reason"].as_str().unwrap_or("原因未记录")
                 )
+            } else if let Some(attempt) = payload["attempt_id"].as_str()
+                && payload["holders"].is_array()
+            {
+                // What holds an attempt's termination proof (DC-FLAKE35): its count replaced, and which processes said.
+                let count = holders_count(payload);
+                if count == 0 {
+                    run.held.remove(attempt);
+                } else {
+                    run.held.insert(attempt.to_owned(), count);
+                }
+                format!(
+                    "#{seq} {kind}：{attempt} 的终结证明{}",
+                    holders_line(payload)
+                )
             } else {
                 format!("#{seq} {kind}")
             };
+            // An attempt's proof ended (proven, or its end recorded without holders), or the run ended: nothing waits.
+            if let Some(attempt) = payload["attempt_id"].as_str()
+                && (matches!(
+                    kind,
+                    "cancel.reaped" | "runner.outside" | "runner.reaped" | "runner.cgroup_reaped"
+                ) || (kind == "reconcile.attempt" && !payload["holders"].is_array()))
+            {
+                run.held.remove(attempt);
+            }
+            if kind == "run.cancelled"
+                || (kind == "run.result"
+                    && serde_json::from_value::<hoh_core::protocol::RunState>(
+                        payload["state"].clone(),
+                    )
+                    .is_ok_and(hoh_core::lifecycle::Lifecycle::is_terminal))
+            {
+                run.held.clear();
+            }
             (
                 kind.to_owned(),
                 line,
@@ -2188,6 +2263,21 @@ impl App {
                     .flatten()
                     .filter_map(|d| d["attempt_id"].as_str().map(str::to_owned)),
             );
+        }
+    }
+
+    /// What holds the attached run's attempts' termination proofs, as getRun's `projection.proof_held` lists them
+    /// (DC-FLAKE35); its events replace them from then on.
+    pub fn proof_held(&mut self, held: &Value) {
+        if let Some(run) = self.run.as_mut() {
+            for entry in held.as_array().into_iter().flatten() {
+                if let Some(attempt) = entry["attempt_id"].as_str() {
+                    match holders_count(entry) {
+                        0 => run.held.remove(attempt),
+                        count => run.held.insert(attempt.to_owned(), count),
+                    };
+                }
+            }
         }
     }
 
@@ -4307,8 +4397,13 @@ impl App {
                 } else {
                     format!(" · 跟踪降级 {}", run.degraded.len())
                 };
+                // What holds its attempts' termination proofs (DC-FLAKE35).
+                let held = match run.held.values().sum::<usize>() {
+                    0 => String::new(),
+                    waiting => format!(" · 证明等待 {waiting}"),
+                };
                 format!(
-                    " {} │ 事件 {} · #{}{stale}{degraded} │ Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出",
+                    " {} │ 事件 {} · #{}{stale}{degraded}{held} │ Enter 发送 · ↑↓ 历史 · Ctrl+R 搜索 · Ctrl+C 清空/退出",
                     self.mode(),
                     run.events,
                     run.last,
