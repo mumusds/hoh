@@ -1,4 +1,4 @@
-//! `probe::closed` (docs/adr/ADR-043.md decision 2, "Codex App Server 的封闭比较", CR049-100/205/400): inside the probe's
+//! `probe::closed` (docs/adr/ADR-043.md decision 2, the closed comparison of the Codex App Server, CR049-100/205/400): inside the probe's
 //! schema reading, with its budget, which App Server families the tested `ServerNotification.json` selects (decision 3)
 //! and, for each, whether the reviewed subgraph it describes equals the family's reviewed snapshot. The subgraph is the
 //! root `properties` (`envelope`), the `oneOf` branch of every mapped method (`method/<m>`), `ThreadItem` without its

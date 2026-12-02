@@ -1,4 +1,4 @@
-//! The public-stream case groups against docs/adr/ADR-043.md (decisions 1–3, the test plan's TEST-027-01/02 rows):
+//! The public-stream case groups against docs/adr/ADR-043.md (decisions 1 to 3, the test plan's TEST-027-01/02 rows):
 //! the reviewed family table and its refusals, deterministic selection with the fixed sentinel, every family's cases
 //! against their hand-written expectations (and mutants of them that must fail), the reviewed key sets, and the summary
 //! a restart reads from the recorded `{case, status}` list alone.
