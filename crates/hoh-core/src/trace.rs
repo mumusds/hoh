@@ -251,82 +251,122 @@ pub fn export(input: &Input) -> Value {
     })
 }
 
-/// Facts a chain already has. The classifier does not discover them and does not rewrite [`export`].
+/// ChainFacts and everything that builds one or changes its fields (DC-T06S2d item 1): the type with its private fields
+/// and read accessors, [`result_facts`], [`evidence_facts`], the export's copied broken shape and the merge of one
+/// node's facts, and nothing else (a structural test pins its items). Field privacy at this module's boundary is the
+/// guard: the rest of `trace` (its parent) and every other module only read the facts through the accessors. Each
+/// spelling below is written in this parent module, around the real `trace/facts.rs`, and does not compile. A read
+/// through the accessors, the merge and the copied broken shape, in the same place, does:
 ///
-/// Its fields are private (DC-T06S2c): in this module only [`result_facts`], [`evidence_facts`], the export's copied
-/// broken shape and the merge of one node's facts build one (a source guard checks that); outside it, under any name,
-/// no struct literal, functional update or field write compiles. Codex's alias spelling (M4T06S2-301):
-///
-/// ```compile_fail,E0451
-/// use hoh_core::trace::ChainFacts as ReviewerFacts;
-/// fn reviewer_alternate_facts(f: ReviewerFacts) -> ReviewerFacts {
-///     ReviewerFacts { broken: false, ..f }
+/// ```
+/// mod trace {
+///     pub use hoh_core::trace::{Binding, EvidenceChain};
+///     mod facts {
+///         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/trace/facts.rs"));
+///     }
+///     pub use facts::{ChainFacts, evidence_facts};
+///     pub fn reads(f: ChainFacts) -> (bool, bool, bool) {
+///         let f = f.merged(facts::LISTED_BROKEN);
+///         (f.stale(), f.orphan(), f.broken())
+///     }
+/// }
+/// fn main() {
+///     let f = trace::evidence_facts(&trace::EvidenceChain {
+///         binding: trace::Binding { revision: Some(1), candidate_state: Some("FROZEN"), current: true },
+///         outcome: "PASS",
+///         artifact: true,
+///         results: &[(1, "PASS")],
+///     });
+///     assert_eq!((f.stale(), f.orphan(), f.broken()), (false, false, false));
+///     assert_eq!(trace::reads(f), (false, false, true));
 /// }
 /// ```
 ///
-/// ```compile_fail,E0451
-/// let _ = hoh_core::trace::ChainFacts { stale: false, orphan: false, broken: false };
-/// ```
+/// Codex's tuple assignment (M4T06S2-400, its mutant E):
 ///
 /// ```compile_fail,E0616
-/// fn again(mut f: hoh_core::trace::ChainFacts) -> hoh_core::trace::ChainFacts {
-///     f.broken = false;
-///     f
-/// }
+/// # mod trace {
+/// #     pub use hoh_core::trace::{Binding, EvidenceChain};
+/// #     mod facts {
+/// #         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/trace/facts.rs"));
+/// #     }
+///     fn reviewer_rederive(mut f: facts::ChainFacts) -> facts::ChainFacts {
+///         (f.broken,) = (false,);
+///         f
+///     }
+/// # }
+/// # fn main() {}
 /// ```
 ///
-/// Its facts are read through its accessors:
+/// Codex's macro taking the field's name (M4T06S2-400, its mutant F):
 ///
+/// ```compile_fail,E0616
+/// # mod trace {
+/// #     pub use hoh_core::trace::{Binding, EvidenceChain};
+/// #     mod facts {
+/// #         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/trace/facts.rs"));
+/// #     }
+///     macro_rules! reviewer_set_fact {
+///         ($f:ident, $field:ident) => { $f.$field = false; };
+///     }
+///     fn reviewer_rederive(mut f: facts::ChainFacts) -> facts::ChainFacts {
+///         reviewer_set_fact!(f, broken);
+///         f
+///     }
+/// # }
+/// # fn main() {}
 /// ```
-/// use hoh_core::trace::{Binding, EvidenceChain, TraceLabel, evidence_facts, label};
-/// let facts = evidence_facts(&EvidenceChain {
-///     binding: Binding { revision: Some(1), candidate_state: Some("FROZEN"), current: true },
-///     outcome: "PASS",
-///     artifact: false,
-///     results: &[(1, "PASS")],
-/// });
-/// assert!(facts.broken() && !facts.stale() && !facts.orphan());
-/// assert_eq!(label(facts), TraceLabel::Broken);
+///
+/// A struct literal:
+///
+/// ```compile_fail,E0451
+/// # mod trace {
+/// #     pub use hoh_core::trace::{Binding, EvidenceChain};
+/// #     mod facts {
+/// #         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/trace/facts.rs"));
+/// #     }
+///     fn again() -> facts::ChainFacts {
+///         facts::ChainFacts { stale: false, orphan: false, broken: false }
+///     }
+/// # }
+/// # fn main() {}
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChainFacts {
-    stale: bool,
-    orphan: bool,
-    broken: bool,
-}
+///
+/// A functional update, here under Codex's alias (M4T06S2-301):
+///
+/// ```compile_fail,E0451
+/// # mod trace {
+/// #     pub use hoh_core::trace::{Binding, EvidenceChain};
+/// #     mod facts {
+/// #         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/trace/facts.rs"));
+/// #     }
+///     use self::facts::ChainFacts as ReviewerFacts;
+///     fn reviewer_alternate_facts(f: ReviewerFacts) -> ReviewerFacts {
+///         ReviewerFacts { broken: false, ..f }
+///     }
+/// # }
+/// # fn main() {}
+/// ```
+///
+/// A field write:
+///
+/// ```compile_fail,E0616
+/// # mod trace {
+/// #     pub use hoh_core::trace::{Binding, EvidenceChain};
+/// #     mod facts {
+/// #         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/trace/facts.rs"));
+/// #     }
+///     fn again(mut f: facts::ChainFacts) -> facts::ChainFacts {
+///         f.broken = false;
+///         f
+///     }
+/// # }
+/// # fn main() {}
+/// ```
+mod facts;
 
-impl ChainFacts {
-    /// Under another revision than the run's, or on a STALE candidate.
-    pub fn stale(self) -> bool {
-        self.stale
-    }
-
-    /// A PASS or DEGRADED bound to a candidate that is not the current one, or to another revision.
-    pub fn orphan(self) -> bool {
-        self.orphan
-    }
-
-    /// A link of the chain is missing or unusable.
-    pub fn broken(self) -> bool {
-        self.broken
-    }
-
-    /// One node's facts with another's of the same node: each fact either holds. Derives nothing.
-    fn merged(self, other: Self) -> Self {
-        Self {
-            stale: self.stale || other.stale,
-            orphan: self.orphan || other.orphan,
-            broken: self.broken || other.broken,
-        }
-    }
-}
-
-/// An export `broken` entry's node: broken by the export's own statement, copied as it is.
-const LISTED_BROKEN: ChainFacts = ChainFacts {
-    stale: false,
-    orphan: false,
-    broken: true,
-};
+use facts::LISTED_BROKEN;
+pub use facts::{ChainFacts, evidence_facts, result_facts};
 
 /// The one trace label (REQ-013 AC-013-03). Priority is stale, then orphan, then broken, then current.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,11 +395,11 @@ impl TraceLabel {
 
 /// One label for `facts`. A new revision's stale fact wins over an old PASS that is also orphan or broken.
 pub fn label(facts: ChainFacts) -> TraceLabel {
-    if facts.stale {
+    if facts.stale() {
         TraceLabel::Stale
-    } else if facts.orphan {
+    } else if facts.orphan() {
         TraceLabel::Orphan
-    } else if facts.broken {
+    } else if facts.broken() {
         TraceLabel::Broken
     } else {
         TraceLabel::Current
@@ -378,33 +418,6 @@ pub struct Binding<'a> {
     pub current: bool,
 }
 
-/// The facts of one acceptance result of spec revision `spec_revision` with `status` under `binding`, bound to the
-/// evidence rows `evidence` (its row's evidence_id: one, or none when that row is missing): the one rule of the trace
-/// export's `stale` and `orphan`, the evidence route's per-result flags, the result nodes' labels (DC-T06S2b) and the
-/// acceptance count (DC-T06S2c). Stale: under another revision than the run's, or on a STALE candidate (REQ-032
-/// behaviour 5, every acceptance node of an old revision). Orphan: a PASS or DEGRADED bound to a candidate that is not
-/// the current one, or to another revision. Broken: a status that is not PASS or DEGRADED (CR-028 §3 rule 2: only PASS,
-/// or a compliant DEGRADED, counts), no evidence row, or a bound evidence row broken by its own facts
-/// ([`evidence_facts`]: its candidate unknown or INVALID, its outcome not PASS or DEGRADED, its ArtifactRef unresolved):
-/// a result's chain is its evidence's too (AC-013-03, CR-028 §3: a broken reference is no usable evidence). Stale and
-/// orphan read only the result's own row.
-pub fn result_facts(
-    binding: &Binding<'_>,
-    spec_revision: i64,
-    status: &str,
-    evidence: &[EvidenceChain<'_>],
-) -> ChainFacts {
-    let passing = matches!(status, "PASS" | "DEGRADED");
-    let other_revision = Some(spec_revision) != binding.revision;
-    ChainFacts {
-        stale: other_revision || binding.candidate_state == Some("STALE"),
-        orphan: passing && (!binding.current || other_revision),
-        broken: !passing
-            || evidence.is_empty()
-            || evidence.iter().any(|e| evidence_facts(e).broken),
-    }
-}
-
 /// An evidence row as its chain is made: its candidate's binding, its outcome, whether its ArtifactRef resolves, and
 /// the (spec revision, status) of each of its acceptance results (none when only its own facts are wanted: a result's
 /// bound evidence).
@@ -414,29 +427,6 @@ pub struct EvidenceChain<'a> {
     pub outcome: &'a str,
     pub artifact: bool,
     pub results: &'a [(i64, &'a str)],
-}
-
-/// The facts of one evidence row (REQ-013 AC-013-03; DC-T06S2b): the one derivation the evidence route's diagnostic and
-/// the trace's evidence nodes share. Stale and orphan are its results' ([`result_facts`]), and stale also when its
-/// candidate is STALE. Broken: its candidate is unknown or INVALID (vetoed), its outcome is not PASS or DEGRADED, or its
-/// ArtifactRef does not resolve.
-pub fn evidence_facts(chain: &EvidenceChain<'_>) -> ChainFacts {
-    let state = chain.binding.candidate_state;
-    let mut facts = ChainFacts {
-        stale: state == Some("STALE"),
-        orphan: false,
-        broken: matches!(state, None | Some("INVALID"))
-            || !matches!(chain.outcome, "PASS" | "DEGRADED")
-            || !chain.artifact,
-    };
-    for &(spec_revision, status) in chain.results {
-        // Its results' stale and orphan, which read only their rows; their broken is this row's own (above), so they
-        // are bound to no evidence here.
-        let result = result_facts(&chain.binding, spec_revision, status, &[]);
-        facts.stale |= result.stale;
-        facts.orphan |= result.orphan;
-    }
-    facts
 }
 
 /// Evidence row `row` of an export as its own link, as a result binds it: its candidate's binding (`binding` of its

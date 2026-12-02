@@ -175,6 +175,36 @@ fn an_ac_without_a_test_is_broken_for_its_missing_test() {
     );
 }
 
+/// Facts (`stale`, `orphan`, `broken`) as the trace derives them: only `trace/facts.rs` builds a ChainFacts (DC-T06S2d
+/// item 1), so each combination comes from an evidence row whose chain has exactly those facts, checked through the
+/// accessors.
+fn facts(stale: bool, orphan: bool, broken: bool) -> ChainFacts {
+    // Stale: its result is of revision 1 (the run's is 2); orphan: a PASS on a candidate that is not the current one;
+    // broken: its outcome is FAIL.
+    let results: &[(i64, &str)] = match (stale, orphan) {
+        (true, true) => &[(1, "PASS")],
+        (true, false) => &[(1, "FAIL")],
+        (false, true) => &[(2, "PASS")],
+        (false, false) => &[],
+    };
+    let facts = evidence_facts(&EvidenceChain {
+        binding: Binding {
+            revision: Some(2),
+            candidate_state: Some("FROZEN"),
+            current: !orphan,
+        },
+        outcome: if broken { "FAIL" } else { "PASS" },
+        artifact: true,
+        results,
+    });
+    assert_eq!(
+        (facts.stale(), facts.orphan(), facts.broken()),
+        (stale, orphan, broken),
+        "the chain has the wanted facts"
+    );
+    facts
+}
+
 #[test]
 fn s2_trace_label_priority_stale_over_orphan_over_broken() {
     let cases = [
@@ -188,11 +218,7 @@ fn s2_trace_label_priority_stale_over_orphan_over_broken() {
         (false, false, false, TraceLabel::Current),
     ];
     for (stale, orphan, broken, want) in cases {
-        let got = label(ChainFacts {
-            stale,
-            orphan,
-            broken,
-        });
+        let got = label(facts(stale, orphan, broken));
         assert_eq!(got, want, "{stale} {orphan} {broken}");
         assert_eq!(got.counts_as_accepted(), want == TraceLabel::Current);
         assert_eq!(got.as_str(), want.as_str());
@@ -205,11 +231,7 @@ fn s2_label_node_preserves_id_and_seq() {
         NodeKind::Result,
         "AC-OR@1/c-old",
         Some(42),
-        ChainFacts {
-            stale: true,
-            orphan: true,
-            broken: false,
-        },
+        facts(true, true, false),
     );
     assert_eq!(node.kind, NodeKind::Result);
     assert_eq!(node.id, "AC-OR@1/c-old");
