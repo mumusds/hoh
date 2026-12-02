@@ -1,0 +1,63 @@
+{
+ "schema_version": "1.0",
+ "family": "pi-rpc-v1",
+ "mapping_revision": 1,
+ "frame_key": "type",
+ "sources": "pi 1.6.0 recordings rpc-prompt, rpc-abort, rpc-invalid-model; pi 1.6.1 rpc-read-file-success; pi-agent-core dist/types.d.ts (AgentEvent, AgentToolResult; sha256 dbdda5a3f7d873b07c9aa0502ab165672d898c9114767a95c28e987daab0075d in 1.6.0 and 1.6.1) and pi-coding-agent dist/core/agent-session.d.ts (compaction_*, auto_retry_*). mapped = read by public_stream.rs's pi normaliser; input_id is HoH's SendInput correlation.",
+ "frames": {
+  "message_update": {
+   "mapped": {"type": "string", "assistantMessageEvent": "object"},
+   "reviewed_ignored": ["message", "usage"],
+   "objects": {"assistantMessageEvent": {"discriminator": "type", "variants": {
+    "text_delta": {"mapped": {"type": "string", "contentIndex": "integer", "delta": "string"}}
+   }}}
+  },
+  "message_start": {
+   "mapped": {"type": "string", "message": "object"},
+   "objects": {"message": {"discriminator": "role", "variants": {
+    "assistant": {"mapped": {"role": "string", "responseId": "string"}, "reviewed_ignored": ["api", "content", "model", "provider", "stopReason", "timestamp", "usage"]}
+   }}}
+  },
+  "message_end": {
+   "mapped": {"type": "string", "message": "object", "input_id": "string"},
+   "objects": {"message": {"discriminator": "role", "variants": {
+    "assistant": {
+     "mapped": {"role": "string", "responseId": "string", "content": "array", "model": "string", "usage": "object", "errorMessage": "string"},
+     "reviewed_ignored": ["api", "durationMs", "provider", "rawStopReason", "stopReason", "thinkingLevel", "timestamp"],
+     "arrays": {"content": {"discriminator": "type", "variants": {"text": {"mapped": {"type": "string", "text": "string"}}}}},
+     "objects": {"usage": {
+      "mapped": {"input": "integer", "output": "integer", "totalTokens": "integer", "cost": "object"},
+      "reviewed_ignored": ["cacheRead", "cacheWrite", "reasoning"],
+      "objects": {"cost": {"mapped": {"total": "number"}, "reviewed_ignored": ["cacheRead", "cacheWrite", "input", "output", "totalFromProvider"]}}
+     }}
+    },
+    "user": {
+     "mapped": {"role": "string", "content": "array|string", "input_id": "string"},
+     "reviewed_ignored": ["timestamp"],
+     "arrays": {"content": {"discriminator": "type", "variants": {"text": {"mapped": {"type": "string", "text": "string"}}}}}
+    }
+   }}}
+  },
+  "tool_execution_start": {
+   "mapped": {"type": "string", "toolCallId": "string", "toolName": "string", "args": "object"},
+   "bags": {"args": ["command", "file_path", "path"]}
+  },
+  "tool_execution_end": {
+   "mapped": {"type": "string", "toolCallId": "string", "toolName": "string", "result": "object", "isError": "boolean"},
+   "reviewed_ignored": ["durationMs"],
+   "objects": {"result": {
+    "mapped": {"content": "array"},
+    "reviewed_ignored": ["details", "isError", "structuredContent", "terminate", "usage"],
+    "arrays": {"content": {"discriminator": "type", "variants": {"text": {"mapped": {"type": "string", "text": "string"}}}}}
+   }}
+  },
+  "response": {
+   "mapped": {"type": "string", "success": "boolean", "error": "string"},
+   "reviewed_ignored": ["command", "data", "id"]
+  },
+  "compaction_start": {"mapped": {"type": "string"}, "reviewed_ignored": ["reason"]},
+  "compaction_end": {"mapped": {"type": "string"}, "reviewed_ignored": ["aborted", "errorMessage", "reason", "result", "willRetry"]},
+  "auto_retry_start": {"mapped": {"type": "string"}, "reviewed_ignored": ["attempt", "delayMs", "errorMessage", "maxAttempts"]},
+  "auto_retry_end": {"mapped": {"type": "string"}, "reviewed_ignored": ["attempt", "finalError", "success"]}
+ }
+}

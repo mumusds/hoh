@@ -1,0 +1,34 @@
+{
+ "schema_version": "1.0",
+ "family": "codex-exec-v1",
+ "mapping_revision": 1,
+ "frame_key": "type",
+ "sources": "codex 0.166.0 recordings exec, exec-turn-failed; codex 0.171.0 exec-read-file-success; codex-rs/exec/src/exec_events.rs byte-identical at rust-v0.166.0 and rust-v0.171.0 (R section 4.2). mapped = read by public_stream.rs's exec normaliser.",
+ "frames": {
+  "item.started": {
+   "mapped": {"type": "string", "item": "object"},
+   "objects": {"item": {"discriminator": "type", "variants": {
+    "agent_message": {"mapped": {"id": "string", "type": "string", "text": "string"}},
+    "command_execution": {"mapped": {"id": "string", "type": "string", "command": "string", "aggregated_output": "string", "exit_code": "integer|null", "status": "string"}}
+   }}}
+  },
+  "item.completed": {
+   "mapped": {"type": "string", "item": "object"},
+   "objects": {"item": {"discriminator": "type", "variants": {
+    "agent_message": {"mapped": {"id": "string", "type": "string", "text": "string"}},
+    "command_execution": {"mapped": {"id": "string", "type": "string", "command": "string", "aggregated_output": "string", "exit_code": "integer|null", "status": "string"}}
+   }}}
+  },
+  "turn.completed": {
+   "mapped": {"type": "string", "usage": "object"},
+   "objects": {"usage": {"mapped": {"input_tokens": "integer", "output_tokens": "integer", "total_tokens": "integer"}, "reviewed_ignored": ["cache_write_input_tokens", "cached_input_tokens", "reasoning_output_tokens"]}}
+  },
+  "turn.failed": {
+   "mapped": {"type": "string", "error": "object"},
+   "objects": {"error": {"mapped": {"message": "string"}}}
+  },
+  "error": {
+   "mapped": {"type": "string", "message": "string"}
+  }
+ }
+}

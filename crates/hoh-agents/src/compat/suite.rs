@@ -9,7 +9,7 @@
 
 use crate::adapter::Replayed;
 use crate::compat::{
-    Agent, AgentEntry, SUITE_SET_SHA256, Suite, SuiteCase, SuiteStatus, Transport, fixtures,
+    Agent, AgentEntry, SUITE_SET_SHA256, Suite, SuiteCase, SuiteStatus, Transport, fixtures, public,
 };
 pub use crate::probe::Truth;
 use crate::probe::{self, ProbeEnv, ProbeStop};
@@ -45,6 +45,8 @@ pub enum Part {
     Replay,
     /// A real turn: never run.
     Live,
+    /// A public-stream case (docs/adr/ADR-043.md decision 2): summarised apart, never part of the status.
+    Public,
 }
 
 /// One thing a case found, and why.
@@ -251,24 +253,30 @@ pub fn run(
                 "the probe accepted no notification of this case",
             ));
         }
+        // The fixture is replayed by the family that declares it, its binding checked first (CR049-204/303).
+        let bound =
+            fixtures::case(suite, case).map(|bytes| declared(entry.transport, suite, case, bytes));
         let replayed =
             fixtures::case(suite, case).map(|bytes| replay(suite, bytes, &entry.cli_version));
-        findings.push(match (replayed, expected_replays.get(case)) {
-            (Some(Some(got)), Some(want)) if got == *want => Finding::new(
-                Part::Replay,
-                Truth::Yes,
-                format!("replayed as expected: {got:?}"),
-            ),
-            (Some(Some(got)), Some(want)) => Finding::new(
-                Part::Replay,
-                Truth::No,
-                format!("replayed as {got:?}, expected {want:?}"),
-            ),
-            (got, want) => Finding::new(
-                Part::Replay,
-                Truth::No,
-                format!("no replay to compare (replayed {got:?}, expected {want:?})"),
-            ),
+        findings.push(match (bound, replayed, expected_replays.get(case)) {
+            (Some(Err(why)), _, _) => Finding::new(Part::Replay, Truth::Unknown, why),
+            (_, replayed, want) => match (replayed, want) {
+                (Some(Some(got)), Some(want)) if got == *want => Finding::new(
+                    Part::Replay,
+                    Truth::Yes,
+                    format!("replayed as expected: {got:?}"),
+                ),
+                (Some(Some(got)), Some(want)) => Finding::new(
+                    Part::Replay,
+                    Truth::No,
+                    format!("replayed as {got:?}, expected {want:?}"),
+                ),
+                (got, want) => Finding::new(
+                    Part::Replay,
+                    Truth::No,
+                    format!("no replay to compare (replayed {got:?}, expected {want:?})"),
+                ),
+            },
         });
         // Request conformance, frame acceptance (the App Server's only) and the replay: their AND.
         cases.push(CaseResult {
@@ -321,6 +329,23 @@ pub fn run(
         status: read_only,
         findings,
     });
+    // The public groups (docs/adr/ADR-043.md decision 2): the entry's transport and, for an App Server entry, exec's
+    // too (exec has its own group whichever branch admits it, decision 1). Like `read_only` they come after the
+    // summary and never count toward `suite.status`.
+    cases.extend(public::group(
+        entry.transport,
+        conformance.public.as_ref(),
+        &entry.implementation_sha256,
+        &SUITE_SET_SHA256,
+    ));
+    if entry.transport == Transport::AppServer {
+        cases.extend(public::group(
+            Transport::Exec,
+            None,
+            &entry.implementation_sha256,
+            &SUITE_SET_SHA256,
+        ));
+    }
     entry.suite = Suite {
         status,
         fixture_set_sha256: SUITE_SET_SHA256.clone(),
@@ -383,6 +408,23 @@ fn differs(expected: &AgentEntry, probed: &AgentEntry) -> Option<String> {
         .into_iter()
         .find(|(_, want, got)| want != got)
         .map(|(item, want, got)| format!("{item} ({got}, not {want})"))
+}
+
+/// Whether the embedded fixture `case` of `suite` (`bytes`) is bound to the family that declares it in the family
+/// table (its transport, a reference version of the family, its sha256; docs/adr/ADR-043.md decision 3, CR049-204/303)
+/// and the adapter's built-in registry is that family's, so the replay classifies by the declared family; why not
+/// otherwise.
+fn declared(transport: Transport, suite: &str, case: &str, bytes: &[u8]) -> Result<(), String> {
+    let table = public::table().map_err(|why| format!("no family table: {why}"))?;
+    let path = format!("crates/hoh-agents/src/compat/fixtures/{suite}/{case}.jsonl");
+    let family = public::declared_family(table, transport, &path, bytes)?;
+    if crate::known::family_registry(family) != *crate::known::of(transport) {
+        return Err(format!(
+            "{path} is {}'s, but the adapter classifies by another registry",
+            family.id
+        ));
+    }
+    Ok(())
 }
 
 /// `suite`'s adapter replaying `bytes` as the tested `version`; `None` for no suite.

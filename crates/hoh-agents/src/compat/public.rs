@@ -1,0 +1,765 @@
+//! The public-stream case groups of the compat suite (docs/adr/ADR-043.md decisions 1–3, CR-049): the reviewed protocol
+//! family table (`tests/fixtures/protocol/families.json`), deterministic family selection, and per transport the group
+//! of cases `public_stream/<transport>/<family_id>/<case>` that compare what the production normaliser
+//! ([`crate::public_stream::Normalizer`]) makes of the family's synthetic reference frames with independent, hand-written
+//! expectations, field by field. A group is summarised apart: it never counts toward `suite.status` or the verdict
+//! (decision 2, as ADR-032 decision 4's `read_only`), and only a group whose every required case is PASS can grant the
+//! public channel (S1-d wires that grant; this module only computes and summarises).
+
+use crate::compat::suite::{CaseResult, Finding, Part, Truth};
+use crate::compat::{SuiteCase, SuiteStatus, Transport};
+use crate::public_stream::{Mode, Normalizer};
+use hoh_core::public_output::{PublicKind, PublicPart, PublicUsage};
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
+pub mod keys;
+
+#[cfg(test)]
+mod tests;
+
+/// The family table, by its path in the workspace.
+pub const TABLE_PATH: &str = "tests/fixtures/protocol/families.json";
+
+/// The reserved family id of the one selection case recorded when no unique family is selected (decision 1,
+/// CR049-304/402); never a family's id, never a grant.
+pub const SENTINEL: &str = "_unselected";
+
+/// The case of a group that records the selected family.
+pub const FAMILY_SELECTION: &str = "family_selection";
+
+/// The prefix of every public case's name.
+pub const PREFIX: &str = "public_stream/";
+
+/// A workspace file the table names, with the sha256 it records.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRef {
+    pub path: String,
+    pub sha256: String,
+}
+
+/// One version that shares the family's reviewed mapping, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceVersion {
+    pub version: String,
+    /// `recorded-reference`, `shared-history` or `joined`.
+    pub role: String,
+    pub provenance: Option<FileRef>,
+    pub known_frames: Option<FileRef>,
+    #[serde(default)]
+    pub recordings: Vec<FileRef>,
+    pub evidence: String,
+}
+
+/// A known-frames registry the family classifies by: the lists of `{key}` entries at `sections` (JSON paths).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KnownFrames {
+    pub path: String,
+    pub sections: Vec<Vec<String>>,
+}
+
+/// A replay fixture the family declares (CR049-204/303): the embedded file, its transport and reference version.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureRef {
+    pub path: String,
+    pub sha256: String,
+    pub transport: Transport,
+    pub reference_version: String,
+    pub source: String,
+}
+
+/// How a family is selected (decision 3).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Selection {
+    /// A schema-less transport's family: selected while it is the transport's one active family.
+    Active,
+    /// A schema transport's family: selected by a structural predicate on the tested schema file: it lists every
+    /// method of `methods` and none of `methods_absent`, and its `ThreadItem` has a variant for each of
+    /// `thread_item_types`.
+    Schema {
+        file: String,
+        methods: Vec<String>,
+        #[serde(default)]
+        methods_absent: Vec<String>,
+        thread_item_types: Vec<String>,
+    },
+}
+
+/// One reviewed protocol family.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Family {
+    pub id: String,
+    pub agent: String,
+    pub transport: Transport,
+    pub mapping_revision: u32,
+    pub active: bool,
+    /// The version the reference normaliser runs as (one of the reference versions).
+    pub normalizer_version: String,
+    pub reference_versions: Vec<ReferenceVersion>,
+    pub known_frames: Vec<KnownFrames>,
+    pub fixtures: Vec<FixtureRef>,
+    pub public_fixture: FileRef,
+    /// The recordings the public fixture's frames are derived from, with their hashes (checked by a test).
+    pub public_derived_from: Vec<FileRef>,
+    pub reviewed_keys: FileRef,
+    #[serde(default)]
+    pub schema_snapshot: Option<FileRef>,
+    pub selection: Selection,
+    /// Per capability: `mapped`, `absent` (not provided) or `unmapped` (provided, not mapped by HoH).
+    pub applicability: BTreeMap<String, String>,
+    /// The group's required cases, `family_selection` among them.
+    pub cases: Vec<String>,
+}
+
+/// The family table.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Table {
+    pub schema_version: String,
+    pub sentinel: String,
+    pub families: Vec<Family>,
+}
+
+/// A transport's name in case names and the table (`stream-json`, `app-server`, `exec`, `rpc`).
+pub fn transport_name(transport: Transport) -> &'static str {
+    match transport {
+        Transport::AppServer => "app-server",
+        Transport::Exec => "exec",
+        Transport::StreamJson => "stream-json",
+        Transport::Rpc => "rpc",
+    }
+}
+
+/// The normaliser mode of a transport.
+pub fn mode_of(transport: Transport) -> Mode {
+    match transport {
+        Transport::AppServer => Mode::CodexAppServer,
+        Transport::Exec => Mode::CodexExec,
+        Transport::StreamJson => Mode::Claude,
+        Transport::Rpc => Mode::Pi,
+    }
+}
+
+/// Whether a transport selects its family by schema.
+pub fn has_schema(transport: Transport) -> bool {
+    transport == Transport::AppServer
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl Table {
+    /// Parse and check a table: schema version 1.0, the reserved sentinel, unique ids that are never the sentinel and
+    /// hold no `/`, a normaliser version among the family's reference versions, `family_selection` among its cases and
+    /// no case twice, a schema family on a schema transport with a snapshot, an active family on the others.
+    pub fn parse(bytes: &[u8]) -> Result<Table, String> {
+        let table: Table =
+            serde_json::from_slice(bytes).map_err(|e| format!("families.json: {e}"))?;
+        if table.schema_version != "1.0" {
+            return Err(format!(
+                "families.json: schema_version {:?}",
+                table.schema_version
+            ));
+        }
+        if table.sentinel != SENTINEL {
+            return Err(format!("families.json: sentinel {:?}", table.sentinel));
+        }
+        let mut ids = BTreeSet::new();
+        for family in &table.families {
+            let id = &family.id;
+            if id.is_empty() || id == SENTINEL || id.contains('/') || id.starts_with('_') {
+                return Err(format!(
+                    "families.json: family id {id:?} is reserved or malformed"
+                ));
+            }
+            if !ids.insert(id.clone()) {
+                return Err(format!("families.json: family id {id:?} twice"));
+            }
+            if !family
+                .reference_versions
+                .iter()
+                .any(|r| r.version == family.normalizer_version)
+            {
+                return Err(format!(
+                    "families.json: {id}: normalizer_version {:?} is no reference version",
+                    family.normalizer_version
+                ));
+            }
+            let cases: BTreeSet<&String> = family.cases.iter().collect();
+            if cases.len() != family.cases.len()
+                || !family.cases.iter().any(|c| c == FAMILY_SELECTION)
+                || family.cases.iter().any(|c| c.is_empty() || c.contains('/'))
+            {
+                return Err(format!("families.json: {id}: malformed case list"));
+            }
+            let schema = matches!(family.selection, Selection::Schema { .. });
+            if schema != has_schema(family.transport) || schema != family.schema_snapshot.is_some()
+            {
+                return Err(format!(
+                    "families.json: {id}: selection, transport and snapshot disagree"
+                ));
+            }
+        }
+        Ok(table)
+    }
+
+    /// The family `id`.
+    pub fn family(&self, id: &str) -> Option<&Family> {
+        self.families.iter().find(|f| f.id == id)
+    }
+
+    /// The families of `transport`.
+    pub fn of(&self, transport: Transport) -> impl Iterator<Item = &Family> {
+        self.families
+            .iter()
+            .filter(move |f| f.transport == transport)
+    }
+}
+
+static TABLE: LazyLock<Result<Table, String>> = LazyLock::new(|| {
+    let bytes = crate::compat::embedded(TABLE_PATH)
+        .ok_or_else(|| format!("{TABLE_PATH} is not embedded"))?;
+    Table::parse(bytes)
+});
+
+/// This build's family table (embedded with the suite's definition), or why it cannot be read.
+pub fn table() -> Result<&'static Table, &'static str> {
+    TABLE.as_ref().map_err(String::as_str)
+}
+
+/// An embedded file the table names, checked against the sha256 the table records: its bytes, or why not.
+pub fn resolve(file: &FileRef) -> Result<&'static [u8], String> {
+    let bytes = crate::compat::embedded(&file.path)
+        .ok_or_else(|| format!("{} is not embedded in this build", file.path))?;
+    let got = sha256_hex(bytes);
+    if got != file.sha256 {
+        return Err(format!(
+            "{} has sha256 {got}, the family table records {}",
+            file.path, file.sha256
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The families a transport's selection hits, sorted and deduplicated (decision 3): for a schema transport those
+/// whose predicate the tested schema satisfied (`schema_hits`, computed by the probe's schema reading; none when there
+/// was none), otherwise the transport's active families.
+pub fn select(table: &Table, transport: Transport, schema_hits: Option<&[String]>) -> Vec<String> {
+    let mut hits: Vec<String> = if has_schema(transport) {
+        schema_hits
+            .unwrap_or_default()
+            .iter()
+            .filter(|id| table.family(id).is_some_and(|f| f.transport == transport))
+            .cloned()
+            .collect()
+    } else {
+        table
+            .of(transport)
+            .filter(|f| f.active)
+            .map(|f| f.id.clone())
+            .collect()
+    };
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+/// What the tested App Server schema said for the public groups (computed inside the probe's schema reading, within
+/// its budget): the families whose selection predicate it satisfies and, for each, the closed comparison of the
+/// reviewed subgraph with the family's snapshot (`schema_closed`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SchemaFacts {
+    pub hits: Vec<String>,
+    pub closed: BTreeMap<String, (Truth, String)>,
+}
+
+/// The detail of a selection: `{transport, hits, implementation_sha256, suite_set}`, hits sorted (`[]` for none).
+pub fn selection_detail(
+    transport: Transport,
+    hits: &[String],
+    implementation_sha256: &str,
+    suite_set: &str,
+) -> String {
+    serde_json::json!({
+        "transport": transport_name(transport),
+        "hits": hits,
+        "implementation_sha256": implementation_sha256,
+        "suite_set": suite_set,
+    })
+    .to_string()
+}
+
+/// The name of a public case.
+pub fn case_name(transport: Transport, family: &str, case: &str) -> String {
+    format!("{PREFIX}{}/{family}/{case}", transport_name(transport))
+}
+
+fn result(case: String, truth: Truth, detail: impl Into<String>) -> CaseResult {
+    CaseResult {
+        case,
+        status: match truth {
+            Truth::Yes => SuiteStatus::Pass,
+            Truth::No => SuiteStatus::Fail,
+            Truth::Unknown => SuiteStatus::NotRun,
+        },
+        findings: vec![Finding::new(Part::Public, truth, detail)],
+    }
+}
+
+/// The public group of `transport` for the tested implementation (`implementation_sha256`) under `suite_set`, with the
+/// schema facts of its probe (schema transports): the selection, then each required case of the selected family in
+/// the table's order; with no unique family only `public_stream/<transport>/_unselected/family_selection` NOT_RUN.
+pub fn group(
+    transport: Transport,
+    facts: Option<&SchemaFacts>,
+    implementation_sha256: &str,
+    suite_set: &str,
+) -> Vec<CaseResult> {
+    group_in(table(), transport, facts, implementation_sha256, suite_set)
+}
+
+/// [`group`] with the table given (a test's).
+pub fn group_in(
+    table: Result<&Table, &str>,
+    transport: Transport,
+    facts: Option<&SchemaFacts>,
+    implementation_sha256: &str,
+    suite_set: &str,
+) -> Vec<CaseResult> {
+    let unselected = |detail: String| {
+        vec![result(
+            case_name(transport, SENTINEL, FAMILY_SELECTION),
+            Truth::Unknown,
+            detail,
+        )]
+    };
+    let table = match table {
+        Ok(table) => table,
+        Err(why) => return unselected(format!("no family table: {why}")),
+    };
+    let hits = select(table, transport, facts.map(|f| f.hits.as_slice()));
+    let detail = selection_detail(transport, &hits, implementation_sha256, suite_set);
+    let [id] = hits.as_slice() else {
+        return unselected(detail);
+    };
+    let Some(family) = table.family(id) else {
+        return unselected(detail);
+    };
+    let fixture = resolve(&family.public_fixture)
+        .and_then(|bytes| {
+            serde_json::from_slice::<PublicFixture>(bytes)
+                .map_err(|e| format!("{}: {e}", family.public_fixture.path))
+        })
+        .and_then(|fixture| {
+            if fixture.family == family.id && fixture.synthetic {
+                Ok(fixture)
+            } else {
+                Err(format!(
+                    "{} is not the synthetic fixture of {}",
+                    family.public_fixture.path, family.id
+                ))
+            }
+        });
+    let keys = resolve(&family.reviewed_keys).and_then(keys::Table::parse);
+    family
+        .cases
+        .iter()
+        .map(|case| {
+            let name = case_name(transport, &family.id, case);
+            let (truth, why) = match case.as_str() {
+                FAMILY_SELECTION => (Truth::Yes, detail.clone()),
+                "schema_closed" => match facts.and_then(|f| f.closed.get(&family.id)) {
+                    Some((truth, why)) => (*truth, why.clone()),
+                    None => (
+                        Truth::Unknown,
+                        "the probe compared no schema for this family".to_owned(),
+                    ),
+                },
+                "reviewed_keys" => match (&keys, &fixture) {
+                    (Ok(keys), Ok(fixture)) => reviewed_keys_case(keys, fixture),
+                    (Err(why), _) | (_, Err(why)) => (Truth::Unknown, why.clone()),
+                },
+                _ => match &fixture {
+                    Ok(fixture) => match fixture.cases.get(case) {
+                        Some(cased) => run_case(family, cased),
+                        None => (
+                            Truth::Unknown,
+                            format!("the family's fixture has no case {case}"),
+                        ),
+                    },
+                    Err(why) => (Truth::Unknown, why.clone()),
+                },
+            };
+            result(name, truth, why)
+        })
+        .collect()
+}
+
+/// A family's synthetic public fixture (`crates/hoh-agents/src/compat/fixtures/public/<family>.json`): per case the
+/// frames with their receive offsets and the expected parts, written by hand from the frames and the field table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicFixture {
+    pub synthetic: bool,
+    pub family: String,
+    /// The recordings whose shapes the frames follow, by path (their hashes are in the family table).
+    pub derived_from: Vec<String>,
+    pub cases: BTreeMap<String, FixtureCase>,
+    /// The reviewed_keys case's probes: frames the table must accept and frames it must report.
+    #[serde(default)]
+    pub reviewed_keys: KeyProbes,
+}
+
+/// One case of a public fixture.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixtureCase {
+    pub about: String,
+    pub frames: Vec<(u64, Value)>,
+    pub expected: Vec<ExpectedPart>,
+}
+
+/// The reviewed_keys case's probes.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyProbes {
+    #[serde(default)]
+    pub accept: Vec<Value>,
+    #[serde(default)]
+    pub reject: Vec<Value>,
+}
+
+/// An expected part: every field of [`PublicPart`], those left out being the neutral value (`part` 0, `stream`
+/// "text", `first_offset` 0, no option, `false`, empty text); compared as a whole part.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedPart {
+    pub native_stream: String,
+    pub native_item_id: String,
+    #[serde(default)]
+    pub part: u64,
+    pub received_offset: u64,
+    pub block_key: String,
+    #[serde(default = "text_stream")]
+    pub stream: String,
+    #[serde(default)]
+    pub first_offset: u64,
+    pub kind: PublicKind,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub activity: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub usage: Option<PublicUsage>,
+    #[serde(default)]
+    pub redacted: bool,
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default)]
+    pub frame_kind: Option<String>,
+    #[serde(default)]
+    pub count: Option<u64>,
+    #[serde(default)]
+    pub input_id: Option<String>,
+}
+
+fn text_stream() -> String {
+    "text".to_owned()
+}
+
+impl From<ExpectedPart> for PublicPart {
+    fn from(e: ExpectedPart) -> Self {
+        PublicPart {
+            native_stream: e.native_stream,
+            native_item_id: e.native_item_id,
+            part: e.part,
+            received_offset: e.received_offset,
+            block_key: e.block_key,
+            stream: e.stream,
+            first_offset: e.first_offset,
+            kind: e.kind,
+            speaker: e.speaker,
+            name: e.name,
+            text: e.text,
+            activity: e.activity,
+            model: e.model,
+            usage: e.usage,
+            redacted: e.redacted,
+            complete: e.complete,
+            frame_kind: e.frame_kind,
+            count: e.count,
+            input_id: e.input_id,
+        }
+    }
+}
+
+/// What the production normaliser makes of `frames` as `family`'s reference version: each frame fed at its offset,
+/// then the stream's end (`flush`).
+pub fn normalise(family: &Family, frames: &[(u64, Value)]) -> Vec<PublicPart> {
+    let mut normaliser = Normalizer::new(mode_of(family.transport), &family.normalizer_version);
+    let mut parts = Vec::new();
+    for (offset, frame) in frames {
+        parts.extend(normaliser.feed(frame, *offset));
+    }
+    parts.extend(normaliser.flush());
+    parts
+}
+
+/// One fixture case: the normalised parts against the expected ones, every field, in order. Equal: yes; else no, with
+/// the first difference.
+pub fn run_case(family: &Family, case: &FixtureCase) -> (Truth, String) {
+    let got = normalise(family, &case.frames);
+    let want: Vec<PublicPart> = case
+        .expected
+        .iter()
+        .cloned()
+        .map(PublicPart::from)
+        .collect();
+    if got == want {
+        return (
+            Truth::Yes,
+            format!("{} part(s) as expected: {}", got.len(), case.about),
+        );
+    }
+    let at = got
+        .iter()
+        .zip(&want)
+        .position(|(g, w)| g != w)
+        .unwrap_or(got.len().min(want.len()));
+    (
+        Truth::No,
+        format!(
+            "{}: {} part(s), {} expected; first difference at {at}: got {:?}, expected {:?}",
+            case.about,
+            got.len(),
+            want.len(),
+            got.get(at),
+            want.get(at)
+        ),
+    )
+}
+
+/// The reviewed_keys case: the table is well formed (parsed), every frame of the family's fixture passes the check,
+/// every `accept` probe passes and every `reject` probe is reported; with no probes on either side it cannot tell.
+pub fn reviewed_keys_case(table: &keys::Table, fixture: &PublicFixture) -> (Truth, String) {
+    let mut problems = Vec::new();
+    for (name, case) in &fixture.cases {
+        for (offset, frame) in &case.frames {
+            let found = table.check(frame);
+            if !found.is_empty() {
+                problems.push(format!("{name} frame at {offset}: {found:?}"));
+            }
+        }
+    }
+    for (i, frame) in fixture.reviewed_keys.accept.iter().enumerate() {
+        let found = table.check(frame);
+        if !found.is_empty() {
+            problems.push(format!("accept probe {i}: {found:?}"));
+        }
+    }
+    for (i, frame) in fixture.reviewed_keys.reject.iter().enumerate() {
+        if table.check(frame).is_empty() {
+            problems.push(format!("reject probe {i} was not reported"));
+        }
+    }
+    if !problems.is_empty() {
+        return (Truth::No, problems.join("; "));
+    }
+    if fixture.reviewed_keys.accept.is_empty() || fixture.reviewed_keys.reject.is_empty() {
+        return (
+            Truth::Unknown,
+            "the fixture has no accept or no reject probe".to_owned(),
+        );
+    }
+    (
+        Truth::Yes,
+        format!(
+            "every fixture frame within the reviewed keys; {} accept and {} reject probes hold",
+            fixture.reviewed_keys.accept.len(),
+            fixture.reviewed_keys.reject.len()
+        ),
+    )
+}
+
+/// A transport's public group as the manifest records it, summarised from the `{case, status}` list alone (decision 1:
+/// restart reads the same set, never a summary boolean).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub transport: Transport,
+    /// The selected family, when the record names exactly one of this build's.
+    pub family: Option<String>,
+    pub status: SuiteStatus,
+    /// Required cases without a record.
+    pub missing: Vec<String>,
+    pub failed: Vec<String>,
+    pub not_run: Vec<String>,
+    /// Why the record cannot be trusted, if so (the sentinel, no or several families, a family this build does not
+    /// have, a case twice, a case the family does not require).
+    pub why: Option<String>,
+}
+
+/// Summarise `transport`'s public group from `cases` with this build's table.
+pub fn summarize(cases: &[SuiteCase], transport: Transport) -> Summary {
+    summarize_in(table(), cases, transport)
+}
+
+/// [`summarize`] with the table given. PASS only when exactly one known family's every required case is recorded
+/// once and PASS; FAIL when a required case FAILs (and the record is otherwise consistent); NOT_RUN otherwise.
+pub fn summarize_in(
+    table: Result<&Table, &str>,
+    cases: &[SuiteCase],
+    transport: Transport,
+) -> Summary {
+    let mut summary = Summary {
+        transport,
+        family: None,
+        status: SuiteStatus::NotRun,
+        missing: Vec::new(),
+        failed: Vec::new(),
+        not_run: Vec::new(),
+        why: None,
+    };
+    let prefix = format!("{PREFIX}{}/", transport_name(transport));
+    let mut recorded: Vec<(&str, &str, SuiteStatus)> = Vec::new();
+    for case in cases {
+        if let Some(rest) = case.case.strip_prefix(&prefix) {
+            match rest.split_once('/') {
+                Some((family, name)) if !name.contains('/') => {
+                    recorded.push((family, name, case.status))
+                }
+                _ => {
+                    summary.why = Some(format!("malformed public case {:?}", case.case));
+                    return summary;
+                }
+            }
+        }
+    }
+    let families: BTreeSet<&str> = recorded.iter().map(|(f, _, _)| *f).collect();
+    if families.contains(SENTINEL) {
+        summary.why = Some("no unique family was selected".to_owned());
+        if families.len() > 1 {
+            summary.why = Some("the record names the sentinel and a family".to_owned());
+        }
+        return summary;
+    }
+    let [family_id] = families.iter().copied().collect::<Vec<_>>()[..] else {
+        summary.why = Some(match families.len() {
+            0 => "no public case is recorded".to_owned(),
+            _ => format!("the record names several families: {families:?}"),
+        });
+        return summary;
+    };
+    let table = match table {
+        Ok(table) => table,
+        Err(why) => {
+            summary.why = Some(format!("no family table: {why}"));
+            return summary;
+        }
+    };
+    let Some(family) = table.family(family_id).filter(|f| f.transport == transport) else {
+        summary.why = Some(format!(
+            "this build has no {family_id} family for the transport"
+        ));
+        return summary;
+    };
+    let mut by_case: BTreeMap<&str, SuiteStatus> = BTreeMap::new();
+    for (_, name, status) in &recorded {
+        if by_case.insert(name, *status).is_some() {
+            summary.why = Some(format!("case {name} is recorded more than once"));
+            return summary;
+        }
+        if !family.cases.iter().any(|c| c == name) {
+            summary.why = Some(format!("case {name} is not one {family_id} requires"));
+            return summary;
+        }
+    }
+    summary.family = Some(family.id.clone());
+    for case in &family.cases {
+        match by_case.get(case.as_str()) {
+            None => summary.missing.push(case.clone()),
+            Some(SuiteStatus::Fail) => summary.failed.push(case.clone()),
+            Some(SuiteStatus::NotRun) => summary.not_run.push(case.clone()),
+            Some(SuiteStatus::Pass) => {}
+        }
+    }
+    summary.status = if !summary.failed.is_empty() {
+        SuiteStatus::Fail
+    } else if summary.missing.is_empty() && summary.not_run.is_empty() {
+        SuiteStatus::Pass
+    } else {
+        SuiteStatus::NotRun
+    };
+    summary
+}
+
+/// Whether `case` is a public case (any transport): never a core case of the verdict.
+pub fn is_public(case: &str) -> bool {
+    case.starts_with(PREFIX)
+}
+
+/// The families and frame registries a replay fixture declares (CR049-204/303): the family of `transport` that lists
+/// `path`, after checking the declared transport, a reference version of the family and the embedded bytes' sha256;
+/// otherwise why the fixture cannot be replayed by a declared family.
+pub fn declared_family<'a>(
+    table: &'a Table,
+    transport: Transport,
+    path: &str,
+    bytes: &[u8],
+) -> Result<&'a Family, String> {
+    let mut declared = table
+        .families
+        .iter()
+        .flat_map(|f| f.fixtures.iter().map(move |x| (f, x)))
+        .filter(|(_, x)| x.path == path);
+    let Some((family, fixture)) = declared.next() else {
+        return Err(format!("no family declares {path}"));
+    };
+    if declared.next().is_some() {
+        return Err(format!("several families declare {path}"));
+    }
+    if family.transport != transport || fixture.transport != transport {
+        return Err(format!(
+            "{path} is declared for {} by {}, replayed as {}",
+            transport_name(fixture.transport),
+            family.id,
+            transport_name(transport)
+        ));
+    }
+    if !family
+        .reference_versions
+        .iter()
+        .any(|r| r.version == fixture.reference_version)
+    {
+        return Err(format!(
+            "{path}'s reference version {} is not one of {}'s",
+            fixture.reference_version, family.id
+        ));
+    }
+    let got = sha256_hex(bytes);
+    if got != fixture.sha256 {
+        return Err(format!(
+            "{path} has sha256 {got}, {} declares {}",
+            family.id, fixture.sha256
+        ));
+    }
+    Ok(family)
+}

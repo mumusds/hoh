@@ -1,0 +1,628 @@
+{
+ "synthetic": true,
+ "family": "codex-exec-v1",
+ "derived_from": [
+  "tests/fixtures/protocol/codex/0.166.0/exec/stdout.jsonl",
+  "tests/fixtures/protocol/codex/0.166.0/exec-turn-failed/stdout.jsonl",
+  "tests/fixtures/protocol/codex/0.171.0/exec-read-file-success/stdout.jsonl"
+ ],
+ "cases": {
+  "message": {
+   "about": "an agent_message item is one complete message",
+   "frames": [
+    [
+     1,
+     {
+      "type": "item.completed",
+      "item": {
+       "id": "item_1",
+       "type": "agent_message",
+       "text": "Answer\nhere"
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "item.completed/item_1",
+     "received_offset": 1,
+     "block_key": "message/item_1",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "Answer\nhere",
+     "complete": true
+    }
+   ]
+  },
+  "tool_start": {
+   "about": "a started command_execution: the command, input stream, named command",
+   "frames": [
+    [
+     1,
+     {
+      "type": "item.started",
+      "item": {
+       "id": "item_2",
+       "type": "command_execution",
+       "command": "cat notes.txt",
+       "aggregated_output": "",
+       "exit_code": null,
+       "status": "in_progress"
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "item.started/item_2",
+     "received_offset": 1,
+     "block_key": "tool/item_2",
+     "stream": "input",
+     "kind": "tool_start",
+     "name": "command",
+     "text": "cat notes.txt"
+    }
+   ]
+  },
+  "tool_end": {
+   "about": "a completed command_execution: its output; a non-zero exit_code is tool_error, zero none",
+   "frames": [
+    [
+     1,
+     {
+      "type": "item.completed",
+      "item": {
+       "id": "item_2",
+       "type": "command_execution",
+       "command": "cat notes.txt",
+       "aggregated_output": "boom\n",
+       "exit_code": 2,
+       "status": "failed"
+      }
+     }
+    ],
+    [
+     2,
+     {
+      "type": "item.completed",
+      "item": {
+       "id": "item_3",
+       "type": "command_execution",
+       "command": "cat notes.txt",
+       "aggregated_output": "body\n",
+       "exit_code": 0,
+       "status": "completed"
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "item.completed/item_2",
+     "received_offset": 1,
+     "block_key": "tool/item_2",
+     "stream": "output",
+     "kind": "tool_end",
+     "name": "command",
+     "text": "boom\n",
+     "activity": "tool_error",
+     "complete": true
+    },
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "item.completed/item_3",
+     "received_offset": 2,
+     "block_key": "tool/item_3",
+     "stream": "output",
+     "kind": "tool_end",
+     "name": "command",
+     "text": "body\n",
+     "complete": true
+    }
+   ]
+  },
+  "error": {
+   "about": "turn.failed and a top-level error frame: their messages as complete error diagnostics",
+   "frames": [
+    [
+     1,
+     {
+      "type": "turn.failed",
+      "error": {
+       "message": "model unavailable"
+      }
+     }
+    ],
+    [
+     2,
+     {
+      "type": "error",
+      "message": "stream error: password=hunter2"
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "error/1",
+     "received_offset": 1,
+     "block_key": "error/1",
+     "kind": "diagnostic",
+     "activity": "error",
+     "text": "model unavailable",
+     "complete": true
+    },
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "error/2",
+     "received_offset": 2,
+     "block_key": "error/2",
+     "kind": "diagnostic",
+     "activity": "error",
+     "text": "[redacted]",
+     "redacted": true,
+     "complete": true
+    }
+   ]
+  },
+  "usage": {
+   "about": "turn.completed: input/output tokens, final; no total, cost or context window (unknown)",
+   "frames": [
+    [
+     1,
+     {
+      "type": "turn.completed",
+      "usage": {
+       "input_tokens": 50,
+       "cached_input_tokens": 10,
+       "output_tokens": 8,
+       "reasoning_output_tokens": 0,
+       "cache_write_input_tokens": 0
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "usage/1",
+     "received_offset": 1,
+     "block_key": "usage/1",
+     "kind": "activity",
+     "activity": "usage",
+     "usage": {
+      "input_tokens": 50,
+      "output_tokens": 8,
+      "total_tokens": null,
+      "cost_usd": null,
+      "context_limit": null
+     },
+     "complete": true
+    }
+   ]
+  },
+  "compaction": {
+   "about": "exec provides no compaction: a whole turn gives no compaction activity",
+   "frames": [
+    [
+     1,
+     {
+      "type": "thread.started",
+      "thread_id": "th"
+     }
+    ],
+    [
+     2,
+     {
+      "type": "turn.started"
+     }
+    ],
+    [
+     3,
+     {
+      "type": "item.completed",
+      "item": {
+       "id": "item_1",
+       "type": "agent_message",
+       "text": "ok"
+      }
+     }
+    ],
+    [
+     4,
+     {
+      "type": "turn.completed",
+      "usage": {
+       "input_tokens": 5,
+       "cached_input_tokens": 10,
+       "output_tokens": 1,
+       "reasoning_output_tokens": 0,
+       "cache_write_input_tokens": 0
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-exec",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "thread.started",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/thread.started",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/thread.started/first"
+    },
+    {
+     "native_stream": "codex-exec",
+     "received_offset": 2,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "turn.started",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/turn.started",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn.started/first"
+    },
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "item.completed/item_1",
+     "received_offset": 3,
+     "block_key": "message/item_1",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "ok",
+     "complete": true
+    },
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "usage/4",
+     "received_offset": 4,
+     "block_key": "usage/4",
+     "kind": "activity",
+     "activity": "usage",
+     "usage": {
+      "input_tokens": 5,
+      "output_tokens": 1,
+      "total_tokens": null,
+      "cost_usd": null,
+      "context_limit": null
+     },
+     "complete": true
+    }
+   ]
+  },
+  "retry": {
+   "about": "exec has no retry activity: a reconnecting error frame is only an error diagnostic",
+   "frames": [
+    [
+     1,
+     {
+      "type": "turn.started"
+     }
+    ],
+    [
+     2,
+     {
+      "type": "error",
+      "message": "Reconnecting... 2/5"
+     }
+    ],
+    [
+     3,
+     {
+      "type": "turn.completed",
+      "usage": {
+       "input_tokens": 5,
+       "cached_input_tokens": 10,
+       "output_tokens": 1,
+       "reasoning_output_tokens": 0,
+       "cache_write_input_tokens": 0
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-exec",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "turn.started",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/turn.started",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn.started/first"
+    },
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "error/2",
+     "received_offset": 2,
+     "block_key": "error/2",
+     "kind": "diagnostic",
+     "activity": "error",
+     "text": "Reconnecting... 2/5",
+     "complete": true
+    },
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "usage/3",
+     "received_offset": 3,
+     "block_key": "usage/3",
+     "kind": "activity",
+     "activity": "usage",
+     "usage": {
+      "input_tokens": 5,
+      "output_tokens": 1,
+      "total_tokens": null,
+      "cost_usd": null,
+      "context_limit": null
+     },
+     "complete": true
+    }
+   ]
+  },
+  "malformed": {
+   "about": "a completed command_execution without its id gives no part, one diagnostic",
+   "frames": [
+    [
+     1,
+     {
+      "type": "item.completed",
+      "item": {
+       "type": "command_execution",
+       "command": "ls",
+       "aggregated_output": "x",
+       "exit_code": 0,
+       "status": "completed"
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-exec",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "item.completed/command_execution",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/item.completed/command_execution",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/item.completed/command_execution/first"
+    }
+   ]
+  },
+  "unknown": {
+   "about": "an unknown type twice: the first diagnostic counts 1, the end summary 2",
+   "frames": [
+    [
+     1,
+     {
+      "type": "hoh.future"
+     }
+    ],
+    [
+     2,
+     {
+      "type": "hoh.future"
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-exec",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "hoh.future",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/hoh.future",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/hoh.future/first"
+    },
+    {
+     "native_stream": "codex-exec",
+     "received_offset": 2,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "hoh.future",
+     "count": 2,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/hoh.future",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/hoh.future/summary/2",
+     "complete": true
+    }
+   ]
+  },
+  "interrupted": {
+   "about": "a started command and then the end: no tool end, no usage",
+   "frames": [
+    [
+     1,
+     {
+      "type": "item.started",
+      "item": {
+       "id": "item_4",
+       "type": "command_execution",
+       "command": "cat notes.txt",
+       "aggregated_output": "",
+       "exit_code": null,
+       "status": "in_progress"
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "item.started/item_4",
+     "received_offset": 1,
+     "block_key": "tool/item_4",
+     "stream": "input",
+     "kind": "tool_start",
+     "name": "command",
+     "text": "cat notes.txt"
+    }
+   ]
+  },
+  "delta_absent": {
+   "about": "exec has no delta: a private reasoning item, then the only message, complete from offset 0",
+   "frames": [
+    [
+     1,
+     {
+      "type": "item.completed",
+      "item": {
+       "id": "item_0",
+       "type": "reasoning",
+       "text": "thinking"
+      }
+     }
+    ],
+    [
+     2,
+     {
+      "type": "item.completed",
+      "item": {
+       "id": "item_1",
+       "type": "agent_message",
+       "text": "final"
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-exec",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "item.completed/reasoning",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/item.completed/reasoning",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/item.completed/reasoning/first"
+    },
+    {
+     "native_stream": "codex-exec",
+     "native_item_id": "item.completed/item_1",
+     "received_offset": 2,
+     "block_key": "message/item_1",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "final",
+     "complete": true
+    }
+   ]
+  },
+  "wait_absent": {
+   "about": "thread and turn starts: diagnostics only, no wait activity",
+   "frames": [
+    [
+     1,
+     {
+      "type": "thread.started",
+      "thread_id": "th"
+     }
+    ],
+    [
+     2,
+     {
+      "type": "turn.started"
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "codex-exec",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "thread.started",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/thread.started",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/thread.started/first"
+    },
+    {
+     "native_stream": "codex-exec",
+     "received_offset": 2,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "turn.started",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/turn.started",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/turn.started/first"
+    }
+   ]
+  }
+ },
+ "reviewed_keys": {
+  "accept": [
+   {
+    "type": "turn.completed",
+    "usage": {
+     "input_tokens": 1,
+     "cached_input_tokens": 10,
+     "output_tokens": 1,
+     "reasoning_output_tokens": 0,
+     "cache_write_input_tokens": 0
+    }
+   },
+   {
+    "type": "item.completed",
+    "item": {
+     "id": "e",
+     "type": "error",
+     "message": "config warning",
+     "x_extra": 1
+    }
+   },
+   {
+    "type": "item.completed",
+    "item": {
+     "id": "c",
+     "type": "command_execution",
+     "command": "cat notes.txt",
+     "aggregated_output": "x",
+     "exit_code": 0,
+     "status": "completed"
+    }
+   }
+  ],
+  "reject": [
+   {
+    "type": "item.completed",
+    "item": {
+     "id": "a",
+     "type": "agent_message",
+     "text": "x",
+     "x_new": 1
+    }
+   },
+   {
+    "type": "turn.completed",
+    "usage": {
+     "input_tokens": 1,
+     "output_tokens": 1,
+     "x_tokens": 1
+    }
+   },
+   {
+    "type": "turn.failed",
+    "error": {
+     "message": "x",
+     "code": 1
+    }
+   },
+   {
+    "type": "item.completed",
+    "item": {
+     "id": "c",
+     "type": "command_execution",
+     "command": "cat notes.txt",
+     "aggregated_output": "x",
+     "exit_code": "0",
+     "status": "completed"
+    }
+   }
+  ]
+ }
+}

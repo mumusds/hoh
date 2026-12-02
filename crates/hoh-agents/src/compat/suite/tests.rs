@@ -169,6 +169,53 @@ fn the_cases() -> Vec<&'static str> {
         .collect()
 }
 
+/// The public cases decision 2's table requires of `transport`'s family, in the family table's order, by name.
+fn public_cases(transport: Transport) -> Vec<String> {
+    let (family, extra): (&str, &[&str]) = match transport {
+        Transport::StreamJson => (
+            "claude-stream-json-v1",
+            &["delta_absent", "wait_absent", "reviewed_keys"],
+        ),
+        Transport::AppServer => (
+            "codex-app-server-v1",
+            &["delta", "wait_absent", "schema_closed", "reviewed_keys"],
+        ),
+        Transport::Exec => (
+            "codex-exec-v1",
+            &["delta_absent", "wait_absent", "reviewed_keys"],
+        ),
+        Transport::Rpc => ("pi-rpc-v1", &["delta", "wait_absent", "reviewed_keys"]),
+    };
+    [
+        "family_selection",
+        "message",
+        "tool_start",
+        "tool_end",
+        "error",
+        "usage",
+        "compaction",
+        "retry",
+        "malformed",
+        "unknown",
+        "interrupted",
+    ]
+    .iter()
+    .chain(extra)
+    .map(|case| public::case_name(transport, family, case))
+    .collect()
+}
+
+/// Every case a run of `transport` records, in order: the core cases, live, read_only, then the public groups (the
+/// transport's own, and for an App Server entry exec's too).
+fn every_case(transport: Transport) -> Vec<String> {
+    let mut cases: Vec<String> = the_cases().into_iter().map(str::to_owned).collect();
+    cases.extend(public_cases(transport));
+    if transport == Transport::AppServer {
+        cases.extend(public_cases(Transport::Exec));
+    }
+    cases
+}
+
 /// The manifest holding `entry` for `agent`.
 fn manifest(agent: Agent, entry: &AgentEntry) -> CompatManifest {
     CompatManifest::new([(agent, entry.clone())].into())
@@ -201,7 +248,7 @@ fn assert_recorded(agent: Agent, looked: &AgentEntry, result: &SuiteResult, want
         "{:?}",
         entry.suite.run_at
     );
-    assert_eq!(names(result), the_cases());
+    assert_eq!(names(result), every_case(entry.transport));
     assert_eq!(
         entry.suite.cases,
         Some(
@@ -710,6 +757,223 @@ fn the_read_only_case_decides_read_only_workspace_and_never_the_suite() -> R {
             .any(|f| f.detail.contains("thread/")),
         "{:#?}",
         result.case(READ_ONLY_CASE)
+    );
+    Ok(())
+}
+
+/// The codex 0.171.0 as recorded (its helps), its App Server's schema export served from `export`.
+fn codex_0_171_0(bin: &Bin, export: &Path) -> R {
+    let f = protocol().join("codex/0.171.0");
+    bin.script(
+        "codex",
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n --version) echo 'codex-cli 0.171.0';;\n --help) cat '{f}/help.txt';;\n \
+             exec) [ \"$2\" = --help ] && cat '{f}/help-exec.txt';;\n \
+             app-server) case \"$2\" in\n  --help) cat '{f}/help-app-server.txt';;\n  \
+             generate-json-schema) [ \"$3\" = --out ] && mkdir -p \"$4\" && cp -R '{export}/.' \"$4/\";;\n  \
+             *) exit 2;;\n esac;;\n *) echo \"unknown command $1\" >&2; exit 2;;\nesac\n",
+            f = f.display(),
+            export = export.display()
+        ),
+    )
+}
+
+/// The status the core cases alone give (`probe` and the six), as `run` computes `suite.status`.
+fn core_status(result: &SuiteResult) -> SuiteStatus {
+    let core: Vec<SuiteStatus> = std::iter::once(PROBE_CASE)
+        .chain(fixtures::CASES)
+        .map(|case| status(result, case))
+        .collect();
+    if core.contains(&SuiteStatus::Fail) {
+        SuiteStatus::Fail
+    } else if core.contains(&SuiteStatus::NotRun) {
+        SuiteStatus::NotRun
+    } else {
+        SuiteStatus::Pass
+    }
+}
+
+#[test]
+fn test_027_01_public_groups_never_change_the_core_status_or_verdict() -> R {
+    // ADR-043 decisions 1 and 2 (CR049-200/206): the recorded versions' public groups are appended after the summary,
+    // each transport's own (an App Server entry has exec's too); the manifest stays valid and the verdict Verified;
+    // a public case PASS, FAIL, NOT_RUN or missing changes the group's summary and nothing else: not suite.status,
+    // not the verdict, not the capabilities (public_stream is no session capability).
+    let bin = Bin::new()?;
+    bin.codex(&bin.export(|_| {})?)?;
+    bin.claude(&recorded("claude/2.1.318/help.txt"))?;
+    bin.pi(&recorded("pi/1.5.0/help.txt"))?;
+    let exec = Bin::new()?;
+    exec.codex_exec()?;
+    for (bin, agent, transport) in [
+        (&bin, Agent::Codex, Transport::AppServer),
+        (&bin, Agent::Claude, Transport::StreamJson),
+        (&bin, Agent::Pi, Transport::Rpc),
+        (&exec, Agent::Codex, Transport::Exec),
+    ] {
+        let (looked, ran) = bin.suite(agent)?;
+        let result = ran.map_err(|d| format!("{agent:?}: {d}"))?;
+        assert_recorded(agent, &looked, &result, SuiteStatus::Pass);
+        assert_eq!(core_status(&result), result.entry.suite.status);
+        assert!(!result.entry.capabilities.contains_key("public_stream"));
+        let mut groups = vec![transport];
+        if transport == Transport::AppServer {
+            groups.push(Transport::Exec);
+        }
+        for group in groups {
+            for case in public_cases(group) {
+                let c = result.case(&case).expect("the public case");
+                assert_eq!(
+                    c.status,
+                    SuiteStatus::Pass,
+                    "{agent:?} {case}: {:#?}",
+                    c.findings
+                );
+            }
+            let cases = result.entry.suite.cases.clone().unwrap_or_default();
+            assert_eq!(
+                public::summarize(&cases, group).status,
+                SuiteStatus::Pass,
+                "{group:?}"
+            );
+        }
+        // Change only public cases of the recorded entry: the verdict and the status stay, the summary follows.
+        let verified = |entry: &AgentEntry| {
+            verdict(
+                Some(&manifest(agent, entry)),
+                agent.as_str(),
+                &looked,
+                &SUITE_SET_SHA256,
+            )
+        };
+        assert_eq!(verified(&result.entry), Compat::Verified);
+        let name = public_cases(transport)[2].clone();
+        for (change, want) in [
+            (Some(SuiteStatus::Fail), SuiteStatus::Fail),
+            (Some(SuiteStatus::NotRun), SuiteStatus::NotRun),
+            (None, SuiteStatus::NotRun),
+        ] {
+            let mut entry = result.entry.clone();
+            let cases = entry.suite.cases.as_mut().expect("cases");
+            match change {
+                Some(status) => cases
+                    .iter_mut()
+                    .filter(|c| c.case == name)
+                    .for_each(|c| c.status = status),
+                None => cases.retain(|c| c.case != name),
+            }
+            assert_eq!(
+                public::summarize(cases, transport).status,
+                want,
+                "{change:?}"
+            );
+            assert_eq!(verified(&entry), Compat::Verified, "{change:?}");
+            assert_eq!(entry.suite.status, SuiteStatus::Pass);
+        }
+        // A core FAIL is reported with the core cases only, never the public ones.
+        let mut entry = result.entry.clone();
+        entry.suite.status = SuiteStatus::Fail;
+        for c in entry.suite.cases.as_mut().expect("cases") {
+            if c.case == "tool" || public::is_public(&c.case) {
+                c.status = SuiteStatus::Fail;
+            }
+        }
+        match verified(&entry) {
+            Compat::Failed(why) => assert!(!why.contains("public_stream/"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_027_01_codex_0_171_0_selects_the_family_but_its_public_group_is_not_run() -> R {
+    // The recorded 0.171.0 (helps and schema export): its unreviewed agentMessage.moderation and other new members
+    // keep schema_closed NOT_RUN (decision 4: no verifiable mapping that the display rules cannot apply to text
+    // already streamed), so its App Server group is NOT_RUN while the core cases decide the status on their own.
+    let bin = Bin::new()?;
+    let export = protocol().join("codex/0.171.0/app-server-schema");
+    codex_0_171_0(&bin, &export)?;
+    let (looked, ran) = bin.suite(Agent::Codex)?;
+    let result = ran?;
+    assert_eq!(looked.transport, Transport::AppServer);
+    assert_eq!(names(&result), every_case(Transport::AppServer));
+    assert_eq!(core_status(&result), result.entry.suite.status);
+    let closed = result
+        .case(&public::case_name(
+            Transport::AppServer,
+            "codex-app-server-v1",
+            "schema_closed",
+        ))
+        .expect("schema_closed");
+    assert_eq!(closed.status, SuiteStatus::NotRun, "{:#?}", closed.findings);
+    assert!(
+        closed.findings[0].detail.contains("moderation"),
+        "{:#?}",
+        closed.findings
+    );
+    let selection = result
+        .case(&public::case_name(
+            Transport::AppServer,
+            "codex-app-server-v1",
+            "family_selection",
+        ))
+        .expect("family_selection");
+    let detail: Value = serde_json::from_str(&selection.findings[0].detail)?;
+    assert_eq!(detail["hits"], serde_json::json!(["codex-app-server-v1"]));
+    assert_eq!(detail["transport"], "app-server");
+    assert_eq!(
+        detail["implementation_sha256"],
+        looked.implementation_sha256.as_str()
+    );
+    assert_eq!(detail["suite_set"], SUITE_SET_SHA256.as_str());
+    let cases = result.entry.suite.cases.clone().unwrap_or_default();
+    let summary = public::summarize(&cases, Transport::AppServer);
+    assert_eq!(summary.status, SuiteStatus::NotRun);
+    assert_eq!(summary.not_run, ["schema_closed"]);
+    // exec's group of the same implementation is its own and passes.
+    assert_eq!(
+        public::summarize(&cases, Transport::Exec).status,
+        SuiteStatus::Pass
+    );
+    Ok(())
+}
+
+#[test]
+fn test_027_01_an_export_without_a_unique_family_records_only_the_sentinel() -> R {
+    // The reference export without one mapped ThreadItem variant selects no family: the one fixed sentinel case,
+    // NOT_RUN, with an empty hit set; no family's cases are made up.
+    let bin = Bin::new()?;
+    bin.codex(&bin.export(|export| {
+        edit_json(export, "ServerNotification.json", |v| {
+            v["definitions"]["ThreadItem"]["oneOf"]
+                .as_array_mut()
+                .expect("variants")
+                .retain(|b| b["properties"]["type"]["enum"][0] != "contextCompaction");
+        })
+    })?)?;
+    let result = bin.suite(Agent::Codex)?.1?;
+    let sentinel = public::case_name(
+        Transport::AppServer,
+        public::SENTINEL,
+        public::FAMILY_SELECTION,
+    );
+    let app: Vec<&CaseResult> = result
+        .cases
+        .iter()
+        .filter(|c| c.case.starts_with("public_stream/app-server/"))
+        .collect();
+    assert_eq!(app.len(), 1, "{app:#?}");
+    assert_eq!(
+        (app[0].case.as_str(), app[0].status),
+        (sentinel.as_str(), SuiteStatus::NotRun)
+    );
+    let detail: Value = serde_json::from_str(&app[0].findings[0].detail)?;
+    assert_eq!(detail["hits"], serde_json::json!([]));
+    let cases = result.entry.suite.cases.clone().unwrap_or_default();
+    assert_eq!(
+        public::summarize(&cases, Transport::AppServer).status,
+        SuiteStatus::NotRun
     );
     Ok(())
 }

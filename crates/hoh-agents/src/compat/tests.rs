@@ -235,9 +235,17 @@ fn every_suite_embeds_the_six_cases_their_results_and_launch_variants() {
         // The product's YOLO launch new and resumed, with and without a model.
         assert_eq!((resumed, model), ((true, true), (true, true)), "{suite}");
     }
-    // Every embedded file is a case, a suite's expected results or the variant table.
+    // Every embedded file is a case, a suite's expected results, the variant table or the public-stream fixture of a
+    // family of the family table (docs/adr/ADR-043.md decision 2), one per family.
+    let families: Vec<String> = crate::compat::public::table()
+        .expect("the family table")
+        .families
+        .iter()
+        .map(|f| format!("public/{}.json", f.id))
+        .collect();
     for (name, _) in fixtures::FILES {
         let known = *name == "variants.json"
+            || families.iter().any(|f| f == name)
             || fixtures::SUITES.iter().any(|suite| {
                 *name == format!("{suite}/expected.json")
                     || fixtures::CASES
@@ -246,7 +254,13 @@ fn every_suite_embeds_the_six_cases_their_results_and_launch_variants() {
             });
         assert!(known, "{name}");
     }
-    assert_eq!(fixtures::FILES.len(), fixtures::SUITES.len() * 7 + 1);
+    for family in &families {
+        assert!(fixtures::file(family).is_some(), "{family}");
+    }
+    assert_eq!(
+        fixtures::FILES.len(),
+        fixtures::SUITES.len() * 7 + 1 + families.len()
+    );
 }
 
 #[test]

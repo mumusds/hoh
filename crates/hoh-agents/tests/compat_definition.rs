@@ -94,21 +94,14 @@ fn the_definition_embeds_every_file_under_src_as_it_is_on_disk() -> R {
     );
     let gone: Vec<&String> = listed.difference(&on_disk).collect();
     assert!(gone.is_empty(), "entries without a file: {gone:?}");
-    // Beyond src/: the crate's manifest and the frame registries the replays judge by, and nothing else.
-    let others: BTreeSet<&str> = names
+    // Beyond src/ (CR049-208): the crate's manifest, the family table, every known-frames.json under
+    // tests/fixtures/protocol and every reviewed definition the table names, and nothing else.
+    let others: BTreeSet<String> = names
         .iter()
-        .copied()
         .filter(|name| !name.starts_with("crates/hoh-agents/src/"))
+        .map(|name| (*name).to_owned())
         .collect();
-    assert_eq!(
-        others,
-        BTreeSet::from([
-            "crates/hoh-agents/Cargo.toml",
-            "tests/fixtures/protocol/claude/2.1.318/known-frames.json",
-            "tests/fixtures/protocol/codex/0.166.0/known-frames.json",
-            "tests/fixtures/protocol/pi/1.5.0/known-frames.json",
-        ])
-    );
+    assert_eq!(others, expected_outside_src(&workspace)?);
     assert!(names.contains(&LOCK_DIGEST), "{LOCK_DIGEST}");
     // Each entry's bytes are the file's, and the digest is the tree digest of them: sha256 over the sorted lines
     // `<name> <sha256>\n`.
@@ -123,6 +116,94 @@ fn the_definition_embeds_every_file_under_src_as_it_is_on_disk() -> R {
     }
     lines.sort();
     assert_eq!(*DEFINITION_SHA256, sha256(lines.concat().as_bytes()));
+    Ok(())
+}
+
+/// The family table, by its path in the workspace.
+const FAMILIES: &str = "tests/fixtures/protocol/families.json";
+
+/// What the definition must embed beyond src/ (docs/adr/ADR-043.md decision 2, CR049-208), read from the disk and the
+/// family table by this test's own reader: Cargo.toml, the family table, every `known-frames.json` found under
+/// tests/fixtures/protocol, and every known-frames registry, reviewed-key table and schema snapshot the table names.
+fn expected_outside_src(workspace: &Path) -> Result<BTreeSet<String>, Box<dyn std::error::Error>> {
+    let mut out = BTreeSet::from([
+        "crates/hoh-agents/Cargo.toml".to_owned(),
+        FAMILIES.to_owned(),
+    ]);
+    let mut protocol = BTreeSet::new();
+    files_under(
+        workspace,
+        &workspace.join("tests/fixtures/protocol"),
+        &mut protocol,
+    )?;
+    out.extend(
+        protocol
+            .into_iter()
+            .filter(|name| name.ends_with("/known-frames.json")),
+    );
+    let table: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(workspace.join(FAMILIES))?)?;
+    for family in table["families"].as_array().ok_or("no families")? {
+        for registry in family["known_frames"].as_array().ok_or("no known_frames")? {
+            out.insert(
+                registry["path"]
+                    .as_str()
+                    .ok_or("a registry without a path")?
+                    .to_owned(),
+            );
+        }
+        for key in ["reviewed_keys", "schema_snapshot"] {
+            if let Some(path) = family[key]["path"].as_str() {
+                out.insert(path.to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn every_hash_the_family_table_records_is_its_files() -> R {
+    // The family table binds each file it names (reviewed definitions, fixtures, registries, provenance and the
+    // recordings the reviewed mapping rests on) by sha256; a file changed without its hash fails here.
+    let workspace = workspace();
+    let table: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(workspace.join(FAMILIES))?)?;
+    let mut refs: Vec<&serde_json::Value> = Vec::new();
+    for family in table["families"].as_array().ok_or("no families")? {
+        for key in ["public_fixture", "reviewed_keys", "schema_snapshot"] {
+            if family.get(key).is_some_and(|v| !v.is_null()) {
+                refs.push(&family[key]);
+            }
+        }
+        for key in ["fixtures", "public_derived_from"] {
+            refs.extend(family[key].as_array().ok_or(key)?);
+        }
+        for version in family["reference_versions"]
+            .as_array()
+            .ok_or("no versions")?
+        {
+            for key in ["provenance", "known_frames"] {
+                if !version[key].is_null() {
+                    refs.push(&version[key]);
+                }
+            }
+            refs.extend(version["recordings"].as_array().ok_or("no recordings")?);
+        }
+    }
+    assert!(refs.len() > 40, "{} references", refs.len());
+    for reference in refs {
+        let path = reference["path"]
+            .as_str()
+            .ok_or("a reference without a path")?;
+        let recorded = reference["sha256"]
+            .as_str()
+            .ok_or("a reference without a sha256")?;
+        assert_eq!(
+            sha256(&std::fs::read(workspace.join(path))?),
+            recorded,
+            "{path}"
+        );
+    }
     Ok(())
 }
 

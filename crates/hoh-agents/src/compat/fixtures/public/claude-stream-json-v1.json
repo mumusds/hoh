@@ -1,0 +1,652 @@
+{
+ "synthetic": true,
+ "family": "claude-stream-json-v1",
+ "derived_from": [
+  "tests/fixtures/protocol/claude/2.1.318/tool-success/stdout.jsonl",
+  "tests/fixtures/protocol/claude/2.1.318/max-turns-error/stdout.jsonl",
+  "tests/fixtures/protocol/claude/2.1.333/read-file-success/stdout.jsonl"
+ ],
+ "cases": {
+  "message": {
+   "about": "an assistant text block is one complete message; a user echo without input_id stays private (one diagnostic)",
+   "frames": [
+    [
+     1,
+     {
+      "type": "assistant",
+      "uuid": "u-msg-1",
+      "session_id": "s",
+      "message": {
+       "id": "msg_1",
+       "model": "claude-opus-5-5",
+       "role": "assistant",
+       "content": [
+        {
+         "type": "text",
+         "text": "Hello\nworld"
+        }
+       ]
+      }
+     }
+    ],
+    [
+     2,
+     {
+      "type": "user",
+      "uuid": "u-echo",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "text",
+         "text": "internal prompt"
+        }
+       ]
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "claude",
+     "native_item_id": "u-msg-1",
+     "received_offset": 1,
+     "block_key": "message/msg_1/u-msg-1/text/0",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "Hello\nworld",
+     "model": "claude-opus-5-5",
+     "complete": true
+    },
+    {
+     "native_stream": "claude",
+     "received_offset": 2,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "user/text",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/user/text",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/user/text/first"
+    }
+   ]
+  },
+  "tool_start": {
+   "about": "tool_use: name and the whitelisted file_path only, input stream, not complete",
+   "frames": [
+    [
+     1,
+     {
+      "type": "assistant",
+      "uuid": "u-tool-1",
+      "message": {
+       "id": "msg_2",
+       "model": "claude-opus-5-5",
+       "content": [
+        {
+         "type": "tool_use",
+         "id": "toolu_1",
+         "name": "Read",
+         "input": {
+          "file_path": "notes.txt",
+          "limit": 20
+         }
+        }
+       ]
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "claude",
+     "native_item_id": "u-tool-1",
+     "received_offset": 1,
+     "block_key": "tool/toolu_1",
+     "stream": "input",
+     "kind": "tool_start",
+     "name": "Read",
+     "text": "file_path: notes.txt",
+     "model": "claude-opus-5-5"
+    }
+   ]
+  },
+  "tool_end": {
+   "about": "tool_result: is_error true is tool_error; absent is_error (2.1.333 Read) is no error and no success claim",
+   "frames": [
+    [
+     1,
+     {
+      "type": "user",
+      "uuid": "u-res-1",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu_1",
+         "content": "line one\nline two",
+         "is_error": true
+        }
+       ]
+      }
+     }
+    ],
+    [
+     2,
+     {
+      "type": "user",
+      "uuid": "u-res-2",
+      "message": {
+       "role": "user",
+       "content": [
+        {
+         "type": "tool_result",
+         "tool_use_id": "toolu_2",
+         "content": [
+          {
+           "type": "text",
+           "text": "read ok"
+          }
+         ]
+        }
+       ]
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "claude",
+     "native_item_id": "u-res-1",
+     "received_offset": 1,
+     "block_key": "tool/toolu_1",
+     "stream": "output",
+     "kind": "tool_end",
+     "text": "line one\nline two",
+     "activity": "tool_error",
+     "complete": true
+    },
+    {
+     "native_stream": "claude",
+     "native_item_id": "u-res-2",
+     "received_offset": 2,
+     "block_key": "tool/toolu_2",
+     "stream": "output",
+     "kind": "tool_end",
+     "text": "read ok",
+     "complete": true
+    }
+   ]
+  },
+  "error": {
+   "about": "an error result: its usage, then its string errors as one redacted error diagnostic",
+   "frames": [
+    [
+     1,
+     {
+      "type": "result",
+      "subtype": "error_max_turns",
+      "uuid": "u-err",
+      "is_error": true,
+      "errors": [
+       "Reached max turns",
+       "token=abc123"
+      ],
+      "usage": {
+       "input_tokens": 5,
+       "output_tokens": 7
+      },
+      "total_cost_usd": 0.5
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "claude",
+     "native_item_id": "u-err",
+     "received_offset": 1,
+     "block_key": "u-err",
+     "kind": "activity",
+     "activity": "usage",
+     "usage": {
+      "input_tokens": 5,
+      "output_tokens": 7,
+      "total_tokens": null,
+      "cost_usd": 0.5,
+      "context_limit": null
+     },
+     "complete": true
+    },
+    {
+     "native_stream": "claude",
+     "native_item_id": "error/1",
+     "received_offset": 1,
+     "block_key": "error/1",
+     "kind": "diagnostic",
+     "activity": "error",
+     "text": "Reached max turns\n[redacted]",
+     "redacted": true,
+     "complete": true
+    }
+   ]
+  },
+  "usage": {
+   "about": "a success result: input/output tokens, cost, the single model's canonical name and context window; no total",
+   "frames": [
+    [
+     1,
+     {
+      "type": "result",
+      "subtype": "success",
+      "uuid": "u-done",
+      "is_error": false,
+      "usage": {
+       "input_tokens": 12,
+       "output_tokens": 34
+      },
+      "total_cost_usd": 0.25,
+      "modelUsage": {
+       "claude-opus-5-5": {
+        "canonicalModel": "claude-opus-5-5",
+        "contextWindow": 200000,
+        "inputTokens": 12
+       }
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "claude",
+     "native_item_id": "u-done",
+     "received_offset": 1,
+     "block_key": "u-done",
+     "kind": "activity",
+     "activity": "usage",
+     "model": "claude-opus-5-5",
+     "usage": {
+      "input_tokens": 12,
+      "output_tokens": 34,
+      "total_tokens": null,
+      "cost_usd": 0.25,
+      "context_limit": 200000
+     },
+     "complete": true
+    }
+   ]
+  },
+  "compaction": {
+   "about": "compact_boundary is a compaction_completed activity; its metadata is not public",
+   "frames": [
+    [
+     1,
+     {
+      "type": "system",
+      "subtype": "compact_boundary",
+      "uuid": "u-cmp",
+      "session_id": "s",
+      "compact_metadata": {
+       "trigger": "auto",
+       "pre_tokens": 1000
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "claude",
+     "native_item_id": "u-cmp",
+     "received_offset": 1,
+     "block_key": "u-cmp",
+     "kind": "activity",
+     "activity": "compaction_completed"
+    }
+   ]
+  },
+  "retry": {
+   "about": "system/api_retry is known but unmapped: one diagnostic, no retry activity",
+   "frames": [
+    [
+     1,
+     {
+      "type": "system",
+      "subtype": "api_retry",
+      "uuid": "u-retry",
+      "attempt": 1,
+      "max_retries": 3,
+      "retry_delay_ms": 3000,
+      "error_status": 429
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "claude",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "system/api_retry",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/system/api_retry",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/system/api_retry/first"
+    }
+   ]
+  },
+  "malformed": {
+   "about": "a tool_use without its id gives no part, one diagnostic; never an empty complete block",
+   "frames": [
+    [
+     1,
+     {
+      "type": "assistant",
+      "uuid": "u-bad",
+      "message": {
+       "id": "msg_3",
+       "model": "claude-opus-5-5",
+       "content": [
+        {
+         "type": "tool_use",
+         "name": "Bash",
+         "input": {
+          "command": "ls"
+         }
+        }
+       ]
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "claude",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "assistant/tool_use",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/assistant/tool_use",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/assistant/tool_use/first"
+    }
+   ]
+  },
+  "unknown": {
+   "about": "an unknown type twice: the first diagnostic counts 1, the end summary 2 (not added)",
+   "frames": [
+    [
+     1,
+     {
+      "type": "hoh_future",
+      "uuid": "u-x1"
+     }
+    ],
+    [
+     2,
+     {
+      "type": "hoh_future",
+      "uuid": "u-x2"
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "claude",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "hoh_future",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/hoh_future",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/hoh_future/first"
+    },
+    {
+     "native_stream": "claude",
+     "received_offset": 2,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "hoh_future",
+     "count": 2,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/hoh_future",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/hoh_future/summary/2",
+     "complete": true
+    }
+   ]
+  },
+  "interrupted": {
+   "about": "a message then the stream ends without result: no usage (unknown); the same uuid again is not repeated",
+   "frames": [
+    [
+     1,
+     {
+      "type": "assistant",
+      "uuid": "u-int",
+      "message": {
+       "id": "msg_4",
+       "model": "claude-opus-5-5",
+       "content": [
+        {
+         "type": "text",
+         "text": "partial answer"
+        }
+       ]
+      }
+     }
+    ],
+    [
+     2,
+     {
+      "type": "assistant",
+      "uuid": "u-int",
+      "message": {
+       "id": "msg_4",
+       "model": "claude-opus-5-5",
+       "content": [
+        {
+         "type": "text",
+         "text": "partial answer"
+        }
+       ]
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "claude",
+     "native_item_id": "u-int",
+     "received_offset": 1,
+     "block_key": "message/msg_4/u-int/text/0",
+     "kind": "message",
+     "speaker": "assistant",
+     "text": "partial answer",
+     "model": "claude-opus-5-5",
+     "complete": true
+    }
+   ]
+  },
+  "delta_absent": {
+   "about": "stream_event deltas are not mapped: no message part, one diagnostic",
+   "frames": [
+    [
+     1,
+     {
+      "type": "stream_event",
+      "uuid": "u-se",
+      "event": {
+       "type": "content_block_delta",
+       "index": 0,
+       "delta": {
+        "type": "text_delta",
+        "text": "Hel"
+       }
+      }
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "claude",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "stream_event",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/stream_event",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/stream_event/first"
+    }
+   ]
+  },
+  "wait_absent": {
+   "about": "keep_alive is a heartbeat: one diagnostic, no progress or wait activity",
+   "frames": [
+    [
+     1,
+     {
+      "type": "keep_alive"
+     }
+    ]
+   ],
+   "expected": [
+    {
+     "native_stream": "claude",
+     "received_offset": 1,
+     "kind": "diagnostic",
+     "activity": "private_or_unmapped_native_frame",
+     "frame_kind": "keep_alive",
+     "count": 1,
+     "block_key": "diagnostic/private_or_unmapped_native_frame/keep_alive",
+     "native_item_id": "diagnostic/private_or_unmapped_native_frame/keep_alive/first"
+    }
+   ]
+  }
+ },
+ "reviewed_keys": {
+  "accept": [
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "u",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 1,
+     "output_tokens": 1
+    },
+    "total_cost_usd": 0,
+    "modelUsage": {
+     "claude-future-9": {
+      "canonicalModel": "claude-future-9",
+      "contextWindow": 1000
+     }
+    },
+    "written_at": "2026-12-02T00:00:00Z"
+   },
+   {
+    "type": "assistant",
+    "uuid": "u",
+    "message": {
+     "id": "m",
+     "model": "claude-opus-5-5",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "t",
+       "name": "Read",
+       "input": {
+        "file_path": "a",
+        "pages": "1-2"
+       },
+       "caller": {
+        "type": "direct"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "type": "user",
+    "uuid": "u",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "t",
+       "content": "x"
+      }
+     ]
+    },
+    "tool_use_result": {
+     "type": "text",
+     "file": {
+      "filePath": "a"
+     }
+    }
+   }
+  ],
+  "reject": [
+   {
+    "type": "assistant",
+    "uuid": "u",
+    "x_future": 1,
+    "message": {
+     "id": "m",
+     "model": "claude-opus-5-5",
+     "content": []
+    }
+   },
+   {
+    "type": "assistant",
+    "uuid": "u",
+    "message": {
+     "id": "m",
+     "model": "claude-opus-5-5",
+     "content": [],
+     "x_new": true
+    }
+   },
+   {
+    "type": "assistant",
+    "uuid": "u",
+    "message": {
+     "id": "m",
+     "model": "claude-opus-5-5",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "t",
+       "name": "Read",
+       "input": {},
+       "x_meta": {}
+      }
+     ]
+    }
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "u",
+    "modelUsage": {
+     "claude-opus-5-5": {
+      "canonicalModel": "claude-opus-5-5",
+      "contextWindow": 1,
+      "futureTokens": 1
+     }
+    }
+   },
+   {
+    "type": "user",
+    "uuid": "u",
+    "message": {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "t",
+       "content": "x",
+       "is_error": "yes"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

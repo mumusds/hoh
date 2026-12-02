@@ -1,8 +1,9 @@
 //! The compat suite's embedded synthetic fixtures (docs/adr/ADR-030.md decision 10, "嵌入的合成 fixture"): for each
 //! suite (an adapter transport with a replay of its own: claude, codex's App Server, codex exec, pi) the six cases of
 //! REQ-027 behaviour 3 as the agent's stdout, each case's expected replay ([`crate::adapter::Replayed`]) in the
-//! suite's `expected.json`, and the launch-variant table (`variants.json`). A case's line
-//! [`crate::adapter::REPLAY_CANCEL`] is no frame of the agent's: it is the host's cancel at that point. The cases are
+//! suite's `expected.json`, the launch-variant table (`variants.json`), and each protocol family's public-stream
+//! cases (`public/<family>.json`: synthetic frames and hand-written expected parts, docs/adr/ADR-043.md decision 2).
+//! A case's line [`crate::adapter::REPLAY_CANCEL`] is no frame of the agent's: it is the host's cancel at that point. The cases are
 //! synthesized from the frames the adapters know, never copied from a recording: the recordings
 //! (tests/fixtures/protocol) stay in the tests ([`leaks`]).
 
@@ -141,6 +142,22 @@ pub const FILES: &[(&str, &[u8])] = &[
     (
         "pi/unknown_fields.jsonl",
         include_bytes!("fixtures/pi/unknown_fields.jsonl") as &[u8],
+    ),
+    (
+        "public/claude-stream-json-v1.json",
+        include_bytes!("fixtures/public/claude-stream-json-v1.json") as &[u8],
+    ),
+    (
+        "public/codex-app-server-v1.json",
+        include_bytes!("fixtures/public/codex-app-server-v1.json") as &[u8],
+    ),
+    (
+        "public/codex-exec-v1.json",
+        include_bytes!("fixtures/public/codex-exec-v1.json") as &[u8],
+    ),
+    (
+        "public/pi-rpc-v1.json",
+        include_bytes!("fixtures/public/pi-rpc-v1.json") as &[u8],
     ),
 ];
 

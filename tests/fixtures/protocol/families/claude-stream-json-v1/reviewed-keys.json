@@ -1,0 +1,62 @@
+{
+ "schema_version": "1.0",
+ "family": "claude-stream-json-v1",
+ "mapping_revision": 1,
+ "frame_key": "claude",
+ "sources": "claude 2.1.318 recordings success, tool-success, sigint-cancel, max-turns-error; claude 2.1.333 read-file-success (result.written_at); the compat synthetic compaction fixture (system/compact_boundary). mapped = read by public_stream.rs's claude normaliser; input_id is HoH's SendInput correlation, never in a native source (docs/m4-native-public-streams.md).",
+ "frames": {
+  "assistant": {
+   "mapped": {"type": "string", "uuid": "string", "message": "object"},
+   "reviewed_ignored": ["parent_tool_use_id", "request_id", "session_id", "timestamp"],
+   "objects": {
+    "message": {
+     "mapped": {"content": "array", "id": "string", "model": "string"},
+     "reviewed_ignored": ["container", "context_management", "diagnostics", "input_transformations", "role", "stop_details", "stop_reason", "stop_sequence", "type", "usage"],
+     "arrays": {
+      "content": {"discriminator": "type", "variants": {
+       "text": {"mapped": {"type": "string", "text": "string"}},
+       "tool_use": {"mapped": {"type": "string", "id": "string", "name": "string", "input": "object"}, "reviewed_ignored": ["caller"], "bags": {"input": ["command", "file_path", "path"]}}
+      }}
+     }
+    }
+   }
+  },
+  "user": {
+   "mapped": {"type": "string", "uuid": "string", "message": "object", "input_id": "string"},
+   "reviewed_ignored": ["parent_tool_use_id", "session_id", "timestamp", "tool_result_meta", "tool_use_result"],
+   "objects": {
+    "message": {
+     "mapped": {"content": "array|string", "input_id": "string"},
+     "reviewed_ignored": ["role"],
+     "arrays": {
+      "content": {"discriminator": "type", "variants": {
+       "text": {"mapped": {"type": "string", "text": "string"}},
+       "tool_result": {"mapped": {"type": "string", "tool_use_id": "string", "content": "string|array", "is_error": "boolean"},
+        "arrays": {"content": {"discriminator": "type", "variants": {"text": {"mapped": {"type": "string", "text": "string"}}}}}}
+      }}
+     }
+    }
+   }
+  },
+  "result/*": {
+   "mapped": {"type": "string", "subtype": "string", "uuid": "string", "is_error": "boolean", "errors": "array", "usage": "object", "total_cost_usd": "number", "modelUsage": "object"},
+   "reviewed_ignored": ["api_error_status", "credential_expires_at", "duration_api_ms", "duration_ms", "fast_mode_disabled_reason", "fast_mode_state", "first_content_frame_ms", "model_usage_since_last_result", "num_turns", "permission_denials", "queued_turn_count", "result", "result_index", "safety_stops", "session_id", "stop_reason", "subagent_stats", "terminal_reason", "time_to_request_ms", "ttft_ms", "ttft_stream_ms", "written_at"],
+   "objects": {
+    "usage": {
+     "mapped": {"input_tokens": "integer", "output_tokens": "integer", "total_tokens": "integer"},
+     "reviewed_ignored": ["cache_creation", "cache_creation_input_tokens", "cache_read_input_tokens", "fallback_credit", "inference_geo", "iterations", "output_tokens_details", "server_tool_use", "service_tier", "speed"]
+    }
+   },
+   "maps": {
+    "modelUsage": {
+     "mapped": {"canonicalModel": "string", "contextWindow": "integer"},
+     "reviewed_ignored": ["cacheCreationEphemeral1hInputTokens", "cacheCreationEphemeral5mInputTokens", "cacheCreationInputTokens", "cacheReadInputTokens", "costBasis", "costUSD", "inputTokens", "maxOutputTokens", "outputTokens", "provider", "thinkingTokens", "webSearchRequests"]
+    }
+   }
+  },
+  "system/compact_boundary": {
+   "mapped": {"type": "string", "subtype": "string", "uuid": "string"},
+   "reviewed_ignored": ["compact_metadata", "session_id"]
+  }
+ }
+}
