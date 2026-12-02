@@ -561,31 +561,42 @@ fn name_of(root: &Path, pid: u32) -> Vec<u8> {
 /// How many characters of a holder's name are shown at most (a name is at most 15 bytes).
 const NAME_AT_MOST: usize = 16;
 
-/// A name a process set itself, safe to show: decoded as UTF-8 with loss, every control character (C0, DEL, C1) and
-/// every other character that shows nothing (format and separator characters, noncharacters) replaced by U+FFFD, at
-/// most [`NAME_AT_MOST`] characters.
+/// What a holder's name shows instead of a character it cannot show. The design note says U+FFFD, which the UI glyph
+/// inventory (REQ-015) does not list and no product text draws; ASCII until the lead decides
+/// (`.hoh-dev/self-tests/dc-flake35/impl-questions.md`, Q1).
+const UNSHOWN: char = '?';
+
+/// A name a process set itself, safe to show: each sequence of bytes that is not UTF-8, every control character (C0,
+/// DEL, C1) and every other character that shows nothing (format and separator characters, noncharacters) replaced by
+/// [`UNSHOWN`], at most [`NAME_AT_MOST`] characters.
 fn clean_name(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .chars()
-        .map(|c| if shows(c) { c } else { '\u{FFFD}' })
-        .take(NAME_AT_MOST)
-        .collect()
+    let mut name = String::new();
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            name.push(if shows(c) { c } else { UNSHOWN });
+        }
+        if !chunk.invalid().is_empty() {
+            name.push(UNSHOWN);
+        }
+    }
+    name.chars().take(NAME_AT_MOST).collect()
 }
 
+/// Whether `c` shows something. The characters that do not are named by their code points: they are never drawn.
 fn shows(c: char) -> bool {
     !c.is_control()
         && !matches!(
-            c,
-            '\u{00AD}'
-                | '\u{061C}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{FFFE}'
-                | '\u{FFFF}'
+            u32::from(c),
+            0x00AD
+                | 0x061C
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x2028..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
+                | 0xFFFE
+                | 0xFFFF
         )
 }
 
