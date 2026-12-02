@@ -1667,11 +1667,56 @@ fn enabled_again_in_the_window(window: &Window) -> R {
 fn a_start_that_never_reached_the_manager_is_not_said_to_go_on() -> R {
     // M2T14R-102: systemctl still waiting at the deadline proves nothing; a stand-in that holds `start` 12 s before
     // the real one: the client asks the manager, which has no job, and says so.
+    a_start_that_never_reached_the_manager_with_an_answer_after("0")
+}
+
+#[test]
+fn a_start_that_never_reached_the_manager_is_not_said_to_go_on_however_slowly_the_manager_answers()
+-> R {
+    // FLAKE-1: the same with a manager whose answer takes 2 s to come (as on a loaded machine), longer than the 1 s the
+    // client gives the question (ADR-023 设计修正 4).
+    a_start_that_never_reached_the_manager_with_an_answer_after("2")
+}
+
+/// [`a_start_that_never_reached_the_manager_is_not_said_to_go_on`] with a manager whose answer to the client's
+/// question about the start (`show -p Job,ActiveState`) takes `slow` seconds to come.
+///
+/// The client gives that question 1 s (ADR-023 设计修正 4) and says "did not answer" without one, as it must; a real
+/// manager's answer through a stand-in shell, `systemctl` and the bus can take longer on a loaded machine (FLAKE-1).
+/// So the stand-in gives the manager's own answer, taken before the client starts (when nothing can have started the
+/// unit: the stand-in holds every `start`), and the end checks the manager still says so.
+fn a_start_that_never_reached_the_manager_with_an_answer_after(slow: &str) -> R {
     let (manager, project) = installed(true)?;
     let unit = unit_of(&project);
+    let asked = manager
+        .command("sh")
+        .args([
+            "-c",
+            &format!("sleep {slow}; exec systemctl --user show -p Job,ActiveState {unit}"),
+        ])
+        .output()?;
+    assert!(asked.status.success(), "{}", text(&asked));
+    let answer = String::from_utf8(asked.stdout)?;
+    let state = hoh_app::unit::show(&answer);
+    assert_eq!(
+        (
+            state.get("Job").map(String::as_str),
+            state.get("ActiveState").map(String::as_str)
+        ),
+        (Some(""), Some("inactive")),
+        "{answer}"
+    );
+    assert!(
+        answer
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"=,-\n".contains(&b)),
+        "{answer}"
+    );
     installed::script(
         &manager.bin().join("systemctl"),
-        "#!/bin/sh\ncase \" $* \" in *\" start \"*) sleep 12;; esac\nexec /usr/bin/systemctl \"$@\"\n",
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in *\" start \"*) sleep 12;; *\" show -p Job,ActiveState {unit} \"*) printf '%s' '{answer}'; exit 0;; esac\nexec /usr/bin/systemctl \"$@\"\n"
+        ),
     )?;
     let started = std::time::Instant::now();
     let out = hoh_in(
