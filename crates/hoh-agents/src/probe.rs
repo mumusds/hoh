@@ -6197,35 +6197,57 @@ mod tests {
     /// CLI moved it after writing (M1T07R-52).
     #[test]
     fn a_reading_given_up_names_the_output_where_it_is() -> Result<(), Box<dyn std::error::Error>> {
+        a_reading_given_up_names_where_it_is_after("0")
+    }
+
+    /// FLAKE-6: the same with a CLI slow to generate (as on a loaded machine: here `sleep` after it said where it
+    /// writes, before its output is complete).
+    #[test]
+    fn a_reading_given_up_names_the_output_where_it_is_however_slowly_the_cli_generates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        a_reading_given_up_names_where_it_is_after("0.75")
+    }
+
+    /// [`a_reading_given_up_names_the_output_where_it_is`] with a CLI that sleeps `pause` seconds between saying where
+    /// it writes and writing its output.
+    fn a_reading_given_up_names_where_it_is_after(
+        pause: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         let (said, launcher) = (tmp.path().join("out-path"), tmp.path().join("codex"));
         std::fs::write(
             &launcher,
             format!(
-                "#!/bin/sh\necho \"$4\" > '{}.new' && mv '{0}.new' '{0}'\ntouch \"$4/hoh-test-stall-walk\"\n",
+                "#!/bin/sh\necho \"$4\" > '{}.new' && mv '{0}.new' '{0}'\nsleep {pause}\ntouch \"$4/hoh-test-stall-walk\"\n",
                 said.display()
             ),
         )?;
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))?;
+        // The probe gives up when the test stops it, once its reading is stalled at the walk and its output moved: not
+        // at the end of a window the CLI must get through generating in first (FLAKE-6: a 500 ms one, which a loaded
+        // machine overran, the output removed before the test moved it). The window is doctor's (ADR-015 decision 4).
+        let stop = ProbeStop::default();
+        let window = Duration::from_secs(20);
         let env = ProbeEnv {
             path: std::env::var_os("PATH").unwrap_or_default(),
             fixture_root: None,
-            timeout: Duration::from_millis(500),
+            timeout: window,
             log: None,
             deadline: None,
-            cancel: None,
+            cancel: Some(stop.clone()),
             spawner: hoh_core::spawn::Direct::shared(),
         };
         let caller = std::thread::spawn(move || codex_schema(&launcher, &env));
-        let until = Instant::now() + Duration::from_secs(10);
-        while !said.exists() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        assert!(wait_until(window, || said.exists()), "the CLI never ran");
         let dir = PathBuf::from(std::fs::read_to_string(&said)?.trim());
-        // Moved while the reading is stalled at the walk.
-        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            wait_until(window, || held_open(&dir.join("hoh-test-stall-walk"))),
+            "the reading never stalled at the walk"
+        );
+        // Moved while the reading is stalled at the walk, then given up.
         let moved = dir.with_extension("moved");
         std::fs::rename(&dir, &moved)?;
+        stop.stop();
         let result = caller.join().map_err(|_| "the caller panicked")?;
         std::fs::remove_file(moved.join("hoh-test-stall-walk"))?;
         let detail = match result {
