@@ -355,43 +355,54 @@ thread_local! {
     pub(super) static LINK_STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Evidence `evidence_id`'s [`EvidenceLink`]; none without the evidence row.
-fn evidence_link(
+/// The [`EvidenceLink`] of each evidence row that a row of `rows` cites, by evidence id (an id without its evidence row
+/// has none), read in one statement whatever the number of rows (M4T06S2-401, DC-T06S2d item 3): getRun's statement
+/// count does not grow with a candidate's check history.
+fn evidence_links<'a>(
     conn: &Connection,
-    evidence_id: &str,
-) -> Result<Option<EvidenceLink>, PersistError> {
+    rows: impl Iterator<Item = &'a RowShown>,
+) -> Result<BTreeMap<String, EvidenceLink>, PersistError> {
     #[cfg(test)]
     LINK_STATEMENTS.with(|n| n.set(n.get() + 1));
-    conn.query_row(
-        "SELECT e.candidate_id, c.state, e.outcome, a.artifact_id IS NOT NULL FROM evidence e \
-         LEFT JOIN candidates c ON c.candidate_id = e.candidate_id \
-         LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id WHERE e.evidence_id = ?1",
-        params![evidence_id],
-        |r| {
-            Ok(EvidenceLink {
-                candidate: r.get(0)?,
-                state: r.get(1)?,
-                outcome: r.get(2)?,
-                artifact: r.get(3)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(sqlite_error)
+    let ids: BTreeSet<&str> = rows.map(|r| r.evidence_id.as_str()).collect();
+    let ids = serde_json::to_string(&ids).map_err(|e| PersistError::Storage(e.to_string()))?;
+    let mut statement = conn
+        .prepare(
+            "SELECT e.evidence_id, e.candidate_id, c.state, e.outcome, a.artifact_id IS NOT NULL FROM evidence e \
+             LEFT JOIN candidates c ON c.candidate_id = e.candidate_id \
+             LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id \
+             WHERE e.evidence_id IN (SELECT value FROM json_each(?1))",
+        )
+        .map_err(sqlite_error)?;
+    let links = statement
+        .query_map(params![ids], |r| {
+            Ok((
+                r.get(0)?,
+                EvidenceLink {
+                    candidate: r.get(1)?,
+                    state: r.get(2)?,
+                    outcome: r.get(3)?,
+                    artifact: r.get(4)?,
+                },
+            ))
+        })
+        .map_err(sqlite_error)?;
+    links.collect::<Result<_, _>>().map_err(sqlite_error)
 }
 
 /// Whether every row of `rows` (results of revision `revision` on the run's current candidate `c`) is a current chain
-/// by the trace's one result rule over its evidence (`trace::result_facts`, DC-T06S2c item 2), and there is one.
+/// by the trace's one result rule over its evidence (`trace::result_facts`, DC-T06S2c item 2), and there is one. Each
+/// row's evidence comes from `links` ([`evidence_links`]): this reads no row itself.
 fn chains_current(
-    conn: &Connection,
+    links: &BTreeMap<String, EvidenceLink>,
     revision: i64,
     c: &Frozen,
     rows: &[RowShown],
-) -> Result<bool, PersistError> {
+) -> bool {
     let mut current = !rows.is_empty();
     for row in rows {
-        let link = evidence_link(conn, &row.evidence_id)?;
-        let bound: Vec<crate::trace::EvidenceChain<'_>> = link
+        let bound: Vec<crate::trace::EvidenceChain<'_>> = links
+            .get(&row.evidence_id)
             .iter()
             .map(|e| crate::trace::EvidenceChain {
                 binding: crate::trace::Binding {
@@ -412,7 +423,7 @@ fn chains_current(
         let facts = crate::trace::result_facts(&binding, revision, &row.status, &bound);
         current &= crate::trace::label(facts) == crate::trace::TraceLabel::Current;
     }
-    Ok(current)
+    current
 }
 
 /// The ACs of `scope` on candidate `c` as the display projection shows them (decision 2, no profile), with an
@@ -575,9 +586,11 @@ pub(super) fn view_in(
         (Some(c), Some((spec_id, revision))) => {
             let (qa, review) = reports(conn, &c.id, Some(spec_id), &rounds)?;
             let mut acs = shown(conn, run_id, spec_id, c, &scope, &rounds)?;
+            let links = evidence_links(conn, acs.iter().flat_map(|a| &a.rows))?;
             for a in &mut acs {
-                a.passing =
-                    a.counted && a.label.satisfied() && chains_current(conn, revision, c, &a.rows)?;
+                a.passing = a.counted
+                    && a.label.satisfied()
+                    && chains_current(&links, revision, c, &a.rows);
             }
             (acs, qa, review, checks(conn, &c.id)?)
         }
