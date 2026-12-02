@@ -44,7 +44,7 @@
     "sources_sha256": {
       "tools/terminal-width/Cargo.toml": "6c710dfaf5393cea18a8a6484ed93070c22c4d55d0a3a345e00eeda41a2d8f1b",
       "tools/terminal-width/examples/measure/isolation.rs": "bbbaaf437ebe256caa4785575e593860d5943d7837f330c164e030fb80f66121",
-      "tools/terminal-width/examples/measure/main.rs": "07eaad7686f392198ab0206fc9393547cfdff311f555f8854ed4ef757836bcb6",
+      "tools/terminal-width/examples/measure/main.rs": "8e29620cbf9812f3e24870980ac844d2230f9c332aba1b9ba31d232565cee855",
       "tools/terminal-width/examples/measure/model.rs": "289fdf474cc3b3cd026185605a67ffef0b3a7b00c997c3e1b52517c67dcb1e73",
       "tools/terminal-width/examples/measure/table.rs": "3cc4110318c5be975aa332b3c45bcf4ab91a4c8c0dbe40a5a89685f532913962",
       "tools/terminal-width/examples/measure/terminal.rs": "c51168dbd298c5cbca25f393adf922cb2b1d6ad0df9369663f2aa459bcec6a4f",

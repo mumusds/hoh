@@ -90,7 +90,7 @@
           "sources_sha256": {
             "tools/terminal-width/Cargo.toml": "6c710dfaf5393cea18a8a6484ed93070c22c4d55d0a3a345e00eeda41a2d8f1b",
             "tools/terminal-width/examples/measure/isolation.rs": "bbbaaf437ebe256caa4785575e593860d5943d7837f330c164e030fb80f66121",
-            "tools/terminal-width/examples/measure/main.rs": "07eaad7686f392198ab0206fc9393547cfdff311f555f8854ed4ef757836bcb6",
+            "tools/terminal-width/examples/measure/main.rs": "8e29620cbf9812f3e24870980ac844d2230f9c332aba1b9ba31d232565cee855",
             "tools/terminal-width/examples/measure/model.rs": "289fdf474cc3b3cd026185605a67ffef0b3a7b00c997c3e1b52517c67dcb1e73",
             "tools/terminal-width/examples/measure/table.rs": "3cc4110318c5be975aa332b3c45bcf4ab91a4c8c0dbe40a5a89685f532913962",
             "tools/terminal-width/examples/measure/terminal.rs": "c51168dbd298c5cbca25f393adf922cb2b1d6ad0df9369663f2aa459bcec6a4f",
@@ -175,7 +175,7 @@
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4af1-full/raw/direct.jsonl.gz",
+            "path": ".hoh-dev/self-tests/m4t07/s4a-ci1-full/raw/direct.jsonl.gz",
             "sha256": "24c7be4dac8e37faae47e956258008ddc07010a58d7632a3c3b14943fd623c29",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
@@ -187,7 +187,7 @@
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4af1-full/raw/ssh.jsonl.gz",
+            "path": ".hoh-dev/self-tests/m4t07/s4a-ci1-full/raw/ssh.jsonl.gz",
             "sha256": "aa2e216049a0f79710c1c6a3e0991330460a64c7454fb765d967bdfbcc4c0f49",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
@@ -199,8 +199,8 @@
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4af1-full/raw/tmux.jsonl.gz",
-            "sha256": "5b3f534f05050a85eefea23f6152cc8e87385b9771b18b220151feb5b3baa24f",
+            "path": ".hoh-dev/self-tests/m4t07/s4a-ci1-full/raw/tmux.jsonl.gz",
+            "sha256": "780e2eb9f0db77dfbe7f34a7643c8ccf30b39e9e732388869767f34164114bc6",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
           }
@@ -211,8 +211,8 @@
           "items": 158821,
           "repetitions": 2,
           "raw_report": {
-            "path": ".hoh-dev/self-tests/m4t07/s4af1-full/raw/ssh-tmux.jsonl.gz",
-            "sha256": "a5a13086152f1e2d30abdc029ff59dbf9bc9ca989b504c5f2532da863c2ca92e",
+            "path": ".hoh-dev/self-tests/m4t07/s4a-ci1-full/raw/ssh-tmux.jsonl.gz",
+            "sha256": "1b6a5a154d8e603e64ebb2806d5f6306bdde06d5c01cd030df1206c10094e3b2",
             "committed": false,
             "record_key": "uppercase code points joined by '-' (minimum 4 hex digits); repetitions 0 and 1"
           }
