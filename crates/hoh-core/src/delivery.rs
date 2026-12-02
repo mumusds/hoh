@@ -31,8 +31,8 @@ pub struct MonotonicClock {
     started: Duration,
 }
 
-/// The boot clock's time since boot.
-fn boot_time() -> Duration {
+/// The boot clock's time since boot (`CLOCK_BOOTTIME`; also an attempt's lower bound, DC-FLAKE35).
+pub fn boot_time() -> Duration {
     let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
     Duration::new(
         u64::try_from(t.tv_sec).unwrap_or(0),

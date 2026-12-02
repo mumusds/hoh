@@ -922,3 +922,121 @@ async fn a_host_the_worlds_hoh_starts_has_the_worlds_environment_and_runs_its_fa
     assert!(world.processes().is_empty(), "{:?}", world.processes());
     Ok(())
 }
+
+/// Whether `pid` is a zombie on this process's main thread's `children` list (where a reaper would look, F3).
+fn zombie_on_main_list(pid: u32) -> bool {
+    let me = std::process::id();
+    let listed = std::fs::read_to_string(format!("/proc/self/task/{me}/children"))
+        .is_ok_and(|list| list.split_whitespace().any(|p| p == pid.to_string()));
+    let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| rest.starts_with('Z')))
+        .unwrap_or(false);
+    listed && zombie
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_in_process_host_is_never_a_subreaper() -> R {
+    // DC-FLAKE35 (docs/adr/ADR-021.md decision 8d; DCF35R-301, -400, -603): a world host (`HostConfig::product_with`)
+    // runs in this test process, whose children are started outside the spawn ledger. Its attempts record it as their
+    // launcher with `subreaper: false`, this process never becomes one, and an unregistered zombie on its main thread's
+    // list (a child of a thread that exited) is still there once a cancel has looked at the run's processes.
+    // First in a process of its own that has started nothing yet (where hoh-core would let it become one).
+    let exe = std::env::current_exe()?;
+    let out = tokio::task::block_in_place(|| {
+        std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "child_a_fresh_process_with_an_in_process_host_is_not_a_subreaper",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(FRESH_CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+    })?;
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && said.contains("test result: ok. 1 passed"),
+        "in a fresh process: {said}"
+    );
+    let world = World::new()?;
+    let (host, run) = adopted_run(&world, "never-subreaper").await?;
+    let outcome = async {
+        let mut child = std::thread::spawn(|| {
+            std::process::Command::new("sh")
+                .args(["-c", "exit 7"])
+                .spawn()
+        })
+        .join()
+        .map_err(|_| "the starter thread panicked")??;
+        let zombie = child.id();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !zombie_on_main_list(zombie) {
+            assert!(
+                Instant::now() < end,
+                "premise: an unregistered zombie on the main thread's list"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let launcher = format!(
+            "SELECT json_extract(payload_json, '$.launcher.subreaper') || ':' || \
+             json_extract(payload_json, '$.launcher.pid') FROM events WHERE kind = 'attempt.tracking' \
+             AND run_id = '{run}' ORDER BY seq LIMIT 1"
+        );
+        world
+            .until(&launcher, &format!("0:{}", std::process::id()), WAIT)
+            .await?;
+        assert_eq!(
+            rustix::process::child_subreaper()?,
+            None,
+            "PR_GET_CHILD_SUBREAPER of the test process"
+        );
+        let (_, read) = world::exchange(&host, "GET", &format!("/v1/runs/{run}"), None).await?;
+        let body = json!({"schema_version": "1.0", "command_id": "c-cancel", "idempotency_key": "cancel",
+            "expected_revision": read["revision"], "run_id": run, "kind": "CancelRun",
+            "payload": {"reason": "cancel"}});
+        let (status, answer) = world::exchange(&host, "POST", "/v1/commands", Some(&body)).await?;
+        assert_eq!(status, 202, "{answer}");
+        world
+            .until(
+                &format!("SELECT state FROM runs WHERE run_id = '{run}'"),
+                "CANCELLED",
+                WAIT,
+            )
+            .await?;
+        assert!(
+            zombie_on_main_list(zombie),
+            "the unregistered zombie was taken by a reaper of the in-process host"
+        );
+        assert_eq!(child.wait()?.code(), Some(7), "its owner's status");
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+/// Set in the child process [`an_in_process_host_is_never_a_subreaper`] starts.
+const FRESH_CHILD: &str = "HOH_FRESH_CHILD_TEST";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run in a child process by an_in_process_host_is_never_a_subreaper"]
+async fn child_a_fresh_process_with_an_in_process_host_is_not_a_subreaper() -> R {
+    if std::env::var_os(FRESH_CHILD).is_none() {
+        return Ok(());
+    }
+    let world = World::new()?;
+    let host = world.start_host().await?;
+    let flag = rustix::process::child_subreaper();
+    host.shutdown().await;
+    assert_eq!(
+        flag?, None,
+        "PR_GET_CHILD_SUBREAPER after an in-process host started first in this process"
+    );
+    Ok(())
+}
