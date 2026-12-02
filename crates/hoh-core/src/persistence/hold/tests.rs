@@ -4311,6 +4311,85 @@ fn s2_fix5_trace_facts_holds_exactly_its_items() -> R {
             )?,
             "`broken\\u{301}`",
         ),
+        // A zero-width non-joiner or joiner continues an identifier (XID_Continue), as rustc reads it.
+        (
+            "a zero-width non-joiner inside an identifier",
+            facts_with("let current\u{200c}state = false;", Some("result_facts"))?,
+            "`current\\u{200c}state`",
+        ),
+        (
+            "a zero-width joiner inside an identifier",
+            facts_with("let broken\u{200d} = false;", Some("result_facts"))?,
+            "`broken\\u{200d}`",
+        ),
+        // A homoglyph: Cyrillic U+0430 for the Latin a of `state`.
+        (
+            "a non-ASCII homoglyph identifier",
+            facts_with(
+                "let st\u{430}te = chain.binding.candidate_state;",
+                Some("evidence_facts"),
+            )?,
+            "`st\\u{430}te`",
+        ),
+        // A keyword with a combining mark is an identifier, no keyword.
+        (
+            "a combining mark after a keyword",
+            facts_with("let mut\u{301} = false;", Some("result_facts"))?,
+            "`mut\\u{301}`",
+        ),
+        // A raw identifier is one identifier (`r#false` names a binding, not the literal); the pin admits none.
+        (
+            "a raw identifier",
+            facts_with("let r#passing = false;", Some("result_facts"))?,
+            "a raw identifier `r#passing`",
+        ),
+        (
+            "a raw identifier in a pinned item",
+            facts_replaced("    broken: bool,\n}", "    r#broken: bool,\n}")?,
+            "a raw identifier `r#broken`",
+        ),
+        // Outside comments and literals a character no Rust token holds is refused, never passed as punctuation or
+        // whitespace.
+        (
+            "an unknown control character outside comments",
+            facts_with("let passing =\u{7} false;", Some("result_facts"))?,
+            "an unknown character \\u{7}",
+        ),
+        (
+            "an escape character outside comments",
+            facts_with("let passing = false;\u{1b}", Some("result_facts"))?,
+            "an unknown character \\u{1b}",
+        ),
+        (
+            "a no-break space, which rustc does not read as whitespace",
+            facts_with("let\u{a0}passing = false;", Some("result_facts"))?,
+            "an unknown character \\u{a0}",
+        ),
+        (
+            "a zero-width space",
+            facts_with("let passing = false\u{200b};", Some("result_facts"))?,
+            "an unknown character \\u{200b}",
+        ),
+        (
+            "a bidirectional override",
+            facts_with("let passing = \u{202e}false;", Some("result_facts"))?,
+            "an unknown character \\u{202e}",
+        ),
+        (
+            "a combining mark that starts no identifier",
+            facts_with("let passing = \u{301}false;", Some("result_facts"))?,
+            "an unknown character \\u{301}",
+        ),
+        (
+            "an unknown character in a pinned item",
+            facts_replaced("pub struct ChainFacts", "pub struct\u{7} ChainFacts")?,
+            "an unknown character \\u{7}",
+        ),
+        (
+            "a backslash outside a literal",
+            facts_with("let passing = \\false;", Some("result_facts"))?,
+            "an unknown character \\u{5c}",
+        ),
     ]
     .into_iter()
     .filter_map(|(what, text, marker)| {
@@ -4324,6 +4403,14 @@ fn s2_fix5_trace_facts_holds_exactly_its_items() -> R {
     assert_eq!(
         facts_violations(&facts_with(
             "let current = state != None;",
+            Some("evidence_facts")
+        )?),
+        Vec::<String>::new()
+    );
+    // Comments are no tokens, whatever they hold.
+    assert_eq!(
+        facts_violations(&facts_with(
+            "// \u{7} r#x broken\u{301} \u{200b}\n    /* \u{a0} mut\u{301} \\ */",
             Some("evidence_facts")
         )?),
         Vec::<String>::new()
@@ -4493,6 +4580,16 @@ fn s2_fix3_chain_facts_have_one_derivation() -> R {
         "trace.rs",
         "labelled_nodes does not call evidence_facts",
     );
+    // M4T06S2-500: an identifier is read whole, so another function whose name ends in `result_facts` after a combining
+    // mark is no call of it; and a character no Rust token holds is refused.
+    let lookalike = sources_with(&base, "persistence/snapshot.rs", &|t| {
+        t.replacen("crate::trace::result_facts(", "own\u{301}result_facts(", 1)
+    })?;
+    guard_rejects(&lookalike, "snapshot.rs", "calls result_facts 0 times");
+    let unknown = sources_with(&base, "persistence/evidence_page.rs", &|t| {
+        format!("{t}\n\u{7}\n")
+    })?;
+    guard_rejects(&unknown, "evidence_page.rs", "an unknown character \\u{7}");
     Ok(())
 }
 
