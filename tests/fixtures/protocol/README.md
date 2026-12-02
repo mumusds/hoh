@@ -105,6 +105,19 @@ Since M0-T06 every case is reproducible on each run: the unauthenticated surface
 `CODEX_HOME` and the model-unavailable surface an invalid `--model`, so a re-recording never mixes cases
 from different login states.
 
+## Protocol families (`families.json`, M4-T11 S1-c)
+
+`families.json` is the reviewed protocol family table of docs/adr/ADR-043.md decision 3: per transport one family
+(`claude-stream-json-v1`, `codex-app-server-v1`, `codex-exec-v1`, `pi-rpc-v1`) with its reference versions and their
+provenance, known-frames and recordings (each by path and sha256), the replay fixtures it declares, its synthetic
+public-stream fixture, its reviewed key table (`families/<id>/reviewed-keys.json`) and, for the App Server, the reviewed
+closed schema subgraph (`families/<id>/schema-snapshot.json`, written from the 0.166.0 export by an independent reader).
+Recordings stay where they are; a newer version joins a family's source table only when its fields share the reviewed
+mapping (2.1.333, exec 0.171.0 and 1.6.1 did; App Server 0.171.0 did not: unreviewed `agentMessage.moderation`).
+The table and everything it names for classification and review are part of the compat suite's digest
+(`crates/hoh-agents/tests/compat_definition.rs` checks the coverage and every recorded hash). Edit them only with a
+review of the mapping; never edit the recordings.
+
 ## Provider faults (`_provider-faults/`, M2T07R-256)
 
 What each CLI writes on the stream HoH reads when its provider answers 429, 503 or a usage limit, recorded with

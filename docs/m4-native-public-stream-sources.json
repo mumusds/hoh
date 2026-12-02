@@ -1080,7 +1080,7 @@
     "path": "tests/fixtures/protocol/claude/2.1.333/read-file-success/stdout.jsonl",
     "sha256": "566c6888f74678e90e7f16a020c762985737155372982bfbcf94b602e5f4d082",
     "source": "recorded",
-    "family_candidate": "claude-stream-json-v1 (candidate, to be checked by M4-T11 S1-c; not verified)"
+    "family_candidate": "claude-stream-json-v1: joined its source table in M4-T11 S1-c (tests/fixtures/protocol/families.json); a reviewed mapping, not a verdict of any implementation"
   },
   {
     "agent": "claude",
@@ -1095,7 +1095,7 @@
     "path": "tests/fixtures/protocol/pi/1.6.1/rpc-read-file-success/stdout.jsonl",
     "sha256": "91ad7cfc6dd127759b656f3eb0f361f3a9d9f30e1fdab187706a9fd065e23c44",
     "source": "recorded",
-    "family_candidate": "pi-rpc-v1 (candidate, to be checked by M4-T11 S1-c; not verified)"
+    "family_candidate": "pi-rpc-v1: joined its source table in M4-T11 S1-c (tests/fixtures/protocol/families.json); a reviewed mapping, not a verdict of any implementation"
   },
   {
     "agent": "pi",
@@ -1110,7 +1110,7 @@
     "path": "tests/fixtures/protocol/codex/0.171.0/app-server-read-file-success/stdout.jsonl",
     "sha256": "29772de5d4abe9d112d08edccd820445ba809a22d74de31125180c83b1640e03",
     "source": "recorded",
-    "family_candidate": "codex-app-server-v1 (candidate, to be checked by M4-T11 S1-c; not verified)"
+    "family_candidate": "codex-app-server-v1: not joined in M4-T11 S1-c; the export selects the family but its reviewed subgraph differs (unreviewed agentMessage.moderation and others), so schema_closed stays NOT_RUN"
   },
   {
     "agent": "codex",
@@ -1118,7 +1118,7 @@
     "path": "tests/fixtures/protocol/codex/0.171.0/exec-read-file-success/stdout.jsonl",
     "sha256": "78a5a81defdddbff67aa1e868504a0206e7a3ae49a994121b71b57c7568aacab",
     "source": "recorded",
-    "family_candidate": "codex-exec-v1 (candidate, to be checked by M4-T11 S1-c; not verified)"
+    "family_candidate": "codex-exec-v1: joined its source table in M4-T11 S1-c (tests/fixtures/protocol/families.json); a reviewed mapping, not a verdict of any implementation"
   },
   {
     "agent": "codex",

@@ -182,3 +182,31 @@ known-frames 由 `record.py` 的规则生成（`claude_known_frames`、`codex_kn
 `stream_event`、`keep_alive`、`system/api_retry`，Pi 没有 `auto_retry_*`、`compaction_*`，Codex 没有
 `contextCompaction` 与 `error` 通知。它们仍按 ADR-043 决定 2
 由合成正反例与 schema/类型来源覆盖。
+
+## S1-c：协议族表与公开流专项用例（套件定义，非已验证）
+
+M4-T11 S1-c（ADR-043 决定 2、3）新增受审协议族表 `tests/fixtures/protocol/families.json`，以及各族的受审定义
+`tests/fixtures/protocol/families/<族>/reviewed-keys.json`（App Server 另有 `schema-snapshot.json`）。族表、全部
+`known-frames.json`、受审定义与嵌入的合成公开 fixture（`crates/hoh-agents/src/compat/fixtures/public/<族>.json`）都进入
+`SUITE_SET_SHA256`。compat 套件在核心用例之后，按 transport 追加 `public_stream/<transport>/<族>/<用例>`。这些用例只单独
+汇总（`compat::public::summarize`），不计入 `suite.status`、不改变 verdict、不写会话能力。S1-c 只计算并持久化组结果；
+准入接线（S1-d）与形状语义（S1-e）未改，`public_stream.rs` 的版本判断也未改。以下均为自测，不是验收。
+
+| 族 / transport | 参考版本 | S1-b 录制的处理 |
+| --- | --- | --- |
+| `claude-stream-json-v1` / stream-json | 2.1.317（历史）、2.1.318（录制参考）、2.1.333（加入） | 2.1.333 加入：公开投影读取的对象键集与 2.1.318 相同，只多 `result.written_at`（reviewed_ignored）；Read 的 `tool_result` 不带 `is_error`（`is_error` 为可选的 mapped：true→tool_error，false/缺失都不报错，也不声称成功）；分类表取 2.1.318 与 2.1.333 的并集（98 键） |
+| `codex-app-server-v1` / app-server | 0.166.0（录制参考） | 0.171.0 **未加入**：其 schema 命中本族选择谓词，但封闭子图与快照不同（`agentMessage.moderation` 及其 display 定义、`contentTokenCount`、`environmentId`、CodexErrorInfo、UserInput），`schema_closed=NOT_RUN`，公开组 NOT_RUN |
+| `codex-exec-v1` / exec | 0.166.0（录制参考）、0.171.0（加入） | 0.171.0 加入：键集相同，`exec_events.rs` 两 tag 字节相同；新 help 选项只影响启动 |
+| `pi-rpc-v1` / rpc | 1.5.0（历史）、1.6.0（录制参考）、1.6.1（加入） | 1.6.1 加入：消息与 agent 帧键集相同；`durationMs`、`result.structuredContent` 按 pi-agent-core `types.d.ts`（两版字节相同）判为 reviewed_ignored |
+
+新成员的判定：`moderation`/`display` 不判为 mapped，也不判为 reviewed_ignored。display 的 show/hide/block 可能作用于已经
+流出的 delta，离线无法核实发送端语义，所以按决定 4 保持 NOT_RUN，通道 unsupported；这是规则本身，不是遗漏。
+`contentTokenCount`（schema 注明“completion telemetry”）、`environmentId`、`startedAtMs`/`completedAtMs`、Pi 的
+`durationMs`/`structuredContent`、Claude 的 `result.written_at` 均为 reviewed_ignored。0.171.0 App Server 的这些成员
+等 moderation 有可核实映射后，再随修订进快照。
+
+每个公开用例都用生产规范化器处理族的合成参考帧，再把输出与手写预期逐字段比较，预期不由被测代码生成。各 transport 的
+必需用例见 ADR-043 决定 2；`retry`、`compaction`、`delta`、`wait` 在未提供或未映射时，断言输出里没有对应活动，也不伪造。
+没有唯一族时，只记录固定的 `public_stream/<transport>/_unselected/family_selection=NOT_RUN`，命中集合写在该用例的 detail
+中。已知帧分类按族进行：唯一族用该族的登记表；0 个或多个族命中时，只用该 transport 各族共有的键。核心回放先核对
+fixture 在族表中声明的族、transport、参考版本与 sha256，再回放。
