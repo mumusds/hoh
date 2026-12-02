@@ -1,0 +1,36 @@
+{
+  "agent": "codex",
+  "cli_version": "0.171.0",
+  "case": "exec-read-file-success",
+  "argv": [
+    "codex",
+    "exec",
+    "--json",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "-"
+  ],
+  "cwd": "fresh temp Git repo outside the checkout",
+  "exit_code": 0,
+  "recorded_at": "2026-12-02T12:45:39.937734+00:00",
+  "mode": "live",
+  "notes": "one exec turn: read a file of task-unique content and reply with it",
+  "file_name": "hoh-read-27c14968.txt",
+  "file_content": "HOH-S1B-a49f70c222dc6959d722de9867d8da4d",
+  "prompt": "Use a shell command to read the file hoh-read-27c14968.txt in the current directory, then reply with its exact content and nothing else. Do not modify any file.",
+  "observed": {
+    "thread_id": "01a236c9-d60e-78f3-b86d-801d76a2edeb",
+    "model": null,
+    "model_note": "exec --json reports no model",
+    "usage": {
+      "input_tokens": 36422,
+      "cached_input_tokens": 35200,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 88,
+      "reasoning_output_tokens": 0
+    },
+    "native_retries": 0
+  },
+  "stopped": "exited",
+  "valid": true,
+  "problems": []
+}
