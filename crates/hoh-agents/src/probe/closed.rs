@@ -613,4 +613,209 @@ mod tests {
             .retain(|b| b["properties"]["method"]["enum"][0] != "item/agentMessage/delta");
         assert!(closed(&file).0.is_empty());
     }
+
+    /// The 0.166.0 export with `edit` applied, and what the closed comparison makes of it.
+    fn mutant(edit: impl Fn(&mut Value)) -> (Vec<String>, Option<(Truth, String)>) {
+        let mut file = export("0.166.0");
+        edit(&mut file);
+        closed(&file)
+    }
+
+    fn branch_of<'a>(file: &'a mut Value, method: &str) -> &'a mut Value {
+        file["oneOf"]
+            .as_array_mut()
+            .expect("branches")
+            .iter_mut()
+            .find(|b| b["properties"]["method"]["enum"][0] == method)
+            .expect("the method's branch")
+    }
+
+    #[test]
+    fn test_027_01_t11s1c_100_duplicate_branches_and_root_keywords_leave_schema_closed_not_run() {
+        // agy M8: a second item/completed branch carrying an unreviewed member; the first branch alone is the
+        // snapshot's, so reading only the first one passed.
+        let (hits, got) = mutant(|f| {
+            let mut copy = branch_of(f, "item/completed").clone();
+            copy["properties"]["x_unreviewed"] = json!({"type": "string"});
+            f["oneOf"].as_array_mut().expect("branches").push(copy);
+        });
+        assert_eq!(hits, ["codex-app-server-v1"]);
+        let (truth, why) = got.expect("compared");
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        assert!(
+            why.contains("item/completed") && why.contains("2 branches"),
+            "{why}"
+        );
+        // agy M9: a second agentMessage variant of ThreadItem with an unreviewed member.
+        let (hits, got) = mutant(|f| {
+            let mut copy = agent_message(f).clone();
+            copy["properties"]["x_unreviewed"] = json!({"type": "string"});
+            f["definitions"]["ThreadItem"]["oneOf"]
+                .as_array_mut()
+                .expect("variants")
+                .push(copy);
+        });
+        assert_eq!(hits, ["codex-app-server-v1"]);
+        let (truth, why) = got.expect("compared");
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        assert!(
+            why.contains("agentMessage") && why.contains("2 branches"),
+            "{why}"
+        );
+        // agy M10: a root allOf adding an unreviewed envelope member; the envelope keeps every root keyword.
+        let (hits, got) = mutant(|f| {
+            f["allOf"] = json!([{"properties": {"x_unreviewed": {"type": "string"}}}]);
+        });
+        assert_eq!(hits, ["codex-app-server-v1"]);
+        let (truth, why) = got.expect("compared");
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        assert!(why.contains("envelope"), "{why}");
+        // A root $ref is kept in the envelope and followed like any other.
+        let (_, got) = mutant(|f| {
+            f["$ref"] = json!("#/definitions/ByteRange");
+        });
+        let (truth, why) = got.expect("compared");
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        // A definition only the envelope references is part of the subgraph.
+        let mut file = export("0.166.0");
+        file["properties"]["emittedAtMs"] = json!({"$ref": "#/definitions/ByteRange"});
+        let snapshot: Snapshot = serde_json::from_slice(
+            public::resolve(
+                table()
+                    .family("codex-app-server-v1")
+                    .and_then(|f| f.schema_snapshot.as_ref())
+                    .expect("the snapshot"),
+            )
+            .expect("embedded"),
+        )
+        .expect("a snapshot");
+        let work = Work::new(VALIDATION_BUDGET, None);
+        let nodes = subgraph(&file, &snapshot.methods, &snapshot.thread_item_types, &work)
+            .expect("a subgraph");
+        assert!(nodes.contains_key("def/ByteRange"), "{:?}", nodes.keys());
+    }
+
+    #[test]
+    fn test_027_01_t11s1c_100_a_branch_not_tagged_by_a_one_string_enum_is_never_read_past() {
+        // agy M11: a ThreadItem variant that is a $ref (untagged at the branch) to an agentMessage-like definition with
+        // an unreviewed member: no family is selected on a file the reading cannot index.
+        type Edit = fn(&mut Value);
+        let untagged: [(&str, Edit); 5] = [
+            ("$ref variant", |f| {
+                let mut copy = agent_message(f).clone();
+                copy["properties"]["x_unreviewed"] = json!({"type": "string"});
+                f["definitions"]["AgentMessageTwo"] = copy;
+                f["definitions"]["ThreadItem"]["oneOf"]
+                    .as_array_mut()
+                    .expect("variants")
+                    .push(json!({"$ref": "#/definitions/AgentMessageTwo"}));
+            }),
+            ("two-name method enum", |f| {
+                branch_of(f, "turn/started")["properties"]["method"]["enum"] =
+                    json!(["turn/started", "item/completed"]);
+            }),
+            ("const method", |f| {
+                let branch = branch_of(f, "turn/started");
+                branch["properties"]["method"] = json!({"const": "turn/started", "type": "string"});
+            }),
+            ("$ref method branch", |f| {
+                f["oneOf"]
+                    .as_array_mut()
+                    .expect("branches")
+                    .push(json!({"$ref": "#/definitions/ByteRange"}));
+            }),
+            ("untagged variant", |f| {
+                f["definitions"]["ThreadItem"]["oneOf"]
+                    .as_array_mut()
+                    .expect("variants")
+                    .push(json!({"type": "object", "properties": {"id": {"type": "string"}}}));
+            }),
+        ];
+        for (what, edit) in untagged {
+            let (hits, got) = mutant(edit);
+            assert!(hits.is_empty(), "{what}: {hits:?}");
+            assert!(got.is_none(), "{what}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn test_027_01_t11s1c_100_a_keyword_outside_the_reviewed_sets_fails_closed() {
+        // Each keyword family the comparison does not walk: a $ref inside it would never be followed, so a change of
+        // what it references would stay invisible. The reason names the keyword.
+        let refused = [
+            (
+                "patternProperties",
+                json!({"^x": {"$ref": "#/definitions/ByteRange"}}),
+            ),
+            ("not", json!({"$ref": "#/definitions/ByteRange"})),
+            ("if", json!({"$ref": "#/definitions/ByteRange"})),
+            ("then", json!({"type": "object"})),
+            ("else", json!({"type": "object"})),
+            (
+                "dependentSchemas",
+                json!({"text": {"$ref": "#/definitions/ByteRange"}}),
+            ),
+            ("unevaluatedProperties", json!(false)),
+            ("unevaluatedItems", json!(false)),
+            ("prefixItems", json!([{"$ref": "#/definitions/ByteRange"}])),
+            ("contains", json!({"type": "string"})),
+            ("propertyNames", json!({"type": "string"})),
+            ("x-hoh-unknown", json!({"$ref": "#/definitions/ByteRange"})),
+        ];
+        for (keyword, value) in refused {
+            let (_, got) = mutant(|f| agent_message(f)[keyword] = value.clone());
+            let (truth, why) = got.expect("compared");
+            assert_eq!(truth, Truth::Unknown, "{keyword}: {why}");
+            assert!(
+                why.contains(&format!("unsupported keyword {keyword:?}")),
+                "{keyword}: {why}"
+            );
+            let work = Work::new(VALIDATION_BUDGET, None);
+            let node = json!({"type": "object", "properties": {"a": {keyword: value.clone()}}});
+            assert!(normalised(&node, 0, &work).is_err(), "{keyword}");
+        }
+        // A walked keyword of the wrong form is refused too: a tuple `items`, `properties` that is no map, a list
+        // keyword that is no list, a schema position holding no schema.
+        for node in [
+            json!({"items": [{"type": "string"}]}),
+            json!({"properties": [{"type": "string"}]}),
+            json!({"anyOf": {"type": "string"}}),
+            json!({"additionalProperties": 5}),
+            json!({"properties": {"a": "string"}}),
+        ] {
+            let work = Work::new(VALIDATION_BUDGET, None);
+            assert!(normalised(&node, 0, &work).is_err(), "{node}");
+        }
+        // Another draft's $schema is not read as draft-07.
+        let (_, got) =
+            mutant(|f| f["$schema"] = json!("https://json-schema.org/draft/2020-12/schema"));
+        assert_eq!(got.expect("compared").0, Truth::Unknown);
+    }
+
+    #[test]
+    fn test_027_01_t11s1c_104_a_spent_budget_never_selects_fewer_families() {
+        // agy M12: two App Server families with the same predicate; at no budget may one be selected and not the
+        // other (one hit would select it alone, with family_selection PASS).
+        let mut value: Value =
+            serde_json::from_slice(crate::compat::embedded(public::TABLE_PATH).expect("embedded"))
+                .expect("JSON");
+        let families = value["families"].as_array_mut().expect("families");
+        let mut copy = families
+            .iter()
+            .find(|f| f["id"] == "codex-app-server-v1")
+            .expect("the family")
+            .clone();
+        copy["id"] = json!("codex-app-server-v1-b");
+        families.push(copy);
+        let two = Table::parse(&serde_json::to_vec(&value).expect("JSON")).expect("a table");
+        let file = export("0.166.0");
+        let mut seen = BTreeSet::new();
+        for budget in 0..=600 {
+            let work = Work::new(budget, None);
+            let facts = facts(&two, &file, &work);
+            assert_ne!(facts.hits.len(), 1, "budget {budget}: {:?}", facts.hits);
+            seen.insert(facts.hits.len());
+        }
+        assert_eq!(seen, BTreeSet::from([0, 2]));
+    }
 }

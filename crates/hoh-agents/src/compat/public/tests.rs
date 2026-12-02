@@ -638,3 +638,165 @@ fn test_027_02_a_replay_fixture_is_bound_to_the_family_that_declares_it() {
     let bytes = crate::compat::embedded(&fixture.path).expect("embedded");
     assert!(declared_family(&table, Transport::StreamJson, &fixture.path, bytes).is_err());
 }
+
+fn keys_of(id: &str) -> keys::Table {
+    keys::Table::parse(resolve(&built().family(id).expect(id).reviewed_keys).expect("keys"))
+        .expect("keys")
+}
+
+#[test]
+fn test_027_01_t11s1c_101_a_non_object_where_the_table_reviews_an_object_is_a_type_finding() {
+    let claude = keys_of("claude-stream-json-v1");
+    // agy K5: a modelUsage value that is no object is never skipped.
+    for (value, got) in [
+        (json!("string"), "string"),
+        (json!(42), "integer"),
+        (json!(null), "null"),
+        (json!([1, 2]), "array"),
+    ] {
+        let frame = json!({"type": "result", "subtype": "success", "uuid": "u", "modelUsage": {"m": value}});
+        assert_eq!(
+            claude.check(&frame),
+            [keys::Finding::Type {
+                path: "result/success/modelUsage".into(),
+                key: "m".into(),
+                want: "object".into(),
+                got: got.into()
+            }],
+            "{frame}"
+        );
+    }
+    // agy K6: an element of an object array that is no object, at the top and nested.
+    assert_eq!(
+        claude.check(
+            &json!({"type": "assistant", "uuid": "u", "message": {"id": "m", "content": ["text"]}})
+        ),
+        [keys::Finding::Type {
+            path: "assistant/message/content".into(),
+            key: "0".into(),
+            want: "object".into(),
+            got: "string".into()
+        }]
+    );
+    assert_eq!(
+        claude.check(&json!({"type": "user", "uuid": "u", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "t", "content": [{"type": "text", "text": "a"}, 5]}]}})),
+        [keys::Finding::Type {
+            path: "user/message/content/0/content".into(),
+            key: "1".into(),
+            want: "object".into(),
+            got: "integer".into()
+        }]
+    );
+    // A recursive reviewed object deeper than the bound is reported, never an empty list.
+    let recursive = keys::Table::parse(
+        &serde_json::to_vec(&json!({"schema_version": "1.0", "family": "f", "mapping_revision": 1,
+            "frame_key": "type", "sources": "",
+            "frames": {"a": {"mapped": {"type": "string", "next": "object"}, "objects": {"next": {"$shared": "node"}}}},
+            "shared": {"node": {"mapped": {"next": "object"}, "objects": {"next": {"$shared": "node"}}}}}))
+        .expect("JSON"),
+    )
+    .expect("a recursive table is well formed");
+    let mut deep = json!({"x_unreviewed": 1});
+    for _ in 0..40 {
+        deep = json!({ "next": deep });
+    }
+    deep["type"] = json!("a");
+    assert!(!recursive.check(&deep).is_empty(), "too deep to check");
+    // A $shared spec naming another $shared spec (a cycle, or a chain resolved one level) is refused at load.
+    for shared in [
+        json!({"a": {"$shared": "b"}, "b": {"$shared": "a"}}),
+        json!({"a": {"$shared": "a"}}),
+        json!({"a": {"$shared": "b"}, "b": {"mapped": {"k": "string"}}}),
+    ] {
+        let table = json!({"schema_version": "1.0", "family": "f", "mapping_revision": 1, "frame_key": "type",
+            "sources": "", "frames": {"t": {"$shared": "a"}}, "shared": shared});
+        assert!(
+            keys::Table::parse(&serde_json::to_vec(&table).expect("JSON")).is_err(),
+            "{table}"
+        );
+    }
+}
+
+#[test]
+fn test_027_01_t11s1c_102_a_frame_or_element_the_table_does_not_cover_is_a_finding() {
+    let claude = keys_of("claude-stream-json-v1");
+    // agy K7: a result without subtype is projected by the normaliser; its unreviewed key is never skipped.
+    assert!(
+        !claude
+            .check(&json!({"type": "result", "uuid": "u", "x_future": 1}))
+            .is_empty()
+    );
+    // A frame type the table does not cover, and a frame without a key.
+    assert!(
+        !claude
+            .check(&json!({"type": "hoh_future", "x": 1}))
+            .is_empty()
+    );
+    assert!(!claude.check(&json!({"x": 1})).is_empty());
+    // An element whose discriminator names no reviewed variant, or that has no discriminator.
+    for block in [
+        json!({"type": "hoh_block", "text": "x"}),
+        json!({"text": "x"}),
+        json!({"type": 5, "text": "x"}),
+    ] {
+        let frame =
+            json!({"type": "assistant", "uuid": "u", "message": {"id": "m", "content": [block]}});
+        assert!(!claude.check(&frame).is_empty(), "{frame}");
+    }
+    let exec = keys_of("codex-exec-v1");
+    assert!(
+        !exec
+            .check(&json!({"type": "item.completed", "item": {"id": "i", "type": "hoh_item"}}))
+            .is_empty()
+    );
+    // The Claude public fixture probes a result without subtype.
+    let fixture = fixture_of(built().family("claude-stream-json-v1").expect("claude"));
+    assert!(
+        fixture
+            .reviewed_keys
+            .reject
+            .iter()
+            .any(|f| f["type"] == "result" && f.get("subtype").is_none()),
+        "no reject probe for a result without subtype"
+    );
+}
+
+#[test]
+fn test_027_01_t11s1c_103_app_server_tool_cases_cover_every_mapped_tool_item() {
+    // ADR-043 decision 2's table: the App Server's tool cases include the command, MCP, dynamic and collab
+    // boundaries.
+    let fixture = fixture_of(built().family("codex-app-server-v1").expect("app server"));
+    for case in ["tool_start", "tool_end"] {
+        let types: BTreeSet<&str> = fixture.cases[case]
+            .frames
+            .iter()
+            .filter_map(|(_, f)| f["params"]["item"]["type"].as_str())
+            .collect();
+        for want in [
+            "commandExecution",
+            "mcpToolCall",
+            "dynamicToolCall",
+            "collabAgentToolCall",
+        ] {
+            assert!(types.contains(want), "{case} has no {want}: {types:?}");
+        }
+    }
+}
+
+#[test]
+fn test_027_01_t11s1c_200_claude_tool_end_follows_the_recorded_read_result() {
+    // The 2.1.333 Read result (tests/fixtures/protocol/claude/2.1.333/read-file-success) has a string content and no
+    // is_error; the fixture's frame for it has the same shape.
+    let fixture = fixture_of(built().family("claude-stream-json-v1").expect("claude"));
+    let results: Vec<&Value> = fixture.cases["tool_end"]
+        .frames
+        .iter()
+        .flat_map(|(_, f)| f["message"]["content"].as_array().into_iter().flatten())
+        .filter(|c| c["type"] == "tool_result" && c.get("is_error").is_none())
+        .collect();
+    assert!(!results.is_empty());
+    for result in results {
+        assert!(result["content"].is_string(), "{result}");
+    }
+}
