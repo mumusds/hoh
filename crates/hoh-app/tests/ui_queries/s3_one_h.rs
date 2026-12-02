@@ -436,6 +436,12 @@ const SPEC_B: &str = "s3fix3-spec-b";
 const CAND_DONE: &str = "s3fix3-cand-done";
 const CAND_LIVE: &str = "s3fix3-cand-live";
 const TASK: &str = "s3fix3-task";
+/// The run's own candidate at H with one PASS row of spec-a's one AC, its evidence and the
+/// evidence's artifact: getRun's acceptance reads them (M4-T06 S2's evidence links among them).
+const CAND_ONE_H: &str = "s3fix3-cand-run";
+const AC_ONE_H: &str = "AC-901-01";
+const EVIDENCE_ONE_H: &str = "s3fix3-evidence";
+const ARTIFACT_ONE_H: &str = "s3fix3-artifact";
 
 /// The one-H fixture at H: every key of projection.ui has a value read through all of its reads.
 struct OneH {
@@ -465,8 +471,21 @@ async fn one_h_fixture(host: &Host, db: &Path) -> R<OneH> {
          INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq)
            VALUES('{TASK}','{run}','{SPEC_A}','RUNNING','developer',1,1);
          INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,started_at)
-           VALUES('s3fix3-att','{TASK}','RUNNING',1,1,1,'2026-11-30T01:00:00Z');",
-        project = host.project_id
+           VALUES('s3fix3-att','{TASK}','RUNNING',1,1,1,'2026-11-30T01:00:00Z');
+         INSERT INTO requirements(requirement_id,spec_id,title,required_release,release_class)
+           VALUES('REQ-901','{SPEC_A}','one-H',1,'required');
+         INSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id)
+           VALUES('{AC_ONE_H}','REQ-901','{SPEC_A}','{{\"test_id\":\"TEST-901-01\"}}','s3fix3-check');
+         INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at)
+           VALUES('{CAND_ONE_H}','{run}','{commit_run}','{commit_run}','{sha_a}','{sha_a}','{sha_a}','/repo','FROZEN','2026-11-30T00:00:02Z');
+         INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime)
+           VALUES('{ARTIFACT_ONE_H}','{sha_a}','evidence/s3fix3.json',2,'application/json');
+         INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at)
+           VALUES('{EVIDENCE_ONE_H}','{CAND_ONE_H}','s3fix3-att','{ARTIFACT_ONE_H}','s3fix3-check','check','PASS','product','2026-11-30T01:00:01Z');
+         INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason)
+           VALUES('{AC_ONE_H}','{SPEC_A}','{CAND_ONE_H}','{EVIDENCE_ONE_H}','PASS',NULL);",
+        project = host.project_id,
+        commit_run = "5".repeat(40)
     ))?;
     // CR-046 D3: the baseline at H comes from the events the writer commits with these rows:
     // frozen, round opened, accepted and the done run's run.result COMPLETED (Touch below).
@@ -612,7 +631,7 @@ async fn at_point(point: DebugUiProjectionReadPoint) -> R {
         let reply = reply?;
         if reply.status != 200 { return Err(format!("HTTP {}: {:?}", reply.status, String::from_utf8_lossy(&reply.body)).into()); }
         let body: Option<Value> = serde_json::from_slice(&reply.body).ok();
-        let ownership = one_read_transaction(&traces);
+        let ownership = one_read_transaction(&traces).and_then(|()| whole_stream(&traces));
         // Verify the writer actually changed EVERY key's answer in a subsequent snapshot.
         let after = get(&host, &path).await?;
         assert_eq!(after.status, 200);
@@ -776,6 +795,322 @@ fn one_read_transaction(traces: &[DebugGetRunTrace]) -> Result<(), String> {
     } else {
         Err(format!("trace: {}", wrong.join("; ")))
     }
+}
+
+/// getRun's reads outside the inventory, by the exact text SQLite's statement trace reports, with
+/// the function that runs each. They are covered by component, not read by read (ADR-041 C46-10
+/// limit 5): the whole-body oracle compares their components and B-post changes them. Made from
+/// the trace of the one-H fixture's getRun; `whole_stream` keeps it equal to that stream.
+const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
+    (
+        "baseline.rs record_tests or team.rs bind_session or team.rs lag_scope",
+        "SELECT project_id FROM runs WHERE run_id = ?1",
+    ),
+    (
+        "baseline.rs regression",
+        "SELECT a.path FROM evidence e JOIN artifacts a ON a.artifact_id = e.artifact_id WHERE e.candidate_id = ?1 ORDER BY e.rowid",
+    ),
+    (
+        "baseline.rs regression",
+        "SELECT c.candidate_id FROM candidates c WHERE c.run_id = ?1 ORDER BY coalesce((SELECT max(e.seq) FROM events e WHERE e.run_id = c.run_id AND e.kind = 'candidate.frozen' AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) DESC, c.rowid DESC LIMIT 1",
+    ),
+    (
+        "baseline.rs regression or baseline.rs tests_waiting or baseline.rs uncommitted or closing.rs row_of_evidence",
+        "SELECT payload_json FROM events WHERE event_id = ?1",
+    ),
+    (
+        "baseline.rs tests_asked",
+        "SELECT EXISTS (SELECT 1 FROM events WHERE run_id = ?1 AND (event_id = ?2 OR (kind = 'question.answered' AND json_extract(payload_json, '$.question_id') = ?2)))",
+    ),
+    (
+        "baseline.rs unsettled",
+        "SELECT e.run_id, e.event_id, json_extract(e.payload_json, '$.pid'), json_extract(e.payload_json, '$.boot_id'), json_extract(e.payload_json, '$.process_start_id'), json_extract(e.payload_json, '$.log') FROM events e WHERE e.kind = ?1 AND (?2 IS NULL OR e.project_id = ?2) AND (?3 IS NULL OR e.run_id = ?3) AND NOT EXISTS (SELECT 1 FROM events x WHERE x.kind = ?4 AND x.run_id = e.run_id AND json_extract(x.payload_json, '$.process') = e.event_id) ORDER BY e.seq",
+    ),
+    (
+        "blockers.rs load",
+        "SELECT seq, payload_json FROM events WHERE run_id = ?1 AND kind = ?2 ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "blockers.rs load or blockers.rs recorded",
+        "SELECT blocked_reasons_json FROM runs WHERE run_id = ?1",
+    ),
+    (
+        "closing.rs closed",
+        "SELECT json_extract(payload_json, '$.round_id'), json_extract(payload_json, '$.verdict') FROM events WHERE kind = ?1 AND run_id = ?2",
+    ),
+    (
+        "closing.rs evidence_where",
+        "SELECT ev.evidence_id, ev.check_id, ev.outcome, (SELECT payload_json FROM events WHERE event_id = ev.evidence_id || '/evidence') FROM evidence ev WHERE ev.candidate_id = ?1 AND ev.kind = 'check' ORDER BY ev.rowid",
+    ),
+    (
+        "closing.rs rounds",
+        "SELECT seq, payload_json FROM events WHERE kind = ?1 AND run_id = ?2 ORDER BY seq",
+    ),
+    (
+        "commands.rs attempt_event or readiness.rs spec_questions",
+        "SELECT payload_json FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.spec_id') = ?2 ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "commands.rs degraded_tracking",
+        "SELECT json_extract(payload_json, '$.attempt_id'), coalesce(json_extract(payload_json, '$.reason'), '') FROM events WHERE run_id = ?1 AND kind = 'attempt.tracking' AND json_extract(payload_json, '$.tracking') = 'proc' ORDER BY seq",
+    ),
+    (
+        "commands.rs run_projection",
+        "SELECT DISTINCT t.role FROM tasks t JOIN attempts a ON a.task_id=t.task_id JOIN role_bindings b ON b.run_id=t.run_id AND b.role=t.role AND b.role_epoch=a.role_epoch WHERE t.run_id=?1 AND t.state='RUNNING' AND a.state='RUNNING' ORDER BY t.role",
+    ),
+    (
+        "commands.rs snapshot_rows",
+        "SELECT run_id, project_id, state, mode, revision, resume_state, blocked_reason FROM runs WHERE run_id = ?1",
+    ),
+    (
+        "context.rs reverification or decide.rs answered or modes.rs pending or resources.rs latest or staffing.rs exclusions_of",
+        "SELECT payload_json FROM events WHERE run_id = ?1 AND kind = 'resource.pinned' AND json_extract(payload_json, '$.role') = ?2 AND (?3 IS NULL OR json_extract(payload_json, '$.resource_bundle_version') = ?3) ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "handover.rs first_input_pending",
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE message_id = ?1 AND state <> 'ACKED')",
+    ),
+    (
+        "questions.rs open",
+        "SELECT task_id FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED' AND blocked_reason = 'NEED_DECISION' ORDER BY created_seq, task_id",
+    ),
+    (
+        "questions.rs runtime",
+        "SELECT seq, event_id, payload_json FROM events WHERE run_id = ?1 AND kind = ?2 AND json_extract(payload_json, '$.reason') = ?3 ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "readiness.rs plan",
+        "SELECT depends_on FROM task_dependencies WHERE task_id = ?1 ORDER BY depends_on",
+    ),
+    (
+        "readiness.rs plan",
+        "SELECT requirement_id FROM task_requirements WHERE task_id = ?1 AND spec_id = ?2 ORDER BY requirement_id",
+    ),
+    (
+        "readiness.rs plan_ids",
+        "SELECT DISTINCT json_extract(j.value, '$.task_id') FROM events e, json_each(json_extract(e.payload_json, '$.tasks')) j WHERE e.run_id = ?1 AND e.kind = 'plan.imported' AND json_extract(j.value, '$.task_id') IN (SELECT task_id FROM tasks WHERE run_id = ?1)",
+    ),
+    (
+        "readiness.rs review",
+        "SELECT project_id, payload_json FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.spec_id') = ?2 ORDER BY json_extract(payload_json, '$.state') = 'CURRENT' DESC, seq DESC LIMIT 1",
+    ),
+    (
+        "readiness.rs revision",
+        "SELECT ac_id, body, check_id FROM acceptance_criteria WHERE spec_id = ?1 AND requirement_id = ?2 ORDER BY ac_id",
+    ),
+    (
+        "readiness.rs revision",
+        "SELECT requirement_id, release_class FROM requirements WHERE spec_id = ?1 ORDER BY requirement_id",
+    ),
+    (
+        "readiness.rs revision",
+        "SELECT revision, sha256 FROM specs WHERE spec_id = ?1",
+    ),
+    (
+        "readiness.rs run_questions or readiness.rs run_readiness",
+        "SELECT spec_id FROM runs WHERE run_id = ?1",
+    ),
+    (
+        "results.rs view",
+        "SELECT r.state, r.blocked_reason, r.spec_id, s.revision FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1",
+    ),
+    (
+        "results.rs view",
+        "SELECT requirement_id FROM requirements WHERE spec_id = ?1 ORDER BY requirement_id",
+    ),
+    (
+        "results.rs view or stall.rs recovery_owed",
+        "SELECT candidate_id FROM candidates WHERE run_id = ?1 AND state = 'ACCEPTED' ORDER BY candidate_id",
+    ),
+    (
+        "retry.rs run_cost",
+        "SELECT count(*) FILTER (WHERE a.cost_usd IS NULL), COALESCE(sum(a.cost_usd), 0) FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1",
+    ),
+    (
+        "retry.rs run_cost",
+        "SELECT price_known FROM budgets WHERE scope_kind = 'run' AND scope_id = ?1 AND kind = 'usd'",
+    ),
+    (
+        "series.rs latest",
+        "SELECT kind, payload_json FROM events WHERE event_id >= ?1 AND event_id < ?2 AND length(event_id) > ?3 AND substr(event_id, ?3 + 1) NOT GLOB '*[^0-9]*' ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "snapshot.rs candidates",
+        "SELECT c.candidate_id, c.state, coalesce((SELECT max(e.seq) FROM events e WHERE e.run_id = c.run_id AND e.kind = 'candidate.frozen' AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) AS frozen, c.rowid, c.spec_sha256 FROM candidates c WHERE c.run_id = ?1 ORDER BY frozen DESC, c.rowid DESC",
+    ),
+    (
+        "snapshot.rs rows",
+        "SELECT status, evidence_id, reason FROM acceptance_results WHERE candidate_id = ?1 AND ac_id = ?2 AND spec_id = ?3 ORDER BY rowid",
+    ),
+    (
+        "snapshot.rs run_spec",
+        "SELECT r.spec_id, s.revision FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1",
+    ),
+    (
+        "snapshot.rs scenario_checks",
+        "SELECT ac_id, check_id FROM acceptance_criteria WHERE spec_id = ?1",
+    ),
+    (
+        "snapshot.rs scope",
+        "SELECT a.ac_id,a.requirement_id,q.release_class='degradable',CASE WHEN json_valid(a.body) THEN json_extract(a.body,'$.test_id') END FROM acceptance_criteria a JOIN requirements q ON q.requirement_id=a.requirement_id AND q.spec_id=a.spec_id WHERE a.spec_id=?1 ORDER BY a.ac_id",
+    ),
+    (
+        "snapshot.rs standing",
+        "SELECT EXISTS(SELECT 1 FROM evidence WHERE candidate_id = ?1 AND outcome = 'INVALID')",
+    ),
+    (
+        "snapshot.rs view_in",
+        "SELECT sha256 FROM specs WHERE spec_id=?1",
+    ),
+    (
+        "spec.rs indexed",
+        "SELECT ac_id,body,check_id FROM acceptance_criteria WHERE spec_id=?1 AND requirement_id=?2 ORDER BY ac_id",
+    ),
+    (
+        "spec.rs indexed",
+        "SELECT requirement_id,title,release_class FROM requirements WHERE spec_id=?1 ORDER BY requirement_id",
+    ),
+    (
+        "stall.rs progress or trace.rs export",
+        "SELECT candidate_id, state FROM candidates WHERE run_id = ?1 ORDER BY rowid",
+    ),
+    (
+        "team.rs at_revision",
+        "SELECT config_json FROM team_revisions WHERE project_id = ?1 AND revision = ?2",
+    ),
+    (
+        "team.rs bound",
+        "SELECT role, agent, model, role_epoch, config_revision, session_id FROM role_bindings WHERE run_id = ?1 AND (?2 IS NULL OR role = ?2)",
+    ),
+    (
+        "team.rs view",
+        "SELECT role, agent, model, role_epoch, config_revision, session_id, state, blocked_reason, missing_json FROM role_bindings WHERE run_id = ?1",
+    ),
+    (
+        "trace.rs export",
+        "SELECT a.ac_id, s.revision, a.candidate_id, a.evidence_id, a.status FROM acceptance_results a JOIN specs s ON s.spec_id = a.spec_id LEFT JOIN candidates c ON c.candidate_id = a.candidate_id LEFT JOIN evidence e ON e.evidence_id = a.evidence_id LEFT JOIN attempts p ON p.attempt_id = e.attempt_id LEFT JOIN tasks t ON t.task_id = p.task_id WHERE c.run_id = ?1 OR (c.candidate_id IS NULL AND t.run_id = ?1) ORDER BY a.rowid",
+    ),
+    (
+        "trace.rs export",
+        "SELECT c.candidate_id, c.spec_sha256, coalesce((SELECT max(e.seq) FROM events e WHERE e.run_id = c.run_id AND e.kind = 'candidate.frozen' AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) AS frozen FROM candidates c WHERE c.run_id = ?1 ORDER BY frozen DESC, c.rowid DESC LIMIT 1",
+    ),
+    (
+        "trace.rs export",
+        "SELECT e.evidence_id, e.candidate_id, e.check_id, e.outcome FROM evidence e LEFT JOIN candidates c ON c.candidate_id = e.candidate_id LEFT JOIN attempts p ON p.attempt_id = e.attempt_id LEFT JOIN tasks t ON t.task_id = p.task_id WHERE c.run_id = ?1 OR (c.candidate_id IS NULL AND t.run_id = ?1) ORDER BY e.rowid",
+    ),
+    (
+        "trace.rs export",
+        "SELECT r.spec_id, s.revision, s.sha256 FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1",
+    ),
+    (
+        "trace.rs tasks",
+        "SELECT t.task_id, (SELECT json_group_array(requirement_id) FROM (SELECT DISTINCT requirement_id FROM task_requirements q WHERE q.task_id = t.task_id ORDER BY requirement_id)) FROM tasks t WHERE t.run_id = ?1 ORDER BY t.created_seq, t.task_id",
+    ),
+];
+
+/// The whole statement stream of the one observed getRun (already `one_read_transaction`): inside
+/// its read transaction every statement is a named read of the inventory or listed in
+/// `OUTSIDE_INVENTORY`, and every listed one runs. A read added to getRun without being named in
+/// the inventory or listed fails here, whatever its text and wherever it runs in the transaction.
+fn whole_stream(traces: &[DebugGetRunTrace]) -> Result<(), String> {
+    let [trace] = traces else {
+        return Err(format!(
+            "expected one observed getRun, got {}",
+            traces.len()
+        ));
+    };
+    let statements = &trace.statements;
+    let inner = statements
+        .get(1..statements.len().saturating_sub(1))
+        .unwrap_or(&[]);
+    let named: BTreeSet<String> = INVENTORY
+        .iter()
+        .map(inventory_sql)
+        .collect::<Result<_, _>>()?;
+    let listed: BTreeSet<&str> = OUTSIDE_INVENTORY.iter().map(|(_, sql)| *sql).collect();
+    let mut wrong = Vec::new();
+    if listed.len() != OUTSIDE_INVENTORY.len() {
+        wrong.push("a statement is listed twice outside the inventory".to_owned());
+    }
+    for (function, sql) in OUTSIDE_INVENTORY {
+        if named.contains(*sql) {
+            wrong.push(format!(
+                "{function}: listed outside the inventory but named in it: {sql:?}"
+            ));
+        }
+        if !inner.iter().any(|ran| ran == sql) {
+            wrong.push(format!(
+                "{function}: listed but not run by this getRun: {sql:?}"
+            ));
+        }
+    }
+    let unlisted: BTreeSet<&str> = inner
+        .iter()
+        .map(String::as_str)
+        .filter(|sql| !named.contains(*sql) && !listed.contains(sql))
+        .collect();
+    for sql in unlisted {
+        wrong.push(format!(
+            "a statement in getRun's read transaction neither named in the inventory nor listed: {sql:?}"
+        ));
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("whole stream: {}", wrong.join("; ")))
+    }
+}
+
+/// M4-T06 S2 integration (CR-046): the whole statement stream of a quiescent getRun of the one-H
+/// fixture, every getRun read of the fixture running: its one read transaction, and nothing in it
+/// unnamed or unlisted (`whole_stream`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("m4t06-s2int-stream-")
+        .tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let db = dir.path().join(".hoh/state.db");
+    let outcome = async {
+        let f = one_h_fixture(&host, &db).await?;
+        let traced = debug_observe_get_run_trace(f.run.clone());
+        let reply = get(&host, &format!("/v1/runs/{}", f.run)).await?;
+        let traces = traced.take();
+        drop(traced);
+        if reply.status != 200 {
+            return Err(format!(
+                "HTTP {}: {:?}",
+                reply.status,
+                String::from_utf8_lossy(&reply.body)
+            )
+            .into());
+        }
+        let body = reply.json()?;
+        let mut failures = Vec::new();
+        // Every getRun read of the fixture runs: the run's candidate is current and its one AC
+        // passes, so its row's evidence link was read and resolves.
+        let acceptance = at(&body, "/projection/acceptance");
+        if acceptance.and_then(|a| a.get("candidate_id")) != Some(&json!(CAND_ONE_H))
+            || acceptance.and_then(|a| a.get("total")) != Some(&json!(1))
+            || acceptance.and_then(|a| a.get("passing")) != Some(&json!(1))
+        {
+            failures.push(format!(
+                "the acceptance is not {CAND_ONE_H} with its one AC passing: {}",
+                shown(acceptance)
+            ));
+        }
+        if let Err(error) = one_read_transaction(&traces).and_then(|()| whole_stream(&traces)) {
+            failures.push(error);
+        }
+        if failures.is_empty() {
+            R::Ok(())
+        } else {
+            Err(failures.join("\n").into())
+        }
+    }
+    .await;
+    host.shutdown().await;
+    outcome
 }
 
 /// The same-H changes of the inventory's mutable inputs, committed by a second connection.
