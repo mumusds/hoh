@@ -4297,6 +4297,29 @@ fn s2_fix5_trace_facts_holds_exactly_its_items() -> R {
     ] {
         facts_reject(what, &facts_with(code, Some(f))?, marker);
     }
+    // Spellings read as Rust reads them (M4T06S2-500): an identifier whole, by its Unicode rules. Every one not rejected
+    // is listed.
+    let missed: Vec<String> = [
+        // Codex's compiled spelling, verbatim: the derivation calls a method of the parent module whose name holds
+        // U+0301, `impl<'a> EvidenceChain<'a> { fn broken\u{301}(&self) -> Option<&'a str> { self.binding.candidate_state
+        // } }` in trace.rs. Rust reads `broken\u{301}` as one identifier, outside the vocabulary.
+        (
+            "a method whose name holds a combining mark",
+            facts_replaced(
+                "let state = chain.binding.candidate_state;",
+                "let state = chain.broken\u{301}();",
+            )?,
+            "`broken\\u{301}`",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(what, text, marker)| {
+        let found = facts_violations(&text);
+        (!found.iter().any(|v| v.contains(marker)))
+            .then(|| format!("{what}, naming {marker}: {found:?}"))
+    })
+    .collect();
+    assert!(missed.is_empty(), "each must be rejected: {missed:#?}");
     // Within its vocabulary a derivation may change (its behaviour tests hold it): a comparison is no macro call.
     assert_eq!(
         facts_violations(&facts_with(
