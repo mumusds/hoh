@@ -672,7 +672,9 @@ async fn s3_get_run_one_h_barrier_holds_same_watermark_across_concurrent_accept(
             "M4T02S3-100: input_states.watermark must match H1: {ui}"
         );
 
-        // A fresh getRun after the barrier must observe H2 with cand-2 and baseline_complete=false.
+        // A fresh getRun after the barrier must observe H2 with cand-2 and baseline_complete=false,
+        // after the host's settle pass has gone over the barrier's process record (FLAKE-2).
+        settled_past(&host, &r_cur).await?;
         let reply2 = get(&host, &format!("/v1/runs/{r_cur}")).await?;
         assert_eq!(reply2.status, 200);
         let body2 = reply2.json()?;
@@ -689,6 +691,47 @@ async fn s3_get_run_one_h_barrier_holds_same_watermark_across_concurrent_accept(
 
     host.shutdown().await;
     outcome
+}
+
+/// FLAKE-2: the host's control loop settles the project's recorded baseline processes on every
+/// tick, one pass over all unsettled records in seq order (host/control.rs `settle_baseline`).
+/// This commits, after `run`'s other records, one the host does settle (no pid: gone) and waits on
+/// the watermark, never a fixed sleep, until its end is recorded. By then every record committed
+/// before it has been through a settle pass, so the next getRun sees what that pass left.
+#[cfg(debug_assertions)]
+async fn settled_past(host: &Host, run: &str) -> R {
+    let marker = child_id(run, "baseline/process/1/settle-marker");
+    let mut watermark = host.store().watermark();
+    host.store()
+        .commit(Commit {
+            events: vec![NewEvent {
+                project_id: host.project_id.clone(),
+                run_id: Some(run.to_owned()),
+                event_id: marker.clone(),
+                kind: ProducedEventKind::RunBaselineProcess,
+                payload: json!({"run_id": run, "index": 1, "nonce": "settle-marker", "command": "cargo test"}),
+                intent: Intent::Progress,
+            }],
+            ..Commit::default()
+        })
+        .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let ended = host
+            .store()
+            .reader()?
+            .events(run)?
+            .iter()
+            .any(|(kind, payload)| {
+                kind == "run.baseline_process_ended" && payload["process"] == json!(marker)
+            });
+        if ended {
+            return Ok(());
+        }
+        tokio::time::timeout_at(deadline, watermark.changed())
+            .await
+            .map_err(|_| format!("the host did not settle {marker} within 30 s"))??;
+    }
 }
 
 // Historical query fixtures still supply the source facts a producer commits together.
