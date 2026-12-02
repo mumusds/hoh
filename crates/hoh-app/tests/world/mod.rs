@@ -2528,19 +2528,11 @@ fn ended(pid: u32) -> R<bool> {
     Ok(after.starts_with('Z'))
 }
 
-/// One HTTP exchange with an in-process host over its TCP port: the status and the JSON body.
-/// Ordinary fixtures send every command shape that may approve a specification (ApproveSpec,
-/// AnswerQuestion, an untargeted REPLY: http.rs `may_approve`) from a known user peer, so the
-/// verdict never depends on the test runner's own ancestry (a CI runner is a systemd service);
-/// origin rejection tests supply their own peers.
-pub async fn exchange(
-    host: &Host,
-    method: &str,
-    path: &str,
-    body: Option<&Value>,
-) -> R<(u16, Value)> {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let approving = method == "POST"
+/// Whether this request is a command shape that may approve a specification (ApproveSpec,
+/// AnswerQuestion, an untargeted REPLY: http.rs `may_approve`), which [`exchange`] sends from a
+/// known user peer.
+pub fn approving(method: &str, path: &str, body: Option<&Value>) -> bool {
+    method == "POST"
         && path == "/v1/commands"
         && body.is_some_and(|body| {
             matches!(
@@ -2549,7 +2541,21 @@ pub async fn exchange(
             ) || (body["kind"] == "SendInput"
                 && body["payload"]["input_kind"] == "REPLY"
                 && body["payload"]["target_role"].is_null())
-        });
+        })
+}
+
+/// One HTTP exchange with an in-process host over its TCP port: the status and the JSON body.
+/// Ordinary fixtures send every command shape that may approve a specification ([`approving`])
+/// from a known user peer, so the verdict never depends on the test runner's own ancestry (a CI
+/// runner is a systemd service); origin rejection tests supply their own peers.
+pub async fn exchange(
+    host: &Host,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> R<(u16, Value)> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let approving = approving(method, path, body);
     let body = body.map(Value::to_string).unwrap_or_default();
     let mut request = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nX-HoH-Token: {token}\r\n",

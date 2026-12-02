@@ -31,6 +31,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod pty;
+mod world;
+
 type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 struct Tmp(PathBuf);
@@ -164,8 +167,15 @@ async fn get(host: &Host, path: &str) -> R<Reply> {
     http_req(host, "GET", path, &[], None).await
 }
 
-/// `POST /v1/commands` with `body`: the status and the JSON body.
+/// `POST /v1/commands` with `body`: the status and the JSON body. A command shape that may approve a specification
+/// goes through `world::exchange`, from its known user peer (ADR-038): the verdict never depends on this test process's
+/// own ancestry (a CI runner is a systemd service). Every other command is sent from this process.
 async fn post_command(host: &Host, body: &Value) -> R<(u16, Value)> {
+    if world::approving("POST", "/v1/commands", Some(body)) {
+        return world::exchange(host, "POST", "/v1/commands", Some(body))
+            .await
+            .map_err(|e| e.to_string().into());
+    }
     let bytes = serde_json::to_vec(body)?;
     let reply = http_req(host, "POST", "/v1/commands", &[], Some(&bytes)).await?;
     Ok((reply.status, reply.json().unwrap_or(Value::Null)))
