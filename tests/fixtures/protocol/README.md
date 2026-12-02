@@ -33,6 +33,26 @@ removed (directories of a child that could not be confirmed gone are kept), and 
 rebuilt. Publishing swaps the directories atomically (`renameat2`).
 Keep the previous version directory until the compat suite has been rerun.
 
+`--cases` (M4-T11 S1-b, ADR-043) runs only the named cases and publishes them into a version directory that must not
+exist yet, so older recordings stay byte-identical; the legacy cases above depend on each other and run only together,
+without `--cases`. The selectable cases are one authenticated, read-only file-tool turn per transport:
+`claude/read-file-success`, `codex/app-server-read-file-success`, `codex/exec-read-file-success` and
+`pi/rpc-read-file-success`. Each writes a file of task-unique random content into its temporary repository, asks the
+agent to read it with its file tool and reply with the content, and is valid only with the tool's start and successful
+completion for that file and exactly one reply equal to the content, the last (the prompt never carries the content).
+`meta.json` keeps the file name, content, prompt and what the stream showed (`observed`: session, models, usage,
+native retries). Such a run measures the implementation and every help output before and after (a change fails it),
+writes `known-frames.json` from the version's own recordings and sources (rules in `record.py`:
+`claude_known_frames`, `codex_known_frames`, `pi_known_frames`) and records how each agent was started under
+`provenance.json` `launch`. Claude children run with `DISABLE_AUTOUPDATER=1` and `DISABLE_UPDATES=1`. Pi never runs
+through the user's launcher, which exports `PI_MANAGED_INSTALL_ROOT` and so makes Pi clean the managed install's
+staging under its update lock at start: its package entry runs under `node` with an environment written by the recorder
+(no inherited `PI_*`; own `PI_CODING_AGENT_DIR` and `TMPDIR`; `PI_SKIP_VERSION_CHECK=1`, `PI_OFFLINE=1`,
+`PI_TELEMETRY=0`), inside `sudo -n unshare --mount` where the user's `auth.json` is bound read-only onto the task's
+agent dir (never copied or read by the recorder) and `~/.pi` is read-only, then `setpriv` back to the caller. Every Pi
+child reports its uid, those mounts and its environment's names; the turn runs only after Pi's own read-only
+`auth check --no-refresh` reports an API key (no refresh or rewrite path).
+
 Provenance limits: the operator's user-level agent configuration (plugins, hooks, account, rate-limit
 state) applies to live runs and appears in the raw frames (local paths, plugin inventory, rate-limit
 and overage metadata). No credentials are present. Fixtures stay byte-exact because adapter tests
