@@ -4300,7 +4300,7 @@ fn s2_fix5_trace_facts_holds_exactly_its_items() -> R {
     // Within its vocabulary a derivation may change (its behaviour tests hold it): a comparison is no macro call.
     assert_eq!(
         facts_violations(&facts_with(
-            "let _ = facts != facts;",
+            "let current = state != None;",
             Some("evidence_facts")
         )?),
         Vec::<String>::new()
