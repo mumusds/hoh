@@ -1295,7 +1295,7 @@ struct MetaCounts {
 /// `reference`. At every JSON path each perturbation must be judged a different answer and be
 /// explained; so must every non-200 status and a body that is not JSON; an unchanged clone
 /// (serialised and parsed back) must be judged the same answer with nothing to explain. Fails
-/// if it tried nothing.
+/// if it tried nothing or left a path unreached (every member and element is removed once).
 fn oracle_meta(reference: &Value) -> R<MetaCounts> {
     let mut counts = MetaCounts::default();
     let mut wrong = Vec::new();
@@ -1304,7 +1304,19 @@ fn oracle_meta(reference: &Value) -> R<MetaCounts> {
     counts.paths = paths.len();
     let text = reference.to_string();
     for path in &paths {
-        for (kind, body) in perturbations(reference, path) {
+        let tried = perturbations(reference, path);
+        // Every path is reached: each member or element can be removed, the root gets extra keys.
+        if !tried.iter().any(|(kind, _)| {
+            *kind
+                == if path.is_empty() {
+                    "extra-null"
+                } else {
+                    "remove"
+                }
+        }) {
+            wrong.push(format!("no perturbation reached {:?}", pointer_of(path)));
+        }
+        for (kind, body) in tried {
             counts.perturbations += 1;
             *counts.kinds.entry(kind).or_default() += 1;
             let mut why = Vec::new();
@@ -1351,6 +1363,9 @@ fn oracle_meta(reference: &Value) -> R<MetaCounts> {
     }
     if counts.paths == 0 || counts.perturbations == 0 {
         wrong.push(format!("tried nothing: {counts:?}"));
+    }
+    if counts.kinds.get("remove").copied().unwrap_or(0) + 1 != counts.paths {
+        wrong.push(format!("not every path removed once: {counts:?}"));
     }
     if wrong.is_empty() {
         Ok(counts)
