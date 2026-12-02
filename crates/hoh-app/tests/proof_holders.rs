@@ -491,30 +491,45 @@ mod inproc {
         }
     }
 
-    /// Run R RUNNING with writer tasks `tasks` READY (one writer slot, so one runs at a time), a developer bound.
+    /// Runs RUNNING with writer tasks `tasks` READY (one writer slot, so one runs at a time), a developer bound to each.
+    /// `<id>@reader` is a task of a reader slot (writer 0), which runs beside the writer; `<id>[@reader]/<run>` a task
+    /// of run `<run>`, else of run R.
     fn world(tasks: &[&str]) -> String {
+        let mut runs: Vec<&str> = vec!["R"];
         let rows: Vec<String> = tasks
             .iter()
             .enumerate()
             .map(|(n, t)| {
-                // `<id>@reader` is a task of a reader slot (writer 0), which runs beside the writer.
-                let (t, writer) = t.split_once('@').map_or((*t, 1), |(t, _)| (t, 0));
+                let (t, run) = t.split_once('/').unwrap_or((t, "R"));
+                if !runs.contains(&run) {
+                    runs.push(run);
+                }
+                let (t, writer) = t.split_once('@').map_or((t, 1), |(t, _)| (t, 0));
                 format!(
-                    "('{t}', 'R', 's1', 'READY', 1, 'developer', {writer}, {}, 1)",
+                    "('{t}', '{run}', 's1', 'READY', 1, 'developer', {writer}, {}, 1)",
                     n + 1
                 )
             })
             .collect();
+        let run_rows: Vec<String> = runs
+            .iter()
+            .map(|r| format!("('{r}', :p, 's1', 'RUNNING', 'AUTO', 1, '2026-12-02T00:00:00Z')"))
+            .collect();
+        let bindings: Vec<String> = runs
+            .iter()
+            .map(|r| format!("('{r}', 'developer', 'claude', 'sd', 1, 1, '2026-12-02T00:00:00Z')"))
+            .collect();
         format!(
             "INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES ('s1', :p, printf('%064d', 1), 1);
-             INSERT INTO runs(run_id, project_id, spec_id, state, mode, revision, created_at) VALUES
-               ('R', :p, 's1', 'RUNNING', 'AUTO', 1, '2026-12-02T00:00:00Z');
+             INSERT INTO runs(run_id, project_id, spec_id, state, mode, revision, created_at) VALUES {};
              INSERT INTO sessions(session_id, agent, role, agent_version, capabilities_json) VALUES
                ('sd', 'claude', 'developer', '1', '{{\"structured_events\": true, \"command_exec\": true}}');
              INSERT INTO role_bindings(run_id, role, agent, session_id, role_epoch, config_revision, bound_at) VALUES
-               ('R', 'developer', 'claude', 'sd', 1, 1, '2026-12-02T00:00:00Z');
+               {};
              INSERT INTO tasks(task_id, run_id, spec_id, state, revision, role, writer, created_seq, cost_estimate)
                VALUES {};",
+            run_rows.join(", "),
+            bindings.join(", "),
             rows.join(", ")
         )
     }
@@ -527,22 +542,26 @@ mod inproc {
         pub leaders: Arc<Mutex<Vec<Held>>>,
         /// Tasks whose leader starts with std's spawn, outside the ledger (as a test's executor may).
         pub unregistered: Vec<String>,
+        /// Tasks whose delivery is taken only once a file is there (its path): until then the attempt has no process.
+        pub held: BTreeMap<String, PathBuf>,
     }
 
     impl Agents {
         pub fn new(scripts: &[(&str, &str)]) -> Arc<Agents> {
-            Arc::new(Agents {
-                scripts: scripts
-                    .iter()
-                    .map(|(t, s)| ((*t).to_owned(), (*s).to_owned()))
-                    .collect(),
-                leaders: Arc::new(Mutex::new(Vec::new())),
-                unregistered: Vec::new(),
-            })
+            Agents::with(scripts, &[], &[])
         }
 
         /// [`Agents::new`] whose `unregistered` tasks start their leader with std's spawn.
         pub fn with_unregistered(scripts: &[(&str, &str)], unregistered: &[&str]) -> Arc<Agents> {
+            Agents::with(scripts, unregistered, &[])
+        }
+
+        /// [`Agents::with_unregistered`] whose `held` tasks' delivery is taken once their file is there.
+        pub fn with(
+            scripts: &[(&str, &str)],
+            unregistered: &[&str],
+            held: &[(&str, &Path)],
+        ) -> Arc<Agents> {
             Arc::new(Agents {
                 scripts: scripts
                     .iter()
@@ -550,6 +569,10 @@ mod inproc {
                     .collect(),
                 leaders: Arc::new(Mutex::new(Vec::new())),
                 unregistered: unregistered.iter().map(|t| (*t).to_owned()).collect(),
+                held: held
+                    .iter()
+                    .map(|(t, f)| ((*t).to_owned(), f.to_path_buf()))
+                    .collect(),
             })
         }
     }
@@ -557,10 +580,23 @@ mod inproc {
     impl hoh_app::host::Executor for Agents {
         fn deliver(
             &self,
-            _work: &hoh_app::host::Work,
+            work: &hoh_app::host::Work,
         ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
             let (answer, ack) = tokio::sync::oneshot::channel();
-            let _ = answer.send(Ok(()));
+            match self.held.get(&work.task_id).cloned() {
+                Some(file) => {
+                    std::thread::spawn(move || {
+                        let end = Instant::now() + Duration::from_secs(120);
+                        while !file.exists() && Instant::now() < end {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        let _ = answer.send(Ok(()));
+                    });
+                }
+                None => {
+                    let _ = answer.send(Ok(()));
+                }
+            }
             ack
         }
 
@@ -708,6 +744,21 @@ mod inproc {
     /// A project whose host database was made by a first start, seeded with run R and `tasks`; its host started with
     /// `agents`.
     pub async fn host(dir: &Path, agents: &Arc<Agents>, tasks: &[&str]) -> R<(PathBuf, Host)> {
+        host_with(dir, agents, tasks, |_| {}).await
+    }
+
+    /// The configuration of a host of `project` with no runner (a reconcile's at its start, and nothing else).
+    pub fn bare(project: &Path) -> HostConfig {
+        config(project)
+    }
+
+    /// [`host`], its configuration changed by `change` first (its clock, its graces).
+    pub async fn host_with(
+        dir: &Path,
+        agents: &Arc<Agents>,
+        tasks: &[&str],
+        change: impl FnOnce(&mut HostConfig),
+    ) -> R<(PathBuf, Host)> {
         let project = dir.join("p");
         std::fs::create_dir_all(&project)?;
         Host::start(config(&project)).await?.shutdown().await;
@@ -733,6 +784,7 @@ mod inproc {
                 ..hoh_core::decision::Context::default()
             },
         });
+        change(&mut config);
         let end = Instant::now() + Duration::from_secs(5);
         let host = loop {
             match Host::start(config.clone()).await {
@@ -1349,4 +1401,359 @@ async fn an_attempt_ends_while_another_attempts_std_started_agent_keeps_a_non_du
 async fn a_non_dumpable_leader_holds_only_its_own_attempt() -> R {
     // DC-FLAKE35 (DCF35R-107): B's leader itself becomes non-dumpable (P == L_B).
     another_attempts_process("leader", false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_ends_while_an_attempt_started_during_it_keeps_a_non_dumpable_child() -> R {
+    // DC-FLAKE35's live source (DCF35R-300, -502; mutant M4 end to end): attempt A's cancel is first held by A's own
+    // non-dumpable orphan O. Meanwhile the same in-process host starts attempt B of another run of the project: its
+    // delivery is taken only now, so its leader is registered (owner B) and recorded after A's cancel built A's
+    // Outside. B's agent keeps a non-dumpable child C. Once O is gone, A's cancel ends while C runs: the registration
+    // and the leader record are read by the next pass. With the source copied when the Outside was built (M4), C
+    // holds A's proof.
+    let _one = one();
+    let dir = tempfile::tempdir()?;
+    let (orphan, kept, go) = (
+        dir.path().join("orphan"),
+        dir.path().join("kept"),
+        dir.path().join("go"),
+    );
+    let python = on_path("python3")?;
+    let a = format!(
+        "ORPHAN='{}'; export ORPHAN; '{}' -c \"$ORPHAN\" '{}' 600; sleep 600",
+        ORPHAN_PY.replace('\'', "'\\''"),
+        python.display(),
+        orphan.display()
+    );
+    let b = format!(
+        "KEEPER='{}'; export KEEPER; exec '{}' -c \"$KEEPER\" '{}' child",
+        KEEPER_PY.replace('\'', "'\\''"),
+        python.display(),
+        kept.display()
+    );
+    let agents = inproc::Agents::with(&[("T1", &a), ("T2", &b)], &[], &[("T2", &go)]);
+    let _leaders = inproc::Leaders(agents.leaders.clone());
+    let (project, host) = inproc::host(dir.path(), &agents, &["T1", "T2@reader/R2"]).await?;
+    let outcome = async {
+        let _ = inproc::running(&project, "T1")?;
+        let o = written_pid(&orphan)?;
+        let o: Held = (o, stat_field(o, 19).ok_or("O is not running")?);
+        let held = OrphanGuard(o.clone());
+        let leader = agents
+            .leaders
+            .lock()
+            .map_err(|_| "the leaders' list")?
+            .first()
+            .cloned()
+            .ok_or("no leader")?;
+        inproc::cancel(&host, &project).await?;
+        let b_process = "SELECT count(*) FROM attempts WHERE task_id = 'T2' AND pid IS NOT NULL";
+        assert_eq!(
+            inproc::query(&project, b_process)?,
+            "0",
+            "premise: B has no process when A's cancel is accepted"
+        );
+        // The ladder empties A's leader's group; then only O holds A.
+        let end = Instant::now() + CANCEL_BOUND;
+        while !hoh_agents::identity::group_empty(leader.0) {
+            assert!(
+                Instant::now() < end,
+                "premise: A's group is emptied by the ladder"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(runs(&o), "premise: O still runs");
+        assert_eq!(
+            inproc::query(&project, "SELECT state FROM runs WHERE run_id = 'R'")?,
+            "CANCEL_REQUESTED",
+            "premise: A's own orphan holds its cancel"
+        );
+        assert_eq!(
+            inproc::query(&project, b_process)?,
+            "0",
+            "premise: B has no process yet: A's Outside was built before B's leader was registered"
+        );
+        std::fs::write(&go, "")?;
+        let (_, b_start) = inproc::running(&project, "T2")?;
+        let c = written_pid(&kept)?;
+        let c: Held = (c, stat_field(c, 19).ok_or("C is not running")?);
+        let _c = OrphanGuard(c.clone());
+        let end = Instant::now() + Duration::from_secs(10);
+        while std::fs::read(format!("/proc/{}/environ", c.0))
+            .map_err(|e| e.kind())
+            .err()
+            != Some(std::io::ErrorKind::PermissionDenied)
+        {
+            assert!(Instant::now() < end, "premise: C is non-dumpable");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            c.1.parse::<u64>()? >= b_start,
+            "premise: C started no earlier than B's leader"
+        );
+        drop(held);
+        inproc::until(
+            &project,
+            "SELECT state FROM runs WHERE run_id = 'R'",
+            "CANCELLED",
+            CANCEL_BOUND,
+        )?;
+        assert!(runs(&c), "C still runs");
+        assert_eq!(
+            inproc::query(&project, "SELECT state FROM runs WHERE run_id = 'R2'")?,
+            "RUNNING",
+            "B's run is not A's cancel's"
+        );
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+/// The checks of [`a_checks_exit_status_is_never_taken_by_the_reaper`] and the exit code each ends with.
+const CODES: [(&str, i64); 4] = [("exit-0", 0), ("exit-3", 3), ("exit-5", 5), ("exit-7", 7)];
+
+/// Each `execution.json` under `dir`: its check id and exit code.
+fn executions(dir: &std::path::Path, into: &mut Vec<(String, i64)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            executions(&path, into);
+        } else if path.file_name().is_some_and(|n| n == "execution.json")
+            && let Ok(bytes) = std::fs::read(&path)
+            && let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let (Some(check), Some(code)) =
+                (record["check_id"].as_str(), record["exit_code"].as_i64())
+        {
+            into.push((check.to_owned(), code));
+        }
+    }
+}
+
+#[test]
+fn a_checks_exit_status_is_never_taken_by_the_reaper() -> R {
+    // DC-FLAKE35 ("测试计划"; a regression guard, not red first, DCF35R-402): on the product host, a subreaper that
+    // reaps what it adopts, QA runs four planned checks, each ending with an exit code of its own while two orphans of
+    // it, adopted by the host, die around it. Each execution record has its own command's exit code: the reaper never
+    // took a check's status.
+    let _one = one();
+    let world = World::new()?;
+    world.configure(&world::TEAM, "")?;
+    world.commit_project(&world::fixture_spec())?;
+    let plan = world.project().join("tests/check-plan.json");
+    let mut checks: serde_json::Value = serde_json::from_slice(&std::fs::read(&plan)?)?;
+    for (id, code) in CODES {
+        checks["checks"][id] = json!({"mode": "product", "timeout_seconds": 60,
+            "argv": ["sh", "-c", format!("(sleep 0.2 &); (sleep 0.4 &); sleep 0.6; exit {code}")]});
+    }
+    std::fs::write(
+        &plan,
+        format!("{}\n", serde_json::to_string_pretty(&checks)?),
+    )?;
+    world.git(&["commit", "-qam", "checks with exit codes of their own"])?;
+    world.verifier(
+        "qa",
+        &world::Verifier {
+            checks: CODES.iter().map(|(id, _)| (*id).to_owned()).collect(),
+            ..world::Verifier::default()
+        },
+    )?;
+    world.register()?;
+    let host = ProductHost::start(&world)?;
+    world.seed_spec()?;
+    let (status, accepted) = host.call(
+        "POST",
+        "/v1/commands",
+        Some(&json!({
+            "schema_version": "1.0", "command_id": "c-start", "idempotency_key": "start",
+            "expected_revision": 0, "kind": "StartRun", "run_id": null,
+            "payload": {"goal": "完成fixture目标", "mode": "AUTO", "interactive": false},
+        })),
+    )?;
+    assert_eq!(status, 202, "{accepted}");
+    let evidence = world.project().join(".hoh/evidence");
+    let end = Instant::now() + WAIT;
+    let found = loop {
+        let mut found = Vec::new();
+        executions(&evidence, &mut found);
+        found.retain(|(check, _)| CODES.iter().any(|(id, _)| id == check));
+        if found.len() >= CODES.len() {
+            break found;
+        }
+        assert!(
+            Instant::now() < end,
+            "QA's checks were not all recorded: {found:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    for (id, code) in CODES {
+        let got: Vec<i64> = found
+            .iter()
+            .filter(|(check, _)| check == id)
+            .map(|(_, c)| *c)
+            .collect();
+        assert_eq!(got, vec![code], "check {id}'s records");
+    }
+    drop(host);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settle_at_a_lease_expiry_ends_while_an_unrelated_non_dumpable_process_runs() -> R {
+    // DC-FLAKE35 rule (c) on the settle of an expired lease (runner.rs `settle`, through `reconcile::end`): the host's
+    // clock jumps past the attempt's lease while its agent runs; the settle stops its group, then looks outside it. D,
+    // forked from K (older than the floor, not among the test process's ancestors) after the leader started, does not
+    // keep the attempt RUNNING.
+    let _one = one();
+    let dir = tempfile::tempdir()?;
+    let mut decoy = Decoy::start(dir.path())?;
+    let agents = inproc::Agents::new(&[("T1", "sleep 600")]);
+    let _leaders = inproc::Leaders(agents.leaders.clone());
+    let clock = std::sync::Arc::new(world::FakeClock::default());
+    let (project, host) = inproc::host_with(dir.path(), &agents, &["T1"], |config| {
+        config.clock = hoh_app::host::HostClock(clock.clone());
+        config.reconcile.native_grace = Duration::from_millis(300);
+        config.reconcile.term_grace = Duration::from_secs(1);
+        config.reconcile.kill_grace = Duration::from_secs(5);
+    })
+    .await?;
+    let outcome = async {
+        let (attempt, leader_start) = inproc::running(&project, "T1")?;
+        let d = decoy.fork()?;
+        let launcher = launcher_of(&|sql| inproc::query(&project, sql), &attempt)?;
+        decoy_premises(&decoy, &d, leader_start, &launcher)?;
+        clock.advance(Duration::from_secs(600));
+        let settled = format!(
+            "SELECT count(*) > 0 FROM events WHERE kind = 'reconcile.attempt' \
+             AND json_extract(payload_json, '$.attempt_id') = '{attempt}' \
+             AND json_extract(payload_json, '$.cause') = 'lease_expired'"
+        );
+        inproc::until(&project, &settled, "1", CANCEL_BOUND)?;
+        let (state, disposition) = (
+            inproc::query(
+                &project,
+                &format!("SELECT state FROM attempts WHERE attempt_id = '{attempt}'"),
+            )?,
+            inproc::query(
+                &project,
+                &format!(
+                    "SELECT group_concat(json_extract(payload_json, '$.disposition')) FROM events \
+                     WHERE kind = 'reconcile.attempt' AND json_extract(payload_json, '$.attempt_id') = '{attempt}'"
+                ),
+            )?,
+        );
+        assert!(
+            state != "RUNNING" && state != "STARTING",
+            "attempt {attempt} is still {state} after its lease's settle ({disposition})"
+        );
+        assert!(runs(&d), "D still runs");
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_reconcile_ends_while_another_attempts_std_started_agent_keeps_a_non_dumpable_child()
+-> R {
+    // DC-FLAKE35 rule (b2) at a host's start reconcile (DCF35R-607: the live source read through a reader of its own):
+    // an in-process host runs A (T1) and B (T2, a reader slot's), B's leader started with std's spawn (not in the
+    // ledger), its agent keeping a non-dumpable child C; the host stops, leaving both RUNNING with their processes. The
+    // next host's reconcile at its start takes A first: its group stopped, C is under B's recorded leader, launched by
+    // the same process, B still RUNNING. Only (b2) holds ((b1): nothing on C's chain is registered; (c): every link
+    // before the launcher is no older than the floor): A ends.
+    let _one = one();
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("kept");
+    let python = on_path("python3")?;
+    let keeper = format!(
+        "KEEPER='{}'; export KEEPER; exec '{}' -c \"$KEEPER\" '{}' child",
+        KEEPER_PY.replace('\'', "'\\''"),
+        python.display(),
+        file.display()
+    );
+    let agents =
+        inproc::Agents::with_unregistered(&[("T1", "sleep 600"), ("T2", &keeper)], &["T2"]);
+    let _leaders = inproc::Leaders(agents.leaders.clone());
+    let (project, host) = inproc::host(dir.path(), &agents, &["T1", "T2@reader"]).await?;
+    let started = async {
+        let (a, _) = inproc::running(&project, "T1")?;
+        let (b, b_start) = inproc::running(&project, "T2")?;
+        let c = written_pid(&file)?;
+        let c: Held = (c, stat_field(c, 19).ok_or("C is not running")?);
+        let end = Instant::now() + Duration::from_secs(10);
+        while std::fs::read(format!("/proc/{}/environ", c.0))
+            .map_err(|e| e.kind())
+            .err()
+            != Some(std::io::ErrorKind::PermissionDenied)
+        {
+            assert!(Instant::now() < end, "premise: C is non-dumpable");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            c.1.parse::<u64>()? >= b_start,
+            "premise: C started no earlier than B's leader"
+        );
+        R::Ok((a, b, c))
+    }
+    .await;
+    host.shutdown().await;
+    let (a, b, c) = started?;
+    let _c = OrphanGuard(c.clone());
+    let leaders = agents.leaders.lock().map(|l| l.clone()).unwrap_or_default();
+    assert!(
+        leaders.len() == 2 && leaders.iter().all(runs),
+        "premise: both leaders outlive their host's stop"
+    );
+    assert!(runs(&c), "premise: C outlives its host's stop");
+    let order = inproc::query(
+        &project,
+        &format!(
+            "SELECT (SELECT rowid FROM attempts WHERE attempt_id = '{a}') < \
+             (SELECT rowid FROM attempts WHERE attempt_id = '{b}')"
+        ),
+    )?;
+    assert_eq!(order, "1", "premise: the reconcile takes A before B");
+    let launcher_a = launcher_of(&|sql| inproc::query(&project, sql), &a)?;
+    let launcher_b = launcher_of(&|sql| inproc::query(&project, sql), &b)?;
+    assert_eq!(
+        (&launcher_a["pid"], &launcher_a["start"]),
+        (&launcher_b["pid"], &launcher_b["start"]),
+        "premise: A and B have the same launcher"
+    );
+    let next = hoh_app::host::Host::start(inproc::bare(&project)).await?;
+    next.shutdown().await;
+    let (state, disposition, order) = (
+        inproc::query(
+            &project,
+            &format!("SELECT state FROM attempts WHERE attempt_id = '{a}'"),
+        )?,
+        inproc::query(
+            &project,
+            &format!(
+                "SELECT group_concat(json_extract(payload_json, '$.disposition')) FROM events \
+                 WHERE kind = 'reconcile.attempt' AND json_extract(payload_json, '$.attempt_id') = '{a}'"
+            ),
+        )?,
+        inproc::query(
+            &project,
+            "SELECT group_concat(attempt) FROM (SELECT json_extract(payload_json, '$.attempt_id') AS attempt \
+             FROM events WHERE kind = 'reconcile.attempt' ORDER BY seq)",
+        )?,
+    );
+    assert!(
+        order.starts_with(&a),
+        "premise: A was reconciled before B ({order})"
+    );
+    assert!(
+        state != "RUNNING" && state != "STARTING",
+        "attempt {a} is still {state} after the start reconcile ({disposition})"
+    );
+    Ok(())
 }
