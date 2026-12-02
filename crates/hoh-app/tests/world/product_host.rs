@@ -30,6 +30,11 @@ impl ProductHost {
     /// Start the product host of `world`'s project with the world's environment, and wait (60 s at most) for its
     /// `host.json`.
     pub fn start(world: &World) -> R<ProductHost> {
+        ProductHost::start_with(world, &[])
+    }
+
+    /// [`ProductHost::start`] with the unit's properties `properties` (`NAME=VALUE`).
+    pub fn start_with(world: &World, properties: &[&str]) -> R<ProductHost> {
         let unit = format!(
             "hoh-test-{}-{}",
             std::process::id(),
@@ -46,6 +51,9 @@ impl ProductHost {
             "--expand-environment=no",
             &format!("--unit={unit}"),
         ]);
+        for property in properties {
+            command.arg(format!("--property={property}"));
+        }
         for (name, value) in world.env() {
             let mut set = std::ffi::OsString::from(format!("--setenv={name}="));
             set.push(value);
@@ -164,6 +172,30 @@ impl ProductHost {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// SIGKILL to its main process alone (held by a pidfd, its start time checked), as a crash: with the unit's
+    /// `KillMode=process` what it started stays. Then wait (60 s at most) for its unit to end.
+    pub fn crash(&mut self) -> R {
+        let raw = i32::try_from(self.pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or("no pid")?;
+        let pidfd = rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::empty())?;
+        if hoh_agents::identity::start_id(self.pid)?.as_deref() == Some(self.start.as_str()) {
+            rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL)?;
+        }
+        if let Some(mut waiter) = self.waiter.take() {
+            let end = Instant::now() + Duration::from_secs(60);
+            while waiter.try_wait()?.is_none() {
+                if Instant::now() > end {
+                    self.waiter = Some(waiter);
+                    return Err("the crashed host's unit did not end".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Ok(())
     }
 
     /// What its `host.log` says.

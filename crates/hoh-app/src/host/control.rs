@@ -5,7 +5,7 @@
 
 use super::cgroup::{AttemptGroup, Tracking};
 use super::http::Shared;
-use super::processes::{Outside, Proof};
+use super::processes::{HostSource, Launcher, LineageSource, Me, Outside, Proof};
 use super::runner::{Entry, Executor, Work};
 use hoh_agents::identity::{self, Presence};
 use hoh_core::cancel::{Canceller, Look, ProcessControl, Processes, Signal};
@@ -449,8 +449,9 @@ async fn cancel(common: &Arc<Common>, run_id: &str) {
             works.insert(id, entry.work);
         }
         let step = async {
-            // How each attempt still running is tracked, as its start recorded.
+            // How each attempt still running is tracked, and who launched it, as its start recorded.
             let mut trackings = BTreeMap::new();
+            let mut launchers = BTreeMap::new();
             let attempts = if whole_run {
                 common.shared.store.running_attempts(run_id).await?
             } else {
@@ -468,6 +469,7 @@ async fn cancel(common: &Arc<Common>, run_id: &str) {
                 })
                 .await?;
                 trackings.insert(attempt.attempt_id.clone(), Tracking::of(event.as_ref()));
+                launchers.insert(attempt.attempt_id.clone(), Launcher::of(event.as_ref()));
             }
             let processes: Arc<dyn Processes> = Arc::new(HostProcesses {
                 works: works.clone(),
@@ -476,6 +478,9 @@ async fn cancel(common: &Arc<Common>, run_id: &str) {
                 project_id: common.shared.project_id.clone(),
                 pins: pins.clone(),
                 trackings,
+                launchers,
+                me: common.shared.me.clone(),
+                source: HostSource::of(&common.shared),
             });
             if !whole_run {
                 for attempt in &attempts {
@@ -535,6 +540,12 @@ struct HostProcesses {
     pins: Pins,
     /// How each running attempt is tracked, as its start recorded (decision 8d v5 to v7).
     trackings: BTreeMap<String, Tracking>,
+    /// Who launched each running attempt, as its start recorded (DC-FLAKE35; none when not recorded yet).
+    launchers: BTreeMap<String, Option<Launcher>>,
+    /// This process, judging whose an unreadable process is (DC-FLAKE35).
+    me: Option<Me>,
+    /// The live source of the other owners' roots (DC-FLAKE35, DCF35R-300).
+    source: Arc<dyn LineageSource>,
 }
 
 impl Processes for HostProcesses {
@@ -572,11 +583,23 @@ impl Processes for HostProcesses {
                             &attempt.attempt_id,
                         ))
                         .born(attempt.process_start_id.as_deref())
-                        .by_cgroup(cgroup.is_some()),
+                        .by_cgroup(cgroup.is_some())
+                        .lineage(super::processes::lineage_for(
+                            self.me.as_ref(),
+                            &self.project_id,
+                            &attempt.attempt_id,
+                            None,
+                            self.source.clone(),
+                        )),
                     ))
                 })
                 .clone()
         };
+        // Its launcher record, at every round and whatever its group's watch (an attempt may have had none yet when
+        // its cancel began): once known it is kept (DCF35R-501).
+        if let Ok(mut outside) = outside.lock() {
+            outside.set_launcher(self.launchers.get(&attempt.attempt_id).cloned().flatten());
+        }
         let control = |group: Watch| {
             if let Ok(mut outside) = outside.lock() {
                 if matches!(group, Watch::Found(_)) {
@@ -1630,6 +1653,9 @@ mod tests {
             project_id: format!("across-passes-{}", std::process::id()),
             pins: Arc::default(),
             trackings: BTreeMap::new(),
+            launchers: BTreeMap::new(),
+            me: None,
+            source: Arc::new(crate::host::processes::Unread),
         };
         let row = AttemptRow {
             attempt_id: "A1".to_owned(),
@@ -1742,6 +1768,9 @@ mod tests {
                 "A1".to_owned(),
                 Tracking::Foreign("elsewhere".to_owned()),
             )]),
+            launchers: BTreeMap::new(),
+            me: None,
+            source: Arc::new(crate::host::processes::Unread),
         };
         let mut row = running_row(None);
         row.state = AttemptState::Starting;
@@ -1775,6 +1804,9 @@ mod tests {
                 project_id: format!("no-pid-{}", std::process::id()),
                 pins: Arc::default(),
                 trackings,
+                launchers: BTreeMap::new(),
+                me: None,
+                source: Arc::new(crate::host::processes::Unread),
             };
             for _ in 0..3 {
                 let (mut control, _) = processes.control(&running_row(None)).ok_or("no control")?;
@@ -1798,6 +1830,9 @@ mod tests {
             project_id: format!("unconfirmed-{}", std::process::id()),
             pins: Arc::default(),
             trackings: BTreeMap::new(),
+            launchers: BTreeMap::new(),
+            me: None,
+            source: Arc::new(crate::host::processes::Unread),
         };
         let mut child = std::process::Command::new("sh")
             .args(["-c", "read -r x"])
@@ -1834,6 +1869,9 @@ mod tests {
             project_id: format!("elsewhere-{}", std::process::id()),
             pins: Arc::default(),
             trackings: BTreeMap::new(),
+            launchers: BTreeMap::new(),
+            me: None,
+            source: Arc::new(crate::host::processes::Unread),
         };
         let mut child = std::process::Command::new("sh")
             .args(["-c", "read -r x"])

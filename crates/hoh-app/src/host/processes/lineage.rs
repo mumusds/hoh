@@ -193,6 +193,21 @@ pub(in crate::host) trait LineageSource: Send + Sync {
     fn leaders(&self) -> Option<Vec<Leader>>;
 }
 
+/// A source that can never be read (unit tests of the paths that take one and judge no unreadable process).
+#[cfg(test)]
+pub(in crate::host) struct Unread;
+
+#[cfg(test)]
+impl LineageSource for Unread {
+    fn registrations(&self) -> Option<Vec<Registered>> {
+        None
+    }
+
+    fn leaders(&self) -> Option<Vec<Leader>> {
+        None
+    }
+}
+
 /// A process held so its pid names no other while held: whether it has not exited (a pidfd not readable yet).
 pub(in crate::host) trait Pin: Send {
     fn alive(&self) -> bool;

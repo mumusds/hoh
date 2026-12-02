@@ -15,7 +15,7 @@
 //! so the product host runs no runner.
 
 use super::cgroup::{AttemptGroup, Tracking};
-use super::processes::{Launcher, Outside, Proof};
+use super::processes::{HostSource, Launcher, Outside, Proof};
 use super::watchdog::{Change, Watch};
 use super::{HostHooks, ReconcileSettings, http::Shared, reconcile};
 use hoh_agents::identity;
@@ -1260,10 +1260,19 @@ async fn inactivity(
     work: &Work,
     watch: Option<Watch>,
     leader: (u32, Option<u64>),
+    launcher: Option<Launcher>,
 ) -> Option<Watch> {
     let mut watch = watch?;
     let executor = common.executor.clone();
     let held = work.clone();
+    // Each look judges afresh, by the launcher record the runner holds and the live source (DC-FLAKE35).
+    let lineage = super::processes::lineage_for(
+        common.shared.me.as_ref(),
+        &work.project_id,
+        &work.attempt_id,
+        launcher,
+        HostSource::of(&common.shared),
+    );
     let root = common
         .shared
         .hooks
@@ -1274,7 +1283,7 @@ async fn inactivity(
         let bytes = executor.output_bytes(&held);
         let change =
             watch.look_with_backpressure(at, bytes, executor.local_backpressure(&held), || {
-                super::processes::tools(&root, leader, &held.marker(), None)
+                super::processes::tools(&root, leader, &held.marker(), lineage.as_ref())
             });
         (watch, change, at)
     })
@@ -1649,7 +1658,7 @@ async fn attempt(
         // Disposed of meanwhile: the gate is dropped unopened, so the process ends without running anything.
         if work.assignment.spec_draft {
             drop(started.gate);
-            refuse_draft_gate(common, &work, &who, &tracking).await?;
+            refuse_draft_gate(common, &work, &who, &tracking, launcher.as_ref()).await?;
             // The executor reaps only its own child; the identity-bound proof above controls the write lease.
             drop(started.ended);
         }
@@ -1704,7 +1713,7 @@ async fn attempt(
                 }
             }
             _ = looks.tick(), if look.is_none() && watch.is_some() => {
-                look = Some(Box::pin(inactivity(common, &work, watch.take(), leader)));
+                look = Some(Box::pin(inactivity(common, &work, watch.take(), leader, launcher.clone())));
             }
             next = async {
                 match look.as_mut() {
@@ -1791,11 +1800,20 @@ async fn attempt(
     let (term, kill) = (common.settings.term_grace, common.settings.kill_grace);
     let root = common.shared.hooks.proc_root();
     let group = tracking.cgroup();
+    // Whose an unreadable process is, by its launcher record as the runner holds it (DC-FLAKE35).
+    let lineage = super::processes::lineage_for(
+        common.shared.me.as_ref(),
+        &work.project_id,
+        &work.attempt_id,
+        launcher.clone(),
+        HostSource::of(&common.shared),
+    );
     let (steps, proof) = super::begun::spawn_blocking(move || {
         let mut outside = Outside::new(&marker)
             .born(Some(&born))
             .by_cgroup(group.is_some())
-            .with_root(root);
+            .with_root(root)
+            .lineage(lineage);
         match group {
             // The cgroup, then what may have left it with its marker (decision 8d v6, M2T06R-400).
             Some(group) => {
@@ -1983,6 +2001,7 @@ async fn refuse_draft_gate(
     work: &Work,
     who: &identity::Identity,
     tracking: &Tracking,
+    launcher: Option<&Launcher>,
 ) -> Result<(), PersistError> {
     let store = &common.shared.store;
     let Some(row) = store
@@ -2004,12 +2023,21 @@ async fn refuse_draft_gate(
     let seen = row.clone();
     let settings = common.settings.clone();
     let tracking = tracking.clone();
+    // Its launcher record as the runner holds it (the commit that would have recorded it was refused).
+    let lineage = super::processes::lineage_for(
+        common.shared.me.as_ref(),
+        &work.project_id,
+        &work.attempt_id,
+        launcher.cloned(),
+        HostSource::of(&common.shared),
+    );
     let process = super::begun::spawn_blocking(move || {
         super::reconcile::end(
             super::reconcile::inspect(&seen),
             &seen,
             &tracking,
             &settings,
+            lineage,
         )
     })
     .await
@@ -2437,12 +2465,18 @@ async fn settle(
     let scanned = row.clone();
     let settings = common.settings.clone();
     let attempt = id.to_owned();
-    let tracking = Tracking::of(
-        super::http::read(&common.shared, move |reader| {
-            reader.attempt_event("attempt.tracking", &attempt)
-        })
-        .await?
-        .as_ref(),
+    let event = super::http::read(&common.shared, move |reader| {
+        reader.attempt_event("attempt.tracking", &attempt)
+    })
+    .await?;
+    let tracking = Tracking::of(event.as_ref());
+    // Whose an unreadable process is, by its launcher record (DC-FLAKE35).
+    let lineage = super::processes::lineage_for(
+        common.shared.me.as_ref(),
+        &scanned.project_id,
+        &scanned.attempt_id,
+        Launcher::of(event.as_ref()),
+        HostSource::of(&common.shared),
     );
     let executor = common.executor.clone();
     let repeated = last.map(str::to_owned);
@@ -2469,7 +2503,7 @@ async fn settle(
             found,
             finding,
             sent,
-            reconcile::end(seen, &scanned, &tracking, &settings),
+            reconcile::end(seen, &scanned, &tracking, &settings, lineage),
         ))
     })
     .await
