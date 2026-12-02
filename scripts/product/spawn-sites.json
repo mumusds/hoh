@@ -37,16 +37,16 @@
     {
       "file": "crates/hoh-core/src/spawn.rs",
       "item": "hoh_core::spawn::Direct",
-      "count": 6,
+      "count": 7,
       "owner": "spawner",
-      "reason": "the plain spawner's own definition and constructors"
+      "reason": "the plain spawner's own definition and constructors, and Direct::child's (DC-FLAKE35)"
     },
     {
       "file": "crates/hoh-core/src/spawn.rs",
       "item": "std::process::Command::spawn",
-      "count": 2,
+      "count": 1,
       "owner": "spawner",
-      "reason": "Direct::host's wait-only spawn and Helper::spawn (process group of its own, pidfd at once)"
+      "reason": "registered_spawn, the one start of the host process: counted in flight and registered in the spawn ledger as spawn returns (DC-FLAKE35), for Direct::host's wait-only spawn, Direct::child and Helper::spawn (process group of its own, pidfd at once)"
     },
     {
       "file": "crates/hoh-client/src/signals/owned.rs",
@@ -71,17 +71,17 @@
     },
     {
       "file": "crates/hoh-app/src/host/control.rs",
-      "item": "std::process::Command::spawn",
+      "item": "hoh_core::spawn::Direct",
       "count": 1,
       "owner": "host-only",
-      "reason": "git_run, the host's bounded git invocation"
+      "reason": "git_run, the host's bounded git invocation, a registered child it waits for itself (Direct::child, DC-FLAKE35)"
     },
     {
       "file": "crates/hoh-app/src/host/discovery.rs",
-      "item": "std::process::Command::spawn",
+      "item": "hoh_core::spawn::Direct",
       "count": 1,
       "owner": "host-only",
-      "reason": "run_tests, the project's detected test commands run once after the user confirms (docs/adr/ADR-039.md decision 8, DC-T07): behind a start gate until its identity is recorded against its run, its own process group, bounded, killed with it on its run's cancel or pause and on the host's stop, a group a killed host left settled by the next"
+      "reason": "run_tests, the project's detected test commands run once after the user confirms (docs/adr/ADR-039.md decision 8, DC-T07): behind a start gate until its identity is recorded against its run, its own process group, bounded, killed with it on its run's cancel or pause and on the host's stop, a group a killed host left settled by the next; a registered child it waits for itself (Direct::child, DC-FLAKE35)"
     },
     {
       "file": "crates/hoh-app/src/host/mod.rs",

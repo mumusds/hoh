@@ -149,19 +149,25 @@ pub(crate) fn run_tests(
         let err = out
             .try_clone()
             .map_err(|e| format!("{}: {e}", log.display()))?;
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", GATE, "hoh-baseline", command])
-            .current_dir(project)
-            .stdin(std::process::Stdio::piped())
-            .stdout(out)
-            .stderr(err)
-            .process_group(0)
-            .spawn()
+        // Registered in the host's spawn ledger, owned by the marker it inherits: none in a host (DC-FLAKE35, DCF35R-103).
+        let mut child = hoh_core::spawn::Direct::plain()
+            .child(
+                std::process::Command::new("sh")
+                    .args(["-c", GATE, "hoh-baseline", command])
+                    .current_dir(project)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(out)
+                    .stderr(err)
+                    .process_group(0),
+            )
             .map_err(|e| format!("{command}: {e}"))?;
-        let group = rustix::process::Pid::from_child(&child);
+        let group = i32::try_from(child.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or_else(|| format!("{command}: no pid"))?;
         let gate = child.stdin.take();
         // Held at its gate: closed unopened, it ends without running anything of the project.
-        let closed = |mut child: std::process::Child, why: String| -> Result<Value, String> {
+        let closed = |mut child: hoh_core::spawn::Owned, why: String| -> Result<Value, String> {
             let _ = child.wait();
             Err(why)
         };

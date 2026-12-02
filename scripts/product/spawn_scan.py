@@ -64,6 +64,8 @@ OPTIONAL_METHODS = (
     "tokio::process::Command::output",
     "tokio::process::Command::status",
 )
+# std's starts, never in a host-only file (DC-FLAKE35, docs/adr/ADR-021.md decision 8d: the spawn ledger).
+STD_STARTS = ("std::process::Command::spawn", "std::process::Command::output", "std::process::Command::status")
 DIRECT = "hoh_core::spawn::Direct"
 OWNERS = {
     "spawner": ("crates/hoh-core/src/spawn.rs",),
@@ -231,6 +233,10 @@ def judge(found, manifest):
         if is_client(key[0], client_files) and owner != "gate":
             problems.append(f"{key[0]}: a client file starts processes or makes a plain spawner ({key[1]}) outside the gate")
     for key, count in sorted(counted.items()):
+        # DC-FLAKE35: the host process starts only through hoh-core's spawn.rs, whose ledger sees every start.
+        if key[1] in STD_STARTS and is_client(key[0], host_only_files):
+            problems.append(f"{key[0]}: a host-only file starts a process with std ({key[1]} x{count}): start it "
+                            f"through hoh-core's spawn (Direct), whose ledger sees every start of the host")
         if is_client(key[0], client_files) and key[0] not in OWNERS["gate"]:
             problems.append(f"{key[0]}: a client file starts processes or makes a plain spawner ({key[1]}) outside the gate")
         entry = listed.get(key)
