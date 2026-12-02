@@ -110,33 +110,39 @@ fn output_directory(root: &Path, out: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// Facts about the measuring host. A measurement requires and records them. They stay apart from the
+/// build identity so unit tests can supply them on hosts (CI) without the pinned tmux, locale or test sshd.
+struct Host {
+    platform: String,
+    os_release: BTreeMap<String, String>,
+    machine: String,
+    tmux: String,
+    ssh: String,
+    sshd: String,
+    sshd_package: Value,
+    setsid: String,
+    gzip: String,
+    system_packages: String,
+    executables_sha256: BTreeMap<String, String>,
+}
+
 fn identity(root: &Path) -> Result<Value> {
+    identity_on(root, host(root)?)
+}
+
+fn host(root: &Path) -> Result<Host> {
     let release = fs::read_to_string("/etc/os-release")?;
-    let os: BTreeMap<_, _> = release
+    let os_release: BTreeMap<_, _> = release
         .lines()
         .filter_map(|line| line.split_once('='))
-        .map(|(key, value)| (key, value.trim_matches('"')))
+        .map(|(key, value)| (key.to_owned(), value.trim_matches('"').to_owned()))
         .collect();
     let machine = isolation::string(Command::new("uname").arg("-m"))?;
     let platform = format!(
         "{}-{}-{machine}",
-        os.get("ID").ok_or("os ID")?,
-        os.get("VERSION_ID").ok_or("os version")?
+        os_release.get("ID").ok_or("os ID")?,
+        os_release.get("VERSION_ID").ok_or("os version")?
     );
-    let lock = fs::read_to_string(root.join("Cargo.lock"))?;
-    let vt100 = lock
-        .split("[[package]]")
-        .find(|block| block.lines().any(|line| line == "name = \"vt100\""))
-        .ok_or("vt100 missing from Cargo.lock")?;
-    let locked: BTreeMap<_, _> = vt100
-        .lines()
-        .filter_map(|line| line.split_once(" = "))
-        .filter(|(key, _)| ["name", "version", "checksum"].contains(key))
-        .map(|(key, value)| (key, value.trim_matches('"')))
-        .collect();
-    if locked.get("version") != Some(&"0.18.1") {
-        return Err("requires locked vt100 0.18.1".into());
-    }
     let tmux = isolation::string(Command::new("tmux").arg("-V"))?;
     if tmux != "tmux 3.6" {
         return Err(format!("requires tmux 3.6, found {tmux}").into());
@@ -152,22 +158,69 @@ fn identity(root: &Path) -> Result<Value> {
     let ssh = isolation::output(Command::new("ssh").arg("-V"))?;
     let infra = isolation::test_infra(root)?;
     let infra = &infra["test_sshd"];
-    let mut binaries = BTreeMap::new();
+    let mut executables_sha256 = BTreeMap::new();
     for name in ["tmux", "ssh", "ssh-keygen", "setsid", "sh", "gzip"] {
         let found = std::env::split_paths(&std::env::var_os("PATH").ok_or("PATH")?)
             .map(|dir| dir.join(name))
             .find(|file| file.is_file())
             .ok_or("executable not found")?;
-        binaries.insert(name.to_owned(), isolation::digest(&found)?);
+        executables_sha256.insert(name.to_owned(), isolation::digest(&found)?);
     }
     for name in ["sshd", "sshd_session", "sshd_auth"] {
         if let Some(path) = infra[name]["path"].as_str() {
-            binaries.insert(name.to_owned(), isolation::digest(Path::new(path))?);
+            executables_sha256.insert(name.to_owned(), isolation::digest(Path::new(path))?);
         }
     }
     let sshd = isolation::output(
         Command::new(infra["sshd"]["path"].as_str().ok_or("test sshd path")?).arg("-V"),
     )?;
+    Ok(Host {
+        platform,
+        os_release,
+        machine,
+        tmux,
+        ssh: String::from_utf8(ssh.stderr)?.trim().to_owned(),
+        sshd: String::from_utf8(sshd.stderr)?.trim().to_owned(),
+        sshd_package: infra["version"].clone(),
+        setsid: isolation::string(Command::new("setsid").arg("--version"))?,
+        gzip: isolation::string(Command::new("gzip").arg("--version"))?
+            .lines()
+            .next()
+            .ok_or("gzip version")?
+            .to_owned(),
+        system_packages: isolation::string(Command::new("dpkg-query").args([
+            "-W",
+            "-f=${Package}=${Version}\n",
+            "tmux",
+            "openssh-client",
+            "libc6",
+            "libtinfo6",
+            "util-linux",
+            "gzip",
+            "dash",
+            "ncurses-bin",
+        ]))?,
+        executables_sha256,
+    })
+}
+
+/// One measurement's identity: the host facts plus the build (locked vt100, embedded measurer sources,
+/// toolchain, generator, corpus and fixed configuration), never the build path.
+fn identity_on(root: &Path, host: Host) -> Result<Value> {
+    let lock = fs::read_to_string(root.join("Cargo.lock"))?;
+    let vt100 = lock
+        .split("[[package]]")
+        .find(|block| block.lines().any(|line| line == "name = \"vt100\""))
+        .ok_or("vt100 missing from Cargo.lock")?;
+    let locked: BTreeMap<_, _> = vt100
+        .lines()
+        .filter_map(|line| line.split_once(" = "))
+        .filter(|(key, _)| ["name", "version", "checksum"].contains(key))
+        .map(|(key, value)| (key, value.trim_matches('"')))
+        .collect();
+    if locked.get("version") != Some(&"0.18.1") {
+        return Err("requires locked vt100 0.18.1".into());
+    }
     let mut sources = BTreeMap::new();
     for (name, compiled) in SOURCES {
         let current = fs::read(root.join(name))?;
@@ -195,17 +248,17 @@ fn identity(root: &Path) -> Result<Value> {
         root.join("tests/fixtures/terminal-width/manifest.json"),
     )?)?;
     Ok(json!({
-        "schema_version":"1.0", "platform":platform, "os_release":os, "machine":machine,
+        "schema_version":"1.0", "platform":host.platform, "os_release":host.os_release, "machine":host.machine,
         "vt100_lock":locked, "versions":{
-            "tmux":tmux, "ssh":String::from_utf8(ssh.stderr)?.trim(), "sshd":String::from_utf8(sshd.stderr)?.trim(),
-            "sshd_package":infra["version"],
+            "tmux":host.tmux, "ssh":host.ssh, "sshd":host.sshd,
+            "sshd_package":host.sshd_package,
             "rustc":isolation::string(Command::new("rustc").arg("-vV"))?,
             "cargo":isolation::string(Command::new("cargo").arg("-V"))?,
-            "setsid":isolation::string(Command::new("setsid").arg("--version"))?,
-            "gzip":isolation::string(Command::new("gzip").arg("--version"))?.lines().next().ok_or("gzip version")?,
-            "system_packages":isolation::string(Command::new("dpkg-query").args(["-W", "-f=${Package}=${Version}\n", "tmux", "openssh-client", "libc6", "libtinfo6", "util-linux", "gzip", "dash", "ncurses-bin"]))?,
+            "setsid":host.setsid,
+            "gzip":host.gzip,
+            "system_packages":host.system_packages,
         },
-        "executables_sha256":binaries,
+        "executables_sha256":host.executables_sha256,
         "measurer":{"sources_sha256":sources},
         "generator_sha256":isolation::digest(&root.join("tools/terminal-width/gen_corpus.py"))?,
         "regenerator_sha256":isolation::digest(&root.join("tools/terminal-width/regenerate.py"))?,
@@ -408,6 +461,23 @@ fn compare_dirs(root: &Path, expected: &Path, actual: &Path) -> Result {
 mod tests {
     use super::*;
 
+    /// Host facts no real host reports, so the identity below cannot have probed this machine.
+    fn unit_test_host() -> Host {
+        Host {
+            platform: "unit-test-host".to_owned(),
+            os_release: BTreeMap::from([("ID".to_owned(), "unit-test".to_owned())]),
+            machine: "unit-test-machine".to_owned(),
+            tmux: "tmux (unit test)".to_owned(),
+            ssh: "ssh (unit test)".to_owned(),
+            sshd: "sshd (unit test)".to_owned(),
+            sshd_package: json!("sshd package (unit test)"),
+            setsid: "setsid (unit test)".to_owned(),
+            gzip: "gzip (unit test)".to_owned(),
+            system_packages: "packages (unit test)".to_owned(),
+            executables_sha256: BTreeMap::from([("tmux".to_owned(), "0".repeat(64))]),
+        }
+    }
+
     #[test]
     fn identity_binds_sources_and_toolchain_instead_of_the_build_path() {
         let cwd = std::env::current_dir().unwrap();
@@ -415,7 +485,34 @@ mod tests {
             .ancestors()
             .find(|p| p.join("Cargo.lock").is_file())
             .unwrap();
-        let actual = identity(root).unwrap();
+        // The measuring host's pinned tmux, locale and test sshd are gates of a measurement, not of this
+        // property, so CI hosts without them run it too (PR #161: CI has tmux 3.4).
+        let actual = identity_on(root, unit_test_host()).unwrap();
+        assert_eq!(actual["platform"], "unit-test-host");
+        assert_eq!(actual["os_release"], json!({"ID": "unit-test"}));
+        assert_eq!(actual["machine"], "unit-test-machine");
+        assert_eq!(
+            actual["versions"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, value)| value.as_str().is_some_and(|v| v.ends_with("(unit test)")))
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "gzip",
+                "setsid",
+                "ssh",
+                "sshd",
+                "sshd_package",
+                "system_packages",
+                "tmux"
+            ]
+        );
+        assert_eq!(
+            actual["executables_sha256"],
+            json!({"tmux": "0".repeat(64)})
+        );
         assert!(
             actual["measurer"].get("executable_sha256").is_none(),
             "build-path-dependent executable digest must belong only to run.json"
