@@ -1219,9 +1219,9 @@ fn perturbations(reference: &Value, path: &[Step]) -> Vec<(&'static str, Value)>
                 Value::Bool(flag) => Some(Value::Bool(!*flag)),
                 Value::Number(n) => {
                     if let Some(u) = n.as_u64() {
-                        Some(json!(u.checked_add(1).unwrap_or(u - 1)))
+                        Some(json!(u.checked_add(1).unwrap_or_else(|| u - 1)))
                     } else if let Some(i) = n.as_i64() {
-                        Some(json!(i.checked_add(1).unwrap_or(i - 1)))
+                        Some(json!(i.checked_add(1).unwrap_or_else(|| i - 1)))
                     } else {
                         n.as_f64()
                             .and_then(|f| serde_json::Number::from_f64(f + 1.0))
