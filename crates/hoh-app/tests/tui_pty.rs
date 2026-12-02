@@ -5923,9 +5923,23 @@ fn test_010_03_an_edit_typed_in_flight_stays_and_the_202_removes_only_the_accept
         failures.push(format!("one user block after the 202:\n{accepted}"));
     }
     assert!(failures.is_empty(), "{failures:#?}");
+    // One submission: the held writer can outlast the host's busy timeout, and the client then
+    // retries the very same body after a retryable 503 DB_BUSY (ADR-021 decision 4, client::submit).
+    // Every POST carries one command id and revision; only DB_BUSY answers precede the one 202.
     let sends = s4_sends(&a.log);
-    assert_eq!(sends.len(), 1, "{sends:?}");
-    assert_eq!(sends[0]["status"], 202, "{sends:?}");
+    let (last, retried) = sends.split_last().ok_or("no SendInput was sent")?;
+    assert_eq!(last["status"], 202, "{sends:?}");
+    for send in &sends {
+        assert_eq!(send["command_id"], last["command_id"], "{sends:?}");
+        assert_eq!(
+            send["expected_revision"], last["expected_revision"],
+            "{sends:?}"
+        );
+    }
+    for send in retried {
+        assert_eq!(send["status"], 503, "{sends:?}");
+        assert_eq!(send["code"], "DB_BUSY", "{sends:?}");
+    }
     assert_eq!(
         scalar(
             &a.project,
@@ -5933,9 +5947,9 @@ fn test_010_03_an_edit_typed_in_flight_stays_and_the_202_removes_only_the_accept
         )?,
         "1"
     );
-    // `second` is the user's next draft, not a resend of the accepted text.
+    // `second` is the user's next draft, not a resend of the accepted text: no POST follows the 202.
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(s4_sends(&a.log).len(), 1);
+    assert_eq!(s4_sends(&a.log), sends);
     a.session.pty.send(b"\x03")?;
     assert_eq!(a.session.detach()?, Some(0));
     let _ = a.host.child.kill();
