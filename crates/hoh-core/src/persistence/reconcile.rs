@@ -62,6 +62,10 @@ pub struct UnfinishedRow {
     /// The workspace's record its end carries: none from the scan; the host adds it, taken after its stop, when the
     /// store asks for it (REQ-019 behaviour 6, docs/adr/ADR-024.md decision 9).
     pub workspace: Option<serde_json::Value>,
+    /// What held its termination proof when its stop could not complete it (DC-FLAKE35, docs/adr/ADR-021.md decision
+    /// 8d): `{holders, more}`, which an unreaped disposition's `reconcile.attempt` carries; none from the scan, the host
+    /// adds it after its stop.
+    pub held: Option<serde_json::Value>,
 }
 
 /// One attempt's disposition as [`ReconcileJob::Apply`] carries it.
@@ -248,6 +252,7 @@ fn scan(
             work_retry_at,
             cancel_requested,
             workspace: None,
+            held: None,
         });
     }
     Ok(rows)
@@ -550,6 +555,14 @@ fn apply(
             })).collect::<Vec<_>>(),
         }),
     }];
+    // What held its proof, on an unreaped disposition (DC-FLAKE35): this user's processes by pid, name, start time
+    // and reason, never a command line or an environment.
+    if matches!(disposition, Disposition::Unreaped)
+        && let Some(held) = &row.held
+    {
+        events[0].payload["holders"] = held["holders"].clone();
+        events[0].payload["more"] = held["more"].clone();
+    }
     let diagnostic = match disposition {
         Disposition::UnknownEffect { .. } => Some(json!({
             "code": "UNKNOWN_EFFECT", "attempt_id": row.attempt_id, "effect_keys": unknown,

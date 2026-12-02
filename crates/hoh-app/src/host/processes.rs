@@ -469,10 +469,6 @@ pub(super) struct Holders {
     pub(super) more: usize,
 }
 
-#[allow(
-    dead_code,
-    reason = "DC-FLAKE35 S1: events and getRun show holders from S5 on"
-)]
 impl Holders {
     /// The holders of an incomplete scan: the processes it counted, each once (by pid and start time), or, with none,
     /// one `scan_incomplete` (/proc not read whole, the allocations not swept, the wait budget spent).
@@ -494,6 +490,26 @@ impl Holders {
     /// `[{pid, comm, start_ticks, started_at, reason} | {reason: "scan_incomplete"}]`.
     pub(super) fn json(&self) -> serde_json::Value {
         serde_json::Value::Array(self.list.iter().map(Holder::json).collect())
+    }
+
+    /// Whether nothing held the proof (the last scan was complete, or none was made).
+    pub(super) fn is_empty(&self) -> bool {
+        self.list.is_empty() && self.more == 0
+    }
+
+    /// As a cancel's pass records them (`cancel.diagnostic` PROOF_HELD): each listed one with who it is (pid and start
+    /// time; none for an incomplete scan), which is what tells two sets apart.
+    pub(super) fn for_cancel(&self) -> hoh_core::cancel::Held {
+        hoh_core::cancel::Held {
+            holders: self.list.iter().map(Holder::json).collect(),
+            more: self.more,
+            who: self.list.iter().map(Holder::who).collect(),
+        }
+    }
+
+    /// `{holders, more}`, as an unreaped disposition's event carries them.
+    pub(super) fn payload(&self) -> serde_json::Value {
+        serde_json::json!({"holders": self.json(), "more": self.more})
     }
 }
 
@@ -541,10 +557,16 @@ impl Holder {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "DC-FLAKE35 S1: events and getRun show holders from S5 on"
-    )]
+    /// Who it is: its pid and start time (none: no process in particular).
+    fn who(&self) -> Option<(u32, u64)> {
+        match self {
+            Holder::Process {
+                pid, start_ticks, ..
+            } => Some((*pid, *start_ticks)),
+            Holder::ScanIncomplete => None,
+        }
+    }
+
     fn json(&self) -> serde_json::Value {
         match self {
             Holder::Process {
@@ -635,6 +657,85 @@ fn started_at(root: &Path, ticks: u64) -> Option<String> {
     }
     let at = std::time::UNIX_EPOCH + Duration::from_secs(boot.checked_add(ticks / per_second)?);
     Some(hoh_core::time::rfc3339_utc(at))
+}
+
+/// What held each attempt's termination proof at its latest incomplete scan that counted for it, as getRun shows it
+/// (`projection.proof_held`, DC-FLAKE35 option 3): kept in this host's memory, removed once a scan completes the proof
+/// or the attempt ends (getRun drops one whose attempt no longer starts or runs). A host that starts again begins with
+/// none; its reconcile's scans give them again. What the host sees when asked, not part of getRun's snapshot.
+#[derive(Debug, Default)]
+pub(super) struct HeldBook(std::sync::Mutex<BTreeMap<String, Held>>);
+
+/// One attempt's entry in the [`HeldBook`].
+#[derive(Debug, Clone)]
+struct Held {
+    run_id: String,
+    /// Since when it is held, without a complete scan in between.
+    since: std::time::SystemTime,
+    /// When it was last seen held.
+    observed_at: std::time::SystemTime,
+    holders: Holders,
+}
+
+impl HeldBook {
+    /// Attempt `attempt` of run `run` after a scan that counted for its proof: held by `holders`, or, when they are
+    /// none, no longer held.
+    pub(super) fn saw(&self, run: &str, attempt: &str, holders: &Holders) {
+        let mut book = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if holders.is_empty() {
+            book.remove(attempt);
+            return;
+        }
+        let now = std::time::SystemTime::now();
+        let since = book.get(attempt).map_or(now, |held| held.since);
+        book.insert(
+            attempt.to_owned(),
+            Held {
+                run_id: run.to_owned(),
+                since,
+                observed_at: now,
+                holders: holders.clone(),
+            },
+        );
+    }
+
+    /// Run `run`'s attempts held now, in attempt order, those `live` does not keep (no longer starting or running)
+    /// removed: `[{attempt_id, since, observed_at, holders, more}]`.
+    pub(super) fn of_run(&self, run: &str, live: impl Fn(&str) -> bool) -> serde_json::Value {
+        let mut book = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        book.retain(|attempt, held| held.run_id != run || live(attempt));
+        serde_json::Value::Array(
+            book.iter()
+                .filter(|(_, held)| held.run_id == run)
+                .map(|(attempt, held)| {
+                    serde_json::json!({
+                        "attempt_id": attempt,
+                        "since": hoh_core::time::rfc3339_utc(held.since),
+                        "observed_at": hoh_core::time::rfc3339_utc(held.observed_at),
+                        "holders": held.holders.json(),
+                        "more": held.holders.more,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// The attempts of run `run` held now.
+    pub(super) fn attempts_of(&self, run: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(_, held)| held.run_id == run)
+            .map(|(attempt, _)| attempt.clone())
+            .collect()
+    }
 }
 
 /// An attempt's processes outside its group: found by the /proc parent chain from its leader (while it is known) and
@@ -738,7 +839,6 @@ impl Outside {
     }
 
     /// What held the proof in the last scan, when it was incomplete (none otherwise).
-    #[allow(dead_code, reason = "DC-FLAKE35 S1: the paths use it from S4 on")]
     pub(super) fn holders(&self) -> &Holders {
         &self.holders
     }
@@ -1152,6 +1252,46 @@ mod dumpable_scan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_book_keeps_when_a_hold_began_until_a_scan_completes_and_drops_what_ended() {
+        // DC-FLAKE35 option 3 (getRun's `proof_held`): an attempt's entry keeps `since` across the scans that find it
+        // held, with the latest holders and `observed_at`; a scan that holds nothing removes it; a read lists only its
+        // run's and drops an attempt that no longer starts or runs; an incomplete scan with no process is one
+        // `scan_incomplete`.
+        let book = HeldBook::default();
+        let one = |pid| {
+            Holders::held(vec![Holder::Process {
+                pid,
+                comm: "x".to_owned(),
+                start_ticks: 7,
+                started_at: None,
+                reason: Reason::NotExcluded,
+            }])
+        };
+        book.saw("R", "A1", &one(1));
+        let first = book.of_run("R", |_| true);
+        std::thread::sleep(Duration::from_millis(1100));
+        book.saw("R", "A1", &one(2));
+        book.saw("S", "B1", &one(3));
+        let second = book.of_run("R", |_| true);
+        assert_eq!(second.as_array().map(Vec::len), Some(1), "{second}");
+        assert_eq!(second[0]["attempt_id"], "A1");
+        assert_eq!(second[0]["since"], first[0]["since"], "{first} {second}");
+        assert_ne!(second[0]["observed_at"], first[0]["observed_at"]);
+        assert_eq!(second[0]["holders"][0]["pid"], 2);
+        assert_eq!(second[0]["more"], 0);
+        book.saw("R", "A1", &Holders::default());
+        assert_eq!(book.of_run("R", |_| true), serde_json::json!([]));
+        book.saw("R", "A2", &Holders::held(Vec::new()));
+        assert_eq!(
+            book.of_run("R", |_| true)[0]["holders"],
+            serde_json::json!([{"reason": "scan_incomplete"}])
+        );
+        assert_eq!(book.of_run("R", |a| a != "A2"), serde_json::json!([]));
+        assert!(book.attempts_of("R").is_empty());
+        assert_eq!(book.attempts_of("S"), vec!["B1".to_owned()]);
+    }
 
     #[test]
     fn two_proofs_together_are_done_only_when_both_are() {

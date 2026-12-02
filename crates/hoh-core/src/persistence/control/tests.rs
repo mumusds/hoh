@@ -1850,6 +1850,7 @@ async fn a_cancels_pass_that_ends_an_attempt_names_the_effects_it_left_unknown()
             end: crate::cancel::PassEnd::Empty,
             at,
             workspace: None,
+            held: None,
         })
         .await?;
     let conn = Connection::open(&path)?;
@@ -1926,6 +1927,7 @@ async fn a_cancelled_writer_lets_its_lease_go_with_its_workspace_record_which_th
             end: crate::cancel::PassEnd::Empty,
             at: parse_rfc3339("2026-11-07T00:00:05Z").ok_or("time")?,
             workspace: None,
+            held: None,
         })
         .await;
     assert!(
@@ -2239,6 +2241,156 @@ async fn a_cancel_closes_its_open_rounds_superseded_in_its_own_last_transaction(
             "CANCELLED".to_owned(),
             "run.result".to_owned()
         )
+    );
+    Ok(())
+}
+
+/// A group alive until `exits_at` on the clock, whose look's scan is held by `held(seconds)` when it ends a pass.
+struct Holding {
+    clock: Arc<FakeClock>,
+    exits_at: u64,
+    held: fn(u64) -> Option<crate::cancel::Held>,
+}
+
+impl ProcessControl for Holding {
+    fn look(&mut self) -> Look {
+        if self.clock.secs() >= self.exits_at {
+            Look::Empty
+        } else {
+            Look::Held
+        }
+    }
+    fn send(&mut self, _signal: Signal) -> bool {
+        true
+    }
+    fn held(&mut self) -> Option<crate::cancel::Held> {
+        (self.held)(self.clock.secs())
+    }
+}
+
+struct HeldBy {
+    clock: Arc<FakeClock>,
+}
+
+impl Processes for HeldBy {
+    fn control(&self, attempt: &AttemptRow) -> Option<(Box<dyn ProcessControl + Send>, bool)> {
+        (attempt.attempt_id == "A1").then(|| {
+            let control: Box<dyn ProcessControl + Send> = Box::new(Holding {
+                clock: self.clock.clone(),
+                exits_at: 14,
+                held: |at| {
+                    let holder = |pid: u32| {
+                        json!({"pid": pid, "comm": format!("p{pid}"), "start_ticks": pid, "started_at": null,
+                            "reason": "unreadable_not_excluded"})
+                    };
+                    let of = |pids: &[u32]| crate::cancel::Held {
+                        holders: pids.iter().map(|p| holder(*p)).collect(),
+                        more: 0,
+                        who: pids.iter().map(|p| Some((*p, u64::from(*p)))).collect(),
+                    };
+                    match at {
+                        ..=3 => Some(of(&[101])),
+                        4 => Some(of(&[101, 202])),
+                        5..=7 => Some(of(&[202])),
+                        _ => None,
+                    }
+                },
+            });
+            (control, false)
+        })
+    }
+    fn workspace(&self) -> Value {
+        json!({"workspace_sha256": "fake"})
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_held_outside_its_group_records_what_holds_it_once_per_change_at_most_every_5_s()
+-> R {
+    // DC-FLAKE35 (docs/adr/ADR-021.md decision 8d, "用户看到什么"): each pass that leaves an attempt's proof incomplete
+    // says what held it as a cancel.diagnostic PROOF_HELD with `holders` and `more`, only when the holders (by pid and
+    // start time) differ from the last one recorded, and at least 5 s after it: a change within 5 s is merged into the
+    // next, recorded only if it still differs then. Once nothing holds it while the proof is still incomplete, an empty
+    // list. Passes end every second here (graces of 1 s): at 2 {101}; 3 {101}; 4 {101, 202}; 5 to 7 {202}; 8 on none;
+    // the group is empty at 14. Recorded: {101} at 2, {202} at 7, [] at 12.
+    let dir = tempfile::tempdir()?;
+    let (store, path) = open(&dir)?;
+    Connection::open(&path)?.execute_batch(WORLD)?;
+    store.submit_command(cancel_run(1)).await?;
+    let clock = Arc::new(FakeClock(Mutex::new(Duration::ZERO)));
+    let advance = clock.clone();
+    let wait: Arc<dyn Fn(Duration) + Send + Sync> = Arc::new(move |d| {
+        if let Ok(mut at) = advance.0.lock() {
+            *at += d;
+        }
+    });
+    let processes: Arc<dyn Processes> = Arc::new(HeldBy {
+        clock: clock.clone(),
+    });
+    let second = Duration::from_secs(1);
+    let canceller = Canceller::new(
+        crate::cancel::Graces {
+            native: second,
+            term: second,
+            kill_every: second,
+        },
+        Duration::from_millis(100),
+    );
+    let mut steps = 0;
+    while canceller
+        .step(&store, "R", processes.clone(), clock.clone(), wait.clone())
+        .await?
+        != Finished::Cancelled
+    {
+        steps += 1;
+        if steps > 40 {
+            return Err("never ended".into());
+        }
+    }
+    let held: Vec<(String, Value, i64)> = {
+        let conn = Connection::open(&path)?;
+        let mut statement = conn.prepare(
+            "SELECT json_extract(payload_json, '$.attempt_id'), json_extract(payload_json, '$.holders'), \
+             json_extract(payload_json, '$.more') FROM events WHERE kind = 'cancel.diagnostic' \
+             AND json_extract(payload_json, '$.code') = 'PROOF_HELD' ORDER BY seq",
+        )?;
+        statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .map(|row| {
+                let (attempt, holders, more) = row?;
+                Ok((attempt, serde_json::from_str(&holders)?, more))
+            })
+            .collect::<R<_>>()?
+    };
+    let pids = |holders: &Value| -> Vec<u64> {
+        holders
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| h["pid"].as_u64())
+            .collect()
+    };
+    assert_eq!(
+        held.iter()
+            .map(|(attempt, holders, more)| (attempt.as_str(), pids(holders), *more))
+            .collect::<Vec<_>>(),
+        vec![
+            ("A1", vec![101], 0),
+            ("A1", vec![202], 0),
+            ("A1", vec![], 0)
+        ],
+        "{held:?}"
+    );
+    assert_eq!(
+        held[0].1[0],
+        json!({"pid": 101, "comm": "p101", "start_ticks": 101, "started_at": null,
+            "reason": "unreadable_not_excluded"})
     );
     Ok(())
 }

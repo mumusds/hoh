@@ -945,11 +945,20 @@ async fn a_draft_cancel_ends_while_a_later_non_dumpable_process_outside_the_test
 }
 
 /// A non-dumpable, marked, setsid orphan of the attempt (its double fork's middle process gone): it writes its pid to
-/// `$1` and lives `$2` seconds.
+/// `$1` and lives `$2` seconds. With a third argument it first leaves the attempt's cgroup, when it is in one, for a
+/// cgroup of its own beside it: the product host here tracks attempts by cgroup (a transient user service can make
+/// cgroups below its own), and only the marker scan is to see the orphan, as it sees one that left its cgroup.
 const ORPHAN_PY: &str = "import ctypes, os, sys, time
 if os.fork() == 0:
     os.setsid()
     if os.fork() == 0:
+        if len(sys.argv) > 3:
+            own = open('/proc/self/cgroup').read().split('::', 1)[1].strip()
+            if os.path.basename(own).startswith('attempt-'):
+                away = '/sys/fs/cgroup' + os.path.dirname(own) + '/hoh-test-away-' + str(os.getpid())
+                os.mkdir(away)
+                with open(away + '/cgroup.procs', 'w') as f:
+                    f.write(str(os.getpid()))
         ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
         with open(sys.argv[1] + '.tmp', 'w') as f:
             f.write(str(os.getpid()))
@@ -960,12 +969,13 @@ os.wait()
 ";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_cancel_waits_for_a_non_dumpable_orphan_of_its_own_attempt() -> R {
+async fn a_cancel_waits_for_a_non_dumpable_orphan_of_its_own_attempt_and_names_it() -> R {
     // DC-FLAKE35's soundness, in process (no rule may exclude the attempt's own process): the agent double-forks a
     // setsid, non-dumpable orphan O carrying its marker; the middle process has exited before the cancel. O's chain
     // reaches whatever adopted it (a subreaper ancestor of this test process, or init), all among the recorded
-    // ancestors, and O starts after the floor: once the ladder has emptied the leader's group it still holds the proof;
-    // killed, the run is CANCELLED.
+    // ancestors, and O starts after the floor: once the ladder has emptied the leader's group it still holds the proof,
+    // and the cancel's PROOF_HELD and getRun's proof_held name it (pid, python3, its start, unreadable_not_excluded);
+    // killed, the run is CANCELLED and getRun names nothing.
     let _one = one();
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("orphan");
@@ -986,7 +996,7 @@ async fn a_cancel_waits_for_a_non_dumpable_orphan_of_its_own_attempt() -> R {
     let _leaders = inproc::Leaders(agents.leaders.clone());
     let (project, host) = inproc::host(dir.path(), &agents, &["T1"]).await?;
     let outcome = async {
-        let _ = inproc::running(&project, "T1")?;
+        let (attempt, _) = inproc::running(&project, "T1")?;
         let o = written_pid(&file)?;
         let o: Held = (o, stat_field(o, 19).ok_or("O is not running")?);
         let held = OrphanGuard(o.clone());
@@ -1019,6 +1029,18 @@ async fn a_cancel_waits_for_a_non_dumpable_orphan_of_its_own_attempt() -> R {
             "CANCEL_REQUESTED",
             "the cancel ended while the attempt's own orphan ran"
         );
+        names(
+            &proof_held_event(&|sql| inproc::query(&project, sql), &attempt, &o)?,
+            &o,
+        )?;
+        let (status, run) = world::exchange(&host, "GET", "/v1/runs/R", None).await?;
+        assert_eq!(status, 200, "{run}");
+        let entry = proof_held_of(&run, &attempt).ok_or_else(|| format!("getRun: {run}"))?;
+        names(&naming(&entry["holders"], &o).ok_or("getRun names O")?, &o)?;
+        assert!(
+            entry["since"].is_string() && entry["observed_at"].is_string(),
+            "{entry}"
+        );
         drop(held);
         inproc::until(
             &project,
@@ -1026,6 +1048,8 @@ async fn a_cancel_waits_for_a_non_dumpable_orphan_of_its_own_attempt() -> R {
             "CANCELLED",
             CANCEL_BOUND,
         )?;
+        let (_, run) = world::exchange(&host, "GET", "/v1/runs/R", None).await?;
+        assert_eq!(run["projection"]["proof_held"], json!([]), "{run}");
         R::Ok(())
     }
     .await;
@@ -1040,6 +1064,66 @@ impl Drop for OrphanGuard {
     fn drop(&mut self) {
         kill_held(&self.0);
     }
+}
+
+/// The holder naming `held` in `holders` (an event's or getRun's list), if one does.
+fn naming(holders: &serde_json::Value, held: &Held) -> Option<serde_json::Value> {
+    holders
+        .as_array()?
+        .iter()
+        .find(|h| h["pid"].as_u64() == Some(u64::from(held.0)))
+        .cloned()
+}
+
+/// That `holder` names `held`, an unreadable python3 the rules do not exclude (DC-FLAKE35, "用户看到什么").
+fn names(holder: &serde_json::Value, held: &Held) -> R {
+    assert_eq!(holder["comm"], json!("python3"), "{holder}");
+    assert_eq!(
+        holder["reason"],
+        json!("unreadable_not_excluded"),
+        "{holder}"
+    );
+    assert_eq!(
+        holder["start_ticks"].as_u64(),
+        Some(held.1.parse::<u64>()?),
+        "{holder}"
+    );
+    assert!(holder["started_at"].is_string(), "{holder}");
+    Ok(())
+}
+
+/// The latest `cancel.diagnostic` PROOF_HELD of `attempt` once one names `held` (at most [`CANCEL_BOUND`]): its holder.
+fn proof_held_event(
+    query: &dyn Fn(&str) -> R<String>,
+    attempt: &str,
+    held: &Held,
+) -> R<serde_json::Value> {
+    let end = Instant::now() + CANCEL_BOUND;
+    loop {
+        let text = query(&format!(
+            "SELECT json_extract(payload_json, '$.holders') FROM events WHERE kind = 'cancel.diagnostic' \
+             AND json_extract(payload_json, '$.code') = 'PROOF_HELD' \
+             AND json_extract(payload_json, '$.attempt_id') = '{attempt}' ORDER BY seq DESC LIMIT 1"
+        ))?;
+        if let Ok(holders) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(holder) = naming(&holders, held)
+        {
+            return Ok(holder);
+        }
+        if Instant::now() > end {
+            return Err(format!("no PROOF_HELD of {attempt} named {held:?}: {text:?}").into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// getRun's `projection.proof_held` entry of `attempt` in `run` (a getRun answer), if any.
+fn proof_held_of(run: &serde_json::Value, attempt: &str) -> Option<serde_json::Value> {
+    run["projection"]["proof_held"]
+        .as_array()?
+        .iter()
+        .find(|e| e["attempt_id"] == json!(attempt))
+        .cloned()
 }
 
 #[test]
@@ -1603,6 +1687,92 @@ fn a_checks_exit_status_is_never_taken_by_the_reaper() -> R {
     Ok(())
 }
 
+#[test]
+fn the_product_hosts_cancel_waits_for_a_non_dumpable_orphan_of_its_own_attempt_and_names_it() -> R {
+    // DC-FLAKE35's soundness on the product host (no rule may exclude the attempt's own process): the developer's
+    // agent double-forks a setsid, non-dumpable orphan O carrying its marker that leaves the attempt's cgroup (the
+    // host tracks by cgroup here); the middle process has exited before the cancel, and the host, a subreaper, adopted
+    // O. O's chain meets the launcher, so rule (a) does not hold, and O
+    // starts after the floor: once the ladder has emptied the leader's group it still holds the proof, and the cancel's
+    // PROOF_HELD and getRun's proof_held name it; killed, the run is CANCELLED.
+    let _one = one();
+    let world = World::new()?;
+    let file = world.root().join("orphan");
+    let python = on_path("python3")?;
+    let shell = format!(
+        "ORPHAN='{}'; export ORPHAN; '{}' -c \"$ORPHAN\" '{}' 600 away",
+        ORPHAN_PY.replace('\'', "'\\''"),
+        python.display(),
+        file.display()
+    );
+    let (host, run, attempt) = developing(&world, 600.0, &shell)?;
+    let o = written_pid(&file)?;
+    let o: Held = (o, stat_field(o, 19).ok_or("O is not running")?);
+    let held = OrphanGuard(o.clone());
+    let end = Instant::now() + Duration::from_secs(10);
+    while parent_of(o.0)? != host.pid {
+        assert!(
+            Instant::now() < end,
+            "premise: O was adopted by the product host"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read(format!("/proc/{}/environ", o.0))
+            .map_err(|e| e.kind())
+            .err(),
+        Some(std::io::ErrorKind::PermissionDenied),
+        "premise: O's environment is refused (non-dumpable)"
+    );
+    let leader: u32 = world
+        .query(&format!(
+            "SELECT pid FROM attempts WHERE attempt_id = '{attempt}'"
+        ))?
+        .parse()?;
+    let launcher = launcher_of(&|sql| world.query(sql), &attempt)?;
+    assert_eq!(launcher["subreaper"], json!(true), "premise: a subreaper");
+    assert!(
+        o.1.parse::<u64>()? >= launcher["floor"].as_u64().ok_or("premise: a floor")?,
+        "premise: O no older than the floor"
+    );
+    let cgroup = std::fs::read_to_string(format!("/proc/{}/cgroup", o.0))?;
+    assert!(
+        !cgroup.contains("/attempt-"),
+        "premise: O is in no attempt's cgroup, so only the marker scan can see it: {cgroup}"
+    );
+    host.command(&run, "cancel", "CancelRun", json!({"reason": "cancel"}))?;
+    let end = Instant::now() + CANCEL_BOUND;
+    while !hoh_agents::identity::group_empty(leader) {
+        assert!(
+            Instant::now() < end,
+            "premise: the leader's group is emptied by the ladder"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(runs(&o), "premise: O still runs");
+    assert_eq!(
+        world.query(&format!("SELECT state FROM runs WHERE run_id = '{run}'"))?,
+        "CANCEL_REQUESTED",
+        "the cancel ended while the attempt's own orphan ran"
+    );
+    names(
+        &proof_held_event(&|sql| world.query(sql), &attempt, &o)?,
+        &o,
+    )?;
+    let (status, got) = host.call("GET", &format!("/v1/runs/{run}"), None)?;
+    assert_eq!(status, 200, "{got}");
+    let entry = proof_held_of(&got, &attempt).ok_or_else(|| format!("getRun: {got}"))?;
+    names(&naming(&entry["holders"], &o).ok_or("getRun names O")?, &o)?;
+    drop(held);
+    world.wait(
+        &format!("SELECT state FROM runs WHERE run_id = '{run}'"),
+        "CANCELLED",
+        CANCEL_BOUND,
+    )?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_settle_at_a_lease_expiry_ends_while_an_unrelated_non_dumpable_process_runs() -> R {
     // DC-FLAKE35 rule (c) on the settle of an expired lease (runner.rs `settle`, through `reconcile::end`): the host's
@@ -1756,4 +1926,109 @@ async fn a_start_reconcile_ends_while_another_attempts_std_started_agent_keeps_a
         "attempt {a} is still {state} after the start reconcile ({disposition})"
     );
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_runners_second_path_and_a_lease_settle_name_what_holds_the_attempt() -> R {
+    // DC-FLAKE35 option 3 on the runner's paths: the agent leaves its own non-dumpable setsid orphan O and ends. Its
+    // second path cannot complete the proof: runner.unreaped names O, and so does getRun's proof_held. The host's
+    // clock then jumps past its lease: the settle's unreaped reconcile.attempt names O too. O killed, a later settle
+    // ends the attempt with a reconcile.attempt that names nothing, and getRun names nothing.
+    let _one = one();
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("orphan");
+    let python = on_path("python3")?;
+    let script = format!(
+        "ORPHAN='{}'; export ORPHAN; '{}' -c \"$ORPHAN\" '{}' 600",
+        ORPHAN_PY.replace('\'', "'\\''"),
+        python.display(),
+        file.display()
+    );
+    let agents = inproc::Agents::new(&[("T1", &script)]);
+    let _leaders = inproc::Leaders(agents.leaders.clone());
+    let clock = std::sync::Arc::new(world::FakeClock::default());
+    let (project, host) = inproc::host_with(dir.path(), &agents, &["T1"], |config| {
+        config.clock = hoh_app::host::HostClock(clock.clone());
+        config.reconcile.native_grace = Duration::from_millis(300);
+        config.reconcile.term_grace = Duration::from_millis(300);
+        config.reconcile.kill_grace = Duration::from_millis(300);
+        config.reconcile.retry = Duration::from_millis(500);
+    })
+    .await?;
+    let outcome = async {
+        let (attempt, _) = inproc::running(&project, "T1")?;
+        let o = written_pid(&file)?;
+        let o: Held = (o, stat_field(o, 19).ok_or("O is not running")?);
+        let held = OrphanGuard(o.clone());
+        let event = |kind: &str, more: &str| {
+            format!(
+                "SELECT json_extract(payload_json, '$.holders') FROM events WHERE kind = '{kind}' \
+                 AND json_extract(payload_json, '$.attempt_id') = '{attempt}' {more} ORDER BY seq DESC LIMIT 1"
+            )
+        };
+        let unreaped = event("runner.unreaped", "");
+        inproc::until(
+            &project,
+            &format!("SELECT count(*) > 0 FROM ({unreaped})"),
+            "1",
+            CANCEL_BOUND,
+        )?;
+        let holders: serde_json::Value =
+            serde_json::from_str(&inproc::query(&project, &unreaped)?).unwrap_or_default();
+        names(
+            &naming(&holders, &o).ok_or_else(|| format!("runner.unreaped: {holders}"))?,
+            &o,
+        )?;
+        let (_, run) = world::exchange(&host, "GET", "/v1/runs/R", None).await?;
+        let entry = proof_held_of(&run, &attempt).ok_or_else(|| format!("getRun: {run}"))?;
+        names(&naming(&entry["holders"], &o).ok_or("getRun names O")?, &o)?;
+        clock.advance(Duration::from_secs(600));
+        let settled = event(
+            "reconcile.attempt",
+            "AND json_extract(payload_json, '$.cause') = 'lease_expired' \
+             AND json_extract(payload_json, '$.disposition') = 'unreaped'",
+        );
+        inproc::until(
+            &project,
+            &format!("SELECT count(*) > 0 FROM ({settled})"),
+            "1",
+            CANCEL_BOUND,
+        )?;
+        let holders: serde_json::Value =
+            serde_json::from_str(&inproc::query(&project, &settled)?).unwrap_or_default();
+        names(
+            &naming(&holders, &o).ok_or_else(|| format!("reconcile.attempt: {holders}"))?,
+            &o,
+        )?;
+        drop(held);
+        let end = Instant::now() + CANCEL_BOUND;
+        loop {
+            let state = inproc::query(
+                &project,
+                &format!("SELECT state FROM attempts WHERE attempt_id = '{attempt}'"),
+            )?;
+            if state != "RUNNING" && state != "STARTING" {
+                break;
+            }
+            assert!(Instant::now() < end, "attempt {attempt} is still {state}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            inproc::query(
+                &project,
+                &format!(
+                    "SELECT json_type(payload_json, '$.holders') FROM events WHERE kind = 'reconcile.attempt' \
+                     AND json_extract(payload_json, '$.attempt_id') = '{attempt}' ORDER BY seq DESC LIMIT 1"
+                )
+            )?,
+            "",
+            "the settle that ended it names nothing"
+        );
+        let (_, run) = world::exchange(&host, "GET", "/v1/runs/R", None).await?;
+        assert_eq!(proof_held_of(&run, &attempt), None, "{run}");
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    outcome
 }

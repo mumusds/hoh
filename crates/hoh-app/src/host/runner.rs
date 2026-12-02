@@ -1808,13 +1808,13 @@ async fn attempt(
         launcher.clone(),
         HostSource::of(&common.shared),
     );
-    let (steps, proof) = super::begun::spawn_blocking(move || {
+    let (steps, proof, holders) = super::begun::spawn_blocking(move || {
         let mut outside = Outside::new(&marker)
             .born(Some(&born))
             .by_cgroup(group.is_some())
             .with_root(root)
             .lineage(lineage);
-        match group {
+        let (steps, proof) = match group {
             // The cgroup, then what may have left it with its marker (decision 8d v6, M2T06R-400).
             Some(group) => {
                 let (mut steps, in_cgroup) = group.stop(term, kill);
@@ -1823,10 +1823,13 @@ async fn attempt(
                 (steps, super::processes::both(in_cgroup, outside))
             }
             None => outside.stop(term, kill),
-        }
+        };
+        (steps, proof, outside.holders().clone())
     })
     .await
     .map_err(|e| PersistError::Storage(format!("the stop outside the group of {id} ended: {e}")))?;
+    // What held its proof, kept for getRun (DC-FLAKE35).
+    common.shared.held.saw(&work.run_id, &id, &holders);
     if !steps.is_empty() || proof != Proof::Done {
         let (name, detail) = if proof == Proof::Done {
             (
@@ -1850,7 +1853,14 @@ async fn attempt(
                     kind: hoh_core::kinds::ProducedEventKind::from_runner_outside(
                         proof == Proof::Done,
                     ),
-                    payload: json!({"attempt_id": id, "steps": steps, "detail": detail}),
+                    payload: if proof == Proof::Done {
+                        json!({"attempt_id": id, "steps": steps, "detail": detail})
+                    } else {
+                        // What holds its proof (DC-FLAKE35): this user's processes by pid, name, start time and
+                        // reason, never a command line or an environment.
+                        json!({"attempt_id": id, "steps": steps, "detail": detail,
+                            "holders": holders.json(), "more": holders.more})
+                    },
                 }],
                 ..Commit::default()
             })
@@ -2031,7 +2041,7 @@ async fn refuse_draft_gate(
         launcher.cloned(),
         HostSource::of(&common.shared),
     );
-    let process = super::begun::spawn_blocking(move || {
+    let (process, held) = super::begun::spawn_blocking(move || {
         super::reconcile::end(
             super::reconcile::inspect(&seen),
             &seen,
@@ -2042,6 +2052,10 @@ async fn refuse_draft_gate(
     })
     .await
     .map_err(|e| PersistError::Storage(e.to_string()))?;
+    // What held its proof, kept for getRun (DC-FLAKE35).
+    if let Some(held) = &held {
+        common.shared.held.saw(&work.run_id, &work.attempt_id, held);
+    }
     let disposition = super::drafting::disposition(
         store,
         &Unfinished {
@@ -2078,6 +2092,10 @@ async fn refuse_draft_gate(
             ..Commit::default()
         })
         .await?;
+    let row = UnfinishedRow {
+        held: held.filter(|h| !h.is_empty()).map(|h| h.payload()),
+        ..row
+    };
     super::reconcile::apply(
         store,
         &common.shared.root,
@@ -2508,7 +2526,7 @@ async fn settle(
     })
     .await
     .map_err(|e| PersistError::Storage(format!("the stop of {id} ended: {e}")))?;
-    let Some((found, finding, cancelled, process)) = stop else {
+    let Some((found, finding, cancelled, (process, held))) = stop else {
         return Ok(Some((
             Disposition::Unreaped,
             last.unwrap_or_default().to_owned(),
@@ -2587,6 +2605,14 @@ async fn settle(
         },
     )
     .await?;
+    // What held its proof, kept for getRun and carried by an unreaped disposition's event (DC-FLAKE35).
+    if let Some(held) = &held {
+        common.shared.held.saw(&row.run_id, id, held);
+    }
+    let row = UnfinishedRow {
+        held: held.filter(|h| !h.is_empty()).map(|h| h.payload()),
+        ..row
+    };
     super::reconcile::apply(
         store,
         &common.shared.root,

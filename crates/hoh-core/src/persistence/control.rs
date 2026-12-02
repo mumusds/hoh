@@ -27,6 +27,9 @@ pub struct CancelPass {
     /// The workspace's record, taken after the pass found the group empty: a pass that ends the writer lease's RUNNING
     /// holder needs it (REQ-019 behaviour 6, docs/adr/ADR-024.md decision 9); `None` until the store asks for it.
     pub workspace: Option<Value>,
+    /// What held its termination proof, to be recorded as a `cancel.diagnostic` PROOF_HELD (DC-FLAKE35): `None` when
+    /// there is nothing new to say.
+    pub held: Option<crate::cancel::Held>,
 }
 
 /// What [`finish_cancel`] came to.
@@ -403,6 +406,26 @@ fn record_pass(
                 "code": "CGROUP_SIGTERM_INCOMPLETE", "attempt_id": pass.attempt_id,
                 "detail": "its SIGTERM may have missed some of its processes: the walk of its cgroup left part of the \
                            subtree (not read, or its time budget spent); the SIGKILL step's cgroup.kill covers it",
+            }),
+        });
+    }
+    // What holds its termination proof, when it changed (DC-FLAKE35, docs/adr/ADR-021.md decision 8d): this user's
+    // processes by pid, name, start time and reason; never a command line or an environment.
+    if let Some(held) = &pass.held {
+        events.push(NewEvent {
+            intent: Intent::Record,
+            project_id: project_id.clone(),
+            event_id: child_id(&pass.attempt_id, &format!("cancel/{number}/proof_held")),
+            run_id: Some(run_id.clone()),
+            kind: crate::kinds::ProducedEventKind::CancelDiagnostic,
+            payload: json!({
+                "code": "PROOF_HELD", "attempt_id": pass.attempt_id, "holders": held.holders, "more": held.more,
+                "detail": if held.is_empty() {
+                    "no process in particular holds its termination proof any more; the proof is not complete yet"
+                } else {
+                    "its group is empty but its termination proof waits for these processes, which may be its own: \
+                     end them or let them exit"
+                },
             }),
         });
     }
