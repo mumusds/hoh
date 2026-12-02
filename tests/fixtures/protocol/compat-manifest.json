@@ -1,6 +1,6 @@
 {
   "schema_version": "1.3",
-  "recorded_at": "2026-11-24T06:08:50.345368+00:00",
+  "recorded_at": "2026-12-02T12:06:39.219519+00:00",
   "recorder": "tests/fixtures/protocol/record.py",
   "hash_algorithms": {
     "tree_sha256": "sha256 over the sorted lines '<relative path> <sha256 of file>\\n' of every file under root.",
@@ -124,6 +124,90 @@
               "stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
               "stdin.txt": "41db62ec0de9f9031de948bcb36bdf9bddee41b152fc1416df9a6477245591b6",
               "stdout.jsonl": "a76c1cac0f093c2f5ce82d980d4e148b49e2aa0ba55593dbde5b6797beafa9d9"
+            }
+          }
+        }
+      },
+      "2.1.333": {
+        "cli_version": "2.1.333",
+        "auth": "AUTHENTICATED (live turn recorded)",
+        "recording_started_at": "2026-12-02T12:06:06.623259+00:00",
+        "recorded_at": "2026-12-02T12:06:12.955906+00:00",
+        "help_argv": [
+          "claude",
+          "--help"
+        ],
+        "help_sha256": "cdcbe5f3291e36264e6a47fccc7aeace14187203b7992446dcd4a1bbf8977bcc",
+        "entry_path": "/home/ai/.local/share/claude/versions/2.1.333",
+        "entry_sha256": "d8b4eb85b7df544a72d690779048ec5eff60c1475f00cdd4f73d0c473634967b",
+        "recorded_cases": [
+          "read-file-success"
+        ],
+        "selection": "--cases read-file-success",
+        "identity_before": {
+          "entry_path": "/home/ai/.local/share/claude/versions/2.1.333",
+          "entry_sha256": "d8b4eb85b7df544a72d690779048ec5eff60c1475f00cdd4f73d0c473634967b"
+        },
+        "identity_after": {
+          "entry_path": "/home/ai/.local/share/claude/versions/2.1.333",
+          "entry_sha256": "d8b4eb85b7df544a72d690779048ec5eff60c1475f00cdd4f73d0c473634967b"
+        },
+        "help_files": {
+          "help.txt": {
+            "sha256_before": "cdcbe5f3291e36264e6a47fccc7aeace14187203b7992446dcd4a1bbf8977bcc",
+            "sha256_after": "cdcbe5f3291e36264e6a47fccc7aeace14187203b7992446dcd4a1bbf8977bcc"
+          }
+        },
+        "launch": {
+          "entry": "claude on PATH",
+          "env_set": {
+            "DISABLE_AUTOUPDATER": "1",
+            "DISABLE_UPDATES": "1"
+          },
+          "updater": "disabled for every claude child of this recording (version, help, case)"
+        },
+        "observed": {
+          "read-file-success": {
+            "session_id": "31ae1ec1-18c1-49c7-9726-084d4366066f",
+            "requested_model": "claude-opus-5-5",
+            "resolved_models": [
+              "claude-opus-5-5"
+            ],
+            "usage": {
+              "input_tokens": 4,
+              "cache_creation_input_tokens": 6345,
+              "cache_read_input_tokens": 29502,
+              "output_tokens": 135,
+              "output_tokens_details": {
+                "thinking_tokens": 0
+              },
+              "server_tool_use": {
+                "web_search_requests": 0,
+                "web_fetch_requests": 0
+              },
+              "service_tier": "standard",
+              "cache_creation": {
+                "ephemeral_1h_input_tokens": 6345,
+                "ephemeral_5m_input_tokens": 0
+              },
+              "inference_geo": "global",
+              "iterations": [],
+              "speed": "standard",
+              "fallback_credit": null
+            },
+            "total_cost_usd": 0.0593764,
+            "num_turns": 2,
+            "native_retries": 0
+          }
+        },
+        "cases": {
+          "read-file-success": {
+            "valid": true,
+            "files": {
+              "meta.json": "e606413403ae5a36e037803e08e1ae097b5dd570fc5e6a57abbc68868139dc80",
+              "stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "stdin.txt": "e429197fdb0fba92f00a444ce96579d8fc557f2ba60e1e5d56d2efedb172816c",
+              "stdout.jsonl": "566c6888f74678e90e7f16a020c762985737155372982bfbcf94b602e5f4d082"
             }
           }
         }
@@ -352,6 +436,299 @@
               "stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
               "stdin.txt": "0d6bc083e013717442b2e8de57f30d3ccbd82b1893a49540fa915634ad8b7208",
               "stdout.jsonl": "ec81b4130494f220eb78a6ce92f39e7783b50711c431722609ce1a668fa95f02"
+            }
+          }
+        }
+      },
+      "1.6.1": {
+        "cli_version": "1.6.1",
+        "auth": "AUTHENTICATED (api_key, read-only check)",
+        "recording_started_at": "2026-12-02T12:06:35.081639+00:00",
+        "recorded_at": "2026-12-02T12:06:39.209361+00:00",
+        "help_argv": [
+          "<node>",
+          "<pi-coding-agent>/dist/bundle/cli.js",
+          "--help"
+        ],
+        "help_sha256": "3d522ca472b3b98d185745ba56f2d94966ac7681699fa98153e956934d63dbb9",
+        "entry_path": "/home/ai/.pi/agent/bin/pi",
+        "entry_sha256": "da0c6a49fe94aadc9765cc7afc6ba6b17e553eed0247d0385c160bc188f5cfbb",
+        "package_path": "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent",
+        "package_tree_sha256": "4a6263f75748c5598d6b467fff7f4aaeb86b011e9b3c6a8397e6693c6c6fc2b6",
+        "executed_entry_path": "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+        "executed_entry_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+        "node_path": "/home/ai/.nvm/versions/node/v26.13.0/bin/node",
+        "node_sha256": "0adde40d1b7dfa57c8bc83cbc319758c3ec6ebba21363bb2fa752ea6b267ad1b",
+        "release": "1.6.1",
+        "recorded_cases": [
+          "rpc-read-file-success"
+        ],
+        "selection": "--cases rpc-read-file-success",
+        "identity_before": {
+          "entry_path": "/home/ai/.pi/agent/bin/pi",
+          "entry_sha256": "da0c6a49fe94aadc9765cc7afc6ba6b17e553eed0247d0385c160bc188f5cfbb",
+          "package_path": "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent",
+          "package_tree_sha256": "4a6263f75748c5598d6b467fff7f4aaeb86b011e9b3c6a8397e6693c6c6fc2b6",
+          "executed_entry_path": "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+          "executed_entry_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+          "node_path": "/home/ai/.nvm/versions/node/v26.13.0/bin/node",
+          "node_sha256": "0adde40d1b7dfa57c8bc83cbc319758c3ec6ebba21363bb2fa752ea6b267ad1b",
+          "release": "1.6.1"
+        },
+        "identity_after": {
+          "entry_path": "/home/ai/.pi/agent/bin/pi",
+          "entry_sha256": "da0c6a49fe94aadc9765cc7afc6ba6b17e553eed0247d0385c160bc188f5cfbb",
+          "package_path": "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent",
+          "package_tree_sha256": "4a6263f75748c5598d6b467fff7f4aaeb86b011e9b3c6a8397e6693c6c6fc2b6",
+          "executed_entry_path": "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+          "executed_entry_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+          "node_path": "/home/ai/.nvm/versions/node/v26.13.0/bin/node",
+          "node_sha256": "0adde40d1b7dfa57c8bc83cbc319758c3ec6ebba21363bb2fa752ea6b267ad1b",
+          "release": "1.6.1"
+        },
+        "help_files": {
+          "help.txt": {
+            "sha256_before": "3d522ca472b3b98d185745ba56f2d94966ac7681699fa98153e956934d63dbb9",
+            "sha256_after": "3d522ca472b3b98d185745ba56f2d94966ac7681699fa98153e956934d63dbb9"
+          }
+        },
+        "launch": {
+          "executed": [
+            "/home/ai/.nvm/versions/node/v26.13.0/bin/node",
+            "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+          ],
+          "launcher_run": false,
+          "env_removed": [],
+          "env_set": {
+            "PI_CODING_AGENT_DIR": "<task>/pi-agent",
+            "TMPDIR": "<task>/tmp",
+            "PI_SKIP_VERSION_CHECK": "1",
+            "PI_OFFLINE": "1",
+            "PI_TELEMETRY": "0"
+          },
+          "agent_dir": {
+            "auth.json": "read-only bind mount of /home/ai/.pi/agent/auth.json; not copied, never read by the recorder"
+          },
+          "namespace": "sudo -n unshare --mount (private propagation); auth.json and /home/ai/.pi bind-mounted read-only; setpriv back to the caller; every child reports its uid, mounts and environment names",
+          "children": [
+            {
+              "uid": 1000,
+              "argv": [
+                "/home/ai/.nvm/versions/node/v26.13.0/bin/node",
+                "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+                "--version"
+              ],
+              "mounts": {
+                "/home/ai/dev/m4t11-s1b-rec-pi.1Lp50K/hoh-pi-task-0zv0o6no/pi-agent/auth.json": "ro,relatime",
+                "/home/ai/.pi": "ro,relatime"
+              },
+              "PI_MANAGED_INSTALL_ROOT_in_env": false
+            },
+            {
+              "uid": 1000,
+              "argv": [
+                "/home/ai/.nvm/versions/node/v26.13.0/bin/node",
+                "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+                "--help"
+              ],
+              "mounts": {
+                "/home/ai/dev/m4t11-s1b-rec-pi.1Lp50K/hoh-pi-task-0zv0o6no/pi-agent/auth.json": "ro,relatime",
+                "/home/ai/.pi": "ro,relatime"
+              },
+              "PI_MANAGED_INSTALL_ROOT_in_env": false
+            },
+            {
+              "uid": 1000,
+              "argv": [
+                "/home/ai/.nvm/versions/node/v26.13.0/bin/node",
+                "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+                "auth",
+                "check",
+                "--provider",
+                "zai-coding-cn",
+                "--json",
+                "--no-refresh"
+              ],
+              "mounts": {
+                "/home/ai/dev/m4t11-s1b-rec-pi.1Lp50K/hoh-pi-task-0zv0o6no/pi-agent/auth.json": "ro,relatime",
+                "/home/ai/.pi": "ro,relatime"
+              },
+              "PI_MANAGED_INSTALL_ROOT_in_env": false
+            },
+            {
+              "uid": 1000,
+              "argv": [
+                "/home/ai/.nvm/versions/node/v26.13.0/bin/node",
+                "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+                "--mode",
+                "rpc",
+                "--session-dir",
+                "/home/ai/dev/m4t11-s1b-rec-pi.1Lp50K/hoh-protocol-60g806xy/pi-sessions",
+                "--tools",
+                "read,grep,find,ls",
+                "--no-mcp",
+                "--no-extensions",
+                "--provider",
+                "zai-coding-cn",
+                "--model",
+                "glm-5.4",
+                "--thinking",
+                "max"
+              ],
+              "mounts": {
+                "/home/ai/dev/m4t11-s1b-rec-pi.1Lp50K/hoh-pi-task-0zv0o6no/pi-agent/auth.json": "ro,relatime",
+                "/home/ai/.pi": "ro,relatime"
+              },
+              "PI_MANAGED_INSTALL_ROOT_in_env": false
+            },
+            {
+              "uid": 1000,
+              "argv": [
+                "/home/ai/.nvm/versions/node/v26.13.0/bin/node",
+                "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+                "--help"
+              ],
+              "mounts": {
+                "/home/ai/dev/m4t11-s1b-rec-pi.1Lp50K/hoh-pi-task-0zv0o6no/pi-agent/auth.json": "ro,relatime",
+                "/home/ai/.pi": "ro,relatime"
+              },
+              "PI_MANAGED_INSTALL_ROOT_in_env": false
+            },
+            {
+              "uid": 1000,
+              "argv": [
+                "/home/ai/.nvm/versions/node/v26.13.0/bin/node",
+                "/home/ai/.pi/agent/install/releases/1.6.1/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+                "--version"
+              ],
+              "mounts": {
+                "/home/ai/dev/m4t11-s1b-rec-pi.1Lp50K/hoh-pi-task-0zv0o6no/pi-agent/auth.json": "ro,relatime",
+                "/home/ai/.pi": "ro,relatime"
+              },
+              "PI_MANAGED_INSTALL_ROOT_in_env": false
+            }
+          ],
+          "model_flags": [
+            "--provider",
+            "zai-coding-cn",
+            "--model",
+            "glm-5.4",
+            "--thinking",
+            "max"
+          ],
+          "model_source": "/home/ai/.pi/agent/settings.json defaultProvider/defaultModel/defaultThinkingLevel, read at record time",
+          "case_flags": [
+            "--tools",
+            "read,grep,find,ls",
+            "--no-mcp",
+            "--no-extensions"
+          ]
+        },
+        "observed": {
+          "rpc-read-file-success": {
+            "session_id": "01a236a6-43ab-7703-97bb-669204ce7120",
+            "requested_model": "glm-5.4",
+            "thinking_level": "max",
+            "resolved_provider": "zai-coding-cn",
+            "resolved_model": "glm-5.4",
+            "response_id": "202612022006384ae707d49fa3454f",
+            "usage": [
+              {
+                "input": 1318,
+                "output": 32,
+                "cacheRead": 64,
+                "cacheWrite": 0,
+                "reasoning": 0,
+                "totalTokens": 1414,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0,
+                  "totalFromProvider": false
+                }
+              },
+              {
+                "input": 1381,
+                "output": 28,
+                "cacheRead": 64,
+                "cacheWrite": 0,
+                "reasoning": 0,
+                "totalTokens": 1473,
+                "cost": {
+                  "input": 0,
+                  "output": 0,
+                  "cacheRead": 0,
+                  "cacheWrite": 0,
+                  "total": 0,
+                  "totalFromProvider": false
+                }
+              }
+            ],
+            "native_retries": 0,
+            "final_entry_environ": {
+              "pid": 3798993,
+              "exe": "/home/ai/.nvm/versions/node/v26.13.0/bin/node",
+              "env_names": [
+                "BUN_INSTALL",
+                "COREPACK_ENABLE_AUTO_PIN",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "DO_NOT_TRACK",
+                "GIT_EDITOR",
+                "HOH_ENOSPC_MOUNT",
+                "HOH_PROJECT_ROOT",
+                "HOME",
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "LANG",
+                "LESSCLOSE",
+                "LESSOPEN",
+                "LOGNAME",
+                "LS_COLORS",
+                "MAIL",
+                "NODE_USE_ENV_PROXY",
+                "NO_PROXY",
+                "NVM_BIN",
+                "NVM_CD_FLAGS",
+                "NVM_DIR",
+                "NVM_INC",
+                "NoDefaultCurrentDirectoryInExePath",
+                "OLDPWD",
+                "PATH",
+                "PI_CODING_AGENT_DIR",
+                "PI_OFFLINE",
+                "PI_SKIP_VERSION_CHECK",
+                "PI_TELEMETRY",
+                "PNPM_HOME",
+                "PWD",
+                "PYTHONDONTWRITEBYTECODE",
+                "SHELL",
+                "SHLVL",
+                "TERM",
+                "TMPDIR",
+                "USER",
+                "XDG_RUNTIME_DIR",
+                "XDG_SESSION_CLASS",
+                "XDG_SESSION_ID",
+                "XDG_SESSION_TYPE",
+                "_",
+                "http_proxy",
+                "https_proxy",
+                "no_proxy"
+              ],
+              "PI_MANAGED_INSTALL_ROOT_in_env": false
+            }
+          }
+        },
+        "cases": {
+          "rpc-read-file-success": {
+            "valid": true,
+            "files": {
+              "meta.json": "b90dee9a4039bf6dd44247c59f26523ba4efad6399b2ecf60898849dfaf5dab7",
+              "stderr.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+              "stdin.txt": "f37f2a8d1b73fea0b882ca4b3a004ecaa14ff4ee8a9ce34cce4065b9a81d120c",
+              "stdout.jsonl": "91ad7cfc6dd127759b656f3eb0f361f3a9d9f30e1fdab187706a9fd065e23c44"
             }
           }
         }
