@@ -33,11 +33,18 @@ Mutants (the review rounds' reproductions, anchors unchanged):
 
 usage:
   cr046_one_h_mutants.py prepare --commit REV --export FRESH_DIR
-  cr046_one_h_mutants.py run --binary UI_QUERIES_TEST_BINARY --out FRESH_DIR [--mutants ID,..] [--tests NAME,..]
-The `run` subcommand runs tests: take the development test slot around it.
+  (cd FRESH_DIR && CARGO_TARGET_DIR=FRESH_TARGET_DIR cargo test --locked -p hoh-app --test ui_queries --no-run)
+  cr046_one_h_mutants.py run --binary UI_QUERIES_TEST_BINARY --export FRESH_DIR --out FRESH_DIR [--mutants ID,..]
+                             [--tests NAME,..]
+Build each export's test binary in a fresh CARGO_TARGET_DIR of its own, never one shared with another export or
+checkout: cargo can reuse another export's artifacts there and the run would measure the wrong binary (CR046I-701).
+`prepare` gives every export a marker of its own (REVIEW_MUTATION_EXPORT=<nonce>, compiled into the probes next to
+REVIEW_MUTATION_APPLIED); `run` refuses a binary that lacks either, so a binary built from another export, from the
+commit itself or from a stale target is never run. The `run` subcommand runs tests: take the development test slot
+around it.
 """
 from __future__ import annotations
-import argparse, difflib, json, os, re, subprocess, sys, time
+import argparse, difflib, json, mmap, os, re, secrets, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,10 +56,20 @@ TESTS = (
     'ui_queries::s3_one_h::s3_cr046e_hugging_barriers_show_b_pre_and_none_of_b_post',
 )
 
+MARKER = b'REVIEW_MUTATION_APPLIED'
+EXPORT_MARKER = 'REVIEW_MUTATION_EXPORT='
+
 HELPER = '''
 // CR-046 mutation probes (scripts/dev/cr046_one_h_mutants.py): exported copy only, never the candidate.
+// CR046I-701: this export's own marker; `run` refuses a binary without it.
+const REVIEW_MUTATION_EXPORT: &str = "@EXPORT_MARKER@";
 pub(super) fn reviewer_mutant(id: &str) -> bool {
-    std::env::var("HOH_CR046_MUTANT").as_deref() == Ok(id)
+    let on = std::env::var("HOH_CR046_MUTANT").as_deref() == Ok(id);
+    if on {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("{REVIEW_MUTATION_EXPORT}"));
+    }
+    on
 }
 pub(super) fn reviewer_split(conn: &Connection, id: &str) -> Result<(), PersistError> {
     if reviewer_mutant(id) && conn.is_readonly("main").map_err(super::sqlite_error)? && !conn.is_autocommit() {
@@ -206,7 +223,7 @@ def inventory(root: Path) -> list[tuple[str, str, str, str]]:
     return entries
 
 
-def inject(x: Export) -> list[dict]:
+def inject(x: Export, export_marker: str) -> list[dict]:
     mutants = []
     # S01..S18: split the read transaction before every inventory read after H.
     for i, (key, file, anchor, stmt) in enumerate(inventory(x.root)[1:], 1):
@@ -409,7 +426,7 @@ def inject(x: Export) -> list[dict]:
                         'the getRun connection, a raw connection opened after H runs the same SQL text at the same '
                         'parameters and its answer replaces the read\'s'})
     rel = f'{PERSISTENCE}/ui_projection.rs'
-    x.out[rel] += HELPER
+    x.out[rel] += HELPER.replace('@EXPORT_MARKER@', export_marker)
     return mutants
 
 
@@ -425,10 +442,11 @@ def prepare(args: argparse.Namespace) -> None:
     if archive.wait() != 0:
         raise SystemExit('git archive failed')
     x = Export(export)
-    mutants = inject(x)
+    marker = EXPORT_MARKER + secrets.token_hex(16)
+    mutants = inject(x, marker)
     patch = x.write()
-    (export / 'cr046-mutants.json').write_text(json.dumps({'commit': commit, 'env': ENV, 'mutants': mutants},
-                                                          indent=2) + '\n')
+    (export / 'cr046-mutants.json').write_text(json.dumps({'commit': commit, 'env': ENV, 'export_marker': marker,
+                                                           'mutants': mutants}, indent=2) + '\n')
     (export / 'cr046-mutants.patch').write_text(patch)
     print(f'prepared {len(mutants)} mutants of {commit} in {export}')
 
@@ -436,10 +454,24 @@ def prepare(args: argparse.Namespace) -> None:
 VERDICT = re.compile(r'^(one-H \w+|hug \w+[^:]*): (PASS|FAIL)(.*)$')
 
 
+def built_from(binary: Path, export_marker: str) -> list[str]:
+    """CR046I-701: what the binary lacks of a build of this export (empty: it was built from it)."""
+    with binary.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        return [m.decode() for m in (MARKER, export_marker.encode()) if data.find(m) < 0]
+
+
 def run(args: argparse.Namespace) -> None:
+    meta = json.loads((Path(args.export) / 'cr046-mutants.json').read_text())
+    lacking = built_from(Path(args.binary), meta.get('export_marker') or EXPORT_MARKER + '(none: export prepared '
+                                                                                         'before CR046I-701)')
+    if lacking:
+        raise SystemExit(f'{args.binary}: refused, not a build of the export {args.export} (lacks {lacking}); build '
+                         'it from that export in a fresh CARGO_TARGET_DIR of its own')
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=False)
-    meta = json.loads((Path(args.export) / 'cr046-mutants.json').read_text()) if args.export else None
+    (out / 'binary.json').write_text(json.dumps({'binary': str(args.binary), 'export': str(args.export),
+                                                 'commit': meta['commit'], 'export_marker': meta['export_marker']},
+                                                indent=2) + '\n')
     ids = ['control'] + (args.mutants.split(',') if args.mutants else [m['id'] for m in meta['mutants']])
     tests = args.tests.split(',') if args.tests else list(TESTS)
     rows = []
@@ -475,7 +507,8 @@ def main() -> None:
     r = sub.add_parser('run')
     r.add_argument('--binary', required=True)
     r.add_argument('--out', required=True)
-    r.add_argument('--export', help='the prepared export (its mutant list)')
+    r.add_argument('--export', required=True, help='the prepared export the binary was built from (its mutant list '
+                   'and marker)')
     r.add_argument('--mutants')
     r.add_argument('--tests')
     r.add_argument('--timeout', type=int, default=300)
