@@ -1,11 +1,11 @@
 {
   "schema_version": "1.1",
   "baseline_id": "HOH-BASELINE-1.1",
-  "revision": 38,
+  "revision": 39,
   "change_policy": "Formal CR + new baseline; never lower required gates to pass",
   "previous": {
     "baseline_id": "HOH-BASELINE-1.1",
-    "lock_sha256": "fb06ddaa5572990094f4da758a89672a943f484c85b2d7498005ea33f21bd1bb"
+    "lock_sha256": "586284f6ef9e6610ce3e2f05d7bc7ce87ab55e5eee2c8bbc7004f5f5cba9cc08"
   },
   "change_requests": [
     {
@@ -192,6 +192,11 @@
       "id": "CR-049",
       "path": "docs/cr/CR-049-public-stream-admission.md",
       "sha256": "4604648e3f4dba5d3ce71b81d456fdfa4ad02de74f1f9a7f2b20d81b792c3aac"
+    },
+    {
+      "id": "CR-047",
+      "path": "docs/cr/CR-047-rusqlite-trace-debug-observer.md",
+      "sha256": "40879b6620ff294af225f70ed882e555a35a7019770ce822a03c80730047c9dd"
     }
   ],
   "files": {
