@@ -3959,75 +3959,357 @@ fn the_recovery_facts_are_named_only_by_their_module() -> R {
     Ok(())
 }
 
-/// The token shapes of the two items of `trace.rs` besides `result_facts` and `evidence_facts` that build a ChainFacts
-/// (DC-T06S2c item 3), pinned token for token: the export's copied broken shape (a `broken` entry's node, broken by the
-/// export's own statement), and the merge of one node's facts (each fact either holds), which derives nothing.
-const LISTED_BROKEN: &str = "const LISTED_BROKEN : ChainFacts = ChainFacts { stale : false , orphan : false , broken : true , } ;";
-const MERGED: &str = "fn merged ( self , other : Self ) - > Self { Self { stale : self . stale | | other . stale , \
-    orphan : self . orphan | | other . orphan , broken : self . broken | | other . broken , } }";
+/// `trace/facts.rs` as compiled: the module that holds ChainFacts and everything that builds one (DC-T06S2d item 1).
+const FACTS_RS: &str = include_str!("../../trace/facts.rs");
 
-/// The offsets in `tokens` where a value with ChainFacts' fields is built or one of its fields changed, whatever the
-/// type is called there (its name, `Self`, an alias by `use … as` or `type`, a path): a struct literal or functional
-/// update (`Name {` followed by `stale`, `orphan` or `broken` and `:`, `,` or `}`, or by `..`), an assignment to one of
-/// the fields (`.broken =`, `|=`, `&=`, `^=`), or a mutable borrow of one (`&mut f.broken`). A definition
-/// (`struct Name {`) is none.
-fn chain_facts_built(tokens: &[Token<'_>]) -> Vec<usize> {
-    let tok = |k: usize| tokens.get(k).map(|t| t.tok);
-    let punct = |k: usize, c: char| tok(k) == Some(Tok::Punct(c));
-    let field = |k: usize| matches!(tok(k), Some(Tok::Ident("stale" | "orphan" | "broken")));
+/// What `trace/facts.rs` may hold (DC-T06S2d item 2), item by item and in order, as token shapes ([`token_shape`];
+/// comments are no tokens, so its documentation may change): the one `use`; the type with its derives and private
+/// fields; its read accessors and the merge of one node's facts (each fact either holds, deriving nothing); the export's
+/// copied broken shape; and the two derivations, whose bodies stand as `{ <derivation> }` and are read by
+/// [`derivation_violations`].
+const FACTS_ITEMS: [&str; 6] = [
+    "use super : : { Binding , EvidenceChain } ;",
+    "# [ derive ( Debug , Clone , Copy , PartialEq , Eq ) ] pub struct ChainFacts { stale : bool , orphan : bool , \
+     broken : bool , }",
+    "impl ChainFacts { pub fn stale ( self ) - > bool { self . stale } pub fn orphan ( self ) - > bool { self . orphan } \
+     pub fn broken ( self ) - > bool { self . broken } pub ( super ) fn merged ( self , other : Self ) - > Self { Self { \
+     stale : self . stale | | other . stale , orphan : self . orphan | | other . orphan , broken : self . broken | | \
+     other . broken , } } }",
+    "pub ( super ) const LISTED_BROKEN : ChainFacts = ChainFacts { stale : false , orphan : false , broken : true , } ;",
+    "pub fn result_facts ( binding : & Binding < ' _ > , spec_revision : i64 , status : & str , evidence : & [ \
+     EvidenceChain < ' _ > ] , ) - > ChainFacts { <derivation> }",
+    "pub fn evidence_facts ( chain : & EvidenceChain < ' _ > ) - > ChainFacts { <derivation> }",
+];
+
+/// The words a derivation's body may use (DC-T06S2d item 2): its parameters and locals, the fields it reads and writes,
+/// the two derivations, and the std names it calls. Any other identifier (a helper, a path out of the module, a nested
+/// item, `unsafe`) is a violation.
+const DERIVATION_WORDS: [&str; 34] = [
+    "let",
+    "mut",
+    "for",
+    "in",
+    "Some",
+    "None",
+    "false",
+    "matches",
+    "ChainFacts",
+    "stale",
+    "orphan",
+    "broken",
+    "passing",
+    "status",
+    "other_revision",
+    "spec_revision",
+    "binding",
+    "revision",
+    "candidate_state",
+    "current",
+    "evidence",
+    "is_empty",
+    "iter",
+    "any",
+    "e",
+    "evidence_facts",
+    "result_facts",
+    "state",
+    "chain",
+    "facts",
+    "outcome",
+    "artifact",
+    "results",
+    "result",
+];
+
+/// The top-level items of `tokens`, each as its first and last token: an item ends at its `;` outside any group, or at
+/// the close of its first `{` group when no `;` follows that group (a `fn`, `impl` or `struct`; a `const` or `use`
+/// with braces ends at its `;`). None, failing closed, when a group does not close or the last item does not end.
+fn top_items(tokens: &[Token<'_>]) -> Option<Vec<(usize, usize)>> {
     let mut out = Vec::new();
-    for k in 0..tokens.len() {
-        let defined = k > 0 && matches!(tokens[k - 1].tok, Tok::Ident("struct" | "enum" | "union"));
-        let literal = matches!(tokens[k].tok, Tok::Ident(_))
-            && punct(k + 1, '{')
-            && !defined
-            && ((field(k + 2)
-                && ((punct(k + 3, ':') && !punct(k + 4, ':'))
-                    || punct(k + 3, ',')
-                    || punct(k + 3, '}')))
-                || (punct(k + 2, '.') && punct(k + 3, '.')));
-        let assigned = punct(k, '.')
-            && field(k + 1)
-            && ((punct(k + 2, '=') && !punct(k + 3, '='))
-                || (matches!(tok(k + 2), Some(Tok::Punct('|' | '&' | '^'))) && punct(k + 3, '=')));
-        let mut borrowed = false;
-        if punct(k, '&') && tok(k + 1) == Some(Tok::Ident("mut")) {
-            let mut j = k + 2;
-            while matches!(tok(j), Some(Tok::Ident(_))) && punct(j + 1, '.') {
-                borrowed |= field(j + 2);
-                j += 2;
+    let mut k = 0;
+    while k < tokens.len() {
+        let start = k;
+        loop {
+            match tokens.get(k)?.tok {
+                Tok::Punct(';') => break,
+                Tok::Punct('{') => {
+                    let end = group_end(tokens, k)?;
+                    k = if tokens.get(end + 1).map(|t| t.tok) == Some(Tok::Punct(';')) {
+                        end + 1
+                    } else {
+                        end
+                    };
+                    break;
+                }
+                Tok::Punct('(' | '[') => k = group_end(tokens, k)? + 1,
+                Tok::Punct(')' | ']' | '}') => return None,
+                _ => k += 1,
             }
         }
-        if literal || assigned || borrowed {
-            out.push(tokens[k].at);
+        out.push((start, k));
+        k += 1;
+    }
+    Some(out)
+}
+
+/// The tokens of a derivation's body that are not its vocabulary, one line each (DC-T06S2d item 2): an identifier
+/// outside [`DERIVATION_WORDS`], a macro other than `matches!`, an attribute (`#`), a macro variable (`$`), a lifetime
+/// or label (`'`), and a literal other than the four statuses and states it reads.
+fn derivation_violations(body: &[Token<'_>], text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (k, token) in body.iter().enumerate() {
+        let what = match token.tok {
+            Tok::Ident(w) if !DERIVATION_WORDS.contains(&w) => Some(format!("`{w}`")),
+            Tok::Punct('!')
+                if k > 0
+                    && matches!(body[k - 1].tok, Tok::Ident(_))
+                    && (body[k - 1].tok != Tok::Ident("matches")
+                        || body.get(k + 1).map(|t| t.tok) != Some(Tok::Punct('('))) =>
+            {
+                Some(format!(
+                    "the macro `{}!`",
+                    text[body[k - 1].at..token.at].trim()
+                ))
+            }
+            Tok::Punct(c @ ('#' | '$' | '\'')) => Some(format!("`{c}`")),
+            Tok::Literal(l)
+                if !["\"PASS\"", "\"DEGRADED\"", "\"STALE\"", "\"INVALID\""].contains(&l) =>
+            {
+                Some(format!("the literal {l}"))
+            }
+            _ => None,
+        };
+        if let Some(what) = what {
+            out.push(format!(
+                "trace/facts.rs:{}: a derivation uses {what}",
+                line_of(text, token.at)
+            ));
         }
     }
     out
 }
 
-/// The text of item `head` (`const NAME`, `fn name(`) in `text`, from its start to the end of its braces and a `;`
-/// right after them, found in code.
-fn item_text<'a>(text: &'a str, head: &str) -> Option<&'a str> {
-    let start = code_find(text, head)?;
-    let open = start + text[start..].find('{')?;
-    let mut close = matching_brace(text, open)?;
-    if text[close + 1..].trim_start().starts_with(';') {
-        close += text[close + 1..].find(';')? + 1;
+/// The violations of `trace/facts.rs` text `text` (DC-T06S2d item 2), one line each: an item that is not the pinned one
+/// at its place ([`FACTS_ITEMS`]), a missing or a further item, and each token of a derivation's body outside its
+/// vocabulary ([`derivation_violations`]). Fails closed: text that does not split into items is one violation.
+fn facts_violations(text: &str) -> Vec<String> {
+    let tokens = rust_tokens(text);
+    let Some(items) = top_items(&tokens) else {
+        return vec!["trace/facts.rs: does not split into items".to_owned()];
+    };
+    let mut out = Vec::new();
+    let mut shapes = Vec::new();
+    for (start, end) in items {
+        let item = &tokens[start..=end];
+        let shape = token_shape(item);
+        let derivation = ["pub fn result_facts (", "pub fn evidence_facts ("]
+            .iter()
+            .any(|head| shape.starts_with(head));
+        // A derivation's body: its first `{` group (its signature holds none), which ends the item.
+        let body = item
+            .iter()
+            .position(|t| t.tok == Tok::Punct('{'))
+            .and_then(|open| Some((open, group_end(item, open)?)))
+            .filter(|&(_, close)| derivation && close == item.len() - 1);
+        match body {
+            Some((open, close)) => {
+                out.extend(derivation_violations(&item[open + 1..close], text));
+                shapes.push(format!("{} {{ <derivation> }}", token_shape(&item[..open])));
+            }
+            None => shapes.push(shape),
+        }
     }
-    Some(&text[start..=close])
+    for (k, want) in FACTS_ITEMS.iter().enumerate() {
+        match shapes.get(k) {
+            Some(got) if got == want => {}
+            Some(got) => out.push(format!(
+                "trace/facts.rs: item {} is not the pinned one: {got}",
+                k + 1
+            )),
+            None => out.push(format!("trace/facts.rs: item {} is missing: {want}", k + 1)),
+        }
+    }
+    for got in shapes.iter().skip(FACTS_ITEMS.len()) {
+        out.push(format!("trace/facts.rs: an item that is not pinned: {got}"));
+    }
+    out
 }
 
-/// DC-T06S2b's guard as DC-T06S2c item 3 left it. Outside `trace.rs`, ChainFacts' private fields are the guard: no
-/// struct literal, functional update or field write compiles there under any name (the compile_fail doctests on
-/// `trace::ChainFacts`). Inside it, where privacy sees nothing, this scan is. One line per violation:
-/// 1. A production file other than `hoh-core/src/trace.rs` constructs a `ChainFacts` by its name.
-/// 2. `trace.rs` has no `fn result_facts` or `fn evidence_facts`; [`LISTED_BROKEN`] or [`MERGED`] is missing or not
-///    that shape; outside those four it reads a status or a candidate state (`"PASS"`, `"DEGRADED"`, `"STALE"`,
-///    `"INVALID"`) or builds or changes a ChainFacts under any name ([`chain_facts_built`]); `export` does not call
-///    `result_facts`, or `labelled_nodes` does not call both.
-/// 3. `persistence/evidence_page.rs` does not call `evidence_facts` and `result_facts` exactly once each, or names a
+/// `trace/facts.rs` text with `code` added: as a further item at its end, or as the first statement of derivation `f`'s
+/// body.
+fn facts_with(code: &str, into: Option<&str>) -> R<String> {
+    let changed = match into {
+        None => format!("{FACTS_RS}\n{code}\n"),
+        Some(f) => {
+            let head = format!("pub fn {f}(");
+            let at = FACTS_RS.find(&head).ok_or("no such derivation")?;
+            let open = at + FACTS_RS[at..].find("{\n").ok_or("no body")? + 1;
+            format!("{}\n    {code}{}", &FACTS_RS[..open], &FACTS_RS[open..])
+        }
+    };
+    if changed == FACTS_RS {
+        return Err("the edit changed nothing".into());
+    }
+    Ok(changed)
+}
+
+/// `trace/facts.rs` text with `old` replaced by `new` once.
+fn facts_replaced(old: &str, new: &str) -> R<String> {
+    if !FACTS_RS.contains(old) {
+        return Err(format!("trace/facts.rs has no {old:?}").into());
+    }
+    Ok(FACTS_RS.replacen(old, new, 1))
+}
+
+/// Asserts that `facts_violations` rejects `text`, with a violation that names `marker`.
+fn facts_reject(what: &str, text: &str, marker: &str) {
+    let found = facts_violations(text);
+    assert!(
+        found.iter().any(|v| v.contains(marker)),
+        "{what} must be rejected, naming {marker:?}: {found:?}"
+    );
+}
+
+/// DC-T06S2d item 2: `trace/facts.rs` holds exactly its pinned items (none further, none missing, each one's tokens),
+/// and its derivations use only their vocabulary. Each way to add a builder of ChainFacts there or to change what a
+/// non-derivation item builds is rejected, and the scan fails closed on text it cannot split into items.
+#[test]
+fn s2_fix5_trace_facts_holds_exactly_its_items() -> R {
+    assert_eq!(facts_violations(FACTS_RS), Vec::<String>::new());
+    // Further items.
+    for (what, code, marker) in [
+        (
+            "a further builder",
+            "pub(super) fn listed(broken: bool) -> ChainFacts {\n    ChainFacts { stale: false, orphan: false, broken }\n}",
+            "fn listed",
+        ),
+        (
+            "a macro_rules!",
+            "macro_rules! facts {\n    () => {};\n}",
+            "macro_rules",
+        ),
+        (
+            "a trait impl",
+            "impl Default for ChainFacts {\n    fn default() -> Self {\n        LISTED_BROKEN\n    }\n}",
+            "impl Default",
+        ),
+        ("a further use", "use std::mem;", "use std"),
+        ("a test module", "#[cfg(test)]\nmod tests;", "mod tests"),
+        (
+            "a static",
+            "static CURRENT: bool = false;",
+            "static CURRENT",
+        ),
+    ] {
+        facts_reject(what, &facts_with(code, None)?, marker);
+    }
+    // A pinned item changed.
+    for (what, old, new, marker) in [
+        (
+            "Default derived",
+            "Copy, PartialEq, Eq)]",
+            "Copy, Default, PartialEq, Eq)]",
+            "Default",
+        ),
+        (
+            "a public field",
+            "    broken: bool,\n}",
+            "    pub broken: bool,\n}",
+            "pub broken",
+        ),
+        (
+            "the merge as a derivation (Codex's mutant D)",
+            "broken: self.broken || other.broken",
+            "broken: self.broken && other.broken",
+            "& & other . broken",
+        ),
+        (
+            "another copied shape",
+            "    broken: true,\n};",
+            "    broken: false,\n};",
+            "broken : false , } ;",
+        ),
+        (
+            "an accessor that derives",
+            "        self.broken\n",
+            "        self.broken && !self.stale\n",
+            "self . broken & & ! self . stale",
+        ),
+        (
+            "a pinned item gone",
+            "pub(super) const LISTED_BROKEN",
+            "pub(super) const LISTED",
+            "LISTED :",
+        ),
+    ] {
+        facts_reject(what, &facts_replaced(old, new)?, marker);
+    }
+    // A derivation's body out of its vocabulary.
+    for (what, code, f, marker) in [
+        (
+            "a nested fn",
+            "fn clear(f: &mut ChainFacts) { f.broken = false; }",
+            "evidence_facts",
+            "`clear`",
+        ),
+        (
+            "a nested macro_rules!",
+            "macro_rules! m { () => {} }",
+            "result_facts",
+            "`macro_rules`",
+        ),
+        (
+            "a path out of the module",
+            "let _ = super::label;",
+            "evidence_facts",
+            "`super`",
+        ),
+        ("unsafe", "unsafe {}", "result_facts", "`unsafe`"),
+        (
+            "a macro from the parent",
+            "broken!(facts);",
+            "evidence_facts",
+            "the macro `broken!`",
+        ),
+        (
+            "an attribute",
+            "#[allow(unused)] let _x = 1;",
+            "result_facts",
+            "`#`",
+        ),
+        (
+            "another literal",
+            "let _ = \"FROZEN\";",
+            "evidence_facts",
+            "\"FROZEN\"",
+        ),
+    ] {
+        facts_reject(what, &facts_with(code, Some(f))?, marker);
+    }
+    // It fails closed.
+    facts_reject(
+        "an unclosed group",
+        &format!("{FACTS_RS}\nfn open() {{\n"),
+        "does not split into items",
+    );
+    facts_reject(
+        "a stray close",
+        &format!("{FACTS_RS}\n}}\n"),
+        "does not split into items",
+    );
+    Ok(())
+}
+
+/// DC-T06S2b's guard, what is left of it under DC-T06S2d (M4T06S2-400). Every build or change of a ChainFacts is held by
+/// field privacy at `trace/facts.rs`'s boundary (the compile_fail doctests on `trace::facts`, written in its parent
+/// module, and on `trace::ChainFacts`, from another crate), and that module's items by [`facts_violations`]. This scan
+/// keeps the reads privacy cannot see. One line per violation:
+/// 1. `trace.rs` (the parent: the export and the labels) reads a status or a candidate state (`"PASS"`, `"DEGRADED"`,
+///    `"STALE"`, `"INVALID"`) itself, `export` does not call `result_facts`, or `labelled_nodes` does not call both
+///    derivations.
+/// 2. `persistence/evidence_page.rs` does not call `evidence_facts` and `result_facts` exactly once each, or names a
 ///    label, a status or a candidate state itself.
-/// 4. `persistence/snapshot.rs` (the acceptance count) does not call `result_facts` exactly once.
+/// 3. `persistence/snapshot.rs` (the acceptance count) does not call `result_facts` exactly once.
 fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
     let calls = |text: &str, f: &str| {
         let tokens = rust_tokens(text);
@@ -4042,39 +4324,10 @@ fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
         let name = path.display();
         if path.ends_with("hoh-core/src/trace.rs") {
             seen.0 = true;
-            let mut rest = text.clone();
-            for f in ["result_facts", "evidence_facts"] {
-                match body(&rest, f).map(str::to_owned) {
-                    Some(b) => rest = rest.replacen(&b, "", 1),
-                    None => out.push(format!("{name}: no fn {f}")),
-                }
-            }
-            for (head, shape) in [
-                ("const LISTED_BROKEN", LISTED_BROKEN),
-                ("fn merged(", MERGED),
-            ] {
-                match item_text(&rest, head).map(str::to_owned) {
-                    Some(item) if shape_of(&item) == shape => rest = rest.replacen(&item, "", 1),
-                    Some(item) => out.push(format!(
-                        "{name}: {head} is not the pinned shape: {}",
-                        shape_of(&item)
-                    )),
-                    None => out.push(format!("{name}: no {head}")),
-                }
-            }
-            for lit in literals(&rest) {
+            for lit in literals(text) {
                 if ["PASS", "DEGRADED", "STALE", "INVALID"].contains(&lit.as_str()) {
-                    out.push(format!(
-                        "{name}: \"{lit}\" outside result_facts/evidence_facts"
-                    ));
+                    out.push(format!("{name}: \"{lit}\" outside trace/facts.rs"));
                 }
-            }
-            for at in chain_facts_built(&rust_tokens(&rest)) {
-                out.push(format!(
-                    "{name}:{}: builds or changes a ChainFacts outside result_facts/evidence_facts: {}",
-                    line_of(&rest, at),
-                    rest[at..].lines().next().unwrap_or_default().trim()
-                ));
             }
             if body(text, "export").is_none_or(|b| calls(b, "result_facts") == 0) {
                 out.push(format!("{name}: export does not call result_facts"));
@@ -4085,10 +4338,6 @@ fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
                     out.push(format!("{name}: labelled_nodes does not call {f}"));
                 }
             }
-            continue;
-        }
-        if has_struct_literal(text, "ChainFacts") {
-            out.push(format!("{name}: constructs a ChainFacts"));
         }
         if path.ends_with("persistence/evidence_page.rs") {
             seen.1 = true;
@@ -4124,209 +4373,148 @@ fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
     out
 }
 
-/// DC-T06S2b (M4-T06 S2 fix round 3): one derivation of an evidence row's trace facts. The product's sources hold no
-/// third one, and the guard rejects each way back to two: the evidence route's own ChainFacts (its old broken rule) or
-/// its own labels, a ChainFacts derived elsewhere in `trace.rs` or in another crate, and a status read outside the two
-/// derivations.
+/// The product's sources with `file`'s text changed by `f` (which must change it).
+fn sources_with(
+    base: &[(PathBuf, String)],
+    file: &str,
+    f: &dyn Fn(&str) -> String,
+) -> R<Vec<(PathBuf, String)>> {
+    let mut sources = base.to_vec();
+    let entry = sources
+        .iter_mut()
+        .find(|(p, _)| p.ends_with(file))
+        .ok_or("source missing")?;
+    let changed = f(&entry.1);
+    if changed == entry.1 {
+        return Err(format!("the edit of {file} changed nothing").into());
+    }
+    entry.1 = changed;
+    Ok(sources)
+}
+
+/// Asserts that [`scan_chain_facts_guard`] rejects `sources` in `file` with a violation that names `what`.
+fn guard_rejects(sources: &[(PathBuf, String)], file: &str, what: &str) {
+    let found = scan_chain_facts_guard(sources);
+    assert!(
+        found.iter().any(|v| v.contains(file) && v.contains(what)),
+        "the guard must reject {what} in {file}: {found:?}"
+    );
+}
+
+/// DC-T06S2b (M4-T06 S2 fix round 3), as DC-T06S2d leaves it: one derivation of a chain's facts. Each way back to two
+/// that privacy cannot see is rejected: the evidence route labelling by its own rule or its own labels, a status read
+/// in `trace.rs` outside `trace/facts.rs`, the labels or the acceptance count not calling the derivations.
 #[test]
 fn s2_fix3_chain_facts_have_one_derivation() -> R {
     let base = product_sources()?;
     assert_eq!(scan_chain_facts_guard(&base), Vec::<String>::new());
-    let edit = |file: &str, f: &dyn Fn(&str) -> String| -> R<Vec<(PathBuf, String)>> {
-        let mut sources = base.clone();
-        let entry = sources
-            .iter_mut()
-            .find(|(p, _)| p.ends_with(file))
-            .ok_or("source missing")?;
-        let changed = f(&entry.1);
-        if changed == entry.1 {
-            return Err(format!("the edit of {file} changed nothing").into());
-        }
-        entry.1 = changed;
-        Ok(sources)
-    };
-    let rejects = |sources: &[(PathBuf, String)], file: &str, what: &str| {
-        let found = scan_chain_facts_guard(sources);
-        assert!(
-            found.iter().any(|v| v.contains(file) && v.contains(what)),
-            "the guard must reject {what} in {file}: {found:?}"
-        );
-    };
-    // The evidence route derives its facts itself again (the old broken rule).
-    let old_rule = edit("persistence/evidence_page.rs", &|t| {
+    // The evidence route derives its label itself again (the old broken rule).
+    let old_rule = sources_with(&base, "persistence/evidence_page.rs", &|t| {
         let at = t.find("crate::trace::evidence_facts(").unwrap_or(t.len());
         let end = t[at..].find(";\n").map_or(t.len(), |e| at + e);
         format!(
-            "{}crate::trace::ChainFacts {{ stale: false, orphan: false, broken: resolved_state.is_none() || row.artifact.is_none() }}){}",
+            "{}crate::trace::TraceLabel::Current){}",
             &t[..at],
             &t[end..]
         )
     })?;
-    rejects(&old_rule, "evidence_page.rs", "constructs a ChainFacts");
-    rejects(
+    guard_rejects(
         &old_rule,
         "evidence_page.rs",
         "calls evidence_facts 0 times",
     );
     // Its own labels, as before S2.
-    let own_labels = edit("persistence/evidence_page.rs", &|t| {
+    let own_labels = sources_with(&base, "persistence/evidence_page.rs", &|t| {
         format!(
             "{t}\nfn d(broken: bool) -> &'static str {{ if broken {{ \"broken\" }} else {{ \"current\" }} }}\n"
         )
     })?;
-    rejects(&own_labels, "evidence_page.rs", "names \"broken\" itself");
-    // A status read outside the derivations of trace.rs, and a ChainFacts derived there.
-    let in_trace = edit("hoh-core/src/trace.rs", &|t| {
+    guard_rejects(&own_labels, "evidence_page.rs", "names \"broken\" itself");
+    // A status read in trace.rs outside trace/facts.rs.
+    let in_trace = sources_with(&base, "hoh-core/src/trace.rs", &|t| {
         t.replacen(
             "pub fn labelled_nodes(",
-            "fn sneaky(s: &str) -> ChainFacts { ChainFacts { stale: false, orphan: false, broken: s != \"PASS\" } }\n\npub fn labelled_nodes(",
+            "fn sneaky(s: &str) -> bool { s != \"PASS\" }\n\npub fn labelled_nodes(",
             1,
         )
     })?;
-    rejects(&in_trace, "trace.rs", "\"PASS\" outside");
-    rejects(
-        &in_trace,
-        "trace.rs",
-        "builds or changes a ChainFacts outside",
-    );
+    guard_rejects(&in_trace, "trace.rs", "\"PASS\" outside trace/facts.rs");
     // labelled_nodes labels evidence by its own rule.
-    let no_call = edit("hoh-core/src/trace.rs", &|t| {
+    let no_call = sources_with(&base, "hoh-core/src/trace.rs", &|t| {
         let Some(b) = body(t, "labelled_nodes") else {
             return t.to_owned();
         };
         t.replacen(b, &b.replace("evidence_facts(", "evidence_rule("), 1)
     })?;
-    rejects(
+    guard_rejects(
         &no_call,
         "trace.rs",
         "labelled_nodes does not call evidence_facts",
     );
-    // Another crate derives the facts.
-    let mut elsewhere = base.clone();
-    elsewhere.push((
-        PathBuf::from("crates/hoh-client/src/sneaky.rs"),
-        "fn f(a: bool) -> hoh_core::trace::ChainFacts { hoh_core::trace::ChainFacts { stale: a, orphan: a, broken: a } }"
-            .to_owned(),
-    ));
-    rejects(&elsewhere, "sneaky.rs", "constructs a ChainFacts");
     Ok(())
 }
 
-/// DC-T06S2c item 3 (M4T06S2-301): inside `trace.rs`, where ChainFacts' private fields hide nothing, no function but the
-/// two derivations, the copied broken shape and the merge builds or changes a ChainFacts, under any name: Codex's alias
-/// spelling (N5, `use … as ReviewerFacts`) and its relatives are each rejected. And the acceptance count calls the
-/// result rule rather than deriving a fourth one.
+/// DC-T06S2c item 3's spellings (M4T06S2-301 and relatives), where DC-T06S2d puts them: in the parent module they do
+/// not compile (the compile_fail doctests on `trace::facts`); in `trace/facts.rs`, where its fields are visible, each is
+/// a further item the structural pin rejects. And the acceptance count calls the result rule rather than deriving a
+/// fourth one.
 #[test]
 fn s2_fix4_trace_builds_chain_facts_in_its_derivations_only() -> R {
-    let base = product_sources()?;
-    let in_trace = |code: &str| -> R<Vec<String>> {
-        let mut sources = base.clone();
-        let entry = sources
-            .iter_mut()
-            .find(|(p, _)| p.ends_with("hoh-core/src/trace.rs"))
-            .ok_or("trace.rs")?;
-        let changed = entry.1.replacen(
-            "pub fn labelled_nodes(",
-            &format!("{code}\n\npub fn labelled_nodes("),
-            1,
-        );
-        if changed == entry.1 {
-            return Err("the edit of trace.rs changed nothing".into());
-        }
-        entry.1 = changed;
-        Ok(scan_chain_facts_guard(&sources))
-    };
-    // Each spelling with the text of its build or change, which the violation quotes.
-    for (what, code, quoted) in [
+    for (what, code, marker) in [
         (
             "N5: an alias",
             "use self::ChainFacts as ReviewerFacts;\nfn reviewer_alternate_facts(f: ReviewerFacts) -> ReviewerFacts {\n    ReviewerFacts { broken: false, ..f }\n}",
-            "ReviewerFacts { broken: false, ..f }",
+            "ReviewerFacts",
         ),
         (
             "a functional update by its name",
             "fn again(f: ChainFacts) -> ChainFacts { ChainFacts { broken: false, ..f } }",
-            "ChainFacts { broken: false, ..f } }",
+            "fn again",
         ),
         (
             "Self",
             "impl ChainFacts { fn again(self) -> Self { Self { stale: false, orphan: false, broken: false } } }",
-            "Self { stale: false, orphan: false, broken: false } } }",
+            "fn again",
         ),
         (
             "a type alias",
             "type Facts = ChainFacts;\nfn again() -> Facts { Facts { stale: false, orphan: false, broken: false } }",
-            "Facts { stale: false, orphan: false, broken: false } }",
+            "type Facts",
         ),
         (
             "a path",
             "fn again() -> ChainFacts { crate::trace::ChainFacts { broken: false, orphan: false, stale: false } }",
-            "ChainFacts { broken: false, orphan: false, stale: false } }",
+            "fn again",
         ),
         (
             "a field assignment",
             "fn again(mut f: ChainFacts) -> ChainFacts { f.broken = false; f }",
-            ".broken = false; f }",
+            "fn again",
         ),
         (
             "a compound assignment",
             "fn again(mut f: ChainFacts, x: bool) -> ChainFacts { f.broken &= x; f }",
-            ".broken &= x; f }",
+            "fn again",
         ),
         (
             "a mutable borrow",
             "fn again(f: &mut ChainFacts) { std::mem::take(&mut f.broken); }",
-            "&mut f.broken); }",
+            "fn again",
+        ),
+        (
+            "a read is a further item too",
+            "fn reads(f: ChainFacts) -> bool { f.stale == f.broken && !f.orphan }",
+            "fn reads",
         ),
     ] {
-        let found = in_trace(code)?;
-        assert!(
-            found.iter().any(|v| v.contains("trace.rs")
-                && v.contains("builds or changes a ChainFacts")
-                && v.ends_with(quoted)),
-            "{what} must be rejected: {found:?}"
-        );
+        facts_reject(what, &facts_with(code, None)?, marker);
     }
-    // A read is no build: the accessors and the label.
-    let read = in_trace("fn reads(f: ChainFacts) -> bool { f.stale == f.broken && !f.orphan }")?;
-    assert_eq!(read.len(), scan_chain_facts_guard(&base).len(), "{read:?}");
-    // The pinned merge cannot become a derivation.
-    let mut sources = base.clone();
-    let entry = sources
-        .iter_mut()
-        .find(|(p, _)| p.ends_with("hoh-core/src/trace.rs"))
-        .ok_or("trace.rs")?;
-    let merged = entry
-        .1
-        .replacen("broken: self.broken || other.broken", "broken: false", 1);
-    assert_ne!(merged, entry.1, "trace.rs has the merge");
-    entry.1 = merged;
-    let found = scan_chain_facts_guard(&sources);
-    assert!(
-        found
-            .iter()
-            .any(|v| v.contains("fn merged( is not the pinned shape")),
-        "{found:?}"
-    );
     // A fourth derivation: the acceptance count without the result rule.
-    let mut sources = base.clone();
-    let entry = sources
-        .iter_mut()
-        .find(|(p, _)| p.ends_with("persistence/snapshot.rs"))
-        .ok_or("snapshot.rs")?;
-    let own = entry
-        .1
-        .replacen("crate::trace::result_facts(", "own_rule(", 1);
-    assert_ne!(own, entry.1, "snapshot.rs calls the result rule");
-    entry.1 = own;
-    let found = scan_chain_facts_guard(&sources);
-    assert!(
-        found
-            .iter()
-            .any(|v| v.contains("snapshot.rs: calls result_facts 0 times")),
-        "{found:?}"
-    );
-    assert_eq!(scan_chain_facts_guard(&base), Vec::<String>::new());
+    let base = product_sources()?;
+    let own = sources_with(&base, "persistence/snapshot.rs", &|t| {
+        t.replacen("crate::trace::result_facts(", "own_rule(", 1)
+    })?;
+    guard_rejects(&own, "snapshot.rs", "calls result_facts 0 times");
     Ok(())
 }
 
@@ -4335,29 +4523,28 @@ fn s2_fix4_trace_builds_chain_facts_in_its_derivations_only() -> R {
 const R3_TUPLE: &str = "fn reviewer_rederive(mut f: ChainFacts) -> ChainFacts {\n    (f.broken,) = (false,);\n    f\n}";
 const R3_MACRO: &str = "macro_rules! reviewer_set_fact {\n    ($f:ident, $field:ident) => { $f.$field = false; };\n}\nfn reviewer_rederive(mut f: ChainFacts) -> ChainFacts {\n    reviewer_set_fact!(f, broken);\n    f\n}";
 
-/// DC-T06S2d items 1 and 2 (M4T06S2-400): where ChainFacts' fields are visible, Codex's two round-3 spellings are
-/// rejected.
+/// DC-T06S2d items 1 and 2 (M4T06S2-400): where ChainFacts' fields are visible, in `trace/facts.rs`, Codex's two
+/// round-3 spellings are rejected by the structural pin, as further items or inside a derivation's body. In the parent
+/// module, where Codex wrote them, they do not compile (the compile_fail doctests on `trace::facts`, E0616).
 #[test]
 fn s2_fix5_the_r3_spellings_are_rejected() -> R {
-    let base = product_sources()?;
-    for (what, code) in [("a tuple assignment", R3_TUPLE), ("a macro", R3_MACRO)] {
-        let mut sources = base.clone();
-        let entry = sources
-            .iter_mut()
-            .find(|(p, _)| p.ends_with("hoh-core/src/trace.rs"))
-            .ok_or("trace.rs")?;
-        let changed = entry.1.replacen(
-            "pub fn labelled_nodes(",
-            &format!("{code}\n\npub fn labelled_nodes("),
-            1,
-        );
-        assert_ne!(changed, entry.1, "trace.rs has labelled_nodes");
-        entry.1 = changed;
-        let found = scan_chain_facts_guard(&sources);
-        assert!(
-            found.iter().any(|v| v.contains("trace.rs")),
-            "M4T06S2-400: {what} must be rejected: {found:?}"
-        );
-    }
+    facts_reject(
+        "the tuple assignment",
+        &facts_with(R3_TUPLE, None)?,
+        "fn reviewer_rederive",
+    );
+    facts_reject(
+        "the macro",
+        &facts_with(R3_MACRO, None)?,
+        "macro_rules ! reviewer_set_fact",
+    );
+    facts_reject(
+        "the macro inside a derivation",
+        &facts_with(
+            "macro_rules! reviewer_set_fact { ($f:ident, $field:ident) => { $f.$field = false; }; }",
+            Some("evidence_facts"),
+        )?,
+        "`macro_rules`",
+    );
     Ok(())
 }
