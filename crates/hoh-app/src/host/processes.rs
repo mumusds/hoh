@@ -7,6 +7,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[allow(
+    dead_code,
+    reason = "DC-FLAKE35 S1: the paths build lineages from S4 on"
+)]
+mod lineage;
+
+pub(super) use lineage::{Launcher, Lineage, Reason, Verdict};
+
 /// The environment variable an executor starts an attempt's leader with, its value [`super::Work::marker`] (the
 /// project's id and the attempt's). Every descendant inherits it, so the attempt's processes are found wherever they
 /// went: another group, another session, another parent.
@@ -177,8 +185,17 @@ pub(super) enum Tools {
 /// the host's user, and a set-user-id tool keeps its real user), or one that has ended by [`ended`]. One that cannot
 /// be read and is a zombie or exiting without that proof is let end within [`SETTLE_WITHIN`] (decision 19's design
 /// correction of 2026-11-17, WDF-100: an exiting process refuses its environment, and unrelated ones exit all the time).
-pub(super) fn tools(root: &Path, leader: (u32, Option<u64>), marker: &str) -> Tools {
-    tools_with(root, leader, marker, &mut std::thread::sleep)
+///
+/// With the attempt's [`Lineage`] the bound is its launcher record's `floor` (the leader's start time without one), and
+/// an unreadable process its rules show not to be the attempt's is no tool (DC-FLAKE35): each call is one observation,
+/// which reads the lineage's live source afresh.
+pub(super) fn tools(
+    root: &Path,
+    leader: (u32, Option<u64>),
+    marker: &str,
+    lineage: Option<&Lineage>,
+) -> Tools {
+    tools_with(root, leader, marker, lineage, &mut std::thread::sleep)
 }
 
 /// How long a look lets the unreadable processes that are zombies or exiting end, how often it looks at them again,
@@ -192,6 +209,7 @@ fn tools_with(
     root: &Path,
     leader: (u32, Option<u64>),
     marker: &str,
+    lineage: Option<&Lineage>,
     wait: &mut dyn FnMut(Duration),
 ) -> Tools {
     let (all, complete) = processes(root);
@@ -200,9 +218,12 @@ fn tools_with(
     let leads = all.iter().any(is_leader);
     let marker = format!("{ATTEMPT_ENV}={marker}").into_bytes();
     let me = rustix::process::getuid().as_raw();
+    // Every process of the attempt starts no earlier than its floor (F4); a record without one keeps the leader's start.
+    let bound = lineage.and_then(Lineage::floor).or(leader.1);
+    let mut look = lineage.map(Lineage::look);
     let mut ending = Vec::new();
     for process in all.iter().filter(|p| !is_leader(p)) {
-        if leader.1.is_some_and(|start| process.start < start) || has_ended(process) {
+        if bound.is_some_and(|start| process.start < start) || has_ended(process) {
             continue;
         }
         if leads && process.ppid == leader.0 {
@@ -218,7 +239,16 @@ fn tools_with(
                 Stat::Gone => {}
                 Stat::Read(now) if now.start != process.start || has_ended(&now) => {}
                 Stat::Read(now) if now.zombie || now.exiting => ending.push(process),
-                Stat::Read(_) | Stat::Unreadable => unknown = true,
+                // Running: unknown unless the rules show it is not the attempt's (DC-FLAKE35).
+                Stat::Read(_) => {
+                    if !look
+                        .as_mut()
+                        .is_some_and(|l| l.judge(root, process) == Verdict::NotTheAttempts)
+                    {
+                        unknown = true;
+                    }
+                }
+                Stat::Unreadable => unknown = true,
             },
         }
     }
@@ -408,6 +438,174 @@ pub(super) enum Proof {
     Incomplete,
 }
 
+/// How many holders an attempt lists at most; the rest are counted in [`Holders::more`].
+const HOLDERS_AT_MOST: usize = 8;
+
+/// What held an incomplete scan (DC-FLAKE35, option 3): the processes, at most [`HOLDERS_AT_MOST`], and how many more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Holders {
+    pub(super) list: Vec<Holder>,
+    pub(super) more: usize,
+}
+
+#[allow(
+    dead_code,
+    reason = "DC-FLAKE35 S1: events and getRun show holders from S5 on"
+)]
+impl Holders {
+    /// The holders of an incomplete scan: the processes it counted, each once (by pid and start time), or, with none,
+    /// one `scan_incomplete` (/proc not read whole, the allocations not swept, the wait budget spent).
+    fn held(processes: Vec<Holder>) -> Holders {
+        let mut list: Vec<Holder> = Vec::new();
+        for holder in processes {
+            if !list.iter().any(|h| h.same(&holder)) {
+                list.push(holder);
+            }
+        }
+        if list.is_empty() {
+            list.push(Holder::ScanIncomplete);
+        }
+        let more = list.len().saturating_sub(HOLDERS_AT_MOST);
+        list.truncate(HOLDERS_AT_MOST);
+        Holders { list, more }
+    }
+
+    /// `[{pid, comm, start_ticks, started_at, reason} | {reason: "scan_incomplete"}]`.
+    pub(super) fn json(&self) -> serde_json::Value {
+        serde_json::Value::Array(self.list.iter().map(Holder::json).collect())
+    }
+}
+
+/// One holder of an incomplete scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Holder {
+    /// An unreadable process that counts: its pid, its cleaned name, its start time (clock ticks after boot, and as a
+    /// time when the boot time is known), and why. Never its command line or environment.
+    Process {
+        pid: u32,
+        comm: String,
+        start_ticks: u64,
+        started_at: Option<String>,
+        reason: Reason,
+    },
+    /// No process in particular.
+    ScanIncomplete,
+}
+
+impl Holder {
+    fn of(root: &Path, process: &Proc, reason: Reason) -> Holder {
+        Holder::Process {
+            pid: process.pid,
+            comm: clean_name(&name_of(root, process.pid)),
+            start_ticks: process.start,
+            started_at: started_at(root, process.start),
+            reason,
+        }
+    }
+
+    fn same(&self, other: &Holder) -> bool {
+        match (self, other) {
+            (
+                Holder::Process {
+                    pid, start_ticks, ..
+                },
+                Holder::Process {
+                    pid: p,
+                    start_ticks: s,
+                    ..
+                },
+            ) => pid == p && start_ticks == s,
+            (Holder::ScanIncomplete, Holder::ScanIncomplete) => true,
+            _ => false,
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "DC-FLAKE35 S1: events and getRun show holders from S5 on"
+    )]
+    fn json(&self) -> serde_json::Value {
+        match self {
+            Holder::Process {
+                pid,
+                comm,
+                start_ticks,
+                started_at,
+                reason,
+            } => serde_json::json!({
+                "pid": pid, "comm": comm, "start_ticks": start_ticks, "started_at": started_at,
+                "reason": reason.name(),
+            }),
+            Holder::ScanIncomplete => serde_json::json!({"reason": "scan_incomplete"}),
+        }
+    }
+}
+
+/// A process's name as its `stat` shows it (between the first `(` and the last `) `), empty when it cannot be read.
+fn name_of(root: &Path, pid: u32) -> Vec<u8> {
+    let Ok(bytes) = std::fs::read(root.join(pid.to_string()).join("stat")) else {
+        return Vec::new();
+    };
+    let (Some(open), Some(close)) = (
+        bytes.iter().position(|b| *b == b'('),
+        bytes.windows(2).rposition(|w| w == b") "),
+    ) else {
+        return Vec::new();
+    };
+    bytes
+        .get(open + 1..close)
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default()
+}
+
+/// How many characters of a holder's name are shown at most (a name is at most 15 bytes).
+const NAME_AT_MOST: usize = 16;
+
+/// A name a process set itself, safe to show: decoded as UTF-8 with loss, every control character (C0, DEL, C1) and
+/// every other character that shows nothing (format and separator characters, noncharacters) replaced by U+FFFD, at
+/// most [`NAME_AT_MOST`] characters.
+fn clean_name(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .map(|c| if shows(c) { c } else { '\u{FFFD}' })
+        .take(NAME_AT_MOST)
+        .collect()
+}
+
+fn shows(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{FFFE}'
+                | '\u{FFFF}'
+        )
+}
+
+/// When a process that started `ticks` clock ticks after boot started (`btime` of `<root>/stat`), if known.
+fn started_at(root: &Path, ticks: u64) -> Option<String> {
+    let text = std::fs::read_to_string(root.join("stat")).ok()?;
+    let boot: u64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    let per_second = rustix::param::clock_ticks_per_second();
+    if per_second == 0 {
+        return None;
+    }
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(boot.checked_add(ticks / per_second)?);
+    Some(hoh_core::time::rfc3339_utc(at))
+}
+
 /// An attempt's processes outside its group: found by the /proc parent chain from its leader (while it is known) and
 /// from every pinned one, and by its marker in their environment; pinned, signalled through their pidfds.
 pub(super) struct Outside {
@@ -417,8 +615,14 @@ pub(super) struct Outside {
     /// `ATTEMPT_ENV=<marker>` as it appears in an environment.
     marker: Vec<u8>,
     /// The leader's start time as recorded, kept when the leader is no longer pinned: every process of the attempt
-    /// descends from the leader, so one started before it is not the attempt's (M2R-500, as WD-03).
+    /// descends from the leader, so one started before it is not the attempt's (M2R-500, as WD-03). The bound only of a
+    /// record without a launcher `floor`, which is kept apart in the lineage: setting the leader never touches it
+    /// (DCF35R-500).
     born: Option<u64>,
+    /// Whose an unreadable process is (DC-FLAKE35): without one, every unreadable process after the bound counts.
+    lineage: Option<Lineage>,
+    /// What held the proof in the last scan, when it was incomplete.
+    holders: Holders,
     /// Whether the attempt is tracked by its delegated cgroup: then an unreadable environment counts only inside the
     /// user's manager (see [`Outside::by_cgroup`]).
     by_cgroup: bool,
@@ -446,6 +650,8 @@ struct Pass {
     by_marker: BTreeSet<usize>,
     /// The unreadable ones that are ending, to be let end (their places in `processes`).
     ending: Vec<usize>,
+    /// The unreadable ones that count, and why.
+    holders: Vec<Holder>,
     /// Whether every process was read and the sweep of the allocations settled.
     complete: bool,
 }
@@ -456,6 +662,8 @@ impl Outside {
             leader: None,
             marker: format!("{ATTEMPT_ENV}={marker}").into_bytes(),
             born: None,
+            lineage: None,
+            holders: Holders::default(),
             by_cgroup: false,
             pins: Vec::new(),
             sent: None,
@@ -482,6 +690,34 @@ impl Outside {
     pub(super) fn born(mut self, start_id: Option<&str>) -> Outside {
         self.born = start_id.and_then(|s| s.parse::<u64>().ok()).or(self.born);
         self
+    }
+
+    /// Whose an unreadable process is (DC-FLAKE35): the rules its launcher record chooses, the bound its `floor`.
+    #[allow(dead_code, reason = "DC-FLAKE35 S1: the paths use it from S4 on")]
+    pub(super) fn lineage(mut self, lineage: Option<Lineage>) -> Outside {
+        self.lineage = lineage;
+        self
+    }
+
+    /// The attempt's launcher record, once known (an attempt may still be STARTING with none when its cancel begins):
+    /// kept from then on (DCF35R-501).
+    #[allow(dead_code, reason = "DC-FLAKE35 S1: the paths use it from S4 on")]
+    pub(super) fn set_launcher(&mut self, launcher: Option<Launcher>) {
+        if let Some(lineage) = self.lineage.as_mut() {
+            lineage.set_launcher(launcher);
+        }
+    }
+
+    /// What held the proof in the last scan, when it was incomplete (none otherwise).
+    #[allow(dead_code, reason = "DC-FLAKE35 S1: the paths use it from S4 on")]
+    pub(super) fn holders(&self) -> &Holders {
+        &self.holders
+    }
+
+    /// The lower bound of the attempt's processes: its launcher record's `floor`, else the leader's start as recorded
+    /// (lead decision on FIX1-03, DCF35R-409).
+    fn bound(&self) -> Option<u64> {
+        self.lineage.as_ref().and_then(Lineage::floor).or(self.born)
     }
 
     /// Whether the attempt is tracked by its delegated cgroup (`Tracking::Cgroup`). The rule of M2R-500 (an unreadable
@@ -533,18 +769,19 @@ impl Outside {
         // (FLK07-01, FLK07-100). All the waits of one scan come out of one budget (WDF-100, FLK07-101): once it is
         // spent, a pass that still meets one ending proves nothing.
         let mut budget = SETTLE_WITHIN;
-        let (processes, by_marker, mut complete) = loop {
+        let (processes, by_marker, holders, mut complete) = loop {
             let Some(pass) = self.pass() else {
                 self.quiet = 0;
+                self.holders = Holders::held(Vec::new());
                 return Proof::Incomplete;
             };
             // Nothing is waited for when the pass is incomplete anyway.
             if !pass.complete || pass.ending.is_empty() {
-                break (pass.processes, pass.by_marker, pass.complete);
+                break (pass.processes, pass.by_marker, pass.holders, pass.complete);
             }
             let ending = pass.ending.iter().map(|at| &pass.processes[*at]).collect();
             if !settled(&self.root, ending, wait, &mut budget) {
-                break (pass.processes, pass.by_marker, false);
+                break (pass.processes, pass.by_marker, pass.holders, false);
             }
         };
         // The processes found (their places in `processes`: a pid may name two of them, one after the other).
@@ -594,8 +831,10 @@ impl Outside {
         self.pins.retain(Pinned::alive);
         if !complete {
             self.quiet = 0;
+            self.holders = Holders::held(holders);
             return Proof::Incomplete;
         }
+        self.holders = Holders::default();
         // A scan that found any process of the attempt is not quiet, even if it is gone by now: it may have forked
         // after the last look at the allocations (M2T06R-300, -350).
         if !found.is_empty() {
@@ -632,7 +871,11 @@ impl Outside {
         let mut batch: Vec<usize> = (0..processes.len()).collect();
         let mut settled = false;
         let mut ending: Vec<usize> = Vec::new();
+        let mut holders: Vec<Holder> = Vec::new();
         let me = rustix::process::getuid().as_raw();
+        let bound = self.bound();
+        // The lineage's live source is read once in this pass, at its first judgement (DCF35R-300).
+        let mut look = self.lineage.as_ref().map(Lineage::look);
         for _ in 0..=SWEEPS {
             for at in batch.drain(..) {
                 let process = &processes[at];
@@ -647,8 +890,10 @@ impl Outside {
                     // no leader start recorded nothing bounds it (the user's own service manager refuses its
                     // environment too): not counted, the stated residual of such a record (a STARTING attempt with no
                     // process, held at its gate, has none outside; a pid recorded without a start is a legacy row).
-                    None if self.born.is_none_or(|born| process.start < born)
-                        || has_ended(process) => {}
+                    // The bound is the launcher record's floor when it has one (DC-FLAKE35), else the leader's
+                    // start.
+                    None if bound.is_none_or(|born| process.start < born) || has_ended(process) => {
+                    }
                     // With the attempt's cgroup, only one that could have moved there from it ([`Outside::by_cgroup`]).
                     None if self.by_cgroup && !in_users_manager(&self.root, process.pid, me) => {}
                     // Exiting or a zombie, as listed or as read again now: it refused because it is ending (an
@@ -660,7 +905,22 @@ impl Outside {
                         Stat::Gone => {}
                         Stat::Read(now) if now.start != process.start || has_ended(&now) => {}
                         Stat::Read(now) if now.zombie || now.exiting => ending.push(at),
-                        Stat::Read(_) | Stat::Unreadable => complete = false,
+                        // Running: it counts unless the rules show it is not the attempt's (DC-FLAKE35).
+                        Stat::Read(_) => {
+                            let verdict = look
+                                .as_mut()
+                                .map_or(Verdict::Counts(Reason::NotExcluded), |l| {
+                                    l.judge(&self.root, process)
+                                });
+                            if let Verdict::Counts(reason) = verdict {
+                                complete = false;
+                                holders.push(Holder::of(&self.root, process, reason));
+                            }
+                        }
+                        Stat::Unreadable => {
+                            complete = false;
+                            holders.push(Holder::of(&self.root, process, Reason::Unverified));
+                        }
                     },
                 }
             }
@@ -692,6 +952,7 @@ impl Outside {
             processes,
             by_marker,
             ending,
+            holders,
             complete: complete && settled,
         })
     }
@@ -761,6 +1022,96 @@ impl Outside {
             steps.push(SettleStep::OutsideUnreadable);
         }
         (steps, proof)
+    }
+}
+
+#[cfg(test)]
+mod dumpable_scan {
+    //! DC-FLAKE35: a test that makes a process non-dumpable makes a process whose environment cannot be read, which
+    //! may hold the proof of an attempt of another test in the same binary. Every source under `crates/` that can do
+    //! so (the prctl by name or number, rustix's safe call, DCF35R-610) is on [`LISTED`] with its reason; a new one
+    //! fails this scan, and so does an entry that no longer matches.
+
+    use std::path::{Path, PathBuf};
+
+    /// What makes a process non-dumpable in a source.
+    const PATTERNS: &[&str] = &[
+        "PR_SET_DUMPABLE",
+        "prctl(4",
+        "set_dumpable_behavior",
+        "DumpableBehavior",
+    ];
+
+    /// (file under `crates/`, why).
+    const LISTED: &[(&str, &str)] = &[
+        (
+            "hoh-app/src/host/processes.rs",
+            "the M2R-500 and WD-03 unit tests start their own non-dumpable python3 (an Outside without a lineage); \
+             this scan's patterns",
+        ),
+        (
+            "hoh-app/src/host/origin/tests.rs",
+            "a non-dumpable parent of sudo, to prove the origin probe reads no environment it cannot",
+        ),
+        (
+            "hoh-app/tests/product.rs",
+            "a comment on the watchdog test's residual; it starts no non-dumpable process",
+        ),
+    ];
+
+    fn sources(dir: &Path, into: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources(&path, into);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                into.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn test_sources_that_make_a_process_non_dumpable_are_listed_with_their_reason() {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the crates directory");
+        let mut files = Vec::new();
+        sources(crates, &mut files);
+        files.sort();
+        assert!(
+            files.len() > 100,
+            "the scan lost its files: {}",
+            files.len()
+        );
+        let found: Vec<String> = files
+            .iter()
+            .filter(|file| {
+                std::fs::read_to_string(file)
+                    .is_ok_and(|text| PATTERNS.iter().any(|p| text.contains(p)))
+            })
+            .map(|file| {
+                file.strip_prefix(crates)
+                    .expect("under crates")
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let unlisted: Vec<&String> = found
+            .iter()
+            .filter(|f| !LISTED.iter().any(|(l, _)| l == f))
+            .collect();
+        let stale: Vec<&str> = LISTED
+            .iter()
+            .map(|(l, _)| *l)
+            .filter(|l| !found.iter().any(|f| f == l))
+            .collect();
+        assert!(
+            unlisted.is_empty() && stale.is_empty(),
+            "sources that make a process non-dumpable, not listed: {unlisted:?}; listed, no longer matching: {stale:?}"
+        );
     }
 }
 
@@ -1241,12 +1592,21 @@ mod tests {
             (100, LEADER, MARKED),
             (7, "(init) S 0 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0", b""),
         ])?;
-        assert_eq!(tools(alone.path(), (100, Some(500)), "p/A1"), Tools::Absent);
+        assert_eq!(
+            tools(alone.path(), (100, Some(500)), "p/A1", None),
+            Tools::Absent
+        );
         let child = "(sleep) S 100 100 100 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 900 0";
         let with = tree(&[(100, LEADER, MARKED), (101, child, b"PATH=/bin\0")])?;
-        assert_eq!(tools(with.path(), (100, Some(500)), "p/A1"), Tools::Running);
+        assert_eq!(
+            tools(with.path(), (100, Some(500)), "p/A1", None),
+            Tools::Running
+        );
         // A pid reused: the process at 100 is not the leader recorded, so its child is no tool of the attempt.
-        assert_eq!(tools(with.path(), (100, Some(499)), "p/A2"), Tools::Absent);
+        assert_eq!(
+            tools(with.path(), (100, Some(499)), "p/A2", None),
+            Tools::Absent
+        );
         Ok(())
     }
 
@@ -1255,16 +1615,25 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let moved = "(tool) S 1 300 300 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 800 0";
         let away = tree(&[(100, LEADER, MARKED), (300, moved, MARKED)])?;
-        assert_eq!(tools(away.path(), (100, Some(500)), "p/A1"), Tools::Running);
+        assert_eq!(
+            tools(away.path(), (100, Some(500)), "p/A1", None),
+            Tools::Running
+        );
         // Another attempt's marker is not this one's.
-        assert_eq!(tools(away.path(), (100, Some(500)), "p/A11"), Tools::Absent);
+        assert_eq!(
+            tools(away.path(), (100, Some(500)), "p/A11", None),
+            Tools::Absent
+        );
         let zombie = "(sleep) Z 100 100 100 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 900 0";
         let dead = tree(&[
             (100, LEADER, MARKED),
             (101, zombie, b""),
             (102, &zombie.replace("100 100 100", "1 102 102"), MARKED),
         ])?;
-        assert_eq!(tools(dead.path(), (100, Some(500)), "p/A1"), Tools::Absent);
+        assert_eq!(
+            tools(dead.path(), (100, Some(500)), "p/A1", None),
+            Tools::Absent
+        );
         Ok(())
     }
 
@@ -1273,7 +1642,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let unread = tree(&[(100, LEADER, MARKED), (200, "garbage", b"")])?;
         assert_eq!(
-            tools(unread.path(), (100, Some(500)), "p/A1"),
+            tools(unread.path(), (100, Some(500)), "p/A1", None),
             Tools::Unknown
         );
         let child = "(sleep) S 100 100 100 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 900 0";
@@ -1283,7 +1652,7 @@ mod tests {
             (200, "garbage", b""),
         ])?;
         assert_eq!(
-            tools(found.path(), (100, Some(500)), "p/A1"),
+            tools(found.path(), (100, Some(500)), "p/A1", None),
             Tools::Running
         );
         Ok(())
@@ -1342,7 +1711,7 @@ ctypes.CDLL(None).syscall(ctypes.c_long({'x86_64': 60, 'aarch64': 93}[platform.m
         let marked = (
             said.clone(),
             zombie(tool.id()),
-            tools(Path::new("/proc"), leader_of(leader.id()), &marker),
+            tools(Path::new("/proc"), leader_of(leader.id()), &marker, None),
         );
         let _ = tool.kill();
         let _ = tool.wait();
@@ -1355,7 +1724,7 @@ ctypes.CDLL(None).syscall(ctypes.c_long({'x86_64': 60, 'aarch64': 93}[platform.m
         let as_child = (
             said.split(' ').next().unwrap_or_default().to_owned(),
             zombie(child),
-            tools(Path::new("/proc"), leader_of(parent.id()), &marker),
+            tools(Path::new("/proc"), leader_of(parent.id()), &marker, None),
         );
         if let Some(pid) = rustix::process::Pid::from_raw(i32::try_from(child)?) {
             let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
@@ -1387,7 +1756,7 @@ ctypes.CDLL(None).syscall(ctypes.c_long({'x86_64': 60, 'aarch64': 93}[platform.m
         let unreadable = std::fs::read(format!("/proc/{}/environ", tool.id()))
             .err()
             .map(|e| e.kind());
-        let found = tools(Path::new("/proc"), leader_of(leader.id()), &marker);
+        let found = tools(Path::new("/proc"), leader_of(leader.id()), &marker, None);
         let _ = tool.kill();
         let _ = tool.wait();
         let _ = leader.kill();
@@ -1606,7 +1975,12 @@ ctypes.CDLL(None).syscall(ctypes.c_long({'x86_64': 60, 'aarch64': 93}[platform.m
         let other = unreadable(900, me.wrapping_add(1))?;
         let same = unreadable(900, me)?;
         assert_eq!(
-            [older.path(), other.path(), same.path()].map(|r| tools(r, (100, Some(500)), "p/A1")),
+            [older.path(), other.path(), same.path()].map(|r| tools(
+                r,
+                (100, Some(500)),
+                "p/A1",
+                None
+            )),
             [Tools::Absent, Tools::Absent, Tools::Unknown]
         );
         Ok(())
@@ -1661,7 +2035,7 @@ ctypes.CDLL(None).syscall(ctypes.c_long({'x86_64': 60, 'aarch64': 93}[platform.m
         assert_eq!(
             cases
                 .each_ref()
-                .map(|r| tools(r.path(), (100, Some(500)), "p/A1")),
+                .map(|r| tools(r.path(), (100, Some(500)), "p/A1", None)),
             [Tools::Unknown, Tools::Unknown, Tools::Absent]
         );
         Ok(())
@@ -1678,7 +2052,7 @@ ctypes.CDLL(None).syscall(ctypes.c_long({'x86_64': 60, 'aarch64': 93}[platform.m
     fn looked(root: &Path, then: impl FnOnce(&Path)) -> (Tools, usize) {
         let mut waits = 0;
         let mut then = Some(then);
-        let found = tools_with(root, (100, Some(500)), "p/A1", &mut |_| {
+        let found = tools_with(root, (100, Some(500)), "p/A1", None, &mut |_| {
             waits += 1;
             if let Some(then) = then.take() {
                 then(&root.join("300"));
@@ -2078,7 +2452,7 @@ ctypes.CDLL(None).syscall(ctypes.c_long({'x86_64': 60, 'aarch64': 93}[platform.m
         exiting(beside.path(), 301, "S", 0x40_0000)?;
         let count = |root: &Path| {
             let mut waits = 0;
-            let found = tools_with(root, (100, Some(500)), "p/A1", &mut |_| waits += 1);
+            let found = tools_with(root, (100, Some(500)), "p/A1", None, &mut |_| waits += 1);
             (found, waits)
         };
         assert_eq!(
