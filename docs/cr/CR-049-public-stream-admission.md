@@ -23,51 +23,75 @@ Lead 已采纳研究推荐 **B+：当前实现的、含公开流专项断言的 
 
 ## 2. 决定与范围
 
-1. **按当前实现和 transport 准入。** 保留 `compat::verdict` 的身份、help/schema、版本原文、本构建 suite hash 核对，增加实际 transport 与必要公开流用例检查。Pending、Failed、Undecided、旧摘要、同版本异 hash、transport 不符均不授权，显示实际待验版本与原因。App Server 证明不能用于 exec；exec 要自己的请求/回放/公开用例证明。Pending 不 fallback，Failed/Undecided 按现有 staffing 处理；运行中替换只诊断、不杀旧 Attempt。详见 ADR-043 决定 1、5；依据 `compat.rs:367–435`、`docs/adr/ADR-030.md:234–268,293–300`。
-2. **专项 suite 与摘要。** 四种 transport 各验证公共消息/可用增量、工具开始与结束、错误、提供的 usage/compaction/retry，把生产规范化出的 PublicPart 对独立参考预期逐字段核对，包含未知/缺失/取消/EOF/去敏负例。Codex 检查全部实际使用的通知及引用形状，Claude/Pi/exec 保留 help+参考 fixture 的离线限制。族表、字段映射、用例与预期进入 suite digest；`live=NOT_RUN` 仍单独记录。详见 ADR-043 决定 2；依据 `compat/suite.rs:1–8,237–324`、`compat.rs:22–71`、`compat/definition.rs:134–139`。
-3. **协议族不等于版本范围。** ADR-043 决定 3 定义四族：Claude stream-json 参考 2.1.318（历史 2.1.317/318）；Codex App Server 与 exec 各自参考 0.166.0；Pi RPC 参考录制 1.6.0，登记源 1.5.0（历史 1.5.0/1.6.0）。2.1.333、0.171.0、1.6.1 分别是待核验成员；它们以及未来版本都必须以自身实现通过当前 suite 后才映射。新表记录参考版本、路径、hash、字段与映射修订，保留原件来源；不以 SemVer 继承 PASS，不把旧录制改标新版。依据 `known.rs:55–78,177–206`、`docs/m4-native-public-stream-sources.json:1050–1075`、R:36、190。
+1. **按当前实现和 transport 准入（CR049-101、203、207）。** 保留 `compat::verdict` 的身份、help/schema、版本原文、本构建 suite hash 核对，以 Attempt 启动时 prepare/闸门的同一事实检查实际 transport 与必要公开流用例。Pending、Failed、Undecided、旧摘要、同版本异 hash、transport 不符均不授权，显示实际待验版本与原因。App Server 证明不能用于 exec；exec 主分支与 App Server 条目下的 exec 补充分支均要自己的公开组，后者另要 `supplemental/exec/request_conformance` 及六类 `supplemental/exec/replay/<class>` 全 PASS。产品 runner 启动前选择真实 transport，初始化失败不在同一 Attempt 另起 exec；后续降级仍核对 exec 自身证明，`for_mode` 不继承授权。Pending 不 fallback，Failed/Undecided 按现有 staffing 处理；运行中替换只诊断、不杀旧 Attempt。详见 ADR-043 决定 1、5；依据 `compat.rs:367–435`、`docs/adr/ADR-030.md:234–268,293–300`。
+2. **专项组与摘要（CR049-100/102、200/201/205/208）。** **各 transport 的公开组单独汇总，不计入 suite.status，不使 Agent Failed/Undecided**；核心 Verified 时公开组 FAIL/NOT_RUN 只令通道 unsupported、诊断实际版本/transport/失败用例，Agent 照常运行。ADR-043 决定 2 逐 transport 列出公共消息/已映射增量、工具开始与结束、错误、已映射 usage/compaction/retry 的必要用例；未提供/未映射能力必须通过显式缺失且不伪造的断言，把生产规范化出的 PublicPart 对独立参考预期逐字段核对，包含未知/缺失/取消/EOF/去敏负例。Codex 对全部已映射通知/ThreadItem 及传递引用定义去描述后与受审 `{mapped, reviewed_ignored}` 快照封闭比较；任意成员增删改（含可选成员）使公开组不 PASS。Claude/Pi/exec 离线只证明 help 与本规范化器的参考回放，运行时公开对象键超出受审集合即不完整/诊断。族表、known-frames、快照、字段映射、用例与预期进入 suite digest，覆盖守卫扩到 tests/fixtures/protocol；`live=NOT_RUN` 仍单独记录。详见 ADR-043 决定 2；依据 `compat/suite.rs:1–8,237–324`、`compat.rs:22–71`、`compat/definition.rs:134–139`。
+3. **协议族不等于版本范围（CR049-103、202/204/209）。** ADR-043 决定 3 定义四族：Claude stream-json 参考 2.1.318（历史 2.1.317/318）；Codex App Server 与 exec 各自参考 0.166.0；Pi RPC 参考录制 1.6.0，登记源 1.5.0（历史 1.5.0/1.6.0）。2.1.333、0.171.0、1.6.1 分别是待核验成员；unknown_event 分类在验证前后均使用 transport 协议族表；只有公开准入要求它们及未来版本以自身实现通过核心 suite 和实际 transport 公开组。schema 以互斥谓词选族，0/多匹配为公开组 NOT_RUN；无 schema 每构建单活跃族，授权带 family_id。新表记录一个或多个参考版本、路径、hash、字段与映射修订，保留原件来源；不以 SemVer 继承 PASS，不把旧录制改标新版。依据 `known.rs:55–78,177–206`、`docs/m4-native-public-stream-sources.json:1050–1075`、R:36、190。
 4. **未解释形状不完整。** Codex moderation/display 未明确时，不能把 text/delta 直接公开并称完整；无法在发布前判断展示资格就保持相关公开准入关闭。Claude keep_alive 不算有效进展/wait/完成，Pi fullOutputError 不算完整工具输出。保留受控 raw、诊断与 gap，待受审映射解释后才启用；不更改 Attempt 终态/超帧规则。详见 ADR-043 决定 4；依据 R:113、144–159、242，`public_stream.rs:743–755`，`docs/m4-native-public-streams.md:37–46,79–93,106`。
-5. **S1/S2 与 quota。** S1-a 为本草稿；S1-b 保存四 transport 各一个只读随机文件工具成功回合及版本/hash/session/model/usage，S1-c 专项 suite，S1-d 授权，S1-e 严格形状，S1-f 真实 runner/Persistence，S1-g 升级/诊断。四回合不是四次模型请求，不承诺 tokens/美元；本步零模型回合，所有产品实施/实录 NOT_RUN。S2 承担 C'、正式 adapter-live 和独立取消回合，最小三家正常工具回合另加一次取消；S1 fixture 不替代 S2 当前候选 live。取消/快照/删除/进程生命周期/并发按 docs/19 双独立 review。完整切片、fixture 目录与 TEST 表见 ADR-043；依据 R:196–229、`contracts/requirements.json:758–760,955–958`、`docs/19-ai-development.md:40–42`。
+5. **S1/S2 与 quota（CR049-104）。** S1-a 为本草稿；S1-b 保存四 transport 各一个只读随机文件工具成功回合及版本/hash/session/model/usage；Pi help/录制在最终入口移除 PI_MANAGED_INSTALL_ROOT、隔离 TMPDIR/agent-dir（不经会重新注入该变量的用户 launcher），实际参数记 provenance.json。S1-c 专项 suite，S1-d 授权，S1-e 严格形状，S1-f 真实 runner/Persistence，S1-g 升级/诊断。四回合不是四次模型请求，不承诺 tokens/美元；本步零模型回合，所有产品实施/实录 NOT_RUN。S2 承担 C'、正式 adapter-live 和独立取消回合，最小三家正常工具回合另加一次取消；S1 fixture 不替代 S2 当前候选 live。取消/快照/删除/进程生命周期/并发按 docs/19 双独立 review。完整切片、fixture 目录与 TEST 表见 ADR-043；依据 R:196–229、`contracts/requirements.json:758–760,955–958`、`docs/19-ai-development.md:40–42`。
 
-使用 manifest 已有 boolean/null capability 和开放 case 名，模式/族/用例身份写在 case 与套件定义中；不加顶层 schema 字段。现有已批准 CR-028、ADR-030 不在此草稿上改写；本 CR 批准后对“按版本维护目录”的组织方式作上述细化，白名单、版本与来源证据义务继续有效。
+使用 manifest 的开放 case 名，模式/族/用例身份写在 case 与套件定义中，不加顶层 schema 字段。public_stream 仅由 manifest/group 判定，**不写 sessions.capabilities_json，不因公开组变化换绑或增加 epoch**（CR049-206）；REQ-027 行为 2 不改。现有已批准 CR-028、ADR-030 不在此草稿上改写。
+
+**如实登记行为 9 的语义变化（CR049-202）：非参考版本不再要求本版本的录制、官方资料汇编或独立 known-frames 目录，可能在没有本版本录制的情况下获准输出 native 公开块。** 这不只是物理目录去重。保留的是每个实际实现自身的身份/help/schema/当前 suite 证明，以及可追溯的受审参考录制、版本、hash 与字段映射；不把参考录制说成当前版本的录制。依据是 REQ-027 决定 2/3 已采用“离线探测+fixture、无 schema 以 help 与 fixture 为准”，ADR-030 明确拒绝“按版本录制、缺失即 FAIL”，known.rs 原本就按 transport 用一张表而不按实际版本选，且 `claude/2.1.317` 没有自己的 known-frames.json。CR-028/AC-011-05 的来源链由实际版本/实现验证→族→参考版本/fixture/hash/字段路径闭合；AC-014-05 当前候选的三家真实 live 要求未动。D1 ③ 的判断基于这个一致性修正与新增断言，不能声称仍保留逐版录制义务。
 
 ## 3. 受锁文件：逐条前后对照
 
-唯一受锁改动文件为 `contracts/requirements.json`，只有以下三个字符串。除明确替换/追加的文字外逐字保留；包括 REQ-027 行为 4 `COMPAT_UNVERIFIED`、全部失败模式、全部 AC 的 when/then、REQ-011/014、schema、release policy、gate 与 baseline-lock 都不改。
+受锁文件仅 `contracts/requirements.json` 与 `contracts/acceptance-scenarios.json`，累计相对 rev36 基线恰为以下五个字符串。行为 3 的基线原句逐字保留；行为 9 保留括号中的来源/辅助帧说明与 unknown_event 原规则；AC-027-02 只替换登记表指代；AC-011-05 与 TEST-011-05 只在原文末尾追加同一组准入断言，所有原判据逐字保留。REQ-027 行为 4 `COMPAT_UNVERIFIED`、其余行为/失败模式/AC、REQ-014（含 AC-014-05）、所有其他场景、schema、release policy、gate 与 baseline-lock 不改。
 
-### 3.1 REQ-027 行为 3（原 :1961）
+以下“改前”均为绑定基线 `178efb35`；round 1 的 `cd6c8e81` 只改了前三项，本修订纠正其语义并新增后两项。逐值差异及 fix1 相对 round 1 的对照保存在自测证据中。
+
+### 3.1 REQ-027 行为 3（`contracts/requirements.json`）
 
 改前：
 
 > 兼容套件 fixture 必须对每个 agent 覆盖成功、失败、取消、压缩、工具、未知字段6类，manifest 记录所用 fixture 集 hash（本构建的套件集摘要：覆盖嵌入 fixture、请求构建函数的实际输出与套件定义，ADR-030 决定 10）与结果。
 
-改后（原句逐字保留，只追加公开流证明）：
+改后：
 
-> 兼容套件 fixture 必须对每个 agent 覆盖成功、失败、取消、压缩、工具、未知字段6类，manifest 记录所用 fixture 集 hash（本构建的套件集摘要：覆盖嵌入 fixture、请求构建函数的实际输出与套件定义，ADR-030 决定 10）与结果。（CR-049）原生公开流须按 transport 增加公共消息与增量、工具开始/结束、错误及该 transport 提供的用量/压缩/重试用例，逐项断言规范化公开部分与参考 fixture 一致；公开流映射、已知帧、用例及预期结果均进入本构建的套件集摘要。公开通道只由当前实现、当前套件摘要和实际 transport 的兼容判定 Verified 且必要公开流用例全 PASS 准入；Pending、Failed、Undecided、身份或摘要不符、以 App Server 判定代替 exec 判定时均为 unsupported，诊断须显示实际版本与待验/失败原因，不以裸版本字符串或补丁号白名单授权；未知或未解释形状不得公开为完整内容。
+> 兼容套件 fixture 必须对每个 agent 覆盖成功、失败、取消、压缩、工具、未知字段6类，manifest 记录所用 fixture 集 hash（本构建的套件集摘要：覆盖嵌入 fixture、请求构建函数的实际输出与套件定义，ADR-030 决定 10）与结果。（CR-049）原生公开流须按 transport 增加公共消息、该 transport 提供并已映射的增量、工具开始/结束、错误及该 transport 提供并已映射的用量/压缩/重试用例，逐项断言规范化公开部分与参考 fixture 的独立预期一致；未提供或尚未映射的能力须断言显式缺失且不伪造，不单独阻塞公开组。公开流映射、协议族表、已知帧、受审 schema/键集快照、用例及预期结果均进入本构建的套件集摘要。公开流用例按 transport 独立汇总，不计入 suite.status、不改变 Agent 的核心兼容判定；以 Attempt 启动时 prepare 与执行闸门核对的同一事实为准，公开通道只在当前实现的核心兼容判定 Verified、身份和当前套件摘要相符、实际 transport 自身必要公开流用例全 PASS 时准入；实际为 exec 而 manifest 选择 App Server 时另须同一实现的 exec 请求符合性和六类回放补充组全 PASS，不以 App Server 判定代替 exec 判定。Pending、Failed、Undecided、身份或摘要不符时按原规则拒绝新 Attempt；核心 Verified 而公开组 FAIL/NOT_RUN/缺项或无唯一协议族时 Agent 照常运行、仅公开通道 unsupported，诊断须显示实际版本、transport 与待验/失败用例或原因，不以裸版本字符串或补丁号白名单授权；运行中的 attempt 不因后续 Pending 撤销既有公开授权。schema 中已映射通知/对象及引用定义相对受审族快照的任何成员增删改均使公开组不 PASS；运行时已映射公开对象出现受审键集外的键，或未知/未解释形状，不得公开为完整内容。
 
-### 3.2 REQ-027 行为 9（原 :1967）
+### 3.2 REQ-027 行为 9（`contracts/requirements.json`）
 
 改前：
 
 > 每个适配器按 CLI 版本维护已知帧登记表 tests/fixtures/protocol/<agent>/<version>/known-frames.json（由录制样例与官方文档汇总，含已知但忽略的辅助帧，如 Claude 的 rate_limit_event、system/task_*，Codex 的 remoteControl/status/changed、deprecationNotice）；只有不在登记表中的帧才产生 adapter.unknown_event（CR-003）。
 
-改后（替换登记表的组织方式，保留辅助帧说明与 unknown_event 规则，追加逐实现映射条件）：
+改后：
 
-> 每个适配器按 transport 维护协议族已知帧登记表，协议族表记录参考 CLI 版本、tests/fixtures/protocol/<agent>/<reference-version>/known-frames.json 及录制/schema/字段映射的来源与 hash（由录制样例与官方文档汇总，含已知但忽略的辅助帧，如 Claude 的 rate_limit_event、system/task_*，Codex 的 remoteControl/status/changed、deprecationNotice）；只有不在登记表中的帧才产生 adapter.unknown_event（CR-003）。（CR-049）每个版本仅在其当前实现通过自身的兼容判定与该 transport 必要公开流用例后映射到协议族；可共享参考映射与 fixture，不继承另一实现的 PASS，不按 SemVer 范围放行未测试版本；参考录制保留原版本与来源，不改标为新版本。
+> 每个适配器按 transport 维护协议族已知帧登记表，协议族表记录一个或多个参考 CLI 版本及各自的 tests/fixtures/protocol/<agent>/<reference-version>/known-frames.json、录制/schema/字段映射来源与 hash（由录制样例与官方文档汇总，含已知但忽略的辅助帧，如 Claude 的 rate_limit_event、system/task_*，Codex 的 remoteControl/status/changed、deprecationNotice）；只有不在登记表中的帧才产生 adapter.unknown_event（CR-003）。（CR-049）unknown_event 分类始终使用该 transport 的协议族已知帧登记表，不以当前实现已验证或公开组 PASS 为前提。协议族按受审 schema 互斥谓词选择，无 schema 的 transport 每构建仅一个活跃族；0 或多个 schema 族命中时公开组 NOT_RUN。仅公开字段准入要求当前实现通过自身核心兼容判定与实际 transport 必要公开流用例，授权携带 family_id；可共享参考映射与 fixture，不继承另一实现的 PASS，不按 SemVer 范围放行未测试版本；参考录制保留原版本与来源，不改标为新版本，非参考版本不要求另有本版本的录制或登记目录。
 
-### 3.3 AC-027-02 的 given（原 :1998）
+### 3.3 AC-027-02 的 given（`contracts/requirements.json`）
 
 改前：
 
 > 三个适配器各1份 fixture：插入1条不在该版本已知帧登记表中的 method/type 帧，并在已知事件中加入未知字段 `x_future`；另备删除未知帧的对照 fixture
 
-改后（只把“该版本已知帧登记表”具体化为经自身验证的族表）：
+改后：
 
-> 三个适配器各1份 fixture：插入1条不在该版本经自身实现验证所映射的协议族已知帧登记表中的 method/type 帧，并在已知事件中加入未知字段 `x_future`；另备删除未知帧的对照 fixture
+> 三个适配器各1份 fixture：插入1条不在该 transport 协议族已知帧登记表中的 method/type 帧，并在已知事件中加入未知字段 `x_future`；另备删除未知帧的对照 fixture
 
-`contracts/acceptance-scenarios.json:2572–2593` 的 TEST-027-02 没有重复逐版本路径措辞，判据“恰一条 unknown、保留原字节与 x_future、终态相同”继续成立，故不改。AC-011-05 的“版本绑定兼容 fixture”继续由实际版本→自身实现判定→族→参考 fixture/hash/字段路径完整关联，不需要改写；AC-014-05 逐字保留。
+### 3.4 AC-011-05 的 then（`contracts/requirements.json`）
 
-执行 `python3 tools/gen_spec_views.py` 生成 `docs/02-functional-spec.md` 与 `docs/18-traceability.md`；只有 docs/02 因这三处文字产生 diff，docs/18 的需求/AC/TEST/检查映射不变。ADR/CR 为新增锁外文档。本分支不更新 `contracts/baseline-lock.json`。
+改前：
+
+> 三家按§2.2白名单输出逐字段/顺序/身份相同；另经SendInput受理普通/大正文后从Persistence读用户块，正文/hash等于规范化原文（非文件引用提示），重放input_id与可关联的native回显不重复；DB_BUSY背压超过quiet不产生attempt.inactive，解除后真正静默到余下quiet才产生，取消仍可达；启动和结束工具均可查、未知能力显式null，secret/隐藏字段不入供API消费的公开读模型或公开对象；未结束Attempt即可读到已提交消息/活动；队列≤256/1MiB、段≤1MiB；重复无重块、旧epoch不更新当前活动；已提交块重启不丢，未提交尾段有缺口而非完整成功；fixture标product+synthetic/recorded来源，不称live；public_segments以(block_id,stream,first_offset)标识每次出现，artifact_id为可复用外键：不同消息相同正文各有独立块/段，同块不同offset的相同段均保留且可共享同artifact_id；重放原input_id、(attempt_id,native_stream,native_item_id,part)及段offset不新增块/段；001→002→003迁移后逐项核对外键、两类重复内容与重启重放幂等
+
+改后：
+
+> 三家按§2.2白名单输出逐字段/顺序/身份相同；另经SendInput受理普通/大正文后从Persistence读用户块，正文/hash等于规范化原文（非文件引用提示），重放input_id与可关联的native回显不重复；DB_BUSY背压超过quiet不产生attempt.inactive，解除后真正静默到余下quiet才产生，取消仍可达；启动和结束工具均可查、未知能力显式null，secret/隐藏字段不入供API消费的公开读模型或公开对象；未结束Attempt即可读到已提交消息/活动；队列≤256/1MiB、段≤1MiB；重复无重块、旧epoch不更新当前活动；已提交块重启不丢，未提交尾段有缺口而非完整成功；fixture标product+synthetic/recorded来源，不称live；public_segments以(block_id,stream,first_offset)标识每次出现，artifact_id为可复用外键：不同消息相同正文各有独立块/段，同块不同offset的相同段均保留且可共享同artifact_id；重放原input_id、(attempt_id,native_stream,native_item_id,part)及段offset不新增块/段；001→002→003迁移后逐项核对外键、两类重复内容与重启重放幂等；（CR-049）另断言公开流准入：以 Attempt 启动时 prepare 与执行闸门核对的同一事实为准，当前实现身份/help/schema/版本及当前套件摘要相符、核心兼容判定 Verified 且唯一协议族的实际 transport 自身必要公开用例全 PASS 才授权；实际 transport 等于 manifest 所选 transport 时使用其自身组，codex 实际 exec 而 manifest 选择 App Server 时还须同一实现的 exec 请求符合性与六类回放补充组全 PASS，两分支均不得借 App Server 公开 PASS 授权 exec；旧补丁列表外但自身验证通过的版本正常产出，裸版本字符串、同版本异 hash、旧套件摘要、跨 transport 证明均不能授权；核心 Pending/Failed/Undecided 按原规则拒绝新 Attempt，核心 Verified 而实际公开组 FAIL/NOT_RUN/缺项或族不唯一时 Agent 仍运行、仅公开通道 unsupported，诊断含实际版本、transport 与失败/NOT_RUN/缺失用例或待验原因；未提供或未映射的能力断言显式缺失且不伪造；已映射 schema 新增可选成员亦不能使公开组 PASS，运行时已映射公开对象出现受审键集外的键必须诊断并标不完整、不输出 complete；运行中变 Pending 保留既有授权与已提交块，仅公开组变化不写会话能力、不触发 Rebind/epoch 增长
+
+### 3.5 TEST-011-05 的 pass_criteria[0]（`contracts/acceptance-scenarios.json`）
+
+改前：
+
+> 三家按§2.2白名单输出逐字段/顺序/身份相同；另经SendInput受理普通/大正文后从Persistence读用户块，正文/hash等于规范化原文（非文件引用提示），重放input_id与可关联的native回显不重复；DB_BUSY背压超过quiet不产生attempt.inactive，解除后真正静默到余下quiet才产生，取消仍可达；启动和结束工具均可查、未知能力显式null，secret/隐藏字段不入供API消费的公开读模型或公开对象；未结束Attempt即可读到已提交消息/活动；队列≤256/1MiB、段≤1MiB；重复无重块、旧epoch不更新当前活动；已提交块重启不丢，未提交尾段有缺口而非完整成功；fixture标product+synthetic/recorded来源，不称live；public_segments以(block_id,stream,first_offset)标识每次出现，artifact_id为可复用外键：不同消息相同正文各有独立块/段，同块不同offset的相同段均保留且可共享同artifact_id；重放原input_id、(attempt_id,native_stream,native_item_id,part)及段offset不新增块/段；001→002→003迁移后逐项核对外键、两类重复内容与重启重放幂等
+
+改后：
+
+> 三家按§2.2白名单输出逐字段/顺序/身份相同；另经SendInput受理普通/大正文后从Persistence读用户块，正文/hash等于规范化原文（非文件引用提示），重放input_id与可关联的native回显不重复；DB_BUSY背压超过quiet不产生attempt.inactive，解除后真正静默到余下quiet才产生，取消仍可达；启动和结束工具均可查、未知能力显式null，secret/隐藏字段不入供API消费的公开读模型或公开对象；未结束Attempt即可读到已提交消息/活动；队列≤256/1MiB、段≤1MiB；重复无重块、旧epoch不更新当前活动；已提交块重启不丢，未提交尾段有缺口而非完整成功；fixture标product+synthetic/recorded来源，不称live；public_segments以(block_id,stream,first_offset)标识每次出现，artifact_id为可复用外键：不同消息相同正文各有独立块/段，同块不同offset的相同段均保留且可共享同artifact_id；重放原input_id、(attempt_id,native_stream,native_item_id,part)及段offset不新增块/段；001→002→003迁移后逐项核对外键、两类重复内容与重启重放幂等；（CR-049）另断言公开流准入：以 Attempt 启动时 prepare 与执行闸门核对的同一事实为准，当前实现身份/help/schema/版本及当前套件摘要相符、核心兼容判定 Verified 且唯一协议族的实际 transport 自身必要公开用例全 PASS 才授权；实际 transport 等于 manifest 所选 transport 时使用其自身组，codex 实际 exec 而 manifest 选择 App Server 时还须同一实现的 exec 请求符合性与六类回放补充组全 PASS，两分支均不得借 App Server 公开 PASS 授权 exec；旧补丁列表外但自身验证通过的版本正常产出，裸版本字符串、同版本异 hash、旧套件摘要、跨 transport 证明均不能授权；核心 Pending/Failed/Undecided 按原规则拒绝新 Attempt，核心 Verified 而实际公开组 FAIL/NOT_RUN/缺项或族不唯一时 Agent 仍运行、仅公开通道 unsupported，诊断含实际版本、transport 与失败/NOT_RUN/缺失用例或待验原因；未提供或未映射的能力断言显式缺失且不伪造；已映射 schema 新增可选成员亦不能使公开组 PASS，运行时已映射公开对象出现受审键集外的键必须诊断并标不完整、不输出 complete；运行中变 Pending 保留既有授权与已提交块，仅公开组变化不写会话能力、不触发 Rebind/epoch 增长
+
+**TEST-027-02 无需文字变更。** 它的 fixture/steps/pass_criteria 没有“该版本”或“经自身实现验证”的前提，纯回放、恰一条 unknown、保留原字节/x_future、终态相同的全部文字仍成立；修正后的 AC-027-02 given 与之相符。unknown 分类在验证前即可使用 transport 族表，不能等公开授权后才运行这个测试。AC-011-05 的“版本绑定兼容 fixture”仍由实际版本→自身实现判定→实际 transport/族→参考 fixture/hash/字段路径关联；新增 then 与 TEST 的判据把准入的正反例显式加严。AC-014-05 及 TEST-014-05 逐字保留。
+
+执行 `python3 tools/gen_spec_views.py` 更新生成视图；`docs/02-functional-spec.md` 含四个需求字符串的变化，`docs/18-traceability.md` 的 REQ/AC/TEST/检查映射不变。ADR/CR 为锁外文档。本分支不更新 `contracts/baseline-lock.json`。
 
 ## 4. CR-003 D1 条件逐项核对
 
@@ -75,9 +99,9 @@ Lead 已采纳研究推荐 **B+：当前实现的、含公开流专项断言的 
 
 | 条件 | 本 CR 如何满足 | 核对边界 |
 |---|---|---|
-| ① 仅细化 outline，或修正不一致/补齐缺项 | 修正逐版本物理目录与既有共享帧表、ADR-030 自动逐实现离线验证的关系；补齐 AC-011-05 公开流要求在 compat 准入中的证明。参考版本/原始来源和逐实现验证都保留 | §3 的两个 behavior 字符串和一个 given；没有重写整条需求或另建安装管理产品 |
-| ② 不删需求/AC，不改 required 为 degradable，不缩 release_targets | REQ/AC/TEST id 集合、数量、release_class/targets 与 check 归属原样；AC-011-05/014-05、REQ-027 全部判据仍在 | 语义差异记录仅三条；当前公开流 unsupported 不是把 required AC 降为可接受的 DEGRADED |
-| ③ 不放宽门禁、检查或证据规则 | 原六类 compat 全保留，追加 PublicPart/transport/digest 断言；禁止旧 hash/旧 suite/跨 transport 借 PASS。离线 probe+fixture 必需、live 独立不变；四份录制不冒充当前候选 live；72h/≥20 accepted 迭代、QA/Reviewer 独立与候选绑定不变 | `contracts/requirements.json:1961–1966,1998–2035`、`docs/10-acceptance.md:33–40`；没有修改 tests/check-plan.json、release-policy 或 gate。物理目录去重不删除来源/录制/hash/逐版本实现证明 |
+| ① 仅细化 outline，或修正不一致/补齐缺项 | 修正逐版登记/录制措辞与既有共享帧表、ADR-030 自动逐实现离线验证的冲突；补齐 AC-011-05 公开流要求在 compat 准入中的证明。参考版本/原始来源和逐实现验证都保留 | §3 的两个 behavior、一个 given、一个 then 和一个 pass_criteria 字符串；没有重写整条需求或另建安装管理产品 |
+| ② 不删需求/AC，不改 required 为 degradable，不缩 release_targets | REQ/AC/TEST id 集合、数量、release_class/targets 与 check 归属原样；AC-011-05/014-05、REQ-027 全部判据仍在 | 语义差异记录为 §3 五条，原 AC/TEST-011-05 判据全部保留并加严；当前公开流 unsupported 不是把 required AC 降为可接受的 DEGRADED |
+| ③ 不放宽门禁、检查或证据规则 | 原六类 compat 全保留，追加 PublicPart/transport/digest 断言；禁止旧 hash/旧 suite/跨 transport 借 PASS。离线 probe+fixture 必需、live 独立不变；四份录制不冒充当前候选 live；72h/≥20 accepted 迭代、QA/Reviewer 独立与候选绑定不变 | `contracts/requirements.json:1961–1966,1998–2035`、`docs/10-acceptance.md:33–40`；没有修改 tests/check-plan.json、release-policy 或 gate。非参考版本不再强制逐版录制，如 §2 明示；依据 REQ-027 决定 2/3、ADR-030 拒绝缺录制即 FAIL、known.rs 单表及 Claude 2.1.317 缺表的既有事实修正冲突，不豁免逐实现验证或正式 live。公开组与核心状态解耦保留 ADR-030 的原可用性语义 |
 | ④ 不改 CONTRACT 架构/交互 | Rust 原生优先、单写者/冻结候选、角色与 checkpoint、TUI/Web、五个 shell 入口、已接受后台任务与显式取消语义不变；无第四 Agent、外层循环或全局安装命令 | CONTRACT 文件字节保持；S2 只命名 C' 检查环境，生命周期改变另按既有双审规则验证 |
 
 **批准前提仍是独立 Review PASS，再由 CTO 填真实会话引用并 APPROVED/relock。** 草稿自测和临时副本不满足这一前提，不在 reports/ 伪造审查记录。若独立审查证实族表方案删除了既有证据义务，必须修订本设计；不能直接沿用 D1。
@@ -91,14 +115,14 @@ Lead 已采纳研究推荐 **B+：当前实现的、含公开流专项断言的 
 采用 CR-041/CR-042 的 DRAFT 证明流程（`docs/cr/CR-041-codex-bounded-items.md:35–39`；`docs/cr/CR-042-m4-prebuilt-fixture.md:166–168`）：
 
 1. 在分支运行改前 bundle 与生成视图，记录结果。
-2. 仅在本任务以 `mktemp -d -p /home/ai/dev cr049-proof-XXXXXX` 创建并登记的 scratch 副本临时改为 APPROVED，运行 `python3 tools/baseline.py relock --cr docs/cr/CR-049-public-stream-admission.md` 和 `bash scripts/check.sh --bundle`。该批准文字只表示机械实验，不能作为审查/批准证据；不改变工作分支的锁。
+2. 仅在本任务以 `mktemp -d -p /home/ai/dev cr049-fix1-proof-XXXXXX` 创建并登记的 scratch 副本临时改为 APPROVED，运行 `python3 tools/baseline.py relock --cr docs/cr/CR-049-public-stream-admission.md` 和 `bash scripts/check.sh --bundle`。该批准文字只表示机械实验，不能作为审查/批准证据；不改变工作分支的锁。
 3. 记录命令、退出码与源码输入摘要；核对自建目录的精确路径和归属后删除，收取本任务启动的全部进程。
 4. 在 DRAFT 分支运行 `bash scripts/check.sh --bundle`；报告已改 requirements 而 rev36 锁未变导致的 baseline mismatch，不隐藏失败或把 scratch 的 PASS 说成分支 PASS。
 
-本次执行结果由同目录 `validation-summary.json` 记录，提交前核对原始日志。正文不预报退出码；最终委派报告逐项列出实际结果。分支不 push、不建 PR、不改 taskboard；不运行 Agent CLI（包括 help/version）、模型回合、安装更新或服务操作。
+本次执行结果由同目录 `fix1-validation-summary.json` 记录，提交前核对原始日志。正文不预报退出码；最终委派报告逐项列出实际结果。分支不 push、不建 PR、不改 taskboard；不运行 Agent CLI（包括 help/version）、模型回合、安装更新或服务操作。
 
 ## 6. 移交与开放问题
 
-本草稿与 ADR-043、锁定文字及生成视图提交后停止，由 lead 安排独立设计审查与 D1 批准。批准后才在正式分支 relock、冻结实施候选并按检查计划验收；不得把本分支预期 baseline mismatch 当已通过基线。
+round 1 两位 Reviewer 的 CR049-100..105、200..209 均按 lead 1–10 项裁定修复，无延期（位置映射见本次委派报告）。本草稿与 ADR-043、锁定文字及生成视图提交后停止，由 lead 安排修复复审与 D1 批准。批准后才在正式分支 relock、冻结实施候选并按检查计划验收；不得把本分支预期 baseline mismatch 当已通过基线。
 
 默认方案已确定 B+，不再征询。剩余工程未知：Codex 展示元数据与 delta 的关系默认保持不完整/unsupported；当前版本是否共享四族由自身专项判定与四个录制决定；稀有 compact/wait 未观测则 unknown，不无限消耗 quota；S2 负责 C' 闭包和一次取消，按生命周期双审。均见 ADR-043“移交与待确认项”。这些工程调查归 CTO/Commander；只有改变 §4 所列所有者边界才升级所有者。
