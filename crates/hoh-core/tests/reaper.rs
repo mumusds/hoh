@@ -8,6 +8,10 @@
 //! accepts and ignores libtest's arguments, filters by name, and exits non-zero when any test failed. No `unwrap` or
 //! `expect`: clippy's allowance for tests does not reach a binary without the harness.
 
+// No SQLite outside hoh-core::persistence (AC-062-05; see clippy.toml), and no unsafe code (no FFI way around it).
+#![forbid(clippy::disallowed_methods)]
+#![forbid(unsafe_code)]
+
 use hoh_core::spawn::{Direct, Pass, REAPER_WAIT, become_subreaper, hold, reap};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
