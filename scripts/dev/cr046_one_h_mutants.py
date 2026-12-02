@@ -22,6 +22,10 @@ Mutants (the review rounds' reproductions, anchors unchanged):
 - OWN-write-other (Codex r3, a documented limit): a no-op `UPDATE runs SET revision=revision` on a second connection
   between two named reads; no answer changes.
 - NEW-dup-other (fix5 control): TaskRework also runs on a second connection and that answer is used.
+- X01..X18 (fix7, CR046F6-01): CR046I-400's shape at every inventory read after H, numbered as S01..S18 (inventory
+  index; X07 is inventory read 8 counting H as 1). The read still runs on the getRun connection (registered
+  statement, same text in the trace); then a raw read-only connection opened after H runs the same SQL text at the
+  same parameters (no registered prepare, no trace) and its answer replaces the read's.
 
 usage:
   cr046_one_h_mutants.py prepare --commit REV --export FRESH_DIR
@@ -59,7 +63,100 @@ pub(super) fn reviewer_other(conn: &Connection) -> Result<Connection, PersistErr
     other.busy_timeout(std::time::Duration::from_secs(10)).map_err(super::sqlite_error)?;
     Ok(other)
 }
+pub(super) fn reviewer_raw_other(conn: &Connection, id: &str) -> Result<Option<Connection>, PersistError> {
+    if !reviewer_mutant(id) {
+        return Ok(None);
+    }
+    eprintln!("REVIEW_MUTATION_APPLIED {id}");
+    reviewer_other(conn).map(Some)
+}
+pub(super) fn reviewer_text(name: &str) -> String {
+    super::query_sql::debug_registered_sql(name).expect("a registered statement")
+}
 '''
+
+TEAM_SQL = ('"SELECT revision, config_json FROM team_revisions WHERE project_id = ?1 AND state = \'APPLIED\' '
+            'ORDER BY revision DESC LIMIT 1"')
+SERVING = ('|r| Ok(super::ui::UiIndexStatus { generation: r.get(0)?, indexed_through: r.get(1)?, '
+           'target_watermark: r.get(2)?, index_ready: r.get(3)?, pending_seq: None, pending_key: None })')
+
+
+def other_read(mid: str, var: str, ty: str, sql: str, params: str, mapper: str, optional: bool = True,
+               tail: str = '') -> str:
+    """CR046I-400's shape: the read already ran on the getRun connection; a raw read-only connection opened
+    now (after H) runs the same SQL text at the same parameters, and its answer replaces the read's."""
+    if not sql.startswith('"'):
+        sql = f'&super::ui_projection::reviewer_text("{sql}")'
+    query = f'other.query_row({sql}, {params}, {mapper})'
+    if optional:
+        query = f'rusqlite::OptionalExtension::optional({query})'
+    typed = f': {ty}' if ty else ''
+    return (f'    let {var}{typed} = match super::ui_projection::reviewer_raw_other(conn, "{mid}")? {{\n'
+            f'        Some(other) => {query}.map_err(super::sqlite_error)?{tail},\n'
+            f'        None => {var},\n'
+            f'    }};\n')
+
+
+# X01..X18: (inventory index, file, anchor the code goes before, code). The anchors follow each read's statement.
+OTHER_READS = [
+    (1, 'team.rs', '    let (team_revision, config) = match latest {\n',
+     other_read('X01', 'latest', 'Option<(i64, String)>', TEAM_SQL, 'params![project_id]',
+                '|r| Ok((r.get(0)?, r.get(1)?))')),
+    (2, 'ui_projection.rs', '    if watermark != max {\n',
+     other_read('X02', 'max', 'i64', 'Watermark', '[]', '|r| r.get(0)', optional=False)),
+    (3, 'ui_projection.rs', '    #[cfg(debug_assertions)]\n    debug_pause_ui_projection(run_id, '
+        'DebugUiProjectionReadPoint::BeforeIndexStatus);\n',
+     other_read('X03', 'spec', 'Option<UiSpecIdentity>', 'UiRunSpec', 'params![run_id]',
+                '|r| Ok(UiSpecIdentity { id: Some(r.get::<_, String>(0)?), revision: Some(r.get::<_, i64>(1)?), '
+                'sha256: Some(r.get::<_, String>(2)?) })')),
+    (4, 'ui_projection.rs', '    serving.index_ready &= serving.indexed_through >= watermark;\n',
+     other_read('X04', 'mut serving', '', 'ServingGeneration', '[]', SERVING, tail='.unwrap_or_default()')
+     .replace('None => mut serving', 'None => serving')),
+    (5, 'ui_projection.rs', '    Ok(match found {\n        Some((Some(run_id), Some(candidate_id), Some(commit), '
+        'Some(seq))) => UiBaseline {',
+     other_read('X05', 'found', 'Option<BaselineFactRow>', 'UiProjectBaselineAtH',
+                'params![generation, project_id, watermark]', '|r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))')),
+    (6, 'ui_projection.rs', '    let Some(raw) = raw else {\n',
+     other_read('X06', 'raw', 'Option<String>', 'UiEventPayloadAtH',
+                'params![child_id(run_id, "baseline"), watermark]', '|r| r.get(0)')),
+    (7, 'ui_projection.rs', '    let tested: Option<Value> = tested_raw.and_then(',
+     other_read('X07', 'tested_raw', 'Option<String>', 'UiEventPayloadAtH',
+                'params![child_id(run_id, "baseline/commands"), watermark]', '|r| r.get(0)')),
+    (8, 'ui_projection.rs', '    let any_unsettled = unsettled.unwrap_or(0) > 0;\n',
+     other_read('X08', 'unsettled', 'Option<i64>', 'UiRunBaselineUnsettledAtH',
+                'params![generation, run_id, watermark]', '|r| r.get(0)')),
+    (9, 'ui_projection.rs', '            asked.is_none()\n',
+     other_read('X09', 'asked', 'Option<String>', 'UiEventPayloadAtH',
+                'params![child_id(run_id, "baseline_tests/question"), watermark]', '|r| r.get(0)')),
+    (10, 'ui_projection.rs', '    let Some((seq, kind, raw, created_at)) = latest else {\n',
+     other_read('X10', 'latest', 'Option<(i64, String, String, String)>', 'UiRunLastActivityAtH',
+                'params![generation, run_id, watermark]', '|r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))')),
+    (11, 'ui_task.rs', '    if watermark > current_max {\n',
+     other_read('X11', 'current_max', 'i64', 'Watermark', '[]', '|r| r.get(0)', optional=False)),
+    (12, 'ui_task.rs', '    stats.rows_read += usize::from(serving.generation != 0);\n',
+     other_read('X12', 'serving', '', 'ServingGeneration', '[]', SERVING, tail='.unwrap_or_default()')),
+    (13, 'ui_task.rs', '    stats.rows_read += usize::from(winner.is_some());\n',
+     other_read('X13', 'winner', 'Option<Option<String>>', 'TaskWinnerAtH',
+                'params![serving.generation, run_id, watermark]', '|r| r.get(0)')),
+    (14, 'ui_task.rs', '    stats.rows_read += usize::from(state.is_some());\n',
+     other_read('X14', 'state', 'Option<String>', 'TaskStateAtH', 'params![serving.generation, id, watermark]',
+                '|r| r.get(1)')),
+    (15, 'ui_task.rs', '    stats.rows_read += usize::from(task.is_some());\n',
+     '    let reviewer_state = task.as_ref().map(|(_, t)| t.state.clone()).unwrap_or_default();\n'
+     + other_read('X15', 'task', 'Option<(String, TaskMeta)>', 'ImmutableTaskMeta', '[&id]',
+                  '|r| Ok((r.get(0)?, TaskMeta { task_id: id.clone(), state: reviewer_state.clone(), '
+                  'role: r.get(1)?, writer: r.get(2)?, kind: r.get(3)? }))')),
+    (16, 'ui_task.rs', '    if !serving.index_ready || serving.indexed_through < watermark {\n'
+         '        return Err(PersistError::Busy("index_rebuilding".to_owned()));',
+     other_read('X16', 'serving', '', 'ServingGeneration', '[]', SERVING, tail='.unwrap_or_default()')),
+    (17, 'ui_task.rs', '    if let Some(raw) = work {\n',
+     other_read('X17', 'work', 'Option<String>', 'TaskWorkOf',
+                'params![serving.generation, task.task_id, super::spec_review::OPENED, 0, watermark]',
+                '|row| row.get(4)')),
+    (18, 'ui_task.rs', '    stats.rows_read += usize::from(rework.is_some());\n',
+     other_read('X18', 'rework', 'Option<i64>', 'TaskRework',
+                'params![serving.generation, task.task_id, "task.rework", 0, watermark]', '|row| row.get(0)')),
+]
 
 
 class Export:
@@ -254,6 +351,14 @@ def inject(x: Export) -> list[dict]:
 ''')
     mutants.append({'id': 'NEW-dup-other', 'what': 'TaskRework also runs on a second connection and that answer is '
                     'used'})
+    # Fix7 (CR046F6-01): CR046I-400's shape at every inventory read after H.
+    reads = inventory(x.root)
+    for index, file, anchor, code in OTHER_READS:
+        key, _, _, stmt = reads[index]
+        x.before(file, anchor, code)
+        mutants.append({'id': f'X{index:02d}', 'what': f'inventory read {index + 1} ({key}/{stmt}): after it ran on '
+                        'the getRun connection, a raw connection opened after H runs the same SQL text at the same '
+                        'parameters and its answer replaces the read\'s'})
     rel = f'{PERSISTENCE}/ui_projection.rs'
     x.out[rel] += HELPER
     return mutants
