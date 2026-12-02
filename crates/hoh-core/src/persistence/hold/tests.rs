@@ -4329,3 +4329,35 @@ fn s2_fix4_trace_builds_chain_facts_in_its_derivations_only() -> R {
     assert_eq!(scan_chain_facts_guard(&base), Vec::<String>::new());
     Ok(())
 }
+
+/// Codex's two round-3 spellings (M4T06S2-400), verbatim from its mutants E and F: a helper in the module that owns
+/// ChainFacts' fields rewrites a result's facts by a tuple assignment, or by a macro that takes the field's name.
+const R3_TUPLE: &str = "fn reviewer_rederive(mut f: ChainFacts) -> ChainFacts {\n    (f.broken,) = (false,);\n    f\n}";
+const R3_MACRO: &str = "macro_rules! reviewer_set_fact {\n    ($f:ident, $field:ident) => { $f.$field = false; };\n}\nfn reviewer_rederive(mut f: ChainFacts) -> ChainFacts {\n    reviewer_set_fact!(f, broken);\n    f\n}";
+
+/// DC-T06S2d items 1 and 2 (M4T06S2-400): where ChainFacts' fields are visible, Codex's two round-3 spellings are
+/// rejected.
+#[test]
+fn s2_fix5_the_r3_spellings_are_rejected() -> R {
+    let base = product_sources()?;
+    for (what, code) in [("a tuple assignment", R3_TUPLE), ("a macro", R3_MACRO)] {
+        let mut sources = base.clone();
+        let entry = sources
+            .iter_mut()
+            .find(|(p, _)| p.ends_with("hoh-core/src/trace.rs"))
+            .ok_or("trace.rs")?;
+        let changed = entry.1.replacen(
+            "pub fn labelled_nodes(",
+            &format!("{code}\n\npub fn labelled_nodes("),
+            1,
+        );
+        assert_ne!(changed, entry.1, "trace.rs has labelled_nodes");
+        entry.1 = changed;
+        let found = scan_chain_facts_guard(&sources);
+        assert!(
+            found.iter().any(|v| v.contains("trace.rs")),
+            "M4T06S2-400: {what} must be rejected: {found:?}"
+        );
+    }
+    Ok(())
+}
