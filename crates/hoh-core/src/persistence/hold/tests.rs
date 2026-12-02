@@ -519,6 +519,7 @@ async fn raw_sql_around_the_insert_function_meets_the_backstop_trigger() -> R {
 }
 
 /// The workspace's product sources (hoh-core and hoh-app), test files and inline test modules left out: (path, text).
+/// Fails when a source holds a character no Rust token holds ([`unknown_characters`]).
 fn product_sources() -> R<Vec<(PathBuf, String)>> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut found = Vec::new();
@@ -537,6 +538,12 @@ fn product_sources() -> R<Vec<(PathBuf, String)>> {
                 && path.file_name().is_some_and(|n| n != "tests.rs")
             {
                 let text = std::fs::read_to_string(&path)?;
+                // The guards read no source with a character no Rust token holds (M4T06S2-500): they refuse it.
+                let unknown =
+                    unknown_characters(&path.display().to_string(), &text, &rust_tokens(&text));
+                if !unknown.is_empty() {
+                    return Err(unknown.join("\n").into());
+                }
                 found.push((path, product_view(&text)));
             }
         }
@@ -1488,12 +1495,90 @@ fn debug_fixture_seams_stay_out_of_the_production_call_graph() -> R {
 
 /// One token of Rust source as the source guards read it (D-S1-1): an identifier, keyword or number, one punctuation
 /// character, or a literal (string, raw string, byte string, char) kept whole and never read as code. Comments are no
-/// tokens.
+/// tokens. An identifier is read whole by Rust's rules (M4T06S2-500): `_` or XID_Start, then XID_Continue, so a combining
+/// mark or a zero-width joiner continues it; a raw identifier `r#name` is the identifier `name` (its token starts at the
+/// `r`). A character outside comments and literals that is no whitespace and that no token starts with is `Unknown`:
+/// never punctuation or whitespace, and the guards that read it refuse it ([`unknown_characters`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tok<'a> {
     Ident(&'a str),
     Punct(char),
     Literal(&'a str),
+    Unknown(char),
+}
+
+/// Rust's whitespace: Pattern_White_Space (the Reference's lexical structure). Other Unicode spaces are no whitespace
+/// to rustc.
+fn rust_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n'
+            | '\u{b}'
+            | '\u{c}'
+            | '\r'
+            | ' '
+            | '\u{85}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'
+            | '\u{2029}'
+    )
+}
+
+/// Whether `c` starts a Rust identifier (`_` or XID_Start) or, with `start` false, continues one (XID_Continue). A number
+/// starts as an ASCII digit and continues as an identifier does, so its suffix is part of it. Non-ASCII characters are
+/// read by the Unicode tables of the regex crate.
+fn ident_char(c: char, start: bool) -> bool {
+    static XID: std::sync::LazyLock<[regex::Regex; 2]> = std::sync::LazyLock::new(|| {
+        [r"\A\p{XID_Start}\z", r"\A\p{XID_Continue}\z"]
+            .map(|p| regex::Regex::new(p).unwrap_or_else(|e| panic!("{p}: {e}")))
+    });
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || c == '_'
+    } else {
+        XID[usize::from(!start)].is_match(c.encode_utf8(&mut [0; 4]))
+    }
+}
+
+/// The end of the identifier or number that starts at byte `i` of `text`.
+fn ident_end(text: &str, i: usize) -> usize {
+    let mut end = i;
+    for c in text[i..].chars() {
+        if !ident_char(c, end == i) {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    end
+}
+
+/// `s` for a message: printable ASCII as it is, every other character escaped (`\u{301}`), so an invisible one shows.
+fn escaped(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c.to_string()
+            } else {
+                c.escape_unicode().to_string()
+            }
+        })
+        .collect()
+}
+
+/// The characters of `text` that no Rust token holds ([`Tok::Unknown`] among `tokens`, its tokens), one line each:
+/// `<name>:<line>: an unknown character \u{..}`. The source guards refuse them (M4T06S2-500).
+fn unknown_characters(name: &str, text: &str, tokens: &[Token<'_>]) -> Vec<String> {
+    tokens
+        .iter()
+        .filter_map(|t| match t.tok {
+            Tok::Unknown(c) => Some(format!(
+                "{name}:{}: an unknown character {}",
+                line_of(text, t.at),
+                c.escape_unicode()
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A token and its byte offset in the text.
@@ -1517,23 +1602,35 @@ fn rust_tokens(text: &str) -> Vec<Token<'_>> {
                 });
             }
             i = next;
-        } else if c.is_alphanumeric() || c == '_' {
-            let start = i;
-            while let Some(c) = text[i..].chars().next()
-                && (c.is_alphanumeric() || c == '_')
-            {
-                i += c.len_utf8();
-            }
+        } else if text[i..].starts_with("r#")
+            && text[i + 2..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_ascii_digit() && ident_char(c, true))
+        {
+            let end = ident_end(text, i + 2);
             out.push(Token {
-                tok: Tok::Ident(&text[start..i]),
-                at: start,
+                tok: Tok::Ident(&text[i + 2..end]),
+                at: i,
             });
+            i = end;
+        } else if ident_char(c, true) {
+            let end = ident_end(text, i);
+            out.push(Token {
+                tok: Tok::Ident(&text[i..end]),
+                at: i,
+            });
+            i = end;
         } else {
-            if !c.is_whitespace() {
-                out.push(Token {
-                    tok: Tok::Punct(c),
-                    at: i,
-                });
+            let tok = if "!#$%&'()*+,-./:;<=>?@[]^{|}~".contains(c) {
+                Some(Tok::Punct(c))
+            } else if rust_whitespace(c) {
+                None
+            } else {
+                Some(Tok::Unknown(c))
+            };
+            if let Some(tok) = tok {
+                out.push(Token { tok, at: i });
             }
             i += c.len_utf8();
         }
@@ -1541,14 +1638,16 @@ fn rust_tokens(text: &str) -> Vec<Token<'_>> {
     out
 }
 
-/// `tokens` as one comparable string: single spaces between tokens, every literal as `<literal>`.
+/// `tokens` as one comparable string: single spaces between tokens, every literal as `<literal>`, every character
+/// outside printable ASCII escaped ([`escaped`]).
 fn token_shape(tokens: &[Token<'_>]) -> String {
     tokens
         .iter()
         .map(|t| match t.tok {
-            Tok::Ident(s) => s.to_owned(),
+            Tok::Ident(s) => escaped(s),
             Tok::Punct(c) => c.to_string(),
             Tok::Literal(_) => "<literal>".to_owned(),
+            Tok::Unknown(c) => c.escape_unicode().to_string(),
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -4059,7 +4158,7 @@ fn derivation_violations(body: &[Token<'_>], text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for (k, token) in body.iter().enumerate() {
         let what = match token.tok {
-            Tok::Ident(w) if !DERIVATION_WORDS.contains(&w) => Some(format!("`{w}`")),
+            Tok::Ident(w) if !DERIVATION_WORDS.contains(&w) => Some(format!("`{}`", escaped(w))),
             // A macro call: a name, `!` and a group (`a != b` is none); `matches!` only with parentheses.
             Tok::Punct('!')
                 if k > 0
@@ -4073,7 +4172,7 @@ fn derivation_violations(body: &[Token<'_>], text: &str) -> Vec<String> {
             {
                 Some(format!(
                     "the macro `{}!`",
-                    text[body[k - 1].at..token.at].trim()
+                    escaped(text[body[k - 1].at..token.at].trim())
                 ))
             }
             Tok::Punct(c @ ('#' | '$' | '\'')) => Some(format!("`{c}`")),
@@ -4096,13 +4195,27 @@ fn derivation_violations(body: &[Token<'_>], text: &str) -> Vec<String> {
 
 /// The violations of `trace/facts.rs` text `text` (DC-T06S2d item 2), one line each: an item that is not the pinned one
 /// at its place ([`FACTS_ITEMS`]), a missing or a further item, and each token of a derivation's body outside its
-/// vocabulary ([`derivation_violations`]). Fails closed: text that does not split into items is one violation.
+/// vocabulary ([`derivation_violations`]). Anywhere in it, a character no Rust token holds ([`unknown_characters`]) and
+/// a raw identifier (`r#false` names a binding, not the literal) are violations too (M4T06S2-500). Fails closed: text
+/// that does not split into items is one violation more.
 fn facts_violations(text: &str) -> Vec<String> {
     let tokens = rust_tokens(text);
+    let mut out = unknown_characters("trace/facts.rs", text, &tokens);
+    for t in &tokens {
+        if let Tok::Ident(w) = t.tok
+            && text[t.at..].starts_with("r#")
+        {
+            out.push(format!(
+                "trace/facts.rs:{}: a raw identifier `r#{}`",
+                line_of(text, t.at),
+                escaped(w)
+            ));
+        }
+    }
     let Some(items) = top_items(&tokens) else {
-        return vec!["trace/facts.rs: does not split into items".to_owned()];
+        out.push("trace/facts.rs: does not split into items".to_owned());
+        return out;
     };
-    let mut out = Vec::new();
     let mut shapes = Vec::new();
     for (start, end) in items {
         let item = &tokens[start..=end];
@@ -4439,6 +4552,8 @@ fn s2_fix5_trace_facts_holds_exactly_its_items() -> R {
 /// 2. `persistence/evidence_page.rs` does not call `evidence_facts` and `result_facts` exactly once each, or names a
 ///    label, a status or a candidate state itself.
 /// 3. `persistence/snapshot.rs` (the acceptance count) does not call `result_facts` exactly once.
+///
+/// In any of the three, a character no Rust token holds is one too ([`unknown_characters`], M4T06S2-500).
 fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
     let calls = |text: &str, f: &str| {
         let tokens = rust_tokens(text);
@@ -4451,6 +4566,20 @@ fn scan_chain_facts_guard(sources: &[(PathBuf, String)]) -> Vec<String> {
     let mut seen = (false, false, false);
     for (path, text) in sources {
         let name = path.display();
+        if [
+            "hoh-core/src/trace.rs",
+            "persistence/evidence_page.rs",
+            "persistence/snapshot.rs",
+        ]
+        .iter()
+        .any(|f| path.ends_with(f))
+        {
+            out.extend(unknown_characters(
+                &name.to_string(),
+                text,
+                &rust_tokens(text),
+            ));
+        }
         if path.ends_with("hoh-core/src/trace.rs") {
             seen.0 = true;
             for lit in literals(text) {
