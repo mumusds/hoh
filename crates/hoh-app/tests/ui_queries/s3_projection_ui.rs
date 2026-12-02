@@ -616,11 +616,17 @@ async fn s3_get_run_one_h_barrier_holds_same_watermark_across_concurrent_accept(
                             run_id: Some(r_cur.clone()),
                             event_id: child_id(&r_cur, "baseline/process/0/barrier"),
                             kind: ProducedEventKind::RunBaselineProcess,
+                            // FLAKE-2: a record the host cannot settle, so it stays open: a
+                            // recorded pid without its boot id and start id is Unverifiable (host
+                            // control.rs settle_baseline: "an incomplete record ... gets no signal
+                            // and stays open"). The pid is above any pid_max (at most 2^22), so no
+                            // process ever has it.
                             payload: json!({
                                 "run_id": r_cur,
                                 "index": 0,
                                 "nonce": "barrier",
-                                "command": "cargo test"
+                                "command": "cargo test",
+                                "pid": i64::from(i32::MAX)
                             }),
                             intent: Intent::Progress,
                         },
