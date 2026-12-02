@@ -88,6 +88,99 @@ fn shows(kept: &Kept, text: &str) -> bool {
 }
 
 #[test]
+fn what_follows_native_stderr_that_stopped_mid_line_starts_on_a_line_of_its_own() {
+    // FLAKE-4 (ADR-031 设计修正 2, C: each of the client's words is a line of its own): native stderr written first,
+    // up to the middle of a line or to its end; then each kind of line. Native bytes stay as they are.
+    for kind in ["own", "progress", "front", "exit"] {
+        for native in [b"unfinished".as_slice(), b"finished\n"] {
+            let kept = Kept::default();
+            let writer = kept.writer();
+            writer.forwarding("A", PathBuf::from("/p/.hoh/attempts/A"));
+            let until = Instant::now() + Duration::from_secs(5);
+            assert_eq!(writer.native("A", &native[..3], until), 3);
+            assert_eq!(writer.native("A", &native[3..], until), native.len() - 3);
+            assert!(writer.flushed(until));
+            let words = match kind {
+                "own" => {
+                    writer.own("hoh: diagnostic");
+                    "hoh: diagnostic\n"
+                }
+                "progress" => {
+                    writer.progress("#1 run.progress");
+                    "#1 run.progress\n"
+                }
+                "front" => {
+                    writer.front("hoh: signal");
+                    "hoh: signal\n"
+                }
+                _ => {
+                    writer.unread("A", 7);
+                    writer.exit(&[], Duration::from_secs(5));
+                    "hoh: 至少 7 字节原生 stderr 未显示，见 /p/.hoh/attempts/A/\n"
+                }
+            };
+            assert!(shows(&kept, words));
+            let separator = if native.ends_with(b"\n") { "" } else { "\n" };
+            assert_eq!(
+                kept.text(),
+                format!("{}{separator}{words}", String::from_utf8_lossy(native)),
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_short_write_of_the_newline_after_native_stderr_is_resumed_without_losing_a_byte() {
+    let kept = Kept::default();
+    let writer = kept.writer();
+    let until = Instant::now() + Duration::from_secs(5);
+    assert_eq!(writer.native("A", b"native", until), 6);
+    assert!(writer.flushed(until));
+    *kept
+        .breaks_after
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(1);
+    writer.own("hoh: kept");
+    let mut queue = writer.locked();
+    while !queue.ended {
+        let left = until.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "the sink did not break");
+        queue = writer.changed.wait_timeout(queue, left).unwrap().0;
+    }
+    drop(queue);
+    kept.broken.store(false, Ordering::SeqCst);
+    writer.exit(&[], Duration::from_secs(5));
+    assert_eq!(kept.text(), "native\nhoh: kept\n");
+}
+
+#[test]
+fn the_exits_notice_after_the_native_unit_being_written_starts_on_a_line_of_its_own() {
+    let kept = Kept::default();
+    kept.held.store(true, Ordering::SeqCst);
+    let writer = kept.writer();
+    writer.forwarding("A", PathBuf::from("/p/.hoh/attempts/A"));
+    let until = Instant::now() + Duration::from_secs(5);
+    assert_eq!(writer.native("A", &[b'n'; 2 * UNIT], until), 2 * UNIT);
+    while writer.locked().unit_end.is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let writing = writer.locked().unit_end.is_some();
+    writer.close(&[]);
+    kept.held.store(false, Ordering::SeqCst);
+    writer.wait(Instant::now() + Duration::from_secs(5), &|| None);
+    assert!(writing, "the sink did not hold a native unit");
+    assert_eq!(
+        kept.text(),
+        format!(
+            "{}\nhoh: 至少 {UNIT} 字节原生 stderr 未显示，见 /p/.hoh/attempts/A/\n",
+            "n".repeat(UNIT)
+        )
+    );
+    assert!(kept.writes.lock().unwrap().iter().all(|&n| n <= UNIT));
+}
+
+#[test]
 fn the_writer_writes_in_units_of_at_most_pipe_buf_and_nothing_splits_a_unit() {
     // C: one thread writes fd 2, in units of at most 4 KiB, a unit finished before the next; the client's own words,
     // progress and native stderr said from several threads come out whole, in the order queued.

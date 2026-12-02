@@ -3,7 +3,9 @@
 //! queued to it: `say!`, the signal state's messages and the follow's lines and native stderr ([`crate::forward`]).
 //! It writes in units of at most [`UNIT`] (`PIPE_BUF`), each finished at its offset after a short write before the next,
 //! and waits for room with poll(2) on EAGAIN, never changing fd 2's `O_NONBLOCK`; so no unit is ever split by another
-//! write.
+//! write. Native stderr is written as it is; whatever follows native stderr that stopped in the middle of a line (the
+//! client's own words, a progress line, rule 2's sentence) begins with a newline in its first unit, so it is a line of
+//! its own (FLAKE-4).
 //!
 //! Two kinds of content: the client's own words (diagnostics, conclusions, rule 2's sentence, the exit's sentences) are
 //! never dropped and have no byte budget; the follow's per-event progress and the native stderr share [`BUDGET`]: a
@@ -96,6 +98,8 @@ struct Queue {
     offset: usize,
     /// Where the unit the writer is writing ends in the first entry, while it writes one.
     unit_end: Option<usize>,
+    /// The last byte written was native stderr's and not a newline: the next entry of another kind begins with one.
+    mid_line: bool,
     /// The writer's thread ended (a panic, or fd 2 that cannot be written).
     ended: bool,
     /// The exit replaced an ended writer with one of its own (once).
@@ -258,16 +262,22 @@ impl Writer {
                 // Where a test holds the writer with entries queued, none begun (debug builds only).
                 crate::debug_hold::at("stderr-writer");
             }
-            let unit = {
+            // The unit; whether it is native stderr; and whether it begins with the newline that ends the native line
+            // written before it, which is no byte of its entry (the offset counts the entry's bytes only).
+            let (unit, native, mut separator) = {
                 let mut queue = self.locked();
                 let start = queue.offset;
                 let Some(first) = queue.entries.front() else {
                     continue;
                 };
-                let end = first.bytes().len().min(start + UNIT);
-                let unit = first.bytes()[start..end].to_vec();
+                let native = matches!(first, Entry::Native { .. });
+                let separator = usize::from(start == 0 && !native && queue.mid_line);
+                let end = first.bytes().len().min(start + UNIT - separator);
+                let mut unit = Vec::with_capacity(separator + end - start);
+                unit.extend(std::iter::repeat_n(b'\n', separator));
+                unit.extend_from_slice(&first.bytes()[start..end]);
                 queue.unit_end = Some(end);
-                unit
+                (unit, native, separator)
             };
             // Where a test sees that a unit is being written (debug builds only).
             crate::debug_hold::mark("stderr-unit", "");
@@ -276,8 +286,13 @@ impl Writer {
                 match sink.write(&unit[done..]) {
                     Ok(0) => return,
                     Ok(n) => {
-                        done += n;
-                        self.locked().offset += n;
+                        let written = n.min(unit.len() - done);
+                        let separated = written.min(separator);
+                        separator -= separated;
+                        let mut queue = self.locked();
+                        queue.offset += written - separated;
+                        queue.mid_line = native && unit[done + written - 1] != b'\n';
+                        done += written;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => return,
