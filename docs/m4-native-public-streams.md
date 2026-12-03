@@ -247,12 +247,14 @@ fixture 在族表中声明的族、transport、参考版本与 sha256，再回�
 - 键集外的键、已映射键的类型不符、未审变体、缺少受审 `required` 成员（投影读取的标识与正文，如工具调用 id、
   item id、delta 的 `itemId`/`delta`、文本块的 `text`、App Server userMessage 的 `content`、exec 已完成命令的
   `aggregated_output`、Pi 工具结束的 `result` 及其 `content`）或超出深度：该帧不投影任何内容；按 `(attempt, frame_kind)`
-  聚合一条 `unreviewed_native_shape` 诊断，首条正文只列路径、键名、类型与变体名，不含字段值或原始帧；该帧能指名的每个
-  块各得一条 `public.gap`（原因同名，`first_offset` 为该块已发布的长度，`complete=false`），无法指名块时在接收位置记一条
-  gap。流式文本块因此被“污染”：尚未发布的保留尾部与待合并文本直接丢弃，之后的增量与最终快照都不再发布，该块永不完整；
-  此前已发布的前缀保留。
-- 只有族登记表既不审查、也未登记为不投影的帧仍是原来的 `private_or_unmapped_native_frame`，且不再投影（例如没有
-  subtype 的 Claude `result`）。
+  聚合一条 `unreviewed_native_shape` 诊断，首条正文只列路径、键名与类型（未审变体只写判别键的位置，不写其标签值），
+  不含字段值或原始帧；该帧能指名的每个块各得一条 `public.gap`（原因同名，`first_offset` 为该块已发布的长度，
+  `complete=false`），无法指名块时在接收位置记一条 gap；块的标识若不是安全判别值（超过 128 字节或含控制字符），也不用它
+  指名，gap 同样记在接收位置（T11S1E-106）。流式文本块因此被“污染”（标识不安全时同样如此）：尚未发布的保留尾部与待合并
+  文本直接丢弃，之后的增量与最终快照都不再发布，该块永不完整；此前已发布的前缀保留。
+- 族登记表既不审查、也未登记为不投影的帧（例如没有 subtype 的 Claude `result`）在映射之前就被拦下，只得
+  `private_or_unmapped_native_frame` 诊断，不再投影。登记为不投影的帧（如 Claude `keep_alive`、`stream_event`）以及映射
+  没有产出任何部分的受审帧，经映射之后的兜底得到同一诊断（T11S1E-104）。
 - Codex `agentMessage.moderation`/`display`：没有受审映射，`item/started` 即被诊断，所在消息在任何增量之前就不发布、
   不完整；0.171.0 仍因 `schema_closed=NOT_RUN` 不获公开授权（S1-c）。
 - Pi `tool_execution_end.result.details` 登记为工具自定义的开放参数袋，只读取 `fullOutputError`（1.6.1
