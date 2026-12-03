@@ -104,7 +104,16 @@ pub(super) struct Shared {
     /// path right before it opens the file, after every path check. The product never sets it.
     #[cfg(debug_assertions)]
     pub(super) before_artifact_search_file_open: Mutex<Option<ArtifactSearchOpenHook>>,
+    /// Debug builds only (M4-T07 S5h, AC-015-03): when set, the next input file's last check (after its reservation,
+    /// right before its reference is sent) runs this hook with the file's path before it reads the file, so a test can
+    /// make the file unreadable or change its bytes there. The product never sets it.
+    #[cfg(debug_assertions)]
+    pub(super) input_file_before_verify: Mutex<Option<InputFileVerifyHook>>,
 }
+
+/// A test's hook run once right before an input file is read back for its last check (debug builds only, M4-T07 S5h).
+#[cfg(debug_assertions)]
+pub(super) type InputFileVerifyHook = Box<dyn FnOnce(&std::path::Path) + Send>;
 
 /// A test's hook run once before a `searchArtifact` file open (debug builds only, M4LOW4-004).
 #[cfg(debug_assertions)]
@@ -144,10 +153,22 @@ enum Via {
 const PAGE: usize = 500;
 /// Serialized byte ceiling per SSE replay batch (1 MiB, AC-064-05).
 const MAX_SSE_BYTES: usize = 1 << 20;
+/// The raw bytes at most of a `POST /v1/commands` body (CR-028 §4 D10: at most 8 MiB, so that a SendInput at the
+/// decoded limit still reaches the host in its worst JSON escaping).
+const REQUEST_LIMIT: usize = 8 << 20;
+/// The raw bytes at most of a non-SendInput command's body, checked after its kind is decoded and before any write
+/// (CR-028 §4 D10: the other kinds keep 2 MiB; JSON whitespace padding counts).
+const COMMAND_LIMIT: usize = 2 << 20;
+/// The bytes at most of a SendInput's text once decoded (CR-028 §4: the editor's and SendInput's 1 MiB limit; the
+/// adapter inline/file budget is `hoh_agents::input_budget`'s, not this).
+const INPUT_TEXT_LIMIT: usize = 1 << 20;
 
 fn routes(shared: Arc<Shared>, via: Via) -> Router {
     Router::new()
-        .route("/v1/commands", post(submit_command))
+        .route(
+            "/v1/commands",
+            post(submit_command).layer(axum::extract::DefaultBodyLimit::max(REQUEST_LIMIT)),
+        )
         .route("/v1/runs", get(list_runs))
         .route("/v1/runs/{run_id}", get(get_run))
         .route("/v1/runs/{run_id}/team", get(list_team))
@@ -848,6 +869,23 @@ pub(super) async fn store_error(shared: &Arc<Shared>, run_id: &str, e: PersistEr
     }
 }
 
+/// Why the decoded `body` of `command` is over its limit (CR-028 §4 D10; see [`COMMAND_LIMIT`], [`INPUT_TEXT_LIMIT`]).
+fn decoded_too_large(body: &[u8], command: &Command) -> Option<String> {
+    let over = |what: &str, limit: usize| {
+        Some(format!(
+            "the request body is too large ({what}: at most {limit} bytes): the input was not accepted"
+        ))
+    };
+    match &command.body {
+        CommandBody::SendInput(input) if input.text.len() > INPUT_TEXT_LIMIT => {
+            over("a SendInput text", INPUT_TEXT_LIMIT)
+        }
+        CommandBody::SendInput(_) => None,
+        _ if body.len() > COMMAND_LIMIT => over("this command kind", COMMAND_LIMIT),
+        _ => None,
+    }
+}
+
 /// `POST /v1/commands` (openapi `submitCommand`). StartRun, PauseRun, ResumeRun and CancelRun are applied (ADR-021);
 /// the other kinds come with their tasks and are refused as not yet supported, with nothing written.
 async fn submit_command(
@@ -906,6 +944,18 @@ async fn submit_command(
             );
         }
     };
+    // The decoded body's limits, after the kind is known and before anything is written (CR-028 §4 D10, AC-015-03): a
+    // non-SendInput command over 2 MiB of raw body, or a SendInput whose text is over 1 MiB. Same 400 as a body the
+    // route could not read; no 413, no new error body, nothing written, the client keeps its draft.
+    if let Some(too_large) = decoded_too_large(&body, &command) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            too_large,
+            false,
+            None,
+        );
+    }
     // Only these command shapes can become a specification approval (including question answers and untargeted REPLY).
     // Everything else carries no approval authority and must not be delayed by /proc observations.
     let may_approve = matches!(
