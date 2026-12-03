@@ -68,7 +68,8 @@ pub use commands::{sse_event_bytes, sse_event_json};
 pub use evidence_page::{EvidenceAcceptanceRow, EvidenceArtifactRef, EvidenceItem, EvidencePage};
 #[cfg(debug_assertions)]
 pub use get_run_trace::{
-    DebugGetRunTrace, DebugGetRunTraceGuard, observe as debug_observe_get_run_trace,
+    DebugGetRunTrace, DebugGetRunTraceGuard, Recording as DebugGetRunRecording,
+    observe as debug_observe_get_run_trace,
 };
 pub use input_page::{InputSourceRef, InputStateItem, InputsPage};
 pub use pages::{Cursor, CursorError, InputStatePageRef, QueryError, query_digest};
@@ -3212,6 +3213,15 @@ impl Reader {
             .trace
             .record(&self.conn as *const Connection as usize, run_id);
         commands::run_projection(&self.conn, run_id, &self.resource_version)
+    }
+
+    /// Debug builds only (DCF35-INT-1): when a test observes run `run_id`, every statement this connection runs until
+    /// the returned value drops is one read of that Run's getRun in its trace. The host's getRun handler records each
+    /// read it makes, so a read outside the projection's transaction shows as a trace of its own.
+    #[cfg(debug_assertions)]
+    pub fn debug_trace_get_run(&self, run_id: &str) -> DebugGetRunRecording {
+        self.trace
+            .record(&self.conn as *const Connection as usize, run_id)
     }
 
     /// The specification review due in run `run_id`, if one is (REQ-031 behaviour 3).

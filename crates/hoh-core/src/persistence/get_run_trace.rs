@@ -5,6 +5,10 @@
 //! order, from just before getRun's read transaction began until just after it ended: transaction
 //! control is SQL text too (`execute_batch`, rusqlite's `Transaction` and its drop all go through
 //! traced statements), so a split of the transaction anywhere in the getRun shows in it.
+//! DCF35-INT-1: the host's getRun handler records each read it makes through a reader, not only
+//! the projection's, one trace per read, so a read the handler makes outside the projection's
+//! transaction is a trace of its own; a recording begun while one already records on the same
+//! connection adds nothing (the outer one keeps every statement).
 //!
 //! Registered statements prepared on the observing thread meanwhile are recorded with the
 //! connection that prepared them, which is the connection that runs them: a registered read that
@@ -24,7 +28,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-/// One observed getRun.
+/// One read of an observed getRun: a getRun that reads more than once gives one per read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DebugGetRunTrace {
     /// The address of the read connection the getRun ran on.
@@ -56,7 +60,7 @@ pub struct DebugGetRunTraceGuard {
 }
 
 impl DebugGetRunTraceGuard {
-    /// The traces so far, one per getRun, and clears them.
+    /// The traces so far, one per read of each getRun, and clears them.
     pub fn take(&self) -> Vec<DebugGetRunTrace> {
         std::mem::take(&mut *self.log.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -110,7 +114,8 @@ pub(super) fn install(conn: &mut Connection) -> Result<Sink, Error> {
 
 impl Sink {
     /// When a test observes `run_id`, records this getRun on the read connection at `connection`
-    /// until the returned value drops (on success or error).
+    /// until the returned value drops (on success or error); nothing more while this connection
+    /// records already (the recording that began first keeps every statement).
     pub(super) fn record(&self, connection: usize, run_id: &str) -> Recording {
         let log = observers()
             .lock()
@@ -120,7 +125,12 @@ impl Sink {
         let Some(log) = log else {
             return Recording(None);
         };
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
+        let mut statements = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if statements.is_some() {
+            return Recording(None);
+        }
+        *statements = Some(Vec::new());
+        drop(statements);
         PREPARED.with(|prepared| prepared.borrow_mut().replace(Vec::new()));
         Recording(Some((self.0.clone(), log, connection)))
     }
@@ -130,7 +140,8 @@ type Recorded = (Arc<Mutex<Option<Vec<String>>>>, Log, usize);
 
 /// Ends one observed getRun's record and adds it to the observer's log.
 #[derive(Debug)]
-pub(super) struct Recording(Option<Recorded>);
+#[must_use]
+pub struct Recording(Option<Recorded>);
 
 impl Drop for Recording {
     fn drop(&mut self) {
