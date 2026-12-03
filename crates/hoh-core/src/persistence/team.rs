@@ -459,11 +459,11 @@ fn verdicts(
     role: &str,
     revision: i64,
 ) -> Result<(i64, Option<(String, String)>), PersistError> {
-    let filter = "run_id = ?1 AND kind IN (?4, ?5) AND json_extract(payload_json, '$.role') = ?2 \
-                  AND json_extract(payload_json, '$.config_revision') = ?3";
+    // Whole statement texts, so getRun's static guard compares them by text (DC-CR046e amendment).
     let written: i64 = conn
         .query_row(
-            &format!("SELECT count(*) FROM events WHERE {filter}"),
+            "SELECT count(*) FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) \
+             AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3",
             params![run_id, role, revision, REFUSED, PENDING_AGAIN],
             |r| r.get(0),
         )
@@ -471,10 +471,9 @@ fn verdicts(
     // The last verdict, when it is a refusal: its reason and detail (a new one is written when they change).
     let last: Option<(String, Option<String>, Option<String>)> = conn
         .query_row(
-            &format!(
-                "SELECT kind, json_extract(payload_json, '$.reason'), json_extract(payload_json, '$.detail') \
-                 FROM events WHERE {filter} ORDER BY seq DESC LIMIT 1"
-            ),
+            "SELECT kind, json_extract(payload_json, '$.reason'), json_extract(payload_json, '$.detail') \
+             FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) AND json_extract(payload_json, '$.role') = ?2 \
+             AND json_extract(payload_json, '$.config_revision') = ?3 ORDER BY seq DESC LIMIT 1",
             params![run_id, role, revision, REFUSED, PENDING_AGAIN],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )

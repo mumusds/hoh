@@ -1142,6 +1142,12 @@ fn whole_stream(traces: &[DebugGetRunTrace]) -> Result<(), String> {
     }
 }
 
+/// DC-CR046e amendment (b): why no matrix variant runs a listed statement. Producers exist for
+/// each; a fixture that reaches them is not built in this round.
+const NO_TEAM_CHANGE: &str = "none: needs an APPLIED team revision of the project that changes a member at an older config revision (team.rs:1379); no matrix fixture builds one (S3 fix1/fix2 limit)";
+const NO_COMMANDER: &str = "none: needs a Commander decision row and its run claim commander:<decision> NEED_DECISION (questions.rs:238); no matrix fixture builds one (S3 fix1/fix2 limit)";
+const NO_SPEC_REVIEW: &str = "none: needs a spec review result of the Run's revision (readiness.rs:256); no matrix fixture builds one (S3 fix1/fix2 limit)";
+
 /// DC-CR046e item 2: the conditional branches of getRun's read path (function and condition, with
 /// the file:line of the read) and the matrix variant that enters each. Made by reading the getRun
 /// call graph from `commands::run_projection`; a reviewer checks it against the code. hoh-core's
@@ -1180,18 +1186,18 @@ const BRANCHES: &[(&str, &str, &str)] = &[
         "stale",
     ),
     (
-        "questions.rs:261-270 open -> verification.rs:653 refused, questions.rs:480 task_question (latest need_decision), verification.rs:574 round_of_task",
+        "questions.rs:261-270 open -> verification.rs:653 refused, questions.rs:484 task_question (latest need_decision), verification.rs:574 round_of_task",
         "a task BLOCKED NEED_DECISION",
         "question",
     ),
     (
-        "questions.rs:482-486 task_question (latest refusal)",
-        "questions.rs:479: the task is in verification::refused (an exhausted-repair need_decision, no later repair.refusal_cleared)",
+        "questions.rs:478-483 task_question (latest refusal)",
+        "questions.rs:476: the task is in verification::refused (an exhausted-repair need_decision, no later repair.refusal_cleared)",
         "refused",
     ),
     (
-        "questions.rs:521 task_question candidate state",
-        "questions.rs:514-519: a Source reason and closing::current finds a round naming the task",
+        "questions.rs:522 task_question candidate state",
+        "questions.rs:510-518: a Source reason and closing::current finds a round naming the task",
         "source_round",
     ),
     (
@@ -1205,24 +1211,26 @@ const BRANCHES: &[(&str, &str, &str)] = &[
         "rebuild",
     ),
     (
-        "team.rs:461/470 verdicts",
+        "team.rs:465/474 verdicts",
         "team.rs:1379: a member at an older config revision whose config changed",
-        "none: needs an APPLIED team revision of the project that changes a member (S3 fix1 open)",
+        NO_TEAM_CHANGE,
     ),
     (
         "questions.rs:340/397/407 commander, asked_seq",
         "questions.rs:238: a Run claim commander:<decision> NEED_DECISION",
-        "none: needs a Commander decision row and its claim (S3 fix1 open)",
+        NO_COMMANDER,
     ),
     (
         "readiness.rs:264/301-321 review, spec_review.rs:770/801 authors, identities_of",
         "a spec review result of the Run's revision",
-        "none: needs a spec review result (S3 fix1 open)",
+        NO_SPEC_REVIEW,
     ),
 ];
 
 /// Statements that only a matrix variant runs: the function, the variant and the exact text the
-/// statement trace reports. `OUTSIDE_INVENTORY` stays the base fixture's stream.
+/// statement trace reports. `OUTSIDE_INVENTORY` stays the base fixture's stream. A `none: ` variant
+/// is a statement no variant runs, with the reason (DC-CR046e amendment (b)); hoh-core's
+/// `cr046e_get_run_statement_texts_are_listed` keeps every getRun statement text in one of the lists.
 const CONDITIONAL_READS: &[(&str, &str, &str)] = &[
     (
         "blockers.rs load (replay)",
@@ -1255,9 +1263,44 @@ const CONDITIONAL_READS: &[(&str, &str, &str)] = &[
         "SELECT ar.ac_id, ar.candidate_id, ar.status, ar.reason, coalesce(s.sha256 = c.spec_sha256, 0), coalesce((SELECT r.release_class FROM acceptance_criteria a JOIN requirements r ON r.requirement_id = a.requirement_id AND r.spec_id = a.spec_id WHERE a.ac_id = ar.ac_id AND a.spec_id = ar.spec_id), '') = 'degradable', (SELECT payload_json FROM events WHERE event_id = ar.evidence_id || '/evidence') FROM acceptance_results ar JOIN candidates c ON c.candidate_id = ar.candidate_id LEFT JOIN specs s ON s.spec_id = ar.spec_id WHERE c.run_id = ?1 ORDER BY ar.rowid",
     ),
     (
+        "questions.rs asked_seq (a Commander question's ask)",
+        NO_COMMANDER,
+        "SELECT min(seq) FROM events WHERE run_id = ?1 AND kind = ?2 AND json_extract(payload_json, '$.question_id') = ?3",
+    ),
+    (
+        "questions.rs asked_seq (its claim)",
+        NO_COMMANDER,
+        "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = ?1 AND kind = 'run.blocker_claimed' AND json_extract(payload_json, '$.source') = ?2",
+    ),
+    (
+        "questions.rs commander",
+        NO_COMMANDER,
+        "SELECT payload_json, state FROM decisions WHERE decision_id = ?1 AND run_id = ?2",
+    ),
+    (
+        "questions.rs task_question (candidate state, M4T06S3-201)",
+        "source_round",
+        "SELECT state FROM candidates WHERE candidate_id = ?1",
+    ),
+    (
         "questions.rs task_question",
         "question",
         "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') <> 'repair_refused' ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "questions.rs task_question (latest refusal, M4T06S3-202)",
+        "refused",
+        "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') IN ('local_repairs_exhausted', 'protocol_repairs_exhausted', 'reverify_exhausted') AND seq > coalesce((SELECT max(c.seq) FROM events c WHERE c.kind = 'repair.refusal_cleared' AND c.run_id = ?1 AND json_extract(c.payload_json, '$.task_id') = ?2), 0) ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "readiness.rs review (its revision's digest)",
+        NO_SPEC_REVIEW,
+        "SELECT sha256 FROM specs WHERE spec_id = ?1",
+    ),
+    (
+        "readiness.rs review (the review's Run)",
+        NO_SPEC_REVIEW,
+        "SELECT json_extract(payload_json, '$.run_id') FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.review_id') = ?2 ORDER BY seq LIMIT 1",
     ),
     (
         "reports.rs report_status",
@@ -1273,6 +1316,26 @@ const CONDITIONAL_READS: &[(&str, &str, &str)] = &[
         "snapshot.rs reports",
         "round",
         "SELECT state FROM tasks WHERE task_id = ?1",
+    ),
+    (
+        "spec_review.rs authors",
+        NO_SPEC_REVIEW,
+        "WITH roles(run_id, role) AS (SELECT ?1, 'commander' UNION SELECT t.run_id, t.role FROM tasks t WHERE t.task_id IN (SELECT json_extract(payload_json, '$.task_id') FROM events WHERE project_id = ?2 AND kind IN ('spec.draft_completed','spec.drafting') AND json_extract(payload_json, '$.spec_sha256') = ?3)) SELECT b.session_id FROM role_bindings b JOIN roles r ON r.run_id = b.run_id AND r.role = b.role WHERE b.session_id IS NOT NULL UNION SELECT a.session_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id JOIN roles r ON r.run_id = t.run_id AND r.role = t.role WHERE a.session_id IS NOT NULL UNION SELECT s.session_id FROM events e JOIN sessions s ON s.session_id = json_extract(e.payload_json, '$.session_id') JOIN roles r ON r.run_id = e.run_id AND r.role = s.role WHERE e.kind = 'session.native'",
+    ),
+    (
+        "spec_review.rs identities_of",
+        NO_SPEC_REVIEW,
+        "SELECT s.agent, s.native_id FROM sessions s WHERE s.session_id = ?1 AND s.native_id IS NOT NULL UNION SELECT s.agent, json_extract(e.payload_json, '$.native_id') FROM events e JOIN sessions s ON s.session_id = json_extract(e.payload_json, '$.session_id') WHERE s.session_id = ?1 AND e.kind = 'session.native' AND json_extract(e.payload_json, '$.native_id') IS NOT NULL",
+    ),
+    (
+        "team.rs verdicts (count)",
+        NO_TEAM_CHANGE,
+        "SELECT count(*) FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3",
+    ),
+    (
+        "team.rs verdicts (last)",
+        NO_TEAM_CHANGE,
+        "SELECT kind, json_extract(payload_json, '$.reason'), json_extract(payload_json, '$.detail') FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3 ORDER BY seq DESC LIMIT 1",
     ),
     (
         "verification.rs refused",
@@ -1615,6 +1678,7 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
                 shown(acceptance)
             ));
         }
+        let mut streams: Vec<(&str, Vec<String>)> = vec![("base", trace.statements.clone())];
         let base = [trace];
         if let Err(error) = one_read_transaction(&base).and_then(|()| whole_stream(&base)) {
             failures.push(format!("base: {error}"));
@@ -1634,6 +1698,7 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
                 Ok((_, trace)) => {
                     failures.extend(transaction_shape(&trace).into_iter().map(|w| format!("{variant}: {w}")));
                     failures.extend(variant_stream(variant, &trace));
+                    streams.push((variant, trace.statements));
                 }
                 Err(error) => failures.push(format!("{variant}: {error}")),
             }
@@ -1645,6 +1710,7 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
             Ok((body, trace)) => {
                 failures.extend(transaction_shape(&trace).into_iter().map(|w| format!("rebuild: {w}")));
                 failures.extend(variant_stream("rebuild", &trace));
+                streams.push(("rebuild", trace.statements.clone()));
                 let activity = at(&body, "/projection/activity");
                 if activity.and_then(|a| a.get("unavailable")) != Some(&json!("rebuilding"))
                     || activity.and_then(|a| a.get("bindings")) != Some(&json!([]))
@@ -1666,8 +1732,13 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
                 failures.push(format!("{function}: names no matrix variant: {variant}"));
             }
         }
-        for (function, variant, _) in CONDITIONAL_READS {
-            if !variants.contains(variant) {
+        for (function, variant, sql) in CONDITIONAL_READS {
+            if variant.starts_with("none: ") {
+                // A `none:` statement that a variant runs has a variant: name it there.
+                if let Some((ran_in, _)) = streams.iter().find(|(_, inner)| inner.iter().any(|ran| ran == sql)) {
+                    failures.push(format!("{function}: listed as none but variant {ran_in} runs it: {sql:?}"));
+                }
+            } else if !variants.contains(variant) {
                 failures.push(format!("{function}: conditional read of no matrix variant: {variant}"));
             }
         }

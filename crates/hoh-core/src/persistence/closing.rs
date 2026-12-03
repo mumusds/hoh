@@ -196,16 +196,20 @@ impl Evidence {
     }
 }
 
-/// The planned-check evidence (kind `check`, never an attempt-level marker record) `filter` (a condition on `ev`,
-/// its one parameter `key`) selects, in row order.
-fn evidence_where(tx: &Connection, filter: &str, key: &str) -> Result<Vec<Evidence>, PersistError> {
-    let mut statement = tx
-        .prepare(&format!(
-            "SELECT ev.evidence_id, ev.check_id, ev.outcome, \
-             (SELECT payload_json FROM events WHERE event_id = ev.evidence_id || '/evidence') \
-             FROM evidence ev WHERE {filter} AND ev.kind = 'check' ORDER BY ev.rowid"
-        ))
-        .map_err(sqlite_error)?;
+/// The planned-check evidence (kind `check`, never an attempt-level marker record) of one attempt `?1`, in row order.
+const EVIDENCE_OF_ATTEMPT: &str = "SELECT ev.evidence_id, ev.check_id, ev.outcome, \
+     (SELECT payload_json FROM events WHERE event_id = ev.evidence_id || '/evidence') \
+     FROM evidence ev WHERE ev.attempt_id = ?1 AND ev.kind = 'check' ORDER BY ev.rowid";
+
+/// The planned-check evidence of one candidate `?1`, in row order.
+const EVIDENCE_OF_CANDIDATE: &str = "SELECT ev.evidence_id, ev.check_id, ev.outcome, \
+     (SELECT payload_json FROM events WHERE event_id = ev.evidence_id || '/evidence') \
+     FROM evidence ev WHERE ev.candidate_id = ?1 AND ev.kind = 'check' ORDER BY ev.rowid";
+
+/// The planned-check evidence statement `sql` ([`EVIDENCE_OF_ATTEMPT`] or [`EVIDENCE_OF_CANDIDATE`], whole texts so
+/// getRun's static guard compares them by text) selects for its one parameter `key`.
+fn evidence_where(tx: &Connection, sql: &str, key: &str) -> Result<Vec<Evidence>, PersistError> {
+    let mut statement = tx.prepare(sql).map_err(sqlite_error)?;
     let rows = statement
         .query_map(params![key], |r| {
             Ok((
@@ -242,7 +246,7 @@ fn evidence_where(tx: &Connection, filter: &str, key: &str) -> Result<Vec<Eviden
 fn evidence(tx: &Transaction<'_>, attempts: &[String]) -> Result<Vec<Evidence>, PersistError> {
     let mut out = Vec::new();
     for attempt in attempts {
-        out.extend(evidence_where(tx, "ev.attempt_id = ?1", attempt)?);
+        out.extend(evidence_where(tx, EVIDENCE_OF_ATTEMPT, attempt)?);
     }
     Ok(out)
 }
@@ -253,7 +257,7 @@ pub(super) fn candidate_evidence(
     tx: &Connection,
     candidate: &str,
 ) -> Result<Vec<Evidence>, PersistError> {
-    evidence_where(tx, "ev.candidate_id = ?1", candidate)
+    evidence_where(tx, EVIDENCE_OF_CANDIDATE, candidate)
 }
 
 /// The status of the latest report of `role` among `attempts` (in their order): its last `independent_reports` row
