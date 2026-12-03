@@ -1,0 +1,22 @@
+SYNTHETIC: written by hand for HoH's tests, never recorded from codex; see provenance.synthetic.json beside it.
+It declares only what HoH's builder passes to a resumed exec turn, so a fake codex can answer `codex exec resume
+--help` without a recorded help being taken for it. The real help is recorded in M4-T11 S2.
+
+Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]
+
+Arguments:
+  [SESSION_ID]
+          The session to resume
+
+  [PROMPT]
+          Instructions for the agent; `-` reads them from stdin
+
+Options:
+  -m, --model <MODEL>
+          Model the agent should use
+
+      --dangerously-bypass-approvals-and-sandbox
+          Skip all confirmation prompts and execute commands without sandboxing
+
+      --json
+          Print events to stdout as JSONL
