@@ -5,13 +5,14 @@
 //! ready, every read is bounded whatever the Run's history (M4T06S3-105; listed in CR-046
 //! `CONDITIONAL_READS`/`OUTSIDE_INVENTORY`, not in the named 20):
 //!
-//! - [`BINDING_WINDOW`], once per binding: the latest 256 rows of the binding's role in
-//!   the serving generation at seq <= H (index `ui4_events_role_seq`), then the binding's own Run
-//!   and epoch among them with their events. The UI reducer gives every event of an attempt its
-//!   role and epoch (ui.rs `index_base`), so the window holds the binding's tool, message,
-//!   activity and usage facts, its `attempt.moved`, `task.retry_scheduled` and
-//!   `attempt.provider_reset`. A fact older than its role's latest 256 rows does not
-//!   classify (ADR-041, M4-T06 S3 fix1).
+//! - [`BINDING_WINDOW`], once per binding: the binding's own latest [`WINDOW`] rows (its Run, role
+//!   and epoch) in the serving generation at seq <= H, by index `ui_events_binding_seq` (CR-052,
+//!   M4T06S3-200), with their events. The UI reducer gives every event of an attempt its role and
+//!   epoch (ui.rs `index_base`), so the window holds the binding's tool, message, activity and
+//!   usage facts, its `attempt.moved`, `task.retry_scheduled` and `attempt.provider_reset`. Other
+//!   Runs and older epochs of the role are never read. A fact older than the binding's latest
+//!   [`WINDOW`] rows does not classify, and a Run-level wait older than a full window's oldest
+//!   row is never applied to it (ADR-041, M4-T06 S3 fix2).
 //! - [`IN_FLIGHT`], once: the Run's PREPARED, STARTING and RUNNING attempts, through its LEASED and
 //!   RUNNING tasks (retry.rs:432) by `tasks_run_state` and `attempts_task`.
 //! - [`LATEST_ROUND_WAITED`] and [`LATEST_RUN_WAITING`], once each: the roles of the tasks the
@@ -26,18 +27,22 @@ use crate::verification::activity_view::{
 };
 use rusqlite::{Connection, params};
 
-/// The binding's facts among its role's latest 256 indexed rows of generation `?1` at seq <= `?3`
-/// (`?2` the role, `?4` the Run, `?5` the epoch): bounded whatever the Run's history (M4T06S3-105).
-const BINDING_WINDOW: &str = "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT seq, run_id, role_epoch FROM ui_event_index WHERE generation = ?1 AND role = ?2 AND seq <= ?3 ORDER BY seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq WHERE w.run_id = ?4 AND w.role_epoch = ?5 ORDER BY w.seq";
+/// How many of a binding's latest indexed rows its window reads (the LIMIT of [`BINDING_WINDOW`]).
+const WINDOW: usize = 256;
+
+/// The binding's latest [`WINDOW`] indexed rows of generation `?1` at seq <= `?3` (`?2` the role,
+/// `?4` the Run, `?5` the epoch), oldest first, by `ui_events_binding_seq` (CR-052): bounded
+/// whatever the history of the Run, of other Runs and of older epochs (M4T06S3-105, -200).
+const BINDING_WINDOW: &str = "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT seq FROM ui_event_index INDEXED BY ui_events_binding_seq WHERE generation = ?1 AND run_id = ?4 AND role = ?2 AND role_epoch = ?5 AND seq <= ?3 ORDER BY seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq ORDER BY w.seq";
 
 /// The Run's in-flight attempts (role, epoch, state, pid).
 const IN_FLIGHT: &str = "SELECT t.role, a.role_epoch, a.state, a.pid FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')";
 
 /// The roles of the tasks the Run's latest `schedule.round` at seq <= `?2` waited, with its seq and time.
-const LATEST_ROUND_WAITED: &str = "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'schedule.round' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waited') j JOIN tasks t ON t.task_id = j.value";
+const LATEST_ROUND_WAITED: &str = "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'schedule.round' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waited') JOIN tasks t ON t.task_id = json_each.value";
 
 /// The roles of the tasks the Run's latest `run.waiting` at seq <= `?2` lists, with its seq and time.
-const LATEST_RUN_WAITING: &str = "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'run.waiting' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waiting') j JOIN tasks t ON t.task_id = j.value";
+const LATEST_RUN_WAITING: &str = "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'run.waiting' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waiting') JOIN tasks t ON t.task_id = json_each.value";
 
 /// Activity projection of `run_id` at `watermark`. `index` is the status `projection.ui` just read.
 pub(super) fn load(
@@ -62,14 +67,16 @@ pub(super) fn load(
         })
         .collect::<Vec<_>>();
     let mut facts = Vec::new();
+    // (role, oldest seq) of each binding whose window is full: it covers only its rows from there.
+    let mut covered = Vec::new();
     for binding in &bindings {
-        facts.extend(binding_window(
-            conn,
-            *generation,
-            run_id,
-            watermark,
-            binding,
-        )?);
+        let window = binding_window(conn, *generation, run_id, watermark, binding)?;
+        if window.len() == WINDOW
+            && let Some(oldest) = window.first()
+        {
+            covered.push((binding.role.clone(), oldest.seq));
+        }
+        facts.extend(window);
     }
     let attempts = in_flight(conn, run_id)?;
     let mut marks = latest_marks(conn, LATEST_ROUND_WAITED, run_id, watermark, Wait::Queue)?;
@@ -80,6 +87,13 @@ pub(super) fn load(
         watermark,
         Wait::Service,
     )?);
+    // M4T06S3-200: a wait older than a full window's oldest row may have been ended by a fact the
+    // window no longer holds; it is never applied to that binding.
+    marks.retain(|mark| {
+        covered
+            .iter()
+            .all(|(role, oldest)| *role != mark.role || mark.seq >= *oldest)
+    });
     Ok(project_with(&bindings, &attempts, &facts, &marks))
 }
 
