@@ -29,7 +29,100 @@ pub struct Pty {
     stop: Arc<AtomicBool>,
     /// How many of the reader's polls found nothing to read (see [`Pty::drained`]).
     quiet: Arc<std::sync::atomic::AtomicU64>,
+    /// Test-only reader split hook (see [`Pty::pause_after_every`]).
+    pause: Arc<Mutex<Option<PauseRule>>>,
     reader: Option<std::thread::JoinHandle<()>>,
+}
+
+struct PauseRule {
+    after: Vec<u8>,
+    pause: Duration,
+    next_from: usize,
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Disarms [`Pty::pause_after_every`] when dropped and reports how many splits fired.
+pub struct ReaderPause {
+    state: Arc<Mutex<Option<PauseRule>>>,
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ReaderPause {
+    pub fn hits(&self) -> usize {
+        self.hits.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ReaderPause {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Append `chunk` to `sink`, pausing after every occurrence of an armed [`PauseRule::after`] marker
+/// without holding any lock during the sleep so callers polling `Pty::output` observe the split frame.
+fn deliver_chunk(
+    sink: &Mutex<Vec<u8>>,
+    pauser: &Mutex<Option<PauseRule>>,
+    stopped: &AtomicBool,
+    mut chunk: &[u8],
+) {
+    while !chunk.is_empty() {
+        let active = pauser.lock().ok().and_then(|guard| {
+            guard.as_ref().and_then(|rule| {
+                (!rule.after.is_empty()).then(|| {
+                    (
+                        rule.after.clone(),
+                        rule.pause,
+                        rule.next_from,
+                        rule.hits.clone(),
+                    )
+                })
+            })
+        });
+        let Some((after, pause, next_from, hits)) = active else {
+            if let Ok(mut out) = sink.lock() {
+                out.extend_from_slice(chunk);
+            }
+            break;
+        };
+        let split = if let Ok(mut out) = sink.lock() {
+            let old_len = out.len();
+            let overlap = after.len().saturating_sub(1);
+            let tail_start = old_len.saturating_sub(overlap).max(next_from.min(old_len));
+            let tail_len = old_len - tail_start;
+            let mut window = Vec::with_capacity(tail_len + chunk.len());
+            window.extend_from_slice(&out[tail_start..old_len]);
+            window.extend_from_slice(chunk);
+            if let Some(pos) = find(&window, &after, 0) {
+                let end_in_window = pos + after.len();
+                let take = end_in_window.saturating_sub(tail_len).min(chunk.len());
+                out.extend_from_slice(&chunk[..take]);
+                Some((take, out.len()))
+            } else {
+                out.extend_from_slice(chunk);
+                None
+            }
+        } else {
+            None
+        };
+        let Some((take, new_from)) = split else {
+            break;
+        };
+        if let Ok(mut guard) = pauser.lock()
+            && let Some(rule) = guard.as_mut()
+        {
+            rule.next_from = new_from;
+        }
+        hits.fetch_add(1, Ordering::SeqCst);
+        let until = Instant::now() + pause;
+        while Instant::now() < until && !stopped.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        chunk = &chunk[take..];
+    }
 }
 
 impl Drop for Pty {
@@ -90,6 +183,8 @@ impl Pty {
         let stopped = stop.clone();
         let quiet = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let quieted = quiet.clone();
+        let pause: Arc<Mutex<Option<PauseRule>>> = Arc::new(Mutex::new(None));
+        let pauser = pause.clone();
         let reader = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let tick = Timespec {
@@ -111,9 +206,7 @@ impl Pty {
                 }
                 match reader.read(&mut buf) {
                     Ok(n @ 1..) => {
-                        if let Ok(mut out) = sink.lock() {
-                            out.extend_from_slice(&buf[..n]);
-                        }
+                        deliver_chunk(&sink, &pauser, &stopped, &buf[..n]);
                     }
                     _ => break,
                 }
@@ -125,8 +218,28 @@ impl Pty {
             output,
             stop,
             quiet,
+            pause,
             reader: Some(reader),
         })
+    }
+
+    /// Test-only: whenever `after` completes in bytes read after this call, deliver up through `after`,
+    /// pause the reader for `pause` without holding the output lock, and then deliver subsequent bytes.
+    pub fn pause_after_every(&self, after: &[u8], pause: Duration) -> ReaderPause {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let from = self.output.lock().map(|o| o.len()).unwrap_or(0);
+        if let Ok(mut guard) = self.pause.lock() {
+            *guard = Some(PauseRule {
+                after: after.to_vec(),
+                pause,
+                next_from: from,
+                hits: hits.clone(),
+            });
+        }
+        ReaderPause {
+            state: self.pause.clone(),
+            hits,
+        }
     }
 
     /// Wait (at most `timeout`) until everything written to the terminal before this call is in [`Pty::output`]: the
