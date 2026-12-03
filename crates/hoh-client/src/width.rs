@@ -196,12 +196,27 @@ pub fn fallback(cluster: &str) -> String {
 /// The ASCII a fallback is written in.
 pub const FALLBACK_ASCII: &str = "<>U+ 0123456789ABCDEF";
 
+/// Whether the renderer adopts the CR-048 decision-2 last-column exception.
+///
+/// Set to `false` in S4b-1 (option A behaviour: CR-028 §4 rule 3 unchanged) until S4b-2 delivers
+/// the draw-path guard and the four-path last-column PTY proofs (CR-048 decision 3). This is a
+/// compile-time property of the source, never a runtime path detection, environment variable, or
+/// switch.
+pub const ADOPTS_LAST_COLUMN_EXCEPTION: bool = false;
+
+type SpanRanges = Vec<(u32, u32, u16)>;
+
 /// The intersection of every platform's every path table: what the renderer draws with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Intersection {
-    /// `(first, last, cells)`, ascending: single code points every table measured as `cells`, safely.
-    ranges: Vec<(u32, u32, u16)>,
+    /// `(first, last, cells)`, ascending: single code points drawn as themselves under rule 3
+    /// (plus CR-048 decision 2 when `ADOPTS_LAST_COLUMN_EXCEPTION` is true).
+    ranges: SpanRanges,
     sequences: BTreeMap<String, u16>,
+    /// Single code points and sequences eligible for the CR-048 decision-2 last-column exception
+    /// (computed regardless of `ADOPTS_LAST_COLUMN_EXCEPTION`).
+    last_column_eligible_ranges: SpanRanges,
+    last_column_eligible_sequences: BTreeMap<String, u16>,
 }
 
 /// What a cluster is drawn as.
@@ -232,6 +247,13 @@ pub struct Placed<'a> {
 impl Intersection {
     /// The intersection of `tables`, which must be exactly one for each of the four paths of each of `platforms`.
     pub fn of(platforms: &[&str], tables: &[PathTable]) -> Result<Self, TableError> {
+        Self::build::<ADOPTS_LAST_COLUMN_EXCEPTION>(platforms, tables)
+    }
+
+    pub(crate) fn build<const ADOPT_LAST_COLUMN: bool>(
+        platforms: &[&str],
+        tables: &[PathTable],
+    ) -> Result<Self, TableError> {
         if platforms.is_empty() {
             return Err(TableError::NoPlatforms);
         }
@@ -247,8 +269,26 @@ impl Intersection {
                 });
             }
             check(&t.ranges)?;
+            for range in &t.ranges {
+                if let Measure::UnsafeCases(cases) = &range.measure
+                    && (!cases.is_well_formed() || !cases.has_any_unsafe())
+                {
+                    return Err(TableError::InvalidMeasurements(
+                        "malformed per-case results in range".to_owned(),
+                    ));
+                }
+            }
             if let Some(s) = t.sequences.keys().find(|s| s.chars().count() < 2) {
                 return Err(TableError::NotASequence(s.clone()));
+            }
+            for measure in t.sequences.values() {
+                if let Measure::UnsafeCases(cases) = measure
+                    && (!cases.is_well_formed() || !cases.has_any_unsafe())
+                {
+                    return Err(TableError::InvalidMeasurements(
+                        "malformed per-case results in sequence".to_owned(),
+                    ));
+                }
             }
         }
         for &platform in platforms {
@@ -262,10 +302,46 @@ impl Intersection {
             }
         }
         let tables: Vec<&PathTable> = seen.into_values().collect();
+        let (ranges, last_column_eligible_ranges) = intersect_ranges::<ADOPT_LAST_COLUMN>(&tables);
+        let (sequences, last_column_eligible_sequences) =
+            intersect_sequences::<ADOPT_LAST_COLUMN>(&tables);
         Ok(Self {
-            ranges: intersect_ranges(&tables),
-            sequences: intersect_sequences(&tables),
+            ranges,
+            sequences,
+            last_column_eligible_ranges,
+            last_column_eligible_sequences,
         })
+    }
+
+    /// The span of `cluster` if it qualifies for the CR-048 decision-2 last-column exception
+    /// (computed regardless of `ADOPTS_LAST_COLUMN_EXCEPTION`), or `None` if it is already
+    /// rule-3 safe or ineligible.
+    pub fn last_column_eligible_cells(&self, cluster: &str) -> Option<u16> {
+        let mut chars = cluster.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => {
+                let at = u32::from(c);
+                let i = self
+                    .last_column_eligible_ranges
+                    .partition_point(|r| r.1 < at);
+                self.last_column_eligible_ranges
+                    .get(i)
+                    .filter(|r| r.0 <= at)
+                    .map(|r| r.2)
+            }
+            (Some(_), Some(_)) => self.last_column_eligible_sequences.get(cluster).copied(),
+            (None, _) => None,
+        }
+    }
+
+    /// Total number of items (single code points plus sequences) eligible under CR-048 decision 2.
+    pub fn last_column_eligible_count(&self) -> usize {
+        let singles: usize = self
+            .last_column_eligible_ranges
+            .iter()
+            .map(|(first, last, _)| (last - first) as usize + 1)
+            .sum();
+        singles + self.last_column_eligible_sequences.len()
     }
 
     /// The cells `cluster` takes drawn as itself, or `None` when it is drawn as its fallback.
@@ -352,8 +428,72 @@ impl Intersection {
     }
 }
 
-/// The single code point ranges every table measured alike as at least one cell, merged where they meet.
-fn intersect_ranges(tables: &[&PathTable]) -> Vec<(u32, u32, u16)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemVerdict {
+    /// CR-028 §4 rule 3 plain safe: every table has `Measure::Cells(n)` with equal `n >= 1`.
+    Safe(u16),
+    /// CR-048 decision 2 eligible: present in every table, start/non-zero/concatenation carry no
+    /// unsafe reason in any table, start-case span is equal in every table and >= 2, and unsafe
+    /// reasons appear only in the last-column case.
+    LastColumnEligible(u16),
+    /// Anything else: rule 4 ASCII fallback.
+    Fallback,
+}
+
+/// Evaluate rule 3 and CR-048 decision 2 for one item over every platform x every path table.
+/// No Unicode category, no VS16 test, no hand-written list.
+fn intersect_item<'a>(each: impl Iterator<Item = Option<&'a Measure>>) -> ItemVerdict {
+    let mut common_span: Option<u16> = None;
+    let mut any_last_column_unsafe = false;
+    let mut seen_any = false;
+
+    for entry in each {
+        seen_any = true;
+        let (span, last_col_unsafe) = match entry {
+            Some(Measure::Cells(n)) if *n > 0 => (*n, false),
+            Some(Measure::UnsafeCases(cases)) => match (
+                &cases.start,
+                &cases.non_zero,
+                &cases.concatenation,
+                &cases.last_column,
+            ) {
+                (
+                    CaseResult::Safe(s),
+                    CaseResult::Safe(nz),
+                    CaseResult::Safe(cc),
+                    CaseResult::Unsafe(reasons),
+                ) if *s > 0 && nz == s && cc == s && !reasons.is_empty() => (*s, true),
+                _ => return ItemVerdict::Fallback,
+            },
+            _ => return ItemVerdict::Fallback,
+        };
+        match common_span {
+            None => common_span = Some(span),
+            Some(prev) if prev != span => return ItemVerdict::Fallback,
+            Some(_) => {}
+        }
+        any_last_column_unsafe |= last_col_unsafe;
+    }
+
+    match (seen_any, common_span, any_last_column_unsafe) {
+        (true, Some(span), false) => ItemVerdict::Safe(span),
+        (true, Some(span), true) if span >= 2 => ItemVerdict::LastColumnEligible(span),
+        _ => ItemVerdict::Fallback,
+    }
+}
+
+fn push_merged_span(out: &mut Vec<(u32, u32, u16)>, from: u32, to: u32, cells: u16) {
+    match out.last_mut() {
+        Some(last) if last.1 + 1 == from && last.2 == cells => last.1 = to,
+        _ => out.push((from, to, cells)),
+    }
+}
+
+/// The single code point ranges every table measured alike as at least one cell (plus CR-048
+/// decision 2 when `ADOPT_LAST_COLUMN` is true), merged where they meet.
+fn intersect_ranges<const ADOPT_LAST_COLUMN: bool>(
+    tables: &[&PathTable],
+) -> (SpanRanges, SpanRanges) {
     // Every point where some table's measure may change.
     let mut cuts: Vec<u32> = tables
         .iter()
@@ -365,48 +505,56 @@ fn intersect_ranges(tables: &[&PathTable]) -> Vec<(u32, u32, u16)> {
         .collect();
     cuts.sort_unstable();
     cuts.dedup();
-    let mut out: Vec<(u32, u32, u16)> = Vec::new();
+    let mut effective: Vec<(u32, u32, u16)> = Vec::new();
+    let mut eligible: Vec<(u32, u32, u16)> = Vec::new();
     for pair in cuts.windows(2) {
         let (from, to) = (pair[0], pair[1] - 1);
-        // Within `from..=to` every table measures alike: what each measured there, if one cell or more, safely.
-        let mut each = tables.iter().map(|t| {
+        let verdict = intersect_item(tables.iter().map(|t| {
             let i = t.ranges.partition_point(|r| r.last < from);
-            match t.ranges.get(i) {
-                Some(Range {
-                    first,
-                    measure: Measure::Cells(n),
-                    ..
-                }) if *first <= from && *n > 0 => Some(*n),
-                _ => None,
+            t.ranges
+                .get(i)
+                .filter(|r| r.first <= from)
+                .map(|r| &r.measure)
+        }));
+        match verdict {
+            ItemVerdict::Safe(cells) => push_merged_span(&mut effective, from, to, cells),
+            ItemVerdict::LastColumnEligible(cells) => {
+                push_merged_span(&mut eligible, from, to, cells);
+                if ADOPT_LAST_COLUMN {
+                    push_merged_span(&mut effective, from, to, cells);
+                }
             }
-        });
-        let first = each.next().flatten();
-        let common = first.filter(|n| each.all(|m| m == Some(*n)));
-        if let Some(cells) = common {
-            match out.last_mut() {
-                Some(last) if last.1 + 1 == from && last.2 == cells => last.1 = to,
-                _ => out.push((from, to, cells)),
-            }
+            ItemVerdict::Fallback => {}
         }
     }
-    out
+    (effective, eligible)
 }
 
-/// The sequences every table measured alike as at least one cell.
-fn intersect_sequences(tables: &[&PathTable]) -> BTreeMap<String, u16> {
-    let Some((first, rest)) = tables.split_first() else {
-        return BTreeMap::new();
+/// The sequences every table measured alike as at least one cell (plus CR-048 decision 2 when
+/// `ADOPT_LAST_COLUMN` is true).
+fn intersect_sequences<const ADOPT_LAST_COLUMN: bool>(
+    tables: &[&PathTable],
+) -> (BTreeMap<String, u16>, BTreeMap<String, u16>) {
+    let Some((first, _)) = tables.split_first() else {
+        return (BTreeMap::new(), BTreeMap::new());
     };
-    first
-        .sequences
-        .iter()
-        .filter_map(|(s, m)| match m {
-            Measure::Cells(n) if *n > 0 && rest.iter().all(|t| t.sequences.get(s) == Some(m)) => {
-                Some((s.clone(), *n))
+    let mut effective = BTreeMap::new();
+    let mut eligible = BTreeMap::new();
+    for s in first.sequences.keys() {
+        match intersect_item(tables.iter().map(|t| t.sequences.get(s))) {
+            ItemVerdict::Safe(cells) => {
+                effective.insert(s.clone(), cells);
             }
-            _ => None,
-        })
-        .collect()
+            ItemVerdict::LastColumnEligible(cells) => {
+                eligible.insert(s.clone(), cells);
+                if ADOPT_LAST_COLUMN {
+                    effective.insert(s.clone(), cells);
+                }
+            }
+            ItemVerdict::Fallback => {}
+        }
+    }
+    (effective, eligible)
 }
 
 #[cfg(test)]
@@ -1074,5 +1222,272 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    fn last_col_unsafe(span: u16) -> Measure {
+        Measure::UnsafeCases(Arc::new(CaseResults {
+            start: CaseResult::Safe(span),
+            non_zero: CaseResult::Safe(span),
+            concatenation: CaseResult::Safe(span),
+            last_column: CaseResult::Unsafe(vec!["last-column-span-drift".to_owned()]),
+        }))
+    }
+
+    fn concat_unsafe(span: u16) -> Measure {
+        Measure::UnsafeCases(Arc::new(CaseResults {
+            start: CaseResult::Safe(span),
+            non_zero: CaseResult::Safe(span),
+            concatenation: CaseResult::Unsafe(vec!["neighbour-dependent-span".to_owned()]),
+            last_column: CaseResult::Safe(span),
+        }))
+    }
+
+    fn concat_and_last_col_unsafe(span: u16) -> Measure {
+        Measure::UnsafeCases(Arc::new(CaseResults {
+            start: CaseResult::Safe(span),
+            non_zero: CaseResult::Safe(span),
+            concatenation: CaseResult::Unsafe(vec!["neighbour-dependent-span".to_owned()]),
+            last_column: CaseResult::Unsafe(vec!["last-column-span-drift".to_owned()]),
+        }))
+    }
+
+    fn start_unsafe() -> Measure {
+        Measure::UnsafeCases(Arc::new(CaseResults {
+            start: CaseResult::Unsafe(vec!["occupied-cells-exceed-span".to_owned()]),
+            non_zero: CaseResult::Safe(2),
+            concatenation: CaseResult::Safe(2),
+            last_column: CaseResult::Safe(2),
+        }))
+    }
+
+    fn non_zero_unsafe(span: u16) -> Measure {
+        Measure::UnsafeCases(Arc::new(CaseResults {
+            start: CaseResult::Safe(span),
+            non_zero: CaseResult::Unsafe(vec!["left-neighbour-changed".to_owned()]),
+            concatenation: CaseResult::Safe(span),
+            last_column: CaseResult::Safe(span),
+        }))
+    }
+
+    #[test]
+    fn decision_2_eligibility_and_both_constant_values_on_synthetic_tables() {
+        // Synthetic clusters with no VS16/Unicode-category special-casing: eligibility depends
+        // solely on the four per-case results across every platform x every path.
+        let seq_ok2 = "ab"; // span 2, last-column-only unsafe on tmux/ssh-tmux -> eligible
+        let seq_ok3 = "cd"; // span 3, last-column-only unsafe on platform B tmux -> eligible
+        let seq_span1 = "ef"; // span 1, last-column-only unsafe -> NOT eligible (span < 2)
+        let seq_concat = "gh"; // span 4, concatenation-only unsafe -> NOT eligible
+        let seq_both = "ij"; // span 2, concatenation + last-column unsafe -> NOT eligible
+        let seq_start = "kl"; // start unsafe -> NOT eligible
+        let seq_nz = "mn"; // non-zero start unsafe -> NOT eligible
+        let seq_disagree = "op"; // platform A span 2, platform B span 3 -> NOT eligible
+        let seq_missing = "qr"; // missing on platform B direct -> NOT eligible
+        let seq_plain_unsafe = "st"; // plain Unsafe (no per-case result) on B ssh -> NOT eligible
+        let seq_plain_safe = "uv"; // safe everywhere -> rule-3 safe (not exception)
+
+        let base_seqs = [
+            (seq_ok2, Cells(2)),
+            (seq_ok3, Cells(3)),
+            (seq_span1, Cells(1)),
+            (seq_concat, Cells(4)),
+            (seq_both, Cells(2)),
+            (seq_start, Cells(2)),
+            (seq_nz, Cells(2)),
+            (seq_disagree, Cells(2)),
+            (seq_missing, Cells(2)),
+            (seq_plain_unsafe, Cells(2)),
+            (seq_plain_safe, Cells(2)),
+        ];
+        let mut tables = all(&[A, B], &base_seqs);
+        for t in &mut tables {
+            // Single code points: U+3400 eligible span 2, U+3401 span 1 last-col unsafe (ineligible).
+            let cp_3400 = if matches!(t.path, TerminalPath::Tmux | TerminalPath::SshTmux) {
+                last_col_unsafe(2)
+            } else {
+                Cells(2)
+            };
+            let cp_3401 = if t.path == TerminalPath::Tmux {
+                last_col_unsafe(1)
+            } else {
+                Cells(1)
+            };
+            t.ranges.push(r(0x3400, 0x3400, cp_3400));
+            t.ranges.push(r(0x3401, 0x3401, cp_3401));
+            t.ranges.sort_by_key(|x| x.first);
+
+            if matches!(t.path, TerminalPath::Tmux | TerminalPath::SshTmux) {
+                t.sequences.insert(seq_ok2.to_owned(), last_col_unsafe(2));
+                t.sequences.insert(seq_span1.to_owned(), last_col_unsafe(1));
+                t.sequences.insert(seq_concat.to_owned(), concat_unsafe(4));
+                t.sequences
+                    .insert(seq_both.to_owned(), concat_and_last_col_unsafe(2));
+                t.sequences.insert(seq_start.to_owned(), start_unsafe());
+                t.sequences.insert(seq_nz.to_owned(), non_zero_unsafe(2));
+            }
+            if t.platform == B {
+                t.sequences
+                    .insert(seq_disagree.to_owned(), last_col_unsafe(3));
+                if t.path == TerminalPath::Tmux {
+                    t.sequences.insert(seq_ok3.to_owned(), last_col_unsafe(3));
+                }
+                if t.path == TerminalPath::Direct {
+                    t.sequences.remove(seq_missing);
+                }
+                if t.path == TerminalPath::Ssh {
+                    t.sequences.insert(seq_plain_unsafe.to_owned(), Unsafe);
+                }
+            }
+        }
+
+        let opt_a = Intersection::build::<false>(&[A, B], &tables).unwrap();
+        let opt_b = Intersection::build::<true>(&[A, B], &tables).unwrap();
+        let prod = Intersection::of(&[A, B], &tables).unwrap();
+
+        const {
+            assert!(!ADOPTS_LAST_COLUMN_EXCEPTION);
+        }
+        assert_eq!(prod, opt_a);
+
+        // Eligible items: eligibility is computed under BOTH values; cells() depends on ADOPT.
+        for (cluster, span) in [(seq_ok2, 2), (seq_ok3, 3), ("\u{3400}", 2)] {
+            assert_eq!(
+                opt_a.last_column_eligible_cells(cluster),
+                Some(span),
+                "opt_a eligibility for {cluster:?}"
+            );
+            assert_eq!(
+                opt_b.last_column_eligible_cells(cluster),
+                Some(span),
+                "opt_b eligibility for {cluster:?}"
+            );
+            assert_eq!(
+                opt_a.cells(cluster),
+                None,
+                "opt_a must fall back {cluster:?}"
+            );
+            assert_eq!(
+                opt_a.draw(cluster),
+                Drawn::Fallback(fallback(cluster)),
+                "opt_a draw for {cluster:?}"
+            );
+            assert_eq!(
+                opt_b.cells(cluster),
+                Some(span),
+                "opt_b must draw as-is {cluster:?}"
+            );
+            assert_eq!(
+                opt_b.draw(cluster),
+                Drawn::Itself { cluster, span },
+                "opt_b draw for {cluster:?}"
+            );
+        }
+
+        // Plain rule-3 safe items: safe under BOTH, not marked as exception-eligible.
+        for (cluster, span) in [(seq_plain_safe, 2), ("a", 1), ("中", 2)] {
+            assert_eq!(opt_a.last_column_eligible_cells(cluster), None);
+            assert_eq!(opt_b.last_column_eligible_cells(cluster), None);
+            assert_eq!(opt_a.cells(cluster), Some(span));
+            assert_eq!(opt_b.cells(cluster), Some(span));
+        }
+
+        // Every ineligible case falls back under BOTH false and true.
+        for cluster in [
+            seq_span1,
+            "\u{3401}",
+            seq_concat,
+            seq_both,
+            seq_start,
+            seq_nz,
+            seq_disagree,
+            seq_missing,
+            seq_plain_unsafe,
+        ] {
+            assert_eq!(
+                opt_a.last_column_eligible_cells(cluster),
+                None,
+                "must not be eligible: {cluster:?}"
+            );
+            assert_eq!(
+                opt_b.last_column_eligible_cells(cluster),
+                None,
+                "must not be eligible: {cluster:?}"
+            );
+            assert_eq!(opt_a.cells(cluster), None, "opt_a fallback: {cluster:?}");
+            assert_eq!(opt_b.cells(cluster), None, "opt_b fallback: {cluster:?}");
+        }
+    }
+
+    #[test]
+    fn decision_2_on_committed_tables_exercises_both_constant_values() {
+        let raw: [&[u8]; 4] = [
+            include_bytes!(
+                "../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
+            ),
+            include_bytes!("../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json"),
+            include_bytes!("../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"),
+            include_bytes!(
+                "../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json"
+            ),
+        ];
+        let tables: Vec<PathTable> = raw
+            .into_iter()
+            .map(|b| PathTable::from_measurements_json(b).unwrap())
+            .collect();
+        let platforms = ["ubuntu-26.04-x86_64"];
+        let opt_a = Intersection::build::<false>(&platforms, &tables).unwrap();
+        let opt_b = Intersection::build::<true>(&platforms, &tables).unwrap();
+
+        // Last-column-only unsafe span-2 cluster: eligible under both, drawn as-is only when adopted.
+        assert_eq!(opt_a.last_column_eligible_cells("✈\u{fe0f}"), Some(2));
+        assert_eq!(opt_b.last_column_eligible_cells("✈\u{fe0f}"), Some(2));
+        assert_eq!(opt_a.cells("✈\u{fe0f}"), None);
+        assert_eq!(opt_b.cells("✈\u{fe0f}"), Some(2));
+
+        // Concatenation-only, concatenation+last-column, and start-unsafe stay fallback under both.
+        for cluster in ["👍🏻", "🇺🇸", "👩\u{200d}💻"] {
+            assert_eq!(opt_a.last_column_eligible_cells(cluster), None);
+            assert_eq!(opt_a.cells(cluster), None);
+            assert_eq!(opt_b.cells(cluster), None);
+        }
+        // Plain safe clusters stay safe under both.
+        assert_eq!(opt_a.cells("中"), Some(2));
+        assert_eq!(opt_b.cells("中"), Some(2));
+        assert_eq!(
+            opt_a.last_column_eligible_count(),
+            opt_b.last_column_eligible_count()
+        );
+        assert!(opt_a.last_column_eligible_count() > 0);
+    }
+
+    #[test]
+    fn malformed_per_case_entries_are_refused_by_intersection() {
+        let bad_all_safe = Measure::UnsafeCases(Arc::new(CaseResults::all_safe(2)));
+        let bad_empty_reason = Measure::UnsafeCases(Arc::new(CaseResults {
+            start: CaseResult::Safe(2),
+            non_zero: CaseResult::Safe(2),
+            concatenation: CaseResult::Safe(2),
+            last_column: CaseResult::Unsafe(vec![]),
+        }));
+        let bad_zero_span = Measure::UnsafeCases(Arc::new(CaseResults {
+            start: CaseResult::Safe(0),
+            non_zero: CaseResult::Safe(0),
+            concatenation: CaseResult::Safe(0),
+            last_column: CaseResult::Unsafe(vec!["drift".to_owned()]),
+        }));
+        for bad in [bad_all_safe, bad_empty_reason, bad_zero_span] {
+            let mut tables = all(&[A], &[("ab", Cells(2))]);
+            tables[0].sequences.insert("ab".to_owned(), bad.clone());
+            assert!(matches!(
+                Intersection::of(&[A], &tables),
+                Err(TableError::InvalidMeasurements(_))
+            ));
+            let mut range_tables = all(&[A], &[]);
+            range_tables[0].ranges.push(r(0x3400, 0x3400, bad));
+            range_tables[0].ranges.sort_by_key(|x| x.first);
+            assert!(matches!(
+                Intersection::of(&[A], &range_tables),
+                Err(TableError::InvalidMeasurements(_))
+            ));
+        }
     }
 }
