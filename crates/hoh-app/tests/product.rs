@@ -1299,6 +1299,62 @@ async fn a_pi_429_it_retried_itself_gets_full_jitter() -> R {
     a_providers_limit_in_the_host("pi", "LIMIT", false).await
 }
 
+/// M4T06S3-204: the real runner commits `attempt.provider_reset` (claude's recorded usage-limit turn, its reset moved
+/// two hours ahead, as `a_claude_usage_limit_waits_for_its_reset`); the UI index stamps it with the developer
+/// binding's role and epoch from its attempt (ui.rs `index_base`), and getRun reads the binding back as
+/// waiting_service (CTO ruling on M4T06S3-102), at or after that fact's commit time.
+#[tokio::test]
+async fn m4t06s3_204_a_runner_provider_reset_is_waiting_service_in_get_run() -> R {
+    let world = World::new()?;
+    world.claude(None)?;
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        + 7_200;
+    world.faults(reset, "gpt-6-astra")?;
+    world.bind_installed()?;
+    let host = start_when_free(world.config()).await?;
+    let project = world.project();
+    let outcome = async {
+        let run_id = started(&host, &project, "s1").await?;
+        let attempt = "T-LIMIT/attempt-1";
+        ready(&project, &run_id, &[("T-LIMIT", "developer")])?;
+        let reset_seq = format!(
+            "SELECT seq FROM events WHERE kind = 'attempt.provider_reset' AND event_id LIKE '{attempt}/%'"
+        );
+        until(&project, &format!("SELECT count(*) FROM ({reset_seq})"), "1", Duration::from_secs(60)).await?;
+        until(
+            &project,
+            &format!(
+                "SELECT i.role || '/' || i.role_epoch FROM ui_event_index i JOIN ui_index_generations g \
+                 ON g.generation = i.generation AND g.active = 1 WHERE i.seq = ({reset_seq})"
+            ),
+            "developer/1",
+            Duration::from_secs(10),
+        )
+        .await?;
+        let reset_at = query(
+            &project,
+            &format!("SELECT created_at FROM events WHERE seq = ({reset_seq})"),
+        )?;
+        let (status, snapshot) = exchange(&host, "GET", &format!("/v1/runs/{run_id}"), None).await?;
+        assert_eq!(status, 200, "{snapshot}");
+        let developer = snapshot["projection"]["activity"]["bindings"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["role"] == json!("developer")))
+            .ok_or_else(|| format!("no developer activity: {snapshot}"))?;
+        assert_eq!(developer["state"], json!("waiting_service"), "{developer}");
+        let shown = developer["last_activity_at"].as_str().ok_or("no last_activity_at")?;
+        assert!(shown >= reset_at.as_str(), "{developer} before the reset fact {reset_at}");
+        keep("m4t06s3-204-provider-reset", &json!({"developer": developer, "reset_at": reset_at}))?;
+        R::Ok(())
+    }
+    .await;
+    host.shutdown().await;
+    world.stop_fakes()?;
+    outcome
+}
+
 /// Keep `value` as this test's evidence, when the check gives a directory for it.
 fn keep(name: &str, value: &Value) -> R {
     if let Ok(dir) = std::env::var("HOH_EVIDENCE_DIR") {

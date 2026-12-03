@@ -149,20 +149,29 @@ fn reads(
     ]
 }
 
+/// One `EXPLAIN QUERY PLAN` row: its id, its parent's id and its detail.
+type PlanRow = (i64, i64, String);
+
+/// The query plan of `sql` with `values` bound.
+fn plan_of(conn: &Connection, sql: &str, values: &[rusqlite::types::Value]) -> R<Vec<PlanRow>> {
+    let mut plan = Vec::new();
+    let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let mut rows = explain.query(rusqlite::params_from_iter(values.iter()))?;
+    while let Some(row) = rows.next()? {
+        plan.push((row.get(0)?, row.get(1)?, row.get::<_, String>(3)?));
+    }
+    Ok(plan)
+}
+
 /// The VM steps each read takes, with its query plan.
 fn measured(
     conn: &Connection,
     generation: i64,
     h: i64,
-) -> R<Vec<(&'static str, i32, Vec<String>)>> {
+) -> R<Vec<(&'static str, i32, Vec<PlanRow>)>> {
     let mut out = Vec::new();
     for (name, sql, values) in reads(generation, h) {
-        let mut plan = Vec::new();
-        let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
-        let mut rows = explain.query(rusqlite::params_from_iter(values.iter()))?;
-        while let Some(row) = rows.next()? {
-            plan.push(row.get::<_, String>(3)?);
-        }
+        let plan = plan_of(conn, sql, &values)?;
         let mut statement = conn.prepare(sql)?;
         let mut rows = statement.query(rusqlite::params_from_iter(values.iter()))?;
         while rows.next()?.is_some() {}
@@ -195,31 +204,166 @@ fn m4t06s3_105_activity_reads_do_not_grow_with_history() -> R {
     let (small_dir, big_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
     let (small, g1, h1) = world(&small_dir, 100)?;
     let (big, g2, h2) = world(&big_dir, 800)?;
-    let small = measured(&small, g1, h1)?;
-    let big = measured(&big, g2, h2)?;
+    let small_reads = measured(&small, g1, h1)?;
+    let big_reads = measured(&big, g2, h2)?;
     let mut wrong = Vec::new();
-    for ((name, n, plan), (_, n8, _)) in small.iter().zip(&big) {
+    for ((name, n, plan), (_, n8, _)) in small_reads.iter().zip(&big_reads) {
         eprintln!("105 {name}: vm_steps N={n} 8N={n8} plan={plan:?}");
         if *n8 > n * 3 / 2 + 64 {
             wrong.push(format!("{name}: vm_steps {n} -> {n8} for 8x the history"));
         }
-        // A scan is admitted only of a LIMIT subquery the same plan runs as a co-routine (`SCAN w`
-        // after `CO-ROUTINE w`) or of the json_each table-valued function over that one row's list
-        // (`SCAN j VIRTUAL TABLE`); a scan of any table fails.
-        for line in plan {
-            let Some(target) = line.strip_prefix("SCAN ") else {
-                continue;
-            };
-            let alias = target.split(' ').next().unwrap_or_default();
-            let coroutine = plan.iter().any(|l| l == &format!("CO-ROUTINE {alias}"));
-            let json_each = alias == "j" && target.starts_with("j VIRTUAL TABLE");
-            if !(coroutine && target == alias) && !json_each {
-                wrong.push(format!("{name}: plan scans: {line}"));
-            }
-        }
+        let sql = reads(g1, h1)
+            .into_iter()
+            .find(|(read, _, _)| read == name)
+            .map(|(_, sql, _)| sql)
+            .unwrap_or_default();
+        wrong.extend(plan_problems(name, sql, plan, &|index, _| {
+            index_is_unique(&big, index)
+        }));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
+}
+
+/// Whether `index` is a UNIQUE index of the schema (`PRAGMA index_list` of its table).
+fn index_is_unique(conn: &Connection, index: &str) -> bool {
+    conn.query_row(
+        "SELECT il.\"unique\" FROM sqlite_master m, pragma_index_list(m.tbl_name) il \
+         WHERE m.type = 'index' AND m.name = ?1 AND il.name = ?1",
+        [index],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+/// What the plan of read `name` (`sql`) does that history could grow: a scan is admitted only of
+/// a LIMIT subquery the same plan runs as a co-routine (`SCAN w` after `CO-ROUTINE w`) or of the
+/// json_each table-valued function over that one row's list (`SCAN j VIRTUAL TABLE`); a scan of
+/// any table fails. `unique(index, constraints)` says whether a SEARCH by `index` is a unique lookup.
+fn plan_problems(
+    name: &str,
+    _sql: &str,
+    plan: &[PlanRow],
+    _unique: &dyn Fn(&str, &str) -> bool,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (_, _, line) in plan {
+        let Some(target) = line.strip_prefix("SCAN ") else {
+            continue;
+        };
+        let alias = target.split(' ').next().unwrap_or_default();
+        let coroutine = plan
+            .iter()
+            .any(|(_, _, l)| l == &format!("CO-ROUTINE {alias}"));
+        let json_each = alias == "j" && target.starts_with("j VIRTUAL TABLE");
+        if !(coroutine && target == alias) && !json_each {
+            wrong.push(format!("{name}: plan scans: {line}"));
+        }
+    }
+    wrong
+}
+
+/// M4T06S3-203: the plan check's own cases. A SEARCH of a base table is admitted only inside a
+/// co-routine of a subquery with a LIMIT, as a unique lookup, or with a reviewed bound by state
+/// (`IN_FLIGHT`); a virtual table only when its row names json_each.
+#[test]
+fn m4t06s3_203_the_plan_check_refuses_an_unbounded_search_and_an_unnamed_virtual_table() {
+    let row = |id: i64, parent: i64, detail: &str| (id, parent, detail.to_owned());
+    let unique = |index: &str, _: &str| index == "sqlite_autoindex_tasks_1";
+    let latest = |alias: &str| {
+        let each = if alias.is_empty() {
+            "json_each".to_owned()
+        } else {
+            format!("json_each(r.payload_json, '$.waited') {alias}")
+        };
+        format!(
+            "SELECT r.seq FROM (SELECT seq, payload_json FROM events WHERE run_id = ?1 AND kind = 'schedule.round' \
+             ORDER BY seq DESC LIMIT 1) r, {each} JOIN tasks t ON t.task_id = {}.value",
+            if alias.is_empty() { "json_each" } else { alias }
+        )
+    };
+    let round_plan = |scan: &str| {
+        vec![
+            row(2, 0, "CO-ROUTINE r"),
+            row(
+                7,
+                2,
+                "SEARCH events USING INDEX events_run_kind (run_id=? AND kind=? AND seq<?)",
+            ),
+            row(28, 0, "SCAN r"),
+            row(31, 0, scan),
+            row(
+                37,
+                0,
+                "SEARCH t USING INDEX sqlite_autoindex_tasks_1 (task_id=?)",
+            ),
+        ]
+    };
+    // Admitted: the LIMIT co-routine, its scan, a named json_each, a unique lookup.
+    let named = plan_problems(
+        "R",
+        &latest(""),
+        &round_plan("SCAN json_each VIRTUAL TABLE INDEX 3:"),
+        &unique,
+    );
+    assert!(named.is_empty(), "{named:?}");
+    // A json_each aliased j: its row does not name json_each.
+    let aliased = plan_problems(
+        "R",
+        &latest("j"),
+        &round_plan("SCAN j VIRTUAL TABLE INDEX 3:"),
+        &unique,
+    );
+    assert_eq!(aliased.len(), 1, "{aliased:?}");
+    // Any other virtual table, and a table scan.
+    for line in ["SCAN v VIRTUAL TABLE INDEX 0:", "SCAN events"] {
+        let other = plan_problems("R", &latest(""), &[row(2, 0, line)], &unique);
+        assert_eq!(other.len(), 1, "{line}: {other:?}");
+    }
+    // A base-table SEARCH with no LIMIT around it.
+    let top = plan_problems(
+        "R",
+        "SELECT seq FROM events WHERE run_id = ?1 AND kind = ?2",
+        &[row(
+            2,
+            0,
+            "SEARCH events USING INDEX events_run_kind (run_id=? AND kind=?)",
+        )],
+        &unique,
+    );
+    assert_eq!(top.len(), 1, "{top:?}");
+    // A SEARCH inside a co-routine whose subquery has no LIMIT.
+    let unlimited = plan_problems(
+        "R",
+        "SELECT w.seq FROM (SELECT seq FROM ui_event_index WHERE generation = ?1 AND role = ?2 ORDER BY seq DESC) w",
+        &[
+            row(2, 0, "CO-ROUTINE w"),
+            row(
+                5,
+                2,
+                "SEARCH ui_event_index USING INDEX ui4_events_role_seq (generation=? AND role=?)",
+            ),
+            row(20, 0, "SCAN w"),
+        ],
+        &unique,
+    );
+    assert_eq!(unlimited.len(), 1, "{unlimited:?}");
+    // A primary-key lookup is admitted; a non-unique index SEARCH is not, except the reviewed
+    // in-flight bound of IN_FLIGHT.
+    let rowid = plan_problems(
+        "R",
+        "SELECT 1",
+        &[row(3, 0, "SEARCH e USING INTEGER PRIMARY KEY (rowid=?)")],
+        &unique,
+    );
+    assert!(rowid.is_empty(), "{rowid:?}");
+    let by_state = [row(
+        3,
+        0,
+        "SEARCH t USING INDEX tasks_run_state (run_id=? AND state=?)",
+    )];
+    assert_eq!(plan_problems("R", "SELECT 1", &by_state, &unique).len(), 1);
+    assert!(plan_problems("IN_FLIGHT", IN_FLIGHT, &by_state, &unique).is_empty());
 }
 
 // M4T06S3-102, 106, 107: the CTO's ruling on the service-wait and queue producers, through
@@ -485,6 +629,234 @@ async fn m4t06s3_102_a_retry_after_is_waiting_service_until_the_retry_starts() -
     assert_ne!(
         activity_of(&store, "developer")?.state.as_deref(),
         Some("waiting_service")
+    );
+    Ok(())
+}
+
+// M4T06S3-200: the activity window is the binding's own (run, role, role_epoch), by an index
+// that contains them (CR-052), and a Run-level wait older than the window's coverage is never
+// applied.
+
+/// Project p1 with Runs R1 and R2, a developer binding at `epoch` in each, R1's developer task
+/// T-dev READY, and the serving generation of a fresh store.
+struct Marks {
+    conn: Connection,
+    generation: i64,
+}
+
+impl Marks {
+    fn new(dir: &tempfile::TempDir, epoch: i64) -> R<Self> {
+        let path = dir.path().join(".hoh/state.db");
+        drop(Store::open(
+            &path,
+            Options {
+                wal_probe: Some(selftest::test_probe(None)),
+                ..Options::new(crate::spawn::Direct::shared())
+            },
+        )?);
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(&format!(
+            "INSERT INTO projects(project_id, repo_path, created_at) VALUES ('p1', '/repo', '2026-12-03T00:00:00Z');
+             INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES ('s1', 'p1', '{sha}', 1);
+             INSERT INTO runs(run_id, project_id, spec_id, state, mode, config_snapshot_json, created_at) VALUES
+               ('R1', 'p1', 's1', 'RUNNING', 'BUILD', '{{}}', '2026-12-03T00:00:00Z'),
+               ('R2', 'p1', 's1', 'RUNNING', 'BUILD', '{{}}', '2026-12-03T00:00:00Z');
+             INSERT INTO role_bindings(run_id, role, agent, role_epoch, config_revision, bound_at) VALUES
+               ('R1', 'developer', 'claude', {epoch}, 1, '2026-12-03T00:00:00Z'),
+               ('R2', 'developer', 'claude', 1, 1, '2026-12-03T00:00:00Z');
+             INSERT INTO tasks(task_id, run_id, spec_id, state, role, writer, created_seq)
+               VALUES ('T-dev', 'R1', 's1', 'READY', 'developer', 1, 1);",
+            sha = "a".repeat(64)
+        ))?;
+        let generation = conn.query_row(
+            "SELECT generation FROM ui_index_generations WHERE active = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(Self { conn, generation })
+    }
+
+    /// A committed fact of `run` at `at`, indexed as the UI reducer indexes it: with the role and
+    /// epoch its payload names (a Run-level fact names none).
+    fn fact(
+        &self,
+        run: &str,
+        binding: Option<(&str, i64)>,
+        kind: &str,
+        payload: Value,
+        at: &str,
+    ) -> R<i64> {
+        let id: i64 =
+            self.conn
+                .query_row("SELECT coalesce(max(seq), 0) + 1 FROM events", [], |r| {
+                    r.get(0)
+                })?;
+        self.conn.execute(
+            "INSERT INTO events(project_id, run_id, event_id, kind, payload_json, created_at) \
+             VALUES ('p1', ?1, ?2, ?3, ?4, ?5)",
+            params![run, format!("e-{id}"), kind, payload.to_string(), at],
+        )?;
+        let seq = self.conn.last_insert_rowid();
+        self.conn.execute(
+            "INSERT INTO ui_event_index(generation, seq, run_id, role, role_epoch, kind) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                self.generation,
+                seq,
+                run,
+                binding.map(|b| b.0),
+                binding.map(|b| b.1),
+                kind
+            ],
+        )?;
+        Ok(seq)
+    }
+
+    fn message(&self, run: &str, epoch: i64, at: &str) -> R<i64> {
+        self.fact(
+            run,
+            Some(("developer", epoch)),
+            "public.message",
+            json!({"run_id": run, "role": "developer", "role_epoch": epoch, "speaker": "assistant", "text": "t"}),
+            at,
+        )
+    }
+
+    /// H, with the serving generation covering it.
+    fn h(&self) -> R<i64> {
+        let h: i64 = self
+            .conn
+            .query_row("SELECT max(seq) FROM events", [], |r| r.get(0))?;
+        self.conn.execute(
+            "UPDATE ui_index_generations SET indexed_through = ?1, target_watermark = ?1 WHERE generation = ?2",
+            params![h, self.generation],
+        )?;
+        Ok(h)
+    }
+
+    /// R1's developer activity row through this module's `load`, as getRun reads it.
+    fn developer(&self) -> R<crate::verification::activity_view::RoleActivity> {
+        let h = self.h()?;
+        let team = super::super::team::view(&self.conn, "R1", "p1", "")?;
+        let ready = super::super::ui_projection::UiServingIndexStatus::Ready {
+            generation: self.generation,
+            indexed_through: h,
+        };
+        let view = load(&self.conn, "R1", h, &ready, &team)?;
+        let shown = format!("{view:?}");
+        view.bindings
+            .into_iter()
+            .find(|row| row.role == "developer")
+            .ok_or_else(|| format!("no developer binding in {shown}").into())
+    }
+}
+
+/// The reviewer's same-Run case: the round waits the developer at 01:00, a tool ends it at 02:00,
+/// then 270 assistant messages (03:00) fill the binding's whole window. The queue mark is older
+/// than the window's coverage: never applied, the binding is not queued again.
+#[test]
+fn m4t06s3_200_a_mark_older_than_the_window_is_not_applied_same_run() -> R {
+    let dir = tempfile::tempdir()?;
+    let world = Marks::new(&dir, 1)?;
+    world.fact(
+        "R1",
+        None,
+        "schedule.round",
+        json!({"waited": ["T-dev"]}),
+        "2026-12-03T01:00:00Z",
+    )?;
+    world.fact(
+        "R1",
+        Some(("developer", 1)),
+        "public.tool_completed",
+        json!({"run_id": "R1", "role": "developer", "role_epoch": 1, "block_id": "tool/1"}),
+        "2026-12-03T02:00:00Z",
+    )?;
+    for _ in 0..270 {
+        world.message("R1", 1, "2026-12-03T03:00:00Z")?;
+    }
+    let row = world.developer()?;
+    assert_ne!(row.state.as_deref(), Some("queued"), "{row:?}");
+    assert_eq!(row.last_activity_at, "2026-12-03T03:00:00Z", "{row:?}");
+    Ok(())
+}
+
+/// The reviewer's cross-Run case: R1's round waits the developer at 01:00 and a tool ends it at
+/// 02:00; R2's developer then writes 300 newer messages. R1's window is its own binding's: the
+/// tool end classifies, idle at 02:00.
+#[test]
+fn m4t06s3_200_another_runs_facts_do_not_push_the_binding_out_cross_run() -> R {
+    let dir = tempfile::tempdir()?;
+    let world = Marks::new(&dir, 1)?;
+    world.fact(
+        "R1",
+        None,
+        "schedule.round",
+        json!({"waited": ["T-dev"]}),
+        "2026-12-03T01:00:00Z",
+    )?;
+    world.fact(
+        "R1",
+        Some(("developer", 1)),
+        "public.tool_completed",
+        json!({"run_id": "R1", "role": "developer", "role_epoch": 1, "block_id": "tool/1"}),
+        "2026-12-03T02:00:00Z",
+    )?;
+    for _ in 0..300 {
+        world.message("R2", 1, "2026-12-03T03:00:00Z")?;
+    }
+    let row = world.developer()?;
+    assert_eq!(row.state.as_deref(), Some("idle"), "{row:?}");
+    assert_eq!(row.last_activity_at, "2026-12-03T02:00:00Z", "{row:?}");
+    Ok(())
+}
+
+/// The window reads the binding's own rows by `ui_events_binding_seq` (CR-052): R1's developer
+/// at epoch 2 has 10 facts; R1's older epoch 1 and R2's developer grow from N to 8N rows, R2's
+/// interleaved with them. The window's VM steps stay within 1.5x + 64 and its plan searches that
+/// index.
+#[test]
+fn m4t06s3_200_the_binding_window_walks_only_its_binding() -> R {
+    let mut steps = Vec::new();
+    for n in [100, 800] {
+        let dir = tempfile::tempdir()?;
+        let world = Marks::new(&dir, 2)?;
+        for _ in 0..n {
+            world.message("R1", 1, "2026-12-03T01:00:00Z")?;
+        }
+        for k in 0..n {
+            world.message("R2", 1, "2026-12-03T02:00:00Z")?;
+            if k % (n / 10) == 0 {
+                world.message("R1", 2, "2026-12-03T02:00:00Z")?;
+            }
+        }
+        let h = world.h()?;
+        use rusqlite::types::Value as V;
+        let values = [
+            V::Integer(world.generation),
+            V::Text("developer".to_owned()),
+            V::Integer(h),
+            V::Text("R1".to_owned()),
+            V::Integer(2),
+        ];
+        let plan = plan_of(&world.conn, BINDING_WINDOW, &values)?;
+        assert!(
+            plan.iter().any(|(_, _, l)| l.contains("INDEX ui_events_binding_seq (generation=? AND run_id=? AND role=? AND role_epoch=? AND seq<?)")),
+            "N={n}: the window does not search the binding index: {plan:?}"
+        );
+        let mut statement = world.conn.prepare(BINDING_WINDOW)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(values.iter()))?;
+        let mut read = 0;
+        while rows.next()?.is_some() {
+            read += 1;
+        }
+        drop(rows);
+        assert_eq!(read, 10, "N={n}: the binding's own facts");
+        steps.push(statement.get_status(StatementStatus::VmStep));
+    }
+    assert!(
+        steps[1] <= steps[0] * 3 / 2 + 64,
+        "the window's VM steps grow with other Runs and older epochs: {steps:?}"
     );
     Ok(())
 }
