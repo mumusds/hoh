@@ -71,7 +71,7 @@
    ]
   },
   "tool_start": {
-   "about": "commandExecution started: the command, input stream, named command",
+   "about": "commandExecution, mcpToolCall, dynamicToolCall and collabAgentToolCall started: the whitelisted arguments (command/file_path/path) as input, named by the tool; the collab call is a handoff boundary without its prompt",
    "frames": [
     [
      1,
@@ -94,6 +94,80 @@
       },
       "emittedAtMs": 1
      }
+    ],
+    [
+     2,
+     {
+      "method": "item/started",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "mcpToolCall",
+        "id": "mcp-1",
+        "server": "files",
+        "tool": "read_file",
+        "status": "inProgress",
+        "arguments": {
+         "path": "notes.txt",
+         "note": "not whitelisted"
+        },
+        "result": null,
+        "error": null
+       },
+       "startedAtMs": 1
+      },
+      "emittedAtMs": 1
+     }
+    ],
+    [
+     3,
+     {
+      "method": "item/started",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "dynamicToolCall",
+        "id": "dyn-1",
+        "tool": "lookup",
+        "namespace": null,
+        "status": "inProgress",
+        "arguments": {
+         "command": "ls",
+         "query": "not whitelisted"
+        },
+        "contentItems": null,
+        "success": null
+       },
+       "startedAtMs": 1
+      },
+      "emittedAtMs": 1
+     }
+    ],
+    [
+     4,
+     {
+      "method": "item/started",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "collabAgentToolCall",
+        "id": "collab-1",
+        "tool": "spawnAgent",
+        "status": "inProgress",
+        "senderThreadId": "t",
+        "receiverThreadIds": [],
+        "prompt": "an internal prompt",
+        "model": null,
+        "reasoningEffort": null,
+        "agentsStates": {}
+       },
+       "startedAtMs": 1
+      },
+      "emittedAtMs": 1
+     }
     ]
    ],
    "expected": [
@@ -106,11 +180,41 @@
      "kind": "tool_start",
      "name": "command",
      "text": "cat notes.txt"
+    },
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/started/mcp-1",
+     "received_offset": 2,
+     "block_key": "tool/mcp-1",
+     "stream": "input",
+     "kind": "tool_start",
+     "name": "read_file",
+     "text": "path: notes.txt"
+    },
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/started/dyn-1",
+     "received_offset": 3,
+     "block_key": "tool/dyn-1",
+     "stream": "input",
+     "kind": "tool_start",
+     "name": "lookup",
+     "text": "command: ls"
+    },
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/started/collab-1",
+     "received_offset": 4,
+     "block_key": "tool/collab-1",
+     "stream": "input",
+     "kind": "tool_start",
+     "name": "spawnAgent",
+     "activity": "handoff"
     }
    ]
   },
   "tool_end": {
-   "about": "commandExecution completed: aggregatedOutput; a non-zero exitCode or failed status is tool_error, zero is none",
+   "about": "commandExecution completed: aggregatedOutput, a non-zero exitCode is tool_error, zero is none; mcpToolCall: only the text items of result.content; dynamicToolCall: only the inputText items of contentItems; collabAgentToolCall: the handoff boundary only, no prompt or agent states",
    "frames": [
     [
      1,
@@ -155,6 +259,110 @@
       },
       "emittedAtMs": 1
      }
+    ],
+    [
+     3,
+     {
+      "method": "item/completed",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "mcpToolCall",
+        "id": "mcp-1",
+        "server": "files",
+        "tool": "read_file",
+        "status": "completed",
+        "arguments": {
+         "path": "notes.txt"
+        },
+        "result": {
+         "content": [
+          {
+           "type": "text",
+           "text": "file body"
+          }
+         ],
+         "structuredContent": {
+          "lines": 1
+         }
+        },
+        "error": null,
+        "durationMs": 5
+       },
+       "completedAtMs": 2
+      },
+      "emittedAtMs": 2
+     }
+    ],
+    [
+     4,
+     {
+      "method": "item/completed",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "dynamicToolCall",
+        "id": "dyn-1",
+        "tool": "lookup",
+        "namespace": null,
+        "status": "completed",
+        "arguments": {
+         "command": "ls"
+        },
+        "contentItems": [
+         {
+          "type": "inputText",
+          "text": "a.txt"
+         },
+         {
+          "type": "inputImage",
+          "imageUrl": "https://example.invalid/i.png"
+         },
+         {
+          "type": "inputText",
+          "text": "b.txt"
+         }
+        ],
+        "success": true,
+        "durationMs": 3
+       },
+       "completedAtMs": 2
+      },
+      "emittedAtMs": 2
+     }
+    ],
+    [
+     5,
+     {
+      "method": "item/completed",
+      "params": {
+       "threadId": "t",
+       "turnId": "r",
+       "item": {
+        "type": "collabAgentToolCall",
+        "id": "collab-1",
+        "tool": "spawnAgent",
+        "status": "completed",
+        "senderThreadId": "t",
+        "receiverThreadIds": [
+         "t2"
+        ],
+        "prompt": "an internal prompt",
+        "model": "m",
+        "reasoningEffort": null,
+        "agentsStates": {
+         "t2": {
+          "status": "running",
+          "message": "internal output"
+         }
+        }
+       },
+       "completedAtMs": 2
+      },
+      "emittedAtMs": 2
+     }
     ]
    ],
    "expected": [
@@ -179,6 +387,39 @@
      "kind": "tool_end",
      "name": "command",
      "text": "body\n",
+     "complete": true
+    },
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/completed/mcp-1",
+     "received_offset": 3,
+     "block_key": "tool/mcp-1",
+     "stream": "output",
+     "kind": "tool_end",
+     "name": "read_file",
+     "text": "file body",
+     "complete": true
+    },
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/completed/dyn-1",
+     "received_offset": 4,
+     "block_key": "tool/dyn-1",
+     "stream": "output",
+     "kind": "tool_end",
+     "name": "lookup",
+     "text": "a.txt\nb.txt",
+     "complete": true
+    },
+    {
+     "native_stream": "codex-app-server",
+     "native_item_id": "item/completed/collab-1",
+     "received_offset": 5,
+     "block_key": "tool/collab-1",
+     "stream": "output",
+     "kind": "tool_end",
+     "name": "spawnAgent",
+     "activity": "handoff",
      "complete": true
     }
    ]

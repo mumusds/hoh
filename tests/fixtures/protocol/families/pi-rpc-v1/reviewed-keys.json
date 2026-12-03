@@ -4,17 +4,23 @@
  "mapping_revision": 1,
  "frame_key": "type",
  "sources": "pi 1.6.0 recordings rpc-prompt, rpc-abort, rpc-invalid-model; pi 1.6.1 rpc-read-file-success; pi-agent-core dist/types.d.ts (AgentEvent, AgentToolResult; sha256 dbdda5a3f7d873b07c9aa0502ab165672d898c9114767a95c28e987daab0075d in 1.6.0 and 1.6.1) and pi-coding-agent dist/core/agent-session.d.ts (compaction_*, auto_retry_*). mapped = read by public_stream.rs's pi normaliser; input_id is HoH's SendInput correlation.",
+ "unprojected": ["agent_end", "agent_settled", "agent_start", "bash_execution_update", "entry_appended",
+   "extension_error", "extension_ui_request", "queue_update", "session_info_changed",
+   "summarization_retry_attempt_start", "summarization_retry_finished", "summarization_retry_scheduled",
+   "thinking_level_changed", "tool_execution_update", "turn_end", "turn_start"],
  "frames": {
   "message_update": {
    "mapped": {"type": "string", "assistantMessageEvent": "object"},
    "reviewed_ignored": ["message", "usage"],
-   "objects": {"assistantMessageEvent": {"discriminator": "type", "variants": {
+   "objects": {"assistantMessageEvent": {"discriminator": "type",
+    "unprojected": ["text_end", "text_start", "thinking_delta", "thinking_end", "thinking_start", "toolcall_delta", "toolcall_end", "toolcall_start"],
+    "variants": {
     "text_delta": {"mapped": {"type": "string", "contentIndex": "integer", "delta": "string"}}
    }}}
   },
   "message_start": {
    "mapped": {"type": "string", "message": "object"},
-   "objects": {"message": {"discriminator": "role", "variants": {
+   "objects": {"message": {"discriminator": "role", "unprojected": ["system", "toolResult", "user"], "variants": {
     "assistant": {"mapped": {"role": "string", "responseId": "string"}, "reviewed_ignored": ["api", "content", "model", "provider", "stopReason", "timestamp", "usage"]}
    }}}
   },
@@ -24,7 +30,7 @@
     "assistant": {
      "mapped": {"role": "string", "responseId": "string", "content": "array", "model": "string", "usage": "object", "errorMessage": "string"},
      "reviewed_ignored": ["api", "durationMs", "provider", "rawStopReason", "stopReason", "thinkingLevel", "timestamp"],
-     "arrays": {"content": {"discriminator": "type", "variants": {"text": {"mapped": {"type": "string", "text": "string"}}}}},
+     "arrays": {"content": {"discriminator": "type", "unprojected": ["thinking", "toolCall"], "variants": {"text": {"mapped": {"type": "string", "text": "string"}}}}},
      "objects": {"usage": {
       "mapped": {"input": "integer", "output": "integer", "totalTokens": "integer", "cost": "object"},
       "reviewed_ignored": ["cacheRead", "cacheWrite", "reasoning"],
@@ -35,7 +41,9 @@
      "mapped": {"role": "string", "content": "array|string", "input_id": "string"},
      "reviewed_ignored": ["timestamp"],
      "arrays": {"content": {"discriminator": "type", "variants": {"text": {"mapped": {"type": "string", "text": "string"}}}}}
-    }
+    },
+    "system": {"mapped": {"role": "string", "errorMessage": "string"}, "reviewed_ignored": ["content", "sections", "timestamp", "toolsAdded"]},
+    "toolResult": {"mapped": {"role": "string", "errorMessage": "string"}, "reviewed_ignored": ["content", "durationMs", "isError", "timestamp", "toolCallId", "toolName"]}
    }}}
   },
   "tool_execution_start": {

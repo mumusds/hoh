@@ -4,6 +4,29 @@
  "mapping_revision": 1,
  "frame_key": "claude",
  "sources": "claude 2.1.318 recordings success, tool-success, sigint-cancel, max-turns-error; claude 2.1.333 read-file-success (result.written_at); the compat synthetic compaction fixture (system/compact_boundary). mapped = read by public_stream.rs's claude normaliser; input_id is HoH's SendInput correlation, never in a native source (docs/m4-native-public-streams.md).",
+ "unprojected": ["auth_status", "control_cancel_request", "control_request", "control_response", "keep_alive",
+   "prompt_suggestion", "rate_limit_event", "stream_event", "system/agents_killed", "system/api_error",
+   "system/api_retry", "system/away_summary", "system/background_tasks_changed", "system/bridge_state",
+   "system/bridge_status", "system/checkpoint_done", "system/cloud_session_delta", "system/cloud_session_status",
+   "system/code_change_published", "system/commands_changed", "system/control_request_progress", "system/dev_intent",
+   "system/elicitation_complete", "system/feedback_draft_queued", "system/file_attachments_missing",
+   "system/file_snapshot", "system/hook_callback", "system/hook_progress", "system/hook_response",
+   "system/hook_started", "system/informational", "system/inherited_asks_settled", "system/init",
+   "system/instruction_size_warning", "system/late_allow_not_run", "system/local_command", "system/memory_recall",
+   "system/memory_saved", "system/mirror_error", "system/model_consent_fallback", "system/model_fallback",
+   "system/model_refusal_fallback", "system/model_refusal_no_fallback", "system/notification",
+   "system/peer_message_hold", "system/per_turn_effort_changed", "system/permission_check_status",
+   "system/permission_denied", "system/permission_retry", "system/placed", "system/plugin_install",
+   "system/post_turn_summary", "system/rewind_stand_in", "system/scheduled_task_fire", "system/session_metadata",
+   "system/session_state_changed", "system/session_title_changed", "system/session_writes_lost", "system/shell_cwd",
+   "system/start_folder", "system/status", "system/stop_hook_summary", "system/task_notification",
+   "system/task_progress", "system/task_started", "system/task_summary", "system/task_updated",
+   "system/thinking_tokens", "system/tool_host_result", "system/turn_began_before_init", "system/turn_duration",
+   "system/turn_handoff_available", "system/turn_preempted", "system/turn_starting", "system/ui_audio",
+   "system/ui_focus", "system/ui_invalidate", "system/ui_log", "system/ui_notify", "system/ui_notify_cancel",
+   "system/ui_panes", "system/ui_placed", "system/ui_scroll", "system/ui_status", "system/ui_toast",
+   "system/vcs_state_changed", "system/voice_call_talk", "system/worker_shutting_down", "tool_progress",
+   "tool_use_summary"],
  "frames": {
   "assistant": {
    "mapped": {"type": "string", "uuid": "string", "message": "object"},
@@ -13,7 +36,7 @@
      "mapped": {"content": "array", "id": "string", "model": "string"},
      "reviewed_ignored": ["container", "context_management", "diagnostics", "input_transformations", "role", "stop_details", "stop_reason", "stop_sequence", "type", "usage"],
      "arrays": {
-      "content": {"discriminator": "type", "variants": {
+      "content": {"discriminator": "type", "unprojected": ["thinking"], "variants": {
        "text": {"mapped": {"type": "string", "text": "string"}},
        "tool_use": {"mapped": {"type": "string", "id": "string", "name": "string", "input": "object"}, "reviewed_ignored": ["caller"], "bags": {"input": ["command", "file_path", "path"]}}
       }}

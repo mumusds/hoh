@@ -1047,4 +1047,32 @@ mod tests {
             ["codex-app-server-v1"]
         );
     }
+
+    #[test]
+    fn test_027_01_t11s1c_104_an_index_one_step_short_selects_nothing_even_when_it_misses_no_mapped_branch()
+     {
+        // The last ThreadItem variant moved first: the variant a budget one step short misses is then an unmapped one,
+        // and the family's predicate would hold on what was read. A partial index is no index.
+        let mut file = export("0.166.0");
+        let variants = {
+            let variants = file["definitions"]["ThreadItem"]["oneOf"]
+                .as_array_mut()
+                .expect("variants");
+            let last = variants.pop().expect("a variant");
+            assert_eq!(last["properties"]["type"]["enum"][0], "contextCompaction");
+            variants.insert(0, last);
+            variants.len()
+        };
+        let branches = file["oneOf"].as_array().expect("branches").len() + variants;
+        let budget = u64::try_from(branches).expect("small");
+        assert!(
+            facts(table(), &file, &Work::new(budget - 1, None))
+                .hits
+                .is_empty()
+        );
+        assert_eq!(
+            facts(table(), &file, &Work::new(budget, None)).hits,
+            ["codex-app-server-v1"]
+        );
+    }
 }
