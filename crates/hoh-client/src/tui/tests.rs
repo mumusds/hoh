@@ -8762,3 +8762,88 @@ fn a_runner_unreaped_that_names_no_holder_says_nothing_of_holders_and_its_attemp
         "{rows:?}"
     );
 }
+
+/// S4 observation A (reports/reviews/M4-T02-S4.md, deferred to S5): `App::attach` clears
+/// `unlinked` but not `seen_receipts`. Refuted as a defect: an unlinked echo is a transcript row of
+/// the run left behind (attach clears the transcript), whereas a seen receipt is a fact about a
+/// command id, a fresh UUID never reused, and submissions outlive an attach (decision 44). A retry
+/// receipt the stream carried before an attach is still seen when the 202 links its id after the
+/// attach, so nothing waits for a receipt that came already. Clearing it on attach would leave
+/// that id awaited forever (the mutant turns this red).
+#[test]
+fn s5_a_receipt_seen_before_an_attach_is_not_awaited_after_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, id) = build(Start::Bound, dir.path());
+    app.event(&serde_json::json!({
+        "seq": 20, "run_id": "R", "project_id": "p", "kind": "input.accepted",
+        "payload": {"command_id": CR, "input_id": CRI}
+    }));
+    app.attach("R2", "RUNNING");
+    super::deliver_input(
+        &mut app,
+        &id,
+        Some(super::Sent {
+            said: Vec::new(),
+            awaiting: Some(CR.to_owned()),
+        }),
+    );
+    assert_eq!(app.submission_state(), Some(State::Accepted));
+    assert!(
+        app.awaiting_ids().is_empty(),
+        "a receipt seen before the attach was awaited after it: {:?}",
+        app.awaiting_ids()
+    );
+}
+
+/// S4 observation B, reachability: only the newest submission can be pending. Enter while one is
+/// pending is not a new user command (decision 35), so no handler makes a second pending one.
+#[test]
+fn s5_enter_while_a_submission_is_pending_is_not_a_second_submission() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, id) = build(Start::Bound, dir.path());
+    app.paste(" more");
+    app.key(key(KeyCode::Enter));
+    assert!(app.take_held_requests().is_empty());
+    assert_eq!(app.submission_states(), [(id, State::Pending)]);
+}
+
+/// S4 observation B (reports/reviews/M4-T02-S4.md, deferred to S5): `settle(Event)` checked that
+/// some pending submission names one of the event's ids and then accepted the newest pending
+/// one. Unreachable today (the test above), but it is acceptance by position, not by identity
+/// (DC-M4T02S4b item 1). With a second pending submission made only for this test, the event
+/// naming the older one's id accepts the older one and leaves the newer pending.
+#[test]
+fn s5_an_event_accepts_the_submission_its_ids_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, older) = build(Start::Bound, dir.path());
+    let newer = app.push_second_pending_for_tests("@developer second", C2);
+    app.event(&serde_json::json!({
+        "seq": 20, "run_id": "R", "project_id": "p", "kind": "input.accepted",
+        "payload": {"command_id": C, "input_id": CI}
+    }));
+    assert_eq!(
+        app.submission_states(),
+        [(older, State::Accepted), (newer, State::Pending)]
+    );
+}
+
+/// S4 observation B, the adjacent paths: a pre-acceptance failure and a withdrawal find the
+/// pending submission by its exchange id, not the newest pending one filtered by that id. With a
+/// second pending submission made only for this test, the failure naming the older one refuses
+/// the older one and leaves the newer pending.
+#[test]
+fn s5_a_failure_refuses_the_submission_it_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (mut app, older) = build(Start::Bound, dir.path());
+    let newer = app.push_second_pending_for_tests("@developer second", C2);
+    app.settle(
+        &older,
+        Fact::Failed {
+            line: FAILED.to_owned(),
+        },
+    );
+    assert_eq!(
+        app.submission_states(),
+        [(older, State::Refused), (newer, State::Pending)]
+    );
+}

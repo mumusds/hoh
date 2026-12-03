@@ -1893,6 +1893,14 @@ impl App {
             .position(|submission| submission.exchange_id == exchange_id)
     }
 
+    /// The submission of `exchange_id` while it is pending: found by its identity, not as the
+    /// newest pending one (S4 observation B).
+    fn pending_at(&self, exchange_id: &str) -> Option<usize> {
+        self.submissions.iter().position(|submission| {
+            submission.state == State::Pending && submission.exchange_id == exchange_id
+        })
+    }
+
     /// The pending submission: only the newest one can be pending.
     fn pending(&self) -> Option<usize> {
         self.submissions
@@ -2360,14 +2368,16 @@ impl App {
                 command_id,
                 input_id,
             } => {
-                let named = self.submissions.iter().any(|submission| {
+                // The pending submission one of the event's ids names, by identity: never the
+                // newest pending one because some pending one is named (S4 observation B).
+                let named = self.submissions.iter().position(|submission| {
                     submission.state == State::Pending
                         && command_id
                             .iter()
                             .chain(input_id.iter())
                             .any(|id| submission.names(id))
                 });
-                if let Some(at) = self.pending().filter(|_| named) {
+                if let Some(at) = named {
                     self.accept_submission(at, None);
                 }
             }
@@ -2377,10 +2387,7 @@ impl App {
                 }
             }
             Fact::Failed { line } => {
-                if let Some(at) = self
-                    .pending()
-                    .filter(|at| self.submissions[*at].exchange_id == exchange_id)
-                {
+                if let Some(at) = self.pending_at(exchange_id) {
                     let submission = &mut self.submissions[at];
                     submission.state = State::Refused;
                     // Retired with it: a later receipt under such an id is a host fact on its
@@ -2419,10 +2426,10 @@ impl App {
             Fact::Withdrawn => {
                 // Only before any POST: once a command was sent, its effect must still find
                 // the submission, or an accepted input would never be shown.
-                if let Some(at) = self.pending().filter(|at| {
-                    self.submissions[*at].exchange_id == exchange_id
-                        && self.submissions[*at].unposted()
-                }) {
+                if let Some(at) = self
+                    .pending_at(exchange_id)
+                    .filter(|at| self.submissions[*at].unposted())
+                {
                     self.submissions.remove(at);
                 }
             }
@@ -2484,6 +2491,38 @@ impl App {
     #[cfg(test)]
     pub(crate) fn submission_state(&self) -> Option<State> {
         self.submissions.last().map(|submission| submission.state)
+    }
+
+    /// Every submission's exchange id and state, oldest first (tests of the state machine).
+    #[cfg(test)]
+    pub(crate) fn submission_states(&self) -> Vec<(String, State)> {
+        self.submissions
+            .iter()
+            .map(|submission| (submission.exchange_id.clone(), submission.state))
+            .collect()
+    }
+
+    /// A second pending submission bound to `command_id`, which no handler makes (Enter while
+    /// one is pending is not a new command): only for the test that an event accepts the
+    /// submission its ids name, not the newest pending one (S4 observation B).
+    #[cfg(test)]
+    pub(crate) fn push_second_pending_for_tests(
+        &mut self,
+        draft: &str,
+        command_id: &str,
+    ) -> String {
+        self.local_seq = self.local_seq.saturating_add(1);
+        let id = format!("local-{}", self.local_seq);
+        let mut submission = Submission {
+            exchange_id: id.clone(),
+            draft: draft.to_owned(),
+            answer: None,
+            attempts: Vec::new(),
+            state: State::Pending,
+        };
+        submission.bind(command_id, &[]);
+        self.submissions.push(submission);
+        id
     }
 
     /// The command ids whose acceptance event has not come yet: the `Unseen` attempts of the
