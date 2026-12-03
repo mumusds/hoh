@@ -136,6 +136,16 @@ fn reads(
             ],
         ),
         ("IN_FLIGHT", IN_FLIGHT, vec![text(RUN)]),
+        (
+            "LATEST_ROUND_WAITED",
+            LATEST_ROUND_WAITED,
+            vec![text(RUN), V::Integer(h)],
+        ),
+        (
+            "LATEST_RUN_WAITING",
+            LATEST_RUN_WAITING,
+            vec![text(RUN), V::Integer(h)],
+        ),
     ]
 }
 
@@ -270,7 +280,7 @@ fn clock() -> SystemTime {
 
 /// The getRun activity row of `role`, read through `Reader::run_projection`.
 fn activity_of(store: &Store, role: &str) -> R<crate::verification::activity_view::RoleActivity> {
-    let activity = store.reader()?.run_projection("R")?.ok_or("no run R")?.14;
+    let activity = store.reader()?.run_projection("R")?.ok_or("no run R")?.15;
     let shown = format!("{activity:?}");
     activity
         .bindings

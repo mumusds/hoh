@@ -542,6 +542,7 @@ fn cr044_m4t02s3_300_call_chain_guard_refuses_callee_splits() {
 const GET_RUN_READ_SITES: &[(&str, usize)] = &[
     ("activity_projection::binding_window", 1),
     ("activity_projection::in_flight", 1),
+    ("activity_projection::load", 2),
     ("baseline::regression", 3),
     ("baseline::tests_asked", 1),
     ("baseline::unsettled", 1),

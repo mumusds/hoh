@@ -1,21 +1,34 @@
 //! Classified activity and usage for one getRun (CR-028 §3 item 6, AC-014-04 host half).
 //!
-//! Pure: no I/O. The host loads committed public facts and calls [`project`]. A model summary is
+//! Pure: no I/O. The host loads committed facts and calls [`project_with`]. A model summary is
 //! `analysis` beside a determined tool state. It never changes that state and never changes
 //! requirement acceptance (this function does not see acceptance).
 //!
-//! States come only from committed facts the producers actually write:
+//! States come only from committed facts the producers actually write (CTO ruling on M4T06S3-102,
+//! 106, 107):
+//! - 等待服务 `waiting_service`: a committed service wait of the binding newer than every fact
+//!   that ends it: `task.retry_scheduled` (retry.rs:155-170), `attempt.provider_reset` (hoh-app
+//!   runner.rs:2559-2568), Pi's native `auto_retry_start` (public_stream.rs:1036-1044), or the Run's
+//!   latest `run.waiting` naming a task of the binding's role (retry.rs:822-829);
+//! - 调度排队 `queued`: the Run's latest `schedule.round` waited a task of the binding's role
+//!   (rounds.rs:380-420), newer than every fact that ends it, and the binding has no STARTING or
+//!   RUNNING attempt;
+//! - a wait or a queue ends at the binding's next attempt start (`attempt.moved` to STARTING or
+//!   RUNNING), tool or compaction fact, terminal `attempt.moved`, or Pi's `auto_retry_end`. The
+//!   time is the fact's commit time; nothing expires by the clock;
 //! - an open `public.tool_started` (closed by `public.tool_completed` on the same `block_id`) is
 //!   `tool_running`;
 //! - an open compaction (`compacting` or `compaction_start`, closed by `compaction_completed` or
 //!   `compaction_end`) is `compacting`;
-//! - a tool end or a compaction end with nothing left open is `idle`;
+//! - a tool end, a compaction end or a terminal attempt (SETTLED, FAILED, CANCELLED) with nothing
+//!   left open is `idle`; an attempt boundary closes what the attempt left open;
 //! - a RUNNING attempt that has a pid and no classifying fact is `unknown` / `process_alive`;
 //! - a commander binding with no PREPARED, STARTING or RUNNING attempt is `monitoring`.
 //!
-//! `waiting_service` and `queued` are not derived. No supported native stream writes a wait or a
-//! scheduler-queue activity (docs/m4-native-public-streams.md). Silence, process-alive and
-//! `auto_retry` are not those states. An unknown activity string such as `planning` is not `idle`.
+//! `last_activity_at` is the commit time of the binding's newest activity fact: a tool start or
+//! end, a compaction, an assistant `public.message`, any `public.activity`, a service wait or
+//! queue fact above, or a terminal `attempt.moved`. An unknown activity string such as
+//! `planning` moves that time but is not `idle`.
 //!
 //! Context percent is `input_tokens * 100 / context_limit` when both are present, the limit is
 //! positive, and the fact's role epoch matches the binding. A session id on both sides that
@@ -31,6 +44,10 @@ pub const TOOL_RUNNING: &str = "tool_running";
 pub const IDLE: &str = "idle";
 /// Determined activity: a compaction fact is open.
 pub const COMPACTING: &str = "compacting";
+/// A service wait (retry, provider reset, native auto-retry) is the binding's newest fact.
+pub const WAITING_SERVICE: &str = "waiting_service";
+/// The Run's latest scheduling round waited a task of the binding's role.
+pub const QUEUED: &str = "queued";
 /// Commander has no in-flight attempt.
 pub const MONITORING: &str = "monitoring";
 /// Process is alive and no classifying public fact determined a state.
@@ -62,13 +79,34 @@ pub struct AttemptInput {
     pub pid: Option<i64>,
 }
 
-/// One committed public fact at or before the getRun watermark, already restricted to the run.
+/// One committed fact at or before the getRun watermark, already restricted to the run, with
+/// the binding identity the UI index gives it (an `attempt.moved` names no role in its payload).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FactInput {
     pub seq: i64,
     pub kind: String,
     pub payload: Value,
     pub created_at: String,
+    pub role: String,
+    pub role_epoch: i64,
+}
+
+/// Which wait a Run-level fact names for the tasks of a role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wait {
+    /// `schedule.round{waited}`.
+    Queue,
+    /// `run.waiting{waiting}`.
+    Service,
+}
+
+/// A Run-level wait fact for a role's current binding: its seq and commit time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleMark {
+    pub role: String,
+    pub seq: i64,
+    pub at: String,
+    pub wait: Wait,
 }
 
 /// `getRun.projection.activity`. Not a field of the closed `UiProjection` or `ProgressProjection`.
@@ -88,11 +126,12 @@ pub struct RoleActivity {
     pub role: String,
     pub role_epoch: i64,
     pub agent: Option<String>,
-    /// `tool_running`, `idle`, `compacting`, `monitoring`, `unknown`, or null when nothing classified.
+    /// `tool_running`, `idle`, `compacting`, `waiting_service`, `queued`, `monitoring`, `unknown`, or
+    /// null when nothing classified.
     pub state: Option<String>,
     /// `process_alive` when `state` is `unknown` because only the process is alive. Otherwise null.
     pub reason: Option<String>,
-    /// The committed time of the fact that determined `state`, or [`UNKNOWN_TIME`].
+    /// The commit time of the binding's newest activity fact, or [`UNKNOWN_TIME`].
     pub last_activity_at: String,
     /// Assistant text beside `tool_running`. Null for every other state, including after the tool ends.
     pub analysis: Option<String>,
@@ -149,11 +188,22 @@ impl ActivityView {
     }
 }
 
-/// Classify every binding from `facts` (any order) and `attempts`.
+/// Classify every binding from `facts` (any order) and `attempts`, with no Run-level wait facts.
 pub fn project(
     bindings: &[BindingInput],
     attempts: &[AttemptInput],
     facts: &[FactInput],
+) -> ActivityView {
+    project_with(bindings, attempts, facts, &[])
+}
+
+/// Classify every binding from its `facts` (any order), the Run's in-flight `attempts` and the
+/// Run-level wait `marks` of its role.
+pub fn project_with(
+    bindings: &[BindingInput],
+    attempts: &[AttemptInput],
+    facts: &[FactInput],
+    marks: &[RoleMark],
 ) -> ActivityView {
     let mut ordered: Vec<&FactInput> = facts.iter().collect();
     ordered.sort_by_key(|fact| fact.seq);
@@ -161,8 +211,13 @@ pub fn project(
     let mut missing = Vec::new();
     let mut rows = Vec::with_capacity(bindings.len());
     for binding in bindings {
-        let scan = scan_binding(binding, &ordered);
-        let (state, reason, last_activity_at, analysis) = state_of(binding, attempts, &scan);
+        let own: Vec<&RoleMark> = marks.iter().filter(|m| m.role == binding.role).collect();
+        let scan = scan_binding(binding, &ordered, &own);
+        let (state, reason, analysis) = state_of(binding, attempts, &scan);
+        let last_activity_at = scan
+            .last_activity
+            .clone()
+            .unwrap_or_else(|| UNKNOWN_TIME.to_owned());
         let context = scan.usage.as_ref().and_then(context_of);
         match scan.usage.as_ref().and_then(|usage| usage.cost) {
             Some(cost_usd) => known.push(KnownCost {
@@ -206,7 +261,6 @@ pub fn project(
 
 struct OpenBlock {
     block_id: String,
-    at: String,
 }
 
 struct UsageSnap {
@@ -218,24 +272,47 @@ struct UsageSnap {
 struct Scan {
     tools: Vec<OpenBlock>,
     compactions: Vec<OpenBlock>,
-    last_close_at: Option<String>,
+    /// A tool end, a compaction end or a terminal attempt was seen (idle when nothing is open).
+    closed: bool,
     analysis: Option<String>,
     usage: Option<UsageSnap>,
+    /// The newest service wait or queue fact not yet ended by a later fact of the binding.
+    waiting: Option<Wait>,
+    /// The commit time of the newest activity fact (CTO ruling on M4T06S3-106).
+    last_activity: Option<String>,
 }
 
-fn scan_binding(binding: &BindingInput, facts: &[&FactInput]) -> Scan {
+/// One step of a binding's history: its own fact, or a Run-level mark of its role.
+enum Step<'a> {
+    Fact(&'a FactInput),
+    Mark(&'a RoleMark),
+}
+
+fn scan_binding(binding: &BindingInput, facts: &[&FactInput], marks: &[&RoleMark]) -> Scan {
     let mut scan = Scan {
         tools: Vec::new(),
         compactions: Vec::new(),
-        last_close_at: None,
+        closed: false,
         analysis: None,
         usage: None,
+        waiting: None,
+        last_activity: None,
     };
-    for fact in facts {
-        if !same_epoch(&fact.payload, &binding.role, binding.role_epoch) {
-            continue;
+    let mut steps: Vec<(i64, Step<'_>)> = facts
+        .iter()
+        .filter(|fact| fact.role == binding.role && fact.role_epoch == binding.role_epoch)
+        .map(|fact| (fact.seq, Step::Fact(fact)))
+        .chain(marks.iter().map(|mark| (mark.seq, Step::Mark(mark))))
+        .collect();
+    steps.sort_by_key(|(seq, _)| *seq);
+    for (_, step) in steps {
+        match step {
+            Step::Fact(fact) => apply_fact(binding, fact, &mut scan),
+            Step::Mark(mark) => {
+                scan.waiting = Some(mark.wait);
+                scan.last_activity = Some(mark.at.clone());
+            }
         }
-        apply_fact(binding, fact, &mut scan);
     }
     scan
 }
@@ -243,46 +320,77 @@ fn scan_binding(binding: &BindingInput, facts: &[&FactInput]) -> Scan {
 fn apply_fact(binding: &BindingInput, fact: &FactInput, scan: &mut Scan) {
     let kind = fact.kind.as_str();
     let payload = &fact.payload;
-    if kind == "public.tool_started" {
-        if let Some(block_id) = block_id(payload) {
-            open_block(&mut scan.tools, block_id, fact.created_at.clone());
-        }
-        return;
-    }
-    if kind == "public.tool_completed" {
-        close_matching(&mut scan.tools, block_id(payload).as_deref());
-        scan.last_close_at = Some(fact.created_at.clone());
-        return;
-    }
-    if kind == "public.message" {
-        if payload["speaker"].as_str() == Some("assistant")
-            && let Some(text) = payload["text"].as_str()
-            && !text.is_empty()
-        {
-            scan.analysis = Some(text.to_owned());
-        }
-        return;
-    }
-    if is_usage(kind, payload) {
-        if session_matches(payload, binding.session_id.as_deref()) {
-            scan.usage = Some(usage_snap(payload));
-        }
-        return;
-    }
-    if kind != "public.activity" {
-        return;
-    }
-    match payload["activity"].as_str() {
-        Some("compacting" | "compaction_start") => {
+    let at = || Some(fact.created_at.clone());
+    match kind {
+        "public.tool_started" => {
             if let Some(block_id) = block_id(payload) {
-                open_block(&mut scan.compactions, block_id, fact.created_at.clone());
+                open_block(&mut scan.tools, block_id);
+            }
+            scan.waiting = None;
+            scan.last_activity = at();
+        }
+        "public.tool_completed" => {
+            close_matching(&mut scan.tools, block_id(payload).as_deref());
+            scan.closed = true;
+            scan.waiting = None;
+            scan.last_activity = at();
+        }
+        "public.message" => {
+            if payload["speaker"].as_str() == Some("assistant") {
+                if let Some(text) = payload["text"].as_str()
+                    && !text.is_empty()
+                {
+                    scan.analysis = Some(text.to_owned());
+                }
+                scan.last_activity = at();
             }
         }
-        Some("compaction_completed" | "compaction_end") => {
-            close_compaction(&mut scan.compactions, block_id(payload).as_deref());
-            scan.last_close_at = Some(fact.created_at.clone());
+        "task.retry_scheduled" | "attempt.provider_reset" => {
+            scan.waiting = Some(Wait::Service);
+            scan.last_activity = at();
         }
-        // auto_retry, planning, and any other string do not classify.
+        "attempt.moved" => match payload["to"].as_str() {
+            // An attempt boundary closes what the attempt left open and ends a wait.
+            Some("STARTING" | "RUNNING") => {
+                scan.tools.clear();
+                scan.compactions.clear();
+                scan.waiting = None;
+            }
+            Some("SETTLED" | "FAILED" | "CANCELLED") => {
+                scan.tools.clear();
+                scan.compactions.clear();
+                scan.waiting = None;
+                scan.closed = true;
+                scan.last_activity = at();
+            }
+            _ => {}
+        },
+        _ if is_usage(kind, payload) => {
+            if session_matches(payload, binding.session_id.as_deref()) {
+                scan.usage = Some(usage_snap(payload));
+            }
+            scan.last_activity = at();
+        }
+        "public.activity" => {
+            scan.last_activity = at();
+            match payload["activity"].as_str() {
+                Some("compacting" | "compaction_start") => {
+                    if let Some(block_id) = block_id(payload) {
+                        open_block(&mut scan.compactions, block_id);
+                    }
+                    scan.waiting = None;
+                }
+                Some("compaction_completed" | "compaction_end") => {
+                    close_compaction(&mut scan.compactions, block_id(payload).as_deref());
+                    scan.closed = true;
+                    scan.waiting = None;
+                }
+                Some("auto_retry_start") => scan.waiting = Some(Wait::Service),
+                Some("auto_retry_end") => scan.waiting = None,
+                // planning and any other string do not classify.
+                _ => {}
+            }
+        }
         _ => {}
     }
 }
@@ -291,43 +399,34 @@ fn state_of(
     binding: &BindingInput,
     attempts: &[AttemptInput],
     scan: &Scan,
-) -> (Option<String>, Option<String>, String, Option<String>) {
-    if let Some(tool) = scan.tools.last() {
-        return (
-            Some(TOOL_RUNNING.to_owned()),
-            None,
-            tool.at.clone(),
-            scan.analysis.clone(),
-        );
+) -> (Option<String>, Option<String>, Option<String>) {
+    match scan.waiting {
+        Some(Wait::Service) => return (Some(WAITING_SERVICE.to_owned()), None, None),
+        Some(Wait::Queue) if !started(attempts, &binding.role, binding.role_epoch) => {
+            return (Some(QUEUED.to_owned()), None, None);
+        }
+        _ => {}
     }
-    if let Some(compaction) = scan.compactions.last() {
-        return (
-            Some(COMPACTING.to_owned()),
-            None,
-            compaction.at.clone(),
-            None,
-        );
+    if !scan.tools.is_empty() {
+        return (Some(TOOL_RUNNING.to_owned()), None, scan.analysis.clone());
     }
-    if let Some(at) = &scan.last_close_at {
-        return (Some(IDLE.to_owned()), None, at.clone(), None);
+    if !scan.compactions.is_empty() {
+        return (Some(COMPACTING.to_owned()), None, None);
+    }
+    if scan.closed {
+        return (Some(IDLE.to_owned()), None, None);
     }
     if running_with_pid(attempts, &binding.role, binding.role_epoch) {
         return (
             Some(UNKNOWN.to_owned()),
             Some(PROCESS_ALIVE.to_owned()),
-            UNKNOWN_TIME.to_owned(),
             None,
         );
     }
     if binding.role == "commander" && !in_flight(attempts, &binding.role, binding.role_epoch) {
-        return (
-            Some(MONITORING.to_owned()),
-            None,
-            UNKNOWN_TIME.to_owned(),
-            None,
-        );
+        return (Some(MONITORING.to_owned()), None, None);
     }
-    (None, None, UNKNOWN_TIME.to_owned(), None)
+    (None, None, None)
 }
 
 fn context_of(usage: &UsageSnap) -> Option<ContextUse> {
@@ -339,10 +438,6 @@ fn context_of(usage: &UsageSnap) -> Option<ContextUse> {
         limit,
         percent,
     })
-}
-
-fn same_epoch(payload: &Value, role: &str, epoch: i64) -> bool {
-    payload["role"].as_str() == Some(role) && payload["role_epoch"].as_i64() == Some(epoch)
 }
 
 fn session_matches(payload: &Value, binding_session: Option<&str>) -> bool {
@@ -367,12 +462,10 @@ fn block_id(payload: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn open_block(open: &mut Vec<OpenBlock>, block_id: String, at: String) {
-    if let Some(existing) = open.iter_mut().find(|block| block.block_id == block_id) {
-        existing.at = at;
-        return;
+fn open_block(open: &mut Vec<OpenBlock>, block_id: String) {
+    if !open.iter().any(|block| block.block_id == block_id) {
+        open.push(OpenBlock { block_id });
     }
-    open.push(OpenBlock { block_id, at });
 }
 
 fn close_matching(open: &mut Vec<OpenBlock>, block_id: Option<&str>) {
@@ -426,6 +519,15 @@ fn running_with_pid(attempts: &[AttemptInput], role: &str, epoch: i64) -> bool {
     })
 }
 
+/// A STARTING or RUNNING attempt of the binding: a queued task's binding is not queued then.
+fn started(attempts: &[AttemptInput], role: &str, epoch: i64) -> bool {
+    attempts.iter().any(|attempt| {
+        attempt.role == role
+            && attempt.role_epoch == epoch
+            && matches!(attempt.state.as_str(), "STARTING" | "RUNNING")
+    })
+}
+
 fn in_flight(attempts: &[AttemptInput], role: &str, epoch: i64) -> bool {
     attempts.iter().any(|attempt| {
         attempt.role == role
@@ -448,10 +550,14 @@ mod tests {
         }
     }
 
+    /// A fact indexed under the payload's role and epoch (developer 1 when it names none, as the
+    /// UI index gives an `attempt.moved` its attempt's).
     fn fact(seq: i64, kind: &str, payload: Value, at: &str) -> FactInput {
         FactInput {
             seq,
             kind: kind.to_owned(),
+            role: payload["role"].as_str().unwrap_or("developer").to_owned(),
+            role_epoch: payload["role_epoch"].as_i64().unwrap_or(1),
             payload,
             created_at: at.to_owned(),
         }
@@ -473,7 +579,8 @@ mod tests {
             .unwrap_or_else(|| panic!("no {role}"))
     }
 
-    /// Kills a projection that lets the summary replace tool_running or move t1.
+    /// Kills a projection that lets the summary replace tool_running. The summary is an assistant
+    /// message of the binding: it moves last_activity_at (CTO ruling on M4T06S3-106).
     #[test]
     fn summary_stays_analysis_beside_the_open_tool() {
         let view = project(
@@ -491,7 +598,7 @@ mod tests {
         );
         let dev = row(&view, "developer");
         assert_eq!(dev.state.as_deref(), Some(TOOL_RUNNING));
-        assert_eq!(dev.last_activity_at, "t1");
+        assert_eq!(dev.last_activity_at, "t-msg");
         assert_eq!(dev.analysis.as_deref(), Some("任务已完成"));
     }
 
@@ -578,7 +685,8 @@ mod tests {
         assert_eq!(dev.last_activity_at, "t2");
     }
 
-    /// Kills deriving idle from process-alive, and from an unknown activity string.
+    /// Kills deriving idle from process-alive, and from an unknown activity string. Pi's
+    /// auto_retry_start is a service wait (CTO ruling on M4T06S3-102).
     #[test]
     fn process_alive_and_planning_are_not_idle() {
         let alive = AttemptInput {
@@ -618,7 +726,9 @@ mod tests {
                 "tr",
             )],
         );
-        assert!(row(&retry, "developer").state.is_none());
+        let retrying = row(&retry, "developer");
+        assert_eq!(retrying.state.as_deref(), Some(WAITING_SERVICE));
+        assert_eq!(retrying.last_activity_at, "tr");
     }
 
     /// Kills treating a commander with no attempt as idle.
@@ -743,5 +853,216 @@ mod tests {
                 .keys()
                 .all(|key| !key.contains("total"))
         );
+    }
+
+    fn moved(seq: i64, to: &str, at: &str) -> FactInput {
+        fact(
+            seq,
+            "attempt.moved",
+            json!({"attempt_id": "a1", "to": to}),
+            at,
+        )
+    }
+
+    fn mark(seq: i64, wait: Wait, at: &str) -> RoleMark {
+        RoleMark {
+            role: "developer".into(),
+            seq,
+            at: at.into(),
+            wait,
+        }
+    }
+
+    fn attempt(state: &str) -> AttemptInput {
+        AttemptInput {
+            role: "developer".into(),
+            role_epoch: 1,
+            state: state.into(),
+            pid: Some(7),
+        }
+    }
+
+    /// M4T06S3-102: a retry or a provider reset of the binding is a service wait at its commit
+    /// time; the next attempt start ends it, a tool fact ends it, an older wait does not count.
+    #[test]
+    fn a_service_wait_is_the_newest_fact_until_an_attempt_starts() {
+        for kind in ["task.retry_scheduled", "attempt.provider_reset"] {
+            let waiting = project(
+                &[binding("developer", 1)],
+                &[],
+                &[
+                    tool(1, "public.tool_started", "tool/a", "t1"),
+                    moved(2, "FAILED", "t2"),
+                    fact(3, kind, json!({"attempt_id": "a1"}), "t3"),
+                ],
+            );
+            let dev = row(&waiting, "developer");
+            assert_eq!(dev.state.as_deref(), Some(WAITING_SERVICE), "{kind}");
+            assert_eq!(dev.last_activity_at, "t3");
+            let restarted = project(
+                &[binding("developer", 1)],
+                &[attempt("STARTING")],
+                &[
+                    fact(3, kind, json!({"attempt_id": "a1"}), "t3"),
+                    moved(4, "STARTING", "t4"),
+                ],
+            );
+            let dev = row(&restarted, "developer");
+            assert_ne!(dev.state.as_deref(), Some(WAITING_SERVICE), "{kind}");
+            assert_eq!(
+                dev.last_activity_at, "t3",
+                "an attempt start is not an activity fact"
+            );
+            let tooled = project(
+                &[binding("developer", 1)],
+                &[],
+                &[
+                    fact(3, kind, json!({"attempt_id": "a1"}), "t3"),
+                    tool(4, "public.tool_started", "tool/b", "t4"),
+                ],
+            );
+            assert_eq!(
+                row(&tooled, "developer").state.as_deref(),
+                Some(TOOL_RUNNING)
+            );
+        }
+    }
+
+    /// M4T06S3-102: the Run's run.waiting naming the role's task is a service wait; Pi's
+    /// auto_retry_end ends its own wait.
+    #[test]
+    fn run_waiting_marks_and_auto_retry_end() {
+        let marked = project_with(
+            &[binding("developer", 1), binding("qa", 1)],
+            &[],
+            &[tool(1, "public.tool_completed", "tool/a", "t1")],
+            &[mark(2, Wait::Service, "t2")],
+        );
+        let dev = row(&marked, "developer");
+        assert_eq!(dev.state.as_deref(), Some(WAITING_SERVICE));
+        assert_eq!(dev.last_activity_at, "t2");
+        assert!(row(&marked, "qa").state.is_none(), "another role's mark");
+        let ended = project(
+            &[binding("developer", 1)],
+            &[],
+            &[
+                fact(
+                    1,
+                    "public.activity",
+                    json!({"role": "developer", "role_epoch": 1, "activity": "auto_retry_start"}),
+                    "t1",
+                ),
+                fact(
+                    2,
+                    "public.activity",
+                    json!({"role": "developer", "role_epoch": 1, "activity": "auto_retry_end"}),
+                    "t2",
+                ),
+            ],
+        );
+        let dev = row(&ended, "developer");
+        assert!(dev.state.is_none(), "{dev:?}");
+        assert_eq!(dev.last_activity_at, "t2");
+    }
+
+    /// M4T06S3-102: a queue mark is queued while the binding has no STARTING/RUNNING attempt;
+    /// a PREPARED attempt does not end it, a newer binding fact does.
+    #[test]
+    fn a_queue_mark_is_queued_without_a_started_attempt() {
+        let queued = project_with(
+            &[binding("developer", 1)],
+            &[attempt("PREPARED")],
+            &[],
+            &[mark(5, Wait::Queue, "t5")],
+        );
+        let dev = row(&queued, "developer");
+        assert_eq!(dev.state.as_deref(), Some(QUEUED));
+        assert_eq!(dev.last_activity_at, "t5");
+        let started = project_with(
+            &[binding("developer", 1)],
+            &[attempt("RUNNING")],
+            &[],
+            &[mark(5, Wait::Queue, "t5")],
+        );
+        assert_ne!(row(&started, "developer").state.as_deref(), Some(QUEUED));
+        let later = project_with(
+            &[binding("developer", 1)],
+            &[],
+            &[tool(6, "public.tool_completed", "tool/a", "t6")],
+            &[mark(5, Wait::Queue, "t5")],
+        );
+        let dev = row(&later, "developer");
+        assert_eq!(dev.state.as_deref(), Some(IDLE));
+        assert_eq!(dev.last_activity_at, "t6");
+    }
+
+    /// M4T06S3-107: a terminal attempt with no newer fact is idle at the terminal fact's time,
+    /// whether or not it had a tool end, and closes a tool it left open.
+    #[test]
+    fn a_terminal_attempt_is_idle_at_its_time() {
+        for to in ["SETTLED", "FAILED", "CANCELLED"] {
+            let bare = project(&[binding("developer", 1)], &[], &[moved(1, to, "tz")]);
+            let dev = row(&bare, "developer");
+            assert_eq!(dev.state.as_deref(), Some(IDLE), "{to}");
+            assert_eq!(dev.last_activity_at, "tz");
+            let open = project(
+                &[binding("developer", 1)],
+                &[],
+                &[
+                    tool(1, "public.tool_started", "tool/a", "t1"),
+                    moved(2, to, "tz"),
+                ],
+            );
+            let dev = row(&open, "developer");
+            assert_eq!(dev.state.as_deref(), Some(IDLE), "{to}");
+            assert_eq!(dev.last_activity_at, "tz");
+        }
+        let unknown_effect = project(
+            &[binding("developer", 1)],
+            &[],
+            &[moved(1, "UNKNOWN_EFFECT", "tz")],
+        );
+        assert!(row(&unknown_effect, "developer").state.is_none());
+    }
+
+    /// M4T06S3-106: last_activity_at is the newest of the binding's tool, compaction, assistant
+    /// message, public.activity (usage included) and wait facts; a user message is not one.
+    #[test]
+    fn last_activity_is_the_newest_activity_fact() {
+        let view = project(
+            &[binding("developer", 1)],
+            &[],
+            &[
+                tool(1, "public.tool_completed", "tool/a", "t1"),
+                fact(
+                    2,
+                    "public.activity",
+                    json!({"role": "developer", "role_epoch": 1, "activity": "usage", "usage": {"input_tokens": 1}}),
+                    "t2",
+                ),
+                fact(
+                    3,
+                    "public.message",
+                    json!({"role": "developer", "role_epoch": 1, "speaker": "user", "text": "hi"}),
+                    "t3",
+                ),
+            ],
+        );
+        let dev = row(&view, "developer");
+        assert_eq!(dev.state.as_deref(), Some(IDLE));
+        assert_eq!(dev.last_activity_at, "t2");
+        let messaged = project(
+            &[binding("developer", 1)],
+            &[],
+            &[fact(
+                1,
+                "public.message",
+                json!({"role": "developer", "role_epoch": 1, "speaker": "assistant", "text": "ok"}),
+                "t1",
+            )],
+        );
+        let dev = row(&messaged, "developer");
+        assert!(dev.state.is_none());
+        assert_eq!(dev.last_activity_at, "t1");
     }
 }

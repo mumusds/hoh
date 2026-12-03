@@ -1,7 +1,9 @@
 //! M4-T06 S3: getRun.projection.progress (AC-014-02) and the host half of AC-014-04.
 //! Self-test, not acceptance. The TUI half (Focus, status page, test_014_04) is S4.
 //! No test in this file is named test_014_04: S4 names that once the PTY half is proven.
-//! waiting_service and queued are not asserted: no supported producer writes them.
+//! waiting_service from Pi's native auto-retry is asserted here on the recorded fault fixture; the
+//! retry, run.waiting and schedule.round producers are asserted in hoh-core
+//! (persistence::activity_projection tests) through the store's own producers (M4T06S3-102).
 //! The three host activity tests use the debug-only fixture seams
 //! (`debug_insert_unplanned_task`, `debug_restamp_event`; CR-028 §5.1). A release
 //! build lists those tests as ignored.
@@ -404,14 +406,10 @@ fn assert_no_total(cost: &Value) {
 }
 
 #[cfg(debug_assertions)]
-async fn record_native(
-    host: &Host,
-    attempt: &str,
-    epoch: i64,
+fn fixture_normalizer(
     mode: hoh_agents::public_stream::Mode,
     version: &str,
-    frames: &[Value],
-) -> R<Vec<i64>> {
+) -> R<hoh_agents::public_stream::Normalizer> {
     use hoh_agents::compat::{
         AgentEntry, CompatManifest, SUITE_SET_SHA256, SuiteCase, SuiteStatus, Transport, admission,
         fixtures, public,
@@ -461,7 +459,19 @@ async fn record_native(
     let grant = admission::Admission::of(Some(&manifest), agent, &entry, &SUITE_SET_SHA256, None)
         .grant(transport);
     assert!(grant.granted().is_some(), "fixture admission: {grant:?}");
-    let mut normalizer = hoh_agents::public_stream::Normalizer::admitted(&grant);
+    Ok(hoh_agents::public_stream::Normalizer::admitted(&grant))
+}
+
+#[cfg(debug_assertions)]
+async fn record_native(
+    host: &Host,
+    attempt: &str,
+    epoch: i64,
+    mode: hoh_agents::public_stream::Mode,
+    version: &str,
+    frames: &[Value],
+) -> R<Vec<i64>> {
+    let mut normalizer = fixture_normalizer(mode, version)?;
     let mut seqs = Vec::new();
     for (i, frame) in frames.iter().enumerate() {
         let parts = normalizer.feed(frame, (i as u64) + 1);
@@ -593,7 +603,7 @@ async fn host_role_activity_follows_committed_tool_and_compaction_facts() -> R {
         accepted_before
     );
 
-    record_native(
+    let summary = record_native(
         &host,
         "att-dev",
         1,
@@ -606,6 +616,7 @@ async fn host_role_activity_follows_committed_tool_and_compaction_facts() -> R {
         })],
     )
     .await?;
+    restamp(&host, summary[0], "2026-12-03T01:00:01.500Z").await?;
     let at_summary = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
     let dev = binding(&at_summary, "developer")?;
     assert_eq!(
@@ -613,7 +624,8 @@ async fn host_role_activity_follows_committed_tool_and_compaction_facts() -> R {
         "the summary must not replace the tool"
     );
     assert_eq!(dev["analysis"], "任务已完成");
-    assert_eq!(dev["last_activity_at"], "2026-12-03T01:00:01Z");
+    // The summary is an assistant message of the binding: an activity fact (CTO ruling on M4T06S3-106).
+    assert_eq!(dev["last_activity_at"], "2026-12-03T01:00:01.500Z");
     assert_eq!(
         at_summary["projection"]["progress"]["requirements_accepted"], accepted_before,
         "analysis must not change accepted"
@@ -898,7 +910,7 @@ async fn host_process_alive_without_public_facts_is_unknown() -> R {
 #[cfg(debug_assertions)]
 #[tokio::test]
 async fn host_pi_auto_retry_is_waiting_service_until_it_ends() -> R {
-    use hoh_agents::public_stream::{Mode, Normalizer};
+    use hoh_agents::public_stream::Mode;
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/protocol/_provider-faults/pi/1.6.0/rpc-fault-429-retry-after/stdout.jsonl");
     let frames: Vec<Value> = std::fs::read_to_string(&fixture)?
@@ -924,7 +936,7 @@ async fn host_pi_auto_retry_is_waiting_service_until_it_ends() -> R {
     )?;
     prepare_role(&host, &run, "task-pi", "att-pi", "developer", "pi", 1).await?;
     running(&db, "att-pi", 4103)?;
-    let mut normalizer = Normalizer::new(Mode::Pi, "1.6.0");
+    let mut normalizer = fixture_normalizer(Mode::Pi, "1.6.0")?;
     let mut retry_seq = None;
     for (i, frame) in frames.iter().enumerate() {
         for part in normalizer.feed(frame, (i as u64) + 1) {
