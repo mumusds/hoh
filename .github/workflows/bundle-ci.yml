@@ -81,10 +81,10 @@ jobs:
           mount="$(python3 -c 'import json; print(json.load(open(".hoh-dev/test-infra.json"))["m4"]["enospc"]["mount"])')"
           echo "HOH_ENOSPC_MOUNT=$mount" >> "$GITHUB_ENV"
       # Keep HOH_TEST_ALLOW_MISSING_PREREQUISITES unset: this job provides linger and the user manager.
-      # Measured durations on 2026-11-30: 42.8 and 58.5 min; 80 min adds 21.5 min (~37%) headroom above the 58.5 min
-      # peak while bounding a hung workspace test step well below the 100 min job timeout (CI151-002).
+      # No step timeout of its own (CI151-002 tried 80 min): on PR #180 (2026-12-03) this step took 59.5 min in the push
+      # run and passed 80 min in the pull_request run, so only the job timeout bounds it until the slowest test binaries
+      # (ui_glyph_inventory about 17 min) move to a job of their own.
       - name: workspace tests
-        timeout-minutes: 80
         run: cargo test --workspace --locked
       # docs/09 fault matrix item 7 on file systems of the tests' own (a small tmpfs, an ext4 image that turns
       # read-only), mounted with sudo -n: the tests marked ignore for that. GitHub's ubuntu runners have passwordless
