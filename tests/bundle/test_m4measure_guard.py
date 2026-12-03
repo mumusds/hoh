@@ -65,7 +65,7 @@ LAUNCH_CLASSES = {'BarrierClient'}
 SENSITIVE_ATTRS = LAUNCH_ATTRS | {'systemctl', 'settimeout', 'Popen', 'popen', 'check_output', 'fork', 'system',
                                   'posix_spawn', 'posix_spawnp', 'create_subprocess_exec', 'create_subprocess_shell',
                                   'wait', 'join', 'communicate', 'accept', 'acquire', 'select', 'open', 'Owned',
-                                  'judged', '_judged'}
+                                  'judged', '_judged', '__dict__', '__class__', '__getattribute__'}
 HELD_OPENS = {'os.open', 'os.pipe', 'os.pipe2', 'os.dup', 'os.pidfd_open', 'os.openpty', 'os.eventfd',
               'socket.socket'}
 CLOCK_CALLS = {'time.monotonic', 'time.monotonic_ns', 'deadline.now', 'time.time', 'time.time_ns'}
@@ -658,7 +658,7 @@ class Scanner(ast.NodeVisitor):
             base = self.qual(node.value)
             if node.attr in ('__dict__', '__class__', '__getattribute__'):
                 self.report(node, 'dynamic-access', f'{base or "..."}.{node.attr}')
-            elif q in ('sys.modules', 'builtins.globals'):
+            elif q in ('sys.modules', 'builtins.globals', '__builtins__.globals'):
                 self.report(node, 'dynamic-access', q)
             elif not self.is_called(node) and (q in START_CALLS or (
                     node.attr in SENSITIVE_ATTRS and (
@@ -685,12 +685,22 @@ class Scanner(ast.NodeVisitor):
             return True
         return False
 
+    def visit_Subscript(self, node):
+        # __builtins__ is a dict in some exec frames; __builtins__['globals'] is the same bypass as the attribute.
+        base = self.qual(node.value)
+        sl = node.slice
+        if base == '__builtins__' and isinstance(sl, ast.Constant) and sl.value == 'globals':
+            self.report(node, 'dynamic-access', "__builtins__['globals']")
+        self.generic_visit(node)
+
     def dynamic_call(self, node, q):
         if q == 'getattr' and node.args:
             target = self.qual(node.args[0])
             name = node.args[1] if len(node.args) > 1 else None
             if target in START_MODULES or target in DEADLINE_MAKERS or target == 'deadline':
                 return f'getattr({target}, ...)'
+            if isinstance(name, ast.Constant) and name.value == 'globals' and target in ('__builtins__', 'builtins'):
+                return '__builtins__.globals'
             if isinstance(name, ast.Constant) and name.value in SENSITIVE_ATTRS:
                 return f'getattr(..., {name.value!r})'
         if q in ('__import__', 'importlib.import_module', 'importlib.__import__'):
@@ -1377,6 +1387,38 @@ class GuardR23Final(unittest.TestCase):
             rules('import http.client\ndef f(h, dl):\n    return http.client.HTTPConnection(h, 80, dl.remaining())\n'),
             [],
         )
+
+    def test_low5_102_getattr_dunder_and_builtins_globals_are_refused(self):
+        # LOW5-102: getattr(any target, a constant __dict__/__class__/__getattribute__) and
+        # __builtins__.globals / __builtins__['globals'] are dynamic access. Benign getattr, a
+        # non-globals __builtins__ lookup, type(x).__name__, `type(x) is` and http.client stay open.
+        spellings = (
+            'def f(x):\n    return getattr(x, "__dict__")\n',
+            'def f(x):\n    return getattr(x, "__class__")("x")\n',
+            'def f(x):\n    return getattr(x, "__getattribute__")("Owned")\n',
+            'def f(dl):\n    return getattr(dl, "__dict__")\n',
+            'import http.client\ndef f():\n    return getattr(http.client, "__dict__")\n',
+            'def f():\n    return __builtins__.globals()["Owned"]\n',
+            'def f():\n    g = __builtins__.globals\n    return g()["Owned"]\n',
+            'def f():\n    return __builtins__["globals"]()["Owned"]\n',
+            "def f():\n    return __builtins__['globals']()\n",
+            'def f():\n    return getattr(__builtins__, "globals")()["Owned"]\n',
+        )
+        for src in spellings:
+            with self.subTest(src=src):
+                found = rules(src)
+                self.assertIn('dynamic-access', [r for r, _ in found], (src, found))
+        for ok in (
+            'def f(exc):\n    return type(exc).__name__\n',
+            'def f(a, b):\n    return type(a) is not type(b)\n',
+            'def f(v):\n    return type(v) is int\n',
+            'import http.client\ndef f(h, dl):\n    return http.client.HTTPConnection(h, 80, dl.remaining())\n',
+            'def f(x):\n    return getattr(x, "strip")()\n',
+            'def f():\n    return __builtins__.abs(-1)\n',
+            'def f():\n    return __builtins__["len"]([])\n',
+        ):
+            with self.subTest(ok=ok):
+                self.assertEqual(rules(ok), [], ok)
 
 
 if __name__ == '__main__':
