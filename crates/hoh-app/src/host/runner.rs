@@ -1856,10 +1856,7 @@ async fn attempt(
                     payload: if proof == Proof::Done {
                         json!({"attempt_id": id, "steps": steps, "detail": detail})
                     } else {
-                        // What holds its proof (DC-FLAKE35): this user's processes by pid, name, start time and
-                        // reason, never a command line or an environment.
-                        json!({"attempt_id": id, "steps": steps, "detail": detail,
-                            "holders": holders.json(), "more": holders.more})
+                        unreaped_payload(&id, &steps, detail, &holders)
                     },
                 }],
                 ..Commit::default()
@@ -2680,6 +2677,19 @@ fn observed_detail(outcome: &Outcome, ended: std::time::SystemTime) -> Value {
     observed
 }
 
+/// `runner.unreaped`'s payload, the stop outside its group having left the proof incomplete: the steps, why, and what
+/// holds its proof (DC-FLAKE35): this user's processes by pid, name, start time and reason, never a command line or an
+/// environment.
+fn unreaped_payload(
+    id: &str,
+    steps: &[hoh_core::reconcile::SettleStep],
+    detail: &str,
+    holders: &super::processes::Holders,
+) -> Value {
+    json!({"attempt_id": id, "steps": steps, "detail": detail,
+        "holders": holders.json(), "more": holders.more})
+}
+
 #[cfg(test)]
 mod observed_tests {
     use super::*;
@@ -2779,5 +2789,30 @@ mod held_tests {
             "only {items} Held items found: the scan lost them"
         );
         assert_eq!(wrong, Vec::<String>::new());
+    }
+}
+
+#[cfg(test)]
+mod unreaped_tests {
+    use super::super::processes::{Holder, Holders};
+    use super::*;
+
+    #[test]
+    fn an_unreaped_stop_names_what_holds_its_proof_only_when_a_holder_is_named() {
+        // DCF35I-202: the proof can stay incomplete with no holder named (its cgroup still populated, or a process of
+        // its own alive and readable); `runner.unreaped` then carries no `holders` and no `more`, as an unreaped
+        // `reconcile.attempt` does, so it never reads as "nothing holds it any more".
+        let none = unreaped_payload("T1/attempt-1", &[], "d", &Holders::default());
+        assert_eq!(
+            none,
+            json!({"attempt_id": "T1/attempt-1", "steps": [], "detail": "d"})
+        );
+        let one = Holders {
+            list: vec![Holder::ScanIncomplete],
+            more: 0,
+        };
+        let named = unreaped_payload("T1/attempt-1", &[], "d", &one);
+        assert_eq!(named["holders"], one.json());
+        assert_eq!(named["more"], json!(0));
     }
 }
