@@ -8671,3 +8671,54 @@ fn the_attached_runs_status_counts_what_holds_its_attempts_proofs_and_says_which
         status(&app, 10)
     );
 }
+
+#[test]
+fn a_get_run_refresh_replaces_the_counts_of_what_holds_the_proofs_and_an_empty_list_clears_them() {
+    // DCF35I-200: getRun's `proof_held` lists every attempt held now and omits one no longer held, so each refresh
+    // replaces the run's counts: an attempt it no longer lists is no longer counted, and `[]` clears them all. A reply
+    // without the field (not a list) leaves them as the events made them.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "CANCELLING");
+    let entry = |attempt: &str, pids: &[u64]| {
+        let holders: Vec<serde_json::Value> = pids
+            .iter()
+            .map(|pid| {
+                serde_json::json!({"pid": pid, "comm": "codex", "start_ticks": pid, "started_at": null,
+                    "reason": "unreadable_not_excluded"})
+            })
+            .collect();
+        serde_json::json!({"attempt_id": attempt, "since": "2026-12-02T00:00:00Z",
+            "observed_at": "2026-12-02T00:00:01Z", "holders": holders, "more": 0})
+    };
+    app.proof_held(&serde_json::json!([
+        entry("T1/attempt-1", &[41]),
+        entry("T2/attempt-1", &[42, 43])
+    ]));
+    assert!(
+        status(&app, 10).contains("证明等待 3 │"),
+        "{:?}",
+        status(&app, 10)
+    );
+    // T1 no longer listed: only T2's two.
+    app.proof_held(&serde_json::json!([entry("T2/attempt-1", &[42, 43])]));
+    assert!(
+        status(&app, 10).contains("证明等待 2 │"),
+        "{:?}",
+        status(&app, 10)
+    );
+    // Not a list: unchanged.
+    app.proof_held(&serde_json::Value::Null);
+    assert!(
+        status(&app, 10).contains("证明等待 2 │"),
+        "{:?}",
+        status(&app, 10)
+    );
+    // Nothing held any more.
+    app.proof_held(&serde_json::json!([]));
+    assert!(
+        !status(&app, 10).contains("证明等待"),
+        "a refresh with proof_held [] left a count: {:?}",
+        status(&app, 10)
+    );
+}
