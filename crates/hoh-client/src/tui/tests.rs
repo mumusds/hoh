@@ -9269,6 +9269,24 @@ fn s5_decision_events(seqs: std::ops::RangeInclusive<i64>) -> Vec<serde_json::Va
             json!({"reason": "NEED_DECISION",
             "source": "commander:d6", "open": [], "n": 2}),
         ),
+        // The Runtime's own run-level question (need.rs `run_question`, stall.rs): its claim is
+        // `runtime:<reason>` and its `question.asked` has no `commander_question_id`. Only the
+        // Commander's request is a pending decision (CR-051 decision 3; M4T02S5-100).
+        (
+            26,
+            "R/blocker/3",
+            "run.blocker_claimed",
+            json!({"reason": "NEED_DECISION",
+            "source": "runtime:stalled", "open": [], "n": 3}),
+        ),
+        (
+            27,
+            "R/stalled/m2/question/1",
+            "question.asked",
+            json!({"question_id": "R/stalled/m2/question/1", "reason": "stalled", "progress": "m2", "turns": 3,
+            "text": "Commander 连续 3 个 turn 没有让 Run 前进：答复 retry（可附指示）让它再试，或答复 cancel 取消本 Run",
+            "choices": ["retry", "cancel"]}),
+        ),
     ];
     all.into_iter()
         .filter(|(seq, ..)| seqs.contains(seq))
@@ -9363,6 +9381,38 @@ fn s5_decision_rows_show_basis_effects_sources_and_unknown() {
     .flat_map(super::decisions::lines)
     .collect();
     assert_eq!(rebatched, answered);
+}
+
+/// CR-051 decision 3 (M4T02S5-100): only a Commander's request, whose `question.asked` carries
+/// `commander_question_id`, is a pending decision. The Runtime's own run-level question (seqs
+/// 26-27: its claim `runtime:stalled`, its `question.asked` without that key) makes no decision
+/// row: the rows of 10..=27 are those of 10..=25, and the fold keeps no decision fact for its
+/// events. Without the `commander_question_id` guard in `decisions::fact_of` the Runtime's
+/// question becomes a `request_user_decision · 待答复` row: the host never made that decision.
+#[test]
+fn s5_a_runtime_question_without_commander_question_id_is_no_decision_row() {
+    let events = s5_decision_events(10..=27);
+    let with_runtime_question = s5_decision_lines(&events);
+    let without = s5_decision_lines(&s5_decision_events(10..=25));
+    assert_eq!(
+        with_runtime_question, without,
+        "the Runtime's own question made a decision row"
+    );
+    assert!(
+        !with_runtime_question
+            .iter()
+            .any(|line| line.contains("R/stalled/m2/question/1")),
+        "{:?}",
+        with_runtime_question
+    );
+    let folded = super::fold::fold_events(&events);
+    for seq in [26, 27] {
+        assert!(
+            folded.seqs[&seq].decision.is_none(),
+            "seq {seq} kept a decision fact: {:?}",
+            folded.seqs[&seq].decision
+        );
+    }
 }
 
 /// AC-010-01 (U/A and activity rows, diagnostic on TestBackend): an assistant's public message
