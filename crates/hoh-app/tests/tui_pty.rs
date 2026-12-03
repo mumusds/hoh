@@ -6149,6 +6149,25 @@ fn test_010_03_an_edit_typed_in_flight_stays_and_the_202_removes_only_the_accept
         assert_eq!(send["status"], 503, "{sends:?}");
         assert_eq!(send["code"], "DB_BUSY", "{sends:?}");
     }
+    // FLAKE7R-101: a retry is the very same bytes, not a re-POST of a rebuilt body. Every line
+    // carries the sha256 of the bytes it POSTed, and every answer before the 202 said it may be
+    // retried. A command id alone cannot tell these apart: a rebuilt body keeps the id.
+    let mut digest_failures = Vec::new();
+    let digest = last["body_sha256"].as_str().unwrap_or_default();
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        digest_failures.push(format!("the 202 line has no body digest: {last}"));
+    }
+    for send in &sends {
+        if send["body_sha256"] != last["body_sha256"] {
+            digest_failures.push(format!("a POST of other bytes than the 202's: {send}"));
+        }
+    }
+    for send in retried {
+        if send["retryable"] != true {
+            digest_failures.push(format!("a retried answer not marked retryable: {send}"));
+        }
+    }
+    assert!(digest_failures.is_empty(), "{digest_failures:#?}");
     assert_eq!(
         scalar(
             &a.project,

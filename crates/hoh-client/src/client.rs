@@ -1045,7 +1045,7 @@ pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Val
     loop {
         let refused = match call(&host, "POST", "/v1/commands", Some(&body)) {
             Ok(reply) if reply.status == 202 => {
-                debug_log_command(&command, 202, None);
+                debug_log_command(&command, &body, Some(202), None, None);
                 return Ok(reply.json());
             }
             Ok(reply) => {
@@ -1053,7 +1053,13 @@ pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Val
                 let code = error["code"]
                     .as_str()
                     .unwrap_or_else(|| status_code(reply.status));
-                debug_log_command(&command, reply.status, Some(code));
+                debug_log_command(
+                    &command,
+                    &body,
+                    Some(reply.status),
+                    Some(code),
+                    error.get("retryable").and_then(Value::as_bool),
+                );
                 let failure = Failure {
                     status: Some(reply.status),
                     details: error["details"].clone(),
@@ -1082,7 +1088,10 @@ pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Val
                 }
                 failure
             }
-            Err(e) => Failure::unreachable(format!("the host did not answer: {e}")),
+            Err(e) => {
+                debug_log_command(&command, &body, None, None, None);
+                Failure::unreachable(format!("the host did not answer: {e}"))
+            }
         };
         if Instant::now() >= end {
             return Err(refused);
@@ -1094,25 +1103,54 @@ pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Val
     }
 }
 
+/// One line of the debug command log (FLAKE7R-101): `kind`, `command_id`, `expected_revision`,
+/// the answer's `status` and `code` (null when the host did not answer), whether the answer said
+/// it may be retried (`retryable`, null when it did not say), and `body_sha256`, the sha256 of the
+/// exact bytes POSTed. A retry of the very same bytes repeats the digest; a rebuilt body with the
+/// same command id does not.
+#[cfg(debug_assertions)]
+fn command_log_entry(
+    command: &Value,
+    body: &[u8],
+    status: Option<u16>,
+    code: Option<&str>,
+    retryable: Option<bool>,
+) -> Value {
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(body)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    json!({
+        "kind": command["kind"],
+        "command_id": command["command_id"],
+        "expected_revision": command["expected_revision"],
+        "status": status,
+        "code": code,
+        "retryable": retryable,
+        "body_sha256": digest,
+    })
+}
+
 /// Debug builds only: `HOH_DEBUG_TUI_COMMAND_LOG=<path>` appends one JSON line per HTTP command
-/// submission (`kind`, `command_id`, `expected_revision`, `status`, `code`), so AC-010-02 PTY
-/// tests can verify single-submit SetMode 409 vs fresh-UUID SendInput 409 retry (Q4). The line is
-/// published whole: the draw thread writes `{"bound"}` to the same file. Release builds compile
-/// no such trace.
-fn debug_log_command(command: &Value, status: u16, code: Option<&str>) {
+/// submission ([`command_log_entry`]), so AC-010-02 PTY tests can verify single-submit SetMode 409
+/// vs fresh-UUID SendInput 409 retry (Q4) and AC-010-03 ones a same-bytes retry (FLAKE7R-101).
+/// The line is published whole: the draw thread writes `{"bound"}` to the same file (FLAKE-8).
+/// Release builds compile no such trace.
+fn debug_log_command(
+    command: &Value,
+    body: &[u8],
+    status: Option<u16>,
+    code: Option<&str>,
+    retryable: Option<bool>,
+) {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_COMMAND_LOG") {
-        let entry = json!({
-            "kind": command["kind"],
-            "command_id": command["command_id"],
-            "expected_revision": command["expected_revision"],
-            "status": status,
-            "code": code,
-        });
+        let entry = command_log_entry(command, body, status, code, retryable);
         crate::debug_hold::append_line(Path::new(&path), &entry.to_string());
     }
     #[cfg(not(debug_assertions))]
-    let _ = (command, status, code);
+    let _ = (command, body, status, code, retryable);
 }
 
 /// Run `run_id` as the host shows it (getRun): `None` when it has no such run.
@@ -2502,5 +2540,30 @@ pub(crate) mod tests {
         );
         assert_eq!(accepted["command_id"], sent[1]["command_id"]);
         Ok(())
+    }
+
+    /// FLAKE7R-101: a debug command-log line carries the sha256 of the exact bytes POSTed and
+    /// whether the answer said it may be retried. The digest is the FIPS 180-2 vector for `abc`;
+    /// the same command id over other bytes (a rebuilt body) has another digest.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn s5_command_log_entry_carries_retryable_and_the_body_digest() {
+        let command = json!({"kind": "SendInput", "command_id": "c-1", "expected_revision": 4});
+        let same = command_log_entry(&command, b"abc", Some(503), Some("DB_BUSY"), Some(true));
+        assert_eq!(
+            same,
+            json!({"kind": "SendInput", "command_id": "c-1", "expected_revision": 4,
+                "status": 503, "code": "DB_BUSY", "retryable": true,
+                "body_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"})
+        );
+        let accepted = command_log_entry(&command, b"abc", Some(202), None, None);
+        assert_eq!(accepted["body_sha256"], same["body_sha256"]);
+        assert_eq!(accepted["retryable"], Value::Null);
+        let rebuilt = command_log_entry(&command, b"abd", None, None, None);
+        assert_ne!(rebuilt["body_sha256"], same["body_sha256"]);
+        assert_eq!(
+            (rebuilt["status"].clone(), rebuilt["code"].clone()),
+            (Value::Null, Value::Null)
+        );
     }
 }
