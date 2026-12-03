@@ -74,9 +74,12 @@ pub struct ReadOnly {
 pub struct PublicStream {
     pub transport: String,
     pub admitted: bool,
-    /// The family admitted, or the family candidate.
+    /// The family admitted; none when not admitted.
     pub family: Option<String>,
-    /// When not admitted: the version, transport, family candidate, implementation and suite set hashes, the core
+    /// When not admitted: the family candidates, sorted (docs/adr/ADR-043.md decisions 1 and 3), never the
+    /// `_unselected` sentinel; empty when there is none.
+    pub candidates: Vec<String>,
+    /// When not admitted: the version, transport, family candidates, implementation and suite set hashes, the core
     /// verdict and the failing, NOT_RUN or missing cases.
     pub detail: Option<String>,
 }

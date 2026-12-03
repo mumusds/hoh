@@ -19,7 +19,7 @@ use crate::compat::{
 };
 use hoh_core::staffing::Compat;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 mod tests;
@@ -273,16 +273,13 @@ impl Admission {
             not_run.extend(group.not_run.iter().cloned());
             missing.extend(group.missing.iter().cloned());
         }
-        let family = summary
-            .and_then(|s| s.family.clone())
-            .or_else(|| self.candidate(transport));
         Authorization {
             transport,
             outcome: Outcome::Unsupported(Box::new(Unverified {
                 agent: self.agent.as_str().to_owned(),
                 cli_version: self.cli_version.clone(),
                 transport: public::transport_name(transport).to_owned(),
-                family,
+                families: self.candidates(transport),
                 implementation_sha256: self.implementation_sha256.clone(),
                 suite_set: self.suite_set.clone(),
                 recorded_suite_set: self
@@ -299,25 +296,32 @@ impl Admission {
         }
     }
 
-    /// The family candidate of `transport` when the record names none: the family its recorded cases name, else the
-    /// transport's one active family of this build (schema-less transports; a schema transport's is known only from
-    /// its suite).
-    fn candidate(&self, transport: Transport) -> Option<String> {
+    /// The family candidates of `transport` (docs/adr/ADR-043.md decisions 1 and 3): every family the record's public
+    /// cases of the transport name, sorted and once each, never the `_unselected` sentinel (a record naming only it has
+    /// none); a record naming none of the transport (no public case of it, or no verified record) has the transport's
+    /// one active family of this build (schema-less transports; a schema transport's is known only from its suite).
+    fn candidates(&self, transport: Transport) -> Vec<String> {
         let prefix = format!("{}{}/", public::PREFIX, public::transport_name(transport));
         if let Ok(cases) = &self.verified {
-            let named: Vec<&str> = cases
+            let named: BTreeSet<&str> = cases
                 .iter()
                 .filter_map(|c| c.case.strip_prefix(&prefix))
                 .filter_map(|rest| rest.split_once('/').map(|(family, _)| family))
                 .collect();
-            if let Some(first) = named.first() {
-                return Some((*first).to_owned());
+            if !named.is_empty() {
+                return named
+                    .into_iter()
+                    .filter(|family| *family != public::SENTINEL)
+                    .map(str::to_owned)
+                    .collect();
             }
         }
-        let table = public::table().ok()?;
+        let Ok(table) = public::table() else {
+            return Vec::new();
+        };
         match public::select(table, transport, None).as_slice() {
-            [one] => Some(one.clone()),
-            _ => None,
+            [one] => vec![one.clone()],
+            _ => Vec::new(),
         }
     }
 }
@@ -366,14 +370,15 @@ impl Authorization {
 }
 
 /// Why a transport's public channel is unsupported, for the user (docs/adr/ADR-043.md decision 5): the version line,
-/// the transport, the family candidate, the implementation and suite set hashes, the core verdict and the failing,
+/// the transport, the family candidates, the implementation and suite set hashes, the core verdict and the failing,
 /// NOT_RUN or missing cases.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Unverified {
     pub agent: String,
     pub cli_version: String,
     pub transport: String,
-    pub family: Option<String>,
+    /// The family candidates, sorted (decisions 1 and 3): never the `_unselected` sentinel; empty when there is none.
+    pub families: Vec<String>,
     pub implementation_sha256: String,
     pub suite_set: String,
     /// The manifest entry's suite set when it is not this build's.
@@ -396,7 +401,11 @@ impl Unverified {
             self.agent,
             self.cli_version,
             self.transport,
-            self.family.as_deref().unwrap_or("（无）"),
+            if self.families.is_empty() {
+                "（无）".to_owned()
+            } else {
+                self.families.join(", ")
+            },
             self.implementation_sha256,
             self.suite_set,
         );

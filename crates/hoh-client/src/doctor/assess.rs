@@ -203,10 +203,11 @@ pub(super) fn public_stream(
             PublicStream {
                 transport: compat::public::transport_name(transport).to_owned(),
                 admitted: grant.granted().is_some(),
-                family: grant
-                    .granted()
-                    .map(|g| g.family_id.clone())
-                    .or_else(|| grant.unverified().and_then(|u| u.family.clone())),
+                family: grant.granted().map(|g| g.family_id.clone()),
+                candidates: grant
+                    .unverified()
+                    .map(|u| u.families.clone())
+                    .unwrap_or_default(),
                 detail: grant.unverified().map(|u| u.text()),
             }
         })
