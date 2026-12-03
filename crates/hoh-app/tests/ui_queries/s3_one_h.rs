@@ -733,6 +733,58 @@ fn one_read_transaction(traces: &[DebugGetRunTrace]) -> Result<(), String> {
                 .collect::<Vec<_>>()
         ));
     };
+    let mut wrong = transaction_shape(trace);
+    let statements: &[String] = &trace.statements;
+    let inner = statements
+        .get(1..statements.len().saturating_sub(1))
+        .unwrap_or(&[]);
+    let mut at = 0;
+    for read in INVENTORY {
+        let sql = inventory_sql(read)?;
+        match inner[at..].iter().position(|statement| *statement == sql) {
+            Some(found) => at += found + 1,
+            None => wrong.push(format!(
+                "{} {} does not run inside the transaction after the reads before it",
+                read.key, read.stmt
+            )),
+        }
+    }
+    let registered: Vec<&str> = INVENTORY
+        .iter()
+        .filter(|read| debug_registered_sql(read.stmt).is_some())
+        .map(|read| read.stmt)
+        .collect();
+    let prepared: Vec<&str> = trace
+        .prepared
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let mut from = 0;
+    for name in &registered {
+        match prepared[from..].iter().position(|seen| seen == name) {
+            Some(found) => from += found + 1,
+            None => wrong.push(format!("{name} was not prepared during the getRun")),
+        }
+    }
+    for (name, connection) in &trace.prepared {
+        if *connection != trace.connection {
+            wrong.push(format!(
+                "{name} prepared on connection {connection:#x}, not the traced {:#x}",
+                trace.connection
+            ));
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("trace: {}", wrong.join("; ")))
+    }
+}
+
+/// The first four items of [`one_read_transaction`] on one trace, for a getRun whose state
+/// skips some named reads (DC-CR046e matrix variants): one read transaction, H first, reads
+/// only. The problems found, empty when none.
+fn transaction_shape(trace: &DebugGetRunTrace) -> Vec<String> {
     // Exact text (DC-CR046f item 3): no statement is normalised before it is compared.
     let statements: &[String] = &trace.statements;
     let mut wrong = Vec::new();
@@ -779,47 +831,7 @@ fn one_read_transaction(traces: &[DebugGetRunTrace]) -> Result<(), String> {
             wrong.push(format!("not a read inside the transaction: {sql}"));
         }
     }
-    let mut at = 0;
-    for read in INVENTORY {
-        let sql = inventory_sql(read)?;
-        match inner[at..].iter().position(|statement| *statement == sql) {
-            Some(found) => at += found + 1,
-            None => wrong.push(format!(
-                "{} {} does not run inside the transaction after the reads before it",
-                read.key, read.stmt
-            )),
-        }
-    }
-    let registered: Vec<&str> = INVENTORY
-        .iter()
-        .filter(|read| debug_registered_sql(read.stmt).is_some())
-        .map(|read| read.stmt)
-        .collect();
-    let prepared: Vec<&str> = trace
-        .prepared
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
-    let mut from = 0;
-    for name in &registered {
-        match prepared[from..].iter().position(|seen| seen == name) {
-            Some(found) => from += found + 1,
-            None => wrong.push(format!("{name} was not prepared during the getRun")),
-        }
-    }
-    for (name, connection) in &trace.prepared {
-        if *connection != trace.connection {
-            wrong.push(format!(
-                "{name} prepared on connection {connection:#x}, not the traced {:#x}",
-                trace.connection
-            ));
-        }
-    }
-    if wrong.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("trace: {}", wrong.join("; ")))
-    }
+    wrong
 }
 
 /// getRun's reads outside the inventory, by the exact text SQLite's statement trace reports, with
@@ -1126,34 +1138,323 @@ fn whole_stream(traces: &[DebugGetRunTrace]) -> Result<(), String> {
     }
 }
 
-/// M4-T06 S2 integration (CR-046): the whole statement stream of a quiescent getRun of the one-H
-/// fixture, every getRun read of the fixture running: its one read transaction, and nothing in it
-/// unnamed or unlisted (`whole_stream`).
+/// DC-CR046e item 2: the conditional branches of getRun's read path (function and condition, with
+/// the file:line of the read) and the matrix variant that enters each. Made by reading the getRun
+/// call graph from `commands::run_projection`; a reviewer checks it against the code. hoh-core's
+/// `cr046e_get_run_read_sites_are_the_reviewed_table` fails on a new read site in the chain until
+/// that table and this list are updated; a new condition around an existing read is not detected
+/// statically (ADR-041, M4-T06 S3 fix1 limit).
+const BRANCHES: &[(&str, &str, &str)] = &[
+    (
+        "issues.rs:712 world acceptance rows",
+        "issues.rs:793-797 judged: an Issue whose issue.opened names source acceptance",
+        "issue",
+    ),
+    (
+        "decide.rs:1162/1184/1198 criteria_satisfied",
+        "results.rs:565-572 view: each ACCEPTED candidate of the Run",
+        "accepted",
+    ),
+    (
+        "closing.rs:165 attempts, reports.rs:569 report_status, snapshot.rs:316 claimed, snapshot.rs:506 reports",
+        "snapshot.rs:306, 503-527: a verification round on the current candidate",
+        "round",
+    ),
+    (
+        "requirement_progress.rs:22-31 load early return",
+        "the Run has no approved spec",
+        "no_spec",
+    ),
+    (
+        "requirement_progress.rs:136-141 previous_requirement_ids requirements",
+        "the spec has an earlier revision in the project",
+        "rev2",
+    ),
+    (
+        "snapshot.rs view_in (None, _) and standing",
+        "no current candidate of the spec digest; an INVALID evidence",
+        "stale",
+    ),
+    (
+        "questions.rs:261-270 open -> verification.rs:653 refused, questions.rs:480/523 task_question, verification.rs:574 round_of_task",
+        "a task BLOCKED NEED_DECISION",
+        "question",
+    ),
+    (
+        "ui_projection.rs read_in_tx rebuilding, activity_projection.rs:44-46 rebuilding",
+        "no serving generation covers H",
+        "rebuild",
+    ),
+    (
+        "team.rs:461/470 verdicts",
+        "team.rs:1379: a member at an older config revision whose config changed",
+        "none: needs an APPLIED team revision of the project that changes a member (S3 fix1 open)",
+    ),
+    (
+        "questions.rs:340/397/407 commander, asked_seq",
+        "questions.rs:238: a Run claim commander:<decision> NEED_DECISION",
+        "none: needs a Commander decision row and its claim (S3 fix1 open)",
+    ),
+    (
+        "readiness.rs:264/301-321 review, spec_review.rs:770/801 authors, identities_of",
+        "a spec review result of the Run's revision",
+        "none: needs a spec review result (S3 fix1 open)",
+    ),
+];
+
+/// Statements that only a matrix variant runs: the function, the variant and the exact text the
+/// statement trace reports. `OUTSIDE_INVENTORY` stays the base fixture's stream.
+const CONDITIONAL_READS: &[(&str, &str, &str)] = &[];
+
+/// One DC-CR046e matrix variant's getRun stream: nothing in it neither named nor listed (base,
+/// outside or conditional), and every conditional read of this variant runs in it.
+fn variant_stream(variant: &str, trace: &DebugGetRunTrace) -> Vec<String> {
+    let inner = trace
+        .statements
+        .get(1..trace.statements.len().saturating_sub(1))
+        .unwrap_or(&[]);
+    let named: BTreeSet<String> = INVENTORY
+        .iter()
+        .filter_map(|r| inventory_sql(r).ok())
+        .collect();
+    let listed: BTreeSet<&str> = OUTSIDE_INVENTORY
+        .iter()
+        .map(|(_, sql)| *sql)
+        .chain(CONDITIONAL_READS.iter().map(|(_, _, sql)| *sql))
+        .collect();
+    let mut wrong = Vec::new();
+    for (function, of, sql) in CONDITIONAL_READS {
+        if *of == variant && !inner.iter().any(|ran| ran == sql) {
+            wrong.push(format!(
+                "{variant}: {function}: listed for this variant but not run: {sql:?}"
+            ));
+        }
+    }
+    let unlisted: BTreeSet<&str> = inner
+        .iter()
+        .map(String::as_str)
+        .filter(|sql| !named.contains(*sql) && !listed.contains(sql))
+        .collect();
+    for sql in unlisted {
+        wrong.push(format!(
+            "{variant}: a statement in getRun's read transaction neither named in the inventory nor listed: {sql:?}"
+        ));
+    }
+    wrong
+}
+
+/// A Run of the matrix: StartRun through the host, on spec-a when `spec` is set, with one RUNNING
+/// developer task and attempt (as the one-H fixture's) for its evidence.
+async fn matrix_run(host: &Host, db: &Path, key: &str, spec: Option<&str>) -> R<String> {
+    let run = start_run_cmd(host, key, "DC-CR046e matrix variant").await?;
+    let spec_sql = spec.map_or_else(String::new, |spec| {
+        format!("UPDATE runs SET spec_id='{spec}' WHERE run_id='{run}';")
+    });
+    seed_sql(
+        db,
+        &format!(
+            "UPDATE runs SET state='RUNNING' WHERE run_id='{run}'; {spec_sql}
+             INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq)
+               VALUES('{run}/task','{run}',{spec_value},'RUNNING','developer',1,1);
+             INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,started_at)
+               VALUES('{run}/att','{run}/task','RUNNING',1,1,1,'2026-11-30T01:00:00Z');",
+            spec_value = spec.map_or_else(|| "NULL".to_owned(), |s| format!("'{s}'")),
+        ),
+    )?;
+    Ok(run)
+}
+
+/// The candidate `{run}/cand` of `run` in `state` on digest `sha`, with one evidence of `outcome`
+/// for the one-H check, its artefact, and (when `row` is set) spec-a's acceptance row of that
+/// status with the reason text the producers write ('' when none, closing.rs:541).
+fn matrix_candidate(
+    db: &Path,
+    run: &str,
+    (state, sha): (&str, &str),
+    outcome: &str,
+    row: Option<&str>,
+    n: u32,
+) -> R {
+    let digest = format!("{n:064}");
+    let row_sql = row.map_or_else(String::new, |status| {
+        format!(
+            "INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason)
+               VALUES('{AC_ONE_H}','{SPEC_A}','{run}/cand','{run}/evidence','{status}','');"
+        )
+    });
+    seed_sql(
+        db,
+        &format!(
+            "INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at)
+               VALUES('{run}/cand','{run}','{commit}','{commit}','{sha}','{sha}','{sha}','/repo','{state}','2026-11-30T00:00:03Z');
+             INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime)
+               VALUES('{run}/artifact','{digest}','evidence/matrix-{n}.json',2,'application/json');
+             INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at)
+               VALUES('{run}/evidence','{run}/cand','{run}/att','{run}/artifact','s3fix3-check','check','{outcome}','product','2026-11-30T01:00:01Z');
+             {row_sql}",
+            commit = format!("{n:040}"),
+        ),
+    )
+}
+
+/// One quiescent getRun of `run` with its statement trace.
+async fn traced_get(host: &Host, run: &str) -> R<(Value, DebugGetRunTrace)> {
+    let traced = debug_observe_get_run_trace(run.to_owned());
+    let reply = get(host, &format!("/v1/runs/{run}")).await?;
+    let mut traces = traced.take();
+    drop(traced);
+    if reply.status != 200 {
+        return Err(format!(
+            "HTTP {}: {:?}",
+            reply.status,
+            String::from_utf8_lossy(&reply.body)
+        )
+        .into());
+    }
+    if traces.len() != 1 {
+        return Err(format!(
+            "expected one observed getRun of {run}, got {}",
+            traces.len()
+        )
+        .into());
+    }
+    Ok((reply.json()?, traces.remove(0)))
+}
+
+async fn matrix_commit(host: &Host, events: Vec<NewEvent>) -> R {
+    host.store()
+        .commit(Commit {
+            events,
+            ..Commit::default()
+        })
+        .await?;
+    Ok(())
+}
+
+/// DC-CR046e (M4T06S3-101): the whole statement stream of getRun over the one-H fixture AND one
+/// variant per conditional read path of its call graph (`BRANCHES`), each on its own Run of one
+/// host. The assertion is over the union: no variant runs a statement neither named nor listed,
+/// every listed statement runs (`OUTSIDE_INVENTORY` in the base, `CONDITIONAL_READS` in its
+/// variant), and each variant runs exactly one read transaction. The base keeps the named
+/// inventory's order (`one_read_transaction`). The rebuilding variant runs last: it deactivates
+/// the serving generation, as the first statement of a rebuild's activation does (`at_point`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
     let dir = tempfile::Builder::new()
-        .prefix("m4t06-s2int-stream-")
+        .prefix("m4t06-s3fix1-matrix-")
         .tempdir()?;
     let host = start_host(dir.path()).await?;
     let db = dir.path().join(".hoh/state.db");
     let outcome = async {
         let f = one_h_fixture(&host, &db).await?;
-        let traced = debug_observe_get_run_trace(f.run.clone());
-        let reply = get(&host, &format!("/v1/runs/{}", f.run)).await?;
-        let traces = traced.take();
-        drop(traced);
-        if reply.status != 200 {
-            return Err(format!(
-                "HTTP {}: {:?}",
-                reply.status,
-                String::from_utf8_lossy(&reply.body)
-            )
-            .into());
-        }
-        let body = reply.json()?;
+        let sha_a = "a".repeat(64);
+        // issue: a FAIL acceptance row of spec-a's AC on the Run's current candidate and its
+        // acceptance Issue: the row as issues::open_acceptance (issues.rs:303) inserts it and its
+        // issue.opened from the producer's payload function through the writer (the M4-T06 S2
+        // fixture's way; the producer itself is a failed verification close, closing.rs:595).
+        let issue_run = matrix_run(&host, &db, "cr046e-issue", Some(SPEC_A)).await?;
+        matrix_candidate(&db, &issue_run, ("FROZEN", &sha_a), "FAIL", Some("FAIL"), 11)?;
+        let issue = child_id(&format!("{issue_run}/cand"), &format!("acceptance/{AC_ONE_H}/TEST-901-01"));
+        let fingerprint = hoh_core::verification::acceptance::fingerprint(
+            "high",
+            &format!("ac-fail {AC_ONE_H} TEST-901-01"),
+            &[],
+        );
+        seed_sql(
+            &db,
+            &format!(
+                "INSERT INTO issues(issue_id,run_id,candidate_id,fingerprint,severity,state,description)
+                   VALUES('{issue}','{issue_run}','{issue_run}/cand','{fingerprint}','high','OPEN','{AC_ONE_H} FAIL');"
+            ),
+        )?;
+        let [frozen, _] = s3_candidate_events(&host, &issue_run, &format!("{issue_run}/cand"));
+        matrix_commit(
+            &host,
+            vec![
+                frozen,
+                event(
+                    &host,
+                    &issue_run,
+                    child_id(&issue, "opened"),
+                    ProducedEventKind::IssueOpened,
+                    hoh_core::persistence::acceptance_issue_payload(
+                        &issue,
+                        &format!("{issue_run}/cand"),
+                        &fingerprint,
+                        AC_ONE_H,
+                        Some("TEST-901-01"),
+                        Some(&format!("{issue_run}/evidence")),
+                    ),
+                ),
+            ],
+        )
+        .await?;
+        // accepted: the Run's candidate ACCEPTED with its PASS row.
+        let accepted_run = matrix_run(&host, &db, "cr046e-accepted", Some(SPEC_A)).await?;
+        let accepted = format!("{accepted_run}/cand");
+        matrix_candidate(&db, &accepted_run, ("ACCEPTED", &sha_a), "PASS", Some("PASS"), 12)?;
+        let [frozen, _] = s3_candidate_events(&host, &accepted_run, &accepted);
+        matrix_commit(
+            &host,
+            vec![
+                frozen,
+                event(&host, &accepted_run, child_id(&accepted, "accepted"), ProducedEventKind::CandidateAccepted,
+                    json!({"candidate_id": accepted, "git_commit": format!("{:040}", 12)})),
+            ],
+        )
+        .await?;
+        // round: a verification round open on the current candidate, with its qa/reviewer tasks.
+        let round_run = matrix_run(&host, &db, "cr046e-round", Some(SPEC_A)).await?;
+        let round_cand = format!("{round_run}/cand");
+        matrix_candidate(&db, &round_run, ("VERIFYING", &sha_a), "PASS", Some("PASS"), 13)?;
+        s3_seed_candidate_tasks(&db, &round_run, &round_cand, SPEC_A)?;
+        matrix_commit(&host, s3_candidate_events(&host, &round_run, &round_cand).into()).await?;
+        // no_spec: StartRun only.
+        let no_spec_run = start_run_cmd(&host, "cr046e-no-spec", "DC-CR046e matrix variant").await?;
+        // rev2: revision 2 of the project's spec; revision 1 (spec-a) is the previous one.
+        seed_sql(
+            &db,
+            &format!(
+                "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('cr046e-rev2','{project}','{sha}',2);
+                 INSERT INTO requirements(requirement_id,spec_id,title,required_release,release_class)
+                   VALUES('REQ-902','cr046e-rev2','rev2',1,'required');
+                 INSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id)
+                   VALUES('AC-902-01','REQ-902','cr046e-rev2','{{\"test_id\":\"TEST-902-01\"}}','cr046e-check');",
+                project = host.project_id,
+                sha = "b".repeat(64),
+            ),
+        )?;
+        let rev2_run = matrix_run(&host, &db, "cr046e-rev2", Some("cr046e-rev2")).await?;
+        // stale: a STALE candidate of another digest with an INVALID evidence.
+        let stale_run = matrix_run(&host, &db, "cr046e-stale", Some(SPEC_A)).await?;
+        matrix_candidate(&db, &stale_run, ("STALE", &"e".repeat(64)), "INVALID", None, 14)?;
+        let [frozen, _] = s3_candidate_events(&host, &stale_run, &format!("{stale_run}/cand"));
+        matrix_commit(&host, vec![frozen]).await?;
+        // question: a work task BLOCKED NEED_DECISION with its need_decision (need.rs task_event shape).
+        let question_run = matrix_run(&host, &db, "cr046e-question", Some(SPEC_A)).await?;
+        seed_sql(
+            &db,
+            &format!(
+                "UPDATE tasks SET state='BLOCKED', blocked_reason='NEED_DECISION' WHERE task_id='{question_run}/task';
+                 UPDATE attempts SET state='FAILED' WHERE attempt_id='{question_run}/att';"
+            ),
+        )?;
+        matrix_commit(
+            &host,
+            vec![event(
+                &host,
+                &question_run,
+                child_id(&format!("{question_run}/task"), "need/retries_exhausted"),
+                ProducedEventKind::NeedDecision,
+                json!({"run_id": question_run, "task_id": format!("{question_run}/task"), "reason": "retries_exhausted"}),
+            )],
+        )
+        .await?;
+        let ready = host.store().ui_backfill().await?;
+        assert!(ready.index_ready, "the serving generation covers the variants");
         let mut failures = Vec::new();
-        // Every getRun read of the fixture runs: the run's candidate is current and its one AC
-        // passes, so its row's evidence link was read and resolves.
+        // The base: every getRun read of the one-H fixture runs; named order kept.
+        let (body, trace) = traced_get(&host, &f.run).await?;
         let acceptance = at(&body, "/projection/acceptance");
         if acceptance.and_then(|a| a.get("candidate_id")) != Some(&json!(CAND_ONE_H))
             || acceptance.and_then(|a| a.get("total")) != Some(&json!(1))
@@ -1164,8 +1465,59 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
                 shown(acceptance)
             ));
         }
-        if let Err(error) = one_read_transaction(&traces).and_then(|()| whole_stream(&traces)) {
-            failures.push(error);
+        let base = [trace];
+        if let Err(error) = one_read_transaction(&base).and_then(|()| whole_stream(&base)) {
+            failures.push(format!("base: {error}"));
+        }
+        for (variant, run) in [
+            ("issue", &issue_run),
+            ("accepted", &accepted_run),
+            ("round", &round_run),
+            ("no_spec", &no_spec_run),
+            ("rev2", &rev2_run),
+            ("stale", &stale_run),
+            ("question", &question_run),
+        ] {
+            match traced_get(&host, run).await {
+                Ok((_, trace)) => {
+                    failures.extend(transaction_shape(&trace).into_iter().map(|w| format!("{variant}: {w}")));
+                    failures.extend(variant_stream(variant, &trace));
+                }
+                Err(error) => failures.push(format!("{variant}: {error}")),
+            }
+        }
+        // rebuild (M4T06S3-104): no serving generation covers H; projection.activity is
+        // unavailable, its bindings empty, and none of its fact reads runs.
+        deactivate_serving(&db, ready.generation)?;
+        match traced_get(&host, &f.run).await {
+            Ok((body, trace)) => {
+                failures.extend(transaction_shape(&trace).into_iter().map(|w| format!("rebuild: {w}")));
+                failures.extend(variant_stream("rebuild", &trace));
+                let activity = at(&body, "/projection/activity");
+                if activity.and_then(|a| a.get("unavailable")) != Some(&json!("rebuilding"))
+                    || activity.and_then(|a| a.get("bindings")) != Some(&json!([]))
+                {
+                    failures.push(format!("rebuild: activity is not unavailable with no bindings: {}", shown(activity)));
+                }
+                for (function, sql) in OUTSIDE_INVENTORY.iter().filter(|(f, _)| f.starts_with("activity_projection.rs")) {
+                    if trace.statements.iter().any(|ran| ran == sql) {
+                        failures.push(format!("rebuild: {function} ran while rebuilding: {sql:?}"));
+                    }
+                }
+            }
+            Err(error) => failures.push(format!("rebuild: {error}")),
+        }
+        // The branch list names a variant or why there is none, for every conditional read.
+        let variants = ["issue", "accepted", "round", "no_spec", "rev2", "stale", "question", "rebuild"];
+        for (function, _, variant) in BRANCHES {
+            if !variants.contains(variant) && !variant.starts_with("none: ") {
+                failures.push(format!("{function}: names no matrix variant: {variant}"));
+            }
+        }
+        for (function, variant, _) in CONDITIONAL_READS {
+            if !variants.contains(variant) {
+                failures.push(format!("{function}: conditional read of no matrix variant: {variant}"));
+            }
         }
         if failures.is_empty() {
             R::Ok(())
@@ -1272,6 +1624,74 @@ async fn s3_dcf35_int1_get_run_holding_proofs_is_one_read_transaction() -> R {
     .await;
     host.shutdown().await;
     outcome
+}
+
+/// DCF35-INT1-01 (deferred medium, folded in by DC-CR046e item 3): the getRun handler reaches the
+/// store only through the one `read` whose closure calls `Reader::run_projection`, the function
+/// the debug statement trace records; a read through another store path in the handler would be
+/// invisible to every trace assertion above.
+#[test]
+fn s3_cr046e_get_run_handler_reads_only_through_the_traced_read() -> R {
+    let http =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/host/http.rs"))?;
+    let body = between(&http, "\nasync fn get_run(", "\n}\n")?;
+    assert_eq!(handler_store_access(body), Ok(()), "getRun handler");
+    for (bad, why) in [
+        ("let x = shared.store.reader()?;", "a reader of its own"),
+        (
+            "let y = read(&shared, move |reader| reader.run_view(&w)).await;",
+            "a second read",
+        ),
+        ("let z = shared.readers.lock();", "the reader pool"),
+        (
+            "let t = super::begun::spawn_blocking(move || 1);",
+            "a blocking task",
+        ),
+        ("let s = shared.store().watermark();", "the store handle"),
+    ] {
+        let mutated = body.replacen(
+            "let wanted = run_id.clone();",
+            &format!("let wanted = run_id.clone();\n    {bad}"),
+            1,
+        );
+        assert!(
+            handler_store_access(&mutated).is_err(),
+            "canary passed: {why}"
+        );
+    }
+    Ok(())
+}
+
+/// `Ok` when the handler body's only store access is exactly one
+/// `read(&shared, move |reader| reader.run_projection(..))`.
+fn handler_store_access(body: &str) -> Result<(), String> {
+    let reads = body.matches("read(&shared").count();
+    let projection = body
+        .matches("read(&shared, move |reader| reader.run_projection(&wanted))")
+        .count();
+    let mut wrong = Vec::new();
+    if reads != 1 || projection != 1 {
+        wrong.push(format!(
+            "{reads} read(&shared ..) calls, {projection} of them run_projection"
+        ));
+    }
+    for other in [
+        ".store",
+        "reader()",
+        "readers",
+        "spawn_blocking",
+        "Reader::",
+        "Store::",
+    ] {
+        if body.contains(other) {
+            wrong.push(format!("another store path: {other}"));
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("; "))
+    }
 }
 
 /// The same-H changes of the inventory's mutable inputs, committed by a second connection.

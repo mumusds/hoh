@@ -530,3 +530,66 @@ fn cr044_m4t02s3_300_call_chain_guard_refuses_callee_splits() {
     };
     assert_eq!(split_in(&item), None);
 }
+
+/// DC-CR046e item 2 (M4-T06 S3 fix1): every read site of the getRun call chain, by function
+/// (`module::name`, `::Owner` for a method): the SQL literals (`"SELECT`, `"WITH`) and registered
+/// statements (`StmtId::`) in its body. A new read in a chain function, or a new function with
+/// one, changes this table and fails until the table and the branch list of the getRun state
+/// matrix (`crates/hoh-app/tests/ui_queries/s3_one_h.rs` `BRANCHES`, `CONDITIONAL_READS`) name
+/// the state that runs it. A new condition around an existing site does not change the table:
+/// the branch list is the reviewed record for that (ADR-041).
+const GET_RUN_READ_SITES: &[(&str, usize)] = &[];
+
+fn read_sites(raw: &str) -> usize {
+    raw.matches("\"SELECT").count()
+        + raw.matches("\"WITH").count()
+        + raw.matches("StmtId::").count()
+}
+
+#[test]
+fn cr046e_get_run_read_sites_are_the_reviewed_table() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let (fns, uses) = items(&root)?;
+    let start: Key = ("commands".into(), "run_projection".into(), None);
+    let mut found = BTreeMap::new();
+    for (module, name, owner) in reachable(&start, &fns, &uses) {
+        for item in fns[&name]
+            .iter()
+            .filter(|i| i.module == module && i.owner == owner)
+        {
+            let sites = read_sites(&item.raw);
+            if sites > 0 {
+                let key = match &owner {
+                    Some(owner) => format!("{module}::{name}::{owner}"),
+                    None => format!("{module}::{name}"),
+                };
+                *found.entry(key).or_insert(0) += sites;
+            }
+        }
+    }
+    let reviewed: BTreeMap<String, usize> = GET_RUN_READ_SITES
+        .iter()
+        .map(|(key, sites)| ((*key).to_owned(), *sites))
+        .collect();
+    let table: String = found
+        .iter()
+        .map(|(key, sites)| format!("    (\"{key}\", {sites}),\n"))
+        .collect();
+    assert_eq!(
+        found, reviewed,
+        "getRun's read sites changed: add the state that runs the new read to s3_one_h's matrix, then this table:\n{table}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cr046e_read_sites_count_literals_and_registered_statements() {
+    assert_eq!(read_sites("{ conn.query_row(\"SELECT 1\", [], f); }"), 1);
+    assert_eq!(
+        read_sites(
+            "{ stmt(conn, StmtId::Watermark)?; let w = \"WITH x AS (SELECT 1) SELECT * FROM x\"; }"
+        ),
+        2
+    );
+    assert_eq!(read_sites("{ let commit = json!({\"commit\": 1}); }"), 0);
+}
