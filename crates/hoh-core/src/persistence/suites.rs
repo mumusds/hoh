@@ -75,6 +75,10 @@ pub struct Publication {
     pub files: crate::compat_manifest::Files,
     /// When it is published: the new manifest's `generated_at`.
     pub now: SystemTime,
+    /// The family selection of each public group the run computed (docs/adr/ADR-043.md decision 3): the selection
+    /// case's detail `{transport, hits, implementation_sha256, suite_set}`, kept with the suite's completion event for
+    /// the diagnostics after a restart (the manifest's `suite.cases` stay `{case, status}`).
+    pub public_selection: Vec<Value>,
 }
 
 /// What a publication did.
@@ -344,6 +348,7 @@ pub(super) fn publish(
                 "implementation_sha256": p.entry["implementation_sha256"],
                 "fixture_set_sha256": suite["fixture_set_sha256"],
                 "cases": suite["cases"],
+                "public_selection": p.public_selection,
             }),
         ),
     ];

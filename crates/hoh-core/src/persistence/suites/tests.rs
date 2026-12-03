@@ -74,6 +74,7 @@ async fn a_commit_failing_after_the_rename_keeps_the_suite_open_until_it_is_ende
             base: None,
             files: files.clone(),
             now: SystemTime::now(),
+            public_selection: Vec::new(),
         })
         .await?;
     let Published::Uncommitted { manifest, error } = published else {
@@ -194,6 +195,7 @@ async fn publish_over(
             base: held.clone(),
             files: files.clone(),
             now: SystemTime::now(),
+            public_selection: Vec::new(),
         })
         .await?;
     if let Published::Replaced(manifest) = &published {
@@ -301,5 +303,50 @@ async fn a_manifest_not_renamed_leaves_memory_and_disk_old() -> R {
         assert_eq!(disk["agents"]["claude"], entry_of('2'), "{step:?}");
         assert!(disk["agents"].get("codex").is_none(), "{step:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_027_01_the_completed_suite_event_keeps_the_family_selection() -> R {
+    // docs/adr/ADR-043.md decision 3: each public group's selection (transport, sorted hit set, implementation and suite
+    // set) goes with the suite's completion event, for the diagnostics after a restart; the manifest's cases stay
+    // `{case, status}`.
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(
+        &dir.path().join(".hoh/state.db"),
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    let project = store.begin_host("p1", "/repo").await?.project_id;
+    let Admission::Started(suite) = store
+        .begin_suite(&project, subject_of("codex", 'b'), SystemTime::now())
+        .await?
+    else {
+        return Err("not started".into());
+    };
+    let selection = vec![
+        json!({"transport": "app-server", "hits": ["codex-app-server-v1"], "implementation_sha256": hex('b'),
+               "suite_set": hex('e')}),
+        json!({"transport": "exec", "hits": [], "implementation_sha256": hex('b'), "suite_set": hex('e')}),
+    ];
+    let published = store
+        .publish_suite(Publication {
+            project_id: project.clone(),
+            suite_id: suite.clone(),
+            agent: "codex".to_owned(),
+            entry: entry(),
+            base: None,
+            files: crate::compat_manifest::Files::of(dir.path(), "t"),
+            now: SystemTime::now(),
+            public_selection: selection.clone(),
+        })
+        .await?;
+    assert!(matches!(published, Published::Replaced(_)), "{published:?}");
+    let completed = payloads(&dir, SUITE_COMPLETED)?;
+    assert_eq!(completed.len(), 1, "{completed:?}");
+    assert_eq!(completed[0]["public_selection"], Value::Array(selection));
+    assert_eq!(completed[0]["cases"], json!([]));
     Ok(())
 }
