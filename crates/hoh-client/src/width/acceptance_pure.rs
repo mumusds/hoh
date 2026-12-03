@@ -7,10 +7,13 @@
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::super::classify::{Case, CaseResult, classify_cases};
+    use super::super::classify::{
+        CANONICAL_CASES, COLUMNS, Case, CaseResult, Cell as SnapCell, ROWS, RULER, Screen, Stage,
+        decode, text as item_text,
+    };
     use super::super::{
         ADOPTS_LAST_COLUMN_EXCEPTION, CaseResults, Cell, Drawn, FALLBACK_ASCII, Intersection,
-        Measure, PATHS, PathTable, Placed, Range, embedded, fallback,
+        Measure, PATHS, PathTable, Placed, Range, TerminalPath, embedded, fallback,
     };
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -31,6 +34,7 @@ mod tests {
     /// Raw committed table read directly from JSON, without using `PathTable::from_measurements_json`
     /// or `Intersection` (CR-048 decision 1).
     struct RawCommittedTable {
+        path: TerminalPath,
         observations: Vec<RawObservation>,
         ranges: Vec<(u32, u32, usize)>,
         sequences: BTreeMap<Vec<u32>, usize>,
@@ -45,6 +49,13 @@ mod tests {
     impl RawCommittedTable {
         fn from_json_bytes(bytes: &[u8]) -> Self {
             let value: Value = serde_json::from_slice(bytes).unwrap();
+            let path = match value["path"].as_str().unwrap() {
+                "direct" => TerminalPath::Direct,
+                "ssh" => TerminalPath::Ssh,
+                "tmux" => TerminalPath::Tmux,
+                "ssh-tmux" => TerminalPath::SshTmux,
+                other => panic!("unknown path in committed table: {other}"),
+            };
             let observations = value["observations"]
                 .as_array()
                 .unwrap()
@@ -88,6 +99,7 @@ mod tests {
                 })
                 .collect();
             Self {
+                path,
                 observations,
                 ranges,
                 sequences,
@@ -124,9 +136,305 @@ mod tests {
         tables
     }
 
+    fn snap_pos(cursor: [u16; 2]) -> i32 {
+        i32::from(cursor[0]) * i32::from(COLUMNS) + i32::from(cursor[1])
+    }
+
+    fn snap_local(stage: &Stage) -> std::borrow::Cow<'_, Stage> {
+        let Some(pane) = &stage.pane else {
+            return std::borrow::Cow::Borrowed(stage);
+        };
+        if pane.origin == [0, 0] {
+            return std::borrow::Cow::Borrowed(stage);
+        }
+        let mut local = stage.clone();
+        local.outer.cursor = [
+            stage.outer.cursor[0].saturating_sub(pane.origin[0]),
+            stage.outer.cursor[1].saturating_sub(pane.origin[1]),
+        ];
+        local.outer.cells.retain_mut(|cell| {
+            let Some(row) = cell.0.checked_sub(pane.origin[0]) else {
+                return false;
+            };
+            let Some(col) = cell.1.checked_sub(pane.origin[1]) else {
+                return false;
+            };
+            cell.0 = row;
+            cell.1 = col;
+            row < ROWS && col < COLUMNS
+        });
+        if let Some(pane) = &mut local.pane {
+            pane.origin = [0, 0];
+        }
+        std::borrow::Cow::Owned(local)
+    }
+
+    fn snap_logical_cursor(stage: &Stage) -> [u16; 2] {
+        stage.pane.as_ref().map_or(stage.outer.cursor, |pane| {
+            [
+                pane.cursor[0] + pane.origin[0],
+                pane.cursor[1] + pane.origin[1],
+            ]
+        })
+    }
+
+    const GRID_LEN: usize = (ROWS as usize) * (COLUMNS as usize);
+
+    fn index_screen(screen: &Screen, origin: [u16; 2]) -> [Option<&SnapCell>; GRID_LEN] {
+        let mut grid = [None; GRID_LEN];
+        for cell in &screen.cells {
+            let Some(row) = cell.0.checked_sub(origin[0]) else {
+                continue;
+            };
+            let Some(col) = cell.1.checked_sub(origin[1]) else {
+                continue;
+            };
+            if row < ROWS && col < COLUMNS {
+                let idx = usize::from(row) * usize::from(COLUMNS) + usize::from(col);
+                if grid[idx].is_none() {
+                    grid[idx] = Some(cell);
+                }
+            }
+        }
+        grid
+    }
+
+    fn grid_row_line(
+        grid: &[Option<&SnapCell>; GRID_LEN],
+        row: usize,
+        item: &[u32],
+    ) -> Option<String> {
+        let mut out = String::new();
+        let base = row * usize::from(COLUMNS);
+        for col in 0..usize::from(COLUMNS) {
+            match grid[base + col] {
+                Some(cell) if cell.4 => {}
+                Some(cell) => out.push_str(&decode(&cell.2, item).ok()?),
+                None => out.push(' '),
+            }
+        }
+        Some(out)
+    }
+
+    fn grid_segment(
+        grid: &[Option<&SnapCell>; GRID_LEN],
+        start: i32,
+        end: i32,
+        item: &[u32],
+    ) -> Option<String> {
+        let mut out = String::new();
+        for at in start..end {
+            let cell = usize::try_from(at)
+                .ok()
+                .and_then(|idx| grid.get(idx).copied().flatten());
+            match cell {
+                Some(c) if c.4 => {}
+                Some(c) => out.push_str(&decode(&c.2, item).ok()?),
+                None => {
+                    let wrapped_wide = at % i32::from(COLUMNS) == i32::from(COLUMNS) - 1
+                        && usize::try_from(at + 1)
+                            .ok()
+                            .and_then(|idx| grid.get(idx).copied().flatten())
+                            .is_some_and(|c| c.3);
+                    if !wrapped_wide {
+                        out.push(' ');
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Independent per-case evaluation of CR-028 §4 rule 2 predicates directly from raw case
+    /// snapshots, without calling `classify_cases()` (T07S4B1-104: ensures per-case attribution
+    /// bugs such as swapping concatenation and last-column results cannot hide behind shared code).
+    fn independent_classify_cases(
+        path: TerminalPath,
+        cases: &[Case],
+        item: &[u32],
+    ) -> Option<(Option<u16>, CaseResults)> {
+        if cases.len() != CANONICAL_CASES.len()
+            || cases
+                .iter()
+                .zip(CANONICAL_CASES)
+                .any(|(c, (start, copies))| c.start != start || c.copies != copies)
+        {
+            return None;
+        }
+        let (need_pane, need_dsr) = match path {
+            TerminalPath::Direct => (false, false),
+            TerminalPath::Ssh => (false, true),
+            TerminalPath::Tmux | TerminalPath::SshTmux => (true, true),
+        };
+        if !cases.iter().all(|c| {
+            [&c.before_ruler, &c.after_ruler]
+                .into_iter()
+                .all(|s| (!need_pane || s.pane.is_some()) && (!need_dsr || s.dsr.is_some()))
+        }) {
+            return None;
+        }
+
+        let first_local = snap_local(&cases[0].before_ruler);
+        let span = snap_pos(first_local.outer.cursor) - snap_pos(cases[0].start);
+        let original = item_text(item).ok()?;
+        let mut results = Vec::with_capacity(4);
+
+        for (index, case) in cases.iter().enumerate() {
+            let mut reasons = BTreeSet::new();
+            if index == 0 && span <= 0 {
+                reasons.insert("zero-or-negative-span".to_owned());
+            }
+            for stage in [&case.before_ruler, &case.after_ruler] {
+                if let Some(pane) = &stage.pane {
+                    let absolute = [
+                        pane.cursor[0] + pane.origin[0],
+                        pane.cursor[1] + pane.origin[1],
+                    ];
+                    let visible = |cursor: [u16; 2]| {
+                        [
+                            cursor[0],
+                            cursor[1].min(pane.origin[1].saturating_add(COLUMNS - 1)),
+                        ]
+                    };
+                    if visible(stage.outer.cursor) != visible(absolute)
+                        || stage.dsr != Some(pane.cursor)
+                    {
+                        reasons.insert("layer-cursors-disagree".to_owned());
+                    }
+                    if pane.rows.len() != usize::from(ROWS) {
+                        reasons.insert("layer-cells-disagree".to_owned());
+                    }
+                    let grid = index_screen(&stage.outer, pane.origin);
+                    for (row, captured) in pane.rows.iter().enumerate() {
+                        let line = grid_row_line(&grid, row, item)?;
+                        let expected = decode(captured, item).ok()?;
+                        if line.trim_end_matches(' ') != expected.trim_end_matches(' ') {
+                            reasons.insert("layer-cells-disagree".to_owned());
+                        }
+                    }
+                } else if stage.dsr.is_some_and(|dsr| dsr != stage.outer.cursor) {
+                    reasons.insert("dsr-cursor-disagrees".to_owned());
+                }
+            }
+            let before = snap_local(&case.before_ruler);
+            let after = snap_local(&case.after_ruler);
+            let before_grid = index_screen(&before.outer, [0, 0]);
+            let after_grid = index_screen(&after.outer, [0, 0]);
+            let start_pos = snap_pos(case.start);
+            let end = snap_pos(snap_logical_cursor(&before));
+            let after_end = snap_pos(snap_logical_cursor(&after));
+            let delta = end - start_pos;
+
+            if index < 3 {
+                if delta != span * i32::from(case.copies) {
+                    reasons.insert("neighbour-dependent-span".to_owned());
+                }
+            } else {
+                let start_idx =
+                    usize::from(case.start[0]) * usize::from(COLUMNS) + usize::from(case.start[1]);
+                let at_start = before_grid.get(start_idx).copied().flatten();
+                let next_row_idx = usize::from(case.start[0] + 1) * usize::from(COLUMNS);
+                let wrapped_wide = at_start.is_none()
+                    && before_grid
+                        .get(next_row_idx)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|c| c.3);
+                if !(at_start.is_some() || wrapped_wide) || delta != span + i32::from(wrapped_wide)
+                {
+                    reasons.insert("last-column-span-drift".to_owned());
+                }
+            }
+            if after_end - end != RULER.len() as i32 {
+                reasons.insert("ruler-cursor-drift".to_owned());
+            }
+            if before
+                .outer
+                .cells
+                .iter()
+                .any(|c| snap_pos([c.0, c.1]) >= end)
+            {
+                reasons.insert("occupied-cells-exceed-span".to_owned());
+            }
+            for stage in [&before, &after] {
+                if stage.outer.cells.iter().any(|c| {
+                    let at = snap_pos([c.0, c.1]);
+                    at < start_pos
+                        && !(case.start[1] > 0
+                            && at == start_pos - 1
+                            && !c.3
+                            && !c.4
+                            && decode(&c.2, item).is_ok_and(|v| v == "L"))
+                }) {
+                    reasons.insert("occupied-cells-before-start".to_owned());
+                }
+            }
+            let repeated = original.repeat(usize::from(case.copies));
+            if grid_segment(&before_grid, start_pos, end, item)? != repeated {
+                reasons.insert("input-not-preserved-in-cells".to_owned());
+            }
+            if grid_segment(&after_grid, start_pos, after_end, item)?
+                != format!("{repeated}{RULER}")
+            {
+                reasons.insert("ruler-overwrites-or-splits-input".to_owned());
+            }
+            for (offset, expected) in RULER.chars().enumerate() {
+                let at = end + offset as i32;
+                let found = usize::try_from(at)
+                    .ok()
+                    .and_then(|idx| after_grid.get(idx).copied().flatten());
+                if !found.is_some_and(|c| {
+                    !c.3 && !c.4 && decode(&c.2, item).is_ok_and(|v| v == expected.to_string())
+                }) {
+                    reasons.insert("ruler-cell-position-drift".to_owned());
+                }
+            }
+            if case.start[1] > 0 {
+                let left_idx = usize::from(case.start[0]) * usize::from(COLUMNS)
+                    + usize::from(case.start[1] - 1);
+                let left = before_grid.get(left_idx).copied().flatten();
+                if !left.is_some_and(|c| decode(&c.2, item).is_ok_and(|v| v == "L")) {
+                    reasons.insert("left-neighbour-changed".to_owned());
+                }
+            }
+            if before
+                .outer
+                .cells
+                .iter()
+                .any(|c| !after.outer.cells.contains(c))
+            {
+                reasons.insert("ruler-changes-input-cells".to_owned());
+            }
+
+            let case_result = if reasons.is_empty() && span > 0 {
+                CaseResult::Safe(u16::try_from(span).ok()?)
+            } else {
+                CaseResult::Unsafe(reasons.into_iter().collect())
+            };
+            results.push(case_result);
+        }
+
+        let mut iter = results.into_iter();
+        let case_results = CaseResults {
+            start: iter.next()?,
+            non_zero: iter.next()?,
+            concatenation: iter.next()?,
+            last_column: iter.next()?,
+        };
+        if !case_results.is_well_formed() {
+            return None;
+        }
+        let cells = if !case_results.has_any_unsafe() {
+            Some(u16::try_from(span).ok()?)
+        } else {
+            None
+        };
+        Some((cells, case_results))
+    }
+
     /// Independent statement of CR-028 §4 rule 3 + CR-048 decision 2 computed directly from raw
-    /// committed JSON snapshots and `classify_cases`, never calling `Intersection` or the loader's
-    /// eligibility code (CR-048 decision 1).
+    /// committed JSON snapshots without calling `Intersection`, `PathTable::from_measurements_json`,
+    /// or `classify_cases` (CR-048 decision 1, T07S4B1-104).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum IndependentVerdict {
         Rule3Safe(u16),
@@ -145,33 +453,28 @@ mod tests {
             let Some(obs) = table.observation_for(item) else {
                 return IndependentVerdict::Fallback;
             };
-            if obs.cases.len() != 4 {
-                return IndependentVerdict::Fallback;
-            }
-            let Ok(classified) = classify_cases(&obs.cases, item) else {
+            let Some((cells, case_results)) =
+                independent_classify_cases(table.path, &obs.cases, item)
+            else {
                 return IndependentVerdict::Fallback;
             };
-            let union: BTreeSet<String> = classified.unsafe_reasons.into_iter().collect();
-            if union != obs.unsafe_reasons || classified.cells != obs.cells {
+            if case_results.union_reasons() != obs.unsafe_reasons || cells != obs.cells {
                 return IndependentVerdict::Fallback;
             }
             // Start, non-zero start, and concatenation must carry no unsafe reason in any table.
-            let [start, non_zero, concat, last_col] = classified.cases.as_slice() else {
+            let CaseResult::Safe(s0) = case_results.start else {
                 return IndependentVerdict::Fallback;
             };
-            let CaseResult::Safe(s0) = *start else {
+            let CaseResult::Safe(s1) = case_results.non_zero else {
                 return IndependentVerdict::Fallback;
             };
-            let CaseResult::Safe(s1) = *non_zero else {
-                return IndependentVerdict::Fallback;
-            };
-            let CaseResult::Safe(s2) = *concat else {
+            let CaseResult::Safe(s2) = case_results.concatenation else {
                 return IndependentVerdict::Fallback;
             };
             if s0 == 0 || s1 != s0 || s2 != s0 {
                 return IndependentVerdict::Fallback;
             }
-            match last_col {
+            match &case_results.last_column {
                 CaseResult::Safe(s3) if *s3 == s0 => {}
                 CaseResult::Unsafe(reasons) if !reasons.is_empty() => {
                     any_last_col_unsafe = true;
@@ -708,5 +1011,73 @@ mod tests {
             .collect();
         let synth = Intersection::of(&["synthetic"], &synth_tables).unwrap();
         check_boundary(&synth, family, 8, "synthetic s=8");
+    }
+
+    #[test]
+    fn loader_per_case_results_match_independent_classification_for_every_committed_item() {
+        // Exhaustively verify all 4 x 158,821 committed items: the loader's per-case results must
+        // match direct independent per-case classification of every snapshot, and every kept
+        // CaseResults' union_reasons() must equal the table's merged unsafe_reasons (T07S4B1-104).
+        let fixtures = repo_root().join("tests/fixtures/terminal-width");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(fixtures.join("manifest.json")).unwrap())
+                .unwrap();
+        let mut total_items = 0usize;
+        for platform in manifest["measurements"].as_object().unwrap().keys() {
+            for path_name in ["direct", "ssh", "tmux", "ssh-tmux"] {
+                let bytes =
+                    std::fs::read(fixtures.join(platform).join(format!("{path_name}.json")))
+                        .unwrap();
+                let raw = RawCommittedTable::from_json_bytes(&bytes);
+                let loaded = PathTable::from_measurements_json(&bytes).unwrap();
+                let mut count = 0usize;
+
+                for &(first, last, obs_idx) in &raw.ranges {
+                    let obs = &raw.observations[obs_idx];
+                    for cp in first..=last {
+                        let ch = char::from_u32(cp).unwrap();
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        let (cells, expected) =
+                            independent_classify_cases(raw.path, &obs.cases, &[cp]).unwrap();
+                        assert_eq!(cells, obs.cells, "{platform}/{path_name} U+{cp:04X}: cells");
+                        assert_eq!(
+                            expected.union_reasons(),
+                            obs.unsafe_reasons,
+                            "{platform}/{path_name} U+{cp:04X}: union_reasons"
+                        );
+                        let got = loaded.case_results(s);
+                        assert_eq!(
+                            got,
+                            Some(expected),
+                            "{platform}/{path_name} U+{cp:04X}: loader per-case mismatch"
+                        );
+                        count += 1;
+                    }
+                }
+                for (seq, &obs_idx) in &raw.sequences {
+                    let obs = &raw.observations[obs_idx];
+                    let text: String = seq.iter().map(|&cp| char::from_u32(cp).unwrap()).collect();
+                    let (cells, expected) =
+                        independent_classify_cases(raw.path, &obs.cases, seq).unwrap();
+                    assert_eq!(cells, obs.cells, "{platform}/{path_name} {seq:04X?}: cells");
+                    assert_eq!(
+                        expected.union_reasons(),
+                        obs.unsafe_reasons,
+                        "{platform}/{path_name} {seq:04X?}: union_reasons"
+                    );
+                    let got = loaded.case_results(&text);
+                    assert_eq!(
+                        got,
+                        Some(expected),
+                        "{platform}/{path_name} {seq:04X?}: loader per-case mismatch"
+                    );
+                    count += 1;
+                }
+                assert!(count > 0, "{platform}/{path_name}: empty table");
+                total_items += count;
+            }
+        }
+        assert!(total_items >= 4 * 158_821);
     }
 }

@@ -144,10 +144,6 @@ impl PreparedObservation {
         if classified.cases.len() != 4 {
             return Measure::Unsafe;
         }
-        let classified_set: BTreeSet<String> = classified.unsafe_reasons.into_iter().collect();
-        if classified_set != self.reason_set || classified.cells != self.observation.cells {
-            return Measure::Unsafe;
-        }
         let mut iter = classified.cases.into_iter();
         let (Some(start), Some(non_zero), Some(concatenation), Some(last_column)) =
             (iter.next(), iter.next(), iter.next(), iter.next())
@@ -160,14 +156,12 @@ impl PreparedObservation {
             concatenation,
             last_column,
         };
-        if !case_results.is_well_formed() {
-            return Measure::Unsafe;
-        }
-        match self.observation.cells {
-            Some(cells) if cells > 0 && !case_results.has_any_unsafe() => Measure::Cells(cells),
-            None if case_results.has_any_unsafe() => Measure::UnsafeCases(Arc::new(case_results)),
-            _ => Measure::Unsafe,
-        }
+        finalize_case_results(
+            case_results,
+            classified.cells,
+            self.observation.cells,
+            &self.reason_set,
+        )
     }
 
     fn measure_generic_single(&mut self, sample: u32) -> Measure {
@@ -310,6 +304,25 @@ impl PathTable {
             ranges,
             sequences,
         })
+    }
+}
+
+fn finalize_case_results(
+    case_results: CaseResults,
+    classified_cells: Option<u16>,
+    table_cells: Option<u16>,
+    table_reasons: &BTreeSet<String>,
+) -> Measure {
+    if !case_results.is_well_formed()
+        || classified_cells != table_cells
+        || case_results.union_reasons() != *table_reasons
+    {
+        return Measure::Unsafe;
+    }
+    match table_cells {
+        Some(cells) if cells > 0 && !case_results.has_any_unsafe() => Measure::Cells(cells),
+        None if case_results.has_any_unsafe() => Measure::UnsafeCases(Arc::new(case_results)),
+        _ => Measure::Unsafe,
     }
 }
 
@@ -567,6 +580,30 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(a_measure, Measure::Unsafe);
+    }
+
+    #[test]
+    fn finalize_case_results_compares_kept_union_reasons_directly_to_table_reasons() {
+        let kept = CaseResults {
+            start: CaseResult::Safe(2),
+            non_zero: CaseResult::Safe(2),
+            concatenation: CaseResult::Safe(2),
+            last_column: CaseResult::Unsafe(vec!["last-column-span-drift".to_owned()]),
+        };
+        let matching: BTreeSet<String> = ["last-column-span-drift".to_owned()].into();
+        let mismatched: BTreeSet<String> = [
+            "last-column-span-drift".to_owned(),
+            "neighbour-dependent-span".to_owned(),
+        ]
+        .into();
+        assert_eq!(
+            finalize_case_results(kept.clone(), None, None, &matching),
+            Measure::UnsafeCases(Arc::new(kept.clone()))
+        );
+        assert_eq!(
+            finalize_case_results(kept, None, None, &mismatched),
+            Measure::Unsafe
+        );
     }
 
     #[test]
