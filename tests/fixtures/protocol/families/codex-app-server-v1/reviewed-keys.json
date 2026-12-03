@@ -3,7 +3,7 @@
  "family": "codex-app-server-v1",
  "mapping_revision": 1,
  "frame_key": "method",
- "sources": "the reviewed schema snapshot of this family (schema-snapshot.json, codex 0.166.0 ServerNotification.json) and codex 0.166.0 recordings app-server-turn, app-server-interrupt. The same mapped/reviewed_ignored split per object as the snapshot's classification, in frame terms; mapped = read by public_stream.rs's App Server normaliser; input_id is HoH's SendInput correlation.",
+ "sources": "the reviewed schema snapshot of this family (schema-snapshot.json, codex 0.166.0 ServerNotification.json) and codex 0.166.0 recordings app-server-turn, app-server-interrupt. The same mapped/reviewed_ignored split per object as the snapshot's classification, in frame terms; mapped = read by public_stream.rs's App Server normaliser; input_id is HoH's SendInput correlation. required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads, each in the snapshot's required list (item id, agentMessage text, AgentMessageDeltaNotification itemId/delta, text content text): their absence is diagnosed, never filled.",
  "unprojected": ["account/chatgptAuthTokens/refresh", "account/gatewayOAuth/changed", "account/login/completed",
    "account/rateLimits/updated", "account/updated", "app/list/updated", "applyPatchApproval", "attestation/generate",
    "autoApprovalReview/strictReviewRequired", "command/exec/outputDelta", "configWarning", "deprecationNotice",
@@ -52,7 +52,7 @@
   "item/agentMessage/delta": {
    "mapped": {"method": "string", "params": "object"},
    "reviewed_ignored": ["emittedAtMs"],
-   "objects": {"params": {"mapped": {"delta": "string", "itemId": "string"}, "reviewed_ignored": ["threadId", "turnId"]}}
+   "objects": {"params": {"mapped": {"delta": "string", "itemId": "string"}, "required": ["delta", "itemId"], "reviewed_ignored": ["threadId", "turnId"]}}
   },
   "thread/tokenUsage/updated": {
    "mapped": {"method": "string", "params": "object"},
@@ -81,19 +81,19 @@
   "unprojected": ["enteredReviewMode", "exitedReviewMode", "fileChange", "functionCallOutput", "hookPrompt", "imageGeneration",
    "imageView", "plan", "reasoning", "sleep", "subAgentActivity", "webSearch"],
   "variants": {
-  "agentMessage": {"mapped": {"id": "string", "text": "string", "type": "string"}, "reviewed_ignored": ["completedAtMs", "delivery", "memoryCitation", "phase", "questions", "startedAtMs"]},
-  "userMessage": {"mapped": {"content": "array", "id": "string", "type": "string", "input_id": "string"}, "reviewed_ignored": ["clientId", "completedAtMs", "startedAtMs"],
-   "arrays": {"content": {"discriminator": "type", "unprojected": ["audio", "image", "localAudio", "localImage", "mention", "skill"], "variants": {"text": {"mapped": {"text": "string", "type": "string"}, "reviewed_ignored": ["text_elements"]}}}}},
-  "commandExecution": {"mapped": {"aggregatedOutput": "string|null", "command": "string", "exitCode": "integer|null", "id": "string", "status": "string", "type": "string"}, "reviewed_ignored": ["commandActions", "completedAtMs", "cwd", "durationMs", "pluginId", "processId", "scriptPath", "source", "startedAtMs"]},
-  "mcpToolCall": {"mapped": {"arguments": "object", "id": "string", "result": "object|null", "tool": "string", "type": "string"}, "reviewed_ignored": ["appContext", "completedAtMs", "durationMs", "error", "mcpAppResourceUri", "mcpAppUi", "pluginId", "readOnlyHint", "server", "startedAtMs", "status"],
+  "agentMessage": {"mapped": {"id": "string", "text": "string", "type": "string"}, "required": ["id", "text"], "reviewed_ignored": ["completedAtMs", "delivery", "memoryCitation", "phase", "questions", "startedAtMs"]},
+  "userMessage": {"mapped": {"content": "array", "id": "string", "type": "string", "input_id": "string"}, "required": ["id"], "reviewed_ignored": ["clientId", "completedAtMs", "startedAtMs"],
+   "arrays": {"content": {"discriminator": "type", "unprojected": ["audio", "image", "localAudio", "localImage", "mention", "skill"], "variants": {"text": {"mapped": {"text": "string", "type": "string"}, "required": ["text"], "reviewed_ignored": ["text_elements"]}}}}},
+  "commandExecution": {"mapped": {"aggregatedOutput": "string|null", "command": "string", "exitCode": "integer|null", "id": "string", "status": "string", "type": "string"}, "required": ["id"], "reviewed_ignored": ["commandActions", "completedAtMs", "cwd", "durationMs", "pluginId", "processId", "scriptPath", "source", "startedAtMs"]},
+  "mcpToolCall": {"mapped": {"arguments": "object", "id": "string", "result": "object|null", "tool": "string", "type": "string"}, "required": ["id"], "reviewed_ignored": ["appContext", "completedAtMs", "durationMs", "error", "mcpAppResourceUri", "mcpAppUi", "pluginId", "readOnlyHint", "server", "startedAtMs", "status"],
    "bags": {"arguments": ["command", "file_path", "path"]},
    "objects": {"result": {"mapped": {"content": "array"}, "reviewed_ignored": ["_meta", "structuredContent"],
-    "arrays": {"content": {"discriminator": "type", "variants": {"text": {"mapped": {"text": "string", "type": "string"}}}}}}}},
-  "dynamicToolCall": {"mapped": {"arguments": "object", "contentItems": "array|null", "id": "string", "tool": "string", "type": "string"}, "reviewed_ignored": ["completedAtMs", "durationMs", "namespace", "startedAtMs", "status", "success"],
+    "arrays": {"content": {"discriminator": "type", "variants": {"text": {"mapped": {"text": "string", "type": "string"}, "required": ["text"]}}}}}}},
+  "dynamicToolCall": {"mapped": {"arguments": "object", "contentItems": "array|null", "id": "string", "tool": "string", "type": "string"}, "required": ["id"], "reviewed_ignored": ["completedAtMs", "durationMs", "namespace", "startedAtMs", "status", "success"],
    "bags": {"arguments": ["command", "file_path", "path"]},
-   "arrays": {"contentItems": {"discriminator": "type", "unprojected": ["inputAudio", "inputImage"], "variants": {"inputText": {"mapped": {"text": "string", "type": "string"}}}}}},
-  "collabAgentToolCall": {"mapped": {"id": "string", "tool": "string", "type": "string"}, "reviewed_ignored": ["agentsStates", "completedAtMs", "model", "prompt", "reasoningEffort", "receiverThreadIds", "senderThreadId", "startedAtMs", "status"]},
-  "contextCompaction": {"mapped": {"id": "string", "type": "string"}, "reviewed_ignored": ["completedAtMs", "startedAtMs"]}
+   "arrays": {"contentItems": {"discriminator": "type", "unprojected": ["inputAudio", "inputImage"], "variants": {"inputText": {"mapped": {"text": "string", "type": "string"}, "required": ["text"]}}}}},
+  "collabAgentToolCall": {"mapped": {"id": "string", "tool": "string", "type": "string"}, "required": ["id"], "reviewed_ignored": ["agentsStates", "completedAtMs", "model", "prompt", "reasoningEffort", "receiverThreadIds", "senderThreadId", "startedAtMs", "status"]},
+  "contextCompaction": {"mapped": {"id": "string", "type": "string"}, "required": ["id"], "reviewed_ignored": ["completedAtMs", "startedAtMs"]}
  }}
 }
 }

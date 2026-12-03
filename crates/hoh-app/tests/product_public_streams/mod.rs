@@ -5,6 +5,16 @@ fn public_fixture(mode: &str) -> R<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
         "../hoh-agents/src/compat/fixtures/{mode}/tool.jsonl"
     ));
+    // Since docs/adr/ADR-043.md decision 4 a projected frame with a key outside its family's reviewed keys is diagnosed
+    // and never published (proved by the normaliser's test_011_05_an_unreviewed_key_on_a_mapped_object_is_diagnosed_and_never_complete):
+    // the forbidden native fields go on the frames the family does not project.
+    let family = match mode {
+        "claude" => "claude-stream-json-v1",
+        "codex" => "codex-app-server-v1",
+        "codex-exec" => "codex-exec-v1",
+        _ => "pi-rpc-v1",
+    };
+    let keys = hoh_agents::compat::public::reviewed_keys(family)?;
     let mut out = String::new();
     for line in std::fs::read_to_string(path)?.lines() {
         let mut frame: Value = serde_json::from_str(line)?;
@@ -29,10 +39,12 @@ fn public_fixture(mode: &str) -> R<String> {
         if frame["type"] == "tool_execution_end" {
             frame["result"]["content"] = json!([{"type":"text","text":output}]);
         }
-        frame["env"] = json!({"TOKEN":SECRET});
-        frame["authorization"] = json!(SECRET);
-        frame["system_prompt"] = json!(SECRET);
-        frame["thinking"] = json!(SECRET);
+        if keys.frame_spec_of(&frame).is_none() {
+            frame["env"] = json!({"TOKEN":SECRET});
+            frame["authorization"] = json!(SECRET);
+            frame["system_prompt"] = json!(SECRET);
+            frame["thinking"] = json!(SECRET);
+        }
         out.push_str(&format!("{frame}\n"));
     }
     Ok(out)

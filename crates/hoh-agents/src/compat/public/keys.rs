@@ -6,9 +6,10 @@
 //! fields alone being read. Everything else is closed, and the check either recognises a shape or reports it
 //! (T11S1C-101, -102): a key outside the reviewed set, a mapped key of another type, a value that is no object where
 //! the table reviews an object (a map's value, an object array's element), a discriminator naming no reviewed variant,
-//! an object nested past the bound, and a frame whose key the table neither reviews nor lists as never projected
-//! (`unprojected`) are each a finding. [`check`] is pure; the offline `reviewed_keys` case uses it, the runtime guard of
-//! S1-e may too.
+//! a `required` member (the identity and body members a projection reads) missing, an object nested past the bound,
+//! and a frame whose key the table neither reviews nor lists as never projected (`unprojected`) are each a finding.
+//! [`check`] is pure; the offline `reviewed_keys` case uses it, and so does every mapping normaliser before it projects
+//! a frame (the runtime guard of decisions 2 and 4, `crate::public_stream`).
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -28,6 +29,10 @@ pub struct Spec {
     /// Keys reviewed and never projected.
     #[serde(default)]
     pub reviewed_ignored: Vec<String>,
+    /// Mapped keys every object of the spec must hold: the identity and body members its projection reads (their
+    /// absence is a finding, never an empty value: docs/adr/ADR-043.md decision 4).
+    #[serde(default)]
+    pub required: Vec<String>,
     /// Mapped object keys checked as closed objects.
     #[serde(default)]
     pub objects: BTreeMap<String, Spec>,
@@ -103,6 +108,8 @@ pub enum Finding {
         key: String,
         tag: String,
     },
+    /// A required member `key` the object at `path` lacks.
+    Missing { path: String, key: String },
     /// An object nested deeper than [`MAX_DEPTH`], not checked.
     Depth { path: String },
     /// A spec the table cannot resolve (a `$shared` name it lacks; a parsed table has none).
@@ -140,6 +147,7 @@ impl Spec {
     fn has_members(&self) -> bool {
         !(self.mapped.is_empty()
             && self.reviewed_ignored.is_empty()
+            && self.required.is_empty()
             && self.objects.is_empty()
             && self.maps.is_empty()
             && self.bags.is_empty()
@@ -230,6 +238,7 @@ impl Table {
             }
             if !spec.mapped.is_empty()
                 || !spec.reviewed_ignored.is_empty()
+                || !spec.required.is_empty()
                 || !spec.objects.is_empty()
                 || !spec.maps.is_empty()
                 || !spec.bags.is_empty()
@@ -268,6 +277,14 @@ impl Table {
         }
         for key in twice(&spec.reviewed_ignored) {
             out.push(format!("{path}: {key:?} listed twice"));
+        }
+        for key in twice(&spec.required) {
+            out.push(format!("{path}: required {key:?} listed twice"));
+        }
+        for key in &spec.required {
+            if !spec.mapped.contains_key(key) {
+                out.push(format!("{path}: required {key:?} is not mapped"));
+            }
         }
         for (key, types) in &spec.mapped {
             if types.is_empty() || !types.split('|').all(|t| TYPES.contains(&t)) {
@@ -507,6 +524,14 @@ impl Table {
                 }
             } else if !spec.reviewed_ignored.contains(key) {
                 out.push(Finding::Unreviewed {
+                    path: path.to_owned(),
+                    key: key.clone(),
+                });
+            }
+        }
+        for key in &spec.required {
+            if !object.contains_key(key) {
+                out.push(Finding::Missing {
                     path: path.to_owned(),
                     key: key.clone(),
                 });

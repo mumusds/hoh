@@ -2,8 +2,11 @@
 //! publish is decided once, at the compat boundary ([`crate::compat::admission`], docs/adr/ADR-043.md decision 1): a
 //! normaliser maps native frames only while its channel's authorization is granted for its own transport; otherwise
 //! every frame becomes the aggregated `public_stream_unsupported` diagnostic. No version string is compared here.
+//! A mapping normaliser checks every frame against its family's reviewed keys before projection (decisions 2 and 4): a
+//! shape outside the review is diagnosed and its blocks get a gap, never a complete part.
 use crate::compat::Transport;
 use crate::compat::admission::{Admission, Authorization};
+use crate::compat::public::keys;
 use hoh_core::public_output::{PublicKind, PublicPart, PublicUsage};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +39,13 @@ impl Mode {
 
 /// The activity of the diagnostic a normaliser whose channel is not admitted gives for every native frame.
 pub const UNSUPPORTED: &str = "public_stream_unsupported";
+/// The activity of the diagnostic, and the reason of the gaps, of a frame its family's reviewed keys report (a key
+/// outside the reviewed set, another type, an unreviewed variant, a missing required member: docs/adr/ADR-043.md
+/// decision 4): nothing of the frame is projected.
+pub const UNREVIEWED: &str = "unreviewed_native_shape";
+/// The reason of the gap of a Pi tool end whose full output could not be saved (`result.details.fullOutputError`):
+/// its visible text is no complete result (docs/adr/ADR-043.md decision 4).
+pub const OUTPUT_UNAVAILABLE: &str = "native_tool_output_unavailable";
 /// Maximum time and raw byte size for coalescing consecutive streaming text deltas (CR-028 §2.2).
 pub const COALESCE_WINDOW: Duration = Duration::from_millis(50);
 pub const COALESCE_BYTES: usize = 16 << 10;
@@ -205,22 +215,58 @@ pub struct Normalizer {
     coalescing: bool,
     pending_text: Option<CoalescedText>,
     unmapped: BTreeMap<(String, String), UnmappedSummary>,
+    /// The reviewed keys of the channel's family, checked against every frame before projection (docs/adr/ADR-043.md
+    /// decisions 2 and 4); `None` only for the unguarded in-crate reference ([`gap`]).
+    keys: Option<Arc<keys::Table>>,
+    /// Blocks, or Pi message prefixes, a frame outside the review touched: nothing more of them is published and they
+    /// never complete; what they published before stays, a gap marks the rest.
+    tainted: BTreeSet<String>,
+}
+/// Whether `block` is `key` or lies under it (`key/…`).
+fn under(block: &str, key: &str) -> bool {
+    block == key
+        || block
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 impl Normalizer {
-    /// The offline suite's normaliser core (docs/adr/ADR-043.md decision 2): maps every frame by the reviewed mapping
-    /// of `mode`. It is no production authorization: product channels build theirs with [`Normalizer::admitted`].
+    /// The unguarded mapping of `mode` (no reviewed keys): only builds parts that map no frame ([`gap`]).
     pub(crate) fn reference(mode: Mode) -> Self {
-        Self::with(mode, None)
+        Self::with(mode, None, None)
+    }
+    /// The offline suite's normaliser core (docs/adr/ADR-043.md decision 2): the reviewed mapping of `mode` behind the
+    /// runtime guard of `keys`, the same core a granted channel runs. It is no production authorization: product
+    /// channels build theirs with [`Normalizer::admitted`].
+    pub(crate) fn reference_guarded(mode: Mode, keys: Arc<keys::Table>) -> Self {
+        Self::with(mode, None, Some(keys))
     }
     /// A product normaliser of a channel's `authorization`: maps frames only while it is granted (its mode is the
-    /// authorization's transport); otherwise every frame is the aggregated unsupported diagnostic.
+    /// authorization's transport), each behind the guard of the granted family's reviewed keys; otherwise, or when
+    /// those keys cannot be read, every frame is the aggregated unsupported diagnostic.
     pub fn admitted(authorization: &Authorization) -> Self {
-        Self::with(
-            crate::compat::public::mode_of(authorization.transport()),
-            authorization
-                .unverified()
-                .map(|unverified| unverified.text()),
-        )
+        let mode = crate::compat::public::mode_of(authorization.transport());
+        match authorization.granted() {
+            Some(grant) => match crate::compat::public::reviewed_keys(&grant.family_id) {
+                Ok(keys) => Self::with(mode, None, Some(keys)),
+                Err(why) => Self::with(
+                    mode,
+                    Some(format!(
+                        "公开流 unsupported：族 {}；原因：{why}",
+                        grant.family_id
+                    )),
+                    None,
+                ),
+            },
+            None => Self::with(
+                mode,
+                Some(
+                    authorization
+                        .unverified()
+                        .map_or_else(|| UNSUPPORTED.to_owned(), |unverified| unverified.text()),
+                ),
+                None,
+            ),
+        }
     }
     /// [`Normalizer::admitted`], coalescing streamed text (CR-028 §2.2).
     pub fn admitted_coalescing(authorization: &Authorization) -> Self {
@@ -228,7 +274,7 @@ impl Normalizer {
         n.coalescing = true;
         n
     }
-    fn with(mode: Mode, unsupported: Option<String>) -> Self {
+    fn with(mode: Mode, unsupported: Option<String>, keys: Option<Arc<keys::Table>>) -> Self {
         Self {
             mode,
             unsupported,
@@ -239,7 +285,188 @@ impl Normalizer {
             coalescing: false,
             pending_text: None,
             unmapped: BTreeMap::new(),
+            keys,
+            tainted: BTreeSet::new(),
         }
+    }
+    fn is_tainted(&self, block: &str) -> bool {
+        self.tainted.iter().any(|key| under(block, key))
+    }
+    /// A gap on `block` at receive `offset` for `reason`, after what the block published.
+    fn block_gap(&self, block: &str, offset: u64, reason: &str) -> PublicPart {
+        let mut p = self.part_already_redacted(
+            format!("gap/{offset}/{reason}/{block}"),
+            block.to_owned(),
+            offset,
+            PublicKind::Gap,
+            String::new(),
+            false,
+        );
+        p.first_offset = self.streams.get(block).map_or(0, |s| s.pub_offset);
+        p.activity = Some(reason.into());
+        p
+    }
+    /// Taints the streamed text under `key`: its held tail and pending text are dropped unpublished, and a gap goes on
+    /// each of its blocks (on `key` itself while it has none yet). Nothing for a key already tainted.
+    fn taint(&mut self, key: &str, offset: u64) -> Vec<PublicPart> {
+        if self.is_tainted(key) {
+            return Vec::new();
+        }
+        if self
+            .pending_text
+            .as_ref()
+            .is_some_and(|p| under(&p.block_key, key))
+        {
+            self.pending_text = None;
+        }
+        let existing: Vec<String> = self
+            .streams
+            .keys()
+            .filter(|b| under(b, key))
+            .cloned()
+            .collect();
+        let fresh: Vec<String> = existing
+            .iter()
+            .filter(|b| !self.is_tainted(b))
+            .cloned()
+            .collect();
+        self.tainted.insert(key.to_owned());
+        if existing.is_empty() {
+            return vec![self.block_gap(key, offset, UNREVIEWED)];
+        }
+        fresh
+            .iter()
+            .map(|block| {
+                if let Some(state) = self.streams.get_mut(block) {
+                    state.tail.clear();
+                    state.line_published = false;
+                    state.line_redacted = false;
+                }
+                self.block_gap(block, offset, UNREVIEWED)
+            })
+            .collect()
+    }
+    /// The blocks a frame would write, by the ids its mapping reads: (streamed text blocks or Pi message prefixes,
+    /// other blocks). Only what names a block counts; nothing is projected from it.
+    fn blocks(&self, f: &Value, offset: u64) -> (Vec<String>, Vec<String>) {
+        let mut streams = Vec::new();
+        let mut others = Vec::new();
+        let kind = f[if self.mode == Mode::CodexAppServer {
+            "method"
+        } else {
+            "type"
+        }]
+        .as_str()
+        .unwrap_or("");
+        match self.mode {
+            Mode::Claude => {
+                let uuid = f["uuid"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("receive/{offset}"));
+                let m = &f["message"];
+                for (i, c) in m["content"].as_array().into_iter().flatten().enumerate() {
+                    match (kind, c["type"].as_str().unwrap_or("")) {
+                        ("assistant", "text") => others.push(format!(
+                            "message/{}/{uuid}/text/{i}",
+                            m["id"].as_str().unwrap_or(&uuid)
+                        )),
+                        ("assistant", "tool_use") => {
+                            others.extend(c["id"].as_str().map(|id| format!("tool/{id}")))
+                        }
+                        ("user", "tool_result") => {
+                            others.extend(c["tool_use_id"].as_str().map(|id| format!("tool/{id}")))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Mode::CodexAppServer | Mode::CodexExec => {
+                let app = self.mode == Mode::CodexAppServer;
+                let params = if app { &f["params"] } else { f };
+                if kind == "item/agentMessage/delta" {
+                    streams.extend(params["itemId"].as_str().map(|id| format!("message/{id}")));
+                } else if matches!(
+                    kind,
+                    "item/started" | "item/completed" | "item.started" | "item.completed"
+                ) && let Some(id) = params["item"]["id"].as_str()
+                {
+                    match params["item"]["type"].as_str().unwrap_or("") {
+                        "agentMessage" | "agent_message" => streams.push(format!("message/{id}")),
+                        "commandExecution"
+                        | "command_execution"
+                        | "collabAgentToolCall"
+                        | "mcpToolCall"
+                        | "dynamicToolCall" => others.push(format!("tool/{id}")),
+                        "contextCompaction" => others.push(format!("activity/{id}")),
+                        _ => {}
+                    }
+                }
+            }
+            Mode::Pi => {
+                let message = self.pi_message.clone().unwrap_or_else(|| {
+                    if kind == "message_update" {
+                        format!("receive/{offset}")
+                    } else {
+                        f["message"]["responseId"]
+                            .as_str()
+                            .map(|id| format!("{kind}/{id}"))
+                            .unwrap_or_else(|| format!("receive/{offset}"))
+                    }
+                });
+                match kind {
+                    "message_update" => {
+                        let e = &f["assistantMessageEvent"];
+                        streams.push(match (e["type"].as_str(), e["contentIndex"].as_u64()) {
+                            (Some("text_delta"), Some(index)) => format!("{message}/text/{index}"),
+                            _ => message,
+                        });
+                    }
+                    "message_start" | "message_end" if f["message"]["role"] == "assistant" => {
+                        streams.push(message)
+                    }
+                    "tool_execution_start" | "tool_execution_end" => {
+                        others.extend(f["toolCallId"].as_str().map(|id| format!("tool/{id}")))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (streams, others)
+    }
+    /// A frame its family's reviewed keys report (docs/adr/ADR-043.md decision 4): nothing of it is projected. Its
+    /// streamed blocks are tainted; every block it names gets a gap (one at its receive offset when it names none); one
+    /// `unreviewed_native_shape` diagnostic per frame kind names the findings, never a value. Bookkeeping that is no
+    /// projection still runs (a Pi assistant message names its blocks).
+    fn reject(
+        &mut self,
+        table: &keys::Table,
+        frame: &Value,
+        offset: u64,
+        findings: &[keys::Finding],
+    ) -> Vec<PublicPart> {
+        if self.mode == Mode::Pi
+            && frame["type"] == "message_start"
+            && frame["message"]["role"] == "assistant"
+        {
+            self.pi_message = Some(format!("message/{offset}"));
+        }
+        let (streams, others) = self.blocks(frame, offset);
+        let mut gaps = Vec::new();
+        for key in &streams {
+            gaps.extend(self.taint(key, offset));
+        }
+        for block in &others {
+            gaps.push(self.block_gap(block, offset, UNREVIEWED));
+        }
+        if streams.is_empty() && others.is_empty() {
+            gaps.push(gap(self.mode, offset, UNREVIEWED));
+        }
+        let mut out = Vec::new();
+        self.flush_pending_text(&mut out);
+        out.extend(self.record_unmapped(UNREVIEWED, frame, offset, &describe(table, findings)));
+        out.extend(gaps);
+        out
     }
     fn part(
         &self,
@@ -372,6 +599,9 @@ impl Normalizer {
         now: Instant,
         out: &mut Vec<PublicPart>,
     ) {
+        if self.is_tainted(&block) {
+            return;
+        }
         self.streams
             .entry(block.clone())
             .or_default()
@@ -426,6 +656,9 @@ impl Normalizer {
             .is_some_and(|p| p.block_key != meta.block)
         {
             self.flush_pending_text(out);
+        }
+        if self.is_tainted(&meta.block) {
+            return;
         }
         // The final snapshot adds only what extends the received text; a snapshot that differs adds nothing.
         let state = self.streams.entry(meta.block.clone()).or_default();
@@ -578,6 +811,19 @@ impl Normalizer {
         }
         if let Some(why) = self.unsupported.clone() {
             return self.record_unmapped(UNSUPPORTED, frame, offset, &why);
+        }
+        if let Some(table) = self.keys.clone() {
+            let findings = table.check(frame);
+            if findings
+                .iter()
+                .any(|f| !matches!(f, keys::Finding::Frame { .. }))
+            {
+                return self.reject(&table, frame, offset, &findings);
+            }
+            if !findings.is_empty() {
+                // A frame its family neither reviews nor reviews as never projected: never projected.
+                return self.record_unmapped("private_or_unmapped_native_frame", frame, offset, "");
+            }
         }
         let mut handled = false;
         let mut parts = match self.mode {
@@ -1058,12 +1304,18 @@ impl Normalizer {
                 );
                 p.name = public_name(&f["toolName"]);
                 p.stream = if done { "output" } else { "input" }.into();
-                p.complete = done;
+                // The full output could not be saved: the visible text is no complete result (pi bash tool's
+                // BashToolDetails.fullOutputError; docs/adr/ADR-043.md decision 4).
+                let unavailable = done && f["result"]["details"].get("fullOutputError").is_some();
+                p.complete = done && !unavailable;
                 if done && f["isError"] == true {
                     p.activity = Some("tool_error".into());
                 }
                 *handled = true;
                 out.push(p);
+                if unavailable {
+                    out.push(self.block_gap(&format!("tool/{call}"), offset, OUTPUT_UNAVAILABLE));
+                }
             }
         } else if matches!(
             kind,
@@ -1077,6 +1329,72 @@ impl Normalizer {
         }
         out
     }
+}
+
+/// The findings of a frame outside the review, for its diagnostic: paths, keys, types and tags only, never a value;
+/// at most eight, then how many more.
+fn describe(table: &keys::Table, findings: &[keys::Finding]) -> String {
+    const SHOWN: usize = 8;
+    fn shown(s: &str, cap: usize) -> String {
+        let mut end = s.len().min(cap);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut out: String = s[..end]
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect();
+        if end < s.len() {
+            out.push_str("...");
+        }
+        out
+    }
+    let items: Vec<String> = findings
+        .iter()
+        .filter_map(|f| {
+            Some(match f {
+                keys::Finding::Frame { .. } => return None,
+                keys::Finding::Unreviewed { path, key } => format!(
+                    "{}/{}: key outside the reviewed set",
+                    shown(path, 128),
+                    shown(key, 64)
+                ),
+                keys::Finding::Type {
+                    path,
+                    key,
+                    want,
+                    got,
+                } => format!(
+                    "{}/{}: {got}, reviewed {want}",
+                    shown(path, 128),
+                    shown(key, 64)
+                ),
+                keys::Finding::Variant { path, key, tag } => format!(
+                    "{}/{key}={}: unreviewed variant",
+                    shown(path, 128),
+                    shown(tag, 64)
+                ),
+                keys::Finding::Missing { path, key } => {
+                    format!("{}/{key}: required member missing", shown(path, 128))
+                }
+                keys::Finding::Depth { path } => {
+                    format!("{}: nested deeper than reviewed", shown(path, 128))
+                }
+                keys::Finding::Table { path, why } => format!("{}: {why}", shown(path, 128)),
+            })
+        })
+        .collect();
+    let more = items.len().saturating_sub(SHOWN);
+    let mut text = format!(
+        "公开流 {UNREVIEWED}：族 {} rev {}；原因：{}",
+        table.family,
+        table.mapping_revision,
+        items[..items.len().min(SHOWN)].join("; ")
+    );
+    if more > 0 {
+        text.push_str(&format!("; +{more}"));
+    }
+    text
 }
 
 fn safe_discriminant(v: &Value) -> Option<String> {

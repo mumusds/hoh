@@ -154,7 +154,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
-    "sha256": "d54867ba02a8895175aa9b381d8f3ed58513ffc08a72593b960df61f700dfd79"
+    "sha256": "6aa171d4956ca770a002df566122b9a9d2cf57bc6df3c424d92728954a3bbeb8"
    },
    "selection": {
     "kind": "active"
@@ -301,7 +301,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v1/reviewed-keys.json",
-    "sha256": "a496b6440dba38b034397624668f644976d18e734741e93a4cc5fd826010a3ee"
+    "sha256": "da1d3fdcdd6871561a689aae9ce1e83b7068ab477b8d8db097094e7236ab7372"
    },
    "schema_snapshot": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v1/schema-snapshot.json",
@@ -489,7 +489,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-exec-v1/reviewed-keys.json",
-    "sha256": "dc91c4031d1d4edc62a78b87a24a0bbea50f348a4fba9258ca41000a315ce26c"
+    "sha256": "f468c53b8b0b1aded2181697b317f75f1bc4ec8f113d1b7b7fcb64b04a5dc358"
    },
    "selection": {
     "kind": "active"
@@ -680,7 +680,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/pi-rpc-v1/reviewed-keys.json",
-    "sha256": "ff0fd96bf720c3d2860afc5884afe90f827d2714faa6386699817255c0109b5e"
+    "sha256": "865d0584698f67757fb1dda2ac20385450b045dd2f367662475556707de64d0d"
    },
    "selection": {
     "kind": "active"
