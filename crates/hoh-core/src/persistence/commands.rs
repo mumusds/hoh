@@ -985,6 +985,7 @@ pub type RunProjection = (
     serde_json::Value,
     serde_json::Value,
     super::ui_projection::UiProjection,
+    Vec<String>,
 );
 
 /// An attempt of a run whose processes are tracked by the degraded /proc scan, as its `attempt.tracking` recorded it
@@ -1017,6 +1018,21 @@ fn degraded_tracking(
         .map_err(sqlite_error)?;
     rows.collect::<Result<_, _>>().map_err(sqlite_error)
 }
+/// The attempts of run `run_id` that are prepared, start or run (DC-FLAKE35, DCF35-INT-1): getRun's `proof_held` keeps
+/// the host's held proofs of these only.
+fn run_live_attempts(conn: &Connection, run_id: &str) -> Result<Vec<String>, PersistError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT a.attempt_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1 \
+             AND a.state IN ('PREPARED', 'STARTING', 'RUNNING') ORDER BY a.attempt_id",
+        )
+        .map_err(sqlite_error)?;
+    let rows = statement
+        .query_map(params![run_id], |r| r.get(0))
+        .map_err(sqlite_error)?;
+    rows.collect::<Result<_, _>>().map_err(sqlite_error)
+}
+
 /// [`run_view`] with the run's acceptance snapshot (docs/adr/ADR-029.md decision 5), in one read transaction.
 pub(super) fn run_projection(
     conn: &Connection,
@@ -1055,6 +1071,9 @@ pub(super) fn run_projection(
         let questions = super::questions::open(conn, run_id)?;
         // Its attempts tracked degraded (docs/adr/ADR-021.md decision 8d, M2T06R-560), in the same read.
         let degraded = degraded_tracking(conn, run_id)?;
+        // Its attempts that are prepared, start or run: the held proofs getRun shows are of these (DC-FLAKE35), in the
+        // same read (DCF35-INT-1).
+        let live = run_live_attempts(conn, run_id)?;
         // A client resolves a multi-role agent against running tasks at the current binding epoch.
         let mut statement = conn.prepare(
             "SELECT DISTINCT t.role FROM tasks t JOIN attempts a ON a.task_id=t.task_id \
@@ -1096,6 +1115,7 @@ pub(super) fn run_projection(
             trace,
             regression,
             ui,
+            live,
         )))
     })();
     // Ends the read transaction either way; nothing was written.

@@ -661,8 +661,9 @@ fn started_at(root: &Path, ticks: u64) -> Option<String> {
 
 /// What held each attempt's termination proof at its latest incomplete scan that counted for it, as getRun shows it
 /// (`projection.proof_held`, DC-FLAKE35 option 3): kept in this host's memory, removed once a scan completes the proof
-/// or the attempt ends (getRun drops one whose attempt no longer starts or runs). A host that starts again begins with
-/// none; its reconcile's scans give them again. What the host sees when asked, not part of getRun's snapshot.
+/// or the attempt ends (getRun drops one whose attempt no longer starts or runs at its watermark, read in its one read
+/// transaction: DCF35-INT-1). A host that starts again begins with none; its reconcile's scans give them again. What
+/// the host sees when asked, not part of getRun's snapshot.
 #[derive(Debug, Default)]
 pub(super) struct HeldBook(std::sync::Mutex<BTreeMap<String, Held>>);
 
@@ -731,17 +732,6 @@ impl HeldBook {
     #[cfg(debug_assertions)]
     pub(super) fn debug_hold(&self, run: &str, attempt: &str) {
         self.saw(run, attempt, &Holders::held(Vec::new()));
-    }
-
-    /// The attempts of run `run` held now.
-    pub(super) fn attempts_of(&self, run: &str) -> Vec<String> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|(_, held)| held.run_id == run)
-            .map(|(attempt, _)| attempt.clone())
-            .collect()
     }
 }
 
@@ -1296,8 +1286,10 @@ mod tests {
             serde_json::json!([{"reason": "scan_incomplete"}])
         );
         assert_eq!(book.of_run("R", |a| a != "A2"), serde_json::json!([]));
-        assert!(book.attempts_of("R").is_empty());
-        assert_eq!(book.attempts_of("S"), vec!["B1".to_owned()]);
+        assert_eq!(book.of_run("R", |_| true), serde_json::json!([]));
+        let other = book.of_run("S", |_| true);
+        assert_eq!(other.as_array().map(Vec::len), Some(1), "{other}");
+        assert_eq!(other[0]["attempt_id"], "B1");
     }
 
     #[test]
