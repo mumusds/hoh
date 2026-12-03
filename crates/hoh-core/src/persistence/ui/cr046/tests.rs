@@ -30,7 +30,7 @@ fn cr046_rev1_empty_store_005_reaches_index_ready() -> R {
     let mut conn = Connection::open_in_memory()?;
     assert_eq!(
         crate::persistence::migrate(&conn, crate::persistence::MIGRATIONS)?,
-        5
+        6
     );
     let ready = status(&conn)?;
     assert!(ready.index_ready, "empty 005 generation must already serve");

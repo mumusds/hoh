@@ -194,6 +194,8 @@ fn every_read_of_the_module_is_measured() {
         measured.len(),
         "a read of the module is not measured"
     );
+    // The window's LIMIT is the size the coverage rule compares with (M4T06S3-200).
+    assert!(BINDING_WINDOW.contains(&format!("LIMIT {WINDOW})")));
 }
 
 /// M4T06S3-105: the Run's history grows 8x (settled attempts, tool pairs, messages, usage,
@@ -217,47 +219,125 @@ fn m4t06s3_105_activity_reads_do_not_grow_with_history() -> R {
             .find(|(read, _, _)| read == name)
             .map(|(_, sql, _)| sql)
             .unwrap_or_default();
-        wrong.extend(plan_problems(name, sql, plan, &|index, _| {
-            index_is_unique(&big, index)
+        wrong.extend(plan_problems(name, sql, plan, &|index, constraints| {
+            index_is_unique(&big, index, constraints)
         }));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
-/// Whether `index` is a UNIQUE index of the schema (`PRAGMA index_list` of its table).
-fn index_is_unique(conn: &Connection, index: &str) -> bool {
-    conn.query_row(
-        "SELECT il.\"unique\" FROM sqlite_master m, pragma_index_list(m.tbl_name) il \
-         WHERE m.type = 'index' AND m.name = ?1 AND il.name = ?1",
-        [index],
-        |r| r.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
+/// Whether a SEARCH by `index` with `constraints` (the plan's `(a=? AND b=?)` text) is a unique
+/// lookup: the index is UNIQUE and every one of its columns is bound by `=`.
+fn index_is_unique(conn: &Connection, index: &str, constraints: &str) -> bool {
+    let unique = conn
+        .query_row(
+            "SELECT il.\"unique\", (SELECT count(*) FROM pragma_index_info(?1)) FROM sqlite_master m, \
+             pragma_index_list(m.tbl_name) il WHERE m.type = 'index' AND m.name = ?1 AND il.name = ?1",
+            [index],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap_or((false, 0));
+    let bound: Vec<&str> = constraints.split(" AND ").collect();
+    unique.0
+        && i64::try_from(bound.len()) == Ok(unique.1)
+        && bound.iter().all(|c| c.ends_with("=?"))
 }
 
-/// What the plan of read `name` (`sql`) does that history could grow: a scan is admitted only of
-/// a LIMIT subquery the same plan runs as a co-routine (`SCAN w` after `CO-ROUTINE w`) or of the
-/// json_each table-valued function over that one row's list (`SCAN j VIRTUAL TABLE`); a scan of
-/// any table fails. `unique(index, constraints)` says whether a SEARCH by `index` is a unique lookup.
+/// Reviewed bounds of a SEARCH with no LIMIT and no unique key: rows in the in-flight states only,
+/// which do not accumulate with history (the 105 VM-step comparison measures them on 8x the
+/// history). (read, index, why).
+const BOUNDED_BY_STATE: &[(&str, &str, &str)] = &[
+    (
+        "IN_FLIGHT",
+        "tasks_run_state",
+        "the Run's LEASED and RUNNING tasks: the tasks in flight, not the Run's history",
+    ),
+    (
+        "IN_FLIGHT",
+        "attempts_task",
+        "an in-flight task's PREPARED, STARTING and RUNNING attempts",
+    ),
+];
+
+/// Whether the subquery `sql` names `alias` (`(..) alias` or `(..) AS alias`) has a LIMIT.
+fn subquery_has_limit(sql: &str, alias: &str) -> bool {
+    let bytes = sql.as_bytes();
+    for (close, _) in sql.match_indices(')') {
+        let rest = sql[close + 1..].trim_start();
+        let rest = rest.strip_prefix("AS ").unwrap_or(rest);
+        let named = rest
+            .strip_prefix(alias)
+            .is_some_and(|after| after.is_empty() || after.starts_with([' ', ',', ')']));
+        if !named {
+            continue;
+        }
+        let mut depth = 0usize;
+        for open in (0..close).rev() {
+            match bytes[open] {
+                b')' => depth += 1,
+                b'(' if depth == 0 => return sql[open..close].contains(" LIMIT "),
+                b'(' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// What the plan of read `name` (`sql`) does that history could grow (M4T06S3-105, -203):
+/// - `SCAN x` is admitted only of a co-routine or materialized subquery `x` of the same plan, or
+///   when the row names json_each (`SCAN json_each VIRTUAL TABLE`); a scan of a table or of any
+///   other virtual table fails;
+/// - a `SEARCH` is admitted only under a co-routine or materialized subquery whose text in `sql`
+///   has a LIMIT, as a unique lookup (`INTEGER PRIMARY KEY (rowid=?)`, or an index `unique(index,
+///   constraints)` accepts), or with a reviewed bound in [`BOUNDED_BY_STATE`] for this read.
+///
+/// Rows a SEARCH walks past residual filters are not in a plan: the VM-step comparisons cover them.
 fn plan_problems(
     name: &str,
-    _sql: &str,
+    sql: &str,
     plan: &[PlanRow],
-    _unique: &dyn Fn(&str, &str) -> bool,
+    unique: &dyn Fn(&str, &str) -> bool,
 ) -> Vec<String> {
+    let subquery = |line: &str| {
+        line.strip_prefix("CO-ROUTINE ")
+            .or_else(|| line.strip_prefix("MATERIALIZE "))
+            .map(str::to_owned)
+    };
+    let index =
+        regex::Regex::new(r"USING (?:COVERING )?INDEX (\S+) \((.*)\)$").expect("index regex");
     let mut wrong = Vec::new();
-    for (_, _, line) in plan {
-        let Some(target) = line.strip_prefix("SCAN ") else {
-            continue;
-        };
-        let alias = target.split(' ').next().unwrap_or_default();
-        let coroutine = plan
-            .iter()
-            .any(|(_, _, l)| l == &format!("CO-ROUTINE {alias}"));
-        let json_each = alias == "j" && target.starts_with("j VIRTUAL TABLE");
-        if !(coroutine && target == alias) && !json_each {
-            wrong.push(format!("{name}: plan scans: {line}"));
+    for (_, parent, line) in plan {
+        if let Some(target) = line.strip_prefix("SCAN ") {
+            let coroutine = plan
+                .iter()
+                .any(|(_, _, l)| subquery(l).as_deref() == Some(target));
+            if !coroutine && !target.starts_with("json_each VIRTUAL TABLE") {
+                wrong.push(format!("{name}: plan scans: {line}"));
+            }
+        } else if line.starts_with("SEARCH ") {
+            let mut at = *parent;
+            let mut limited = false;
+            while let Some((_, up, detail)) = plan.iter().find(|(id, _, _)| *id == at) {
+                if let Some(alias) = subquery(detail) {
+                    limited = subquery_has_limit(sql, &alias);
+                    break;
+                }
+                at = *up;
+            }
+            let lookup = line.ends_with("USING INTEGER PRIMARY KEY (rowid=?)")
+                || index
+                    .captures(line)
+                    .is_some_and(|found| unique(&found[1], &found[2]));
+            let reviewed = BOUNDED_BY_STATE
+                .iter()
+                .any(|(read, by, _)| *read == name && line.contains(&format!(" INDEX {by} (")));
+            if !(limited || lookup || reviewed) {
+                wrong.push(format!(
+                    "{name}: plan searches without a LIMIT or a unique key: {line}"
+                ));
+            }
         }
     }
     wrong
