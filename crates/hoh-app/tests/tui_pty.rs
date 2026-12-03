@@ -5217,13 +5217,15 @@ fn detach_before_the_writer_settles(late: bool) -> R {
     pty::screen_until(&session.pty, 30, 100, WAIT, |screen| {
         screen.contains("> 暂停")
     })?;
-    let seen = probe_text(&probe).lines().count();
+    // This attempt's section of the probe is what it gains after this point, taken before the
+    // Enter sends the pause (M4T02S4-502, ADR-041 decision 54). Taken after it, a test thread
+    // that runs again only once the pause has written `entered`/`waiting` put them into
+    // `before`, and the loop named the client's retry after the 5 s `timeout` (FLAKE-9).
+    let before = probe_text(&probe);
     session.pty.send(b"\r")?;
     if late {
-        s4_wait_writer_waiting(&probe, seen)?;
+        s4_wait_writer_waiting(&probe, before.lines().count())?;
     }
-    // This attempt's section of the probe is what it gains after this point (M4T02S4-502).
-    let before = probe_text(&probe);
     let end = std::time::Instant::now() + Duration::from_secs(8);
     let entered = loop {
         let text = probe_text(&probe);
