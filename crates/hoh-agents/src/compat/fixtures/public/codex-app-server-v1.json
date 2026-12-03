@@ -631,7 +631,7 @@
      "count": 1,
      "block_key": "diagnostic/unreviewed_native_shape/item/completed/commandExecution",
      "native_item_id": "diagnostic/unreviewed_native_shape/item/completed/commandExecution/first",
-     "text": "公开流 unreviewed_native_shape：族 codex-app-server-v1 rev 1；原因：item/completed/params/item/id: required member missing"
+     "text": "公开流 unreviewed_native_shape：族 codex-app-server-v1 rev 2；原因：item/completed/params/item/id: required member missing"
     },
     {
      "native_stream": "codex-app-server",

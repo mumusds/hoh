@@ -1,7 +1,7 @@
 {
  "schema_version": "1.0",
  "family": "codex-app-server-v1",
- "mapping_revision": 1,
+ "mapping_revision": 2,
  "frame_key": "method",
  "sources": "the reviewed schema snapshot of this family (schema-snapshot.json, codex 0.166.0 ServerNotification.json) and codex 0.166.0 recordings app-server-turn, app-server-interrupt. The same mapped/reviewed_ignored split per object as the snapshot's classification, in frame terms; mapped = read by public_stream.rs's App Server normaliser; input_id is HoH's SendInput correlation. required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads, each in the snapshot's required list (item id, agentMessage text, userMessage content, AgentMessageDeltaNotification itemId/delta, text content text): their absence is diagnosed, never filled. commandExecution aggregatedOutput is optional and nullable in the snapshot: a completion without it is an incomplete tool end with a native_tool_output_unavailable gap, never an empty complete one (T11S1E-100).",
  "unprojected": ["account/chatgptAuthTokens/refresh", "account/gatewayOAuth/changed", "account/login/completed",

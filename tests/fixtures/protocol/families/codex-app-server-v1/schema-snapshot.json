@@ -510,7 +510,7 @@
  },
  "family": "codex-app-server-v1",
  "how": "Reviewed closed subgraph (ADR-043 decision 2): the root properties (envelope), the oneOf branch of each mapped method, every mapped ThreadItem variant and every definition they reference, transitively; description/title dropped only at schema-node level, property names kept. Written by an independent reader from the 0.166.0 export; classification reviewed by hand (mapped = read by the App Server normaliser).",
- "mapping_revision": 1,
+ "mapping_revision": 2,
  "methods": [
   "error",
   "item/agentMessage/delta",

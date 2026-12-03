@@ -1,7 +1,7 @@
 {
  "schema_version": "1.0",
  "family": "claude-stream-json-v1",
- "mapping_revision": 1,
+ "mapping_revision": 2,
  "frame_key": "claude",
  "sources": "claude 2.1.318 recordings success, tool-success, sigint-cancel, max-turns-error; claude 2.1.333 read-file-success (result.written_at); the compat synthetic compaction fixture (system/compact_boundary). mapped = read by public_stream.rs's claude normaliser; input_id is HoH's SendInput correlation, never in a native source (docs/m4-native-public-streams.md). required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads (the field table's text, tool_use id and tool_result tool_use_id paths): their absence is diagnosed, never filled.",
  "unprojected": ["auth_status", "control_cancel_request", "control_request", "control_response", "keep_alive",
