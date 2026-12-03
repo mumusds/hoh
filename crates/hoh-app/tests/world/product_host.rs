@@ -1,7 +1,8 @@
 //! The product's host (`hoh __host`, through `main`: a subreaper that reaps what it adopts, DC-FLAKE35) of a world's
 //! project, run as a short-lived service of the user's systemd manager (`systemd-run --user`, no `--scope`): its
 //! ancestors are the user's manager and init, not this test process. Its unit's name is this test's own
-//! (`hoh-test-<pid>-<n>`); it is stopped (`systemctl --user stop` of that unit) when dropped, whatever the test did.
+//! (`hoh-test-<pid>-<n>`); it is stopped (`systemctl --user stop` of that unit) when dropped, whatever the test did, and
+//! ends by itself after [`UNIT_LIVES_AT_MOST`] seconds when the test is killed before that.
 //! Without a user manager the test fails, it is not skipped.
 
 use super::{R, World};
@@ -12,6 +13,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 static UNITS: AtomicUsize = AtomicUsize::new(0);
+
+/// How long a test's user service lives at most, in seconds (`RuntimeMaxSec`), well past any test's own waits: a test
+/// killed before it drops its service (an outer timeout's SIGKILL) leaves none running past it (DCF35I-101).
+pub const UNIT_LIVES_AT_MOST: u32 = 900;
 
 /// A running product host.
 pub struct ProductHost {
@@ -50,6 +55,7 @@ impl ProductHost {
             "--collect",
             "--expand-environment=no",
             &format!("--unit={unit}"),
+            &format!("--property=RuntimeMaxSec={UNIT_LIVES_AT_MOST}"),
         ]);
         for property in properties {
             command.arg(format!("--property={property}"));
