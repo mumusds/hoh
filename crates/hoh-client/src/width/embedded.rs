@@ -345,9 +345,7 @@ mod tests {
         hits
     }
 
-    #[test]
-    fn width_layer_reads_no_env_or_runtime_path_hints() {
-        let root = repo_root();
+    fn scan_width_tree(root: &Path) -> (usize, Vec<String>) {
         let mut files = vec![root.join("crates/hoh-client/src/width.rs")];
         for entry in std::fs::read_dir(root.join("crates/hoh-client/src/width")).unwrap() {
             let p = entry.unwrap().path();
@@ -356,13 +354,20 @@ mod tests {
             }
         }
         files.sort();
-        assert!(files.len() >= 4, "expected width.rs + submodules");
         let mut hits = Vec::new();
         for path in &files {
-            let rel = path.strip_prefix(&root).unwrap().to_string_lossy();
+            let rel = path.strip_prefix(root).unwrap().to_string_lossy();
             let text = std::fs::read_to_string(path).unwrap();
             hits.extend(check_no_env_or_path_hints(&rel, &text));
         }
+        (files.len(), hits)
+    }
+
+    #[test]
+    fn width_layer_reads_no_env_or_runtime_path_hints() {
+        let root = repo_root();
+        let (count, hits) = scan_width_tree(&root);
+        assert!(count >= 4, "expected width.rs + submodules");
         assert!(
             hits.is_empty(),
             "width layer must not read TERM/TMUX/SSH_*/env hints:\n{}",
@@ -382,5 +387,56 @@ mod tests {
                 "guard missed forbidden sample: {sample}"
             );
         }
+    }
+
+    #[test]
+    fn no_path_hint_guard_catches_aliased_env_concat_char_brace_and_nested_dirs() {
+        let mut missed = Vec::new();
+        for (label, sample) in [
+            (
+                "mutJ aliased std::{env as host} + concat + TMUX_PANE",
+                "use std::{env as host, sync::OnceLock};\npub fn path_hint() -> bool {\n    host::var_os(concat!(\"TM\", \"UX\")).is_some() || host::var_os(\"TMUX_PANE\").is_some()\n}\n",
+            ),
+            (
+                "concat split literal",
+                "pub fn f() -> &'static str { concat!(\"TM\", \"UX\") }",
+            ),
+            (
+                "TMUX_PANE literal",
+                "pub fn f() -> &'static str { \"TMUX_PANE\" }",
+            ),
+            ("STY literal", "pub fn f() -> &'static str { \"STY\" }"),
+            (
+                "/proc/self/environ read",
+                "pub fn f() -> bool { std::fs::read(\"/proc/self/environ\").is_ok() }",
+            ),
+            (
+                "char literal open brace in cfg(test) before production env read",
+                "#[cfg(test)]\nmod tests {\n    fn brace() { let _ = '{'; }\n}\npub fn prod() { let _ = std::env::var(\"TMUX\"); }\n",
+            ),
+        ] {
+            if check_no_env_or_path_hints("synthetic.rs", sample).is_empty() {
+                missed.push(label);
+            }
+        }
+
+        // Recursive scan proof: a nested file under width/sub/deep/hint.rs must be scanned.
+        let tmp = tempfile::tempdir().unwrap();
+        let width_root = tmp.path().join("crates/hoh-client/src");
+        std::fs::create_dir_all(width_root.join("width/sub/deep")).unwrap();
+        std::fs::write(width_root.join("width.rs"), "pub fn clean() {}\n").unwrap();
+        std::fs::write(
+            width_root.join("width/sub/deep/hint.rs"),
+            "pub fn hint() -> Option<String> { std::env::var(\"TMUX\").ok() }\n",
+        )
+        .unwrap();
+        if scan_width_tree(tmp.path()).1.is_empty() {
+            missed.push("recursive width/sub/deep/hint.rs");
+        }
+
+        assert!(
+            missed.is_empty(),
+            "no-path-hint guard missed bypass cases: {missed:?}"
+        );
     }
 }
