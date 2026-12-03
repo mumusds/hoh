@@ -467,13 +467,19 @@ pub(super) async fn read<T: Send + 'static>(
     query: impl FnOnce(&Reader) -> Result<T, PersistError> + Send + 'static,
 ) -> Result<T, PersistError> {
     let shared = shared.clone();
+    #[cfg(debug_assertions)]
+    let traced = GET_RUN_TRACED.try_with(Clone::clone).ok();
     super::begun::spawn_blocking(move || {
         let pooled = shared.readers.lock().ok().and_then(|mut pool| pool.pop());
         let reader = match pooled {
             Some(reader) => reader,
             None => shared.store.reader()?,
         };
+        #[cfg(debug_assertions)]
+        let recording = traced.as_deref().map(|run| reader.debug_trace_get_run(run));
         let result = query(&reader);
+        #[cfg(debug_assertions)]
+        drop(recording);
         if let Ok(mut pool) = shared.readers.lock() {
             pool.push(reader);
         }
@@ -1632,6 +1638,13 @@ async fn list_tasks(
     }
 }
 
+#[cfg(debug_assertions)]
+tokio::task_local! {
+    /// Debug builds only (DCF35-INT-1, CR-047): the Run whose getRun this request serves. [`read`] records every read
+    /// the request makes in that Run's statement trace while a test observes it, one trace per read.
+    static GET_RUN_TRACED: String;
+}
+
 /// `GET /v1/runs/{run_id}` (openapi `getRun`): the run with the watermark it was read at.
 async fn get_run(
     State(shared): State<Arc<Shared>>,
@@ -1647,6 +1660,16 @@ async fn get_run(
             None,
         );
     };
+    #[cfg(debug_assertions)]
+    let traced = run_id.clone();
+    let answer = get_run_answer(shared, run_id);
+    #[cfg(debug_assertions)]
+    let answer = GET_RUN_TRACED.scope(traced, answer);
+    answer.await
+}
+
+/// getRun's answer for run `run_id`.
+async fn get_run_answer(shared: Arc<Shared>, run_id: String) -> Response {
     let wanted = run_id.clone();
     match read(&shared, move |reader| reader.run_projection(&wanted)).await {
         Ok(Some((

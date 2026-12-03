@@ -848,6 +848,14 @@ impl Host {
             .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
+    /// Debug builds only (DCF35-INT-1): getRun's `projection.proof_held` lists attempt `attempt_id` of run `run_id` as
+    /// held by an incomplete scan that named no process, until a scan completes its proof or getRun finds the attempt
+    /// no longer starting or running: a test of getRun on attempts this host never ran, which no scan can hold.
+    #[cfg(debug_assertions)]
+    pub fn debug_hold_proof(&self, run_id: &str, attempt_id: &str) {
+        self.shared.held.debug_hold(run_id, attempt_id);
+    }
+
     /// How many event streams are open now (docs/adr/ADR-021.md decision 6: an attach that does not pick a run
     /// subscribes to none).
     pub fn subscribers(&self) -> usize {

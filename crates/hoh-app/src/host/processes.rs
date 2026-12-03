@@ -726,6 +726,13 @@ impl HeldBook {
         )
     }
 
+    /// Debug builds only (DCF35-INT-1): attempt `attempt` of run `run` held as after an incomplete scan that named no
+    /// process, for a test of getRun whose attempts the host never ran (no scan of it can hold).
+    #[cfg(debug_assertions)]
+    pub(super) fn debug_hold(&self, run: &str, attempt: &str) {
+        self.saw(run, attempt, &Holders::held(Vec::new()));
+    }
+
     /// The attempts of run `run` held now.
     pub(super) fn attempts_of(&self, run: &str) -> Vec<String> {
         self.0
