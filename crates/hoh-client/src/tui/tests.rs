@@ -8722,3 +8722,43 @@ fn a_get_run_refresh_replaces_the_counts_of_what_holds_the_proofs_and_an_empty_l
         status(&app, 10)
     );
 }
+
+#[test]
+fn a_runner_unreaped_that_names_no_holder_says_nothing_of_holders_and_its_attempt_is_no_longer_counted()
+ {
+    // DCF35I-202: `runner.unreaped` names what holds the proof only when a holder is named. Without `holders` the
+    // proof is still incomplete (its cgroup, or a process of its own alive) but no process holds it by being unreadable,
+    // as getRun's proof_held then shows (its book dropped the attempt): its attempt is no longer counted, and its line
+    // never says that the proof no longer waits for any process.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = app_in(dir.path());
+    app.attach("R", "CANCELLING");
+    app.event(
+        &serde_json::json!({"seq": 1, "run_id": "R", "kind": "cancel.diagnostic",
+        "payload": {"code": "PROOF_HELD", "attempt_id": "T1/attempt-1", "more": 0,
+            "holders": [{"pid": 41, "comm": "codex", "start_ticks": 9, "started_at": null,
+                         "reason": "unreadable_not_excluded"}]}}),
+    );
+    assert!(
+        status(&app, 10).contains("证明等待 1 │"),
+        "{:?}",
+        status(&app, 10)
+    );
+    app.event(&serde_json::json!({"seq": 2, "run_id": "R", "kind": "runner.unreaped",
+        "payload": {"attempt_id": "T1/attempt-1", "steps": [], "detail": "its group was emptied but processes of it \
+            outside the group live on or could not be read; the attempt and its slot stay"}}));
+    assert!(
+        !status(&app, 10).contains("证明等待"),
+        "{:?}",
+        status(&app, 10)
+    );
+    let rows = screen(&app, 200, 10);
+    assert!(
+        rows.iter().any(|r| r.contains("#2 runner.unreaped")),
+        "{rows:?}"
+    );
+    assert!(
+        !rows.iter().any(|r| r.contains("不再在等任何进程")),
+        "{rows:?}"
+    );
+}
