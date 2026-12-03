@@ -7448,6 +7448,7 @@ fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> 
 /// claude developer, pi qa. The product always binds every built-in role (hoh-core config.rs
 /// BUILTIN_ROLES; completion.rs: a built-in role cannot be removed), so the other three are held
 /// by the same three Agents; the reviewer (claude, a session of its own) lets a round close.
+#[cfg(debug_assertions)]
 const T010_TEAM: [(&str, &str); 6] = [
     ("commander", "codex"),
     ("cto", "claude"),
@@ -7496,6 +7497,7 @@ fn tui_frame_matches(
 }
 
 /// Ctrl+P, `down` rows down, Enter: the palette's action at that row (ADR-041 decision 62).
+#[cfg(debug_assertions)]
 fn t010_palette(pty: &mut Pty, down: usize) -> R {
     pty.send(&[0x10])?;
     for _ in 0..down {
