@@ -2,6 +2,9 @@
 //! Self-test, not acceptance. The TUI half (Focus, status page, test_014_04) is S4.
 //! No test in this file is named test_014_04: S4 names that once the PTY half is proven.
 //! waiting_service and queued are not asserted: no supported producer writes them.
+//! The three host activity tests use the debug-only fixture seams
+//! (`debug_insert_unplanned_task`, `debug_restamp_event`; CR-028 §5.1). A release
+//! build lists those tests as ignored.
 
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
@@ -319,6 +322,7 @@ async fn test_014_02_get_run_three_requirements_and_scope_diff() -> R {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 fn binding<'a>(body: &'a Value, role: &str) -> R<&'a Value> {
     body["projection"]["activity"]["bindings"]
         .as_array()
@@ -328,6 +332,7 @@ fn binding<'a>(body: &'a Value, role: &str) -> R<&'a Value> {
         .ok_or_else(|| format!("no activity binding for {role}").into())
 }
 
+#[cfg(debug_assertions)]
 fn assert_no_total(cost: &Value) {
     let keys: Vec<&str> = cost
         .as_object()
@@ -339,6 +344,7 @@ fn assert_no_total(cost: &Value) {
     );
 }
 
+#[cfg(debug_assertions)]
 async fn record_native(
     host: &Host,
     attempt: &str,
@@ -416,6 +422,7 @@ async fn record_native(
     Ok(seqs)
 }
 
+#[cfg(debug_assertions)]
 async fn restamp(host: &Host, seq: i64, at: &str) -> R {
     host.store()
         .debug_restamp_event(seq, at)
@@ -424,6 +431,7 @@ async fn restamp(host: &Host, seq: i64, at: &str) -> R {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
 fn running(db: &std::path::Path, attempt: &str, pid: i64) -> R {
     seed_sql(
         db,
@@ -433,6 +441,7 @@ fn running(db: &std::path::Path, attempt: &str, pid: i64) -> R {
     )
 }
 
+#[cfg(debug_assertions)]
 async fn prepare_role(
     host: &Host,
     run: &str,
@@ -474,6 +483,7 @@ async fn prepare_role(
 }
 
 /// Tool running, the conflicting summary, t1→t2, compaction, and Commander with no turn.
+#[cfg(debug_assertions)]
 /// Kills a projection that lets the summary replace tool_running or requirements_accepted,
 /// that keeps t1 after the tool-end fact, or that treats Commander as idle.
 #[tokio::test]
@@ -598,6 +608,7 @@ async fn host_role_activity_follows_committed_tool_and_compaction_facts() -> R {
 
 /// Context percent, a missing used, a missing limit, known-partial cost, and a new role_epoch.
 /// Kills a percent of 0 for a missing side, a summed cost, and an old epoch's tokens on the new epoch.
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn host_usage_percent_partial_cost_and_new_epoch() -> R {
     use hoh_agents::public_stream::Mode;
@@ -781,6 +792,7 @@ async fn host_usage_percent_partial_cost_and_new_epoch() -> R {
 }
 
 /// A RUNNING attempt with a pid and no public activity is unknown, not idle and not a zero.
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn host_process_alive_without_public_facts_is_unknown() -> R {
     let dir = tmp_dir("alive")?;
@@ -816,5 +828,29 @@ async fn host_process_alive_without_public_facts_is_unknown() -> R {
     assert!(row["analysis"].is_null());
     assert_ne!(row["state"], "idle");
     assert!(host.shutdown().await);
+    Ok(())
+}
+
+/// Release does not compile the debug-only fixture seams these tests call (CR-028 §5.1).
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+#[ignore = "the activity fixture needs a task outside a plan and restamped facts from the debug-only seams (CR-028 §5.1); run the debug integration check"]
+async fn host_role_activity_follows_committed_tool_and_compaction_facts() -> R {
+    Ok(())
+}
+
+/// Release does not compile the debug-only fixture seams these tests call (CR-028 §5.1).
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+#[ignore = "the usage fixture needs a task outside a plan and restamped facts from the debug-only seams (CR-028 §5.1); run the debug integration check"]
+async fn host_usage_percent_partial_cost_and_new_epoch() -> R {
+    Ok(())
+}
+
+/// Release does not compile the debug-only fixture seams these tests call (CR-028 §5.1).
+#[cfg(not(debug_assertions))]
+#[tokio::test]
+#[ignore = "process-alive needs a task outside a plan from the debug-only fixture seam (CR-028 §5.1); run the debug integration check"]
+async fn host_process_alive_without_public_facts_is_unknown() -> R {
     Ok(())
 }
