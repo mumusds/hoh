@@ -1986,12 +1986,14 @@ fn test_001_02_enter_starts_one_run_and_a_detach_sends_nothing_more() -> R {
     Ok(())
 }
 
-/// The developer attempts of `run` per task (task id, rows) and the fake Developer's starts so far.
+/// The non-supervision attempts of `run` per task (every work and verification task, excluding Commander supervision
+/// trigger turns `t.role = 'commander'`, which run on independent supervision events such as `supervisor.retrigger`
+/// or `iteration.completed`) and the fake Developer's starts so far.
 fn work_done(world: &world::World, run: &str) -> R<(Vec<serde_json::Value>, usize)> {
     Ok((
         world.rows(&format!(
             "SELECT t.task_id, count(*) AS attempts FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
-             WHERE t.run_id = '{run}' GROUP BY t.task_id ORDER BY t.task_id"
+             WHERE t.run_id = '{run}' AND t.role != 'commander' GROUP BY t.task_id ORDER BY t.task_id"
         ))?,
         world.log("calls.jsonl")?.len(),
     ))
@@ -2108,12 +2110,28 @@ fn test_005_01_a_detached_run_survives_the_hangup_and_attach_sees_what_happened(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let working = world.query(&format!(
-        "SELECT a.attempt_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = '{run}' \
+    let working_rows = world.rows(&format!(
+        "SELECT a.attempt_id, a.task_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = '{run}' \
          AND t.role = 'developer' AND a.state = 'RUNNING'"
     ))?;
-    assert!(!working.is_empty(), "no developer attempt in flight");
+    assert_eq!(
+        working_rows.len(),
+        1,
+        "expected one developer attempt in flight: {working_rows:?}"
+    );
+    let working = working_rows[0]["attempt_id"]
+        .as_str()
+        .ok_or("no working attempt_id")?
+        .to_owned();
+    let working_task = working_rows[0]["task_id"]
+        .as_str()
+        .ok_or("no working task_id")?
+        .to_owned();
     let before = work_done(&world, &run)?;
+    assert!(
+        before.0.iter().any(|row| row["task_id"] == working_task),
+        "working task {working_task} missing from work_done: {before:?}"
+    );
     let watermark: i64 = world
         .query(&format!(
             "SELECT max(seq) FROM events WHERE run_id = '{run}'"
@@ -2208,6 +2226,157 @@ fn test_005_01_a_detached_run_survives_the_hangup_and_attach_sees_what_happened(
     );
     assert_eq!(work_done(&world, &run)?, before);
     Ok(())
+}
+
+#[test]
+fn test_005_01_attach_allows_independent_commander_trigger_while_developer_work_stays_unchanged()
+-> R {
+    // FLAKE-13 / AC-005-01: a Commander supervision trigger firing independently during the attach window adds a
+    // `<run>/trigger/<seq>/turn/<n>` task/attempt; attach must still keep the Developer's working attempt RUNNING
+    // with no Developer attempt row and no fake Developer start more or fewer.
+    let world = world::World::new()?;
+    world.configure(&world::TEAM, "[budget]\nmax_iterations = 20\n")?;
+    world.commit_project(&world::fixture_spec())?;
+    world.developer(&world::Developer {
+        seconds: 20.0,
+        ..world::Developer::default()
+    })?;
+    world.register()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    runtime.block_on(world.init_store())?;
+    world.seed_spec()?;
+    let host = runtime.block_on(world.start_host())?;
+    let outcome: R = (|| {
+        let run = runtime.block_on(world::start_run(&host, "flake13", "完成fixture目标"))?;
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while world.log("calls.jsonl")?.is_empty() {
+            if std::time::Instant::now() > end {
+                return Err("no developer attempt started within 60 s".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let working_rows = world.rows(&format!(
+            "SELECT a.attempt_id, a.task_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+             WHERE t.run_id = '{run}' AND t.role = 'developer' AND a.state = 'RUNNING'"
+        ))?;
+        assert_eq!(
+            working_rows.len(),
+            1,
+            "expected one developer attempt in flight: {working_rows:?}"
+        );
+        let working = working_rows[0]["attempt_id"]
+            .as_str()
+            .ok_or("no working attempt_id")?
+            .to_owned();
+        let working_task = working_rows[0]["task_id"]
+            .as_str()
+            .ok_or("no working task_id")?
+            .to_owned();
+        let before = work_done(&world, &run)?;
+        assert!(
+            before.0.iter().any(|row| row["task_id"] == working_task),
+            "working task {working_task} missing from work_done: {before:?}"
+        );
+        let watermark: i64 = world
+            .query(&format!(
+                "SELECT max(seq) FROM events WHERE run_id = '{run}'"
+            ))?
+            .parse()?;
+        let (rows, cols) = (30, 120);
+        let mut apty = Pty::new(rows, cols)?;
+        let mut attach = world.hoh_pty(&apty, &["attach", &run])?;
+        let counted = |s: &str| -> Option<(i64, i64)> {
+            let status = s.lines().last()?;
+            let rest = status.split("事件 ").nth(1)?;
+            let (n, rest) = rest.split_once(" · #")?;
+            let seq = rest.split(' ').next()?;
+            Some((n.parse().ok()?, seq.parse().ok()?))
+        };
+        pty::screen_until(&apty, rows, cols, Duration::from_secs(15), |s| {
+            counted(s).is_some_and(|(_, seq)| seq >= watermark)
+        })?;
+        // Force an independent Commander supervision trigger inside the attach window using the test world's own
+        // HTTP command path (SendInput ASK targeting commander -> input.queued -> QUIET 2 s -> trigger/<seq>/turn/<n>).
+        let mut sent = false;
+        for attempt in 0..5 {
+            let (_, snapshot) = runtime.block_on(world::exchange(
+                &host,
+                "GET",
+                &format!("/v1/runs/{run}"),
+                None,
+            ))?;
+            let command = serde_json::json!({
+                "schema_version": "1.0",
+                "command_id": format!("flake13-ask-{attempt}"),
+                "idempotency_key": format!("flake13-ask-{attempt}"),
+                "expected_revision": snapshot["revision"],
+                "kind": "SendInput",
+                "run_id": run,
+                "payload": {
+                    "text": "flake13 supervision wake",
+                    "target_role": "commander",
+                    "input_kind": "ASK"
+                }
+            });
+            let (status, reply) = runtime.block_on(world::exchange(
+                &host,
+                "POST",
+                "/v1/commands",
+                Some(&command),
+            ))?;
+            if status == 202 {
+                sent = true;
+                break;
+            }
+            if status != 409 {
+                return Err(format!("SendInput failed: {status} {reply}").into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(sent, "SendInput to commander did not return 202");
+        // Wait while still attached until the forced user_input Commander trigger turn has been created.
+        let trigger_end = std::time::Instant::now() + Duration::from_secs(15);
+        let forced_turns = loop {
+            let count: i64 = world
+                .query(&format!(
+                    "SELECT count(*) FROM attempts a \
+                     JOIN tasks t ON t.task_id = a.task_id \
+                     JOIN supervisor_triggers st ON t.task_id LIKE st.trigger_id || '/turn/%' \
+                     WHERE t.run_id = '{run}' AND t.role = 'commander' AND st.fingerprint LIKE 'user_input/%'"
+                ))?
+                .parse()?;
+            if count >= 1 {
+                break count;
+            }
+            if std::time::Instant::now() > trigger_end {
+                return Err("forced Commander trigger turn did not start during attach".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(
+            forced_turns >= 1,
+            "expected the forced user_input Commander trigger turn during attach: {forced_turns}"
+        );
+        // Detach: Ctrl+C, 脱离.
+        apty.send(b"\x03")?;
+        pty::screen_until(&apty, rows, cols, WAIT, |s| s.contains("> 脱离"))?;
+        apty.send(b"\r")?;
+        assert_eq!(exit_within(&mut attach, WAIT)?.code(), Some(0));
+        assert_eq!(
+            world.query(&format!(
+                "SELECT state FROM attempts WHERE attempt_id = '{working}'"
+            ))?,
+            "RUNNING",
+            "the developer attempt ended during the attach"
+        );
+        assert_eq!(work_done(&world, &run)?, before);
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
 }
 
 #[test]
