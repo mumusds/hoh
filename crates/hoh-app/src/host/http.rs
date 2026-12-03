@@ -1686,6 +1686,7 @@ async fn get_run_answer(shared: Arc<Shared>, run_id: String) -> Response {
             trace,
             regression,
             ui,
+            live,
         ))) => {
             let label = serde_json::from_value::<RunState>(json!(run.state)).map_or_else(
                 |_| run.state.clone(),
@@ -1698,8 +1699,11 @@ async fn get_run_answer(shared: Arc<Shared>, run_id: String) -> Response {
             shown["label"] = json!(label);
             shown["revision"] = json!(run.revision);
             // What holds its attempts' termination proofs, as this host sees it when asked (DC-FLAKE35): not part of
-            // the snapshot at the watermark; an attempt that no longer starts or runs is dropped.
-            let proof_held = proof_held(&shared, &run_id).await;
+            // the snapshot at the watermark; an attempt that no longer starts or runs at the watermark is dropped,
+            // decided in getRun's one read transaction (DCF35-INT-1).
+            let proof_held = shared
+                .held
+                .of_run(&run_id, |attempt| live.iter().any(|id| id == attempt));
             (
             StatusCode::OK,
             axum::Json(json!({
@@ -1769,35 +1773,6 @@ async fn get_run_answer(shared: Arc<Shared>, run_id: String) -> Response {
         ),
         Err(e) => store_error(&shared, &run_id, e).await,
     }
-}
-
-/// Run `run_id`'s entries of the host's [`super::processes::HeldBook`], those of attempts that no longer start or run
-/// dropped (all kept when their states cannot be read).
-async fn proof_held(shared: &Arc<Shared>, run_id: &str) -> Value {
-    let held = shared.held.attempts_of(run_id);
-    if held.is_empty() {
-        return json!([]);
-    }
-    let ids = held.clone();
-    let live: std::collections::BTreeSet<String> = read(shared, move |reader| {
-        let mut live = std::collections::BTreeSet::new();
-        for id in ids {
-            if reader.attempt(&id)?.is_some_and(|a| {
-                matches!(
-                    a.state,
-                    hoh_core::lifecycle::AttemptState::Prepared
-                        | hoh_core::lifecycle::AttemptState::Starting
-                        | hoh_core::lifecycle::AttemptState::Running
-                )
-            }) {
-                live.insert(id);
-            }
-        }
-        Ok(live)
-    })
-    .await
-    .unwrap_or_else(|_| held.into_iter().collect());
-    shared.held.of_run(run_id, |attempt| live.contains(attempt))
 }
 
 #[derive(serde::Deserialize)]
