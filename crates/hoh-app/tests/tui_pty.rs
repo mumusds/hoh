@@ -5163,6 +5163,24 @@ fn a_detach_probe_names_this_attempts_waiting_section() {
 #[cfg(debug_assertions)]
 #[test]
 fn test_010_03_detach_completes_before_the_writer_releases_or_times_out() -> R {
+    detach_before_the_writer_settles(false)
+}
+
+/// FLAKE-9 (PR #174, product job: "the writer timed out before detach"). The same W4/T5 case
+/// when the test thread reads the probe only after the pause has entered the writer lock and
+/// written `waiting`, as a test thread descheduled right after the Enter does. That attempt's
+/// `entered`/`waiting` still belong to its section, so detach is measured against it and not
+/// against the client's retry after the 5 s `timeout`.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_03_detach_section_holds_when_the_probe_is_read_late() -> R {
+    detach_before_the_writer_settles(true)
+}
+
+/// The W4/T5 detach case. `late`: the test reads the probe only once the pause has written its
+/// `waiting` (FLAKE-9).
+#[cfg(debug_assertions)]
+fn detach_before_the_writer_settles(late: bool) -> R {
     let _slot = s4_slot();
     let dir = tempfile::Builder::new()
         .prefix("m4t02-s4-detach-")
@@ -5199,7 +5217,11 @@ fn test_010_03_detach_completes_before_the_writer_releases_or_times_out() -> R {
     pty::screen_until(&session.pty, 30, 100, WAIT, |screen| {
         screen.contains("> 暂停")
     })?;
+    let seen = probe_text(&probe).lines().count();
     session.pty.send(b"\r")?;
+    if late {
+        s4_wait_writer_waiting(&probe, seen)?;
+    }
     // This attempt's section of the probe is what it gains after this point (M4T02S4-502).
     let before = probe_text(&probe);
     let end = std::time::Instant::now() + Duration::from_secs(8);
