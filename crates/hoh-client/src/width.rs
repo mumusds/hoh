@@ -19,6 +19,7 @@ use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub mod classify;
+pub mod embedded;
 mod observed;
 
 pub use classify::{CaseResult, CaseResults};
@@ -248,6 +249,18 @@ impl Intersection {
     /// The intersection of `tables`, which must be exactly one for each of the four paths of each of `platforms`.
     pub fn of(platforms: &[&str], tables: &[PathTable]) -> Result<Self, TableError> {
         Self::build::<ADOPTS_LAST_COLUMN_EXCEPTION>(platforms, tables)
+    }
+
+    /// The intersection of every committed platform's every path table embedded in this binary,
+    /// using the compile-time [`ADOPTS_LAST_COLUMN_EXCEPTION`] constant (CR-028 §4 rule 3,
+    /// CR-048 decision 3). Computed once and cached.
+    pub fn embedded() -> Result<&'static Self, &'static TableError> {
+        embedded::intersection()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn embedded_with<const ADOPT_LAST_COLUMN: bool>() -> Result<Self, TableError> {
+        embedded::build_intersection::<ADOPT_LAST_COLUMN>()
     }
 
     pub(crate) fn build<const ADOPT_LAST_COLUMN: bool>(
