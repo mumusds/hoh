@@ -1027,3 +1027,85 @@ fn test_027_01_t11s1c_101_an_element_of_a_mapped_value_array_is_checked_against_
         "sources": "", "frames": {"a": {"mapped": {"type": "string", "list": "array|null"}}}});
     assert!(keys::Table::parse(&serde_json::to_vec(&table).expect("JSON")).is_err());
 }
+
+// M4-T11 S1-e (docs/adr/ADR-043.md decision 4): required members and the guarded offline core. Synthetic frames.
+
+#[test]
+fn test_011_05_reviewed_tables_name_required_members_and_report_their_absence() {
+    let table = |required: Value| {
+        keys::Table::parse(
+            &serde_json::to_vec(
+                &json!({"schema_version": "1.0", "family": "f", "mapping_revision": 1,
+                "frame_key": "type", "sources": "",
+                "frames": {"tool": {"mapped": {"type": "string", "id": "string", "text": "string"},
+                                    "required": required}}}),
+            )
+            .expect("JSON"),
+        )
+    };
+    let reviewed = table(json!(["id", "text"])).expect("a table with required members parses");
+    assert_eq!(
+        reviewed.check(&json!({"type": "tool", "id": "a", "text": "x"})),
+        []
+    );
+    assert_eq!(
+        format!(
+            "{:?}",
+            reviewed.check(&json!({"type": "tool", "text": "x"}))
+        ),
+        r#"[Missing { path: "tool", key: "id" }]"#
+    );
+    // A required member must be mapped, and is listed once.
+    assert!(table(json!(["nope"])).is_err());
+    assert!(table(json!(["id", "id"])).is_err());
+    // This build's tables require what their projections read: each family's malformed fixture frame is reported.
+    for transport in TRANSPORTS {
+        let (id, _) = required(transport);
+        let family = built().family(id).expect(id);
+        let keys = resolve(&family.reviewed_keys)
+            .and_then(keys::Table::parse)
+            .expect(id);
+        let fixture = fixture_of(family);
+        for (offset, frame) in &fixture.cases["malformed"].frames {
+            let found = keys.check(frame);
+            assert!(
+                found
+                    .iter()
+                    .any(|f| format!("{f:?}").starts_with("Missing")),
+                "{id} {offset}: {found:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_011_05_the_offline_core_applies_the_same_guard() {
+    // A frame with a key outside the reviewed set: the offline case runs the production core behind the same guard as
+    // a granted channel, against this hand-written expectation (a diagnostic naming the key, a gap on the block).
+    let family = built().family("codex-exec-v1").expect("exec");
+    let frame = json!({"type": "item.completed", "item": {"type": "agent_message", "id": "e", "text": "hi", "x_future": 1}});
+    let expected: Vec<ExpectedPart> = serde_json::from_value(json!([
+        {"native_stream": "codex-exec", "native_item_id": "diagnostic/unreviewed_native_shape/item.completed/agent_message/first",
+         "received_offset": 1, "block_key": "diagnostic/unreviewed_native_shape/item.completed/agent_message",
+         "kind": "diagnostic", "activity": "unreviewed_native_shape", "frame_kind": "item.completed/agent_message",
+         "count": 1,
+         "text": "公开流 unreviewed_native_shape：族 codex-exec-v1 rev 1；原因：item.completed/item/x_future: key outside the reviewed set"},
+        {"native_stream": "codex-exec", "native_item_id": "gap/1/unreviewed_native_shape/message/e", "received_offset": 1,
+         "block_key": "message/e", "kind": "gap", "activity": "unreviewed_native_shape"}
+    ]))
+    .expect("expected parts");
+    let case = FixtureCase {
+        about: "S1-e synthetic: an unreviewed item key".into(),
+        frames: vec![(1, frame.clone())],
+        expected: expected.clone(),
+    };
+    let (truth, why) = run_case(family, &case);
+    assert_eq!(truth, Truth::Yes, "{why}");
+    // The product normaliser of a channel granted this family gives the same parts.
+    let grant = crate::compat::admission::testing::admitted(Transport::Exec).grant(Transport::Exec);
+    let mut product = Normalizer::admitted(&grant);
+    let mut parts = product.feed(&frame, 1);
+    parts.extend(product.flush());
+    let want: Vec<PublicPart> = expected.into_iter().map(PublicPart::from).collect();
+    assert_eq!(parts, want);
+}
