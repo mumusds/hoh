@@ -346,6 +346,9 @@ pub(super) struct Ctx<'a> {
     lock_wait: Option<LockWait>,
     /// Minimum free bytes reserve (`observability.min_free_bytes`).
     min_free_bytes: u64,
+    /// Debug builds only: the job as every line of the `HOH_DEBUG_WRITER_WAIT` probe names it ([`Job::probe_name`]).
+    #[cfg(debug_assertions)]
+    probe: &'a str,
 }
 
 /// A request's wait for the write lock (DC-FLK14b, reports/reviews/M3-cleanup.md): its DB_BUSY comes one busy_timeout
@@ -431,6 +434,8 @@ impl Ctx<'_> {
             clock: None,
             lock_wait: None,
             min_free_bytes: crate::space::DEFAULT_MIN_FREE_BYTES,
+            #[cfg(debug_assertions)]
+            probe: "Test",
         }
     }
 
@@ -491,7 +496,7 @@ pub(super) fn begin<'c>(
     conn: &'c mut Connection,
     ctx: &Ctx<'_>,
 ) -> Result<Transaction<'c>, PersistError> {
-    let tx = immediate(conn, ctx.lock_wait)?;
+    let tx = immediate(conn, ctx)?;
     // What a transaction registers is gone by its end, by its commit (`commit`) or its rollback: a row left here is a
     // commit that went around `commit` (docs/adr/ADR-031.md decision 3).
     temp_tables(&tx)?;
@@ -536,16 +541,14 @@ pub(super) fn begin<'c>(
 /// its busy_timeout since it was submitted, nothing once that is gone (the lock is still taken when free). The
 /// connection's busy_timeout is set back right after, so the PRAGMA reads the configured value between requests.
 ///
-/// Debug builds with `HOH_DEBUG_WRITER_WAIT` set use a busy handler that records the wait
-/// (ADR-041 S4, decision 34). Release builds never read that variable.
-fn immediate(
-    conn: &mut Connection,
-    wait: Option<LockWait>,
-) -> Result<Transaction<'_>, PersistError> {
+/// Debug builds with `HOH_DEBUG_WRITER_WAIT` set use a busy handler that records the wait, each line naming the job
+/// (ADR-041 S4, decision 34; DC-FLAKE9). Release builds never read that variable.
+fn immediate<'c>(conn: &'c mut Connection, ctx: &Ctx<'_>) -> Result<Transaction<'c>, PersistError> {
+    let wait = ctx.lock_wait;
     #[cfg(debug_assertions)]
     if let Some(wait) = wait {
         if let Some(path) = std::env::var_os("HOH_DEBUG_WRITER_WAIT") {
-            return immediate_probed(conn, wait, std::path::Path::new(&path));
+            return immediate_probed(conn, wait, std::path::Path::new(&path), ctx.probe);
         }
         return immediate_unprobed(conn, Some(wait));
     }
@@ -576,14 +579,17 @@ fn immediate_unprobed(
     Ok(tx)
 }
 
-/// Debug-only wait probe. `entered <unix_millis>` before `BEGIN IMMEDIATE`, `waiting` on the
-/// first busy callback, `released` once the lock is held, `timeout` when the budget is gone.
-/// The handler is cleared again via `busy_timeout` on both success and failure.
+/// Debug-only wait probe. `entered <unix_millis> <job>` before `BEGIN IMMEDIATE`, `waiting <job>` on
+/// the first busy callback, `released <job>` once the lock is held, `timeout <job>` when the budget
+/// is gone. `<job>` names the request ([`Job::probe_name`]), so a reader finds its own request's
+/// lines by identity among the host's other jobs (DC-FLAKE9). The handler is cleared again via
+/// `busy_timeout` on both success and failure.
 #[cfg(debug_assertions)]
 fn immediate_probed<'c>(
     conn: &'c mut Connection,
     wait: LockWait,
     path: &std::path::Path,
+    job: &str,
 ) -> Result<Transaction<'c>, PersistError> {
     let left = wait
         .deadline
@@ -597,16 +603,17 @@ fn immediate_probed<'c>(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis())
         .unwrap_or(0);
-    probe_line(path, &format!("entered {millis}"));
+    probe_line(path, &format!("entered {millis} {job}"));
     let probe = path.to_path_buf();
+    let (waiting, timeout) = (format!("waiting {job}"), format!("timeout {job}"));
     let mut announced = false;
     conn.busy_handler(Some(move |_count: i32| {
         if !announced {
             announced = true;
-            probe_line(&probe, "waiting");
+            probe_line(&probe, &waiting);
         }
         if started.elapsed() >= budget {
-            probe_line(&probe, "timeout");
+            probe_line(&probe, &timeout);
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -617,7 +624,7 @@ fn immediate_probed<'c>(
     let reset = conn.busy_timeout(wait.busy_timeout);
     match began {
         Ok(tx) => {
-            probe_line(path, "released");
+            probe_line(path, &format!("released {job}"));
             reset.map_err(sqlite_error)?;
             Ok(tx)
         }
@@ -793,6 +800,18 @@ impl Job {
             Job::Keep(..) => "Keep",
         }
     }
+
+    /// Debug builds only: the job as the `HOH_DEBUG_WRITER_WAIT` probe names it on each of its lines: a command with
+    /// its kind (`Command:PauseRun`), an outbox job with its own (`Outbox:InputSweep`), any other request by its name
+    /// (DC-FLAKE9). One token, no space.
+    #[cfg(debug_assertions)]
+    fn probe_name(&self) -> String {
+        match self {
+            Job::Command(command, _) => format!("Command:{}", command.kind),
+            Job::Outbox(job, _) => format!("Outbox:{}", job.kind()),
+            _ => self.name().to_owned(),
+        }
+    }
 }
 
 impl Writer {
@@ -880,6 +899,8 @@ impl Writer {
                     before();
                     let job_name = job.name();
                     faults.before_job(job_name);
+                    #[cfg(debug_assertions)]
+                    let probe = job.probe_name();
                     let ctx = Ctx {
                         resource_bundle: &resource_bundle,
                         job: job.name(),
@@ -893,6 +914,8 @@ impl Writer {
                             busy_timeout,
                         }),
                         min_free_bytes,
+                        #[cfg(debug_assertions)]
+                        probe: &probe,
                     };
                     let mut deferred: Option<Reply> = None;
                     match job {
@@ -1202,6 +1225,8 @@ impl Writer {
                                 busy_timeout,
                             }),
                             min_free_bytes,
+                            #[cfg(debug_assertions)]
+                            probe: "UiRecovery",
                         };
                         match super::ui::recover_live_failure(&mut conn, error, &recovery_ctx) {
                             Ok(_) => {
@@ -1262,6 +1287,8 @@ impl Writer {
                     clock: clock.as_ref(),
                     lock_wait: None,
                     min_free_bytes,
+                    #[cfg(debug_assertions)]
+                    probe: "Close",
                 };
                 let _ = super::outbox::unclaim_all(&mut conn, &left, &close);
                 drop(conn);
@@ -2485,6 +2512,26 @@ pub(super) enum OutboxJob {
     TaskResult(Box<crate::protocol::TaskResult>),
 }
 
+#[cfg(debug_assertions)]
+impl OutboxJob {
+    /// Debug builds only: the operation's kind, on the writer-wait probe's lines ([`Job::probe_name`]).
+    fn kind(&self) -> &'static str {
+        match self {
+            OutboxJob::Claim(..) => "Claim",
+            OutboxJob::Input(..) => "Input",
+            OutboxJob::DeferInputLowSpace(..) => "DeferInputLowSpace",
+            OutboxJob::InputSweep(..) => "InputSweep",
+            OutboxJob::ChangeInput(..) => "ChangeInput",
+            OutboxJob::RouteInput(..) => "RouteInput",
+            OutboxJob::Consult(..) => "Consult",
+            OutboxJob::Settle(..) => "Settle",
+            OutboxJob::Consume(..) => "Consume",
+            OutboxJob::Invalid(..) => "Invalid",
+            OutboxJob::TaskResult(..) => "TaskResult",
+        }
+    }
+}
+
 /// What an outbox operation gives back.
 #[derive(Debug, Default)]
 pub(super) struct OutboxDone {
@@ -2706,4 +2753,93 @@ fn check_test_invariants(tx: &Transaction<'_>) -> Result<(), PersistError> {
     super::questions::check_invariants(tx)?;
     super::ui::audit::verify(tx)?;
     Ok(())
+}
+
+#[cfg(all(test, debug_assertions))]
+mod probe_tests {
+    use super::*;
+
+    fn lock_wait(budget: std::time::Duration) -> LockWait {
+        LockWait {
+            deadline: std::time::Instant::now() + budget,
+            busy_timeout: budget,
+        }
+    }
+
+    /// DC-FLAKE9: every line of the `HOH_DEBUG_WRITER_WAIT` probe names the writer job it belongs to,
+    /// so a test finds its own request's lines by identity among the host's other jobs.
+    #[test]
+    fn the_writer_wait_probe_names_the_job_on_every_line() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let (db, probe) = (dir.path().join("probe.db"), dir.path().join("writer.probe"));
+        let mut conn = Connection::open(&db)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let holder = Connection::open(&db)?;
+        holder.execute_batch("BEGIN IMMEDIATE")?;
+        let budget = std::time::Duration::from_millis(60);
+        assert!(
+            immediate_probed(&mut conn, lock_wait(budget), &probe, "Command:PauseRun").is_err()
+        );
+        holder.execute_batch("ROLLBACK")?;
+        drop(immediate_probed(
+            &mut conn,
+            lock_wait(budget),
+            &probe,
+            "Outbox:InputSweep",
+        )?);
+        let text = std::fs::read_to_string(&probe)?;
+        let lines: Vec<&str> = text.lines().collect();
+        let entered = |line: &str, job: &str| {
+            line.strip_prefix("entered ")
+                .and_then(|rest| rest.split_once(' '))
+                .is_some_and(|(millis, name)| millis.parse::<u128>().is_ok() && name == job)
+        };
+        assert!(
+            lines.len() == 5
+                && entered(lines[0], "Command:PauseRun")
+                && lines[1..3] == ["waiting Command:PauseRun", "timeout Command:PauseRun"]
+                && entered(lines[3], "Outbox:InputSweep")
+                && lines[4] == "released Outbox:InputSweep",
+            "{text}"
+        );
+        Ok(())
+    }
+
+    /// DC-FLAKE9: the probe's name of a job: a command with its kind, an outbox job with its own, any other request by
+    /// its name.
+    #[test]
+    fn a_probed_job_is_named_by_its_command_or_outbox_kind() {
+        let (tx, _rx) = oneshot::channel();
+        let pause = Job::Command(
+            Box::new(SubmitCommand {
+                command_id: "c1".to_owned(),
+                idempotency_key: "k1".to_owned(),
+                kind: "PauseRun".to_owned(),
+                run_id: "r1".to_owned(),
+                expected_revision: 1,
+                payload: serde_json::json!({"reason": "test"}),
+                payload_sha256: "0".repeat(64),
+                target: commands::RunTarget::To(RunState::PauseRequested),
+                event: NewEvent {
+                    intent: Intent::Progress,
+                    project_id: "p1".to_owned(),
+                    event_id: "e1".to_owned(),
+                    run_id: Some("r1".to_owned()),
+                    kind: ProducedEventKind::RunStarted,
+                    payload: serde_json::json!({}),
+                },
+                outbox: None,
+            }),
+            tx,
+        );
+        let (tx, _rx) = oneshot::channel();
+        let sweep = Job::Outbox(Box::new(OutboxJob::InputSweep("p1".to_owned())), tx);
+        let (tx, _rx) = oneshot::channel();
+        let ensure = Job::EnsureProject("p1".to_owned(), "/repo".to_owned(), tx);
+        assert_eq!(
+            [pause.probe_name(), sweep.probe_name(), ensure.probe_name()],
+            ["Command:PauseRun", "Outbox:InputSweep", "EnsureProject"]
+        );
+    }
 }
