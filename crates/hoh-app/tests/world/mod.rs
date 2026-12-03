@@ -361,6 +361,22 @@ def verdict(db, run, attempt, message):
     return 'ENDED' if discarded or (turn and turn[0] in ENDED) else None
 
 
+# A payload key naming the message's candidate_id (taken out of the payload): a completion's candidate.
+CANDIDATE = '_candidate'
+
+
+def plan(run, tasks, basis, reqs):
+    """A create_tasks of `tasks` (each `{suffix, role, writer, depends_on}`, a writer developer of no dependency by
+    default; `depends_on` names suffixes) for every requirement, with `basis` when given."""
+    payload = {'kind': 'create_tasks', 'plan': {'tasks': [
+        {'task_id': run + '-' + t['suffix'], 'title': 'fixture ' + t['suffix'], 'role': t.get('role', 'developer'),
+         'writer': t.get('writer', True), 'depends_on': [run + '-' + d for d in t.get('depends_on', [])],
+         'requirement_ids': reqs} for t in tasks]}}
+    if basis:
+        payload['basis'] = basis
+    return payload
+
+
 def commander(text, wake, cfg):
     """The pinned script (M2T13D-52): record_assumption and create_tasks once per run, the transitions still ahead up
     to RUNNING, nothing in any other state. "Once" is by what became of the ones written before (read from the store):
@@ -375,10 +391,15 @@ def commander(text, wake, cfg):
     root = cfg.get('project') or wake.get('项目根') or os.getcwd()
     db = sqlite3.connect(os.path.join(root, '.hoh', 'state.db'), timeout=10)
     try:
-        held = {m['payload']['kind'] for attempt, m in before
-                if verdict(db, run, attempt, m) in ('APPLIED', 'PROPOSED', None)}
+        kept = [m for attempt, m in before if verdict(db, run, attempt, m) in ('APPLIED', 'PROPOSED', None)]
+        held = {m['payload']['kind'] for m in kept}
+        # `complete`: the run's ACCEPTED candidate, which only the product's verification join makes.
+        accepted = db.execute("SELECT candidate_id FROM candidates WHERE run_id = ? AND state = 'ACCEPTED' "
+                              "ORDER BY rowid DESC LIMIT 1", (run,)).fetchone() if c.get('complete') else None
     finally:
         db.close()
+    planned = {t['task_id'] for m in kept if m['payload']['kind'] == 'create_tasks'
+               for t in m['payload']['plan']['tasks']}
 
     def once(kind):
         if kind in held:
@@ -401,10 +422,20 @@ def commander(text, wake, cfg):
         for target in ORDER[ORDER.index(state) + 1:]:
             if target in ('READY', 'RUNNING') and once('create_tasks'):
                 reqs = requirements(wake, c)
-                payloads.append({'kind': 'create_tasks', 'plan': {'tasks': [
-                    {'task_id': run + '-' + t, 'title': 'fixture ' + t, 'role': 'developer', 'writer': True,
-                     'depends_on': [], 'requirement_ids': reqs} for t in c.get('tasks', ['develop'])]}})
+                payloads.append(plan(run, c.get('plan') or [{'suffix': t} for t in c.get('tasks', ['develop'])],
+                                     c.get('plan_basis'), reqs))
             payloads.append({'kind': 'transition_run', 'to_state': target})
+    # `more`: a second plan, in the first turn of a RUNNING run whose prompt carries the user's input `on` (the
+    # input reaches the Commander through the product's SendInput delivery), once per run.
+    more = c.get('more')
+    if more and state == 'RUNNING' and more['on'] in text \
+            and not any(run + '-' + t['suffix'] in planned for t in more['tasks']):
+        payloads.append(plan(run, more['tasks'], more.get('basis'), requirements(wake, c)))
+    # `complete`: a RUNNING or VERIFYING run whose candidate the verification join ACCEPTED is completed on it.
+    if accepted and state in ('RUNNING', 'VERIFYING'):
+        if state == 'RUNNING':
+            payloads.append({'kind': 'transition_run', 'to_state': 'VERIFYING'})
+        payloads.append({'kind': 'transition_run', 'to_state': 'COMPLETED', CANDIDATE: accepted[0]})
     attempt = wake['attempt_id']
     key = 'fake-' + hashlib.sha256(attempt.encode()).hexdigest()[:24]
     submitted = {m['payload']['kind'] for _, m in before}
@@ -416,7 +447,8 @@ def commander(text, wake, cfg):
             'attempt_id': attempt, 'sender_role': 'commander', 'recipient_role': 'runtime',
             'role_epoch': int(wake['role_epoch']), 'correlation_id': key, 'causation_id': wake.get('causation_id'),
             'idempotency_key': key + '-d' + str(i), 'expected_revision': revision + i + (1 if stale else 0),
-            'spec_sha256': spec, 'candidate_id': None, 'kind': 'decision', 'payload': payload})
+            'spec_sha256': spec, 'candidate_id': payload.pop(CANDIDATE, None), 'kind': 'decision',
+            'payload': payload})
     # The decisions are the final message's ```hoh-decisions block (docs/adr/ADR-032.md decision 1); with
     # `bridge_also`, the batch that has the record_assumption also writes one more valid decision of the same nonce
     # (another record_assumption, of its own message id) to the attempt's messages.jsonl, which the product must ignore.
@@ -435,8 +467,19 @@ def commander(text, wake, cfg):
     return 'Run 状态 %s：提交了 %d 条决策%s' % (state, len(messages), block)
 
 
-def developer(ident, cfg):
+def behaviour(cfg, ident):
+    """The Developer's settings for the task of `ident`: `developer.tasks.<suffix>` of the task `<run>-<suffix>`
+    over the general ones."""
     d = cfg.get('developer', {})
+    task = ident.get('task_id') or ''
+    for suffix, b in d.get('tasks', {}).items():
+        if task.endswith('-' + suffix):
+            return dict(d, **b)
+    return d
+
+
+def developer(ident, cfg):
+    d = behaviour(cfg, ident)
     append('calls.jsonl', {'agent': AGENT, 'pid': os.getpid(), 'run_id': ident.get('run_id'),
                            'task_id': ident.get('task_id'), 'attempt_id': ident.get('attempt_id'),
                            'start_ns': time.time_ns()})
@@ -499,6 +542,14 @@ def turn(prompt):
         failure = 'unauthorized'
     elif role == 'commander':
         final = commander(text, wake, cfg)
+    elif role == 'developer' and behaviour(cfg, ident).get('fail_gate') \
+            and (ident.get('attempt_id') or '').endswith('/attempt-1'):
+        # The task's first attempt waits for the test's gate file, then ends with no TaskResult and no final
+        # message: a failed turn (the agent process exits 1).
+        gate = os.path.join(WORLD, behaviour(cfg, ident)['fail_gate'])
+        while not os.path.exists(gate):
+            time.sleep(0.05)
+        failure = 'crash'
     elif role == 'developer':
         final = developer(ident, cfg)
     elif role in ('qa', 'reviewer'):
@@ -525,12 +576,23 @@ def claude():
 
     recorded = frames('claude', '2.1.318', 'success', 'stdout.jsonl')
     out(recorded[0])
+    # `assistant_first`: the recording's frames before its result go out before the turn works, so its public
+    # assistant message is published while the attempt still runs.
+    early = behaviour(settings(), section(texts(prompt), '#### 本次 Attempt')).get('assistant_first')
+    if early:
+        for frame in recorded[1:]:
+            if frame.get('type') != 'result':
+                out(frame)
     final, failure = turn(prompt)
+    if failure == 'crash':
+        return 1
     if failure:
         for frame in frames('claude', '2.1.318', 'unauthenticated', 'stdout.jsonl')[1:]:
             out(frame)
         return 1
     for frame in recorded[1:]:
+        if early and frame.get('type') != 'result':
+            continue
         if frame.get('type') == 'result' and final is not None:
             frame['result'] = final
         out(frame)
@@ -1432,6 +1494,16 @@ impl World {
     }
 
     /// `value` at `path` of `world.json`, the rest kept.
+    /// One setting of the fakes at `path` in `world.json`, read at each turn: the pinned Commander's `plan` (each
+    /// `{suffix, role, writer, depends_on}`), `plan_basis`, `more` (`{on, tasks, basis}`: a second plan in the first RUNNING turn
+    /// whose prompt carries `on`) and `complete` (RUNNING/VERIFYING → COMPLETED on the run's ACCEPTED candidate); the
+    /// Developer's `tasks.<suffix>` (`fail_gate`: the first attempt waits for that file under the world's fakes and
+    /// fails with no TaskResult; `assistant_first`: claude's recorded assistant frame goes out before the work;
+    /// `seconds`, `commit`, `status` for that task only).
+    pub fn setting(&self, path: &[&str], value: Value) -> R {
+        self.set(path, value)
+    }
+
     fn set(&self, path: &[&str], value: Value) -> R {
         let file = self.fakes().join("world.json");
         let mut all: Value = match std::fs::read(&file) {
