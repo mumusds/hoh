@@ -396,7 +396,7 @@ fn test_011_05_the_unverified_diagnostic_names_version_transport_hashes_and_case
         Transport::AppServer,
     );
     assert_eq!(unverified.not_run, ["schema_closed"]);
-    assert_eq!(unverified.family.as_deref(), Some("codex-app-server-v1"));
+    assert_eq!(unverified.families, ["codex-app-server-v1"]);
     let text = unverified.text();
     for needle in [
         "codex-cli 0.171.0",
@@ -415,7 +415,7 @@ fn test_011_05_the_unverified_diagnostic_names_version_transport_hashes_and_case
     let text = pending.text();
     assert!(text.contains("Pending"), "{text}");
     assert!(text.contains("there is no compat manifest"), "{text}");
-    assert_eq!(pending.family.as_deref(), Some("claude-stream-json-v1"));
+    assert_eq!(pending.families, ["claude-stream-json-v1"]);
     for keyword in ["authorization:", "bearer ", "secret", "token="] {
         assert!(!text.to_ascii_lowercase().contains(keyword), "{text}");
     }

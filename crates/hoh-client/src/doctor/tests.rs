@@ -378,7 +378,8 @@ fn test_011_05_doctor_shows_the_public_stream_admission_per_transport() {
     assert_eq!(transports, ["app-server", "exec"]);
     assert!(streams.iter().all(|s| !s.admitted));
     let app = &streams[0];
-    assert_eq!(app.family.as_deref(), Some("codex-app-server-v1"));
+    assert_eq!(app.family, None);
+    assert_eq!(app.candidates, ["codex-app-server-v1"]);
     let detail = app.detail.as_deref().unwrap_or_default();
     for needle in [
         "codex-cli 0.171.0",
@@ -399,12 +400,14 @@ fn test_011_05_doctor_shows_the_public_stream_admission_per_transport() {
     let manifest = CompatManifest::new(BTreeMap::from([(Agent::Codex, passing)]));
     let streams = public_stream(Agent::Codex, &codex, Some(&manifest));
     assert!(streams[0].admitted && streams[0].detail.is_none());
+    assert_eq!(streams[0].family.as_deref(), Some("codex-app-server-v1"));
+    assert!(streams[0].candidates.is_empty());
     assert!(!streams[1].admitted);
     let mut claude = entry(Transport::StreamJson);
     claude.cli_version = "2.1.333 (Claude Code)".to_owned();
     let streams = public_stream(Agent::Claude, &claude, None);
     assert_eq!(streams.len(), 1);
-    assert_eq!(streams[0].family.as_deref(), Some("claude-stream-json-v1"));
+    assert_eq!(streams[0].candidates, ["claude-stream-json-v1"]);
     let detail = streams[0].detail.as_deref().unwrap_or_default();
     assert!(
         detail.contains("Pending") && detail.contains("2.1.333"),
