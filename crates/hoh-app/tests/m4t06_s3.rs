@@ -347,7 +347,56 @@ async fn record_native(
     version: &str,
     frames: &[Value],
 ) -> R<Vec<i64>> {
-    let mut normalizer = hoh_agents::public_stream::Normalizer::new(mode, version);
+    use hoh_agents::compat::{
+        AgentEntry, CompatManifest, SUITE_SET_SHA256, SuiteCase, SuiteStatus, Transport, admission,
+        fixtures, public,
+    };
+    use hoh_core::config::Agent;
+
+    // Fixture admission, not a live compatibility claim. T11 S1-g requires the channel's own
+    // authorization; exercise the same constructor as production with a manifest made here.
+    let transport = mode.transport();
+    let agent = match transport {
+        Transport::StreamJson => Agent::Claude,
+        Transport::AppServer | Transport::Exec => Agent::Codex,
+        Transport::Rpc => Agent::Pi,
+    };
+    let family = public::table()?
+        .of(transport)
+        .find(|family| family.active)
+        .ok_or("no active fixture family")?;
+    let cases: Vec<SuiteCase> = std::iter::once("probe".to_owned())
+        .chain(fixtures::CASES.iter().map(|case| (*case).to_owned()))
+        .chain(std::iter::once("read_only".to_owned()))
+        .chain(
+            family
+                .cases
+                .iter()
+                .map(|case| public::case_name(transport, &family.id, case)),
+        )
+        .map(|case| SuiteCase {
+            case,
+            status: SuiteStatus::Pass,
+        })
+        .chain(std::iter::once(SuiteCase {
+            case: "live".to_owned(),
+            status: SuiteStatus::NotRun,
+        }))
+        .collect();
+    let entry: AgentEntry = serde_json::from_value(json!({
+        "cli_version": version,
+        "launcher_path": "/fixture/agent", "launcher_sha256": "1".repeat(64),
+        "implementation_path": "/fixture/implementation", "implementation_sha256": "2".repeat(64),
+        "transport": transport, "help_sha256": "3".repeat(64),
+        "schema_sha256": null, "capabilities": {},
+        "suite": {"status": "PASS", "fixture_set_sha256": *SUITE_SET_SHA256,
+                  "run_at": "2026-12-03T00:00:00Z", "cases": cases}
+    }))?;
+    let manifest = CompatManifest::new([(agent, entry.clone())].into());
+    let grant = admission::Admission::of(Some(&manifest), agent, &entry, &SUITE_SET_SHA256, None)
+        .grant(transport);
+    assert!(grant.granted().is_some(), "fixture admission: {grant:?}");
+    let mut normalizer = hoh_agents::public_stream::Normalizer::admitted(&grant);
     let mut seqs = Vec::new();
     for (i, frame) in frames.iter().enumerate() {
         let parts = normalizer.feed(frame, (i as u64) + 1);
