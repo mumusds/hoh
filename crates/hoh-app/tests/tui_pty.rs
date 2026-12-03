@@ -7009,7 +7009,7 @@ fn s5_ui_task_seeded_orderings(name: &str) -> R {
         };
         let before = counts()?;
         let (rows, cols) = (32u16, 120u16);
-        for (run, want, clause) in &expected {
+        for ((run, want, clause), snapshot) in expected.iter().zip(&snapshots) {
             let mut pty = Pty::new(rows, cols)?;
             let mut child = world.hoh_pty(&pty, &["attach", run])?;
             pty::screen_until(&pty, rows, cols, WAIT, |s| {
@@ -7022,12 +7022,21 @@ fn s5_ui_task_seeded_orderings(name: &str) -> R {
             pty.send(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")?;
             pty.send(b"\r")?;
             let n = tasks.iter().filter(|(r, ..)| r == run).count();
-            let header = format!("当前 Task（ui.task @H{h}）：{}", want.unwrap_or("无"));
+            // ui.task and its phase (无 when null) as getRun gave them at the same H.
+            let header = match want {
+                Some(task) => format!(
+                    "当前 Task（ui.task @H{h}）：{task} · {}",
+                    snapshot["projection"]["ui"]["task"]["phase"]
+                        .as_str()
+                        .unwrap_or("无")
+                ),
+                None => format!("当前 Task（ui.task @H{h}）：无"),
+            };
             let shown = pty::screen_until(&pty, rows, cols, WAIT, |s| {
                 s.contains(&format!("Task 清单 {n} 条"))
             })?;
-            if !shown.contains(&header) {
-                failures.push(format!("{clause}: drawer lacks {header}:\n{shown}"));
+            if task_drawer_header(&shown).as_deref() != Some(header.as_str()) {
+                failures.push(format!("{clause}: drawer header is not {header}:\n{shown}"));
             }
             for (_, task, state) in tasks.iter().filter(|(r, ..)| r == run) {
                 if !shown.contains(&format!("{task} · {state} · developer")) {
@@ -7051,6 +7060,20 @@ fn s5_ui_task_seeded_orderings(name: &str) -> R {
     })();
     runtime.block_on(host.shutdown());
     outcome
+}
+
+/// The Task drawer's header row without the block's border (ADR-041 decision 65):
+/// `当前 Task（ui.task @H<h>）：<task_id> · <phase>`, or `…：无` with no RUNNING Task.
+fn task_drawer_header(screen: &str) -> Option<String> {
+    screen.lines().find_map(|line| {
+        line.find("当前 Task（ui.task @H").map(|at| {
+            line[at..]
+                .trim_end()
+                .trim_end_matches('│')
+                .trim_end()
+                .to_owned()
+        })
+    })
 }
 
 /// Collapse every run of whitespace (spaces, wrapped rows) to one space, so a line the TUI wrapped
@@ -7697,6 +7720,17 @@ fn t010_workspace_from_real_producers() -> R {
             (&json!(b), &json!(b0)),
             "B is P's accepted commit, B0 R's discovery: {snapshot}"
         );
+        // B's source names Run P, its candidate and the seq of the acceptance (ui_projection.rs).
+        let accepted_seq = world.query(&format!(
+            "SELECT seq FROM events WHERE run_id = '{p}' AND kind = 'candidate.accepted' \
+             AND json_extract(payload_json, '$.candidate_id') = '{candidate}'"
+        ))?;
+        let source = format!("run:{p}/candidate:{candidate}/seq:{accepted_seq}");
+        assert_eq!(
+            snapshot["projection"]["ui"]["baseline"]["source"],
+            json!(source),
+            "B's source: {snapshot}"
+        );
         // The team: three Agents hold commander, developer and qa, and only those three Agents.
         let team = get(&format!("/v1/runs/{r}/team?limit=100"))?;
         let items = team["items"].as_array().cloned().unwrap_or_default();
@@ -7871,26 +7905,24 @@ fn t010_workspace_from_real_producers() -> R {
                 std::thread::sleep(Duration::from_millis(200));
             }
             let _ = last;
-            for _ in 0..5 {
+            // Sampled until one sample is comparable (below): under load the TUI's H can stay
+            // behind for a while, so the wait is bounded by time, not by a few tries; the
+            // comparison itself is the same for every sample.
+            let end = std::time::Instant::now() + Duration::from_secs(60);
+            let mut samples = 0usize;
+            loop {
+                samples += 1;
                 t010_palette(pty, 7)?;
                 let shown = pty::screen_until(pty, rows, cols, WAIT, |s| {
                     s.contains("Task 清单 ") && s.contains("当前 Task（ui.task @H")
                 })?;
-                let header = shown
-                    .lines()
-                    .find_map(|l| {
-                        l.split_once("当前 Task（ui.task @H")
-                            .map(|(_, rest)| rest.to_owned())
-                    })
-                    .unwrap_or_default();
-                let (h, rest) = header.split_once('）').unwrap_or(("", ""));
-                let task = rest
-                    .trim_start_matches('：')
-                    .split(" · ")
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_owned();
+                let header = task_drawer_header(&shown).unwrap_or_default();
+                let (h, current) = header
+                    .strip_prefix("当前 Task（ui.task @H")
+                    .and_then(|rest| rest.split_once("）："))
+                    .unwrap_or(("", ""));
+                // `<task_id> · <phase>` (phase 无 when getRun's is null), or 无 with no ui.task.
+                let (task, phase) = current.split_once(" · ").unwrap_or((current, ""));
                 pty.send(b"\x1b")?;
                 pty::screen_until(pty, rows, cols, WAIT, |s| !s.contains("Task 清单 ·"))?;
                 let snapshot = get(&format!("/v1/runs/{r}"))?;
@@ -7903,30 +7935,36 @@ fn t010_workspace_from_real_producers() -> R {
                 // The TUI refetches getRun after each event of its Run it applies, so a later H of
                 // the project (another Run's or no Run's event) leaves its H behind. getRun has no
                 // H parameter: the drawer's ui.task is compared with getRun's when the two H are
-                // equal, or when no Task, Attempt or plan fact of R was committed between them
-                // (ui.task is a function of those facts at H).
+                // equal, or when no Task, Attempt, plan or spec-review fact of R was committed
+                // between them (ui.task and its phase are a function of those facts at H: hoh-core
+                // ui_task.rs, the phase from the Task, its task.rework and spec_review.opened).
                 let between = world.rows(&format!(
                     "SELECT seq, kind FROM events WHERE seq > {h_drawer} AND seq <= {h_now} \
                      AND run_id = '{r}' AND (kind LIKE 'task.%' OR kind LIKE 'attempt.%' \
-                     OR kind = 'plan.imported') ORDER BY seq"
+                     OR kind = 'plan.imported' OR kind = 'spec_review.opened') ORDER BY seq"
                 ))?;
+                let ui_task = &snapshot["projection"]["ui"]["task"];
+                // The drawer writes a null phase as 无 (app.rs drawer_lines).
+                let phase_now = ui_task["phase"].as_str().unwrap_or("无");
                 eprintln!(
-                    "T010 {clause}: drawer H{h_drawer} {task}, getRun H{h_now} {}, R's Task/Attempt/plan events between {between:?}",
-                    snapshot["projection"]["ui"]["task"]
+                    "T010 {clause} sample {samples}: drawer H{h_drawer} {task} · {phase}, getRun H{h_now} {ui_task}, R's Task/Attempt/plan events between {between:?}"
                 );
                 if h_drawer <= h_now && between.is_empty() {
-                    if task != want || snapshot["projection"]["ui"]["task"]["task_id"] != want {
+                    if task != want || ui_task["task_id"] != want || phase != phase_now {
                         failures.push(format!(
-                            "{clause}: Task drawer at H{h_drawer} shows {task}, getRun at H{h_now} {}, want {want}",
-                            snapshot["projection"]["ui"]["task"]
+                            "{clause}: Task drawer at H{h_drawer} shows {task} · {phase}, getRun at H{h_now} {ui_task}, want {want} · {phase_now}"
                         ));
                     }
                     return Ok(());
                 }
-                std::thread::sleep(Duration::from_millis(300));
+                if std::time::Instant::now() > end {
+                    failures.push(format!(
+                        "{clause}: no Task drawer sample comparable with getRun's in 60 s ({samples} samples)"
+                    ));
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(500));
             }
-            failures.push(format!("{clause}: the Task drawer's H never was getRun's"));
-            Ok(())
         };
         // H0: a's first Attempt and b's are RUNNING; b started later: b is ui.task.
         let (a1, b1) = (
@@ -8192,18 +8230,23 @@ fn t010_workspace_from_real_producers() -> R {
         }
         t010_palette(&mut pty, 5)?;
         pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("已收起"))?;
-        // The Team view: the three Agents' roles as the team route has them.
+        // The Team view lists commander, developer and qa with their Agents (codex, claude, pi),
+        // each row as the team route has it.
         t010_palette(&mut pty, 1)?;
         let team_view = pty::screen_until(&pty, rows, cols, WAIT, |s| {
             members.iter().filter(|m| s.contains(m.as_str())).count() >= 3
         })?;
-        for role in ["commander", "developer", "qa"] {
+        for (role, agent) in [
+            ("commander", "codex"),
+            ("developer", "claude"),
+            ("qa", "pi"),
+        ] {
             let line = members
                 .iter()
-                .find(|m| m.starts_with(&format!("{role} · ")))
-                .ok_or(role)?;
+                .find(|m| m.starts_with(&format!("{role} · {agent} · ")))
+                .ok_or_else(|| format!("team route: no {role} held by {agent}: {members:?}"))?;
             if !team_view.contains(line.as_str()) {
-                failures.push(format!("Team view lacks {line}"));
+                failures.push(format!("Team view lacks {role} held by {agent}: {line}"));
             }
         }
         t010_palette(&mut pty, 0)?;
@@ -8244,7 +8287,12 @@ fn t010_workspace_from_real_producers() -> R {
             .map(|l| l.trim().trim_matches('│').trim())
             .collect();
         let flat = s5_flat(&inner.join(" "));
+        // The source is one token wider than the frame, so the wrap breaks inside it (decision
+        // 74): it is read from the rows joined without separators and without whitespace.
+        let squeezed = |text: &str| text.split_whitespace().collect::<String>();
         if !flat.contains(&format!("项目基线（顶部）：{b} · 来源 "))
+            || !squeezed(&inner.concat())
+                .contains(&squeezed(&format!("项目基线（顶部）：{b} · 来源 {source}")))
             || !flat.contains(&format!("head {b0}"))
             || !top_ok(&detail)
         {
