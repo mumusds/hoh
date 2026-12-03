@@ -15,7 +15,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -5168,12 +5168,14 @@ impl App {
         lines
     }
 
-    /// A bordered page of `lines` over `body`, from row `scroll`.
+    /// A bordered page of `lines` over `body`, from line `scroll`. A line wider than the block
+    /// wraps onto the rows below it (S5b): a drawer row's ids, state and evidence reference are
+    /// all on the screen at 120 columns, never cut at the border. Rows past the block's height are
+    /// clipped by the Paragraph; ↑↓ moves by line, so every line can be brought to the top.
     fn draw_page(frame: &mut Frame, body: Rect, title: &str, lines: &[String], scroll: usize) {
         let block = Block::new().borders(Borders::ALL).title(title);
         let inner = block.inner(body);
         let first = scroll.min(lines.len().saturating_sub(1));
-        // Clipped at the block's inner width like the option lists: no second layout.
         let shown: Vec<Line> = lines
             .iter()
             .skip(first)
@@ -5181,7 +5183,12 @@ impl App {
             .map(|line| Line::from(line.clone()))
             .collect();
         frame.render_widget(Clear, body);
-        frame.render_widget(Paragraph::new(shown).block(block), body);
+        frame.render_widget(
+            Paragraph::new(shown)
+                .wrap(Wrap { trim: false })
+                .block(block),
+            body,
+        );
         frame.set_cursor_position((inner.x, inner.y.min(body.bottom().saturating_sub(1))));
     }
 
