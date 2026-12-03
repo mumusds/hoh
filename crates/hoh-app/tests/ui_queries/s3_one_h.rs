@@ -848,6 +848,14 @@ const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
         "SELECT t.role, a.role_epoch, a.state, a.pid FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')",
     ),
     (
+        "activity_projection.rs load (latest run.waiting)",
+        "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'run.waiting' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waiting') j JOIN tasks t ON t.task_id = j.value",
+    ),
+    (
+        "activity_projection.rs load (latest schedule.round)",
+        "SELECT r.seq, r.created_at, t.role FROM (SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'schedule.round' AND seq <= ?2 ORDER BY seq DESC LIMIT 1) r, json_each(r.payload_json, '$.waited') j JOIN tasks t ON t.task_id = j.value",
+    ),
+    (
         "baseline.rs record_tests or team.rs bind_session or team.rs lag_scope",
         "SELECT project_id FROM runs WHERE run_id = ?1",
     ),
