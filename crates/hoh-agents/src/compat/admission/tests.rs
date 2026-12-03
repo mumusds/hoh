@@ -451,3 +451,63 @@ fn test_011_05_supplemental_group_summary_from_its_recorded_cases() {
     assert_eq!(supplemental(&unknown).status, SuiteStatus::NotRun);
     assert_eq!(supplemental_cases().len(), 7);
 }
+
+#[test]
+fn test_011_05_the_diagnostic_lists_every_recorded_family_candidate_never_the_sentinel() {
+    // T11S1D-101 (docs/adr/ADR-043.md decisions 1 and 3): `_unselected` is a reserved sentinel, never a family, so a
+    // record naming only it has no family candidate (none); a record naming several families lists each of them, sorted
+    // and once, not the first; the sentinel beside a family lists the family alone. The diagnostic's payload and its
+    // text say the same.
+    let codex = probed_codex_app_server();
+    let transport = Transport::AppServer;
+    let sentinel = SuiteCase {
+        case: public::case_name(transport, public::SENTINEL, public::FAMILY_SELECTION),
+        status: SuiteStatus::NotRun,
+    };
+    let named = |family: &str, case: &str| SuiteCase {
+        case: public::case_name(transport, family, case),
+        status: SuiteStatus::Pass,
+    };
+    let two = vec![
+        named("codex-app-server-v2", public::FAMILY_SELECTION),
+        named("codex-app-server-v1", public::FAMILY_SELECTION),
+        named("codex-app-server-v2", "message"),
+    ];
+    let beside = vec![
+        sentinel.clone(),
+        named("codex-app-server-v1", public::FAMILY_SELECTION),
+    ];
+    for (name, public_cases, want) in [
+        ("only the sentinel", vec![sentinel.clone()], vec![]),
+        (
+            "two families",
+            two,
+            vec!["codex-app-server-v1", "codex-app-server-v2"],
+        ),
+        (
+            "the sentinel and a family",
+            beside,
+            vec!["codex-app-server-v1"],
+        ),
+    ] {
+        let admission = admission(Agent::Codex, &codex, with(core_cases(), public_cases));
+        assert_eq!(admission.verdict(), &Compat::Verified, "{name}");
+        let unverified = refused(&admission, transport);
+        let payload = serde_json::to_value(&unverified).expect("the diagnostic's payload");
+        assert_eq!(
+            payload["families"],
+            serde_json::json!(want),
+            "{name}: {payload}"
+        );
+        let text = unverified.text();
+        let shown = match want.is_empty() {
+            true => "族候选 （无）；".to_owned(),
+            false => format!("族候选 {}；", want.join(", ")),
+        };
+        assert!(text.contains(&shown), "{name}: {shown} missing from {text}");
+        assert!(
+            !payload.to_string().contains(public::SENTINEL),
+            "{name}: the sentinel is named as a family candidate: {payload}"
+        );
+    }
+}

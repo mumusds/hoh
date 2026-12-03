@@ -411,3 +411,55 @@ fn test_011_05_doctor_shows_the_public_stream_admission_per_transport() {
         "{detail}"
     );
 }
+
+#[test]
+fn test_011_05_doctor_never_names_the_sentinel_and_lists_every_family_candidate() {
+    // T11S1D-101 (docs/adr/ADR-043.md decisions 1 and 3) without an Attempt: a verified App Server whose record names
+    // only the `_unselected` sentinel has no family candidate (none, never the sentinel); one naming two families lists
+    // both, sorted. Doctor's JSON item and its detail say the same.
+    use hoh_agents::compat::public;
+    let codex = entry(Transport::AppServer);
+    let case = |family: &str, status| hoh_agents::compat::SuiteCase {
+        case: public::case_name(Transport::AppServer, family, public::FAMILY_SELECTION),
+        status,
+    };
+    for (name, cases, want) in [
+        (
+            "only the sentinel",
+            vec![case(public::SENTINEL, SuiteStatus::NotRun)],
+            vec![],
+        ),
+        (
+            "two families",
+            vec![
+                case("codex-app-server-v2", SuiteStatus::Pass),
+                case("codex-app-server-v1", SuiteStatus::Pass),
+            ],
+            vec!["codex-app-server-v1", "codex-app-server-v2"],
+        ),
+    ] {
+        let mut known = codex.clone();
+        known.suite.status = SuiteStatus::Pass;
+        known.suite.fixture_set_sha256 = SUITE_SET_SHA256.clone();
+        known.suite.cases = Some(cases);
+        let manifest = CompatManifest::new(BTreeMap::from([(Agent::Codex, known)]));
+        let streams = public_stream(Agent::Codex, &codex, Some(&manifest));
+        let app = serde_json::to_value(&streams[0]).expect("doctor's item");
+        assert_eq!(app["transport"], "app-server", "{name}");
+        assert_eq!(app["admitted"], false, "{name}");
+        assert_eq!(app["candidates"], serde_json::json!(want), "{name}: {app}");
+        assert!(
+            !app.to_string().contains(public::SENTINEL),
+            "{name}: the sentinel is named as a family candidate: {app}"
+        );
+        let detail = app["detail"].as_str().unwrap_or_default();
+        let shown = match want.is_empty() {
+            true => "族候选 （无）；".to_owned(),
+            false => format!("族候选 {}；", want.join(", ")),
+        };
+        assert!(
+            detail.contains(&shown),
+            "{name}: {shown} missing from {detail}"
+        );
+    }
+}
