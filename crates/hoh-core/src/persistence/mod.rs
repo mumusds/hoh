@@ -50,6 +50,7 @@ pub mod need;
 mod object_lifecycle;
 mod outbox;
 pub use object_lifecycle::{ArtifactInfo, GcReport, ObjectScan};
+mod activity_projection;
 mod outputs;
 mod pages;
 mod plan;

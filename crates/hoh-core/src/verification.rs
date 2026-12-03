@@ -1095,6 +1095,7 @@ pub fn rows(e: &Evidence, outcome: &Outcome, acs: &[AcSpec], check: bool) -> Vec
 pub const ATTEMPT_MARKER: &str = "hoh-runtime:verification-attempt";
 
 pub mod acceptance;
+pub mod activity_view;
 pub mod classify;
 pub mod identity;
 pub mod issues;

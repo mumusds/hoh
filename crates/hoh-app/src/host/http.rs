@@ -1738,6 +1738,7 @@ async fn get_run_answer(shared: Arc<Shared>, run_id: String) -> Response {
             ui,
             live,
             progress,
+            activity,
         ))) => {
             let label = serde_json::from_value::<RunState>(json!(run.state)).map_or_else(
                 |_| run.state.clone(),
@@ -1812,6 +1813,9 @@ async fn get_run_answer(shared: Arc<Shared>, run_id: String) -> Response {
                     "ui": ui,
                     // Requirement progress (CR-028 §3, AC-014-02). `complete` is not a field of this object.
                     "progress": progress,
+                    // Classified activity and usage (CR-028 §3 item 6, AC-014-04). Sibling of the
+                    // closed ui and progress objects. `last_activity` inside ui stays the raw fact.
+                    "activity": activity,
                 },
             })),
         )
