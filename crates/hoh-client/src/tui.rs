@@ -1290,17 +1290,13 @@ fn execute(job: worker::Job) -> worker::Effect {
 
 /// Debug builds only: `HOH_DEBUG_TUI_COMMAND_LOG=<path>` also gets `{"bound": id}` when the draw
 /// thread binds a command id before queueing it, so the PTY test can compare it with the id of
-/// the first POST (M4T02S4-109). Release builds write nothing.
+/// the first POST (M4T02S4-109). The line is published whole, with the worker's command line.
+/// Release builds write nothing.
 fn debug_bound_command(command_id: &str) {
     #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_COMMAND_LOG")
-        && let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-    {
-        use std::io::Write as _;
-        let _ = writeln!(file, "{}", json!({ "bound": command_id }));
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_COMMAND_LOG") {
+        let line = json!({ "bound": command_id }).to_string();
+        crate::debug_hold::append_line(Path::new(&path), &line);
     }
     #[cfg(not(debug_assertions))]
     let _ = command_id;
@@ -2030,14 +2026,22 @@ fn paint<W: std::io::Write>(
 fn write_debug_draft(app: &App) {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_DRAFT") {
-        let body = json!({
-            "draft": app.draft_debug(),
-            "target": app.target_debug(),
-        });
-        let _ = std::fs::write(path, body.to_string());
+        write_debug_draft_at(app, Path::new(&path));
     }
     #[cfg(not(debug_assertions))]
     let _ = app;
+}
+
+/// One frame's draft record at `path`. The body is written beside `path` and renamed over it, so a
+/// reader sees the previous complete record or this one. `std::fs::write` truncated `path` first,
+/// and a reader then saw an empty file or a page-sized prefix (FLAKE-8).
+#[cfg(debug_assertions)]
+fn write_debug_draft_at(app: &App, path: &Path) {
+    let body = json!({
+        "draft": app.draft_debug(),
+        "target": app.target_debug(),
+    });
+    crate::debug_hold::publish(path, body.to_string().as_bytes());
 }
 
 /// Debug builds only: `HOH_DEBUG_TUI_PANIC` panics after a draw, so the PTY test can see the terminal restored
@@ -2194,5 +2198,117 @@ mod debug_hooks_guard {
             found, expected,
             "the debug hooks checked are not the known set"
         );
+    }
+}
+
+/// FLAKE-8: a reader of `HOH_DEBUG_TUI_DRAFT` must see a complete frame, never the hole
+/// `std::fs::write` leaves while it rewrites a 32 KiB body.
+#[cfg(all(test, debug_assertions))]
+mod debug_draft_publish {
+    use super::app::App;
+    use super::history::History;
+    use super::write_debug_draft_at;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Keep rewriting at least this long, and at least this many times. Against `std::fs::write`
+    /// this window was red 10/10: each run saw about 1000-1500 empty or page-sized prefix reads
+    /// out of about 90000 (FLAKE-8).
+    const MIN_WINDOW: Duration = Duration::from_millis(200);
+    const MIN_REWRITES: u32 = 200;
+
+    #[test]
+    fn s4_debug_draft_reader_never_sees_a_partial_or_empty_file() {
+        let dir = tempfile::tempdir().expect("draft dir");
+        let path = dir.path().join("draft.json");
+        let mut app = App::new("flake8".to_owned(), History::load(dir.path()));
+        let draft = format!("@developer {}", "q".repeat(32 * 1024));
+        app.paste(&draft);
+        assert_eq!(
+            app.draft_debug().len(),
+            draft.len(),
+            "the editor kept the 32 KiB draft"
+        );
+        let expected = serde_json::json!({
+            "draft": app.draft_debug(),
+            "target": app.target_debug(),
+        })
+        .to_string();
+        assert!(
+            expected.len() > 32 * 1024,
+            "the published body is the 32 KiB draft, len {}",
+            expected.len()
+        );
+        write_debug_draft_at(&app, &path);
+        let published = std::fs::read(&path).unwrap_or_default();
+        assert_eq!(
+            published,
+            expected.as_bytes(),
+            "the writer did not publish the body the reader compares"
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let torn = Arc::new(AtomicUsize::new(0));
+        let sample = Arc::new(Mutex::new(None));
+        let reader = {
+            let path = path.clone();
+            let expected = expected.clone();
+            let stop = Arc::clone(&stop);
+            let reads = Arc::clone(&reads);
+            let torn = Arc::clone(&torn);
+            let sample = Arc::clone(&sample);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let got = std::fs::read(&path).unwrap_or_default();
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    if got.as_slice() != expected.as_bytes() {
+                        torn.fetch_add(1, Ordering::Relaxed);
+                        let mut slot = sample
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(bad_sample(&got, expected.as_bytes()));
+                        }
+                    }
+                }
+            })
+        };
+        std::thread::yield_now();
+        let started = Instant::now();
+        let mut rewrites = 0u32;
+        while rewrites < MIN_REWRITES || started.elapsed() < MIN_WINDOW {
+            write_debug_draft_at(&app, &path);
+            rewrites += 1;
+        }
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Release);
+        reader.join().expect("reader");
+        let torn = torn.load(Ordering::Relaxed);
+        let reads = reads.load(Ordering::Relaxed);
+        let sample = sample
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert!(reads > 0, "the reader never observed the draft file");
+        assert_eq!(
+            torn,
+            0,
+            "a reader saw a partial or empty debug draft ({torn} of {reads} reads, {rewrites} rewrites of {} bytes, {elapsed:?}). first bad read: {sample:?}",
+            expected.len()
+        );
+    }
+
+    fn bad_sample(got: &[u8], expected: &[u8]) -> String {
+        let kind = if got.is_empty() {
+            "empty"
+        } else if expected.starts_with(got) {
+            "prefix"
+        } else {
+            "other"
+        };
+        let head = String::from_utf8_lossy(&got[..got.len().min(64)]);
+        format!("{kind} len={} head={head:?}", got.len())
     }
 }

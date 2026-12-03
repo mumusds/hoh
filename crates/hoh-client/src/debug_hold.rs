@@ -46,9 +46,134 @@ pub fn mark(name: &str, text: &str) {
 /// `text` written to `file` whole: to a temporary name first, then renamed.
 #[cfg(debug_assertions)]
 fn write(file: &std::path::Path, text: &str) {
+    publish(file, text.as_bytes());
+}
+
+/// Replace `file` with `bytes`. The bytes go to a temporary name in the same directory, then that
+/// name is renamed over `file`, so a reader sees the previous contents or these, never a prefix
+/// left by truncating `file` first (FLAKE-8).
+#[cfg(debug_assertions)]
+pub(crate) fn publish(file: &std::path::Path, bytes: &[u8]) {
     let mut temporary = file.as_os_str().to_owned();
     temporary.push(".tmp");
-    if std::fs::write(&temporary, text).is_ok() {
+    if std::fs::write(&temporary, bytes).is_ok() {
         let _ = std::fs::rename(&temporary, file);
+    }
+}
+
+/// Append `line` as one record. The draw thread and the worker both append to the command log;
+/// `writeln` splits the JSON and the newline across two writes, and a reader then sees a merged
+/// line. The whole file is published under one lock instead.
+#[cfg(debug_assertions)]
+pub(crate) fn append_line(file: &std::path::Path, line: &str) {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _gate = match GATE.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut body = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return,
+    };
+    body.extend_from_slice(line.as_bytes());
+    if !body.ends_with(b"\n") {
+        body.push(b'\n');
+    }
+    publish(file, &body);
+}
+
+#[cfg(all(test, debug_assertions))]
+mod append_tests {
+    use super::append_line;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Two threads append JSON lines while a reader parses every read. `writeln` from two threads
+    /// tore 102 of 110 reads in a 400 ms probe; a published line must not.
+    #[test]
+    fn s4_debug_command_log_reader_never_sees_a_torn_line() {
+        let dir = tempfile::tempdir().expect("log dir");
+        let path = dir.path().join("command-log");
+        let bound = serde_json::json!({"bound": "0123456789abcdef"}).to_string();
+        let sent = serde_json::json!({
+            "kind": "SendInput",
+            "command_id": "0123456789abcdef",
+            "expected_revision": 1,
+            "status": 503,
+            "code": "STORAGE_LOW_SPACE",
+        })
+        .to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let torn = Arc::new(AtomicUsize::new(0));
+        let reader = {
+            let path = path.clone();
+            let stop = Arc::clone(&stop);
+            let reads = Arc::clone(&reads);
+            let torn = Arc::clone(&torn);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    if !lines_ok(&text) {
+                        torn.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+        };
+        let spawn = |line: String| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let mut n = 0u32;
+                while n < 300 && (n < 100 || started.elapsed() < Duration::from_millis(150)) {
+                    append_line(&path, &line);
+                    n += 1;
+                }
+                n
+            })
+        };
+        let bound_writer = spawn(bound);
+        let sent_writer = spawn(sent);
+        let wrote_bound = bound_writer.join().expect("bound writer");
+        let wrote_sent = sent_writer.join().expect("command writer");
+        stop.store(true, Ordering::Release);
+        reader.join().expect("reader");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            wrote_bound >= 100 && wrote_sent >= 100,
+            "writers stopped early: bound {wrote_bound}, command {wrote_sent}"
+        );
+        assert!(lines_ok(&text), "the final command log does not parse");
+        let bound_n = text
+            .lines()
+            .filter(|line| line.contains("\"bound\""))
+            .count();
+        let sent_n = text
+            .lines()
+            .filter(|line| line.contains("SendInput"))
+            .count();
+        assert_eq!(
+            bound_n, wrote_bound as usize,
+            "a bound line was lost while another writer appended"
+        );
+        assert_eq!(
+            sent_n, wrote_sent as usize,
+            "a command line was lost while another writer appended"
+        );
+        let torn = torn.load(Ordering::Relaxed);
+        let reads = reads.load(Ordering::Relaxed);
+        assert!(reads > 0, "the reader never observed the command log");
+        assert_eq!(
+            torn, 0,
+            "{torn} of {reads} reads saw a torn command-log line"
+        );
+    }
+
+    fn lines_ok(text: &str) -> bool {
+        text.split('\n')
+            .all(|line| line.is_empty() || serde_json::from_str::<serde_json::Value>(line).is_ok())
     }
 }
