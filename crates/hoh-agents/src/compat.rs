@@ -424,14 +424,19 @@ pub fn verdict(
             recorded.suite.fixture_set_sha256
         ));
     }
-    // The core cases only: the public groups never decide or explain the verdict (docs/adr/ADR-043.md decision 2).
+    // The core cases only: the public and the supplemental exec groups never decide or explain the verdict
+    // (docs/adr/ADR-043.md decisions 1 and 2).
     let cases = |status: SuiteStatus| {
         recorded
             .suite
             .cases
             .iter()
             .flatten()
-            .filter(|c| c.status == status && !public::is_public(&c.case))
+            .filter(|c| {
+                c.status == status
+                    && !public::is_public(&c.case)
+                    && !admission::is_supplemental(&c.case)
+            })
             .map(|c| c.case.as_str())
             .collect::<Vec<_>>()
             .join(", ")

@@ -9,7 +9,8 @@
 
 use crate::adapter::Replayed;
 use crate::compat::{
-    Agent, AgentEntry, SUITE_SET_SHA256, Suite, SuiteCase, SuiteStatus, Transport, fixtures, public,
+    Agent, AgentEntry, SUITE_SET_SHA256, Suite, SuiteCase, SuiteStatus, Transport, admission,
+    fixtures, public,
 };
 pub use crate::probe::Truth;
 use crate::probe::{self, ProbeEnv, ProbeStop};
@@ -253,31 +254,13 @@ pub fn run(
                 "the probe accepted no notification of this case",
             ));
         }
-        // The fixture is replayed by the family that declares it, its binding checked first (CR049-204/303).
-        let bound =
-            fixtures::case(suite, case).map(|bytes| declared(entry.transport, suite, case, bytes));
-        let replayed =
-            fixtures::case(suite, case).map(|bytes| replay(suite, bytes, &entry.cli_version));
-        findings.push(match (bound, replayed, expected_replays.get(case)) {
-            (Some(Err(why)), _, _) => Finding::new(Part::Replay, Truth::Unknown, why),
-            (_, replayed, want) => match (replayed, want) {
-                (Some(Some(got)), Some(want)) if got == *want => Finding::new(
-                    Part::Replay,
-                    Truth::Yes,
-                    format!("replayed as expected: {got:?}"),
-                ),
-                (Some(Some(got)), Some(want)) => Finding::new(
-                    Part::Replay,
-                    Truth::No,
-                    format!("replayed as {got:?}, expected {want:?}"),
-                ),
-                (got, want) => Finding::new(
-                    Part::Replay,
-                    Truth::No,
-                    format!("no replay to compare (replayed {got:?}, expected {want:?})"),
-                ),
-            },
-        });
+        findings.push(replay_finding(
+            entry.transport,
+            suite,
+            case,
+            &entry.cli_version,
+            &expected_replays,
+        ));
         // Request conformance, frame acceptance (the App Server's only) and the replay: their AND.
         cases.push(CaseResult {
             case: (*case).to_owned(),
@@ -345,6 +328,8 @@ pub fn run(
             &entry.implementation_sha256,
             &SUITE_SET_SHA256,
         ));
+        // exec's supplemental core group (decision 1's supplementary branch): apart from the status as well.
+        cases.extend(supplemental_exec(&conformance, &entry.cli_version));
     }
     entry.suite = Suite {
         status,
@@ -361,6 +346,78 @@ pub fn run(
         ),
     };
     Ok(SuiteResult { entry, cases })
+}
+
+/// The replay finding of `suite`'s embedded fixture `case` as the tested `version`: the fixture is replayed by the
+/// family that declares it, its binding to `transport` checked first (CR049-204/303), and compared with `expected`.
+fn replay_finding(
+    transport: Transport,
+    suite: &str,
+    case: &str,
+    version: &str,
+    expected: &std::collections::BTreeMap<String, Replayed>,
+) -> Finding {
+    let bound = fixtures::case(suite, case).map(|bytes| declared(transport, suite, case, bytes));
+    let replayed = fixtures::case(suite, case).map(|bytes| replay(suite, bytes, version));
+    match (bound, replayed, expected.get(case)) {
+        (Some(Err(why)), _, _) => Finding::new(Part::Replay, Truth::Unknown, why),
+        (_, replayed, want) => match (replayed, want) {
+            (Some(Some(got)), Some(want)) if got == *want => Finding::new(
+                Part::Replay,
+                Truth::Yes,
+                format!("replayed as expected: {got:?}"),
+            ),
+            (Some(Some(got)), Some(want)) => Finding::new(
+                Part::Replay,
+                Truth::No,
+                format!("replayed as {got:?}, expected {want:?}"),
+            ),
+            (got, want) => Finding::new(
+                Part::Replay,
+                Truth::No,
+                format!("no replay to compare (replayed {got:?}, expected {want:?})"),
+            ),
+        },
+    }
+}
+
+/// exec's supplemental core group of an App Server entry (docs/adr/ADR-043.md decision 1): the same implementation's
+/// exec request conformance (every exec launch variant of the six cases against its tested `exec --help` and `exec
+/// resume --help`, from the probe at the suite's start) and the six exec replays, each by its declared family. They
+/// never count toward `suite.status` or the verdict; they only decide exec's supplementary public admission.
+fn supplemental_exec(conformance: &probe::Conformance, version: &str) -> Vec<CaseResult> {
+    let mut findings: Vec<Finding> = conformance
+        .exec
+        .as_deref()
+        .map(|exec| {
+            fixtures::CASES
+                .iter()
+                .flat_map(|case| exec.of(case).iter().cloned())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !findings.iter().any(|f| f.part == Part::Requests) {
+        findings.push(Finding::new(
+            Part::Requests,
+            Truth::Unknown,
+            "the probe checked no exec launch of this implementation",
+        ));
+    }
+    let mut cases = vec![CaseResult {
+        case: admission::REQUEST_CONFORMANCE.to_owned(),
+        status: status_of(Truth::all(findings.iter().map(|f| f.truth))),
+        findings,
+    }];
+    let expected = fixtures::expected("codex-exec");
+    for class in fixtures::CASES {
+        let finding = replay_finding(Transport::Exec, "codex-exec", class, version, &expected);
+        cases.push(CaseResult {
+            case: admission::replay_case(class),
+            status: status_of(finding.truth),
+            findings: vec![finding],
+        });
+    }
+    cases
 }
 
 /// A case's status from its checks: all yes is PASS, any no FAIL, else NOT_RUN.
