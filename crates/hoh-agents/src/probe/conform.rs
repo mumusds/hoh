@@ -18,6 +18,10 @@ pub struct Conformance {
     /// What the tested App Server schema said for the public groups (docs/adr/ADR-043.md decisions 2 and 3): the
     /// families it selects and their closed comparison; `None` without a schema reading.
     pub public: Option<crate::compat::public::SchemaFacts>,
+    /// On an App Server entry: the same implementation's exec launches of the six cases, each argv built by
+    /// `codex::exec_args` from its tested `exec --help` and `exec resume --help` (docs/adr/ADR-043.md decision 1,
+    /// `supplemental/exec/request_conformance`); `None` when the probe checked none.
+    pub exec: Option<Box<Conformance>>,
 }
 
 impl Conformance {
@@ -37,6 +41,9 @@ impl Conformance {
         }
         if other.public.is_some() {
             self.public = other.public;
+        }
+        if other.exec.is_some() {
+            self.exec = other.exec;
         }
     }
 }

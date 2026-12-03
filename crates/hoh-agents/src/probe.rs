@@ -648,6 +648,14 @@ fn probe_codex(
             Ok((schema, mut conformance)) => {
                 if let Some(plan) = app_server_plan {
                     conformance.merge(conform::app_server_launch(plan, &top_text, &app_text));
+                    // exec's supplemental request conformance (docs/adr/ADR-043.md decision 1): the same
+                    // implementation's exec launches, against its own exec helps, read with the same limits.
+                    if let Some(exec_text) = &exec_text {
+                        let exec_plan = crate::compat::suite::plan("codex-exec");
+                        conformance.exec = Some(Box::new(conform::exec(
+                            &exec_plan, launcher, env, &top_text, exec_text,
+                        )?));
+                    }
                 }
                 help.extend_from_slice(&app);
                 set(caps, "structured_events", true);

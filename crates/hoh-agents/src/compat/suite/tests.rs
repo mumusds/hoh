@@ -5,7 +5,7 @@
 //! where a counter-example says.
 
 use super::*;
-use crate::compat::{CompatManifest, verdict};
+use crate::compat::{CompatManifest, admission, verdict};
 use hoh_core::staffing::Compat;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -86,6 +86,25 @@ impl Bin {
             &format!(
                 "#!/bin/sh\ncase \"$1\" in\n --version) echo 'codex-cli 0.166.0';;\n --help) cat '{f}/help.txt';;\n \
                  exec) [ \"$2\" = --help ] && cat '{f}/help-exec.txt';;\n \
+                 app-server) case \"$2\" in\n  --help) cat '{f}/help-app-server.txt';;\n  \
+                 generate-json-schema) [ \"$3\" = --out ] && mkdir -p \"$4\" && cp -R '{export}/.' \"$4/\";;\n  \
+                 *) exit 2;;\n esac;;\n *) echo \"unknown command $1\" >&2; exit 2;;\nesac\n",
+                f = f.display(),
+                export = export.display()
+            ),
+        )
+    }
+
+    /// [`Bin::codex`] whose `exec resume --help` (not recorded) is the recorded `exec --help`, which declares every
+    /// option a resumed exec turn passes: exec's supplemental request conformance can hold.
+    fn codex_with_exec_resume(&self, export: &Path) -> R {
+        let f = protocol().join("codex/0.166.0");
+        self.script(
+            "codex",
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n --version) echo 'codex-cli 0.166.0';;\n --help) cat '{f}/help.txt';;\n \
+                 exec) case \"$2\" in\n  --help) cat '{f}/help-exec.txt';;\n  \
+                 resume) [ \"$3\" = --help ] && cat '{f}/help-exec.txt';;\n  *) exit 2;;\n esac;;\n \
                  app-server) case \"$2\" in\n  --help) cat '{f}/help-app-server.txt';;\n  \
                  generate-json-schema) [ \"$3\" = --out ] && mkdir -p \"$4\" && cp -R '{export}/.' \"$4/\";;\n  \
                  *) exit 2;;\n esac;;\n *) echo \"unknown command $1\" >&2; exit 2;;\nesac\n",
@@ -212,6 +231,7 @@ fn every_case(transport: Transport) -> Vec<String> {
     cases.extend(public_cases(transport));
     if transport == Transport::AppServer {
         cases.extend(public_cases(Transport::Exec));
+        cases.extend(admission::supplemental_cases());
     }
     cases
 }
@@ -975,5 +995,90 @@ fn test_027_01_an_export_without_a_unique_family_records_only_the_sentinel() -> 
         public::summarize(&cases, Transport::AppServer).status,
         SuiteStatus::NotRun
     );
+    Ok(())
+}
+
+#[test]
+fn test_011_05_an_app_server_suite_records_the_supplemental_exec_group() -> R {
+    // decision 1's supplementary branch: an App Server entry's suite records the same implementation's exec request
+    // conformance and six exec replays, apart from suite.status. With exec's resume help answered they all PASS and
+    // exec is admitted with exec's own public group; without it the resumed exec launches are refused by the
+    // builder (FAIL): suite.status and the verdict stay, exec is unsupported, the App Server stays admitted, and a
+    // core failure's reason never lists a supplemental case.
+    let admitted = |looked: &AgentEntry, entry: &AgentEntry| {
+        admission::Admission::of(
+            Some(&manifest(Agent::Codex, entry)),
+            Agent::Codex,
+            looked,
+            &SUITE_SET_SHA256,
+            None,
+        )
+    };
+    let bin = Bin::new()?;
+    bin.codex_with_exec_resume(&bin.export(|_| {})?)?;
+    let (looked, ran) = bin.suite(Agent::Codex)?;
+    let result = ran?;
+    assert_eq!(looked.transport, Transport::AppServer);
+    assert_eq!(names(&result), every_case(Transport::AppServer));
+    for case in admission::supplemental_cases() {
+        let c = result.case(&case).expect("the supplemental case");
+        assert_eq!(c.status, SuiteStatus::Pass, "{case}: {:#?}", c.findings);
+    }
+    assert_eq!(result.entry.suite.status, SuiteStatus::Pass);
+    let both = admitted(&looked, &result.entry);
+    assert_eq!(
+        both.grant(Transport::Exec)
+            .granted()
+            .map(|g| g.family_id.clone())
+            .as_deref(),
+        Some("codex-exec-v1")
+    );
+    let bin = Bin::new()?;
+    bin.codex(&bin.export(|_| {})?)?;
+    let (looked, ran) = bin.suite(Agent::Codex)?;
+    let result = ran?;
+    let conformance = result
+        .case(admission::REQUEST_CONFORMANCE)
+        .expect("the request conformance");
+    assert_eq!(
+        conformance.status,
+        SuiteStatus::Fail,
+        "{:#?}",
+        conformance.findings
+    );
+    assert!(
+        conformance
+            .findings
+            .iter()
+            .any(|f| f.truth == Truth::No && f.detail.contains("resume")),
+        "{:#?}",
+        conformance.findings
+    );
+    assert_eq!(result.entry.suite.status, SuiteStatus::Pass);
+    let app_only = admitted(&looked, &result.entry);
+    assert_eq!(app_only.verdict(), &Compat::Verified);
+    assert!(app_only.grant(Transport::AppServer).granted().is_some());
+    let exec = app_only.grant(Transport::Exec);
+    let unverified = exec.unverified().expect("exec unsupported");
+    assert_eq!(unverified.failed, [admission::REQUEST_CONFORMANCE]);
+    let mut failed = result.entry.clone();
+    failed.suite.status = SuiteStatus::Fail;
+    for c in failed.suite.cases.as_mut().expect("cases") {
+        if c.case == "tool" {
+            c.status = SuiteStatus::Fail;
+        }
+    }
+    match verdict(
+        Some(&manifest(Agent::Codex, &failed)),
+        "codex",
+        &looked,
+        &SUITE_SET_SHA256,
+    ) {
+        Compat::Failed(why) => {
+            assert!(why.contains("tool"), "{why}");
+            assert!(!why.contains("supplemental/"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
     Ok(())
 }
