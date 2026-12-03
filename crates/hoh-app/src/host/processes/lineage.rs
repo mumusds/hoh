@@ -241,8 +241,13 @@ impl Pin for Pidfd {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        !matches!(rustix::event::poll(&mut fds, Some(&none)), Ok(n) if n > 0)
+        confirmed(rustix::event::poll(&mut fds, Some(&none)))
     }
+}
+
+/// Whether a zero-timeout poll of a held process's pidfd for readability confirms it has not exited.
+fn confirmed(polled: rustix::io::Result<usize>) -> bool {
+    !matches!(polled, Ok(n) if n > 0)
 }
 
 impl Pinner for Pidfds {
@@ -1607,6 +1612,37 @@ mod tests {
                 .iter()
                 .all(|c| !c.chars().any(char::is_control) && c.chars().count() <= 16)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_hold_confirms_its_process_alive_only_by_a_poll_that_ran_and_found_its_pidfd_not_readable()
+    {
+        // DCF35I-201: a link counts only when the child's hold shows it has not exited. A poll that failed shows
+        // nothing: the link is not confirmed, so the walk goes again (and fails closed after WALKS_AT_MOST), as no
+        // error ever accepts a link.
+        assert!(confirmed(Ok(0)));
+        assert!(!confirmed(Ok(1)));
+        for errno in [
+            rustix::io::Errno::INTR,
+            rustix::io::Errno::NOMEM,
+            rustix::io::Errno::INVAL,
+            rustix::io::Errno::FAULT,
+        ] {
+            assert!(!confirmed(Err(errno)), "{errno:?} confirmed the link");
+        }
+    }
+
+    #[test]
+    fn a_pidfd_hold_says_alive_until_its_process_exits() -> R {
+        // The real hold's wiring ([`Pidfds`]): a child of this test, alive, then killed and waited for.
+        let mut child = std::process::Command::new("sleep").arg("60").spawn()?;
+        let held = Pidfds.pin(child.id());
+        let before = held.as_ref().map(|h| h.alive()).ok();
+        child.kill()?;
+        child.wait()?;
+        let after = held.as_ref().map(|h| h.alive()).ok();
+        assert_eq!((before, after), (Some(true), Some(false)));
         Ok(())
     }
 }
