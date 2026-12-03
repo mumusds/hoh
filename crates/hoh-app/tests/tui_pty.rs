@@ -5163,7 +5163,7 @@ fn a_detach_probe_names_this_attempts_waiting_section() {
 #[cfg(debug_assertions)]
 #[test]
 fn test_010_03_detach_completes_before_the_writer_releases_or_times_out() -> R {
-    detach_before_the_writer_settles(false)
+    detach_before_the_writer_settles(DetachCase::Plain)
 }
 
 /// FLAKE-9 (PR #174, product job: "the writer timed out before detach"). The same W4/T5 case
@@ -5174,13 +5174,68 @@ fn test_010_03_detach_completes_before_the_writer_releases_or_times_out() -> R {
 #[cfg(debug_assertions)]
 #[test]
 fn test_010_03_detach_section_holds_when_the_probe_is_read_late() -> R {
-    detach_before_the_writer_settles(true)
+    detach_before_the_writer_settles(DetachCase::Late)
 }
 
-/// The W4/T5 detach case. `late`: the test reads the probe only once the pause has written its
-/// `waiting` (FLAKE-9).
+/// DC-FLAKE9 (FLAKE9-100/101, PR #174's product job). The same W4/T5 case when one of the host's
+/// own jobs (its 200 ms input sweep) already waits in the held lock before the Enter sends the
+/// pause, as in CI. The pause queues behind that job and enters the lock only when the job times
+/// out; the Enter is sent 2.5 s into that job's wait so the pause still has budget of its own
+/// then. Detach is measured against the pause's own section, never the other job's.
 #[cfg(debug_assertions)]
-fn detach_before_the_writer_settles(late: bool) -> R {
+#[test]
+fn test_010_03_detach_holds_when_a_host_job_waits_in_the_lock_first() -> R {
+    detach_before_the_writer_settles(DetachCase::HostJobFirst)
+}
+
+/// What the W4/T5 detach case does around the Enter that sends the pause.
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetachCase {
+    /// The pause is sent at once.
+    Plain,
+    /// The test reads the probe only once the pause has written its `waiting` (FLAKE-9).
+    Late,
+    /// A job of the host's own waits in the held lock before the pause is sent (DC-FLAKE9).
+    HostJobFirst,
+}
+
+/// Until a job the host started on its own waits in the held lock, 2.5 to 4 s into that job's
+/// 5 s budget (DC-FLAKE9). `at_lock`: the probe's line count when the outside lock was taken;
+/// the test has sent nothing since, so a `waiting` after it is not the test's request.
+#[cfg(debug_assertions)]
+fn s4_wait_host_job_in_the_lock(probe: &Path, at_lock: usize) -> R {
+    let end = std::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let text = probe_text(probe);
+        let lines: Vec<&str> = text.lines().collect();
+        let waiting = (at_lock..lines.len())
+            .rev()
+            .find(|&at| lines[at] == "waiting");
+        let entered = waiting.and_then(|at| {
+            lines[..at]
+                .iter()
+                .rev()
+                .find_map(|line| line.strip_prefix("entered "))
+                .and_then(|raw| raw.parse::<u128>().ok())
+                .filter(|_| !lines[at..].contains(&"timeout"))
+        });
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis();
+        if entered.is_some_and(|millis| (2_500..4_000).contains(&now.saturating_sub(millis))) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= end {
+            return Err(format!("no job of the host's waited in the lock:\n{text}").into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The W4/T5 detach case (see [`DetachCase`]).
+#[cfg(debug_assertions)]
+fn detach_before_the_writer_settles(case: DetachCase) -> R {
     let _slot = s4_slot();
     let dir = tempfile::Builder::new()
         .prefix("m4t02-s4-detach-")
@@ -5209,6 +5264,7 @@ fn detach_before_the_writer_settles(late: bool) -> R {
         ],
     )?;
     let mut holder = hold_immediate(&project.join(".hoh/state.db"))?;
+    let at_lock = probe_text(&probe).lines().count();
     let from = session.pty.output().len();
     session.pty.send(b"\x03")?;
     session.pty.wait_for("暂停", from, WAIT)?;
@@ -5217,13 +5273,16 @@ fn detach_before_the_writer_settles(late: bool) -> R {
     pty::screen_until(&session.pty, 30, 100, WAIT, |screen| {
         screen.contains("> 暂停")
     })?;
+    if case == DetachCase::HostJobFirst {
+        s4_wait_host_job_in_the_lock(&probe, at_lock)?;
+    }
     // This attempt's section of the probe is what it gains after this point, taken before the
     // Enter sends the pause (M4T02S4-502, ADR-041 decision 54). Taken after it, a test thread
     // that runs again only once the pause has written `entered`/`waiting` put them into
     // `before`, and the loop named the client's retry after the 5 s `timeout` (FLAKE-9).
     let before = probe_text(&probe);
     session.pty.send(b"\r")?;
-    if late {
+    if case == DetachCase::Late {
         s4_wait_writer_waiting(&probe, before.lines().count())?;
     }
     let end = std::time::Instant::now() + Duration::from_secs(8);
