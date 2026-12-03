@@ -1,0 +1,11 @@
+{
+  "source": "synthetic",
+  "recorded": false,
+  "file": "exec-resume-help.synthetic.txt",
+  "sha256": "2e9dbf4dbed4b405b1a5938236ac145aba31b3c2ab7a704a744110e42e38777a",
+  "stands_for": ["codex", "exec", "resume", "--help"],
+  "written_by": "hand, M4-T11 S1-d fix 1 (T11S1D-106); no agent CLI was run",
+  "declares": ["-m, --model <MODEL>", "--dangerously-bypass-approvals-and-sandbox", "--json"],
+  "why": "No codex `exec resume --help` is recorded (0.166.0 or 0.171.0). Test fakes answer that command with this minimal help, which declares only the options HoH's builder passes to a resumed exec turn, instead of the recorded `exec --help`.",
+  "real_help": "Recorded in M4-T11 S2 (help only, no model call); until then exec's supplementary branch on a real codex is unverified."
+}
