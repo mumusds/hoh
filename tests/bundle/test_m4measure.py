@@ -3466,8 +3466,7 @@ class CloneProject(unittest.TestCase):
         _root2,_h,project2=self.store([('p-fixture','/prepared/R/project',1,'now')])
         clients=[]
         launch=backfill.Launch(client=lambda ledger:clients.append(1),unit=lambda pid:{},stop=lambda:{})
-        rec=backfill.subcase('backfill-normal',project2,launch,kill_it=False,out=None,helper=helper,rebind=True,
-                             deadline=backfill.mono()+5)
+        rec=backfill.subcase('backfill-normal',project2,launch,kill_it=False,out=None,helper=helper,rebind=True)
         self.assertEqual((rec['status'],rec['reason']),('FAIL','BACKFILL_CLONE_PROJECT'),rec)
         self.assertEqual(clients,[]);self.assertEqual(rec['project_row']['integrity']['ok'],False)
     def test_rebind_records_header_bytes_18_19_and_the_page_count_before_and_after(self):
@@ -3506,8 +3505,7 @@ class CloneProject(unittest.TestCase):
         _root,helper,project=self.store([('p-fixture','/prepared/R/project',1,'now'),('p-new','/clone/project',1,'now')])
         clients=[]
         launch=backfill.Launch(client=lambda ledger:clients.append(1),unit=lambda pid:{},stop=lambda:{})
-        rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True,
-                             deadline=backfill.mono()+5)
+        rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True)
         self.assertEqual((rec['status'],rec['reason']),('FAIL','BACKFILL_CLONE_PROJECT'),rec)
         self.assertEqual(clients,[]);self.assertNotIn('project_row',rec)
     def test_subcase_records_the_rebind_and_checks_the_started_host(self):
@@ -3518,11 +3516,15 @@ class CloneProject(unittest.TestCase):
         launch=backfill.Launch(client=lambda ledger:types.SimpleNamespace(poll=lambda:0,result=lambda:(0,'')),
                                unit=lambda pid:{'MainPID':str(pid)},stop=lambda:stops.append(1) or {'exit':0})
         ready={'identity':(os.getpid(),'1','b'),'host':{'project_id':'p-other','host_epoch':1},'ready_mono':backfill.mono()}
+        # Complete on the host.log index_ready=true event instead of waiting for an artificial 0.3 s deadline
+        # that raced four Python helper spawns under load (FLAKE-12).
+        (project/'.hoh/host.log').write_text(''.join(
+            f'ui.backfill.{k} host_pid={os.getpid()} host_start_time=1 boot_id=b generation=1 indexed_through={t} '
+            f'target_watermark=1 index_ready={r}\n' for k,t,r in (('begin',0,'false'),('progress',1,'true'))))
         with mock.patch.object(backfill,'wait_ready',return_value=ready):
-            rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True,
-                                 deadline=backfill.mono()+0.3)
+            rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True)
         self.assertEqual(rec['project_row']['after']['repo_path'],os.path.realpath(project))
-        self.assertIn('BACKFILL_CLONE_PROJECT',[b['code'] for b in rec['failures']],rec['failures'])
+        self.assertEqual([b['code'] for b in rec['failures']],['BACKFILL_CLONE_PROJECT'],rec['failures'])
         self.assertEqual(rec['project_row']['after_start'][0]['host_project_id'],'p-other');self.assertEqual(stops,[1])
     def test_the_release_phase_rebinds_each_clone_outside_the_fixture_root(self):
         import backfill,types
@@ -3686,14 +3688,15 @@ class OutboxInvariants(unittest.TestCase):
             return types.SimpleNamespace(poll=lambda:0,result=lambda:(0,''))
         launch=backfill.Launch(client=client,unit=lambda pid:{'MainPID':str(pid)},stop=lambda:{'exit':0})
         ready={'identity':(os.getpid(),'1','b'),'host':{'project_id':'p-fixture','host_epoch':2},'ready_mono':backfill.mono()}
-        # The host's begin and ready lines, so the reads after the stop run inside the deadline they are clamped to
-        # (pattern a), not after it.
+        # The host's begin and ready lines let subcase complete on the index_ready=true event without
+        # waiting for a deadline; use subcase's default BACKFILL_S budget rather than a 3 s wall-clock
+        # cap that raced 55 Python helper spawns under load (FLAKE-12).
         (project/'.hoh/host.log').write_text(''.join(
             f'ui.backfill.{k} host_pid={os.getpid()} host_start_time=1 boot_id=b generation=1 indexed_through={t} '
             f'target_watermark=1 index_ready={r}\n' for k,t,r in (('begin',0,'false'),('progress',1,'true'))))
         with mock.patch.object(backfill,'wait_ready',return_value=ready):
             rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True,
-                                 fixture_readback=readback,deadline=backfill.mono()+3)
+                                 fixture_readback=readback)
         self.assertEqual(clients,[1])
         self.assertEqual(rec['project_row']['after']['repo_path'],os.path.realpath(project))
         self.assertEqual(rec['outbox_before']['counts'],readback['outbox_by_kind_recipient_state'])
@@ -3707,7 +3710,7 @@ class OutboxInvariants(unittest.TestCase):
         clients=[]
         launch=backfill.Launch(client=lambda ledger:clients.append(1),unit=lambda pid:{},stop=lambda:{})
         rec=backfill.subcase('backfill-normal',project,launch,kill_it=False,out=None,helper=helper,rebind=True,
-                             fixture_readback=forged,deadline=backfill.mono()+5)
+                             fixture_readback=forged)
         self.assertEqual((rec['status'],rec['reason']),('FAIL','BACKFILL_INVARIANT'),rec)
         self.assertEqual(rec['failures'][0]['field'],'outbox_before.counts')
         self.assertEqual(clients,[]);self.assertIn('project_row',rec)
