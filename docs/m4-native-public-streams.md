@@ -276,3 +276,28 @@ fixture 在族表中声明的族、transport、参考版本与 sha256，再回�
 投影帧，经真实 runner、writer 与 Persistence 只留下该块的 `public.gap` 和 `unreviewed_native_shape` 诊断（T11S1E-103）；
 其余同类回归（重开、DB_BUSY、epoch、迁移、`public_segments` 与其他决定 4 形状）归 S1-f，升级与运行中 Pending 归 S1-g，
 live 归 S2。
+
+## S1-f：经真实 runner、writer 与 Persistence 的回归（自测，非验收）
+
+M4-T11 S1-f 把 S1-c..S1-e 只在规范化器/核心层证明的判据接到真实链路：fake CLI → 产品 runner → host 公开排水 →
+writer → 项目数据库，断言只读持久化的行与公开对象，不注入 UI 事件（`crates/hoh-app/tests/product_public_streams/chain.rs`）。
+帧除注明的录制外都是测试内构造的 synthetic；录制逐条回放，字节不改（fake 的 `hoh_hold`/`hoh_exit` 伪记录不发送）。
+
+- 四种模式的最终回答所在投影帧带受审键集外的键；Claude 与 exec 的该帧信封上另带 M4-T09 故障夹具的 auth/env、系统提示词与
+  thinking 字段（S1-e 偏离 4 移到不投影帧上的那组字段，这里回到投影帧）：落库为一条 `unreviewed_native_shape` 诊断与该回答块
+  上一条 gap（Attempt 身份齐全，`first_offset` 等于该块已提交的字节数，`complete=false`），该块没有完整部分，字段值不进入任何
+  公开事件或对象。诊断把各发现的路径与键名写在一行里：App Server 与 Pi 的诊断写出该键名；Claude 与 exec 的发现含
+  `…/authorization: …`，形如凭据头，同一个去敏函数把整行替换为 `[redacted]`（`redacted=true`），此时诊断不再列出任何键名。App Server 与 Pi 的回答先以增量流出：已提交的前缀在 Attempt 结束前即可读到，保留尾部在流结束时也不发布。
+  同一回合的工具与用量照常落库，Attempt 正常结束。存储重开后这些行不变；同一批帧经离线受守卫核心重放（Claude、exec，
+  无合并）由同一 writer 记录，不新增行。
+- Claude `keep_alive` 只落聚合诊断（首条 count 1，结束汇总为累计数），不产生活动、用量、wait、工具或消息完成；其间运行的
+  最后活动（ui 索引的 current 事实）停在压缩（t1），结果的用量（t2）才推进它；没有 `modelUsage` 时 `context_limit` 为 null。
+- Pi 1.5.0 录制的 429 重试回合（`_provider-faults/pi/1.5.0/rpc-fault-429-retry-after`）：保持在最后一个 `auto_retry_end` 之后时
+  Attempt 仍在运行，重试活动已提交且为 current；在该处截断（`agent_settled` 之前 EOF）则 Attempt 失败，并落
+  `native_stream_unfinished` gap。重试与 `agent_end` 都不算 settled。
+- 旧补丁号列表之外的 claude 2.1.333 经自身验证后，其录制的读文件回合经真实链路落库；报告 0.171.0 的 codex（录制的 help 与
+  App Server schema）照常运行，App Server 公开组 NOT_RUN（`schema_closed`），只落 `public_stream_unsupported` 诊断，正文含
+  版本、transport 与用例名。
+
+未经 runner 证明、留给后续切片：运行中 Rebind 后旧 epoch 不更新当前活动（S1-g；writer 层由 `delivery_public` 的测试证明）；
+DB_BUSY 不计 inactivity 已由 M4-T09 的集成测试经 runner 证明，本切片未新增；live 归 S2。

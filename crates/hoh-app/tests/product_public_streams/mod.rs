@@ -1,5 +1,6 @@
 //! Included by product integration; protocol fakes drive the actual runner and writer, never live agents.
 use super::*;
+mod chain;
 const SECRET: &str = "M4T09_NATIVE_FAULT_SECRET_c17d40b2";
 fn public_fixture(mode: &str) -> R<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -78,7 +79,11 @@ fn public_fixture(mode: &str) -> R<String> {
 /// The body of the frame [`public_fixture`] gives a key outside its family's reviewed set (T11S1E-103).
 const REJECTED: &str = "S1E_REJECTED_BODY";
 fn install_public_fixtures(world: &World) -> R {
-    let claude = public_fixture("claude")?;
+    install_fixtures_with(world, &public_fixture)
+}
+/// [`install_public_fixtures`] with each mode's turn from `frames` (called with a mode as [`public_fixture`] is).
+fn install_fixtures_with(world: &World, frames: &dyn Fn(&str) -> R<String>) -> R {
+    let claude = frames("claude")?;
     let file = world.bin().join("claude.d/public.jsonl");
     std::fs::write(file, &claude)?;
     world.script(
@@ -87,16 +92,13 @@ fn install_public_fixtures(world: &World) -> R {
             .claude_body(None)?
             .replace("$f/success/stdout.jsonl", "$d/public.jsonl"),
     )?;
-    std::fs::write(
-        world.bin().join("codex.d/frames.jsonl"),
-        public_fixture("codex")?,
-    )?;
+    std::fs::write(world.bin().join("codex.d/frames.jsonl"), frames("codex")?)?;
     std::fs::write(
         world.bin().join("codex.d/requests.json"),
         json!({"0":"initialize","1":"thread/start","2":"turn/start"}).to_string(),
     )?;
     let exec = world.bin().join("codex.d/public-exec.jsonl");
-    std::fs::write(&exec, public_fixture("codex-exec")?)?;
+    std::fs::write(&exec, frames("codex-exec")?)?;
     // An exec turn of an App Server entry is admitted by the same implementation's exec groups (docs/adr/ADR-043.md
     // decision 1), whose request conformance reads `exec resume --help`. None is recorded (M4-T11 S2 records the real
     // one): the fake answers with the synthetic minimal help, marked so in its file name and provenance (T11S1D-106).
@@ -116,7 +118,7 @@ fn install_public_fixtures(world: &World) -> R {
             ),
         );
     std::fs::write(world.bin().join("codex"), codex)?;
-    std::fs::write(world.bin().join("pi.d/frames.jsonl"), public_fixture("pi")?)?;
+    std::fs::write(world.bin().join("pi.d/frames.jsonl"), frames("pi")?)?;
     std::fs::write(
         world.bin().join("pi.d/commands.json"),
         json!({"hoh-state-1":"get_state","hoh-prompt-2":"prompt"}).to_string(),
