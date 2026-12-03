@@ -1099,6 +1099,7 @@ pub mod classify;
 pub mod identity;
 pub mod issues;
 pub mod report;
+pub mod requirement_progress;
 pub mod spec_report;
 
 /// An Issue's fingerprint without a locator (a change request's, docs/adr/ADR-028.md decision 13): see
