@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+pub mod admission;
 mod definition;
 pub mod fixtures;
 pub mod public;
