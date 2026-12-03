@@ -45,10 +45,38 @@ fn public_fixture(mode: &str) -> R<String> {
             frame["system_prompt"] = json!(SECRET);
             frame["thinking"] = json!(SECRET);
         }
+        // T11S1E-103: after the tool end, one projected frame of a block of its own carries a key outside the reviewed
+        // set (its value the secret), so the reject path runs through the real runner, writer and Persistence: only a
+        // public.gap on that block and the unreviewed_native_shape diagnostic. S1-f adds the rest of this path's
+        // regressions (reopen, DB_BUSY, epoch, migration, public_segments) and the other decision 4 shapes.
+        let tool_end = frame["type"] == "user"
+            || (frame["method"] == "item/completed"
+                && frame["params"]["item"]["type"] == "commandExecution")
+            || (frame["type"] == "item.completed" && frame["item"]["type"] == "command_execution")
+            || frame["type"] == "tool_execution_end";
         out.push_str(&format!("{frame}\n"));
+        if tool_end {
+            let rejected = match mode {
+                "claude" => {
+                    json!({"type":"assistant","uuid":"s1e-unreviewed","message":{"id":"s1e-unreviewed","content":[{"type":"text","text":REJECTED}]},"x_s1e_unreviewed":SECRET})
+                }
+                "codex" => {
+                    json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":"s1e-unreviewed","text":REJECTED,"x_s1e_unreviewed":SECRET}}})
+                }
+                "codex-exec" => {
+                    json!({"type":"item.completed","item":{"id":"s1e-unreviewed","type":"agent_message","text":REJECTED,"x_s1e_unreviewed":SECRET}})
+                }
+                _ => {
+                    json!({"type":"tool_execution_end","toolCallId":"s1e-unreviewed","toolName":"bash","result":{"content":[{"type":"text","text":REJECTED}]},"isError":false,"x_s1e_unreviewed":SECRET})
+                }
+            };
+            out.push_str(&format!("{rejected}\n"));
+        }
     }
     Ok(out)
 }
+/// The body of the frame [`public_fixture`] gives a key outside its family's reviewed set (T11S1E-103).
+const REJECTED: &str = "S1E_REJECTED_BODY";
 fn install_public_fixtures(world: &World) -> R {
     let claude = public_fixture("claude")?;
     let file = world.bin().join("claude.d/public.jsonl");
@@ -254,6 +282,39 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
                     "SELECT count(*) FROM public_native_parts WHERE attempt_id='PUBLIC/attempt-1'"
                 )?,
                 "0"
+            );
+            // T11S1E-103: the frame with the unreviewed key left one gap on its block and nothing else there, the
+            // diagnostic names the key, and neither its body nor the secret it carried was persisted.
+            let rejected: Vec<&Value> = rows
+                .iter()
+                .filter(|r| {
+                    r["kind"] == "public.gap"
+                        && r["payload"]["reason"] == "unreviewed_native_shape"
+                })
+                .collect();
+            assert_eq!(rejected.len(), 1, "{mode}: one gap on the rejected frame's block: {raw}");
+            let gap = &rejected[0]["payload"];
+            assert!(
+                gap["native_item_id"]
+                    .as_str()
+                    .is_some_and(|id| id.contains("s1e-unreviewed")),
+                "{mode}: the gap names the rejected block: {gap}"
+            );
+            assert_eq!(gap["complete"], false);
+            assert!(
+                rows.iter()
+                    .filter(|r| r["payload"]["block_id"] == gap["block_id"])
+                    .all(|r| r["kind"] == "public.gap"),
+                "{mode}: no message or tool event on the rejected block: {raw}"
+            );
+            assert!(!raw.contains(REJECTED), "{mode}: the rejected body is not published");
+            assert!(
+                rows.iter().any(|r| r["kind"] == "public.diagnostic"
+                    && r["payload"]["activity"] == "unreviewed_native_shape"
+                    && r["payload"]["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("x_s1e_unreviewed: key outside the reviewed set"))),
+                "{mode}: the unreviewed_native_shape diagnostic: {raw}"
             );
             let summary = json!({
                 "ordered": [

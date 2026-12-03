@@ -266,5 +266,7 @@ fixture 在族表中声明的族、transport、参考版本与 sha256，再回�
 - 重复正文不同 id 各成一块；同一接收 offset 或同一原生身份的重放在守卫之前即被丢弃，不会重复诊断或 gap。
 
 受审键集新增 `required` 成员，四族表与 `families.json` 的摘要随之更新，`mapping_revision` 未变（套件摘要已因规范化器、
-键集与公开 fixture 变化而改变）。各族 `malformed` 合成用例的预期改为上述诊断与 gap。真实 runner/Persistence 链路的
-同类回归归 S1-f，升级与运行中 Pending 归 S1-g，live 归 S2。
+键集与公开 fixture 变化而改变）。各族 `malformed` 合成用例的预期改为上述诊断与 gap。真实 runner/Persistence 链路：
+`product_public_streams` 的公开 fixture 在工具结束之后加一帧带未审键的投影帧，经真实 runner、writer 与 Persistence 只留下
+该块的 `public.gap` 和 `unreviewed_native_shape` 诊断（T11S1E-103）；其余同类回归（重开、DB_BUSY、epoch、迁移、
+`public_segments` 与其他决定 4 形状）归 S1-f，升级与运行中 Pending 归 S1-g，live 归 S2。
