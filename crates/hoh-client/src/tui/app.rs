@@ -7,6 +7,7 @@
 //! loop does in order. The Ctrl+C choice offers only "脱离" with no run attached; attached (docs/adr/ADR-021.md decision
 //! 10) the run's events are shown and counted on the status bar, and the choice also offers "暂停" and "取消任务".
 
+use super::actions::{ACTIONS, Action};
 use super::editor::{Editor, cells as grapheme_cells};
 use super::history::History;
 use ratatui::Frame;
@@ -424,6 +425,9 @@ struct FrameBody {
     /// Where the search layer draws. None on a 1×1 frame.
     search_row: Option<Rect>,
     top: Rect,
+    /// The Workspace's team summary under the top bar (standard frames only), with its rows.
+    band: Rect,
+    band_lines: Vec<String>,
     editor: Rect,
     status: Rect,
 }
@@ -441,6 +445,8 @@ impl Default for FrameBody {
             page: 0,
             search_row: None,
             top: Rect::default(),
+            band: Rect::default(),
+            band_lines: Vec::new(),
             editor: Rect::default(),
             status: Rect::default(),
         }
@@ -1022,8 +1028,146 @@ const RUN_CHOICES: &[(&str, Exit)] = &[
     ("取消任务", Exit::Cancel),
 ];
 
-/// Ctrl+P (ADR-041). Client state only: nothing here is posted.
-const PALETTE: &[&str] = &["工作区", "团队", "聚焦", "分屏", "状态"];
+/// The shortest standard frame that shows the Workspace's team summary (CTO Q14). Below it the
+/// body keeps the rows a 24-row terminal had before S5 (ADR-041 decision 63).
+const TEAM_BAND_MIN_ROWS: u16 = 30;
+
+/// A list the Run's host keeps behind a read-only route (CR-028 §4: Task/Issue/Evidence drawers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerKind {
+    Task,
+    Issue,
+    Evidence,
+}
+
+impl DrawerKind {
+    /// The route segment under `/v1/runs/{run_id}/`.
+    pub fn route(self) -> &'static str {
+        match self {
+            DrawerKind::Task => "tasks",
+            DrawerKind::Issue => "issues",
+            DrawerKind::Evidence => "evidence",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            DrawerKind::Task => "Task 清单",
+            DrawerKind::Issue => "Issue 清单",
+            DrawerKind::Evidence => "Evidence 清单",
+        }
+    }
+}
+
+/// One drawer read the event loop owes after the frame: a GET, never a POST.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawerRead {
+    pub run_id: String,
+    pub kind: DrawerKind,
+}
+
+/// The open drawer: its first page as the host answered it, or why it could not be read.
+#[derive(Debug, Clone)]
+struct Drawer {
+    read: DrawerRead,
+    page: Option<Result<Value, String>>,
+    scroll: usize,
+}
+
+/// One drawer row: the host's id, state and evidence reference of `item`, as the route gave it.
+/// A missing field is `无`; host text goes through [`super::fold::visible`].
+fn drawer_row(kind: DrawerKind, item: &Value) -> String {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map(super::fold::visible)
+            .unwrap_or_else(|| "无".to_owned())
+    };
+    match kind {
+        DrawerKind::Task => format!(
+            "{} · {} · {} · lease {}",
+            text(&item["task_id"]),
+            text(&item["state"]),
+            text(&item["role"]),
+            text(&item["lease_holder"])
+        ),
+        DrawerKind::Issue => format!(
+            "{} · {} · {} · 报告 {} · finding {}",
+            text(&item["issue_id"]),
+            text(&item["severity"]),
+            text(&item["state"]),
+            text(&item["report_id"]),
+            text(&item["finding_id"])
+        ),
+        DrawerKind::Evidence => format!(
+            "{} · {} · {} · {} · 产物 {} {}",
+            text(&item["evidence_id"]),
+            text(&item["candidate_id"]),
+            text(&item["check_id"]),
+            text(&item["outcome"]),
+            text(&item["artifact"]["sha256"]),
+            text(&item["artifact"]["path"])
+        ),
+    }
+}
+
+/// What a task, attempt, candidate, plan or public activity event says beyond its kind: the ids
+/// it names and the state it moves to, as committed. `None` for other kinds.
+fn activity_detail(kind: &str, payload: &Value) -> Option<String> {
+    let text = |value: &Value| value.as_str().map(super::fold::visible);
+    let moved = || match (text(&payload["from"]), text(&payload["to"])) {
+        (Some(from), Some(to)) => Some(format!("{from}→{to}")),
+        (None, Some(to)) => Some(format!("→{to}")),
+        _ => text(&payload["state"]),
+    };
+    let parts: Vec<String> =
+        if matches!(kind, "attempt.created" | "attempt.moved" | "attempt.ended") {
+            [
+                text(&payload["attempt_id"]),
+                moved(),
+                text(&payload["task_id"]).map(|task| format!("task {task}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        } else if kind.starts_with("task.") {
+            [text(&payload["task_id"]), moved()]
+                .into_iter()
+                .flatten()
+                .collect()
+        } else if kind.starts_with("candidate.") {
+            [
+                text(&payload["candidate_id"]),
+                text(&payload["git_commit"]).map(|commit| commit.chars().take(12).collect()),
+                moved(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        } else if kind == "plan.imported" {
+            let tasks: Vec<String> = payload["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|task| text(&task["task_id"]))
+                .collect();
+            vec![format!("Task {}", tasks.join(", "))]
+        } else if kind == "public.activity" {
+            [
+                text(&payload["role"]),
+                payload["role_epoch"]
+                    .as_i64()
+                    .map(|epoch| format!("epoch {epoch}")),
+                text(&payload["activity"]),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        } else {
+            return None;
+        };
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
 
 /// Which surface the body shows. Workspace is the start; nothing is focused yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1054,6 +1198,10 @@ enum Layer {
     Detach,
     /// 1×1 Ctrl+P. One ASCII character of [`App::diagnosis`]; a larger frame draws the text.
     Diagnosis,
+    /// The current Run's `run_baseline` (B0) beside the project baseline the top bar shows.
+    Baseline,
+    /// A Task, Issue or Evidence list read from the host.
+    Drawer,
 }
 
 /// One input event. [`App::dispatch`] is the only reader (ADR-041 DC-M4T02b).
@@ -1304,6 +1452,14 @@ pub struct App {
     refusal: Option<String>,
     /// The refused submission's same-read tail is dropped, not typed (M4T02S4-104).
     drop_tail: bool,
+    /// The Workspace's team summary shows one row instead of its role rows (CTO Q14).
+    team_collapsed: bool,
+    /// First visible row of the baseline detail.
+    baseline_scroll: usize,
+    /// The open drawer, if any.
+    drawer: Option<Drawer>,
+    /// A drawer read the event loop owes after the frame.
+    pending_drawer_read: Option<DrawerRead>,
 }
 
 /// `/agent`, `@role`, plain input and a new-run goal stay in the editor until 202.
@@ -1380,6 +1536,10 @@ impl App {
             input_target: None,
             refusal: None,
             drop_tail: false,
+            team_collapsed: false,
+            baseline_scroll: 0,
+            drawer: None,
+            pending_drawer_read: None,
         }
     }
 
@@ -2083,7 +2243,18 @@ impl App {
             let line = if unknown {
                 format!("#{seq} {kind} UI_UNKNOWN_EVENT {summary}")
             } else if kind == "public.message" {
-                format!("#{seq} {kind} {summary}")
+                // A: an assistant's public message names its role before its event row.
+                match payload["speaker"].as_str() {
+                    Some("assistant") => format!(
+                        "助手 {} · #{seq} {kind} {summary}",
+                        payload["role"]
+                            .as_str()
+                            .map_or_else(|| "无".to_owned(), super::fold::visible)
+                    ),
+                    _ => format!("#{seq} {kind} {summary}"),
+                }
+            } else if let Some(detail) = activity_detail(kind, payload) {
+                format!("#{seq} {kind} {detail}")
             } else if let Some(attempt) = payload["attempt_id"].as_str()
                 && kind == "attempt.tracking"
                 && payload["tracking"] == "proc"
@@ -2804,6 +2975,71 @@ impl App {
             }
             Layer::RunPicker => self.picker_key(key),
             Layer::Diagnosis => self.diagnosis_key(key),
+            Layer::Baseline => {
+                self.baseline_key(key);
+                None
+            }
+            Layer::Drawer => {
+                self.drawer_key(key);
+                None
+            }
+        }
+    }
+
+    /// Keys of the baseline detail: arrows scroll, Esc returns to the layer below, Ctrl+P opens
+    /// the palette over it and Ctrl+C leaves through the detach choice.
+    fn baseline_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.pop_layer(Layer::Baseline),
+            KeyCode::Down => {
+                let last = self.baseline_lines().len().saturating_sub(1);
+                self.baseline_scroll = (self.baseline_scroll + 1).min(last);
+            }
+            KeyCode::Up => self.baseline_scroll = self.baseline_scroll.saturating_sub(1),
+            KeyCode::Char('c') if ctrl => {
+                self.pop_layer(Layer::Baseline);
+                self.ctrl_c();
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.palette = Some(0);
+                self.push_layer(Layer::Palette);
+            }
+            _ => {}
+        }
+    }
+
+    /// Keys of an open drawer: the same as the baseline detail. Esc closes it.
+    fn drawer_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => {
+                self.drawer = None;
+                self.pending_drawer_read = None;
+                self.pop_layer(Layer::Drawer);
+            }
+            KeyCode::Down => {
+                let last = self.drawer_lines().len().saturating_sub(1);
+                if let Some(drawer) = self.drawer.as_mut() {
+                    drawer.scroll = (drawer.scroll + 1).min(last);
+                }
+            }
+            KeyCode::Up => {
+                if let Some(drawer) = self.drawer.as_mut() {
+                    drawer.scroll = drawer.scroll.saturating_sub(1);
+                }
+            }
+            KeyCode::Char('c') if ctrl => {
+                self.drawer = None;
+                self.pending_drawer_read = None;
+                self.pop_layer(Layer::Drawer);
+                self.ctrl_c();
+            }
+            KeyCode::Char('p') if ctrl => {
+                self.palette = Some(0);
+                self.push_layer(Layer::Palette);
+            }
+            _ => {}
         }
     }
 
@@ -3345,7 +3581,9 @@ impl App {
             | Layer::Palette
             | Layer::Status
             | Layer::Target
-            | Layer::Settings => {}
+            | Layer::Settings
+            | Layer::Baseline
+            | Layer::Drawer => {}
             Layer::Search => self.paste_into_search(text),
             Layer::Question | Layer::RejectNote | Layer::Slash | Layer::Team | Layer::Focus => {
                 if self.editor_on_screen() {
@@ -3906,26 +4144,36 @@ impl App {
         self.anchor_offset = self.anchor_offset.saturating_add(1);
     }
 
+    /// Run the palette's row `selected` by its [`Action`]. Client state only: nothing is posted,
+    /// and a drawer only asks for a read-only page.
     fn apply_palette(&mut self, selected: usize) {
         self.pop_layer(Layer::Palette);
         self.palette = None;
         self.status_page = false;
         self.pop_layer(Layer::Status);
-        match PALETTE.get(selected).copied() {
-            Some("工作区") => {
+        let Some(action) = ACTIONS.get(selected).copied() else {
+            return;
+        };
+        self.apply_action(action);
+    }
+
+    /// One action of the registry. No wildcard arm: every variant is handled here.
+    fn apply_action(&mut self, action: Action) {
+        match action {
+            Action::Workspace => {
                 self.view = View::Workspace;
                 self.split = false;
                 self.focus_at = None;
                 self.pop_layer(Layer::Focus);
                 self.pop_layer(Layer::Team);
             }
-            Some("团队") => {
+            Action::Team => {
                 self.view = View::Team;
                 self.focus_at = None;
                 self.pop_layer(Layer::Focus);
                 self.push_layer(Layer::Team);
             }
-            Some("聚焦") => {
+            Action::Focus => {
                 self.view = View::Focus;
                 self.pop_layer(Layer::Team);
                 if self.focus_role.is_none() {
@@ -3936,13 +4184,51 @@ impl App {
                     self.pop_layer(Layer::Focus);
                 }
             }
-            Some("分屏") => self.split = true,
-            Some("状态") => {
+            Action::Split => self.split = true,
+            Action::Status => {
                 self.status_page = true;
                 self.status_scroll = 0;
                 self.push_layer(Layer::Status);
             }
-            _ => {}
+            Action::TeamSummary => self.team_collapsed = !self.team_collapsed,
+            Action::BaselineDetail => {
+                self.baseline_scroll = 0;
+                self.push_layer(Layer::Baseline);
+            }
+            Action::TaskDrawer => self.open_drawer(DrawerKind::Task),
+            Action::IssueDrawer => self.open_drawer(DrawerKind::Issue),
+            Action::EvidenceDrawer => self.open_drawer(DrawerKind::Evidence),
+        }
+    }
+
+    /// Open `kind`'s drawer over the body and ask the event loop for its first page. Without an
+    /// attached Run there is nothing to read: the drawer says so.
+    fn open_drawer(&mut self, kind: DrawerKind) {
+        let run_id = self.run.as_ref().map(|run| run.run_id.clone());
+        let read = DrawerRead {
+            run_id: run_id.clone().unwrap_or_default(),
+            kind,
+        };
+        self.drawer = Some(Drawer {
+            read: read.clone(),
+            page: run_id.is_none().then(|| Err("没有附着的 Run".to_owned())),
+            scroll: 0,
+        });
+        self.pending_drawer_read = run_id.is_some().then_some(read);
+        self.push_layer(Layer::Drawer);
+    }
+
+    /// The drawer read owed after this frame, taken once.
+    pub fn take_pending_drawer_read(&mut self) -> Option<DrawerRead> {
+        self.pending_drawer_read.take()
+    }
+
+    /// The host's answer to `read`. Ignored when that drawer was closed or another one opened.
+    pub fn apply_drawer_page(&mut self, read: &DrawerRead, page: Result<Value, String>) {
+        if let Some(drawer) = self.drawer.as_mut()
+            && &drawer.read == read
+        {
+            drawer.page = Some(page);
         }
     }
 
@@ -3952,7 +4238,7 @@ impl App {
         match key.code {
             KeyCode::Up => self.palette = Some(selected.saturating_sub(1)),
             KeyCode::Down => {
-                self.palette = Some((selected + 1).min(PALETTE.len().saturating_sub(1)));
+                self.palette = Some((selected + 1).min(ACTIONS.len().saturating_sub(1)));
             }
             KeyCode::Enter => {
                 self.palette = None;
@@ -4163,6 +4449,23 @@ impl App {
         lines
     }
 
+    /// The attached Run's decision rows with their basis and effects (C2, CR-051), from the
+    /// committed events folded so far.
+    fn decision_lines(&self) -> Vec<String> {
+        let Some(run) = &self.run else {
+            return Vec::new();
+        };
+        super::decisions::rows(
+            run.folded
+                .seqs
+                .iter()
+                .filter_map(|(seq, view)| view.decision.as_ref().map(|fact| (*seq, fact))),
+        )
+        .iter()
+        .flat_map(super::decisions::lines)
+        .collect()
+    }
+
     /// Typed blocks for the main pane. Run, anchor, focus and drawer rows are prefixes. The
     /// latest unsettled exchange is one block of its own text, not a pair of message indexes.
     fn body_blocks(&self, with_focus: bool) -> Vec<BodyBlock> {
@@ -4187,6 +4490,8 @@ impl App {
         if !questions.is_empty() {
             blocks.push(BodyBlock::Questions(questions));
         }
+        // Decision rows wrap like the transcript: a source id is never cut off (C2, CR-051).
+        blocks.extend(self.decision_lines().into_iter().map(BodyBlock::Notice));
         for row in &self.messages {
             blocks.push(BodyBlock::Notice(row.text.clone()));
         }
@@ -4241,6 +4546,8 @@ impl App {
                 page: laid.page,
                 search_row: None,
                 top: area,
+                band: Rect::default(),
+                band_lines: Vec::new(),
                 editor: Rect::default(),
                 status: Rect::default(),
             };
@@ -4301,12 +4608,22 @@ impl App {
                 page: laid.page,
                 search_row: (editor.height > 0).then_some(editor),
                 top,
+                band: Rect::default(),
+                band_lines: Vec::new(),
                 editor,
                 status,
             };
         }
-        let [top, body, editor, status] = Layout::vertical([
+        // The team summary takes rows only on a frame of at least TEAM_BAND_MIN_ROWS: a shorter
+        // standard frame keeps every body row for the transcript (decisions 8, 12, 22).
+        let band_lines = if area.height >= TEAM_BAND_MIN_ROWS {
+            self.team_band_lines()
+        } else {
+            Vec::new()
+        };
+        let [top, band, body, editor, status] = Layout::vertical([
             Constraint::Length(1),
+            Constraint::Length(u16::try_from(band_lines.len()).unwrap_or(0)),
             Constraint::Min(0),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -4375,6 +4692,8 @@ impl App {
             page: laid.page,
             search_row: Some(status),
             top,
+            band,
+            band_lines,
             editor,
             status,
         }
@@ -4416,6 +4735,15 @@ impl App {
             head = format!("布局 {label} │{head}");
         }
         frame.render_widget(Paragraph::new(head).style(bar), planned.top);
+        if planned.band.height > 0 {
+            // One row per line, clipped at the band's width like the top bar: no second layout.
+            let rows: Vec<Line> = planned
+                .band_lines
+                .iter()
+                .map(|row| Line::from(row.clone()))
+                .collect();
+            frame.render_widget(Paragraph::new(rows), planned.band);
+        }
         // Lines are already wrapped or cut to the pane width. A second wrap would clip the tail.
         frame.render_widget(Paragraph::new(planned.lines), planned.main);
         for (area, lines) in &planned.extras {
@@ -4548,6 +4876,8 @@ impl App {
                     | Layer::Target
                     | Layer::Detach
                     | Layer::Diagnosis
+                    | Layer::Baseline
+                    | Layer::Drawer
             )
         })
     }
@@ -4616,8 +4946,28 @@ impl App {
                             frame,
                             body,
                             " 命令面板 · ↑↓ 选择 · Enter 执行 · Esc 返回 ",
-                            PALETTE,
+                            &super::actions::palette_labels(),
                             selected,
+                        );
+                    }
+                }
+                Layer::Baseline => {
+                    Self::draw_page(
+                        frame,
+                        body,
+                        " 基线详情 · ↑↓ 滚动 · Esc 返回 ",
+                        &self.baseline_lines(),
+                        self.baseline_scroll,
+                    );
+                }
+                Layer::Drawer => {
+                    if let Some(drawer) = &self.drawer {
+                        Self::draw_page(
+                            frame,
+                            body,
+                            &format!(" {} · ↑↓ 滚动 · Esc 返回 ", drawer.read.kind.title()),
+                            &self.drawer_lines(),
+                            drawer.scroll,
                         );
                     }
                 }
@@ -4694,6 +5044,145 @@ impl App {
             return;
         }
         frame.render_widget(Paragraph::new(lines), status);
+    }
+
+    /// The Workspace's team summary (CTO Q14), one row per role as getRun's `projection.team`
+    /// gives it (the Team list's own rows): up to three rows, or two and the count of the rest.
+    /// Collapsed, one row. Nothing without an attached Run, a team, or outside the Workspace.
+    fn team_band_lines(&self) -> Vec<String> {
+        if self.view != View::Workspace || self.run.is_none() {
+            return Vec::new();
+        }
+        let members = self.members();
+        if members.is_empty() {
+            return Vec::new();
+        }
+        if self.team_collapsed {
+            return vec![format!("团队 {} 个职位 · 已收起", members.len())];
+        }
+        if members.len() <= 3 {
+            return members.iter().map(Self::member_line).collect();
+        }
+        let mut rows: Vec<String> = members.iter().take(2).map(Self::member_line).collect();
+        rows.push(format!(
+            "另 {} 个职位 · 团队视图查看全部",
+            members.len() - 2
+        ));
+        rows
+    }
+
+    /// The baseline detail: the project baseline the top bar shows (B, with its source) and this
+    /// Run's `run_baseline` (B0, M3 discovery) key by key as getRun gave it at H. B0 never
+    /// replaces the top bar's B (CR-028 §2; ADR-031 decision 13).
+    fn baseline_lines(&self) -> Vec<String> {
+        let Some(run) = &self.run else {
+            return vec!["没有附着的 Run".to_owned()];
+        };
+        let ui = &run.snapshot["projection"]["ui"];
+        let watermark = run.snapshot["watermark"]
+            .as_i64()
+            .map_or_else(|| "无".to_owned(), |h| h.to_string());
+        if ui["index_status"]["state"].as_str() == Some("rebuilding") {
+            return vec![
+                "项目基线（顶部）：重建中".to_owned(),
+                format!("本 Run 的 run.baseline（@H{watermark}）：重建中"),
+            ];
+        }
+        let text = |value: &Value| {
+            value
+                .as_str()
+                .map(super::fold::visible)
+                .unwrap_or_else(|| "无".to_owned())
+        };
+        let mut lines = vec![format!(
+            "项目基线（顶部）：{} · 来源 {}",
+            text(&ui["baseline"]["commit"]),
+            text(&ui["baseline"]["source"])
+        )];
+        match ui["run_baseline"].as_object() {
+            Some(fields) => {
+                lines.push(format!("本 Run 的 run.baseline（@H{watermark}）："));
+                lines.push(format!("head {}", text(&ui["run_baseline"]["head"])));
+                for (key, value) in fields.iter().filter(|(key, _)| *key != "head") {
+                    let shown = match value {
+                        Value::String(value) => super::fold::visible(value),
+                        other => super::fold::visible(&other.to_string()),
+                    };
+                    lines.push(format!("{} {shown}", super::fold::visible(key)));
+                }
+            }
+            None => lines.push(format!("本 Run 的 run.baseline（@H{watermark}）：无")),
+        }
+        lines
+    }
+
+    /// The open drawer's rows: for Tasks first `ui.task` at getRun's H (or 无 with no RUNNING
+    /// Task), then the page the route gave, each item with its host id, state and evidence
+    /// reference. A failed read says why; nothing is invented.
+    fn drawer_lines(&self) -> Vec<String> {
+        let Some(drawer) = &self.drawer else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        if drawer.read.kind == DrawerKind::Task
+            && let Some(run) = &self.run
+        {
+            let ui = &run.snapshot["projection"]["ui"];
+            let watermark = run.snapshot["watermark"]
+                .as_i64()
+                .map_or_else(|| "无".to_owned(), |h| h.to_string());
+            let current = if ui["index_status"]["state"].as_str() == Some("rebuilding") {
+                "重建中".to_owned()
+            } else if let Some(task) = ui["task"]["task_id"].as_str() {
+                format!(
+                    "{} · {}",
+                    super::fold::visible(task),
+                    ui["task"]["phase"]
+                        .as_str()
+                        .map_or_else(|| "无".to_owned(), super::fold::visible)
+                )
+            } else if ui.is_object() {
+                "无".to_owned()
+            } else {
+                "unknown".to_owned()
+            };
+            lines.push(format!("当前 Task（ui.task @H{watermark}）：{current}"));
+        }
+        match &drawer.page {
+            None => lines.push("读取中…".to_owned()),
+            Some(Err(why)) => lines.push(format!("未能读取：{}", super::fold::visible(why))),
+            Some(Ok(page)) => {
+                let items = page["items"].as_array().cloned().unwrap_or_default();
+                lines.push(format!(
+                    "{} {} 条 @H{}",
+                    drawer.read.kind.title(),
+                    items.len(),
+                    page["watermark"]
+                ));
+                lines.extend(items.iter().map(|item| drawer_row(drawer.read.kind, item)));
+                if page["next_cursor"].is_string() {
+                    lines.push("更多条目未显示".to_owned());
+                }
+            }
+        }
+        lines
+    }
+
+    /// A bordered page of `lines` over `body`, from row `scroll`.
+    fn draw_page(frame: &mut Frame, body: Rect, title: &str, lines: &[String], scroll: usize) {
+        let block = Block::new().borders(Borders::ALL).title(title);
+        let inner = block.inner(body);
+        let first = scroll.min(lines.len().saturating_sub(1));
+        // Clipped at the block's inner width like the option lists: no second layout.
+        let shown: Vec<Line> = lines
+            .iter()
+            .skip(first)
+            .take(usize::from(inner.height))
+            .map(|line| Line::from(line.clone()))
+            .collect();
+        frame.render_widget(Clear, body);
+        frame.render_widget(Paragraph::new(shown).block(block), body);
+        frame.set_cursor_position((inner.x, inner.y.min(body.bottom().saturating_sub(1))));
     }
 
     fn draw_status_page(&self, frame: &mut Frame, area: Rect) {

@@ -246,6 +246,20 @@ const RATATUI: &[Entry] = &[
         Draws::Nothing,
         &["ratatui-core-0.1.2/src/buffer/buffer.rs"],
     ),
+    // The debug-only TestBackend frame hook (ADR-041 decision 71): the cells of a buffer, each
+    // returning the symbol it was given (its non-ASCII text is in doc comments and tests only).
+    (
+        &[&["ratatui", "buffer", "Cell"]],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/buffer/cell.rs"],
+    ),
+    // The same hook draws on a TestBackend: it stores the cells it is given into its buffer and
+    // draws nothing of its own (non-ASCII text only in its tests).
+    (
+        &[&["ratatui", "backend", "TestBackend"]],
+        Draws::Nothing,
+        &["ratatui-core-0.1.2/src/backend/test.rs"],
+    ),
     (
         &[&["ratatui", "buffer", "CellWidth"]],
         Draws::Nothing,

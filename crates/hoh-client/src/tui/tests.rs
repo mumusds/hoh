@@ -8847,3 +8847,560 @@ fn s5_a_failure_refuses_the_submission_it_names() {
         [(older, State::Refused), (newer, State::Pending)]
     );
 }
+
+/// The palette rows the S5 registry must give, in order, written from CR-028 §4 and CTO Q13/Q14
+/// (the first five keep ADR-041 decision 2's order), not read from the registry.
+const S5_PALETTE: [&str; 10] = [
+    "工作区",
+    "团队",
+    "聚焦",
+    "分屏",
+    "状态",
+    "团队摘要 收起/展开",
+    "基线详情",
+    "Task 清单",
+    "Issue 清单",
+    "Evidence 清单",
+];
+
+/// The palette row of each action. No wildcard arm: a new `Action` fails to compile here until
+/// the test names its row.
+fn s5_row_of(action: super::actions::Action) -> usize {
+    use super::actions::Action;
+    match action {
+        Action::Workspace => 0,
+        Action::Team => 1,
+        Action::Focus => 2,
+        Action::Split => 3,
+        Action::Status => 4,
+        Action::TeamSummary => 5,
+        Action::BaselineDetail => 6,
+        Action::TaskDrawer => 7,
+        Action::IssueDrawer => 8,
+        Action::EvidenceDrawer => 9,
+    }
+}
+
+/// An attached Run whose getRun snapshot has three roles, a project baseline B and a run
+/// baseline B0 at H=40, and a ui.task.
+fn s5_attached(dir: &std::path::Path, task: serde_json::Value) -> App {
+    let mut app = app_in(dir);
+    app.attach("R", "RUNNING");
+    app.projection(&serde_json::json!({
+        "state": "RUNNING", "revision": 7, "watermark": 40,
+        "projection": {"mode": "BUILD", "active_roles": [], "team": [
+            {"role": "commander", "agent": "codex", "role_epoch": 3, "session_id": "s-commander"},
+            {"role": "developer", "agent": "claude", "role_epoch": 2, "session_id": "s-developer"},
+            {"role": "qa", "agent": "pi", "role_epoch": 1, "session_id": "s-qa"}
+        ], "ui": {
+            "baseline": {"commit": "a".repeat(40), "source": "candidate:cand-b"},
+            "run_baseline": {"head": "b".repeat(40), "baseline_complete": true, "dirty": []},
+            "task": task,
+            "index_status": {"state": "ready", "generation": 1, "indexed_through": 40}
+        }}
+    }));
+    app
+}
+
+fn s5_open_row(app: &mut App, row: usize) {
+    app.key(ctrl('p'));
+    for _ in 0..row {
+        app.key(key(KeyCode::Down));
+    }
+    app.key(key(KeyCode::Enter));
+}
+
+/// CR-028 §4 / CTO Q13: the palette lists every implemented action from the one registry, in
+/// order, and running any of them posts nothing.
+#[test]
+fn s5_action_registry_palette_equals_every_implemented_action() {
+    use super::actions::ACTIONS;
+    let mut failures = Vec::new();
+    if ACTIONS.len() != S5_PALETTE.len() {
+        failures.push(format!(
+            "{} actions, {} rows",
+            ACTIONS.len(),
+            S5_PALETTE.len()
+        ));
+    }
+    let mut rows: Vec<usize> = ACTIONS.iter().map(|a| s5_row_of(*a)).collect();
+    for (at, action) in ACTIONS.iter().enumerate() {
+        if s5_row_of(*action) != at {
+            failures.push(format!("{action:?} at row {at}"));
+        }
+        if action.spec().label != S5_PALETTE[s5_row_of(*action)] {
+            failures.push(format!("{action:?} label {}", action.spec().label));
+        }
+    }
+    rows.sort_unstable();
+    rows.dedup();
+    if rows.len() != ACTIONS.len() {
+        failures.push("an action is listed twice".to_owned());
+    }
+    let mut ids: Vec<&str> = ACTIONS.iter().map(|a| a.spec().id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() != ACTIONS.len() {
+        failures.push("two actions share an id".to_owned());
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = s5_attached(dir.path(), serde_json::Value::Null);
+    app.key(ctrl('p'));
+    let shown = screen(&app, 120, 24);
+    let drawn: Vec<usize> = S5_PALETTE
+        .iter()
+        .map(|label| {
+            shown
+                .iter()
+                .position(|row| row.contains(&format!(" {label} ")) || row.ends_with(label))
+                .unwrap_or(usize::MAX)
+        })
+        .collect();
+    if drawn.contains(&usize::MAX) || drawn.windows(2).any(|w| w[0] >= w[1]) {
+        failures.push(format!("palette rows {drawn:?}:\n{}", shown.join("\n")));
+    }
+    app.key(key(KeyCode::Esc));
+    for row in 0..S5_PALETTE.len() {
+        s5_open_row(&mut app, row);
+        app.key(key(KeyCode::Esc));
+        let posted = app.take_requests();
+        if !posted.is_empty() {
+            failures.push(format!("row {row} queued {posted:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// CTO Q14: the Workspace shows the team summary under the top bar (frames of 30 rows or more),
+/// one row per role as getRun gives it, and the palette's 团队摘要 collapses it to one row and
+/// back. Not in the Team view, not on a 24-row frame.
+#[test]
+fn s5_team_summary_band_lists_the_three_roles_and_collapses() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = s5_attached(dir.path(), serde_json::Value::Null);
+    let expected = [
+        "commander · codex · epoch 3 · session s-commander",
+        "developer · claude · epoch 2 · session s-developer",
+        "qa · pi · epoch 1 · session s-qa",
+    ];
+    let shown = screen(&app, 120, 32);
+    let mut failures = Vec::new();
+    for (at, row) in expected.iter().enumerate() {
+        if shown[at + 1].trim_end() != *row {
+            failures.push(format!("row {}: {:?}", at + 1, shown[at + 1]));
+        }
+    }
+    s5_open_row(&mut app, 5);
+    let collapsed = screen(&app, 120, 32);
+    if collapsed[1].trim_end() != "团队 3 个职位 · 已收起"
+        || expected
+            .iter()
+            .any(|row| collapsed.iter().any(|r| r.contains(row)))
+    {
+        failures.push(format!("collapsed:\n{}", collapsed.join("\n")));
+    }
+    s5_open_row(&mut app, 5);
+    if screen(&app, 120, 32)[1].trim_end() != expected[0] {
+        failures.push("expanding again".to_owned());
+    }
+    // A standard frame under 30 rows keeps its body rows: no summary there.
+    if screen(&app, 120, 24)
+        .iter()
+        .any(|row| row.trim_end() == expected[0])
+    {
+        failures.push("a summary on a 24-row frame".to_owned());
+    }
+    s5_open_row(&mut app, 1);
+    if screen(&app, 120, 32).iter().any(|r| r.contains("已收起")) {
+        failures.push("a band in the Team view".to_owned());
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// AC-010-01 (one then-clause, diagnostic on TestBackend): the baseline detail shows this Run's
+/// run_baseline B0 and the project baseline B with its source; the top bar keeps B before,
+/// during and after it, and Esc returns.
+#[test]
+fn s5_baseline_detail_shows_b0_and_the_top_bar_keeps_b() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = s5_attached(dir.path(), serde_json::Value::Null);
+    let (b, b0) = ("a".repeat(40), "b".repeat(40));
+    let top_b = format!("baseline {}", &b[..12]);
+    let mut failures = Vec::new();
+    let before = screen(&app, 120, 24);
+    if !before[0].contains(&top_b) {
+        failures.push(format!("top bar before: {}", before[0]));
+    }
+    s5_open_row(&mut app, 6);
+    let detail = screen(&app, 120, 24).join("\n");
+    for want in [
+        top_b.clone(),
+        format!("项目基线（顶部）：{b} · 来源 candidate:cand-b"),
+        "本 Run 的 run.baseline（@H40）：".to_owned(),
+        format!("head {b0}"),
+        "baseline_complete true".to_owned(),
+    ] {
+        if !detail.contains(&want) {
+            failures.push(format!("detail lacks {want}"));
+        }
+    }
+    if detail
+        .lines()
+        .next()
+        .is_some_and(|top| top.contains(&b0[..12]))
+    {
+        failures.push("B0 replaced the top bar's B".to_owned());
+    }
+    app.key(key(KeyCode::Esc));
+    let after = screen(&app, 120, 24).join("\n");
+    if after.contains("基线详情 ·") || !after.lines().next().unwrap_or("").contains(&top_b) {
+        failures.push(format!("after Esc:\n{after}"));
+    }
+    assert!(failures.is_empty(), "{failures:#?}\n{detail}");
+}
+
+/// AC-010-01 (one then-clause, diagnostic on TestBackend): each drawer asks the event loop for
+/// one read of its own route (never a command), lists the host's ids, states and evidence
+/// references from that page, and Esc returns. The Task drawer names ui.task at getRun's H.
+#[test]
+fn s5_drawers_list_host_rows_and_esc_returns() {
+    use super::app::{DrawerKind, DrawerRead};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = s5_attached(
+        dir.path(),
+        serde_json::json!({"task_id": "T-2", "phase": "implement"}),
+    );
+    let mut failures = Vec::new();
+    let cases = [
+        (
+            7,
+            DrawerKind::Task,
+            serde_json::json!({"watermark": 41, "items": [
+                {"task_id": "T-1", "state": "COMPLETED", "role": "developer", "lease_holder": null},
+                {"task_id": "T-2", "state": "RUNNING", "role": "developer", "lease_holder": "A-7"}]}),
+            vec![
+                "当前 Task（ui.task @H40）：T-2 · implement",
+                "Task 清单 2 条 @H41",
+                "T-1 · COMPLETED · developer · lease 无",
+                "T-2 · RUNNING · developer · lease A-7",
+            ],
+        ),
+        (
+            8,
+            DrawerKind::Issue,
+            serde_json::json!({"watermark": 41, "items": [
+                {"issue_id": "I-1", "severity": "high", "state": "OPEN", "report_id": "rep-1", "finding_id": "F-9"}]}),
+            vec![
+                "Issue 清单 1 条 @H41",
+                "I-1 · high · OPEN · 报告 rep-1 · finding F-9",
+            ],
+        ),
+        (
+            9,
+            DrawerKind::Evidence,
+            serde_json::json!({"watermark": 41, "next_cursor": "c2", "items": [
+                {"evidence_id": "E-1", "candidate_id": "cand-1", "check_id": "unit", "outcome": "PASS",
+                 "artifact": {"sha256": "ab12", "path": "logs/unit.log"}}]}),
+            vec![
+                "Evidence 清单 1 条 @H41",
+                "E-1 · cand-1 · unit · PASS · 产物 ab12 logs/unit.log",
+                "更多条目未显示",
+            ],
+        ),
+    ];
+    for (row, kind, page, want) in cases {
+        s5_open_row(&mut app, row);
+        let read = app.take_pending_drawer_read();
+        let expected_read = DrawerRead {
+            run_id: "R".to_owned(),
+            kind,
+        };
+        if read.as_ref() != Some(&expected_read) {
+            failures.push(format!("row {row}: read {read:?}"));
+        }
+        app.apply_drawer_page(&expected_read, Ok(page));
+        let shown = screen(&app, 120, 24).join("\n");
+        for line in want {
+            if !shown.contains(line) {
+                failures.push(format!("row {row} lacks {line}:\n{shown}"));
+            }
+        }
+        app.key(key(KeyCode::Esc));
+        let back = screen(&app, 120, 24).join("\n");
+        if back.contains("清单 ·") {
+            failures.push(format!("row {row}: Esc left the drawer:\n{back}"));
+        }
+        if !app.take_requests().is_empty() {
+            failures.push(format!("row {row} queued a command"));
+        }
+    }
+    // ui.task null at H: no RUNNING Task, said as 无, not unknown.
+    let mut none = s5_attached(dir.path(), serde_json::Value::Null);
+    s5_open_row(&mut none, 7);
+    if !screen(&none, 120, 24)
+        .join("\n")
+        .contains("当前 Task（ui.task @H40）：无")
+    {
+        failures.push("ui.task null is not 无".to_owned());
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Committed events in the shapes their producers write (decide.rs `apply`/`rejected`/
+/// `retrigger`, plan.rs `import`, outputs.rs `person`, questions.rs answer, blockers.rs claims),
+/// with the SSE envelope's seq and event_id.
+fn s5_decision_events(seqs: std::ops::RangeInclusive<i64>) -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let all = [
+        (
+            10,
+            "d1/applied",
+            "decision.applied",
+            json!({"decision_id": "d1", "kind": "dispatch",
+            "payload": {"kind": "dispatch", "task_id": "T1", "role": "developer", "note": "T1 的依赖都已接受"},
+            "task": {"task_id": "T1", "from": "READY", "to": "LEASED"}, "attempt_id": "T1/attempt-1",
+            "lease": {"kind": "writer", "epoch": 3, "expires_at": "2026-12-02T10:00:00Z"}}),
+        ),
+        (
+            11,
+            "d2/applied",
+            "decision.applied",
+            json!({"decision_id": "d2", "kind": "dispatch",
+            "payload": {"kind": "dispatch", "task_id": "T2", "role": "qa"},
+            "task": {"task_id": "T2", "from": "READY", "to": "LEASED"}, "attempt_id": "T2/attempt-1",
+            "lease": {"kind": "reader", "epoch": 1, "expires_at": "2026-12-02T10:00:00Z"}}),
+        ),
+        (
+            12,
+            "d3/applied",
+            "decision.applied",
+            json!({"decision_id": "d3", "kind": "record_assumption",
+            "payload": {"kind": "record_assumption", "basis": "assumptions.timeout"}}),
+        ),
+        (
+            13,
+            "d4/rejected",
+            "decision.rejected",
+            json!({"decision_id": "d4", "kind": "transition_task",
+            "payload": {"kind": "transition_task", "task_id": "T1", "to": "COMPLETED", "reason": "测试已过"},
+            "reason_code": "ILLEGAL_TRANSITION", "detail": "LEASED cannot become COMPLETED"}),
+        ),
+        (
+            14,
+            "d5/applied",
+            "decision.applied",
+            json!({"decision_id": "d5", "kind": "create_tasks",
+            "payload": {"kind": "create_tasks", "plan": {"tasks": []}, "basis": "REQ-1 未覆盖"}}),
+        ),
+        (
+            15,
+            "R/plan/2",
+            "plan.imported",
+            json!({"run_id": "R", "decision_id": "d5",
+            "tasks": [{"task_id": "P1", "title": "a"}, {"task_id": "P2", "title": "b"}]}),
+        ),
+        (
+            16,
+            "R/plan/3",
+            "plan.imported",
+            json!({"run_id": "R", "tasks": [{"task_id": "P3"}]}),
+        ),
+        (
+            17,
+            "R/blocker/1",
+            "run.blocker_claimed",
+            json!({"reason": "NEED_DECISION",
+            "source": "commander:d6", "open": [], "n": 1}),
+        ),
+        (
+            18,
+            "d6/question",
+            "question.asked",
+            json!({"question_id": "d6", "commander_question_id": "q1",
+            "question": "选哪一个？", "choices": [], "requires_user": true, "basis": "需要用户选择"}),
+        ),
+        (
+            19,
+            "d7/rejected",
+            "decision.rejected",
+            json!({"decision_id": "d7", "kind": "dispatch",
+            "payload": {"kind": "dispatch", "task_id": "T3", "role": "developer"},
+            "reason_code": "STALE_REVISION"}),
+        ),
+        (
+            20,
+            "d7/retrigger",
+            "supervisor.retrigger",
+            json!({"decision_id": "d7", "reason": "STALE_REVISION"}),
+        ),
+        (
+            21,
+            "m1/rejected",
+            "decision.rejected",
+            json!({"decision_id": "m1", "kind": "steer",
+            "reason_code": "STALE_ROLE_EPOCH"}),
+        ),
+        (
+            22,
+            "c9/answered",
+            "question.answered",
+            json!({"question_id": "d6", "choice_id": "a",
+            "answer": "A", "command_id": "c9"}),
+        ),
+        (
+            23,
+            "d6/applied",
+            "decision.applied",
+            json!({"decision_id": "d6", "kind": "request_user_decision",
+            "answered_by": "c9", "payload": {"kind": "request_user_decision", "question_id": "q1",
+            "question": "选哪一个？", "requires_user": true, "basis": "需要用户选择"}}),
+        ),
+        (
+            24,
+            "c9/need_decision",
+            "need_decision",
+            json!({"run_id": "R", "reason": "answered",
+            "question_id": "d6", "decision_id": "d6"}),
+        ),
+        (
+            25,
+            "R/blocker/2",
+            "run.blocker_released",
+            json!({"reason": "NEED_DECISION",
+            "source": "commander:d6", "open": [], "n": 2}),
+        ),
+    ];
+    all.into_iter()
+        .filter(|(seq, ..)| seqs.contains(seq))
+        .map(|(seq, id, kind, payload)| {
+            json!({"seq": seq, "event_id": id, "run_id": "R", "project_id": "p", "kind": kind,
+                "payload": payload})
+        })
+        .collect()
+}
+
+fn s5_decision_lines(events: &[serde_json::Value]) -> Vec<String> {
+    let folded = super::fold::fold_events(events);
+    super::decisions::rows(
+        folded
+            .seqs
+            .iter()
+            .filter_map(|(seq, view)| view.decision.as_ref().map(|fact| (*seq, fact))),
+    )
+    .iter()
+    .flat_map(super::decisions::lines)
+    .collect()
+}
+
+/// REQ-010 C2 / CR-051 decisions 2-4 (diagnostic on the fold; the PTY scenario drives the
+/// producers): each decision shows its basis and its effects with their own event's seq and
+/// event_id, or `unknown`; record_assumption and a rejection without a retrigger say why;
+/// a rejection's retrigger is its effect; a plan import is linked by decision_id only (the
+/// adjacent unnamed import is not); a non-decision rejection is no row; a pending request
+/// becomes applied when its answer comes. Expected lines are written here from CR-051.
+#[test]
+fn s5_decision_rows_show_basis_effects_sources_and_unknown() {
+    let pending = s5_decision_lines(&s5_decision_events(10..=21));
+    let expected_pending = [
+        "决策 d1 · dispatch · 已应用",
+        "  依据 T1 的依赖都已接受 [#10 d1/applied]",
+        "  影响 Task T1 READY→LEASED [#10 d1/applied]",
+        "  影响 Attempt T1/attempt-1 [#10 d1/applied]",
+        "  影响 租约 writer epoch 3 [#10 d1/applied]",
+        "决策 d2 · dispatch · 已应用",
+        "  依据 unknown",
+        "  影响 Task T2 READY→LEASED [#11 d2/applied]",
+        "  影响 Attempt T2/attempt-1 [#11 d2/applied]",
+        "  影响 租约 reader epoch 1 [#11 d2/applied]",
+        "决策 d3 · record_assumption · 已应用",
+        "  依据 assumptions.timeout [#12 d3/applied]",
+        "  影响 unknown（只记录假设，未改 Task/Run/计划 [#12 d3/applied]）",
+        "决策 d4 · transition_task · 未应用 ILLEGAL_TRANSITION",
+        "  依据 测试已过 [#13 d4/rejected]",
+        "  影响 unknown（未应用：ILLEGAL_TRANSITION [#13 d4/rejected]）",
+        "决策 d5 · create_tasks · 已应用",
+        "  依据 REQ-1 未覆盖 [#14 d5/applied]",
+        "  影响 导入 Task P1, P2 [#15 R/plan/2]",
+        "决策 d6 · request_user_decision · 待答复",
+        "  依据 需要用户选择 [#18 d6/question]",
+        "  影响 阻塞 NEED_DECISION [#17 R/blocker/1]",
+        "  影响 问题已公开 question.asked [#18 d6/question]",
+        "决策 d7 · dispatch · 未应用 STALE_REVISION",
+        "  依据 unknown",
+        "  影响 重新唤醒该轮 supervisor.retrigger STALE_REVISION [#20 d7/retrigger]",
+    ];
+    assert_eq!(pending, expected_pending);
+    let answered = s5_decision_lines(&s5_decision_events(10..=25));
+    let at = answered
+        .iter()
+        .position(|line| line.starts_with("决策 d6"))
+        .expect("d6");
+    assert_eq!(
+        answered[at..at + 7],
+        [
+            "决策 d6 · request_user_decision · 已应用",
+            "  依据 需要用户选择 [#23 d6/applied]",
+            "  影响 阻塞 NEED_DECISION [#17 R/blocker/1]",
+            "  影响 问题已公开 question.asked [#18 d6/question]",
+            "  影响 已答复 a [#22 c9/answered]",
+            "  影响 need_decision answered [#24 c9/need_decision]",
+            "  影响 释放 NEED_DECISION [#25 R/blocker/2]",
+        ]
+    );
+    // Any batching of the same events gives the same rows (the fold's AC-010-04 property).
+    let events = s5_decision_events(10..=25);
+    let mut batched = super::fold::Projection::default();
+    for chunk in events.chunks(4).rev() {
+        batched.absorb_all(chunk);
+    }
+    let rebatched: Vec<String> = super::decisions::rows(
+        batched
+            .seqs
+            .iter()
+            .filter_map(|(seq, view)| view.decision.as_ref().map(|fact| (*seq, fact))),
+    )
+    .iter()
+    .flat_map(super::decisions::lines)
+    .collect();
+    assert_eq!(rebatched, answered);
+}
+
+/// AC-010-01 (U/A and activity rows, diagnostic on TestBackend): an assistant's public message
+/// names its role next to its event row; task, attempt, candidate, plan and public activity rows
+/// name their ids and states; the decision rows are in the Workspace body.
+#[test]
+fn s5_workspace_names_the_assistant_and_the_activity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = s5_attached(dir.path(), serde_json::Value::Null);
+    for event in [
+        serde_json::json!({"seq": 41, "event_id": "m/41", "kind": "public.message", "payload":
+            {"speaker": "assistant", "role": "developer", "text": "我在改 T1", "block_id": "A1/public/text/0"}}),
+        serde_json::json!({"seq": 42, "event_id": "a/42", "kind": "attempt.moved", "payload":
+            {"attempt_id": "T1/attempt-2", "task_id": "T1", "from": "STARTING", "to": "RUNNING"}}),
+        serde_json::json!({"seq": 43, "event_id": "c/43", "kind": "candidate.frozen", "payload":
+            {"candidate_id": "cand-7", "git_commit": "c".repeat(40)}}),
+        serde_json::json!({"seq": 44, "event_id": "act/44", "kind": "public.activity", "payload":
+            {"role": "developer", "role_epoch": 2, "activity": "compacting", "block_id": "A1/public/act/1"}}),
+    ] {
+        app.event(&event);
+    }
+    for event in s5_decision_events(10..=12) {
+        // Lower seqs than the applied ones: the fold keeps them, the body shows their rows.
+        app.event(&event);
+    }
+    let shown = screen(&app, 140, 40).join("\n");
+    let mut failures = Vec::new();
+    for want in [
+        "助手 developer · #41 public.message 我在改 T1",
+        "#42 attempt.moved T1/attempt-2 STARTING→RUNNING task T1",
+        &format!("#43 candidate.frozen cand-7 {}", "c".repeat(12)),
+        "#44 public.activity developer epoch 2 compacting",
+        "决策 d1 · dispatch · 已应用",
+        "  依据 T1 的依赖都已接受 [#10 d1/applied]",
+    ] {
+        if !shown.contains(want) {
+            failures.push(want.to_owned());
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}\n{shown}");
+}

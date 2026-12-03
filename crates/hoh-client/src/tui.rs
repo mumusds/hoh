@@ -7,7 +7,9 @@
 //! draw thread never waits on it and never joins it (ADR-041 S4, decision 30). It ends when the terminal hangs up.
 //! Opening, listing, attaching and leaving write nothing (E11); leaving only closes this client.
 
+mod actions;
 mod app;
+mod decisions;
 mod editor;
 mod fold;
 mod history;
@@ -1723,7 +1725,36 @@ fn event_loop(
             dirty = true;
             paint(&mut terminal, app, &mut dirty)?;
         }
+        // A drawer opened by the key just drawn reads its first page: a GET, never a command.
+        if let Some(read) = app.take_pending_drawer_read() {
+            load_drawer(app, conn, &read);
+            dirty = true;
+            paint(&mut terminal, app, &mut dirty)?;
+        }
     }
+}
+
+/// The first page of a drawer's read-only route (`GET /v1/runs/{run_id}/{tasks|issues|evidence}`,
+/// limit 100, CR-028 §4). A refusal or an unreachable host is shown in the drawer, not retried.
+fn load_drawer(app: &mut App, conn: &Conn, read: &app::DrawerRead) {
+    let path = format!(
+        "/v1/runs/{}/{}?limit=100",
+        crate::client::encode(&read.run_id),
+        read.kind.route()
+    );
+    let page = match conn.get(&path) {
+        Ok(reply) if reply.status == 200 => Ok(reply.json()),
+        Ok(reply) => {
+            let error = reply.json();
+            Err(format!(
+                "{} {}",
+                reply.status,
+                error["code"].as_str().unwrap_or("refused")
+            ))
+        }
+        Err(why) => Err(why),
+    };
+    app.apply_drawer_page(read, page);
 }
 
 /// A Ctrl+C menu choice. Pause and Cancel go to the worker and the shell stays; Detach (or any
@@ -2017,8 +2048,9 @@ fn paint<W: std::io::Write>(
     if !*dirty {
         return Ok(());
     }
-    terminal.draw(|frame| app.draw(frame))?;
+    let drawn = terminal.draw(|frame| app.draw(frame))?.area;
     write_debug_draft(app);
+    write_debug_frame(app, drawn);
     *dirty = false;
     debug_panic();
     Ok(())
@@ -2045,6 +2077,43 @@ fn write_debug_draft_at(app: &App, path: &Path) {
         "target": app.target_debug(),
     });
     crate::debug_hold::publish(path, body.to_string().as_bytes());
+}
+
+/// Debug builds only: `HOH_DEBUG_TUI_FRAME=<path>` gets, after each draw, the same App state drawn
+/// on a ratatui `TestBackend` of the terminal's size, one string per row (`{"rows": [...]}`, a wide
+/// glyph once), written to a temporary file and renamed so a reader never sees half a frame. The
+/// PTY test compares it with the real terminal's screen (AC-010-01 "同快照TestBackend与PTY对照",
+/// ADR-041 decision 71). Release builds write nothing.
+fn write_debug_frame(app: &App, area: ratatui::layout::Rect) {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_FRAME") {
+        let Ok(mut test) =
+            Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height));
+        if test.draw(|frame| app.draw(frame)).is_err() {
+            return;
+        }
+        let buffer = test.backend().buffer();
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < area.width {
+                    let symbol = buffer[(x, y)].symbol();
+                    row.push_str(symbol);
+                    let cells = editor::cells(symbol).max(1);
+                    x = x.saturating_add(u16::try_from(cells).unwrap_or(1));
+                }
+                row
+            })
+            .collect();
+        let path = std::path::PathBuf::from(path);
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, json!({ "rows": rows }).to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (app, area);
 }
 
 /// Debug builds only: `HOH_DEBUG_TUI_PANIC` panics after a draw, so the PTY test can see the terminal restored
@@ -2181,6 +2250,7 @@ mod debug_hooks_guard {
             "HOH_DEBUG_TUI_COMMAND_LOG",
             "HOH_DEBUG_TUI_DRAFT",
             "HOH_DEBUG_TUI_DROP_AFTER_SEQ",
+            "HOH_DEBUG_TUI_FRAME",
             "HOH_DEBUG_TUI_INPUTS_LIMIT",
             "HOH_DEBUG_TUI_LINK_GATE",
             "HOH_DEBUG_TUI_PANIC",
