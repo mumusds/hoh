@@ -9146,6 +9146,43 @@ fn s5_baseline_detail_shows_b0_and_the_top_bar_keeps_b() {
     assert!(failures.is_empty(), "{failures:#?}\n{detail}");
 }
 
+/// S5b: a drawer row longer than the 120-column frame is wrapped, not clipped: an Evidence row of
+/// the product's id shapes (a candidate id of 69 characters, a 64-hex artifact digest) shows its
+/// outcome and its whole evidence reference (AC-010-01 「三抽屉列host对应ID/状态/证据引用」).
+#[test]
+fn s5b_a_drawer_row_wider_than_the_frame_is_wrapped_and_its_evidence_reference_visible() {
+    use super::app::{DrawerKind, DrawerRead};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = s5_attached(dir.path(), serde_json::Value::Null);
+    let candidate = format!("CAND-{}", "c".repeat(64));
+    let evidence = format!("{candidate}/round/1/task/qa/attempt-1/check/check-ac-901-01");
+    let digest = "d".repeat(64);
+    let path = ".hoh/evidence/run/check-ac-901-01/output.log";
+    s5_open_row(&mut app, 9);
+    let read = DrawerRead {
+        run_id: "R".to_owned(),
+        kind: DrawerKind::Evidence,
+    };
+    assert_eq!(app.take_pending_drawer_read(), Some(read.clone()));
+    app.apply_drawer_page(
+        &read,
+        Ok(serde_json::json!({"watermark": 41, "items": [
+            {"evidence_id": evidence, "candidate_id": candidate, "check_id": "check-ac-901-01",
+             "outcome": "PASS", "artifact": {"sha256": digest, "path": path}}]})),
+    );
+    let shown = screen(&app, 120, 32);
+    let flat = shown
+        .iter()
+        .map(|row| row.trim_matches(|c| c == '│' || c == ' '))
+        .collect::<String>();
+    let row = format!("{evidence} · {candidate} · check-ac-901-01 · PASS · 产物 {digest} {path}");
+    assert!(
+        flat.replace(' ', "").contains(&row.replace(' ', "")),
+        "the evidence row is not all on the screen:\n{}",
+        shown.join("\n")
+    );
+}
+
 /// AC-010-01 (one then-clause, diagnostic on TestBackend): each drawer asks the event loop for
 /// one read of its own route (never a command), lists the host's ids, states and evidence
 /// references from that page, and Esc returns. The Task drawer names ui.task at getRun's H.
