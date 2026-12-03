@@ -57,6 +57,7 @@ mod public;
 mod query_sql;
 pub mod questions;
 mod readiness;
+mod requirement_progress;
 mod timeline;
 mod ui;
 #[cfg_attr(not(test), allow(dead_code))] // CR-044 backfill consumer follows the producer audit.
