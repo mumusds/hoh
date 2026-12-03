@@ -237,3 +237,31 @@ fixture 在族表中声明的族、transport、参考版本与 sha256，再回�
   0.166.0 schema 写成，预期逐字段手写）：参数只公开 command/file_path/path；MCP 结果只取 text 项，dynamic 只取 inputText 项；
   collab 只记 handoff 边界，不公开 prompt 或 agentsStates。Claude `tool_end` 中 Read 结果的 `content` 改为字符串，与
   2.1.333 录制一致（仍无 `is_error`）。
+
+## S1-e：未解释形状保持诊断或不完整（ADR-043 决定 4，自测，非验收）
+
+自 M4-T11 S1-e 起，已授权通道的规范化器在投影每一帧之前，先用授权所属族的受审键集
+（`tests/fixtures/protocol/families/<族>/reviewed-keys.json`）核对该帧；离线公开组调用同一个带守卫的规范化核心
+（`compat::public::normalise`），两者不分叉。
+
+- 键集外的键、已映射键的类型不符、未审变体、缺少受审 `required` 成员（投影读取的标识与正文，如工具调用 id、
+  item id、delta 的 `itemId`/`delta`、文本块的 `text`）或超出深度：该帧不投影任何内容；按 `(attempt, frame_kind)`
+  聚合一条 `unreviewed_native_shape` 诊断，首条正文只列路径、键名、类型与变体名，不含字段值或原始帧；该帧能指名的每个
+  块各得一条 `public.gap`（原因同名，`first_offset` 为该块已发布的长度，`complete=false`），无法指名块时在接收位置记一条
+  gap。流式文本块因此被“污染”：尚未发布的保留尾部与待合并文本直接丢弃，之后的增量与最终快照都不再发布，该块永不完整；
+  此前已发布的前缀保留。
+- 只有族登记表既不审查、也未登记为不投影的帧仍是原来的 `private_or_unmapped_native_frame`，且不再投影（例如没有
+  subtype 的 Claude `result`）。
+- Codex `agentMessage.moderation`/`display`：没有受审映射，`item/started` 即被诊断，所在消息在任何增量之前就不发布、
+  不完整；0.171.0 仍因 `schema_closed=NOT_RUN` 不获公开授权（S1-c）。
+- Pi `tool_execution_end.result.details` 登记为工具自定义的开放参数袋，只读取 `fullOutputError`（1.6.1
+  `tools/bash.d.ts` 的 `BashToolDetails`）：出现时工具结束仍发布可见正文，但 `complete=false`，并在该工具块记
+  `native_tool_output_unavailable` gap；不据此推断成功、失败或输出路径。`bashExecution` 消息没有受审变体，只得诊断。
+- 读取器归约的超限帧（TEST-027-06）：已映射字符串被替换为截断对象时属于类型不符，工具结束不发布、记 gap，不用空串或前缀
+  补完整；进程层的 `native_frame_reduced` gap 不变。Claude `keep_alive` 与 `stream_event` 只计入聚合诊断，不产生活动、
+  用量或完成。缺用量时各项保持 null。
+- 重复正文不同 id 各成一块；同一接收 offset 或同一原生身份的重放在守卫之前即被丢弃，不会重复诊断或 gap。
+
+受审键集新增 `required` 成员，四族表与 `families.json` 的摘要随之更新，`mapping_revision` 未变（套件摘要已因规范化器、
+键集与公开 fixture 变化而改变）。各族 `malformed` 合成用例的预期改为上述诊断与 gap。真实 runner/Persistence 链路的
+同类回归归 S1-f，升级与运行中 Pending 归 S1-g，live 归 S2。

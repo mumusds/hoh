@@ -971,7 +971,7 @@ fn test_027_01_t11s1c_102_the_declared_recordings_pass_and_never_projected_frame
             // diagnostic.
             if keys.frame_spec_of(frame).is_none() {
                 unprojected += 1;
-                for part in normalise(family, &[(1, frame.clone())]) {
+                for part in normalise(family, &[(1, frame.clone())]).expect("the guarded core") {
                     assert!(
                         part.kind == PublicKind::Diagnostic
                             && part.text.is_empty()

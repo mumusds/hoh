@@ -3,7 +3,7 @@
  "family": "claude-stream-json-v1",
  "mapping_revision": 1,
  "frame_key": "claude",
- "sources": "claude 2.1.318 recordings success, tool-success, sigint-cancel, max-turns-error; claude 2.1.333 read-file-success (result.written_at); the compat synthetic compaction fixture (system/compact_boundary). mapped = read by public_stream.rs's claude normaliser; input_id is HoH's SendInput correlation, never in a native source (docs/m4-native-public-streams.md).",
+ "sources": "claude 2.1.318 recordings success, tool-success, sigint-cancel, max-turns-error; claude 2.1.333 read-file-success (result.written_at); the compat synthetic compaction fixture (system/compact_boundary). mapped = read by public_stream.rs's claude normaliser; input_id is HoH's SendInput correlation, never in a native source (docs/m4-native-public-streams.md). required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads (the field table's text, tool_use id and tool_result tool_use_id paths): their absence is diagnosed, never filled.",
  "unprojected": ["auth_status", "control_cancel_request", "control_request", "control_response", "keep_alive",
    "prompt_suggestion", "rate_limit_event", "stream_event", "system/agents_killed", "system/api_error",
    "system/api_retry", "system/away_summary", "system/background_tasks_changed", "system/bridge_state",
@@ -37,8 +37,8 @@
      "reviewed_ignored": ["container", "context_management", "diagnostics", "input_transformations", "role", "stop_details", "stop_reason", "stop_sequence", "type", "usage"],
      "arrays": {
       "content": {"discriminator": "type", "unprojected": ["thinking"], "variants": {
-       "text": {"mapped": {"type": "string", "text": "string"}},
-       "tool_use": {"mapped": {"type": "string", "id": "string", "name": "string", "input": "object"}, "reviewed_ignored": ["caller"], "bags": {"input": ["command", "file_path", "path"]}}
+       "text": {"mapped": {"type": "string", "text": "string"}, "required": ["text"]},
+       "tool_use": {"mapped": {"type": "string", "id": "string", "name": "string", "input": "object"}, "required": ["id"], "reviewed_ignored": ["caller"], "bags": {"input": ["command", "file_path", "path"]}}
       }}
      }
     }
@@ -53,9 +53,9 @@
      "reviewed_ignored": ["role"],
      "arrays": {
       "content": {"discriminator": "type", "variants": {
-       "text": {"mapped": {"type": "string", "text": "string"}},
-       "tool_result": {"mapped": {"type": "string", "tool_use_id": "string", "content": "string|array", "is_error": "boolean"},
-        "arrays": {"content": {"discriminator": "type", "variants": {"text": {"mapped": {"type": "string", "text": "string"}}}}}}
+       "text": {"mapped": {"type": "string", "text": "string"}, "required": ["text"]},
+       "tool_result": {"mapped": {"type": "string", "tool_use_id": "string", "content": "string|array", "is_error": "boolean"}, "required": ["tool_use_id"],
+        "arrays": {"content": {"discriminator": "type", "variants": {"text": {"mapped": {"type": "string", "text": "string"}, "required": ["text"]}}}}}
       }}
      }
     }

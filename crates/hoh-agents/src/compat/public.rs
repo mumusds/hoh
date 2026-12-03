@@ -240,6 +240,38 @@ pub fn table() -> Result<&'static Table, &'static str> {
     TABLE.as_ref().map_err(String::as_str)
 }
 
+/// The parsed reviewed keys of each family of this build's table, by family id (or why they cannot be read).
+static KEYS: LazyLock<BTreeMap<String, Result<std::sync::Arc<keys::Table>, String>>> =
+    LazyLock::new(|| {
+        table()
+            .map(|table| {
+                table
+                    .families
+                    .iter()
+                    .map(|f| (f.id.clone(), family_keys(f).map(std::sync::Arc::new)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+
+/// The reviewed keys of `family` (embedded, sha256-checked, parsed), or why they cannot be read.
+pub fn family_keys(family: &Family) -> Result<keys::Table, String> {
+    resolve(&family.reviewed_keys).and_then(keys::Table::parse)
+}
+
+/// The reviewed keys of this build's family `id`: what the runtime guard of a channel granted for it checks every
+/// frame against before projection (docs/adr/ADR-043.md decisions 2 and 4).
+pub fn reviewed_keys(id: &str) -> Result<std::sync::Arc<keys::Table>, String> {
+    match KEYS.get(id) {
+        Some(Ok(keys)) => Ok(keys.clone()),
+        Some(Err(why)) => Err(why.clone()),
+        None => Err(match table() {
+            Ok(_) => format!("this build has no family {id}"),
+            Err(why) => format!("no family table: {why}"),
+        }),
+    }
+}
+
 /// An embedded file the table names, checked against the sha256 the table records: its bytes, or why not.
 pub fn resolve(file: &FileRef) -> Result<&'static [u8], String> {
     let bytes = crate::compat::embedded(&file.path)
@@ -373,7 +405,7 @@ pub fn group_in(
                 ))
             }
         });
-    let keys = resolve(&family.reviewed_keys).and_then(keys::Table::parse);
+    let keys = family_keys(family);
     family
         .cases
         .iter()
@@ -512,22 +544,28 @@ impl From<ExpectedPart> for PublicPart {
     }
 }
 
-/// What the production normaliser makes of `frames` as `family`'s reference version: each frame fed at its offset,
-/// then the stream's end (`flush`).
-pub fn normalise(family: &Family, frames: &[(u64, Value)]) -> Vec<PublicPart> {
-    let mut normaliser = Normalizer::reference(mode_of(family.transport));
+/// What the production normaliser core makes of `frames` for `family`: its mapping behind the runtime guard of the
+/// family's reviewed keys (docs/adr/ADR-043.md decisions 2 and 4, the same core a granted channel runs), each frame fed
+/// at its offset, then the stream's end (`flush`). Without readable reviewed keys there is no guarded core: why not.
+pub fn normalise(family: &Family, frames: &[(u64, Value)]) -> Result<Vec<PublicPart>, String> {
+    let keys = family_keys(family)?;
+    let mut normaliser =
+        Normalizer::reference_guarded(mode_of(family.transport), std::sync::Arc::new(keys));
     let mut parts = Vec::new();
     for (offset, frame) in frames {
         parts.extend(normaliser.feed(frame, *offset));
     }
     parts.extend(normaliser.flush());
-    parts
+    Ok(parts)
 }
 
 /// One fixture case: the normalised parts against the expected ones, every field, in order. Equal: yes; else no, with
-/// the first difference.
+/// the first difference; no guarded core (unreadable reviewed keys): unknown.
 pub fn run_case(family: &Family, case: &FixtureCase) -> (Truth, String) {
-    let got = normalise(family, &case.frames);
+    let got = match normalise(family, &case.frames) {
+        Ok(got) => got,
+        Err(why) => return (Truth::Unknown, why),
+    };
     let want: Vec<PublicPart> = case
         .expected
         .iter()
@@ -559,8 +597,10 @@ pub fn run_case(family: &Family, case: &FixtureCase) -> (Truth, String) {
 }
 
 /// The reviewed_keys case: the table is well formed (parsed), every frame of the family's fixture passes the check
-/// except the `unknown` case's, each of which must be reported as a frame the table does not cover (T11S1C-102),
-/// every `accept` probe passes and every `reject` probe is reported; with no probes on either side it cannot tell.
+/// except the `unknown` case's, each of which must be reported as a frame the table does not cover (T11S1C-102), and
+/// the `malformed` case's, each of which must be reported as a shape the table reviews otherwise (a missing required
+/// member, another type, an unreviewed key or variant: docs/adr/ADR-043.md decision 4), every `accept` probe passes
+/// and every `reject` probe is reported; with no probes on either side it cannot tell.
 pub fn reviewed_keys_case(table: &keys::Table, fixture: &PublicFixture) -> (Truth, String) {
     let mut problems = Vec::new();
     for (name, case) in &fixture.cases {
@@ -573,6 +613,15 @@ pub fn reviewed_keys_case(table: &keys::Table, fixture: &PublicFixture) -> (Trut
                 {
                     problems.push(format!(
                         "{name} frame at {offset} is not reported as an uncovered frame: {found:?}"
+                    ));
+                }
+            } else if name == "malformed" {
+                if !found
+                    .iter()
+                    .any(|f| !matches!(f, keys::Finding::Frame { .. }))
+                {
+                    problems.push(format!(
+                        "{name} frame at {offset} is not reported as a shape outside the review: {found:?}"
                     ));
                 }
             } else if !found.is_empty() {
