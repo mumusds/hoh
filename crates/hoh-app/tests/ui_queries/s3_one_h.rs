@@ -1181,7 +1181,12 @@ const BRANCHES: &[(&str, &str, &str)] = &[
         "question",
     ),
     (
-        "ui_projection.rs read_in_tx rebuilding, activity_projection.rs:44-46 rebuilding",
+        "blockers.rs:142-150 load replay",
+        "blockers.rs:85-140: no claim event of the Run carries its open-claims snapshot (every matrix Run but the base)",
+        "no_spec",
+    ),
+    (
+        "ui_projection.rs read_in_tx rebuilding, activity_projection.rs load rebuilding",
         "no serving generation covers H",
         "rebuild",
     ),
@@ -1204,7 +1209,68 @@ const BRANCHES: &[(&str, &str, &str)] = &[
 
 /// Statements that only a matrix variant runs: the function, the variant and the exact text the
 /// statement trace reports. `OUTSIDE_INVENTORY` stays the base fixture's stream.
-const CONDITIONAL_READS: &[(&str, &str, &str)] = &[];
+const CONDITIONAL_READS: &[(&str, &str, &str)] = &[
+    (
+        "blockers.rs load (replay)",
+        "no_spec",
+        "SELECT kind, payload_json FROM events WHERE run_id = ?1 AND kind IN (?2, ?3) ORDER BY seq",
+    ),
+    (
+        "closing.rs attempts",
+        "round",
+        "SELECT attempt_id FROM attempts WHERE task_id IN (?1, ?2) ORDER BY rowid",
+    ),
+    (
+        "decide.rs criteria_satisfied",
+        "accepted",
+        "SELECT c.state, c.spec_sha256 = s.sha256, EXISTS(SELECT 1 FROM evidence e WHERE e.candidate_id = c.candidate_id AND e.outcome = 'INVALID') FROM candidates c JOIN specs s ON s.spec_id = ?2 WHERE c.candidate_id = ?3 AND c.run_id = ?1",
+    ),
+    (
+        "decide.rs criteria_satisfied",
+        "accepted",
+        "SELECT q.requirement_id, q.release_class = 'degradable', a.ac_id, a.check_id FROM requirements q JOIN acceptance_criteria a ON a.requirement_id = q.requirement_id AND a.spec_id = q.spec_id WHERE q.spec_id = ?1 ORDER BY q.requirement_id, a.ac_id",
+    ),
+    (
+        "decide.rs criteria_satisfied",
+        "accepted",
+        "SELECT x.status, e.candidate_id = x.candidate_id AND e.check_id = ?4 AND e.outcome = x.status FROM acceptance_results x LEFT JOIN evidence e ON e.evidence_id = x.evidence_id WHERE x.ac_id = ?1 AND x.spec_id = ?2 AND x.candidate_id = ?3",
+    ),
+    (
+        "issues.rs world (acceptance rows, M4T06S3-101)",
+        "issue",
+        "SELECT ar.ac_id, ar.candidate_id, ar.status, ar.reason, coalesce(s.sha256 = c.spec_sha256, 0), coalesce((SELECT r.release_class FROM acceptance_criteria a JOIN requirements r ON r.requirement_id = a.requirement_id AND r.spec_id = a.spec_id WHERE a.ac_id = ar.ac_id AND a.spec_id = ar.spec_id), '') = 'degradable', (SELECT payload_json FROM events WHERE event_id = ar.evidence_id || '/evidence') FROM acceptance_results ar JOIN candidates c ON c.candidate_id = ar.candidate_id LEFT JOIN specs s ON s.spec_id = ar.spec_id WHERE c.run_id = ?1 ORDER BY ar.rowid",
+    ),
+    (
+        "questions.rs task_question",
+        "question",
+        "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') <> 'repair_refused' ORDER BY seq DESC LIMIT 1",
+    ),
+    (
+        "reports.rs report_status",
+        "round",
+        "SELECT r.status, (SELECT json_extract(e.payload_json, '$.findings') FROM events e WHERE e.run_id = r.run_id AND e.kind = 'verification.report' AND json_extract(e.payload_json, '$.attempt_id') = r.attempt_id ORDER BY e.seq DESC LIMIT 1) FROM independent_reports r WHERE r.attempt_id = ?1 AND r.role = ?2 AND r.state = 'CURRENT' ORDER BY r.rowid DESC LIMIT 1",
+    ),
+    (
+        "snapshot.rs claimed",
+        "round",
+        "SELECT EXISTS(SELECT 1 FROM independent_reports r JOIN attempts a ON a.attempt_id = r.attempt_id WHERE a.task_id = ?1 AND r.role = 'qa' AND r.state <> 'REJECTED'), (SELECT json_group_array(DISTINCT check_id) FROM evidence WHERE attempt_id IN (SELECT value FROM json_each(?2))), (SELECT json_group_array(DISTINCT ar.ac_id) FROM acceptance_results ar JOIN evidence ev ON ev.evidence_id = ar.evidence_id WHERE ar.candidate_id = ?3 AND ev.attempt_id IN (SELECT value FROM json_each(?2)))",
+    ),
+    (
+        "snapshot.rs reports",
+        "round",
+        "SELECT state FROM tasks WHERE task_id = ?1",
+    ),
+    (
+        "verification.rs refused",
+        "question",
+        "SELECT DISTINCT json_extract(n.payload_json, '$.task_id') FROM events n WHERE n.kind = 'need_decision' AND n.run_id = ?1 AND json_extract(n.payload_json, '$.reason') IN ('local_repairs_exhausted', 'protocol_repairs_exhausted', 'reverify_exhausted') AND n.seq > coalesce((SELECT max(c.seq) FROM events c WHERE c.kind = 'repair.refusal_cleared' AND c.run_id = ?1 AND json_extract(c.payload_json, '$.task_id') = json_extract(n.payload_json, '$.task_id')), 0)",
+    ),
+    (
+        "verification.rs round_of_task",
+        "question",
+        "SELECT json_extract(payload_json, '$.round_id'), coalesce(json_extract(payload_json, '$.chain_root'), json_extract(payload_json, '$.round_id')) FROM events WHERE kind = ?1 AND run_id = ?2 AND ?3 IN (json_extract(payload_json, '$.tasks.qa'), json_extract(payload_json, '$.tasks.reviewer'))",
+    ),
+];
 
 /// One DC-CR046e matrix variant's getRun stream: nothing in it neither named nor listed (base,
 /// outside or conditional), and every conditional read of this variant runs in it.
@@ -1404,11 +1470,33 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
         )
         .await?;
         // round: a verification round open on the current candidate, with its qa/reviewer tasks.
+        // The round names its source task and scope (closing::rounds reads source_task_ids and
+        // acceptance_ids), is closed with a verdict, and its QA task has an attempt.
         let round_run = matrix_run(&host, &db, "cr046e-round", Some(SPEC_A)).await?;
         let round_cand = format!("{round_run}/cand");
         matrix_candidate(&db, &round_run, ("VERIFYING", &sha_a), "PASS", Some("PASS"), 13)?;
         s3_seed_candidate_tasks(&db, &round_run, &round_cand, SPEC_A)?;
-        matrix_commit(&host, s3_candidate_events(&host, &round_run, &round_cand).into()).await?;
+        seed_sql(
+            &db,
+            &format!(
+                "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,started_at)
+                   VALUES('{round_cand}/qa-att','{round_cand}/qa','SETTLED',1,1,1,'2026-11-30T01:00:02Z');"
+            ),
+        )?;
+        let round_id = child_id(&round_cand, "round");
+        let [frozen, _] = s3_candidate_events(&host, &round_run, &round_cand);
+        matrix_commit(
+            &host,
+            vec![
+                frozen,
+                event(&host, &round_run, round_id.clone(), ProducedEventKind::VerificationRoundOpened,
+                    json!({"candidate_id": round_cand, "round_id": round_id, "source_task_ids": [format!("{round_run}/task")],
+                        "acceptance_ids": [AC_ONE_H], "tasks": {"qa": format!("{round_cand}/qa"), "reviewer": format!("{round_cand}/reviewer")}})),
+                event(&host, &round_run, child_id(&round_id, "closed"), ProducedEventKind::VerificationRoundClosed,
+                    json!({"round_id": round_id, "candidate_id": round_cand, "verdict": "repair"})),
+            ],
+        )
+        .await?;
         // no_spec: StartRun only.
         let no_spec_run = start_run_cmd(&host, "cr046e-no-spec", "DC-CR046e matrix variant").await?;
         // rev2: revision 2 of the project's spec; revision 1 (spec-a) is the previous one.
