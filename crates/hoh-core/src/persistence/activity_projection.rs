@@ -130,3 +130,6 @@ fn attempts(conn: &Connection, run_id: &str) -> Result<Vec<AttemptInput>, Persis
         .map_err(sqlite_error)?;
     rows.collect::<Result<_, _>>().map_err(sqlite_error)
 }
+
+#[cfg(test)]
+mod tests;
