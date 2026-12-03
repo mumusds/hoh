@@ -891,6 +891,73 @@ async fn host_process_alive_without_public_facts_is_unknown() -> R {
 }
 
 /// Release does not compile the debug-only fixture seams these tests call (CR-028 §5.1).
+/// 等待服务 from Pi's native wait (CTO ruling on M4T06S3-102): the recorded 429 fault
+/// (`tests/fixtures/protocol/_provider-faults/pi/1.6.0/rpc-fault-429-retry-after`) through Pi's
+/// public-stream parser (public_stream.rs:1036-1044) and `record_public`: its `auto_retry_start`
+/// is waiting_service at that fact's commit time; `auto_retry_end` ends it.
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn host_pi_auto_retry_is_waiting_service_until_it_ends() -> R {
+    use hoh_agents::public_stream::{Mode, Normalizer};
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/protocol/_provider-faults/pi/1.6.0/rpc-fault-429-retry-after/stdout.jsonl");
+    let frames: Vec<Value> = std::fs::read_to_string(&fixture)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let first_retry = frames
+        .iter()
+        .position(|f| f["type"] == "auto_retry_start")
+        .ok_or("no auto_retry_start in the fixture")?;
+    let dir = tmp_dir("pi-retry")?;
+    let host = start_host(dir.path()).await?;
+    let run = start_run(&host, "s3-pi-retry").await?;
+    let project = host.project_id.clone();
+    let db = dir.path().join(".hoh/state.db");
+    seed_sql(
+        &db,
+        &format!(
+            "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('spec-pi','{project}','{sha}',1);
+             UPDATE runs SET spec_id='spec-pi' WHERE run_id='{run}';",
+            sha = "e".repeat(64)
+        ),
+    )?;
+    prepare_role(&host, &run, "task-pi", "att-pi", "developer", "pi", 1).await?;
+    running(&db, "att-pi", 4103)?;
+    let mut normalizer = Normalizer::new(Mode::Pi, "1.6.0");
+    let mut retry_seq = None;
+    for (i, frame) in frames.iter().enumerate() {
+        for part in normalizer.feed(frame, (i as u64) + 1) {
+            let retry = part.activity.as_deref() == Some("auto_retry_start");
+            let seq = host
+                .store()
+                .record_public("att-pi", 1, part)
+                .await
+                .map_err(|e| format!("record_public: {e}"))?
+                .ok_or("record_public returned no seq")?;
+            if retry && i == first_retry {
+                retry_seq = Some(seq);
+            }
+        }
+        if i == first_retry {
+            let seq = retry_seq.ok_or("the parser emitted no auto_retry_start part")?;
+            restamp(&host, seq, "2026-12-03T02:00:00Z").await?;
+            let body = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
+            let dev = binding(&body, "developer")?;
+            assert_eq!(dev["state"], "waiting_service", "{dev}");
+            assert_eq!(dev["last_activity_at"], "2026-12-03T02:00:00Z");
+        }
+    }
+    let body = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
+    let dev = binding(&body, "developer")?;
+    assert_ne!(
+        dev["state"], "waiting_service",
+        "auto_retry_end ends the wait: {dev}"
+    );
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
 #[cfg(not(debug_assertions))]
 #[tokio::test]
 #[ignore = "the activity fixture needs a task outside a plan and restamped facts from the debug-only seams (CR-028 §5.1); run the debug integration check"]

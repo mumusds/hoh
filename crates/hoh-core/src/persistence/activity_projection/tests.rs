@@ -205,3 +205,270 @@ fn m4t06s3_105_activity_reads_do_not_grow_with_history() -> R {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
+// M4T06S3-102, 106, 107: the CTO's ruling on the service-wait and queue producers, through
+// the real producers (Store::schedule_round, runner_finished with a 429's Retry-After,
+// pace_run) and the getRun read (Reader::run_projection).
+
+use crate::decision::Context;
+use crate::persistence::{AttemptFacts, Ending};
+use crate::retry::FailureClass;
+use std::time::{Duration, SystemTime};
+
+/// Run R (RUNNING) with a developer and a qa binding on their own sessions, and READY tasks
+/// `tasks` (task id, role).
+fn scheduled(dir: &tempfile::TempDir, tasks: &[(&str, &str)]) -> R<Store> {
+    let path = dir.path().join(".hoh/state.db");
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    let conn = Connection::open(&path)?;
+    conn.execute_batch(
+        "INSERT INTO projects(project_id, repo_path, created_at) VALUES ('p1', '/repo', '2026-11-07T00:00:00Z');
+         INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES ('s1', 'p1', printf('%064d', 1), 1);
+         INSERT INTO runs(run_id, project_id, spec_id, state, mode, revision, created_at)
+           VALUES ('R', 'p1', 's1', 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');
+         INSERT INTO sessions(session_id, agent, role, agent_version, capabilities_json) VALUES
+           ('sd', 'claude', 'developer', '1', '{\"structured_events\": true, \"command_exec\": true}'),
+           ('sq', 'claude', 'qa', '1', '{\"structured_events\": true, \"command_exec\": true}');
+         INSERT INTO role_bindings(run_id, role, agent, session_id, role_epoch, config_revision, bound_at) VALUES
+           ('R', 'developer', 'claude', 'sd', 1, 1, '2026-11-07T00:00:00Z'),
+           ('R', 'qa', 'claude', 'sq', 1, 1, '2026-11-07T00:00:00Z');",
+    )?;
+    for (n, (task, role)) in tasks.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO tasks(task_id, run_id, spec_id, state, revision, role, created_seq, cost_estimate) \
+             VALUES (?1, 'R', 's1', 'READY', 1, ?2, ?3, 1)",
+            params![task, role, i64::try_from(n)? + 1],
+        )?;
+    }
+    Ok(store)
+}
+
+fn context(now: SystemTime, reader_slots: u32) -> Context {
+    let caps = || {
+        ["structured_events", "command_exec"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect()
+    };
+    Context {
+        required_capabilities: [("developer".to_owned(), caps()), ("qa".to_owned(), caps())].into(),
+        now: Some(now),
+        reader_slots: Some(reader_slots),
+        ..Context::default()
+    }
+}
+
+fn clock() -> SystemTime {
+    crate::time::parse_rfc3339("2026-11-07T00:00:00Z").unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// The getRun activity row of `role`, read through `Reader::run_projection`.
+fn activity_of(store: &Store, role: &str) -> R<crate::verification::activity_view::RoleActivity> {
+    let activity = store.reader()?.run_projection("R")?.ok_or("no run R")?.14;
+    let shown = format!("{activity:?}");
+    activity
+        .bindings
+        .into_iter()
+        .find(|row| row.role == role)
+        .ok_or_else(|| format!("no {role} binding in {shown}").into())
+}
+
+/// The commit time of the newest event of `kind`.
+fn committed_at(store: &Store, kind: &str) -> R<String> {
+    let events = store.reader()?.events_after(0, 10_000)?;
+    events
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == kind)
+        .map(|e| e.created_at)
+        .ok_or_else(|| format!("no {kind} event").into())
+}
+
+/// Received and running, as the runner reports them.
+async fn start(store: &Store, attempt: &str, now: SystemTime) -> R {
+    let notice = store
+        .runner_waiting("p1")
+        .await?
+        .dispatches
+        .into_iter()
+        .find(|d| d.attempt_id == attempt)
+        .ok_or("no dispatch notice")?;
+    assert!(store.runner_received(notice, now).await?);
+    assert!(
+        store
+            .runner_running(
+                attempt,
+                AttemptFacts {
+                    pid: Some(4242),
+                    ..AttemptFacts::default()
+                },
+                json!({"kind": "proc"}),
+            )
+            .await?
+    );
+    Ok(())
+}
+
+/// The dispatch taken only: the attempt is STARTING, as a process that has not started yet.
+async fn received(store: &Store, attempt: &str, now: SystemTime) -> R {
+    let notice = store
+        .runner_waiting("p1")
+        .await?
+        .dispatches
+        .into_iter()
+        .find(|d| d.attempt_id == attempt)
+        .ok_or("no dispatch notice")?;
+    assert!(store.runner_received(notice, now).await?);
+    Ok(())
+}
+
+/// 调度排队 (CTO ruling on M4T06S3-102): one reader slot and two eligible tasks; the round
+/// that leases one writes `schedule.round{waited: [other]}` (rounds.rs:380-420). The other
+/// task's binding is queued at that round's commit time while it has no STARTING/RUNNING
+/// attempt; the round that later selects it ends it.
+#[tokio::test]
+async fn m4t06s3_102_a_task_a_round_waited_is_queued_until_a_round_selects_it() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = scheduled(&dir, &[("T1", "developer"), ("T2", "qa")])?;
+    let now = clock();
+    let first = store
+        .schedule_round("R", context(now, 1))
+        .await?
+        .dispatched
+        .ok_or("nothing dispatched")?;
+    let (selected, waiting) = if first.task_id == "T1" {
+        ("developer", "qa")
+    } else {
+        ("qa", "developer")
+    };
+    let round_at = committed_at(&store, "schedule.round")?;
+    let queued = activity_of(&store, waiting)?;
+    assert_eq!(queued.state.as_deref(), Some("queued"), "{queued:?}");
+    assert_eq!(queued.last_activity_at, round_at);
+    assert_ne!(
+        activity_of(&store, selected)?.state.as_deref(),
+        Some("queued")
+    );
+    start(&store, &first.attempt_id, now).await?;
+    assert_eq!(
+        activity_of(&store, waiting)?.state.as_deref(),
+        Some("queued"),
+        "the other binding's running attempt does not end this one's wait"
+    );
+    // The leased task settles (its work observed, as the runner commits it first); the next
+    // round selects the waiting one: no longer queued.
+    assert!(
+        store
+            .runner_effect(
+                &first.attempt_id,
+                &format!("{}/work", first.attempt_id),
+                crate::reconcile::EffectState::Started,
+                crate::reconcile::EffectState::Observed,
+                json!({"success": true, "detail": "done"}),
+            )
+            .await?
+    );
+    assert!(
+        store
+            .runner_finished(
+                &first.attempt_id,
+                Ending {
+                    success: true,
+                    detail: "done".into(),
+                    class: FailureClass::Transient { retry_after: None },
+                    at: now + Duration::from_secs(1),
+                    draw: 0,
+                    observed: Default::default(),
+                    unknown_effect: false,
+                },
+            )
+            .await?
+    );
+    let second = store
+        .schedule_round("R", context(now + Duration::from_secs(2), 1))
+        .await?
+        .dispatched
+        .ok_or("the waiting task was not dispatched")?;
+    assert_ne!(second.task_id, first.task_id);
+    assert_ne!(
+        activity_of(&store, waiting)?.state.as_deref(),
+        Some("queued")
+    );
+    // M4T06S3-107: the settled attempt with no newer fact of its binding is idle at the
+    // terminal fact's time.
+    let settled = activity_of(&store, selected)?;
+    assert_eq!(settled.state.as_deref(), Some("idle"), "{settled:?}");
+    assert_ne!(settled.last_activity_at, "unknown");
+    Ok(())
+}
+
+/// 等待服务 (CTO ruling on M4T06S3-102): a 429 with Retry-After fails the attempt and the
+/// retry policy writes `task.retry_scheduled{failure.retry_after, next_retry_at}`
+/// (retry.rs:155-170): the binding waits for the service at that fact's commit time, also
+/// after the pace writes `run.waiting` (retry.rs:822-829); the retry's attempt start ends it.
+#[tokio::test]
+async fn m4t06s3_102_a_retry_after_is_waiting_service_until_the_retry_starts() -> R {
+    let dir = tempfile::tempdir()?;
+    let store = scheduled(&dir, &[("T1", "developer")])?;
+    let now = clock();
+    let first = store
+        .schedule_round("R", context(now, 2))
+        .await?
+        .dispatched
+        .ok_or("nothing dispatched")?;
+    received(&store, &first.attempt_id, now).await?;
+    assert!(
+        store
+            .runner_finished(
+                &first.attempt_id,
+                Ending {
+                    success: false,
+                    detail: "HTTP 429".into(),
+                    class: FailureClass::Transient {
+                        retry_after: Some(Duration::from_secs(120)),
+                    },
+                    at: now + Duration::from_secs(1),
+                    draw: 0,
+                    observed: Default::default(),
+                    unknown_effect: false,
+                },
+            )
+            .await?
+    );
+    let scheduled_at = committed_at(&store, "task.retry_scheduled")?;
+    let waiting = activity_of(&store, "developer")?;
+    assert_eq!(
+        waiting.state.as_deref(),
+        Some("waiting_service"),
+        "{waiting:?}"
+    );
+    assert_eq!(waiting.last_activity_at, scheduled_at);
+    // The pace before the retry is due: the run waits for it (run.waiting).
+    store
+        .pace_run("R", context(now + Duration::from_secs(2), 2))
+        .await?;
+    let paced_at = committed_at(&store, "run.waiting")?;
+    let paced = activity_of(&store, "developer")?;
+    assert_eq!(paced.state.as_deref(), Some("waiting_service"), "{paced:?}");
+    assert_eq!(paced.last_activity_at, paced_at);
+    // Due: the pace wakes the run and a round leases the retry; its start ends the wait.
+    let later = now + Duration::from_secs(200);
+    store.pace_run("R", context(later, 2)).await?;
+    let retry = store
+        .schedule_round("R", context(later, 2))
+        .await?
+        .dispatched
+        .ok_or("the retry was not dispatched")?;
+    start(&store, &retry.attempt_id, later).await?;
+    assert_ne!(
+        activity_of(&store, "developer")?.state.as_deref(),
+        Some("waiting_service")
+    );
+    Ok(())
+}
