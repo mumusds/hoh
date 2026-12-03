@@ -198,11 +198,21 @@ fn the_workspace_opens_connected_and_writes_nothing_until_enter() -> R {
 
 #[test]
 fn wide_glyphs_typed_into_the_editor_take_two_cells_and_are_erased_whole() -> R {
+    wide_glyphs_editor_roundtrip(None)
+}
+
+#[test]
+fn wide_glyphs_wait_waits_for_cursor_move_when_frame_arrives_in_two_parts() -> R {
+    wide_glyphs_editor_roundtrip(Some(Duration::from_millis(250)))
+}
+
+fn wide_glyphs_editor_roundtrip(split_after_show: Option<Duration>) -> R {
     // M2QA-003: Chinese and an emoji typed into the editor are drawn whole, each in two cells, the cursor after them;
     // Backspace erases the emoji as one glyph, both of its cells, and leaves the rest as it was.
     let home = tempfile::tempdir()?;
     let project = Project::bare()?;
     let mut s = open(project.path(), home.path(), &[])?;
+    let pause = split_after_show.map(|d| s.pty.pause_after_every(SHOW_CURSOR, d));
     s.pty.send("中文😀ab".as_bytes())?;
     // The editor's row is the cursor's: "> " and then the glyphs, 中 文 😀 two cells each, a and b one each.
     let editor = |screen: &vt100::Screen| {
@@ -212,7 +222,9 @@ fn wide_glyphs_typed_into_the_editor_take_two_cells_and_are_erased_whole() -> R 
             .nth(usize::from(row))
             .unwrap_or_default()
     };
-    let typed = wide_screen(&s.pty, |screen| editor(screen).trim_end() == "> 中文😀ab")?;
+    let typed = wide_screen(&s.pty, |screen| {
+        editor(screen).trim_end() == "> 中文😀ab" && screen.cursor_position().1 == 10
+    })?;
     let (row, col) = typed.cursor_position();
     assert_eq!(col, 10, "the cursor after 2 + 2 + 2 + 2 + 1 + 1 cells");
     for (at, glyph) in [(2, "中"), (4, "文"), (6, "😀")] {
@@ -226,8 +238,12 @@ fn wide_glyphs_typed_into_the_editor_take_two_cells_and_are_erased_whole() -> R 
     }
     assert_eq!(typed.cell(row, 8).ok_or("no cell")?.contents(), "a");
     // Three Backspaces: b, a, then the emoji as one glyph, both of its cells.
+    // Ratatui writes a frame's cell diff + SHOW_CURSOR before a second write(2) moves the cursor, so
+    // wait for both the erased editor text and the final cursor cell (FLAKE-11).
     s.pty.send(b"\x7f\x7f\x7f")?;
-    let erased = wide_screen(&s.pty, |screen| editor(screen).trim_end() == "> 中文")?;
+    let erased = wide_screen(&s.pty, |screen| {
+        editor(screen).trim_end() == "> 中文" && screen.cursor_position() == (row, 6)
+    })?;
     assert_eq!(erased.cursor_position(), (row, 6));
     for at in 6..10 {
         let cell = erased.cell(row, at).ok_or("no cell")?;
@@ -235,6 +251,12 @@ fn wide_glyphs_typed_into_the_editor_take_two_cells_and_are_erased_whole() -> R 
             cell.contents().trim().is_empty() && !cell.is_wide() && !cell.is_wide_continuation(),
             "cell {at}: {:?}",
             cell.contents()
+        );
+    }
+    if let Some(pause) = pause {
+        assert!(
+            pause.hits() > 0,
+            "the PTY reader split after SHOW_CURSOR never fired"
         );
     }
     s.pty.send(b"\x03")?; // clears the editor
@@ -258,7 +280,8 @@ fn wide_screen(pty: &Pty, want: impl Fn(&vt100::Screen) -> bool) -> R<vt100::Scr
         }
         if std::time::Instant::now() > end {
             return Err(format!(
-                "the screen was not as wanted within {WAIT:?}:\n{}",
+                "the screen was not as wanted within {WAIT:?} (cursor {:?}):\n{}",
+                parser.screen().cursor_position(),
                 parser.screen().contents()
             )
             .into());
