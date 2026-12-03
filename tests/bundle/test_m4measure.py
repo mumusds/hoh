@@ -2,7 +2,7 @@
 
 Every lock here is a fixture pair under a temporary directory (the component seam); no test takes the machine's
 development test slot or the D4 measurement lock. Synthetic fixtures, never measurement evidence."""
-import fcntl,json,os,shlex,shutil,signal,subprocess,sys,tempfile,time,unittest
+import atexit,fcntl,json,os,shlex,shutil,signal,subprocess,sys,tempfile,threading,time,unittest
 from pathlib import Path
 from helpers import ROOT
 
@@ -12,8 +12,73 @@ import admission, lifecycle, locks, phases, proc  # noqa: E402
 
 CLI=[sys.executable,str(PKG)]
 
+_SCRATCH_ROOT=ROOT/'target'/'m4tmp'
+_SCRATCH_DIRS:list[Path]=[]
+_SCRATCH_SIGS:dict[int,object]={}
+
+def _cleanup_scratch():
+    for path in reversed(list(_SCRATCH_DIRS)):
+        shutil.rmtree(path,ignore_errors=True)
+    _SCRATCH_DIRS.clear()
+    try:_SCRATCH_ROOT.rmdir()
+    except OSError:pass
+
+atexit.register(_cleanup_scratch)
+
+def _restore_scratch_signals():
+    if threading.current_thread() is not threading.main_thread():return
+    for sig,prev in list(_SCRATCH_SIGS.items()):
+        if signal.getsignal(sig) is _on_scratch_signal:
+            signal.signal(sig,prev)
+        _SCRATCH_SIGS.pop(sig,None)
+
+def _on_scratch_signal(signum,frame):
+    prev=_SCRATCH_SIGS.get(signum,signal.SIG_DFL)
+    _cleanup_scratch()
+    _restore_scratch_signals()
+    if callable(prev):
+        prev(signum,frame)
+        return
+    signal.signal(signum,signal.SIG_DFL)
+    os.kill(os.getpid(),signum)
+
+def _install_scratch_signals():
+    if threading.current_thread() is not threading.main_thread():return
+    for sig in (signal.SIGTERM,signal.SIGHUP):
+        if sig not in _SCRATCH_SIGS and signal.getsignal(sig)==signal.SIG_DFL:
+            _SCRATCH_SIGS[sig]=signal.signal(sig,_on_scratch_signal)
+
+def _scratch_parent():
+    # LEAD-LOW-4: honour caller's TMPDIR when set; otherwise keep m4t03-sA-* under the test's own gitignored root
+    # (within the 107-byte AF_UNIX socket path limit) rather than leaving dirs in /tmp.
+    caller=os.environ.get('TMPDIR')
+    if caller:
+        p=Path(caller)
+        if p.is_dir():return p
+    try:
+        if len(str(_SCRATCH_ROOT/'m4t03-sA-12345678'/'g.sock'))<=100:
+            _SCRATCH_ROOT.mkdir(parents=True,exist_ok=True)
+            return _SCRATCH_ROOT
+    except OSError:
+        pass
+    return None
+
+def _register_scratch(test,path:Path)->Path:
+    _SCRATCH_DIRS.append(path)
+    _install_scratch_signals()
+    def cleanup():
+        shutil.rmtree(path,ignore_errors=True)
+        if path in _SCRATCH_DIRS:_SCRATCH_DIRS.remove(path)
+        if not _SCRATCH_DIRS:
+            _restore_scratch_signals()
+            try:_SCRATCH_ROOT.rmdir()
+            except OSError:pass
+    test.addCleanup(cleanup)
+    return path
+
 def tmpdir(test):
-    d=tempfile.TemporaryDirectory(prefix='m4t03-sA-');test.addCleanup(d.cleanup);return Path(d.name)
+    path=Path(tempfile.mkdtemp(prefix='m4t03-sA-',dir=_scratch_parent()))
+    return _register_scratch(test,path)
 
 class Facility(unittest.TestCase):
     """The D4 lock registration (Q3, Q4): tmpfiles policy, owner/mode and one inode per boot_id."""
@@ -830,15 +895,34 @@ class Exclusive(unittest.TestCase):
         self.assertLess(time.monotonic()-t,40)
         self.assertIn('first=1',r.stdout);self.assertIn('second=1',r.stdout);self.assertIn('PHASE_TIMEOUT',r.stderr)
         rec=json.loads((self.out/'m4/phases/measure.json').read_text())
+        diag=f'rec={rec!r}\nwrapper stderr:\n{r.stderr}'
         # DC-M4T03B (4): the phase's own scope ends no later than the work scope (30 s here), not at limit + 60 s.
-        self.assertTrue(rec['scope']['unit'].startswith('hoh-m4-phase-'));self.assertLessEqual(rec['scope']['runtime_max_s'],30)
-        self.assertEqual((rec['reason'],rec['phase'],rec['limit_seconds']),('PHASE_TIMEOUT','measure',1))
+        self.assertTrue(rec['scope']['unit'].startswith('hoh-m4-phase-'),diag);self.assertLessEqual(rec['scope']['runtime_max_s'],30,diag)
+        self.assertEqual((rec['reason'],rec['phase'],rec['limit_seconds']),('PHASE_TIMEOUT','measure',1),diag)
         # The runner stops its phase through the leader's pidfd: SIGTERM reaches `sleep 30`, no cgroup.kill is needed.
+        # CR046I-703: surface rec and the wrapper's stderr instead of a bare KeyError when stop_signals is absent.
+        self.assertIn('stop_signals',rec,diag)
         self.assertEqual([(s['signal'],[x['result'] for x in s['sent'] if x['role']=='leader']) for s in rec['stop_signals']],
-                         [('SIGTERM',['signalled'])],rec)
-        self.assertGreaterEqual(rec['elapsed_seconds'],1);self.assertFalse(rec['formal'])
+                         [('SIGTERM',['signalled'])],diag)
+        self.assertGreaterEqual(rec['elapsed_seconds'],1,diag);self.assertFalse(rec['formal'],diag)
         self.assertEqual(json.loads((self.out/'m4/phases/backfill.json').read_text())['reason'],'PHASE_REFUSED')
         self.assertNotEqual(r.returncode,0);self.assertTrue(self.record()['cleanup']['timeouts'])
+    def test_cr046i_703_phase_timeout_missing_stop_signals_includes_wrapper_stderr(self):
+        # CR046I-703: when measure.json lacks stop_signals, the failure names stop_signals and the wrapper's stderr.
+        from unittest import mock
+        import types
+        def fake_wrap(*a,**kw):
+            (self.out/'m4/phases').mkdir(parents=True,exist_ok=True)
+            (self.out/'m4/phases/measure.json').write_text(json.dumps({
+                'scope':{'unit':'hoh-m4-phase-fake.scope','runtime_max_s':20},
+                'reason':'PHASE_TIMEOUT','phase':'measure','limit_seconds':1,
+            }))
+            return types.SimpleNamespace(returncode=1,stdout='first=1\nsecond=1\n',
+                                         stderr='PHASE_TIMEOUT\nwrapper-stderr-marker-703\n')
+        with mock.patch.object(self,'wrap',side_effect=fake_wrap),self.assertRaises(AssertionError) as cm:
+            self.test_a_phase_over_its_limit_is_phase_timeout_and_later_phases_are_refused()
+        msg=str(cm.exception)
+        self.assertIn('stop_signals',msg,msg);self.assertIn('wrapper-stderr-marker-703',msg,msg)
     def test_the_guardian_enforces_the_limit_of_a_phase_whose_runner_died(self):
         limits=json.dumps({'debug_integration':1,'release_build':1,'fixture_verify':1,'backfill':1,'measure':1})
         marker=self.dir/'sleeper'
@@ -2194,9 +2278,8 @@ class IntegrationDispatch(unittest.TestCase):
                 rejected.append(f'{resolved}: {exc}');continue
             if hard.get('backend_class') is None:
                 rejected.append(f'{resolved}: backend_class is null (fs_type={hard.get("fs_type")})');continue
-            d=tempfile.TemporaryDirectory(prefix='m4t03-r1-integ-',dir=resolved)
-            self.addCleanup(d.cleanup)
-            return Path(d.name)
+            path=Path(tempfile.mkdtemp(prefix='m4t03-r1-integ-',dir=resolved))
+            return _register_scratch(self,path)
         detail='; '.join(rejected) if rejected else 'no candidates'
         raise RuntimeError('IntegrationDispatch requires a block-backed directory whose reference.observe() '
                            'backend_class is set; refusing to skip or to use tmpfs: '+detail)
@@ -4852,7 +4935,8 @@ def disk_tmpdir(test):
         base.mkdir(parents=True,exist_ok=True)
     except OSError:
         return tmpdir(test)
-    d=tempfile.TemporaryDirectory(prefix='m4t03-r23c-',dir=base);test.addCleanup(d.cleanup);return Path(d.name)
+    path=Path(tempfile.mkdtemp(prefix='m4t03-r23c-',dir=base))
+    return _register_scratch(test,path)
 
 
 class R23cHostLog(unittest.TestCase):
@@ -5185,5 +5269,53 @@ class R23dSettle(unittest.TestCase):
              mock.patch.object(owned,'run',return_value=types.SimpleNamespace(returncode=0)):
             out=p.close()
         self.assertFalse(out['ok'],out);self.assertIn('outer scope cgroup',' '.join(out['problems']))
+
+
+class ScratchCleanup(unittest.TestCase):
+    """LEAD-LOW-4: m4t03-sA-* scratch dirs live under TMPDIR or the test's own root and are removed on interrupt."""
+    def _spawn_and_sigterm(self, env):
+        code=(
+            'import sys, time, unittest\n'
+            'import test_m4measure as m\n'
+            'class D(unittest.TestCase):\n'
+            '    def runTest(self): pass\n'
+            'case = D()\n'
+            'p = m.tmpdir(case)\n'
+            'print(p, flush=True)\n'
+            'time.sleep(30)\n'
+        )
+        p=subprocess.Popen([sys.executable,'-c',code],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env)
+        def finish():
+            if p.poll() is None:
+                p.kill();p.wait()
+            p.stdout.close();p.stderr.close()
+        self.addCleanup(finish)
+        line=p.stdout.readline().strip()
+        if not line:
+            self.fail(f'child exited before printing scratch path: rc={p.poll()} stderr={p.stderr.read()}')
+        created=Path(line)
+        self.addCleanup(shutil.rmtree,created,True)
+        self.assertTrue(created.is_dir(),created)
+        p.send_signal(signal.SIGTERM)
+        _,err=p.communicate(timeout=15)
+        self.assertEqual(p.returncode,-signal.SIGTERM,err)
+        return created
+
+    def test_lead_low_4_tmpdir_uses_test_root_without_tmpdir_and_cleans_on_sigterm(self):
+        env={k:v for k,v in os.environ.items() if k!='TMPDIR'}
+        env['PYTHONPATH']=str(ROOT/'tests/bundle')
+        env['PYTHONDONTWRITEBYTECODE']='1'
+        created=self._spawn_and_sigterm(env)
+        self.assertEqual(created.parent.resolve(),(ROOT/'target'/'m4tmp').resolve(),
+                         f'scratch dir {created} should live under test temp root when TMPDIR is unset')
+        self.assertFalse(created.exists(),f'scratch dir {created} was left behind after SIGTERM')
+
+    def test_lead_low_4_tmpdir_honours_caller_tmpdir_and_cleans_on_sigterm(self):
+        holder=Path(tempfile.mkdtemp(prefix='m4low5-holder-',dir=ROOT/'target' if (ROOT/'target').is_dir() else None))
+        self.addCleanup(shutil.rmtree,holder,True)
+        env=dict(os.environ,TMPDIR=str(holder),PYTHONPATH=str(ROOT/'tests/bundle'),PYTHONDONTWRITEBYTECODE='1')
+        created=self._spawn_and_sigterm(env)
+        self.assertEqual(created.parent.resolve(),holder.resolve(),created)
+        self.assertFalse(created.exists(),f'scratch dir {created} was left behind after SIGTERM')
 
 if __name__=='__main__':unittest.main()
