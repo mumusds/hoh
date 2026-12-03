@@ -1,6 +1,6 @@
 //! The doctor's conclusions from status output and the compat manifest, and its JSON line (ADR-015).
 
-use super::assess::{conclusion, protocol, remedy};
+use super::assess::{conclusion, protocol, public_stream, remedy};
 use super::report::{Auth, Protocol};
 use hoh_agents::compat::{
     Agent, AgentEntry, CompatManifest, SUITE_SET_SHA256, Suite, SuiteStatus, Transport,
@@ -335,4 +335,79 @@ fn the_remedy_keeps_the_compat_suites_note_when_the_login_has_one_too() {
     );
     assert!(remedy(Protocol::Unknown, None).is_some_and(|n| n.contains("兼容套件")));
     assert_eq!(remedy(Protocol::Compatible, None), None);
+}
+
+/// Every required public case of `transport`'s active family of this build's table, each `status`.
+fn public_group(transport: Transport, status: SuiteStatus) -> Vec<hoh_agents::compat::SuiteCase> {
+    use hoh_agents::compat::public;
+    let table = public::table().expect("this build's family table");
+    let family = table
+        .of(transport)
+        .find(|f| f.active)
+        .expect("an active family");
+    family
+        .cases
+        .iter()
+        .map(|case| hoh_agents::compat::SuiteCase {
+            case: public::case_name(transport, &family.id, case),
+            status,
+        })
+        .collect()
+}
+
+#[test]
+fn test_011_05_doctor_shows_the_public_stream_admission_per_transport() {
+    // docs/adr/ADR-043.md decision 5 without an Attempt: doctor gives each transport a turn of the agent can run (codex
+    // on its App Server: exec too) with the host's admission, and when unsupported the version, transport, family
+    // candidate, hashes, core verdict and the NOT_RUN case. An unverified version says Pending.
+    let mut codex = entry(Transport::AppServer);
+    codex.cli_version = "codex-cli 0.171.0".to_owned();
+    let mut known = codex.clone();
+    known.suite.status = SuiteStatus::Pass;
+    known.suite.fixture_set_sha256 = SUITE_SET_SHA256.clone();
+    let mut cases = public_group(Transport::AppServer, SuiteStatus::Pass);
+    for case in cases.iter_mut() {
+        if case.case.ends_with("/schema_closed") {
+            case.status = SuiteStatus::NotRun;
+        }
+    }
+    known.suite.cases = Some(cases);
+    let manifest = CompatManifest::new(BTreeMap::from([(Agent::Codex, known)]));
+    let streams = public_stream(Agent::Codex, &codex, Some(&manifest));
+    let transports: Vec<&str> = streams.iter().map(|s| s.transport.as_str()).collect();
+    assert_eq!(transports, ["app-server", "exec"]);
+    assert!(streams.iter().all(|s| !s.admitted));
+    let app = &streams[0];
+    assert_eq!(app.family.as_deref(), Some("codex-app-server-v1"));
+    let detail = app.detail.as_deref().unwrap_or_default();
+    for needle in [
+        "codex-cli 0.171.0",
+        "app-server",
+        "codex-app-server-v1",
+        &"b".repeat(64),
+        SUITE_SET_SHA256.as_str(),
+        "Verified",
+        "schema_closed",
+    ] {
+        assert!(detail.contains(needle), "{needle}: {detail}");
+    }
+    // The same entry with the group PASS: admitted, no detail; exec still unsupported (no exec group of its own).
+    let mut passing = codex.clone();
+    passing.suite.status = SuiteStatus::Pass;
+    passing.suite.fixture_set_sha256 = SUITE_SET_SHA256.clone();
+    passing.suite.cases = Some(public_group(Transport::AppServer, SuiteStatus::Pass));
+    let manifest = CompatManifest::new(BTreeMap::from([(Agent::Codex, passing)]));
+    let streams = public_stream(Agent::Codex, &codex, Some(&manifest));
+    assert!(streams[0].admitted && streams[0].detail.is_none());
+    assert!(!streams[1].admitted);
+    let mut claude = entry(Transport::StreamJson);
+    claude.cli_version = "2.1.333 (Claude Code)".to_owned();
+    let streams = public_stream(Agent::Claude, &claude, None);
+    assert_eq!(streams.len(), 1);
+    assert_eq!(streams[0].family.as_deref(), Some("claude-stream-json-v1"));
+    let detail = streams[0].detail.as_deref().unwrap_or_default();
+    assert!(
+        detail.contains("Pending") && detail.contains("2.1.333"),
+        "{detail}"
+    );
 }
