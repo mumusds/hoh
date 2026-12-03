@@ -1096,17 +1096,12 @@ pub fn submit(project: &Path, host: &HostInfo, mut command: Value) -> Result<Val
 
 /// Debug builds only: `HOH_DEBUG_TUI_COMMAND_LOG=<path>` appends one JSON line per HTTP command
 /// submission (`kind`, `command_id`, `expected_revision`, `status`, `code`), so AC-010-02 PTY
-/// tests can verify single-submit SetMode 409 vs fresh-UUID SendInput 409 retry (Q4). Release
-/// builds compile no such trace.
+/// tests can verify single-submit SetMode 409 vs fresh-UUID SendInput 409 retry (Q4). The line is
+/// published whole: the draw thread writes `{"bound"}` to the same file. Release builds compile
+/// no such trace.
 fn debug_log_command(command: &Value, status: u16, code: Option<&str>) {
     #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_COMMAND_LOG")
-        && let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-    {
-        use std::io::Write as _;
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_COMMAND_LOG") {
         let entry = json!({
             "kind": command["kind"],
             "command_id": command["command_id"],
@@ -1114,7 +1109,7 @@ fn debug_log_command(command: &Value, status: u16, code: Option<&str>) {
             "status": status,
             "code": code,
         });
-        let _ = writeln!(file, "{entry}");
+        crate::debug_hold::append_line(Path::new(&path), &entry.to_string());
     }
     #[cfg(not(debug_assertions))]
     let _ = (command, status, code);
