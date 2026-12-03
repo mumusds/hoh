@@ -722,9 +722,15 @@ fn inventory_sql(read: &Read) -> Result<String, String> {
 ///   connection: a named read that also runs on another connection is not in this trace.
 fn one_read_transaction(traces: &[DebugGetRunTrace]) -> Result<(), String> {
     let [trace] = traces else {
+        // DCF35-INT-1: the host traces each read its getRun makes, so a read outside the
+        // projection's transaction is a trace of its own.
         return Err(format!(
-            "expected one observed getRun, got {}",
-            traces.len()
+            "expected one observed getRun, got {} reads: {:?}",
+            traces.len(),
+            traces
+                .iter()
+                .map(|trace| &trace.statements)
+                .collect::<Vec<_>>()
         ));
     };
     // Exact text (DC-CR046f item 3): no statement is normalised before it is compared.
@@ -1120,6 +1126,102 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
         }
         if let Err(error) = one_read_transaction(&traces).and_then(|()| whole_stream(&traces)) {
             failures.push(error);
+        }
+        if failures.is_empty() {
+            R::Ok(())
+        } else {
+            Err(failures.join("\n").into())
+        }
+    }
+    .await;
+    host.shutdown().await;
+    outcome
+}
+
+/// The one-H fixture's running attempt, of the observed Run's task.
+const RUNNING_ATTEMPT: &str = "s3fix3-att";
+/// DCF35-INT-1: an attempt of the same task that ended (FAILED) before H.
+const ENDED_ATTEMPT: &str = "dcf35-int1-ended";
+
+/// The attempts getRun's `projection.proof_held` lists, in order, and its entries.
+fn proof_held_attempts(body: &Value) -> R<(Vec<String>, Vec<Value>)> {
+    let entries = at(body, "/projection/proof_held")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("no projection.proof_held list: {body}"))?
+        .clone();
+    let attempts = entries
+        .iter()
+        .map(|entry| entry["attempt_id"].as_str().unwrap_or("?").to_owned())
+        .collect();
+    Ok((attempts, entries))
+}
+
+/// DCF35-INT-1 (DC-FLAKE35 on CR-046): getRun while the host holds the termination proofs of two
+/// attempts of the observed Run, the one-H fixture's RUNNING attempt and an ended (FAILED) one of
+/// the same task. They are held through a debug seam: the fixture's attempts are rows this host
+/// never ran, so no scan of it can hold them. getRun is still exactly one read transaction whose
+/// whole stream is named or listed (`one_read_transaction`, `whole_stream`), and `proof_held` keeps
+/// the running attempt and drops the ended one: from the answer and from the host's book, so it
+/// stays gone once its row says RUNNING again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_dcf35_int1_get_run_holding_proofs_is_one_read_transaction() -> R {
+    let dir = tempfile::Builder::new()
+        .prefix("dcf35-int1-held-")
+        .tempdir()?;
+    let host = start_host(dir.path()).await?;
+    let db = dir.path().join(".hoh/state.db");
+    let outcome = async {
+        let f = one_h_fixture(&host, &db).await?;
+        seed_sql(
+            &db,
+            &format!(
+                "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,started_at,ended_at)
+                   VALUES('{ENDED_ATTEMPT}','{TASK}','FAILED',1,1,1,'2026-11-30T00:30:00Z','2026-11-30T00:40:00Z');"
+            ),
+        )?;
+        host.debug_hold_proof(&f.run, RUNNING_ATTEMPT);
+        host.debug_hold_proof(&f.run, ENDED_ATTEMPT);
+        let traced = debug_observe_get_run_trace(f.run.clone());
+        let path = format!("/v1/runs/{}", f.run);
+        let first = body_of(get(&host, &path).await?);
+        let first_traces = traced.take();
+        // The ended attempt's row says RUNNING again: proof_held must not list it, getRun
+        // dropped it from the book.
+        seed_sql(
+            &db,
+            &format!("UPDATE attempts SET state='RUNNING' WHERE attempt_id='{ENDED_ATTEMPT}';"),
+        )?;
+        let second = body_of(get(&host, &path).await?);
+        let second_traces = traced.take();
+        drop(traced);
+        let (first, second) = (first?, second?);
+        let mut failures = Vec::new();
+        for (which, traces) in [("first", &first_traces), ("second", &second_traces)] {
+            if let Err(error) = one_read_transaction(traces).and_then(|()| whole_stream(traces)) {
+                failures.push(format!("{which} getRun: {error}"));
+            }
+        }
+        let (attempts, entries) = proof_held_attempts(&first)?;
+        if attempts != [RUNNING_ATTEMPT] {
+            failures.push(format!(
+                "first getRun: proof_held lists {attempts:?}, not only the running {RUNNING_ATTEMPT}"
+            ));
+        }
+        if let Some(entry) = entries.first()
+            && (entry["holders"] != json!([{"reason": "scan_incomplete"}])
+                || entry["more"] != json!(0)
+                || !entry["since"].is_string()
+                || !entry["observed_at"].is_string())
+        {
+            failures.push(format!(
+                "first getRun: the held entry is not the seam's incomplete scan: {entry}"
+            ));
+        }
+        let (attempts, _) = proof_held_attempts(&second)?;
+        if attempts != [RUNNING_ATTEMPT] {
+            failures.push(format!(
+                "second getRun: proof_held lists {attempts:?}: the ended attempt was not dropped"
+            ));
         }
         if failures.is_empty() {
             R::Ok(())
