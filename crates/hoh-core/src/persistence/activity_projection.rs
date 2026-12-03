@@ -2,15 +2,20 @@
 //!
 //! One call inside `run_projection`'s read transaction, after `projection.ui`. When the UI index
 //! is rebuilding this reads no fact table and returns [`ActivityView::rebuilding`]. When it is
-//! ready, three statements run (listed in CR-046 `OUTSIDE_INVENTORY`, not in the named 20):
+//! ready, every read is bounded whatever the Run's history (M4T06S3-105; listed in CR-046
+//! `CONDITIONAL_READS`/`OUTSIDE_INVENTORY`, not in the named 20):
 //!
-//! - activity and usage facts of this generation at or before H, from `ui_run_last_activity_facts`;
-//! - one events read, executed for `public.tool_started`, `public.tool_completed` and
-//!   `public.message` (tools and messages are not in that index);
-//! - attempts of the run (role, epoch, state, pid) for process-alive and commander monitoring.
+//! - [`BINDING_WINDOW`], once per binding: the latest 256 rows of the binding's role in
+//!   the serving generation at seq <= H (index `ui4_events_role_seq`), then the binding's own Run
+//!   and epoch among them with their events. The UI reducer gives every event of an attempt its
+//!   role and epoch (ui.rs `index_base`), so the window holds the binding's tool, message,
+//!   activity and usage facts, its `attempt.moved`, `task.retry_scheduled` and
+//!   `attempt.provider_reset`. A fact older than its role's latest 256 rows does not
+//!   classify (ADR-041, M4-T06 S3 fix1).
+//! - [`IN_FLIGHT`], once: the Run's PREPARED, STARTING and RUNNING attempts, through its LEASED and
+//!   RUNNING tasks (retry.rs:432) by `tasks_run_state` and `attempts_task`.
 //!
-//! Classification is [`crate::verification::activity_view::project`]. Epoch and session identity
-//! are applied there. `current = 1` is not an epoch filter: an old epoch's row stays current.
+//! Classification is [`crate::verification::activity_view::project`].
 
 use super::{PersistError, sqlite_error};
 use crate::verification::activity_view::{
@@ -18,20 +23,12 @@ use crate::verification::activity_view::{
 };
 use rusqlite::{Connection, params};
 
-/// Activity and usage rows of generation `?1` for run `?2` at seq <= `?3`.
-const ACTIVITY_FACTS: &str = "SELECT f.seq, e.kind, e.payload_json, e.created_at FROM ui_run_last_activity_facts f JOIN events e ON e.seq = f.seq WHERE f.generation = ?1 AND f.run_id = ?2 AND f.seq <= ?3 ORDER BY f.seq";
+/// The binding's facts among its role's latest 256 indexed rows of generation `?1` at seq <= `?3`
+/// (`?2` the role, `?4` the Run, `?5` the epoch): bounded whatever the Run's history (M4T06S3-105).
+const BINDING_WINDOW: &str = "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT seq, run_id, role_epoch FROM ui_event_index WHERE generation = ?1 AND role = ?2 AND seq <= ?3 ORDER BY seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq WHERE w.run_id = ?4 AND w.role_epoch = ?5 ORDER BY w.seq";
 
-/// One statement for every public kind that is not in the activity index. `?2` is the kind.
-const EVENTS_OF_KIND: &str = "SELECT seq, kind, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = ?2 AND seq <= ?3 ORDER BY seq";
-
-/// Attempts of the run, joined to the task role. Not filtered to RUNNING: monitoring needs the absence of an in-flight row.
-const ATTEMPTS: &str = "SELECT t.role, a.role_epoch, a.state, a.pid FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1";
-
-const PUBLIC_KINDS: [&str; 3] = [
-    "public.tool_started",
-    "public.tool_completed",
-    "public.message",
-];
+/// The Run's in-flight attempts (role, epoch, state, pid).
+const IN_FLIGHT: &str = "SELECT t.role, a.role_epoch, a.state, a.pid FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')";
 
 /// Activity projection of `run_id` at `watermark`. `index` is the status `projection.ui` just read.
 pub(super) fn load(
@@ -44,11 +41,6 @@ pub(super) fn load(
     let super::ui_projection::UiServingIndexStatus::Ready { generation, .. } = index else {
         return Ok(ActivityView::rebuilding());
     };
-    let mut facts = activity_facts(conn, *generation, run_id, watermark)?;
-    for kind in PUBLIC_KINDS {
-        facts.extend(events_of_kind(conn, run_id, kind, watermark)?);
-    }
-    let attempts = attempts(conn, run_id)?;
     let bindings = team
         .members
         .iter()
@@ -60,46 +52,47 @@ pub(super) fn load(
             session_id: member.session_id.clone(),
         })
         .collect::<Vec<_>>();
+    let mut facts = Vec::new();
+    for binding in &bindings {
+        facts.extend(binding_window(
+            conn,
+            *generation,
+            run_id,
+            watermark,
+            binding,
+        )?);
+    }
+    let attempts = in_flight(conn, run_id)?;
     Ok(project(&bindings, &attempts, &facts))
 }
 
-fn activity_facts(
+fn binding_window(
     conn: &Connection,
     generation: i64,
     run_id: &str,
     watermark: i64,
+    binding: &BindingInput,
 ) -> Result<Vec<FactInput>, PersistError> {
-    let mut statement = conn.prepare(ACTIVITY_FACTS).map_err(sqlite_error)?;
+    let mut statement = conn.prepare(BINDING_WINDOW).map_err(sqlite_error)?;
     let rows = statement
-        .query_map(params![generation, run_id, watermark], read_fact_row)
+        .query_map(
+            params![
+                generation,
+                binding.role,
+                watermark,
+                run_id,
+                binding.role_epoch
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
         .map_err(sqlite_error)?;
-    into_facts(run_id, rows)
-}
-
-fn events_of_kind(
-    conn: &Connection,
-    run_id: &str,
-    kind: &str,
-    watermark: i64,
-) -> Result<Vec<FactInput>, PersistError> {
-    let mut statement = conn.prepare(EVENTS_OF_KIND).map_err(sqlite_error)?;
-    let rows = statement
-        .query_map(params![run_id, kind, watermark], read_fact_row)
-        .map_err(sqlite_error)?;
-    into_facts(run_id, rows)
-}
-
-fn read_fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, String, String, String)> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-}
-
-fn into_facts<F>(
-    run_id: &str,
-    rows: rusqlite::MappedRows<'_, F>,
-) -> Result<Vec<FactInput>, PersistError>
-where
-    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<(i64, String, String, String)>,
-{
     let mut facts = Vec::new();
     for row in rows {
         let (seq, kind, raw, created_at) = row.map_err(sqlite_error)?;
@@ -116,8 +109,8 @@ where
     Ok(facts)
 }
 
-fn attempts(conn: &Connection, run_id: &str) -> Result<Vec<AttemptInput>, PersistError> {
-    let mut statement = conn.prepare(ATTEMPTS).map_err(sqlite_error)?;
+fn in_flight(conn: &Connection, run_id: &str) -> Result<Vec<AttemptInput>, PersistError> {
+    let mut statement = conn.prepare(IN_FLIGHT).map_err(sqlite_error)?;
     let rows = statement
         .query_map(params![run_id], |row| {
             Ok(AttemptInput {

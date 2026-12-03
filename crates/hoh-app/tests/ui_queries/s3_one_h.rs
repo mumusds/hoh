@@ -840,16 +840,12 @@ fn transaction_shape(trace: &DebugGetRunTrace) -> Vec<String> {
 /// the trace of the one-H fixture's getRun; `whole_stream` keeps it equal to that stream.
 const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
     (
-        "activity_projection.rs activity_facts",
-        "SELECT f.seq, e.kind, e.payload_json, e.created_at FROM ui_run_last_activity_facts f JOIN events e ON e.seq = f.seq WHERE f.generation = ?1 AND f.run_id = ?2 AND f.seq <= ?3 ORDER BY f.seq",
+        "activity_projection.rs binding_window",
+        "SELECT w.seq, e.kind, e.payload_json, e.created_at FROM (SELECT seq, run_id, role_epoch FROM ui_event_index WHERE generation = ?1 AND role = ?2 AND seq <= ?3 ORDER BY seq DESC LIMIT 256) w JOIN events e ON e.seq = w.seq WHERE w.run_id = ?4 AND w.role_epoch = ?5 ORDER BY w.seq",
     ),
     (
-        "activity_projection.rs attempts",
-        "SELECT t.role, a.role_epoch, a.state, a.pid FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1",
-    ),
-    (
-        "activity_projection.rs events_of_kind",
-        "SELECT seq, kind, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = ?2 AND seq <= ?3 ORDER BY seq",
+        "activity_projection.rs in_flight",
+        "SELECT t.role, a.role_epoch, a.state, a.pid FROM tasks t JOIN attempts a ON a.task_id = t.task_id WHERE t.run_id = ?1 AND t.state IN ('LEASED', 'RUNNING') AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')",
     ),
     (
         "baseline.rs record_tests or team.rs bind_session or team.rs lag_scope",

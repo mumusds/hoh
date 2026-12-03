@@ -540,9 +540,8 @@ fn cr044_m4t02s3_300_call_chain_guard_refuses_callee_splits() {
 /// the state that runs it. A new condition around an existing site does not change the table:
 /// the branch list is the reviewed record for that (ADR-041).
 const GET_RUN_READ_SITES: &[(&str, usize)] = &[
-    ("activity_projection::activity_facts", 1),
-    ("activity_projection::attempts", 1),
-    ("activity_projection::events_of_kind", 1),
+    ("activity_projection::binding_window", 1),
+    ("activity_projection::in_flight", 1),
     ("baseline::regression", 3),
     ("baseline::tests_asked", 1),
     ("baseline::unsettled", 1),

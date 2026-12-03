@@ -123,20 +123,20 @@ fn reads(
 ) -> Vec<(&'static str, &'static str, Vec<rusqlite::types::Value>)> {
     use rusqlite::types::Value as V;
     let text = |s: &str| V::Text(s.to_owned());
-    let mut reads = vec![(
-        "ACTIVITY_FACTS",
-        ACTIVITY_FACTS,
-        vec![V::Integer(generation), text(RUN), V::Integer(h)],
-    )];
-    for kind in PUBLIC_KINDS {
-        reads.push((
-            "EVENTS_OF_KIND",
-            EVENTS_OF_KIND,
-            vec![text(RUN), text(kind), V::Integer(h)],
-        ));
-    }
-    reads.push(("ATTEMPTS", ATTEMPTS, vec![text(RUN)]));
-    reads
+    vec![
+        (
+            "BINDING_WINDOW",
+            BINDING_WINDOW,
+            vec![
+                V::Integer(generation),
+                text(ROLE),
+                V::Integer(h),
+                text(RUN),
+                V::Integer(1),
+            ],
+        ),
+        ("IN_FLIGHT", IN_FLIGHT, vec![text(RUN)]),
+    ]
 }
 
 /// The VM steps each read takes, with its query plan.
