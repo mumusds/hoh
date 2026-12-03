@@ -86,7 +86,8 @@ fn test_011_05_a_version_off_the_old_list_is_admitted_after_its_own_verification
         );
         let grant = admission.grant(transport);
         assert_eq!(grant.transport(), transport);
-        assert_eq!(grant.granted().map(|g| g.mapping_revision), Some(1));
+        // Mapping revision 2 since M4-T11 S1-e (required members, the runtime guard, Pi details: T11S1E-110).
+        assert_eq!(grant.granted().map(|g| g.mapping_revision), Some(2));
     }
 }
 

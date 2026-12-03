@@ -1089,7 +1089,7 @@ fn test_011_05_the_offline_core_applies_the_same_guard() {
          "received_offset": 1, "block_key": "diagnostic/unreviewed_native_shape/item.completed/agent_message",
          "kind": "diagnostic", "activity": "unreviewed_native_shape", "frame_kind": "item.completed/agent_message",
          "count": 1,
-         "text": "公开流 unreviewed_native_shape：族 codex-exec-v1 rev 1；原因：item.completed/item/x_future: key outside the reviewed set"},
+         "text": "公开流 unreviewed_native_shape：族 codex-exec-v1 rev 2；原因：item.completed/item/x_future: key outside the reviewed set"},
         {"native_stream": "codex-exec", "native_item_id": "gap/1/unreviewed_native_shape/message/e", "received_offset": 1,
          "block_key": "message/e", "kind": "gap", "activity": "unreviewed_native_shape"}
     ]))
@@ -1108,4 +1108,45 @@ fn test_011_05_the_offline_core_applies_the_same_guard() {
     parts.extend(product.flush());
     let want: Vec<PublicPart> = expected.into_iter().map(PublicPart::from).collect();
     assert_eq!(parts, want);
+}
+
+#[test]
+fn test_027_01_t11s1e_110_every_copy_of_a_family_mapping_revision_agrees() {
+    // A family's mapping revision is written in families.json (the Grant and schema_closed read it), in its reviewed
+    // keys (the unreviewed_native_shape text reads it), in its schema snapshot and in its public fixture's expected
+    // texts. Nothing compares them at runtime, so this test does: every copy equals families.json's.
+    for family in &built().families {
+        let id = &family.id;
+        let revision = family.mapping_revision;
+        let keys = family_keys(family).expect("reviewed keys");
+        assert_eq!(&keys.family, id);
+        assert_eq!(keys.mapping_revision, revision, "{id}: reviewed-keys.json");
+        if let Some(snapshot) = &family.schema_snapshot {
+            let snapshot: Value =
+                serde_json::from_slice(resolve(snapshot).expect("snapshot")).expect("JSON");
+            assert_eq!(snapshot["family"], json!(id), "{id}: schema snapshot");
+            assert_eq!(
+                snapshot["mapping_revision"],
+                json!(revision),
+                "{id}: schema snapshot"
+            );
+        }
+        let fixture =
+            std::str::from_utf8(resolve(&family.public_fixture).expect("fixture")).expect("UTF-8");
+        let named = format!("族 {id} rev ");
+        let texts: Vec<&str> = fixture.split(named.as_str()).skip(1).collect();
+        assert!(
+            !texts.is_empty(),
+            "{id}: the public fixture names its revision"
+        );
+        for text in texts {
+            let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+            assert_eq!(
+                digits.parse::<u32>().ok(),
+                Some(revision),
+                "{id}: public fixture text {:?}",
+                &text[..text.len().min(40)]
+            );
+        }
+    }
 }
