@@ -7,11 +7,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 from helpers import install_m4_stand_in
 
@@ -48,6 +50,23 @@ class ProductBundle(unittest.TestCase):
         self.env["CARGO_HOME"] = str(self.base / "cargo-home")
         self.out = self.root / "hoh-release.tar.gz"
 
+    @staticmethod
+    def format_run_failure(argv, p):
+        return (
+            f"command {list(argv)!r} exited {p.returncode}\n"
+            f"stdout:\n{p.stdout}\n"
+            f"stderr:\n{p.stderr}"
+        )
+
+    def run_cmd(self, argv, *, cwd=None, env=None, timeout=60, expect_ok=True):
+        # FLAKE-10: every captured subprocess failure names the command, exit code, stdout and stderr.
+        p = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+        if expect_ok:
+            self.assertEqual(p.returncode, 0, self.format_run_failure(argv, p))
+        else:
+            self.assertNotEqual(p.returncode, 0, self.format_run_failure(argv, p))
+        return p
+
     def build(self, commit=NEW_COMMIT, target=None, extra_env=None):
         env = self.env.copy()
         env.update(extra_env or {})
@@ -55,19 +74,17 @@ class ProductBundle(unittest.TestCase):
             env["HOH_BUILD_COMMIT"] = commit
         if target is not None:
             env["CARGO_TARGET_DIR"] = str(target)
-        p = subprocess.run(["bash", "scripts/product/release-exe.sh"], cwd=self.root,
-                           env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        p = self.run_cmd(["bash", "scripts/product/release-exe.sh"], cwd=self.root, env=env, timeout=60)
         self.executable = Path(p.stdout.rstrip("\n"))
         self.assertTrue(self.executable.is_absolute() and self.executable.is_file())
         self.build_diagnostics = p.stderr
         return env
 
-    def bundle(self, env, args=None):
+    def bundle(self, env, args=None, *, expect_ok=True):
         if args is None:
             args = [str(self.out), str(self.executable)]
-        return subprocess.run(["bash", "scripts/product/bundle.sh", *args],
-                              cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
+        return self.run_cmd(["bash", "scripts/product/bundle.sh", *args],
+                            cwd=self.root, env=env, timeout=30, expect_ok=expect_ok)
 
     def assert_binary(self, expected):
         with tarfile.open(self.out) as archive:
@@ -82,8 +99,7 @@ class ProductBundle(unittest.TestCase):
         for previous in [None, b"previous release"]:
             if previous is not None:
                 self.out.write_bytes(previous)
-            p = self.bundle(env, args)
-            self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+            p = self.bundle(env, args, expect_ok=False)
             self.assertIn(diagnostic, p.stderr)
             self.assertNotIn("Traceback", p.stderr)
             self.assertEqual(sum(line.startswith("bundle:") for line in p.stderr.splitlines()), 1, p.stderr)
@@ -149,9 +165,7 @@ class ProductBundle(unittest.TestCase):
         for previous in [None, b"previous release"]:
             if previous is not None:
                 self.out.write_bytes(previous)
-            p = subprocess.run(["bash", "scripts/product/build.sh"], cwd=self.root,
-                               env=env, capture_output=True, text=True, timeout=60)
-            self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+            p = self.run_cmd(["bash", "scripts/product/build.sh"], cwd=self.root, env=env, timeout=60, expect_ok=False)
             self.assertNotIn("Traceback", p.stderr)
             self.assertEqual(sum(line.startswith("bundle:") for line in p.stderr.splitlines()), 1, p.stderr)
             if previous is None:
@@ -196,9 +210,7 @@ class ProductBundle(unittest.TestCase):
         messages = (self.artifact(str(self.executable), name="another")
                     + self.artifact(None, kind="lib") + self.artifact(str(self.executable)))
         env = self.cargo_fixture(env, messages)
-        p = subprocess.run(["bash", "scripts/product/release-exe.sh"], cwd=self.root,
-                           env=env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(p.returncode, 0, p.stderr)
+        p = self.run_cmd(["bash", "scripts/product/release-exe.sh"], cwd=self.root, env=env, timeout=30)
         self.assertEqual(p.stdout, str(self.executable) + "\n")
         self.assertIn("fixture diagnostic", p.stderr)
         self.assertEqual((self.base / "commands/calls").read_text().splitlines(),
@@ -288,8 +300,7 @@ class ProductBundle(unittest.TestCase):
         for previous in [None, b"previous release"]:
             if previous is not None:
                 self.out.write_bytes(previous)
-            p = self.bundle(env)
-            self.assertNotEqual(p.returncode, 0)
+            self.bundle(env, expect_ok=False)
             if previous is None:
                 self.assertFalse(self.out.exists())
             else:
@@ -298,7 +309,9 @@ class ProductBundle(unittest.TestCase):
 
     def assert_target_build(self, location=None, config=None):
         # BTD-01 / BTD-50: equal commits cannot distinguish stale and fresh bytes.
-        triple = subprocess.run(["rustc", "-vV"], capture_output=True, text=True, check=True).stdout
+        # FLAKE-10: run in self.root with self.env (same toolchain as self.build(), avoiding repo rust-toolchain.toml
+        # auto-installs on runners without it) and surface command/rc/stdout/stderr on any failure.
+        triple = self.run_cmd(["rustc", "-vV"], cwd=self.root, env=self.env, timeout=30).stdout
         triple = next(l.split(": ", 1)[1] for l in triple.splitlines() if l.startswith("host: "))
         self.build()
         stale = self.executable
@@ -342,9 +355,42 @@ class ProductBundle(unittest.TestCase):
         # redirect would have made it under the caller's umask.
         env = self.build()
         exe = self.executable
-        p = subprocess.run(["bash", "-c", "umask 0022 && exec bash scripts/product/bundle.sh \"$0\" \"$1\"",
-                            str(self.out), str(exe)], cwd=self.root, env=env, capture_output=True, text=True,
-                           timeout=30)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.run_cmd(["bash", "-c", "umask 0022 && exec bash scripts/product/bundle.sh \"$0\" \"$1\"",
+                      str(self.out), str(exe)], cwd=self.root, env=env, timeout=30)
         self.assertEqual(self.out.stat().st_mode & 0o777, 0o644)
+
+    def test_flake10_target_build_failure_reports_command_exit_stdout_and_stderr(self):
+        # FLAKE-10: a failing `rustc -vV` must surface command, exit code, stdout and stderr, never a bare
+        # CalledProcessError hiding captured output.
+        commands = self.base / "failing-rustc"
+        commands.mkdir()
+        rustc = commands / "rustc"
+        rustc.write_text("#!/bin/sh\necho 'fake rustc stdout'\necho 'error: rustup proxy failed' >&2\nexit 7\n")
+        rustc.chmod(0o755)
+        new_path = str(commands) + os.pathsep + self.env["PATH"]
+        self.env["PATH"] = new_path
+        with mock.patch.dict(os.environ, {"PATH": new_path}):
+            with self.assertRaises(AssertionError) as cm:
+                self.assert_target_build()
+        msg = str(cm.exception)
+        for expected in ("rustc", "-vV", "7", "fake rustc stdout", "error: rustup proxy failed"):
+            self.assertIn(expected, msg, msg)
+
+    def test_flake10_target_build_queries_rustc_in_test_project_not_repo_root(self):
+        # FLAKE-10: `rustc -vV` must run in self.root with self.env (same toolchain as self.build()), not in the
+        # repository root where rust-toolchain.toml triggers a rustup auto-install in CI's bundle job.
+        real_rustc = shutil.which("rustc", path=self.env["PATH"])
+        self.assertIsNotNone(real_rustc)
+        commands = self.base / "spy-rustc"
+        commands.mkdir()
+        log = self.base / "rustc-cwd.log"
+        rustc = commands / "rustc"
+        rustc.write_text(f"#!/bin/sh\npwd >> {shlex.quote(str(log))}\nexec {shlex.quote(real_rustc)} \"$@\"\n")
+        rustc.chmod(0o755)
+        new_path = str(commands) + os.pathsep + self.env["PATH"]
+        self.env["PATH"] = new_path
+        with mock.patch.dict(os.environ, {"PATH": new_path}):
+            self.assert_target_build()
+        first_cwd = Path(log.read_text().splitlines()[0]).resolve()
+        self.assertEqual(first_cwd, self.root.resolve())
 
