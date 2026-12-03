@@ -6751,12 +6751,19 @@ fn s4_marked_big_draft() -> (String, Vec<u8>) {
 /// themselves by task_id; no RUNNING Task: null). Each Run is then attached in a 120×32 PTY: the
 /// Task drawer names the same ui.task at the same H and lists every Task of the tasks route;
 /// opening it and returning posts nothing and adds no Task or Attempt. The retry sub-case (a new
-/// Attempt after a failed one) needs the runner and is not here (S5 plan R2).
+/// Attempt after a failed one) needs the runner: `test_010_01_…` drives it with real producers
+/// and calls [`s5_ui_task_seeded_orderings`] for these.
 #[test]
 fn s5_ui_task_orderings_seeded_at_a_stopped_host_read_back_through_getrun_and_the_task_drawer() -> R
 {
+    s5_ui_task_seeded_orderings("s5-ui-task")
+}
+
+/// The seeded ui.task sub-cases (tie, unknown last, all unknown, none RUNNING) in a world of
+/// their own named `name`; see the test above.
+fn s5_ui_task_seeded_orderings(name: &str) -> R {
     use serde_json::json;
-    let world = world::World::named("s5-ui-task")?;
+    let world = world::World::named(name)?;
     world.commit_project(&world::fixture_spec())?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -7418,6 +7425,841 @@ fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> 
                 if !shown.lines().any(|l| l.contains(id) && l.contains(state)) {
                     failures.push(format!("{title} lacks {id} {state}:\n{shown}"));
                 }
+            }
+            pty.send(b"\x1b")?;
+            pty::screen_until(&pty, rows, cols, WAIT, |s| {
+                !s.contains(&format!("{title} ·"))
+            })?;
+        }
+        if counts()? != before {
+            failures.push(format!("navigation changed {before:?} to {:?}", counts()?));
+        }
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
+/// TEST-010-01's team (AC-010-01 「三Agent承接commander/developer/qa」): codex holds commander,
+/// claude developer, pi qa. The product always binds every built-in role (hoh-core config.rs
+/// BUILTIN_ROLES; completion.rs: a built-in role cannot be removed), so the other three are held
+/// by the same three Agents; the reviewer (claude, a session of its own) lets a round close.
+const T010_TEAM: [(&str, &str); 6] = [
+    ("commander", "codex"),
+    ("cto", "claude"),
+    ("developer", "claude"),
+    ("qa", "pi"),
+    ("researcher", "pi"),
+    ("reviewer", "claude"),
+];
+
+/// The TestBackend frame the debug hook `HOH_DEBUG_TUI_FRAME` wrote (ADR-041 decision 71) equals
+/// the real terminal's screen within 5 s; else a failure named `at`.
+#[cfg(debug_assertions)]
+fn tui_frame_matches(
+    pty: &Pty,
+    frame_file: &Path,
+    (rows, cols): (u16, u16),
+    failures: &mut Vec<String>,
+    at: &str,
+) -> R {
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let screen = pty::snapshot(&pty.output(), rows, cols)?;
+        let raw = std::fs::read_to_string(frame_file).unwrap_or_default();
+        let backend: Vec<String> = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v["rows"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.as_str().unwrap_or("").trim_end().to_owned())
+            .collect();
+        let mut backend = backend.join("\n");
+        while backend.ends_with('\n') {
+            backend.pop();
+        }
+        if backend == screen {
+            return Ok(());
+        }
+        if std::time::Instant::now() > end {
+            failures.push(format!(
+                "{at}: TestBackend and PTY differ:\n{backend}\n---\n{screen}"
+            ));
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Ctrl+P, `down` rows down, Enter: the palette's action at that row (ADR-041 decision 62).
+fn t010_palette(pty: &mut Pty, down: usize) -> R {
+    pty.send(&[0x10])?;
+    for _ in 0..down {
+        pty.send(b"\x1b[B")?;
+    }
+    pty.send(b"\r")?;
+    Ok(())
+}
+
+/// TEST-010-01 (AC-010-01) at 120×32 with real producers only, then the seeded ui.task sub-cases.
+///
+/// Given, each from its producer (S5b plan, `.hoh-dev/self-tests/m4t02/s5b-plan.md`): three Agents
+/// hold commander/developer/qa ([`T010_TEAM`], staffed by the product); Run P runs through the
+/// product runner, its fake Developer's commit frozen, QA (pi, running the planned check) and the
+/// Reviewer report PASS, the verification join accepts the candidate and the fake Commander
+/// completes P on it: B is that candidate's commit (project baseline). The user commits after P,
+/// so Run R's M3 discovery records B0 ≠ B. R (BUILD): the Commander's plan (with a basis) has c,
+/// verified and accepted in R (candidate and task activity), and a, after c; a's first Attempt
+/// fails (its agent exits with no result); the user's input (U, typed in the PTY: SendInput)
+/// makes the Commander plan b (a reader); a's retry starts after b. The developer's turns publish
+/// the recorded assistant text through the product's native public stream normaliser (A).
+/// Decisions: record_assumption (effects unknown), transition_run without a reason (basis
+/// unknown), create_tasks with a basis (basis and effect).
+///
+/// When/Then: the top bar (project, R, B, BUILD), U, A and activity rows on one screen with the
+/// input row and the status line; decision rows with basis/effects or unknown and their sources;
+/// the team summary is the three-line band over the team route and collapses; the Team view lists
+/// the three Agents' roles; the baseline detail shows B0 under B and the top bar keeps B; the
+/// palette lists every action; the three drawers list the routes' ids/states/evidence refs and
+/// return; TestBackend frame == PTY screen; navigation posts nothing and adds no Task or Attempt.
+/// ui.task at one H, read by getRun and in the Task drawer: before a's retry b wins (b started
+/// after a's first Attempt); after the retry a wins (the new Attempt started last): the retry
+/// changed the choice and the FAILED first Attempt took no part. Then the seeded sub-cases
+/// ([`s5_ui_task_seeded_orderings`]): tie by task_id, unknown last, all unknown, none RUNNING.
+#[cfg(debug_assertions)]
+#[test]
+fn test_010_01_workspace_from_real_producers_and_every_ui_task_sub_case() -> R {
+    t010_workspace_from_real_producers()?;
+    s5_ui_task_seeded_orderings("t010-01-seeded")
+}
+
+#[cfg(debug_assertions)]
+fn t010_workspace_from_real_producers() -> R {
+    use serde_json::json;
+    let world = world::World::named("t010-01")?;
+    world.commit_project(&world::fixture_spec())?;
+    world.configure(&T010_TEAM, "")?;
+    world.register()?;
+    world.verifier(
+        "qa",
+        &world::Verifier {
+            checks: vec![world::fixture_spec()[0].criteria[0].check_id()],
+            ..world::Verifier::default()
+        },
+    )?;
+    world.setting(&["commander", "complete"], json!(true))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.start_host())?;
+    let outcome = (|| -> R {
+        let get = |path: &str| -> R<serde_json::Value> {
+            let (status, body) = runtime.block_on(world::exchange(&host, "GET", path, None))?;
+            assert_eq!(status, 200, "{path}: {body}");
+            Ok(body)
+        };
+        let rows_of = |sql: &str| world.rows(sql).unwrap_or_default();
+        // 1. B: Run P to COMPLETED on its ACCEPTED candidate, every step a producer's.
+        world.seed_spec()?;
+        let p = runtime.block_on(world::start_run(&host, "t010-p", "完成fixture目标"))?;
+        world
+            .wait(
+                &format!("SELECT state FROM runs WHERE run_id = '{p}'"),
+                "COMPLETED",
+                Duration::from_secs(120),
+            )
+            .map_err(|e| {
+                format!(
+                    "Run P: {e}; tasks {:?}; candidates {:?}",
+                    rows_of(&format!(
+                        "SELECT task_id, state FROM tasks WHERE run_id = '{p}'"
+                    )),
+                    rows_of("SELECT candidate_id, state FROM candidates")
+                )
+            })?;
+        let accepted = world.rows(&format!(
+            "SELECT candidate_id, git_commit FROM candidates WHERE run_id = '{p}' AND state = 'ACCEPTED'"
+        ))?;
+        let [accepted] = accepted.as_slice() else {
+            return Err(format!("P's ACCEPTED candidates: {accepted:?}").into());
+        };
+        let candidate = accepted["candidate_id"]
+            .as_str()
+            .ok_or("candidate")?
+            .to_owned();
+        let b = accepted["git_commit"].as_str().ok_or("commit")?.to_owned();
+        // The facts the project baseline is made of: the join's acceptance and P's COMPLETED result.
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM events WHERE run_id = '{p}' AND kind = 'candidate.accepted' \
+                 AND json_extract(payload_json, '$.candidate_id') = '{candidate}'"
+            ))?,
+            "1"
+        );
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM events WHERE run_id = '{p}' AND kind = 'run.result' \
+                 AND json_extract(payload_json, '$.state') = 'COMPLETED'"
+            ))?,
+            "1"
+        );
+        // 2. B0: the user's own commit after P, before R.
+        std::fs::write(
+            world.project().join("user-change.txt"),
+            "a change of the user's after Run P\n",
+        )?;
+        world.git(&["add", "user-change.txt"])?;
+        world.git(&[
+            "-c",
+            "user.name=user",
+            "-c",
+            "user.email=user@example.invalid",
+            "commit",
+            "-qm",
+            "user change",
+        ])?;
+        let b0 = world.git(&["rev-parse", "HEAD"])?.trim().to_owned();
+        assert_ne!(b0, b, "B0 must differ from B");
+        // 3. R: the fakes' settings, read at each turn.
+        let mark = "T010-MORE";
+        let input = format!("{mark} 请再并行核对一次");
+        let plan_basis = "REQ-901 先由 c 实现，a 在 c 被接受后继续";
+        let gate = "t010-release-a";
+        world.setting(&["commander", "complete"], json!(false))?;
+        world.setting(
+            &["commander", "plan"],
+            json!([{"suffix": "c"}, {"suffix": "a", "depends_on": ["c"]}]),
+        )?;
+        world.setting(&["commander", "plan_basis"], json!(plan_basis))?;
+        world.setting(
+            &["commander", "more"],
+            json!({"on": mark, "basis": "用户要求再并行核对一次",
+                "tasks": [{"suffix": "b", "writer": false}]}),
+        )?;
+        world.setting(
+            &["developer", "tasks"],
+            json!({
+                "a": {"fail_gate": gate, "assistant_first": true, "seconds": 600, "commit": false},
+                "b": {"assistant_first": true, "seconds": 600, "commit": false}}),
+        )?;
+        let body = json!({"schema_version":"1.0","command_id":"t010-r","idempotency_key":"t010-r",
+            "expected_revision":0,"kind":"StartRun","run_id":null,
+            "payload":{"goal":"t010 workspace","mode":"BUILD","interactive":true}});
+        let (status, accepted) =
+            runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+        assert_eq!(status, 202, "{accepted}");
+        let r = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
+        let (task_a, task_b, task_c) = (format!("{r}-a"), format!("{r}-b"), format!("{r}-c"));
+        let attempt_state = |attempt: &str| {
+            world.query(&format!(
+                "SELECT state FROM attempts WHERE attempt_id = '{attempt}'"
+            ))
+        };
+        let r_rows = || {
+            format!(
+                "tasks {:?}; attempts {:?}",
+                rows_of(&format!(
+                    "SELECT task_id, state FROM tasks WHERE run_id = '{r}'"
+                )),
+                rows_of(&format!(
+                    "SELECT a.attempt_id, a.state, a.started_at FROM attempts a JOIN tasks t \
+                     ON t.task_id = a.task_id WHERE t.run_id = '{r}'"
+                ))
+            )
+        };
+        world
+            .wait(
+                &format!("SELECT state FROM attempts WHERE attempt_id = '{task_a}/attempt-1'"),
+                "RUNNING",
+                Duration::from_secs(120),
+            )
+            .map_err(|e| format!("a's first Attempt: {e}; {}", r_rows()))?;
+        // c's candidate, verified and accepted in R: R's candidate activity.
+        assert_eq!(
+            world.query(&format!(
+                "SELECT state FROM tasks WHERE task_id = '{task_c}'"
+            ))?,
+            "ACCEPTED"
+        );
+        let snapshot = get(&format!("/v1/runs/{r}"))?;
+        assert_eq!(
+            (
+                &snapshot["projection"]["ui"]["baseline"]["commit"],
+                &snapshot["projection"]["ui"]["run_baseline"]["head"]
+            ),
+            (&json!(b), &json!(b0)),
+            "B is P's accepted commit, B0 R's discovery: {snapshot}"
+        );
+        // The team: three Agents hold commander, developer and qa, and only those three Agents.
+        let team = get(&format!("/v1/runs/{r}/team?limit=100"))?;
+        let items = team["items"].as_array().cloned().unwrap_or_default();
+        let agent_of = |role: &str| {
+            items
+                .iter()
+                .find(|m| m["role"] == role)
+                .and_then(|m| m["agent"].as_str())
+                .unwrap_or("")
+                .to_owned()
+        };
+        assert_eq!(
+            [agent_of("commander"), agent_of("developer"), agent_of("qa")],
+            ["codex", "claude", "pi"],
+            "{team}"
+        );
+        let agents: std::collections::BTreeSet<&str> =
+            items.iter().filter_map(|m| m["agent"].as_str()).collect();
+        assert_eq!(
+            agents.into_iter().collect::<Vec<_>>(),
+            ["claude", "codex", "pi"],
+            "{team}"
+        );
+        let members: Vec<String> = items
+            .iter()
+            .map(|m| {
+                format!(
+                    "{} · {} · epoch {} · session {}",
+                    m["role"].as_str().unwrap_or(""),
+                    m["agent"].as_str().unwrap_or("未绑定"),
+                    m["role_epoch"],
+                    m["session_id"].as_str().unwrap_or("无")
+                )
+            })
+            .collect();
+        // 4. The real TUI.
+        let (rows, cols) = (32u16, 120u16);
+        let mut pty = Pty::new(rows, cols)?;
+        let frame_file = world.root().join("t010-testbackend-frame.json");
+        let mut child = world.spawn_pty_with(
+            &pty,
+            std::ffi::OsStr::new(world::HOH),
+            &["attach", &r],
+            true,
+            &[("HOH_DEBUG_TUI_FRAME", frame_file.as_os_str())],
+        )?;
+        let mut failures: Vec<String> = Vec::new();
+        let first = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.lines().next().is_some_and(|top| top.contains(&r))
+        })?;
+        tui_frame_matches(&pty, &frame_file, (rows, cols), &mut failures, "workspace")?;
+        let project_name = world
+            .project()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("project name")?
+            .to_owned();
+        let top_wants = [
+            project_name.clone(),
+            "模式 BUILD".to_owned(),
+            r.clone(),
+            format!("baseline {}", &b[..12]),
+        ];
+        let top_ok = |screen: &str| {
+            let top = screen.lines().next().unwrap_or("");
+            top_wants.iter().all(|w| top.contains(w.as_str())) && !top.contains(&b0[..12])
+        };
+        if !top_ok(&first) {
+            failures.push(format!("top bar: {:?}", first.lines().next()));
+        }
+        // The team summary: the three-line band over the team route (decision 63), collapsible.
+        let band: Vec<String> = first
+            .lines()
+            .skip(1)
+            .take(3)
+            .map(|l| l.trim().to_owned())
+            .collect();
+        let mut want_band: Vec<String> = members.iter().take(2).cloned().collect();
+        want_band.push(format!(
+            "另 {} 个职位 · 团队视图查看全部",
+            members.len() - 2
+        ));
+        if band != want_band {
+            failures.push(format!("team summary {band:?}, want {want_band:?}"));
+        }
+        // 5. U: typed in the input row, Enter sends SendInput; the status line is below it.
+        let counts = || -> R<(String, String, String)> {
+            Ok((
+                world.query("SELECT count(*) FROM commands")?,
+                world.query("SELECT count(*) FROM tasks")?,
+                world.query("SELECT count(*) FROM attempts")?,
+            ))
+        };
+        let commands_before_input = world.query("SELECT count(*) FROM commands")?;
+        pty.send(input.as_bytes())?;
+        let typed = pty::screen_until(&pty, rows, cols, WAIT, |s| editor_row(s).contains(mark))?;
+        if status_seq(&typed).is_none() {
+            failures.push(format!("no status line under the input row:\n{typed}"));
+        }
+        pty.send(b"\r")?;
+        pty::screen_until(&pty, rows, cols, Duration::from_secs(20), |s| {
+            s5_flat(s).contains(&format!("你：{input}"))
+        })?;
+        // 6. b, planned by the Commander on the user's input, starts after a's first Attempt.
+        world
+            .wait(
+                &format!("SELECT state FROM attempts WHERE attempt_id = '{task_b}/attempt-1'"),
+                "RUNNING",
+                Duration::from_secs(60),
+            )
+            .map_err(|e| format!("b's first Attempt: {e}; {}", r_rows()))?;
+        assert_eq!(
+            world.query("SELECT count(*) FROM commands")?,
+            (commands_before_input.parse::<i64>()? + 1).to_string(),
+            "Enter posted the one SendInput"
+        );
+        let started = |attempt: &str| -> R<String> {
+            let at = world.query(&format!(
+                "SELECT started_at FROM attempts WHERE attempt_id = '{attempt}'"
+            ))?;
+            // Whole-second RFC 3339 UTC, as the runner writes it: compared as text.
+            if at.len() != 20 || !at.ends_with('Z') {
+                return Err(format!("{attempt} started_at {at:?}").into());
+            }
+            Ok(at)
+        };
+        // ui.task at one H, by getRun and in the Task drawer, once the tasks route at that H has
+        // exactly a and b RUNNING (the Commander's turn Tasks are not).
+        let mut running_pair = vec![task_a.clone(), task_b.clone()];
+        running_pair.sort();
+        let observe = |pty: &mut Pty, want: &str, clause: &str, failures: &mut Vec<String>| -> R {
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            let mut last = String::new();
+            loop {
+                let snapshot = get(&format!("/v1/runs/{r}"))?;
+                let page = get(&format!("/v1/runs/{r}/tasks?limit=100"))?;
+                let mut running: Vec<String> = page["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| t["state"] == "RUNNING")
+                    .filter_map(|t| t["task_id"].as_str().map(str::to_owned))
+                    .collect();
+                running.sort();
+                let status = &snapshot["projection"]["ui"]["index_status"];
+                let h = snapshot["watermark"].as_i64();
+                if page["watermark"].as_i64() == h
+                    && running == running_pair
+                    && status["state"] == "ready"
+                    && status["indexed_through"].as_i64() >= h
+                {
+                    let got = &snapshot["projection"]["ui"]["task"]["task_id"];
+                    if got != want {
+                        failures.push(format!(
+                            "{clause}: getRun ui.task {got} at H{h:?}, want {want}"
+                        ));
+                    }
+                    break;
+                }
+                last = format!(
+                    "H{h:?} page H{} running {running:?} index {status}",
+                    page["watermark"]
+                );
+                if std::time::Instant::now() > end {
+                    return Err(format!(
+                        "{clause}: never a and b alone RUNNING: {last}; {}",
+                        r_rows()
+                    )
+                    .into());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let _ = last;
+            for _ in 0..5 {
+                t010_palette(pty, 7)?;
+                let shown = pty::screen_until(pty, rows, cols, WAIT, |s| {
+                    s.contains("Task 清单 ") && s.contains("当前 Task（ui.task @H")
+                })?;
+                let header = shown
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once("当前 Task（ui.task @H")
+                            .map(|(_, rest)| rest.to_owned())
+                    })
+                    .unwrap_or_default();
+                let (h, rest) = header.split_once('）').unwrap_or(("", ""));
+                let task = rest
+                    .trim_start_matches('：')
+                    .split(" · ")
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                pty.send(b"\x1b")?;
+                pty::screen_until(pty, rows, cols, WAIT, |s| !s.contains("Task 清单 ·"))?;
+                let snapshot = get(&format!("/v1/runs/{r}"))?;
+                if snapshot["watermark"].as_i64() == h.parse::<i64>().ok() {
+                    if task != want || snapshot["projection"]["ui"]["task"]["task_id"] != want {
+                        failures.push(format!(
+                            "{clause}: Task drawer at H{h} shows {task}, getRun {}, want {want}",
+                            snapshot["projection"]["ui"]["task"]
+                        ));
+                    }
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            failures.push(format!("{clause}: the Task drawer's H never was getRun's"));
+            Ok(())
+        };
+        // H0: a's first Attempt and b's are RUNNING; b started later: b is ui.task.
+        let (a1, b1) = (
+            started(&format!("{task_a}/attempt-1"))?,
+            started(&format!("{task_b}/attempt-1"))?,
+        );
+        assert!(a1 < b1, "b must start after a's first Attempt: {a1} {b1}");
+        observe(
+            &mut pty,
+            &task_b,
+            "H0 (a1 and b1 RUNNING, b1 later)",
+            &mut failures,
+        )?;
+        assert_eq!(attempt_state(&format!("{task_a}/attempt-1"))?, "RUNNING");
+        // a's first Attempt fails; the runner retries it.
+        std::fs::write(world.fakes().join(gate), "")?;
+        world
+            .wait(
+                &format!("SELECT state FROM attempts WHERE attempt_id = '{task_a}/attempt-2'"),
+                "RUNNING",
+                Duration::from_secs(60),
+            )
+            .map_err(|e| format!("a's retry: {e}; {}", r_rows()))?;
+        assert_eq!(
+            attempt_state(&format!("{task_a}/attempt-1"))?,
+            "FAILED",
+            "{}",
+            r_rows()
+        );
+        let a2 = started(&format!("{task_a}/attempt-2"))?;
+        // The FAILED first Attempt started before b, the retry after it: borrowing a's first
+        // start, or counting the FAILED Attempt (no unique RUNNING Attempt: unknown), keeps b.
+        assert!(a1 < b1 && b1 < a2, "{a1} < {b1} < {a2}");
+        observe(
+            &mut pty,
+            &task_a,
+            "H2 (a's retry RUNNING, its first Attempt FAILED)",
+            &mut failures,
+        )?;
+        // 7. U, A and activity on one screen with the top bar, the input row and the status line;
+        // every decision row; every assistant row. Page up from the newest row.
+        let events = world.rows(&format!(
+            "SELECT seq, event_id, kind, payload_json FROM events WHERE run_id = '{r}' ORDER BY seq"
+        ))?;
+        let payload_of = |e: &serde_json::Value| -> serde_json::Value {
+            serde_json::from_str(e["payload_json"].as_str().unwrap_or("{}")).unwrap_or_default()
+        };
+        let mut expected: Vec<String> = Vec::new();
+        let mut kinds_seen = std::collections::BTreeSet::new();
+        for event in &events {
+            let p = payload_of(event);
+            let cite = format!(
+                "[#{} {}]",
+                event["seq"],
+                event["event_id"].as_str().unwrap_or("")
+            );
+            let id = p["decision_id"].as_str().unwrap_or_default();
+            match (event["kind"].as_str(), p["kind"].as_str()) {
+                (Some("decision.applied"), Some("record_assumption")) => {
+                    kinds_seen.insert("record_assumption");
+                    expected.extend([
+                        format!("决策 {id} · record_assumption · 已应用"),
+                        format!(
+                            "依据 {} {cite}",
+                            p["payload"]["basis"].as_str().unwrap_or("")
+                        ),
+                        format!("影响 unknown（只记录假设，未改 Task/Run/计划 {cite}）"),
+                    ]);
+                }
+                (Some("decision.applied"), Some("transition_run")) => {
+                    kinds_seen.insert("transition_run");
+                    expected.extend([
+                        format!("决策 {id} · transition_run · 已应用 依据 unknown"),
+                        format!(
+                            "影响 Run {}→{} {cite}",
+                            p["run"]["from"].as_str().unwrap_or(""),
+                            p["run"]["to"].as_str().unwrap_or("")
+                        ),
+                    ]);
+                }
+                (Some("decision.applied"), Some("create_tasks")) => {
+                    kinds_seen.insert("create_tasks");
+                    let plan = events
+                        .iter()
+                        .find(|e| {
+                            e["kind"] == "plan.imported" && payload_of(e)["decision_id"] == id
+                        })
+                        .ok_or("the import naming the plan decision")?;
+                    let tasks: Vec<String> = payload_of(plan)["tasks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|t| t["task_id"].as_str().map(str::to_owned))
+                        .collect();
+                    expected.extend([
+                        format!("决策 {id} · create_tasks · 已应用"),
+                        format!(
+                            "依据 {} {cite}",
+                            p["payload"]["basis"].as_str().unwrap_or("")
+                        ),
+                        format!(
+                            "影响 导入 Task {} [#{} {}]",
+                            tasks.join(", "),
+                            plan["seq"],
+                            plan["event_id"].as_str().unwrap_or("")
+                        ),
+                    ]);
+                }
+                _ => {}
+            }
+        }
+        if kinds_seen.len() != 3 {
+            failures.push(format!("decision kinds committed: {kinds_seen:?}"));
+        }
+        // The plan's basis is the Commander's, carried through its decision (not a placeholder).
+        if !expected
+            .iter()
+            .any(|l| l.starts_with(&format!("依据 {plan_basis} ")))
+        {
+            failures.push(format!("no create_tasks basis {plan_basis}: {expected:?}"));
+        }
+        let mut assistant: Vec<String> = Vec::new();
+        let mut activity: Vec<String> = Vec::new();
+        for event in &events {
+            let p = payload_of(event);
+            let seq = &event["seq"];
+            match event["kind"].as_str().unwrap_or("") {
+                "public.message" if p["speaker"] == "assistant" => {
+                    let role = p["role"].as_str().unwrap_or("");
+                    if role == "developer" {
+                        assistant.push(format!(
+                            "助手 developer · #{seq} public.message {}",
+                            p["text"].as_str().unwrap_or("")
+                        ));
+                    } else {
+                        assistant.push(format!("助手 {role} · #{seq} public.message"));
+                    }
+                }
+                kind @ ("candidate.frozen" | "candidate.accepted" | "task.accepted") => {
+                    let mut parts = vec![
+                        p[if kind.starts_with("task.") {
+                            "task_id"
+                        } else {
+                            "candidate_id"
+                        }]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                    ];
+                    if let Some(commit) = p["git_commit"].as_str() {
+                        parts.push(commit.chars().take(12).collect());
+                    }
+                    activity.push(format!("#{seq} {kind} {}", parts.join(" ")));
+                }
+                _ => {}
+            }
+        }
+        if !assistant
+            .iter()
+            .any(|l| l.starts_with("助手 developer · ") && l.ends_with("HOH_SAMPLE_OK"))
+        {
+            failures.push(format!(
+                "no developer assistant message committed: {assistant:?}"
+            ));
+        }
+        if !activity.iter().any(|l| l.contains("candidate.accepted")) {
+            failures.push(format!("no candidate activity in R: {activity:?}"));
+        }
+        let mut seen = String::new();
+        let mut together = false;
+        let user_row = format!("你：{input}");
+        let mut pages = 0usize;
+        for _ in 0..80 {
+            let screen = pty::snapshot(&pty.output(), rows, cols)?;
+            let flat = s5_flat(&screen);
+            let has_activity = screen.lines().any(|l| {
+                ["attempt.moved ", "task.", "candidate.", "plan.imported "]
+                    .iter()
+                    .any(|k| l.contains(k))
+            });
+            if top_ok(&screen)
+                && flat.contains(&s5_flat(&user_row))
+                && screen.contains("助手 developer · #")
+                && has_activity
+                && status_seq(&screen).is_some()
+            {
+                together = true;
+            }
+            seen.push(' ');
+            seen.push_str(&flat);
+            if together
+                && expected
+                    .iter()
+                    .chain(&assistant)
+                    .chain(&activity)
+                    .all(|l| seen.contains(&s5_flat(l)))
+            {
+                break;
+            }
+            pty.send(b"\x1b[5~")?;
+            pages += 1;
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if !together {
+            failures.push(
+                "U, A and activity rows never on one screen with the top bar and status line"
+                    .to_owned(),
+            );
+        }
+        for line in expected.iter().chain(&assistant).chain(&activity) {
+            if !seen.contains(&s5_flat(line)) {
+                failures.push(format!("row not shown: {line}"));
+            }
+        }
+        for _ in 0..pages {
+            pty.send(b"\x1b[6~")?;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        // 8. Navigation: nothing of it posts or adds a Task or Attempt.
+        let before = counts()?;
+        // Team summary collapsed and expanded again (client state).
+        t010_palette(&mut pty, 5)?;
+        let collapsed = pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("已收起"))?;
+        if collapsed.lines().nth(1).map(str::trim)
+            != Some(&format!("团队 {} 个职位 · 已收起", members.len()))
+        {
+            failures.push(format!("collapsed band: {:?}", collapsed.lines().nth(1)));
+        }
+        t010_palette(&mut pty, 5)?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("已收起"))?;
+        // The Team view: the three Agents' roles as the team route has them.
+        t010_palette(&mut pty, 1)?;
+        let team_view = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            members.iter().filter(|m| s.contains(m.as_str())).count() >= 3
+        })?;
+        for role in ["commander", "developer", "qa"] {
+            let line = members
+                .iter()
+                .find(|m| m.starts_with(&format!("{role} · ")))
+                .ok_or(role)?;
+            if !team_view.contains(line.as_str()) {
+                failures.push(format!("Team view lacks {line}"));
+            }
+        }
+        t010_palette(&mut pty, 0)?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("另 "))?;
+        // The palette lists every action.
+        pty.send(&[0x10])?;
+        let palette = pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("命令面板"))?;
+        for label in [
+            "工作区",
+            "团队",
+            "聚焦",
+            "分屏",
+            "状态",
+            "团队摘要 收起/展开",
+            "基线详情",
+            "Task 清单",
+            "Issue 清单",
+            "Evidence 清单",
+        ] {
+            if !palette.contains(label) {
+                failures.push(format!("palette lacks {label}"));
+            }
+        }
+        pty.send(b"\x1b")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("命令面板"))?;
+        // The baseline detail: B on its first line, B0 below; the top bar keeps B.
+        t010_palette(&mut pty, 6)?;
+        let detail = pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("基线详情 ·"))?;
+        tui_frame_matches(
+            &pty,
+            &frame_file,
+            (rows, cols),
+            &mut failures,
+            "baseline detail",
+        )?;
+        let inner: Vec<&str> = detail
+            .lines()
+            .map(|l| l.trim().trim_matches('│').trim())
+            .collect();
+        let flat = s5_flat(&inner.join(" "));
+        if !flat.contains(&format!("项目基线（顶部）：{b} · 来源 "))
+            || !flat.contains(&format!("head {b0}"))
+            || !top_ok(&detail)
+        {
+            failures.push(format!("baseline detail:\n{detail}"));
+        }
+        pty.send(b"\x1b")?;
+        let back = pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("基线详情 ·"))?;
+        if !top_ok(&back) {
+            failures.push(format!(
+                "top bar after the detail: {:?}",
+                back.lines().next()
+            ));
+        }
+        // The three drawers against their routes, each row's id, state and evidence reference.
+        for (down, route, title) in [
+            (7usize, "tasks", "Task 清单"),
+            (8, "issues", "Issue 清单"),
+            (9, "evidence", "Evidence 清单"),
+        ] {
+            let page = get(&format!("/v1/runs/{r}/{route}?limit=100"))?;
+            let items = page["items"].as_array().cloned().unwrap_or_default();
+            t010_palette(&mut pty, down)?;
+            let shown = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+                s.contains(&format!("{title} {} 条", items.len()))
+            })?;
+            tui_frame_matches(&pty, &frame_file, (rows, cols), &mut failures, title)?;
+            // The page's rows without the block's borders (a row wider than the frame wraps), at
+            // each scroll position: ↓ moves the page by one line until every line has been on top.
+            let inner = |screen: &str| {
+                let rows: Vec<&str> = screen
+                    .lines()
+                    .map(|l| l.trim().trim_matches('│').trim())
+                    .collect();
+                s5_flat(&rows.join(" "))
+            };
+            let mut flat = inner(&shown);
+            for _ in 0..items.len() + 2 {
+                pty.send(b"\x1b[B")?;
+                std::thread::sleep(Duration::from_millis(150));
+                flat.push(' ');
+                flat.push_str(&inner(&pty::snapshot(&pty.output(), rows, cols)?));
+            }
+            for item in &items {
+                let text = |v: &serde_json::Value| v.as_str().unwrap_or("无").to_owned();
+                let want = match route {
+                    "tasks" => format!(
+                        "{} · {} · {}",
+                        text(&item["task_id"]),
+                        text(&item["state"]),
+                        text(&item["role"])
+                    ),
+                    "issues" => format!(
+                        "{} · {} · {}",
+                        text(&item["issue_id"]),
+                        text(&item["severity"]),
+                        text(&item["state"])
+                    ),
+                    _ => format!(
+                        "{} · {} · {} · {} · 产物 {} {}",
+                        text(&item["evidence_id"]),
+                        text(&item["candidate_id"]),
+                        text(&item["check_id"]),
+                        text(&item["outcome"]),
+                        text(&item["artifact"]["sha256"]),
+                        text(&item["artifact"]["path"])
+                    ),
+                };
+                if !flat.contains(&s5_flat(&want)) {
+                    failures.push(format!("{title} lacks {want}:\n{shown}"));
+                }
+            }
+            if route == "evidence" && items.is_empty() {
+                failures.push("R's evidence route is empty: QA's check should be there".to_owned());
             }
             pty.send(b"\x1b")?;
             pty::screen_until(&pty, rows, cols, WAIT, |s| {
