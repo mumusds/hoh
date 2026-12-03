@@ -11,7 +11,7 @@
 use super::acceptance::Label;
 use super::issues::{self, Judged};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Where an acceptance-shaped fact came from. Only [`FactSource::Acceptance`] on the current spec can move a count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,20 +180,21 @@ pub fn aggregate(input: &ProgressInput) -> RequirementProgress {
 /// as neither.
 fn classify(req: &RequirementInput) -> Bucket {
     let mut labels: BTreeMap<&str, Label> = BTreeMap::new();
-    let mut conflict = false;
     for fact in &req.acs {
         if fact.source != FactSource::Acceptance {
             continue;
         }
-        match labels.entry(fact.ac_id.as_str()) {
-            Entry::Vacant(slot) => {
-                slot.insert(fact.label);
+        // get/insert, not `Entry`: matching `BTreeMap::Entry` names `std::alloc::Global`
+        // in release MIR, which the glyph inventory refuses as an unlisted external const.
+        match labels.get(fact.ac_id.as_str()) {
+            Some(existing) if *existing != fact.label => return Bucket::Neither,
+            Some(_) => {}
+            None => {
+                labels.insert(fact.ac_id.as_str(), fact.label);
             }
-            Entry::Occupied(slot) if *slot.get() == fact.label => {}
-            Entry::Occupied(_) => conflict = true,
         }
     }
-    if conflict || labels.is_empty() {
+    if labels.is_empty() {
         return Bucket::Neither;
     }
     if labels.values().all(|label| *label == Label::Pass) {
