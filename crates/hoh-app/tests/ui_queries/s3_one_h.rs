@@ -880,6 +880,10 @@ const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
         "SELECT json_extract(payload_json, '$.attempt_id'), coalesce(json_extract(payload_json, '$.reason'), '') FROM events WHERE run_id = ?1 AND kind = 'attempt.tracking' AND json_extract(payload_json, '$.tracking') = 'proc' ORDER BY seq",
     ),
     (
+        "commands.rs run_live_attempts (DCF35-INT-1: which held proofs proof_held keeps)",
+        "SELECT a.attempt_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id WHERE t.run_id = ?1 AND a.state IN ('PREPARED', 'STARTING', 'RUNNING') ORDER BY a.attempt_id",
+    ),
+    (
         "commands.rs run_projection",
         "SELECT DISTINCT t.role FROM tasks t JOIN attempts a ON a.task_id=t.task_id JOIN role_bindings b ON b.run_id=t.run_id AND b.role=t.role AND b.role_epoch=a.role_epoch WHERE t.run_id=?1 AND t.state='RUNNING' AND a.state='RUNNING' ORDER BY t.role",
     ),
@@ -1520,6 +1524,8 @@ const UNTARGETED: &[&str] = &[
     "/projection/readiness",
     "/projection/trace",
     "/projection/regression",
+    // DCF35-INT-1: the host's held proofs; none is held in this test.
+    "/projection/proof_held",
 ];
 
 const SPEC_C: &str = "cr046e-spec-c";
