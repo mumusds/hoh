@@ -23,6 +23,8 @@ pub struct SeqView {
     pub reason: Option<String>,
     /// Public blocks keep `payload.block_id`. Every other kind is `event:<project_id>:<seq>:0`.
     pub block_id: String,
+    /// What C2 reads of this event, when it is a decision event or one of its effects (CR-051).
+    pub decision: Option<super::decisions::DecisionFact>,
 }
 
 /// Maximum number of input-state descriptions retained in the client projection cache (CTO Q6, M4T02S3-102).
@@ -417,6 +419,11 @@ fn view_of(event: &Value) -> SeqView {
             None
         },
         block_id: block_identity(event, &kind),
+        decision: super::decisions::fact_of(
+            &kind,
+            event["event_id"].as_str().unwrap_or_default(),
+            payload,
+        ),
         kind,
         text,
     }
