@@ -7753,6 +7753,7 @@ fn t010_workspace_from_real_producers() -> R {
             .ok_or("project name")?
             .to_owned();
         let top_wants = [
+            "布局 主区".to_owned(),
             project_name.clone(),
             "模式 BUILD".to_owned(),
             r.clone(),
@@ -7891,10 +7892,30 @@ fn t010_workspace_from_real_producers() -> R {
                 pty.send(b"\x1b")?;
                 pty::screen_until(pty, rows, cols, WAIT, |s| !s.contains("Task 清单 ·"))?;
                 let snapshot = get(&format!("/v1/runs/{r}"))?;
-                if snapshot["watermark"].as_i64() == h.parse::<i64>().ok() {
+                let (Ok(h_drawer), Some(h_now)) =
+                    (h.parse::<i64>(), snapshot["watermark"].as_i64())
+                else {
+                    failures.push(format!("{clause}: drawer header {header:?}"));
+                    return Ok(());
+                };
+                // The TUI refetches getRun after each event of its Run it applies, so a later H of
+                // the project (another Run's or no Run's event) leaves its H behind. getRun has no
+                // H parameter: the drawer's ui.task is compared with getRun's when the two H are
+                // equal, or when no Task, Attempt or plan fact of R was committed between them
+                // (ui.task is a function of those facts at H).
+                let between = world.rows(&format!(
+                    "SELECT seq, kind FROM events WHERE seq > {h_drawer} AND seq <= {h_now} \
+                     AND run_id = '{r}' AND (kind LIKE 'task.%' OR kind LIKE 'attempt.%' \
+                     OR kind = 'plan.imported') ORDER BY seq"
+                ))?;
+                eprintln!(
+                    "T010 {clause}: drawer H{h_drawer} {task}, getRun H{h_now} {}, R's Task/Attempt/plan events between {between:?}",
+                    snapshot["projection"]["ui"]["task"]
+                );
+                if h_drawer <= h_now && between.is_empty() {
                     if task != want || snapshot["projection"]["ui"]["task"]["task_id"] != want {
                         failures.push(format!(
-                            "{clause}: Task drawer at H{h} shows {task}, getRun {}, want {want}",
+                            "{clause}: Task drawer at H{h_drawer} shows {task}, getRun at H{h_now} {}, want {want}",
                             snapshot["projection"]["ui"]["task"]
                         ));
                     }
@@ -8073,6 +8094,7 @@ fn t010_workspace_from_real_producers() -> R {
             failures.push(format!("no candidate activity in R: {activity:?}"));
         }
         let mut seen = String::new();
+        let mut screens: Vec<Vec<String>> = Vec::new();
         let mut together = false;
         let user_row = format!("你：{input}");
         let mut pages = 0usize;
@@ -8094,6 +8116,10 @@ fn t010_workspace_from_real_producers() -> R {
             }
             seen.push(' ');
             seen.push_str(&flat);
+            let rows_now: Vec<String> = screen.lines().map(str::to_owned).collect();
+            if screens.last() != Some(&rows_now) {
+                screens.push(rows_now);
+            }
             if together
                 && expected
                     .iter()
@@ -8113,8 +8139,38 @@ fn t010_workspace_from_real_producers() -> R {
                     .to_owned(),
             );
         }
+        // PageUp moves the body by whole pages, so a wrapped block across a page boundary is on
+        // no single screen: the body as one document, each screen without the rows every screen
+        // shares (top bar and band above, input and status below), oldest screen first.
+        let shared = |row: &dyn Fn(&Vec<String>, usize) -> Option<String>| {
+            (0..)
+                .take_while(|&i| {
+                    let first = row(&screens[0], i);
+                    first.is_some() && screens.iter().all(|p| row(p, i) == first)
+                })
+                .count()
+        };
+        let (above, below) = if screens.len() > 1 {
+            (
+                shared(&|p, i| p.get(i).cloned()),
+                shared(&|p, i| p.len().checked_sub(i + 1).and_then(|j| p.get(j).cloned())),
+            )
+        } else {
+            (0, 0)
+        };
+        let document = s5_flat(
+            &screens
+                .iter()
+                .rev()
+                .flat_map(|p| {
+                    let end = p.len().saturating_sub(below).max(above.min(p.len()));
+                    p[above.min(p.len())..end].to_vec()
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
         for line in expected.iter().chain(&assistant).chain(&activity) {
-            if !seen.contains(&s5_flat(line)) {
+            if !seen.contains(&s5_flat(line)) && !document.contains(&s5_flat(line)) {
                 failures.push(format!("row not shown: {line}"));
             }
         }
