@@ -1284,6 +1284,15 @@ mod tests {
         }))
     }
 
+    fn unequal_span_last_col_unsafe(start: u16, non_zero: u16, concatenation: u16) -> Measure {
+        Measure::UnsafeCases(Arc::new(CaseResults {
+            start: CaseResult::Safe(start),
+            non_zero: CaseResult::Safe(non_zero),
+            concatenation: CaseResult::Safe(concatenation),
+            last_column: CaseResult::Unsafe(vec!["last-column-span-drift".to_owned()]),
+        }))
+    }
+
     #[test]
     fn decision_2_eligibility_and_both_constant_values_on_synthetic_tables() {
         // Synthetic clusters with no VS16/Unicode-category special-casing: eligibility depends
@@ -1299,6 +1308,8 @@ mod tests {
         let seq_missing = "qr"; // missing on platform B direct -> NOT eligible
         let seq_plain_unsafe = "st"; // plain Unsafe (no per-case result) on B ssh -> NOT eligible
         let seq_plain_safe = "uv"; // safe everywhere -> rule-3 safe (not exception)
+        let seq_unequal_nz = "wx"; // Safe(2)/Safe(3)/Safe(2)/last-col Unsafe -> NOT eligible (T07S4B1-200)
+        let seq_unequal_cc = "yz"; // Safe(2)/Safe(2)/Safe(3)/last-col Unsafe -> NOT eligible (T07S4B1-200)
 
         let base_seqs = [
             (seq_ok2, Cells(2)),
@@ -1312,10 +1323,13 @@ mod tests {
             (seq_missing, Cells(2)),
             (seq_plain_unsafe, Cells(2)),
             (seq_plain_safe, Cells(2)),
+            (seq_unequal_nz, Cells(2)),
+            (seq_unequal_cc, Cells(2)),
         ];
         let mut tables = all(&[A, B], &base_seqs);
         for t in &mut tables {
-            // Single code points: U+3400 eligible span 2, U+3401 span 1 last-col unsafe (ineligible).
+            // Single code points: U+3400 eligible span 2, U+3401 span 1 last-col unsafe (ineligible),
+            // U+3402 unequal non-zero span last-col unsafe (ineligible, T07S4B1-200).
             let cp_3400 = if matches!(t.path, TerminalPath::Tmux | TerminalPath::SshTmux) {
                 last_col_unsafe(2)
             } else {
@@ -1326,8 +1340,14 @@ mod tests {
             } else {
                 Cells(1)
             };
+            let cp_3402 = if t.path == TerminalPath::Tmux {
+                unequal_span_last_col_unsafe(2, 3, 2)
+            } else {
+                Cells(2)
+            };
             t.ranges.push(r(0x3400, 0x3400, cp_3400));
             t.ranges.push(r(0x3401, 0x3401, cp_3401));
+            t.ranges.push(r(0x3402, 0x3402, cp_3402));
             t.ranges.sort_by_key(|x| x.first);
 
             if matches!(t.path, TerminalPath::Tmux | TerminalPath::SshTmux) {
@@ -1338,6 +1358,14 @@ mod tests {
                     .insert(seq_both.to_owned(), concat_and_last_col_unsafe(2));
                 t.sequences.insert(seq_start.to_owned(), start_unsafe());
                 t.sequences.insert(seq_nz.to_owned(), non_zero_unsafe(2));
+                t.sequences.insert(
+                    seq_unequal_nz.to_owned(),
+                    unequal_span_last_col_unsafe(2, 3, 2),
+                );
+                t.sequences.insert(
+                    seq_unequal_cc.to_owned(),
+                    unequal_span_last_col_unsafe(2, 2, 3),
+                );
             }
             if t.platform == B {
                 t.sequences
@@ -1409,6 +1437,7 @@ mod tests {
         for cluster in [
             seq_span1,
             "\u{3401}",
+            "\u{3402}",
             seq_concat,
             seq_both,
             seq_start,
@@ -1416,6 +1445,8 @@ mod tests {
             seq_disagree,
             seq_missing,
             seq_plain_unsafe,
+            seq_unequal_nz,
+            seq_unequal_cc,
         ] {
             assert_eq!(
                 opt_a.last_column_eligible_cells(cluster),

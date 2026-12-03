@@ -5,10 +5,12 @@ AC-015-01 acceptance. The corpus generator and locked Unicode data are the earli
 
 The measurer is Rust, built as the `terminal-width` example of the unpublished `hoh-terminal-width` workspace
 member under this directory, with `test = true`. Its tiny library owns the fixed protocol parameters; the example
-is development tooling, outside the shipped product lib/bin targets and their UI glyph inventory. Keeping all
-sources inside their own workspace member also satisfies the source scanner without changing a scan rule. Its
-fixed development version is separate from the four product release packages. All dependencies, including vt100,
-PTY support and proptest, already exist in Cargo.lock; no external crate was added.
+is development tooling, outside the shipped product lib/bin targets and their UI glyph inventory. The single-source
+observation snapshot model and safety predicates (`classify()` / `classify_cases()`, CR-048 decision 2) live in
+`crates/hoh-client/src/width/classify.rs` and are shared between the measurer and `hoh-client`'s table loader
+(its scalar-decoding helpers are explicitly registered in `crates/hoh-client/tests/ui_glyph_inventory.rs`). The
+measurer's fixed development version is separate from the four product release packages. All dependencies, including
+vt100, PTY support and proptest, already exist in Cargo.lock; no external crate was added.
 
 ## Observation, not a width function
 
@@ -63,6 +65,10 @@ run report. Large raw reports stay in the ignored self-test/evidence output dire
 The platform id comes from `/etc/os-release` ID/VERSION_ID and `uname -m`. The identity records full terminal and
 wrapper versions and executable digests, the vt100 lock record (name/version/checksum, not the whole Cargo.lock),
 the generator/measurer source digests, Unicode data and corpus identity, the fixed locale/TERM/config, and DSR handling.
+Because `crates/hoh-client/src/width/classify.rs` is bound into the measurer's `SOURCES` (`measurer.sources_sha256`
+in `identity.json` and `manifest.json`), any edit to `classify.rs` produces measurer identity drift and requires a
+real four-path re-measurement via `regenerate.py --generate` (never hand-editing digests in `identity.json` or
+`manifest.json`).
 The measurer executable's digest belongs only to `run.json`: rebuilding the same sources with the same toolchain
 in a different checkout must not create identity drift. The tool locates the repository at run time from its working
 directory (or an ancestor). `HOH_TEST_INFRA` can select an existing infrastructure registration; otherwise it reads
