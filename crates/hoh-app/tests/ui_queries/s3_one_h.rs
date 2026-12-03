@@ -1180,9 +1180,19 @@ const BRANCHES: &[(&str, &str, &str)] = &[
         "stale",
     ),
     (
-        "questions.rs:261-270 open -> verification.rs:653 refused, questions.rs:480/523 task_question, verification.rs:574 round_of_task",
+        "questions.rs:261-270 open -> verification.rs:653 refused, questions.rs:480 task_question (latest need_decision), verification.rs:574 round_of_task",
         "a task BLOCKED NEED_DECISION",
         "question",
+    ),
+    (
+        "questions.rs:482-486 task_question (latest refusal)",
+        "questions.rs:479: the task is in verification::refused (an exhausted-repair need_decision, no later repair.refusal_cleared)",
+        "refused",
+    ),
+    (
+        "questions.rs:521 task_question candidate state",
+        "questions.rs:514-519: a Source reason and closing::current finds a round naming the task",
+        "source_round",
     ),
     (
         "blockers.rs:142-150 load replay",
@@ -1542,6 +1552,54 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
             )],
         )
         .await?;
+        // refused (M4T06S3-202): a work task BLOCKED NEED_DECISION whose need_decision is an
+        // exhausted-repair reason with no later repair.refusal_cleared: verification::refused names it.
+        let refused_run = matrix_run(&host, &db, "cr046e-refused", Some(SPEC_A)).await?;
+        seed_sql(
+            &db,
+            &format!(
+                "UPDATE tasks SET state='BLOCKED', blocked_reason='NEED_DECISION' WHERE task_id='{refused_run}/task';
+                 UPDATE attempts SET state='FAILED' WHERE attempt_id='{refused_run}/att';"
+            ),
+        )?;
+        matrix_commit(
+            &host,
+            vec![event(
+                &host,
+                &refused_run,
+                child_id(&format!("{refused_run}/task"), "need/local_repairs_exhausted"),
+                ProducedEventKind::NeedDecision,
+                json!({"run_id": refused_run, "task_id": format!("{refused_run}/task"), "reason": "local_repairs_exhausted"}),
+            )],
+        )
+        .await?;
+        // source_round (M4T06S3-201): a source task BLOCKED NEED_DECISION for a Source reason (flaky)
+        // while the round naming it is open on the Run's VERIFYING candidate: closing::current finds it.
+        let source_run = matrix_run(&host, &db, "cr046e-source-round", Some(SPEC_A)).await?;
+        let source_cand = format!("{source_run}/cand");
+        matrix_candidate(&db, &source_run, ("VERIFYING", &sha_a), "PASS", Some("PASS"), 15)?;
+        s3_seed_candidate_tasks(&db, &source_run, &source_cand, SPEC_A)?;
+        seed_sql(
+            &db,
+            &format!(
+                "UPDATE tasks SET state='BLOCKED', blocked_reason='NEED_DECISION' WHERE task_id='{source_run}/task';
+                 UPDATE attempts SET state='FAILED' WHERE attempt_id='{source_run}/att';"
+            ),
+        )?;
+        let source_round = child_id(&source_cand, "round");
+        let [frozen, _] = s3_candidate_events(&host, &source_run, &source_cand);
+        matrix_commit(
+            &host,
+            vec![
+                frozen,
+                event(&host, &source_run, source_round.clone(), ProducedEventKind::VerificationRoundOpened,
+                    json!({"candidate_id": source_cand, "round_id": source_round, "source_task_ids": [format!("{source_run}/task")],
+                        "acceptance_ids": [AC_ONE_H], "tasks": {"qa": format!("{source_cand}/qa"), "reviewer": format!("{source_cand}/reviewer")}})),
+                event(&host, &source_run, child_id(&format!("{source_run}/task"), "need/flaky"), ProducedEventKind::NeedDecision,
+                    json!({"run_id": source_run, "task_id": format!("{source_run}/task"), "reason": "flaky", "round_id": source_round})),
+            ],
+        )
+        .await?;
         let ready = host.store().ui_backfill().await?;
         assert!(ready.index_ready, "the serving generation covers the variants");
         let mut failures = Vec::new();
@@ -1569,6 +1627,8 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
             ("rev2", &rev2_run),
             ("stale", &stale_run),
             ("question", &question_run),
+            ("refused", &refused_run),
+            ("source_round", &source_run),
         ] {
             match traced_get(&host, run).await {
                 Ok((_, trace)) => {
@@ -1600,7 +1660,7 @@ async fn s3_cr046_get_run_stream_has_no_unlisted_statement() -> R {
             Err(error) => failures.push(format!("rebuild: {error}")),
         }
         // The branch list names a variant or why there is none, for every conditional read.
-        let variants = ["issue", "accepted", "round", "no_spec", "rev2", "stale", "question", "rebuild"];
+        let variants = ["issue", "accepted", "round", "no_spec", "rev2", "stale", "question", "refused", "source_round", "rebuild"];
         for (function, _, variant) in BRANCHES {
             if !variants.contains(variant) && !variant.starts_with("none: ") {
                 failures.push(format!("{function}: names no matrix variant: {variant}"));

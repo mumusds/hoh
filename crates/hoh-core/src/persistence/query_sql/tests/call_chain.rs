@@ -376,7 +376,8 @@ fn callees(module: &str, body: &str, fns: &Fns, uses: &Uses) -> BTreeSet<Key> {
                             || u.contains(&format!("{{{first},"))
                             || u.contains(&format!(",{first},"))
                             || u.contains(&format!(",{first}}}"))
-                            || u.contains(&format!("{{{first}}}")))
+                            || u.contains(&format!("{{{first}}}"))
+                            || imports_self(u, first))
                 }) {
                     Some(parent.iter().copied().chain(segs.iter().copied()).collect())
                 } else if !free(module, name).is_empty() {
@@ -392,6 +393,14 @@ fn callees(module: &str, body: &str, fns: &Fns, uses: &Uses) -> BTreeSet<Key> {
         }
     }
     out
+}
+
+/// `use super::m::{self, ..}` (whitespace removed) imports module `m` itself (M4-T06 S3 fix2: snapshot.rs
+/// `use super::closing::{self, Round}` made every `closing::f(..)` call of snapshot.rs invisible).
+fn imports_self(used: &str, module: &str) -> bool {
+    used.strip_prefix(&format!("super::{module}::{{"))
+        .and_then(|list| list.strip_suffix('}'))
+        .is_some_and(|list| list.split(',').any(|name| name == "self"))
 }
 
 fn reachable(start: &Key, fns: &Fns, uses: &Uses) -> BTreeSet<Key> {
@@ -531,168 +540,406 @@ fn cr044_m4t02s3_300_call_chain_guard_refuses_callee_splits() {
     assert_eq!(split_in(&item), None);
 }
 
-/// DC-CR046e item 2 (M4-T06 S3 fix1): every read site of the getRun call chain, by function
-/// (`module::name`, `::Owner` for a method): the SQL literals (`"SELECT`, `"WITH`), registered
-/// statements (`StmtId::`) and uses of the module's SQL text constants in its body. SQL passed in
-/// as a parameter is counted where the constant is named (activity_projection::load). A new read in a chain function, or a new function with
-/// one, changes this table and fails until the table and the branch list of the getRun state
-/// matrix (`crates/hoh-app/tests/ui_queries/s3_one_h.rs` `BRANCHES`, `CONDITIONAL_READS`) name
-/// the state that runs it. A new condition around an existing site does not change the table:
-/// the branch list is the reviewed record for that (ADR-041).
-const GET_RUN_READ_SITES: &[(&str, usize)] = &[
-    ("activity_projection::binding_window", 1),
-    ("activity_projection::in_flight", 1),
-    ("activity_projection::load", 2),
-    ("baseline::regression", 3),
-    ("baseline::tests_asked", 1),
-    ("baseline::unsettled", 1),
-    ("blockers::load::Claims", 3),
-    ("closing::rounds", 1),
-    ("commands::degraded_tracking", 1),
-    ("commands::max_seq", 1),
-    ("commands::run_projection", 1),
-    ("commands::snapshot_rows", 1),
-    ("decide::criteria_satisfied", 3),
-    ("handover::first_input_pending", 1),
-    ("issues::issues", 1),
-    ("issues::world", 4),
-    ("questions::asked_seq", 2),
-    ("questions::commander", 1),
-    ("questions::open", 1),
-    ("questions::runtime", 1),
-    ("questions::task_question", 2),
-    ("readiness::plan", 2),
-    ("readiness::plan_ids", 1),
-    ("readiness::review", 3),
-    ("readiness::revision", 3),
-    ("readiness::run_questions", 1),
-    ("readiness::run_readiness", 1),
-    ("readiness::spec_questions", 1),
-    ("reports::report_status", 1),
-    ("requirement_progress::previous_requirement_ids", 2),
-    ("requirement_progress::task_requirement_ids", 1),
-    ("resources::latest", 1),
-    ("results::view", 3),
-    ("retry::run_cost", 2),
-    ("series::latest", 1),
-    ("snapshot::candidates", 1),
-    ("snapshot::claimed", 1),
-    ("snapshot::evidence_links", 1),
-    ("snapshot::reports", 1),
-    ("snapshot::rows", 1),
-    ("snapshot::run_spec", 1),
-    ("snapshot::scenario_checks", 1),
-    ("snapshot::scope", 1),
-    ("snapshot::standing", 1),
-    ("snapshot::view_in", 1),
-    ("spec::indexed", 2),
-    ("spec_review::authors", 1),
-    ("spec_review::identities_of", 1),
-    ("team::at_revision", 1),
-    ("team::bound", 1),
-    ("team::lag_scope", 1),
-    ("team::verdicts", 2),
-    ("team::view", 2),
-    ("trace::export", 5),
-    ("trace::tasks", 1),
-    ("ui::status_counted", 1),
-    ("ui_projection::read_in_tx_counted", 1),
-    ("ui_projection::read_last_activity", 1),
-    ("ui_projection::read_project_baseline", 1),
-    ("ui_projection::read_run_baseline", 4),
-    ("ui_projection::read_spec", 1),
-    ("ui_task::task_phase_counted", 2),
-    ("ui_task::ui_task_in_counted", 4),
-    ("verification::refused", 1),
-    ("verification::round_of_task", 1),
+/// DC-CR046e amendment (M4-T06 S3 fix2, M4T06S3-201/202): the functions of the getRun call chain
+/// that hold an SQL statement text: a literal (its first word `SELECT` or `WITH`), a registered
+/// statement (`StmtId::`) or a persistence SQL text constant named in its body. A function the
+/// chain reaches with such a text and no entry here fails, and so does an entry the chain does not
+/// reach with one. Counting is not the check: every text of these functions is compared by text in
+/// [`cr046e_get_run_statement_texts_are_listed`].
+const GET_RUN_READ_FUNCTIONS: &[&str] = &[
+    "activity_projection::binding_window",
+    "activity_projection::in_flight",
+    "activity_projection::load",
+    "baseline::regression",
+    "baseline::tests_asked",
+    "baseline::unsettled",
+    "blockers::load::Claims",
+    "closing::attempts",
+    "closing::closed",
+    "closing::evidence_where",
+    "closing::rounds",
+    "commands::degraded_tracking",
+    "commands::max_seq",
+    "commands::run_projection",
+    "commands::snapshot_rows",
+    "decide::criteria_satisfied",
+    "handover::first_input_pending",
+    "issues::issues",
+    "issues::world",
+    "questions::asked_seq",
+    "questions::commander",
+    "questions::open",
+    "questions::runtime",
+    "questions::task_question",
+    "readiness::plan",
+    "readiness::plan_ids",
+    "readiness::review",
+    "readiness::revision",
+    "readiness::run_questions",
+    "readiness::run_readiness",
+    "readiness::spec_questions",
+    "reports::report_status",
+    "requirement_progress::previous_requirement_ids",
+    "requirement_progress::task_requirement_ids",
+    "resources::latest",
+    "results::view",
+    "retry::run_cost",
+    "series::latest",
+    "snapshot::candidates",
+    "snapshot::claimed",
+    "snapshot::evidence_links",
+    "snapshot::reports",
+    "snapshot::rows",
+    "snapshot::run_spec",
+    "snapshot::scenario_checks",
+    "snapshot::scope",
+    "snapshot::standing",
+    "snapshot::view_in",
+    "spec::indexed",
+    "spec_review::authors",
+    "spec_review::identities_of",
+    "team::at_revision",
+    "team::bound",
+    "team::lag_scope",
+    "team::verdicts",
+    "team::view",
+    "trace::export",
+    "trace::tasks",
+    "ui::status_counted",
+    "ui_projection::read_in_tx_counted",
+    "ui_projection::read_last_activity",
+    "ui_projection::read_project_baseline",
+    "ui_projection::read_run_baseline",
+    "ui_projection::read_spec",
+    "ui_task::task_phase_counted",
+    "ui_task::ui_task_in_counted",
+    "verification::refused",
+    "verification::round_of_task",
 ];
 
-fn read_sites(raw: &str, code: &str, consts: &[String]) -> usize {
-    let named = consts
-        .iter()
-        .map(|name| {
-            regex::Regex::new(&format!(r"\b{name}\b"))
-                .map_or(0, |word| word.find_iter(code).count())
+/// A Rust string literal's value: `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\'` resolved, and a `\` before a
+/// newline drops the newline and the next line's leading whitespace.
+fn unescape(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\n') => {
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+            }
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+/// The string literals of `raw` (located in its `code_only` twin `code`): byte offset and value.
+fn literals(code: &str, raw: &str) -> Vec<(usize, String)> {
+    let quoted = regex::Regex::new(r#""[s\n]*""#).expect("literal regex");
+    quoted
+        .find_iter(code)
+        .map(|found| {
+            let (open, close) = (found.start(), found.end() - 1);
+            let body = &raw[open + 1..close];
+            let is_raw = open > 0 && matches!(code.as_bytes()[open - 1], b'r' | b'#');
+            (
+                open,
+                if is_raw {
+                    body.to_owned()
+                } else {
+                    unescape(body)
+                },
+            )
         })
-        .sum::<usize>();
-    raw.matches("\"SELECT").count()
-        + raw.matches("\"WITH").count()
-        + raw.matches("StmtId::").count()
-        + named
+        .collect()
 }
 
-/// The names of a file's module-level SQL text constants (`const NAME: &str = "SELECT ..`).
-fn sql_consts(source: &str) -> Vec<String> {
-    regex::Regex::new(
-        r#"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?const ([A-Z][A-Z0-9_]*): &str = "(?:SELECT|WITH)\b"#,
+fn first_word(text: &str) -> String {
+    text.split(|c: char| !c.is_ascii_alphabetic())
+        .find(|word| !word.is_empty())
+        .unwrap_or("")
+        .to_ascii_uppercase()
+}
+
+fn is_statement(text: &str) -> bool {
+    matches!(first_word(text).as_str(), "SELECT" | "WITH")
+}
+
+/// The SQL text of the registered statement whose `StmtId` is `name` (as `debug_registered_sql`,
+/// which release builds do not have).
+fn registered_sql(name: &str) -> Option<String> {
+    crate::persistence::query_sql::REGISTER
+        .iter()
+        .find(|path| format!("{:?}", path.id) == name)
+        .map(|path| path.sql.clone())
+}
+
+/// Every persistence SQL text constant (`const NAME: &str = "SELECT ..";` or `"WITH ..`), by module
+/// (`a/b` as `items` names it) and name.
+fn sql_constants(root: &Path) -> R<BTreeMap<(String, String), String>> {
+    let constant = regex::Regex::new(
+        r#"(?ms)^\s*(?:pub(?:\([^)]*\))?\s+)?const ([A-Z][A-Z0-9_]*): &str =\s*"((?:[^"\\]|\\.)*)";"#,
+    )?;
+    let mut files = Vec::new();
+    rs_files(root, &mut files)?;
+    let mut out = BTreeMap::new();
+    for path in files {
+        let mut module: Vec<String> = path
+            .strip_prefix(root)?
+            .with_extension("")
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if module.last().is_some_and(|m| m == "mod") {
+            module.pop();
+        }
+        let raw = std::fs::read_to_string(&path)?;
+        for found in constant.captures_iter(&raw) {
+            let text = unescape(&found[2]);
+            if is_statement(&text) {
+                out.insert((module.join("/"), found[1].to_owned()), text);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One SQL statement text of a chain function, or why it has none that can be compared.
+#[derive(Debug, PartialEq, Eq)]
+enum Text {
+    /// The exact text the function prepares: a literal, a constant or a registered statement.
+    Exact(String, String),
+    /// A statement the function builds at run time (a format-family template or a fragment).
+    Built(String),
+}
+
+/// The SQL statement texts of one chain function `item` of module `module`.
+fn statement_texts(
+    module: &str,
+    item: &Item,
+    constants: &BTreeMap<(String, String), String>,
+) -> Vec<Text> {
+    let built = regex::Regex::new(
+        r"(?:format!|format_args!|write!|writeln!|concat!|\.push_str)\s*\(\s*(?:[A-Za-z_]\w*\s*,\s*)?$",
     )
-    .map(|re| re.captures_iter(source).map(|c| c[1].to_owned()).collect())
-    .unwrap_or_default()
+    .expect("macro regex");
+    let fragment = regex::Regex::new(r"\?\d|\b(?:FROM|WHERE|JOIN)\b").expect("fragment regex");
+    let mut out = Vec::new();
+    for (at, text) in literals(&item.code, &item.raw) {
+        let made = built.is_match(item.code[..at].trim_end());
+        if is_statement(&text) {
+            out.push(if made {
+                Text::Built(text)
+            } else {
+                Text::Exact("literal".to_owned(), text)
+            });
+        } else if fragment.is_match(&text) && (made || text.contains(" = ?")) {
+            out.push(Text::Built(text));
+        }
+    }
+    let registered = regex::Regex::new(r"\bStmtId::([A-Z]\w*)").expect("stmt regex");
+    for found in registered.captures_iter(&item.code) {
+        let name = found[1].to_owned();
+        match registered_sql(&name) {
+            Some(sql) => out.push(Text::Exact(
+                format!("StmtId::{name}"),
+                sql.trim().to_owned(),
+            )),
+            None => out.push(Text::Built(format!("StmtId::{name} is not registered"))),
+        }
+    }
+    let named =
+        regex::Regex::new(r"(?:\b((?:[a-z_]\w*::)+))?\b([A-Z][A-Z0-9_]+)\b").expect("const regex");
+    for found in named.captures_iter(&item.code) {
+        let path: Vec<&str> = found
+            .get(1)
+            .map_or("", |p| p.as_str())
+            .split("::")
+            .filter(|s| !s.is_empty() && !matches!(*s, "super" | "self" | "crate" | "persistence"))
+            .collect();
+        let owner = path.last().map_or(module.to_owned(), |m| {
+            constants
+                .keys()
+                .map(|(module, _)| module)
+                .find(|known| known.rsplit('/').next() == Some(m))
+                .cloned()
+                .unwrap_or_else(|| (*m).to_owned())
+        });
+        if let Some(text) = constants.get(&(owner, found[2].to_owned())) {
+            out.push(Text::Exact(format!("constant {}", &found[2]), text.clone()));
+        }
+    }
+    out
 }
 
+/// The union DC-CR046e amendment (a) compares with: CR-046's named inventory, `OUTSIDE_INVENTORY`
+/// and `CONDITIONAL_READS` of the getRun state matrix (`crates/hoh-app/tests/ui_queries/s3_one_h.rs`),
+/// each statement by the exact text the matrix compares with the statement trace.
+fn listed_texts() -> R<BTreeSet<String>> {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../hoh-app/tests/ui_queries/s3_one_h.rs");
+    let source = std::fs::read_to_string(&path)?;
+    let block = |name: &str| -> R<&str> {
+        let from = source
+            .find(&format!("const {name}: "))
+            .ok_or(format!("{name} is not in {}", path.display()))?;
+        let rest = &source[from..];
+        Ok(&rest[..rest.find("\n];").ok_or(format!("{name} has no end"))?])
+    };
+    let mut out = BTreeSet::new();
+    for name in ["OUTSIDE_INVENTORY", "CONDITIONAL_READS"] {
+        let text = block(name)?;
+        out.extend(
+            literals(&code_only(text), text)
+                .into_iter()
+                .map(|(_, sql)| sql)
+                .filter(|sql| is_statement(sql)),
+        );
+    }
+    // The named inventory as s3_one_h.rs `inventory_sql` resolves it: its inline reads by their
+    // constants there, the others registered statements, trimmed.
+    let constant = |name: &str| -> R<String> {
+        let found = regex::Regex::new(&format!(r#"const {name}: &str = "((?:[^"\\]|\\.)*)";"#))?
+            .captures(&source)
+            .ok_or(format!("{name} is not in {}", path.display()))?;
+        Ok(unescape(&found[1]))
+    };
+    let stmt = regex::Regex::new(r#"stmt: "([^"]+)""#)?;
+    for found in stmt.captures_iter(block("INVENTORY")?) {
+        out.insert(match &found[1] {
+            "max_seq" => constant("H_SQL")?,
+            "team::view inline SQL" => constant("TEAM_REVISION_SQL")?,
+            "snapshot::evidence_links inline SQL" => constant("EVIDENCE_LINKS_SQL")?,
+            name => registered_sql(name)
+                .ok_or(format!("{name}: not a registered statement"))?
+                .trim()
+                .to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// DC-CR046e amendment (a) (M4-T06 S3 fix2): every SQL statement text of every function of getRun's
+/// read path is in CR-046's named inventory, `OUTSIDE_INVENTORY` or `CONDITIONAL_READS`, by text,
+/// whatever any fixture runs; a statement built at run time cannot be compared and fails; the
+/// functions that hold texts are [`GET_RUN_READ_FUNCTIONS`]; and every listed text is a text of
+/// the chain (no stale entry).
 #[test]
-fn cr046e_get_run_read_sites_are_the_reviewed_table() -> R {
+fn cr046e_get_run_statement_texts_are_listed() -> R {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
     let (fns, uses) = items(&root)?;
+    let constants = sql_constants(&root)?;
+    let listed = listed_texts()?;
     let start: Key = ("commands".into(), "run_projection".into(), None);
-    let mut found = BTreeMap::new();
-    let mut consts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut holders = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut wrong = Vec::new();
     for (module, name, owner) in reachable(&start, &fns, &uses) {
+        let key = match &owner {
+            Some(owner) => format!("{module}::{name}::{owner}"),
+            None => format!("{module}::{name}"),
+        };
         for item in fns[&name]
             .iter()
             .filter(|i| i.module == module && i.owner == owner)
         {
-            if !consts.contains_key(&item.file) {
-                let source = std::fs::read_to_string(root.join(&item.file))?;
-                consts.insert(item.file.clone(), sql_consts(&source));
-            }
-            let sites = read_sites(&item.raw, &item.code, &consts[&item.file]);
-            if sites > 0 {
-                let key = match &owner {
-                    Some(owner) => format!("{module}::{name}::{owner}"),
-                    None => format!("{module}::{name}"),
-                };
-                *found.entry(key).or_insert(0) += sites;
+            for text in statement_texts(&module, item, &constants) {
+                holders.insert(key.clone());
+                match text {
+                    Text::Exact(how, sql) => {
+                        if !listed.contains(&sql) {
+                            wrong.push(format!("{key}: {how} in no list: {sql:?}"));
+                        }
+                        seen.insert(sql);
+                    }
+                    Text::Built(sql) => wrong.push(format!(
+                        "{key}: SQL built at run time cannot be compared by text: {sql:?}"
+                    )),
+                }
             }
         }
     }
-    let reviewed: BTreeMap<String, usize> = GET_RUN_READ_SITES
+    let reviewed: BTreeSet<String> = GET_RUN_READ_FUNCTIONS
         .iter()
-        .map(|(key, sites)| ((*key).to_owned(), *sites))
+        .map(|key| (*key).to_owned())
         .collect();
-    let table: String = found
-        .iter()
-        .map(|(key, sites)| format!("    (\"{key}\", {sites}),\n"))
-        .collect();
-    assert_eq!(
-        found, reviewed,
-        "getRun's read sites changed: add the state that runs the new read to s3_one_h's matrix, then this table:\n{table}"
+    for key in holders.difference(&reviewed) {
+        wrong.push(format!(
+            "{key}: a getRun function with SQL and no GET_RUN_READ_FUNCTIONS entry"
+        ));
+    }
+    for key in reviewed.difference(&holders) {
+        wrong.push(format!(
+            "{key}: listed in GET_RUN_READ_FUNCTIONS but holds no SQL on the chain"
+        ));
+    }
+    for sql in listed.difference(&seen) {
+        wrong.push(format!("listed but no getRun function holds it: {sql:?}"));
+    }
+    assert!(
+        wrong.is_empty(),
+        "getRun statement texts:\n{}",
+        wrong.join("\n")
     );
     Ok(())
 }
 
+/// The text guard's own negative cases: a literal, a constant, a registered statement, a
+/// format-built statement, a fragment, an escaped continuation and a raw string.
 #[test]
-fn cr046e_read_sites_count_literals_registered_statements_and_sql_constants() {
-    let none: &[String] = &[];
-    let site = |raw: &str, consts: &[String]| read_sites(raw, &code_only(raw), consts);
-    assert_eq!(site("{ conn.query_row(\"SELECT 1\", [], f); }", none), 1);
+fn cr046e_statement_texts_are_exact_and_refuse_built_sql() {
+    let item = |raw: &str| Item {
+        module: "m".to_owned(),
+        file: "m.rs".to_owned(),
+        owner: None,
+        has_self: false,
+        code: code_only(raw),
+        raw: raw.to_owned(),
+    };
+    let constants =
+        BTreeMap::from([(("m".to_owned(), "WINDOW".to_owned()), "SELECT 2".to_owned())]);
+    let texts = |raw: &str| statement_texts("m", &item(raw), &constants);
+    let exact = |how: &str, sql: &str| Text::Exact(how.to_owned(), sql.to_owned());
     assert_eq!(
-        site(
-            "{ stmt(conn, StmtId::Watermark)?; let w = \"WITH x AS (SELECT 1) SELECT * FROM x\"; }",
-            none
-        ),
-        2
+        texts("{ conn.query_row(\"SELECT a \\\n          FROM t WHERE b = ?1\", [], f); }"),
+        [exact("literal", "SELECT a FROM t WHERE b = ?1")]
     );
-    assert_eq!(site("{ let commit = json!({\"commit\": 1}); }", none), 0);
-    let consts = sql_consts(
-        "const IN_FLIGHT: &str = \"SELECT 1\";\npub(super) const OTHER: &str = \"WITH x AS (SELECT 1) SELECT 1\";\nconst NOT_SQL: &str = \"x\";",
-    );
-    assert_eq!(consts, ["IN_FLIGHT", "OTHER"]);
     assert_eq!(
-        site(
-            "{ conn.prepare(IN_FLIGHT)?; let s = \"IN_FLIGHT\"; }",
-            &consts
-        ),
-        1
+        texts("{ conn.prepare(WINDOW)?; }"),
+        [exact("constant WINDOW", "SELECT 2")]
     );
+    assert_eq!(
+        texts("{ let s = r#\"SELECT \"x\" FROM t\"#; }"),
+        [exact("literal", "SELECT \"x\" FROM t")]
+    );
+    assert!(matches!(
+        texts("{ conn.query_row(&format!(\"SELECT a FROM t WHERE {}\", c), [], f); }").as_slice(),
+        [Text::Built(_)]
+    ));
+    assert!(matches!(
+        texts("{ let filter = \"run_id = ?1 AND kind = ?2\"; }").as_slice(),
+        [Text::Built(_)]
+    ));
+    assert!(matches!(
+        texts("{ sql.push_str(\" WHERE b = ?2\"); }").as_slice(),
+        [Text::Built(_)]
+    ));
+    assert!(texts("{ let commit = json!({\"commit\": 1}); let e = \"no row\"; }").is_empty());
+    assert!(matches!(
+        texts("{ stmt(conn, StmtId::NotAStatement)?; }").as_slice(),
+        [Text::Built(_)]
+    ));
+    assert!(imports_self("super::closing::{self,Round}", "closing"));
+    assert!(!imports_self("super::closing::{Round,current}", "closing"));
 }
