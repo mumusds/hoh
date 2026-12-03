@@ -115,10 +115,14 @@ def run(evidence: Path, say, setup_only: bool) -> int:
                 chain = setup.Chain(priv, path, hoh, m4, helper, developer='hold' if setup_only else 'load',
                                     ledger=ledger)
                 if not setup_only and path != PATHS[-1]:
-                    # D-R2-4 (M4T03R23-102): this path's host stops before the next path's load; registered before the
-                    # first client, which starts it, and stopped after every client and the driver.
-                    ledger.register('host', path, stop=lambda: host_stop.setdefault('stop', chain.stop_host()),
-                                    ended=lambda: chain.host_ended())
+                    # D-R2-4 (M4T03R23-102, M4T03R23-902): this path's host stops before the next path's load;
+                    # registered before the first client, which links creates=(host_duty,) so clients are awaited
+                    # before the host's stop and a host re-created by a late-ending client is re-stopped.
+                    def stop_host(c=chain, box=host_stop):
+                        box['stop'] = c.stop_host()
+                        return box['stop']
+                    chain.host_duty = ledger.register('host', path, stop=stop_host,
+                                                      ended=lambda c=chain: c.host_ended())
                 rec = chain.run_setup() if setup_only else chain.run_load()
             rows = ledger.rows()
             rec['resources'] = rows

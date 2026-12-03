@@ -63,6 +63,7 @@ class Chain:
         self.bin = self.base / 'bin'
         self.fwd = self.base / 'fwd'
         self.hoh = None
+        self.host_duty = None
         self.host_registered = None
         self.clients = 0
         self.info = None
@@ -150,8 +151,9 @@ class Chain:
         if resume:
             argv += ['--resume', resume]
         self.clients += 1
+        creates = (self.host_duty,) if self.host_duty is not None else ()
         rec = self.p.client(self.p_client_number(), argv, cwd=self.project, ledger=self.ledger,
-                            path_env=self.search_path(), poll=self.register_host_early)
+                            path_env=self.search_path(), poll=self.register_host_early, creates=creates)
         rec['step'] = step
         self.record['clients'].append(rec)
         check(step, rec['exit_code'] == 0, {'client': rec['unit'], 'exit': rec['exit_code'], 'stderr': rec['stderr'][-2000:]})
