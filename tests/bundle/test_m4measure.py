@@ -14,7 +14,6 @@ CLI=[sys.executable,str(PKG)]
 
 _SCRATCH_ROOT=ROOT/'target'/'m4tmp'
 _SCRATCH_DIRS:list[Path]=[]
-_SCRATCH_SIGS:dict[int,object]={}
 # LOW5-101: rmdir the repository root only when this process created it.
 _SCRATCH_ROOT_OWNED=False
 
@@ -30,29 +29,7 @@ def _cleanup_scratch():
     _remove_scratch_root_if_owned()
 
 atexit.register(_cleanup_scratch)
-
-def _restore_scratch_signals():
-    if threading.current_thread() is not threading.main_thread():return
-    for sig,prev in list(_SCRATCH_SIGS.items()):
-        if signal.getsignal(sig) is _on_scratch_signal:
-            signal.signal(sig,prev)
-        _SCRATCH_SIGS.pop(sig,None)
-
-def _on_scratch_signal(signum,frame):
-    prev=_SCRATCH_SIGS.get(signum,signal.SIG_DFL)
-    _cleanup_scratch()
-    _restore_scratch_signals()
-    if callable(prev):
-        prev(signum,frame)
-        return
-    signal.signal(signum,signal.SIG_DFL)
-    os.kill(os.getpid(),signum)
-
-def _install_scratch_signals():
-    if threading.current_thread() is not threading.main_thread():return
-    for sig in (signal.SIGTERM,signal.SIGHUP):
-        if sig not in _SCRATCH_SIGS and signal.getsignal(sig)==signal.SIG_DFL:
-            _SCRATCH_SIGS[sig]=signal.signal(sig,_on_scratch_signal)
+# An interrupted run leaves its scratch under target/m4tmp (removed with target), not in /tmp.
 
 def _scratch_parent():
     # LEAD-LOW-4: honour caller's TMPDIR when set; otherwise keep m4t03-sA-* under the test's own gitignored root
@@ -74,12 +51,10 @@ def _scratch_parent():
 
 def _register_scratch(test,path:Path)->Path:
     _SCRATCH_DIRS.append(path)
-    _install_scratch_signals()
     def cleanup():
         shutil.rmtree(path,ignore_errors=True)
         if path in _SCRATCH_DIRS:_SCRATCH_DIRS.remove(path)
         if not _SCRATCH_DIRS:
-            _restore_scratch_signals()
             _remove_scratch_root_if_owned()
     test.addCleanup(cleanup)
     return path
@@ -5280,57 +5255,49 @@ class R23dSettle(unittest.TestCase):
 
 
 class ScratchCleanup(unittest.TestCase):
-    """LEAD-LOW-4: m4t03-sA-* scratch dirs live under TMPDIR or the test's own root and are removed on interrupt."""
-    def _spawn_and_sigterm(self, env):
-        code=(
-            'import sys, time, unittest\n'
-            'import test_m4measure as m\n'
-            'class D(unittest.TestCase):\n'
-            '    def runTest(self): pass\n'
-            'case = D()\n'
-            'p = m.tmpdir(case)\n'
-            'print(p, flush=True)\n'
-            'time.sleep(30)\n'
-        )
-        p=subprocess.Popen([sys.executable,'-c',code],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env)
-        def finish():
-            if p.poll() is None:
-                p.kill();p.wait()
-            p.stdout.close();p.stderr.close()
-        self.addCleanup(finish)
-        line=p.stdout.readline().strip()
-        if not line:
-            self.fail(f'child exited before printing scratch path: rc={p.poll()} stderr={p.stderr.read()}')
-        created=Path(line)
-        self.addCleanup(shutil.rmtree,created,True)
-        self.assertTrue(created.is_dir(),created)
-        # LOW5-100: a sibling sentinel in the holder must survive. rmtree(path.parent) deletes both.
-        sentinel=created.parent/f'.m4low5-sentinel-{created.name}'
-        sentinel.write_text('keep\n',encoding='utf-8')
-        self.addCleanup(lambda path=sentinel: path.unlink(missing_ok=True))
-        p.send_signal(signal.SIGTERM)
-        _,err=p.communicate(timeout=15)
-        self.assertEqual(p.returncode,-signal.SIGTERM,err)
-        self.assertTrue(created.parent.is_dir(),f'holder {created.parent} was removed on SIGTERM')
-        self.assertTrue(sentinel.is_file(),f'sibling sentinel {sentinel} was removed on SIGTERM')
-        return created
-
-    def test_lead_low_4_tmpdir_uses_test_root_without_tmpdir_and_cleans_on_sigterm(self):
+    """LEAD-LOW-4: m4t03-sA-* scratch dirs live under TMPDIR or target/m4tmp and normal cleanup removes them."""
+    def _normal_cleanup_removes(self, tmpdir_value):
+        # atexit is unregistered in the child so only the addCleanup registered at creation can remove the scratch.
         env={k:v for k,v in os.environ.items() if k!='TMPDIR'}
         env['PYTHONPATH']=str(ROOT/'tests/bundle')
         env['PYTHONDONTWRITEBYTECODE']='1'
-        created=self._spawn_and_sigterm(env)
-        self.assertEqual(created.parent.resolve(),(ROOT/'target'/'m4tmp').resolve(),
-                         f'scratch dir {created} should live under test temp root when TMPDIR is unset')
-        self.assertFalse(created.exists(),f'scratch dir {created} was left behind after SIGTERM')
+        if tmpdir_value is not None:env['TMPDIR']=str(tmpdir_value)
+        code=(
+            'import atexit,os,unittest\n'
+            'import test_m4measure as m\n'
+            'atexit.unregister(m._cleanup_scratch)\n'
+            'class D(unittest.TestCase):\n'
+            '    def runTest(self):\n'
+            '        p=m.tmpdir(self)\n'
+            '        print(p,flush=True)\n'
+            'r=unittest.TextTestRunner(stream=open(os.devnull,"w"),verbosity=0).run(unittest.TestSuite([D()]))\n'
+            'raise SystemExit(0 if r.wasSuccessful() else 1)\n'
+        )
+        proc=subprocess.run([sys.executable,'-c',code],env=env,capture_output=True,text=True)
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        lines=[ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(lines),1,proc.stdout)
+        created=Path(lines[0])
+        self.addCleanup(lambda path=created: shutil.rmtree(path,ignore_errors=True))
+        if tmpdir_value is None:
+            self.assertEqual(created.parent.resolve(),(ROOT/'target'/'m4tmp').resolve(),created)
+        else:
+            self.assertEqual(created.parent.resolve(),Path(tmpdir_value).resolve(),created)
+        self.assertFalse(created.resolve().is_relative_to(Path('/tmp')),created)
+        self.assertFalse(created.exists(),f'scratch dir {created} was left behind after normal cleanup')
+        if tmpdir_value is not None:
+            self.assertTrue(Path(tmpdir_value).is_dir(),f'holder {tmpdir_value} was removed')
 
-    def test_lead_low_4_tmpdir_honours_caller_tmpdir_and_cleans_on_sigterm(self):
-        holder=Path(tempfile.mkdtemp(prefix='m4low5-holder-',dir=ROOT/'target' if (ROOT/'target').is_dir() else None))
+    def test_lead_low_4_scratch_under_tmpdir_or_m4tmp_removed_by_normal_cleanup(self):
+        """Scratch lands under TMPDIR when set, else target/m4tmp, and addCleanup removes it."""
+        with self.subTest(TMPDIR='unset'):
+            self._normal_cleanup_removes(None)
+        holder_root=ROOT/'target'
+        holder_root.mkdir(parents=True,exist_ok=True)
+        holder=Path(tempfile.mkdtemp(prefix='m4low5-fix2-holder-',dir=holder_root))
         self.addCleanup(shutil.rmtree,holder,True)
-        env=dict(os.environ,TMPDIR=str(holder),PYTHONPATH=str(ROOT/'tests/bundle'),PYTHONDONTWRITEBYTECODE='1')
-        created=self._spawn_and_sigterm(env)
-        self.assertEqual(created.parent.resolve(),holder.resolve(),created)
-        self.assertFalse(created.exists(),f'scratch dir {created} was left behind after SIGTERM')
+        with self.subTest(TMPDIR='set'):
+            self._normal_cleanup_removes(holder)
 
     def test_lead_low_5_101_atexit_removes_m4tmp_only_when_this_process_created_it(self):
         """LOW5-101: importing this module must not rmdir a pre-existing empty target/m4tmp."""
