@@ -1766,8 +1766,9 @@ fn test_011_05_pi_full_output_error_is_an_incomplete_tool_end_with_a_gap() {
 #[test]
 fn test_011_05_a_tainted_block_never_publishes_its_held_tail() {
     let held = "token=S1E_HELD_abc held tail";
-    // App Server, coalescing (the product path): the published line stays, the held tail never goes out, the block
-    // never completes, at the stream's end or later.
+    // App Server, coalescing (the product path): the line the 50 ms flush published stays, the held tail never goes
+    // out, the block never completes, at the stream's end or later. (Text still pending in the coalescer when the
+    // block is tainted was never published and is dropped with the tail.)
     let mut n = admitted_coalescing(Mode::CodexAppServer, "reference");
     let mut parts = Vec::new();
     let t0 = std::time::Instant::now();
@@ -1776,15 +1777,16 @@ fn test_011_05_a_tainted_block_never_publishes_its_held_tail() {
         0,
         t0,
     ));
+    parts.extend(n.flush_due(t0 + COALESCE_WINDOW * 2));
     parts.extend(n.feed_at(
         &json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m","text":format!("published line\n{held}\n"),"x_future":1}}}),
         1,
-        t0,
+        t0 + COALESCE_WINDOW * 2,
     ));
     parts.extend(n.feed_at(
         &json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":" more\n"}}),
         2,
-        t0 + COALESCE_WINDOW * 2,
+        t0 + COALESCE_WINDOW * 4,
     ));
     parts.extend(n.flush());
     let text: String = parts
