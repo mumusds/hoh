@@ -1,4 +1,4 @@
-import contextlib,io,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
+import contextlib,fcntl,io,json,os,shutil,signal,subprocess,sys,tempfile,time,unittest
 from pathlib import Path
 from unittest.mock import patch
 from helpers import ROOT,init_repository,install_m4_stand_in,load_json,json_file
@@ -2427,6 +2427,235 @@ class PrePr(unittest.TestCase):
                 p=subprocess.run(['bash',str(self.root/'scripts/dev/pre-pr.sh')],capture_output=True,text=True,env=env,timeout=60,cwd=self.root)
                 self.assertEqual(p.returncode,64,p.stdout+p.stderr);self.assertIn('HOH_M4_FIXTURE_LOCKS',p.stderr)
                 self.assertEqual(self.recorded(),[]);self.assertFalse(default.exists())
+    def _slot_is_free(self):
+        fd=os.open(self.root/'slot.lock',os.O_RDWR|os.O_CREAT,0o600)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);fcntl.flock(fd,fcntl.LOCK_UN);return True
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(fd)
+    def _wait_until(self,pred,timeout=15.0,desc='condition'):
+        deadline=time.monotonic()+timeout
+        while time.monotonic()<deadline:
+            if pred():return
+            time.sleep(0.01)
+        self.fail(f'timed out waiting for {desc}')
+    def _kill_pid(self,pid):
+        try:os.kill(pid,signal.SIGTERM)
+        except ProcessLookupError:return
+        deadline=time.monotonic()+3.0
+        while time.monotonic()<deadline:
+            try:os.kill(pid,0)
+            except ProcessLookupError:return
+            time.sleep(0.02)
+        with contextlib.suppress(ProcessLookupError):os.kill(pid,signal.SIGKILL)
+    def _install_slot_probe(self,events,pause_on=None,fail_on=None,survivor_pid_file=None):
+        probe=self.root/'slot_probe.py'
+        probe.write_text(r"""#!/usr/bin/env python3
+import errno,fcntl,os,subprocess,sys,time
+from pathlib import Path
+cmd,args=sys.argv[1],sys.argv[2:]
+if cmd=='sudo':step='sudo'
+elif cmd=='deployment':step='deployment'
+elif cmd=='cargo' and args[:1]==['deny']:step='deny'
+elif cmd=='cargo' and '--no-run' in args:step='build'
+elif cmd=='cargo' and 'db_faults' in args:step='fault-matrix-db'
+elif cmd=='cargo' and any('a_file_system_that_fills_before_the_probes_commit_is_db_full' in a for a in args):step='fault-matrix-selftest'
+elif cmd=='cargo' and '--workspace' in args:step='workspace'
+else:step=f'{cmd}:{" ".join(args)}'
+try:
+    os.fstat(9);fd9='open'
+except OSError as e:
+    fd9='closed' if e.errno==errno.EBADF else f'err-{e.errno}'
+slot_fd=os.open(os.environ['HOH_TEST_SLOT'],os.O_RDWR|os.O_CREAT,0o600)
+try:
+    try:
+        fcntl.flock(slot_fd,fcntl.LOCK_EX|fcntl.LOCK_NB);fcntl.flock(slot_fd,fcntl.LOCK_UN);slot='free'
+    except BlockingIOError:
+        slot='locked'
+finally:
+    os.close(slot_fd)
+with open(os.environ['PROBE_EVENTS'],'a') as f:
+    f.write(f'{step}:start slot={slot} fd9={fd9}\n')
+if os.environ.get('PROBE_PAUSE_STEP')==step:
+    Path(os.environ['PROBE_ENTERED']).write_text(str(os.getpid()))
+    deadline=time.monotonic()+30
+    while not Path(os.environ['PROBE_PROCEED']).exists():
+        if time.monotonic()>deadline:sys.exit(99)
+        time.sleep(0.01)
+if os.environ.get('PROBE_FAIL_STEP')==step:
+    if os.environ.get('PROBE_SURVIVOR_PID'):
+        s=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'],start_new_session=True,
+                           stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        Path(os.environ['PROBE_SURVIVOR_PID']).write_text(str(s.pid))
+    with open(os.environ['PROBE_EVENTS'],'a') as f:
+        f.write(f'{step}:fail\n')
+    sys.exit(int(os.environ.get('PROBE_FAIL_CODE','7')))
+with open(os.environ['PROBE_EVENTS'],'a') as f:
+    f.write(f'{step}:end\n')
+""")
+        for cmd,path in [('cargo',self.root/'bin/cargo'),('sudo',self.root/'bin/sudo'),
+                         ('deployment',self.root/'scripts/product/deployment.sh')]:
+            path.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{probe}" "{cmd}" "$@"\n')
+            path.chmod(0o755)
+        extra={'PROBE_EVENTS':str(events)}
+        if pause_on:
+            entered,proceed=self.root/'probe.entered',self.root/'probe.proceed'
+            entered.unlink(missing_ok=True);proceed.unlink(missing_ok=True)
+            extra|={'PROBE_PAUSE_STEP':pause_on,'PROBE_ENTERED':str(entered),'PROBE_PROCEED':str(proceed)}
+        if fail_on:
+            extra|={'PROBE_FAIL_STEP':fail_on[0],'PROBE_FAIL_CODE':str(fail_on[1])}
+        if survivor_pid_file:
+            survivor_pid_file.unlink(missing_ok=True)
+            extra['PROBE_SURVIVOR_PID']=str(survivor_pid_file)
+        return self.env|extra
+    def test_locked_steps_hold_one_slot_from_first_to_last(self):
+        # DC-SLOT-2: sudo -n and deny run before the first locked step outside the slot; all locked steps run
+        # under one slot hold so another process cannot take the slot between them, and the slot is free after the last.
+        cases=[
+            ('full',(),['workspace','fault-matrix-db','fault-matrix-selftest','deployment'],7),
+            ('no-deployment',('--no-deployment',),['workspace','fault-matrix-db','fault-matrix-selftest'],6),
+        ]
+        for label,args,locked_steps,m4_count in cases:
+            with self.subTest(mode=label):
+                events=self.root/f'events-{label}';events.unlink(missing_ok=True)
+                env=self._install_slot_probe(events,pause_on='workspace')
+                pre=subprocess.Popen(['bash',str(self.root/'scripts/dev/pre-pr.sh'),*args],
+                                     stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env)
+                contender=None
+                try:
+                    self._wait_until(lambda:(self.root/'probe.entered').exists() or pre.poll() is not None,desc='workspace entry')
+                    self.assertIsNone(pre.poll(),'pre-pr exited before workspace')
+                    self.assertFalse(self._slot_is_free(),'slot must be held during workspace')
+                    contender_code=('import fcntl,os,sys;'
+                                    'fd=os.open(sys.argv[1],os.O_RDWR);'
+                                    'print("waiting",flush=True);'
+                                    'fcntl.flock(fd,fcntl.LOCK_EX);'
+                                    'open(sys.argv[2],"a").write("contender:acquired\\n");'
+                                    'fcntl.flock(fd,fcntl.LOCK_UN);os.close(fd)')
+                    contender=subprocess.Popen([sys.executable,'-c',contender_code,str(self.root/'slot.lock'),str(events)],
+                                               stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+                    self.assertEqual(contender.stdout.readline().strip(),'waiting')
+                    # Wait until contender is queued in kernel flock (or short fallback if wchan is unreadable).
+                    wchan=Path(f'/proc/{contender.pid}/wchan')
+                    deadline=time.monotonic()+0.3
+                    while time.monotonic()<deadline:
+                        if contender.poll() is not None:break
+                        try:
+                            if 'lock' in wchan.read_text():break
+                        except OSError:
+                            pass
+                        time.sleep(0.01)
+                    (self.root/'probe.proceed').write_text('go')
+                    out,err=pre.communicate(timeout=30)
+                    c_out,c_err=contender.communicate(timeout=15)
+                finally:
+                    for proc in (pre,contender):
+                        if proc is not None:
+                            if proc.poll() is None:
+                                proc.kill();proc.wait(timeout=5)
+                            for s in (proc.stdout,proc.stderr):
+                                if s is not None:s.close()
+                self.assertEqual(pre.returncode,0,out+err)
+                self.assertEqual(contender.returncode,0,c_out+c_err)
+                lines=events.read_text().splitlines()
+                self.assertIn('contender:acquired',lines)
+                last_end=f'{locked_steps[-1]}:end'
+                self.assertGreater(lines.index('contender:acquired'),lines.index(last_end),
+                                   f'another process took the slot before {locked_steps[-1]} finished: {lines}')
+                ws_start=lines.index('workspace:start slot=locked fd9=closed')
+                for unslotted in ('build','deny','sudo'):
+                    idx=lines.index(f'{unslotted}:start slot=free fd9=closed')
+                    self.assertLess(idx,ws_start,f'{unslotted} must run before workspace outside the slot: {lines}')
+                for step in locked_steps:
+                    self.assertIn(f'{step}:start slot=locked fd9=closed',lines)
+                    self.assertIn(f'== {step}: ok (',out)
+                self.assertIn('== pre-pr: all ok',out)
+                self.assertEqual(err.count('not a measurement host'),m4_count,err)
+                self.assertTrue(self._slot_is_free(),'slot must be free after the last locked step')
+    def test_waiting_for_slot_is_reported_once_before_first_locked_step(self):
+        # DC-SLOT-2: when another process holds the slot, pre-pr finishes unslotted steps, prints the waiting line
+        # once for workspace, then runs all locked steps without waiting again.
+        events=self.root/'events-wait';stdout_log=self.root/'stdout-wait'
+        env=self._install_slot_probe(events)
+        holder=os.open(self.root/'slot.lock',os.O_RDWR|os.O_CREAT,0o600)
+        fcntl.flock(holder,fcntl.LOCK_EX)
+        pre=None
+        try:
+            with open(stdout_log,'w') as out_f:
+                pre=subprocess.Popen(['bash',str(self.root/'scripts/dev/pre-pr.sh')],
+                                     stdout=out_f,stderr=subprocess.PIPE,text=True,env=env)
+                self._wait_until(lambda:'== workspace: waiting for the test slot ' in stdout_log.read_text()
+                                 or pre.poll() is not None,desc='workspace waiting line')
+                self.assertIsNone(pre.poll(),'pre-pr should still be waiting for the slot')
+                early=events.read_text().splitlines()
+                self.assertIn('deny:end',early);self.assertIn('sudo:end',early)
+                self.assertFalse(any(l.startswith('workspace:') for l in early),early)
+                fcntl.flock(holder,fcntl.LOCK_UN);os.close(holder);holder=-1
+                _,err=pre.communicate(timeout=30)
+        finally:
+            if holder>=0:
+                with contextlib.suppress(OSError):fcntl.flock(holder,fcntl.LOCK_UN)
+                os.close(holder)
+            if pre is not None:
+                if pre.poll() is None:
+                    pre.kill();pre.wait(timeout=5)
+                if pre.stderr is not None:pre.stderr.close()
+        out=stdout_log.read_text()
+        self.assertEqual(pre.returncode,0,out+err)
+        self.assertEqual(out.count('waiting for the test slot'),1,out)
+        self.assertIn(f'== workspace: waiting for the test slot {self.root/"slot.lock"}',out)
+        for step in ('workspace','fault-matrix-db','fault-matrix-selftest','deployment'):
+            self.assertIn(f'== {step}: ok (',out)
+        self.assertTrue(self._slot_is_free())
+    def test_slot_is_free_after_a_failing_locked_step_and_on_sigterm(self):
+        # DC-SLOT-2 + PPS-02: a failing locked step propagates its exit code and frees the slot even with a
+        # detached survivor; SIGTERM mid-hold also frees the slot immediately.
+        events=self.root/'events-fail';survivor_file=self.root/'survivor.pid'
+        env=self._install_slot_probe(events,fail_on=('fault-matrix-db',7),survivor_pid_file=survivor_file)
+        p=subprocess.run(['bash',str(self.root/'scripts/dev/pre-pr.sh')],capture_output=True,text=True,env=env,timeout=30)
+        survivor_pid=int(survivor_file.read_text().strip())
+        self.addCleanup(self._kill_pid,survivor_pid)
+        self.assertEqual(p.returncode,7,p.stdout+p.stderr)
+        self.assertIn('== fault-matrix-db: FAILED exit 7 (',p.stdout)
+        lines=events.read_text().splitlines()
+        self.assertIn('workspace:end',lines)
+        self.assertFalse(any(l.startswith(('fault-matrix-selftest:','deployment:')) for l in lines),lines)
+        os.kill(survivor_pid,0)  # survivor is still alive
+        self.assertTrue(self._slot_is_free(),'slot must be free after a failing locked step even with a survivor')
+        self._kill_pid(survivor_pid)
+        # SIGTERM during a mid-hold locked step releases the slot immediately.
+        events_kill=self.root/'events-kill'
+        env_kill=self._install_slot_probe(events_kill,pause_on='fault-matrix-db')
+        pre=subprocess.Popen(['bash',str(self.root/'scripts/dev/pre-pr.sh')],
+                             stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env_kill)
+        step_pid=None
+        try:
+            self._wait_until(lambda:(self.root/'probe.entered').exists() or pre.poll() is not None,desc='fault-matrix-db pause')
+            self.assertIsNone(pre.poll())
+            step_pid=int((self.root/'probe.entered').read_text().strip())
+            self.addCleanup(self._kill_pid,step_pid)
+            self.assertFalse(self._slot_is_free(),'slot must be held during fault-matrix-db')
+            pre.terminate()
+            pre.wait(timeout=10)
+            self.assertTrue(self._slot_is_free(),'slot must be free immediately after pre-pr is killed')
+        finally:
+            if pre.poll() is None:
+                pre.kill();pre.wait(timeout=5)
+            for s in (pre.stdout,pre.stderr):
+                if s is not None:s.close()
+            if step_pid is not None:
+                self._kill_pid(step_pid)
+        # Missing sudo -n fails before taking the slot or running workspace.
+        events_sudo=self.root/'events-sudo'
+        env_sudo=self._install_slot_probe(events_sudo,fail_on=('sudo',1))
+        p_sudo=subprocess.run(['bash',str(self.root/'scripts/dev/pre-pr.sh')],capture_output=True,text=True,env=env_sudo,timeout=30)
+        self.assertEqual(p_sudo.returncode,1,p_sudo.stdout+p_sudo.stderr)
+        self.assertIn('sudo -n is not available',p_sudo.stdout)
+        sudo_lines=events_sudo.read_text().splitlines()
+        self.assertFalse(any(l.startswith('workspace:') for l in sudo_lines),sudo_lines)
+        self.assertTrue(self._slot_is_free())
 
 class MachinePathScan(unittest.TestCase):
     """M4L1-100 / M4L1-101: scripts/product/machine_path_scan.py catches unquoted shell paths, /home/<user> without
