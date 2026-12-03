@@ -2134,3 +2134,61 @@ fn test_011_05_a_user_message_or_tool_end_without_its_body_is_never_an_empty_com
         );
     }
 }
+
+#[test]
+fn test_011_05_a_frame_its_family_does_not_cover_is_never_projected() {
+    // T11S1E-101 (the reviewer's E8): a frame the reviewed keys neither review nor list as unprojected (a Claude
+    // result without its subtype: Finding::Frame alone) is only the unmapped diagnostic at runtime. Its usage is not
+    // published, and it is no unreviewed shape (nothing gapped).
+    let mut n = admitted(Mode::Claude, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[(
+            0,
+            json!({"type":"result","uuid":"r","is_error":false,"usage":{"input_tokens":1,"output_tokens":2}}),
+        )],
+    );
+    assert!(
+        !parts.iter().any(|p| p.usage.is_some()),
+        "no usage from an uncovered frame: {parts:?}"
+    );
+    assert!(s1e_content(&parts).is_empty(), "{parts:?}");
+    assert!(
+        parts.iter().any(|p| p.kind == PublicKind::Diagnostic
+            && p.activity.as_deref() == Some("private_or_unmapped_native_frame")),
+        "{parts:?}"
+    );
+    assert!(s1e_unreviewed(&parts).is_empty(), "{parts:?}");
+    assert!(parts.iter().all(|p| p.kind != PublicKind::Gap), "{parts:?}");
+}
+
+#[test]
+fn test_011_05_text_pending_in_the_coalescer_when_its_block_is_tainted_is_never_published() {
+    // T11S1E-102 (the reviewer's E4): the delta's text is still in the 50 ms coalescer (no flush yet) when the
+    // completion with an unreviewed key taints its block: it is dropped, never published at the taint or at the end,
+    // and the gap starts at offset 0 (nothing of the block was published).
+    let held = "token=S1E_HELD_pending_no_newline";
+    let mut n = admitted_coalescing(Mode::CodexAppServer, "reference");
+    let t0 = std::time::Instant::now();
+    let mut parts = Vec::new();
+    parts.extend(n.feed_at(
+        &json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":held}}),
+        0,
+        t0,
+    ));
+    parts.extend(n.feed_at(
+        &json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m","text":held,"x_future":1}}}),
+        1,
+        t0 + std::time::Duration::from_millis(1),
+    ));
+    parts.extend(n.flush_due(t0 + COALESCE_WINDOW * 4));
+    parts.extend(n.flush());
+    assert!(
+        !parts.iter().any(|p| p.kind == PublicKind::Message),
+        "{parts:?}"
+    );
+    assert!(!serde_json::to_string(&parts).unwrap().contains("S1E_HELD"));
+    let gaps = s1e_gaps(&parts, "message/m");
+    assert_eq!(gaps.len(), 1, "{parts:?}");
+    assert_eq!(gaps[0].first_offset, 0, "{parts:?}");
+}
