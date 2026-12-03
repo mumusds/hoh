@@ -1075,6 +1075,7 @@ impl ProductExecutor {
             ran,
             host_check,
             exec_only,
+            public,
             ..
         } = current;
         let bundle = self.bundle(work)?;
@@ -1187,6 +1188,7 @@ impl ProductExecutor {
             prepared,
             record,
             skill_repack,
+            public,
         })
     }
 
@@ -1246,6 +1248,8 @@ struct Turn {
     prepared: Prepared,
     record: PromptRecord,
     skill_repack: Option<SkillRepack>,
+    /// The public-stream admission of the fact prepare checked (docs/adr/ADR-043.md decision 1).
+    public: hoh_agents::compat::admission::Admission,
 }
 
 struct SkillRepack {
@@ -1310,6 +1314,27 @@ fn check(work: &Work, agent: Agent, current: &Current) -> Result<Box<Usable>, Re
         )));
     }
     Ok(usable)
+}
+
+/// The public channel of `prepared`'s turn (docs/adr/ADR-043.md decision 1): for the transport it runs on (codex: the
+/// App Server or exec, `codex::transport`, the adapter's own choice before it starts; claude stream-json; pi RPC),
+/// under `admission`, the fact its prepare checked. A version string plays no part.
+fn public_channel(
+    prepared: &Prepared,
+    admission: &hoh_agents::compat::admission::Admission,
+) -> (
+    hoh_agents::public_stream::Publisher,
+    hoh_agents::public_stream::Receiver,
+) {
+    use hoh_agents::public_stream::Mode;
+    let mode = match prepared {
+        Prepared::Claude(_) => Mode::Claude,
+        Prepared::Codex(turn) => {
+            hoh_agents::compat::public::mode_of(hoh_agents::codex::transport(turn))
+        }
+        Prepared::Pi(_) => Mode::Pi,
+    };
+    hoh_agents::public_stream::channel(mode, admission)
 }
 
 /// Whether `usable` is granted the read-only workspace profile a supervision turn runs in (docs/adr/ADR-032.md decision
@@ -1398,6 +1423,7 @@ impl Executor for ProductExecutor {
             mut prepared,
             mut record,
             skill_repack,
+            public: admission,
         } = self.prepare(work)?;
         match &mut prepared {
             Prepared::Claude(turn) => turn.observe = self.observe.clone(),
@@ -1418,12 +1444,7 @@ impl Executor for ProductExecutor {
         if let (Prepared::Pi(turn), Some(inputs)) = (&mut prepared, skill_repack) {
             self.recheck_skills(work, &inputs, turn, &mut record)?;
         }
-        let mode = match &prepared {
-            Prepared::Claude(_) => hoh_agents::public_stream::Mode::Claude,
-            Prepared::Codex(_) => hoh_agents::public_stream::Mode::CodexAppServer,
-            Prepared::Pi(_) => hoh_agents::public_stream::Mode::Pi,
-        };
-        let (public, receiver) = hoh_agents::public_stream::channel(mode, &attempt.agent_version);
+        let (public, receiver) = public_channel(&prepared, &admission);
         let pressure = public.backpressure();
         match &mut prepared {
             Prepared::Claude(t) => t.public = Some(public),
