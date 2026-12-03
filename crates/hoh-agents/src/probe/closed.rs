@@ -814,9 +814,9 @@ mod tests {
         });
         let (truth, why) = got.expect("compared");
         assert_eq!(truth, Truth::Unknown, "{why}");
-        // A definition only the envelope references is part of the subgraph.
+        // A definition only the envelope references is part of the subgraph (AbsolutePathBuf: in no reviewed node).
         let mut file = export("0.166.0");
-        file["properties"]["emittedAtMs"] = json!({"$ref": "#/definitions/ByteRange"});
+        file["properties"]["emittedAtMs"] = json!({"$ref": "#/definitions/AbsolutePathBuf"});
         let snapshot: Snapshot = serde_json::from_slice(
             public::resolve(
                 table()
@@ -830,7 +830,12 @@ mod tests {
         let work = Work::new(VALIDATION_BUDGET, None);
         let nodes = subgraph(&file, &snapshot.methods, &snapshot.thread_item_types, &work)
             .expect("a subgraph");
-        assert!(nodes.contains_key("def/ByteRange"), "{:?}", nodes.keys());
+        assert!(!snapshot.nodes.contains_key("def/AbsolutePathBuf"));
+        assert!(
+            nodes.contains_key("def/AbsolutePathBuf"),
+            "{:?}",
+            nodes.keys()
+        );
     }
 
     #[test]
