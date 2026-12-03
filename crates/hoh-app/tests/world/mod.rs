@@ -968,19 +968,11 @@ impl World {
             Variant::PiWithoutNoMcp => edit("help.txt", &without_line("--no-mcp"))?,
             Variant::CodexExecOnly => {
                 edit("help.txt", &without_line("  app-server "))?;
-                // Its `exec resume --help` (not recorded): the exec help with resume's usage line, so a resumed exec
-                // turn builds as a new one does.
-                let exec = std::fs::read_to_string(copy.join("help-exec.txt"))?;
-                let usage = "Usage: codex exec [OPTIONS] [PROMPT]";
-                if !exec.contains(usage) {
-                    return Err("no usage line in the exec help".into());
-                }
-                std::fs::write(
+                // Its `exec resume --help`: none is recorded (M4-T11 S2 records the real one), so the synthetic
+                // minimal help, marked so in its file name and provenance, never a recorded help (T11S1D-106).
+                std::fs::copy(
+                    format!("{PROTOCOL}/../synthetic/codex/exec-resume-help.synthetic.txt"),
                     copy.join("help-exec-resume.txt"),
-                    exec.replace(
-                        usage,
-                        "Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]",
-                    ),
                 )?;
             }
             Variant::CodexWithoutReadOnlySandbox => {

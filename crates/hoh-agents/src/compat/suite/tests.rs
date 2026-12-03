@@ -95,27 +95,28 @@ impl Bin {
         )
     }
 
-    /// [`Bin::codex`] whose `exec resume --help` (not recorded) is the recorded `exec --help`, which declares every
-    /// option a resumed exec turn passes: exec's supplemental request conformance can hold.
-    fn codex_with_exec_resume(&self, export: &Path) -> R {
+    /// [`Bin::codex`] answering `exec resume --help` with `resume_help` (none is recorded: the synthetic
+    /// [`synthetic_resume_help`], or an edit of it), so exec's supplemental request conformance can hold.
+    fn codex_with_exec_resume(&self, export: &Path, resume_help: &Path) -> R {
         let f = protocol().join("codex/0.166.0");
         self.script(
             "codex",
             &format!(
                 "#!/bin/sh\ncase \"$1\" in\n --version) echo 'codex-cli 0.166.0';;\n --help) cat '{f}/help.txt';;\n \
                  exec) case \"$2\" in\n  --help) cat '{f}/help-exec.txt';;\n  \
-                 resume) [ \"$3\" = --help ] && cat '{f}/help-exec.txt';;\n  *) exit 2;;\n esac;;\n \
+                 resume) [ \"$3\" = --help ] && cat '{resume}';;\n  *) exit 2;;\n esac;;\n \
                  app-server) case \"$2\" in\n  --help) cat '{f}/help-app-server.txt';;\n  \
                  generate-json-schema) [ \"$3\" = --out ] && mkdir -p \"$4\" && cp -R '{export}/.' \"$4/\";;\n  \
                  *) exit 2;;\n esac;;\n *) echo \"unknown command $1\" >&2; exit 2;;\nesac\n",
                 f = f.display(),
+                resume = resume_help.display(),
                 export = export.display()
             ),
         )
     }
 
     /// The recorded codex 0.166.0 whose `--help` lists no app-server, so exec is its transport. Its `exec resume
-    /// --help` (not recorded) is the recorded `exec --help`, which declares every option a resumed turn passes.
+    /// --help` (none is recorded) is the synthetic [`synthetic_resume_help`].
     fn codex_exec(&self) -> R {
         let f = protocol().join("codex/0.166.0");
         self.script(
@@ -124,9 +125,10 @@ impl Bin {
                 "#!/bin/sh\ncase \"$1\" in\n --version) echo 'codex-cli 0.166.0';;\n \
                  --help) grep -v '^  app-server ' '{f}/help.txt';;\n \
                  exec) case \"$2\" in\n  --help) cat '{f}/help-exec.txt';;\n  \
-                 resume) [ \"$3\" = --help ] && cat '{f}/help-exec.txt';;\n  *) exit 2;;\n esac;;\n \
+                 resume) [ \"$3\" = --help ] && cat '{resume}';;\n  *) exit 2;;\n esac;;\n \
                  *) echo \"unknown command $1\" >&2; exit 2;;\nesac\n",
-                f = f.display()
+                f = f.display(),
+                resume = synthetic_resume_help().display()
             ),
         )
     }
@@ -165,6 +167,13 @@ impl Bin {
         let ran = run(agent, &looked, &self.env(), &ProbeStop::default());
         Ok((looked, ran))
     }
+}
+
+/// The `codex exec resume --help` the fakes answer with (T11S1D-106): no codex `exec resume --help` is recorded yet
+/// (M4-T11 S2 records the real one), so it is a minimal help written by hand, marked synthetic in its file name and in
+/// the provenance beside it, never a recorded help taken for it.
+fn synthetic_resume_help() -> PathBuf {
+    protocol().join("../synthetic/codex/exec-resume-help.synthetic.txt")
 }
 
 /// `file` of an export, edited as JSON.
@@ -1015,7 +1024,7 @@ fn test_011_05_an_app_server_suite_records_the_supplemental_exec_group() -> R {
         )
     };
     let bin = Bin::new()?;
-    bin.codex_with_exec_resume(&bin.export(|_| {})?)?;
+    bin.codex_with_exec_resume(&bin.export(|_| {})?, &synthetic_resume_help())?;
     let (looked, ran) = bin.suite(Agent::Codex)?;
     let result = ran?;
     assert_eq!(looked.transport, Transport::AppServer);
@@ -1163,4 +1172,85 @@ fn test_011_05_the_supplemental_request_conformance_is_decided_per_class() {
             case.findings
         );
     }
+}
+
+#[test]
+fn test_011_05_the_fakes_exec_resume_help_is_synthetic_and_judged() -> R {
+    // T11S1D-106: the help the fakes answer `codex exec resume --help` with is synthetic: its file name and its
+    // provenance say so (not recorded, the command it stands for, its sha256), and it is none of the recorded codex
+    // helps. It declares only what HoH's builder passes to a resumed exec turn, and the resumed launches are judged by
+    // it, not by `exec --help`: without `--model` there, the resumed variants with a model FAIL exec's supplemental
+    // request conformance (the recorded `exec --help` still declares it).
+    let path = synthetic_resume_help();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    assert!(name.ends_with(".synthetic.txt"), "{name}");
+    let provenance: Value = serde_json::from_str(&std::fs::read_to_string(
+        path.with_file_name("provenance.synthetic.json"),
+    )?)?;
+    assert_eq!(provenance["source"], "synthetic", "{provenance}");
+    assert_eq!(provenance["recorded"], false, "{provenance}");
+    assert_eq!(provenance["file"], name, "{provenance}");
+    assert_eq!(
+        provenance["stands_for"],
+        serde_json::json!(["codex", "exec", "resume", "--help"]),
+        "{provenance}"
+    );
+    assert_eq!(
+        provenance["sha256"],
+        crate::adapter::sha256_file(&path)?,
+        "{provenance}"
+    );
+    let help = std::fs::read_to_string(&path)?;
+    assert!(help.starts_with("SYNTHETIC:"), "{help}");
+    for version in ["0.166.0", "0.171.0"] {
+        for file in ["help.txt", "help-exec.txt", "help-app-server.txt"] {
+            if let Ok(recorded) =
+                std::fs::read_to_string(protocol().join(format!("codex/{version}/{file}")))
+            {
+                assert_ne!(recorded, help, "{version}/{file}");
+            }
+        }
+    }
+    for flag in ["--json", crate::codex::YOLO_FLAG, "--model"] {
+        assert!(crate::adapter::offers(&help, flag), "{flag}");
+    }
+    let exec_help = recorded("codex/0.166.0/help-exec.txt");
+    let no_model = "  -m, --model <MODEL>\n          Model the agent should use\n\n";
+    assert!(crate::adapter::offers(&exec_help, "--model"));
+    let bin = Bin::new()?;
+    let resume_help = bin.file(
+        "resume-help-without-model.txt",
+        &changed(&help, no_model, ""),
+    )?;
+    bin.codex_with_exec_resume(&bin.export(|_| {})?, &resume_help)?;
+    let (_, ran) = bin.suite(Agent::Codex)?;
+    let result = ran?;
+    let conformance = result
+        .case(admission::REQUEST_CONFORMANCE)
+        .expect("the request conformance");
+    assert_eq!(
+        conformance.status,
+        SuiteStatus::Fail,
+        "{:#?}",
+        conformance.findings
+    );
+    assert!(
+        conformance.findings.iter().any(|f| f.truth == Truth::No
+            && f.detail.contains("resume")
+            && f.detail.contains("--model")),
+        "{:#?}",
+        conformance.findings
+    );
+    assert!(
+        conformance
+            .findings
+            .iter()
+            .any(|f| f.truth == Truth::Yes && !f.detail.contains("resume")),
+        "the new turns still conform to exec --help: {:#?}",
+        conformance.findings
+    );
+    Ok(())
 }
