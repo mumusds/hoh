@@ -348,8 +348,9 @@ impl Normalizer {
             .collect()
     }
     /// The blocks a frame would write, by the ids its mapping reads: (streamed text blocks or Pi message prefixes,
-    /// other blocks). Only what names a block counts; nothing is projected from it.
-    fn blocks(&self, f: &Value, offset: u64) -> (Vec<String>, Vec<String>) {
+    /// other blocks), each with whether it may be named in public: every id in it a safe discriminant (T11S1E-106).
+    /// Only what names a block counts; nothing is projected from it.
+    fn blocks(&self, f: &Value, offset: u64) -> (NamedBlocks, NamedBlocks) {
         let mut streams = Vec::new();
         let mut others = Vec::new();
         let kind = f[if self.mode == Mode::CodexAppServer {
@@ -359,25 +360,33 @@ impl Normalizer {
         }]
         .as_str()
         .unwrap_or("");
+        let safe = |v: &Value| safe_discriminant(v).is_some();
         match self.mode {
             Mode::Claude => {
-                let uuid = f["uuid"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("receive/{offset}"));
+                let (uuid, uuid_safe) = match f["uuid"].as_str() {
+                    Some(uuid) => (uuid.to_owned(), safe(&f["uuid"])),
+                    None => (format!("receive/{offset}"), true),
+                };
                 let m = &f["message"];
                 for (i, c) in m["content"].as_array().into_iter().flatten().enumerate() {
                     match (kind, c["type"].as_str().unwrap_or("")) {
-                        ("assistant", "text") => others.push(format!(
-                            "message/{}/{uuid}/text/{i}",
-                            m["id"].as_str().unwrap_or(&uuid)
-                        )),
-                        ("assistant", "tool_use") => {
-                            others.extend(c["id"].as_str().map(|id| format!("tool/{id}")))
-                        }
-                        ("user", "tool_result") => {
-                            others.extend(c["tool_use_id"].as_str().map(|id| format!("tool/{id}")))
-                        }
+                        ("assistant", "text") => others.push(match m["id"].as_str() {
+                            Some(id) => (
+                                format!("message/{id}/{uuid}/text/{i}"),
+                                safe(&m["id"]) && uuid_safe,
+                            ),
+                            None => (format!("message/{uuid}/{uuid}/text/{i}"), uuid_safe),
+                        }),
+                        ("assistant", "tool_use") => others.extend(
+                            c["id"]
+                                .as_str()
+                                .map(|id| (format!("tool/{id}"), safe(&c["id"]))),
+                        ),
+                        ("user", "tool_result") => others.extend(
+                            c["tool_use_id"]
+                                .as_str()
+                                .map(|id| (format!("tool/{id}"), safe(&c["tool_use_id"]))),
+                        ),
                         _ => {}
                     }
                 }
@@ -386,49 +395,62 @@ impl Normalizer {
                 let app = self.mode == Mode::CodexAppServer;
                 let params = if app { &f["params"] } else { f };
                 if kind == "item/agentMessage/delta" {
-                    streams.extend(params["itemId"].as_str().map(|id| format!("message/{id}")));
+                    streams.extend(
+                        params["itemId"]
+                            .as_str()
+                            .map(|id| (format!("message/{id}"), safe(&params["itemId"]))),
+                    );
                 } else if matches!(
                     kind,
                     "item/started" | "item/completed" | "item.started" | "item.completed"
                 ) && let Some(id) = params["item"]["id"].as_str()
                 {
+                    let id_safe = safe(&params["item"]["id"]);
                     match params["item"]["type"].as_str().unwrap_or("") {
-                        "agentMessage" | "agent_message" => streams.push(format!("message/{id}")),
+                        "agentMessage" | "agent_message" => {
+                            streams.push((format!("message/{id}"), id_safe))
+                        }
                         "commandExecution"
                         | "command_execution"
                         | "collabAgentToolCall"
                         | "mcpToolCall"
-                        | "dynamicToolCall" => others.push(format!("tool/{id}")),
-                        "contextCompaction" => others.push(format!("activity/{id}")),
+                        | "dynamicToolCall" => others.push((format!("tool/{id}"), id_safe)),
+                        "contextCompaction" => others.push((format!("activity/{id}"), id_safe)),
                         _ => {}
                     }
                 }
             }
             Mode::Pi => {
-                let message = self.pi_message.clone().unwrap_or_else(|| {
-                    if kind == "message_update" {
-                        format!("receive/{offset}")
-                    } else {
-                        f["message"]["responseId"]
-                            .as_str()
-                            .map(|id| format!("{kind}/{id}"))
-                            .unwrap_or_else(|| format!("receive/{offset}"))
-                    }
-                });
+                let message = self.pi_message.clone().map_or_else(
+                    || {
+                        let id = &f["message"]["responseId"];
+                        match id.as_str() {
+                            Some(response) if kind != "message_update" => {
+                                (format!("{kind}/{response}"), safe(id))
+                            }
+                            _ => (format!("receive/{offset}"), true),
+                        }
+                    },
+                    |message| (message, true),
+                );
                 match kind {
                     "message_update" => {
                         let e = &f["assistantMessageEvent"];
                         streams.push(match (e["type"].as_str(), e["contentIndex"].as_u64()) {
-                            (Some("text_delta"), Some(index)) => format!("{message}/text/{index}"),
+                            (Some("text_delta"), Some(index)) => {
+                                (format!("{}/text/{index}", message.0), message.1)
+                            }
                             _ => message,
                         });
                     }
                     "message_start" | "message_end" if f["message"]["role"] == "assistant" => {
                         streams.push(message)
                     }
-                    "tool_execution_start" | "tool_execution_end" => {
-                        others.extend(f["toolCallId"].as_str().map(|id| format!("tool/{id}")))
-                    }
+                    "tool_execution_start" | "tool_execution_end" => others.extend(
+                        f["toolCallId"]
+                            .as_str()
+                            .map(|id| (format!("tool/{id}"), safe(&f["toolCallId"]))),
+                    ),
                     _ => {}
                 }
             }
@@ -436,7 +458,8 @@ impl Normalizer {
         (streams, others)
     }
     /// A frame its family's reviewed keys report (docs/adr/ADR-043.md decision 4): nothing of it is projected. Its
-    /// streamed blocks are tainted; every block it names gets a gap (one at its receive offset when it names none); one
+    /// streamed blocks are tainted; every block it names gets a gap (one at its receive offset when it names none, or
+    /// names one only by an id that is no safe discriminant); one
     /// `unreviewed_native_shape` diagnostic per frame kind names the findings, never a value. Bookkeeping that is no
     /// projection still runs (a Pi assistant message names its blocks).
     fn reject(
@@ -454,13 +477,25 @@ impl Normalizer {
         }
         let (streams, others) = self.blocks(frame, offset);
         let mut gaps = Vec::new();
-        for key in &streams {
-            gaps.extend(self.taint(key, offset));
+        // A block whose id is no safe discriminant is not named in public: its gap goes to the receive offset; a
+        // streamed one is tainted all the same (T11S1E-106).
+        let mut unnamed = streams.is_empty() && others.is_empty();
+        for (key, named) in &streams {
+            let tainted = self.taint(key, offset);
+            if *named {
+                gaps.extend(tainted);
+            } else {
+                unnamed |= !tainted.is_empty();
+            }
         }
-        for block in &others {
-            gaps.push(self.block_gap(block, offset, UNREVIEWED));
+        for (block, named) in &others {
+            if *named {
+                gaps.push(self.block_gap(block, offset, UNREVIEWED));
+            } else {
+                unnamed = true;
+            }
         }
-        if streams.is_empty() && others.is_empty() {
+        if unnamed {
             gaps.push(gap(self.mode, offset, UNREVIEWED));
         }
         let mut out = Vec::new();
@@ -1339,8 +1374,8 @@ impl Normalizer {
     }
 }
 
-/// The findings of a frame outside the review, for its diagnostic: paths, keys, types and tags only, never a value;
-/// at most eight, then how many more.
+/// The findings of a frame outside the review, for its diagnostic: paths, keys and types only, never a value (not
+/// even an unreviewed variant's tag); at most eight, then how many more.
 fn describe(table: &keys::Table, findings: &[keys::Finding]) -> String {
     const SHOWN: usize = 8;
     fn shown(s: &str, cap: usize) -> String {
@@ -1377,11 +1412,10 @@ fn describe(table: &keys::Table, findings: &[keys::Finding]) -> String {
                     shown(path, 128),
                     shown(key, 64)
                 ),
-                keys::Finding::Variant { path, key, tag } => format!(
-                    "{}/{key}={}: unreviewed variant",
-                    shown(path, 128),
-                    shown(tag, 64)
-                ),
+                // The tag the frame carried is a value: only where it sits (T11S1E-105).
+                keys::Finding::Variant { path, key, .. } => {
+                    format!("{}/{key}: unreviewed variant", shown(path, 128))
+                }
                 keys::Finding::Missing { path, key } => {
                     format!("{}/{key}: required member missing", shown(path, 128))
                 }
@@ -1820,6 +1854,9 @@ impl Publisher {
         sent
     }
 }
+
+/// Block keys, each with whether it may be named in public (every id in it a safe discriminant: T11S1E-106).
+type NamedBlocks = Vec<(String, bool)>;
 
 /// No provider object or exception text is put in a public gap.
 pub(crate) fn gap(mode: Mode, offset: u64, reason: &str) -> PublicPart {
