@@ -689,7 +689,19 @@ const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
     ),
     (
         "hoh-client",
-        "width::observed::<impl at crates/hoh-client/src/width/observed.rs:87:1: 87:15>::from_measurements_json::{closure#4}",
+        "width::classify::decode::{closure#0}",
+        "reversible scalar-token decoding of recorded terminal cell/pane snapshots (width/classify.rs decode): \
+         classifier verification only, not generated UI text; none is drawn",
+    ),
+    (
+        "hoh-client",
+        "width::classify::text::{closure#0}",
+        "reconstructing the measured corpus item from its scalar code points for snapshot verification \
+         (width/classify.rs text): classifier verification only, not generated UI text; none is drawn",
+    ),
+    (
+        "hoh-client",
+        "width::observed::<impl at crates/hoh-client/src/width/observed.rs:188:1: 188:15>::from_measurements_json::{closure#2}",
         "the checked scalar values of a measured table's sequence keys (width/observed.rs): runtime input from \
          the canonical table, not generated UI text; none is drawn by the loader",
     ),
