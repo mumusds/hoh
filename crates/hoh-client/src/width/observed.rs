@@ -545,6 +545,195 @@ mod tests {
     }
 
     #[test]
+    fn missing_per_path_layer_snapshot_gives_no_per_case_result_and_plain_unsafe() {
+        use crate::width::{Intersection, embedded};
+
+        let tmux_raw: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
+        ))
+        .unwrap();
+        let ssh_tmux_raw: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json"
+        ))
+        .unwrap();
+        let ssh_raw: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json"
+        ))
+        .unwrap();
+        let direct_bytes = include_bytes!(
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
+        );
+
+        let find_seq_obs = |raw: &Value, item: &[u32]| -> usize {
+            raw["sequences"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["item"] == json!(item))
+                .unwrap()["observation"]
+                .as_u64()
+                .unwrap() as usize
+        };
+        let find_cp_obs = |raw: &Value, cp: u64| -> usize {
+            raw["ranges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["first"].as_u64().unwrap() <= cp && cp <= r["last"].as_u64().unwrap())
+                .unwrap()["observation"]
+                .as_u64()
+                .unwrap() as usize
+        };
+
+        // 1. tmux: dropping pane and DSR in cases 0..3 for U+2708 U+FE0F (T07S4B1-101 repro)
+        // must yield no per-case result, plain Measure::Unsafe, and no decision-2 eligibility.
+        let plane_tmux_obs = find_seq_obs(&tmux_raw, &[0x2708, 0xFE0F]);
+        let mut tmux_drop_both = tmux_raw.clone();
+        for k in 0..3 {
+            for stage in ["before_ruler", "after_ruler"] {
+                tmux_drop_both["observations"][plane_tmux_obs]["cases"][k][stage]["pane"] =
+                    Value::Null;
+                tmux_drop_both["observations"][plane_tmux_obs]["cases"][k][stage]["dsr"] =
+                    Value::Null;
+            }
+        }
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&tmux_drop_both).unwrap())
+                .unwrap();
+        assert_eq!(loaded.case_results("✈\u{fe0f}"), None);
+        assert_eq!(loaded.sequences.get("✈\u{fe0f}"), Some(&Measure::Unsafe));
+        let mut tables = embedded::load_embedded_tables().unwrap();
+        let tmux_idx = tables
+            .iter()
+            .position(|t| t.path == TerminalPath::Tmux)
+            .unwrap();
+        tables[tmux_idx] = loaded;
+        let ix = Intersection::of(embedded::EMBEDDED_PLATFORMS, &tables).unwrap();
+        assert_eq!(ix.last_column_eligible_cells("✈\u{fe0f}"), None);
+
+        // 2. tmux: dropping ONLY pane in one stage, or ONLY dsr in one stage, gives plain Unsafe.
+        let mut tmux_drop_pane = tmux_raw.clone();
+        tmux_drop_pane["observations"][plane_tmux_obs]["cases"][0]["after_ruler"]["pane"] =
+            Value::Null;
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&tmux_drop_pane).unwrap())
+                .unwrap();
+        assert_eq!(loaded.case_results("✈\u{fe0f}"), None);
+        assert_eq!(loaded.sequences.get("✈\u{fe0f}"), Some(&Measure::Unsafe));
+
+        let mut tmux_drop_dsr = tmux_raw.clone();
+        tmux_drop_dsr["observations"][plane_tmux_obs]["cases"][3]["before_ruler"]["dsr"] =
+            Value::Null;
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&tmux_drop_dsr).unwrap())
+                .unwrap();
+        assert_eq!(loaded.case_results("✈\u{fe0f}"), None);
+        assert_eq!(loaded.sequences.get("✈\u{fe0f}"), Some(&Measure::Unsafe));
+
+        // 3. tmux: dropping pane on a Safe observation ('A') also gives plain Unsafe (not Cells(1)).
+        let a_tmux_obs = find_cp_obs(&tmux_raw, 65);
+        let mut tmux_safe_drop_pane = tmux_raw;
+        tmux_safe_drop_pane["observations"][a_tmux_obs]["cases"][0]["before_ruler"]["pane"] =
+            Value::Null;
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&tmux_safe_drop_pane).unwrap())
+                .unwrap();
+        assert_eq!(loaded.case_results("A"), None);
+        let a_measure = expand(&loaded.ranges)
+            .unwrap()
+            .into_iter()
+            .find(|(c, _)| *c == 'A')
+            .unwrap()
+            .1;
+        assert_eq!(a_measure, Measure::Unsafe);
+
+        // 4. ssh-tmux: requires both pane and DSR in every case/stage.
+        let plane_ssh_tmux_obs = find_seq_obs(&ssh_tmux_raw, &[0x2708, 0xFE0F]);
+        let mut ssh_tmux_drop_pane = ssh_tmux_raw.clone();
+        ssh_tmux_drop_pane["observations"][plane_ssh_tmux_obs]["cases"][1]["before_ruler"]["pane"] =
+            Value::Null;
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&ssh_tmux_drop_pane).unwrap())
+                .unwrap();
+        assert_eq!(loaded.case_results("✈\u{fe0f}"), None);
+        assert_eq!(loaded.sequences.get("✈\u{fe0f}"), Some(&Measure::Unsafe));
+
+        let mut ssh_tmux_drop_dsr = ssh_tmux_raw;
+        ssh_tmux_drop_dsr["observations"][plane_ssh_tmux_obs]["cases"][2]["after_ruler"]["dsr"] =
+            Value::Null;
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&ssh_tmux_drop_dsr).unwrap())
+                .unwrap();
+        assert_eq!(loaded.case_results("✈\u{fe0f}"), None);
+        assert_eq!(loaded.sequences.get("✈\u{fe0f}"), Some(&Measure::Unsafe));
+
+        // 5. ssh: requires DSR in every case/stage (no pane required).
+        let a_ssh_obs = find_cp_obs(&ssh_raw, 65);
+        let mut ssh_drop_dsr = ssh_raw.clone();
+        ssh_drop_dsr["observations"][a_ssh_obs]["cases"][0]["before_ruler"]["dsr"] = Value::Null;
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&ssh_drop_dsr).unwrap()).unwrap();
+        assert_eq!(loaded.case_results("A"), None);
+        let a_measure = expand(&loaded.ranges)
+            .unwrap()
+            .into_iter()
+            .find(|(c, _)| *c == 'A')
+            .unwrap()
+            .1;
+        assert_eq!(a_measure, Measure::Unsafe);
+
+        let plane_ssh_obs = find_seq_obs(&ssh_raw, &[0x2708, 0xFE0F]);
+        let mut ssh_plane_drop_dsr = ssh_raw;
+        ssh_plane_drop_dsr["observations"][plane_ssh_obs]["cases"][2]["after_ruler"]["dsr"] =
+            Value::Null;
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&ssh_plane_drop_dsr).unwrap())
+                .unwrap();
+        assert_eq!(loaded.case_results("✈\u{fe0f}"), None);
+        assert_eq!(loaded.sequences.get("✈\u{fe0f}"), Some(&Measure::Unsafe));
+
+        // 6. direct: requires neither pane nor DSR and keeps full per-case results.
+        let direct = PathTable::from_measurements_json(direct_bytes).unwrap();
+        assert_eq!(direct.case_results("A"), Some(CaseResults::all_safe(1)));
+        assert_eq!(
+            direct.case_results("✈\u{fe0f}"),
+            Some(CaseResults::all_safe(2))
+        );
+    }
+
+    #[test]
+    fn reject_unknown_fields_in_measurement_table() {
+        for fault in ["top-level", "range", "sequence"] {
+            let mut value = fixture();
+            match fault {
+                "top-level" => {
+                    value
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("unexpected".to_owned(), json!(1));
+                }
+                "range" => {
+                    value["ranges"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("unexpected".to_owned(), json!(1));
+                }
+                "sequence" => {
+                    value["sequences"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("unexpected".to_owned(), json!(1));
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                PathTable::from_measurements_json(&serde_json::to_vec(&value).unwrap()).is_err(),
+                "accepted unknown field in {fault}"
+            );
+        }
+    }
+
+    #[test]
     fn reclassifying_all_committed_snapshots_matches_all_four_tables_byte_for_byte() {
         #[derive(serde::Serialize)]
         struct CanonicalTable<'a> {
