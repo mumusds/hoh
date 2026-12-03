@@ -322,6 +322,65 @@ async fn test_014_02_get_run_three_requirements_and_scope_diff() -> R {
     Ok(())
 }
 
+/// M4T06S3-103: a PASS row whose evidence lost its artefact is not a valid acceptance (AC-013-03), so
+/// its requirement leaves the numerator while the row's label stays PASS. Kills counting a satisfied
+/// label whose chain is not current (reviewer mutant M3).
+#[tokio::test]
+async fn test_014_02_get_run_pass_row_without_its_artefact_is_not_accepted() -> R {
+    let dir = tmp_dir("artefact")?;
+    let host = start_host(dir.path()).await?;
+    let run = start_run(&host, "s3-artefact").await?;
+    let project = host.project_id.clone();
+    let sha = "a".repeat(64);
+    let commit = "1".repeat(40);
+    let db = dir.path().join(".hoh/state.db");
+    seed_sql(
+        &db,
+        &format!(
+            "
+            INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES ('spec-art','{project}','{sha}',1);
+            INSERT INTO requirements(requirement_id,spec_id,title,required_release,release_class) VALUES
+              ('RQ1','spec-art','one',1,'required');
+            INSERT INTO acceptance_criteria(ac_id,requirement_id,spec_id,body,check_id) VALUES
+              ('AC1','RQ1','spec-art','{{\"test_id\":\"TEST-S3-01\"}}','check-1');
+            UPDATE runs SET spec_id='spec-art' WHERE run_id='{run}';
+            INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) VALUES
+              ('task-art','{run}','spec-art','RUNNING','developer',1,1);
+            INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,started_at) VALUES
+              ('att-art','task-art','SETTLED',1,1,1,'2026-12-03T00:00:00Z');
+            INSERT INTO task_requirements(task_id,requirement_id,spec_id) VALUES ('task-art','RQ1','spec-art');
+            INSERT INTO candidates(candidate_id,run_id,git_commit,git_tree,spec_sha256,environment_sha256,test_plan_sha256,source_path,state,created_at)
+              VALUES('cand-art','{run}','{commit}','{commit}','{sha}','{sha}','{sha}','/repo','ACCEPTED','2026-12-03T00:00:01Z');
+            INSERT INTO artifacts(artifact_id,sha256,path,bytes,mime) VALUES
+              ('art-art','{sha}','evidence/s3-art.json',2,'application/json');
+            INSERT INTO evidence(evidence_id,candidate_id,attempt_id,artifact_id,check_id,kind,outcome,mode,created_at) VALUES
+              ('ev-art','cand-art','att-art','art-art','check-1','check','PASS','product','2026-12-03T00:00:02Z');
+            INSERT INTO acceptance_results(ac_id,spec_id,candidate_id,evidence_id,status,reason) VALUES
+              ('AC1','spec-art','cand-art','ev-art','PASS',NULL);
+            "
+        ),
+    )?;
+    let path = format!("/v1/runs/{run}");
+    let before = get(&host, &path).await?.json()?;
+    assert_eq!(before["projection"]["acceptance"]["passing"], 1, "{before}");
+    assert_eq!(before["projection"]["progress"]["requirements_accepted"], 1);
+    // The PASS row stays; only its evidence's artefact row is gone.
+    seed_sql(&db, "DELETE FROM artifacts WHERE artifact_id='art-art';")?;
+    let after = get(&host, &path).await?.json()?;
+    assert_eq!(
+        after["projection"]["acceptance"]["passing"], 0,
+        "the chain is not current: {after}"
+    );
+    assert_eq!(
+        after["projection"]["progress"]["requirements_accepted"], 0,
+        "a PASS label without its artefact is not an acceptance: {}",
+        after["projection"]["progress"]
+    );
+    assert_eq!(after["projection"]["progress"]["requirements_total"], 1);
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
 #[cfg(debug_assertions)]
 fn binding<'a>(body: &'a Value, role: &str) -> R<&'a Value> {
     body["projection"]["activity"]["bindings"]
