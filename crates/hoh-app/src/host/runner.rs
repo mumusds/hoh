@@ -2679,15 +2679,21 @@ fn observed_detail(outcome: &Outcome, ended: std::time::SystemTime) -> Value {
 
 /// `runner.unreaped`'s payload, the stop outside its group having left the proof incomplete: the steps, why, and what
 /// holds its proof (DC-FLAKE35): this user's processes by pid, name, start time and reason, never a command line or an
-/// environment.
+/// environment. `holders` and `more` only when a holder is named, as an unreaped `reconcile.attempt` (DCF35I-202): a
+/// proof kept incomplete by its cgroup or by a process of its own that is alive names none, and an empty list would
+/// read as nothing holding it any more.
 fn unreaped_payload(
     id: &str,
     steps: &[hoh_core::reconcile::SettleStep],
     detail: &str,
     holders: &super::processes::Holders,
 ) -> Value {
-    json!({"attempt_id": id, "steps": steps, "detail": detail,
-        "holders": holders.json(), "more": holders.more})
+    let mut payload = json!({"attempt_id": id, "steps": steps, "detail": detail});
+    if !holders.is_empty() {
+        payload["holders"] = holders.json();
+        payload["more"] = json!(holders.more);
+    }
+    payload
 }
 
 #[cfg(test)]

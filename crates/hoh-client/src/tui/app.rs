@@ -2103,12 +2103,14 @@ impl App {
             } else {
                 format!("#{seq} {kind}")
             };
-            // An attempt's proof ended (proven, or its end recorded without holders), or the run ended: nothing waits.
+            // An attempt's proof ended (proven, or its end recorded without holders), or an unreaped record of it names
+            // no holder (DCF35I-202: kept incomplete by no unreadable process), or the run ended: nothing waits.
             if let Some(attempt) = payload["attempt_id"].as_str()
                 && (matches!(
                     kind,
                     "cancel.reaped" | "runner.outside" | "runner.reaped" | "runner.cgroup_reaped"
-                ) || (kind == "reconcile.attempt" && !payload["holders"].is_array()))
+                ) || (matches!(kind, "reconcile.attempt" | "runner.unreaped")
+                    && !payload["holders"].is_array()))
             {
                 run.held.remove(attempt);
             }
