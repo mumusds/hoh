@@ -1273,7 +1273,7 @@ fn test_011_05_an_unadmitted_channel_publishes_only_the_diagnostic() {
     assert_eq!(parts.len(), 1, "{parts:?}");
     assert_eq!(parts[0].kind, PublicKind::Diagnostic);
     assert_eq!(parts[0].activity.as_deref(), Some(UNSUPPORTED));
-    assert_eq!(parts[0].frame_kind.as_deref(), Some("assistant"));
+    assert_eq!(parts[0].frame_kind.as_deref(), Some("assistant/text"));
     let suite_set = SUITE_SET_SHA256.as_str();
     let implementation = "2".repeat(64);
     for needle in [

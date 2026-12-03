@@ -846,7 +846,8 @@ fn a_deferred_suite_is_not_starved() -> R {
         events[4].1,
         json!({"suite_id": suite, "agent": "codex", "status": "PASS", "implementation_sha256": hex('b'),
                "fixture_set_sha256": hex('e'),
-               "cases": [{"case": "probe", "status": "PASS"}, {"case": "live", "status": "NOT_RUN"}]})
+               "cases": [{"case": "probe", "status": "PASS"}, {"case": "live", "status": "NOT_RUN"}],
+               "public_selection": []})
     );
     let manifest: Value =
         serde_json::from_slice(&std::fs::read(crate::compat_manifest::path(dir.path()))?)?;
