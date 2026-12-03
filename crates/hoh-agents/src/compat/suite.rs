@@ -396,22 +396,22 @@ fn fixture_path(suite: &str, case: &str) -> String {
 /// resume --help`, from the probe at the suite's start) and the six exec replays, each by its declared family. They
 /// never count toward `suite.status` or the verdict; they only decide exec's supplementary public admission.
 fn supplemental_exec(conformance: &probe::Conformance, version: &str) -> Vec<CaseResult> {
-    let mut findings: Vec<Finding> = conformance
-        .exec
-        .as_deref()
-        .map(|exec| {
-            fixtures::CASES
-                .iter()
-                .flat_map(|case| exec.of(case).iter().cloned())
-                .collect()
-        })
-        .unwrap_or_default();
-    if !findings.iter().any(|f| f.part == Part::Requests) {
-        findings.push(Finding::new(
-            Part::Requests,
-            Truth::Unknown,
-            "the probe checked no exec launch of this implementation",
-        ));
+    let mut findings = Vec::new();
+    for class in fixtures::CASES {
+        let checked = conformance
+            .exec
+            .as_deref()
+            .map_or(&[][..], |exec| exec.of(class));
+        findings.extend(checked.iter().cloned());
+        // Each class on its own, as the core loop checks each case: a class with nothing to look at decides nothing,
+        // whatever the other classes found (T11S1D-103).
+        if !checked.iter().any(|f| f.part == Part::Requests) {
+            findings.push(Finding::new(
+                Part::Requests,
+                Truth::Unknown,
+                format!("the probe checked no exec launch of {class} on this implementation"),
+            ));
+        }
     }
     let mut cases = vec![CaseResult {
         case: admission::REQUEST_CONFORMANCE.to_owned(),
