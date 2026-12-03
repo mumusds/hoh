@@ -1,5 +1,7 @@
-//! M4-T06 S3: getRun.projection.progress is the requirement-progress aggregation (AC-014-02, CR-028).
-//! Self-test, not acceptance. The TUI half of REQ-014 is S4 and is not started here.
+//! M4-T06 S3: getRun.projection.progress (AC-014-02) and the host half of AC-014-04.
+//! Self-test, not acceptance. The TUI half (Focus, status page, test_014_04) is S4.
+//! No test in this file is named test_014_04: S4 names that once the PTY half is proven.
+//! waiting_service and queued are not asserted: no supported producer writes them.
 
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
@@ -325,6 +327,457 @@ async fn test_014_02_get_run_three_requirements_and_scope_diff() -> R {
     );
     assert_eq!(frozen["projection"]["progress"]["requirements_total"], 3);
     assert_eq!(frozen["projection"]["progress"]["candidate_id"], "cand-s3");
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+fn binding<'a>(body: &'a Value, role: &str) -> R<&'a Value> {
+    body["projection"]["activity"]["bindings"]
+        .as_array()
+        .ok_or("projection.activity.bindings is not an array")?
+        .iter()
+        .find(|row| row["role"] == role)
+        .ok_or_else(|| format!("no activity binding for {role}").into())
+}
+
+fn assert_no_total(cost: &Value) {
+    let keys: Vec<&str> = cost
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    assert!(
+        !keys.iter().any(|k| *k == "total" || k.contains("total")),
+        "cost must not carry a total: {cost}"
+    );
+}
+
+async fn record_native(
+    host: &Host,
+    attempt: &str,
+    epoch: i64,
+    mode: hoh_agents::public_stream::Mode,
+    version: &str,
+    frames: &[Value],
+) -> R<Vec<i64>> {
+    let mut normalizer = hoh_agents::public_stream::Normalizer::new(mode, version);
+    let mut seqs = Vec::new();
+    for (i, frame) in frames.iter().enumerate() {
+        let parts = normalizer.feed(frame, (i as u64) + 1);
+        if parts.is_empty() {
+            return Err(format!("producer emitted no part for {frame}").into());
+        }
+        for part in parts {
+            let seq = host
+                .store()
+                .record_public(attempt, epoch, part)
+                .await
+                .map_err(|e| format!("record_public {attempt}: {e}"))?
+                .ok_or("record_public returned no seq")?;
+            seqs.push(seq);
+        }
+    }
+    Ok(seqs)
+}
+
+async fn restamp(host: &Host, seq: i64, at: &str) -> R {
+    host.store()
+        .debug_restamp_event(seq, at)
+        .await
+        .map_err(|e| format!("restamp {seq}: {e}"))?;
+    Ok(())
+}
+
+fn running(db: &std::path::Path, attempt: &str, pid: i64) -> R {
+    seed_sql(
+        db,
+        &format!(
+            "UPDATE attempts SET state='RUNNING', pid={pid}, started_at='2026-12-03T00:00:00Z' WHERE attempt_id='{attempt}';"
+        ),
+    )
+}
+
+async fn prepare_role(
+    host: &Host,
+    run: &str,
+    task: &str,
+    attempt: &str,
+    role: &str,
+    agent: &str,
+    epoch: i64,
+) -> R {
+    host.store()
+        .upsert_session(hoh_core::persistence::Session {
+            session_id: format!("sess-{attempt}"),
+            agent: agent.to_owned(),
+            role: role.to_owned(),
+            native_id: None,
+            native_path: None,
+            agent_version: "1".into(),
+            capabilities: json!({}),
+        })
+        .await
+        .map_err(|e| format!("session {attempt}: {e}"))?;
+    host.store()
+        .debug_insert_unplanned_task(run, task, role)
+        .await
+        .map_err(|e| format!("task {task}: {e}"))?;
+    host.store()
+        .create_attempt(hoh_core::persistence::NewAttempt {
+            attempt_id: attempt.to_owned(),
+            task_id: task.to_owned(),
+            session_id: Some(format!("sess-{attempt}")),
+            role_epoch: epoch,
+            host_epoch: 1,
+            config_revision: 1,
+            agent: Some(agent.to_owned()),
+        })
+        .await
+        .map_err(|e| format!("attempt {attempt}: {e}"))?;
+    Ok(())
+}
+
+/// Tool running, the conflicting summary, t1→t2, compaction, and Commander with no turn.
+/// Kills a projection that lets the summary replace tool_running or requirements_accepted,
+/// that keeps t1 after the tool-end fact, or that treats Commander as idle.
+#[tokio::test]
+async fn host_role_activity_follows_committed_tool_and_compaction_facts() -> R {
+    use hoh_agents::public_stream::Mode;
+    let dir = tmp_dir("m4t06-s3-act-XXXXXX")?;
+    let host = start_host(dir.0.as_path()).await?;
+    let run = start_run(&host, "s3-act").await?;
+    let project = host.project_id.clone();
+    let sha = "d".repeat(64);
+    let db = dir.0.join(".hoh/state.db");
+    seed_sql(
+        &db,
+        &format!(
+            "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('spec-act','{project}','{sha}',1);
+             UPDATE runs SET spec_id='spec-act' WHERE run_id='{run}';"
+        ),
+    )?;
+    prepare_role(&host, &run, "task-dev", "att-dev", "developer", "claude", 1).await?;
+    running(&db, "att-dev", 4101)?;
+    let before = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
+    let accepted_before = before["projection"]["progress"]["requirements_accepted"].clone();
+
+    let started = record_native(
+        &host,
+        "att-dev",
+        1,
+        Mode::Claude,
+        "2.1.318",
+        &[json!({
+            "type": "assistant",
+            "uuid": "u-tool",
+            "message": {
+                "id": "m-tool",
+                "content": [{ "type": "tool_use", "id": "call-1", "name": "read", "input": { "path": "a.txt" } }]
+            }
+        })],
+    )
+    .await?;
+    restamp(&host, started[0], "2026-12-03T01:00:01Z").await?;
+    let at_start = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
+    let dev = binding(&at_start, "developer")?;
+    assert_eq!(dev["state"], "tool_running");
+    assert_eq!(dev["last_activity_at"], "2026-12-03T01:00:01Z");
+    assert!(dev["analysis"].is_null(), "no summary yet: {dev}");
+    assert_eq!(
+        at_start["projection"]["progress"]["requirements_accepted"],
+        accepted_before
+    );
+
+    record_native(
+        &host,
+        "att-dev",
+        1,
+        Mode::Claude,
+        "2.1.318",
+        &[json!({
+            "type": "assistant",
+            "uuid": "u-summary",
+            "message": { "id": "m-summary", "content": [{ "type": "text", "text": "任务已完成" }] }
+        })],
+    )
+    .await?;
+    let at_summary = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
+    let dev = binding(&at_summary, "developer")?;
+    assert_eq!(
+        dev["state"], "tool_running",
+        "the summary must not replace the tool"
+    );
+    assert_eq!(dev["analysis"], "任务已完成");
+    assert_eq!(dev["last_activity_at"], "2026-12-03T01:00:01Z");
+    assert_eq!(
+        at_summary["projection"]["progress"]["requirements_accepted"], accepted_before,
+        "analysis must not change accepted"
+    );
+
+    let ended = record_native(
+        &host,
+        "att-dev",
+        1,
+        Mode::Claude,
+        "2.1.318",
+        &[json!({
+            "type": "user",
+            "uuid": "u-end",
+            "message": { "content": [{ "type": "tool_result", "tool_use_id": "call-1", "content": "ok" }] }
+        })],
+    )
+    .await?;
+    restamp(&host, ended[0], "2026-12-03T01:00:02Z").await?;
+    let at_end = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
+    let dev = binding(&at_end, "developer")?;
+    assert_eq!(dev["state"], "idle");
+    assert_eq!(dev["last_activity_at"], "2026-12-03T01:00:02Z");
+    assert_ne!(dev["last_activity_at"], "2026-12-03T01:00:01Z");
+
+    let compacting = record_native(
+        &host,
+        "att-dev",
+        1,
+        Mode::CodexAppServer,
+        "0.166.0",
+        &[json!({
+            "method": "item/started",
+            "params": { "item": { "id": "comp-1", "type": "contextCompaction" } }
+        })],
+    )
+    .await?;
+    restamp(&host, compacting[0], "2026-12-03T01:00:03Z").await?;
+    let at_compact = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
+    let dev = binding(&at_compact, "developer")?;
+    assert_eq!(dev["state"], "compacting");
+    assert_eq!(dev["last_activity_at"], "2026-12-03T01:00:03Z");
+
+    let commander = binding(&at_compact, "commander")?;
+    assert_eq!(commander["state"], "monitoring");
+    assert_eq!(commander["last_activity_at"], "unknown");
+    assert!(commander["analysis"].is_null());
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+/// Context percent, a missing used, a missing limit, known-partial cost, and a new role_epoch.
+/// Kills a percent of 0 for a missing side, a summed cost, and an old epoch's tokens on the new epoch.
+#[tokio::test]
+async fn host_usage_percent_partial_cost_and_new_epoch() -> R {
+    use hoh_agents::public_stream::Mode;
+    let dir = tmp_dir("m4t06-s3-use-XXXXXX")?;
+    let host = start_host(dir.0.as_path()).await?;
+    let run = start_run(&host, "s3-use").await?;
+    let project = host.project_id.clone();
+    let sha = "e".repeat(64);
+    let db = dir.0.join(".hoh/state.db");
+    seed_sql(
+        &db,
+        &format!(
+            "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('spec-use','{project}','{sha}',1);
+             UPDATE runs SET spec_id='spec-use' WHERE run_id='{run}';"
+        ),
+    )?;
+    prepare_role(&host, &run, "task-dev", "att-dev", "developer", "claude", 1).await?;
+    prepare_role(&host, &run, "task-qa", "att-qa", "qa", "pi", 1).await?;
+    prepare_role(&host, &run, "task-rev", "att-rev", "reviewer", "claude", 1).await?;
+    running(&db, "att-dev", 4201)?;
+    running(&db, "att-qa", 4202)?;
+    running(&db, "att-rev", 4203)?;
+    record_native(
+        &host,
+        "att-dev",
+        1,
+        Mode::Claude,
+        "2.1.318",
+        &[json!({
+            "type": "result",
+            "uuid": "u-cost",
+            "usage": { "input_tokens": 25, "output_tokens": 1 },
+            "total_cost_usd": 1.25,
+            "modelUsage": { "claude-x": { "canonicalModel": "claude-x", "contextWindow": 100 } }
+        })],
+    )
+    .await?;
+    record_native(
+        &host,
+        "att-qa",
+        1,
+        Mode::Pi,
+        "1.6.0",
+        &[json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "responseId": "pi-1",
+                "content": [],
+                "usage": { "input": 10, "output": 1, "totalTokens": 11 }
+            }
+        })],
+    )
+    .await?;
+    record_native(
+        &host,
+        "att-rev",
+        1,
+        Mode::Claude,
+        "2.1.318",
+        &[json!({
+            "type": "result",
+            "uuid": "u-noused",
+            "usage": { "output_tokens": 1 },
+            "modelUsage": { "claude-x": { "canonicalModel": "claude-x", "contextWindow": 100 } }
+        })],
+    )
+    .await?;
+    let body = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
+    let dev = binding(&body, "developer")?;
+    assert_eq!(
+        dev["context"],
+        json!({"used": 25, "limit": 100, "percent": 25})
+    );
+    assert!(
+        binding(&body, "qa")?["context"].is_null(),
+        "missing limit is null"
+    );
+    assert!(
+        binding(&body, "reviewer")?["context"].is_null(),
+        "missing used is null"
+    );
+    let cost = &body["projection"]["activity"]["cost"];
+    assert_eq!(cost["status"], "known_partial");
+    assert_no_total(cost);
+    let known = cost["known"].as_array().ok_or("known")?;
+    assert!(
+        known
+            .iter()
+            .any(|row| row["role"] == "developer" && row["cost_usd"] == 1.25),
+        "developer cost missing: {cost}"
+    );
+    assert!(
+        !known
+            .iter()
+            .any(|row| row["cost_usd"] == 1.25 + 0.0 && row["role"] != "developer"),
+        "{cost}"
+    );
+    let missing = cost["missing"].as_array().ok_or("missing")?;
+    assert!(
+        missing.iter().any(|row| row["role"] == "qa"),
+        "qa has no dollars and must be listed: {cost}"
+    );
+
+    prepare_role(
+        &host,
+        &run,
+        "task-dev-2",
+        "att-dev-2",
+        "developer",
+        "claude",
+        2,
+    )
+    .await?;
+    seed_sql(
+        &db,
+        &format!(
+            "UPDATE role_bindings SET role_epoch=2 WHERE run_id='{run}' AND role='developer';"
+        ),
+    )?;
+    running(&db, "att-dev-2", 4204)?;
+    // Epoch 2 has no usage of its own yet. Epoch 1's 25/100 and 1.25 must not carry over.
+    let rebound = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
+    let dev = binding(&rebound, "developer")?;
+    assert_eq!(dev["role_epoch"], 2);
+    assert!(
+        dev["context"].is_null(),
+        "epoch 2 must not keep epoch 1's context: {dev}"
+    );
+    let cost = &rebound["projection"]["activity"]["cost"];
+    assert_no_total(cost);
+    let known = cost["known"]
+        .as_array()
+        .ok_or("known before epoch-2 usage")?;
+    assert!(
+        !known
+            .iter()
+            .any(|row| row["role"] == "developer" && row["cost_usd"] == 1.25),
+        "old epoch cost must not remain on the new binding: {cost}"
+    );
+    record_native(
+        &host,
+        "att-dev-2",
+        2,
+        Mode::Claude,
+        "2.1.318",
+        &[json!({
+            "type": "result",
+            "uuid": "u-epoch2",
+            "usage": { "input_tokens": 50, "output_tokens": 1 },
+            "total_cost_usd": 0.2,
+            "modelUsage": { "claude-x": { "canonicalModel": "claude-x", "contextWindow": 100 } }
+        })],
+    )
+    .await?;
+    let next = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
+    let dev = binding(&next, "developer")?;
+    assert_eq!(dev["role_epoch"], 2);
+    assert_eq!(
+        dev["context"],
+        json!({"used": 50, "limit": 100, "percent": 50}),
+        "epoch 2 must not keep epoch 1's 25/100"
+    );
+    let cost = &next["projection"]["activity"]["cost"];
+    assert_no_total(cost);
+    let known = cost["known"].as_array().ok_or("known after rebind")?;
+    assert!(
+        known.iter().any(|row| row["role"] == "developer"
+            && row["role_epoch"] == 2
+            && row["cost_usd"] == 0.2),
+        "{cost}"
+    );
+    assert!(
+        !known
+            .iter()
+            .any(|row| row["role"] == "developer" && row["cost_usd"] == 1.25),
+        "old epoch cost must not remain: {cost}"
+    );
+    assert!(host.shutdown().await);
+    Ok(())
+}
+
+/// A RUNNING attempt with a pid and no public activity is unknown, not idle and not a zero.
+#[tokio::test]
+async fn host_process_alive_without_public_facts_is_unknown() -> R {
+    let dir = tmp_dir("m4t06-s3-alive-XXXXXX")?;
+    let host = start_host(dir.0.as_path()).await?;
+    let run = start_run(&host, "s3-alive").await?;
+    let project = host.project_id.clone();
+    let sha = "f".repeat(64);
+    let db = dir.0.join(".hoh/state.db");
+    seed_sql(
+        &db,
+        &format!(
+            "INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES('spec-alive','{project}','{sha}',1);
+             UPDATE runs SET spec_id='spec-alive' WHERE run_id='{run}';"
+        ),
+    )?;
+    prepare_role(
+        &host,
+        &run,
+        "task-res",
+        "att-res",
+        "researcher",
+        "claude",
+        1,
+    )
+    .await?;
+    running(&db, "att-res", 4301)?;
+    let body = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
+    let row = binding(&body, "researcher")?;
+    assert_eq!(row["state"], "unknown");
+    assert_eq!(row["reason"], "process_alive");
+    assert_eq!(row["last_activity_at"], "unknown");
+    assert!(row["context"].is_null());
+    assert!(row["analysis"].is_null());
+    assert_ne!(row["state"], "idle");
     assert!(host.shutdown().await);
     Ok(())
 }
