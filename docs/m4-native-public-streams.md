@@ -37,9 +37,7 @@
 Claude stream_event、Pi auto_compaction_*、各版本缺失的 wait 活动和表外字段保持 unsupported/unmapped，按 `(attempt, frame_kind)` 聚合计数并记录 `frame_kind` 与 `count`。
 聚合诊断的 `count` 是累计最新值，不是增量：首条为 1，流结束时的汇总条给出该 `frame_kind` 的累计总数，两条不能相加。
 Pi auto_retry_start/end 采用版本化 known-frames.json 中的显式类型，只保留活动标记。
-其他所有版本（包括空版本）均为 unsupported_native_version（同样按 `(attempt, frame_kind)` 聚合计数），不推断兼容，不改变已有 compat 判定。
-Claude 同时识别实际版本输出 `2.1.317 (Claude Code)` / `2.1.318 (Claude Code)`，
-Codex 同时识别 `codex-cli 0.166.0`；除此之外不做模糊版本匹配。
+自 M4-T11 S1-d（ADR-043 决定 1）起，是否输出原生公开块不再按版本字符串判断，原来的补丁号白名单已删除：只有当前实现经自身 compat 判定 Verified、清单项记录的 transport 等于本次探测的 transport，且实际运行 transport 自身的公开组唯一一族全 PASS 才授权；codex 清单为 App Server 而本 turn 走 exec 时另须同一实现的 exec 补充核心组（`supplemental/exec/request_conformance` 与六类 `supplemental/exec/replay/<class>`）全 PASS。其余情形（无清单、仅探测、旧套件摘要、同版本异 hash、跨 transport 证明、公开组未全 PASS 或族不唯一）一律为 `public_stream_unsupported`（同样按 `(attempt, frame_kind)` 聚合计数；首条正文写明版本、transport、族候选、实现 hash、套件摘要、核心判定与失败/NOT_RUN/缺失用例，结束汇总只给累计数），不推断兼容，不改变已有 compat 判定。上表的版本是映射的参考来源，不是准入白名单。
 
 公开工具参数和输出仍需要凭证模式去敏，并在事件标出 redacted；auth/env、系统提示词、
 thinking/signature、reasoning item、Pi sections/toolsAdded 等不进入公开块或对象。

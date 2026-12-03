@@ -1,7 +1,7 @@
 //! From probe results, the compat manifest and native status commands to one agent's item (ADR-015 decisions 2 and
 //! 3). Status output is only read for its conclusion and never shown.
 
-use super::report::{AgentItem, Auth, Protocol, ReadOnly, ReadOnlyParts};
+use super::report::{AgentItem, Auth, Protocol, PublicStream, ReadOnly, ReadOnlyParts};
 use hoh_agents::compat::{self, Agent, AgentEntry, CompatManifest, SuiteStatus, Transport};
 use hoh_agents::login::{self, Login};
 use hoh_agents::probe::{self, Captured, ProbeEnv, ProbeError};
@@ -163,6 +163,7 @@ pub fn agent(agent: Agent, env: &ProbeEnv, manifest: Option<&CompatManifest>) ->
     let (auth_check, auth_note) = auth(agent, Path::new(&entry.launcher_path), env);
     let remedy = remedy(protocol, auth_note);
     let read_only = read_only(agent, &entry, env, manifest);
+    let public_stream = public_stream(agent, &entry, manifest);
     AgentItem {
         installed: true,
         path: Some(entry.launcher_path),
@@ -174,8 +175,42 @@ pub fn agent(agent: Agent, env: &ProbeEnv, manifest: Option<&CompatManifest>) ->
         capabilities: entry.capabilities,
         remedy,
         read_only: Some(read_only),
+        public_stream,
         live: None,
     }
+}
+
+/// The native public stream of each transport a turn of `agent`, probed as `entry`, can run (docs/adr/ADR-043.md
+/// decisions 1 and 5): the host's own admission of this implementation against `manifest` under this build's suite
+/// set, so why a version's public stream waits is seen without an Attempt.
+pub(super) fn public_stream(
+    agent: Agent,
+    entry: &AgentEntry,
+    manifest: Option<&CompatManifest>,
+) -> Vec<PublicStream> {
+    let admission = hoh_agents::compat::admission::Admission::of(
+        manifest,
+        agent,
+        entry,
+        &compat::SUITE_SET_SHA256,
+        None,
+    );
+    admission
+        .transports()
+        .into_iter()
+        .map(|transport| {
+            let grant = admission.grant(transport);
+            PublicStream {
+                transport: compat::public::transport_name(transport).to_owned(),
+                admitted: grant.granted().is_some(),
+                family: grant
+                    .granted()
+                    .map(|g| g.family_id.clone())
+                    .or_else(|| grant.unverified().and_then(|u| u.family.clone())),
+                detail: grant.unverified().map(|u| u.text()),
+            }
+        })
+        .collect()
 }
 
 /// What doctor tells the user to do for an agent: the login's note, when its login is not known to work, and the compat

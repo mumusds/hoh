@@ -42,6 +42,9 @@ pub struct AgentItem {
     pub remedy: Option<String>,
     /// The Commander's read-only workspace profile on it; none while it is not installed or could not be probed.
     pub read_only: Option<ReadOnly>,
+    /// The native public stream of each transport a turn of it can run (docs/adr/ADR-043.md decisions 1 and 5); none
+    /// while it is not installed or could not be probed.
+    pub public_stream: Vec<PublicStream>,
     /// The live check, with `--live`.
     pub live: Option<Value>,
 }
@@ -63,6 +66,19 @@ pub struct ReadOnly {
     pub check: Option<&'static str>,
     /// What it means and what it does not cover (the residuals R1 to R7), in Chinese.
     pub detail: String,
+}
+
+/// Whether a turn on one transport may publish native public blocks, as the host's admission judges it for this very
+/// implementation and manifest (docs/adr/ADR-043.md decision 1), and why not (decision 5).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PublicStream {
+    pub transport: String,
+    pub admitted: bool,
+    /// The family admitted, or the family candidate.
+    pub family: Option<String>,
+    /// When not admitted: the version, transport, family candidate, implementation and suite set hashes, the core
+    /// verdict and the failing, NOT_RUN or missing cases.
+    pub detail: Option<String>,
 }
 
 /// The parts of [`ReadOnly::workspace`] (docs/adr/ADR-032.md decision 4, items 1 to 4).
@@ -93,6 +109,7 @@ impl AgentItem {
             capabilities: BTreeMap::new(),
             remedy: Some(remedy),
             read_only: None,
+            public_stream: Vec::new(),
             live: None,
         }
     }
@@ -264,6 +281,19 @@ pub fn text(report: &Report) -> String {
                     .unwrap_or_default(),
                 read_only.detail
             ));
+        }
+        for stream in &item.public_stream {
+            match &stream.detail {
+                None => out.push_str(&format!(
+                    "        public_stream {}：admitted family={}\n",
+                    stream.transport,
+                    stream.family.as_deref().unwrap_or("?")
+                )),
+                Some(detail) => out.push_str(&format!(
+                    "        public_stream {}：unsupported\n        {detail}\n",
+                    stream.transport
+                )),
+            }
         }
         if let Some(live) = &item.live {
             out.push_str(&format!(
