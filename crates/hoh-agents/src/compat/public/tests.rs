@@ -800,3 +800,206 @@ fn test_027_01_t11s1c_200_claude_tool_end_follows_the_recorded_read_result() {
         assert!(result["content"].is_string(), "{result}");
     }
 }
+
+#[test]
+fn test_027_01_t11s1c_102_every_finding_names_what_the_table_does_not_recognise() {
+    use keys::Finding;
+    let claude = keys_of("claude-stream-json-v1");
+    // A result without subtype is neither recorded nor in the CLI's result shape (the known-frames registries list five
+    // result subtypes and no bare result): an uncovered frame, not `result/*`'s members.
+    assert_eq!(
+        claude.check(&json!({"type": "result", "uuid": "u", "usage": {"input_tokens": 1}})),
+        [Finding::Frame {
+            key: Some("result".into())
+        }]
+    );
+    assert_eq!(
+        claude.check(&json!({"type": "hoh_future"})),
+        [Finding::Frame {
+            key: Some("hoh_future".into())
+        }]
+    );
+    assert_eq!(
+        claude.check(&json!({"x": 1})),
+        [Finding::Frame { key: None }]
+    );
+    assert_eq!(claude.check(&json!("text")), [Finding::Frame { key: None }]);
+    let content = |block: Value| json!({"type": "assistant", "uuid": "u", "message": {"id": "m", "content": [block]}});
+    assert_eq!(
+        claude.check(&content(json!({"type": "hoh_block"}))),
+        [Finding::Variant {
+            path: "assistant/message/content/0".into(),
+            key: "type".into(),
+            tag: "hoh_block".into()
+        }]
+    );
+    for (block, got) in [
+        (json!({"text": "x"}), "absent"),
+        (json!({"type": 5}), "integer"),
+        (json!({"type": null}), "null"),
+    ] {
+        assert_eq!(
+            claude.check(&content(block)),
+            [Finding::Type {
+                path: "assistant/message/content/0".into(),
+                key: "type".into(),
+                want: "string".into(),
+                got: got.into()
+            }]
+        );
+    }
+    // A whitelisted field of an open bag is read as a string; its other keys stay free.
+    assert_eq!(
+        claude.check(&content(
+            json!({"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": 5, "anything": 5}})
+        )),
+        [Finding::Type {
+            path: "assistant/message/content/0/input".into(),
+            key: "command".into(),
+            want: "string".into(),
+            got: "integer".into()
+        }]
+    );
+    // Reviewed as never projected: a known frame the projection never reads, a thinking block.
+    assert!(
+        claude
+            .check(&json!({"type": "keep_alive", "x": 1}))
+            .is_empty()
+    );
+    assert!(
+        claude
+            .check(&content(
+                json!({"type": "thinking", "thinking": "", "signature": "s"})
+            ))
+            .is_empty()
+    );
+    // The App Server: a JSON-RPC response is reviewed as never projected; a keyless frame of another shape is not.
+    let app = keys_of("codex-app-server-v1");
+    assert!(app.check(&json!({"id": 1, "result": {}})).is_empty());
+    assert!(
+        app.check(&json!({"id": 1, "error": {"code": 1}}))
+            .is_empty()
+    );
+    for frame in [
+        json!({"id": 1, "result": {}, "error": {}}),
+        json!({"result": {}}),
+        json!({"params": {}}),
+    ] {
+        assert_eq!(app.check(&frame), [Finding::Frame { key: None }], "{frame}");
+    }
+    // A nested object past the bound is reported where the check stopped.
+    let recursive = keys::Table::parse(
+        &serde_json::to_vec(&json!({"schema_version": "1.0", "family": "f", "mapping_revision": 1,
+            "frame_key": "type", "sources": "",
+            "frames": {"a": {"mapped": {"type": "string", "next": "object"}, "objects": {"next": {"$shared": "node"}}}},
+            "shared": {"node": {"mapped": {"next": "object"}, "objects": {"next": {"$shared": "node"}}}}}))
+        .expect("JSON"),
+    )
+    .expect("a table");
+    let mut deep = json!({});
+    for _ in 0..40 {
+        deep = json!({ "next": deep });
+    }
+    deep["type"] = json!("a");
+    let found = recursive.check(&deep);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        matches!(&found[0], Finding::Depth { path } if path.matches("/next").count() == keys::MAX_DEPTH + 1),
+        "{found:?}"
+    );
+    // A table that would leave an object unrecognised does not load.
+    for bad in [
+        json!({"frames": {"a": {"mapped": {"o": "object"}}}}),
+        json!({"frames": {"a": {"mapped": {"o": "string"}, "objects": {"o": {}}}}}),
+        json!({"frames": {"a": {"mapped": {"o": "object"}, "arrays": {"o": {}}, "objects": {"o": {}}}}}),
+        json!({"frames": {"a": {"mapped": {"k": "string"}, "unprojected": ["x"]}}}),
+        json!({"frames": {"a": {"discriminator": "t", "unprojected": ["v"], "variants": {"v": {"mapped": {"t": "string"}}}}}}),
+        json!({"frames": {"a": {"$shared": "s", "mapped": {"k": "string"}}}, "shared": {"s": {}}}),
+        json!({"frames": {"a": {}}, "unprojected": ["a"]}),
+        json!({"frames": {"r/*": {}}, "unprojected": ["r/x"]}),
+        json!({"frames": {}, "unprojected": ["b", "b"]}),
+        json!({"frames": {}, "responses_unprojected": true}),
+    ] {
+        let mut table = json!({"schema_version": "1.0", "family": "f", "mapping_revision": 1,
+            "frame_key": "type", "sources": ""});
+        for (k, v) in bad.as_object().expect("object") {
+            table[k] = v.clone();
+        }
+        assert!(
+            keys::Table::parse(&serde_json::to_vec(&table).expect("JSON")).is_err(),
+            "{table}"
+        );
+    }
+}
+
+/// Every jsonl recording a family declares, frame by frame, from the disk.
+fn declared_frames(family: &Family) -> Vec<(String, Value)> {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let mut out = Vec::new();
+    for recording in family
+        .reference_versions
+        .iter()
+        .flat_map(|r| &r.recordings)
+        .filter(|r| r.path.ends_with(".jsonl"))
+    {
+        let text =
+            std::fs::read_to_string(format!("{root}/{}", recording.path)).expect(&recording.path);
+        for (n, line) in text.lines().enumerate() {
+            if !line.trim().is_empty() {
+                let frame = serde_json::from_str(line).expect("a JSON frame");
+                out.push((format!("{}:{}", recording.path, n + 1), frame));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn test_027_01_t11s1c_102_the_declared_recordings_pass_and_never_projected_frames_are_never_projected()
+ {
+    for transport in TRANSPORTS {
+        let (id, _) = required(transport);
+        let family = built().family(id).expect(id);
+        let keys = keys_of(id);
+        let frames = declared_frames(family);
+        assert!(!frames.is_empty(), "{id}");
+        let mut unprojected = 0;
+        for (at, frame) in &frames {
+            // Every recorded frame of the family's reviewed recordings is recognised, key by key and tag by tag.
+            assert_eq!(keys.check(frame), [], "{id} {at}");
+            // A frame the table reviews as never projected gives the production normaliser no public part but its
+            // diagnostic.
+            if keys.frame_spec_of(frame).is_none() {
+                unprojected += 1;
+                for part in normalise(family, &[(1, frame.clone())]) {
+                    assert!(
+                        part.kind == PublicKind::Diagnostic
+                            && part.text.is_empty()
+                            && part.activity.as_deref() == Some("private_or_unmapped_native_frame"),
+                        "{id} {at}: {part:?}"
+                    );
+                }
+            }
+        }
+        assert!(
+            unprojected > 0,
+            "{id}: no recorded frame is reviewed as never projected"
+        );
+        // The table covers the family's whole registry: every known key is reviewed or never projected.
+        for registry in &family.known_frames {
+            let file: Value =
+                serde_json::from_slice(crate::compat::embedded(&registry.path).expect("embedded"))
+                    .expect("JSON");
+            for section in &registry.sections {
+                let mut list = &file;
+                for step in section {
+                    list = &list[step.as_str()];
+                }
+                for entry in list.as_array().expect("a list") {
+                    let key = entry["key"].as_str().expect("a key");
+                    assert!(keys.covers(key), "{id}: {} {key}", registry.path);
+                }
+            }
+        }
+    }
+}

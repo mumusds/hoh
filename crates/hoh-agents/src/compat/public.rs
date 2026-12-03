@@ -558,14 +558,24 @@ pub fn run_case(family: &Family, case: &FixtureCase) -> (Truth, String) {
     )
 }
 
-/// The reviewed_keys case: the table is well formed (parsed), every frame of the family's fixture passes the check,
+/// The reviewed_keys case: the table is well formed (parsed), every frame of the family's fixture passes the check
+/// except the `unknown` case's, each of which must be reported as a frame the table does not cover (T11S1C-102),
 /// every `accept` probe passes and every `reject` probe is reported; with no probes on either side it cannot tell.
 pub fn reviewed_keys_case(table: &keys::Table, fixture: &PublicFixture) -> (Truth, String) {
     let mut problems = Vec::new();
     for (name, case) in &fixture.cases {
         for (offset, frame) in &case.frames {
             let found = table.check(frame);
-            if !found.is_empty() {
+            if name == "unknown" {
+                if !found
+                    .iter()
+                    .any(|f| matches!(f, keys::Finding::Frame { .. }))
+                {
+                    problems.push(format!(
+                        "{name} frame at {offset} is not reported as an uncovered frame: {found:?}"
+                    ));
+                }
+            } else if !found.is_empty() {
                 problems.push(format!("{name} frame at {offset}: {found:?}"));
             }
         }

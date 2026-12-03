@@ -136,7 +136,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/claude-stream-json-v1.json",
-    "sha256": "aa7355d3240229ebfa0dfcb0fae96623128f158e485da1afb3e8c091b9b911c2"
+    "sha256": "7e3d3aafe5d7d200342ebfa8ab9446b13f9c20655e195e4643a36831a4e36a7a"
    },
    "public_derived_from": [
     {
@@ -154,7 +154,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
-    "sha256": "48189ae2827a2150d1b268c57b0cc888a9298539945f6ac9e6cf6bbed7e6bc25"
+    "sha256": "15383479dcf96dacb60f4cab4e2868533ee340052bf16929e731711a4d901f90"
    },
    "selection": {
     "kind": "active"
@@ -283,7 +283,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/codex-app-server-v1.json",
-    "sha256": "5df747641880feed4bae0e4ce7d69909075dbdf7d27c9867c636894a31dae03b"
+    "sha256": "83e549fc6ce24dba64c9b69f796f986ca67396e1d1ff5445bd8d144cb7e113aa"
    },
    "public_derived_from": [
     {
@@ -301,7 +301,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v1/reviewed-keys.json",
-    "sha256": "889ad61f49e09df0ade28e81b46d0adef3aeaab3b2444fc7876302543323a56b"
+    "sha256": "a496b6440dba38b034397624668f644976d18e734741e93a4cc5fd826010a3ee"
    },
    "schema_snapshot": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v1/schema-snapshot.json",
@@ -489,7 +489,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-exec-v1/reviewed-keys.json",
-    "sha256": "9d42ff3dbcaa09f0283aca297730ca270b6472e5a9d9f242c22b2869fe294438"
+    "sha256": "dc91c4031d1d4edc62a78b87a24a0bbea50f348a4fba9258ca41000a315ce26c"
    },
    "selection": {
     "kind": "active"
@@ -680,7 +680,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/pi-rpc-v1/reviewed-keys.json",
-    "sha256": "a8fba247a015d2e47e4b8fe1a0af3990eb591dc91fc1376d9a78f95b58f9dd55"
+    "sha256": "ff0fd96bf720c3d2860afc5884afe90f827d2714faa6386699817255c0109b5e"
    },
    "selection": {
     "kind": "active"

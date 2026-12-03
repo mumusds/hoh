@@ -210,3 +210,32 @@ M4-T11 S1-c（ADR-043 决定 2、3）新增受审协议族表 `tests/fixtures/pr
 没有唯一族时，只记录固定的 `public_stream/<transport>/_unselected/family_selection=NOT_RUN`，命中集合写在该用例的 detail
 中。已知帧分类按族进行：唯一族用该族的登记表；0 个或多个族命中时，只用该 transport 各族共有的键。核心回放先核对
 fixture 在族表中声明的族、transport、参考版本与 sha256，再回放。
+
+**审查第 1 轮修复（T11S1C-100..104、200）：检查器对不认识的形状一律失败关闭。**
+
+- `schema_closed`（`probe/closed.rs`）：`ServerNotification.json` 只索引一次，根 `oneOf` 的每个分支按 `method`、`ThreadItem.oneOf`
+  的每个变体按 `type` 读取，每个分支计 1 步预算；判别字段必须是只含一个字符串的 `enum`。出现 `$ref`、`const`、多值或无标签的
+  分支时，文件不可读，不选任何族（只记 `_unselected/family_selection=NOT_RUN`）；任一 method/type 有多个分支时（无论是否已映射），
+  `schema_closed=NOT_RUN`。预算在索引中用尽时，所有族都不选，不会少选一个族。信封节点保留除 `$schema`（须为 draft-07）、
+  `definitions`、`oneOf` 外的全部根关键字（如根 `allOf`、`$ref`），信封引用的定义也进入子图。schema 对象的关键字只有两类：
+  遍历/比较集合 `properties`、`items`、`additionalProperties`、`anyOf`、`oneOf`、`allOf`、`$ref`、`type`、`enum`、`const`、
+  `required`，以及受审 0.166.0 子图实际含有的约束和默认值 `default`、`format`、`minimum`、`minLength`（照原样比较，不删除）；
+  注解集合 `description`、`title`（只在 schema 对象层删除）。其余关键字（`patternProperties`、`not`、`if`/`then`/`else`、
+  `dependentSchemas`、`unevaluated*`、`prefixItems` 及未知关键字）和被遍历关键字的错误形式都使比较 NOT_RUN。
+- `reviewed_keys`（`compat/public/keys.rs`）：表期望对象处出现的非对象值（动态 map 的值、对象数组的元素，任意深度）记为
+  `Type` 发现；超过深度上限记为 `Depth` 发现；`$shared` 不能指向另一个 `$shared`（链与环在加载时拒绝）；判别字段不是字符串、
+  或其值既不是受审变体、也不在该处的 `unprojected` 列表中，记为发现；帧键既不在 `frames` 中、也不在表的 `unprojected` 中，
+  或帧没有键，记为 `Frame` 发现。`unprojected` 帧键等于该族已知帧登记并集减去投影的帧；以 `/*` 结尾的条目只覆盖带子类型的键。
+  App Server 的 JSON-RPC 响应（无 `method`，有 `id` 且 `result`/`error` 恰有其一）由 `responses_unprojected` 明确登记为不投影。
+  标签级 `unprojected` 取自族声明的录制与受审 schema：Claude assistant `thinking`（字段表：thinking 不公开）；App Server
+  `ThreadItem` 的 12 个未映射变体、`UserInput` 非 text 变体、dynamic `contentItems` 的 `inputImage`/`inputAudio`；exec
+  `item.completed` 的 `error` 项；Pi 的 `text_start`/`text_end`/`thinking_*`/`toolcall_*` 事件、`message_start` 的
+  user/system/toolResult 角色、assistant 内容中的 `thinking`/`toolCall`。Pi `message_end` 的 system/toolResult 角色不是不投影：
+  规范化器会读取任意角色的 `errorMessage`，所以作为变体登记（`role`、`errorMessage` 为 mapped，其余录制所见键为
+  reviewed_ignored）。族声明的每条录制逐帧通过检查；其中登记为不投影的帧，单独送入生产规范化器时只得到未映射诊断。
+- 无 `subtype` 的 Claude `result`：录制中的 result 都带 subtype，CLI 的已知帧登记只列五个 result 子类型，没有无子类型的
+  result，所以它不按 `result/*` 的成员处理，而是记为未覆盖帧（`Frame{key: "result"}`）。公开 fixture 有对应的 reject 探针。
+- App Server 的 `tool_start`/`tool_end` 增加 `mcpToolCall`、`dynamicToolCall`、`collabAgentToolCall`（合成帧按受审
+  0.166.0 schema 写成，预期逐字段手写）：参数只公开 command/file_path/path；MCP 结果只取 text 项，dynamic 只取 inputText 项；
+  collab 只记 handoff 边界，不公开 prompt 或 agentsStates。Claude `tool_end` 中 Read 结果的 `content` 改为字符串，与
+  2.1.333 录制一致（仍无 `is_error`）。

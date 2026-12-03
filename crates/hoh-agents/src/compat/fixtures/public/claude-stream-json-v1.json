@@ -142,12 +142,7 @@
         {
          "type": "tool_result",
          "tool_use_id": "toolu_2",
-         "content": [
-          {
-           "type": "text",
-           "text": "read ok"
-          }
-         ]
+         "content": "read ok"
         }
        ]
       }
@@ -580,6 +575,27 @@
       "filePath": "a"
      }
     }
+   },
+   {
+    "type": "system",
+    "subtype": "init",
+    "uuid": "u",
+    "anything": 1
+   },
+   {
+    "type": "assistant",
+    "uuid": "u",
+    "message": {
+     "id": "m",
+     "model": "claude-opus-5-5",
+     "content": [
+      {
+       "type": "thinking",
+       "thinking": "",
+       "signature": "s"
+      }
+     ]
+    }
    }
   ],
   "reject": [
@@ -643,6 +659,47 @@
        "tool_use_id": "t",
        "content": "x",
        "is_error": "yes"
+      }
+     ]
+    }
+   },
+   {
+    "type": "result",
+    "uuid": "u",
+    "is_error": false,
+    "usage": {
+     "input_tokens": 1,
+     "output_tokens": 1
+    }
+   },
+   {
+    "type": "result",
+    "subtype": "success",
+    "uuid": "u",
+    "modelUsage": {
+     "claude-opus-5-5": "not an object"
+    }
+   },
+   {
+    "type": "assistant",
+    "uuid": "u",
+    "message": {
+     "id": "m",
+     "model": "claude-opus-5-5",
+     "content": [
+      "not an object"
+     ]
+    }
+   },
+   {
+    "type": "assistant",
+    "uuid": "u",
+    "message": {
+     "id": "m",
+     "model": "claude-opus-5-5",
+     "content": [
+      {
+       "type": "hoh_block"
       }
      ]
     }

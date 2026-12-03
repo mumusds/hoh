@@ -116,7 +116,10 @@ Recordings stay where they are; a newer version joins a family's source table on
 mapping (2.1.333, exec 0.171.0 and 1.6.1 did; App Server 0.171.0 did not: unreviewed `agentMessage.moderation`).
 The table and everything it names for classification and review are part of the compat suite's digest
 (`crates/hoh-agents/tests/compat_definition.rs` checks the coverage and every recorded hash). Edit them only with a
-review of the mapping; never edit the recordings.
+review of the mapping; never edit the recordings. A reviewed key table covers every frame key of its family's
+known-frames registries: a projected frame has a spec, any other is listed in `unprojected` (reviewed as never
+projected); a discriminated object lists its never-projected tags the same way. Anything the table does not cover is
+a finding of the check, never silently skipped (S1-c fix 1).
 
 ## Provider faults (`_provider-faults/`, M2T07R-256)
 

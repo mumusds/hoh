@@ -4,6 +4,7 @@
  "mapping_revision": 1,
  "frame_key": "type",
  "sources": "codex 0.166.0 recordings exec, exec-turn-failed; codex 0.171.0 exec-read-file-success; codex-rs/exec/src/exec_events.rs byte-identical at rust-v0.166.0 and rust-v0.171.0 (R section 4.2). mapped = read by public_stream.rs's exec normaliser.",
+ "unprojected": ["item.updated", "thread.started", "turn.started"],
  "frames": {
   "item.started": {
    "mapped": {"type": "string", "item": "object"},
@@ -14,7 +15,7 @@
   },
   "item.completed": {
    "mapped": {"type": "string", "item": "object"},
-   "objects": {"item": {"discriminator": "type", "variants": {
+   "objects": {"item": {"discriminator": "type", "unprojected": ["error", "reasoning"], "variants": {
     "agent_message": {"mapped": {"id": "string", "type": "string", "text": "string"}},
     "command_execution": {"mapped": {"id": "string", "type": "string", "command": "string", "aggregated_output": "string", "exit_code": "integer|null", "status": "string"}}
    }}}
