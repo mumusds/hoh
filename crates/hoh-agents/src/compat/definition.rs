@@ -66,6 +66,14 @@ pub(crate) const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../compat.rs") as &[u8],
     ),
     (
+        "crates/hoh-agents/src/compat/admission.rs",
+        include_bytes!("admission.rs") as &[u8],
+    ),
+    (
+        "crates/hoh-agents/src/compat/admission/tests.rs",
+        include_bytes!("admission/tests.rs") as &[u8],
+    ),
+    (
         "crates/hoh-agents/src/compat/definition.rs",
         include_bytes!("definition.rs") as &[u8],
     ),

@@ -1,0 +1,453 @@
+//! TEST-011-05's admission then-clauses (docs/adr/ADR-043.md decision 1, CR-049 AC-011-05): the predicate on manifests
+//! of the test's own making, built through the one constructor. Product evidence, synthetic records; never live.
+
+use super::testing::*;
+use super::*;
+use crate::compat::{SUITE_SET_SHA256, Suite};
+
+fn granted(admission: &Admission, transport: Transport) -> Option<String> {
+    admission
+        .grant(transport)
+        .granted()
+        .map(|g| g.family_id.clone())
+}
+
+fn refused(admission: &Admission, transport: Transport) -> Unverified {
+    match admission.grant(transport).unverified() {
+        Some(unverified) => unverified.clone(),
+        None => panic!("{transport:?} was admitted: {admission:?}"),
+    }
+}
+
+fn with(mut cases: Vec<SuiteCase>, more: Vec<SuiteCase>) -> Vec<SuiteCase> {
+    cases.extend(more);
+    cases
+}
+
+fn without(cases: Vec<SuiteCase>, name: &str) -> Vec<SuiteCase> {
+    let before = cases.len();
+    let kept: Vec<SuiteCase> = cases.into_iter().filter(|c| c.case != name).collect();
+    assert_eq!(kept.len() + 1, before, "{name} was recorded once");
+    kept
+}
+
+fn set(cases: Vec<SuiteCase>, name: &str, status: SuiteStatus) -> Vec<SuiteCase> {
+    let mut found = false;
+    let cases = cases
+        .into_iter()
+        .map(|mut c| {
+            if c.case == name {
+                c.status = status;
+                found = true;
+            }
+            c
+        })
+        .collect();
+    assert!(found, "{name} was recorded");
+    cases
+}
+
+#[test]
+fn test_011_05_a_version_off_the_old_list_is_admitted_after_its_own_verification() {
+    // Versions the old patch list never named, each verified as itself (its own identity, help, schema and this
+    // build's suite set) with its transport's public group PASS: admitted for the transport's family.
+    for (agent, transport, version, family) in [
+        (
+            Agent::Claude,
+            Transport::StreamJson,
+            "2.1.333 (Claude Code)",
+            "claude-stream-json-v1",
+        ),
+        (Agent::Pi, Transport::Rpc, "1.6.1", "pi-rpc-v1"),
+        (
+            Agent::Codex,
+            Transport::AppServer,
+            "codex-cli 0.171.0",
+            "codex-app-server-v1",
+        ),
+        (
+            Agent::Codex,
+            Transport::Exec,
+            "codex-cli 0.171.0",
+            "codex-exec-v1",
+        ),
+    ] {
+        let probed = probed(agent, transport, version);
+        let admission = admission(
+            agent,
+            &probed,
+            with(core_cases(), group(transport, SuiteStatus::Pass)),
+        );
+        assert_eq!(admission.verdict(), &Compat::Verified, "{version}");
+        assert_eq!(
+            granted(&admission, transport).as_deref(),
+            Some(family),
+            "{version} {transport:?}"
+        );
+        let grant = admission.grant(transport);
+        assert_eq!(grant.transport(), transport);
+        assert_eq!(grant.granted().map(|g| g.mapping_revision), Some(1));
+    }
+}
+
+#[test]
+fn test_011_05_unverified_identities_are_never_admitted() {
+    // Each variant of F that is not the current implementation verified under this build's suite set and recorded for
+    // the probed transport gets no public channel, whatever its public cases say (all PASS here).
+    let agent = Agent::Claude;
+    let transport = Transport::StreamJson;
+    let probed = probed(agent, transport, "2.1.333 (Claude Code)");
+    let cases = with(core_cases(), group(transport, SuiteStatus::Pass));
+    let full = recorded(&probed, cases.clone());
+    let admit = |manifest: Option<CompatManifest>, probed: &AgentEntry, changed: Option<&str>| {
+        Admission::of(manifest.as_ref(), agent, probed, &SUITE_SET_SHA256, changed)
+    };
+    // The positive control: the same record admits.
+    assert!(
+        granted(
+            &admit(Some(manifest(agent, full.clone())), &probed, None),
+            transport
+        )
+        .is_some()
+    );
+    let mut variants: Vec<(&str, Admission)> = Vec::new();
+    variants.push(("no manifest", admit(None, &probed, None)));
+    variants.push((
+        "no entry for the agent",
+        admit(Some(manifest(Agent::Pi, full.clone())), &probed, None),
+    ));
+    let mut probe_only = full.clone();
+    probe_only.suite = Suite {
+        status: SuiteStatus::NotRun,
+        fixture_set_sha256: SUITE_SET_SHA256.clone(),
+        run_at: None,
+        cases: Some(cases.clone()),
+    };
+    variants.push((
+        "probed only",
+        admit(Some(manifest(agent, probe_only)), &probed, None),
+    ));
+    let mut old_suite = full.clone();
+    old_suite.suite.fixture_set_sha256 = "9".repeat(64);
+    variants.push((
+        "an old suite set",
+        admit(Some(manifest(agent, old_suite)), &probed, None),
+    ));
+    let mut other_hash = probed.clone();
+    other_hash.implementation_sha256 = "8".repeat(64);
+    variants.push((
+        "the same version, another implementation hash",
+        admit(Some(manifest(agent, full.clone())), &other_hash, None),
+    ));
+    let mut other_help = probed.clone();
+    other_help.help_sha256 = "7".repeat(64);
+    variants.push((
+        "another help",
+        admit(Some(manifest(agent, full.clone())), &other_help, None),
+    ));
+    variants.push((
+        "files changed since the look",
+        admit(
+            Some(manifest(agent, full.clone())),
+            &probed,
+            Some("the launcher changed"),
+        ),
+    ));
+    // A manifest recorded for another transport of the same identity (codex: exec recorded, App Server probed): the
+    // core verdict does not compare transports, I(F) does.
+    let codex = probed_codex_app_server();
+    let mut cross = recorded(
+        &codex,
+        with(core_cases(), group(Transport::AppServer, SuiteStatus::Pass)),
+    );
+    cross.transport = Transport::Exec;
+    let crossed = Admission::of(
+        Some(&manifest(Agent::Codex, cross)),
+        Agent::Codex,
+        &codex,
+        &SUITE_SET_SHA256,
+        None,
+    );
+    assert_eq!(crossed.verdict(), &Compat::Verified);
+    let why = refused(&crossed, Transport::AppServer).why;
+    assert!(why.contains("transport"), "{why}");
+    variants.push(("a manifest of another transport", crossed));
+    // An old-list version with no verification of its own.
+    let old = probed_with_version(agent, transport, "2.1.318 (Claude Code)");
+    variants.push(("an old-list version, unverified", admit(None, &old, None)));
+    for (name, admission) in &variants {
+        let t = admission.probed();
+        let unverified = refused(admission, t);
+        assert!(!unverified.why.is_empty(), "{name}");
+        if *name != "a manifest of another transport" {
+            assert!(
+                matches!(admission.verdict(), Compat::Pending(_)),
+                "{name}: {:?}",
+                admission.verdict()
+            );
+            assert_eq!(unverified.verdict, "Pending", "{name}");
+        }
+    }
+    let old_set = refused(&variants[3].1, transport);
+    assert_eq!(old_set.recorded_suite_set, Some("9".repeat(64)));
+}
+
+fn probed_codex_app_server() -> AgentEntry {
+    probed(Agent::Codex, Transport::AppServer, "codex-cli 0.171.0")
+}
+
+fn probed_with_version(agent: Agent, transport: Transport, version: &str) -> AgentEntry {
+    probed(agent, transport, version)
+}
+
+#[test]
+fn test_011_05_exec_main_branch_needs_its_own_group() {
+    // An exec entry (main branch): exec's own public group PASS admits exec; without it (an App Server group recorded
+    // instead, or one exec case short of PASS) exec is unsupported; and an exec entry never admits the App Server.
+    let codex = probed(Agent::Codex, Transport::Exec, "codex-cli 0.171.0");
+    let own = admission(
+        Agent::Codex,
+        &codex,
+        with(core_cases(), group(Transport::Exec, SuiteStatus::Pass)),
+    );
+    assert_eq!(
+        granted(&own, Transport::Exec).as_deref(),
+        Some("codex-exec-v1")
+    );
+    let other = admission(
+        Agent::Codex,
+        &codex,
+        with(core_cases(), group(Transport::AppServer, SuiteStatus::Pass)),
+    );
+    let unverified = refused(&other, Transport::Exec);
+    assert_eq!(unverified.group, Some(SuiteStatus::NotRun));
+    let short = admission(
+        Agent::Codex,
+        &codex,
+        with(
+            core_cases(),
+            set(
+                group(Transport::Exec, SuiteStatus::Pass),
+                "public_stream/exec/codex-exec-v1/tool_end",
+                SuiteStatus::NotRun,
+            ),
+        ),
+    );
+    assert_eq!(refused(&short, Transport::Exec).not_run, ["tool_end"]);
+    let both = admission(
+        Agent::Codex,
+        &codex,
+        with(
+            with(core_cases(), group(Transport::Exec, SuiteStatus::Pass)),
+            group(Transport::AppServer, SuiteStatus::Pass),
+        ),
+    );
+    refused(&both, Transport::AppServer);
+}
+
+#[test]
+fn test_011_05_exec_supplementary_branch_needs_its_own_core_and_public_groups() {
+    // An App Server entry, a turn on exec (supplementary branch): exec's own public group and the supplemental core
+    // group (request conformance and six replays) all PASS admit exec; one supplemental case missing, FAIL or twice, or
+    // exec's group short of PASS, leaves exec unsupported, the App Server still admitted.
+    let codex = probed_codex_app_server();
+    let full = || {
+        let mut cases = with(core_cases(), group(Transport::AppServer, SuiteStatus::Pass));
+        cases.extend(group(Transport::Exec, SuiteStatus::Pass));
+        cases.extend(supplemental_group(SuiteStatus::Pass));
+        cases
+    };
+    let admitted = admission(Agent::Codex, &codex, full());
+    assert_eq!(
+        granted(&admitted, Transport::Exec).as_deref(),
+        Some("codex-exec-v1")
+    );
+    assert_eq!(
+        granted(&admitted, Transport::AppServer).as_deref(),
+        Some("codex-app-server-v1")
+    );
+    let replay_tool = replay_case("tool");
+    let mut twice = full();
+    twice.push(SuiteCase {
+        case: replay_tool.clone(),
+        status: SuiteStatus::Pass,
+    });
+    for (name, cases, missing, failed) in [
+        (
+            "no request conformance",
+            without(full(), REQUEST_CONFORMANCE),
+            vec![REQUEST_CONFORMANCE.to_owned()],
+            vec![],
+        ),
+        (
+            "a replay FAIL",
+            set(full(), &replay_tool, SuiteStatus::Fail),
+            vec![],
+            vec![replay_tool.clone()],
+        ),
+        ("a replay twice", twice, vec![], vec![]),
+        (
+            "exec's group short",
+            set(
+                full(),
+                "public_stream/exec/codex-exec-v1/message",
+                SuiteStatus::Fail,
+            ),
+            vec![],
+            vec!["message".to_owned()],
+        ),
+    ] {
+        let admission = admission(Agent::Codex, &codex, cases);
+        let unverified = refused(&admission, Transport::Exec);
+        assert_eq!(unverified.missing, missing, "{name}");
+        assert_eq!(unverified.failed, failed, "{name}");
+        assert!(
+            granted(&admission, Transport::AppServer).is_some(),
+            "{name}: the App Server keeps its own admission"
+        );
+        assert_eq!(admission.verdict(), &Compat::Verified, "{name}");
+    }
+}
+
+#[test]
+fn test_011_05_an_app_server_pass_never_admits_exec() {
+    // The App Server's public group PASS (and the supplemental core group PASS) with no exec group of its own: exec
+    // stays unsupported. No other agent's turn is admitted on a transport that is not its probed one.
+    let codex = probed_codex_app_server();
+    let mut cases = with(core_cases(), group(Transport::AppServer, SuiteStatus::Pass));
+    cases.extend(supplemental_group(SuiteStatus::Pass));
+    let app_only = admission(Agent::Codex, &codex, cases);
+    assert!(granted(&app_only, Transport::AppServer).is_some());
+    let unverified = refused(&app_only, Transport::Exec);
+    assert_eq!(unverified.transport, "exec");
+    assert_eq!(unverified.group, Some(SuiteStatus::NotRun));
+    let claude = admitted(Transport::StreamJson);
+    for transport in [Transport::AppServer, Transport::Exec, Transport::Rpc] {
+        refused(&claude, transport);
+    }
+}
+
+#[test]
+fn test_011_05_a_group_short_of_pass_keeps_the_agent_verified_and_the_channel_unsupported() {
+    // Core Verified with the transport's group FAIL, NOT_RUN, a case missing, only the sentinel, two families or a case
+    // twice: the verdict stays Verified (the agent runs), only the channel is unsupported.
+    let agent = Agent::Pi;
+    let transport = Transport::Rpc;
+    let pi = probed(agent, transport, "1.6.1");
+    let base = || group(transport, SuiteStatus::Pass);
+    let usage = "public_stream/rpc/pi-rpc-v1/usage";
+    let mut twice = base();
+    twice.push(SuiteCase {
+        case: usage.to_owned(),
+        status: SuiteStatus::Pass,
+    });
+    let mut two_families = base();
+    two_families.push(SuiteCase {
+        case: "public_stream/rpc/pi-rpc-v2/family_selection".to_owned(),
+        status: SuiteStatus::Pass,
+    });
+    let sentinel = vec![SuiteCase {
+        case: public::case_name(transport, public::SENTINEL, public::FAMILY_SELECTION),
+        status: SuiteStatus::NotRun,
+    }];
+    for (name, public_cases, status) in [
+        (
+            "a FAIL",
+            set(base(), usage, SuiteStatus::Fail),
+            SuiteStatus::Fail,
+        ),
+        (
+            "a NOT_RUN",
+            set(base(), usage, SuiteStatus::NotRun),
+            SuiteStatus::NotRun,
+        ),
+        (
+            "a case missing",
+            without(base(), usage),
+            SuiteStatus::NotRun,
+        ),
+        ("only the sentinel", sentinel, SuiteStatus::NotRun),
+        ("two families", two_families, SuiteStatus::NotRun),
+        ("a case twice", twice, SuiteStatus::NotRun),
+    ] {
+        let admission = admission(agent, &pi, with(core_cases(), public_cases));
+        assert_eq!(admission.verdict(), &Compat::Verified, "{name}");
+        let unverified = refused(&admission, transport);
+        assert_eq!(unverified.verdict, "Verified", "{name}");
+        assert_eq!(unverified.group, Some(status), "{name}");
+    }
+}
+
+#[test]
+fn test_011_05_the_unverified_diagnostic_names_version_transport_hashes_and_cases() {
+    // decision 5: the version line, the transport, the family candidate, the implementation and suite set hashes, the
+    // core verdict and the NOT_RUN case, in the diagnostic's text.
+    let codex = probed_codex_app_server();
+    let cases = with(
+        core_cases(),
+        set(
+            group(Transport::AppServer, SuiteStatus::Pass),
+            "public_stream/app-server/codex-app-server-v1/schema_closed",
+            SuiteStatus::NotRun,
+        ),
+    );
+    let unverified = refused(
+        &admission(Agent::Codex, &codex, cases),
+        Transport::AppServer,
+    );
+    assert_eq!(unverified.not_run, ["schema_closed"]);
+    assert_eq!(unverified.family.as_deref(), Some("codex-app-server-v1"));
+    let text = unverified.text();
+    for needle in [
+        "codex-cli 0.171.0",
+        "app-server",
+        "codex-app-server-v1",
+        &"2".repeat(64),
+        SUITE_SET_SHA256.as_str(),
+        "Verified",
+        "NOT_RUN",
+        "schema_closed",
+    ] {
+        assert!(text.contains(needle), "{needle} missing from {text}");
+    }
+    // A pending one says pending and why; its family candidate is the transport's active family.
+    let pending = refused(&unverified_admission(), Transport::StreamJson);
+    let text = pending.text();
+    assert!(text.contains("Pending"), "{text}");
+    assert!(text.contains("there is no compat manifest"), "{text}");
+    assert_eq!(pending.family.as_deref(), Some("claude-stream-json-v1"));
+    for keyword in ["authorization:", "bearer ", "secret", "token="] {
+        assert!(!text.to_ascii_lowercase().contains(keyword), "{text}");
+    }
+}
+
+fn unverified_admission() -> Admission {
+    unverified(Transport::StreamJson)
+}
+
+#[test]
+fn test_011_05_supplemental_group_summary_from_its_recorded_cases() {
+    // The supplemental group from {case, status} alone: all seven once PASS; missing, FAIL, twice or an unknown case
+    // name are not.
+    assert_eq!(
+        supplemental(&supplemental_group(SuiteStatus::Pass)).status,
+        SuiteStatus::Pass
+    );
+    assert_eq!(supplemental(&[]).status, SuiteStatus::NotRun);
+    assert_eq!(
+        supplemental(&set(
+            supplemental_group(SuiteStatus::Pass),
+            REQUEST_CONFORMANCE,
+            SuiteStatus::Fail
+        ))
+        .status,
+        SuiteStatus::Fail
+    );
+    let mut unknown = supplemental_group(SuiteStatus::Pass);
+    unknown.push(SuiteCase {
+        case: format!("{SUPPLEMENTAL}replay/streaming"),
+        status: SuiteStatus::Pass,
+    });
+    assert_eq!(supplemental(&unknown).status, SuiteStatus::NotRun);
+    assert_eq!(supplemental_cases().len(), 7);
+}
