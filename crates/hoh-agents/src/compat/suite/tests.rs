@@ -1082,3 +1082,42 @@ fn test_011_05_an_app_server_suite_records_the_supplemental_exec_group() -> R {
     }
     Ok(())
 }
+
+#[test]
+fn test_011_05_the_supplemental_replays_are_execs_own() {
+    // T11S1D-102 (docs/adr/ADR-043.md decision 1): each of the six supplemental replays replays exec's own fixture of
+    // its class, bound to the family that declares it (codex-exec-v1), and compares it with exec's expected outcome. The
+    // App Server's codex fixtures expect the same outcomes, so only the replayed fixture tells the two apart: each
+    // finding names it.
+    let expected = fixtures::expected("codex-exec");
+    let cases = supplemental_exec(&probe::Conformance::default(), "codex-cli 0.166.0");
+    for class in fixtures::CASES {
+        let case = cases
+            .iter()
+            .find(|c| c.case == admission::replay_case(class))
+            .unwrap_or_else(|| panic!("no supplemental replay of {class}"));
+        assert_eq!(
+            case.status,
+            SuiteStatus::Pass,
+            "{class}: {:#?}",
+            case.findings
+        );
+        let [finding] = &case.findings[..] else {
+            panic!("{class}: one replay finding: {:#?}", case.findings);
+        };
+        assert_eq!(
+            (finding.part, finding.truth),
+            (Part::Replay, Truth::Yes),
+            "{class}"
+        );
+        assert_eq!(
+            finding.detail,
+            format!(
+                "crates/hoh-agents/src/compat/fixtures/codex-exec/{class}.jsonl of codex-exec-v1 replayed as \
+                 expected: {:?}",
+                expected[class]
+            ),
+            "{class}"
+        );
+    }
+}
