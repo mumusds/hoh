@@ -2267,10 +2267,14 @@ impl App {
     }
 
     /// What holds the attached run's attempts' termination proofs, as getRun's `projection.proof_held` lists them
-    /// (DC-FLAKE35); its events replace them from then on.
+    /// (DC-FLAKE35); its events replace them from then on. The list is every attempt held now, so it replaces the
+    /// counts: one it omits is no longer counted, `[]` clears them (DCF35I-200). A reply without it changes nothing.
     pub fn proof_held(&mut self, held: &Value) {
-        if let Some(run) = self.run.as_mut() {
-            for entry in held.as_array().into_iter().flatten() {
+        if let Some(run) = self.run.as_mut()
+            && let Some(entries) = held.as_array()
+        {
+            run.held.clear();
+            for entry in entries {
                 if let Some(attempt) = entry["attempt_id"].as_str() {
                     match holders_count(entry) {
                         0 => run.held.remove(attempt),
