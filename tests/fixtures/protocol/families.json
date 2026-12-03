@@ -301,7 +301,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v1/reviewed-keys.json",
-    "sha256": "da1d3fdcdd6871561a689aae9ce1e83b7068ab477b8d8db097094e7236ab7372"
+    "sha256": "3b823e9a40875925bb18cf6c83058cec9503079d01a7d56df40cceae904db0b1"
    },
    "schema_snapshot": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v1/schema-snapshot.json",
@@ -489,7 +489,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-exec-v1/reviewed-keys.json",
-    "sha256": "f468c53b8b0b1aded2181697b317f75f1bc4ec8f113d1b7b7fcb64b04a5dc358"
+    "sha256": "af1dc72fc86a95e321f962b2206dc9523ebd49f2c9589e379c165eb75cd6f3f2"
    },
    "selection": {
     "kind": "active"
@@ -680,7 +680,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/pi-rpc-v1/reviewed-keys.json",
-    "sha256": "865d0584698f67757fb1dda2ac20385450b045dd2f367662475556707de64d0d"
+    "sha256": "9aa10f42073118384da1575d4822211bad51e7e5ebf4dd2ab58edd51b702ba64"
    },
    "selection": {
     "kind": "active"
