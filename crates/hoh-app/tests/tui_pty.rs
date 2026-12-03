@@ -4994,6 +4994,88 @@ fn probe_text(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
+/// The writer job of the pause the TUI sends, as every probe line of it names it (DC-FLAKE9).
+#[cfg(debug_assertions)]
+const PAUSE_JOB: &str = "Command:PauseRun";
+
+/// The writer job of a SendInput the TUI sends, as every probe line of it names it (DC-FLAKE9).
+#[cfg(debug_assertions)]
+const SEND_INPUT_JOB: &str = "Command:SendInput";
+
+/// One lock wait of a writer job in the `HOH_DEBUG_WRITER_WAIT` probe.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct JobWait {
+    /// Unix millis on its `entered` line.
+    entered: u128,
+    waiting: bool,
+    released: bool,
+    timeout: bool,
+}
+
+/// The first lock wait of writer job `job`, read by identity (DC-FLAKE9). Every probe line names
+/// its job (`entered <millis> <job>`, `waiting <job>`, `released <job>`, `timeout <job>`) and only
+/// `job`'s lines are read, so the host's own jobs (its runner's and its input loop's periodic
+/// ones among them) are ignored wherever they fall. The wait runs from `job`'s first `entered` to its next one, a later
+/// attempt of the same request (the client's retry after a 503). `None` until `job` entered.
+#[cfg(debug_assertions)]
+fn first_wait_of(text: &str, job: &str) -> Option<JobWait> {
+    let mut wait: Option<JobWait> = None;
+    for line in text.lines() {
+        let Some((event, name)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        if name != job {
+            continue;
+        }
+        if let Some(raw) = event.strip_prefix("entered ") {
+            if wait.is_some() {
+                break;
+            }
+            wait = Some(JobWait {
+                entered: raw.parse().ok()?,
+                ..JobWait::default()
+            });
+        } else if let Some(current) = wait.as_mut() {
+            match event {
+                "waiting" => current.waiting = true,
+                "released" => current.released = true,
+                "timeout" => current.timeout = true,
+                _ => {}
+            }
+        }
+    }
+    wait
+}
+
+/// The job in the writer lock at the end of the probe text, when it waits there and is not
+/// `own`: its name and the unix millis on its `entered` line (DC-FLAKE9). The single writer
+/// thread runs one job's wait at a time, from its `entered` to its `released` or `timeout`.
+#[cfg(debug_assertions)]
+fn other_job_waiting<'a>(text: &'a str, own: &str) -> Option<(&'a str, u128)> {
+    let mut current: Option<(&str, u128, bool)> = None;
+    for line in text.lines() {
+        let Some((event, name)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        if let Some(raw) = event.strip_prefix("entered ") {
+            current = raw.parse().ok().map(|millis| (name, millis, false));
+            continue;
+        }
+        if !current.is_some_and(|(job, ..)| job == name) {
+            continue;
+        }
+        match event {
+            "waiting" => current = current.map(|(job, millis, _)| (job, millis, true)),
+            "released" | "timeout" => current = None,
+            _ => {}
+        }
+    }
+    current
+        .filter(|&(job, _, waiting)| waiting && job != own)
+        .map(|(job, millis, _)| (job, millis))
+}
+
 /// AC-010-03 G2/W4/T4. An outside `BEGIN IMMEDIATE` holds the writer past `busy_timeout`.
 /// Pause is refused as 503 `DB_BUSY` (`未接受`) while the draw thread still accepts a draft
 /// and keeps painting the attached run. The client retries the same bytes inside 10 s first.
@@ -5027,20 +5109,7 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
     session.pty.wait_for("暂停", from, WAIT)?;
     session.pty.send(b"\x1b[B")?;
     session.pty.send(b"\r")?;
-    let end = std::time::Instant::now() + Duration::from_secs(8);
-    loop {
-        if probe_text(&probe).lines().any(|line| line == "waiting") {
-            break;
-        }
-        if std::time::Instant::now() >= end {
-            return Err(format!(
-                "writer never reported waiting while the lock was held:\n{}",
-                probe_text(&probe)
-            )
-            .into());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    s4_wait_writer_waiting(&probe, PAUSE_JOB)?;
     session.pty.send(b"zxq")?;
     let drafting = pty::screen_until(&session.pty, 30, 100, Duration::from_secs(3), |screen| {
         screen.contains("zxq") && !screen.contains("未接受")
@@ -5053,8 +5122,8 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
         screen.contains("未接受") && screen.contains("DB_BUSY") && screen.contains("zxq")
     })?;
     assert!(
-        probe_text(&probe).lines().any(|line| line == "timeout"),
-        "the busy handler held until the budget:\n{}",
+        first_wait_of(&probe_text(&probe), PAUSE_JOB).is_some_and(|wait| wait.timeout),
+        "the pause's busy handler held until the budget:\n{}",
         probe_text(&probe)
     );
     assert!(
@@ -5082,76 +5151,85 @@ fn test_010_03_busy_control_is_unaccepted_while_the_old_snapshot_still_draws() -
     Ok(())
 }
 
-/// Unix millis on the `entered` line immediately before the last `waiting` the probe gained
-/// after `before`, the probe as it was when the pause was sent. Only this attempt's section is
-/// read: an earlier `waiting`, released long ago, is never taken for the current one
-/// (M4T02S4-502). `None` while this attempt has not entered the lock, or when the probe no
-/// longer starts with `before`.
-#[cfg(debug_assertions)]
-fn entered_before_last_waiting(text: &str, before: &str) -> Option<u128> {
-    let rest = text.strip_prefix(before)?;
-    let mut pending = None;
-    let mut found = None;
-    for line in rest.lines() {
-        if let Some(raw) = line.strip_prefix("entered ") {
-            pending = raw.parse().ok();
-        } else if line == "waiting" {
-            found = pending;
-        }
-    }
-    found
-}
-
-/// The part of `text` the probe gained after `before`; the whole text when it no longer starts
-/// with `before` (the file was recreated).
-#[cfg(debug_assertions)]
-fn probe_after<'a>(text: &'a str, before: &'a str) -> &'a str {
-    text.strip_prefix(before).unwrap_or(text)
-}
-
-/// M4T02S4-502 (Codex's detach-probe-analysis, `clean-pty-s4.log`). The detach test waits until
-/// the pause has entered the writer lock: the probe's `entered` before the last `waiting`. The
-/// host had already waited and released many times before this attempt, so the last `waiting`
-/// of the whole history was an earlier one, released long ago. The helper named that section at
-/// once, before this attempt had entered the lock; the exit probe then showed this attempt's own
-/// `entered`/`waiting` after a `released`, and the assertion counted the old release as this
-/// attempt's ("detach returned after the writer released or timed out (703 ms)").
+/// M4T02S4-502 and DC-FLAKE9 (FLAKE9-100/101). The detach test reads the pause's own lines of the
+/// probe, by the writer job each line names. M4T02S4-502: the host had waited and released many
+/// times before the pause, and the last `waiting` of the whole history was taken for the pause's.
+/// FLAKE-9: a job of the host's own (its input sweep, its runner's look at the run) waited in the
+/// held lock before the pause (CI's product job) or entered it after the probe was read and
+/// before the pause; a section cut at a point of the probe took that job's `timeout` for the
+/// pause's, or would measure detach against that job while the pause had not entered at all.
 #[cfg(debug_assertions)]
 #[test]
 fn a_detach_probe_names_this_attempts_waiting_section() {
-    let history = "entered 1796089650787\nreleased\n\
-                 entered 1796089650795\nreleased\n\
-                 entered 1796089650805\nreleased\n\
-                 entered 1796089650809\nreleased\n\
-                 entered 1796089650810\nreleased\n\
-                 entered 1796089650812\nreleased\n\
-                 entered 1796089650824\nwaiting\nreleased\n\
-                 entered 1796089650845\nreleased\n\
-                 entered 1796089650853\nreleased\n\
-                 entered 1796089650855\nreleased\n\
-                 entered 1796089650859\nreleased\n\
-                 entered 1796089650860\nreleased\n\
-                 entered 1796089650864\nreleased\n\
-                 entered 1796089650864\nreleased\n\
-                 entered 1796089650865\nreleased\n\
-                 entered 1796089650865\nreleased\n";
-    let attempt = "entered 1796089650953\nwaiting\n";
+    let history = "entered 1796281970050 BeginHost\nreleased BeginHost\n\
+                   entered 1796281970054 EnsureProject\nreleased EnsureProject\n\
+                   entered 1796281970057 Outbox:InputSweep\nreleased Outbox:InputSweep\n\
+                   entered 1796281970106 Outbox:InputSweep\nwaiting Outbox:InputSweep\n\
+                   released Outbox:InputSweep\n";
+    // CI's shape: the sweep waits in the held lock; the pause, queued behind it, enters when the
+    // sweep times out; the client's retry after the pause's own timeout is a later attempt.
+    let sweep = "entered 1796281970258 Outbox:InputSweep\nwaiting Outbox:InputSweep\n";
+    let sweep_out = "timeout Outbox:InputSweep\n";
+    let pause = "entered 1796281975272 Command:PauseRun\nwaiting Command:PauseRun\n";
+    let retry = "timeout Command:PauseRun\nentered 1796281980290 Command:PauseRun\n\
+                 waiting Command:PauseRun\n";
     let mut broken = Vec::new();
-    // Before this attempt entered the lock: nothing of it is in the probe yet. The offset is
-    // the probe as it was when the pause was sent.
-    if entered_before_last_waiting(history, history).is_some() {
+    for text in [
+        history.to_owned(),
+        format!("{history}{sweep}"),
+        format!("{history}{sweep}{sweep_out}"),
+    ] {
+        if let Some(wait) = first_wait_of(&text, PAUSE_JOB) {
+            broken.push(format!(
+                "another job's wait was taken for the pause's: {wait:?}"
+            ));
+        }
+    }
+    let waiting = JobWait {
+        entered: 1_796_281_975_272,
+        waiting: true,
+        ..JobWait::default()
+    };
+    let text = format!("{history}{sweep}{sweep_out}{pause}");
+    if first_wait_of(&text, PAUSE_JOB) != Some(waiting) {
         broken.push(format!(
-            "a stale waiting section of the history was taken for this attempt's: {:?}",
-            entered_before_last_waiting(history, history)
+            "the pause's own wait was not read: {:?}",
+            first_wait_of(&text, PAUSE_JOB)
         ));
     }
-    // Once it entered: its own `entered`.
-    let text = format!("{history}{attempt}");
-    if entered_before_last_waiting(&text, history) != Some(1_796_089_650_953) {
+    let text = format!("{history}{sweep}{sweep_out}{pause}{retry}");
+    let timed_out = JobWait {
+        timeout: true,
+        ..waiting
+    };
+    if first_wait_of(&text, PAUSE_JOB) != Some(timed_out) {
         broken.push(format!(
-            "this attempt's entered was not found: {:?}",
-            entered_before_last_waiting(&text, history)
+            "the retry was taken for the pause's first wait: {:?}",
+            first_wait_of(&text, PAUSE_JOB)
         ));
+    }
+    // The job in the lock before the pause is the sweep's, by its name; none once it timed out.
+    let in_lock = [
+        (
+            format!("{history}{sweep}"),
+            Some(("Outbox:InputSweep", 1_796_281_970_258)),
+        ),
+        (format!("{history}{sweep}{sweep_out}"), None),
+        (format!("{history}{sweep}{sweep_out}{pause}"), None),
+        (
+            format!(
+                "{history}entered 1796296593731 VerificationReconcile\nwaiting VerificationReconcile\n"
+            ),
+            Some(("VerificationReconcile", 1_796_296_593_731)),
+        ),
+    ];
+    for (text, want) in in_lock {
+        if other_job_waiting(&text, PAUSE_JOB) != want {
+            broken.push(format!(
+                "the job in the lock is {:?}, not {want:?}:\n{text}",
+                other_job_waiting(&text, PAUSE_JOB)
+            ));
+        }
     }
     assert!(broken.is_empty(), "{}", broken.join("\n"));
 }
@@ -5159,7 +5237,8 @@ fn a_detach_probe_names_this_attempts_waiting_section() {
 /// AC-010-03 W4/T5. Once the pause has entered the writer lock (`waiting`), detach returns
 /// before that attempt writes `released` or `timeout`, and the elapsed time is under
 /// `busy_timeout` (5s). One second is not this gate. The outside lock stays held until the
-/// host later writes `timeout`. No CancelRun.
+/// host later writes the pause's `timeout`. No CancelRun. When a job of the host's own already
+/// waits in the held lock, the pause is sent so that it keeps budget behind it (DC-FLAKE9).
 #[cfg(debug_assertions)]
 #[test]
 fn test_010_03_detach_completes_before_the_writer_releases_or_times_out() -> R {
@@ -5168,9 +5247,8 @@ fn test_010_03_detach_completes_before_the_writer_releases_or_times_out() -> R {
 
 /// FLAKE-9 (PR #174, product job: "the writer timed out before detach"). The same W4/T5 case
 /// when the test thread reads the probe only after the pause has entered the writer lock and
-/// written `waiting`, as a test thread descheduled right after the Enter does. That attempt's
-/// `entered`/`waiting` still belong to its section, so detach is measured against it and not
-/// against the client's retry after the 5 s `timeout`.
+/// written `waiting`, as a test thread descheduled right after the Enter does. The pause's lines
+/// are read by its job's name, so when the probe is read does not matter.
 #[cfg(debug_assertions)]
 #[test]
 fn test_010_03_detach_section_holds_when_the_probe_is_read_late() -> R {
@@ -5178,10 +5256,11 @@ fn test_010_03_detach_section_holds_when_the_probe_is_read_late() -> R {
 }
 
 /// DC-FLAKE9 (FLAKE9-100/101, PR #174's product job). The same W4/T5 case when one of the host's
-/// own jobs (its 200 ms input sweep) already waits in the held lock before the Enter sends the
-/// pause, as in CI. The pause queues behind that job and enters the lock only when the job times
-/// out; the Enter is sent 2.5 s into that job's wait so the pause still has budget of its own
-/// then. Detach is measured against the pause's own section, never the other job's.
+/// own jobs (its runner's look at the run or its input sweep, each about every 200 ms) already
+/// waits in the held lock before the Enter sends the pause, as in CI. The pause queues behind
+/// that job and enters the lock only when the job times out; the Enter is sent 2.5 to 4 s into
+/// that job's wait so the pause still has budget of its own then. Detach is measured against
+/// the pause's own lines, never the other job's.
 #[cfg(debug_assertions)]
 #[test]
 fn test_010_03_detach_holds_when_a_host_job_waits_in_the_lock_first() -> R {
@@ -5192,38 +5271,43 @@ fn test_010_03_detach_holds_when_a_host_job_waits_in_the_lock_first() -> R {
 #[cfg(debug_assertions)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DetachCase {
-    /// The pause is sent at once.
+    /// The pause is sent at [`s4_pause_send_point`].
     Plain,
-    /// The test reads the probe only once the pause has written its `waiting` (FLAKE-9).
+    /// As `Plain`; the test reads the probe only once the pause has written its `waiting`.
     Late,
-    /// A job of the host's own waits in the held lock before the pause is sent (DC-FLAKE9).
+    /// As `Plain`, and a job of the host's own must wait in the held lock before the pause.
     HostJobFirst,
 }
 
-/// Until a job the host started on its own waits in the held lock, 2.5 to 4 s into that job's
-/// 5 s budget (DC-FLAKE9). `at_lock`: the probe's line count when the outside lock was taken;
-/// the test has sent nothing since, so a `waiting` after it is not the test's request.
+/// Until the Enter may send the pause (DC-FLAKE9 item 2). With the outside lock held, the jobs
+/// the host runs on its own (its runner's look at the run, its input sweep, each about every
+/// 200 ms) take the single writer one after another and wait their whole busy_timeout; a pause
+/// queued behind them enters the lock only then, with what is left of its own budget, counted
+/// from its submission (DC-FLK14b). So once such a job has waited in the held lock, the pause is
+/// sent 2.5 to 4 s into the wait of the job then in the lock, and keeps about 2 s or more to
+/// detach in. When none has waited a second after the lock was taken, the pause is sent at once
+/// and is the first in the lock. `host_job`: one of the host's jobs must have waited.
 #[cfg(debug_assertions)]
-fn s4_wait_host_job_in_the_lock(probe: &Path, at_lock: usize) -> R {
+fn s4_pause_send_point(probe: &Path, locked: std::time::Instant, host_job: bool) -> R {
     let end = std::time::Instant::now() + Duration::from_secs(12);
     loop {
         let text = probe_text(probe);
-        let lines: Vec<&str> = text.lines().collect();
-        let waiting = (at_lock..lines.len())
-            .rev()
-            .find(|&at| lines[at] == "waiting");
-        let entered = waiting.and_then(|at| {
-            lines[..at]
-                .iter()
-                .rev()
-                .find_map(|line| line.strip_prefix("entered "))
-                .and_then(|raw| raw.parse::<u128>().ok())
-                .filter(|_| !lines[at..].contains(&"timeout"))
-        });
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis();
-        if entered.is_some_and(|millis| (2_500..4_000).contains(&now.saturating_sub(millis))) {
+        let in_lock = other_job_waiting(&text, PAUSE_JOB);
+        if in_lock.is_some_and(|(_, entered)| (2_500..4_000).contains(&now.saturating_sub(entered)))
+        {
+            return Ok(());
+        }
+        // A `timeout` is written only while the outside lock is held: a job of the host's has
+        // waited in it, and the next one is queued already.
+        let waited = in_lock.is_some()
+            || text.lines().any(|line| {
+                line.split_once(' ')
+                    .is_some_and(|(event, job)| event == "timeout" && job != PAUSE_JOB)
+            });
+        if !host_job && !waited && locked.elapsed() >= Duration::from_secs(1) {
             return Ok(());
         }
         if std::time::Instant::now() >= end {
@@ -5264,7 +5348,7 @@ fn detach_before_the_writer_settles(case: DetachCase) -> R {
         ],
     )?;
     let mut holder = hold_immediate(&project.join(".hoh/state.db"))?;
-    let at_lock = probe_text(&probe).lines().count();
+    let locked = std::time::Instant::now();
     let from = session.pty.output().len();
     session.pty.send(b"\x03")?;
     session.pty.wait_for("暂停", from, WAIT)?;
@@ -5273,36 +5357,28 @@ fn detach_before_the_writer_settles(case: DetachCase) -> R {
     pty::screen_until(&session.pty, 30, 100, WAIT, |screen| {
         screen.contains("> 暂停")
     })?;
-    if case == DetachCase::HostJobFirst {
-        s4_wait_host_job_in_the_lock(&probe, at_lock)?;
-    }
-    // This attempt's section of the probe is what it gains after this point, taken before the
-    // Enter sends the pause (M4T02S4-502, ADR-041 decision 54). Taken after it, a test thread
-    // that runs again only once the pause has written `entered`/`waiting` put them into
-    // `before`, and the loop named the client's retry after the 5 s `timeout` (FLAKE-9).
-    let before = probe_text(&probe);
+    s4_pause_send_point(&probe, locked, case == DetachCase::HostJobFirst)?;
     session.pty.send(b"\r")?;
     if case == DetachCase::Late {
-        s4_wait_writer_waiting(&probe, before.lines().count())?;
+        s4_wait_writer_waiting(&probe, PAUSE_JOB)?;
     }
+    // The pause's own lines, by its job's name (DC-FLAKE9, ADR-041 decision 54): no point of the
+    // probe is taken, and no other job's lines count, before, between or after the pause's.
     let end = std::time::Instant::now() + Duration::from_secs(8);
     let entered = loop {
         let text = probe_text(&probe);
-        if let Some(millis) = entered_before_last_waiting(&text, &before) {
-            if probe_after(&text, &before)
-                .lines()
-                .any(|line| line == "timeout")
-            {
-                return Err(format!("the writer timed out before detach:\n{text}").into());
+        match first_wait_of(&text, PAUSE_JOB) {
+            Some(wait) if wait.released || wait.timeout => {
+                return Err(format!(
+                    "the pause's writer job released or timed out before detach:\n{text}"
+                )
+                .into());
             }
-            break millis;
+            Some(wait) if wait.waiting => break wait.entered,
+            _ => {}
         }
         if std::time::Instant::now() >= end {
-            return Err(format!(
-                "writer never reported waiting while the lock was held:\n{}",
-                probe_text(&probe)
-            )
-            .into());
+            return Err(format!("the pause never waited in the held lock:\n{text}").into());
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -5314,15 +5390,10 @@ fn detach_before_the_writer_settles(case: DetachCase) -> R {
         .unwrap_or(0);
     let elapsed = detach_ms.saturating_sub(entered);
     let at_exit = probe_text(&probe);
-    let span = at_exit
-        .split_once(&format!("entered {entered}"))
-        .map(|(_, rest)| rest)
-        .ok_or("the entered line disappeared")?;
+    let wait = first_wait_of(&at_exit, PAUSE_JOB).ok_or("the pause's entered line disappeared")?;
     assert!(
-        !span
-            .lines()
-            .any(|line| line == "released" || line == "timeout"),
-        "detach returned after the writer released or timed out ({elapsed} ms):\n{at_exit}"
+        !wait.released && !wait.timeout,
+        "detach returned after the pause's writer job released or timed out ({elapsed} ms):\n{at_exit}"
     );
     // Default busy_timeout is 5s. A 1s bound is a reference measurement, not this assertion.
     assert!(
@@ -5332,26 +5403,21 @@ fn detach_before_the_writer_settles(case: DetachCase) -> R {
     let until = std::time::Instant::now() + Duration::from_secs(8);
     loop {
         let text = probe_text(&probe);
-        if text.lines().any(|line| line == "timeout") {
+        let wait = first_wait_of(&text, PAUSE_JOB).ok_or("the pause's entered line disappeared")?;
+        assert!(
+            !wait.released,
+            "the pause's writer job took the lock before timing out:\n{text}"
+        );
+        if wait.timeout {
             assert!(
                 holder.0.try_wait()?.is_none(),
-                "the outside lock was gone when the writer timed out"
-            );
-            let head = text
-                .split_once(&format!("entered {entered}"))
-                .and_then(|(_, rest)| rest.split_once("timeout"))
-                .map(|(before, _)| before)
-                .ok_or("timeout was not after the contended entered line")?;
-            assert!(
-                !head.lines().any(|line| line == "released"),
-                "the writer took the lock before timing out:\n{text}"
+                "the outside lock was gone when the pause's writer job timed out"
             );
             break;
         }
         if std::time::Instant::now() >= until {
             return Err(format!(
-                "the writer did not time out while the lock stayed held:\n{}",
-                probe_text(&probe)
+                "the pause's writer job did not time out while the lock stayed held:\n{text}"
             )
             .into());
         }
@@ -6004,20 +6070,17 @@ fn s4_sends(log: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Wait until the writer probe has a `waiting` line past the first `seen` lines.
+/// Wait until writer job `job` waits in the held lock, found by the name on its probe lines
+/// (DC-FLAKE9): another job's `waiting`, the host's own input sweep's among them, does not count.
 #[cfg(debug_assertions)]
-fn s4_wait_writer_waiting(probe: &Path, seen: usize) -> R {
+fn s4_wait_writer_waiting(probe: &Path, job: &str) -> R {
     let end = std::time::Instant::now() + Duration::from_secs(8);
     loop {
-        if probe_text(probe)
-            .lines()
-            .skip(seen)
-            .any(|line| line == "waiting")
-        {
+        if first_wait_of(&probe_text(probe), job).is_some_and(|wait| wait.waiting) {
             return Ok(());
         }
         if std::time::Instant::now() >= end {
-            return Err(format!("the writer never waited:\n{}", probe_text(probe)).into());
+            return Err(format!("{job} never waited in the lock:\n{}", probe_text(probe)).into());
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -6038,9 +6101,8 @@ fn test_010_03_an_edit_typed_in_flight_stays_and_the_202_removes_only_the_accept
     pty::screen_until(&a.session.pty, 30, 100, WAIT, |_| {
         s4_recorded_draft(&a.draft)["draft"] == "@developer first"
     })?;
-    let seen = probe_text(&a.probe).lines().count();
     a.session.pty.send(b"\r")?;
-    s4_wait_writer_waiting(&a.probe, seen)?;
+    s4_wait_writer_waiting(&a.probe, SEND_INPUT_JOB)?;
     // Each clause is recorded, so a run on a build that breaks several shows all of them.
     let mut failures = Vec::new();
     std::thread::sleep(Duration::from_millis(400));
@@ -6117,9 +6179,8 @@ fn test_010_03_a_refusal_keeps_the_edit_drops_the_tail_and_leaves_other_exchange
     let dir = tempfile::Builder::new().prefix("m4t02-s4-e3-").tempdir()?;
     let mut a = s4_attached(dir.path(), &[])?;
     let holder = hold_immediate(&a.project.join(".hoh/state.db"))?;
-    let seen = probe_text(&a.probe).lines().count();
     a.session.pty.send(b"@developer first\rtail-text\r")?;
-    s4_wait_writer_waiting(&a.probe, seen)?;
+    s4_wait_writer_waiting(&a.probe, SEND_INPUT_JOB)?;
     a.session.pty.send(b"second")?;
     pty::screen_until(&a.session.pty, 30, 100, WAIT, |_| {
         s4_recorded_draft(&a.draft)["draft"] == "@developer firstsecond"
