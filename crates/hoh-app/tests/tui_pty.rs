@@ -7367,6 +7367,31 @@ fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> 
         }
         pty.send(b"\x1b")?;
         pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("基线详情 ·"))?;
+        // The Team view draws no summary band (ADR-041 decision 63; M4T02S5-101): its popup's title
+        // is on row 1 and no row is a band row. The popup's own member rows carry a selection mark
+        // and a border; a band row is the bare member line.
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B")?;
+        pty.send(b"\r")?;
+        let team_view =
+            pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("团队 · ↑↓ 选择"))?;
+        same_frame(&pty, &mut failures, "team view")?;
+        let team_rows: Vec<String> = team_view.lines().map(|l| l.trim_end().to_owned()).collect();
+        if !team_rows
+            .get(1)
+            .is_some_and(|l| l.contains("团队 · ↑↓ 选择"))
+        {
+            failures.push(format!(
+                "Team view: row 1 is not its popup's title (a summary band?):\n{team_view}"
+            ));
+        }
+        if team_rows.iter().any(|l| want_band.contains(l)) {
+            failures.push(format!(
+                "Team view: a summary-band row is drawn:\n{team_view}"
+            ));
+        }
+        pty.send(b"\x1b")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("团队 · ↑↓ 选择"))?;
         // The three drawers against their routes.
         for (down, route, id_key, title) in [
             (7usize, "tasks", "task_id", "Task 清单"),

@@ -9010,10 +9010,64 @@ fn s5_team_summary_band_lists_the_three_roles_and_collapses() {
     {
         failures.push("a summary on a 24-row frame".to_owned());
     }
-    s5_open_row(&mut app, 1);
-    if screen(&app, 120, 32).iter().any(|r| r.contains("已收起")) {
-        failures.push("a band in the Team view".to_owned());
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// ADR-041 decision 63 (M4T02S5-101): the Team view draws no summary band, expanded or
+/// collapsed. At 120×32 the Workspace shows the band under the top bar (three member rows, or
+/// one collapsed row); the Team view's own popup then starts on row 1 with its title, so row 1
+/// is never a member row of the band and no row is the collapsed line. Without the view check in
+/// `team_band_lines` the band takes the Team view's first rows and its popup moves down.
+#[test]
+fn s5_team_view_draws_no_summary_band_collapsed_or_expanded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = s5_attached(dir.path(), serde_json::Value::Null);
+    let members = [
+        "commander · codex · epoch 3 · session s-commander",
+        "developer · claude · epoch 2 · session s-developer",
+        "qa · pi · epoch 1 · session s-qa",
+    ];
+    let collapsed = "团队 3 个职位 · 已收起";
+    let title = "团队 · ↑↓ 选择 · Enter 聚焦 · Esc 工作区";
+    let mut failures = Vec::new();
+    // Open the Team view: its popup's title is on row 1, no row is a band row, Esc returns.
+    fn check(app: &mut App, title: &str, band: &[&str], state: &str, failures: &mut Vec<String>) {
+        s5_open_row(app, 1);
+        let team = screen(app, 120, 32);
+        let rows: Vec<String> = team.iter().map(|r| r.trim_end().to_owned()).collect();
+        if !rows[1].contains(title) {
+            failures.push(format!(
+                "{state}: the Team view's row 1 is not its popup's title: {:?}",
+                rows[1]
+            ));
+        }
+        for row in band {
+            if rows.iter().any(|r| r == row) {
+                failures.push(format!(
+                    "{state}: a summary-band row in the Team view: {row}"
+                ));
+            }
+        }
+        app.key(key(KeyCode::Esc));
+        if screen(app, 120, 32).iter().any(|r| r.contains(title)) {
+            failures.push(format!("{state}: Esc did not leave the Team view"));
+        }
     }
+    // Expanded: the Workspace shows the three member rows on rows 1..=3; the Team view none.
+    let workspace = screen(&app, 120, 32);
+    for (at, row) in members.iter().enumerate() {
+        if workspace[at + 1].trim_end() != *row {
+            failures.push(format!("workspace row {}: {:?}", at + 1, workspace[at + 1]));
+        }
+    }
+    check(&mut app, title, &members, "expanded", &mut failures);
+    // Collapsed: the Workspace shows the one collapsed row on row 1; the Team view does not.
+    s5_open_row(&mut app, 5);
+    let workspace = screen(&app, 120, 32);
+    if workspace[1].trim_end() != collapsed {
+        failures.push(format!("workspace collapsed row 1: {:?}", workspace[1]));
+    }
+    check(&mut app, title, &[collapsed], "collapsed", &mut failures);
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
