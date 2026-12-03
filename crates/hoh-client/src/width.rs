@@ -18,6 +18,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(test)]
+mod acceptance_pure;
 pub mod classify;
 pub mod embedded;
 mod observed;
