@@ -41,6 +41,9 @@ pub struct Spec {
     /// one).
     #[serde(default)]
     pub arrays: BTreeMap<String, Spec>,
+    /// Mapped arrays of values that are no objects: each element's JSON types (as `mapped`'s).
+    #[serde(default)]
+    pub elements: BTreeMap<String, String>,
     /// A discriminated object: the variant named by this key's string value applies; a tag listed in `unprojected` is
     /// reviewed as never projected and not checked; any other tag, or no string tag, is a finding.
     #[serde(default)]
@@ -141,6 +144,7 @@ impl Spec {
             && self.maps.is_empty()
             && self.bags.is_empty()
             && self.arrays.is_empty()
+            && self.elements.is_empty()
             && self.discriminator.is_none()
             && self.variants.is_empty()
             && self.unprojected.is_empty())
@@ -167,7 +171,8 @@ impl Table {
 
     /// Why the table is not well formed: a schema version other than 1.0, an unknown frame-key rule, a spec whose
     /// mapped and reviewed_ignored keys overlap, an unknown type name, an object/map/bag/array key that is not mapped
-    /// with the type it is read as, a mapped object read by no object, map or bag spec, a discriminated spec with own
+    /// with the type it is read as, a mapped object read by no object, map or bag spec, a mapped array without exactly
+    /// one of an element spec and element types, an unknown element type, a discriminated spec with own
     /// keys or without variants, never-projected tags or frame keys that are also reviewed or listed twice, a
     /// `$shared` name the table lacks, a `$shared` spec with other members or naming another `$shared` spec (a chain or
     /// a cycle), or specs nested deeper than [`MAX_DEPTH`].
@@ -229,6 +234,7 @@ impl Table {
                 || !spec.maps.is_empty()
                 || !spec.bags.is_empty()
                 || !spec.arrays.is_empty()
+                || !spec.elements.is_empty()
             {
                 out.push(format!("{path}: a discriminated spec has own keys"));
             }
@@ -275,6 +281,19 @@ impl Table {
             {
                 out.push(format!("{path}/{key}: a mapped object without a spec"));
             }
+            // An array the projection reads has reviewed elements: objects of a spec, or values of types.
+            if types_include(Some(types), "array")
+                && spec.arrays.contains_key(key) == spec.elements.contains_key(key)
+            {
+                out.push(format!(
+                    "{path}/{key}: a mapped array needs exactly one of an element spec and element types"
+                ));
+            }
+        }
+        for (key, types) in &spec.elements {
+            if types.is_empty() || !types.split('|').all(|t| TYPES.contains(&t)) {
+                out.push(format!("{path}/{key}: element type {types:?}"));
+            }
         }
         let read_as = spec
             .objects
@@ -282,7 +301,12 @@ impl Table {
             .chain(spec.maps.keys())
             .chain(spec.bags.keys())
             .map(|k| (k, "object"))
-            .chain(spec.arrays.keys().map(|k| (k, "array")));
+            .chain(
+                spec.arrays
+                    .keys()
+                    .chain(spec.elements.keys())
+                    .map(|k| (k, "array")),
+            );
         for (key, want) in read_as {
             if !types_include(spec.mapped.get(key), want) {
                 out.push(format!(
@@ -452,6 +476,18 @@ impl Table {
                                 out,
                             ),
                             None => element(out, &inner, name.clone(), item),
+                        }
+                    }
+                }
+                if let (Some(types), Some(items)) = (spec.elements.get(key), v.as_array()) {
+                    for (i, item) in items.iter().enumerate() {
+                        if !type_ok(types, item) {
+                            out.push(Finding::Type {
+                                path: inner.clone(),
+                                key: i.to_string(),
+                                want: types.clone(),
+                                got: type_name(item).to_owned(),
+                            });
                         }
                     }
                 }
