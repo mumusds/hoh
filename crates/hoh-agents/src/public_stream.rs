@@ -43,7 +43,8 @@ pub const UNSUPPORTED: &str = "public_stream_unsupported";
 /// outside the reviewed set, another type, an unreviewed variant, a missing required member: docs/adr/ADR-043.md
 /// decision 4): nothing of the frame is projected.
 pub const UNREVIEWED: &str = "unreviewed_native_shape";
-/// The reason of the gap of a Pi tool end whose full output could not be saved (`result.details.fullOutputError`):
+/// The reason of the gap of a tool end whose output is unavailable: a Pi tool end whose full output could not be saved
+/// (`result.details.fullOutputError`), an App Server command completed without its `aggregatedOutput` (absent or null):
 /// its visible text is no complete result (docs/adr/ADR-043.md decision 4).
 pub const OUTPUT_UNAVAILABLE: &str = "native_tool_output_unavailable";
 /// Maximum time and raw byte size for coalescing consecutive streaming text deltas (CR-028 §2.2).
@@ -1049,14 +1050,18 @@ impl Normalizer {
                 }
                 "commandExecution" | "command_execution" => {
                     self.flush_pending_text(&mut out);
+                    // A completion without its output (App Server's aggregatedOutput is optional and nullable; exec's
+                    // is required by its reviewed keys) is no empty complete result: the end stands, incomplete, with a
+                    // gap (docs/adr/ADR-043.md decision 4, T11S1E-100).
+                    let output = item[if app {
+                        "aggregatedOutput"
+                    } else {
+                        "aggregated_output"
+                    }]
+                    .as_str();
+                    let unavailable = done && output.is_none();
                     let text = if done {
-                        item[if app {
-                            "aggregatedOutput"
-                        } else {
-                            "aggregated_output"
-                        }]
-                        .as_str()
-                        .unwrap_or("")
+                        output.unwrap_or("")
                     } else {
                         item["command"].as_str().unwrap_or("")
                     };
@@ -1073,7 +1078,7 @@ impl Normalizer {
                     );
                     p.name = Some("command".into());
                     p.stream = if done { "output" } else { "input" }.into();
-                    p.complete = done;
+                    p.complete = done && !unavailable;
                     if done
                         && (item["status"] == "failed"
                             || item[if app { "exitCode" } else { "exit_code" }]
@@ -1084,6 +1089,9 @@ impl Normalizer {
                     }
                     *handled = true;
                     out.push(p);
+                    if unavailable {
+                        out.push(self.block_gap(&format!("tool/{id}"), offset, OUTPUT_UNAVAILABLE));
+                    }
                 }
                 "collabAgentToolCall" | "mcpToolCall" | "dynamicToolCall" => {
                     self.flush_pending_text(&mut out);

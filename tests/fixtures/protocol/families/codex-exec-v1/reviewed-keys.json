@@ -3,7 +3,7 @@
  "family": "codex-exec-v1",
  "mapping_revision": 1,
  "frame_key": "type",
- "sources": "codex 0.166.0 recordings exec, exec-turn-failed; codex 0.171.0 exec-read-file-success; codex-rs/exec/src/exec_events.rs byte-identical at rust-v0.166.0 and rust-v0.171.0 (R section 4.2). mapped = read by public_stream.rs's exec normaliser. required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads, non-Option in exec_events.rs (ThreadItem.id, AgentMessageItem.text).",
+ "sources": "codex 0.166.0 recordings exec, exec-turn-failed; codex 0.171.0 exec-read-file-success; codex-rs/exec/src/exec_events.rs byte-identical at rust-v0.166.0 and rust-v0.171.0 (R section 4.2). mapped = read by public_stream.rs's exec normaliser. required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads, non-Option in exec_events.rs (ThreadItem.id, AgentMessageItem.text, and the output a completed CommandExecutionItem projects: aggregated_output, T11S1E-100).",
  "unprojected": ["item.updated", "thread.started", "turn.started"],
  "frames": {
   "item.started": {
@@ -17,7 +17,7 @@
    "mapped": {"type": "string", "item": "object"},
    "objects": {"item": {"discriminator": "type", "unprojected": ["error", "reasoning"], "variants": {
     "agent_message": {"mapped": {"id": "string", "type": "string", "text": "string"}, "required": ["id", "text"]},
-    "command_execution": {"mapped": {"id": "string", "type": "string", "command": "string", "aggregated_output": "string", "exit_code": "integer|null", "status": "string"}, "required": ["id"]}
+    "command_execution": {"mapped": {"id": "string", "type": "string", "command": "string", "aggregated_output": "string", "exit_code": "integer|null", "status": "string"}, "required": ["aggregated_output", "id"]}
    }}}
   },
   "turn.completed": {
