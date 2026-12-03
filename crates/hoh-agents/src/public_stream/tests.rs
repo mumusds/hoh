@@ -1942,3 +1942,72 @@ fn test_011_05_missing_usage_stays_null() {
         assert_eq!(*usage[0], PublicUsage::default(), "{mode:?}");
     }
 }
+
+#[test]
+fn test_011_05_maps_and_bags_take_new_names_but_not_unreviewed_value_keys() {
+    // CR049-401 at runtime: a new model name (claude result.modelUsage is a dynamic-key map) and a new tool parameter
+    // (claude tool_use.input, pi tool_execution_start.args are open parameter bags) are no finding; a key outside the
+    // reviewed set of a map's value object still is; a parameter outside the whitelist and its secret never cross.
+    let mut n = admitted(Mode::Claude, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[
+            (
+                0,
+                json!({"type":"assistant","uuid":"u","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"Bash","input":{"command":"ls","x_new_param":S1E_SECRET}}]}}),
+            ),
+            (
+                1,
+                json!({"type":"result","subtype":"success","uuid":"r1","is_error":false,"usage":{"input_tokens":1,"output_tokens":2},"modelUsage":{"claude-new-model-9":{"canonicalModel":"claude-new-model-9","contextWindow":200000}}}),
+            ),
+            (
+                2,
+                json!({"type":"result","subtype":"success","uuid":"r2","is_error":false,"usage":{"input_tokens":1,"output_tokens":2},"modelUsage":{"claude-new-model-9":{"canonicalModel":"claude-new-model-9","contextWindow":200000,"x_counter":S1E_SECRET}}}),
+            ),
+        ],
+    );
+    assert!(
+        !serde_json::to_string(&parts).unwrap().contains(S1E_SECRET),
+        "{parts:?}"
+    );
+    let start: Vec<_> = parts
+        .iter()
+        .filter(|p| p.kind == PublicKind::ToolStart)
+        .collect();
+    assert_eq!(start.len(), 1, "{parts:?}");
+    assert_eq!(start[0].text, "command: ls");
+    let usage: Vec<_> = parts.iter().filter(|p| p.usage.is_some()).collect();
+    assert_eq!(
+        usage.len(),
+        1,
+        "only the reviewed value object's usage: {parts:?}"
+    );
+    assert_eq!(
+        (usage[0].received_offset, usage[0].model.as_deref()),
+        (1, Some("claude-new-model-9"))
+    );
+    assert!(s1e_unreviewed(&parts)[0].text.contains(
+        "result/success/modelUsage/{claude-new-model-9}/x_counter: key outside the reviewed set"
+    ));
+    let mut n = admitted(Mode::Pi, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[(
+            0,
+            json!({"type":"tool_execution_start","toolCallId":"c","toolName":"read","args":{"path":"a.txt","x_new_param":S1E_SECRET}}),
+        )],
+    );
+    assert!(
+        !serde_json::to_string(&parts).unwrap().contains(S1E_SECRET),
+        "{parts:?}"
+    );
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|p| p.kind == PublicKind::ToolStart)
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>(),
+        ["path: a.txt"]
+    );
+    assert!(s1e_unreviewed(&parts).is_empty(), "{parts:?}");
+}
