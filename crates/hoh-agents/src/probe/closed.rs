@@ -1,22 +1,89 @@
 //! `probe::closed` (docs/adr/ADR-043.md decision 2, the closed comparison of the Codex App Server, CR049-100/205/400): inside the probe's
 //! schema reading, with its budget, which App Server families the tested `ServerNotification.json` selects (decision 3)
-//! and, for each, whether the reviewed subgraph it describes equals the family's reviewed snapshot. The subgraph is the
-//! root `properties` (`envelope`), the `oneOf` branch of every mapped method (`method/<m>`), `ThreadItem` without its
-//! variants (`def/ThreadItem`) and each mapped variant (`item/<type>`), and every definition they reference,
-//! transitively (`def/<name>`), walked with a visited set (cycles end) and a step per node and element. Normalised only
-//! at schema-node level: `description` and `title` are dropped from schema objects; property names (`properties` keys)
-//! are never touched. Any member added, removed or changed, an unresolved reference or a spent budget leaves the case
-//! undecided (NOT_RUN): a schema that still accepts the old frames proves nothing about a new member's meaning.
+//! and, for each, whether the reviewed subgraph it describes equals the family's reviewed snapshot. The file is indexed
+//! once: every branch of the root `oneOf` by its `method` and every variant of `ThreadItem` by its `type`, each tagged
+//! by an `enum` of one string, a step per branch; a branch tagged otherwise leaves the file unread (no family selected),
+//! a name with several branches leaves the comparison undecided. The subgraph is every root keyword but the draft, the
+//! definitions and the branches (`envelope`), the branch of every mapped method (`method/<m>`), `ThreadItem` without
+//! its variants (`def/ThreadItem`) and each mapped variant (`item/<type>`), and every definition they reference,
+//! transitively (`def/<name>`), walked with a visited set (cycles end) and a step per node and element. Every keyword of
+//! a schema object is either walked, followed or compared ([`TRAVERSED`]) or an annotation dropped at schema-node level
+//! ([`ANNOTATIONS`]); property names (`properties` keys) are never touched, and any other keyword leaves the comparison
+//! undecided. Any member added, removed or changed, an unresolved reference or a spent budget leaves the case undecided
+//! (NOT_RUN): a schema that still accepts the old frames proves nothing about a new member's meaning (T11S1C-100).
 
 use super::*;
 use crate::compat::public::{self, SchemaFacts, Selection, Table};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
-/// The keywords whose value is a map of names to schemas, one schema, or a list of schemas.
-const SCHEMA_MAP: &str = "properties";
-const SCHEMA_ONE: [&str; 2] = ["items", "additionalProperties"];
-const SCHEMA_LIST: [&str; 3] = ["anyOf", "oneOf", "allOf"];
+/// How the comparison reads a keyword of a schema object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// A map of names to schemas (`properties`): each schema walked, the names kept as written.
+    Names,
+    /// One schema, walked.
+    One,
+    /// A list of schemas, each walked.
+    List,
+    /// A reference `#/definitions/<name>`: kept as written and followed.
+    Ref,
+    /// A value that is no schema: compared as written.
+    Compared,
+}
+
+/// Every keyword the closed comparison recognises in a schema object of the reviewed subgraph, with how it is read; the
+/// other recognised set is [`ANNOTATIONS`]. The compared keywords beyond `type`, `enum`, `const` and `required` are the
+/// constraints and the default the reviewed 0.166.0 subgraph carries (`default`, `format`, `minimum`, `minLength`):
+/// compared, never dropped (CR049-400). Any other keyword (`patternProperties`, `not`, `if`/`then`/`else`,
+/// `dependentSchemas`, `unevaluated*`, `prefixItems`, anything unknown) leaves the comparison undecided: what is not
+/// walked could reference a definition that changes unseen (T11S1C-100).
+const TRAVERSED: [(&str, Read); 15] = [
+    ("properties", Read::Names),
+    ("items", Read::One),
+    ("additionalProperties", Read::One),
+    ("anyOf", Read::List),
+    ("oneOf", Read::List),
+    ("allOf", Read::List),
+    ("$ref", Read::Ref),
+    ("type", Read::Compared),
+    ("enum", Read::Compared),
+    ("const", Read::Compared),
+    ("required", Read::Compared),
+    ("default", Read::Compared),
+    ("format", Read::Compared),
+    ("minimum", Read::Compared),
+    ("minLength", Read::Compared),
+];
+
+/// The annotations, dropped from schema objects only: a `properties` map's names are never touched (CR049-400).
+const ANNOTATIONS: [&str; 2] = ["description", "title"];
+
+/// The root keywords of `ServerNotification.json` outside the `envelope` node: the draft (draft-07 or absent), the
+/// definitions (reached through references) and the method branches (a node each). Every other root keyword is the
+/// envelope's.
+const OUTSIDE_ENVELOPE: [&str; 3] = ["$schema", "definitions", "oneOf"];
+
+const SPENT: &str = "the schema was not compared within the probe's budget";
+
+fn read_of(keyword: &str) -> Option<Read> {
+    TRAVERSED
+        .iter()
+        .find(|(name, _)| *name == keyword)
+        .map(|(_, read)| *read)
+}
+
+/// The JSON type of a value, for a reason.
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
+}
 
 /// A family's reviewed snapshot (`schema_snapshot`): the roots it was extracted from, the normalised nodes, and the
 /// reviewed split of each object path's properties.
@@ -35,9 +102,95 @@ struct Split {
     reviewed_ignored: Vec<String>,
 }
 
+/// The branches of a discriminated `oneOf` by their tag, in file order.
+type Tagged<'a> = BTreeMap<&'a str, Vec<&'a Value>>;
+
+/// The method branches of the root `oneOf` and the variants of `ThreadItem`, every one read (T11S1C-100, -104).
+struct Index<'a> {
+    methods: Tagged<'a>,
+    items: Tagged<'a>,
+}
+
+/// The branches of the list `list` (absent: none) by the one string of their `properties.<tag>.enum`, a step each;
+/// `Err` for a list that is no list, a branch tagged otherwise (a `$ref`, a `const`, several names or none) or a spent
+/// budget.
+fn tagged<'a>(list: &'a Value, tag: &str, what: &str, work: &Work) -> Result<Tagged<'a>, String> {
+    let mut out = Tagged::new();
+    let branches = match list {
+        Value::Null => return Ok(out),
+        Value::Array(branches) => branches,
+        other => return Err(format!("{what} is {}, not a list", json_type(other))),
+    };
+    for (i, branch) in branches.iter().enumerate() {
+        if !work.spend(1) {
+            return Err(SPENT.to_owned());
+        }
+        let Some([Value::String(name)]) = branch["properties"][tag]["enum"]
+            .as_array()
+            .map(Vec::as_slice)
+        else {
+            return Err(format!(
+                "{what} branch {i} is not tagged by a {tag} enum of one string"
+            ));
+        };
+        out.entry(name.as_str()).or_default().push(branch);
+    }
+    Ok(out)
+}
+
+impl<'a> Index<'a> {
+    /// Index `file`; `Err` when it is no object, a branch is not tagged as the index reads it, or the budget is spent.
+    fn of(file: &'a Value, work: &Work) -> Result<Index<'a>, String> {
+        if !file.is_object() {
+            return Err(format!(
+                "ServerNotification.json is {}, not an object",
+                json_type(file)
+            ));
+        }
+        let methods = tagged(
+            &file["oneOf"],
+            "method",
+            "ServerNotification.json's oneOf",
+            work,
+        )?;
+        let items = match &file["definitions"]["ThreadItem"] {
+            Value::Null => Tagged::new(),
+            Value::Object(item) => tagged(
+                item.get("oneOf").unwrap_or(&Value::Null),
+                "type",
+                "ThreadItem's oneOf",
+                work,
+            )?,
+            other => {
+                return Err(format!(
+                    "ThreadItem is {}, not a schema object",
+                    json_type(other)
+                ));
+            }
+        };
+        Ok(Index { methods, items })
+    }
+
+    /// Whether the file satisfies a family's selection predicate: it lists every method of `methods` and none of
+    /// `absent`, and `ThreadItem` has every variant of `types`.
+    fn selects(&self, methods: &[String], absent: &[String], types: &[String]) -> bool {
+        methods
+            .iter()
+            .all(|m| self.methods.contains_key(m.as_str()))
+            && absent
+                .iter()
+                .all(|m| !self.methods.contains_key(m.as_str()))
+            && types.iter().all(|t| self.items.contains_key(t.as_str()))
+    }
+}
+
 /// The facts of the tested `ServerNotification.json` (`notifications`, as written) for the public groups, within
-/// `work`.
+/// `work`. The file is indexed once for every family: past the budget, or with a branch the index cannot tag, no family
+/// is selected (never fewer than the predicates would select, T11S1C-104).
 pub(super) fn facts(table: &Table, notifications: &Value, work: &Work) -> SchemaFacts {
+    let Ok(index) = Index::of(notifications, work) else {
+        return SchemaFacts::default();
+    };
     let mut hits = Vec::new();
     for family in table.of(Transport::AppServer) {
         if let Selection::Schema {
@@ -47,13 +200,7 @@ pub(super) fn facts(table: &Table, notifications: &Value, work: &Work) -> Schema
             thread_item_types,
         } = &family.selection
             && file == "ServerNotification.json"
-            && selects(
-                notifications,
-                methods,
-                methods_absent,
-                thread_item_types,
-                work,
-            )
+            && index.selects(methods, methods_absent, thread_item_types)
         {
             hits.push(family.id.clone());
         }
@@ -68,173 +215,165 @@ pub(super) fn facts(table: &Table, notifications: &Value, work: &Work) -> Schema
     SchemaFacts { hits, closed }
 }
 
-/// The methods a protocol file's root `oneOf` lists, a step each; `None` past the budget.
-fn listed_methods(file: &Value, work: &Work) -> Option<BTreeSet<String>> {
-    let mut out = BTreeSet::new();
-    for branch in file["oneOf"].as_array().into_iter().flatten() {
-        for name in branch["properties"]["method"]["enum"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            if !work.spend(1) {
-                return None;
-            }
-            if let Some(name) = name.as_str() {
-                out.insert(name.to_owned());
-            }
-        }
-    }
-    Some(out)
-}
-
-/// The discriminants of `ThreadItem`'s variants, a step each; `None` past the budget.
-fn item_types(file: &Value, work: &Work) -> Option<BTreeSet<String>> {
-    let mut out = BTreeSet::new();
-    for branch in file["definitions"]["ThreadItem"]["oneOf"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
-        if !work.spend(1) {
-            return None;
-        }
-        if let Some(tag) = branch["properties"]["type"]["enum"][0].as_str() {
-            out.insert(tag.to_owned());
-        }
-    }
-    Some(out)
-}
-
-/// Whether the file satisfies a family's selection predicate (an undecided one is no hit).
-fn selects(
-    file: &Value,
-    methods: &[String],
-    absent: &[String],
-    thread_item_types: &[String],
-    work: &Work,
-) -> bool {
-    let (Some(listed), Some(types)) = (listed_methods(file, work), item_types(file, work)) else {
-        return false;
-    };
-    methods.iter().all(|m| listed.contains(m))
-        && absent.iter().all(|m| !listed.contains(m))
-        && thread_item_types.iter().all(|t| types.contains(t))
-}
-
-/// A schema node normalised at schema-node level: `description` and `title` dropped from it and from every schema
-/// below it (`properties` values, `items`, `additionalProperties`, the members of `anyOf`/`oneOf`/`allOf`); property
-/// names and every other keyword's value kept as written. `Err` past the budget or nested deeper than [`REF_DEPTH`].
+/// A schema node normalised at schema-node level: [`ANNOTATIONS`] dropped from it and from every schema below it, every
+/// other keyword read as [`TRAVERSED`] says, property names kept as written. `Err` for a keyword of neither set, a
+/// walked keyword of another form (a `properties` that is no map, a list keyword that is no list, a schema position
+/// holding no schema), a reference other than `#/definitions/<name>`, past the budget or nested deeper than
+/// [`REF_DEPTH`].
 pub(super) fn normalised(node: &Value, depth: usize, work: &Work) -> Result<Value, String> {
     if !work.spend(1) {
-        return Err("the schema was not compared within the probe's budget".to_owned());
+        return Err(SPENT.to_owned());
     }
     if depth > REF_DEPTH {
         return Err(format!("a schema nested deeper than {REF_DEPTH}"));
     }
-    let Some(object) = node.as_object() else {
-        return Ok(node.clone());
+    let object = match node {
+        Value::Bool(_) => return Ok(node.clone()),
+        Value::Object(object) => object,
+        other => return Err(format!("a schema position holds {}", json_type(other))),
     };
     let mut out = Map::new();
     for (key, value) in object {
         if !work.spend(1) {
-            return Err("the schema was not compared within the probe's budget".to_owned());
+            return Err(SPENT.to_owned());
         }
-        let kept = match key.as_str() {
-            "description" | "title" => continue,
-            SCHEMA_MAP => match value.as_object() {
-                Some(props) => {
-                    let mut named = Map::new();
-                    for (name, schema) in props {
-                        named.insert(name.clone(), normalised(schema, depth + 1, work)?);
-                    }
-                    Value::Object(named)
+        if ANNOTATIONS.contains(&key.as_str()) {
+            continue;
+        }
+        let kept = match read_of(key) {
+            Some(Read::Names) => {
+                let Some(props) = value.as_object() else {
+                    return Err(format!(
+                        "{key} is {}, not a map of schemas",
+                        json_type(value)
+                    ));
+                };
+                let mut named = Map::new();
+                for (name, schema) in props {
+                    named.insert(name.clone(), normalised(schema, depth + 1, work)?);
                 }
-                None => value.clone(),
-            },
-            k if SCHEMA_ONE.contains(&k) => normalised(value, depth + 1, work)?,
-            k if SCHEMA_LIST.contains(&k) => match value.as_array() {
-                Some(members) => Value::Array(
+                Value::Object(named)
+            }
+            Some(Read::One) => normalised(value, depth + 1, work)?,
+            Some(Read::List) => {
+                let Some(members) = value.as_array() else {
+                    return Err(format!(
+                        "{key} is {}, not a list of schemas",
+                        json_type(value)
+                    ));
+                };
+                Value::Array(
                     members
                         .iter()
                         .map(|m| normalised(m, depth + 1, work))
                         .collect::<Result<_, _>>()?,
-                ),
-                None => value.clone(),
-            },
-            _ => value.clone(),
+                )
+            }
+            Some(Read::Ref) => {
+                if value
+                    .as_str()
+                    .and_then(|r| r.strip_prefix("#/definitions/"))
+                    .is_none()
+                {
+                    return Err(format!("an unsupported reference {value}"));
+                }
+                value.clone()
+            }
+            Some(Read::Compared) => value.clone(),
+            None => return Err(format!("an unsupported keyword {key:?}")),
         };
         out.insert(key.clone(), kept);
     }
     Ok(Value::Object(out))
 }
 
-/// The definitions a normalised node references (`#/definitions/<name>`), in schema positions only; `Err` for another
+/// The definitions a normalised node references (`#/definitions/<name>`), in every walked position; `Err` for another
 /// reference form.
 fn references(node: &Value, out: &mut Vec<String>, work: &Work) -> Result<(), String> {
     if !work.spend(1) {
-        return Err("the schema was not compared within the probe's budget".to_owned());
+        return Err(SPENT.to_owned());
     }
     let Some(object) = node.as_object() else {
         return Ok(());
     };
     for (key, value) in object {
-        match key.as_str() {
-            "$ref" => {
+        match read_of(key) {
+            Some(Read::Ref) => {
                 let name = value
                     .as_str()
                     .and_then(|r| r.strip_prefix("#/definitions/"))
                     .ok_or_else(|| format!("an unsupported reference {value}"))?;
                 out.push(name.to_owned());
             }
-            SCHEMA_MAP => {
+            Some(Read::Names) => {
                 for schema in value.as_object().into_iter().flat_map(Map::values) {
                     references(schema, out, work)?;
                 }
             }
-            k if SCHEMA_ONE.contains(&k) => references(value, out, work)?,
-            k if SCHEMA_LIST.contains(&k) => {
+            Some(Read::One) => references(value, out, work)?,
+            Some(Read::List) => {
                 for member in value.as_array().into_iter().flatten() {
                     references(member, out, work)?;
                 }
             }
-            _ => {}
+            Some(Read::Compared) | None => {}
         }
     }
     Ok(())
 }
 
+/// The one branch of `name` in `tagged`, or why not.
+fn only<'a>(tagged: &Tagged<'a>, name: &str, what: &str) -> Result<&'a Value, String> {
+    match tagged.get(name).map(Vec::as_slice) {
+        Some([branch]) => Ok(*branch),
+        Some(branches) => Err(format!("{what} {name} in {} branches", branches.len())),
+        None => Err(format!("{what} no {name}")),
+    }
+}
+
 /// The reviewed subgraph of `file` for the `methods` and `ThreadItem` variants `thread_item_types`, node by node,
-/// normalised; `Err` for a missing method or variant, an unresolved reference or a spent budget.
+/// normalised; `Err` for a file the index cannot read, a method or variant with several branches (any, mapped or not:
+/// which one is the reviewed one is not decided), a missing method or variant, another draft than draft-07, a keyword
+/// outside the reviewed sets, an unresolved reference or a spent budget.
 pub(super) fn subgraph(
     file: &Value,
     methods: &[String],
     thread_item_types: &[String],
     work: &Work,
 ) -> Result<BTreeMap<String, Value>, String> {
+    let index = Index::of(file, work)?;
+    for (what, tagged) in [
+        ("ServerNotification.json lists", &index.methods),
+        ("ThreadItem has", &index.items),
+    ] {
+        if let Some((name, branches)) = tagged.iter().find(|(_, b)| b.len() > 1) {
+            return Err(format!("{what} {name} in {} branches", branches.len()));
+        }
+    }
     let empty = Map::new();
-    let defs = file["definitions"].as_object().unwrap_or(&empty);
+    let root = file.as_object().unwrap_or(&empty);
+    if let Some(draft) = root.get("$schema")
+        && draft != DRAFT_07
+    {
+        return Err(format!("$schema {draft} is not draft-07"));
+    }
+    let defs = match root.get("definitions") {
+        None => &empty,
+        Some(Value::Object(defs)) => defs,
+        Some(other) => return Err(format!("definitions is {}", json_type(other))),
+    };
     let mut nodes = BTreeMap::new();
-    nodes.insert(
-        "envelope".to_owned(),
-        normalised(
-            &serde_json::json!({"properties": file.get("properties").cloned().unwrap_or(Value::Object(Map::new()))}),
-            0,
-            work,
-        )?,
-    );
     let mut todo = Vec::new();
+    let envelope: Map<String, Value> = root
+        .iter()
+        .filter(|(key, _)| !OUTSIDE_ENVELOPE.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let envelope = normalised(&Value::Object(envelope), 0, work)?;
+    references(&envelope, &mut todo, work)?;
+    nodes.insert("envelope".to_owned(), envelope);
     for method in methods {
-        let branch = file["oneOf"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|b| {
-                b["properties"]["method"]["enum"]
-                    .as_array()
-                    .is_some_and(|names| names.iter().any(|n| n == method.as_str()))
-            })
-            .ok_or_else(|| format!("ServerNotification.json lists no {method}"))?;
+        let branch = only(&index.methods, method, "ServerNotification.json lists")?;
         let node = normalised(branch, 0, work)?;
         references(&node, &mut todo, work)?;
         nodes.insert(format!("method/{method}"), node);
@@ -248,17 +387,19 @@ pub(super) fn subgraph(
             .get(&name)
             .ok_or_else(|| format!("an unresolved reference #/definitions/{name}"))?;
         if name == "ThreadItem" {
-            let mut base = def.as_object().cloned().unwrap_or_default();
-            let variants = base.remove("oneOf");
+            let Some(item) = def.as_object() else {
+                return Err(format!(
+                    "ThreadItem is {}, not a schema object",
+                    json_type(def)
+                ));
+            };
+            let mut base = item.clone();
+            base.remove("oneOf");
             let node = normalised(&Value::Object(base), 0, work)?;
             references(&node, &mut todo, work)?;
             nodes.insert("def/ThreadItem".to_owned(), node);
             for tag in thread_item_types {
-                let variant = variants
-                    .iter()
-                    .flat_map(|v| v.as_array().into_iter().flatten())
-                    .find(|v| v["properties"]["type"]["enum"][0] == tag.as_str())
-                    .ok_or_else(|| format!("ThreadItem has no variant {tag}"))?;
+                let variant = only(&index.items, tag, "ThreadItem has")?;
                 let node = normalised(variant, 0, work)?;
                 references(&node, &mut todo, work)?;
                 nodes.insert(format!("item/{tag}"), node);
@@ -277,26 +418,23 @@ fn objects(node: &Value, path: String, out: &mut BTreeMap<String, BTreeSet<Strin
     let Some(object) = node.as_object() else {
         return;
     };
-    if let Some(props) = object.get(SCHEMA_MAP).and_then(Value::as_object) {
-        out.insert(path.clone(), props.keys().cloned().collect());
-        for (name, schema) in props {
-            objects(schema, format!("{path}/properties/{name}"), out);
-        }
-    }
-    for key in SCHEMA_ONE {
-        if let Some(schema) = object.get(key) {
-            objects(schema, format!("{path}/{key}"), out);
-        }
-    }
-    for key in SCHEMA_LIST {
-        for (i, member) in object
-            .get(key)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            objects(member, format!("{path}/{key}/{i}"), out);
+    for (key, value) in object {
+        match read_of(key) {
+            Some(Read::Names) => {
+                if let Some(props) = value.as_object() {
+                    out.insert(path.clone(), props.keys().cloned().collect());
+                    for (name, schema) in props {
+                        objects(schema, format!("{path}/properties/{name}"), out);
+                    }
+                }
+            }
+            Some(Read::One) => objects(value, format!("{path}/{key}"), out),
+            Some(Read::List) => {
+                for (i, member) in value.as_array().into_iter().flatten().enumerate() {
+                    objects(member, format!("{path}/{key}/{i}"), out);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -817,5 +955,96 @@ mod tests {
             seen.insert(facts.hits.len());
         }
         assert_eq!(seen, BTreeSet::from([0, 2]));
+    }
+
+    #[test]
+    fn test_027_01_t11s1c_100_the_reviewed_keyword_sets_are_pinned_and_cover_the_reviewed_export() {
+        // The two sets in one place: walked, followed or compared, and annotations; nothing else is read.
+        let traversed: Vec<(&str, Read)> = TRAVERSED.to_vec();
+        assert_eq!(
+            traversed,
+            [
+                ("properties", Read::Names),
+                ("items", Read::One),
+                ("additionalProperties", Read::One),
+                ("anyOf", Read::List),
+                ("oneOf", Read::List),
+                ("allOf", Read::List),
+                ("$ref", Read::Ref),
+                ("type", Read::Compared),
+                ("enum", Read::Compared),
+                ("const", Read::Compared),
+                ("required", Read::Compared),
+                ("default", Read::Compared),
+                ("format", Read::Compared),
+                ("minimum", Read::Compared),
+                ("minLength", Read::Compared),
+            ]
+        );
+        assert_eq!(ANNOTATIONS, ["description", "title"]);
+        assert_eq!(OUTSIDE_ENVELOPE, ["$schema", "definitions", "oneOf"]);
+        // Every keyword of the reviewed snapshot is a compared or walked one (annotations were dropped).
+        fn keywords(node: &Value, out: &mut BTreeSet<String>) {
+            let Some(object) = node.as_object() else {
+                return;
+            };
+            for (key, value) in object {
+                out.insert(key.clone());
+                match read_of(key) {
+                    Some(Read::Names) => value
+                        .as_object()
+                        .into_iter()
+                        .flat_map(Map::values)
+                        .for_each(|s| keywords(s, out)),
+                    Some(Read::One) => keywords(value, out),
+                    Some(Read::List) => value
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .for_each(|s| keywords(s, out)),
+                    _ => {}
+                }
+            }
+        }
+        let family = table().family("codex-app-server-v1").expect("the family");
+        let snapshot: Snapshot = serde_json::from_slice(
+            public::resolve(family.schema_snapshot.as_ref().expect("snapshot")).expect("embedded"),
+        )
+        .expect("a snapshot");
+        let mut seen = BTreeSet::new();
+        snapshot
+            .nodes
+            .values()
+            .for_each(|node| keywords(node, &mut seen));
+        let known: BTreeSet<String> = TRAVERSED.iter().map(|(k, _)| (*k).to_owned()).collect();
+        assert!(seen.is_subset(&known), "{:?}", seen.difference(&known));
+        // An unmapped method listed by two branches leaves the comparison undecided too: which branch is the method's
+        // is not decided.
+        let (hits, got) = mutant(|f| {
+            let copy = branch_of(f, "turn/started").clone();
+            f["oneOf"].as_array_mut().expect("branches").push(copy);
+        });
+        assert_eq!(hits, ["codex-app-server-v1"]);
+        let (truth, why) = got.expect("compared");
+        assert_eq!(truth, Truth::Unknown, "{why}");
+        assert!(why.contains("turn/started in 2 branches"), "{why}");
+        // A budget too small for the index selects nothing; enough for it selects the family (indexing is a step per
+        // branch and variant, nothing more).
+        let file = export("0.166.0");
+        let branches = file["oneOf"].as_array().expect("branches").len()
+            + file["definitions"]["ThreadItem"]["oneOf"]
+                .as_array()
+                .expect("variants")
+                .len();
+        let budget = u64::try_from(branches).expect("small");
+        assert!(
+            facts(table(), &file, &Work::new(budget - 1, None))
+                .hits
+                .is_empty()
+        );
+        assert_eq!(
+            facts(table(), &file, &Work::new(budget, None)).hits,
+            ["codex-app-server-v1"]
+        );
     }
 }
