@@ -1121,3 +1121,46 @@ fn test_011_05_the_supplemental_replays_are_execs_own() {
         );
     }
 }
+
+#[test]
+fn test_011_05_the_supplemental_request_conformance_is_decided_per_class() {
+    // T11S1D-103: exec's supplemental request conformance holds only when each of the six classes has a request
+    // finding of its own, as the core loop checks each case: a class whose exec launch the probe did not check leaves it
+    // NOT_RUN, never PASS on the other classes' findings.
+    let conforming = |classes: &[&str]| {
+        let mut conformance = probe::Conformance::default();
+        conformance.exec = Some(Box::new(probe::Conformance::of_findings(
+            classes.iter().map(|class| {
+                (
+                    *class,
+                    Finding::new(Part::Requests, Truth::Yes, format!("{class}: conforms")),
+                )
+            }),
+        )));
+        supplemental_exec(&conformance, "codex-cli 0.166.0")
+            .into_iter()
+            .find(|c| c.case == admission::REQUEST_CONFORMANCE)
+            .expect("the request conformance")
+    };
+    assert_eq!(conforming(&fixtures::CASES).status, SuiteStatus::Pass);
+    for missing in fixtures::CASES {
+        let classes: Vec<&str> = fixtures::CASES
+            .into_iter()
+            .filter(|c| *c != missing)
+            .collect();
+        let case = conforming(&classes);
+        assert_eq!(
+            case.status,
+            SuiteStatus::NotRun,
+            "{missing}: {:#?}",
+            case.findings
+        );
+        assert!(
+            case.findings
+                .iter()
+                .any(|f| f.truth == Truth::Unknown && f.detail.contains(missing)),
+            "{missing}: {:#?}",
+            case.findings
+        );
+    }
+}

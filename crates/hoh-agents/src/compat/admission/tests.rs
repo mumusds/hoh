@@ -511,3 +511,52 @@ fn test_011_05_the_diagnostic_lists_every_recorded_family_candidate_never_the_se
         );
     }
 }
+
+#[test]
+fn test_011_05_a_supplemental_not_run_never_admits_exec() {
+    // T11S1D-103: a supplemental case recorded NOT_RUN (the request conformance when `exec resume --help` timed out, a
+    // replay that could not be bound, or all seven) is no PASS: the supplemental group is NOT_RUN, exec stays
+    // unsupported with those cases listed NOT_RUN, and the App Server keeps its own admission.
+    let codex = probed_codex_app_server();
+    let full = |supplemental: SuiteStatus| {
+        let mut cases = with(core_cases(), group(Transport::AppServer, SuiteStatus::Pass));
+        cases.extend(group(Transport::Exec, SuiteStatus::Pass));
+        cases.extend(supplemental_group(supplemental));
+        cases
+    };
+    let replay_cancel = replay_case("cancel");
+    for (name, cases, not_run) in [
+        (
+            "the request conformance NOT_RUN",
+            set(
+                full(SuiteStatus::Pass),
+                REQUEST_CONFORMANCE,
+                SuiteStatus::NotRun,
+            ),
+            vec![REQUEST_CONFORMANCE.to_owned()],
+        ),
+        (
+            "a replay NOT_RUN",
+            set(full(SuiteStatus::Pass), &replay_cancel, SuiteStatus::NotRun),
+            vec![replay_cancel.clone()],
+        ),
+        (
+            "all seven NOT_RUN",
+            full(SuiteStatus::NotRun),
+            supplemental_cases(),
+        ),
+    ] {
+        assert_eq!(supplemental(&cases).status, SuiteStatus::NotRun, "{name}");
+        let admission = admission(Agent::Codex, &codex, cases);
+        let unverified = refused(&admission, Transport::Exec);
+        assert_eq!(unverified.not_run, not_run, "{name}");
+        assert!(
+            unverified.failed.is_empty() && unverified.missing.is_empty(),
+            "{name}"
+        );
+        assert!(
+            granted(&admission, Transport::AppServer).is_some(),
+            "{name}: the App Server keeps its own admission"
+        );
+    }
+}
