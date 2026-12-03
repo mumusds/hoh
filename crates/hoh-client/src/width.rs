@@ -15,9 +15,13 @@
 //! - There is no runtime path detection: the renderer always uses the intersection of the complete set of tables.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
+pub mod classify;
 mod observed;
+
+pub use classify::{CaseResult, CaseResults};
 
 /// The terminal paths every platform is measured on (CR-028 §4 four-path table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,14 +41,17 @@ pub const PATHS: [TerminalPath; 4] = [
 
 /// What one path measured for a cluster: the cells every layer of the path took, or that some layer could not
 /// present it safely (a standalone zero-width cluster, cells that depend on their neighbours, layers that disagree).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Measure {
     Cells(u16),
+    /// Unsafe overall, with validated per-case results derived from the four case snapshots (CR-048 decision 2).
+    UnsafeCases(Arc<CaseResults>),
+    /// Plain Unsafe with no validated per-case result (missing snapshot, union mismatch, or synthetic Unsafe).
     Unsafe,
 }
 
 /// A run of consecutive single code points `first..=last` that measured alike.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Range {
     pub first: u32,
     pub last: u32,
@@ -60,6 +67,30 @@ pub struct PathTable {
     pub ranges: Vec<Range>,
     /// Sequences of two code points or more.
     pub sequences: BTreeMap<String, Measure>,
+}
+
+impl PathTable {
+    /// Per-case results for `cluster` on this path, if validated snapshots were present.
+    pub fn case_results(&self, cluster: &str) -> Option<CaseResults> {
+        let mut chars = cluster.chars();
+        let measure = match (chars.next(), chars.next()) {
+            (Some(c), None) => {
+                let at = u32::from(c);
+                let i = self.ranges.partition_point(|r| r.last < at);
+                self.ranges
+                    .get(i)
+                    .filter(|r| r.first <= at)
+                    .map(|r| &r.measure)
+            }
+            (Some(_), Some(_)) => self.sequences.get(cluster),
+            (None, _) => None,
+        }?;
+        match measure {
+            Measure::Cells(n) if *n > 0 => Some(CaseResults::all_safe(*n)),
+            Measure::UnsafeCases(cases) => Some((**cases).clone()),
+            Measure::Cells(_) | Measure::Unsafe => None,
+        }
+    }
 }
 
 /// Why tables were refused.
@@ -102,7 +133,7 @@ pub fn expand(ranges: &[Range]) -> Result<Vec<(char, Measure)>, TableError> {
     for r in ranges {
         for at in r.first..=r.last {
             let c = char::from_u32(at).ok_or(TableError::NotAScalar { at })?;
-            out.push((c, r.measure));
+            out.push((c, r.measure.clone()));
         }
     }
     Ok(out)
@@ -112,15 +143,15 @@ pub fn expand(ranges: &[Range]) -> Result<Vec<(char, Measure)>, TableError> {
 /// measured alike share a range.
 pub fn compress(points: &[(char, Measure)]) -> Result<Vec<Range>, TableError> {
     let mut out: Vec<Range> = Vec::new();
-    for &(c, measure) in points {
-        let at = u32::from(c);
+    for (c, measure) in points {
+        let at = u32::from(*c);
         match out.last_mut() {
             Some(r) if at <= r.last => return Err(TableError::Unordered { at }),
-            Some(r) if at == r.last + 1 && r.measure == measure => r.last = at,
+            Some(r) if at == r.last + 1 && &r.measure == measure => r.last = at,
             _ => out.push(Range {
                 first: at,
                 last: at,
-                measure,
+                measure: measure.clone(),
             }),
         }
     }
@@ -418,7 +449,7 @@ mod tests {
             ranges,
             sequences: sequences
                 .iter()
-                .map(|(s, m)| ((*s).to_owned(), *m))
+                .map(|(s, m)| ((*s).to_owned(), m.clone()))
                 .collect(),
         }
     }
@@ -851,8 +882,8 @@ mod tests {
         changes: &[(usize, Option<Measure>)],
     ) -> Vec<Option<Measure>> {
         let mut out = base.to_vec();
-        for &(i, m) in changes {
-            out[i] = m;
+        for (i, m) in changes {
+            out[*i] = m.clone();
         }
         out
     }
@@ -861,12 +892,12 @@ mod tests {
     fn ranges_cut(points: &[Option<Measure>], cuts: &[u32]) -> Vec<Range> {
         let measured: Vec<(char, Measure)> = DOMAIN
             .zip(points)
-            .filter_map(|(at, m)| Some((char::from_u32(at)?, (*m)?)))
+            .filter_map(|(at, m)| Some((char::from_u32(at)?, m.clone()?)))
             .collect();
         let mut ranges = compress(&measured).unwrap();
         for &cut in cuts {
             if let Some(i) = ranges.iter().position(|r| r.first < cut && cut <= r.last) {
-                let whole = ranges[i];
+                let whole = ranges[i].clone();
                 ranges[i].last = cut - 1;
                 ranges.insert(
                     i + 1,
@@ -900,8 +931,8 @@ mod tests {
 
     /// The single-entry intersection: drawn as itself only where every table has the same measure of a cell or more.
     fn agreed(each: &[Option<Measure>]) -> Option<u16> {
-        match each[0] {
-            Some(Cells(n)) if n > 0 && each.iter().all(|m| *m == each[0]) => Some(n),
+        match &each[0] {
+            Some(Cells(n)) if *n > 0 && each.iter().all(|m| m == &each[0]) => Some(*n),
             _ => None,
         }
     }
@@ -936,7 +967,7 @@ mod tests {
                         sequences: SEQUENCES
                             .iter()
                             .zip(&sequences[i])
-                            .filter_map(|(s, m)| Some(((*s).to_owned(), (*m)?)))
+                            .filter_map(|(s, m)| Some(((*s).to_owned(), m.clone()?)))
                             .collect(),
                     })
                     .collect();
@@ -945,14 +976,16 @@ mod tests {
                 let mut zero_agreed = false;
                 for (k, at) in DOMAIN.enumerate() {
                     let c = char::from_u32(at).unwrap();
-                    let each: Vec<Option<Measure>> = measured.iter().map(|m| m[k]).collect();
+                    let each: Vec<Option<Measure>> =
+                        measured.iter().map(|m| m[k].clone()).collect();
                     let want = agreed(&each);
                     prop_assert_eq!(x.cells(&c.to_string()), want, "at U+{:04X}", at);
                     zero_agreed |= each.iter().all(|m| *m == Some(Cells(0)));
                 }
                 let (mut sequence_drawn, mut sequence_zero_agreed) = (false, false);
                 for (k, s) in SEQUENCES.iter().enumerate() {
-                    let each: Vec<Option<Measure>> = sequences.iter().map(|m| m[k]).collect();
+                    let each: Vec<Option<Measure>> =
+                        sequences.iter().map(|m| m[k].clone()).collect();
                     let want = agreed(&each);
                     prop_assert_eq!(x.cells(s), want, "sequence {:?}", s);
                     sequence_drawn |= want.is_some();

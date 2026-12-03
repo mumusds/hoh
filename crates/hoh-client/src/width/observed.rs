@@ -1,6 +1,11 @@
-//! Loading the canonical observation tables without introducing a width oracle into the client.
+//! Loading the canonical observation tables and deriving per-case results using the shared
+//! `classify` predicates (CR-028 §4 rule 2, CR-048 decisions 1 and 2). No width oracle lives here.
+
+use super::classify::{CANONICAL_CASES, Case, CaseResults, Observation, RULER, classify_cases};
 use super::{Measure, PathTable, Range, TableError, TerminalPath};
 use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Deserialize)]
 struct Input {
@@ -14,66 +19,26 @@ struct Input {
     ranges: Vec<InputRange>,
     sequences: Vec<InputSequence>,
 }
-#[derive(Deserialize)]
-struct Observation {
-    cells: Option<u16>,
-    unsafe_reasons: Vec<String>,
-    cases: Vec<Case>,
-}
-// Deserialize the observation shape, without reimplementing the terminal's safety classifier in the client.
-#[derive(Deserialize)]
-struct Case {
-    start: [u16; 2],
-    copies: u16,
-    #[serde(rename = "before_ruler")]
-    _before: Stage,
-    #[serde(rename = "after_ruler")]
-    _after: Stage,
-}
-#[derive(Deserialize)]
-struct Stage {
-    #[serde(rename = "outer")]
-    _outer: Screen,
-    #[serde(rename = "pane")]
-    _pane: Option<Pane>,
-    #[serde(rename = "dsr")]
-    _dsr: Option<[u16; 2]>,
-}
-#[derive(Deserialize)]
-struct Screen {
-    #[serde(rename = "cursor")]
-    _cursor: [u16; 2],
-    #[serde(rename = "cells")]
-    _cells: Vec<(u16, u16, Vec<i64>, bool, bool)>,
-}
-#[derive(Deserialize)]
-struct Pane {
-    #[serde(rename = "origin")]
-    _origin: [u16; 2],
-    #[serde(rename = "cursor")]
-    _cursor: [u16; 2],
-    #[serde(rename = "rows")]
-    _rows: Vec<Vec<i64>>,
-}
 
 fn check_cases(cases: &[Case]) -> Result<(), TableError> {
-    let expected = [([1, 0], 1), ([1, 5], 1), ([1, 5], 2), ([1, 127], 1)];
-    if cases.len() != expected.len()
+    if cases.len() != CANONICAL_CASES.len()
         || cases
             .iter()
-            .zip(expected)
+            .zip(CANONICAL_CASES)
             .any(|(case, (start, copies))| case.start != start || case.copies != copies)
     {
         return Err(invalid("missing or invalid measurement cases"));
     }
     Ok(())
 }
+
 #[derive(Deserialize)]
 struct InputRange {
     first: u32,
     last: u32,
     observation: usize,
 }
+
 #[derive(Deserialize)]
 struct InputSequence {
     item: Vec<u32>,
@@ -84,9 +49,145 @@ fn invalid(reason: impl Into<String>) -> TableError {
     TableError::InvalidMeasurements(reason.into())
 }
 
+/// Metadata precomputed once per deduplicated observation entry in a canonical table.
+struct PreparedObservation {
+    observation: Observation,
+    reason_set: BTreeSet<String>,
+    /// Code points that are compared by literal value inside `classify_cases` (`' '`, `'L'`, ruler
+    /// digits, or any positive scalar token present in the observation's snapshots). Any two
+    /// scalars outside this set behave identically under `classify_cases`.
+    sensitive: BTreeSet<u32>,
+    /// Cached result for any single-scalar item outside `sensitive`.
+    generic_single: Option<Measure>,
+    /// Cached results for multi-scalar sequences of distinct non-sensitive scalars, keyed by length.
+    generic_seq: BTreeMap<usize, Measure>,
+}
+
+impl PreparedObservation {
+    fn new(observation: Observation) -> Result<Self, TableError> {
+        check_cases(&observation.cases)?;
+        match (observation.cells, observation.unsafe_reasons.is_empty()) {
+            (Some(cells), true) if cells > 0 => {}
+            (None, false) if observation.unsafe_reasons.iter().all(|s| !s.is_empty()) => {}
+            _ => return Err(invalid("inconsistent safe measurement or Unsafe reason")),
+        }
+        let reason_set: BTreeSet<String> = observation.unsafe_reasons.iter().cloned().collect();
+        let mut sensitive = BTreeSet::new();
+        sensitive.insert(u32::from(' '));
+        sensitive.insert(u32::from('L'));
+        for ch in RULER.chars() {
+            sensitive.insert(u32::from(ch));
+        }
+        for case in &observation.cases {
+            for stage in [&case.before_ruler, &case.after_ruler] {
+                for cell in &stage.outer.cells {
+                    for &token in &cell.2 {
+                        if let Ok(cp) = u32::try_from(token) {
+                            sensitive.insert(cp);
+                        }
+                    }
+                }
+                if let Some(pane) = &stage.pane {
+                    for row in &pane.rows {
+                        for &token in row {
+                            if let Ok(cp) = u32::try_from(token) {
+                                sensitive.insert(cp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            observation,
+            reason_set,
+            sensitive,
+            generic_single: None,
+            generic_seq: BTreeMap::new(),
+        })
+    }
+
+    /// Derive the `Measure` (with per-case `CaseResults` when snapshots match) for `item`.
+    /// If snapshots fail to decode or the union of per-case reasons differs from the table's
+    /// merged `unsafe_reasons` (or `cells` disagrees), no per-case result is kept and the item
+    /// is treated as plain `Measure::Unsafe` (CR-048 decision 2).
+    fn classify_item(&self, item: &[u32]) -> Measure {
+        let Ok(classified) = classify_cases(&self.observation.cases, item) else {
+            return Measure::Unsafe;
+        };
+        if classified.cases.len() != 4 {
+            return Measure::Unsafe;
+        }
+        let classified_set: BTreeSet<String> = classified.unsafe_reasons.into_iter().collect();
+        if classified_set != self.reason_set || classified.cells != self.observation.cells {
+            return Measure::Unsafe;
+        }
+        let mut iter = classified.cases.into_iter();
+        let (Some(start), Some(non_zero), Some(concatenation), Some(last_column)) =
+            (iter.next(), iter.next(), iter.next(), iter.next())
+        else {
+            return Measure::Unsafe;
+        };
+        let case_results = CaseResults {
+            start,
+            non_zero,
+            concatenation,
+            last_column,
+        };
+        if !case_results.is_well_formed() {
+            return Measure::Unsafe;
+        }
+        match self.observation.cells {
+            Some(cells) if cells > 0 && !case_results.has_any_unsafe() => Measure::Cells(cells),
+            None if case_results.has_any_unsafe() => Measure::UnsafeCases(Arc::new(case_results)),
+            _ => Measure::Unsafe,
+        }
+    }
+
+    fn measure_generic_single(&mut self, sample: u32) -> Measure {
+        if let Some(cached) = &self.generic_single {
+            return cached.clone();
+        }
+        let computed = self.classify_item(&[sample]);
+        self.generic_single = Some(computed.clone());
+        computed
+    }
+
+    fn measure_sequence(&mut self, item: &[u32]) -> Measure {
+        // Distinct scalars outside `sensitive` are isomorphic under `classify_cases`.
+        let mut distinct_non_sensitive = true;
+        for (idx, &cp) in item.iter().enumerate() {
+            if self.sensitive.contains(&cp) || item[..idx].contains(&cp) {
+                distinct_non_sensitive = false;
+                break;
+            }
+        }
+        if distinct_non_sensitive {
+            if let Some(cached) = self.generic_seq.get(&item.len()) {
+                return cached.clone();
+            }
+            let computed = self.classify_item(item);
+            self.generic_seq.insert(item.len(), computed.clone());
+            return computed;
+        }
+        self.classify_item(item)
+    }
+}
+
+fn push_range(ranges: &mut Vec<Range>, first: u32, last: u32, measure: Measure) {
+    match ranges.last_mut() {
+        Some(prev) if prev.last + 1 == first && prev.measure == measure => prev.last = last,
+        _ => ranges.push(Range {
+            first,
+            last,
+            measure,
+        }),
+    }
+}
+
 impl PathTable {
-    /// Load a canonical S4a table. Observation details remain in the input artifact; the client consumes only the
-    /// safe measured span and validates ranges, sequences, observation references and explicit Unsafe entries.
+    /// Load a canonical S4a table, keeping every validation check and deriving per-case results
+    /// from the recorded per-case snapshots with the shared `classify` predicates (CR-048 decision 2).
     pub fn from_measurements_json(bytes: &[u8]) -> Result<Self, TableError> {
         let input: Input = serde_json::from_slice(bytes).map_err(|err| invalid(err.to_string()))?;
         if input.schema_version != "1.0" || input.platform.is_empty() {
@@ -108,54 +209,70 @@ impl PathTable {
             "ssh-tmux" => TerminalPath::SshTmux,
             _ => return Err(invalid("unknown terminal path")),
         };
-        let observations = input
+        let mut observations = input
             .observations
             .into_iter()
-            .map(|value| {
-                check_cases(&value.cases)?;
-                match (value.cells, value.unsafe_reasons.is_empty()) {
-                    (Some(cells), true) if cells > 0 => Ok(Measure::Cells(cells)),
-                    (None, false) if value.unsafe_reasons.iter().all(|s| !s.is_empty()) => {
-                        Ok(Measure::Unsafe)
-                    }
-                    _ => Err(invalid("inconsistent safe measurement or Unsafe reason")),
-                }
-            })
+            .map(PreparedObservation::new)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut used = std::collections::BTreeSet::new();
-        let mut measure = |reference: usize| {
-            used.insert(reference);
-            observations
-                .get(reference)
-                .copied()
-                .ok_or_else(|| invalid("unknown observation reference"))
-        };
-        let ranges = input
-            .ranges
-            .into_iter()
-            .map(|r| {
-                Ok(Range {
-                    first: r.first,
-                    last: r.last,
-                    measure: measure(r.observation)?,
-                })
-            })
-            .collect::<Result<Vec<_>, TableError>>()?;
+        let mut used = BTreeSet::new();
+
+        // Check raw input ranges for ordering and scalar validity before splitting around sensitive scalars.
+        let mut raw_ranges = Vec::with_capacity(input.ranges.len());
+        for r in &input.ranges {
+            if r.observation >= observations.len() {
+                return Err(invalid("unknown observation reference"));
+            }
+            raw_ranges.push(Range {
+                first: r.first,
+                last: r.last,
+                measure: Measure::Unsafe,
+            });
+        }
+        super::check(&raw_ranges)?;
+
+        let mut ranges = Vec::with_capacity(input.ranges.len());
+        for r in input.ranges {
+            used.insert(r.observation);
+            let obs = observations
+                .get_mut(r.observation)
+                .ok_or_else(|| invalid("unknown observation reference"))?;
+            let splits: Vec<u32> = obs.sensitive.range(r.first..=r.last).copied().collect();
+            let mut cursor = r.first;
+            for &special in &splits {
+                if cursor < special {
+                    let m = obs.measure_generic_single(cursor);
+                    push_range(&mut ranges, cursor, special - 1, m);
+                }
+                let m = obs.classify_item(&[special]);
+                push_range(&mut ranges, special, special, m);
+                cursor = special.saturating_add(1);
+                if special == r.last {
+                    break;
+                }
+            }
+            if cursor <= r.last && (splits.last().copied() != Some(r.last)) {
+                let m = obs.measure_generic_single(cursor);
+                push_range(&mut ranges, cursor, r.last, m);
+            }
+        }
         super::check(&ranges)?;
-        let mut sequences = std::collections::BTreeMap::new();
+
+        let mut sequences = BTreeMap::new();
         for sequence in input.sequences {
             if sequence.item.len() < 2 {
                 return Err(invalid("sequence has fewer than two code points"));
             }
             let text = sequence
                 .item
-                .into_iter()
-                .map(|cp| char::from_u32(cp).ok_or(TableError::NotAScalar { at: cp }))
+                .iter()
+                .map(|&cp| char::from_u32(cp).ok_or(TableError::NotAScalar { at: cp }))
                 .collect::<Result<String, _>>()?;
-            if sequences
-                .insert(text, measure(sequence.observation)?)
-                .is_some()
-            {
+            used.insert(sequence.observation);
+            let obs = observations
+                .get_mut(sequence.observation)
+                .ok_or_else(|| invalid("unknown observation reference"))?;
+            let measure = obs.measure_sequence(&sequence.item);
+            if sequences.insert(text, measure).is_some() {
                 return Err(invalid("duplicate sequence"));
             }
         }
@@ -175,7 +292,8 @@ impl PathTable {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::width::{Measure, TerminalPath, expand};
+    use crate::width::classify::classify;
+    use crate::width::{CaseResult, CaseResults, Measure, TerminalPath, expand};
     use serde_json::{Value, json};
 
     fn fixture() -> Value {
@@ -186,9 +304,12 @@ mod tests {
             "raw_file":"raw/direct.jsonl.gz", "repetitions":2,
             "raw_key":"hex code points"});
         let stage = json!({"outer":{"cursor":[1,1],"cells":[]},"pane":null,"dsr":null});
-        let cases: Vec<_> = [(0,1),(5,1),(5,2),(127,1)].into_iter().map(|(col,copies)| {
-            json!({"start":[1,col],"copies":copies,"before_ruler":stage,"after_ruler":stage})
-        }).collect();
+        let cases: Vec<_> = [(0, 1), (5, 1), (5, 2), (127, 1)]
+            .into_iter()
+            .map(|(col, copies)| {
+                json!({"start":[1,col],"copies":copies,"before_ruler":stage,"after_ruler":stage})
+            })
+            .collect();
         for observation in value["observations"].as_array_mut().unwrap() {
             observation["cases"] = json!(cases);
         }
@@ -300,4 +421,271 @@ mod tests {
     mutation_test!(reject_truncated_cases, "truncated-cases");
     mutation_test!(reject_empty_table, "empty");
     mutation_test!(reject_unreferenced_observations, "unreferenced");
+
+    #[test]
+    fn per_case_results_are_derived_from_committed_snapshots_for_all_four_cases() {
+        let tmux_bytes = include_bytes!(
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
+        );
+        let direct_bytes = include_bytes!(
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
+        );
+        let tmux = PathTable::from_measurements_json(tmux_bytes).unwrap();
+        let direct = PathTable::from_measurements_json(direct_bytes).unwrap();
+
+        // Safe items keep all four cases Safe(span).
+        assert_eq!(tmux.case_results("a"), Some(CaseResults::all_safe(1)));
+        assert_eq!(tmux.case_results("中"), Some(CaseResults::all_safe(2)));
+        assert_eq!(tmux.case_results("🙂"), Some(CaseResults::all_safe(2)));
+        assert_eq!(
+            direct.case_results("✈\u{fe0f}"),
+            Some(CaseResults::all_safe(2))
+        );
+
+        // Last-column-only unsafe on tmux: start/non-zero/concatenation Safe(2), last_column Unsafe.
+        let plane = tmux.case_results("✈\u{fe0f}").unwrap();
+        assert_eq!(plane.start, CaseResult::Safe(2));
+        assert_eq!(plane.non_zero, CaseResult::Safe(2));
+        assert_eq!(plane.concatenation, CaseResult::Safe(2));
+        match &plane.last_column {
+            CaseResult::Unsafe(reasons) => {
+                assert!(reasons.iter().any(|r| r == "last-column-span-drift"));
+            }
+            other => panic!("expected last_column Unsafe for plane on tmux, got {other:?}"),
+        }
+
+        // Concatenation-only unsafe on tmux: start/non-zero/last_column Safe(4), concatenation Unsafe.
+        let thumb = tmux.case_results("👍🏻").unwrap();
+        assert_eq!(thumb.start, CaseResult::Safe(4));
+        assert_eq!(thumb.non_zero, CaseResult::Safe(4));
+        assert_eq!(thumb.last_column, CaseResult::Safe(4));
+        match &thumb.concatenation {
+            CaseResult::Unsafe(reasons) => {
+                assert!(reasons.iter().any(|r| r == "neighbour-dependent-span"));
+            }
+            other => panic!("expected concatenation Unsafe for thumb on tmux, got {other:?}"),
+        }
+
+        // Regional indicator pair on tmux: start/non-zero Safe(2), concatenation & last_column Unsafe.
+        let flag = tmux.case_results("🇺🇸").unwrap();
+        assert_eq!(flag.start, CaseResult::Safe(2));
+        assert_eq!(flag.non_zero, CaseResult::Safe(2));
+        assert!(matches!(flag.concatenation, CaseResult::Unsafe(_)));
+        assert!(matches!(flag.last_column, CaseResult::Unsafe(_)));
+
+        // ZWJ on tmux: all four cases Unsafe.
+        let tech = tmux.case_results("👩\u{200d}💻").unwrap();
+        assert!(matches!(tech.start, CaseResult::Unsafe(_)));
+        assert!(matches!(tech.non_zero, CaseResult::Unsafe(_)));
+        assert!(matches!(tech.concatenation, CaseResult::Unsafe(_)));
+        assert!(matches!(tech.last_column, CaseResult::Unsafe(_)));
+    }
+
+    #[test]
+    fn union_mismatch_or_bad_snapshot_gives_no_per_case_result_and_plain_unsafe() {
+        let tmux_raw: Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
+        ))
+        .unwrap();
+
+        // Find the observation index of ✈️ (U+2708 U+FE0F) in tmux.json.
+        let plane_obs = tmux_raw["sequences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["item"] == json!([0x2708, 0xFE0F]))
+            .unwrap()["observation"]
+            .as_u64()
+            .unwrap() as usize;
+
+        // Fault 1: merged unsafe_reasons differs from the union of per-case reasons.
+        let mut mismatch_unsafe = tmux_raw.clone();
+        mismatch_unsafe["observations"][plane_obs]["unsafe_reasons"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("extra-unobserved-reason"));
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&mismatch_unsafe).unwrap())
+                .unwrap();
+        assert_eq!(loaded.case_results("✈\u{fe0f}"), None);
+        assert_eq!(loaded.sequences.get("✈\u{fe0f}"), Some(&Measure::Unsafe));
+
+        // Fault 2: snapshot contains an invalid item token (-99) so classify cannot decode it.
+        let mut bad_snapshot = tmux_raw.clone();
+        bad_snapshot["observations"][plane_obs]["cases"][0]["before_ruler"]["outer"]["cells"][0]
+            [2] = json!([-99]);
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&bad_snapshot).unwrap()).unwrap();
+        assert_eq!(loaded.case_results("✈\u{fe0f}"), None);
+        assert_eq!(loaded.sequences.get("✈\u{fe0f}"), Some(&Measure::Unsafe));
+
+        // Fault 3: table claims Safe (cells=1, unsafe_reasons=[]), but snapshot fails classify.
+        let a_obs = tmux_raw["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["first"].as_u64().unwrap() <= 65 && 65 <= r["last"].as_u64().unwrap())
+            .unwrap()["observation"]
+            .as_u64()
+            .unwrap() as usize;
+        let mut mismatch_safe = tmux_raw;
+        mismatch_safe["observations"][a_obs]["cases"][0]["before_ruler"]["outer"]["cells"] =
+            json!([]);
+        let loaded =
+            PathTable::from_measurements_json(&serde_json::to_vec(&mismatch_safe).unwrap())
+                .unwrap();
+        assert_eq!(loaded.case_results("A"), None);
+        let a_measure = expand(&loaded.ranges)
+            .unwrap()
+            .into_iter()
+            .find(|(c, _)| *c == 'A')
+            .unwrap()
+            .1;
+        assert_eq!(a_measure, Measure::Unsafe);
+    }
+
+    #[test]
+    fn reclassifying_all_committed_snapshots_matches_all_four_tables_byte_for_byte() {
+        #[derive(serde::Serialize)]
+        struct CanonicalTable<'a> {
+            schema_version: &'a str,
+            platform: &'a str,
+            path: &'a str,
+            raw_file: &'a str,
+            raw_key: &'a str,
+            repetitions: u16,
+            observations: Vec<Value>,
+            ranges: &'a [CanonicalRange],
+            sequences: &'a [CanonicalSequence],
+        }
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct CanonicalRange {
+            first: u32,
+            last: u32,
+            observation: usize,
+        }
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct CanonicalSequence {
+            item: Vec<u32>,
+            observation: usize,
+        }
+        #[derive(serde::Deserialize)]
+        struct CanonicalInput {
+            schema_version: String,
+            platform: String,
+            path: String,
+            raw_file: String,
+            raw_key: String,
+            repetitions: u16,
+            observations: Vec<Observation>,
+            ranges: Vec<CanonicalRange>,
+            sequences: Vec<CanonicalSequence>,
+        }
+
+        let committed: [(&str, &[u8]); 4] = [
+            (
+                "direct",
+                include_bytes!(
+                    "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/direct.json"
+                ),
+            ),
+            (
+                "ssh",
+                include_bytes!(
+                    "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh.json"
+                ),
+            ),
+            (
+                "tmux",
+                include_bytes!(
+                    "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/tmux.json"
+                ),
+            ),
+            (
+                "ssh-tmux",
+                include_bytes!(
+                    "../../../../tests/fixtures/terminal-width/ubuntu-26.04-x86_64/ssh-tmux.json"
+                ),
+            ),
+        ];
+
+        for (name, bytes) in committed {
+            let input: CanonicalInput = serde_json::from_slice(bytes).unwrap();
+            let loaded = PathTable::from_measurements_json(bytes).unwrap();
+
+            // Re-run classify() over every deduplicated observation using an actual item that references it,
+            // plus verify every single sequence and range endpoint individually.
+            let mut rep_item: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+            for r in &input.ranges {
+                rep_item
+                    .entry(r.observation)
+                    .or_insert_with(|| vec![r.first]);
+                for cp in [r.first, r.last] {
+                    let obs = &input.observations[r.observation];
+                    let actual = classify(obs.cases.clone(), &[cp]).unwrap();
+                    assert_eq!(
+                        actual, *obs,
+                        "{name}: single code point U+{cp:04X} reclassified differently"
+                    );
+                    let s = char::from_u32(cp).unwrap().to_string();
+                    assert!(
+                        loaded.case_results(&s).is_some(),
+                        "{name}: loaded table lost per-case results for U+{cp:04X}"
+                    );
+                }
+            }
+            for seq in &input.sequences {
+                rep_item
+                    .entry(seq.observation)
+                    .or_insert_with(|| seq.item.clone());
+                let obs = &input.observations[seq.observation];
+                let actual = classify(obs.cases.clone(), &seq.item).unwrap();
+                assert_eq!(
+                    actual, *obs,
+                    "{name}: sequence {:04X?} reclassified differently",
+                    seq.item
+                );
+                let text: String = seq
+                    .item
+                    .iter()
+                    .map(|&cp| char::from_u32(cp).unwrap())
+                    .collect();
+                assert!(
+                    loaded.case_results(&text).is_some(),
+                    "{name}: loaded table lost per-case results for sequence {:04X?}",
+                    seq.item
+                );
+            }
+            // Replace every observation with its fresh classify() output and confirm byte-identical JSON.
+            let mut fresh_obs = Vec::with_capacity(input.observations.len());
+            for (idx, obs) in input.observations.iter().enumerate() {
+                let item = rep_item.get(&idx).unwrap();
+                let fresh = classify(obs.cases.clone(), item).unwrap();
+                assert_eq!(&fresh, obs, "{name}: observation {idx} drifted");
+                fresh_obs.push(serde_json::to_value(&fresh).unwrap());
+            }
+            let rebuilt = CanonicalTable {
+                schema_version: &input.schema_version,
+                platform: &input.platform,
+                path: &input.path,
+                raw_file: &input.raw_file,
+                raw_key: &input.raw_key,
+                repetitions: input.repetitions,
+                observations: fresh_obs,
+                ranges: &input.ranges,
+                sequences: &input.sequences,
+            };
+            let mut reencoded = serde_json::to_vec(&rebuilt).unwrap();
+            reencoded.push(b'\n');
+            assert_eq!(
+                reencoded.len(),
+                bytes.len(),
+                "{name}: reclassified table length differs"
+            );
+            assert!(
+                reencoded == bytes,
+                "{name}: reclassified table is not byte-identical to committed table"
+            );
+        }
+    }
 }
