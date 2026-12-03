@@ -9071,6 +9071,39 @@ fn s5_team_view_draws_no_summary_band_collapsed_or_expanded() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// AC-010-01 then-clauses 「默认一个主区」「项目」「输入/statusline」(ADR-041 decision 72;
+/// M4T02S5-102, diagnostic on TestBackend): the attached Workspace frame at 120×32 is one main
+/// area (the top bar's layout label is `布局 主区`, no detail column), its top bar names the
+/// project, the Run and the baseline, and the editor row and the status line are the last two
+/// rows. The S5 PTY scenario asserts none of these on the real screen (decision 72).
+#[test]
+fn s5_workspace_frame_has_one_main_area_the_project_the_input_and_the_statusline() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let app = s5_attached(dir.path(), serde_json::Value::Null);
+    let shown = screen(&app, 120, 32);
+    let rows: Vec<String> = shown.iter().map(|r| r.trim_end().to_owned()).collect();
+    let mut failures = Vec::new();
+    let top = &rows[0];
+    if !top.starts_with("布局 主区 │ HoH │ demo │ 模式 ") {
+        failures.push(format!("top bar: {top:?}"));
+    }
+    for want in ["run R ", "baseline aaaaaaaaaaaa"] {
+        if !top.contains(want) {
+            failures.push(format!("top bar lacks {want:?}: {top:?}"));
+        }
+    }
+    if top.contains("主区+详情") || top.contains("三列") {
+        failures.push(format!("not one main area: {top:?}"));
+    }
+    if !shown[30].starts_with("> ") {
+        failures.push(format!("editor row: {:?}", rows[30]));
+    }
+    if !rows[31].contains("Enter 发送") {
+        failures.push(format!("status line: {:?}", rows[31]));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// AC-010-01 (one then-clause, diagnostic on TestBackend): the baseline detail shows this Run's
 /// run_baseline B0 and the project baseline B with its source; the top bar keeps B before,
 /// during and after it, and Esc returns.
