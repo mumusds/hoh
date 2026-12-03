@@ -34,6 +34,18 @@ impl Conformance {
         self.cases.entry(case.to_owned()).or_default().push(finding);
     }
 
+    /// A conformance of `findings`, each of its case, for tests of what the suite makes of one.
+    #[cfg(test)]
+    pub(crate) fn of_findings<'a>(
+        findings: impl IntoIterator<Item = (&'a str, Finding)>,
+    ) -> Conformance {
+        let mut conformance = Conformance::default();
+        for (case, finding) in findings {
+            conformance.push(case, finding);
+        }
+        conformance
+    }
+
     /// `other`'s findings added to this one's.
     pub(super) fn merge(&mut self, other: Conformance) {
         for (case, findings) in other.cases {
