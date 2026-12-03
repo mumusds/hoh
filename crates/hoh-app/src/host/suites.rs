@@ -376,6 +376,7 @@ impl Suites {
                 &format!("{}.{}", std::process::id(), self.publications),
             ),
             now: self.clock.now(),
+            public_selection: public_selection(&result),
         };
         match self.shared.store.publish_suite(publication).await {
             Ok(Published::Replaced(manifest)) => {
@@ -412,5 +413,92 @@ impl Suites {
                 });
             }
         }
+    }
+}
+
+/// The family selection of each public group a run computed (docs/adr/ADR-043.md decision 3): the detail of every
+/// `public_stream/<transport>/<family or _unselected>/family_selection` case, as JSON (verbatim when it is not JSON).
+fn public_selection(result: &SuiteResult) -> Vec<Value> {
+    use hoh_agents::compat::public;
+    let suffix = format!("/{}", public::FAMILY_SELECTION);
+    result
+        .cases
+        .iter()
+        .filter(|c| public::is_public(&c.case) && c.case.ends_with(&suffix))
+        .filter_map(|c| c.of(suite::Part::Public).next())
+        .map(|f| {
+            serde_json::from_str(&f.detail).unwrap_or_else(|_| Value::String(f.detail.clone()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hoh_agents::compat::suite::{CaseResult, Finding, Part, Truth};
+    use hoh_agents::compat::{AgentEntry, Suite, SuiteStatus, Transport, public};
+
+    #[test]
+    fn test_027_01_a_publication_carries_each_groups_family_selection() {
+        // decision 3: each public group's selection (its transport, hit set, implementation and suite set) goes with
+        // the suite's completion event, a sentinel's empty hit set too; no other case's detail does.
+        let implementation = "2".repeat(64);
+        let detail = |transport, hits: &[String]| {
+            public::selection_detail(transport, hits, &implementation, &"5".repeat(64))
+        };
+        let case = |name: String, status, detail: String| CaseResult {
+            case: name,
+            status,
+            findings: vec![Finding::new(Part::Public, Truth::Yes, detail)],
+        };
+        let entry = AgentEntry {
+            cli_version: "codex-cli 0.171.0".to_owned(),
+            launcher_path: "/opt/bin/codex".to_owned(),
+            launcher_sha256: "1".repeat(64),
+            implementation_path: "/opt/lib/codex".to_owned(),
+            implementation_sha256: implementation.clone(),
+            transport: Transport::AppServer,
+            help_sha256: "3".repeat(64),
+            schema_sha256: Some("4".repeat(64)),
+            capabilities: BTreeMap::new(),
+            suite: Suite {
+                status: SuiteStatus::Pass,
+                fixture_set_sha256: "5".repeat(64),
+                run_at: None,
+                cases: None,
+            },
+        };
+        let result = SuiteResult {
+            entry,
+            cases: vec![
+                case("tool".to_owned(), SuiteStatus::Pass, "replayed".to_owned()),
+                case(
+                    public::case_name(
+                        Transport::AppServer,
+                        "codex-app-server-v1",
+                        public::FAMILY_SELECTION,
+                    ),
+                    SuiteStatus::Pass,
+                    detail(Transport::AppServer, &["codex-app-server-v1".to_owned()]),
+                ),
+                case(
+                    public::case_name(Transport::AppServer, "codex-app-server-v1", "message"),
+                    SuiteStatus::Pass,
+                    "1 part(s) as expected".to_owned(),
+                ),
+                case(
+                    public::case_name(Transport::Exec, public::SENTINEL, public::FAMILY_SELECTION),
+                    SuiteStatus::NotRun,
+                    detail(Transport::Exec, &[]),
+                ),
+            ],
+        };
+        let kept = public_selection(&result);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(kept[0]["transport"], "app-server");
+        assert_eq!(kept[0]["hits"], serde_json::json!(["codex-app-server-v1"]));
+        assert_eq!(kept[1]["transport"], "exec");
+        assert_eq!(kept[1]["hits"], serde_json::json!([]));
+        assert_eq!(kept[1]["implementation_sha256"], implementation.as_str());
     }
 }

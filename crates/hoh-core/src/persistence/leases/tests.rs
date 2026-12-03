@@ -622,6 +622,7 @@ fn publish(
             base,
             files: crate::compat_manifest::Files::of(dir.path(), "test"),
             now: at(60),
+            public_selection: Vec::new(),
         },
         &crate::persistence::writer::Ctx::quiet(),
     )
