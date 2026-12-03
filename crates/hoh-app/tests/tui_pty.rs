@@ -6739,3 +6739,675 @@ fn s4_marked_big_draft() -> (String, Vec<u8>) {
     paste.extend_from_slice(b"\x1b[201~");
     (draft, paste)
 }
+
+/// AC-010-01's ui.task sub-cases (CR-028 C3) read back through the real read model and the TUI.
+/// Only the ordering inputs the done_when allows are seeded, by SQL, into this test's own
+/// project while its host is stopped (missing / unparseable started_at, no unique RUNNING
+/// Attempt, all unknown, and the fixed equal started_at); the Runs come from StartRun on the real
+/// host. The SQL, the seeded rows and max(seq) are written beside the world and to stderr. The
+/// host is started again, rebuilds its UI index from those facts through the production backfill,
+/// and getRun at one H gives ui.task, compared with the winners written here from the rule
+/// (parsed UTC instant descending, then task_id ascending; unknown after known, unknown among
+/// themselves by task_id; no RUNNING Task: null). Each Run is then attached in a 120×32 PTY: the
+/// Task drawer names the same ui.task at the same H and lists every Task of the tasks route;
+/// opening it and returning posts nothing and adds no Task or Attempt. The retry sub-case (a new
+/// Attempt after a failed one) needs the runner and is not here (S5 plan R2).
+#[test]
+fn s5_ui_task_orderings_seeded_at_a_stopped_host_read_back_through_getrun_and_the_task_drawer() -> R
+{
+    use serde_json::json;
+    let world = world::World::named("s5-ui-task")?;
+    world.commit_project(&world::fixture_spec())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    // 1. The sub-case Runs, by StartRun on the real host.
+    let host = runtime.block_on(world.start_plain_host(None))?;
+    let started = (|| -> R<Vec<String>> {
+        let mut runs = Vec::new();
+        for case in ["tie", "unknown-last", "all-unknown", "none-running"] {
+            let body = json!({"schema_version":"1.0","command_id":format!("s5-{case}"),
+                "idempotency_key":format!("s5-{case}"),"expected_revision":0,"kind":"StartRun",
+                "run_id":null,"payload":{"goal":case,"mode":"BUILD","interactive":true}});
+            let (status, accepted) =
+                runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+            assert_eq!(status, 202, "{accepted}");
+            runs.push(accepted["run_id"].as_str().ok_or("run_id")?.to_owned());
+        }
+        Ok(runs)
+    })();
+    // The UI index generation serving before the seed: the seeded events are holes in it, so the
+    // read model is the seed's only after the host's hole repair built a later generation.
+    let generation_before = match &started {
+        Ok(runs) => {
+            let (_, snapshot) = runtime.block_on(world::exchange(
+                &host,
+                "GET",
+                &format!("/v1/runs/{}", runs[0]),
+                None,
+            ))?;
+            snapshot["projection"]["ui"]["index_status"]["generation"]
+                .as_i64()
+                .ok_or("generation before the seed")?
+        }
+        Err(_) => 0,
+    };
+    runtime.block_on(host.shutdown());
+    let runs = started?;
+    assert!(
+        world.hosts()?.is_empty(),
+        "the host is stopped before seeding"
+    );
+    let [tie, unknown, all, none] = [&runs[0], &runs[1], &runs[2], &runs[3]];
+    // 2. The ordering inputs, seeded while the host is stopped. Every Task is born by a
+    // plan.imported and every Attempt moved by an attempt.moved, as the UI reducer reads them;
+    // started_at lives in attempts (the write-once start fact the reducer reads).
+    let spec = world.seed_spec()?;
+    let tasks: [(&str, &str, &str); 14] = [
+        (tie, "tie-b", "RUNNING"),
+        (tie, "tie-a", "RUNNING"),
+        (tie, "tie-c", "RUNNING"),
+        (unknown, "u-a", "RUNNING"),
+        (unknown, "u-b", "RUNNING"),
+        (unknown, "u-c", "RUNNING"),
+        (unknown, "u-d", "RUNNING"),
+        (unknown, "z-known", "RUNNING"),
+        (all, "w-c", "RUNNING"),
+        (all, "w-a", "RUNNING"),
+        (all, "w-b", "RUNNING"),
+        (none, "n-a", "READY"),
+        (none, "n-b", "CANCELLED"),
+        (none, "n-c", "READY"),
+    ];
+    // (attempt, task, state, started_at)
+    let attempts: [(&str, &str, &str, Option<&str>); 12] = [
+        ("tie-b/a1", "tie-b", "RUNNING", Some("2026-12-01T10:00:00Z")),
+        ("tie-a/a1", "tie-a", "RUNNING", Some("2026-12-01T10:00:00Z")),
+        ("tie-c/a1", "tie-c", "RUNNING", Some("2026-12-01T09:00:00Z")),
+        ("u-a/a1", "u-a", "RUNNING", None),
+        ("u-b/a1", "u-b", "RUNNING", Some("not-a-time")),
+        // A finished Attempt with a later valid start: its Task has no RUNNING Attempt and
+        // must not borrow this value.
+        ("u-c/a1", "u-c", "FAILED", Some("2026-12-01T12:00:00Z")),
+        ("u-d/a1", "u-d", "RUNNING", Some("2026-12-01T13:00:00Z")),
+        ("u-d/a2", "u-d", "RUNNING", Some("2026-12-01T13:30:00Z")),
+        (
+            "z-known/a1",
+            "z-known",
+            "RUNNING",
+            Some("2026-12-01T08:00:00Z"),
+        ),
+        ("w-c/a1", "w-c", "RUNNING", None),
+        ("w-a/a1", "w-a", "RUNNING", Some("2026-12-01T07:00:00Z")),
+        ("w-a/a2", "w-a", "RUNNING", Some("2026-12-01T07:30:00Z")),
+    ];
+    let mut sql = String::from("BEGIN;\n");
+    for run in [tie, unknown, all, none] {
+        let members: Vec<serde_json::Value> = tasks
+            .iter()
+            .filter(|(r, ..)| r == run)
+            .map(|(_, task, state)| json!({"task_id": task, "title": task, "state": state}))
+            .collect();
+        let payload = json!({"run_id": run, "tasks": members}).to_string();
+        sql.push_str(&format!(
+            "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+             VALUES(:p,'s5-seed/{run}/plan','{run}','plan.imported','{payload}','2026-12-01T00:00:00Z');\n"
+        ));
+        for (_, task, state) in tasks.iter().filter(|(r, ..)| r == run) {
+            sql.push_str(&format!(
+                "INSERT INTO tasks(task_id,run_id,spec_id,state,role,writer,created_seq) \
+                 VALUES('{task}','{run}','{spec}','{state}','developer',0,\
+                 (SELECT seq FROM events WHERE event_id='s5-seed/{run}/plan'));\n"
+            ));
+        }
+    }
+    for (attempt, task, state, started) in attempts {
+        let started = started.map_or_else(|| "NULL".to_owned(), |s| format!("'{s}'"));
+        sql.push_str(&format!(
+            "INSERT INTO attempts(attempt_id,task_id,state,role_epoch,host_epoch,config_revision,started_at) \
+             VALUES('{attempt}','{task}','{state}',1,1,1,{started});\n"
+        ));
+        let run = tasks
+            .iter()
+            .find(|(_, t, _)| *t == task)
+            .map(|(r, ..)| (*r).to_owned())
+            .ok_or("task of attempt")?;
+        let mut moves = vec![("STARTING", "RUNNING")];
+        if state == "FAILED" {
+            moves.push(("RUNNING", "FAILED"));
+        }
+        for (n, (from, to)) in moves.into_iter().enumerate() {
+            let payload =
+                json!({"attempt_id": attempt, "task_id": task, "from": from, "to": to}).to_string();
+            sql.push_str(&format!(
+                "INSERT INTO events(project_id,event_id,run_id,kind,payload_json,created_at) \
+                 VALUES(:p,'s5-seed/{attempt}/{n}','{run}','attempt.moved','{payload}','2026-12-01T00:00:00Z');\n"
+            ));
+        }
+    }
+    sql.push_str("COMMIT;\n");
+    world.exec(&sql)?;
+    let seeded = world.rows(&format!(
+        "SELECT t.run_id, t.task_id, t.state, a.attempt_id, a.state AS attempt_state, a.started_at \
+         FROM tasks t LEFT JOIN attempts a ON a.task_id = t.task_id \
+         WHERE t.run_id IN ('{tie}','{unknown}','{all}','{none}') ORDER BY t.run_id, t.task_id, a.attempt_id"
+    ))?;
+    let seeded_max: i64 = world.query("SELECT max(seq) FROM events")?.parse()?;
+    let record = json!({"sql": sql, "rows": seeded, "max_seq_after_seed": seeded_max,
+        "runs": {"tie": tie, "unknown_last": unknown, "all_unknown": all, "none_running": none}});
+    std::fs::write(
+        world.root().join("s5-ui-task-seed.json"),
+        record.to_string(),
+    )?;
+    eprintln!("S5_UI_TASK_SEED {record}");
+    // 3. Same-time first: the two current RUNNING Attempts' started_at are equal.
+    assert_eq!(
+        world.rows(
+            "SELECT started_at FROM attempts WHERE attempt_id IN ('tie-a/a1','tie-b/a1') AND state='RUNNING'"
+        )?,
+        [
+            json!({"started_at": "2026-12-01T10:00:00Z"}),
+            json!({"started_at": "2026-12-01T10:00:00Z"})
+        ]
+    );
+    // 4. The host again: its index worker rebuilds from these facts.
+    let host = runtime.block_on(world.start_plain_host(None))?;
+    let outcome = (|| -> R {
+        let get = |path: &str| -> R<serde_json::Value> {
+            let (status, body) = runtime.block_on(world::exchange(&host, "GET", path, None))?;
+            assert_eq!(status, 200, "{path}: {body}");
+            Ok(body)
+        };
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        let snapshots = loop {
+            let snapshots: Vec<serde_json::Value> = [tie, unknown, all, none]
+                .iter()
+                .map(|run| get(&format!("/v1/runs/{run}")))
+                .collect::<R<_>>()?;
+            // Ready, covering the seed, and rebuilt: SQL-inserted events are holes in the old
+            // generation until the index worker's production hole repair (ui.rs backfill) builds
+            // a new one from them (S5 run 2: an old generation advanced past them served null).
+            let ready = snapshots.iter().all(|s| {
+                let status = &s["projection"]["ui"]["index_status"];
+                status["state"] == "ready"
+                    && status["indexed_through"]
+                        .as_i64()
+                        .is_some_and(|i| i >= seeded_max)
+                    && status["generation"]
+                        .as_i64()
+                        .is_some_and(|g| g > generation_before)
+            });
+            let same_h = snapshots
+                .windows(2)
+                .all(|w| w[0]["watermark"] == w[1]["watermark"]);
+            if ready && same_h {
+                break snapshots;
+            }
+            if std::time::Instant::now() > end {
+                return Err(format!("index not ready at one H: {snapshots:?}").into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let h = snapshots[0]["watermark"].as_i64().ok_or("watermark")?;
+        // 5. ui.task per sub-case at the same H, each from the rule, every clause recorded.
+        let expected = [
+            (tie, Some("tie-a"), "same time: task_id ascending"),
+            (
+                unknown,
+                Some("z-known"),
+                "unknown after known; no borrowing; no unique RUNNING",
+            ),
+            (all, Some("w-a"), "all unknown: task_id ascending"),
+            (none, None, "no RUNNING Task: null"),
+        ];
+        let mut failures = Vec::new();
+        for ((run, want, clause), snapshot) in expected.iter().zip(&snapshots) {
+            let got = &snapshot["projection"]["ui"]["task"];
+            let ok = match want {
+                Some(task) => got["task_id"] == *task,
+                None => got.is_null(),
+            };
+            if !ok {
+                failures.push(format!("{clause} ({run}): ui.task {got}, want {want:?}"));
+            }
+        }
+        // 6. Every Task stays queryable through the tasks route.
+        for (run, ..) in &expected {
+            let page = get(&format!("/v1/runs/{run}/tasks?limit=100"))?;
+            let mut listed: Vec<String> = page["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["task_id"].as_str().map(str::to_owned))
+                .collect();
+            listed.sort();
+            let mut want: Vec<String> = tasks
+                .iter()
+                .filter(|(r, ..)| r == run)
+                .map(|(_, t, _)| (*t).to_owned())
+                .collect();
+            want.sort();
+            if listed != want {
+                failures.push(format!("tasks route of {run}: {listed:?}, want {want:?}"));
+            }
+        }
+        // 7. The Task drawer in the real TUI shows the same ui.task at the same H.
+        let counts = || -> R<(String, String, String)> {
+            Ok((
+                world.query("SELECT count(*) FROM commands")?,
+                world.query("SELECT count(*) FROM tasks")?,
+                world.query("SELECT count(*) FROM attempts")?,
+            ))
+        };
+        let before = counts()?;
+        let (rows, cols) = (32u16, 120u16);
+        for (run, want, clause) in &expected {
+            let mut pty = Pty::new(rows, cols)?;
+            let mut child = world.hoh_pty(&pty, &["attach", run])?;
+            pty::screen_until(&pty, rows, cols, WAIT, |s| {
+                s.lines()
+                    .next()
+                    .is_some_and(|top| top.contains(run.as_str()))
+            })?;
+            // Task 清单 is the eighth palette row.
+            pty.send(&[0x10])?;
+            pty.send(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")?;
+            pty.send(b"\r")?;
+            let n = tasks.iter().filter(|(r, ..)| r == run).count();
+            let header = format!("当前 Task（ui.task @H{h}）：{}", want.unwrap_or("无"));
+            let shown = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+                s.contains(&format!("Task 清单 {n} 条"))
+            })?;
+            if !shown.contains(&header) {
+                failures.push(format!("{clause}: drawer lacks {header}:\n{shown}"));
+            }
+            for (_, task, state) in tasks.iter().filter(|(r, ..)| r == run) {
+                if !shown.contains(&format!("{task} · {state} · developer")) {
+                    failures.push(format!("{clause}: drawer lacks {task}:\n{shown}"));
+                }
+            }
+            pty.send(b"\x1b")?;
+            pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("Task 清单 ·"))?;
+            signal(&child, Signal::TERM)?;
+            assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+            pty.drained(WAIT)?;
+        }
+        if counts()? != before {
+            failures.push(format!(
+                "opening drawers changed {before:?} to {:?}",
+                counts()?
+            ));
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
+
+/// Collapse every run of whitespace (spaces, wrapped rows) to one space, so a line the TUI wrapped
+/// at a space still matches its expected text.
+#[cfg(debug_assertions)]
+fn s5_flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// AC-010-01 clauses on a real host with a scripted Commander whose decisions go through the real
+/// output path (CR-051 decision 4): record_assumption (basis, effects unknown with its note),
+/// transition_run without a reason (basis unknown, effect Run from→to), create_tasks with a basis
+/// (effect: the plan.imported naming it), and a rejected transition_task (basis the proposal's,
+/// effects unknown with `未应用`). Expected rows are built here from the committed events read by
+/// SQL. In a 120×32 PTY: the top bar keeps the project baseline (none) while the baseline detail
+/// shows this Run's run.baseline head (the project's git HEAD, written by M3 discovery); the team
+/// summary rows equal the team route; the palette lists every action; the three drawers list the
+/// three routes' ids and states and return; nothing of this posts or adds a Task or Attempt.
+#[cfg(debug_assertions)]
+#[test]
+fn s5_workspace_decisions_baseline_team_palette_and_drawers_on_a_real_host() -> R {
+    use serde_json::json;
+    let world = world::World::named("s5-workspace")?;
+    world.commit_project(&world::fixture_spec())?;
+    let basis = "REQ-901 还没有任务覆盖";
+    let team = world::Team::holding(
+        move |turn| {
+            if turn.state != "CREATED" {
+                return Vec::new();
+            }
+            let mut decided = vec![json!({
+                "kind": "record_assumption",
+                "statement": "沿用项目已批准的规格",
+                "basis": "assumptions.world",
+            })];
+            decided.push(world::rejected(json!({
+                "kind": "transition_task",
+                "task_id": "no-such-task",
+                "to_state": "READY",
+                "reason": "提前放行",
+            })));
+            decided.extend(world::steps("CREATED", "SPECIFYING"));
+            decided.push(json!({
+                "kind": "create_tasks",
+                "basis": basis,
+                "plan": {"tasks": [{
+                    "task_id": format!("{}-dev", turn.run_id),
+                    "title": "write",
+                    "role": "developer",
+                    "writer": true,
+                    "depends_on": [],
+                    "requirement_ids": ["REQ-901"],
+                }]},
+            }));
+            decided.push(world::transition("READY"));
+            decided.push(world::transition("RUNNING"));
+            decided
+        },
+        |_| None,
+        Duration::from_secs(120),
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let host = runtime.block_on(world.team_host(team.clone(), None))?;
+    let outcome = (|| -> R {
+        world.seed_spec()?;
+        let body = json!({"schema_version":"1.0","command_id":"s5-start","idempotency_key":"s5-start",
+            "expected_revision":0,"kind":"StartRun","run_id":null,
+            "payload":{"goal":"s5 workspace","mode":"BUILD","interactive":true}});
+        let (status, accepted) =
+            runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+        assert_eq!(status, 202, "{accepted}");
+        let run = accepted["run_id"].as_str().ok_or("run_id")?.to_owned();
+        world.staff(&run)?;
+        // The developer's work attempt: the plan was decided and imported by then (the
+        // Commander's own turn attempt is RUNNING earlier, before any decision).
+        world.wait(
+            &format!(
+                "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+                 WHERE t.run_id = '{run}' AND t.role = 'developer' AND a.state = 'RUNNING'"
+            ),
+            "1",
+            Duration::from_secs(60),
+        )?;
+        let get = |path: &str| -> R<serde_json::Value> {
+            let (status, body) = runtime.block_on(world::exchange(&host, "GET", path, None))?;
+            assert_eq!(status, 200, "{path}: {body}");
+            Ok(body)
+        };
+        // The expected decision rows, from the committed events (CR-051 decision 3).
+        let events = world.rows(&format!(
+            "SELECT seq, event_id, kind, payload_json FROM events WHERE run_id = '{run}' \
+             AND kind IN ('decision.applied','decision.rejected','plan.imported') ORDER BY seq"
+        ))?;
+        let mut expected: Vec<String> = Vec::new();
+        for event in &events {
+            let p: serde_json::Value =
+                serde_json::from_str(event["payload_json"].as_str().unwrap_or("{}"))?;
+            let cite = format!(
+                "[#{} {}]",
+                event["seq"],
+                event["event_id"].as_str().unwrap_or("")
+            );
+            let id = p["decision_id"].as_str().unwrap_or_default();
+            match (event["kind"].as_str(), p["kind"].as_str()) {
+                (Some("decision.applied"), Some("record_assumption")) => expected.extend([
+                    format!("决策 {id} · record_assumption · 已应用"),
+                    format!("依据 assumptions.world {cite}"),
+                    format!("影响 unknown（只记录假设，未改 Task/Run/计划 {cite}）"),
+                ]),
+                (Some("decision.applied"), Some("transition_run")) => expected.extend([
+                    format!("决策 {id} · transition_run · 已应用"),
+                    format!("决策 {id} · transition_run · 已应用 依据 unknown"),
+                    format!(
+                        "影响 Run {}→{} {cite}",
+                        p["run"]["from"].as_str().unwrap_or(""),
+                        p["run"]["to"].as_str().unwrap_or("")
+                    ),
+                ]),
+                (Some("decision.applied"), Some("create_tasks")) => {
+                    let plan = events
+                        .iter()
+                        .find(|e| {
+                            e["kind"] == "plan.imported"
+                                && serde_json::from_str::<serde_json::Value>(
+                                    e["payload_json"].as_str().unwrap_or("{}"),
+                                )
+                                .is_ok_and(|v| v["decision_id"] == id)
+                        })
+                        .ok_or("the import naming the plan decision")?;
+                    expected.extend([
+                        format!("决策 {id} · create_tasks · 已应用"),
+                        format!("依据 {basis} {cite}"),
+                        format!(
+                            "影响 导入 Task {run}-dev [#{} {}]",
+                            plan["seq"],
+                            plan["event_id"].as_str().unwrap_or("")
+                        ),
+                    ]);
+                }
+                (Some("decision.rejected"), Some("transition_task")) => {
+                    let code = p["reason_code"].as_str().unwrap_or_default();
+                    expected.extend([
+                        format!("决策 {id} · transition_task · 未应用 {code}"),
+                        format!("依据 提前放行 {cite}"),
+                        format!("影响 unknown（未应用：{code} {cite}）"),
+                    ]);
+                }
+                _ => {}
+            }
+        }
+        for kind in [
+            "record_assumption",
+            "transition_run",
+            "create_tasks",
+            "transition_task",
+        ] {
+            assert!(
+                expected
+                    .iter()
+                    .any(|line| line.contains(&format!("· {kind} ·"))),
+                "no {kind} decision was committed: {events:?}; run {run}; events by kind {:?}; \
+                 decisions {:?}",
+                world
+                    .rows("SELECT kind, run_id, count(*) AS n FROM events GROUP BY kind, run_id")?,
+                world.rows("SELECT decision_id, run_id, state, reason_code FROM decisions")?
+            );
+        }
+        let snapshot = get(&format!("/v1/runs/{run}"))?;
+        let head = world.git(&["rev-parse", "HEAD"])?.trim().to_owned();
+        assert_eq!(
+            snapshot["projection"]["ui"]["run_baseline"]["head"], head,
+            "M3 discovery recorded the project's HEAD as B0: {snapshot}"
+        );
+        let team_route = get(&format!("/v1/runs/{run}/team?limit=100"))?;
+        let members: Vec<String> = team_route["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| {
+                format!(
+                    "{} · {} · epoch {} · session {}",
+                    m["role"].as_str().unwrap_or(""),
+                    m["agent"].as_str().unwrap_or("未绑定"),
+                    m["role_epoch"],
+                    m["session_id"].as_str().unwrap_or("无")
+                )
+            })
+            .collect();
+        let counts = || -> R<(String, String, String)> {
+            Ok((
+                world.query("SELECT count(*) FROM commands")?,
+                world.query(&format!(
+                    "SELECT count(*) FROM tasks WHERE run_id = '{run}'"
+                ))?,
+                world.query("SELECT count(*) FROM attempts")?,
+            ))
+        };
+        let before = counts()?;
+        let (rows, cols) = (32u16, 120u16);
+        let mut pty = Pty::new(rows, cols)?;
+        let frame_file = world.root().join("s5-testbackend-frame.json");
+        let mut child = world.spawn_pty_with(
+            &pty,
+            std::ffi::OsStr::new(world::HOH),
+            &["attach", &run],
+            true,
+            &[("HOH_DEBUG_TUI_FRAME", frame_file.as_os_str())],
+        )?;
+        let first = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+            s.lines().next().is_some_and(|top| top.contains(&run))
+        })?;
+        let mut failures = Vec::new();
+        // The same App state drawn on a TestBackend (debug hook) equals the real terminal's screen.
+        let same_frame = |pty: &Pty, failures: &mut Vec<String>, at: &str| -> R {
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let screen = pty::snapshot(&pty.output(), rows, cols)?;
+                let raw = std::fs::read_to_string(&frame_file).unwrap_or_default();
+                let backend: Vec<String> = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v["rows"].as_array().cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|r| r.as_str().unwrap_or("").trim_end().to_owned())
+                    .collect();
+                let mut backend = backend.join("\n");
+                while backend.ends_with('\n') {
+                    backend.pop();
+                }
+                if backend == screen {
+                    return Ok(());
+                }
+                if std::time::Instant::now() > end {
+                    failures.push(format!(
+                        "{at}: TestBackend and PTY differ:\n{backend}\n---\n{screen}"
+                    ));
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        same_frame(&pty, &mut failures, "workspace")?;
+        let top = first.lines().next().unwrap_or("").to_owned();
+        for want in ["模式 BUILD", "baseline 无", &run] {
+            if !top.contains(want) {
+                failures.push(format!("top bar lacks {want}: {top}"));
+            }
+        }
+        // The team summary: the first two roles of the team route and the count of the rest.
+        let band: Vec<String> = first
+            .lines()
+            .skip(1)
+            .take(3)
+            .map(|l| l.trim_end().to_owned())
+            .collect();
+        let mut want_band: Vec<String> = members.iter().take(2).cloned().collect();
+        if members.len() > 3 {
+            want_band.push(format!(
+                "另 {} 个职位 · 团队视图查看全部",
+                members.len() - 2
+            ));
+        }
+        if band[..want_band.len()] != want_band[..] {
+            failures.push(format!("team summary {band:?}, team route {members:?}"));
+        }
+        // Decisions: page up until every expected row has been on the screen.
+        let mut seen = s5_flat(&first);
+        for _ in 0..12 {
+            if expected.iter().all(|line| seen.contains(&s5_flat(line))) {
+                break;
+            }
+            pty.send(b"\x1b[5~")?;
+            std::thread::sleep(Duration::from_millis(300));
+            seen.push(' ');
+            seen.push_str(&s5_flat(&pty::snapshot(&pty.output(), rows, cols)?));
+        }
+        for line in &expected {
+            if !seen.contains(&s5_flat(line)) {
+                failures.push(format!("decision row not shown: {line}"));
+            }
+        }
+        pty.send(
+            b"\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~\x1b[6~",
+        )?;
+        // The palette lists every action.
+        pty.send(&[0x10])?;
+        let palette = pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("命令面板"))?;
+        for label in [
+            "工作区",
+            "团队",
+            "聚焦",
+            "分屏",
+            "状态",
+            "团队摘要 收起/展开",
+            "基线详情",
+            "Task 清单",
+            "Issue 清单",
+            "Evidence 清单",
+        ] {
+            if !palette.contains(label) {
+                failures.push(format!("palette lacks {label}"));
+            }
+        }
+        // A lone Esc: the next key waits for it, or the decoder reads Esc+Ctrl+P as Alt.
+        pty.send(b"\x1b")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("命令面板"))?;
+        // The baseline detail: B0 in the detail, the top bar keeps the project baseline.
+        pty.send(&[0x10])?;
+        pty.send(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B")?;
+        pty.send(b"\r")?;
+        let detail = pty::screen_until(&pty, rows, cols, WAIT, |s| s.contains("基线详情 ·"))?;
+        same_frame(&pty, &mut failures, "baseline detail")?;
+        if !detail.contains(&format!("head {head}"))
+            || !detail.lines().next().unwrap_or("").contains("baseline 无")
+            || detail.lines().next().unwrap_or("").contains(&head[..12])
+        {
+            failures.push(format!("baseline detail:\n{detail}"));
+        }
+        pty.send(b"\x1b")?;
+        pty::screen_until(&pty, rows, cols, WAIT, |s| !s.contains("基线详情 ·"))?;
+        // The three drawers against their routes.
+        for (down, route, id_key, title) in [
+            (7usize, "tasks", "task_id", "Task 清单"),
+            (8, "issues", "issue_id", "Issue 清单"),
+            (9, "evidence", "evidence_id", "Evidence 清单"),
+        ] {
+            let page = get(&format!("/v1/runs/{run}/{route}?limit=100"))?;
+            let items = page["items"].as_array().cloned().unwrap_or_default();
+            pty.send(&[0x10])?;
+            for _ in 0..down {
+                pty.send(b"\x1b[B")?;
+            }
+            pty.send(b"\r")?;
+            let shown = pty::screen_until(&pty, rows, cols, WAIT, |s| {
+                s.contains(&format!("{title} {} 条", items.len()))
+            })?;
+            same_frame(&pty, &mut failures, title)?;
+            for item in &items {
+                let id = item[id_key].as_str().unwrap_or_default();
+                let state = item["state"]
+                    .as_str()
+                    .or(item["outcome"].as_str())
+                    .unwrap_or("");
+                if !shown.lines().any(|l| l.contains(id) && l.contains(state)) {
+                    failures.push(format!("{title} lacks {id} {state}:\n{shown}"));
+                }
+            }
+            pty.send(b"\x1b")?;
+            pty::screen_until(&pty, rows, cols, WAIT, |s| {
+                !s.contains(&format!("{title} ·"))
+            })?;
+        }
+        if counts()? != before {
+            failures.push(format!("navigation changed {before:?} to {:?}", counts()?));
+        }
+        signal(&child, Signal::TERM)?;
+        assert_eq!(exit_within(&mut child, WAIT)?.code(), Some(143));
+        pty.drained(WAIT)?;
+        assert!(failures.is_empty(), "{failures:#?}");
+        Ok(())
+    })();
+    runtime.block_on(host.shutdown());
+    outcome
+}
