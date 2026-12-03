@@ -245,9 +245,11 @@ impl Pin for Pidfd {
     }
 }
 
-/// Whether a zero-timeout poll of a held process's pidfd for readability confirms it has not exited.
+/// Whether a zero-timeout poll of a held process's pidfd for readability confirms it has not exited: only a poll that
+/// ran and found it not readable does. A failed poll confirms nothing (fail closed, DCF35I-201): the link is not
+/// counted and the walk goes again.
 fn confirmed(polled: rustix::io::Result<usize>) -> bool {
-    !matches!(polled, Ok(n) if n > 0)
+    matches!(polled, Ok(0))
 }
 
 impl Pinner for Pidfds {
