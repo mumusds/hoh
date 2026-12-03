@@ -1,6 +1,43 @@
 use super::*;
+use crate::compat::admission::testing;
+use crate::compat::{Agent, SUITE_SET_SHA256, SuiteStatus};
 use hoh_core::public_output::PublicKind;
 use serde_json::json;
+
+/// The admission of an implementation of `mode` whose version line is `version`, verified as itself (its core cases
+/// and its transport's public group PASS) through `Admission::of`; the version is shown, never compared.
+fn admission(mode: Mode, version: &str) -> Admission {
+    let transport = mode.transport();
+    let (agent, _) = testing::reference(transport);
+    let mut cases = testing::core_cases();
+    cases.extend(testing::group(transport, SuiteStatus::Pass));
+    testing::admission(agent, &testing::probed(agent, transport, version), cases)
+}
+
+/// A product normaliser of a channel admitted by [`admission`].
+fn admitted(mode: Mode, version: &str) -> Normalizer {
+    Normalizer::admitted(&admission(mode, version).grant(mode.transport()))
+}
+
+fn admitted_coalescing(mode: Mode, version: &str) -> Normalizer {
+    Normalizer::admitted_coalescing(&admission(mode, version).grant(mode.transport()))
+}
+
+/// A product normaliser of a channel whose implementation has no compat manifest (Pending).
+fn unadmitted(mode: Mode, version: &str) -> Normalizer {
+    let transport = mode.transport();
+    let (agent, _) = testing::reference(transport);
+    Normalizer::admitted(
+        &Admission::of(
+            None,
+            agent,
+            &testing::probed(agent, transport, version),
+            &SUITE_SET_SHA256,
+            None,
+        )
+        .grant(transport),
+    )
+}
 #[test]
 fn test_011_05_native_modes_map_messages_tool_boundaries_and_usage() {
     for (mode, version, fixture) in [
@@ -25,7 +62,7 @@ fn test_011_05_native_modes_map_messages_tool_boundaries_and_usage() {
             include_str!("../compat/fixtures/pi/tool.jsonl"),
         ),
     ] {
-        let mut n = Normalizer::new(mode, version);
+        let mut n = admitted(mode, version);
         let parts: Vec<_> = fixture
             .lines()
             .enumerate()
@@ -59,7 +96,7 @@ fn test_011_05_native_modes_map_messages_tool_boundaries_and_usage() {
 #[test]
 fn test_011_05_hidden_fields_and_tool_credentials_never_cross_public_boundary() {
     const SECRET: &str = "M4T09_UNIQUE_SECRET_e8c420af";
-    let mut n = Normalizer::new(Mode::Claude, "2.1.318");
+    let mut n = admitted(Mode::Claude, "2.1.318");
     let parts=n.feed(&json!({"type":"assistant","uuid":"frame-1","session_id":"s","env":{"TOKEN":SECRET},"system_prompt":SECRET,"message":{"id":"m","content":[{"type":"thinking","thinking":SECRET,"signature":SECRET},{"type":"text","text":"visible"}]}}),0);
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].text, "visible");
@@ -72,8 +109,8 @@ fn test_011_05_hidden_fields_and_tool_credentials_never_cross_public_boundary() 
 }
 #[tokio::test]
 async fn test_011_05_queue_accounts_for_inflight_body_and_marks_only_actual_backpressure() {
-    let (sender, mut receiver) = channel(Mode::Claude, "2.1.318");
-    let mut n = Normalizer::new(Mode::Claude, "2.1.318");
+    let (sender, mut receiver) = channel(Mode::Claude, &admission(Mode::Claude, "2.1.318"));
+    let mut n = admitted(Mode::Claude, "2.1.318");
     let mut part=n.feed(&json!({"type":"assistant","uuid":"q","message":{"id":"q","content":[{"type":"text","text":"q"}]}}),0).remove(0);
     part.text = "x".repeat(512 << 10);
     sender.send(part.clone()).await.unwrap();
@@ -97,7 +134,7 @@ async fn test_011_05_queue_accounts_for_inflight_body_and_marks_only_actual_back
 }
 #[test]
 fn test_011_05_recorded_compaction_retry_and_resolved_model_are_explicit() {
-    let mut pi = Normalizer::new(Mode::Pi, "1.6.0");
+    let mut pi = admitted(Mode::Pi, "1.6.0");
     let parts: Vec<_> = include_str!("../compat/fixtures/pi/compaction.jsonl")
         .lines()
         .enumerate()
@@ -113,7 +150,7 @@ fn test_011_05_recorded_compaction_retry_and_resolved_model_are_explicit() {
             .iter()
             .any(|p| p.activity.as_deref() == Some("compaction_end"))
     );
-    let mut claude = Normalizer::new(Mode::Claude, "2.1.318");
+    let mut claude = admitted(Mode::Claude, "2.1.318");
     let parts: Vec<_> =
         include_str!("../../../../tests/fixtures/protocol/claude/2.1.318/success/stdout.jsonl")
             .lines()
@@ -129,7 +166,7 @@ fn test_011_05_recorded_compaction_retry_and_resolved_model_are_explicit() {
 }
 #[test]
 fn test_011_05_replayed_native_delta_does_not_advance_later_offsets() {
-    let mut n = Normalizer::new(Mode::CodexAppServer, "0.166.0");
+    let mut n = admitted(Mode::CodexAppServer, "0.166.0");
     // Newline-terminated: DC-M4T09b holds an unterminated line until its newline arrives.
     let a = json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"one\n"}});
     let b = json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"two\n"}});
@@ -140,7 +177,7 @@ fn test_011_05_replayed_native_delta_does_not_advance_later_offsets() {
 }
 #[test]
 fn test_011_05_schema_public_handoff_and_error_exclude_prompts_and_auth() {
-    let mut n = Normalizer::new(Mode::CodexAppServer, "0.166.0");
+    let mut n = admitted(Mode::CodexAppServer, "0.166.0");
     let frame = json!({"method":"item/completed","params":{"threadId":"t","turnId":"u","item":{"type":"collabAgentToolCall","id":"c","tool":"sendInput","status":"completed","prompt":"M4T09_HANDOFF_SECRET_81c9","reasoningEffort":"M4T09_HANDOFF_SECRET_81c9","senderThreadId":"t","receiverThreadIds":["other"],"agentsStates":{}}}});
     let p = n.feed(&frame, 0);
     assert!(
@@ -194,7 +231,7 @@ fn test_011_05_recorded_failures_keep_public_errors_for_each_native_mode() {
         ),
     ];
     for (mode, version, fixture, expected) in cases {
-        let mut normalizer = Normalizer::new(mode, version);
+        let mut normalizer = admitted(mode, version);
         let mut parts = Vec::new();
         for (offset, line) in fixture.lines().enumerate() {
             parts.extend(normalizer.feed(
@@ -235,7 +272,7 @@ fn test_011_05_failed_tools_are_not_presented_as_successful_boundaries() {
             serde_json::json!({"type":"tool_execution_end","toolCallId":"tool","isError":true,"result":{"content":[{"type":"text","text":"failed"}]}}),
         ),
     ] {
-        let parts = Normalizer::new(mode, version).feed(&frame, 0);
+        let parts = admitted(mode, version).feed(&frame, 0);
         assert!(
             parts
                 .iter()
@@ -248,7 +285,7 @@ fn test_011_05_failed_tools_are_not_presented_as_successful_boundaries() {
 
 #[test]
 fn test_011_05_pi_message_update_deltas_with_shared_response_id_are_not_dropped() {
-    let mut n = Normalizer::new(Mode::Pi, "1.6.0");
+    let mut n = admitted(Mode::Pi, "1.6.0");
     let start = json!({"type":"message_start","message":{"role":"assistant","responseId":"resp-1","content":[]}});
     let d1 = json!({"type":"message_update","message":{"role":"assistant","responseId":"resp-1"},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"hello\n"}});
     let d2 = json!({"type":"message_update","message":{"role":"assistant","responseId":"resp-1"},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"world\n"}});
@@ -280,7 +317,7 @@ fn test_011_05_pi_message_update_deltas_with_shared_response_id_are_not_dropped(
 
 #[test]
 fn test_011_05_claude_two_text_blocks_same_message_including_non_ascii_boundary() {
-    let mut n = Normalizer::new(Mode::Claude, "2.1.318");
+    let mut n = admitted(Mode::Claude, "2.1.318");
     let a = n.feed(
         &json!({"type":"assistant","uuid":"u1","session_id":"s","message":{"id":"msg_1","content":[{"type":"text","text":"First paragraph."}]}}),
         0,
@@ -322,7 +359,7 @@ fn test_011_05_claude_two_text_blocks_same_message_including_non_ascii_boundary(
 
 #[test]
 fn test_011_05_split_credential_across_deltas_is_redacted_without_misaligning_final() {
-    let mut n = Normalizer::new(Mode::CodexAppServer, "0.166.0");
+    let mut n = admitted(Mode::CodexAppServer, "0.166.0");
     let d1 = n.feed(
         &json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"my pass"}}),
         0,
@@ -353,7 +390,7 @@ fn test_011_05_split_credential_across_deltas_is_redacted_without_misaligning_fi
 
 #[test]
 fn test_011_05_unmapped_and_unsupported_frames_are_aggregated_with_kind_and_count() {
-    let mut pi = Normalizer::new(Mode::Pi, "1.6.0");
+    let mut pi = admitted(Mode::Pi, "1.6.0");
     let mut emitted = Vec::new();
     for offset in 0..47u64 {
         emitted.extend(pi.feed(
@@ -381,7 +418,7 @@ fn test_011_05_unmapped_and_unsupported_frames_are_aggregated_with_kind_and_coun
     assert_eq!(summary[0].count, Some(47));
     assert_eq!(summary[0].block_key, emitted[0].block_key);
 
-    let mut unsupported = Normalizer::new(Mode::Claude, "9.9.9-unknown");
+    let mut unsupported = unadmitted(Mode::Claude, "9.9.9-unknown");
     let mut u_parts = Vec::new();
     for offset in 0..10u64 {
         u_parts.extend(unsupported.feed(
@@ -391,7 +428,7 @@ fn test_011_05_unmapped_and_unsupported_frames_are_aggregated_with_kind_and_coun
     }
     assert!(
         u_parts.len() <= 2,
-        "10 unsupported version frames must be aggregated, got {}",
+        "10 frames of an unadmitted channel must be aggregated, got {}",
         u_parts.len()
     );
     assert_eq!(u_parts[0].frame_kind.as_deref(), Some("assistant"));
@@ -405,7 +442,7 @@ fn test_011_05_unmapped_and_unsupported_frames_are_aggregated_with_kind_and_coun
 #[test]
 fn test_011_05_coalescer_flushes_on_50ms_window_or_16kib_cap_and_preserves_offsets() {
     let t0 = Instant::now();
-    let mut n = Normalizer::new_coalescing(Mode::CodexAppServer, "0.166.0");
+    let mut n = admitted_coalescing(Mode::CodexAppServer, "0.166.0");
     let p0 = n.feed_at(
         &json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"hello "}}),
         0,
@@ -438,8 +475,8 @@ fn test_011_05_coalescer_flushes_on_50ms_window_or_16kib_cap_and_preserves_offse
 
 #[tokio::test]
 async fn test_011_05_publish_splits_over_one_mib_on_utf8_boundaries() {
-    let (sender, mut receiver) = channel(Mode::Claude, "2.1.318");
-    let mut part = Normalizer::new(Mode::Claude, "2.1.318")
+    let (sender, mut receiver) = channel(Mode::Claude, &admission(Mode::Claude, "2.1.318"));
+    let mut part = admitted(Mode::Claude, "2.1.318")
         .feed(
             &json!({"type":"assistant","uuid":"big-1","message":{"id":"m","content":[{"type":"text","text":"x"}]}}),
             0,
@@ -499,7 +536,7 @@ fn test_011_05_cross_mode_equality_explicit_null_capabilities_and_native_echo_ma
             include_str!("../compat/fixtures/pi/tool.jsonl"),
         ),
     ] {
-        let mut n = Normalizer::new(mode, version);
+        let mut n = admitted(mode, version);
         let parts: Vec<_> = fixture
             .lines()
             .enumerate()
@@ -579,7 +616,7 @@ fn test_011_05_cross_mode_equality_explicit_null_capabilities_and_native_echo_ma
             json!({"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"internal prompt"}]}}),
         ),
     ] {
-        let mut n = Normalizer::new(mode, version);
+        let mut n = admitted(mode, version);
         let mapped = n.feed(&with_id, 0);
         assert_eq!(mapped.len(), 1, "{mode:?} correlated echo");
         assert_eq!(mapped[0].kind, PublicKind::Message);
@@ -692,9 +729,9 @@ fn drive(mode: Mode, coalescing: bool, full: &str, seed: u64, ending: Ending) ->
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let version = if mode == Mode::Pi { "1.6.0" } else { "0.166.0" };
     let mut n = if coalescing {
-        Normalizer::new_coalescing(mode, version)
+        admitted_coalescing(mode, version)
     } else {
-        Normalizer::new(mode, version)
+        admitted(mode, version)
     };
     let t0 = Instant::now();
     let mut now = t0;
@@ -868,7 +905,7 @@ fn test_011_05_streamed_redaction_equals_batch_for_any_split_and_flush_timing() 
     assert!(runs >= 1000, "property runs: {runs}");
     // Cross-mode: a complete (batch) block of the same text is identical.
     for full in &texts {
-        let mut claude = Normalizer::new(Mode::Claude, "2.1.318");
+        let mut claude = admitted(Mode::Claude, "2.1.318");
         let parts = claude.feed(
             &json!({"type":"assistant","uuid":"u","message":{"id":"m","content":[{"type":"text","text":full}]}}),
             0,
@@ -882,9 +919,9 @@ fn test_011_05_secret_before_keyword_never_flushes_ahead_of_its_keyword() {
     for coalescing in [true, false] {
         let t0 = Instant::now();
         let mut n = if coalescing {
-            Normalizer::new_coalescing(Mode::CodexAppServer, "0.166.0")
+            admitted_coalescing(Mode::CodexAppServer, "0.166.0")
         } else {
-            Normalizer::new(Mode::CodexAppServer, "0.166.0")
+            admitted(Mode::CodexAppServer, "0.166.0")
         };
         let mut out = n.feed_at(
             &json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"hunter2 is my "}}),
@@ -930,8 +967,8 @@ fn stream(n: &mut Normalizer, deltas: &[&str]) -> Vec<PublicPart> {
 
 fn normalizers() -> [Normalizer; 2] {
     [
-        Normalizer::new(Mode::CodexAppServer, "0.166.0"),
-        Normalizer::new_coalescing(Mode::CodexAppServer, "0.166.0"),
+        admitted(Mode::CodexAppServer, "0.166.0"),
+        admitted_coalescing(Mode::CodexAppServer, "0.166.0"),
     ]
 }
 
@@ -1077,7 +1114,7 @@ fn test_011_05_redacted_flag_marks_parts_altered_by_redaction_and_not_a_bare_ter
 #[test]
 fn test_011_05_unmapped_frames_do_not_starve_the_coalescing_flush() {
     let t0 = Instant::now();
-    let mut n = Normalizer::new_coalescing(Mode::CodexAppServer, "0.166.0");
+    let mut n = admitted_coalescing(Mode::CodexAppServer, "0.166.0");
     let unmapped =
         json!({"method":"item/reasoning/textDelta","params":{"itemId":"r","delta":"hidden"}});
     let _ = n.feed_at(&unmapped, 0, t0);
@@ -1099,7 +1136,10 @@ fn test_011_05_unmapped_frames_do_not_starve_the_coalescing_flush() {
 
 #[tokio::test]
 async fn test_011_05_loss_ledger_counts_unsettled_closed_and_unqueued_parts() {
-    let (sender, mut receiver) = channel(Mode::CodexAppServer, "0.166.0");
+    let (sender, mut receiver) = channel(
+        Mode::CodexAppServer,
+        &admission(Mode::CodexAppServer, "0.166.0"),
+    );
     let loss = receiver.loss.clone();
     let mut part = gap(Mode::CodexAppServer, 3, "x");
     part.text = "abcd".into();
@@ -1140,7 +1180,10 @@ async fn test_011_05_loss_ledger_counts_unsettled_closed_and_unqueued_parts() {
 
 #[tokio::test]
 async fn test_011_05_try_publish_never_waits_and_counts_what_does_not_fit() {
-    let (sender, mut receiver) = channel(Mode::CodexAppServer, "0.166.0");
+    let (sender, mut receiver) = channel(
+        Mode::CodexAppServer,
+        &admission(Mode::CodexAppServer, "0.166.0"),
+    );
     let mut part = gap(Mode::CodexAppServer, 7, "x");
     part.text = "y".repeat(600 << 10);
     // Two 600 KiB bodies exceed the 1 MiB budget: the second is lost, not awaited.
@@ -1151,4 +1194,116 @@ async fn test_011_05_try_publish_never_waits_and_counts_what_does_not_fit() {
     receiver.loss.settled();
     assert_eq!(receiver.loss.summary().unrecorded, 1);
     assert_eq!(receiver.loss.summary().bytes, 600 << 10);
+}
+
+#[test]
+fn test_011_05_for_mode_does_not_inherit_the_authorization() {
+    // An App Server turn's channel, admitted on the App Server, converted for exec (as codex/exec.rs converts it): the
+    // authorization is granted again from the same start-time admission for exec's own transport. With no exec group
+    // of its own it is unsupported and publishes only the diagnostic; with exec's own groups it is admitted by them;
+    // converted for another agent's mode it is unsupported.
+    let codex = testing::probed(Agent::Codex, Transport::AppServer, "codex-cli 0.171.0");
+    let mut app_only = testing::core_cases();
+    app_only.extend(testing::group(Transport::AppServer, SuiteStatus::Pass));
+    let (publisher, _rx) = channel(
+        Mode::CodexAppServer,
+        &testing::admission(Agent::Codex, &codex, app_only.clone()),
+    );
+    assert!(publisher.authorization().granted().is_some());
+    let exec = publisher.for_mode(Mode::CodexExec);
+    assert_eq!(exec.mode, Mode::CodexExec);
+    assert_eq!(exec.authorization().transport(), Transport::Exec);
+    assert!(exec.authorization().unverified().is_some());
+    let frame =
+        json!({"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"hello"}});
+    let parts = Normalizer::admitted(exec.authorization()).feed(&frame, 0);
+    assert!(!parts.is_empty());
+    assert!(
+        parts.iter().all(|p| p.kind == PublicKind::Diagnostic
+            && p.activity.as_deref() == Some(UNSUPPORTED)
+            && !p.text.contains("hello")),
+        "{parts:?}"
+    );
+    let mut both = app_only;
+    both.extend(testing::group(Transport::Exec, SuiteStatus::Pass));
+    both.extend(testing::supplemental_group(SuiteStatus::Pass));
+    let (publisher, _rx) = channel(
+        Mode::CodexAppServer,
+        &testing::admission(Agent::Codex, &codex, both),
+    );
+    let exec = publisher.for_mode(Mode::CodexExec);
+    assert_eq!(
+        exec.authorization().granted().map(|g| g.family_id.as_str()),
+        Some("codex-exec-v1")
+    );
+    let parts = Normalizer::admitted(exec.authorization()).feed(&frame, 0);
+    assert!(
+        parts
+            .iter()
+            .any(|p| p.kind == PublicKind::Message && p.text == "hello"),
+        "{parts:?}"
+    );
+    assert!(
+        publisher
+            .for_mode(Mode::Claude)
+            .authorization()
+            .unverified()
+            .is_some()
+    );
+}
+
+#[test]
+fn test_011_05_an_unadmitted_channel_publishes_only_the_diagnostic() {
+    // decision 5 with a channel: claude 2.1.333 with no compat manifest gets, per frame kind, one first diagnostic
+    // whose text names the version, the transport, the family candidate, the implementation and suite set hashes and
+    // the verdict, and the running count at the stream's end; never the message. The same version verified as itself
+    // maps the message, though the old patch list never named it.
+    let version = "2.1.333 (Claude Code)";
+    let pending = Admission::of(
+        None,
+        Agent::Claude,
+        &testing::probed(Agent::Claude, Transport::StreamJson, version),
+        &SUITE_SET_SHA256,
+        None,
+    );
+    let (publisher, _rx) = channel(Mode::Claude, &pending);
+    let mut n = Normalizer::admitted(publisher.authorization());
+    let frame = |i: u64| json!({"type":"assistant","uuid":format!("u{i}"),"message":{"id":"m","content":[{"type":"text","text":"hello"}]}});
+    let parts: Vec<PublicPart> = (0..5u64).flat_map(|i| n.feed(&frame(i), i)).collect();
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert_eq!(parts[0].kind, PublicKind::Diagnostic);
+    assert_eq!(parts[0].activity.as_deref(), Some(UNSUPPORTED));
+    assert_eq!(parts[0].frame_kind.as_deref(), Some("assistant"));
+    let suite_set = SUITE_SET_SHA256.as_str();
+    let implementation = "2".repeat(64);
+    for needle in [
+        version,
+        "stream-json",
+        "claude-stream-json-v1",
+        implementation.as_str(),
+        suite_set,
+        "Pending",
+    ] {
+        assert!(
+            parts[0].text.contains(needle),
+            "{needle}: {}",
+            parts[0].text
+        );
+    }
+    assert!(!parts[0].text.contains("hello"));
+    let end = n.flush();
+    assert_eq!(end.len(), 1);
+    assert_eq!(end[0].count, Some(5));
+    assert!(
+        end[0].text.is_empty(),
+        "the end's count is not a second text"
+    );
+    let mut verified = admitted(Mode::Claude, version);
+    let parts = verified.feed(&frame(0), 0);
+    assert!(
+        parts
+            .iter()
+            .any(|p| p.kind == PublicKind::Message && p.text == "hello"),
+        "{parts:?}"
+    );
 }

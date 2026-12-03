@@ -515,7 +515,7 @@ impl From<ExpectedPart> for PublicPart {
 /// What the production normaliser makes of `frames` as `family`'s reference version: each frame fed at its offset,
 /// then the stream's end (`flush`).
 pub fn normalise(family: &Family, frames: &[(u64, Value)]) -> Vec<PublicPart> {
-    let mut normaliser = Normalizer::new(mode_of(family.transport), &family.normalizer_version);
+    let mut normaliser = Normalizer::reference(mode_of(family.transport));
     let mut parts = Vec::new();
     for (offset, frame) in frames {
         parts.extend(normaliser.feed(frame, *offset));

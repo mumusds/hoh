@@ -1007,7 +1007,23 @@ fn fake_codex(bin: &Path, note: &str) -> Result<(), Box<dyn std::error::Error>> 
 /// A registry for `project` whose codex is the fake in `bin`, looked at and verified: its manifest entry is the look's,
 /// PASS under this build's suite set, its read_only case too (as every suite of this build has it).
 fn verified_codex(bin: &Path, project: &Path) -> Result<Arc<Registry>, Box<dyn std::error::Error>> {
-    use hoh_agents::compat::{CompatManifest, SUITE_SET_SHA256, Suite, SuiteCase, SuiteStatus};
+    verified_codex_with(
+        bin,
+        project,
+        vec![hoh_agents::compat::SuiteCase {
+            case: "read_only".to_owned(),
+            status: hoh_agents::compat::SuiteStatus::Pass,
+        }],
+    )
+}
+
+/// [`verified_codex`] whose manifest entry records `cases`.
+fn verified_codex_with(
+    bin: &Path,
+    project: &Path,
+    cases: Vec<hoh_agents::compat::SuiteCase>,
+) -> Result<Arc<Registry>, Box<dyn std::error::Error>> {
+    use hoh_agents::compat::{CompatManifest, SUITE_SET_SHA256, Suite, SuiteStatus};
     let registry = Registry::with_pi_dir(format!("{}:/usr/bin:/bin", bin.display()).into(), None);
     registry.open_manifest(project);
     registry.want(&["codex".to_owned()]);
@@ -1017,10 +1033,7 @@ fn verified_codex(bin: &Path, project: &Path) -> Result<Arc<Registry>, Box<dyn s
         status: SuiteStatus::Pass,
         fixture_set_sha256: SUITE_SET_SHA256.as_str().to_owned(),
         run_at: Some(Some("2026-11-14T00:00:00Z".to_owned())),
-        cases: Some(vec![SuiteCase {
-            case: "read_only".to_owned(),
-            status: SuiteStatus::Pass,
-        }]),
+        cases: Some(cases),
     };
     std::fs::create_dir_all(project.join(".hoh"))?;
     std::fs::write(
@@ -1797,5 +1810,149 @@ async fn test_045_03_prepare_user_override_error_stays_decision()
         assert_eq!(err.reason, "PROMPT_VARIABLE_MISSING");
         assert_eq!(err.details.unwrap()["variable"], "USER_UNKNOWN");
     }
+    Ok(())
+}
+
+/// Every required public case of `transport`'s active family of this build's table, each `status`.
+fn public_group(
+    transport: hoh_agents::compat::Transport,
+    status: hoh_agents::compat::SuiteStatus,
+) -> Vec<hoh_agents::compat::SuiteCase> {
+    use hoh_agents::compat::public;
+    let table = public::table().expect("this build's family table");
+    let family = table
+        .of(transport)
+        .find(|f| f.active)
+        .expect("an active family");
+    family
+        .cases
+        .iter()
+        .map(|case| hoh_agents::compat::SuiteCase {
+            case: public::case_name(transport, &family.id, case),
+            status,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn test_011_05_a_downgraded_exec_turn_without_its_own_group_is_unsupported()
+-> Result<(), Box<dyn std::error::Error>> {
+    // docs/adr/ADR-043.md decision 1: the host builds a turn's public channel for the transport the adapter runs it
+    // on, under the admission of the fact prepare checked. codex verified on its App Server with that transport's
+    // public group PASS and no exec group: an App Server turn is admitted; once the registry records the App Server's
+    // degrade for this identity the turn runs on exec and its channel is exec's, unsupported (an App Server PASS never
+    // admits exec). With exec's own public group and the supplemental core group recorded, the degraded turn is
+    // admitted by them.
+    use hoh_agents::compat::{SuiteCase, SuiteStatus, Transport};
+    use hoh_agents::public_stream::Mode;
+    let exec_groups = {
+        let mut cases = public_group(Transport::Exec, SuiteStatus::Pass);
+        cases.extend(
+            hoh_agents::compat::admission::supplemental_cases()
+                .into_iter()
+                .map(|case| SuiteCase {
+                    case,
+                    status: SuiteStatus::Pass,
+                }),
+        );
+        cases
+    };
+    for (extra, exec_admitted) in [(Vec::new(), false), (exec_groups, true)] {
+        let bin = tempfile::tempdir()?;
+        fake_codex(bin.path(), "B")?;
+        let project = tempfile::tempdir()?;
+        let mut cases = vec![SuiteCase {
+            case: "read_only".to_owned(),
+            status: SuiteStatus::Pass,
+        }];
+        cases.extend(public_group(Transport::AppServer, SuiteStatus::Pass));
+        cases.extend(extra);
+        let registry = verified_codex_with(bin.path(), project.path(), cases)?;
+        let b = match registry.fact(Agent::Codex) {
+            Some(Fact::Usable(usable)) => *usable,
+            other => return Err(format!("not usable: {other:?}").into()),
+        };
+        let executor = test_executor(
+            registry.clone(),
+            project.path().to_owned(),
+            PathBuf::from("/bin/true"),
+            (Duration::from_secs(10), Duration::from_secs(5)),
+        );
+        let mut w = work(None);
+        w.assignment.agent = Some("codex".to_owned());
+        w.assignment.agent_version = Some(b.version.clone());
+        w.assignment.session_capabilities = Some(b.session.clone());
+        w.assignment.session_identity = Some(b.identity.clone());
+        let turn = executor.prepare(&w).map_err(|r| format!("{r:?}"))?;
+        assert_eq!(turn.public.verdict(), &Compat::Verified);
+        let (publisher, _rx) = public_channel(&turn.prepared, &turn.public);
+        assert_eq!(publisher.mode, Mode::CodexAppServer);
+        assert!(publisher.authorization().granted().is_some());
+        registry.exec_degraded(Agent::Codex, b.identity.clone());
+        let turn = executor.prepare(&w).map_err(|r| format!("{r:?}"))?;
+        let (publisher, _rx) = public_channel(&turn.prepared, &turn.public);
+        assert_eq!(
+            publisher.mode,
+            Mode::CodexExec,
+            "the degraded turn runs on exec"
+        );
+        assert_eq!(publisher.authorization().transport(), Transport::Exec);
+        assert_eq!(
+            publisher.authorization().granted().is_some(),
+            exec_admitted,
+            "{:?}",
+            publisher.authorization()
+        );
+        if !exec_admitted {
+            let unverified = publisher
+                .authorization()
+                .unverified()
+                .ok_or("unsupported")?;
+            assert_eq!(unverified.verdict, "Verified");
+            assert_eq!(unverified.group, Some(SuiteStatus::NotRun));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_011_05_prepare_carries_the_admission_of_its_own_fact()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The registry's one prepare read gives the admission with the verdict, from the same look and manifest: the same
+    // verdict, and the App Server admitted by its group; once the agent's files changed since the look both say
+    // Pending and the channel is unsupported (no cached grant of the old identity).
+    use hoh_agents::compat::{SuiteCase, SuiteStatus, Transport};
+    let bin = tempfile::tempdir()?;
+    fake_codex(bin.path(), "B")?;
+    let project = tempfile::tempdir()?;
+    let mut cases = vec![SuiteCase {
+        case: "read_only".to_owned(),
+        status: SuiteStatus::Pass,
+    }];
+    cases.extend(public_group(Transport::AppServer, SuiteStatus::Pass));
+    let registry = verified_codex_with(bin.path(), project.path(), cases)?;
+    let current = registry.prepared(Agent::Codex).ok_or("not looked at")??;
+    assert_eq!(current.compat, Compat::Verified);
+    assert_eq!(current.public.verdict(), &current.compat);
+    assert!(
+        current
+            .public
+            .grant(Transport::AppServer)
+            .granted()
+            .is_some()
+    );
+    fake_codex(bin.path(), "C")?;
+    let current = registry.prepared(Agent::Codex).ok_or("not looked at")??;
+    assert!(
+        matches!(current.compat, Compat::Pending(_)),
+        "{:?}",
+        current.compat
+    );
+    assert_eq!(current.public.verdict(), &current.compat);
+    let refused = current.public.grant(Transport::AppServer);
+    assert_eq!(
+        refused.unverified().map(|u| u.verdict.as_str()),
+        Some("Pending")
+    );
     Ok(())
 }

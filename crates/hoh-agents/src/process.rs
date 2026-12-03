@@ -712,7 +712,7 @@ async fn read_stdout<R: AsyncRead + Unpin>(
     let mut refused = false;
     let mut normalizer = public
         .as_ref()
-        .map(|p| crate::public_stream::Normalizer::new_coalescing(p.mode, &p.version));
+        .map(|p| crate::public_stream::Normalizer::admitted_coalescing(p.authorization()));
     // Kept after the queue closes, so what is no longer published is still counted (M4T09R-301).
     let loss = public.as_ref().map(crate::public_stream::Publisher::loss);
     let mut receive_offset = 0u64;
@@ -1296,8 +1296,10 @@ mod tests {
     #[tokio::test]
     async fn test_011_05_reader_keeps_reading_stdout_and_stays_cancellable_when_public_drain_drops()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (publisher, receiver) =
-            crate::public_stream::channel(crate::public_stream::Mode::Claude, "2.1.318");
+        let (publisher, receiver) = crate::public_stream::channel(
+            crate::public_stream::Mode::Claude,
+            &crate::compat::admission::testing::admitted(crate::compat::Transport::StreamJson),
+        );
         drop(receiver);
         let mut command = std::process::Command::new("python3");
         command.arg("-c").arg(
@@ -1391,8 +1393,10 @@ mod tests {
     async fn test_011_05_abandon_flushes_pending_public_text_and_sends_the_unfinished_gap()
     -> Result<(), Box<dyn std::error::Error>> {
         use tokio::io::AsyncWriteExt as _;
-        let (publisher, mut receiver) =
-            crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, "0.166.0");
+        let (publisher, mut receiver) = crate::public_stream::channel(
+            crate::public_stream::Mode::CodexAppServer,
+            &crate::compat::admission::testing::admitted(crate::compat::Transport::AppServer),
+        );
         let (mut write, read) = tokio::io::duplex(4096);
         let reader = FrameReader::new(
             Tee {
@@ -1453,8 +1457,10 @@ mod tests {
     async fn test_011_05_batch_dropped_by_a_latched_abandon_is_counted_lost()
     -> Result<(), Box<dyn std::error::Error>> {
         use tokio::io::AsyncWriteExt as _;
-        let (publisher, mut receiver) =
-            crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, "0.166.0");
+        let (publisher, mut receiver) = crate::public_stream::channel(
+            crate::public_stream::Mode::CodexAppServer,
+            &crate::compat::admission::testing::admitted(crate::compat::Transport::AppServer),
+        );
         let loss = publisher.loss();
         let (mut write, read) = tokio::io::duplex(4096);
         // Two frames in one read: the second is already buffered when abandon lands (M4T09R-501).
@@ -1511,8 +1517,10 @@ mod tests {
     async fn test_011_05_abandon_with_a_full_queue_ends_the_reader_at_once_and_counts_the_rest()
     -> Result<(), Box<dyn std::error::Error>> {
         use tokio::io::AsyncWriteExt as _;
-        let (publisher, receiver) =
-            crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, "0.166.0");
+        let (publisher, receiver) = crate::public_stream::channel(
+            crate::public_stream::Mode::CodexAppServer,
+            &crate::compat::admission::testing::admitted(crate::compat::Transport::AppServer),
+        );
         let loss = publisher.loss();
         // Nobody drains: the queue is full before the reader starts (M4T09R-502).
         let filler: Vec<_> = (0..64u64)
@@ -1565,8 +1573,10 @@ mod tests {
     #[tokio::test]
     async fn test_011_05_text_deltas_coalesce_within_50ms_and_16kib_without_crossing_tools()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (publisher, mut receiver) =
-            crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, "0.166.0");
+        let (publisher, mut receiver) = crate::public_stream::channel(
+            crate::public_stream::Mode::CodexAppServer,
+            &crate::compat::admission::testing::admitted(crate::compat::Transport::AppServer),
+        );
         let mut command = std::process::Command::new("python3");
         command.arg("-c").arg(
             "import json, time\n\

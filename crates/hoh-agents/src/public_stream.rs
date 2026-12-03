@@ -1,4 +1,9 @@
-//! Native public-field normalization. Sources are pinned in docs/m4-native-public-streams.md.
+//! Native public-field normalization. Sources are pinned in docs/m4-native-public-streams.md. What a product channel may
+//! publish is decided once, at the compat boundary ([`crate::compat::admission`], docs/adr/ADR-043.md decision 1): a
+//! normaliser maps native frames only while its channel's authorization is granted for its own transport; otherwise
+//! every frame becomes the aggregated `public_stream_unsupported` diagnostic. No version string is compared here.
+use crate::compat::Transport;
+use crate::compat::admission::{Admission, Authorization};
 use hoh_core::public_output::{PublicKind, PublicPart, PublicUsage};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,19 +23,19 @@ impl Mode {
             Self::Pi => "pi",
         }
     }
-    fn supports(self, version: &str) -> bool {
+    /// The native transport of the mode.
+    pub fn transport(self) -> Transport {
         match self {
-            Self::Claude => matches!(
-                version,
-                "2.1.317" | "2.1.318" | "2.1.317 (Claude Code)" | "2.1.318 (Claude Code)"
-            ),
-            Self::CodexAppServer | Self::CodexExec => {
-                matches!(version, "0.166.0" | "codex-cli 0.166.0")
-            }
-            Self::Pi => matches!(version, "1.5.0" | "1.6.0"),
+            Self::Claude => Transport::StreamJson,
+            Self::CodexAppServer => Transport::AppServer,
+            Self::CodexExec => Transport::Exec,
+            Self::Pi => Transport::Rpc,
         }
     }
 }
+
+/// The activity of the diagnostic a normaliser whose channel is not admitted gives for every native frame.
+pub const UNSUPPORTED: &str = "public_stream_unsupported";
 /// Maximum time and raw byte size for coalescing consecutive streaming text deltas (CR-028 §2.2).
 pub const COALESCE_WINDOW: Duration = Duration::from_millis(50);
 pub const COALESCE_BYTES: usize = 16 << 10;
@@ -190,7 +195,9 @@ struct UnmappedSummary {
 #[derive(Debug)]
 pub struct Normalizer {
     mode: Mode,
-    version: String,
+    /// Why this normaliser publishes only the unsupported diagnostic (its channel's authorization, docs/adr/ADR-043.md
+    /// decision 5), `None` while it maps.
+    unsupported: Option<String>,
     streams: BTreeMap<String, TextStreamState>,
     pi_message: Option<String>,
     received: Option<u64>,
@@ -200,10 +207,31 @@ pub struct Normalizer {
     unmapped: BTreeMap<(String, String), UnmappedSummary>,
 }
 impl Normalizer {
-    pub fn new(mode: Mode, version: &str) -> Self {
+    /// The offline suite's normaliser core (docs/adr/ADR-043.md decision 2): maps every frame by the reviewed mapping
+    /// of `mode`. It is no production authorization: product channels build theirs with [`Normalizer::admitted`].
+    pub(crate) fn reference(mode: Mode) -> Self {
+        Self::with(mode, None)
+    }
+    /// A product normaliser of a channel's `authorization`: maps frames only while it is granted (its mode is the
+    /// authorization's transport); otherwise every frame is the aggregated unsupported diagnostic.
+    pub fn admitted(authorization: &Authorization) -> Self {
+        Self::with(
+            crate::compat::public::mode_of(authorization.transport()),
+            authorization
+                .unverified()
+                .map(|unverified| unverified.text()),
+        )
+    }
+    /// [`Normalizer::admitted`], coalescing streamed text (CR-028 §2.2).
+    pub fn admitted_coalescing(authorization: &Authorization) -> Self {
+        let mut n = Self::admitted(authorization);
+        n.coalescing = true;
+        n
+    }
+    fn with(mode: Mode, unsupported: Option<String>) -> Self {
         Self {
             mode,
-            version: version.into(),
+            unsupported,
             streams: BTreeMap::new(),
             pi_message: None,
             received: None,
@@ -212,11 +240,6 @@ impl Normalizer {
             pending_text: None,
             unmapped: BTreeMap::new(),
         }
-    }
-    pub fn new_coalescing(mode: Mode, version: &str) -> Self {
-        let mut n = Self::new(mode, version);
-        n.coalescing = true;
-        n
     }
     fn part(
         &self,
@@ -480,7 +503,15 @@ impl Normalizer {
         }
         out
     }
-    fn record_unmapped(&mut self, activity: &str, frame: &Value, offset: u64) -> Vec<PublicPart> {
+    /// The diagnostic of an unmapped `frame` aggregated per (attempt, frame kind): its first occurrence at once, with
+    /// `text` (the unsupported channel's reason, else none), the running count at the stream's end ([`Self::flush`]).
+    fn record_unmapped(
+        &mut self,
+        activity: &str,
+        frame: &Value,
+        offset: u64,
+        text: &str,
+    ) -> Vec<PublicPart> {
         let kind = frame_kind(self.mode, frame);
         let entry = self
             .unmapped
@@ -492,13 +523,12 @@ impl Normalizer {
             entry.emitted = 1;
             let mut out = Vec::new();
             self.flush_pending_text(&mut out);
-            let mut p = self.part_already_redacted(
+            let mut p = self.part(
                 format!("diagnostic/{activity}/{kind}/first"),
                 format!("diagnostic/{activity}/{kind}"),
                 offset,
                 PublicKind::Diagnostic,
-                String::new(),
-                false,
+                text.to_owned(),
             );
             p.activity = Some(activity.into());
             p.frame_kind = Some(kind);
@@ -546,8 +576,8 @@ impl Normalizer {
         if native_key.is_some_and(|key| !self.native_seen.insert(key)) {
             return Vec::new();
         }
-        if !self.mode.supports(&self.version) {
-            return self.record_unmapped("unsupported_native_version", frame, offset);
+        if let Some(why) = self.unsupported.clone() {
+            return self.record_unmapped(UNSUPPORTED, frame, offset, &why);
         }
         let mut handled = false;
         let mut parts = match self.mode {
@@ -595,7 +625,7 @@ impl Normalizer {
             parts.push(part);
         }
         if !handled && parts.is_empty() {
-            self.record_unmapped("private_or_unmapped_native_frame", frame, offset)
+            self.record_unmapped("private_or_unmapped_native_frame", frame, offset, "")
         } else {
             parts
         }
@@ -1362,9 +1392,14 @@ pub struct Publisher {
     pressure: Backpressure,
     loss: Loss,
     pub mode: Mode,
-    pub version: String,
+    /// The admission of the fact the turn's prepare checked, taken at its start (docs/adr/ADR-043.md decision 1).
+    admission: Arc<Admission>,
+    /// `admission`'s grant for `mode`'s transport.
+    authorization: Authorization,
 }
-pub fn channel(mode: Mode, version: &str) -> (Publisher, Receiver) {
+/// The public channel of a turn that runs on `mode`, admitted by `admission` (the fact F its prepare checked): its
+/// authorization is the admission's grant for `mode`'s transport, never a bare version.
+pub fn channel(mode: Mode, admission: &Admission) -> (Publisher, Receiver) {
     let (sender, inner) = mpsc::channel(64);
     let pressure = Backpressure::default();
     let loss = Loss::default();
@@ -1375,7 +1410,8 @@ pub fn channel(mode: Mode, version: &str) -> (Publisher, Receiver) {
             pressure: pressure.clone(),
             loss: loss.clone(),
             mode,
-            version: version.into(),
+            admission: Arc::new(admission.clone()),
+            authorization: admission.grant(mode.transport()),
         },
         Receiver {
             inner,
@@ -1385,10 +1421,18 @@ pub fn channel(mode: Mode, version: &str) -> (Publisher, Receiver) {
     )
 }
 impl Publisher {
+    /// The same channel for a turn on `mode`: its authorization is granted again from the start-time admission for
+    /// `mode`'s own transport, never carried over from another (docs/adr/ADR-043.md decision 1: an App Server grant
+    /// never admits exec; exec is admitted only by its own proof, else unsupported).
     pub fn for_mode(&self, mode: Mode) -> Self {
         let mut p = self.clone();
         p.mode = mode;
+        p.authorization = self.admission.grant(mode.transport());
         p
+    }
+    /// What this channel may publish.
+    pub fn authorization(&self) -> &Authorization {
+        &self.authorization
     }
     pub fn backpressure(&self) -> Backpressure {
         self.pressure.clone()
@@ -1453,7 +1497,7 @@ impl Publisher {
 
 /// No provider object or exception text is put in a public gap.
 pub(crate) fn gap(mode: Mode, offset: u64, reason: &str) -> PublicPart {
-    let n = Normalizer::new(mode, "");
+    let n = Normalizer::reference(mode);
     let mut p = n.part(
         format!("gap/{offset}/{reason}"),
         format!("gap/{offset}"),

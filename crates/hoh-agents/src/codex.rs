@@ -851,6 +851,26 @@ fn app_server_unusable(turn: &Turn) -> Option<String> {
     })
 }
 
+/// The App Server's arguments when its help and schema serve `turn`, else `None` (the turn runs on exec): the one
+/// choice of a turn's transport, made before anything starts.
+fn app_server_launch(turn: &Turn) -> Option<Vec<String>> {
+    let unusable = app_server_unusable(turn);
+    turn.launch
+        .app_server_help
+        .as_deref()
+        .filter(|_| unusable.is_none())
+        .and_then(|help| app_server_args(help).ok())
+}
+
+/// The transport [`start`] runs `turn` on (its own choice, [`app_server_launch`]): what the host builds the turn's
+/// public channel for (docs/adr/ADR-043.md decision 1).
+pub fn transport(turn: &Turn) -> crate::compat::Transport {
+    match app_server_launch(turn) {
+        Some(_) => crate::compat::Transport::AppServer,
+        None => crate::compat::Transport::Exec,
+    }
+}
+
 /// Start one turn in the runner's mode (docs/adr/ADR-022.md decisions 12 to 15). Its transport is fixed before
 /// anything starts: the App Server when its help and schema serve this turn, else exec (the runner's registry passes
 /// no App Server help once one failed). It runs through `gate`, held until [`Held::open`] is sent; it moves no attempt
@@ -863,16 +883,7 @@ pub fn start(attempt: &AttemptRef, turn: &Turn, gate: &GateCommand) -> Result<He
         code: "BLOCKED_CAPABILITY".to_owned(),
         detail,
     };
-    let unusable = app_server_unusable(turn);
-    let app_server = match turn
-        .launch
-        .app_server_help
-        .as_deref()
-        .filter(|_| unusable.is_none())
-    {
-        Some(help) => app_server_args(help).ok(),
-        None => None,
-    };
+    let app_server = app_server_launch(turn);
     let (args, config) = match &app_server {
         Some(args) => (args.clone(), app_server::config(turn)),
         None => (

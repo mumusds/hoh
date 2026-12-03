@@ -57,8 +57,18 @@ fn install_public_fixtures(world: &World) -> R {
     )?;
     let exec = world.bin().join("codex.d/public-exec.jsonl");
     std::fs::write(&exec, public_fixture("codex-exec")?)?;
-    let codex = std::fs::read_to_string(world.bin().join("codex"))?
-        .replace("$f/exec/stdout.jsonl", "$d/public-exec.jsonl");
+    // An exec turn of an App Server entry is admitted by the same implementation's exec groups (docs/adr/ADR-043.md
+    // decision 1), whose request conformance reads `exec resume --help`: the recorded 0.166.0 has none recorded, and
+    // its `exec --help` declares every option a resumed exec turn passes.
+    let resume = "[ \"$2\" = resume ] && exit 2";
+    let script = std::fs::read_to_string(world.bin().join("codex"))?;
+    assert!(script.contains(resume), "the fake's exec resume refusal");
+    let codex = script
+        .replace("$f/exec/stdout.jsonl", "$d/public-exec.jsonl")
+        .replace(
+            resume,
+            "[ \"$2\" = resume ] && [ \"$3\" = --help ] && { cat \"$f/help-exec.txt\"; exit 0; }\n [ \"$2\" = resume ] && exit 2",
+        );
     std::fs::write(world.bin().join("codex"), codex)?;
     std::fs::write(world.bin().join("pi.d/frames.jsonl"), public_fixture("pi")?)?;
     std::fs::write(

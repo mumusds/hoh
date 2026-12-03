@@ -4,6 +4,7 @@
 //! blocked or unblocked, a fallback or a rebind.
 
 use hoh_agents::capabilities::Probed;
+use hoh_agents::compat::admission::Admission;
 use hoh_agents::compat::{self, Agent, AgentEntry, CompatManifest};
 use hoh_agents::launch;
 use hoh_agents::login::{self, Login};
@@ -148,6 +149,9 @@ pub struct Current {
     /// codex: its App Server degraded to exec under the identity it has now, so this turn uses exec; read in the same
     /// look as F, whose `withheld` the same fact decides (M2T20R-01).
     pub exec_only: bool,
+    /// The public-stream admission of F (docs/adr/ADR-043.md decision 1): built with `compat` from the same look and
+    /// manifest, under the same lock; the turn's public channel is its grant for the transport the turn runs.
+    pub public: Admission,
 }
 
 /// What a turn ran as (docs/adr/ADR-030.md decision 2, M2T15D-07): its agent, the identity of the fact its prepare
@@ -541,15 +545,23 @@ impl State {
     /// S6c and M2T15R-01). Read under the registry's lock, so a snapshot, `fact` and `prepared` all see the change as
     /// soon as it is there, and no task is put back for a version the registry has not looked at (decision 13 (b)).
     fn compat(&self, agent: Agent, seen: &Seen, ready: &Ready, basis: Basis<'_>) -> Compat {
-        match since(agent, basis.path, seen.files.as_ref()) {
-            Ok(_) => compat::verdict(
-                self.manifest.as_ref(),
-                agent.as_str(),
-                &ready.entry,
-                basis.suite_set,
-            ),
-            Err(changed) => Compat::Pending(changed.detail),
-        }
+        self.admission(agent, seen, ready, basis).verdict().clone()
+    }
+
+    /// The public-stream admission of `agent` as the look `seen` found it (docs/adr/ADR-043.md decision 1): the one
+    /// place its verdict ([`State::compat`]) is computed, from the same predicate ("still what the look found") and the
+    /// manifest held, with the manifest entry's public groups when that verdict is Verified.
+    fn admission(&self, agent: Agent, seen: &Seen, ready: &Ready, basis: Basis<'_>) -> Admission {
+        let changed = since(agent, basis.path, seen.files.as_ref())
+            .err()
+            .map(|changed| changed.detail);
+        Admission::of(
+            self.manifest.as_ref(),
+            agent,
+            &ready.entry,
+            basis.suite_set,
+            changed.as_deref(),
+        )
     }
 }
 
@@ -1171,9 +1183,10 @@ impl Registry {
         };
         let basis = self.basis();
         let fact = state.item(agent, basis).0?;
+        let public = state.admission(agent, seen, ready, basis);
         let compat = match &fact {
             Fact::Usable(usable) => usable.compat.clone(),
-            _ => state.compat(agent, seen, ready, basis),
+            _ => public.verdict().clone(),
         };
         let changed = since(agent, basis.path, seen.files.as_ref())
             .err()
@@ -1192,6 +1205,7 @@ impl Registry {
                 |(check, _)| serde_json::json!({"check": check.name(), "reason": check.reason()}),
             ),
             exec_only: known.degraded(),
+            public,
         }))
     }
 
