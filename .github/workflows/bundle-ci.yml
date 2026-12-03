@@ -39,7 +39,6 @@ jobs:
   product:
     # Rust workspace checks (M0-T02). The toolchain is pinned by rust-toolchain.toml.
     runs-on: ubuntu-24.04
-    # The workspace tests alone now take 25-30 min on the runner (2300+ tests); 30 cancelled runs mid-test (2026-11-22).
     # The whole job took 40.5-41.8 min on the M4-T03 PRs and one run was cancelled at 50 (2026-11-29); CR-045 adds two
     # clippy runs to the static step. On the M4-T07 S0 PR (2026-11-30) the UI glyph inventory test (rustc MIR of every
     # shipped target, dev and release) took the workspace test step to 42.8 and 58.5 min and the job to 53 and 73 min,
@@ -82,7 +81,11 @@ jobs:
           mount="$(python3 -c 'import json; print(json.load(open(".hoh-dev/test-infra.json"))["m4"]["enospc"]["mount"])')"
           echo "HOH_ENOSPC_MOUNT=$mount" >> "$GITHUB_ENV"
       # Keep HOH_TEST_ALLOW_MISSING_PREREQUISITES unset: this job provides linger and the user manager.
-      - run: cargo test --workspace --locked
+      # Measured durations on 2026-11-30: 42.8 and 58.5 min; 80 min adds 21.5 min (~37%) headroom above the 58.5 min
+      # peak while bounding a hung workspace test step well below the 100 min job timeout (CI151-002).
+      - name: workspace tests
+        timeout-minutes: 80
+        run: cargo test --workspace --locked
       # docs/09 fault matrix item 7 on file systems of the tests' own (a small tmpfs, an ext4 image that turns
       # read-only), mounted with sudo -n: the tests marked ignore for that. GitHub's ubuntu runners have passwordless
       # sudo; where it does not work the step fails, never skips.
