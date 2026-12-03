@@ -97,7 +97,9 @@ fn test_011_05_native_modes_map_messages_tool_boundaries_and_usage() {
 fn test_011_05_hidden_fields_and_tool_credentials_never_cross_public_boundary() {
     const SECRET: &str = "M4T09_UNIQUE_SECRET_e8c420af";
     let mut n = admitted(Mode::Claude, "2.1.318");
-    let parts=n.feed(&json!({"type":"assistant","uuid":"frame-1","session_id":"s","env":{"TOKEN":SECRET},"system_prompt":SECRET,"message":{"id":"m","content":[{"type":"thinking","thinking":SECRET,"signature":SECRET},{"type":"text","text":"visible"}]}}),0);
+    // Hidden fields where the family's reviewed keys hold them (a session id reviewed as ignored, a thinking block
+    // reviewed as never projected): the visible text alone crosses.
+    let parts=n.feed(&json!({"type":"assistant","uuid":"frame-1","session_id":SECRET,"message":{"id":"m","content":[{"type":"thinking","thinking":SECRET,"signature":SECRET},{"type":"text","text":"visible"}]}}),0);
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].text, "visible");
     assert!(!serde_json::to_string(&parts).unwrap().contains(SECRET));
@@ -106,6 +108,16 @@ fn test_011_05_hidden_fields_and_tool_credentials_never_cross_public_boundary() 
     assert!(parts[0].redacted);
     assert!(parts[0].text.contains("visible result"));
     assert!(!serde_json::to_string(&parts).unwrap().contains(SECRET));
+    // Hidden fields outside the reviewed keys (env, system prompt): since docs/adr/ADR-043.md decision 4 the frame is
+    // diagnosed and nothing of it crosses, the visible text included (never complete).
+    let parts=n.feed(&json!({"type":"assistant","uuid":"frame-3","env":{"TOKEN":SECRET},"system_prompt":SECRET,"message":{"id":"m3","content":[{"type":"text","text":"visible"}]}}),2);
+    assert!(!serde_json::to_string(&parts).unwrap().contains(SECRET));
+    assert!(
+        parts
+            .iter()
+            .all(|p| matches!(p.kind, PublicKind::Diagnostic | PublicKind::Gap) && !p.complete),
+        "{parts:?}"
+    );
 }
 #[tokio::test]
 async fn test_011_05_queue_accounts_for_inflight_body_and_marks_only_actual_backpressure() {
@@ -1306,4 +1318,627 @@ fn test_011_05_an_unadmitted_channel_publishes_only_the_diagnostic() {
             .any(|p| p.kind == PublicKind::Message && p.text == "hello"),
         "{parts:?}"
     );
+}
+
+// M4-T11 S1-e (docs/adr/ADR-043.md decision 4 and decision 2's runtime guard). Every frame below is synthetic, written
+// for these tests from the reviewed key tables (tests/fixtures/protocol/families/<family>/reviewed-keys.json); no
+// recorded fixture is edited.
+
+const S1E_SECRET: &str = "S1E_UNREVIEWED_SECRET_5b0c1d";
+
+/// Feeds `frames` at their offsets, then the stream's end.
+fn s1e_run(n: &mut Normalizer, frames: &[(u64, serde_json::Value)]) -> Vec<PublicPart> {
+    let mut parts = Vec::new();
+    for (offset, frame) in frames {
+        parts.extend(n.feed(frame, *offset));
+    }
+    parts.extend(n.flush());
+    parts
+}
+
+/// The parts that carry content (anything but diagnostics and gaps).
+fn s1e_content(parts: &[PublicPart]) -> Vec<&PublicPart> {
+    parts
+        .iter()
+        .filter(|p| !matches!(p.kind, PublicKind::Diagnostic | PublicKind::Gap))
+        .collect()
+}
+
+fn s1e_unreviewed(parts: &[PublicPart]) -> Vec<&PublicPart> {
+    parts
+        .iter()
+        .filter(|p| {
+            p.kind == PublicKind::Diagnostic
+                && p.activity.as_deref() == Some("unreviewed_native_shape")
+        })
+        .collect()
+}
+
+fn s1e_gaps<'a>(parts: &'a [PublicPart], block: &str) -> Vec<&'a PublicPart> {
+    parts
+        .iter()
+        .filter(|p| p.kind == PublicKind::Gap && p.block_key == block)
+        .collect()
+}
+
+#[test]
+fn test_011_05_an_unreviewed_key_on_a_mapped_object_is_diagnosed_and_never_complete() {
+    let secret = S1E_SECRET;
+    for (mode, frames, block, named) in [
+        // An envelope key outside the reviewed set.
+        (
+            Mode::Claude,
+            vec![(
+                0,
+                json!({"type":"assistant","uuid":"u1","env":{"TOKEN":secret},"message":{"id":"m1","content":[{"type":"text","text":"visible"}]}}),
+            )],
+            "message/m1/u1/text/0",
+            "assistant/env: key outside the reviewed set",
+        ),
+        // A key outside the reviewed set of an array element.
+        (
+            Mode::Claude,
+            vec![(
+                0,
+                json!({"type":"assistant","uuid":"u2","message":{"id":"m2","content":[{"type":"text","text":"visible","x_future":secret}]}}),
+            )],
+            "message/m2/u2/text/0",
+            "assistant/message/content/0/x_future: key outside the reviewed set",
+        ),
+        (
+            Mode::CodexAppServer,
+            vec![(
+                0,
+                json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":"a","text":"visible","x_future":secret}}}),
+            )],
+            "message/a",
+            "item/completed/params/item/x_future: key outside the reviewed set",
+        ),
+        (
+            Mode::CodexExec,
+            vec![(
+                0,
+                json!({"type":"item.completed","x_future":secret,"item":{"type":"agent_message","id":"e","text":"visible"}}),
+            )],
+            "message/e",
+            "item.completed/x_future: key outside the reviewed set",
+        ),
+        (
+            Mode::Pi,
+            vec![
+                (
+                    0,
+                    json!({"type":"tool_execution_start","toolCallId":"p","toolName":"read","args":{"path":"a.txt"}}),
+                ),
+                (
+                    1,
+                    json!({"type":"tool_execution_end","toolCallId":"p","toolName":"read","isError":false,"x_future":secret,"result":{"content":[{"type":"text","text":"visible"}]}}),
+                ),
+            ],
+            "tool/p",
+            "tool_execution_end/x_future: key outside the reviewed set",
+        ),
+    ] {
+        let mut n = admitted(mode, "reference");
+        let parts = s1e_run(&mut n, &frames);
+        let label = format!("{mode:?} {named}");
+        assert!(
+            !serde_json::to_string(&parts).unwrap().contains(secret),
+            "{label}: the unreviewed value never crosses: {parts:?}"
+        );
+        // Nothing of the frame is published, and nothing is complete but the diagnostics' end summaries.
+        assert!(
+            s1e_content(&parts)
+                .iter()
+                .all(|p| p.kind == PublicKind::ToolStart && !p.complete),
+            "{label}: only the earlier tool start may stand: {parts:?}"
+        );
+        let diagnostics = s1e_unreviewed(&parts);
+        assert_eq!(diagnostics.len(), 1, "{label}: {parts:?}");
+        assert!(
+            diagnostics[0].text.contains(named),
+            "{label}: {:?}",
+            diagnostics[0].text
+        );
+        assert_eq!(diagnostics[0].count, Some(1));
+        let gaps = s1e_gaps(&parts, block);
+        assert_eq!(
+            gaps.len(),
+            1,
+            "{label}: one gap on the affected block: {parts:?}"
+        );
+        assert!(!gaps[0].complete);
+        assert_eq!(gaps[0].activity.as_deref(), Some("unreviewed_native_shape"));
+    }
+}
+
+#[test]
+fn test_011_05_a_missing_identity_or_body_is_never_filled() {
+    // Claude: a tool_use without its id beside a text block: the frame is diagnosed (it was dropped silently).
+    let mut n = admitted(Mode::Claude, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[(
+            0,
+            json!({"type":"assistant","uuid":"u","message":{"id":"m","content":[{"type":"text","text":"visible"},{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}),
+        )],
+    );
+    assert!(s1e_content(&parts).is_empty(), "{parts:?}");
+    assert!(
+        s1e_unreviewed(&parts)[0]
+            .text
+            .contains("assistant/message/content/1/id: required member missing")
+    );
+    assert_eq!(s1e_gaps(&parts, "message/m/u/text/0").len(), 1, "{parts:?}");
+    // Claude: a text block without its text is no empty complete message.
+    let mut n = admitted(Mode::Claude, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[(
+            0,
+            json!({"type":"assistant","uuid":"u","message":{"id":"m","content":[{"type":"text"}]}}),
+        )],
+    );
+    assert!(s1e_content(&parts).is_empty(), "{parts:?}");
+    assert!(
+        s1e_unreviewed(&parts)[0]
+            .text
+            .contains("assistant/message/content/0/text: required member missing")
+    );
+    // App Server: the completion without its text keeps the streamed prefix, never completes, gaps after it.
+    let mut n = admitted(Mode::CodexAppServer, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[
+            (
+                0,
+                json!({"method":"item/agentMessage/delta","params":{"itemId":"a","delta":"hello\n"}}),
+            ),
+            (
+                1,
+                json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":"a"}}}),
+            ),
+        ],
+    );
+    let content = s1e_content(&parts);
+    assert_eq!(content.len(), 1, "{parts:?}");
+    assert_eq!(
+        (content[0].text.as_str(), content[0].complete),
+        ("hello\n", false)
+    );
+    let gaps = s1e_gaps(&parts, "message/a");
+    assert_eq!((gaps.len(), gaps[0].first_offset), (1, 6), "{parts:?}");
+    // App Server: a delta without its item id.
+    let mut n = admitted(Mode::CodexAppServer, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[(
+            0,
+            json!({"method":"item/agentMessage/delta","params":{"delta":"orphan\n"}}),
+        )],
+    );
+    assert!(s1e_content(&parts).is_empty(), "{parts:?}");
+    assert!(
+        s1e_unreviewed(&parts)[0]
+            .text
+            .contains("item/agentMessage/delta/params/itemId: required member missing")
+    );
+    assert_eq!(s1e_gaps(&parts, "gap/0").len(), 1, "{parts:?}");
+    // exec: an agent message without its text.
+    let mut n = admitted(Mode::CodexExec, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[(
+            0,
+            json!({"type":"item.completed","item":{"type":"agent_message","id":"e"}}),
+        )],
+    );
+    assert!(s1e_content(&parts).is_empty(), "{parts:?}");
+    assert_eq!(s1e_gaps(&parts, "message/e").len(), 1, "{parts:?}");
+    // Pi: a text delta without its delta or its content index is diagnosed, and taints the message.
+    for event in [
+        json!({"type":"text_delta","contentIndex":0}),
+        json!({"type":"text_delta","delta":"no index\n"}),
+    ] {
+        let mut n = admitted(Mode::Pi, "reference");
+        let parts = s1e_run(
+            &mut n,
+            &[
+                (
+                    0,
+                    json!({"type":"message_start","message":{"role":"assistant","responseId":"r","content":[]}}),
+                ),
+                (
+                    1,
+                    json!({"type":"message_update","assistantMessageEvent":event}),
+                ),
+                (
+                    2,
+                    json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"later\n"}}),
+                ),
+                (
+                    3,
+                    json!({"type":"message_end","message":{"role":"assistant","responseId":"r","content":[{"type":"text","text":"later\n"}]}}),
+                ),
+            ],
+        );
+        assert_eq!(s1e_unreviewed(&parts).len(), 1, "{event}: {parts:?}");
+        assert!(
+            !parts.iter().any(|p| p.kind == PublicKind::Message),
+            "{event}: nothing of the message: {parts:?}"
+        );
+    }
+}
+
+#[test]
+fn test_011_05_a_body_of_another_type_is_never_filled() {
+    // Claude: a text that is no string is no empty complete message.
+    let mut n = admitted(Mode::Claude, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[(
+            0,
+            json!({"type":"assistant","uuid":"u","message":{"id":"m","content":[{"type":"text","text":7}]}}),
+        )],
+    );
+    assert!(s1e_content(&parts).is_empty(), "{parts:?}");
+    assert!(
+        s1e_unreviewed(&parts)[0]
+            .text
+            .contains("assistant/message/content/0/text: integer, reviewed string")
+    );
+    // The reader's reduction of an oversized known item (TEST-027-06's shape): the mapped output string became the
+    // truncation object; the tool end is not completed with an empty string or the prefix.
+    let reduced = json!({"truncated":true,"prefix":format!("Authorization: Bearer {S1E_SECRET}\nfirst lines"),"original_bytes":1_572_864,"sha256":"0".repeat(64)});
+    for (mode, frames, named) in [
+        (
+            Mode::CodexAppServer,
+            vec![
+                (
+                    0,
+                    json!({"method":"item/started","params":{"item":{"type":"commandExecution","id":"c","command":"cat big"}}}),
+                ),
+                (
+                    1,
+                    json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c","command":"cat big","status":"completed","exitCode":0,"aggregatedOutput":reduced}}}),
+                ),
+            ],
+            "item/completed/params/item/aggregatedOutput: object, reviewed string|null",
+        ),
+        (
+            Mode::CodexExec,
+            vec![
+                (
+                    0,
+                    json!({"type":"item.started","item":{"type":"command_execution","id":"c","command":"cat big","aggregated_output":"","exit_code":null,"status":"in_progress"}}),
+                ),
+                (
+                    1,
+                    json!({"type":"item.completed","item":{"type":"command_execution","id":"c","command":"cat big","aggregated_output":reduced,"exit_code":0,"status":"completed"}}),
+                ),
+            ],
+            "item.completed/item/aggregated_output: object, reviewed string",
+        ),
+    ] {
+        let mut n = admitted(mode, "reference");
+        let parts = s1e_run(&mut n, &frames);
+        assert!(
+            !parts.iter().any(|p| p.kind == PublicKind::ToolEnd),
+            "{mode:?}: no tool end from a truncated result: {parts:?}"
+        );
+        assert!(!serde_json::to_string(&parts).unwrap().contains(S1E_SECRET));
+        assert!(
+            s1e_unreviewed(&parts)[0].text.contains(named),
+            "{mode:?}: {parts:?}"
+        );
+        assert_eq!(s1e_gaps(&parts, "tool/c").len(), 1, "{mode:?}: {parts:?}");
+    }
+    // A usage of another type is no usage part (unknown, never 0).
+    let mut n = admitted(Mode::Claude, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[(
+            0,
+            json!({"type":"result","subtype":"success","uuid":"r","is_error":false,"usage":{"input_tokens":"12","output_tokens":3}}),
+        )],
+    );
+    assert!(
+        !parts.iter().any(|p| p.usage.is_some()),
+        "no usage from a usage of another type: {parts:?}"
+    );
+    assert!(
+        s1e_unreviewed(&parts)[0]
+            .text
+            .contains("result/success/usage/input_tokens: string, reviewed integer")
+    );
+}
+
+#[test]
+fn test_011_05_codex_moderation_withholds_the_message_before_any_delta() {
+    // agentMessage.moderation (codex 0.171.0's schema) is neither mapped nor reviewed_ignored by codex-app-server-v1:
+    // the message it starts publishes nothing, before or after its deltas, and never completes; another message is
+    // untouched.
+    let mut n = admitted(Mode::CodexAppServer, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[
+            (
+                0,
+                json!({"method":"item/started","params":{"item":{"type":"agentMessage","id":"m","text":"","moderation":null}}}),
+            ),
+            (
+                1,
+                json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"hello\n"}}),
+            ),
+            (
+                2,
+                json!({"method":"item/agentMessage/delta","params":{"itemId":"other","delta":"fine\n"}}),
+            ),
+            (
+                3,
+                json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"world\n"}}),
+            ),
+            (
+                4,
+                json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m","text":"hello\nworld\n","moderation":null}}}),
+            ),
+            (
+                5,
+                json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":"other","text":"fine\n"}}}),
+            ),
+        ],
+    );
+    assert!(
+        !parts
+            .iter()
+            .any(|p| p.kind == PublicKind::Message && p.block_key == "message/m"),
+        "nothing of the moderated message: {parts:?}"
+    );
+    let gaps = s1e_gaps(&parts, "message/m");
+    assert_eq!((gaps.len(), gaps[0].received_offset), (1, 0), "{parts:?}");
+    let diagnostics = s1e_unreviewed(&parts);
+    assert!(
+        diagnostics[0]
+            .text
+            .contains("item/started/params/item/moderation: key outside the reviewed set")
+    );
+    let other: Vec<_> = parts
+        .iter()
+        .filter(|p| p.kind == PublicKind::Message && p.block_key == "message/other")
+        .collect();
+    assert_eq!(
+        other.iter().map(|p| p.text.as_str()).collect::<String>(),
+        "fine\n"
+    );
+    assert!(other.last().is_some_and(|p| p.complete), "{parts:?}");
+}
+
+#[test]
+fn test_011_05_pi_full_output_error_is_an_incomplete_tool_end_with_a_gap() {
+    let visible = "99999\n100000\n\n[Output truncated. Could not save the full output: ENOSPC]";
+    let end = |details: serde_json::Value| json!({"type":"tool_execution_end","toolCallId":"c","toolName":"bash","isError":false,"result":{"content":[{"type":"text","text":visible}],"details":details}});
+    let start = json!({"type":"tool_execution_start","toolCallId":"c","toolName":"bash","args":{"command":"seq 1 100000"}});
+    let mut n = admitted(Mode::Pi, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[
+            (0, start.clone()),
+            (
+                1,
+                end(json!({"truncation":{"truncated":true},"fullOutputError":"ENOSPC"})),
+            ),
+        ],
+    );
+    let tool_end: Vec<_> = parts
+        .iter()
+        .filter(|p| p.kind == PublicKind::ToolEnd)
+        .collect();
+    assert_eq!(tool_end.len(), 1, "{parts:?}");
+    assert_eq!(tool_end[0].text, visible);
+    assert!(
+        !tool_end[0].complete,
+        "the visible prefix is no complete result"
+    );
+    assert_eq!(tool_end[0].activity, None, "no failure or success invented");
+    let gaps = s1e_gaps(&parts, "tool/c");
+    assert_eq!(gaps.len(), 1, "{parts:?}");
+    assert_eq!(
+        gaps[0].activity.as_deref(),
+        Some("native_tool_output_unavailable")
+    );
+    // A saved full output (or no details) keeps the complete tool end.
+    for details in [
+        json!({"fullOutputPath":"/tmp/out.txt"}),
+        serde_json::Value::Null,
+    ] {
+        let mut n = admitted(Mode::Pi, "reference");
+        let parts = s1e_run(&mut n, &[(0, start.clone()), (1, end(details.clone()))]);
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.kind == PublicKind::ToolEnd && p.complete),
+            "{details}: {parts:?}"
+        );
+        assert!(parts.iter().all(|p| p.kind != PublicKind::Gap), "{parts:?}");
+    }
+}
+
+#[test]
+fn test_011_05_a_tainted_block_never_publishes_its_held_tail() {
+    let held = "token=S1E_HELD_abc held tail";
+    // App Server, coalescing (the product path): the published line stays, the held tail never goes out, the block
+    // never completes, at the stream's end or later.
+    let mut n = admitted_coalescing(Mode::CodexAppServer, "reference");
+    let mut parts = Vec::new();
+    let t0 = std::time::Instant::now();
+    parts.extend(n.feed_at(
+        &json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":format!("published line\n{held}")}}),
+        0,
+        t0,
+    ));
+    parts.extend(n.feed_at(
+        &json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m","text":format!("published line\n{held}\n"),"x_future":1}}}),
+        1,
+        t0,
+    ));
+    parts.extend(n.feed_at(
+        &json!({"method":"item/agentMessage/delta","params":{"itemId":"m","delta":" more\n"}}),
+        2,
+        t0 + COALESCE_WINDOW * 2,
+    ));
+    parts.extend(n.flush());
+    let text: String = parts
+        .iter()
+        .filter(|p| p.kind == PublicKind::Message)
+        .map(|p| p.text.as_str())
+        .collect();
+    assert_eq!(text, "published line\n", "{parts:?}");
+    assert!(
+        !parts
+            .iter()
+            .any(|p| p.kind == PublicKind::Message && p.complete)
+    );
+    assert!(!serde_json::to_string(&parts).unwrap().contains("S1E_HELD"));
+    assert_eq!(
+        s1e_gaps(&parts, "message/m")[0].first_offset,
+        15,
+        "{parts:?}"
+    );
+    // Pi: the final message with an unreviewed key: the held tail is dropped, not flushed at the end.
+    let mut n = admitted(Mode::Pi, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[
+            (
+                0,
+                json!({"type":"message_start","message":{"role":"assistant","responseId":"r","content":[]}}),
+            ),
+            (
+                1,
+                json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":format!("line one\n{held}")}}),
+            ),
+            (
+                2,
+                json!({"type":"message_end","x_future":true,"message":{"role":"assistant","responseId":"r","content":[{"type":"text","text":format!("line one\n{held}")}]}}),
+            ),
+        ],
+    );
+    let text: String = parts
+        .iter()
+        .filter(|p| p.kind == PublicKind::Message)
+        .map(|p| p.text.as_str())
+        .collect();
+    assert_eq!(text, "line one\n", "{parts:?}");
+    assert!(
+        !parts
+            .iter()
+            .any(|p| p.kind == PublicKind::Message && p.complete)
+    );
+    assert_eq!(
+        s1e_gaps(&parts, "message/0/text/0")[0].first_offset,
+        9,
+        "{parts:?}"
+    );
+}
+
+#[test]
+fn test_011_05_duplicates_and_replays_beside_a_rejected_frame() {
+    let message = |id: &str, extra: bool| {
+        let mut item = json!({"type":"agentMessage","id":id,"text":"same body\n"});
+        if extra {
+            item["x_future"] = json!(1);
+        }
+        json!({"method":"item/completed","params":{"item":item}})
+    };
+    let mut n = admitted(Mode::CodexAppServer, "reference");
+    let mut parts = Vec::new();
+    parts.extend(n.feed(&message("a", false), 0));
+    parts.extend(n.feed(&message("b", true), 1));
+    parts.extend(n.feed(&message("c", false), 2));
+    // The rejected frame replayed at its offset, and its native identity again at a later offset.
+    parts.extend(n.feed(&message("b", true), 1));
+    parts.extend(n.feed(&message("b", true), 3));
+    parts.extend(n.flush());
+    let complete: Vec<_> = parts
+        .iter()
+        .filter(|p| p.kind == PublicKind::Message && p.complete)
+        .map(|p| (p.block_key.as_str(), p.text.as_str(), p.received_offset))
+        .collect();
+    assert_eq!(
+        complete,
+        [
+            ("message/a", "same body\n", 0),
+            ("message/c", "same body\n", 2)
+        ],
+        "the same body under two ids is two blocks: {parts:?}"
+    );
+    assert_eq!(s1e_gaps(&parts, "message/b").len(), 1, "{parts:?}");
+    let diagnostics = s1e_unreviewed(&parts);
+    assert_eq!(
+        diagnostics.len(),
+        1,
+        "no end summary: the count stays 1: {parts:?}"
+    );
+    assert_eq!(diagnostics[0].count, Some(1));
+}
+
+#[test]
+fn test_011_05_keep_alive_and_stream_event_only_count_a_diagnostic() {
+    // Characterization (green before S1-e): keep_alive is a registered heartbeat, stream_event a registered frame
+    // whose inner shape is not mapped; neither makes an activity, a usage, a message or a completion.
+    let mut n = admitted(Mode::Claude, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[
+            (
+                0,
+                json!({"type":"assistant","uuid":"u","message":{"id":"m","content":[{"type":"text","text":"answer"}]}}),
+            ),
+            (1, json!({"type":"keep_alive"})),
+            (
+                2,
+                json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"S1E_STREAM_EVENT"}}}),
+            ),
+            (3, json!({"type":"keep_alive","note":"x"})),
+        ],
+    );
+    let later: Vec<_> = parts.iter().filter(|p| p.received_offset > 0).collect();
+    assert!(
+        later.iter().all(|p| p.kind == PublicKind::Diagnostic
+            && p.activity.as_deref() == Some("private_or_unmapped_native_frame")),
+        "{later:?}"
+    );
+    assert!(
+        !serde_json::to_string(&parts)
+            .unwrap()
+            .contains("S1E_STREAM_EVENT")
+    );
+    let keep_alive: Vec<_> = later
+        .iter()
+        .filter(|p| p.frame_kind.as_deref() == Some("keep_alive"))
+        .map(|p| p.count)
+        .collect();
+    assert_eq!(keep_alive, [Some(1), Some(2)], "first and the end summary");
+}
+
+#[test]
+fn test_011_05_missing_usage_stays_null() {
+    // Characterization (green before S1-e): no usage member is no usage number.
+    for (mode, frame) in [
+        (
+            Mode::Claude,
+            json!({"type":"result","subtype":"success","uuid":"r","is_error":false}),
+        ),
+        (Mode::CodexExec, json!({"type":"turn.completed","usage":{}})),
+        (
+            Mode::Pi,
+            json!({"type":"message_end","message":{"role":"assistant","responseId":"r","content":[]}}),
+        ),
+    ] {
+        let mut n = admitted(mode, "reference");
+        let parts = s1e_run(&mut n, &[(0, frame)]);
+        let usage: Vec<_> = parts.iter().filter_map(|p| p.usage.as_ref()).collect();
+        assert_eq!(usage.len(), 1, "{mode:?}: {parts:?}");
+        assert_eq!(*usage[0], PublicUsage::default(), "{mode:?}");
+    }
 }

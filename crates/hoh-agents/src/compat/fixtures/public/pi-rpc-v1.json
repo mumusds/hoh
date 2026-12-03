@@ -437,7 +437,7 @@
    ]
   },
   "malformed": {
-   "about": "a tool_execution_end without toolCallId gives no part, one diagnostic",
+   "about": "a tool_execution_end without toolCallId is a shape outside the review (a required member missing): one unreviewed_native_shape diagnostic naming it and a gap at its receive offset, no part of it, never an empty or complete block",
    "frames": [
     [
      1,
@@ -461,11 +461,20 @@
      "native_stream": "pi",
      "received_offset": 1,
      "kind": "diagnostic",
-     "activity": "private_or_unmapped_native_frame",
+     "activity": "unreviewed_native_shape",
      "frame_kind": "tool_execution_end",
      "count": 1,
-     "block_key": "diagnostic/private_or_unmapped_native_frame/tool_execution_end",
-     "native_item_id": "diagnostic/private_or_unmapped_native_frame/tool_execution_end/first"
+     "block_key": "diagnostic/unreviewed_native_shape/tool_execution_end",
+     "native_item_id": "diagnostic/unreviewed_native_shape/tool_execution_end/first",
+     "text": "公开流 unreviewed_native_shape：族 pi-rpc-v1 rev 1；原因：tool_execution_end/toolCallId: required member missing"
+    },
+    {
+     "native_stream": "pi",
+     "received_offset": 1,
+     "kind": "gap",
+     "activity": "unreviewed_native_shape",
+     "block_key": "gap/1",
+     "native_item_id": "gap/1/unreviewed_native_shape"
     }
    ]
   },

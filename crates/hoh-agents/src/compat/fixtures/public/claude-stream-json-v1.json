@@ -328,7 +328,7 @@
    ]
   },
   "malformed": {
-   "about": "a tool_use without its id gives no part, one diagnostic; never an empty complete block",
+   "about": "a tool_use without its id is a shape outside the review (a required member missing): one unreviewed_native_shape diagnostic naming it and a gap at its receive offset, no part of it, never an empty or complete block",
    "frames": [
     [
      1,
@@ -356,11 +356,20 @@
      "native_stream": "claude",
      "received_offset": 1,
      "kind": "diagnostic",
-     "activity": "private_or_unmapped_native_frame",
+     "activity": "unreviewed_native_shape",
      "frame_kind": "assistant/tool_use",
      "count": 1,
-     "block_key": "diagnostic/private_or_unmapped_native_frame/assistant/tool_use",
-     "native_item_id": "diagnostic/private_or_unmapped_native_frame/assistant/tool_use/first"
+     "block_key": "diagnostic/unreviewed_native_shape/assistant/tool_use",
+     "native_item_id": "diagnostic/unreviewed_native_shape/assistant/tool_use/first",
+     "text": "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 1；原因：assistant/message/content/0/id: required member missing"
+    },
+    {
+     "native_stream": "claude",
+     "received_offset": 1,
+     "kind": "gap",
+     "activity": "unreviewed_native_shape",
+     "block_key": "gap/1",
+     "native_item_id": "gap/1/unreviewed_native_shape"
     }
    ]
   },
