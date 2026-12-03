@@ -154,7 +154,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
-    "sha256": "15383479dcf96dacb60f4cab4e2868533ee340052bf16929e731711a4d901f90"
+    "sha256": "d54867ba02a8895175aa9b381d8f3ed58513ffc08a72593b960df61f700dfd79"
    },
    "selection": {
     "kind": "active"

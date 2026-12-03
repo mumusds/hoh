@@ -70,6 +70,7 @@
      "reviewed_ignored": ["cache_creation", "cache_creation_input_tokens", "cache_read_input_tokens", "fallback_credit", "inference_geo", "iterations", "output_tokens_details", "server_tool_use", "service_tier", "speed"]
     }
    },
+   "elements": {"errors": "string"},
    "maps": {
     "modelUsage": {
      "mapped": {"canonicalModel": "string", "contextWindow": "integer"},
