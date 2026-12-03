@@ -1442,6 +1442,114 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_011_05_an_unadmitted_channel_reaches_the_public_stream_only_as_its_diagnostic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // T11S1D-100 (docs/adr/ADR-043.md decisions 1 and 5) through the product's reader: codex verified on its App
+        // Server with only the App Server's public group, its turn on exec (`for_mode`, as a downgrade gives it). The
+        // reader's normaliser is the channel's: every exec frame reaches the public stream only as the aggregated
+        // `public_stream_unsupported` diagnostic (its first per frame kind with the text, the counts at the end) or a
+        // gap, never the native message, tool output or usage.
+        use crate::compat::admission::testing;
+        use crate::compat::{SuiteStatus, Transport};
+        use hoh_core::public_output::PublicKind;
+        use tokio::io::AsyncWriteExt as _;
+        const NATIVE: &str = "T11S1D_100_NATIVE_TEXT";
+        let (agent, version) = testing::reference(Transport::AppServer);
+        let probed = testing::probed(agent, Transport::AppServer, version);
+        let mut cases = testing::core_cases();
+        cases.extend(testing::group(Transport::AppServer, SuiteStatus::Pass));
+        let admission = testing::admission(agent, &probed, cases);
+        let (app, mut receiver) =
+            crate::public_stream::channel(crate::public_stream::Mode::CodexAppServer, &admission);
+        assert!(
+            app.authorization().granted().is_some(),
+            "the App Server is admitted"
+        );
+        let exec = app.for_mode(crate::public_stream::Mode::CodexExec);
+        drop(app);
+        let why = exec
+            .authorization()
+            .unverified()
+            .map(|u| u.text())
+            .ok_or("exec has no proof of its own and is unsupported")?;
+        let (mut write, read) = tokio::io::duplex(1 << 16);
+        let (events, mut rx) = mpsc::channel(16);
+        let (_stop, abandoned) = watch::channel(false);
+        let task = tokio::spawn(read_stdout(
+            duplex_reader(read),
+            events,
+            abandoned,
+            Some(exec),
+        ));
+        let frames = [
+            json_line(r#"{"type":"thread.started","thread_id":"t"}"#),
+            json_line(r#"{"type":"turn.started"}"#),
+            json_line(&format!(
+                r#"{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"{NATIVE} one"}}}}"#
+            )),
+            json_line(&format!(
+                r#"{{"type":"item.completed","item":{{"id":"m2","type":"agent_message","text":"{NATIVE} two"}}}}"#
+            )),
+            json_line(&format!(
+                r#"{{"type":"item.completed","item":{{"id":"c1","type":"command_execution","command":"cat x","aggregated_output":"{NATIVE} tool","exit_code":0,"status":"completed"}}}}"#
+            )),
+            json_line(
+                r#"{"type":"turn.completed","usage":{"input_tokens":20,"cached_input_tokens":0,"output_tokens":10}}"#,
+            ),
+        ];
+        for frame in &frames {
+            write.write_all(frame.as_bytes()).await?;
+        }
+        drop(write);
+        let mut seen = 0;
+        while let Some(event) = rx.recv().await {
+            if matches!(event, Event::Frame(_)) {
+                seen += 1;
+            }
+        }
+        let report = task.await?;
+        assert!(report.eof, "{report:?}");
+        assert_eq!(seen, frames.len(), "the adapter still gets every frame");
+        let mut parts = Vec::new();
+        while let Some(pending) = receiver.recv().await {
+            parts.push(pending.part);
+        }
+        for part in &parts {
+            assert!(
+                matches!(part.kind, PublicKind::Diagnostic | PublicKind::Gap),
+                "only the diagnostic or a gap: {part:?}"
+            );
+            assert!(
+                !part.text.contains(NATIVE),
+                "native text published: {part:?}"
+            );
+        }
+        let diagnostics: Vec<_> = parts
+            .iter()
+            .filter(|p| p.activity.as_deref() == Some(crate::public_stream::UNSUPPORTED))
+            .collect();
+        let firsts: Vec<_> = diagnostics.iter().filter(|p| !p.text.is_empty()).collect();
+        assert!(!firsts.is_empty(), "{parts:?}");
+        assert!(firsts.iter().all(|p| p.text == why), "{firsts:?}");
+        // Per frame kind the last count (the end's, or the first's when the kind came once) is how many came.
+        let mut counts = std::collections::BTreeMap::new();
+        for p in &diagnostics {
+            let count = counts.entry(p.frame_kind.clone()).or_insert(0);
+            *count = p.count.unwrap_or_default().max(*count);
+        }
+        assert_eq!(
+            counts.values().sum::<u64>(),
+            frames.len() as u64,
+            "every frame is counted: {parts:?}"
+        );
+        Ok(())
+    }
+
+    fn json_line(json: &str) -> String {
+        format!("{json}\n")
+    }
+
     fn duplex_reader(read: tokio::io::DuplexStream) -> FrameReader<Tee<tokio::io::DuplexStream>> {
         FrameReader::new(
             Tee {
