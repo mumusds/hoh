@@ -52,6 +52,10 @@ const SOURCES: &[(&str, &[u8])] = &[
         "tools/terminal-width/examples/measure/isolation.rs",
         include_bytes!("isolation.rs"),
     ),
+    (
+        "crates/hoh-client/src/width/classify.rs",
+        include_bytes!("../../../../crates/hoh-client/src/width/classify.rs"),
+    ),
 ];
 
 fn main() {

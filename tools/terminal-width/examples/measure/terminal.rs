@@ -1,8 +1,12 @@
 //! Actual terminal snapshots and the DSR responder. No width calculation lives here.
+//! The observation model and `classify()` predicates live in `hoh_client::width::classify`
+//! so the measurer and client loader execute one single source of truth.
 use crate::Result;
-use serde::{Deserialize, Serialize};
 use std::num::NonZeroU16;
 
+#[cfg(test)]
+use hoh_client::width::classify::decode;
+pub use hoh_client::width::classify::{Case, Cell, Observation, Pane, Screen, Stage, encode, text};
 pub use hoh_terminal_width::{COLUMNS as COLS, ROWS, RULER};
 
 #[derive(Debug, Default)]
@@ -43,45 +47,6 @@ pub fn parser() -> Result<vt100::Parser<Replies>> {
     ))
 }
 
-/// Positive values are literal Unicode scalars; -1, -2, ... refer to the corresponding code point of the item.
-/// This reversible substitution allows adjacent single-code-point measurements to share an observation template.
-pub fn encode(text: &str, item: &[u32]) -> Vec<i64> {
-    text.chars()
-        .map(|c| {
-            let cp = u32::from(c);
-            item.iter()
-                .position(|&i| i == cp)
-                .map_or(i64::from(cp), |i| -(i as i64) - 1)
-        })
-        .collect()
-}
-
-pub fn decode(text: &[i64], item: &[u32]) -> Result<String> {
-    text.iter()
-        .map(|&token| {
-            let cp = if token < 0 {
-                *item
-                    .get(usize::try_from(-token - 1)?)
-                    .ok_or("invalid item reference")?
-            } else {
-                u32::try_from(token)?
-            };
-            char::from_u32(cp).ok_or_else(|| "invalid scalar".into())
-        })
-        .collect()
-}
-
-/// A real vt100 cell: row, column, its exact contents (reversibly encoded), wide and continuation flags.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Cell(pub u16, pub u16, pub Vec<i64>, pub bool, pub bool);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Screen {
-    pub cursor: [u16; 2],
-    pub cells: Vec<Cell>,
-}
-
 pub fn screen(value: &vt100::Screen, item: &[u32]) -> Screen {
     let (row, col) = value.cursor_position();
     let mut cells = Vec::new();
@@ -104,48 +69,6 @@ pub fn screen(value: &vt100::Screen, item: &[u32]) -> Screen {
         cursor: [row, col],
         cells,
     }
-}
-
-/// tmux's own grid, from capture-pane, not re-parsed with vt100. A capture row preserves the stored cell text;
-/// the independent DSR and display-message cursors supply its measured span. No width library decodes its rows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Pane {
-    pub origin: [u16; 2],
-    pub cursor: [u16; 2],
-    pub rows: Vec<Vec<i64>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Stage {
-    pub outer: Screen,
-    pub pane: Option<Pane>,
-    pub dsr: Option<[u16; 2]>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Case {
-    pub start: [u16; 2],
-    pub copies: u16,
-    pub before_ruler: Stage,
-    pub after_ruler: Stage,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Observation {
-    /// None is Unsafe. Numeric values only come from observed cursor differences and checked cells.
-    pub cells: Option<u16>,
-    pub unsafe_reasons: Vec<String>,
-    pub cases: Vec<Case>,
-}
-
-pub fn text(item: &[u32]) -> Result<String> {
-    item.iter()
-        .map(|&cp| char::from_u32(cp).ok_or_else(|| "invalid corpus scalar".into()))
-        .collect()
 }
 
 pub type Setup = ([u16; 2], u16, Vec<u8>);
@@ -198,240 +121,15 @@ pub fn direct(item: &[u32]) -> Result<(Observation, Vec<Vec<u8>>)> {
     Ok((classify(cases, item)?, wire))
 }
 
-fn position(cursor: [u16; 2]) -> i32 {
-    i32::from(cursor[0]) * i32::from(COLS) + i32::from(cursor[1])
-}
-
 pub fn classify(cases: Vec<Case>, item: &[u32]) -> Result<Observation> {
-    let mut reasons = std::collections::BTreeSet::new();
-    let first = cases.first().ok_or("no measurement cases")?;
-    let span = position(local_stage(&first.before_ruler).outer.cursor) - position(first.start);
-    if span <= 0 {
-        reasons.insert("zero-or-negative-span".to_owned());
-    }
-    let original = text(item)?;
-    for (index, case) in cases.iter().enumerate() {
-        let before = &case.before_ruler;
-        let after = &case.after_ruler;
-        for stage in [before, after] {
-            if let Some(pane) = &stage.pane {
-                let absolute = [
-                    pane.cursor[0] + pane.origin[0],
-                    pane.cursor[1] + pane.origin[1],
-                ];
-                let visible = |cursor: [u16; 2]| {
-                    [
-                        cursor[0],
-                        cursor[1].min(pane.origin[1].saturating_add(COLS - 1)),
-                    ]
-                };
-                if visible(stage.outer.cursor) != visible(absolute)
-                    || stage.dsr != Some(pane.cursor)
-                {
-                    reasons.insert("layer-cursors-disagree".into());
-                }
-                // Compare the actual displayed row contents, including truncation or replacement by a wrapper.
-                if pane.rows.len() != usize::from(ROWS) {
-                    reasons.insert("layer-cells-disagree".into());
-                }
-                for (row, captured) in pane.rows.iter().enumerate() {
-                    let line = outer_line(&stage.outer, row as u16, pane.origin, item)?;
-                    if line.trim_end_matches(' ') != decode(captured, item)?.trim_end_matches(' ') {
-                        reasons.insert("layer-cells-disagree".into());
-                    }
-                }
-            } else if stage.dsr.is_some_and(|dsr| dsr != stage.outer.cursor) {
-                reasons.insert("dsr-cursor-disagrees".into());
-            }
-        }
-        // Geometry below is pane-relative. Keep the original absolute snapshots in the returned observation.
-        let before = local_stage(before);
-        let after = local_stage(after);
-        let delta = position(logical_cursor(&before)) - position(case.start);
-        if index < 3 {
-            if delta != span * i32::from(case.copies) {
-                reasons.insert("neighbour-dependent-span".into());
-            }
-        } else {
-            // A wide head cannot fit in the last column: its observed gap adds exactly one cell.
-            // A narrow head stays in that column. Neither geometry may change the measured span.
-            let at_start = before
-                .outer
-                .cells
-                .iter()
-                .find(|cell| [cell.0, cell.1] == case.start);
-            let wrapped_wide = at_start.is_none()
-                && before
-                    .outer
-                    .cells
-                    .iter()
-                    .any(|cell| [cell.0, cell.1] == [case.start[0] + 1, 0] && cell.3);
-            if !(at_start.is_some() || wrapped_wide) || delta != span + i32::from(wrapped_wide) {
-                reasons.insert("last-column-span-drift".into());
-            }
-        }
-        let end = position(logical_cursor(&before));
-        let after_end = position(logical_cursor(&after));
-        if after_end - end != RULER.len() as i32 {
-            reasons.insert("ruler-cursor-drift".into());
-        }
-        // Cursor repositioning by a wrapper must not conceal cells beyond its claimed span.
-        if before
-            .outer
-            .cells
-            .iter()
-            .any(|cell| position([cell.0, cell.1]) >= end)
-        {
-            reasons.insert("occupied-cells-exceed-span".into());
-        }
-        for stage in [&before, &after] {
-            if stage.outer.cells.iter().any(|cell| {
-                let at = position([cell.0, cell.1]);
-                let start = position(case.start);
-                at < start
-                    && !(case.start[1] > 0
-                        && at == start - 1
-                        && !cell.3
-                        && !cell.4
-                        && decode(&cell.2, item).is_ok_and(|value| value == "L"))
-            }) {
-                reasons.insert("occupied-cells-before-start".into());
-            }
-        }
-        let stored = segment(&before.outer, position(case.start), end, item)?;
-        if stored != original.repeat(usize::from(case.copies)) {
-            reasons.insert("input-not-preserved-in-cells".into());
-        }
-        if segment(&after.outer, position(case.start), after_end, item)?
-            != format!("{}{RULER}", original.repeat(usize::from(case.copies)))
-        {
-            reasons.insert("ruler-overwrites-or-splits-input".into());
-        }
-        for (offset, expected) in RULER.chars().enumerate() {
-            let at = end + offset as i32;
-            let found = after
-                .outer
-                .cells
-                .iter()
-                .find(|cell| position([cell.0, cell.1]) == at);
-            if !found.is_some_and(|cell| {
-                !cell.3
-                    && !cell.4
-                    && decode(&cell.2, item).is_ok_and(|value| value == expected.to_string())
-            }) {
-                reasons.insert("ruler-cell-position-drift".into());
-            }
-        }
-        if case.start[1] > 0 {
-            let left = before
-                .outer
-                .cells
-                .iter()
-                .find(|cell| cell.0 == case.start[0] && cell.1 + 1 == case.start[1]);
-            if !left.is_some_and(|cell| decode(&cell.2, item).is_ok_and(|value| value == "L")) {
-                reasons.insert("left-neighbour-changed".into());
-            }
-        }
-        // Every occupied head/continuation survives writing the ruler at the observed cursor.
-        if before
-            .outer
-            .cells
-            .iter()
-            .any(|cell| !after.outer.cells.contains(cell))
-        {
-            reasons.insert("ruler-changes-input-cells".into());
-        }
-    }
-    let cells = if reasons.is_empty() {
-        Some(u16::try_from(span)?)
-    } else {
-        None
-    };
-    Ok(Observation {
-        cells,
-        unsafe_reasons: reasons.into_iter().collect(),
-        cases,
-    })
+    Ok(hoh_client::width::classify::classify(cases, item)?)
 }
 
-fn local_stage(stage: &Stage) -> std::borrow::Cow<'_, Stage> {
-    let Some(pane) = &stage.pane else {
-        return std::borrow::Cow::Borrowed(stage);
-    };
-    if pane.origin == [0, 0] {
-        return std::borrow::Cow::Borrowed(stage);
-    }
-    let mut local = stage.clone();
-    local.outer.cursor = [
-        stage.outer.cursor[0].saturating_sub(pane.origin[0]),
-        stage.outer.cursor[1].saturating_sub(pane.origin[1]),
-    ];
-    local.outer.cells.retain_mut(|cell| {
-        let Some(row) = cell.0.checked_sub(pane.origin[0]) else {
-            return false;
-        };
-        let Some(col) = cell.1.checked_sub(pane.origin[1]) else {
-            return false;
-        };
-        cell.0 = row;
-        cell.1 = col;
-        row < ROWS && col < COLS
-    });
-    if let Some(pane) = &mut local.pane {
-        pane.origin = [0, 0];
-    }
-    std::borrow::Cow::Owned(local)
-}
-
-fn logical_cursor(stage: &Stage) -> [u16; 2] {
-    stage.pane.as_ref().map_or(stage.outer.cursor, |pane| {
-        [
-            pane.cursor[0] + pane.origin[0],
-            pane.cursor[1] + pane.origin[1],
-        ]
-    })
-}
-
-fn segment(screen: &Screen, start: i32, end: i32, item: &[u32]) -> Result<String> {
-    let mut result = String::new();
-    for at in start..end {
-        match screen
-            .cells
-            .iter()
-            .find(|cell| position([cell.0, cell.1]) == at)
-        {
-            Some(cell) if cell.4 => {}
-            Some(cell) => result.push_str(&decode(&cell.2, item)?),
-            None => {
-                // A two-cell head at the next row cannot fit in the preceding last column. This gap is
-                // observed from actual cell flags, not inferred from a Unicode width function.
-                let wrapped_wide = at % i32::from(COLS) == i32::from(COLS) - 1
-                    && screen
-                        .cells
-                        .iter()
-                        .any(|cell| position([cell.0, cell.1]) == at + 1 && cell.3);
-                if !wrapped_wide {
-                    result.push(' ');
-                }
-            }
-        }
-    }
-    Ok(result)
-}
-
+#[cfg(test)]
 fn outer_line(screen: &Screen, row: u16, origin: [u16; 2], item: &[u32]) -> Result<String> {
-    let mut out = String::new();
-    for col in 0..COLS {
-        match screen.cells.iter().find(|c| {
-            u32::from(c.0) == u32::from(row) + u32::from(origin[0])
-                && u32::from(c.1) == u32::from(col) + u32::from(origin[1])
-        }) {
-            Some(cell) if cell.4 => {}
-            Some(cell) => out.push_str(&decode(&cell.2, item)?),
-            None => out.push(' '),
-        }
-    }
-    Ok(out)
+    Ok(hoh_client::width::classify::outer_line(
+        screen, row, origin, item,
+    )?)
 }
 
 #[cfg(test)]
@@ -608,6 +306,13 @@ mod tests {
             let value = format!("L{}0123456789", text(&item).unwrap());
             assert_eq!(decode(&encode(&value, &item), &item).unwrap(), value);
         }
+    }
+
+    #[test]
+    fn shared_classifier_grid_parameters_match_measurer_constants() {
+        assert_eq!(COLS, hoh_client::width::classify::COLUMNS);
+        assert_eq!(ROWS, hoh_client::width::classify::ROWS);
+        assert_eq!(RULER, hoh_client::width::classify::RULER);
     }
 
     #[test]
