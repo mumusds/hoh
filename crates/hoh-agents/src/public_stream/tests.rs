@@ -2192,3 +2192,97 @@ fn test_011_05_text_pending_in_the_coalescer_when_its_block_is_tainted_is_never_
     assert_eq!(gaps.len(), 1, "{parts:?}");
     assert_eq!(gaps[0].first_offset, 0, "{parts:?}");
 }
+
+#[test]
+fn test_011_05_the_unreviewed_shape_diagnostic_carries_no_variant_tag_value() {
+    // T11S1E-105 (the reviewer's E9): an unreviewed variant is named by its path and discriminator key, never by the
+    // tag value the frame carried.
+    let tag = "sk-review-tag-ABCDEF0123456789";
+    let mut n = admitted(Mode::Claude, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[(
+            0,
+            json!({"type":"assistant","uuid":"u","message":{"id":"m","content":[{"type":"text","text":"visible"},{"type":tag,"text":"visible"}]}}),
+        )],
+    );
+    let diagnostics = s1e_unreviewed(&parts);
+    assert_eq!(diagnostics.len(), 1, "{parts:?}");
+    assert!(
+        diagnostics[0]
+            .text
+            .contains("assistant/message/content/1/type: unreviewed variant"),
+        "{:?}",
+        diagnostics[0].text
+    );
+    assert!(
+        !diagnostics[0].text.contains(tag),
+        "the tag value crosses in the diagnostic: {:?}",
+        diagnostics[0].text
+    );
+}
+
+#[test]
+fn test_011_05_a_rejected_frame_names_no_block_by_an_unsafe_id() {
+    // T11S1E-106 (the reviewer's E3): an id a safe discriminant refuses (too long, a control character) names no
+    // block in the gap of a rejected frame: the gap goes to the receive offset. The block is still tainted inside, so
+    // a later clean frame of the same id publishes nothing complete.
+    let long = format!("{}\u{1}", "x".repeat(300));
+    let bounded = |parts: &[PublicPart]| {
+        let gaps: Vec<_> = parts.iter().filter(|p| p.kind == PublicKind::Gap).collect();
+        assert_eq!(gaps.len(), 1, "{parts:?}");
+        assert_eq!(gaps[0].block_key, "gap/0", "{parts:?}");
+        for p in parts {
+            assert!(
+                !p.block_key.contains("xxxx") && !p.native_item_id.contains("xxxx"),
+                "an unsafe id in a public part: {p:?}"
+            );
+            assert!(
+                !p.block_key.chars().any(char::is_control)
+                    && !p.native_item_id.chars().any(char::is_control),
+                "{p:?}"
+            );
+        }
+    };
+    for (mode, frame) in [
+        (
+            Mode::Pi,
+            json!({"type":"tool_execution_end","toolCallId":long,"toolName":"read","isError":false,"x_future":1,"result":{"content":[]}}),
+        ),
+        (
+            Mode::Claude,
+            json!({"type":"user","uuid":"u","x_future":1,"message":{"content":[{"type":"tool_result","tool_use_id":long,"content":"x"}]}}),
+        ),
+        (
+            Mode::CodexExec,
+            json!({"type":"item.completed","x_future":1,"item":{"type":"command_execution","id":long,"command":"ls","aggregated_output":"","exit_code":0,"status":"completed"}}),
+        ),
+    ] {
+        let mut n = admitted(mode, "reference");
+        let parts = s1e_run(&mut n, &[(0, frame)]);
+        bounded(&parts);
+    }
+    // A streamed block: the gap is at the receive offset, the block is tainted all the same.
+    let mut n = admitted(Mode::CodexAppServer, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[
+            (
+                0,
+                json!({"method":"item/agentMessage/delta","params":{"itemId":long,"delta":"hidden\n","x_future":1}}),
+            ),
+            (
+                1,
+                json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":long,"text":"hidden\n"}}}),
+            ),
+        ],
+    );
+    assert!(
+        !parts.iter().any(|p| p.kind == PublicKind::Message),
+        "the tainted block publishes nothing: {parts:?}"
+    );
+    let gaps: Vec<_> = parts.iter().filter(|p| p.kind == PublicKind::Gap).collect();
+    assert_eq!(gaps.len(), 1, "{parts:?}");
+    assert_eq!(gaps[0].block_key, "gap/0", "{parts:?}");
+    assert!(!gaps[0].native_item_id.contains("xxxx"), "{parts:?}");
+}
