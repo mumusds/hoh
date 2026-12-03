@@ -5318,4 +5318,88 @@ class ScratchCleanup(unittest.TestCase):
         self.assertEqual(created.parent.resolve(),holder.resolve(),created)
         self.assertFalse(created.exists(),f'scratch dir {created} was left behind after SIGTERM')
 
+
+class R23FinalHostCreates(unittest.TestCase):
+    """LEAD-LOW-6 (M4T03R23-902): measure.py's host duty is created by its path's clients (creates=)."""
+    def _run_measure_with_client(self, *, client_ends_on_pass2: bool):
+        import collect,measure,owned,private,setup,types
+        from unittest import mock
+        clock=FakeClock(self)
+        d=tmpdir(self);(d/'evidence').mkdir()
+        state={'client_ended':False,'host_alive':True,'host_stops':[],'client_polls':0,'paths':[]}
+
+        class P(private.Private):
+            def __init__(self,root,exec_id):
+                self.root=d/'priv';self.root.mkdir(exist_ok=True);self.exec_id='r23f902';self.slice='s.slice'
+                self.records={}
+            def start(self):pass
+            def start_slice(self):pass
+            def env(self,*a):return {}
+            def no_expansion(self):return []
+            def show(self,unit,*a):
+                state['client_polls']+=1
+                if client_ends_on_pass2 and len(state['host_stops'])>=1:
+                    state['client_ended']=True
+                if state['client_ended']:
+                    return {'LoadState':'not-found','ActiveState':'inactive','SubState':'dead'}
+                clock.advance(2.0)
+                return {'LoadState':'loaded','ActiveState':'active','SubState':'running'}
+            def stop_unit(self,u):
+                return {'LoadState':'loaded','ActiveState':'active','SubState':'running'}
+
+        class C(setup.Chain):
+            def run_load(self):
+                state['paths'].append(self.path)
+                if self.path=='service':
+                    try:
+                        self.cli(3,'m4 draft')
+                    except private.SetupError as exc:
+                        self.record.update(status='FAIL',**exc.record())
+                else:
+                    self.record.update(status='PASS')
+                return self.record
+            def stop_host(self):
+                after_client=state['client_ended']
+                state['host_stops'].append(after_client)
+                if client_ends_on_pass2 and not after_client:
+                    # A not-yet-ended client re-creates the host right after an early stop.
+                    state['host_alive']=True
+                    return {'ok':False,'note':'recreated by live client'}
+                state['host_alive']=False
+                return {'ok':True}
+            def host_ended(self):
+                return not state['host_alive']
+
+        builds={'candidate':{'binaries':{'hoh':{'path':str(d/'hoh')},'m4_measure':{'path':str(d/'m4')}}},
+                'helper':{'binary':str(d/'helper')}}
+        env=mock.patch.dict(os.environ,{k:v for k,v in os.environ.items() if k!='HOH_M4_EXEC_ID'},clear=True)
+        env.start();self.addCleanup(env.stop);collect.begin(d/'evidence')
+        with mock.patch.object(collect,'read_bound',return_value={'builds':builds}),\
+             mock.patch.object(private,'Private',P),mock.patch.object(setup,'Chain',C),\
+             mock.patch.object(measure.disk,'on_disk'),\
+             mock.patch.object(measure,'real_state',return_value={'units':{},'hosts':[]}),\
+             mock.patch.object(owned,'run',return_value=types.SimpleNamespace(returncode=1,stderr='injected')):
+            rc=measure.run(d/'evidence',lambda x:None,False)
+        rec=json.loads((d/'evidence/m4/setup/service.json').read_text())
+        return rc,rec,state,d
+
+    def test_m4t03r23_902_measure_re_stops_host_recreated_by_late_ending_client(self):
+        rc,rec,state,_=self._run_measure_with_client(client_ends_on_pass2=True)
+        self.assertEqual(state['host_stops'],[False,True],(state,rec))
+        self.assertFalse(state['host_alive'],(state,rec))
+        host_row=next(r for r in rec['resources'] if r['kind']=='host')
+        self.assertIs(host_row['ended'],True,host_row)
+        self.assertEqual(host_row.get('restop'),{'ok':True},host_row)
+        self.assertNotEqual(rec.get('reason'),'HOST_STOP',rec)
+        self.assertNotEqual(rec.get('reason'),'PATH_STOP',rec)
+
+    def test_m4t03r23_902_measure_marks_host_unproven_when_client_never_ends(self):
+        rc,rec,state,d=self._run_measure_with_client(client_ends_on_pass2=False)
+        self.assertEqual(rc,1)
+        self.assertEqual(state['paths'],['service'])
+        self.assertFalse((d/'evidence/m4/setup/scope.json').exists())
+        host_row=next(r for r in rec['resources'] if r['kind']=='host')
+        self.assertIsNone(host_row['ended'],host_row)
+        self.assertIn('ended_unproven',host_row,host_row)
+
 if __name__=='__main__':unittest.main()

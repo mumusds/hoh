@@ -356,7 +356,7 @@ class Private:
         return ['--expand-environment=no'] if lifecycle.systemd_run_version() >= 254 else []
 
     def client(self, n: int, argv: list, cwd: Path, *, ledger: Owned, path_env: str = '/usr/bin:/bin',
-               observe_delay: float = 0.0, role: str = 'client', poll=None) -> dict:
+               observe_delay: float = 0.0, role: str = 'client', poll=None, creates=()) -> dict:
         """Decision 1 steps 1-4: the client as a transient service behind a FIFO barrier; its identity read and
         registered before the release; its exit from the retained unit; the unit stopped and proven unloaded.
 
@@ -377,6 +377,8 @@ class Private:
         # DC-R23b item 2: the unit is owned from before its systemd-run, stopped by its name on every exit; its end is
         # a fresh readback by name (DC-R23c item 2).
         owner = ledger.child(f'client-{n}')
+        for made in creates:
+            owned.link(owner.place, made)
 
         def stop_client_unit():
             rec['stopped'] = self.stop_unit(unit)

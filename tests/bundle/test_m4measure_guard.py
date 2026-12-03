@@ -625,16 +625,26 @@ class Scanner(ast.NodeVisitor):
                    for k in node.keywords)
 
     # -- dynamic access (refused outright) ---------------------------------------------------------------------
+    def visit_ImportFrom(self, node):
+        if any(a.name == '*' for a in node.names):
+            self.report(node, 'dynamic-access', f'from {node.module or "."} import *')
+        self.generic_visit(node)
+
     def visit_Name(self, node):
-        if isinstance(node.ctx, ast.Load) and not self.in_annotation(node) and node.id in self.aliases:
-            q = self.aliases[node.id]
-            parent = self.parents.get(node)
-            used_as_base = isinstance(parent, ast.Attribute) and parent.value is node
-            if q in START_MODULES and not used_as_base:
-                self.report(node, 'dynamic-access', f'the module {q} as a value')
-            elif (q in START_CALLS or q in LEDGER_CLASSES or q.rsplit('.', 1)[-1] in LAUNCH_CLASSES) \
-                    and not self.is_called(node):
-                self.report(node, 'dynamic-access', f'{q} as a value')
+        if isinstance(node.ctx, ast.Load) and not self.in_annotation(node):
+            if node.id == 'globals' and node.id not in self.aliases:
+                self.report(node, 'dynamic-access', 'globals')
+            elif node.id in self.aliases:
+                q = self.aliases[node.id]
+                parent = self.parents.get(node)
+                used_as_base = isinstance(parent, ast.Attribute) and parent.value is node
+                if q in ('sys.modules', 'builtins.globals'):
+                    self.report(node, 'dynamic-access', q)
+                elif q in START_MODULES and not used_as_base:
+                    self.report(node, 'dynamic-access', f'the module {q} as a value')
+                elif (q in START_CALLS or q in LEDGER_CLASSES or q.rsplit('.', 1)[-1] in LAUNCH_CLASSES) \
+                        and not self.is_called(node):
+                    self.report(node, 'dynamic-access', f'{q} as a value')
         self.generic_visit(node)
 
     def imported(self, expr):
@@ -646,26 +656,47 @@ class Scanner(ast.NodeVisitor):
         if isinstance(node.ctx, ast.Load) and not self.in_annotation(node):
             q = self.qual(node)
             base = self.qual(node.value)
-            if node.attr == '__dict__' and base in START_MODULES:
-                self.report(node, 'dynamic-access', f'{base}.__dict__')
+            if node.attr in ('__dict__', '__class__', '__getattribute__'):
+                self.report(node, 'dynamic-access', f'{base or "..."}.{node.attr}')
+            elif q in ('sys.modules', 'builtins.globals'):
+                self.report(node, 'dynamic-access', q)
             elif not self.is_called(node) and (q in START_CALLS or (
-                    node.attr in SENSITIVE_ATTRS and not (self.imported(node.value) and base not in START_MODULES))):
-                # A submodule (`http.client`) is no attribute of an object; a start module's start is.
+                    node.attr in SENSITIVE_ATTRS and (
+                        node.attr in ('accept', 'judged', '_judged')
+                        or base in DEADLINE_MAKERS
+                        or base == 'deadline'
+                        or not (self.imported(node.value) and base not in START_MODULES)))):
+                # A submodule (`http.client`) is no attribute of an object; a start module's start or a Deadline
+                # judgement attribute (M4T03R23-901) is never exempted.
                 if not (base == 'os' and node.attr not in ('open', 'fork', 'system', 'popen', 'posix_spawn',
                                                             'posix_spawnp')):
                     self.report(node, 'dynamic-access', f'.{node.attr} as a value')
         self.generic_visit(node)
 
+    def is_safe_type_check(self, node):
+        """1-arg `type(x)` used solely for `type(x).__name__` or `type(x) is ...` / `is not ...` (M4T03R23-900)."""
+        if len(node.args) != 1 or node.keywords:
+            return False
+        parent = self.parents.get(node)
+        if isinstance(parent, ast.Attribute) and parent.value is node and parent.attr == '__name__' \
+                and not self.is_called(parent):
+            return True
+        if isinstance(parent, ast.Compare) and all(isinstance(op, (ast.Is, ast.IsNot)) for op in parent.ops):
+            return True
+        return False
+
     def dynamic_call(self, node, q):
         if q == 'getattr' and node.args:
             target = self.qual(node.args[0])
             name = node.args[1] if len(node.args) > 1 else None
-            if target in START_MODULES:
+            if target in START_MODULES or target in DEADLINE_MAKERS or target == 'deadline':
                 return f'getattr({target}, ...)'
             if isinstance(name, ast.Constant) and name.value in SENSITIVE_ATTRS:
                 return f'getattr(..., {name.value!r})'
         if q in ('__import__', 'importlib.import_module', 'importlib.__import__'):
             return q
+        if q in ('type', 'builtins.type') and not self.is_safe_type_check(node):
+            return 'type(...) as callable/value'
         return None
 
     # -- rules 1, 2 and 4 on calls -----------------------------------------------------------------------------
@@ -1284,6 +1315,68 @@ class GuardR23d(unittest.TestCase):
         self.assertEqual(rules('def f(c, dl):\n    c.request(timeout=1000 * dl.remaining())\n'), [])
         self.assertEqual(rules('def f(s):\n    s.settimeout(0)\n'), [])
         self.assertEqual(rules('def f(s):\n    s.settimeout(False)\n'), [('raw-timeout', 'False')])
+
+
+class GuardR23Final(unittest.TestCase):
+    """LEAD-LOW-6 (M4T03R23-900, M4T03R23-901): remaining dynamic spellings for the ledger class and unbound
+    Deadline.accept / Deadline._judged / __dict__ as values."""
+
+    def test_900_dynamic_ledger_spellings_are_refused_outright(self):
+        # M4T03R23-900: type(x)(), .__class__, .__getattribute__, sys.modules[...], import *, globals().
+        spellings = (
+            'def f(ledger):\n    return type(ledger)("x")\n',
+            'def f(ledger):\n    cls = type(ledger)\n    return cls("x")\n',
+            'def f():\n    return type("L", (), {})\n',
+            'def f(ledger):\n    return ledger.__class__("x")\n',
+            'def f(ledger):\n    c = ledger.__class__\n    return c("x")\n',
+            'import owned\ndef f():\n    return owned.__getattribute__("Owned")("x")\n',
+            'def f(x):\n    return x.__getattribute__("Owned")("x")\n',
+            'import sys\ndef f():\n    return sys.modules["owned"].Owned("x")\n',
+            'from sys import modules\ndef f():\n    return modules["owned"].Owned("x")\n',
+            'import sys as s\ndef f():\n    return s.modules["owned"]\n',
+            'from owned import *\ndef f():\n    return Owned("x")\n',
+            'from subprocess import *\n',
+            'def f():\n    return globals()["Owned"]("x")\n',
+            'def f():\n    g = globals\n    return g()["Owned"]\n',
+            'import builtins\ndef f():\n    return builtins.globals()["Owned"]\n',
+        )
+        for src in spellings:
+            with self.subTest(src=src):
+                found = rules(src)
+                self.assertIn('dynamic-access', [r for r, _ in found], (src, found))
+        # Safe type() inspections used in the measurement sources stay allowed.
+        for ok in (
+            'def f(exc):\n    return type(exc).__name__\n',
+            'def f(a, b):\n    return type(a) is not type(b)\n',
+            'def f(v):\n    return type(v) is int\n',
+        ):
+            with self.subTest(ok=ok):
+                self.assertEqual(rules(ok), [], ok)
+
+    def test_901_unbound_deadline_accept_judged_and_dict_are_refused_outright(self):
+        # M4T03R23-901: visit_Attribute must not exempt Deadline.accept / Deadline._judged / Deadline.judged
+        # as imported submodules, and must refuse __dict__ on Deadline/deadline/instances.
+        spellings = (
+            'from deadline import Deadline\ndef f(dl, t):\n    a = Deadline.accept\n    return a(dl, t)\n',
+            'import deadline\ndef f(dl, t):\n    a = deadline.Deadline.accept\n    return a(dl, t)\n',
+            'from deadline import Deadline\ndef f(dl, t0):\n    j = Deadline._judged\n    return j(dl, True, 1, t0)\n',
+            'from deadline import Deadline\ndef f():\n    return Deadline.judged\n',
+            'from deadline import Deadline as D\ndef f(dl, t0):\n    j = D._judged\n    return j(dl, True, 1, t0)\n',
+            'from deadline import Deadline\ndef f(dl, t0):\n    return Deadline.__dict__["_judged"](dl, True, 1, t0)\n',
+            'import deadline\ndef f():\n    return deadline.Deadline.__dict__["accept"]\n',
+            'import deadline\ndef f():\n    return deadline.__dict__["Deadline"]\n',
+            'def f(dl):\n    return dl.__dict__["_judged"]\n',
+            'from deadline import Deadline\ndef f(name):\n    return getattr(Deadline, name)\n',
+        )
+        for src in spellings:
+            with self.subTest(src=src):
+                found = rules(src)
+                self.assertIn('dynamic-access', [r for r, _ in found], (src, found))
+        # A normal submodule (http.client) is still allowed.
+        self.assertEqual(
+            rules('import http.client\ndef f(h, dl):\n    return http.client.HTTPConnection(h, 80, dl.remaining())\n'),
+            [],
+        )
 
 
 if __name__ == '__main__':
