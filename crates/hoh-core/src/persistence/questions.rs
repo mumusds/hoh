@@ -474,23 +474,22 @@ fn task_question(
     rounds: &mut Option<Vec<super::closing::Round>>,
 ) -> Result<Option<Question>, PersistError> {
     let refusal = refused.contains(task);
+    // Each form is one whole statement text, so getRun's static guard compares it by text (DC-CR046e amendment).
+    let sql = if refusal {
+        "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' \
+         AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') IN \
+         ('local_repairs_exhausted', 'protocol_repairs_exhausted', 'reverify_exhausted') \
+         AND seq > coalesce((SELECT max(c.seq) FROM events c WHERE c.kind = 'repair.refusal_cleared' \
+         AND c.run_id = ?1 AND json_extract(c.payload_json, '$.task_id') = ?2), 0) ORDER BY seq DESC LIMIT 1"
+    } else {
+        "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' \
+         AND json_extract(payload_json, '$.task_id') = ?2 AND json_extract(payload_json, '$.reason') <> 'repair_refused' \
+         ORDER BY seq DESC LIMIT 1"
+    };
     let row: Option<(i64, String, String)> = conn
-        .query_row(
-            &format!(
-                "SELECT seq, event_id, payload_json FROM events n WHERE run_id = ?1 AND kind = 'need_decision' \
-                 AND json_extract(payload_json, '$.task_id') = ?2 AND {} ORDER BY seq DESC LIMIT 1",
-                if refusal {
-                    "json_extract(payload_json, '$.reason') IN \
-                     ('local_repairs_exhausted', 'protocol_repairs_exhausted', 'reverify_exhausted') \
-                     AND seq > coalesce((SELECT max(c.seq) FROM events c WHERE c.kind = 'repair.refusal_cleared' \
-                       AND c.run_id = ?1 AND json_extract(c.payload_json, '$.task_id') = ?2), 0)"
-                } else {
-                    "json_extract(payload_json, '$.reason') <> 'repair_refused'"
-                }
-            ),
-            params![run_id, task],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
+        .query_row(sql, params![run_id, task], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()
         .map_err(sqlite_error)?;
     // A task blocked for a decision with no anchor (seeded by hand, or before every writer wrote one): no question.
