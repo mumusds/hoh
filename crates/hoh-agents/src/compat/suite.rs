@@ -350,6 +350,8 @@ pub fn run(
 
 /// The replay finding of `suite`'s embedded fixture `case` as the tested `version`: the fixture is replayed by the
 /// family that declares it, its binding to `transport` checked first (CR049-204/303), and compared with `expected`.
+/// The finding names the fixture and its family: suites whose expected outcomes are the same (the App Server's and
+/// exec's) are told apart only by what was replayed (T11S1D-102).
 fn replay_finding(
     transport: Transport,
     suite: &str,
@@ -357,28 +359,36 @@ fn replay_finding(
     version: &str,
     expected: &std::collections::BTreeMap<String, Replayed>,
 ) -> Finding {
-    let bound = fixtures::case(suite, case).map(|bytes| declared(transport, suite, case, bytes));
+    let path = fixture_path(suite, case);
+    let bound = fixtures::case(suite, case).map(|bytes| declared(transport, &path, bytes));
     let replayed = fixtures::case(suite, case).map(|bytes| replay(suite, bytes, version));
-    match (bound, replayed, expected.get(case)) {
-        (Some(Err(why)), _, _) => Finding::new(Part::Replay, Truth::Unknown, why),
-        (_, replayed, want) => match (replayed, want) {
-            (Some(Some(got)), Some(want)) if got == *want => Finding::new(
-                Part::Replay,
-                Truth::Yes,
-                format!("replayed as expected: {got:?}"),
-            ),
-            (Some(Some(got)), Some(want)) => Finding::new(
-                Part::Replay,
-                Truth::No,
-                format!("replayed as {got:?}, expected {want:?}"),
-            ),
-            (got, want) => Finding::new(
-                Part::Replay,
-                Truth::No,
-                format!("no replay to compare (replayed {got:?}, expected {want:?})"),
-            ),
-        },
+    let source = match &bound {
+        Some(Err(why)) => return Finding::new(Part::Replay, Truth::Unknown, why.clone()),
+        Some(Ok(family)) => format!("{path} of {family}"),
+        None => path,
+    };
+    match (replayed, expected.get(case)) {
+        (Some(Some(got)), Some(want)) if got == *want => Finding::new(
+            Part::Replay,
+            Truth::Yes,
+            format!("{source} replayed as expected: {got:?}"),
+        ),
+        (Some(Some(got)), Some(want)) => Finding::new(
+            Part::Replay,
+            Truth::No,
+            format!("{source} replayed as {got:?}, expected {want:?}"),
+        ),
+        (got, want) => Finding::new(
+            Part::Replay,
+            Truth::No,
+            format!("{source}: no replay to compare (replayed {got:?}, expected {want:?})"),
+        ),
     }
+}
+
+/// The repository path of `suite`'s embedded fixture `case`, as the family table declares it.
+fn fixture_path(suite: &str, case: &str) -> String {
+    format!("crates/hoh-agents/src/compat/fixtures/{suite}/{case}.jsonl")
 }
 
 /// exec's supplemental core group of an App Server entry (docs/adr/ADR-043.md decision 1): the same implementation's
@@ -467,21 +477,20 @@ fn differs(expected: &AgentEntry, probed: &AgentEntry) -> Option<String> {
         .map(|(item, want, got)| format!("{item} ({got}, not {want})"))
 }
 
-/// Whether the embedded fixture `case` of `suite` (`bytes`) is bound to the family that declares it in the family
-/// table (its transport, a reference version of the family, its sha256; docs/adr/ADR-043.md decision 3, CR049-204/303)
+/// The family that declares the embedded fixture at `path` (`bytes`) in the family table, when the fixture is bound to
+/// it (its transport, a reference version of the family, its sha256; docs/adr/ADR-043.md decision 3, CR049-204/303)
 /// and the adapter's built-in registry is that family's, so the replay classifies by the declared family; why not
 /// otherwise.
-fn declared(transport: Transport, suite: &str, case: &str, bytes: &[u8]) -> Result<(), String> {
+fn declared(transport: Transport, path: &str, bytes: &[u8]) -> Result<String, String> {
     let table = public::table().map_err(|why| format!("no family table: {why}"))?;
-    let path = format!("crates/hoh-agents/src/compat/fixtures/{suite}/{case}.jsonl");
-    let family = public::declared_family(table, transport, &path, bytes)?;
+    let family = public::declared_family(table, transport, path, bytes)?;
     if crate::known::family_registry(family) != *crate::known::of(transport) {
         return Err(format!(
             "{path} is {}'s, but the adapter classifies by another registry",
             family.id
         ));
     }
-    Ok(())
+    Ok(family.id.clone())
 }
 
 /// `suite`'s adapter replaying `bytes` as the tested `version`; `None` for no suite.
