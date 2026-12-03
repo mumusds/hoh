@@ -1,11 +1,11 @@
 {
   "schema_version": "1.1",
   "baseline_id": "HOH-BASELINE-1.1",
-  "revision": 39,
+  "revision": 40,
   "change_policy": "Formal CR + new baseline; never lower required gates to pass",
   "previous": {
     "baseline_id": "HOH-BASELINE-1.1",
-    "lock_sha256": "586284f6ef9e6610ce3e2f05d7bc7ce87ab55e5eee2c8bbc7004f5f5cba9cc08"
+    "lock_sha256": "2d6cf52950ea9129f62b287f278d362134c0b1e214b6a4c323aeefd0863854e0"
   },
   "change_requests": [
     {
@@ -197,6 +197,11 @@
       "id": "CR-047",
       "path": "docs/cr/CR-047-rusqlite-trace-debug-observer.md",
       "sha256": "40879b6620ff294af225f70ed882e555a35a7019770ce822a03c80730047c9dd"
+    },
+    {
+      "id": "CR-052",
+      "path": "docs/cr/CR-052-binding-window-index.md",
+      "sha256": "9457d757d1d05f09ae4d0869328327d9d92cd6ea8d5a3f46c0a7c02ad3807223"
     }
   ],
   "files": {
@@ -223,6 +228,7 @@
     "contracts/sql/003_ui_observability.sql": "7990fbb523074319334c08a361e6c68c3858a72db5ca3874f85b6b5c7d8b84fc",
     "contracts/sql/004_ui_query_identities.sql": "b1767c370846f7affd7423c35c8d99f749084835157a35c25fa869862eb9d2c6",
     "contracts/sql/005_ui_projection_read_paths.sql": "907fb6094335c9b5e8caf8181e2889effe0c9cb8d29840b9788b74a833187ee3",
+    "contracts/sql/006_ui_binding_window.sql": "67e939011758e55ba233b70c220da600bcf650e1ff504002ed5ea5cbbd4296f6",
     "contracts/test-result.schema.json": "9bffa29e3bd9ed19c6b40de93bc15394c87d55d43f668b4e0083b5b6a1f8ed51",
     "docs/10-acceptance.md": "ccd6309ba74af59c33401039f9a1d660a1fcf168cffaa029bf083732f989615d",
     "tools/baseline.py": "2a402141ba6e810eb85613947be508a1e066a27de2f736cd15ef5891bb9380c2",
