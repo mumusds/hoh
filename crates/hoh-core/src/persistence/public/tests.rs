@@ -912,3 +912,55 @@ async fn test_064_03_collected_body_republished_clears_tombstone() -> R {
     assert!(dir.path().join(&path).is_file());
     Ok(())
 }
+
+/// TEST-011-05 "旧epoch不更新当前活动" at the writer (docs/adr/ADR-043.md slice S1-g, .hoh-dev/self-tests/m4t11/s1g-plan.md
+/// (c)): a part of a RUNNING attempt is current only while its run's role binding is still at the attempt's epoch. The
+/// binding is moved past it by a direct update here: in the product every epoch change waits while the role has an
+/// attempt in flight (staffing's Rebind/Switch, a team change), so this guard is the writer's own, not a path the
+/// runner reaches. The part after the move keeps the attempt's epoch and is history (`current` false).
+#[tokio::test]
+async fn test_011_05_a_running_attempts_part_past_its_bindings_epoch_is_not_current() -> R {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(".hoh/state.db");
+    let store = Store::open(
+        &path,
+        Options {
+            wal_probe: Some(selftest::test_probe(None)),
+            ..Options::new(crate::spawn::Direct::shared())
+        },
+    )?;
+    Connection::open(&path)?.execute_batch(SESSION_WORLD)?;
+    let now = crate::time::parse_rfc3339("2026-11-07T00:00:00Z").ok_or("time")?;
+    let (attempt, epoch) = running_in_session(&store, now).await?;
+    let current_of = |id: &str| -> R<serde_json::Value> {
+        let payload: String = Connection::open(&path)?.query_row(
+            "SELECT payload_json FROM events WHERE kind='public.message' AND json_extract(payload_json,'$.native_item_id')=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let payload: serde_json::Value = serde_json::from_str(&payload)?;
+        Ok(serde_json::json!([
+            payload["role_epoch"],
+            payload["current"]
+        ]))
+    };
+    store
+        .record_public(&attempt, epoch, part("at-its-epoch", 0, 0))
+        .await?;
+    assert_eq!(
+        current_of("at-its-epoch")?,
+        serde_json::json!([epoch, true])
+    );
+    Connection::open(&path)?.execute(
+        "UPDATE role_bindings SET role_epoch = role_epoch + 1 WHERE run_id = 'R' AND role = 'developer'",
+        [],
+    )?;
+    store
+        .record_public(&attempt, epoch, part("past-its-epoch", 0, 1))
+        .await?;
+    assert_eq!(
+        current_of("past-its-epoch")?,
+        serde_json::json!([epoch, false])
+    );
+    Ok(())
+}

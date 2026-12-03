@@ -6437,6 +6437,72 @@ fn doctor_json(world: &World) -> R<Value> {
         .map_err(|e| format!("{e}: {}", String::from_utf8_lossy(&out.stdout)).into())
 }
 
+/// The App Server public group of a manifest's or a suite event's codex `cases`: each `(case, status)` of
+/// `public_stream/app-server/codex-app-server-v1/` (docs/adr/ADR-043.md decision 1's namespace table).
+fn app_server_public_group(cases: &Value) -> Vec<(String, String)> {
+    cases
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let case = c["case"].as_str()?;
+            case.starts_with("public_stream/app-server/codex-app-server-v1/")
+                .then(|| {
+                    (
+                        case.to_owned(),
+                        c["status"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+        })
+        .collect()
+}
+
+/// The public events of `attempt` in commit order, each `{kind, seq, payload}`.
+fn public_events(project: &Path, attempt: &str) -> R<Vec<Value>> {
+    Ok(serde_json::from_str(&query(
+        project,
+        &format!(
+            "SELECT json_group_array(json_object('kind', kind, 'seq', seq, 'payload', json(payload_json))) FROM \
+             (SELECT kind, seq, payload_json FROM events WHERE kind LIKE 'public.%' \
+             AND json_extract(payload_json, '$.attempt_id') = '{attempt}' ORDER BY seq)"
+        ),
+    )?)?)
+}
+
+/// The agent's answer among public `rows`: its message parts' text joined in commit order (the recorded App Server
+/// turn streams `HOH_SAMPLE_OK` as deltas, then completes the item), whether its last part is complete, and its parts.
+fn agent_answer(rows: &[Value]) -> (String, bool, Vec<&Value>) {
+    let parts: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["kind"] == "public.message" && r["payload"]["speaker"] != "user")
+        .collect();
+    let text = parts
+        .iter()
+        .map(|r| r["payload"]["text"].as_str().unwrap_or_default())
+        .collect();
+    let complete = parts
+        .last()
+        .is_some_and(|r| r["payload"]["complete"] == true);
+    (text, complete, parts)
+}
+
+/// Whether `rows` hold the unsupported channel's diagnostic (docs/adr/ADR-043.md decision 5).
+fn unsupported_in(rows: &[Value]) -> Vec<&Value> {
+    rows.iter()
+        .filter(|r| r["payload"]["activity"] == hoh_agents::public_stream::UNSUPPORTED)
+        .collect()
+}
+
+/// doctor's `public_stream` item of codex for `transport`.
+fn doctor_public<'a>(doctor: &'a Value, transport: &str) -> R<&'a Value> {
+    doctor["agents"]["codex"]["public_stream"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["transport"] == transport)
+        .ok_or_else(|| format!("doctor has no {transport} public_stream item: {doctor}").into())
+}
+
 /// The project's writer lease row, as JSON (`null` for none).
 fn writer_lease(project: &Path) -> R<Value> {
     Ok(serde_json::from_str(&query(
@@ -6460,6 +6526,17 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
     // granted from its opening to its PASS, and the manifest's codex is B's, PASS, of this build's suite set and
     // schema-valid. Then (-51) the developer is rebound (epoch + 1), T2 unblocked, and its next attempt runs B in a new
     // session whose granted identity is B's.
+    //
+    // The public stream through the same upgrade (docs/adr/ADR-043.md decisions 1 and 5, slice S1-g; REQ-027 behaviour
+    // 3): A's suite recorded its App Server public group all PASS, so T1 starts with a granted channel; the registry is
+    // Pending from B's arrival to B's PASS, and T1, released after T2's refusal, still publishes the recorded answer
+    // complete, at e1 and current (a running Attempt keeps its authorization); the refused T2/attempt-1 has no channel;
+    // doctor shows what waits (B's version, the App Server, B's hash, the core verdict Pending) and the maintenance window;
+    // Pending is a wait, not a permanent failure: no binding is blocked or switched. B's own suite records B's App Server
+    // public group all PASS and T2/attempt-2, in B's session at e1 + 1, publishes the answer complete; doctor then
+    // admits the App Server's family and claims no live result. The epoch moves only after the old epoch's attempt ended:
+    // every public event of T1 is e1 and committed before the rebind, every one of T2/attempt-2 is e1 + 1 (the runner's
+    // side of "an old epoch does not update the current activity", .hoh-dev/self-tests/m4t11/s1g-plan.md (c)).
     let points = std::sync::Arc::new(Points::default());
     let (observed, hook) = observed();
     let (world, host, _, _) = codex_world_with(&points, Some(hook)).await?;
@@ -6472,6 +6549,11 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
         let manifest_before: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
         let sha_a = file_sha256(&world.bin().join("codex"))?;
         assert_eq!(manifest_before["agents"]["codex"]["implementation_sha256"], json!(sha_a));
+        let a_public = app_server_public_group(&manifest_before["agents"]["codex"]["suite"]["cases"]);
+        assert!(
+            !a_public.is_empty() && a_public.iter().all(|(_, status)| status == "PASS"),
+            "A's App Server public group: {a_public:?}"
+        );
         ready(&project, &run_id, &[])?;
         exec(
             &project,
@@ -6498,7 +6580,14 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
         std::fs::rename(&staged, world.bin().join("codex"))?;
         observed_count(&observed, t1, "IMPLEMENTATION_CHANGED_IN_TURN", 1).await?;
         ready(&project, &run_id, &[("T2", "developer")])?;
-        until(&project, &ended("T2/attempt-1"), "FAILED/COMPAT_UNVERIFIED", limit).await?;
+        if let Err(e) = until(&project, &ended("T2/attempt-1"), "FAILED/COMPAT_UNVERIFIED", limit).await {
+            // Pending waits (no Block, no fallback): a blocked binding would leave T2 with no attempt at all.
+            let staffing = query(
+                &project,
+                "SELECT json_group_array(kind || ' ' || payload_json) FROM events WHERE kind LIKE 'team.binding_%'",
+            )?;
+            return Err(format!("{e}; staffing: {staffing}").into());
+        }
         assert_eq!(
             attempt_events(&project, "T2/attempt-1", "attempt.start_refused")?.len(),
             1
@@ -6512,6 +6601,32 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
         );
         let doctor = doctor_json(&world)?;
         assert_eq!(doctor["agents"]["codex"]["protocol"], "unknown", "{doctor}");
+        // What waits, with no attempt (decision 5): B's version, the transport, B's hash and the core verdict Pending on
+        // the public stream; the maintenance window as the remedy. The refused attempt had no channel; the developer's
+        // binding waits at e1 (Pending is no permanent failure: no Block, no fallback).
+        let waiting = doctor_public(&doctor, "app-server")?;
+        let detail = waiting["detail"].as_str().unwrap_or_default();
+        assert!(
+            waiting["admitted"] == false
+                && detail.contains("codex-cli 0.166.0 / app-server")
+                && detail.contains(&sha_b)
+                && detail.contains("核心判定 Pending"),
+            "{waiting}"
+        );
+        assert!(
+            doctor["agents"]["codex"]["remedy"]
+                .as_str()
+                .is_some_and(|remedy| remedy.contains("写租约")),
+            "{doctor}"
+        );
+        assert_eq!(public_events(&project, "T2/attempt-1")?, Vec::<Value>::new());
+        let binding_while_pending = query(
+            &project,
+            &format!(
+                "SELECT state || '/' || role_epoch FROM role_bindings WHERE run_id = '{run_id}' AND role = 'developer'"
+            ),
+        )?;
+        assert_eq!(binding_while_pending, format!("ACTIVE/{e1}"));
         // B's suite deferred while T1 holds the writer lease.
         let end = Instant::now() + limit;
         let deferred = loop {
@@ -6529,6 +6644,12 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
         assert_eq!(
             (&deferred["agent"], &deferred["lease_attempt_id"]),
             (&json!("codex"), &json!(t1)),
+            "{deferred}"
+        );
+        assert!(
+            deferred["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("维护窗口")),
             "{deferred}"
         );
         let events = suite_events(&project)?;
@@ -6606,6 +6727,24 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
             .collect();
         assert_eq!(in_turn.len(), 1, "{in_turn:?}");
         assert_eq!(in_turn[0]["file"], "implementation");
+        // T1 kept its authorization while the registry was Pending: released after T2's refusal, it published the
+        // recorded answer complete, at e1 and current, and never the unsupported diagnostic.
+        let refused_at: i64 = query(
+            &project,
+            "SELECT seq FROM events WHERE kind = 'attempt.start_refused' AND event_id LIKE 'T2/attempt-1/%'",
+        )?
+        .parse()?;
+        let t1_public = public_events(&project, t1)?;
+        let (t1_text, t1_complete, t1_parts) = agent_answer(&t1_public);
+        assert!(
+            t1_text == "HOH_SAMPLE_OK"
+                && t1_complete
+                && t1_parts.iter().all(|r| r["seq"].as_i64() > Some(refused_at)
+                    && r["payload"]["role_epoch"] == e1
+                    && r["payload"]["current"] == true),
+            "T1's answer after T2's refusal (seq {refused_at}): {t1_public:?}"
+        );
+        assert!(unsupported_in(&t1_public).is_empty(), "{t1_public:?}");
         let lease_released = writer_lease(&project)?;
         let t1_ended = query(&project, &format!("SELECT ended_at FROM attempts WHERE attempt_id = '{t1}'"))?;
         assert_eq!(
@@ -6640,6 +6779,23 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
             seq_of("compat.suite_ended")?,
         );
         assert!(started_at > settled, "the suite started (seq {started_at}) before T1 settled ({settled})");
+        assert!(
+            t1_parts.iter().all(|r| r["seq"].as_i64() < Some(started_at)),
+            "T1 published while B was pending, before B's suite started (seq {started_at}): {t1_public:?}"
+        );
+        // B's own suite recorded B's App Server public group, every case PASS (the cases A's had).
+        let b_public = events
+            .iter()
+            .find(|(_, kind, payload)| {
+                kind == "compat.suite_completed" && payload["implementation_sha256"] == json!(sha_b)
+            })
+            .map(|(_, _, payload)| app_server_public_group(&payload["cases"]))
+            .ok_or_else(|| format!("no suite_completed of B: {events:?}"))?;
+        assert!(
+            b_public.iter().all(|(_, status)| status == "PASS")
+                && b_public.iter().map(|(case, _)| case).eq(a_public.iter().map(|(case, _)| case)),
+            "B's App Server public group: {b_public:?}, A's: {a_public:?}"
+        );
         let writer_grants = |within: &str| {
             query(
                 &project,
@@ -6718,6 +6874,58 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
         );
         let t2_calls = codex_calls(&world, "T2/attempt-2");
         assert!(t2_calls.len() == 1 && t2_calls[0].starts_with("B "), "{t2_calls:?}");
+        // B's attempt publishes under B's own verification, in B's session at e1 + 1.
+        let t2_public = public_events(&project, "T2/attempt-2")?;
+        let (t2_text, t2_complete, t2_parts) = agent_answer(&t2_public);
+        assert!(
+            t2_text == "HOH_SAMPLE_OK"
+                && t2_complete
+                && t2_parts.iter().all(|r| r["payload"]["role_epoch"] == e1 + 1
+                    && r["payload"]["session_id"] == t2["session_id"]
+                    && r["payload"]["current"] == true),
+            "{t2_public:?}"
+        );
+        assert!(unsupported_in(&t2_public).is_empty(), "{t2_public:?}");
+        // The epoch moved only after the old epoch's attempt ended: T1's public events are all e1 and before the
+        // rebind, T2/attempt-2's all e1 + 1 and after it.
+        let rebind_at: i64 = query(
+            &project,
+            &format!(
+                "SELECT seq FROM events WHERE kind = 'team.binding_applied' AND event_id = '{run_id}/team/developer/{}'",
+                e1 + 1
+            ),
+        )?
+        .parse()?;
+        assert!(
+            t1_public
+                .iter()
+                .all(|r| r["payload"]["role_epoch"] == e1 && r["seq"].as_i64() < Some(rebind_at)),
+            "rebind at seq {rebind_at}: {t1_public:?}"
+        );
+        assert!(
+            t2_public
+                .iter()
+                .all(|r| r["payload"]["role_epoch"] == e1 + 1 && r["seq"].as_i64() > Some(rebind_at)),
+            "rebind at seq {rebind_at}: {t2_public:?}"
+        );
+        // Pending waited: no binding of the run was blocked or switched.
+        assert_eq!(
+            query(
+                &project,
+                "SELECT count(*) FROM events WHERE kind IN ('team.binding_blocked', 'team.binding_fallback')"
+            )?,
+            "0"
+        );
+        // doctor once B passed: the App Server's family admitted, no live result claimed.
+        let doctor_after = doctor_json(&world)?;
+        let admitted = doctor_public(&doctor_after, "app-server")?;
+        assert!(
+            doctor_after["agents"]["codex"]["protocol"] == "compatible"
+                && admitted["admitted"] == true
+                && admitted["family"] == "codex-app-server-v1",
+            "{doctor_after}"
+        );
+        assert_eq!(doctor_after["agents"]["codex"]["live"], Value::Null);
         keep(
             "test-027-04",
             &json!({
@@ -6727,12 +6935,215 @@ async fn test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease() -
                 "doctor": doctor, "suite_events": events.iter().map(|(seq, kind, payload)| json!([seq, kind, payload]))
                     .collect::<Vec<_>>(),
                 "t1_in_turn": in_turn, "b_calls": b_calls()?,
+                "public": {"t1": t1_public, "t2": t2_public, "rebind_seq": rebind_at,
+                           "doctor_pending": waiting, "doctor_after": admitted},
             }),
         )?;
         R::Ok(())
     }
     .await;
     let _ = std::fs::write(world.bin().join("codex.d/release"), "");
+    host.shutdown().await;
+    world.stop_fakes()?;
+    outcome
+}
+
+/// The App Server public case [`test_027_04_a_public_group_change_alone_keeps_the_session_and_its_epoch`] flips.
+const FLIPPED_PUBLIC_CASE: &str = "public_stream/app-server/codex-app-server-v1/message";
+/// How the diagnostic names that case: by its name in the App Server group, after its status.
+const FLIPPED_CASE_SHOWN: &str = "FAIL: message";
+
+/// The developer's session of run `run_id` as staffing compares it: the binding row and the session row, as JSON.
+fn developer_binding_and_session(project: &Path, run_id: &str) -> R<Value> {
+    Ok(serde_json::from_str(&query(
+        project,
+        &format!(
+            "SELECT json_object('agent', b.agent, 'model', b.model, 'session_id', b.session_id, \
+             'role_epoch', b.role_epoch, 'config_revision', b.config_revision, 'state', b.state, \
+             'agent_version', s.agent_version, 'capabilities_json', s.capabilities_json) \
+             FROM role_bindings b JOIN sessions s ON s.session_id = b.session_id \
+             WHERE b.run_id = '{run_id}' AND b.role = 'developer'"
+        ),
+    )?)?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_027_04_a_public_group_change_alone_keeps_the_session_and_its_epoch() -> R {
+    // docs/adr/ADR-043.md decision 1 (CR049-206) and TEST-011-05's step "核心事实不变时仅改变公开组结果": a public group is
+    // no session capability and no staffing fact. Host 1: codex A registered by the product's suite (its App Server
+    // public group all PASS); the developer's session s1 granted at e1; a reviewer task R1 SETTLED with the recorded
+    // answer published complete (the reviewer's, so s1's first turn is T2's: this fake never ends a resumed thread's
+    // turn). The host stops and the manifest's codex entry changes in one case only — SYNTHETIC: the App Server group's
+    // `message` PASS -> FAIL, the identity, hashes, version, suite set, core cases and status untouched, schema-valid —
+    // and host 2 starts on it. The core verdict stays Verified: no suite runs again; T2 runs A in s1 at e1 and settles;
+    // the binding and s1's capabilities_json are unchanged and nothing rebinds, switches, blocks or grants a session;
+    // T2's channel alone is unsupported: no answer published, only diagnostics, the unsupported one naming the core
+    // verdict Verified, the group FAIL and the case; doctor's protocol is unchanged and its App Server item names the
+    // case.
+    let world = World::new()?;
+    world.codex("gpt-6-astra")?;
+    world.bind_installed()?;
+    let project = world.project();
+    hoh_app::compat::register(
+        &project,
+        hoh_agents::compat::Agent::Codex,
+        std::ffi::OsStr::new(&world.path()),
+    )?;
+    let limit = Duration::from_secs(60);
+    let host = start_when_free(world.config_with(
+        hoh_core::config::Config::default(),
+        world.registry(),
+        None,
+        None,
+    ))
+    .await?;
+    let first = async {
+        let run_id = started(&host, &project, "s1").await?;
+        let (s1, e1) = developer_session(&project, &run_id).await?;
+        ready(&project, &run_id, &[("R1", "reviewer")])?;
+        until(&project, &ended("R1/attempt-1"), "SETTLED/", limit).await?;
+        let r1_public = public_events(&project, "R1/attempt-1")?;
+        let (text, complete, _) = agent_answer(&r1_public);
+        assert!(text == "HOH_SAMPLE_OK" && complete, "{r1_public:?}");
+        R::Ok((run_id, s1, e1))
+    }
+    .await;
+    host.shutdown().await;
+    let (run_id, s1, e1) = match first {
+        Ok(first) => first,
+        Err(e) => {
+            world.stop_fakes()?;
+            return Err(e);
+        }
+    };
+    let before = developer_binding_and_session(&project, &run_id)?;
+    assert_eq!(
+        (&before["session_id"], &before["role_epoch"]),
+        (&json!(s1), &json!(e1))
+    );
+    let doctor_before = doctor_json(&world)?;
+    assert!(
+        doctor_before["agents"]["codex"]["protocol"] == "compatible"
+            && doctor_public(&doctor_before, "app-server")?["admitted"] == true,
+        "{doctor_before}"
+    );
+    // The synthetic change: one public case of codex's entry, nothing else.
+    let manifest_path = project.join(".hoh/compat-manifest.json");
+    let original: Value = serde_json::from_slice(&std::fs::read(&manifest_path)?)?;
+    let mut changed = original.clone();
+    let cases = changed["agents"]["codex"]["suite"]["cases"]
+        .as_array_mut()
+        .ok_or("codex has no cases")?;
+    let mut flipped = 0;
+    for case in cases
+        .iter_mut()
+        .filter(|c| c["case"] == FLIPPED_PUBLIC_CASE)
+    {
+        assert_eq!(case["status"], "PASS", "{case}");
+        case["status"] = json!("FAIL");
+        flipped += 1;
+    }
+    assert_eq!(flipped, 1, "{original}");
+    if let Err(errors) = hoh_core::schema::compat_manifest().validate(&changed) {
+        return Err(format!("the changed manifest is not schema-valid: {errors:?}").into());
+    }
+    let staged = manifest_path.with_extension("json.s1g");
+    std::fs::write(&staged, serde_json::to_vec_pretty(&changed)?)?;
+    std::fs::rename(&staged, &manifest_path)?;
+    let seq_before: i64 = query(&project, "SELECT max(seq) FROM events")?.parse()?;
+    let suites_before = query(
+        &project,
+        "SELECT count(*) FROM events WHERE kind = 'compat.suite_opened'",
+    )?;
+    let host = start_when_free(world.config_with(
+        hoh_core::config::Config::default(),
+        world.registry(),
+        None,
+        None,
+    ))
+    .await?;
+    let outcome = async {
+        ready(&project, &run_id, &[("T2", "developer")])?;
+        if let Err(e) = until(&project, &ended("T2/attempt-1"), "SETTLED/", limit).await {
+            let state = query(
+                &project,
+                &format!(
+                    "SELECT json_object('run', (SELECT state || '/' || coalesce(blocked_reason, '') FROM runs \
+                     WHERE run_id = '{run_id}'), 'task', (SELECT state || '/' || coalesce(blocked_reason, '') \
+                     FROM tasks WHERE task_id = 'T2'), 'attempts', (SELECT json_group_array(attempt_id || ' ' || \
+                     state || ' ' || coalesce(failure_reason, '')) FROM attempts), \
+                     'events', (SELECT json_group_array(seq || ' ' || kind || ' ' || substr(payload_json, 1, 300)) \
+                     FROM events WHERE seq > {seq_before}))"
+                ),
+            )
+            .unwrap_or_else(|q| q.to_string());
+            return Err(format!("{e}; after the restart: {state}").into());
+        }
+        let t2 = attempt_row(&project, "T2/attempt-1")?;
+        assert_eq!((&t2["session_id"], &t2["role_epoch"]), (&json!(s1), &json!(e1)), "{t2}");
+        assert_eq!(developer_binding_and_session(&project, &run_id)?, before);
+        assert_eq!(
+            query(
+                &project,
+                &format!(
+                    "SELECT count(*) FROM events WHERE seq > {seq_before} AND kind IN ('team.binding_applied', \
+                     'team.binding_change_pending', 'team.binding_blocked', 'team.binding_fallback', \
+                     'team.session_bound') AND json_extract(payload_json, '$.role') = 'developer'"
+                ),
+            )?,
+            "0"
+        );
+        assert_eq!(
+            query(
+                &project,
+                "SELECT count(*) FROM events WHERE kind = 'compat.suite_opened'"
+            )?,
+            suites_before,
+            "the same identity is not run again"
+        );
+        let t2_public = public_events(&project, "T2/attempt-1")?;
+        let (text, _, parts) = agent_answer(&t2_public);
+        assert!(
+            text.is_empty()
+                && parts.is_empty()
+                && t2_public.iter().all(|r| r["kind"] == "public.diagnostic"),
+            "{t2_public:?}"
+        );
+        let unsupported = unsupported_in(&t2_public);
+        let first_text = unsupported
+            .first()
+            .and_then(|r| r["payload"]["text"].as_str())
+            .ok_or_else(|| format!("no unsupported diagnostic: {t2_public:?}"))?;
+        for needle in [
+            "codex-cli 0.166.0 / app-server",
+            "核心判定 Verified",
+            "公开组 FAIL",
+            FLIPPED_CASE_SHOWN,
+        ] {
+            assert!(first_text.contains(needle), "{needle} in {first_text}");
+        }
+        let doctor_after = doctor_json(&world)?;
+        let item = doctor_public(&doctor_after, "app-server")?;
+        assert!(
+            doctor_after["agents"]["codex"]["protocol"] == "compatible"
+                && item["admitted"] == false
+                && item["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains(FLIPPED_CASE_SHOWN)),
+            "{doctor_after}"
+        );
+        keep(
+            "test-027-04-public-group-only",
+            &json!({
+                "synthetic": "the manifest's codex App Server public case message flipped PASS -> FAIL",
+                "manifest_before": original, "manifest_after": changed,
+                "binding_and_session": before, "t2": t2, "t2_public": t2_public,
+                "doctor": {"before": doctor_before, "after": doctor_after},
+            }),
+        )?;
+        R::Ok(())
+    }
+    .await;
     host.shutdown().await;
     world.stop_fakes()?;
     outcome
