@@ -234,6 +234,19 @@ fn candidates(conn: &Connection, run_id: &str) -> Result<Vec<Frozen>, PersistErr
     rows.collect::<Result<_, _>>().map_err(sqlite_error)
 }
 
+/// Whether run `run_id`'s latest candidate was frozen against `spec_sha256`.
+/// Reuses [`candidates`]; a mismatch is a spec change and does not count as accepted.
+pub(super) fn latest_matches_spec(
+    conn: &Connection,
+    run_id: &str,
+    spec_sha256: &str,
+) -> Result<bool, PersistError> {
+    Ok(candidates(conn, run_id)?
+        .into_iter()
+        .next()
+        .is_some_and(|candidate| candidate.spec_sha256 == spec_sha256))
+}
+
 /// What candidate `c`'s state and veto let its rows say (decision 2; J2): INVALID, or with an INVALID evidence
 /// (decision 10's veto, -752), is Invalid; STALE is Stale; any other state lets the rows decide.
 fn standing(conn: &Connection, c: &Frozen) -> Result<Standing, PersistError> {

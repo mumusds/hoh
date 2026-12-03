@@ -900,6 +900,22 @@ const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
         "SELECT EXISTS(SELECT 1 FROM outbox WHERE message_id = ?1 AND state <> 'ACKED')",
     ),
     (
+        "issues.rs issues",
+        "SELECT i.issue_id, coalesce(i.candidate_id, ''), i.fingerprint, i.state, (SELECT e.payload_json FROM events e WHERE e.run_id = i.run_id AND e.kind = 'issue.opened' AND json_extract(e.payload_json, '$.issue_id') = i.issue_id ORDER BY e.seq LIMIT 1) FROM issues i WHERE i.run_id = ?1 ORDER BY i.issue_id",
+    ),
+    (
+        "issues.rs world",
+        "SELECT DISTINCT ev.candidate_id FROM evidence ev JOIN candidates c ON c.candidate_id = ev.candidate_id WHERE c.run_id = ?1 AND ev.outcome = 'INVALID'",
+    ),
+    (
+        "issues.rs world",
+        "SELECT event_id, kind, payload_json FROM events WHERE run_id = ?1 AND (kind = ?2 OR (kind = 'issue.opened' AND json_extract(payload_json, '$.source') = 'change_request')) ORDER BY seq",
+    ),
+    (
+        "issues.rs world",
+        "SELECT json_extract(payload_json, '$.candidate_id'), min(seq) FROM events WHERE run_id = ?1 AND kind = 'candidate.frozen' GROUP BY 1",
+    ),
+    (
         "questions.rs open",
         "SELECT task_id FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED' AND blocked_reason = 'NEED_DECISION' ORDER BY created_seq, task_id",
     ),
@@ -938,6 +954,14 @@ const OUTSIDE_INVENTORY: &[(&str, &str)] = &[
     (
         "readiness.rs run_questions or readiness.rs run_readiness",
         "SELECT spec_id FROM runs WHERE run_id = ?1",
+    ),
+    (
+        "requirement_progress.rs previous_requirement_ids",
+        "SELECT spec_id FROM specs WHERE project_id = ?1 AND revision < ?2 ORDER BY revision DESC LIMIT 1",
+    ),
+    (
+        "requirement_progress.rs task_requirement_ids",
+        "SELECT DISTINCT q.requirement_id FROM task_requirements q JOIN tasks t ON t.task_id = q.task_id WHERE t.run_id = ?1",
     ),
     (
         "results.rs view",

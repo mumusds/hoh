@@ -986,6 +986,7 @@ pub type RunProjection = (
     serde_json::Value,
     super::ui_projection::UiProjection,
     Vec<String>,
+    crate::verification::requirement_progress::RequirementProgress,
 );
 
 /// An attempt of a run whose processes are tracked by the degraded /proc scan, as its `attempt.tracking` recorded it
@@ -1101,6 +1102,9 @@ pub(super) fn run_projection(
             watermark,
             team.team_revision,
         )?;
+        // CR-028 projection.progress, same read transaction and the same aggregation as the unit tests (AC-014-02).
+        let progress =
+            super::requirement_progress::load(conn, run_id, &run.project_id, &acceptance)?;
         Ok::<_, PersistError>(Some((
             run,
             team,
@@ -1116,6 +1120,7 @@ pub(super) fn run_projection(
             regression,
             ui,
             live,
+            progress,
         )))
     })();
     // Ends the read transaction either way; nothing was written.

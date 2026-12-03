@@ -1737,6 +1737,7 @@ async fn get_run_answer(shared: Arc<Shared>, run_id: String) -> Response {
             regression,
             ui,
             live,
+            progress,
         ))) => {
             let label = serde_json::from_value::<RunState>(json!(run.state)).map_or_else(
                 |_| run.state.clone(),
@@ -1809,6 +1810,8 @@ async fn get_run_answer(shared: Arc<Shared>, run_id: String) -> Response {
                     "regression": regression,
                     // Same-watermark UI projection (CR-028 §2/C3, CR-044 CR044-104).
                     "ui": ui,
+                    // Requirement progress (CR-028 §3, AC-014-02). `complete` is not a field of this object.
+                    "progress": progress,
                 },
             })),
         )
