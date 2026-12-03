@@ -6,7 +6,7 @@
    "id": "claude-stream-json-v1",
    "agent": "claude",
    "transport": "stream-json",
-   "mapping_revision": 1,
+   "mapping_revision": 2,
    "active": true,
    "normalizer_version": "2.1.318",
    "reference_versions": [
@@ -136,7 +136,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/claude-stream-json-v1.json",
-    "sha256": "163a87b7ea0c0781527bff48d3cc8502e7394a1d9439eb79bcb7711fb88f7ecc"
+    "sha256": "26b7a5028e8102adad388b3f32220d711d3d87cb9695f14fa7321f89c4632f54"
    },
    "public_derived_from": [
     {
@@ -154,7 +154,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/claude-stream-json-v1/reviewed-keys.json",
-    "sha256": "6aa171d4956ca770a002df566122b9a9d2cf57bc6df3c424d92728954a3bbeb8"
+    "sha256": "edffabb26b8a6cf969b537cfc1ca3c836beec97f70903504446f1540bce1836d"
    },
    "selection": {
     "kind": "active"
@@ -190,7 +190,7 @@
    "id": "codex-app-server-v1",
    "agent": "codex",
    "transport": "app-server",
-   "mapping_revision": 1,
+   "mapping_revision": 2,
    "active": true,
    "normalizer_version": "0.166.0",
    "reference_versions": [
@@ -283,7 +283,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/codex-app-server-v1.json",
-    "sha256": "7f86fb6b700351b141e89d9cb18343ed93cc2b9351a19f66a046d9f5f936810f"
+    "sha256": "3fee3c7e2095f2cb8a5997d7fe54024d43722505bc07170155c31fd0858449fc"
    },
    "public_derived_from": [
     {
@@ -301,11 +301,11 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v1/reviewed-keys.json",
-    "sha256": "3b823e9a40875925bb18cf6c83058cec9503079d01a7d56df40cceae904db0b1"
+    "sha256": "79b54258a06568aa89fcfe4071af49c4886b2907b7117d8ac8c5e684711f4aed"
    },
    "schema_snapshot": {
     "path": "tests/fixtures/protocol/families/codex-app-server-v1/schema-snapshot.json",
-    "sha256": "e74c5b416c3deec22e8667700a47a13cf260b57d358d5f804d9eab1afa61efc6"
+    "sha256": "4b442bf4fe3bc15d53f0c6e7b5d6ea0c47c768c6c2fe988d0cdee12b1c0b50fb"
    },
    "selection": {
     "kind": "schema",
@@ -360,7 +360,7 @@
    "id": "codex-exec-v1",
    "agent": "codex",
    "transport": "exec",
-   "mapping_revision": 1,
+   "mapping_revision": 2,
    "active": true,
    "normalizer_version": "0.166.0",
    "reference_versions": [
@@ -471,7 +471,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/codex-exec-v1.json",
-    "sha256": "d79ce92f0a461784c7af4e6ed87c31273aeb09acc72650790bb7dfa177ce7384"
+    "sha256": "be0bee8f59a231da9423708ef5e1f29b1e076e802dc02e6f292ef370b07868f2"
    },
    "public_derived_from": [
     {
@@ -489,7 +489,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/codex-exec-v1/reviewed-keys.json",
-    "sha256": "af1dc72fc86a95e321f962b2206dc9523ebd49f2c9589e379c165eb75cd6f3f2"
+    "sha256": "e10c2fa6cb73142a429997618d7a57fe3ea1d1661389ab4015fb86dfe20d1c94"
    },
    "selection": {
     "kind": "active"
@@ -525,7 +525,7 @@
    "id": "pi-rpc-v1",
    "agent": "pi",
    "transport": "rpc",
-   "mapping_revision": 1,
+   "mapping_revision": 2,
    "active": true,
    "normalizer_version": "1.6.0",
    "reference_versions": [
@@ -662,7 +662,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/pi-rpc-v1.json",
-    "sha256": "2c335d5fe79cc651bf0ddf6b303b44bca3e8f67dfafb5c328d0347acdc56e0c5"
+    "sha256": "4ad0058c7147a45a52dfa95e470507a75c703574e35ed4c286a2200230a7572d"
    },
    "public_derived_from": [
     {
@@ -680,7 +680,7 @@
    ],
    "reviewed_keys": {
     "path": "tests/fixtures/protocol/families/pi-rpc-v1/reviewed-keys.json",
-    "sha256": "9aa10f42073118384da1575d4822211bad51e7e5ebf4dd2ab58edd51b702ba64"
+    "sha256": "75bd772c8476fbca91d372826e79c9304c2ebbb9e86b71c3656209c846adad44"
    },
    "selection": {
     "kind": "active"

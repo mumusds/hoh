@@ -267,8 +267,12 @@ fixture 在族表中声明的族、transport、参考版本与 sha256，再回�
   用量或完成。缺用量时各项保持 null。
 - 重复正文不同 id 各成一块；同一接收 offset 或同一原生身份的重放在守卫之前即被丢弃，不会重复诊断或 gap。
 
-受审键集新增 `required` 成员，四族表与 `families.json` 的摘要随之更新，`mapping_revision` 未变（套件摘要已因规范化器、
-键集与公开 fixture 变化而改变）。各族 `malformed` 合成用例的预期改为上述诊断与 gap。真实 runner/Persistence 链路：
-`product_public_streams` 的公开 fixture 在工具结束之后加一帧带未审键的投影帧，经真实 runner、writer 与 Persistence 只留下
-该块的 `public.gap` 和 `unreviewed_native_shape` 诊断（T11S1E-103）；其余同类回归（重开、DB_BUSY、epoch、迁移、
-`public_segments` 与其他决定 4 形状）归 S1-f，升级与运行中 Pending 归 S1-g，live 归 S2。
+受审键集新增 `required` 成员，四族表与 `families.json` 的摘要随之更新。四族的 `mapping_revision` 由 1 升为 2
+（T11S1E-110：各表新增 `required`、未审形状改为诊断与 gap，Pi 多读 `fullOutputError`）；它在 `families.json`（授权与
+`schema_closed` 说明读它）、各族 `reviewed-keys.json`（`unreviewed_native_shape` 正文读它）、App Server 的
+`schema-snapshot.json` 与各族公开 fixture 的预期正文中各有一份，运行时不互相比较，由
+`test_027_01_t11s1e_110_every_copy_of_a_family_mapping_revision_agrees` 核对它们相等。各族 `malformed` 合成用例的预期
+改为上述诊断与 gap。真实 runner/Persistence 链路：`product_public_streams` 的公开 fixture 在工具结束之后加一帧带未审键的
+投影帧，经真实 runner、writer 与 Persistence 只留下该块的 `public.gap` 和 `unreviewed_native_shape` 诊断（T11S1E-103）；
+其余同类回归（重开、DB_BUSY、epoch、迁移、`public_segments` 与其他决定 4 形状）归 S1-f，升级与运行中 Pending 归 S1-g，
+live 归 S2。

@@ -1,7 +1,7 @@
 {
  "schema_version": "1.0",
  "family": "pi-rpc-v1",
- "mapping_revision": 1,
+ "mapping_revision": 2,
  "frame_key": "type",
  "sources": "pi 1.6.0 recordings rpc-prompt, rpc-abort, rpc-invalid-model; pi 1.6.1 rpc-read-file-success; pi-agent-core dist/types.d.ts (AgentEvent, AgentToolResult; sha256 dbdda5a3f7d873b07c9aa0502ab165672d898c9114767a95c28e987daab0075d in 1.6.0 and 1.6.1) and pi-coding-agent dist/core/agent-session.d.ts (compaction_*, auto_retry_*). mapped = read by public_stream.rs's pi normaliser; input_id is HoH's SendInput correlation. required (M4-T11 S1-e, ADR-043 decision 4) = the identity and body members a projection reads, non-optional in pi-agent-core types.d.ts (toolCallId; the tool end's result and its AgentToolResult content, T11S1E-100; TextDeltaEvent contentIndex/delta; TextContent text). result.details is a tool-defined open bag (AgentToolResult<T>.details: T) whose only read field is fullOutputError (pi-coding-agent 1.6.1 dist/core/tools/bash.d.ts BashToolDetails: why the full output could not be saved), read only to keep that tool end incomplete.",
  "unprojected": ["agent_end", "agent_settled", "agent_start", "bash_execution_update", "entry_appended",
