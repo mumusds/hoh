@@ -898,6 +898,11 @@ def sandbox(d:Path)->Path:
     shutil.copy(FIXTURES/'record.py',repo/'tests/fixtures/protocol/record.py');(repo/'tools').symlink_to(ROOT/'tools')
     return repo
 
+def _reset_sigint():
+    # CR046I-702: a background bundle run inherits SIG_IGN for SIGINT; reset so Python installs KeyboardInterrupt.
+    signal.signal(signal.SIGINT,signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK,{signal.SIGINT})
+
 @needs_scopes
 class Interrupted(unittest.TestCase):
     """M0R4-01: SIGINT or SIGTERM to the recorder stops every child before its directories are removed."""
@@ -913,7 +918,7 @@ def body(rec):
 record.AGENTS['pi']=body;record.INSTALLED_VERSION['pi']=lambda:'1.5.0';record.binaries=lambda name:{}
 record.record('pi',root)
 ''')
-        p=subprocess.Popen([sys.executable,str(driver),str(repo),str(root),str(info)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        p=subprocess.Popen([sys.executable,str(driver),str(repo),str(root),str(info)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,preexec_fn=_reset_sigint)
         self.addCleanup(lambda:p.poll() is None and p.kill())
         deadline=time.monotonic()+30
         while not info.exists() and time.monotonic()<deadline:time.sleep(0.05)
@@ -924,6 +929,14 @@ record.record('pi',root)
         self.assertFalse(alive,err.decode()[-2000:]);self.assertFalse(Path(child['cwd']).exists())
         self.assertNotEqual(p.returncode,0);self.assertFalse(any((root/'pi').glob('.recording-*')))
     def test_sigint(self):self.interrupt(signal.SIGINT)
+    def test_sigint_with_ignored_parent_sigint(self):
+        # CR046I-702: a background bundle run inherits SIG_IGN for SIGINT; the driver must still receive SIGINT
+        # promptly rather than sleeping 60 s and racing communicate(timeout=60).
+        old=signal.signal(signal.SIGINT,signal.SIG_IGN);self.addCleanup(signal.signal,signal.SIGINT,old)
+        t=time.monotonic();self.interrupt(signal.SIGINT)
+        self.assertLess(time.monotonic()-t,15,'SIGINT was ignored by the driver (60 s race)')
+        t=time.monotonic();self.stop_interrupted(signal.SIGINT)
+        self.assertLess(time.monotonic()-t,15,'SIGINT during stop was ignored by the driver')
     def test_sigterm(self):self.interrupt(signal.SIGTERM)
     def stop_interrupted(self,sig):
         # M0R6-01: a signal while stop() waits must still end with the child terminated before its cwd goes.
@@ -937,7 +950,7 @@ def body(rec):
 record.AGENTS['pi']=body;record.INSTALLED_VERSION['pi']=lambda:'1.5.0';record.binaries=lambda name:{}
 record.record('pi',root)
 ''')
-        p=subprocess.Popen([sys.executable,str(driver),str(repo),str(root),str(info)],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        p=subprocess.Popen([sys.executable,str(driver),str(repo),str(root),str(info)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,preexec_fn=_reset_sigint)
         self.addCleanup(lambda:p.poll() is None and p.kill())
         deadline=time.monotonic()+30
         while not info.exists() and time.monotonic()<deadline:time.sleep(0.05)
