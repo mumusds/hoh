@@ -15,13 +15,19 @@ CLI=[sys.executable,str(PKG)]
 _SCRATCH_ROOT=ROOT/'target'/'m4tmp'
 _SCRATCH_DIRS:list[Path]=[]
 _SCRATCH_SIGS:dict[int,object]={}
+# LOW5-101: rmdir the repository root only when this process created it.
+_SCRATCH_ROOT_OWNED=False
+
+def _remove_scratch_root_if_owned():
+    if not _SCRATCH_ROOT_OWNED:return
+    try:_SCRATCH_ROOT.rmdir()
+    except OSError:pass
 
 def _cleanup_scratch():
     for path in reversed(list(_SCRATCH_DIRS)):
         shutil.rmtree(path,ignore_errors=True)
     _SCRATCH_DIRS.clear()
-    try:_SCRATCH_ROOT.rmdir()
-    except OSError:pass
+    _remove_scratch_root_if_owned()
 
 atexit.register(_cleanup_scratch)
 
@@ -57,8 +63,11 @@ def _scratch_parent():
         if p.is_dir():return p
     try:
         if len(str(_SCRATCH_ROOT/'m4t03-sA-12345678'/'g.sock'))<=100:
-            _SCRATCH_ROOT.mkdir(parents=True,exist_ok=True)
-            return _SCRATCH_ROOT
+            global _SCRATCH_ROOT_OWNED
+            try:_SCRATCH_ROOT.mkdir(parents=True,exist_ok=False)
+            except FileExistsError:pass
+            else:_SCRATCH_ROOT_OWNED=True
+            if _SCRATCH_ROOT.is_dir():return _SCRATCH_ROOT
     except OSError:
         pass
     return None
@@ -71,8 +80,7 @@ def _register_scratch(test,path:Path)->Path:
         if path in _SCRATCH_DIRS:_SCRATCH_DIRS.remove(path)
         if not _SCRATCH_DIRS:
             _restore_scratch_signals()
-            try:_SCRATCH_ROOT.rmdir()
-            except OSError:pass
+            _remove_scratch_root_if_owned()
     test.addCleanup(cleanup)
     return path
 
@@ -5296,9 +5304,15 @@ class ScratchCleanup(unittest.TestCase):
         created=Path(line)
         self.addCleanup(shutil.rmtree,created,True)
         self.assertTrue(created.is_dir(),created)
+        # LOW5-100: a sibling sentinel in the holder must survive. rmtree(path.parent) deletes both.
+        sentinel=created.parent/f'.m4low5-sentinel-{created.name}'
+        sentinel.write_text('keep\n',encoding='utf-8')
+        self.addCleanup(lambda path=sentinel: path.unlink(missing_ok=True))
         p.send_signal(signal.SIGTERM)
         _,err=p.communicate(timeout=15)
         self.assertEqual(p.returncode,-signal.SIGTERM,err)
+        self.assertTrue(created.parent.is_dir(),f'holder {created.parent} was removed on SIGTERM')
+        self.assertTrue(sentinel.is_file(),f'sibling sentinel {sentinel} was removed on SIGTERM')
         return created
 
     def test_lead_low_4_tmpdir_uses_test_root_without_tmpdir_and_cleans_on_sigterm(self):
@@ -5318,6 +5332,35 @@ class ScratchCleanup(unittest.TestCase):
         self.assertEqual(created.parent.resolve(),holder.resolve(),created)
         self.assertFalse(created.exists(),f'scratch dir {created} was left behind after SIGTERM')
 
+    def test_lead_low_5_101_atexit_removes_m4tmp_only_when_this_process_created_it(self):
+        """LOW5-101: importing this module must not rmdir a pre-existing empty target/m4tmp."""
+        root=_SCRATCH_ROOT
+        aside=root.with_name(f'm4tmp-low101-{os.getpid()}')
+        moved=False
+        if root.exists():
+            root.rename(aside)
+            moved=True
+        def restore():
+            if root.exists():
+                try:root.rmdir()
+                except OSError:return
+            if moved and aside.exists() and not root.exists():
+                aside.rename(root)
+        self.addCleanup(restore)
+        root.parent.mkdir(parents=True,exist_ok=True)
+        root.mkdir(exist_ok=False)
+        env={k:v for k,v in os.environ.items() if k!='TMPDIR'}
+        env['PYTHONPATH']=str(ROOT/'tests/bundle')
+        env['PYTHONDONTWRITEBYTECODE']='1'
+        imported=subprocess.run([sys.executable,'-c','import test_m4measure'],env=env,capture_output=True,text=True)
+        self.assertEqual(imported.returncode,0,imported.stderr)
+        self.assertTrue(root.is_dir(),'pre-existing empty target/m4tmp was removed on import+exit')
+        root.rmdir()
+        created=subprocess.run(
+            [sys.executable,'-c','import test_m4measure as m\nm._scratch_parent()'],
+            env=env,capture_output=True,text=True)
+        self.assertEqual(created.returncode,0,created.stderr)
+        self.assertFalse(root.exists(),'target/m4tmp created by this process was left behind at exit')
 
 class R23FinalHostCreates(unittest.TestCase):
     """LEAD-LOW-6 (M4T03R23-902): measure.py's host duty is created by its path's clients (creates=)."""
