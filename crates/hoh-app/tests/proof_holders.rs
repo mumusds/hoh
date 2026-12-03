@@ -198,11 +198,13 @@ fn the_runners_first_path_ends_when_a_group_member_was_adopted_by_the_host() -> 
 // process K, a short-lived service of the user's systemd manager (forked by systemd --user, in no test process's
 // subtree). K starts before the attempt's lower bound; D only once the attempt's leader runs.
 
-/// The holding process: waits for its trigger, forks D (which makes itself non-dumpable and sleeps), writes D's pid,
-/// and waits for it.
+/// The holding process: waits for its trigger (at most `sys.argv[3]` seconds, then exits without forking), forks D
+/// (which makes itself non-dumpable and sleeps), writes D's pid, and waits for it.
 const HOLDER_PY: &str = "import ctypes, os, sys, time
-trigger, out = sys.argv[1], sys.argv[2]
+trigger, out, deadline = sys.argv[1], sys.argv[2], time.monotonic() + float(sys.argv[3])
 while not os.path.exists(trigger):
+    if time.monotonic() > deadline:
+        sys.exit(0)
     time.sleep(0.01)
 pid = os.fork()
 if pid == 0:
@@ -216,6 +218,9 @@ os.waitpid(pid, 0)
 ";
 
 static DECOYS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How long K waits for its trigger at most, in seconds: well past any test's waits (DCF35I-101).
+const TRIGGER_WAIT: u32 = 600;
 
 /// A process as this test holds it: its pid and its start time.
 type Held = (u32, String);
@@ -267,7 +272,9 @@ struct Decoy {
 }
 
 impl Decoy {
-    /// K started as a short-lived user service (the user's manager must be there: else the test fails), in `dir`.
+    /// K started as a short-lived user service (the user's manager must be there: else the test fails), in `dir`. Its
+    /// unit lives [`world::product_host::UNIT_LIVES_AT_MOST`] at most, so a test killed before its drop leaves none
+    /// running (DCF35I-101).
     fn start(dir: &std::path::Path) -> R<Decoy> {
         let n = DECOYS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let unit = format!("hoh-test-{}-k{n}", std::process::id());
@@ -278,12 +285,17 @@ impl Decoy {
                 "--quiet",
                 "--collect",
                 &format!("--unit={unit}"),
+                &format!(
+                    "--property=RuntimeMaxSec={}",
+                    world::product_host::UNIT_LIVES_AT_MOST
+                ),
                 "--",
             ])
             .arg(on_path("python3")?)
             .args(["-c", HOLDER_PY])
             .arg(&trigger)
             .arg(&out)
+            .arg(TRIGGER_WAIT.to_string())
             .stdin(std::process::Stdio::null())
             .output()?;
         if !started.status.success() {
