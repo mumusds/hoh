@@ -203,11 +203,17 @@ fn m4t06s3_105_activity_reads_do_not_grow_with_history() -> R {
         if *n8 > n * 3 / 2 + 64 {
             wrong.push(format!("{name}: vm_steps {n} -> {n8} for 8x the history"));
         }
+        // A scan is admitted only of a LIMIT subquery the same plan runs as a co-routine (`SCAN w`
+        // after `CO-ROUTINE w`) or of the json_each table-valued function over that one row's list
+        // (`SCAN j VIRTUAL TABLE`); a scan of any table fails.
         for line in plan {
-            if line.starts_with("SCAN ")
-                && !line.starts_with("SCAN w")
-                && !line.contains("json_each")
-            {
+            let Some(target) = line.strip_prefix("SCAN ") else {
+                continue;
+            };
+            let alias = target.split(' ').next().unwrap_or_default();
+            let coroutine = plan.iter().any(|l| l == &format!("CO-ROUTINE {alias}"));
+            let json_each = alias == "j" && target.starts_with("j VIRTUAL TABLE");
+            if !(coroutine && target == alias) && !json_each {
                 wrong.push(format!("{name}: plan scans: {line}"));
             }
         }
