@@ -532,18 +532,102 @@ fn cr044_m4t02s3_300_call_chain_guard_refuses_callee_splits() {
 }
 
 /// DC-CR046e item 2 (M4-T06 S3 fix1): every read site of the getRun call chain, by function
-/// (`module::name`, `::Owner` for a method): the SQL literals (`"SELECT`, `"WITH`) and registered
-/// statements (`StmtId::`) in its body. A new read in a chain function, or a new function with
+/// (`module::name`, `::Owner` for a method): the SQL literals (`"SELECT`, `"WITH`), registered
+/// statements (`StmtId::`) and uses of the module's SQL text constants in its body. SQL passed in
+/// as a parameter is counted where the constant is named (activity_projection::load). A new read in a chain function, or a new function with
 /// one, changes this table and fails until the table and the branch list of the getRun state
 /// matrix (`crates/hoh-app/tests/ui_queries/s3_one_h.rs` `BRANCHES`, `CONDITIONAL_READS`) name
 /// the state that runs it. A new condition around an existing site does not change the table:
 /// the branch list is the reviewed record for that (ADR-041).
-const GET_RUN_READ_SITES: &[(&str, usize)] = &[];
+const GET_RUN_READ_SITES: &[(&str, usize)] = &[
+    ("activity_projection::activity_facts", 1),
+    ("activity_projection::attempts", 1),
+    ("activity_projection::events_of_kind", 1),
+    ("baseline::regression", 3),
+    ("baseline::tests_asked", 1),
+    ("baseline::unsettled", 1),
+    ("blockers::load::Claims", 3),
+    ("closing::rounds", 1),
+    ("commands::degraded_tracking", 1),
+    ("commands::max_seq", 1),
+    ("commands::run_projection", 1),
+    ("commands::snapshot_rows", 1),
+    ("decide::criteria_satisfied", 3),
+    ("handover::first_input_pending", 1),
+    ("issues::issues", 1),
+    ("issues::world", 4),
+    ("questions::asked_seq", 2),
+    ("questions::commander", 1),
+    ("questions::open", 1),
+    ("questions::runtime", 1),
+    ("questions::task_question", 2),
+    ("readiness::plan", 2),
+    ("readiness::plan_ids", 1),
+    ("readiness::review", 3),
+    ("readiness::revision", 3),
+    ("readiness::run_questions", 1),
+    ("readiness::run_readiness", 1),
+    ("readiness::spec_questions", 1),
+    ("reports::report_status", 1),
+    ("requirement_progress::previous_requirement_ids", 2),
+    ("requirement_progress::task_requirement_ids", 1),
+    ("resources::latest", 1),
+    ("results::view", 3),
+    ("retry::run_cost", 2),
+    ("series::latest", 1),
+    ("snapshot::candidates", 1),
+    ("snapshot::claimed", 1),
+    ("snapshot::evidence_links", 1),
+    ("snapshot::reports", 1),
+    ("snapshot::rows", 1),
+    ("snapshot::run_spec", 1),
+    ("snapshot::scenario_checks", 1),
+    ("snapshot::scope", 1),
+    ("snapshot::standing", 1),
+    ("snapshot::view_in", 1),
+    ("spec::indexed", 2),
+    ("spec_review::authors", 1),
+    ("spec_review::identities_of", 1),
+    ("team::at_revision", 1),
+    ("team::bound", 1),
+    ("team::lag_scope", 1),
+    ("team::verdicts", 2),
+    ("team::view", 2),
+    ("trace::export", 5),
+    ("trace::tasks", 1),
+    ("ui::status_counted", 1),
+    ("ui_projection::read_in_tx_counted", 1),
+    ("ui_projection::read_last_activity", 1),
+    ("ui_projection::read_project_baseline", 1),
+    ("ui_projection::read_run_baseline", 4),
+    ("ui_projection::read_spec", 1),
+    ("ui_task::task_phase_counted", 2),
+    ("ui_task::ui_task_in_counted", 4),
+    ("verification::refused", 1),
+    ("verification::round_of_task", 1),
+];
 
-fn read_sites(raw: &str) -> usize {
+fn read_sites(raw: &str, code: &str, consts: &[String]) -> usize {
+    let named = consts
+        .iter()
+        .map(|name| {
+            regex::Regex::new(&format!(r"\b{name}\b"))
+                .map_or(0, |word| word.find_iter(code).count())
+        })
+        .sum::<usize>();
     raw.matches("\"SELECT").count()
         + raw.matches("\"WITH").count()
         + raw.matches("StmtId::").count()
+        + named
+}
+
+/// The names of a file's module-level SQL text constants (`const NAME: &str = "SELECT ..`).
+fn sql_consts(source: &str) -> Vec<String> {
+    regex::Regex::new(
+        r#"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?const ([A-Z][A-Z0-9_]*): &str = "(?:SELECT|WITH)\b"#,
+    )
+    .map(|re| re.captures_iter(source).map(|c| c[1].to_owned()).collect())
+    .unwrap_or_default()
 }
 
 #[test]
@@ -552,12 +636,17 @@ fn cr046e_get_run_read_sites_are_the_reviewed_table() -> R {
     let (fns, uses) = items(&root)?;
     let start: Key = ("commands".into(), "run_projection".into(), None);
     let mut found = BTreeMap::new();
+    let mut consts: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (module, name, owner) in reachable(&start, &fns, &uses) {
         for item in fns[&name]
             .iter()
             .filter(|i| i.module == module && i.owner == owner)
         {
-            let sites = read_sites(&item.raw);
+            if !consts.contains_key(&item.file) {
+                let source = std::fs::read_to_string(root.join(&item.file))?;
+                consts.insert(item.file.clone(), sql_consts(&source));
+            }
+            let sites = read_sites(&item.raw, &item.code, &consts[&item.file]);
             if sites > 0 {
                 let key = match &owner {
                     Some(owner) => format!("{module}::{name}::{owner}"),
@@ -583,13 +672,27 @@ fn cr046e_get_run_read_sites_are_the_reviewed_table() -> R {
 }
 
 #[test]
-fn cr046e_read_sites_count_literals_and_registered_statements() {
-    assert_eq!(read_sites("{ conn.query_row(\"SELECT 1\", [], f); }"), 1);
+fn cr046e_read_sites_count_literals_registered_statements_and_sql_constants() {
+    let none: &[String] = &[];
+    let site = |raw: &str, consts: &[String]| read_sites(raw, &code_only(raw), consts);
+    assert_eq!(site("{ conn.query_row(\"SELECT 1\", [], f); }", none), 1);
     assert_eq!(
-        read_sites(
-            "{ stmt(conn, StmtId::Watermark)?; let w = \"WITH x AS (SELECT 1) SELECT * FROM x\"; }"
+        site(
+            "{ stmt(conn, StmtId::Watermark)?; let w = \"WITH x AS (SELECT 1) SELECT * FROM x\"; }",
+            none
         ),
         2
     );
-    assert_eq!(read_sites("{ let commit = json!({\"commit\": 1}); }"), 0);
+    assert_eq!(site("{ let commit = json!({\"commit\": 1}); }", none), 0);
+    let consts = sql_consts(
+        "const IN_FLIGHT: &str = \"SELECT 1\";\npub(super) const OTHER: &str = \"WITH x AS (SELECT 1) SELECT 1\";\nconst NOT_SQL: &str = \"x\";",
+    );
+    assert_eq!(consts, ["IN_FLIGHT", "OTHER"]);
+    assert_eq!(
+        site(
+            "{ conn.prepare(IN_FLIGHT)?; let s = \"IN_FLIGHT\"; }",
+            &consts
+        ),
+        1
+    );
 }
