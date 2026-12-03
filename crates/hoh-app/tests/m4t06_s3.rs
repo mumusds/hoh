@@ -9,30 +9,18 @@
 use hoh_app::host::{Host, HostConfig};
 use hoh_core::persistence::selftest::{PROBE_ARG, ProbeCommand};
 use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-struct Tmp(PathBuf);
-
-impl Drop for Tmp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn tmp_dir(name: &str) -> R<Tmp> {
-    let out = std::process::Command::new("mktemp")
-        .args(["-d", "-p", "/home/ai/dev", name])
-        .output()?;
-    if !out.status.success() {
-        return Err(format!("mktemp: {}", String::from_utf8_lossy(&out.stderr)).into());
-    }
-    Ok(Tmp(PathBuf::from(
-        String::from_utf8(out.stdout)?.trim().to_owned(),
-    )))
+/// A task-prefixed directory under the caller's `TMPDIR`. The dev brief points
+/// `TMPDIR` at the project disk; a literal machine home in this source fails
+/// the machine-path scan and CI (docs/24 §2.10).
+fn tmp_dir(name: &str) -> R<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix(&format!("m4t06-s3-{name}-"))
+        .tempdir()?)
 }
 
 fn probe() -> ProbeCommand {
@@ -191,8 +179,8 @@ fn progress_zero(candidate: Option<&str>) -> Value {
 /// No approved spec is 0/0 and not complete. Kills a getRun that omits projection.progress or treats 0/0 as done.
 #[tokio::test]
 async fn test_014_02_get_run_without_spec_is_zero_and_not_complete() -> R {
-    let dir = tmp_dir("m4t06-s3-nospec-XXXXXX")?;
-    let host = start_host(dir.0.as_path()).await?;
+    let dir = tmp_dir("nospec")?;
+    let host = start_host(dir.path()).await?;
     let run = start_run(&host, "s3-nospec").await?;
     let reply = get(&host, &format!("/v1/runs/{run}")).await?;
     assert_eq!(
@@ -224,15 +212,15 @@ async fn test_014_02_get_run_without_spec_is_zero_and_not_complete() -> R {
 /// Kills a host that counts ACs, counts DEGRADED in the numerator, or drops an out-of-scope requirement.
 #[tokio::test]
 async fn test_014_02_get_run_three_requirements_and_scope_diff() -> R {
-    let dir = tmp_dir("m4t06-s3-three-XXXXXX")?;
-    let host = start_host(dir.0.as_path()).await?;
+    let dir = tmp_dir("three")?;
+    let host = start_host(dir.path()).await?;
     let run = start_run(&host, "s3-three").await?;
     let project = host.project_id.clone();
     let sha_prev = "b".repeat(64);
     let sha_cur = "a".repeat(64);
     let commit = "1".repeat(40);
     seed_sql(
-        &dir.0.join(".hoh/state.db"),
+        &dir.path().join(".hoh/state.db"),
         &format!(
             "
             INSERT INTO specs(spec_id,project_id,sha256,revision) VALUES
@@ -316,7 +304,7 @@ async fn test_014_02_get_run_three_requirements_and_scope_diff() -> R {
     );
 
     seed_sql(
-        &dir.0.join(".hoh/state.db"),
+        &dir.path().join(".hoh/state.db"),
         "UPDATE candidates SET state='FROZEN' WHERE candidate_id='cand-s3';",
     )?;
     let frozen = get(&host, &format!("/v1/runs/{run}")).await?.json()?;
@@ -442,12 +430,12 @@ async fn prepare_role(
 #[tokio::test]
 async fn host_role_activity_follows_committed_tool_and_compaction_facts() -> R {
     use hoh_agents::public_stream::Mode;
-    let dir = tmp_dir("m4t06-s3-act-XXXXXX")?;
-    let host = start_host(dir.0.as_path()).await?;
+    let dir = tmp_dir("act")?;
+    let host = start_host(dir.path()).await?;
     let run = start_run(&host, "s3-act").await?;
     let project = host.project_id.clone();
     let sha = "d".repeat(64);
-    let db = dir.0.join(".hoh/state.db");
+    let db = dir.path().join(".hoh/state.db");
     seed_sql(
         &db,
         &format!(
@@ -564,12 +552,12 @@ async fn host_role_activity_follows_committed_tool_and_compaction_facts() -> R {
 #[tokio::test]
 async fn host_usage_percent_partial_cost_and_new_epoch() -> R {
     use hoh_agents::public_stream::Mode;
-    let dir = tmp_dir("m4t06-s3-use-XXXXXX")?;
-    let host = start_host(dir.0.as_path()).await?;
+    let dir = tmp_dir("use")?;
+    let host = start_host(dir.path()).await?;
     let run = start_run(&host, "s3-use").await?;
     let project = host.project_id.clone();
     let sha = "e".repeat(64);
-    let db = dir.0.join(".hoh/state.db");
+    let db = dir.path().join(".hoh/state.db");
     seed_sql(
         &db,
         &format!(
@@ -746,12 +734,12 @@ async fn host_usage_percent_partial_cost_and_new_epoch() -> R {
 /// A RUNNING attempt with a pid and no public activity is unknown, not idle and not a zero.
 #[tokio::test]
 async fn host_process_alive_without_public_facts_is_unknown() -> R {
-    let dir = tmp_dir("m4t06-s3-alive-XXXXXX")?;
-    let host = start_host(dir.0.as_path()).await?;
+    let dir = tmp_dir("alive")?;
+    let host = start_host(dir.path()).await?;
     let run = start_run(&host, "s3-alive").await?;
     let project = host.project_id.clone();
     let sha = "f".repeat(64);
-    let db = dir.0.join(".hoh/state.db");
+    let db = dir.path().join(".hoh/state.db");
     seed_sql(
         &db,
         &format!(
