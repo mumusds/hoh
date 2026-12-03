@@ -701,7 +701,7 @@ const COMPUTED_CHARS: &[(&str, &str, &str)] = &[
     ),
     (
         "hoh-client",
-        "width::observed::<impl at crates/hoh-client/src/width/observed.rs:188:1: 188:15>::from_measurements_json::{closure#2}",
+        "width::observed::<impl at crates/hoh-client/src/width/observed.rs:216:1: 216:15>::from_measurements_json::{closure#2}",
         "the checked scalar values of a measured table's sequence keys (width/observed.rs): runtime input from \
          the canonical table, not generated UI text; none is drawn by the loader",
     ),
@@ -1543,8 +1543,48 @@ struct Scan {
     guard: BTreeMap<&'static str, usize>,
     /// The ratatui paths the table refuses, each with the first place it is at: all are reported at once.
     refused: BTreeMap<String, String>,
+    /// Production MIR bodies belonging to `hoh-client`'s `width` module (recursively).
+    width_bodies: BTreeSet<String>,
+    /// Forbidden runtime environment/path-hint accesses found in `hoh-client::width` MIR (T07S4B1-102).
+    width_env_hits: BTreeSet<(String, String)>,
     /// How long each profile's builds and reads took.
     times: Vec<(&'static str, std::time::Duration)>,
+}
+
+fn is_width_body(package: &str, name: &str) -> bool {
+    package == "hoh-client"
+        && (name == "width"
+            || name.starts_with("width::")
+            || name.contains("for width::")
+            || name.contains("src/width/"))
+}
+
+fn forbidden_width_path(segs: &[String]) -> bool {
+    let heads: Vec<&str> = segs.iter().map(String::as_str).collect();
+    matches!(
+        heads.as_slice(),
+        ["std", "env", ..]
+            | ["std", "fs", ..]
+            | ["std", "process", ..]
+            | ["rustix", ..]
+            | ["libc", ..]
+    )
+}
+
+fn forbidden_width_hint_str(s: &str) -> bool {
+    matches!(
+        s,
+        "TERM"
+            | "TMUX"
+            | "TMUX_PANE"
+            | "STY"
+            | "TERM_PROGRAM"
+            | "COLORTERM"
+            | "LC_ALL"
+            | "LC_CTYPE"
+            | "LANG"
+    ) || s.starts_with("SSH_")
+        || s.contains("/proc/self/environ")
 }
 
 /// The first token of a body line rustc prints, other than an assignment to a place.
@@ -1758,6 +1798,10 @@ impl Reader<'_> {
     fn body(&mut self, header: &str, lines: &[Vec<Tok>]) -> Result<(), String> {
         let name = body_name(header);
         let place = self.place(&name);
+        let check_width_no_env = !self.by_body && is_width_body(self.package, &name);
+        if check_width_no_env {
+            self.scan.width_bodies.insert(name.clone());
+        }
         // Every ratatui path, by line and first token; the BorderType ones may be consumed by a border_type call.
         let mut mentions: Vec<(usize, usize, Option<String>)> = Vec::new();
         let mut calls: Vec<(usize, &'static str, usize)> = Vec::new();
@@ -1777,6 +1821,11 @@ impl Reader<'_> {
                 _ => {}
             }
             for r in runs(t) {
+                if check_width_no_env && forbidden_width_path(&r.segs) {
+                    self.scan
+                        .width_env_hits
+                        .insert((place.clone(), format!("path {}", r.segs.join("::"))));
+                }
                 if let Some(m) = ["border_type", "border_set"]
                     .into_iter()
                     .find(|m| r.segs.last().is_some_and(|s| s == m))
@@ -1801,6 +1850,26 @@ impl Reader<'_> {
                     Item::Named(n) => self.scan.selected.push(Selection::Named(n)),
                     Item::Variant(v) => mentions.push((l, r.at, Some(v))),
                     Item::BorderTypeOther => mentions.push((l, r.at, None)),
+                }
+            }
+            if check_width_no_env {
+                for tok in t {
+                    match tok {
+                        Tok::Text(s) if forbidden_width_hint_str(s) => {
+                            self.scan
+                                .width_env_hits
+                                .insert((place.clone(), format!("literal {s:?}")));
+                        }
+                        Tok::Bytes(b)
+                            if std::str::from_utf8(b).is_ok_and(forbidden_width_hint_str) =>
+                        {
+                            self.scan.width_env_hits.insert((
+                                place.clone(),
+                                format!("bytes {:?}", String::from_utf8_lossy(b)),
+                            ));
+                        }
+                        _ => {}
+                    }
                 }
             }
             if let Some(what) = computed_char(t) {
@@ -5415,4 +5484,131 @@ fn opaque_text_constants_require_evaluated_storage_round_five() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn width_module_mir_has_no_env_or_path_hint_access() {
+    // 1. Real product MIR (dev + release): hoh-client::width::* bodies were scanned and contain
+    // no std::env/std::fs/std::process/rustix/libc paths or runtime terminal path-hint literals.
+    let (_, s) = product().as_ref().unwrap();
+    assert!(
+        !s.width_bodies.is_empty(),
+        "expected production MIR bodies under hoh-client::width::"
+    );
+    assert!(
+        s.width_env_hits.is_empty(),
+        "production hoh-client::width::* MIR must not access env/fs/process or path hints:\n{:?}",
+        s.width_env_hits
+    );
+
+    // 2. Negative proof A (T07S4B1-102 mutJ): aliased `use std::{env as host}` + `concat!("TM","UX")`
+    // + `"TMUX_PANE"` inside a submodule of `width` MUST be caught in untrimmed MIR.
+    let mut_j = scan_of(
+        &[
+            ("hoh-client/src/lib.rs", "pub mod width;\n"),
+            ("hoh-client/src/width.rs", "pub mod embedded;\n"),
+            (
+                "hoh-client/src/width/embedded.rs",
+                "use std::{env as host, sync::OnceLock};\n\
+                 static S: OnceLock<bool> = OnceLock::new();\n\
+                 pub fn path_hint() -> bool {\n\
+                     *S.get_or_init(|| host::var_os(concat!(\"TM\", \"UX\")).is_some() || host::var_os(\"TMUX_PANE\").is_some())\n\
+                 }\n",
+            ),
+        ],
+        &scratch_options(&["dev"]),
+    )
+    .unwrap();
+    let mut_j_reasons: BTreeSet<&str> = mut_j
+        .width_env_hits
+        .iter()
+        .map(|(_, why)| why.as_str())
+        .collect();
+    assert!(
+        mut_j_reasons
+            .iter()
+            .any(|w| w.starts_with("path std::env::")),
+        "MIR guard missed aliased std::env::var_os in mutJ: {mut_j_reasons:?}"
+    );
+    assert!(
+        mut_j_reasons.contains("literal \"TMUX\""),
+        "MIR guard missed concat!(\"TM\",\"UX\") in mutJ: {mut_j_reasons:?}"
+    );
+    assert!(
+        mut_j_reasons.contains("literal \"TMUX_PANE\""),
+        "MIR guard missed \"TMUX_PANE\" in mutJ: {mut_j_reasons:?}"
+    );
+
+    // 3. Negative proof B: deeply nested submodule reading /proc/self/environ, std::env::consts::OS,
+    // and spawning std::process::Command MUST all be caught.
+    let nested = scan_of(
+        &[
+            ("hoh-client/src/lib.rs", "pub mod width;\n"),
+            ("hoh-client/src/width.rs", "pub mod sub;\n"),
+            ("hoh-client/src/width/sub.rs", "pub mod deep;\n"),
+            (
+                "hoh-client/src/width/sub/deep.rs",
+                "pub fn proc_env() -> bool { std::fs::read(\"/proc/self/environ\").is_ok() }\n\
+                 pub fn host_os() -> &'static str { std::env::consts::OS }\n\
+                 pub fn spawn_env() -> bool { std::process::Command::new(\"env\").status().is_ok() }\n",
+            ),
+        ],
+        &scratch_options(&["dev"]),
+    )
+    .unwrap();
+    let nested_reasons: BTreeSet<&str> = nested
+        .width_env_hits
+        .iter()
+        .map(|(_, why)| why.as_str())
+        .collect();
+    assert!(
+        nested_reasons
+            .iter()
+            .any(|w| w.starts_with("path std::fs::")),
+        "MIR guard missed std::fs::read in nested module: {nested_reasons:?}"
+    );
+    assert!(
+        nested_reasons.contains("literal \"/proc/self/environ\""),
+        "MIR guard missed /proc/self/environ literal: {nested_reasons:?}"
+    );
+    assert!(
+        nested_reasons
+            .iter()
+            .any(|w| w.starts_with("path std::env::")),
+        "MIR guard missed std::env::consts::OS in nested module: {nested_reasons:?}"
+    );
+    assert!(
+        nested_reasons
+            .iter()
+            .any(|w| w.starts_with("path std::process::")),
+        "MIR guard missed std::process::Command in nested module: {nested_reasons:?}"
+    );
+
+    // 4. Positive proof: #[cfg(test)] with char literal '{' and std::env::var is not compiled
+    // into production MIR and produces zero hits.
+    let clean = scan_of(
+        &[
+            ("hoh-client/src/lib.rs", "pub mod width;\n"),
+            (
+                "hoh-client/src/width.rs",
+                "pub fn clean_span() -> u16 { 2 }\n\
+                 #[cfg(test)]\n\
+                 mod tests {\n\
+                     #[allow(dead_code)]\n\
+                     fn brace_and_env() {\n\
+                         let _ = '{';\n\
+                         let _ = std::env::var(\"TMUX\");\n\
+                     }\n\
+                 }\n",
+            ),
+        ],
+        &scratch_options(&["dev"]),
+    )
+    .unwrap();
+    assert!(!clean.width_bodies.is_empty());
+    assert!(
+        clean.width_env_hits.is_empty(),
+        "unexpected hits in clean width module: {:?}",
+        clean.width_env_hits
+    );
 }

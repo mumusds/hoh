@@ -205,57 +205,175 @@ mod tests {
         );
     }
 
+    /// Advance past a Rust raw string literal (`r"..."`, `r#"..."#`, `br"..."`, `cr"..."`) starting at `i`,
+    /// returning the byte index immediately after the closing delimiter, or `None` if `i` is not a raw string.
+    fn skip_raw_string(bytes: &[u8], i: usize) -> Option<usize> {
+        let n = bytes.len();
+        let r_pos = if i < n && bytes[i] == b'r' {
+            i
+        } else if i + 1 < n && matches!(bytes[i], b'b' | b'c') && bytes[i + 1] == b'r' {
+            i + 1
+        } else {
+            return None;
+        };
+        // Avoid matching the tail of an identifier such as `str"..."` or `bar#...`.
+        if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            return None;
+        }
+        let mut j = r_pos + 1;
+        let mut hashes = 0usize;
+        while j < n && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j >= n || bytes[j] != b'"' {
+            return None;
+        }
+        j += 1;
+        while j < n {
+            if bytes[j] == b'"' {
+                let mut k = j + 1;
+                let mut closed = 0usize;
+                while closed < hashes && k < n && bytes[k] == b'#' {
+                    closed += 1;
+                    k += 1;
+                }
+                if closed == hashes {
+                    return Some(k);
+                }
+            }
+            j += 1;
+        }
+        Some(n)
+    }
+
+    /// Advance past a normal/byte/C string literal starting at `i` (at `"`), returning the index after the closing `"`.
+    fn skip_quoted_string(source: &str, i: usize) -> usize {
+        let bytes = source.as_bytes();
+        let n = bytes.len();
+        let mut j = i + 1;
+        while j < n {
+            let ch = source[j..].chars().next().unwrap();
+            j += ch.len_utf8();
+            if ch == '\\' && j < n {
+                let next = source[j..].chars().next().unwrap();
+                j += next.len_utf8();
+            } else if ch == '"' {
+                break;
+            }
+        }
+        j
+    }
+
+    /// Advance past a Rust char or byte-char literal (`'x'`, `'{'`, `'\''`, `'\u{7b}'`, `b'{'`) starting at `i`,
+    /// without misclassifying lifetimes such as `'a` or `'static`.
+    fn skip_char_literal(source: &str, i: usize) -> Option<usize> {
+        let bytes = source.as_bytes();
+        let n = bytes.len();
+        let quote = if i < n && bytes[i] == b'\'' {
+            i
+        } else if i + 1 < n
+            && bytes[i] == b'b'
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            i + 1
+        } else {
+            return None;
+        };
+        if quote + 1 >= n {
+            return None;
+        }
+        if bytes[quote + 1] == b'\\' {
+            let mut j = quote + 2;
+            if j < n {
+                let first = source[j..].chars().next().unwrap();
+                j += first.len_utf8();
+            }
+            while j < n {
+                let ch = source[j..].chars().next().unwrap();
+                j += ch.len_utf8();
+                if ch == '\'' {
+                    return Some(j);
+                }
+                if ch == '\n' {
+                    return None;
+                }
+            }
+            return None;
+        }
+        let ch = source[quote + 1..].chars().next()?;
+        if ch == '\'' || ch == '\n' {
+            return None;
+        }
+        let end = quote + 1 + ch.len_utf8();
+        if end < n && bytes[end] == b'\'' {
+            Some(end + 1)
+        } else {
+            None
+        }
+    }
+
+    /// Skip a line comment or nested block comment starting at `i`.
+    fn skip_comment(bytes: &[u8], i: usize) -> Option<usize> {
+        let n = bytes.len();
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let mut j = i + 2;
+            while j < n && bytes[j] != b'\n' {
+                j += 1;
+            }
+            return Some(j);
+        }
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            while j + 1 < n && depth > 0 {
+                if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            return Some(if depth == 0 { j } else { n });
+        }
+        None
+    }
+
     /// Strip `#[cfg(test)] mod ... { ... }` blocks and comments from Rust source so only
-    /// production code and production string literals are checked.
+    /// production code and production string literals are checked. Handles char literals (`'{'`),
+    /// raw strings, escaped strings, and nested block comments without miscounting braces.
     fn strip_test_modules_and_comments(source: &str) -> String {
         let bytes = source.as_bytes();
         let mut out = String::with_capacity(source.len());
         let mut i = 0;
         let n = bytes.len();
         while i < n {
-            // Line comment
-            if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                while i < n && bytes[i] != b'\n' {
-                    i += 1;
-                }
+            if let Some(next) = skip_comment(bytes, i) {
+                out.push(' ');
+                i = next;
                 continue;
             }
-            // Block comment (nested)
-            if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                let mut depth = 1usize;
-                i += 2;
-                while i + 1 < n && depth > 0 {
-                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
+            if let Some(next) = skip_raw_string(bytes, i) {
+                out.push_str(&source[i..next]);
+                i = next;
                 continue;
             }
-            // String literal (preserve verbatim so forbidden string hints are still caught)
             if bytes[i] == b'"' {
-                out.push('"');
-                i += 1;
-                while i < n {
-                    let ch = source[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                    if ch == '\\' && i < n {
-                        let next = source[i..].chars().next().unwrap();
-                        out.push(next);
-                        i += next.len_utf8();
-                    } else if ch == '"' {
-                        break;
-                    }
-                }
+                let next = skip_quoted_string(source, i);
+                out.push_str(&source[i..next]);
+                i = next;
                 continue;
             }
-            // Skip inline `#[cfg(test)]` blocks (attr + following braced item).
+            if let Some(next) = skip_char_literal(source, i) {
+                out.push_str(&source[i..next]);
+                i = next;
+                continue;
+            }
+            // Skip inline `#[cfg(test)]` items (attr + following braced item or `;`).
             if source[i..].starts_with("#[cfg(test)]") {
                 i += "#[cfg(test)]".len();
                 // Skip any additional attributes (e.g. `#[allow(...)]`) before the item.
@@ -263,17 +381,52 @@ mod tests {
                     while i < n && bytes[i].is_ascii_whitespace() {
                         i += 1;
                     }
+                    if let Some(next) = skip_comment(bytes, i) {
+                        i = next;
+                        continue;
+                    }
                     if i < n && bytes[i] == b'#' {
-                        while i < n && bytes[i] != b'\n' {
-                            i += 1;
+                        let mut brackets = 0usize;
+                        i += 1;
+                        while i < n {
+                            if let Some(next) = skip_comment(bytes, i) {
+                                i = next;
+                            } else if let Some(next) = skip_raw_string(bytes, i) {
+                                i = next;
+                            } else if bytes[i] == b'"' {
+                                i = skip_quoted_string(source, i);
+                            } else if let Some(next) = skip_char_literal(source, i) {
+                                i = next;
+                            } else if bytes[i] == b'[' {
+                                brackets += 1;
+                                i += 1;
+                            } else if bytes[i] == b']' {
+                                brackets = brackets.saturating_sub(1);
+                                i += 1;
+                                if brackets == 0 {
+                                    break;
+                                }
+                            } else {
+                                i += 1;
+                            }
                         }
                     } else {
                         break;
                     }
                 }
-                // Advance to opening `{` or `;`
+                // Advance to opening `{` or `;` while respecting comments and literals.
                 while i < n && bytes[i] != b'{' && bytes[i] != b';' {
-                    i += 1;
+                    if let Some(next) = skip_comment(bytes, i) {
+                        i = next;
+                    } else if let Some(next) = skip_raw_string(bytes, i) {
+                        i = next;
+                    } else if bytes[i] == b'"' {
+                        i = skip_quoted_string(source, i);
+                    } else if let Some(next) = skip_char_literal(source, i) {
+                        i = next;
+                    } else {
+                        i += 1;
+                    }
                 }
                 if i < n && bytes[i] == b';' {
                     i += 1;
@@ -283,22 +436,14 @@ mod tests {
                     let mut depth = 1usize;
                     i += 1;
                     while i < n && depth > 0 {
-                        if bytes[i] == b'"' {
-                            i += 1;
-                            while i < n {
-                                if bytes[i] == b'\\' {
-                                    i += 2;
-                                } else if bytes[i] == b'"' {
-                                    i += 1;
-                                    break;
-                                } else {
-                                    i += 1;
-                                }
-                            }
-                        } else if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                            while i < n && bytes[i] != b'\n' {
-                                i += 1;
-                            }
+                        if let Some(next) = skip_comment(bytes, i) {
+                            i = next;
+                        } else if let Some(next) = skip_raw_string(bytes, i) {
+                            i = next;
+                        } else if bytes[i] == b'"' {
+                            i = skip_quoted_string(source, i);
+                        } else if let Some(next) = skip_char_literal(source, i) {
+                            i = next;
                         } else if bytes[i] == b'{' {
                             depth += 1;
                             i += 1;
@@ -319,16 +464,114 @@ mod tests {
         out
     }
 
+    fn is_forbidden_hint_value(val: &str) -> bool {
+        matches!(
+            val,
+            "TERM"
+                | "TMUX"
+                | "TMUX_PANE"
+                | "STY"
+                | "TERM_PROGRAM"
+                | "COLORTERM"
+                | "LC_ALL"
+                | "LC_CTYPE"
+                | "LANG"
+        ) || val.starts_with("SSH_")
+            || val.contains("/proc/self/environ")
+    }
+
+    /// Evaluate `concat!("a", "b", ...)` invocations over plain string literals so split hint
+    /// literals like `concat!("TM", "UX")` cannot bypass the source check.
+    fn extract_concat_strings(source: &str) -> Vec<String> {
+        let mut results = Vec::new();
+        let bytes = source.as_bytes();
+        let mut search = 0;
+        while let Some(rel) = source[search..].find("concat!") {
+            let start = search + rel + "concat!".len();
+            let mut i = start;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'(' {
+                search = start;
+                continue;
+            }
+            i += 1;
+            let mut depth = 1usize;
+            let mut joined = String::new();
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'"' {
+                    let end = skip_quoted_string(source, i);
+                    // Unescape basic string contents between quotes.
+                    let inner = &source[i + 1..end.saturating_sub(1)];
+                    joined.push_str(inner);
+                    i = end;
+                } else if bytes[i] == b'(' {
+                    depth += 1;
+                    i += 1;
+                } else if bytes[i] == b')' {
+                    depth -= 1;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if !joined.is_empty() {
+                results.push(joined);
+            }
+            search = i;
+        }
+        results
+    }
+
+    /// Split Rust source into identifier tokens (ignoring contents of string/char literals).
+    fn ident_tokens_outside_literals(source: &str) -> Vec<&str> {
+        let bytes = source.as_bytes();
+        let n = bytes.len();
+        let mut tokens = Vec::new();
+        let mut i = 0;
+        while i < n {
+            if let Some(next) = skip_raw_string(bytes, i) {
+                i = next;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i = skip_quoted_string(source, i);
+                continue;
+            }
+            if let Some(next) = skip_char_literal(source, i) {
+                i = next;
+                continue;
+            }
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                i += 1;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                tokens.push(&source[start..i]);
+            } else {
+                i += 1;
+            }
+        }
+        tokens
+    }
+
     fn check_no_env_or_path_hints(rel_path: &str, source: &str) -> Vec<String> {
         let prod = strip_test_modules_and_comments(source);
         let forbidden = [
             "std::env",
+            "std::fs",
+            "std::process",
             "env::var",
             "env::vars",
             "env!(",
             "option_env!(",
+            "/proc/self/environ",
             "\"TERM\"",
             "\"TMUX\"",
+            "\"TMUX_PANE\"",
+            "\"STY\"",
             "\"SSH_",
             "\"TERM_PROGRAM\"",
             "\"COLORTERM\"",
@@ -342,17 +585,48 @@ mod tests {
                 hits.push(format!("{rel_path}: forbidden path/env hint {pat}"));
             }
         }
+        // Catch braced/aliased `use std::{env as host, ...}` / `use std::{fs, ...}` / `use std::{process, ...}`.
+        for stmt in prod.split(';') {
+            let idents = ident_tokens_outside_literals(stmt);
+            if let Some(use_pos) = idents.iter().position(|&t| t == "use") {
+                let tail = &idents[use_pos + 1..];
+                if tail.first() == Some(&"std") {
+                    for &forbidden_mod in &["env", "fs", "process"] {
+                        if tail[1..].contains(&forbidden_mod) {
+                            hits.push(format!(
+                                "{rel_path}: forbidden std::{forbidden_mod} import in `{}`",
+                                stmt.trim()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // Catch `concat!("TM", "UX")` and similar split runtime hint strings.
+        for joined in extract_concat_strings(&prod) {
+            if is_forbidden_hint_value(&joined) {
+                hits.push(format!(
+                    "{rel_path}: forbidden concat! path/env hint {joined:?}"
+                ));
+            }
+        }
         hits
+    }
+
+    fn collect_rs_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                collect_rs_files_recursive(&p, out);
+            } else if p.extension().is_some_and(|e| e == "rs") {
+                out.push(p);
+            }
+        }
     }
 
     fn scan_width_tree(root: &Path) -> (usize, Vec<String>) {
         let mut files = vec![root.join("crates/hoh-client/src/width.rs")];
-        for entry in std::fs::read_dir(root.join("crates/hoh-client/src/width")).unwrap() {
-            let p = entry.unwrap().path();
-            if p.extension().is_some_and(|e| e == "rs") {
-                files.push(p);
-            }
-        }
+        collect_rs_files_recursive(&root.join("crates/hoh-client/src/width"), &mut files);
         files.sort();
         let mut hits = Vec::new();
         for path in &files {

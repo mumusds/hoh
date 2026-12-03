@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Input {
     schema_version: String,
     platform: String,
@@ -33,6 +34,7 @@ fn check_cases(cases: &[Case]) -> Result<(), TableError> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InputRange {
     first: u32,
     last: u32,
@@ -40,9 +42,26 @@ struct InputRange {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct InputSequence {
     item: Vec<u32>,
     observation: usize,
+}
+
+/// Whether every case's `before_ruler` and `after_ruler` stages carry the layer snapshots
+/// required for `path`: `direct` requires none; `ssh` requires DSR; `tmux` and `ssh-tmux`
+/// require both `pane` and DSR (CR-048 decision 2, T07S4B1-101 / M4T07S4A-402).
+fn has_required_layers(path: TerminalPath, cases: &[Case]) -> bool {
+    let (need_pane, need_dsr) = match path {
+        TerminalPath::Direct => (false, false),
+        TerminalPath::Ssh => (false, true),
+        TerminalPath::Tmux | TerminalPath::SshTmux => (true, true),
+    };
+    cases.iter().all(|case| {
+        [&case.before_ruler, &case.after_ruler]
+            .into_iter()
+            .all(|stage| (!need_pane || stage.pane.is_some()) && (!need_dsr || stage.dsr.is_some()))
+    })
 }
 
 fn invalid(reason: impl Into<String>) -> TableError {
@@ -52,6 +71,7 @@ fn invalid(reason: impl Into<String>) -> TableError {
 /// Metadata precomputed once per deduplicated observation entry in a canonical table.
 struct PreparedObservation {
     observation: Observation,
+    has_required_layers: bool,
     reason_set: BTreeSet<String>,
     /// Code points that are compared by literal value inside `classify_cases` (`' '`, `'L'`, ruler
     /// digits, or any positive scalar token present in the observation's snapshots). Any two
@@ -64,13 +84,14 @@ struct PreparedObservation {
 }
 
 impl PreparedObservation {
-    fn new(observation: Observation) -> Result<Self, TableError> {
+    fn new(path: TerminalPath, observation: Observation) -> Result<Self, TableError> {
         check_cases(&observation.cases)?;
         match (observation.cells, observation.unsafe_reasons.is_empty()) {
             (Some(cells), true) if cells > 0 => {}
             (None, false) if observation.unsafe_reasons.iter().all(|s| !s.is_empty()) => {}
             _ => return Err(invalid("inconsistent safe measurement or Unsafe reason")),
         }
+        let has_required_layers = has_required_layers(path, &observation.cases);
         let reason_set: BTreeSet<String> = observation.unsafe_reasons.iter().cloned().collect();
         let mut sensitive = BTreeSet::new();
         sensitive.insert(u32::from(' '));
@@ -100,6 +121,7 @@ impl PreparedObservation {
         }
         Ok(Self {
             observation,
+            has_required_layers,
             reason_set,
             sensitive,
             generic_single: None,
@@ -108,10 +130,14 @@ impl PreparedObservation {
     }
 
     /// Derive the `Measure` (with per-case `CaseResults` when snapshots match) for `item`.
-    /// If snapshots fail to decode or the union of per-case reasons differs from the table's
-    /// merged `unsafe_reasons` (or `cells` disagrees), no per-case result is kept and the item
-    /// is treated as plain `Measure::Unsafe` (CR-048 decision 2).
+    /// If required per-path layer snapshots are missing, snapshots fail to decode, or the union
+    /// of per-case reasons differs from the table's merged `unsafe_reasons` (or `cells` disagrees),
+    /// no per-case result is kept and the item is treated as plain `Measure::Unsafe` (CR-048
+    /// decision 2).
     fn classify_item(&self, item: &[u32]) -> Measure {
+        if !self.has_required_layers {
+            return Measure::Unsafe;
+        }
         let Ok(classified) = classify_cases(&self.observation.cases, item) else {
             return Measure::Unsafe;
         };
@@ -209,11 +235,10 @@ impl PathTable {
             "ssh-tmux" => TerminalPath::SshTmux,
             _ => return Err(invalid("unknown terminal path")),
         };
-        let mut observations = input
-            .observations
-            .into_iter()
-            .map(PreparedObservation::new)
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut observations = Vec::with_capacity(input.observations.len());
+        for obs in input.observations {
+            observations.push(PreparedObservation::new(path, obs)?);
+        }
         let mut used = BTreeSet::new();
 
         // Check raw input ranges for ordering and scalar validity before splitting around sensitive scalars.
