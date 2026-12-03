@@ -58,8 +58,11 @@ fn install_public_fixtures(world: &World) -> R {
     let exec = world.bin().join("codex.d/public-exec.jsonl");
     std::fs::write(&exec, public_fixture("codex-exec")?)?;
     // An exec turn of an App Server entry is admitted by the same implementation's exec groups (docs/adr/ADR-043.md
-    // decision 1), whose request conformance reads `exec resume --help`: the recorded 0.166.0 has none recorded, and
-    // its `exec --help` declares every option a resumed exec turn passes.
+    // decision 1), whose request conformance reads `exec resume --help`. None is recorded (M4-T11 S2 records the real
+    // one): the fake answers with the synthetic minimal help, marked so in its file name and provenance (T11S1D-106).
+    let resume_help = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/synthetic/codex/exec-resume-help.synthetic.txt");
+    assert!(resume_help.is_file(), "{}", resume_help.display());
     let resume = "[ \"$2\" = resume ] && exit 2";
     let script = std::fs::read_to_string(world.bin().join("codex"))?;
     assert!(script.contains(resume), "the fake's exec resume refusal");
@@ -67,7 +70,10 @@ fn install_public_fixtures(world: &World) -> R {
         .replace("$f/exec/stdout.jsonl", "$d/public-exec.jsonl")
         .replace(
             resume,
-            "[ \"$2\" = resume ] && [ \"$3\" = --help ] && { cat \"$f/help-exec.txt\"; exit 0; }\n [ \"$2\" = resume ] && exit 2",
+            &format!(
+                "[ \"$2\" = resume ] && [ \"$3\" = --help ] && {{ cat '{}'; exit 0; }}\n [ \"$2\" = resume ] && exit 2",
+                resume_help.display()
+            ),
         );
     std::fs::write(world.bin().join("codex"), codex)?;
     std::fs::write(world.bin().join("pi.d/frames.jsonl"), public_fixture("pi")?)?;
