@@ -1191,7 +1191,7 @@ fn holders_line(payload: &Value) -> String {
         .collect();
     let more = payload["more"].as_u64().unwrap_or(0);
     match (holders.is_empty(), more) {
-        (true, 0) => "不再在等具体的进程".to_owned(),
+        (true, 0) => "不再在等任何进程".to_owned(),
         (_, 0) => format!("在等 {}", holders.join("、")),
         _ => format!("在等 {} 等，另 {more} 个", holders.join("、")),
     }
