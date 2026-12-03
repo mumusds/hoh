@@ -2013,3 +2013,124 @@ fn test_011_05_maps_and_bags_take_new_names_but_not_unreviewed_value_keys() {
     );
     assert!(s1e_unreviewed(&parts).is_empty(), "{parts:?}");
 }
+
+#[test]
+fn test_011_05_a_user_message_or_tool_end_without_its_body_is_never_an_empty_complete_part() {
+    // T11S1E-100 (the reviewer's E1): an App Server userMessage without its schema-required content is no empty
+    // complete user block.
+    let mut n = admitted(Mode::CodexAppServer, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[(
+            0,
+            json!({"method":"item/completed","params":{"item":{"type":"userMessage","id":"u","input_id":"in-1"}}}),
+        )],
+    );
+    assert!(s1e_content(&parts).is_empty(), "{parts:?}");
+    assert!(
+        s1e_unreviewed(&parts).first().is_some_and(|d| d
+            .text
+            .contains("item/completed/params/item/content: required member missing")),
+        "{parts:?}"
+    );
+    assert_eq!(s1e_gaps(&parts, "gap/0").len(), 1, "{parts:?}");
+    // E2: a tool end without its output member. exec's aggregated_output and Pi's result (with its content) are
+    // non-optional in their sources: the frame is diagnosed and gapped, no tool end. App Server's aggregatedOutput is
+    // optional and nullable in its schema: the tool end stands, incomplete, with a gap that says the output is
+    // unavailable.
+    for (mode, frame, named) in [
+        (
+            Mode::CodexExec,
+            json!({"type":"item.completed","item":{"type":"command_execution","id":"c","command":"ls","exit_code":0,"status":"completed"}}),
+            Some("item.completed/item/aggregated_output: required member missing"),
+        ),
+        (
+            Mode::Pi,
+            json!({"type":"tool_execution_end","toolCallId":"c","toolName":"bash","isError":false}),
+            Some("tool_execution_end/result: required member missing"),
+        ),
+        (
+            Mode::Pi,
+            json!({"type":"tool_execution_end","toolCallId":"c","toolName":"bash","isError":false,"result":{"details":null}}),
+            Some("tool_execution_end/result/content: required member missing"),
+        ),
+        (
+            Mode::CodexAppServer,
+            json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c","command":"ls","status":"completed","exitCode":0}}}),
+            None,
+        ),
+        (
+            Mode::CodexAppServer,
+            json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c","command":"ls","status":"completed","exitCode":0,"aggregatedOutput":null}}}),
+            None,
+        ),
+    ] {
+        let mut n = admitted(mode, "reference");
+        let parts = s1e_run(&mut n, &[(0, frame.clone())]);
+        let label = format!("{mode:?} {frame}");
+        assert!(
+            !parts
+                .iter()
+                .any(|p| p.kind == PublicKind::ToolEnd && p.complete),
+            "{label}: no complete tool end without its output: {parts:?}"
+        );
+        let gaps = s1e_gaps(&parts, "tool/c");
+        assert_eq!(gaps.len(), 1, "{label}: {parts:?}");
+        match named {
+            Some(named) => {
+                assert!(
+                    s1e_content(&parts).is_empty(),
+                    "{label}: nothing of the frame: {parts:?}"
+                );
+                assert!(
+                    s1e_unreviewed(&parts)
+                        .first()
+                        .is_some_and(|d| d.text.contains(named)),
+                    "{label}: {parts:?}"
+                );
+                assert_eq!(gaps[0].activity.as_deref(), Some("unreviewed_native_shape"));
+            }
+            None => {
+                let end: Vec<_> = parts
+                    .iter()
+                    .filter(|p| p.kind == PublicKind::ToolEnd)
+                    .collect();
+                assert_eq!(end.len(), 1, "{label}: the tool end stands: {parts:?}");
+                assert_eq!((end[0].text.as_str(), end[0].complete), ("", false));
+                assert_eq!(
+                    gaps[0].activity.as_deref(),
+                    Some("native_tool_output_unavailable")
+                );
+                assert!(s1e_unreviewed(&parts).is_empty(), "{label}: {parts:?}");
+            }
+        }
+    }
+    // An output that is present and empty is a complete empty tool end: the source says so.
+    for (mode, frame) in [
+        (
+            Mode::CodexAppServer,
+            json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c","command":"true","status":"completed","exitCode":0,"aggregatedOutput":""}}}),
+        ),
+        (
+            Mode::CodexExec,
+            json!({"type":"item.completed","item":{"type":"command_execution","id":"c","command":"true","aggregated_output":"","exit_code":0,"status":"completed"}}),
+        ),
+        (
+            Mode::Pi,
+            json!({"type":"tool_execution_end","toolCallId":"c","toolName":"bash","isError":false,"result":{"content":[]}}),
+        ),
+    ] {
+        let mut n = admitted(mode, "reference");
+        let parts = s1e_run(&mut n, &[(0, frame)]);
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.kind == PublicKind::ToolEnd && p.complete && p.text.is_empty()),
+            "{mode:?}: {parts:?}"
+        );
+        assert!(
+            parts.iter().all(|p| p.kind != PublicKind::Gap),
+            "{mode:?}: {parts:?}"
+        );
+    }
+}
