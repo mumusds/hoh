@@ -1003,3 +1003,27 @@ fn test_027_01_t11s1c_102_the_declared_recordings_pass_and_never_projected_frame
         }
     }
 }
+
+#[test]
+fn test_027_01_t11s1c_101_an_element_of_a_mapped_value_array_is_checked_against_its_reviewed_type()
+{
+    // The projection reads claude's result.errors elements as strings: an element of another type is a finding, never
+    // silently dropped from the error text.
+    let claude = keys_of("claude-stream-json-v1");
+    assert_eq!(
+        claude.check(
+            &json!({"type": "result", "subtype": "error_max_turns", "uuid": "u", "is_error": true,
+            "errors": ["first", 5]})
+        ),
+        [keys::Finding::Type {
+            path: "result/error_max_turns/errors".into(),
+            key: "1".into(),
+            want: "string".into(),
+            got: "integer".into()
+        }]
+    );
+    // A mapped array whose elements the table does not review does not load.
+    let table = json!({"schema_version": "1.0", "family": "f", "mapping_revision": 1, "frame_key": "type",
+        "sources": "", "frames": {"a": {"mapped": {"type": "string", "list": "array|null"}}}});
+    assert!(keys::Table::parse(&serde_json::to_vec(&table).expect("JSON")).is_err());
+}
