@@ -205,7 +205,7 @@ class Setup:
     def step(self, step, facts):
         record = {'step': step, 'status': 'PASS', 'mode': 'product+synthetic', 'facts': facts}
         self.record('steps.jsonl', record)
-        print(json.dumps(record, ensure_ascii=False), flush=True)
+        print(json.dumps(record, ensure_ascii=False), file=sys.stderr, flush=True)
 
     def prove(self):
         draft = self.cli('m4 draft')['run_id']
@@ -377,7 +377,8 @@ def main():
     root = Path(tempfile.mkdtemp(prefix='m4s-'))
     cleaned = False
     try:
-        print(f'setup temporary root: {root}', flush=True)
+        # Diagnostics go to stderr: stdout is libtest's parsed log in the integration check (C5F-1).
+        print(f'setup temporary root: {root}', file=sys.stderr, flush=True)
         setup = Setup(root)
         try:
             setup.prove()
@@ -402,7 +403,7 @@ def main():
                             shutil.copytree(path, saved / path.name)
                         elif path.is_file():
                             shutil.copy2(path, saved / path.name)
-                    print(f'setup evidence: {saved}', flush=True)
+                    print(f'setup evidence: {saved}', file=sys.stderr, flush=True)
     finally:
         if cleaned:
             shutil.rmtree(root)
