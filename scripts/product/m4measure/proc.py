@@ -1,6 +1,6 @@
 """Kernel identities read from /proc and small file helpers shared by the M4 measurement tools (CR-028 §5.1)."""
 from __future__ import annotations
-import datetime, hashlib, json, os, subprocess, sys, time
+import datetime, hashlib, json, os, subprocess, sys, threading, time
 from pathlib import Path
 
 
@@ -72,9 +72,10 @@ def sha256_file(path: Path) -> str:
 
 
 def write_json(path: Path, data) -> None:
-    """Write `data` as JSON through a temporary file and a rename, so a reader never sees half a record."""
+    """Write `data` as JSON through a temporary file and a rename, so a reader never sees half a record. The temporary
+    name is this thread's own: two threads persisting one record never write one file (C5FIX-206)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_name(f'.{path.name}.{os.getpid()}.part')
+    part = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.part')
     with open(part, 'w', encoding='utf-8') as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
         f.write('\n')

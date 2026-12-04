@@ -7,8 +7,8 @@ A forked, setsid or daemonized descendant stays in its scope's cgroup however it
 PGID, by session or by name. The guardian keeps the manifest of everything the measured run registered: processes by
 pid and start time (held by pidfd), cgroups by path and inode, units of the private manager, scopes of the real manager
 (with their cgroup and inode; among them the transient scopes the guardian registered at their first sight because
-every process in them descended from the runner, role `descendant`, C5F-2), and the test root. Cleanup touches only
-those exact objects:
+every process in them descended from the runner, role `descendant`, ADR-042 decisions 4a and 4b), and the test root.
+Cleanup touches only those exact objects:
 
 1. every registered process still alive gets SIGTERM through its pidfd;
 2. every registered cgroup that is still the registered inode gets cgroup.kill; every process in a registered scope's
@@ -42,6 +42,7 @@ VERSION_S = 15        # `systemd-run --version`, once per process
 SYSTEMCTL_S = 15      # one systemctl call of a cleanup, clamped to the cleanup's deadline
 SCOPED_S = 10.0       # a gated child reaching its transient scope's cgroup
 ABORT_S = 10.0        # an aborted gate's systemd-run ending
+PROPS = 'LoadState,ActiveState,ControlGroup,InvocationID,MainPID,Transient'  # what scope_state asks the manager
 
 
 def pidfd_for(pid: int, start: str) -> int | None:
@@ -349,6 +350,11 @@ class Manifest:
                                      f'{tuple(item["expect"])})')
                 rec['dev'], rec['ino'] = ident
             existing = next((s for s in self.scopes if s['name'] == rec['name']), None)
+            if existing and item.get('expect') is not None and existing.get('ino') is not None \
+                    and (existing['dev'], existing['ino']) != (rec['dev'], rec['ino']):
+                # C5FIX-200: a new cgroup object at a registered unit's path, proven at its own first sight. The old
+                # one is gone (a cgroup is removed only when empty): both rows stay, each proven by its own inode.
+                existing = None
             if existing:  # the intent registered before the scope existed, now with its cgroup
                 if existing['cgroup'] and existing['cgroup'] != rec['cgroup']:
                     raise ValueError(f'scope {rec["name"]} already registered with cgroup {existing["cgroup"]}')
@@ -431,33 +437,38 @@ class Manifest:
         except subprocess.TimeoutExpired:
             return {'argv': args, 'exit': None, 'stderr': 'timeout'}
 
-    def scope_state(self, name: str, runtime_dir=None) -> dict:
+    def scope_state(self, name: str, runtime_dir=None, props: str = PROPS, bound_s: float | None = None) -> dict:
         """What the real manager says about a unit: LoadState, ActiveState, ControlGroup, InvocationID (or why not)."""
         env = {k: v for k, v in self.real_env.items() if k != 'DBUS_SESSION_BUS_ADDRESS'}
         if runtime_dir is not None:
             env['XDG_RUNTIME_DIR'] = runtime_dir
         try:
-            r = owned.run(['systemctl', '--user', 'show', name, '-p',
-                           'LoadState,ActiveState,ControlGroup,InvocationID,MainPID,Transient'],
-                          env=env, capture_output=True, text=True, timeout=self.command_bound().remaining(floor=0.01))
+            r = owned.run(['systemctl', '--user', 'show', name, '-p', props],
+                          env=env, capture_output=True, text=True, timeout=self.query_bound(bound_s).remaining(floor=0.01))
         except subprocess.TimeoutExpired:
             return {'exit': None, 'error': 'timeout'}
         props = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
         return {'exit': r.returncode, **props, **({'error': r.stderr.strip()[-500:]} if r.returncode else {})}
 
-    def scope_states(self, names: list[str]) -> dict[str, dict]:
+    def query_bound(self, bound_s: float | None) -> Deadline:
+        """command_bound, and no later than `bound_s` from now when given (the guardian's serve loop, C5FIX-203)."""
+        bound = self.command_bound()
+        return bound if bound_s is None else bound.earliest(Deadline.after(bound_s))
+
+    def scope_states(self, names: list[str], bound_s: float | None = None) -> dict[str, dict]:
         """scope_state of each of `names` from one `systemctl --user show` of them all (one block per unit, in the order
-        asked, separated by an empty line); a reply that does not split into one block per unit is asked unit by unit."""
+        asked, separated by an empty line), each call within `bound_s` when given; a reply that does not split into one
+        block per unit is asked unit by unit."""
         env = {k: v for k, v in self.real_env.items() if k != 'DBUS_SESSION_BUS_ADDRESS'}
+        props = PROPS
         try:
-            r = owned.run(['systemctl', '--user', 'show', *names, '-p',
-                           'LoadState,ActiveState,ControlGroup,InvocationID,MainPID,Transient'],
-                          env=env, capture_output=True, text=True, timeout=self.command_bound().remaining(floor=0.01))
+            r = owned.run(['systemctl', '--user', 'show', *names, '-p', props],
+                          env=env, capture_output=True, text=True, timeout=self.query_bound(bound_s).remaining(floor=0.01))
         except subprocess.TimeoutExpired:
             return {n: {'exit': None, 'error': 'timeout'} for n in names}
         blocks = r.stdout.rstrip('\n').split('\n\n')
         if r.returncode != 0 or len(blocks) != len(names):
-            return {n: self.scope_state(n) for n in names}
+            return {n: self.scope_state(n, props=props, bound_s=bound_s) for n in names}
         return {n: {'exit': 0, **dict(line.split('=', 1) for line in b.splitlines() if '=' in line)}
                 for n, b in zip(names, blocks)}
 

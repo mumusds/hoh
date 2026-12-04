@@ -8,9 +8,10 @@
 //!   developer's cargo: no context) contends for a fixture pair this test holds, with a 3 s fixture budget. A context
 //!   that is present but does not verify FAILS: never a fallback. No test here takes the machine locks itself.
 //! - `test_064_01_noise`: synthetic windows of the three noise classes, an existing FAIL and a product overrun go
-//!   through the same admission/merge component (`m4measure admit`); labelled synthetic. Four of them carry the first
+//!   through the same admission/merge component (`m4measure admit`); labelled synthetic. Five of them carry the first
 //!   sight of a transient scope (C5F-2): a registered descendant's scope is tree; a non-descendant's, one whose chain
-//!   has the runner's pid under another start time, and an unregistered one are noise.
+//!   has the runner's pid under another start time, an unregistered one, and another cgroup made at the proven scope's
+//!   path (a task whose own read saw another inode there, C5FIX-102/200) are noise.
 //! - `test_064_01_cleanup`: a dummy runner under the same wrapper/guardian lifecycle code on a fixture lock pair (its
 //!   own inodes, never the machine locks) is cancelled; then only the wrapper is SIGKILLed (the guardian ends the rest);
 //!   then only the guardian is SIGKILLed (the wrapper cleans up itself). A competing wrapper cannot start until the
@@ -317,24 +318,25 @@ fn test_064_01_noise() -> R {
     ];
     // C5F-2 (ADR-042 decision 4 amendment): a transient scope of the real manager, seen once at its first sight. The
     // host in it was reparented when its client ended, so the task itself no longer descends from the runner.
+    // Each task carries the identities of the unit cgroups on its path, read with it (C5FIX-102/200, C5-FIX2 (c)).
     let host_scope = "/user.slice/app.slice/run-p2000-i1.scope";
-    let host = json!({"pid": 2000, "tid": 2001, "start": "90", "comm": "tokio-rt-worker", "cgroup": host_scope,
-                      "kthread": false, "runner_descendant": false});
+    let host_in = |ino: u64| {
+        json!({"pid": 2000, "tid": 2001, "start": "90", "comm": "tokio-rt-worker", "cgroup": host_scope,
+               "idents": {host_scope: [50, ino]}, "identity": "held", "kthread": false, "runner_descendant": false})
+    };
+    let host = host_in(7001);
     let first_sight = |chain: Value, registered: bool| {
         json!({"cgroup": host_scope, "mono": 0.9, "state": "observed", "dev": 50, "ino": 7001,
                "unit": {"LoadState": "loaded", "ActiveState": "active", "ControlGroup": host_scope, "Transient": "yes"},
                "members": [{"pid": 2000, "start": "90", "cgroup": host_scope, "chain": chain}],
                "registered": registered})
     };
-    let scoped = |seen: Value| {
+    let scoped_at = |seen: Value, later: Value| {
         let mut first = w(1.0, vec![host.clone()], true);
         first["scopes"] = json!([seen]);
-        vec![
-            first,
-            w(2.0, vec![host.clone()], true),
-            w(3.0, vec![], true),
-        ]
+        vec![first, w(2.0, vec![later], true), w(3.0, vec![], true)]
     };
+    let scoped = |seen: Value| scoped_at(seen, host.clone());
     let descendant = json!([[1999, "88"], [1500, "70"], [1000, "50"]]);
     let cases: Vec<NoiseCase> = vec![
         (
@@ -412,6 +414,14 @@ fn test_064_01_noise() -> R {
         (
             "unregistered_descendant_scope_is_noise",
             scoped(first_sight(descendant.clone(), false)),
+            vec![pass("TEST-064-01")],
+            "NOISE",
+            Some("unregistered_workload"),
+            78,
+        ),
+        (
+            "another_cgroup_at_the_scope_path_is_noise",
+            scoped_at(first_sight(descendant.clone(), true), host_in(7002)),
             vec![pass("TEST-064-01")],
             "NOISE",
             Some("unregistered_workload"),
@@ -963,8 +973,8 @@ fn m4_cleanup_ends_the_host_scope_a_descendant_started() -> R {
         std::thread::sleep(Duration::from_millis(50));
     }
     let wrapper_rec = read_json(&out_dir.join("wrapper.json"))?;
-    let unregistered =
-        wrapper_rec["cleanup"]["verdict"]["evidence"]["unregistered_workload"].clone();
+    // Counted in full by cgroup (C5FIX-104): the evidence list is cut at 20 entries.
+    let unregistered = wrapper_rec["cleanup"]["verdict"]["unregistered_by_cgroup"].clone();
     let stopped = cleanup["steps"]["scopes"]
         .as_array()
         .and_then(|rows| rows.iter().find(|r| r["name"] == leaf.as_str()).cloned())
@@ -979,7 +989,8 @@ fn m4_cleanup_ends_the_host_scope_a_descendant_started() -> R {
             && (stopped["result"] == "removed" || stopped["result"] == "empty"),
         "host_ended": !alive_as(pid, &start),
         "scope_removed": !scope_dir.exists(),
-        "host_never_unregistered_load": unregistered.as_array().is_none_or(|ts| ts.iter().all(|t| t["cgroup"] != cgroup.as_str())),
+        "host_never_unregistered_load": unregistered.as_object().is_some_and(|by| by.keys()
+            .all(|c| c != &cgroup && !c.starts_with(&format!("{cgroup}/")))),
         "wrapper_done": status.code() == Some(0) || status.code() == Some(78),
     });
     for (name, ok) in checks.as_object().ok_or("checks")? {

@@ -1,21 +1,25 @@
-"""Transient scopes the measured run starts in the real user manager (ADR-042 decision 4 amendment, C5F-2).
+"""Transient scopes the measured run starts in the real user manager (ADR-042 decisions 4a and 4b).
 
 The product starts its host in a transient scope of the user's manager (`systemd-run --user --scope -p Delegate=yes`,
 hoh-client), and tests start private managers and nested measurements the same way: each lands in a slice of the real
 manager (app.slice by default), outside the work and phase scopes the measurement registered. The guardian watches the
 manager's slices (inotify IN_CREATE, and a rescan at each noise sample for anything the event queue missed) and looks at
-each new scope once, at its first sight: the scope's cgroup path and (device, inode), and each process in its cgroup
+each new scope once, at its first sight: the cgroup's path and (device, inode), and each process in its cgroup
 subtree with its start time, its cgroup and its ancestry chain, read twice so that the second read confirms every link
-(pid and start time) of the first. admission.scope_proof judges that observation; the guardian registers a proven scope
-(role `descendant`), so that from then on its load is HoH's and the cleanup ends and proves it like every registered
-scope. A scope that was not proven at its first sight is never looked at again: its runnable tasks stay unregistered load.
+(pid and start time) of the first, and its cgroup read again after both (one snapshot, C5FIX-101). A member list that
+cannot be read, or a child cgroup the walk cannot enter, makes the look incomplete (C5FIX-100). admission.scope_proof
+judges that observation; the guardian registers a proven scope (role `descendant`), so that from then on its load is
+HoH's and the cleanup ends and proves it like every registered scope. A cgroup object not proven at its first sight is
+never looked at again: its runnable tasks stay unregistered load.
 
-Scopes that existed when the watch began (the baseline) are never first seen: whatever runs in them stays outside the
-tree. Only `.scope` directories below the manager's `.slice` directories are candidates: a service unit (forked by the
-manager, never a descendant of the runner) and a cgroup a process made for itself (no unit) are not.
+What the watch lists is a cgroup object, (path, device, inode): a cgroup made at the path of one listed before is a new
+candidate (C5FIX-200). Objects that existed when the watch began (the baseline) are never first seen: whatever runs in
+them stays outside the tree. Only `.scope` directories below the manager's `.slice` directories are candidates: a
+service unit (forked by the manager, never a descendant of the runner) and a cgroup a process made for itself (no unit)
+are not.
 """
 from __future__ import annotations
-import ctypes, os, re, struct, time
+import ctypes, errno, os, re, struct, time
 import lifecycle
 from deadline import Deadline
 from proc import cgroup_of, parent, start_time
@@ -93,9 +97,17 @@ def lineage(pid: int, runner_pid: int) -> list[list]:
     return out
 
 
+class Unreadable(Exception):
+    """A part of a cgroup subtree's member list could not be read: the look is incomplete."""
+
+
+GONE = (errno.ENOENT, errno.ENODEV)  # a child cgroup removed meanwhile: it was empty, no member is missed
+
+
 def members(path: str, ident: tuple[int, int]) -> list[int] | None:
     """Every pid in the cgroup subtree at `path`, listed beneath a descriptor whose inode is `ident`; None when that
-    cgroup is gone or replaced."""
+    cgroup is gone or replaced. A cgroup.procs that cannot be opened or read, or a child cgroup the walk cannot enter,
+    raises Unreadable (C5FIX-100): a cgroup removed during the walk was empty, so only that is skipped."""
     try:
         dfd = os.open(lifecycle.cgroup_dir(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except (FileNotFoundError, NotADirectoryError):
@@ -103,18 +115,29 @@ def members(path: str, ident: tuple[int, int]) -> list[int] | None:
     try:
         if not lifecycle.same(dfd, ident):
             return None
+        errors: list[OSError] = []
         pids: list[int] = []
-        for _dirpath, _dirs, _files, sub in os.fwalk('.', dir_fd=dfd):
+        for dirpath, _dirs, _files, sub in os.fwalk('.', dir_fd=dfd, onerror=errors.append):
             try:
                 fd = os.open('cgroup.procs', os.O_RDONLY | os.O_CLOEXEC, dir_fd=sub)
-            except OSError:
-                continue
+            except OSError as exc:
+                if exc.errno in GONE:
+                    continue
+                raise Unreadable(f'{dirpath}/cgroup.procs: {exc}') from exc
             try:
-                pids.extend(int(x) for x in os.read(fd, 1 << 20).split())
-            except OSError:
-                continue
+                data = b''
+                while chunk := os.read(fd, 1 << 16):
+                    data += chunk
+            except OSError as exc:
+                if exc.errno in GONE:
+                    continue
+                raise Unreadable(f'{dirpath}/cgroup.procs: {exc}') from exc
             finally:
                 os.close(fd)
+            pids.extend(int(x) for x in data.split())
+        bad = [e for e in errors if e.errno not in GONE]
+        if bad:
+            raise Unreadable(f'a child cgroup could not be walked: {bad[0]}')
         return pids
     finally:
         os.close(dfd)
@@ -122,7 +145,8 @@ def members(path: str, ident: tuple[int, int]) -> list[int] | None:
 
 def member(pid: int, runner_pid: int) -> dict | None:
     """One process of a scope: its start time, cgroup and ancestry chain, read through a pidfd held over two reads of
-    the chain that must agree; None when it ended or changed in between (the look is then incomplete)."""
+    the chain that must agree and a second read of its cgroup after them (one snapshot, C5FIX-101); None when it ended,
+    moved or changed in between (the look is then incomplete)."""
     try:
         fd = os.pidfd_open(pid)
     except (ProcessLookupError, PermissionError):
@@ -132,7 +156,7 @@ def member(pid: int, runner_pid: int) -> dict | None:
         cgroup = cgroup_of(pid)
         chain = lineage(pid, runner_pid)
         again = lineage(pid, runner_pid)
-        if chain != again or start_time(pid) != start or lifecycle.ended(fd) or not cgroup:
+        if chain != again or not cgroup or cgroup_of(pid) != cgroup or start_time(pid) != start or lifecycle.ended(fd):
             return None
         return {'pid': pid, 'start': start, 'cgroup': cgroup, 'chain': chain}
     except (OSError, ValueError, IndexError):
@@ -141,13 +165,17 @@ def member(pid: int, runner_pid: int) -> dict | None:
         os.close(fd)
 
 
-def look(path: str, runner_pid: int) -> dict:
-    """One look at the scope at `path`: state `gone`, `empty` (no process yet), `incomplete` (a process could not be
-    read, or the cgroup was replaced during the look) or `observed` with the cgroup identity and every member."""
+def look(path: str, runner_pid: int, expect: tuple[int, int] | None = None) -> dict:
+    """One look at the unit cgroup at `path`: state `gone` (no cgroup, or not the object `expect` the watch listed),
+    `empty` (no process yet), `incomplete` (a process or a part of the member list could not be read, or the cgroup was
+    replaced during the look) or `observed` with the cgroup identity and every member."""
     ident = lifecycle.cgroup_id(path)
-    if ident is None:
+    if ident is None or (expect is not None and tuple(ident) != tuple(expect)):
         return {'state': 'gone'}
-    pids = members(path, ident)
+    try:
+        pids = members(path, ident)
+    except Unreadable as exc:
+        return {'state': 'incomplete', 'dev': ident[0], 'ino': ident[1], 'unreadable': str(exc)}
     if pids is None:
         return {'state': 'gone'}
     if not pids:
@@ -164,14 +192,16 @@ def look(path: str, runner_pid: int) -> dict:
 
 
 class Watch:
-    """New `.scope` cgroups below the real manager's slices since the watch began, each to be looked at once."""
+    """New `.scope` cgroup objects (path, device, inode) below the real manager's slices since the watch began, each to
+    be looked at once."""
     def __init__(self, root: str):
         self.root = lifecycle.cgroup_path(root)
         self.slices: dict[int, str] = {}
         self.watched: set[str] = set()
-        self.seen: set[str] = set()
+        self.seen: set[tuple[str, tuple[int, int]]] = set()
         self.baseline: list[str] = []
-        self.pending: dict[str, float] = {}   # scope cgroup -> monotonic time of its first listing
+        # (cgroup path, (device, inode)) -> monotonic time of its first listing
+        self.pending: dict[tuple[str, tuple[int, int]], float] = {}
         self.overflows = 0
         try:
             self.inotify: Inotify | None = Inotify()
@@ -211,12 +241,17 @@ class Watch:
         path = parent_path.rstrip('/') + '/' + name
         if name.endswith('.slice'):
             self._slice(path)
-        elif name.endswith('.scope') and path not in self.seen:
-            self.seen.add(path)
-            if self._starting:
-                self.baseline.append(path)
-            else:
-                self.pending[path] = time.monotonic()
+            return
+        if not name.endswith('.scope'):
+            return
+        ident = lifecycle.cgroup_id(path)
+        if ident is None or (path, ident) in self.seen:
+            return  # gone already (nothing ran there to see), or this object was listed before
+        self.seen.add((path, ident))
+        if self._starting:
+            self.baseline.append(path)
+        else:
+            self.pending[(path, ident)] = time.monotonic()
 
     def drain(self) -> None:
         """Take the queued directory events; an overflowed queue is answered by a full rescan."""

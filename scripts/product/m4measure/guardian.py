@@ -28,6 +28,7 @@ HELLO_WAIT_S = 60.0     # a wrapper that never says hello
 SERVE_POLL_S = 0.2      # the serve loop's select: one pacing step between its deadline checks and samples
 SIGHT_POLL_S = 0.01     # the same step while a new transient scope waits for its first process (C5F-2)
 REQUEST_S = 10.0        # one client connection's request and reply
+SIGHT_SHOW_S = 5.0      # the manager's answer about the units first seen together, in the serve loop (C5FIX-203)
 
 
 class Guardian:
@@ -342,12 +343,15 @@ class Guardian:
                 'guardian_cgroup': cgroup_of(os.getpid()), 'runner_cgroup': self.runner_cgroup,
                 'runner': self.hello.get('runner')}
 
-    def first_sights(self, rescan: bool = False) -> None:
-        """Look once at each new transient scope of the real manager (C5F-2): register it when its first sight proves
-        it a descendant's (admission.scope_proof), record every decision. A scope already registered by name, or inside
-        the registered tree, needs no sight; one still empty or unreadable is looked at again while it is young, at a
-        sample afterwards, and decided as it is then. Every pending scope is looked at before the manager is asked about
-        any of them (one `systemctl show` for all), so the processes are read while their ancestors still live."""
+    def first_sights(self, rescan: bool = False, final: bool = False) -> None:
+        """Look once at each new transient scope of the real manager (decisions 4a and 4b): register it when its first
+        sight proves it a descendant's (admission.scope_proof), record every decision. A scope the wrapper registered by
+        name, or inside the registered tree, needs no sight; one still empty or unreadable is looked at again while it
+        is young (unless `final`: the last look at the cleanup trigger), at a sample afterwards, and decided as it is
+        then. Every pending one is looked at before the manager is asked, in one `systemctl show` bounded by
+        SIGHT_SHOW_S, about the scopes whose processes all descend from the runner only (C5FIX-203); the cgroup must
+        still be the object looked at after that answer. A proven registration is persisted at once, before its log or
+        any other sight (C5FIX-201)."""
         if self.watch is None or self.manifest is None:
             return
         self.watch.drain()
@@ -358,45 +362,46 @@ class Guardian:
         runner = self.hello['runner']
         with self.state_lock:
             tree = self._tree()['tree_cgroups']
-            names = {s['name'] for s in self.manifest.scopes}
+            named = {s['name'] for s in self.manifest.scopes if s.get('role') != 'descendant'}
         decided = []
-        for path, first in list(self.watch.pending.items()):
+        for (path, ident), first in list(self.watch.pending.items()):
             name = path.rsplit('/', 1)[1]
-            if name in names or admission.within(path, tree):
-                del self.watch.pending[path]
+            if name in named or admission.within(path, tree):
+                del self.watch.pending[(path, ident)]
                 continue
-            seen = scopes.look(path, int(runner['pid']))
+            seen = scopes.look(path, int(runner['pid']), ident)
             if seen['state'] == 'gone':
-                del self.watch.pending[path]
-                self.log('scope_gone_unseen', cgroup=path)
+                del self.watch.pending[(path, ident)]
+                self.log('scope_gone_unseen', cgroup=path, dev=ident[0], ino=ident[1])
                 continue
-            if seen['state'] != 'observed' and not Deadline.after(scopes.YOUNG_S, first).reached():
+            if seen['state'] != 'observed' and not final and not Deadline.after(scopes.YOUNG_S, first).reached():
                 continue
-            del self.watch.pending[path]
-            seen.update(cgroup=path, scope=name, first_listed_mono=first, registered=False, **now())
+            del self.watch.pending[(path, ident)]
+            seen.update(cgroup=path, scope=name, kind='scope', first_listed_mono=first, registered=False, **now())
             decided.append(seen)
-        observed = [seen['scope'] for seen in decided if seen['state'] == 'observed']
-        units = self.manifest.scope_states(observed) if observed else {}
-        registered = False
+        ask = [s['scope'] for s in decided if s['state'] == 'observed' and admission.descent(s, runner) is None]
+        units = self.manifest.scope_states(ask, bound_s=SIGHT_SHOW_S) if ask else {}
         for seen in decided:
-            if seen['state'] == 'observed':
+            if seen['scope'] in ask:
                 unit = units.get(seen['scope']) or {}
                 seen['unit'] = {k: unit.get(k) for k in ('LoadState', 'ActiveState', 'ControlGroup', 'Transient')}
-                if admission.scope_proof({**seen, 'registered': True}, runner)['proven']:  # its descent is proven
-                    with self.state_lock:
-                        try:
-                            self.manifest.register({'kind': 'scope', 'name': seen['scope'], 'cgroup': seen['cgroup'],
-                                                    'role': 'descendant', 'expect': [seen['dev'], seen['ino']]})
-                            seen['registered'] = registered = True
-                        except ValueError as exc:
-                            seen['registration_error'] = str(exc)
+                if lifecycle.cgroup_id(seen['cgroup']) != (seen['dev'], seen['ino']):
+                    seen.update(state='incomplete', replaced_after_answer=True)
+            if admission.scope_proof({**seen, 'registered': True}, runner)['proven']:
+                with self.state_lock:
+                    try:
+                        self.manifest.register({'kind': 'scope', 'name': seen['scope'], 'cgroup': seen['cgroup'],
+                                                'role': 'descendant', 'expect': [seen['dev'], seen['ino']]})
+                    except ValueError as exc:
+                        seen['registration_error'] = str(exc)
+                    else:
+                        seen['registered'] = True
+                        self.persist()
             proof = admission.scope_proof(seen, runner)
-            self.log('scope_first_sight', cgroup=seen['cgroup'], scope=seen['scope'], proof=proof,
-                     registered=seen['registered'], members=seen.get('members'), unit=seen.get('unit'),
-                     state=seen['state'])
             self.sights.append(seen)
-        if registered:
-            self.persist()
+            self.log('scope_first_sight', cgroup=seen['cgroup'], scope=seen['scope'], kind=seen['kind'],
+                     dev=seen.get('dev'), ino=seen.get('ino'), proof=proof, registered=seen['registered'],
+                     members=seen.get('members'), unit=seen.get('unit'), state=seen['state'])
 
     def take_sample(self) -> None:
         cover = all(holds_lock(os.getpid(), self.hello['locks'][n]['path'], True,
@@ -404,6 +409,8 @@ class Guardian:
         r = self.hello['runner']
         w = admission.sample(set(self.hello.get('cpus', [0, 1, 2, 3])), (int(r['pid']), str(r['start'])), cover)
         # After the task read: a scope that held one of these tasks is looked at now if no event announced it (C5F-2).
+        # Each task carries the identities of the unit cgroups on its path (admission.observe), so a sight made now
+        # decides for this window's tasks too.
         self.first_sights(rescan=True)
         w['scopes'], self.sights = self.sights, []
         w['post_window'] = self.window_end is not None
@@ -415,7 +422,7 @@ class Guardian:
             return self.final_verdict
         # Recorded observations up to the cut (an ordering of two recorded moments: deadline.ordered).
         verdict = admission.evaluate([w for w in self.windows if not w.get('post_window') and ordered(w['mono'], end)],
-                                     self.sample_start, end, self.tree())
+                                     self.sample_start, end, self.tree(), sights=self.sights)
         found = [v for v in self.envelope_violations if not v.get('post_window') and ordered(v['mono'], end)]
         if found:  # decision 1: REFERENCE_ENV_MISMATCH, category envelope; the noise verdict is kept beside it
             verdict = {'status': 'MISMATCH', 'reason': 'REFERENCE_ENV_MISMATCH', 'category': 'envelope',
@@ -444,6 +451,7 @@ class Guardian:
             # the failed stop and exit before this loop runs. The stop still belongs to that signal.
             self.teardown_proof.update(ok=False, reason=reason)
             write_json(self.state / 'teardown.json', self.teardown_proof)
+        self.last_look()
         self.final_verdict = self.verdict(time.monotonic())
         write_json(self.state / 'noise-verdict.json', self.final_verdict)
         barrier = self.hello.get('barrier')
@@ -487,6 +495,20 @@ class Guardian:
         write_json(self.state / 'cleanup.json', result)
         self.log('cleanup_done', ok=result['ok'], problems=result['problems'], proof_s=result['proof_s'])
 
+    def last_look(self) -> None:
+        """At the cleanup trigger (C5FIX-202): while the runner lives, one last look decides every pending unit cgroup,
+        young ones included, so a proven one is registered before the cleanup pass; what stays pending is recorded."""
+        if self.watch is None:
+            return
+        if self.runner_fd is not None and not lifecycle.ended(self.runner_fd):
+            try:
+                self.first_sights(rescan=True, final=True)
+            except Exception as exc:  # noqa: BLE001 -- the cleanup runs whatever this look met
+                self.record(lambda: self.log('last_look_failed', error=f'{type(exc).__name__}: {exc}'))
+        for (path, ident), first in list(self.watch.pending.items()):
+            self.record(lambda: self.log('scope_unseen_at_cleanup', cgroup=path, dev=ident[0], ino=ident[1],
+                                         first_listed_mono=first))
+
     @staticmethod
     def record(write) -> None:
         try:
@@ -511,8 +533,9 @@ class Guardian:
         self.log('locks_released', **self.released)
 
     def persist(self) -> None:
-        write_json(self.state / 'manifest.json', {'hello': self.hello, 'manifest': self.manifest.describe() if self.manifest else None,
-                                                  'phases': self.phases, 'timeouts': self.timeouts, 'retired_tree_cgroups': self.retired_tree_cgroups})
+        with self.state_lock:  # the serve loop and the teardown worker both persist (C5FIX-206)
+            write_json(self.state / 'manifest.json', {'hello': self.hello, 'manifest': self.manifest.describe() if self.manifest else None,
+                                                      'phases': self.phases, 'timeouts': self.timeouts, 'retired_tree_cgroups': self.retired_tree_cgroups})
 
     # -- loop -------------------------------------------------------------------------------------------------------
     def check_deadlines(self) -> None:
