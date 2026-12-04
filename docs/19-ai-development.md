@@ -39,6 +39,7 @@ python3 tools/taskboard.py set M1-T01 done --owner main-dev --note ".hoh-dev/evi
 
 - 每轮事先写明：候选（candidate_id、commit、tree）、diff 范围、REQ/AC、风险范围、通过条件（模板：范围审完且无 critical/high）；多个审查者事先分配不相交的编号段。
 - 首轮完整审查；修复后的复审聚焦修复 diff、相关调用链与回归，有新证据才合理扩展范围。一般一个独立 reviewer；文件删除、进程生命周期、并发等高风险变更用两个互补的 reviewer（不同 Agent、不同侧重点）。
+- getRun 读取路径的可信基（ADR-044 §0）：一个 diff 只要改动下列文件或项，或改动下列模块声明（包括它的属性、包住它的项和它周围的注释），就要两名互补的审查者：`crates/hoh-core/src/persistence/read_handle.rs`、`persistence/query_sql/read_sql.rs`、`persistence/query_sql.rs`、`persistence/query_sql/identities.rs`、`persistence/query_sql/readers.rs`、`persistence/mod.rs` 中的 `Reader::run_projection`、`crates/hoh-app/src/host/get_run_port.rs`；声明是 `persistence/mod.rs` 中的 `mod read_handle;` 与 `mod query_sql;`、`query_sql.rs` 中的 `pub(super) mod read_sql;`、`mod identities;`、`mod readers;`、hoh-app `host/mod.rs` 中的 `mod get_run_port;`，以及从 crate 根到这些声明的路径。`Cargo.lock` 中 `rusqlite` 或 `libsqlite3-sys` 的版本变化也按这条处理，审查时复核 G2 的 opcode 允许表（ADR-044 §13 第 3 条）。唯一的例外是只改 `read_sql.rs` 槽位的 diff：槽位里没有代码，文法由模板固定，每条文本由准入检查判定，并由 G3 与快照核对，所以按所在切片的规则审查；槽位之外多一个记号，模板就失败，这个 diff 就成了 TCB 的 diff（ADR-044 §0，DCT-RR3-554）。lead 分派审查时按 diff 涉及的路径、项与声明判定，并在审查任务书中写明这一条。（CR-053 §8）
 - critical/high 必须修复并复审；medium 对照实际 AC 与用户可观察行为决定本轮修复或记录延期；low 与风格建议默认延期，不自动触发“修 low→完整重审”。延期的处置写进入库的审查记录（`reports/reviews/` 的该轮表格），PROGRESS 的 Follow-ups 只作指针。已解决项单独列出，不当作新发现；保留审查者给的等级，开发者可记下不同看法但不得自行降级。报告结论冲突时按证据裁决（可复现的缺陷优先），不按多数表决。
 - 同一类问题连续两轮再现时，暂停在同一路径上叠补丁：复盘完整的不变量与资源生命周期，写一份简短的设计修正（必要时先让只读助手对抗性检查），验证后再恢复实现。这不是停工。
 - 收敛与轮数上限（所有者 2026-11-21）：
