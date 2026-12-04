@@ -10,7 +10,11 @@ mod pty;
 mod world;
 
 use hoh_client::HostInfo;
-use hoh_client::focus::{FocusQuery, SegmentBody, load_focus, resolve_block};
+use hoh_client::focus::{
+    FocusQuery, SegmentBody, fetch_page, fold_focus_pages, is_handoff_kind, load_focus,
+    resolve_block,
+};
+use hoh_core::persistence::TimelinePage;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -24,6 +28,25 @@ fn host_info(host: &hoh_app::host::Host) -> HostInfo {
         socket: host.socket.clone(),
         token: host.token.clone(),
     }
+}
+
+/// Every page the host answers for the client's own request path of `query`, at the first page's watermark and
+/// unfolded: what the query layer of ADR-041 decision 75 alone delivers, before `fold_focus_pages`.
+fn raw_pages(info: &HostInfo, query: &FocusQuery) -> R<Vec<TimelinePage>> {
+    let mut pages: Vec<TimelinePage> = Vec::new();
+    let mut cursors = std::collections::BTreeSet::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let watermark = pages.first().map(|page| page.watermark);
+        let page = fetch_page(info, query, watermark, cursor.as_deref())?;
+        let next = page.next_cursor.clone();
+        pages.push(page);
+        match next {
+            Some(next) if cursors.insert(next.clone()) => cursor = Some(next),
+            _ => break,
+        }
+    }
+    Ok(pages)
 }
 
 #[test]
@@ -490,6 +513,122 @@ fn test_011_03_focus_query_fold_h13_and_missing_segment() -> R {
             handoff_seqs(&cto_with_attempt).is_empty(),
             "cto + attempt_id=A_cto has no handoffs"
         );
+
+        // ADR-041 decision 75 filters an Attempt twice, in the query and in the fold. Each layer is
+        // checked on its own here so that neither hides the loss of the other (M4T02S6-100).
+        // Layer 1, the query: the host's raw pages for the client's own Attempt-filtered request
+        // paths, before any fold, hold only blocks of that exact Attempt and no handoff.
+        for query in [
+            FocusQuery::for_attempt(&run, "developer", 1, &a1, Some(s1.clone())).with_limit(2),
+            FocusQuery::for_attempt(&run, "developer", 1, &a1, None).with_limit(2),
+            FocusQuery::for_session(&run, &s1)
+                .with_attempt(&a1)
+                .with_limit(2),
+            FocusQuery::for_role_epoch(&run, "developer", 1)
+                .with_attempt(&a1)
+                .with_limit(2),
+        ] {
+            let path = query.path(None, None);
+            let pages = raw_pages(&info, &query)?;
+            let items: Vec<_> = pages.iter().flat_map(|page| page.items.iter()).collect();
+            assert!(!items.is_empty(), "query layer: no block for {path}");
+            for block in items {
+                assert_eq!(
+                    block.attempt_id.as_deref(),
+                    Some(a1.as_str()),
+                    "query layer: the host must answer {path} with A1 blocks only, before any fold: {block:?}"
+                );
+                assert!(
+                    !is_handoff_kind(&block.kind),
+                    "query layer: a handoff in the host's answer to {path}: {block:?}"
+                );
+            }
+        }
+        // Layer 2, the fold: real pages fetched WITHOUT an Attempt filter hold H13's handoffs
+        // (attempt_id null) and the cto Attempt's blocks; folded with attempt_id=A1 they keep
+        // exactly the blocks of A1.
+        let run_wide = FocusQuery {
+            run_id: run.clone(),
+            role: None,
+            role_epoch: None,
+            attempt_id: None,
+            session_id: None,
+            watermark: None,
+            limit: 2,
+        };
+        let s1_pages = raw_pages(&info, &FocusQuery::for_session(&run, &s1).with_limit(2))?;
+        let dev_e1_pages = raw_pages(
+            &info,
+            &FocusQuery::for_role_epoch(&run, "developer", 1).with_limit(2),
+        )?;
+        let run_pages = raw_pages(&info, &run_wide)?;
+        let has =
+            |pages: &[TimelinePage],
+             pred: &dyn Fn(&hoh_core::persistence::BlockDescriptor) -> bool| {
+                pages.iter().flat_map(|page| page.items.iter()).any(pred)
+            };
+        for (name, pages) in [
+            ("session S1", &s1_pages),
+            ("developer/epoch1", &dev_e1_pages),
+        ] {
+            assert!(
+                has(pages, &|b| b.seq == h1_seq && b.attempt_id.is_none()),
+                "fold layer: the unfiltered {name} pages must carry H13 h1 without attempt_id"
+            );
+        }
+        assert!(
+            has(&run_pages, &|b| b.attempt_id.as_deref()
+                == Some(a_cto.as_str())),
+            "fold layer: the run-wide pages must carry the cto Attempt's blocks"
+        );
+        // A copy of the run-wide pages in which every handoff carries the cto Attempt's id: a page
+        // the host never sends, so the fold alone must drop a handoff of another Attempt.
+        let mut mismatched_pages = run_pages.clone();
+        let mut relabelled = 0usize;
+        for block in mismatched_pages
+            .iter_mut()
+            .flat_map(|page| page.items.iter_mut())
+            .filter(|block| is_handoff_kind(&block.kind))
+        {
+            block.attempt_id = Some(a_cto.clone());
+            relabelled += 1;
+        }
+        assert!(relabelled >= 2, "fold layer: h1 and h2 relabelled");
+        for (name, pages, expected) in [
+            ("session S1", &s1_pages, Some(&s1_with_a1)),
+            ("developer/epoch1", &dev_e1_pages, Some(&dev_e1_with_a1)),
+            ("run-wide", &run_pages, None),
+            (
+                "run-wide with handoffs of the cto Attempt",
+                &mismatched_pages,
+                None,
+            ),
+        ] {
+            let folded = fold_focus_pages(pages, Some(a1.as_str()))?;
+            assert!(
+                folded.handoffs.is_empty(),
+                "fold layer: {name} pages folded with attempt_id=A1 kept handoffs: {:?}",
+                folded.handoffs
+            );
+            assert!(
+                !folded.blocks.is_empty(),
+                "fold layer: {name} kept no A1 block"
+            );
+            for block in &folded.blocks {
+                assert_eq!(
+                    block.attempt_id.as_deref(),
+                    Some(a1.as_str()),
+                    "fold layer: {name} pages folded with attempt_id=A1 kept another Attempt's block: {block:?}"
+                );
+            }
+            if let Some(expected) = expected {
+                assert_eq!(
+                    folded.blocks.iter().map(|b| b.seq).collect::<Vec<_>>(),
+                    expected.blocks.iter().map(|b| b.seq).collect::<Vec<_>>(),
+                    "fold layer: {name} pages folded with attempt_id=A1 differ from the host's A1 answer"
+                );
+            }
+        }
 
         // 3. Query the other role (`cto`, same agent `codex`, session S3): no mixing, empty handoffs.
         let cto_role = load_focus(&info, &FocusQuery::for_role_epoch(&run, "cto", 1))?;
