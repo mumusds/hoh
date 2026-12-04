@@ -150,10 +150,25 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> R {
     Ok(())
 }
 
-fn items(root: &Path) -> R<(Fns, Uses)> {
+/// The production persistence sources by path relative to `src/persistence` (DC-CR046e amendment 2:
+/// the guard reads these, and mutated copies of them in its own negative cases).
+type Sources = BTreeMap<PathBuf, String>;
+
+fn sources(root: &Path) -> R<Sources> {
     let mut files = Vec::new();
     rs_files(root, &mut files)?;
-    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            Ok((
+                path.strip_prefix(root)?.to_path_buf(),
+                std::fs::read_to_string(&path)?,
+            ))
+        })
+        .collect()
+}
+
+fn items(src: &Sources) -> R<(Fns, Uses)> {
     let impl_re = regex::Regex::new(
         r"\bimpl\b(?:<[^{;]*?>)?\s+(?:[\w:<>, ']+?\s+for\s+)?([A-Z]\w*)[^{;]*\{",
     )?;
@@ -161,8 +176,8 @@ fn items(root: &Path) -> R<(Fns, Uses)> {
     let use_re = regex::Regex::new(r"\buse\s+([^;]+);")?;
     let mut fns: Fns = BTreeMap::new();
     let mut uses = BTreeMap::new();
-    for path in files {
-        let rel = path.strip_prefix(root)?.with_extension("");
+    for (path, raw) in src {
+        let rel = path.with_extension("");
         let mut module: Vec<String> = rel
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -171,9 +186,8 @@ fn items(root: &Path) -> R<(Fns, Uses)> {
             module.pop();
         }
         let module = module.join("/");
-        let file = path.strip_prefix(root)?.to_string_lossy().into_owned();
-        let raw = std::fs::read_to_string(&path)?;
-        let code = without_test_items(&code_only(&raw));
+        let file = path.to_string_lossy().into_owned();
+        let code = without_test_items(&code_only(raw));
         let impls: Vec<(usize, usize, String)> = impl_re
             .captures_iter(&code)
             .map(|c| {
@@ -452,7 +466,7 @@ fn split_in(item: &Item) -> Option<String> {
 #[test]
 fn cr044_m4t02s3_300_get_run_call_chain_derives_the_guard_file_list() -> R {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
-    let (fns, uses) = items(&root)?;
+    let (fns, uses) = items(&sources(&root)?)?;
     let start: Key = ("commands".into(), "run_projection".into(), None);
     let chain = reachable(&start, &fns, &uses);
     let mut files = BTreeSet::new();
@@ -687,16 +701,13 @@ fn registered_sql(name: &str) -> Option<String> {
 
 /// Every persistence SQL text constant (`const NAME: &str = "SELECT ..";` or `"WITH ..`), by module
 /// (`a/b` as `items` names it) and name.
-fn sql_constants(root: &Path) -> R<BTreeMap<(String, String), String>> {
+fn sql_constants(src: &Sources) -> R<BTreeMap<(String, String), String>> {
     let constant = regex::Regex::new(
         r#"(?ms)^\s*(?:pub(?:\([^)]*\))?\s+)?const ([A-Z][A-Z0-9_]*): &str =\s*"((?:[^"\\]|\\.)*)";"#,
     )?;
-    let mut files = Vec::new();
-    rs_files(root, &mut files)?;
     let mut out = BTreeMap::new();
-    for path in files {
+    for (path, raw) in src {
         let mut module: Vec<String> = path
-            .strip_prefix(root)?
             .with_extension("")
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -704,8 +715,7 @@ fn sql_constants(root: &Path) -> R<BTreeMap<(String, String), String>> {
         if module.last().is_some_and(|m| m == "mod") {
             module.pop();
         }
-        let raw = std::fs::read_to_string(&path)?;
-        for found in constant.captures_iter(&raw) {
+        for found in constant.captures_iter(raw) {
             let text = unescape(&found[2]);
             if is_statement(&text) {
                 out.insert((module.join("/"), found[1].to_owned()), text);
@@ -838,9 +848,19 @@ fn listed_texts() -> R<BTreeSet<String>> {
 #[test]
 fn cr046e_get_run_statement_texts_are_listed() -> R {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
-    let (fns, uses) = items(&root)?;
-    let constants = sql_constants(&root)?;
-    let listed = listed_texts()?;
+    let wrong = text_guard(&sources(&root)?, &listed_texts()?)?;
+    assert!(
+        wrong.is_empty(),
+        "getRun statement texts:\n{}",
+        wrong.join("\n")
+    );
+    Ok(())
+}
+
+/// What the text guard finds wrong in the persistence sources `src`, given the listed texts.
+fn text_guard(src: &Sources, listed: &BTreeSet<String>) -> R<Vec<String>> {
+    let (fns, uses) = items(src)?;
+    let constants = sql_constants(src)?;
     let start: Key = ("commands".into(), "run_projection".into(), None);
     let mut holders = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -887,12 +907,7 @@ fn cr046e_get_run_statement_texts_are_listed() -> R {
     for sql in listed.difference(&seen) {
         wrong.push(format!("listed but no getRun function holds it: {sql:?}"));
     }
-    assert!(
-        wrong.is_empty(),
-        "getRun statement texts:\n{}",
-        wrong.join("\n")
-    );
-    Ok(())
+    Ok(wrong)
 }
 
 /// The text guard's own negative cases: a literal, a constant, a registered statement, a
@@ -942,4 +957,209 @@ fn cr046e_statement_texts_are_exact_and_refuse_built_sql() {
     ));
     assert!(imports_self("super::closing::{self,Round}", "closing"));
     assert!(!imports_self("super::closing::{Round,current}", "closing"));
+}
+
+/// One edit of a guard mutant: in `file`, `anchor` (which must occur) becomes `with`.
+type Edit = (&'static str, &'static str, &'static str);
+
+/// A new read of getRun's path, as the round-3 reviewer's mutants add it (closing.rs).
+const PROBE_FN: &str = "\n/// Guard mutant: a read on getRun's path.\npub(super) fn probe_cr046e(conn: &Connection, run_id: &str) -> Result<i64, PersistError> {\n    conn.query_row(\"SELECT count(*) FROM runs WHERE run_id = ?1\", params![run_id], |r| r.get(0))\n        .map_err(sqlite_error)\n}\n";
+/// Where closing.rs's production items end.
+const CLOSING_TAIL: &str = "\n#[cfg(test)]\npub(super) mod tests;\n";
+const QUESTIONS_USE: &str = "use super::blockers::{self, Claims};\n";
+const TASK_QUESTION: &str = "    let refusal = refused.contains(task);\n";
+const COMMANDER: &str = "    let seq = asked_seq(conn, run_id, decision_id)?;\n";
+const MS4_FROM: &str = "            \"SELECT count(*) FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) \\\n             AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3\",\n";
+const MS4_TO: &str = "            &(\"SELECT count(*) FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) \\\n             AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3\"\n                .to_owned()\n                + \" AND seq > 0\"),\n";
+
+/// DC-CR046e amendment 2 (M4-T06 S3 fix3, M4T06S3-300): the text guard fails CLOSED. Every
+/// mutant below adds a statement that is in no list to a function of getRun's path, in a form the
+/// round-3 guard skipped or could not parse; the guard must report each, and must report nothing
+/// for the unmutated sources. MS4 and MS6 are the round-3 reviewer's (both stayed green in the
+/// static guard and in the state matrix); the path call is the reviewer's control MS0.
+#[test]
+fn cr046e_amendment2_the_text_guard_fails_closed_on_every_bypass_form() -> R {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence");
+    let base = sources(&root)?;
+    let listed = listed_texts()?;
+    let clean = text_guard(&base, &listed)?;
+    assert!(clean.is_empty(), "unmutated: {clean:#?}");
+    let mutants: Vec<(&str, Vec<Edit>)> = vec![
+        (
+            "MS4: + suffix on a listed statement (reviewer)",
+            vec![("team.rs", MS4_FROM, MS4_TO)],
+        ),
+        (
+            "MS6: a re-exported helper in the Commander branch (reviewer)",
+            vec![(
+                "questions.rs",
+                COMMANDER,
+                "    let _details = super::consult::task_details(conn, decision_id).ok();\n    let seq = asked_seq(conn, run_id, decision_id)?;\n",
+            )],
+        ),
+        (
+            "MS0: a path call (reviewer's control)",
+            vec![
+                ("closing.rs", CLOSING_TAIL, "PROBE_FN"),
+                (
+                    "questions.rs",
+                    TASK_QUESTION,
+                    "    let refusal = refused.contains(task);\n    let _probe = super::closing::probe_cr046e(conn, run_id)?;\n",
+                ),
+            ],
+        ),
+        (
+            "alias: use .. as ..",
+            vec![
+                ("closing.rs", CLOSING_TAIL, "PROBE_FN"),
+                (
+                    "questions.rs",
+                    QUESTIONS_USE,
+                    "use super::blockers::{self, Claims};\nuse super::closing::probe_cr046e as probe_count;\n",
+                ),
+                (
+                    "questions.rs",
+                    TASK_QUESTION,
+                    "    let refusal = refused.contains(task);\n    let _probe = probe_count(conn, run_id)?;\n",
+                ),
+            ],
+        ),
+        (
+            "glob: use super::closing::*",
+            vec![
+                ("closing.rs", CLOSING_TAIL, "PROBE_FN"),
+                (
+                    "questions.rs",
+                    QUESTIONS_USE,
+                    "use super::blockers::{self, Claims};\n#[allow(unused_imports)]\nuse super::closing::*;\n",
+                ),
+                (
+                    "questions.rs",
+                    TASK_QUESTION,
+                    "    let refusal = refused.contains(task);\n    let _probe = probe_cr046e(conn, run_id)?;\n",
+                ),
+            ],
+        ),
+        (
+            "re-export: pub(super) use in another module",
+            vec![
+                ("closing.rs", CLOSING_TAIL, "PROBE_FN"),
+                (
+                    "consult.rs",
+                    "pub(super) use listing::task_details;\n",
+                    "pub(super) use listing::task_details;\npub(super) use super::closing::probe_cr046e;\n",
+                ),
+                (
+                    "questions.rs",
+                    COMMANDER,
+                    "    let _probe = super::consult::probe_cr046e(conn, run_id)?;\n    let seq = asked_seq(conn, run_id, decision_id)?;\n",
+                ),
+            ],
+        ),
+        (
+            "imported constant",
+            vec![
+                (
+                    "closing.rs",
+                    CLOSING_TAIL,
+                    "\npub(super) const PROBE_SQL: &str = \"SELECT count(*) FROM runs WHERE run_id = ?1\";\n\n#[cfg(test)]\npub(super) mod tests;\n",
+                ),
+                (
+                    "questions.rs",
+                    QUESTIONS_USE,
+                    "use super::blockers::{self, Claims};\nuse super::closing::PROBE_SQL;\n",
+                ),
+                (
+                    "questions.rs",
+                    TASK_QUESTION,
+                    "    let refusal = refused.contains(task);\n    let _probe: i64 = conn.query_row(PROBE_SQL, params![run_id], |r| r.get(0)).map_err(sqlite_error)?;\n",
+                ),
+            ],
+        ),
+        (
+            "+ on a listed literal",
+            vec![(
+                "questions.rs",
+                TASK_QUESTION,
+                "    let refusal = refused.contains(task);\n    let _probe: i64 = conn.query_row(&(String::from(\"SELECT state FROM candidates WHERE candidate_id = ?1\") + \" OR 1\"), params![task], |r| r.get(0)).map_err(sqlite_error)?;\n",
+            )],
+        ),
+        (
+            "format! around a listed literal",
+            vec![(
+                "questions.rs",
+                TASK_QUESTION,
+                "    let refusal = refused.contains(task);\n    let _probe: i64 = conn.query_row(&format!(\"{}{}\", \"SELECT state FROM candidates WHERE candidate_id = ?1\", \" OR 1\"), params![task], |r| r.get(0)).map_err(sqlite_error)?;\n",
+            )],
+        ),
+        (
+            "a variable",
+            vec![(
+                "questions.rs",
+                TASK_QUESTION,
+                "    let refusal = refused.contains(task);\n    let probe = [\"sel\", \"ect 1\"].concat();\n    let _probe: i64 = conn.query_row(&probe, [], |r| r.get(0)).map_err(sqlite_error)?;\n",
+            )],
+        ),
+        (
+            "a function value",
+            vec![
+                ("closing.rs", CLOSING_TAIL, "PROBE_FN"),
+                (
+                    "questions.rs",
+                    TASK_QUESTION,
+                    "    let refusal = refused.contains(task);\n    let probe = super::closing::probe_cr046e;\n    let _probe = probe(conn, run_id)?;\n",
+                ),
+            ],
+        ),
+        (
+            "a method name of two impls",
+            vec![
+                (
+                    "closing.rs",
+                    CLOSING_TAIL,
+                    "\npub(super) struct Probe;\nimpl Probe {\n    pub(super) fn probe_rows(&self, conn: &Connection) -> rusqlite::Result<i64> {\n        conn.query_row(\"SELECT count(*) FROM runs\", [], |r| r.get(0))\n    }\n}\n\n#[cfg(test)]\npub(super) mod tests;\n",
+                ),
+                (
+                    "blockers.rs",
+                    "impl Claims {\n",
+                    "impl Claims {\n    pub(super) fn probe_rows(&self, _conn: &Connection) -> rusqlite::Result<i64> {\n        Ok(0)\n    }\n\n",
+                ),
+                (
+                    "questions.rs",
+                    TASK_QUESTION,
+                    "    let refusal = refused.contains(task);\n    let _probe = super::closing::Probe.probe_rows(conn).map_err(sqlite_error)?;\n",
+                ),
+            ],
+        ),
+    ];
+    let mut passed = Vec::new();
+    for (name, edits) in &mutants {
+        let mut src = base.clone();
+        for (file, anchor, with) in edits {
+            let with = if *with == "PROBE_FN" {
+                format!("{PROBE_FN}{CLOSING_TAIL}")
+            } else {
+                (*with).to_owned()
+            };
+            let text = src
+                .get_mut(Path::new(file))
+                .ok_or(format!("{name}: no {file}"))?;
+            assert_eq!(
+                text.matches(anchor).count(),
+                1,
+                "{name}: anchor in {file}: {anchor:?}"
+            );
+            *text = text.replacen(anchor, &with, 1);
+        }
+        let wrong = text_guard(&src, &listed)?;
+        eprintln!("{name}: {wrong:#?}");
+        if wrong.is_empty() {
+            passed.push(*name);
+        }
+    }
+    assert!(
+        passed.is_empty(),
+        "the text guard passed these mutants: {passed:#?}"
+    );
+    Ok(())
 }
