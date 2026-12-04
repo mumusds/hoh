@@ -835,9 +835,13 @@ fn register_problems(conn: &Connection, texts: &[Executed]) -> Vec<String> {
 /// ADR-044 §13 item 3: what is wrong with running on SQLite `version`: anything but the version the opcode, function
 /// and virtual-table tables were read from.
 fn version_problems(version: &str) -> Vec<String> {
-    // S1 red: the version check is not written yet.
-    let _ = version;
-    Vec::new()
+    if version == SQLITE_VERSION {
+        return Vec::new();
+    }
+    vec![format!(
+        "SQLite {version:?}, not {SQLITE_VERSION}: a rusqlite or libsqlite3-sys change is a TCB change (two \
+         reviewers), and the opcode, function and virtual-table tables are read again from its sqlite3.c"
+    )]
 }
 
 /// ADR-044 §13 item 3: the bundled SQLite is the version the tables were read from; any other version is refused.
