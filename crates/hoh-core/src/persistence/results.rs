@@ -520,6 +520,16 @@ pub struct ResultView {
 }
 
 /// [`ResultView`] of run `run_id` as of event `seq`.
+/// The first column of every row `sql` (one parameter, `key`) yields: an SQL helper of getRun's static
+/// guard (its callers pass whole statement texts, DC-CR046e amendment 2).
+fn ids(conn: &Connection, sql: &str, key: &str) -> Result<Vec<String>, PersistError> {
+    let mut statement = conn.prepare(sql).map_err(sqlite_error)?;
+    let rows = statement
+        .query_map(params![key], |r| r.get(0))
+        .map_err(sqlite_error)?;
+    rows.collect::<Result<_, _>>().map_err(sqlite_error)
+}
+
 pub(super) fn view(conn: &Connection, run_id: &str, seq: i64) -> Result<ResultView, PersistError> {
     let (state, blocked, spec): (String, Option<String>, Option<(String, i64)>) = conn
         .query_row(
@@ -550,19 +560,14 @@ pub(super) fn view(conn: &Connection, run_id: &str, seq: i64) -> Result<ResultVi
     let (spec_revision, accepted, required) = match &spec {
         None => (None, Vec::new(), Vec::new()),
         Some((spec_id, revision)) => {
-            let ids = |sql: &str, key: &str| -> Result<Vec<String>, PersistError> {
-                let mut statement = conn.prepare(sql).map_err(sqlite_error)?;
-                let rows = statement
-                    .query_map(params![key], |r| r.get(0))
-                    .map_err(sqlite_error)?;
-                rows.collect::<Result<_, _>>().map_err(sqlite_error)
-            };
             let required = ids(
+                conn,
                 "SELECT requirement_id FROM requirements WHERE spec_id = ?1 ORDER BY requirement_id",
                 spec_id,
             )?;
             let mut passed = std::collections::BTreeSet::new();
             for candidate in ids(
+                conn,
                 "SELECT candidate_id FROM candidates WHERE run_id = ?1 AND state = 'ACCEPTED' \
                  ORDER BY candidate_id",
                 run_id,
