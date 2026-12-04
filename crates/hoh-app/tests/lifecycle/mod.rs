@@ -1,8 +1,9 @@
 //! AC-015-04 / TEST-015-04, M4-T07 S2. The outer terminal is this process's vt100 parse of the PTY
-//! byte stream. The baseline is the stream before `hoh` is spawned. A normal exit is compared on
-//! the whole stream up to the sentinel. A failure exit is compared on the bytes before an explicit
-//! diagnostic marker (or the whole stream when that exit prints none) and rejects controls after
-//! the final cursor show.
+//! byte stream. The baseline is the stream before `hoh` is spawned. A normal exit is the whole
+//! drained output written before the sentinel: the emulator reads every byte of it, and the bytes
+//! after the final cursor show up to that sentinel are empty (T07S2-300). A failure exit stops at
+//! the first byte of the diagnostic the product writes, and refuses anything between the final
+//! cursor show and that byte.
 
 use super::pty::{self, Hoh, Pty, R, exit_within, spawn_in};
 use super::{Project, hosts_of};
@@ -92,7 +93,7 @@ fn count_mode(modes: &[Mode], mode: u16, high: bool) -> usize {
         .count()
 }
 
-/// A normal exit: every byte `hoh` wrote, up to a sentinel painted afterwards (T07S2-201).
+/// A normal exit: every byte drained before the sentinel. No control cuts this slice (T07S2-300).
 fn whole_before_sentinel(hoh: &[u8]) -> &[u8] {
     match find_slice(hoh, SENTINEL.as_bytes()) {
         Some(at) => &hoh[..at],
@@ -100,47 +101,26 @@ fn whole_before_sentinel(hoh: &[u8]) -> &[u8] {
     }
 }
 
-/// A failure exit's sample ends at `marker` when this exit prints one. The marker is the first
-/// byte of the diagnostic, not a guess that teardown contains only CSI.
+/// A failure exit's sample ends at the first byte of the diagnostic this exit writes.
 fn sample_at_diagnostic<'a>(hoh: &'a [u8], marker: &str) -> R<&'a [u8]> {
     let at = find_slice(hoh, marker.as_bytes())
         .ok_or_else(|| format!("diagnostic {marker:?} missing"))?;
     Ok(&hoh[..at])
 }
 
-/// Bytes through the final cursor show, plus one settle CAN. A later exit line is text on the
-/// restored screen; it is not part of the round trip. An `ESC` there is refused separately.
-fn teardown_prefix(sample: &[u8]) -> R<&[u8]> {
+/// The sample boundary is the sentinel or the diagnostic's first byte. The final cursor show is
+/// the last byte of that sample: a CR, LF, TAB, plain byte or ESC after it is refused (T07S2-300).
+fn assert_show_ends_the_sample(sample: &[u8]) -> R<()> {
     let at = sample
         .windows(SHOW_CURSOR.len())
         .rposition(|w| w == SHOW_CURSOR)
         .ok_or("no final cursor show")?;
-    let mut end = at + SHOW_CURSOR.len();
-    if sample.get(end) == Some(&0x18) {
-        end += 1;
+    let after = &sample[at + SHOW_CURSOR.len()..];
+    if after.is_empty() {
+        return Ok(());
     }
-    Ok(&sample[..end])
-}
-
-/// After the final cursor show, one CAN is the settle of a cut frame. Any other C0 or ESC is an
-/// extra control (T07S2-201): `ESC M` after show must not be dropped.
-fn assert_no_extra_controls(sample: &[u8]) -> R<()> {
-    let at = sample
-        .windows(SHOW_CURSOR.len())
-        .rposition(|w| w == SHOW_CURSOR)
-        .ok_or("no final cursor show")?;
-    let mut after = &sample[at + SHOW_CURSOR.len()..];
-    if after.first() == Some(&0x18) {
-        after = &after[1..];
-    }
-    if after
-        .iter()
-        .any(|&b| b == 0x1b || (b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t'))
-    {
-        let shown: String = after.iter().map(|b| format!("\\x{b:02x}")).collect();
-        return Err(format!("extra controls after the final cursor show: {shown}").into());
-    }
-    Ok(())
+    let shown: String = after.iter().map(|b| format!("\\x{b:02x}")).collect();
+    Err(format!("bytes between the final cursor show and the sample boundary: {shown}").into())
 }
 
 fn parser(bytes: &[u8]) -> R<vt100::Parser> {
@@ -416,8 +396,10 @@ fn assert_round_trip(full: &[u8], seed_len: usize, sample: &[u8]) -> R<()> {
             .rposition(|w| w == SHOW_CURSOR)
             .map(|i| &sample[i + SHOW_CURSOR.len()..])
             .unwrap_or(sample);
+        let end = &sample[sample.len().saturating_sub(48)..];
+        let end_hex: String = end.iter().map(|b| format!("\\x{b:02x}")).collect();
         return Err(format!(
-            "cursor after teardown is {arow},{acol}, baseline {brow},{bcol}, tail {:?}",
+            "cursor after teardown is {arow},{acol}, baseline {brow},{bcol}, tail {:?}, end {end_hex}",
             String::from_utf8_lossy(tail)
         )
         .into());
@@ -500,14 +482,17 @@ fn joined<'a>(full: &'a [u8], seed_len: usize, sample: &'a [u8]) -> Vec<u8> {
     out
 }
 
-/// Mouse pairing, idle outer terminal, and the round trip of `sample`.
-fn assert_restored(full: &[u8], seed_len: usize, hoh: &[u8], sample: &[u8]) -> R<()> {
-    let modes = assert_one_leave(hoh)?;
-    assert_exact_start_reset(hoh)?;
+/// Mouse pairing, the idle outer terminal, and the round trip, all over the whole `sample`.
+///
+/// Nothing is cut at the cursor show. The emulator's cursor row, column and modes are that parse,
+/// and the bytes after the final show up to the sample boundary are empty (T07S2-300).
+fn assert_restored(full: &[u8], seed_len: usize, sample: &[u8]) -> R<()> {
+    let modes = assert_one_leave(sample)?;
+    assert_exact_start_reset(sample)?;
     assert_mouse_paired(&modes)?;
-    let prefix = teardown_prefix(sample)?;
-    assert_round_trip(full, seed_len, prefix)?;
-    assert_terminal_idle(&joined(full, seed_len, prefix))?;
+    assert_round_trip(full, seed_len, sample)?;
+    assert_terminal_idle(&joined(full, seed_len, sample))?;
+    assert_show_ends_the_sample(sample)?;
     Ok(())
 }
 
@@ -523,8 +508,7 @@ fn finish_clean(decsc: bool) -> R<()> {
     let hoh = hoh_bytes(&held);
     let sample = whole_before_sentinel(&hoh);
     // Pairing first: a cut frame that also leaves a second CAN still fails on 1006l (T07S2-200).
-    assert_restored(&full, held.seed_len, &hoh, sample)?;
-    assert_no_extra_controls(sample)?;
+    assert_restored(&full, held.seed_len, sample)?;
     assert_stty(&held)?;
     paint_sentinel(&held.pty)?;
     assert_sentinel_visible(&held.pty.output())?;
@@ -560,12 +544,13 @@ fn test_015_04_leftover_alt_resets_mouse_and_paste_only() -> R {
     let full = held.pty.output();
     let hoh = hoh_bytes(&held);
     // Not the seeded row-r fixture: the primary cursor is wherever the leftover process left it.
-    // Pairing, the exact start reset, idle and extra controls still apply (T07S2-201, T07S2-202).
+    // Pairing, the exact start reset and idle still apply, on the whole pre-sentinel stream,
+    // which ends at the final cursor show (T07S2-201, T07S2-202, T07S2-300).
     let sample = whole_before_sentinel(&hoh);
-    let modes = assert_one_leave(&hoh)?;
-    assert_exact_start_reset(&hoh)?;
+    let modes = assert_one_leave(sample)?;
+    assert_exact_start_reset(sample)?;
     assert_mouse_paired(&modes)?;
-    assert_no_extra_controls(sample)?;
+    assert_show_ends_the_sample(sample)?;
     let joined = joined(&full, held.seed_len, sample);
     assert_terminal_idle(&joined)?;
     // Entry termios, not the termios from before the leftover process.
@@ -594,11 +579,10 @@ fn signal_exit(signal: Signal, want: i32) -> R<()> {
     }
     let full = held.pty.output();
     let hoh = hoh_bytes(&held);
-    // A signal prints no diagnostic. The sample is the whole stream, and controls after show fail.
+    // A signal prints no diagnostic. The sample is the whole stream and ends at the cursor show.
     let sample = whole_before_sentinel(&hoh);
     // Pairing first: a cut frame that also leaves a second CAN still fails on 1006l (T07S2-200).
-    assert_restored(&full, held.seed_len, &hoh, sample)?;
-    assert_no_extra_controls(sample)?;
+    assert_restored(&full, held.seed_len, sample).map_err(|e| format!("{signal:?}: {e}"))?;
     assert_stty(&held)?;
     paint_sentinel(&held.pty)?;
     assert_sentinel_visible(&held.pty.output())?;
@@ -637,11 +621,12 @@ fn test_015_04_exit_codes_for_detach_signals_panic_and_io() -> R {
     if message < left.end {
         return Err("panic text was written before 1049l".into());
     }
-    // The panic hook's text starts at `thread '`, after the restore.
-    let sample = sample_at_diagnostic(&hoh, "thread '")?;
+    // The panic hook writes a leading newline, then `thread '`. Raw mode is already off, so the
+    // PTY turns that newline into CR LF. That CR is the diagnostic's first byte on the drained
+    // stream (T07S2-300), not a byte of the teardown.
+    let sample = sample_at_diagnostic(&hoh, "\r\nthread '")?;
     // Pairing first: a cut frame that also leaves a second CAN still fails on 1006l (T07S2-200).
-    assert_restored(&full, held.seed_len, &hoh, sample)?;
-    assert_no_extra_controls(sample)?;
+    assert_restored(&full, held.seed_len, sample).map_err(|e| format!("panic: {e}"))?;
     let screen = parser(&full)?.screen().contents();
     if !screen.contains("HOH_DEBUG_TUI_PANIC") {
         return Err(format!("panic text was swallowed\n{screen}").into());
@@ -671,8 +656,7 @@ fn test_015_04_exit_codes_for_detach_signals_panic_and_io() -> R {
     }
     let sample = sample_at_diagnostic(&hoh, "hoh：")?;
     // Pairing first: a cut frame that also leaves a second CAN still fails on 1006l (T07S2-200).
-    assert_restored(&full, held.seed_len, &hoh, sample)?;
-    assert_no_extra_controls(sample)?;
+    assert_restored(&full, held.seed_len, sample).map_err(|e| format!("init-fail: {e}"))?;
     let screen = parser(&full)?.screen().contents();
     if !screen.contains("HOH_DEBUG_TUI_INIT_FAIL") {
         return Err(format!("init-fail diagnostic was swallowed\n{screen}").into());
@@ -700,8 +684,7 @@ fn test_015_04_exit_codes_for_detach_signals_panic_and_io() -> R {
     // Cut-frame teardown is parsed with ESC restart and CAN to ground, then paired (T07S2-200).
     let sample = sample_at_diagnostic(&hoh, "hoh：")?;
     // Pairing first: a cut frame that also leaves a second CAN still fails on 1006l (T07S2-200).
-    assert_restored(&full, held.seed_len, &hoh, sample)?;
-    assert_no_extra_controls(sample)?;
+    assert_restored(&full, held.seed_len, sample).map_err(|e| format!("partial: {e}"))?;
     let screen = parser(&full)?.screen().contents();
     if !screen.contains("HOH_DEBUG_TUI_PARTIAL_OUTPUT") {
         return Err(format!("partial-output diagnostic was swallowed\n{screen}").into());
@@ -758,8 +741,7 @@ fn test_015_04_signal_plus_io_keeps_the_signal_code() -> R {
     let full = pty.output();
     let hoh = full.get(seed_len..).unwrap_or_default().to_vec();
     let sample = whole_before_sentinel(&hoh);
-    assert_restored(&full, seed_len, &hoh, sample)?;
-    assert_no_extra_controls(sample)?;
+    assert_restored(&full, seed_len, sample)?;
     if pty.stty()? != entry {
         return Err("stty changed".into());
     }
@@ -804,8 +786,8 @@ fn sql_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-/// One attached exit against a RUNNING run. `diagnostic` is the failure sample's marker;
-/// `None` compares the whole stream and still rejects controls after the final cursor show.
+/// One attached exit against a RUNNING run. `diagnostic` is the failure sample's first byte;
+/// `None` compares the whole stream. Either way the final cursor show ends the sample.
 fn attached_exit(
     world: &super::world::World,
     run: &str,
@@ -851,8 +833,8 @@ fn attached_exit(
         Some(marker) => sample_at_diagnostic(hoh, marker)?,
         None => whole_before_sentinel(hoh),
     };
-    assert_restored(&full, seed_len, hoh, sample)?;
-    assert_no_extra_controls(sample)?;
+    assert_restored(&full, seed_len, sample)
+        .map_err(|e| format!("attached want {want} diagnostic {diagnostic:?}: {e}"))?;
     paint_sentinel(&pty)?;
     assert_sentinel_visible(&pty.output())?;
     Ok(())
@@ -1005,7 +987,7 @@ fn test_015_04_background_run_has_no_pause_or_cancel_and_a_new_client_can_query(
         &run,
         &[("HOH_DEBUG_TUI_PANIC", "1")],
         101,
-        Some("thread '"),
+        Some("\r\nthread '"),
         |pty: &mut Pty, _child| {
             pty.wait_for("HOH_DEBUG_TUI_PANIC", 0, WAIT)?;
             Ok(())

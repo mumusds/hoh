@@ -244,7 +244,14 @@ pub fn close(out: &mut impl Write, steps: &Steps) -> io::Result<()> {
     send(out, &steps.off_m1000, M1000_OFF)?;
     send(out, &steps.paste_off, &ansi(DisableBracketedPaste))?;
     send(out, &steps.leave_screen, &ansi(LeaveAlternateScreen))?;
-    send(out, &steps.show, &ansi(Show))
+    send(out, &steps.show, &ansi(Show))?;
+    // The leading CAN already ended a cut frame. The flag stays set through the teardown so a
+    // step can still see it, then drops: a later settle must not write a second CAN after the
+    // cursor show (T07S2-300).
+    if steps.frame.is_cut() {
+        steps.frame.cut.store(false, Ordering::SeqCst);
+    }
+    Ok(())
 }
 
 /// Before text that is not ours goes to the terminal: a CAN if a sequence was cut short (best effort).
