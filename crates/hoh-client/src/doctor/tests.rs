@@ -6,6 +6,7 @@ use hoh_agents::compat::{
     Agent, AgentEntry, CompatManifest, SUITE_SET_SHA256, Suite, SuiteStatus, Transport,
 };
 use hoh_agents::probe::Captured;
+use hoh_core::staffing::Compat;
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt;
 
@@ -326,15 +327,49 @@ fn the_remedy_keeps_the_compat_suites_note_when_the_login_has_one_too() {
     // M1QA-09: an agent both logged out and of an unknown protocol gets both notes; before, the login's replaced the
     // compat suite's.
     let login = "运行 codex login 登录".to_owned();
-    let both = remedy(Protocol::Unknown, Some(login.clone())).unwrap_or_default();
+    let pending = Compat::Pending("the compat manifest has no entry for codex".to_owned());
+    let both = remedy(Protocol::Unknown, &pending, Some(login.clone())).unwrap_or_default();
     assert!(both.contains(&login), "{both}");
     assert!(both.contains("兼容套件"), "{both}");
     assert_eq!(
-        remedy(Protocol::Compatible, Some(login.clone())),
+        remedy(Protocol::Compatible, &Compat::Verified, Some(login.clone())),
         Some(login)
     );
-    assert!(remedy(Protocol::Unknown, None).is_some_and(|n| n.contains("兼容套件")));
-    assert_eq!(remedy(Protocol::Compatible, None), None);
+    assert!(remedy(Protocol::Unknown, &pending, None).is_some_and(|n| n.contains("兼容套件")));
+    assert_eq!(remedy(Protocol::Compatible, &Compat::Verified, None), None);
+}
+
+#[test]
+fn only_a_pending_implementation_is_told_the_suite_runs_in_the_maintenance_window() {
+    // docs/adr/ADR-043.md decision 5 ("Failed/Undecided 显示实际失败/未知，不反复假报待自动重试") and ADR-030 decision 10
+    // (the same identity's FAIL or undecided suite is not run again; another identity or HoH build is): a pending
+    // implementation is told the host runs the suite once no write lease holds; one the suite failed or could not
+    // decide is told what makes it run again, never that it will run by itself.
+    let pending =
+        remedy(Protocol::Unknown, &Compat::Pending("x".to_owned()), None).unwrap_or_default();
+    assert!(
+        pending.contains("没有写租约时自动运行兼容套件"),
+        "{pending}"
+    );
+    for verdict in [
+        Compat::Failed("f".to_owned()),
+        Compat::Undecided("u".to_owned()),
+    ] {
+        for login in [None, Some("运行 codex login 登录".to_owned())] {
+            let note = remedy(Protocol::Unknown, &verdict, login.clone()).unwrap_or_default();
+            assert!(
+                !note.contains("没有写租约时自动运行兼容套件") && !note.contains("即登记该版本"),
+                "{verdict:?}: {note}"
+            );
+            assert!(
+                note.contains("不再自动运行兼容套件") && note.contains("换用其他版本"),
+                "{verdict:?}: {note}"
+            );
+            if let Some(login) = login {
+                assert!(note.contains(&login), "{note}");
+            }
+        }
+    }
 }
 
 /// Every required public case of `transport`'s active family of this build's table, each `status`.
