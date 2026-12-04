@@ -190,8 +190,8 @@ fn shaped_fixture(mode: &str, release: &Path) -> R<String> {
 /// variant): in each mode the final answer's frame carries a key outside its family's reviewed keys. The writer stores
 /// one diagnostic naming the key (never its value) and one gap on the answer's block with the attempt's identity; the
 /// block is never complete; a streamed answer's committed prefix is readable before the attempt ends, its held tail is
-/// never published; the rest of the turn is stored and the attempt ends normally. A reopened store keeps every row,
-/// and a replay of the same frames through the same guarded core adds none.
+/// never published; the rest of the turn is stored and the attempt ends normally. A reopened store keeps every row in
+/// all four modes; in Claude and exec a replay of the same frames through the same guarded core adds none.
 #[tokio::test]
 async fn test_011_05_unreviewed_shapes_persist_as_gaps_and_survive_reopen_through_product_runner()
 -> R {
@@ -371,15 +371,17 @@ async fn test_011_05_unreviewed_shapes_persist_as_gaps_and_survive_reopen_throug
         host.shutdown().await;
         world.stop_fakes()?;
         let summary = outcome?;
+        // T11S1F-102: every mode's rows survive a reopen of the store, the coalesced App Server and Pi parts too.
+        let before = persisted(&project, attempt)?;
+        let store = hoh_core::persistence::Store::open(&db(&project), world.config().store)?;
+        assert_eq!(
+            persisted(&project, attempt)?,
+            before,
+            "{mode}: reopening changes no row"
+        );
         if matches!(mode, "claude" | "codex-exec") {
-            // No coalescing in these modes: the offline guarded core gives the product's part identities.
-            let before = persisted(&project, attempt)?;
-            let store = hoh_core::persistence::Store::open(&db(&project), world.config().store)?;
-            assert_eq!(
-                persisted(&project, attempt)?,
-                before,
-                "{mode}: reopening changes no row"
-            );
+            // No coalescing in these modes: the offline guarded core gives the product's part identities, so the same
+            // frames replay through it into the same writer (the offline core and a direct writer call, not the runner).
             let file = world.bin().join(if mode == "claude" {
                 "claude.d/public.jsonl"
             } else {
@@ -413,13 +415,13 @@ async fn test_011_05_unreviewed_shapes_persist_as_gaps_and_survive_reopen_throug
                     "{mode}: a replayed part is stored again"
                 );
             }
-            drop(store);
             assert_eq!(
                 persisted(&project, attempt)?,
                 before,
                 "{mode}: a replay adds no row"
             );
         }
+        drop(store);
         summaries.push((mode, summary));
     }
     for (mode, summary) in &summaries {
@@ -587,8 +589,9 @@ say({'type':'result','uuid':'ka-done','subtype':'success','is_error':False,'resu
 /// TEST-011-05 (the field table's "auto_retry 只保留活动标记"; Pi's `agent_end` is not the end): pi 1.5.0's recorded
 /// 429 turn (`_provider-faults/pi/1.5.0/rpc-fault-429-retry-after`, replayed record by record) retries three times.
 /// Held after its last `auto_retry_end`, every retry activity is stored and current while the attempt still runs
-/// and no stream-end gap exists; cut there instead (the stream ends before `agent_settled`), the attempt fails and
-/// the writer stores the `native_stream_unfinished` gap with the attempt's identity.
+/// and no stream-end gap exists; released, pi settles on the recorded 429 and the attempt fails with that error's
+/// provider class, never a stream-end gap; cut there instead (the stream ends before `agent_settled`), the attempt
+/// fails and the writer stores the `native_stream_unfinished` gap with the attempt's identity.
 #[tokio::test]
 async fn test_011_05_pi_retry_is_not_settled_through_product_runner() -> R {
     let recorded = std::fs::read_to_string(format!(
@@ -605,6 +608,17 @@ async fn test_011_05_pi_retry_is_not_settled_through_product_runner() -> R {
         .rposition(|l| kind(l) == Some(json!("auto_retry_end")))
         .ok_or("no auto_retry_end")?;
     assert_eq!(kind(lines[last_end + 1]), Some(json!("agent_settled")));
+    // The provider error the recorded turn stops with (its final assistant message), and its class.
+    let error = lines
+        .iter()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|f| f["type"] == "message_end" && f["message"]["role"] == "assistant")
+        .and_then(|f| f["message"]["errorMessage"].as_str().map(str::to_owned))
+        .ok_or("no final provider error")?;
+    assert!(error.starts_with("429 "), "{error}");
+    let class = hoh_agents::pi::error_class(&error);
+    assert_eq!(class, "PERMANENT_EXTERNAL");
     let attempt = "RETRY/attempt-1";
     for cut in [false, true] {
         let world = World::new()?;
@@ -695,6 +709,17 @@ async fn test_011_05_pi_retry_is_not_settled_through_product_runner() -> R {
                     Duration::from_secs(30),
                 )
                 .await?;
+                // T11S1F-103: pi settled on the recorded 429: the attempt fails with that error's provider class.
+                assert_eq!(
+                    query(&project, &format!("SELECT state||'/'||coalesce(failure_reason,'') FROM attempts WHERE attempt_id='{attempt}'"))?,
+                    format!("FAILED/{class}"),
+                    "the recorded provider error ends the turn"
+                );
+                let failed: Vec<(Value, Value)> = attempt_events(&project, attempt, "adapter.turn_failed")?
+                    .into_iter()
+                    .map(|p| (p["reason"].clone(), p["errorMessage"].clone()))
+                    .collect();
+                assert_eq!(failed, vec![(json!(class), json!(error))], "the final error is kept with its class");
                 assert_eq!(query(&project, &unfinished)?, "0", "pi settled: no unfinished gap");
             }
             R::Ok(())
