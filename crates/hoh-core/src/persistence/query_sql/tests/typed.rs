@@ -166,6 +166,35 @@ pub(super) fn wrong_verdicts(
     wrong
 }
 
+/// TS1-R-100: a REGISTER-like source still checks code following each UTF-8 char literal.
+#[test]
+fn ts1_r100_g2_keeps_register_tokens_after_unicode_chars() {
+    for ch in [
+        "'é'",
+        "'中'",
+        "'🦀'",
+        "'x'",
+        r"'\n'",
+        r"'\''",
+        r"'\u{4e2d}'",
+    ] {
+        let source = format!(
+            "const TAG: char = {ch}; fn paths() {{ let sql = if cfg!(test) {{ \"SELECT 1\" }} else {{ \"SELECT 2\" }}; }}"
+        );
+        let problems = register_file_problems("register_fixture.rs", &source, &[]);
+        println!("TS1-R-100 {ch}: {problems:?}");
+        assert_eq!(
+            problems,
+            ["register_fixture.rs: `cfg!` makes the file build-dependent"],
+            "the char literal must not hide trailing REGISTER code: {ch}"
+        );
+        let plain = format!("const TAG: char = {ch}; const SQL: &str = \"SELECT 1\";");
+        assert!(register_file_problems("register_fixture.rs", &plain, &[]).is_empty());
+        assert!(lex(&plain).contains(&Tok::Str("\"SELECT 1\"".to_owned())));
+    }
+    assert!(lex("fn read<'a>(x: &'a str) {}").contains(&Tok::Word("'a".to_owned())));
+}
+
 // ---- Part 1: read_sql.rs is D2's template ----------------------------------------------------------------------
 
 /// The whole of read_sql.rs (ADR-044 D2). The `@` slots are the only parts that vary; whitespace is free (rustfmt),
@@ -464,7 +493,10 @@ fn dc_typed_g2_part1_read_sql_is_the_template_of_both_registers() {
 /// judges a literal, part 2).
 #[test]
 fn dc_typed_g2_part1_template_refuses_each_negative() {
-    let b = READ_SQL;
+    template_cases(READ_SQL);
+}
+
+fn template_cases(b: &str) {
     let h_arm = "ReadSql::H => \"SELECT coalesce(max(seq), 0) FROM events\",";
     let wm_arm = "RouteSql::Watermark => StmtId::Watermark,";
     let route_end = "    TaskRework,\n}\n";
@@ -799,6 +831,30 @@ fn dc_typed_g2_part1_template_refuses_each_negative() {
         positives.len()
     );
     assert!(wrong.is_empty(), "unexpected verdicts: {wrong:?}");
+}
+
+/// S2a expands the Plain register. Every existing template case must keep its verdict at either size.
+#[test]
+fn dc_typed_g2_s2a_template_cases_cover_an_expanded_register() {
+    let b = READ_SQL;
+    let expanded = if b.contains("[ReadSql; 1]") {
+        b.replace("    H,\n}", "    H,\n    Probe,\n}")
+            .replace(
+                "[ReadSql; 1] = [ReadSql::H];",
+                "[ReadSql; 2] = [ReadSql::H, ReadSql::Probe];",
+            )
+            .replace(
+                "ReadSql::H =>",
+                "ReadSql::Probe => \"SELECT 1\",\n            ReadSql::H =>",
+            )
+    } else {
+        b.to_owned()
+    };
+    assert!(
+        template_problems(&expanded).is_empty(),
+        "valid expanded fixture"
+    );
+    template_cases(&expanded);
 }
 
 // ---- Part 3: the parent files' plain declaration lines ---------------------------------------------------------
