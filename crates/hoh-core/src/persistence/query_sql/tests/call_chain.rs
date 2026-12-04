@@ -2570,3 +2570,75 @@ fn cr053_s1_item1_variant_arguments_fail_closed() -> R {
     assert!(missed.is_empty(), "not reported at its call: {missed:?}");
     Ok(())
 }
+
+/// CR-053 §3.1 S2a: ids accepts only ReadSql paths. The old text rule accepts the literal negative and refuses
+/// the typed positive; variables, ALL and missing variants remain refused. This fixture isolates that helper rule.
+#[test]
+fn cr053_s2a_results_ids_typed_arguments_fail_closed() -> R {
+    let mut wrong = Vec::new();
+    for (argument, accepted) in [
+        ("ReadSql::H", true),
+        ("super::query_sql::read_sql::ReadSql::H", true),
+        ("\"SELECT coalesce(max(seq), 0) FROM events\"", false),
+        ("sql", false),
+        ("ReadSql::ALL[0]", false),
+        ("ReadSql::ALL", false),
+        ("ReadSql::Missing", false),
+        ("RouteSql::Watermark", false),
+    ] {
+        let source = format!(
+            "fn ids(conn: &dyn Reads, sql: ReadSql, key: &str) {{}}\nfn caller(conn: &dyn Reads, key: &str) {{ ids(conn, {argument}, key); }}"
+        );
+        let tree = tree(&BTreeMap::from([(PathBuf::from("results.rs"), source)]))?;
+        let result = tree.reach(&tree.fns["caller"][0], "caller");
+        let passes = result.wrong.is_empty();
+        println!(
+            "S2a results::ids {argument}: accepted={passes} wrong={:?}",
+            result.wrong
+        );
+        if passes != accepted {
+            wrong.push(argument);
+        }
+        if passes && accepted {
+            assert_eq!(
+                result.texts,
+                [("ReadSql::H".to_owned(), ReadSql::H.sql().to_owned())]
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "wrong helper verdicts: {wrong:?}");
+    Ok(())
+}
+
+/// CR-053 §3.1 S2a: the shared evidence reader takes a prepared statement and no SQL argument. Removing it from
+/// SQL_HELPERS must not exempt an extra SQL-executing call in its body from the normal text rule.
+#[test]
+fn cr053_s2a_prepared_evidence_reader_has_no_text_argument() -> R {
+    let source = "fn evidence_where(statement: &mut Statement<'_>, key: &str) { statement.query_map(params![key], f); }\nfn caller(statement: &mut Statement<'_>, key: &str) { evidence_where(statement, key); }";
+    let tree = tree(&BTreeMap::from([(
+        PathBuf::from("closing.rs"),
+        source.to_owned(),
+    )]))?;
+    let clean = tree.reach(&tree.fns["caller"][0], "caller");
+    println!("S2a closing caller: {:?}", clean.wrong);
+    assert!(
+        clean.wrong.is_empty(),
+        "a prepared statement caller carries no SQL: {:?}",
+        clean.wrong
+    );
+    assert!(clean.texts.is_empty());
+    let added = source.replace(
+        "statement.query_map",
+        "conn.prepare(\"SELECT unlisted FROM extra\"); statement.query_map",
+    );
+    let mutated = self::tree(&BTreeMap::from([(PathBuf::from("closing.rs"), added)]))?;
+    let result = mutated.reach(&mutated.fns["evidence_where"][0], "evidence_where");
+    assert_eq!(
+        result.texts,
+        [(
+            "literal".to_owned(),
+            "SELECT unlisted FROM extra".to_owned()
+        )]
+    );
+    Ok(())
+}

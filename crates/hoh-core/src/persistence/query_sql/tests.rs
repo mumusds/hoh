@@ -1200,6 +1200,54 @@ fn cr053_s1_item3_route_handle_bindings_fail_closed() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// TS1-R-101: qualified parameter types obey the same rule as the bare name, even if unused.
+#[test]
+fn ts1_r101_route_parameters_include_module_qualified_types() {
+    for ty in ["RouteSql", "super::query_sql::read_sql::RouteSql"] {
+        let source = format!("fn helper(db: &dyn RouteReads, sql: {ty}) {{}}");
+        let problems = route_problems("route.rs", &source);
+        println!("TS1-R-101 {ty}: {problems:?}");
+        assert_eq!(
+            problems.len(),
+            1,
+            "the parameter must be reported, without an execution masking it"
+        );
+        assert!(problems[0].contains("outside pages.rs's read_row*"));
+        for name in ["read_row", "read_row_optional"] {
+            let forwarder = format!(
+                "fn {name}<T>(db: &dyn RouteReads, sql: {ty}) {{ db.registered(sql)?.query_row([], f) }}"
+            );
+            assert!(route_problems("pages.rs", &forwarder).is_empty());
+            assert!(!route_problems("route.rs", &forwarder).is_empty());
+        }
+    }
+}
+
+/// TS1-R-200, lead's S2a entry decision: a typed let remains a recognized route handle.
+#[test]
+fn ts1_r200_typed_let_is_a_recognized_route_handle() {
+    let source = "fn route(conn: &Connection) { let r: &dyn RouteReads = conn; let mut s = r.registered(RouteSql::Watermark)?; s.query_row([], f)?; }";
+    assert!(
+        bindings(source)
+            .get("r")
+            .is_some_and(|k| k.contains(&Binding::RouteReads))
+    );
+    assert!(route_problems("route.rs", source).is_empty());
+    assert!(
+        !unregistered(source),
+        "a recognized typed route binding can run RouteSql"
+    );
+    for forbidden in [
+        source.replace("RouteSql::Watermark", "ReadSql::H"),
+        source.replace("s.query_row([], f)?;", "super::commands::max_seq(r);"),
+    ] {
+        assert!(
+            unregistered(&forbidden),
+            "typed aliases keep the route restrictions"
+        );
+    }
+}
+
 mod admission;
 mod call_chain;
 mod completeness;
