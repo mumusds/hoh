@@ -29,7 +29,7 @@
 //!   atomic rename (preserving the original mode on the new inode), and any existing hard links to `.hoh/config.toml`
 //!   are broken (they continue pointing at the old inode).
 
-use super::{Config, ConfigError, FILE, Keybinding, VERSION, parse};
+use super::{Config, ConfigError, FILE, Keybinding, VERSION, parse, validate_statusline};
 use sha2::{Digest as _, Sha256};
 use std::fmt;
 use std::io::Write as _;
@@ -233,6 +233,42 @@ where
     restore_default_keybindings_cas(project_root, &snapshot, validate)
 }
 
+/// Atomically save `ui.statusline` (and optionally `ui.statusline_fields`) into `<project>/.hoh/config.toml`
+/// using `expected` as the CAS precondition (REQ-014 AC-014-03, REQ-018, CR-028 §4).
+///
+/// Validates before touching disk, preserves comments and all other tables/keys, writes to a same-directory
+/// temp file, `fsync`s, checks CAS digest, `rename`s atomically, and `fsync`s `.hoh/` (no deletion of config).
+pub fn save_statusline_cas<E>(
+    project_root: &Path,
+    expected: &ConfigSnapshot,
+    statusline: &str,
+    fields: Option<&[String]>,
+) -> Result<SaveOutcome, UiSaveError<E>> {
+    validate_statusline(statusline, fields).map_err(UiSaveError::VerificationFailed)?;
+    let raw_text = match &expected.raw_bytes {
+        Some(bytes) => Some(
+            std::str::from_utf8(bytes)
+                .map_err(|_| UiSaveError::InvalidUtf8(project_root.join(FILE)))?,
+        ),
+        None => None,
+    };
+    let new_text =
+        edit_set_statusline(raw_text, statusline, fields).map_err(UiSaveError::TomlEdit)?;
+    let new_config = verify_edited_statusline(&new_text, expected, statusline, fields)?;
+    commit_atomic(project_root, expected, &new_text, new_config, || {})
+}
+
+/// Read snapshot then atomically save `ui.statusline` (and optionally `ui.statusline_fields`).
+pub fn update_statusline<E>(
+    project_root: &Path,
+    statusline: &str,
+    fields: Option<&[String]>,
+) -> Result<SaveOutcome, UiSaveError<E>> {
+    validate_statusline(statusline, fields).map_err(UiSaveError::VerificationFailed)?;
+    let snapshot = read_snapshot(project_root)?;
+    save_statusline_cas(project_root, &snapshot, statusline, fields)
+}
+
 fn save_keybindings_with_hook<E, F, H>(
     project_root: &Path,
     expected: &ConfigSnapshot,
@@ -357,6 +393,40 @@ where
         ));
     }
     validate(&new_config.ui.keybindings).map_err(UiSaveError::InvalidKeymap)?;
+    Ok(new_config)
+}
+
+fn verify_edited_statusline<E>(
+    new_text: &str,
+    expected: &ConfigSnapshot,
+    intended_statusline: &str,
+    intended_fields: Option<&[String]>,
+) -> Result<Config, UiSaveError<E>> {
+    let new_config = parse(new_text).map_err(|err| {
+        UiSaveError::VerificationFailed(format!("edited config failed to parse: {err}"))
+    })?;
+    if new_config.ui.statusline != intended_statusline {
+        return Err(UiSaveError::VerificationFailed(
+            "edited ui.statusline did not match intended value".to_owned(),
+        ));
+    }
+    if let Some(fields) = intended_fields
+        && new_config.ui.statusline_fields != fields
+    {
+        return Err(UiSaveError::VerificationFailed(
+            "edited ui.statusline_fields did not match intended fields".to_owned(),
+        ));
+    }
+    let mut projected = new_config.clone();
+    projected.ui.statusline = expected.config.ui.statusline.clone();
+    if intended_fields.is_some() {
+        projected.ui.statusline_fields = expected.config.ui.statusline_fields.clone();
+    }
+    if projected != expected.config {
+        return Err(UiSaveError::VerificationFailed(
+            "editing ui.statusline altered another configuration field".to_owned(),
+        ));
+    }
     Ok(new_config)
 }
 
@@ -790,6 +860,101 @@ fn edit_set_keybindings(raw_text: Option<&str>, bindings: &[Keybinding]) -> Resu
         Some(_) => return Err("ui entry is not a table".to_owned()),
     }
 
+    Ok(apply_newline_and_eof_style(doc.to_string(), raw_text))
+}
+
+fn build_string_array(items: &[String]) -> toml_edit::Array {
+    let mut arr = toml_edit::Array::new();
+    for item in items {
+        arr.push(item.as_str());
+    }
+    arr
+}
+
+fn set_table_value(
+    table: &mut toml_edit::Table,
+    key: &str,
+    mut val: toml_edit::Value,
+) -> Result<(), String> {
+    let existing = table.get_key_value(key).map(|(k, item)| (k.clone(), item));
+    match existing {
+        Some((old_key, toml_edit::Item::Value(old_val))) => {
+            let decor = old_val.decor().clone();
+            copy_decor(&decor, val.decor_mut());
+            table.insert_formatted(&old_key, toml_edit::Item::Value(val));
+            Ok(())
+        }
+        None => {
+            table.insert(key, toml_edit::Item::Value(val));
+            Ok(())
+        }
+        Some(_) => Err(format!("ui.{key} entry has unsupported TOML item type")),
+    }
+}
+
+fn set_inline_value(inline: &mut toml_edit::InlineTable, key: &str, mut val: toml_edit::Value) {
+    if let Some(existing_val) = inline.get_mut(key) {
+        let decor = existing_val.decor().clone();
+        copy_decor(&decor, val.decor_mut());
+        *existing_val = val;
+    } else {
+        inline.insert(key, val);
+    }
+}
+
+fn edit_set_statusline(
+    raw_text: Option<&str>,
+    statusline: &str,
+    fields: Option<&[String]>,
+) -> Result<String, String> {
+    let mut doc = match raw_text {
+        Some(text) => text
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| e.to_string())?,
+        None => format!("config_version = \"{VERSION}\"\n\n[ui]\n")
+            .parse::<toml_edit::DocumentMut>()
+            .map_err(|e| e.to_string())?,
+    };
+    match doc.get_mut("ui") {
+        Some(toml_edit::Item::Table(ui_table)) => {
+            if ui_table.is_implicit() {
+                ui_table.set_implicit(false);
+            }
+            set_table_value(ui_table, "statusline", toml_edit::Value::from(statusline))?;
+            if let Some(list) = fields {
+                set_table_value(
+                    ui_table,
+                    "statusline_fields",
+                    toml_edit::Value::Array(build_string_array(list)),
+                )?;
+            }
+        }
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
+            set_inline_value(inline, "statusline", toml_edit::Value::from(statusline));
+            if let Some(list) = fields {
+                set_inline_value(
+                    inline,
+                    "statusline_fields",
+                    toml_edit::Value::Array(build_string_array(list)),
+                );
+            }
+        }
+        None => {
+            let mut ui_table = toml_edit::Table::new();
+            ui_table.insert(
+                "statusline",
+                toml_edit::Item::Value(toml_edit::Value::from(statusline)),
+            );
+            if let Some(list) = fields {
+                ui_table.insert(
+                    "statusline_fields",
+                    toml_edit::Item::Value(toml_edit::Value::Array(build_string_array(list))),
+                );
+            }
+            doc.insert("ui", toml_edit::Item::Table(ui_table));
+        }
+        Some(_) => return Err("ui entry is not a table".to_owned()),
+    }
     Ok(apply_newline_and_eof_style(doc.to_string(), raw_text))
 }
 
@@ -2458,6 +2623,67 @@ mod tests {
             after_restore.contains("# inline ui comment"),
             "{after_restore}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn update_statusline_persists_atomically_preserves_comments_and_refuses_invalid() -> R {
+        let dir = tempfile::tempdir()?;
+        // 1. Absent file creates .hoh/config.toml atomically.
+        let first = update_statusline::<String>(dir.path(), "minimal", None)?;
+        assert_eq!(first.config.ui.statusline, "minimal");
+        assert!(first.config.ui.statusline_fields.is_empty());
+        let loaded = super::super::load(dir.path())?;
+        assert_eq!(loaded.ui.statusline, "minimal");
+
+        // 2. Existing file with comments and team/budget sections is preserved.
+        let original = concat!(
+            "# keep top comment\n",
+            "config_version = \"1.0\"\n",
+            "[team.qa]\n",
+            "agent = \"pi\"\n",
+            "model = \"requested-X\"\n",
+            "[ui]\n",
+            "# keep ui comment\n",
+            "statusline = \"standard\" # inline comment\n",
+            "mouse = false\n",
+        );
+        let path = write_config(dir.path(), original)?;
+        let fields = vec!["budget".to_owned(), "candidate".to_owned()];
+        let saved = update_statusline::<String>(dir.path(), "custom", Some(&fields))?;
+        assert_eq!(saved.config.ui.statusline, "custom");
+        assert_eq!(saved.config.ui.statusline_fields, fields);
+        assert!(!saved.config.ui.mouse);
+        assert_eq!(
+            saved.config.team["qa"].model.as_deref(),
+            Some("requested-X")
+        );
+        let on_disk = std::fs::read_to_string(&path)?;
+        assert!(on_disk.contains("# keep top comment"), "{on_disk}");
+        assert!(on_disk.contains("# keep ui comment"), "{on_disk}");
+        assert!(on_disk.contains("# inline comment"), "{on_disk}");
+
+        // 3. Invalid statusline or duplicate/unknown fields are refused and leave disk byte-identical.
+        let before_bytes = std::fs::read(&path)?;
+        for bad in [
+            vec!["budget".to_owned(), "budget".to_owned()],
+            vec!["bogus".to_owned()],
+        ] {
+            let err = update_statusline::<String>(dir.path(), "custom", Some(&bad))
+                .expect_err("invalid fields must fail");
+            assert!(
+                matches!(err, UiSaveError::VerificationFailed(_)),
+                "unexpected error: {err:?}"
+            );
+            assert_eq!(std::fs::read(&path)?, before_bytes);
+        }
+        let err = update_statusline::<String>(dir.path(), "verbose", None)
+            .expect_err("invalid statusline must fail");
+        assert!(
+            matches!(err, UiSaveError::VerificationFailed(_)),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(std::fs::read(&path)?, before_bytes);
         Ok(())
     }
 }
