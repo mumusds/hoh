@@ -643,7 +643,11 @@ fn run_with(mut app: App, state: &State, conn: &Conn, mut link: Option<Link>) ->
     state.mark_said();
     let (signal, resized) = (state.signal(), state.resized());
     terminal::restore_on_panic();
-    let (guard, entered) = terminal::enter();
+    // Default mouse is on (CR-028). A config that failed to load never reaches here.
+    let mouse = hoh_core::config::load(&conn.project)
+        .map(|cfg| cfg.ui.mouse)
+        .unwrap_or(true);
+    let (guard, entered) = terminal::enter(mouse);
     let end = entered.and_then(|()| event_loop(&mut app, signal, resized, conn, &mut link));
     drop(link);
     terminal::debug_restore_gate();
@@ -1617,6 +1621,11 @@ fn event_loop(
     loop {
         let sig = signal.load(Ordering::SeqCst);
         if sig != 0 {
+            #[cfg(debug_assertions)]
+            if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_IO_AND_SIGNAL") {
+                let _ = std::fs::write(&path, b"io-and-signal");
+                return Err(std::io::Error::other("HOH_DEBUG_TUI_IO_AND_SIGNAL"));
+            }
             return Ok(End::Signal(sig));
         }
         if let Some(link) = link.as_ref()
@@ -2263,9 +2272,12 @@ mod debug_hooks_guard {
             "HOH_DEBUG_TUI_DRAFT",
             "HOH_DEBUG_TUI_DROP_AFTER_SEQ",
             "HOH_DEBUG_TUI_FRAME",
+            "HOH_DEBUG_TUI_INIT_FAIL",
             "HOH_DEBUG_TUI_INPUTS_LIMIT",
+            "HOH_DEBUG_TUI_IO_AND_SIGNAL",
             "HOH_DEBUG_TUI_LINK_GATE",
             "HOH_DEBUG_TUI_PANIC",
+            "HOH_DEBUG_TUI_PARTIAL_OUTPUT",
             "HOH_DEBUG_TUI_REPLAY_GATE",
             "HOH_DEBUG_TUI_RESTORE_GATE",
             "HOH_DEBUG_TUI_SENDINPUT_REVISION",

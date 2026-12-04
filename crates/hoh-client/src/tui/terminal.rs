@@ -11,6 +11,12 @@
 //!   and the ground state, where it does nothing. Inside an OSC or a DCS terminals differ (tmux applies part of an OSC
 //!   title, and its DCS goes on swallowing text), so the shell sends none of those (M1T08R-11).
 //! - Raw mode has its own flag and is given back even when the screen fails (M1T08R-01).
+//! - Before raw mode and before the alternate screen, one reset turns off mouse modes 1000, 1002, 1003 and 1006 and
+//!   bracketed paste, and shows the cursor. It never switches screens (`1049`/`1047`) and is not sent again on the
+//!   way out: a `1049l` there would restore a cursor saved by an earlier process (AC-015-04).
+//! - With mouse capture on, 1000, 1002 and 1006 are enabled only after the alternate screen is up, each undo armed
+//!   once that enable is entirely out. 1003 is not enabled. Teardown turns off only the modes this instance finished
+//!   enabling.
 //!
 //! The sequences go to a duplicate of stdout without a buffer. The TUI draws through [`Output`], whose buffer is
 //! dropped unwritten, so nothing of the TUI waits in the process's stdout buffer to be flushed after the restore. The
@@ -65,8 +71,16 @@ impl Step {
 /// The sequences of entering and of leaving, in their orders; and the frames, whose last one may have been cut.
 #[derive(Debug)]
 pub struct Steps {
+    /// One-shot modes that do not move the cursor or switch screens. Not repeated on the way out.
+    reset: Step,
     enter_screen: Step,
     enter_paste: Step,
+    enter_m1000: Step,
+    enter_m1002: Step,
+    enter_m1006: Step,
+    off_m1000: Step,
+    off_m1002: Step,
+    off_m1006: Step,
     paste_off: Step,
     leave_screen: Step,
     show: Step,
@@ -76,8 +90,15 @@ pub struct Steps {
 impl Steps {
     pub const fn new() -> Steps {
         Steps {
+            reset: Step::new(),
             enter_screen: Step::new(),
             enter_paste: Step::new(),
+            enter_m1000: Step::new(),
+            enter_m1002: Step::new(),
+            enter_m1006: Step::new(),
+            off_m1000: Step::new(),
+            off_m1002: Step::new(),
+            off_m1006: Step::new(),
             paste_off: Step::new(),
             leave_screen: Step::new(),
             show: Step::new(),
@@ -85,10 +106,17 @@ impl Steps {
         }
     }
 
-    fn all(&self) -> [&Step; 6] {
+    fn all(&self) -> [&Step; 13] {
         [
+            &self.reset,
             &self.enter_screen,
             &self.enter_paste,
+            &self.enter_m1000,
+            &self.enter_m1002,
+            &self.enter_m1006,
+            &self.off_m1000,
+            &self.off_m1002,
+            &self.off_m1006,
             &self.paste_off,
             &self.leave_screen,
             &self.show,
@@ -100,6 +128,19 @@ impl Steps {
 static STEPS: Steps = Steps::new();
 /// Raw mode is on.
 static RAW: AtomicBool = AtomicBool::new(false);
+/// The debug partial-output fault fires on one frame per process.
+#[cfg(debug_assertions)]
+static PARTIAL_OUTPUT_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Turn off leftover mouse and paste modes and show the cursor. No screen switch and no cursor restore.
+const RESET_PRIVATE_MODES: &[u8] =
+    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h";
+const M1000_ON: &[u8] = b"\x1b[?1000h";
+const M1000_OFF: &[u8] = b"\x1b[?1000l";
+const M1002_ON: &[u8] = b"\x1b[?1002h";
+const M1002_OFF: &[u8] = b"\x1b[?1002l";
+const M1006_ON: &[u8] = b"\x1b[?1006h";
+const M1006_OFF: &[u8] = b"\x1b[?1006l";
 
 fn ansi(command: impl Command) -> Vec<u8> {
     let mut text = String::new();
@@ -146,8 +187,15 @@ fn send(out: &mut impl Write, step: &Step, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Enter the alternate screen, then bracketed paste; each undo is armed once its entry is entirely out (the cursor
-/// with the screen: ratatui hides it there).
+/// with the screen: ratatui hides it there). Mouse capture stays off. The product path is [`open_with`].
+#[cfg(test)]
 pub fn open(out: &mut impl Write, steps: &Steps) -> io::Result<()> {
+    open_with(out, steps, false)
+}
+
+/// Enter the alternate screen, then bracketed paste, and when `mouse` is set also 1000, then 1002, then 1006 (not
+/// 1003). Each off is armed only once that enable is entirely out.
+pub fn open_with(out: &mut impl Write, steps: &Steps, mouse: bool) -> io::Result<()> {
     steps.enter_screen.arm();
     send(out, &steps.enter_screen, &ansi(EnterAlternateScreen))?;
     steps.leave_screen.arm();
@@ -155,14 +203,43 @@ pub fn open(out: &mut impl Write, steps: &Steps) -> io::Result<()> {
     steps.enter_paste.arm();
     send(out, &steps.enter_paste, &ansi(EnableBracketedPaste))?;
     steps.paste_off.arm();
+    if mouse {
+        steps.enter_m1000.arm();
+        send(out, &steps.enter_m1000, M1000_ON)?;
+        steps.off_m1000.arm();
+        steps.enter_m1002.arm();
+        send(out, &steps.enter_m1002, M1002_ON)?;
+        steps.off_m1002.arm();
+        steps.enter_m1006.arm();
+        send(out, &steps.enter_m1006, M1006_ON)?;
+        steps.off_m1006.arm();
+    }
     Ok(())
 }
 
-/// Give up an entry that did not finish (a CAN ends it if it was cut), then bracketed paste off, normal screen and
-/// cursor shown, as far as armed; stops at the first error (later steps wait for the earlier ones).
+/// The start reset: one step, sent once from [`enter`] before raw mode. A later [`close`] does not repeat it.
+pub fn reset_private_modes(out: &mut impl Write, steps: &Steps) -> io::Result<()> {
+    steps.reset.arm();
+    send(out, &steps.reset, RESET_PRIVATE_MODES)
+}
+
+/// Give up an entry that did not finish (a CAN ends it if it was cut), then the mouse modes this instance fully
+/// enabled, bracketed paste off, normal screen and cursor shown, as far as armed; stops at the first error (later
+/// steps wait for the earlier ones). A cut frame is cancelled first so the leave is not parsed as part of it.
 pub fn close(out: &mut impl Write, steps: &Steps) -> io::Result<()> {
+    if steps.frame.is_cut() {
+        out.write_all(&[CAN])?;
+        out.flush()?;
+    }
+    send(out, &steps.reset, b"")?;
     send(out, &steps.enter_screen, b"")?;
     send(out, &steps.enter_paste, b"")?;
+    send(out, &steps.enter_m1000, b"")?;
+    send(out, &steps.enter_m1002, b"")?;
+    send(out, &steps.enter_m1006, b"")?;
+    send(out, &steps.off_m1006, M1006_OFF)?;
+    send(out, &steps.off_m1002, M1002_OFF)?;
+    send(out, &steps.off_m1000, M1000_OFF)?;
     send(out, &steps.paste_off, &ansi(DisableBracketedPaste))?;
     send(out, &steps.leave_screen, &ansi(LeaveAlternateScreen))?;
     send(out, &steps.show, &ansi(Show))
@@ -200,15 +277,32 @@ impl Drop for Guard {
     }
 }
 
-/// Raw mode, the alternate screen and bracketed paste. The guard comes back also when a step failed: it undoes what
-/// was done.
-pub fn enter() -> (Guard, io::Result<()>) {
+/// The guard, then the start reset, then raw mode, then the alternate screen, paste and `mouse`. The guard exists
+/// before the reset, so a reset that fails does not leave raw mode or the alternate screen on.
+pub fn enter(mouse: bool) -> (Guard, io::Result<()>) {
     let guard = Guard(());
-    let entered = enable_raw_mode().and_then(|()| {
+    let entered = (|| {
+        let mut out = terminal_out()?;
+        reset_private_modes(&mut out, &STEPS)?;
+        enable_raw_mode()?;
         RAW.store(true, Ordering::SeqCst);
-        open(&mut terminal_out()?, &STEPS)
-    });
+        open_with(&mut out, &STEPS, mouse)?;
+        #[cfg(debug_assertions)]
+        debug_init_fail()?;
+        Ok(())
+    })();
     (guard, entered)
+}
+
+/// Debug builds only: `HOH_DEBUG_TUI_INIT_FAIL` (any value) fails after the screen and mouse modes are up and before
+/// the first frame, so the way out is the I/O code and the workspace is never drawn.
+#[cfg(debug_assertions)]
+fn debug_init_fail() -> io::Result<()> {
+    if std::env::var_os("HOH_DEBUG_TUI_INIT_FAIL").is_some() {
+        Err(io::Error::other("HOH_DEBUG_TUI_INIT_FAIL"))
+    } else {
+        Ok(())
+    }
 }
 
 /// Leave the alternate screen, show the cursor and give back the terminal's attributes, as far as still to do.
@@ -352,6 +446,17 @@ impl<W: Write> Write for Output<'_, W> {
     /// A frame that fails is not written again; if part of it is out, the frame step is marked cut, so [`settle`]
     /// ends what it left open before a diagnostic. The error follows.
     fn flush(&mut self) -> io::Result<()> {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("HOH_DEBUG_TUI_PARTIAL_OUTPUT").is_some()
+            && self.buffer.len() > 1
+            && !PARTIAL_OUTPUT_ONCE.swap(true, Ordering::SeqCst)
+        {
+            let frame = std::mem::take(&mut self.buffer);
+            let n = 8.min(frame.len() - 1);
+            self.out.write_all(&frame[..n])?;
+            self.steps.frame.cut.store(true, Ordering::SeqCst);
+            return Err(io::Error::other("HOH_DEBUG_TUI_PARTIAL_OUTPUT"));
+        }
         let frame = std::mem::take(&mut self.buffer);
         let mut sent = 0;
         while let Some(rest) = frame.get(sent..).filter(|rest| !rest.is_empty()) {
