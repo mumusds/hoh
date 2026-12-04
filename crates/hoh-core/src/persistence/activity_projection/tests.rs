@@ -260,7 +260,8 @@ const BOUNDED_BY_STATE: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Whether the subquery `sql` names `alias` (`(..) alias` or `(..) AS alias`) has a LIMIT.
+/// Whether the subquery `sql` names `alias` (`(..) alias` or `(..) AS alias`) has a LIMIT at its
+/// own level: a LIMIT of a subquery nested in it bounds that subquery only (M4T06S3-304).
 fn subquery_has_limit(sql: &str, alias: &str) -> bool {
     let bytes = sql.as_bytes();
     for (close, _) in sql.match_indices(')') {
@@ -276,7 +277,7 @@ fn subquery_has_limit(sql: &str, alias: &str) -> bool {
         for open in (0..close).rev() {
             match bytes[open] {
                 b')' => depth += 1,
-                b'(' if depth == 0 => return sql[open..close].contains(" LIMIT "),
+                b'(' if depth == 0 => return limit_at_level(&sql[open + 1..close]),
                 b'(' => depth -= 1,
                 _ => {}
             }
@@ -285,13 +286,33 @@ fn subquery_has_limit(sql: &str, alias: &str) -> bool {
     false
 }
 
-/// What the plan of read `name` (`sql`) does that history could grow (M4T06S3-105, -203):
+/// Whether `body` (a subquery's text inside its parentheses) has a ` LIMIT ` outside every nested
+/// parenthesis.
+fn limit_at_level(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let mut depth = 0i32;
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b' ' if depth == 0 && bytes[at..].starts_with(b" LIMIT ") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// What the plan of read `name` (`sql`) does that history could grow (M4T06S3-105, -203, -304):
 /// - `SCAN x` is admitted only of a co-routine or materialized subquery `x` of the same plan, or
 ///   when the row names json_each (`SCAN json_each VIRTUAL TABLE`); a scan of a table or of any
 ///   other virtual table fails;
 /// - a `SEARCH` is admitted only under a co-routine or materialized subquery whose text in `sql`
 ///   has a LIMIT, as a unique lookup (`INTEGER PRIMARY KEY (rowid=?)`, or an index `unique(index,
-///   constraints)` accepts), or with a reviewed bound in [`BOUNDED_BY_STATE`] for this read.
+///   constraints)` accepts), or with a reviewed bound in [`BOUNDED_BY_STATE`] for this read;
+/// - an automatic index (`AUTOMATIC .. INDEX`) is never admitted: SQLite builds it from a whole table;
+/// - a sort (`USE TEMP B-TREE`) inside a co-routine or materialized subquery whose own level has a
+///   LIMIT fails: the LIMIT applies after every matching row is read and sorted (the reviewer's MW1).
+///   A sort at the top of the plan orders rows the checks above already bound.
 ///
 /// Rows a SEARCH walks past residual filters are not in a plan: the VM-step comparisons cover them.
 fn plan_problems(
@@ -315,6 +336,23 @@ fn plan_problems(
                 .any(|(_, _, l)| subquery(l).as_deref() == Some(target));
             if !coroutine && !target.starts_with("json_each VIRTUAL TABLE") {
                 wrong.push(format!("{name}: plan scans: {line}"));
+            }
+        } else if line.contains("AUTOMATIC ") {
+            wrong.push(format!(
+                "{name}: plan builds an automatic index from a whole table: {line}"
+            ));
+        } else if line.starts_with("USE TEMP B-TREE") {
+            let mut at = *parent;
+            while let Some((_, up, detail)) = plan.iter().find(|(id, _, _)| *id == at) {
+                if let Some(alias) = subquery(detail) {
+                    if subquery_has_limit(sql, &alias) {
+                        wrong.push(format!(
+                            "{name}: plan sorts every matching row before the LIMIT of {alias}: {line}"
+                        ));
+                    }
+                    break;
+                }
+                at = *up;
             }
         } else if line.starts_with("SEARCH ") {
             let mut at = *parent;

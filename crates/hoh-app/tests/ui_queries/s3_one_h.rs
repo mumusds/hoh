@@ -1142,41 +1142,36 @@ fn whole_stream(traces: &[DebugGetRunTrace]) -> Result<(), String> {
     }
 }
 
-/// DC-CR046e amendment (b): why no matrix variant runs a listed statement. Producers exist for
-/// each; a fixture that reaches them is not built in this round.
-const NO_TEAM_CHANGE: &str = "none: needs an APPLIED team revision of the project that changes a member at an older config revision (team.rs:1379); no matrix fixture builds one (S3 fix1/fix2 limit)";
-const NO_COMMANDER: &str = "none: needs a Commander decision row and its run claim commander:<decision> NEED_DECISION (questions.rs:238); no matrix fixture builds one (S3 fix1/fix2 limit)";
-const NO_SPEC_REVIEW: &str = "none: needs a spec review result of the Run's revision (readiness.rs:256); no matrix fixture builds one (S3 fix1/fix2 limit)";
-
 /// DC-CR046e item 2: the conditional branches of getRun's read path (function and condition, with
 /// the file:line of the read) and the matrix variant that enters each. Made by reading the getRun
 /// call graph from `commands::run_projection`; a reviewer checks it against the code. hoh-core's
-/// `cr046e_get_run_read_sites_are_the_reviewed_table` fails on a new read site in the chain until
-/// that table and this list are updated; a new condition around an existing read is not detected
-/// statically (ADR-041, M4-T06 S3 fix1 limit).
+/// `cr046e_get_run_statement_texts_are_listed` fails on a statement text of the chain in no list
+/// (DC-CR046e amendments); a new condition around an existing read is not detected statically
+/// (ADR-041, M4-T06 S3 fix1 limit). Every branch has a variant: no `none:` entry is left (fix3,
+/// M4T06S3-302: the producers reach each in a fixture).
 const BRANCHES: &[(&str, &str, &str)] = &[
     (
-        "issues.rs:712 world acceptance rows",
-        "issues.rs:793-797 judged: an Issue whose issue.opened names source acceptance",
+        "issues.rs:713 world acceptance rows",
+        "issues.rs:795-798 judged: an Issue whose issue.opened names source acceptance",
         "issue",
     ),
     (
-        "decide.rs:1162/1184/1198 criteria_satisfied",
-        "results.rs:565-572 view: each ACCEPTED candidate of the Run",
+        "decide.rs:1167/1189/1203 criteria_satisfied",
+        "results.rs:569-577 view: each ACCEPTED candidate of the Run",
         "accepted",
     ),
     (
-        "closing.rs:165 attempts, reports.rs:569 report_status, snapshot.rs:316 claimed, snapshot.rs:506 reports",
+        "closing.rs:165 attempts, reports.rs:573 report_status, snapshot.rs:316 claimed, snapshot.rs:506 reports",
         "snapshot.rs:306, 503-527: a verification round on the current candidate",
         "round",
     ),
     (
-        "requirement_progress.rs:22-31 load early return",
+        "requirement_progress.rs:23-31 load early return",
         "the Run has no approved spec",
         "no_spec",
     ),
     (
-        "requirement_progress.rs:136-141 previous_requirement_ids requirements",
+        "requirement_progress.rs:139 previous_requirement_ids requirements",
         "the spec has an earlier revision in the project",
         "rev2",
     ),
@@ -1186,18 +1181,18 @@ const BRANCHES: &[(&str, &str, &str)] = &[
         "stale",
     ),
     (
-        "questions.rs:261-270 open -> verification.rs:653 refused, questions.rs:484 task_question (latest need_decision), verification.rs:574 round_of_task",
+        "questions.rs:261-270 open -> verification.rs:656 refused, questions.rs:492 task_question (latest need_decision), verification.rs:578 round_of_task",
         "a task BLOCKED NEED_DECISION",
         "question",
     ),
     (
-        "questions.rs:478-483 task_question (latest refusal)",
-        "questions.rs:476: the task is in verification::refused (an exhausted-repair need_decision, no later repair.refusal_cleared)",
+        "questions.rs:482 task_question (latest refusal)",
+        "questions.rs:476, 480: the task is in verification::refused (an exhausted-repair need_decision, no later repair.refusal_cleared)",
         "refused",
     ),
     (
-        "questions.rs:522 task_question candidate state",
-        "questions.rs:510-518: a Source reason and closing::current finds a round naming the task",
+        "questions.rs:528 task_question candidate state",
+        "questions.rs:516-525: a Source reason and closing::current finds a round naming the task",
         "source_round",
     ),
     (
@@ -1212,18 +1207,18 @@ const BRANCHES: &[(&str, &str, &str)] = &[
     ),
     (
         "team.rs:465/474 verdicts",
-        "team.rs:1379: a member at an older config revision whose config changed",
-        NO_TEAM_CHANGE,
+        "team.rs:1378: a member at an older config revision whose config changed",
+        "team_change",
     ),
     (
-        "questions.rs:340/397/407 commander, asked_seq",
-        "questions.rs:238: a Run claim commander:<decision> NEED_DECISION",
-        NO_COMMANDER,
+        "questions.rs:345 commander, questions.rs:397/407 asked_seq",
+        "questions.rs:237: a Run claim commander:<decision> NEED_DECISION (asked_seq's second read: a request without its question.asked)",
+        "commander",
     ),
     (
-        "readiness.rs:264/301-321 review, spec_review.rs:770/801 authors, identities_of",
-        "a spec review result of the Run's revision",
-        NO_SPEC_REVIEW,
+        "readiness.rs:264/310 review, spec_review.rs:775/804 authors, identities_of",
+        "readiness.rs:248-258: a spec review report of the Run's revision",
+        "spec_review",
     ),
 ];
 
@@ -1264,17 +1259,17 @@ const CONDITIONAL_READS: &[(&str, &str, &str)] = &[
     ),
     (
         "questions.rs asked_seq (a Commander question's ask)",
-        NO_COMMANDER,
+        "commander",
         "SELECT min(seq) FROM events WHERE run_id = ?1 AND kind = ?2 AND json_extract(payload_json, '$.question_id') = ?3",
     ),
     (
         "questions.rs asked_seq (its claim)",
-        NO_COMMANDER,
+        "commander",
         "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = ?1 AND kind = 'run.blocker_claimed' AND json_extract(payload_json, '$.source') = ?2",
     ),
     (
         "questions.rs commander",
-        NO_COMMANDER,
+        "commander",
         "SELECT payload_json, state FROM decisions WHERE decision_id = ?1 AND run_id = ?2",
     ),
     (
@@ -1294,12 +1289,12 @@ const CONDITIONAL_READS: &[(&str, &str, &str)] = &[
     ),
     (
         "readiness.rs review (its revision's digest)",
-        NO_SPEC_REVIEW,
+        "spec_review",
         "SELECT sha256 FROM specs WHERE spec_id = ?1",
     ),
     (
         "readiness.rs review (the review's Run)",
-        NO_SPEC_REVIEW,
+        "spec_review",
         "SELECT json_extract(payload_json, '$.run_id') FROM events WHERE kind = ?1 AND json_extract(payload_json, '$.review_id') = ?2 ORDER BY seq LIMIT 1",
     ),
     (
@@ -1319,22 +1314,22 @@ const CONDITIONAL_READS: &[(&str, &str, &str)] = &[
     ),
     (
         "spec_review.rs authors",
-        NO_SPEC_REVIEW,
+        "spec_review",
         "WITH roles(run_id, role) AS (SELECT ?1, 'commander' UNION SELECT t.run_id, t.role FROM tasks t WHERE t.task_id IN (SELECT json_extract(payload_json, '$.task_id') FROM events WHERE project_id = ?2 AND kind IN ('spec.draft_completed','spec.drafting') AND json_extract(payload_json, '$.spec_sha256') = ?3)) SELECT b.session_id FROM role_bindings b JOIN roles r ON r.run_id = b.run_id AND r.role = b.role WHERE b.session_id IS NOT NULL UNION SELECT a.session_id FROM attempts a JOIN tasks t ON t.task_id = a.task_id JOIN roles r ON r.run_id = t.run_id AND r.role = t.role WHERE a.session_id IS NOT NULL UNION SELECT s.session_id FROM events e JOIN sessions s ON s.session_id = json_extract(e.payload_json, '$.session_id') JOIN roles r ON r.run_id = e.run_id AND r.role = s.role WHERE e.kind = 'session.native'",
     ),
     (
         "spec_review.rs identities_of",
-        NO_SPEC_REVIEW,
+        "spec_review",
         "SELECT s.agent, s.native_id FROM sessions s WHERE s.session_id = ?1 AND s.native_id IS NOT NULL UNION SELECT s.agent, json_extract(e.payload_json, '$.native_id') FROM events e JOIN sessions s ON s.session_id = json_extract(e.payload_json, '$.session_id') WHERE s.session_id = ?1 AND e.kind = 'session.native' AND json_extract(e.payload_json, '$.native_id') IS NOT NULL",
     ),
     (
         "team.rs verdicts (count)",
-        NO_TEAM_CHANGE,
+        "team_change",
         "SELECT count(*) FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3",
     ),
     (
         "team.rs verdicts (last)",
-        NO_TEAM_CHANGE,
+        "team_change",
         "SELECT kind, json_extract(payload_json, '$.reason'), json_extract(payload_json, '$.detail') FROM events WHERE run_id = ?1 AND kind IN (?4, ?5) AND json_extract(payload_json, '$.role') = ?2 AND json_extract(payload_json, '$.config_revision') = ?3 ORDER BY seq DESC LIMIT 1",
     ),
     (

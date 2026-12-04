@@ -167,6 +167,8 @@ struct Module {
     binds: Vec<Bind>,
     /// Its constants and statics: the text when one is a `&str` whole string literal.
     consts: BTreeMap<String, Vec<Option<String>>>,
+    /// The initializer of each constant and static (code only): a function it names is a value.
+    inits: BTreeMap<String, Vec<(String, String)>>,
     types: BTreeSet<String>,
 }
 
@@ -310,6 +312,20 @@ fn whole_literal(code: &str, raw: &str) -> Option<String> {
     })
 }
 
+/// Where the item that continues at `from` in `code` ends: its `;` outside every bracket.
+fn statement_end(code: &str, from: usize) -> usize {
+    let mut depth = 0usize;
+    for (at, byte) in code.bytes().enumerate().skip(from) {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => return at,
+            _ => {}
+        }
+    }
+    code.len()
+}
+
 /// The crates hoh-core names in `[dependencies]`, with std, core and alloc.
 fn crates() -> R<BTreeSet<String>> {
     let manifest =
@@ -406,12 +422,20 @@ fn tree(src: &Sources) -> R<Tree> {
                     .then(|| whole_literal(&code[from..semi], &raw[from..semi]))
                     .flatten()
             });
-            mods.entry(module_at(whole.start()))
-                .or_default()
-                .consts
+            let init = rest.find('=').map_or((String::new(), String::new()), |eq| {
+                let from = whole.end() + eq + 1;
+                let end = statement_end(&code, from);
+                (code[from..end].to_owned(), raw[from..end].to_owned())
+            });
+            let here = mods.entry(module_at(whole.start())).or_default();
+            here.consts
                 .entry(found[1].to_owned())
                 .or_default()
                 .push(text);
+            here.inits
+                .entry(found[1].to_owned())
+                .or_default()
+                .push(init);
         }
         let impls: Vec<(usize, usize, String)> = impl_re
             .captures_iter(&code)
@@ -1014,6 +1038,11 @@ impl Tree {
     /// (method calls to every persistence method of that name), and the SQL argument of every
     /// SQL-executing call, which must be a whole literal, a constant or a registered `StmtId`.
     fn reach(&self, item: &Item, name: &str) -> Reach {
+        self.reach_in(item, name, 0)
+    }
+
+    /// [`Tree::reach`], `depth` constant initializers deep.
+    fn reach_in(&self, item: &Item, name: &str, depth: usize) -> Reach {
         let token =
             regex::Regex::new(r"((?:[A-Za-z_]\w*\s*::\s*)*)([A-Za-z_]\w*)").expect("token regex");
         let turbofish = regex::Regex::new(r"^\s*::\s*<[^()]*?>").expect("turbofish regex");
@@ -1135,6 +1164,94 @@ impl Tree {
             let open = code.len() - next.len();
             let method = segs.is_empty() && before.ends_with('.');
             if next.starts_with('!') {
+                continue;
+            }
+            if !next.starts_with('(')
+                && !method
+                && depth < 4
+                && name.len() > 1
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                // A constant or static: the functions its initializer names are values here
+                // (a table of function pointers, a lazily built static).
+                let found = if segs.is_empty() {
+                    self.name(&item.module, name, 0)
+                } else {
+                    let mut path = segs.clone();
+                    path.push(name);
+                    self.path(&item.module, &path, 0)
+                };
+                for res in found {
+                    let Res::Const(module, constant) = res else {
+                        continue;
+                    };
+                    let inits = self
+                        .mods
+                        .get(&module)
+                        .and_then(|m| m.inits.get(&constant))
+                        .cloned()
+                        .unwrap_or_default();
+                    for (code, raw) in inits {
+                        let pseudo = Item {
+                            module: module.clone(),
+                            file: item.file.clone(),
+                            owner: None,
+                            has_self: false,
+                            params: String::new(),
+                            code,
+                            raw,
+                        };
+                        let found = self.reach_in(&pseudo, "", depth + 1);
+                        out.callees.extend(found.callees);
+                        out.texts.extend(found.texts);
+                        out.wrong.extend(found.wrong);
+                    }
+                }
+                continue;
+            }
+            if segs.is_empty() && before.ends_with("::") {
+                // A path the token regex cuts at `>::`: a turbofish type `X::<..>::f` (X's
+                // functions), or a qualified `<T as Trait>::f` / `<T>::f` (every function of that
+                // name, an SQL method by it failing).
+                let head = before[..before.len() - 2].trim_end();
+                let mut depth = 0usize;
+                let mut open = None;
+                for (at, c) in head.char_indices().rev() {
+                    match c {
+                        '>' => depth += 1,
+                        '<' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                open = Some(at);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let lead = open.map_or(head, |at| head[..at].trim_end());
+                if open.is_some() && lead.ends_with("::") {
+                    let ty = lead[..lead.len() - 2]
+                        .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or_default();
+                    out.callees.extend(self.owned(item, &[ty], name));
+                } else {
+                    if sql_method(name).is_some() || TEXTLESS_READS.contains(&name) {
+                        out.wrong.push(format!(
+                            "`::{name}`: an SQL method called by a qualified path"
+                        ));
+                    }
+                    out.callees.extend(
+                        self.fns
+                            .get(name)
+                            .into_iter()
+                            .flatten()
+                            .map(|i| (i.module.clone(), name.to_owned(), i.owner.clone())),
+                    );
+                }
                 continue;
             }
             if !next.starts_with('(') {
@@ -2119,6 +2236,36 @@ fn cr046e_amendment2_the_text_guard_fails_closed_on_every_bypass_form() -> R {
                         "questions.rs",
                         TASK_QUESTION,
                         "    let refusal = refused.contains(task);\n    let _probe = probe!(conn).map_err(sqlite_error)?;\n",
+                    ),
+                ],
+            ),
+            (
+                "a function pointer table in a static",
+                vec![
+                    (
+                        "closing.rs",
+                        CLOSING_TAIL,
+                        "\n/// Guard mutant: a read on getRun's path.\npub(super) fn probe_cr046e(conn: &Connection, run_id: &str) -> Result<i64, PersistError> {\n    conn.query_row(\"SELECT count(*) FROM runs WHERE run_id = ?1\", params![run_id], |r| r.get(0))\n        .map_err(sqlite_error)\n}\n\ntype Probe = fn(&Connection, &str) -> Result<i64, PersistError>;\npub(super) static PROBES: [Probe; 1] = [probe_cr046e];\n\n#[cfg(test)]\npub(super) mod tests;\n",
+                    ),
+                    (
+                        "questions.rs",
+                        TASK_QUESTION,
+                        "    let refusal = refused.contains(task);\n    for probe in super::closing::PROBES {\n        let _probe = probe(conn, run_id)?;\n    }\n",
+                    ),
+                ],
+            ),
+            (
+                "a qualified path call",
+                vec![
+                    (
+                        "closing.rs",
+                        CLOSING_TAIL,
+                        "\npub(super) struct Probe;\nimpl Probe {\n    pub(super) fn probe_rows(&self, conn: &Connection) -> rusqlite::Result<i64> {\n        conn.query_row(\"SELECT count(*) FROM runs\", [], |r| r.get(0))\n    }\n}\n\n#[cfg(test)]\npub(super) mod tests;\n",
+                    ),
+                    (
+                        "questions.rs",
+                        TASK_QUESTION,
+                        "    let refusal = refused.contains(task);\n    let _probe = <super::closing::Probe>::probe_rows(&super::closing::Probe, conn).map_err(sqlite_error)?;\n",
                     ),
                 ],
             ),
