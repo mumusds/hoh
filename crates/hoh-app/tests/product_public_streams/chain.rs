@@ -302,13 +302,26 @@ async fn test_011_05_unreviewed_shapes_persist_as_gaps_and_survive_reopen_throug
                 1,
                 "{mode}: one aggregated diagnostic: {raw}"
             );
-            // The diagnostic lists the findings' paths and keys on one line. A finding `…/authorization: …` reads like a
-            // credential header, so with the forbidden envelope fields (Claude, exec) the one redaction function
-            // replaces the whole line; without them (App Server, Pi) it names the unreviewed key.
+            // T11S1F-101: each finding is a line of its own with its key name quoted, so `authorization` forms no
+            // credential header: the diagnostic names every key outside the review (with the forbidden envelope fields
+            // in Claude and exec), once each, and no key name here is secret-like, so nothing is redacted.
             let diagnostic = &diagnostics[0]["payload"];
-            let named = diagnostic["text"]
-                .as_str()
-                .is_some_and(|t| t.contains(UNREVIEWED_KEY));
+            let text = diagnostic["text"].as_str().unwrap_or_default();
+            let keys: &[&str] = if matches!(mode, "claude" | "codex-exec") {
+                &[
+                    UNREVIEWED_KEY,
+                    "env",
+                    "authorization",
+                    "system_prompt",
+                    "thinking",
+                ]
+            } else {
+                &[UNREVIEWED_KEY]
+            };
+            let named = keys.iter().all(|key| {
+                let line = format!("/\"{key}\": key outside the reviewed set");
+                text.lines().filter(|l| l.ends_with(&line)).count() == 1
+            });
             let gaps = of("public.gap", Some("unreviewed_native_shape"));
             assert_eq!(
                 gaps.len(),
@@ -414,11 +427,7 @@ async fn test_011_05_unreviewed_shapes_persist_as_gaps_and_survive_reopen_throug
             summary,
             &json!({
                 "diagnostics": 1,
-                "diagnostic": if matches!(*mode, "claude" | "codex-exec") {
-                    json!({"names_the_key": false, "redacted": true})
-                } else {
-                    json!({"names_the_key": true, "redacted": false})
-                },
+                "diagnostic": {"names_the_key": true, "redacted": false},
                 "gaps": 1,
                 "gap_complete": false,
                 "gap_stream": "text",

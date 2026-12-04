@@ -1089,7 +1089,7 @@ fn test_011_05_the_offline_core_applies_the_same_guard() {
          "received_offset": 1, "block_key": "diagnostic/unreviewed_native_shape/item.completed/agent_message",
          "kind": "diagnostic", "activity": "unreviewed_native_shape", "frame_kind": "item.completed/agent_message",
          "count": 1,
-         "text": "公开流 unreviewed_native_shape：族 codex-exec-v1 rev 2；原因：item.completed/item/x_future: key outside the reviewed set"},
+         "text": "公开流 unreviewed_native_shape：族 codex-exec-v1 rev 2；原因：\nitem.completed/item/\"x_future\": key outside the reviewed set"},
         {"native_stream": "codex-exec", "native_item_id": "gap/1/unreviewed_native_shape/message/e", "received_offset": 1,
          "block_key": "message/e", "kind": "gap", "activity": "unreviewed_native_shape"}
     ]))
