@@ -65,6 +65,13 @@ impl ProductHost {
             set.push(value);
             command.arg(set);
         }
+        // Under an M4 measurement the unit carries its mark (docs/adr/ADR-042.md decision 4b): its guardian proves
+        // and registers the service by it, and its cleanup ends it.
+        if let Some(mark) = std::env::var_os("HOH_M4_ORIGIN") {
+            let mut set = std::ffi::OsString::from("--setenv=HOH_M4_ORIGIN=");
+            set.push(mark);
+            command.arg(set);
+        }
         command
             .arg("--")
             .arg(super::HOH)

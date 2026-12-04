@@ -82,7 +82,11 @@ def teardown_inner(root):
     env = dict(os.environ)
     def ctl(*args):
         return subprocess.run(['systemctl','--user',*args],capture_output=True,text=True,timeout=15)
-    started = subprocess.run(['systemd-run','--user','--quiet','--collect','--unit='+unit,
+    # ADR-042 decision 4b: the enclosing measurements' mark (not this nested one's: the test registers the unit in its
+    # release group itself), so an outer guardian registers the service and its cleanup ends it.
+    outer = [x for x in os.environ.get('HOH_M4_ORIGIN', '').split() if x != os.environ['HOH_M4_EXEC_ID']]
+    mark = ['--setenv=HOH_M4_ORIGIN=' + ' '.join(outer)] if outer else []
+    started = subprocess.run(['systemd-run','--user','--quiet','--collect','--unit='+unit,*mark,
         '-p','TimeoutStopSec=8','-p','ExecStop=/bin/sleep 3','--','sleep','60'],capture_output=True,text=True,timeout=15)
     assert started.returncode == 0, started.stderr
     try:

@@ -413,6 +413,8 @@ def main(argv=None) -> int:
     s.add_argument('--barrier', help='fixture seam only: the guardian waits for this file before its cleanup')
     s.add_argument('--proof-s', type=float, help='fixture seam only: a lower bound of one cleanup pass than 30 s')
     s.add_argument('--scope-max-s', type=int, help='fixture seam only: a lower RuntimeMaxSec of the work scope than 3600 s')
+    s.add_argument('--isolation-tools', help='fixture seam only: the CPU isolation step through DIR/sudo and DIR/systemctl '
+                   'stand-ins (the machine locks always use the machine\'s sudo and systemctl)')
     mode = s.add_mutually_exclusive_group()
     mode.add_argument('--formal', action='store_true', help='the formal measurement: frozen phase limits required (C5)')
     mode.add_argument('--feasibility', action='store_true', help='C5 observation only; CR caps, no frozen phase limits')

@@ -24,12 +24,21 @@ guardian saw, at its first sight, descend from this wrapper (the product's deleg
 them: the guardian registers it, and the cleanup ends and proves it (C5F-2, ADR-042 decision 4 amendment). Any other
 such process can outlive the proof and the released locks. While it runs, the noise sampler counts it as unregistered
 load (admission.classify: a runner descendant outside every registered tree cgroup), so a formal measurement it shares
-CPUs with fails closed as MEASUREMENT_NOISE (78), never PASS.
+CPUs with fails closed as MEASUREMENT_NOISE (78), never PASS. A transient service the measured run starts is in the same
+position unless it carries the mark this wrapper hands its workload (HOH_M4_ORIGIN: the exec ids of every enclosing
+measurement and this one) in its unit environment (decision 4b): the guardian reads the mark through the manager and
+registers the service like a proven scope. This wrapper's own guardian unit carries the caller's mark, so a measurement
+nested in another (a component test) is the outer one's.
+
+The CPU isolation step (decision 4b, isolation.py): on the machine locks, once both are held and before the guardian
+starts, the non-measurement slices are restricted from the measured CPUs at runtime through `sudo -n`, recorded in
+wrapper.json (`cpu_isolation`) and restored after the proof, before the locks go, on every path of this wrapper; should
+it die, its guardian restores it before it releases. Without `sudo -n` the step is recorded as not applied.
 """
 from __future__ import annotations
 import json, os, secrets, signal, subprocess, sys, time
 from pathlib import Path
-import admission, client, lifecycle, locks, phases, prepare_wrap
+import admission, client, isolation, lifecycle, locks, phases, prepare_wrap
 from proc import append_jsonl, cgroup_of, identity, now, write_json
 import owned
 from deadline import Deadline, now as clock_now
@@ -47,6 +56,7 @@ WAIT_STEP_S = 0.2         # one wait for the workload's end between the deadline
 SCOPE_MAX_S = 3600
 CANCEL_GRACE = 10.0
 EXIT_SKIPPED = 78
+MARK = 'HOH_M4_ORIGIN'    # the exec ids of the enclosing measurements and this one, for the units the workload starts
 
 
 def new_exec_id() -> str:
@@ -81,6 +91,8 @@ def start_guardian(exec_id: str, state: Path, sock: Path, real_env: dict) -> dic
     argv = ['systemd-run', '--user', '--quiet', '--collect', f'--unit={unit}', '-p', 'RuntimeMaxSec=3600',
             '-p', f'StandardOutput=append:{state}/guardian.out', '-p', f'StandardError=append:{state}/guardian.out',
             f'--setenv=XDG_RUNTIME_DIR={real_env["XDG_RUNTIME_DIR"]}', '--setenv=PYTHONDONTWRITEBYTECODE=1',
+            # Decision 4b: a measurement nested in another one runs its guardian with the caller's mark.
+            *([f'--setenv={MARK}={os.environ[MARK]}'] if os.environ.get(MARK) else []),
             '--', sys.executable, str(PKG), 'guardian', '--state', str(state), '--socket', str(sock)]
     r = owned.run(argv, env=real_env, capture_output=True, text=True, timeout=SYSTEMD_RUN_S)
     if r.returncode != 0:
@@ -195,9 +207,9 @@ def exclusive(a, argv: list[str], say) -> int:
         say(f'--out {out} is not empty: every execution writes a fresh directory')
         return 64
     ls = locks.LockSet.fixture(Path(a.fixture_locks)) if a.fixture_locks else locks.LockSet.machine()
-    if ls.gate and (a.barrier or a.work_s or a.cleanup_s or a.scope_max_s or a.proof_s):
-        say('--barrier, --work-s, --cleanup-s, --proof-s and --scope-max-s are fixture seams; the machine locks keep '
-            'the production limits')
+    if ls.gate and (a.barrier or a.work_s or a.cleanup_s or a.scope_max_s or a.proof_s or getattr(a, 'isolation_tools', None)):
+        say('--barrier, --work-s, --cleanup-s, --proof-s, --scope-max-s and --isolation-tools are fixture seams; the machine '
+            'locks keep the production limits and tools')
         return 64
     if a.declared_cgroup and (a.formal or ls.gate):
         say('--declared-cgroup is a component seam: a formal measurement takes its allow-set from the frozen '
@@ -334,6 +346,47 @@ def exclusive(a, argv: list[str], say) -> int:
             return finish(1, result='FAIL', reason='REFERENCE_INCOMPLETE', detail=str(exc))
     rec['feasibility'] = bool(getattr(a, 'feasibility', False))
     rec['wrapper_reserve_seconds'] = reserve
+    # Decision 4b: the CPU isolation step, with both locks held and before the guardian samples; restored on every path
+    # from here, before the locks go.
+    tools = isolation.tools_in(a.isolation_tools) if getattr(a, 'isolation_tools', None) else (isolation.TOOLS if ls.gate else None)
+    if tools is None:
+        rec['cpu_isolation'] = {'applied': False, 'reason': 'fixture locks: the step runs on the machine locks (or through '
+                                                            'the --isolation-tools seam)'}
+    else:
+        try:
+            rec['cpu_isolation'] = isolation.apply(isolation.plan(a.cpus), tools)
+        except Exception as exc:  # noqa: BLE001 -- the step is never a reason not to measure: recorded, not applied
+            rec['cpu_isolation'] = {'applied': False, 'reason': f'{type(exc).__name__}: {exc}'}
+        iso = rec['cpu_isolation']
+        if iso['applied']:
+            say(f'CPU isolation applied: {", ".join(u["unit"] for u in iso["units"])} AllowedCPUs={iso["allowed"]} '
+                f'(measured CPUs {iso["measured"]})')
+        else:
+            say(f'CPU isolation not applied: {iso["reason"]}; the noise rule decides as before')
+    write_json(path, rec)
+    try:
+        return measured(a, argv, say, rec, ls, held, exec_id, out, t_start, reserve, declared, path, finish)
+    except BaseException:
+        restore_isolation(rec, say)  # an unexpected end of this wrapper: its guardian also restores at runner death
+        raise
+
+
+def restore_isolation(rec: dict, say) -> None:
+    """Decision 4b: undo the CPU isolation step once (before the locks go); a failed restore is recorded and said."""
+    iso = rec.get('cpu_isolation') or {}
+    if not iso.get('applied') or 'restore' in iso:
+        return
+    try:
+        iso['restore'] = isolation.restore(iso)
+    except Exception as exc:  # noqa: BLE001 -- recorded; the release after the proof is not held back by it
+        iso['restore'] = {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+    if not iso['restore'].get('ok'):
+        say(f'FAIL: the CPU isolation was not fully restored: {iso["restore"]}; restore by hand: '
+            f'sudo systemctl set-property --runtime <unit> AllowedCPUs=<before> for each unit in wrapper.json')
+
+
+def measured(a, argv, say, rec, ls, held, exec_id, out, t_start, reserve, declared, path, finish) -> int:
+    """The guardian's start and hello, then the measured workload (Run), with both locks held."""
     real_env = real_manager_env()
     sock = socket_path(exec_id, real_env, out)
     state = out / 'guardian'
@@ -347,7 +400,8 @@ def exclusive(a, argv: list[str], say) -> int:
         hello = {'op': 'hello', 'exec_id': exec_id, 'runner': {'pid': os.getpid(), 'start': rec['wrapper']['start']},
                  'locks': {r['lock']: {'path': r['path'], 'dev': r['dev'], 'ino': r['ino']} for r in held.records},
                  'deadlines': deadlines, 'fixture': not ls.gate, 'barrier': a.barrier, 'cpus': a.cpus,
-                 'declared_cgroups': declared, 'real_env': {k: real_env[k] for k in ('XDG_RUNTIME_DIR', 'PATH', 'HOME') if k in real_env}}
+                 'declared_cgroups': declared, 'real_env': {k: real_env[k] for k in ('XDG_RUNTIME_DIR', 'PATH', 'HOME') if k in real_env},
+                 'cpu_isolation': rec['cpu_isolation']}
         reply = client.request(sock, hello, fds=[held.slot_fd, held.measure_fd])
         if not reply.get('ok'):
             raise client.GuardianError(reply.get('error'))
@@ -358,6 +412,7 @@ def exclusive(a, argv: list[str], say) -> int:
         # take the descriptors keeps its own until its runner (this process) is gone and its empty manifest is proven.
         say(f'FAIL: guardian: {exc}')
         rec['guardian_abandoned'] = abandon_guardian(guardian_unit(exec_id), sock, real_env)
+        restore_isolation(rec, say)
         rec['released'] = held.close()
         return finish(1, result='FAIL', reason='GUARDIAN', detail=str(exc))
     return Run(a, rec, held, ls, exec_id, out, sock, state, deadlines, real_env, reply['guardian'], say).run(argv, finish)
@@ -397,6 +452,7 @@ class Run:
         env = dict(os.environ, HOH_M4_EXEC_ID=self.exec_id, HOH_M4_GUARDIAN=str(self.sock), HOH_M4_OUT=str(self.out),
                    HOH_M4_LOCKS=locks.export_context(self.ls, self.held, self.exec_id,
                                                      guardian={'pid': g['pid'], 'start': g['start']}))
+        env[MARK] = ' '.join(os.environ.get(MARK, '').split() + [self.exec_id])  # decision 4b
         env['HOH_M4_ENVIRONMENT'] = str(Path(self.a.environment).resolve())
         env['HOH_M4_WORK_MONO'] = str(self.deadlines['work_mono'])
         env['HOH_M4_STARTED_MONO'] = str(rec['started']['mono'])
@@ -468,7 +524,9 @@ class Run:
             proof = self.own_cleanup(reason)
             rec['cleanup'].update(by='wrapper', ok=proof['ok'])
         # Only here, after a successful proof, do this wrapper's copies of the lock descriptors go. After the guardian's
-        # proof they are the last ones: the guardian closed its copies before it answered (FLK-18).
+        # proof they are the last ones: the guardian closed its copies before it answered (FLK-18). The CPU isolation
+        # is restored before them (decision 4b).
+        restore_isolation(rec, self.say)
         rec['released'] = self.held.close()
         if done is None and not self.guardian_alive():
             self.sock.unlink(missing_ok=True)  # the guardian unlinks its socket itself; a dead one cannot
