@@ -49,67 +49,193 @@ class ContractViolation(AssertionError):
 
 
 # ---------------------------------------------------------------------------
-# Pure-stdlib structural YAML 1.2 subset parser (GitHub Actions workflows)
+# Pure-stdlib fail-closed YAML 1.2 subset parser (GitHub Actions workflows)
 # ---------------------------------------------------------------------------
 
-def _strip_comment(text: str) -> str:
-    """Remove an unquoted `# ...` comment from a single YAML line fragment."""
-    in_single = False
-    in_double = False
-    escaped = False
-    for idx, ch in enumerate(text):
-        if in_double:
-            if escaped:
-                escaped = False
-            elif ch == '\\':
-                escaped = True
-            elif ch == '"':
-                in_double = False
-        elif in_single:
-            if ch == "'":
-                in_single = False
+# Exact YAML 1.2 Section 5.7 single-character double-quoted escapes.
+# Numeric escapes (\xXX, \uXXXX, \UXXXXXXXX) are decoded separately; any other
+# escape raises YamlParseError (fail closed).
+_DOUBLE_QUOTED_SIMPLE_ESCAPES: dict[str, str] = {
+    '0': '\0',
+    'a': '\a',
+    'b': '\b',
+    't': '\t',
+    'n': '\n',
+    'v': '\v',
+    'f': '\f',
+    'r': '\r',
+    'e': '\x1b',
+    ' ': ' ',
+    '"': '"',
+    '/': '/',
+    '\\': '\\',
+    'N': '\u0085',
+    '_': '\u00a0',
+    'L': '\u2028',
+    'P': '\u2029',
+}
+_HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
+
+
+def _split_yaml_lines(text: str) -> list[str]:
+    """Split on YAML 1.2 line breaks (CRLF, LF, CR) without splitting on NEL/LS/PS."""
+    if not text:
+        return []
+    if text.endswith('\r\n'):
+        text = text[:-2]
+    elif text.endswith(('\n', '\r')):
+        text = text[:-1]
+    return re.split(r'\r\n|\n|\r', text)
+
+
+def _scan_double_quoted_end(text: str, start: int) -> int:
+    """Return index of closing `"` matching `text[start] == '"'`, else raise."""
+    i = start + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '\\':
+            if i + 1 >= n:
+                raise YamlParseError(f'Trailing backslash in double-quoted scalar: {text!r}')
+            i += 2
+            continue
+        if ch == '"':
+            return i
+        i += 1
+    raise YamlParseError(f'Unclosed double-quoted scalar: {text!r}')
+
+
+def _scan_single_quoted_end(text: str, start: int) -> int:
+    """Return index of closing `'` matching `text[start] == "'"`, else raise."""
+    i = start + 1
+    n = len(text)
+    while i < n:
+        if text[i] == "'":
+            if i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            return i
+        i += 1
+    raise YamlParseError(f'Unclosed single-quoted scalar: {text!r}')
+
+
+def _scan_flow_end(text: str, start: int) -> int:
+    """Return index of closing `]` or `}` matching `text[start]`, else raise."""
+    stack: list[str] = [']' if text[start] == '[' else '}']
+    i = start + 1
+    n = len(text)
+    at_token_start = True
+    while i < n:
+        ch = text[i]
+        if ch == '"' and at_token_start:
+            i = _scan_double_quoted_end(text, i) + 1
+            at_token_start = False
+            continue
+        if ch == "'" and at_token_start:
+            i = _scan_single_quoted_end(text, i) + 1
+            at_token_start = False
+            continue
+        if ch == '#' and i > start and text[i - 1].isspace():
+            break
+        if ch in '[{':
+            if not at_token_start:
+                raise YamlParseError(f'Unexpected flow opener {ch!r} inside plain scalar in {text!r}')
+            stack.append(']' if ch == '[' else '}')
+            at_token_start = True
+        elif ch in ']}':
+            if not stack or stack[-1] != ch:
+                raise YamlParseError(f'Mismatched closing bracket {ch!r} in {text!r}')
+            stack.pop()
+            if not stack:
+                return i
+            at_token_start = False
+        elif ch in ',:':
+            at_token_start = True
+        elif ch in ' \t':
+            pass
         else:
-            if ch == "'":
-                in_single = True
-            elif ch == '"':
-                in_double = True
-            elif ch == '#' and (idx == 0 or text[idx - 1].isspace()):
-                return text[:idx].rstrip()
-    return text.rstrip()
+            at_token_start = False
+        i += 1
+    raise YamlParseError(f'Unclosed flow collection: {text!r}')
+
+
+def _strip_comment(text: str) -> str:
+    """Remove an unquoted `# ...` comment from a single YAML value fragment, failing closed."""
+    lead = text.lstrip(' \t')
+    if not lead or lead[0] == '#':
+        return ''
+    if lead[0] == '"':
+        end = _scan_double_quoted_end(lead, 0)
+        tail = lead[end + 1:].lstrip(' \t')
+        if tail and not tail.startswith('#'):
+            raise YamlParseError(f'Unexpected trailing content after double-quoted scalar: {text!r}')
+        return lead[:end + 1]
+    if lead[0] == "'":
+        end = _scan_single_quoted_end(lead, 0)
+        tail = lead[end + 1:].lstrip(' \t')
+        if tail and not tail.startswith('#'):
+            raise YamlParseError(f'Unexpected trailing content after single-quoted scalar: {text!r}')
+        return lead[:end + 1]
+    if lead[0] in '[{':
+        end = _scan_flow_end(lead, 0)
+        tail = lead[end + 1:].lstrip(' \t')
+        if tail and not tail.startswith('#'):
+            raise YamlParseError(f'Unexpected trailing content after flow collection: {text!r}')
+        return lead[:end + 1]
+    for idx, ch in enumerate(lead):
+        if ch == '#' and (idx == 0 or lead[idx - 1].isspace()):
+            return lead[:idx].rstrip(' \t')
+    return lead.rstrip(' \t')
 
 
 def _find_mapping_colon(text: str) -> int:
-    """Return index of the first top-level mapping `:` (followed by space or EOL), else -1."""
-    in_single = False
-    in_double = False
-    escaped = False
-    depth = 0
-    for idx, ch in enumerate(text):
-        if in_double:
-            if escaped:
-                escaped = False
-            elif ch == '\\':
-                escaped = True
-            elif ch == '"':
-                in_double = False
-            continue
-        if in_single:
-            if ch == "'":
-                in_single = False
-            continue
-        if ch == "'":
-            in_single = True
-        elif ch == '"':
-            in_double = True
-        elif ch in '[{':
-            depth += 1
-        elif ch in ']}':
-            depth -= 1
-            if depth < 0:
-                raise YamlParseError(f'Unmatched closing bracket in {text!r}')
-        elif ch == ':' and depth == 0:
-            if idx + 1 == len(text) or text[idx + 1].isspace():
-                return idx
+    """Return index of the top-level mapping `:`, else -1; fail closed on malformed tokens."""
+    n = len(text)
+    start = 0
+    while start < n and text[start] in ' \t':
+        start += 1
+    if start >= n or text[start] == '#':
+        return -1
+
+    if text[start] == '"':
+        end = _scan_double_quoted_end(text, start)
+        j = end + 1
+        while j < n and text[j] in ' \t':
+            j += 1
+        if j == n or text[j] == '#':
+            return -1
+        if text[j] == ':':
+            return j
+        raise YamlParseError(f'Unexpected token after double-quoted scalar: {text!r}')
+
+    if text[start] == "'":
+        end = _scan_single_quoted_end(text, start)
+        j = end + 1
+        while j < n and text[j] in ' \t':
+            j += 1
+        if j == n or text[j] == '#':
+            return -1
+        if text[j] == ':':
+            return j
+        raise YamlParseError(f'Unexpected token after single-quoted scalar: {text!r}')
+
+    if text[start] in '[{':
+        end = _scan_flow_end(text, start)
+        j = end + 1
+        while j < n and text[j] in ' \t':
+            j += 1
+        if j == n or text[j] == '#':
+            return -1
+        if text[j] == ':':
+            return j
+        raise YamlParseError(f'Unexpected token after flow collection: {text!r}')
+
+    for idx in range(start, n):
+        ch = text[idx]
+        if ch == '#' and idx > start and text[idx - 1].isspace():
+            return -1
+        if ch == ':' and (idx + 1 == n or text[idx + 1].isspace()):
+            return idx
     return -1
 
 
@@ -117,65 +243,152 @@ def _split_flow_items(inner: str) -> list[str]:
     """Split comma-separated items inside `[...]` or `{...}`, respecting quotes and nesting."""
     items: list[str] = []
     cur: list[str] = []
-    in_single = False
-    in_double = False
-    escaped = False
-    depth = 0
-    for ch in inner:
-        if in_double:
-            cur.append(ch)
-            if escaped:
-                escaped = False
-            elif ch == '\\':
-                escaped = True
-            elif ch == '"':
-                in_double = False
+    stack: list[str] = []
+    at_token_start = True
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == '"' and at_token_start:
+            end = _scan_double_quoted_end(inner, i)
+            cur.append(inner[i:end + 1])
+            i = end + 1
+            at_token_start = False
             continue
-        if in_single:
-            cur.append(ch)
-            if ch == "'":
-                in_single = False
+        if ch == "'" and at_token_start:
+            end = _scan_single_quoted_end(inner, i)
+            cur.append(inner[i:end + 1])
+            i = end + 1
+            at_token_start = False
             continue
-        if ch == "'":
-            in_single = True
+        if ch == '#' and i > 0 and inner[i - 1].isspace():
+            raise YamlParseError(f'Comment inside single-line flow collection is not allowed: {inner!r}')
+        if ch in '[{':
+            if not at_token_start:
+                raise YamlParseError(f'Unexpected flow opener {ch!r} inside plain scalar in {inner!r}')
+            stack.append(']' if ch == '[' else '}')
             cur.append(ch)
-        elif ch == '"':
-            in_double = True
-            cur.append(ch)
-        elif ch in '[{':
-            depth += 1
-            cur.append(ch)
+            at_token_start = True
         elif ch in ']}':
-            depth -= 1
+            if not stack or stack[-1] != ch:
+                raise YamlParseError(f'Mismatched closing bracket {ch!r} in flow collection: {inner!r}')
+            stack.pop()
             cur.append(ch)
-        elif ch == ',' and depth == 0:
+            at_token_start = False
+        elif ch == ',' and not stack:
             item = ''.join(cur).strip()
-            if item:
-                items.append(item)
+            if not item:
+                raise YamlParseError(f'Empty item in flow collection: {inner!r}')
+            items.append(item)
             cur = []
+            at_token_start = True
+        elif ch == ':' and not stack:
+            cur.append(ch)
+            at_token_start = True
+        elif ch in ' \t':
+            cur.append(ch)
         else:
             cur.append(ch)
-    if depth != 0 or in_single or in_double:
-        raise YamlParseError(f'Unclosed flow collection or quote in {inner!r}')
+            at_token_start = False
+        i += 1
+    if stack:
+        raise YamlParseError(f'Unclosed flow collection in {inner!r}')
     tail = ''.join(cur).strip()
     if tail:
         items.append(tail)
     return items
 
 
-def _unescape_double_quoted(raw: str) -> str:
-    escapes = {'\\': '\\', '"': '"', 'n': '\n', 'r': '\r', 't': '\t', '0': '\0'}
+def _parse_double_quoted_inner(inner: str) -> tuple[str, bool]:
+    """Decode YAML 1.2 double-quoted escapes strictly; return (decoded, had_escape)."""
     out: list[str] = []
+    had_escape = False
     i = 0
-    while i < len(raw):
-        if raw[i] == '\\' and i + 1 < len(raw):
-            nxt = raw[i + 1]
-            out.append(escapes.get(nxt, nxt))
-            i += 2
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == '"':
+            raise YamlParseError(f'Unescaped double quote inside double-quoted scalar: {inner!r}')
+        if ch == '\\':
+            had_escape = True
+            if i + 1 >= n:
+                raise YamlParseError(f'Trailing backslash in double-quoted scalar: {inner!r}')
+            nxt = inner[i + 1]
+            if nxt in _DOUBLE_QUOTED_SIMPLE_ESCAPES:
+                out.append(_DOUBLE_QUOTED_SIMPLE_ESCAPES[nxt])
+                i += 2
+            elif nxt in ('x', 'u', 'U'):
+                width = {'x': 2, 'u': 4, 'U': 8}[nxt]
+                hex_part = inner[i + 2 : i + 2 + width]
+                if len(hex_part) != width or not all(c in _HEX_DIGITS for c in hex_part):
+                    raise YamlParseError(
+                        f'Invalid \\{nxt} escape in double-quoted scalar (expected {width} hex digits): {inner!r}'
+                    )
+                cp = int(hex_part, 16)
+                if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+                    raise YamlParseError(
+                        f'Invalid Unicode code point U+{cp:04X} in double-quoted scalar: {inner!r}'
+                    )
+                out.append(chr(cp))
+                i += 2 + width
+            else:
+                raise YamlParseError(
+                    f'Unsupported YAML double-quoted escape sequence \\{nxt} in {inner!r}'
+                )
         else:
-            out.append(raw[i])
+            out.append(ch)
             i += 1
-    return ''.join(out)
+    return ''.join(out), had_escape
+
+
+def _parse_double_quoted(raw: str) -> tuple[str, bool]:
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        raise YamlParseError(f'Malformed double-quoted scalar: {raw!r}')
+    return _parse_double_quoted_inner(raw[1:-1])
+
+
+def _unescape_double_quoted(raw: str) -> str:
+    return _parse_double_quoted_inner(raw)[0]
+
+
+def _parse_single_quoted(raw: str) -> tuple[str, bool]:
+    if len(raw) < 2 or raw[0] != "'" or raw[-1] != "'":
+        raise YamlParseError(f'Malformed single-quoted scalar: {raw!r}')
+    inner = raw[1:-1]
+    out: list[str] = []
+    had_escape = False
+    i = 0
+    n = len(inner)
+    while i < n:
+        if inner[i] == "'":
+            if i + 1 < n and inner[i + 1] == "'":
+                had_escape = True
+                out.append("'")
+                i += 2
+                continue
+            raise YamlParseError(f'Unescaped single quote inside single-quoted scalar: {raw!r}')
+        out.append(inner[i])
+        i += 1
+    return ''.join(out), had_escape
+
+
+def _reject_unsupported_leading_indicator(s: str, context: str) -> None:
+    """Fail closed on YAML 1.2 constructs outside our supported subset."""
+    first = s[0]
+    if first == '&':
+        raise YamlParseError(f'YAML anchor (`&`) in {context} is outside the supported subset: {s!r}')
+    if first == '*':
+        raise YamlParseError(f'YAML alias (`*`) in {context} is outside the supported subset: {s!r}')
+    if first == '!':
+        raise YamlParseError(f'YAML tag (`!`) in {context} is outside the supported subset: {s!r}')
+    if s == '?' or s.startswith(('? ', '?\t')):
+        raise YamlParseError(f'Complex YAML mapping key (`?`) in {context} is outside the supported subset: {s!r}')
+    if s == '-' or s.startswith(('- ', '-\t')):
+        raise YamlParseError(f'Block sequence indicator (`-`) in {context} is outside the supported subset: {s!r}')
+    if s == ':' or s.startswith((': ', ':\t')):
+        raise YamlParseError(f'Explicit mapping value indicator (`:`) in {context} is outside the supported subset: {s!r}')
+    if first in '|>,%@`#]}':
+        raise YamlParseError(f'Unsupported YAML indicator {first!r} in {context}: {s!r}')
 
 
 def _parse_scalar_or_flow(raw: str) -> Any:
@@ -183,9 +396,20 @@ def _parse_scalar_or_flow(raw: str) -> Any:
     s = raw.strip()
     if not s:
         return None
-    if s[0] == '[' and s[-1] == ']':
-        return [_parse_scalar_or_flow(item) for item in _split_flow_items(s[1:-1])]
-    if s[0] == '{' and s[-1] == '}':
+    if s[0] == '[':
+        if s[-1] != ']':
+            raise YamlParseError(f'Unclosed or multi-line flow sequence: {s!r}')
+        seq: list[Any] = []
+        for item in _split_flow_items(s[1:-1]):
+            if not item.startswith('{') and _find_mapping_colon(item) >= 0:
+                raise YamlParseError(
+                    f'Implicit single-pair mapping inside flow sequence is outside the supported subset: {item!r}'
+                )
+            seq.append(_parse_scalar_or_flow(item))
+        return seq
+    if s[0] == '{':
+        if s[-1] != '}':
+            raise YamlParseError(f'Unclosed or multi-line flow mapping: {s!r}')
         result: dict[str, Any] = {}
         for item in _split_flow_items(s[1:-1]):
             cpos = _find_mapping_colon(item)
@@ -196,10 +420,13 @@ def _parse_scalar_or_flow(raw: str) -> Any:
                 raise YamlParseError(f'Duplicate mapping key {k!r} in flow mapping')
             result[k] = _parse_scalar_or_flow(item[cpos + 1:])
         return result
-    if s[0] == "'" and s[-1] == "'" and len(s) >= 2:
-        return s[1:-1].replace("''", "'")
-    if s[0] == '"' and s[-1] == '"' and len(s) >= 2:
-        return _unescape_double_quoted(s[1:-1])
+    if s[0] == "'":
+        return _parse_single_quoted(s)[0]
+    if s[0] == '"':
+        return _parse_double_quoted(s)[0]
+    _reject_unsupported_leading_indicator(s, 'scalar')
+    if re.search(r':(?:\s|$)', s):
+        raise YamlParseError(f'Mapping colon inside plain scalar is outside the supported subset: {s!r}')
     if s in ('null', 'Null', 'NULL', '~'):
         return None
     if s in ('true', 'True', 'TRUE'):
@@ -213,16 +440,44 @@ def _parse_scalar_or_flow(raw: str) -> Any:
 
 def _parse_key(raw: str) -> str:
     s = raw.strip()
-    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
-        return s[1:-1].replace("''", "'")
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        return _unescape_double_quoted(s[1:-1])
+    if not s:
+        raise YamlParseError('Empty YAML mapping key is outside the supported subset')
+    if s[0] == "'":
+        decoded, had_escape = _parse_single_quoted(s)
+        if had_escape:
+            raise YamlParseError(
+                f'Escaped YAML mapping key {s!r} (decodes to {decoded!r}) is not allowed; write keys plainly'
+            )
+        return decoded
+    if s[0] == '"':
+        decoded, had_escape = _parse_double_quoted(s)
+        if had_escape:
+            raise YamlParseError(
+                f'Escaped YAML mapping key {s!r} (decodes to {decoded!r}) is not allowed; write keys plainly'
+            )
+        return decoded
+    if s == '<<':
+        raise YamlParseError('YAML merge key (`<<`) is outside the supported subset')
+    if s[0] in '[{':
+        raise YamlParseError(f'Complex collection mapping key {s!r} is outside the supported subset')
+    _reject_unsupported_leading_indicator(s, 'mapping key')
     return s
+
+
+def _is_document_marker(line: str) -> bool:
+    return (
+        line == '---'
+        or line.startswith(('--- ', '---\t'))
+        or line == '...'
+        or line.startswith(('... ', '...\t'))
+    )
 
 
 class _YamlParser:
     def __init__(self, text: str) -> None:
-        self.lines = text.splitlines()
+        if text.startswith('\ufeff'):
+            raise YamlParseError('UTF-8 BOM is outside the supported subset')
+        self.lines = _split_yaml_lines(text)
         self.n = len(self.lines)
         self.pos = 0
 
@@ -234,22 +489,47 @@ class _YamlParser:
             else:
                 break
 
+    def _check_structural_line(self, line: str, lineno: int) -> None:
+        lead_ws = line[: len(line) - len(line.lstrip(' \t'))]
+        if '\t' in lead_ws:
+            raise YamlParseError(f'Tab indentation on line {lineno} is outside the supported subset: {line!r}')
+        if line.startswith('%'):
+            raise YamlParseError(f'YAML directive on line {lineno} is outside the supported subset: {line!r}')
+        if _is_document_marker(line):
+            raise YamlParseError(
+                f'Multi-document / document marker on line {lineno} is outside the supported subset: {line!r}'
+            )
+
     def _peek_indent(self) -> int | None:
         self._skip_blank_and_comments()
         if self.pos >= self.n:
             return None
         line = self.lines[self.pos]
+        self._check_structural_line(line, self.pos + 1)
         return len(line) - len(line.lstrip(' '))
 
     def parse(self) -> Any:
         indent = self._peek_indent()
         if indent is None:
             return None
-        return self._parse_block(indent)
+        doc = self._parse_block(indent)
+        if self._peek_indent() is not None:
+            raise YamlParseError(
+                f'Unexpected trailing content on line {self.pos + 1}: {self.lines[self.pos]!r}'
+            )
+        return doc
 
     def _parse_block(self, indent: int) -> Any:
         line = self.lines[self.pos]
         content = line[indent:]
+        if content.startswith('-\t'):
+            raise YamlParseError(
+                f'Tab after sequence indicator `-` on line {self.pos + 1} is outside the supported subset'
+            )
+        if content == '?' or content.startswith(('? ', '?\t')):
+            raise YamlParseError(
+                f'Complex YAML mapping key (`?`) on line {self.pos + 1} is outside the supported subset'
+            )
         if content == '-' or content.startswith('- '):
             return self._parse_sequence(indent)
         return self._parse_mapping(indent)
@@ -268,10 +548,18 @@ class _YamlParser:
         block_indent: int | None = None
         while self.pos < self.n:
             line = self.lines[self.pos]
+            if _is_document_marker(line):
+                break
             if not line.strip():
                 raw_lines.append('')
                 self.pos += 1
                 continue
+            lead_ws = line[: len(line) - len(line.lstrip(' \t'))]
+            indent_prefix = lead_ws if block_indent is None else line[: min(block_indent, len(line))]
+            if '\t' in indent_prefix:
+                raise YamlParseError(
+                    f'Tab indentation in block scalar on line {self.pos + 1}: {line!r}'
+                )
             cur_indent = len(line) - len(line.lstrip(' '))
             if cur_indent <= parent_indent:
                 break
@@ -328,6 +616,10 @@ class _YamlParser:
         if next_indent == parent_indent:
             # YAML allows sequence items at the same indentation as their mapping key.
             next_content = self.lines[self.pos][next_indent:]
+            if next_content.startswith('-\t'):
+                raise YamlParseError(
+                    f'Tab after sequence indicator `-` on line {self.pos + 1} is outside the supported subset'
+                )
             if next_content == '-' or next_content.startswith('- '):
                 return self._parse_sequence(next_indent)
             return None
@@ -345,8 +637,16 @@ class _YamlParser:
                 )
             line = self.lines[self.pos]
             content = line[indent:]
+            if content.startswith('-\t'):
+                raise YamlParseError(
+                    f'Tab after sequence indicator `-` on line {self.pos + 1} is outside the supported subset'
+                )
             if content == '-' or content.startswith('- '):
                 break
+            if content == '?' or content.startswith(('? ', '?\t')):
+                raise YamlParseError(
+                    f'Complex YAML mapping key (`?`) on line {self.pos + 1} is outside the supported subset'
+                )
             cpos = _find_mapping_colon(content)
             if cpos < 0:
                 raise YamlParseError(f'Expected mapping entry on line {self.pos + 1}: {line!r}')
@@ -370,6 +670,10 @@ class _YamlParser:
                 )
             line = self.lines[self.pos]
             content = line[indent:]
+            if content.startswith('-\t'):
+                raise YamlParseError(
+                    f'Tab after sequence indicator `-` on line {self.pos + 1} is outside the supported subset'
+                )
             if not (content == '-' or content.startswith('- ')):
                 break
             after_dash = content[1:]
@@ -381,9 +685,22 @@ class _YamlParser:
                 else:
                     items.append(self._parse_block(nxt))
                 continue
-            lead_spaces = len(after_dash) - len(after_dash.lstrip(' '))
+            lead_ws = after_dash[: len(after_dash) - len(after_dash.lstrip(' \t'))]
+            if '\t' in lead_ws:
+                raise YamlParseError(
+                    f'Tab indentation after `-` on line {self.pos} is outside the supported subset'
+                )
+            lead_spaces = len(lead_ws)
             item_indent = indent + 1 + lead_spaces
             item_text = after_dash[lead_spaces:]
+            if item_text == '?' or item_text.startswith(('? ', '?\t')):
+                raise YamlParseError(
+                    f'Complex YAML mapping key (`?`) on line {self.pos} is outside the supported subset'
+                )
+            if item_text == '-' or item_text.startswith(('- ', '-\t')):
+                raise YamlParseError(
+                    f'Compact nested sequence on line {self.pos} is outside the supported subset'
+                )
             cpos = _find_mapping_colon(item_text)
             if cpos >= 0:
                 key = _parse_key(item_text[:cpos])
@@ -1147,6 +1464,128 @@ jobs:
         with self.assertRaises(YamlParseError):
             parse_yaml('a: 1\na: 2\n')
 
+    def test_decodes_yaml12_double_quoted_escapes_in_values(self):
+        sample = (
+            'u_shard: "\\u0070roduct-extra"\n'
+            'u_if: "i\\u0066"\n'
+            'x_if: "\\x69\\x66"\n'
+            'U_shard: "\\U00000070roduct-extra"\n'
+            'U_emoji: "\\U0001F600"\n'
+            'simple: "\\0\\a\\b\\t\\n\\v\\f\\r\\e\\ \\"\\/\\\\\\N\\_\\L\\P"\n'
+            'flow_list: ["\\u0070roduct-static", "\\x61\\x62"]\n'
+            'flow_map: {k: "i\\u0066"}\n'
+            'plain_quote_key: {"if": false}\n'
+        )
+        doc = parse_yaml(sample)
+        self.assertEqual(doc['u_shard'], 'product-extra')
+        self.assertEqual(doc['u_if'], 'if')
+        self.assertEqual(doc['x_if'], 'if')
+        self.assertEqual(doc['U_shard'], 'product-extra')
+        self.assertEqual(doc['U_emoji'], '\U0001F600')
+        self.assertEqual(
+            doc['simple'],
+            '\0\a\b\t\n\v\f\r\x1b "/\\\u0085\u00a0\u2028\u2029',
+        )
+        self.assertEqual(doc['flow_list'], ['product-static', 'ab'])
+        self.assertEqual(doc['flow_map'], {'k': 'if'})
+        self.assertEqual(doc['plain_quote_key'], {'if': False})
+
+    def test_rejects_unsupported_and_malformed_double_quoted_escapes(self):
+        bad_docs = [
+            'v: "\\q"\n',
+            'v: "\\z"\n',
+            'v: "\\\'"\n',
+            'v: "\\1"\n',
+            'v: "\\x4"\n',
+            'v: "\\xZZ"\n',
+            'v: "\\u007"\n',
+            'v: "\\u00GG"\n',
+            'v: "\\uD800"\n',
+            'v: "\\uDFFF"\n',
+            'v: "\\U0000007"\n',
+            'v: "\\U00110000"\n',
+            'v: "a" "b"\n',
+            'v: "unclosed\n',
+            "v: 'unclosed\n",
+        ]
+        for raw in bad_docs:
+            with self.subTest(raw=raw):
+                with self.assertRaises(YamlParseError):
+                    parse_yaml(raw)
+
+    def test_rejects_escaped_mapping_keys(self):
+        bad_docs = [
+            '"\\u0070roduct-extra": 1\n',
+            '"i\\u0066": false\n',
+            '"i\\x66": false\n',
+            '"\\U00000069f": false\n',
+            '"foo\\/bar": 1\n',
+            '"foo\\ bar": 1\n',
+            '"a\\nb": 1\n',
+            "'a''b': 1\n",
+            'step: {"i\\u0066": false}\n',
+            'steps:\n  - "i\\u0066": false\n',
+        ]
+        for raw in bad_docs:
+            with self.subTest(raw=raw):
+                with self.assertRaises(YamlParseError):
+                    parse_yaml(raw)
+
+    def test_rejects_constructs_outside_yaml_subset(self):
+        bad_docs = [
+            # Anchors
+            'a: &anc 1\n',
+            'a: &anc\n  b: 1\n',
+            '&anc a: 1\n',
+            'items:\n  - &anc x\n',
+            'items:\n  - &anc name: x\n',
+            'items: [&anc x]\n',
+            # Aliases
+            'a: *anc\n',
+            '*anc: 1\n',
+            'items:\n  - *anc\n',
+            'items: [*anc]\n',
+            # Tags
+            'a: !!str 1\n',
+            'a: !custom foo\n',
+            'a: !<tag:yaml.org,2002:str> foo\n',
+            '!!str if: false\n',
+            'items:\n  - !!map\n    a: 1\n',
+            'items: [!!str a]\n',
+            # Merge keys
+            'a:\n  <<: *base\n',
+            'a:\n  <<: {if: false}\n',
+            'a: {<<: {if: false}, run: true}\n',
+            # Multi-document & directives
+            '---\na: 1\n',
+            'a: 1\n---\nb: 2\n',
+            'a: 1\n...\n',
+            '%YAML 1.2\na: 1\n',
+            '%TAG !e! tag:example.com,2000:\na: 1\n',
+            # Complex keys
+            '? a\n: 1\n',
+            'steps:\n  - ? if\n    : false\n',
+            'm: {? if: false}\n',
+            'm: {[a, b]: 1}\n',
+            'm: {{a: 1}: 2}\n',
+            '[a, b]: 1\n',
+            'steps: [if: false]\n',
+            # Other fail-closed subset edges
+            'a:\n\tb: 1\n',
+            'items:\n  -\ta\n',
+            'run: |2\n  echo hi\n',
+            'needs: [\n  a\n]\n',
+            'needs: [a] [b]\n',
+            'needs: [a}\n',
+            'needs: [a # ]\n',
+            'needs: [product-static, foo{bar}]\n',
+            '\ufeffa: 1\n',
+        ]
+        for raw in bad_docs:
+            with self.subTest(raw=raw):
+                with self.assertRaises(YamlParseError):
+                    parse_yaml(raw)
+
 
 class BundleCiWorkflowContractTest(unittest.TestCase):
     """Positive contract tests against the real .github/workflows/bundle-ci.yml."""
@@ -1352,6 +1791,140 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
         text_without_url = self.raw_text.replace(RERUN_DOCS_URL, 'https://example.invalid/removed')
         with self.assertRaises(ContractViolation):
             check_timeouts_and_rerun_doc_comment(self._clone(), text_without_url)
+
+    def test_mutant_17_cisplit200_escaped_shard_key_missing_from_needs(self):
+        # Reviewer string 1: "\u0070roduct-extra" decodes to `product-extra` in GitHub/YAML 1.2;
+        # on 85f9ae09 the parser dropped the backslash and let this unrequired shard pass.
+        for escaped_key in (
+            '"\\u0070roduct-extra"',
+            '"\\x70roduct-extra"',
+            '"\\U00000070roduct-extra"',
+        ):
+            with self.subTest(escaped_key=escaped_key):
+                mutated = self.raw_text.replace(
+                    '  product:\n',
+                    f'  {escaped_key}:\n'
+                    '    runs-on: ubuntu-24.04\n'
+                    '    timeout-minutes: 10\n'
+                    '    steps:\n'
+                    '      - run: exit 1\n'
+                    '  product:\n',
+                    1,
+                )
+                with self.assertRaises(YamlParseError):
+                    validate_workflow_text(mutated, root=ROOT)
+
+        # Plain quoted key without escaping still decodes to `product-extra` and fails the contract.
+        mutated_plain_quoted = self.raw_text.replace(
+            '  product:\n',
+            '  "product-extra":\n'
+            '    runs-on: ubuntu-24.04\n'
+            '    timeout-minutes: 10\n'
+            '    steps:\n'
+            '      - run: exit 1\n'
+            '  product:\n',
+            1,
+        )
+        with self.assertRaises(ContractViolation):
+            validate_workflow_text(mutated_plain_quoted, root=ROOT)
+
+    def test_mutant_18_cisplit200_escaped_step_if_false(self):
+        # Reviewer string 2: "i\u0066": false decodes to `if: false` in GitHub/YAML 1.2;
+        # on 85f9ae09 the parser dropped the backslash and let the skipped static step pass.
+        for escaped_key in ('"i\\u0066"', '"i\\x66"', '"\\U00000069f"'):
+            with self.subTest(escaped_key=escaped_key):
+                mutated = self.raw_text.replace(
+                    '      - name: static check\n',
+                    '      - name: static check\n'
+                    f'        {escaped_key}: false\n',
+                    1,
+                )
+                with self.assertRaises(YamlParseError):
+                    validate_workflow_text(mutated, root=ROOT)
+
+        # Plain quoted `"if": false` without escaping decodes to `if` and fails the contract.
+        mutated_plain_quoted = self.raw_text.replace(
+            '      - name: static check\n',
+            '      - name: static check\n'
+            '        "if": false\n',
+            1,
+        )
+        with self.assertRaises(ContractViolation):
+            validate_workflow_text(mutated_plain_quoted, root=ROOT)
+
+    def test_mutant_19_cisplit200_escaped_value_and_unsupported_escape_in_workflow(self):
+        # Valid YAML 1.2 escape in a step's `run:` value must decode identically to GitHub/PyYAML
+        # so shell error suppression disguised via \u escapes still fails the contract.
+        mutated_suppression = self.raw_text.replace(
+            '        run: bash scripts/product/static.sh\n',
+            '        run: "bash scripts/product/static.sh || \\u0074rue"\n',
+            1,
+        )
+        with self.assertRaises(ContractViolation):
+            validate_workflow_text(mutated_suppression, root=ROOT)
+
+        # Unsupported escape in a double-quoted value must fail closed with YamlParseError.
+        mutated_bad_escape = self.raw_text.replace(
+            '        run: bash scripts/product/static.sh\n',
+            '        run: "bash scripts/product/static.sh\\q"\n',
+            1,
+        )
+        with self.assertRaises(YamlParseError):
+            validate_workflow_text(mutated_bad_escape, root=ROOT)
+
+    def test_mutant_20_cisplit200_raw_yaml_out_of_subset_constructs(self):
+        cases = {
+            'anchor_on_value': self.raw_text.replace(
+                'name: development-kit-checks\n',
+                'name: &wf_name development-kit-checks\n',
+                1,
+            ),
+            'anchor_on_step': self.raw_text.replace(
+                '      - name: static check\n',
+                '      - &skip_step\n'
+                '        name: static check\n',
+                1,
+            ),
+            'alias_in_needs': self.raw_text.replace(
+                '    needs: [product-static, product-app, product-client, product-core-agents]\n',
+                '    needs: [*shards]\n',
+                1,
+            ),
+            'tag_on_if_key': self.raw_text.replace(
+                '      - name: static check\n',
+                '      - name: static check\n'
+                '        !!str if: false\n',
+                1,
+            ),
+            'merge_key_injecting_if': self.raw_text.replace(
+                '      - name: static check\n',
+                '      - name: static check\n'
+                '        <<: {if: false}\n',
+                1,
+            ),
+            'multi_document_trailer': (
+                self.raw_text
+                + '\n---\njobs:\n  product-extra:\n    runs-on: ubuntu-24.04\n'
+            ),
+            'complex_key_block_if': self.raw_text.replace(
+                '      - name: static check\n',
+                '      - name: static check\n'
+                '        ? if\n'
+                '        : false\n',
+                1,
+            ),
+            'complex_key_flow_if': self.raw_text.replace(
+                '      - name: static check\n'
+                '        timeout-minutes: 30\n'
+                '        run: bash scripts/product/static.sh\n',
+                '      - {name: static check, timeout-minutes: 30, ? if: false, run: bash scripts/product/static.sh}\n',
+                1,
+            ),
+        }
+        for name, mutated in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaises(YamlParseError):
+                    validate_workflow_text(mutated, root=ROOT)
 
 
 if __name__ == '__main__':
