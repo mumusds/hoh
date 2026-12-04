@@ -1611,6 +1611,7 @@ const GET_RUN_READ_FUNCTIONS: &[&str] = &[
     "closing::rounds",
     "commands::degraded_tracking",
     "commands::max_seq",
+    "commands::run_live_attempts",
     "commands::run_projection",
     "commands::snapshot_rows",
     "decide::criteria_satisfied",
