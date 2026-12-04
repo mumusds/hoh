@@ -713,7 +713,21 @@ class _YamlParser:
         return items
 
 
+def _refuse_outside_plain_ascii(text: str) -> None:
+    """CISPLIT-300/301/302: fail closed on any character other than printable ASCII (0x20-0x7E) and LF.
+
+    Python's whitespace and line-break rules differ from YAML's, GitHub's parser's and bash's for non-ASCII spaces
+    (U+00A0, U+3000), the YAML line breaks U+0085/U+2028/U+2029, tabs and CR; the workflow is plain ASCII, so the
+    contract refuses everything else instead of trying to read it the way GitHub would.
+    """
+    for offset, ch in enumerate(text):
+        if ch != '\n' and not (0x20 <= ord(ch) <= 0x7E):
+            line = text.count('\n', 0, offset) + 1
+            raise YamlParseError(f'line {line}: character U+{ord(ch):04X} is outside plain printable ASCII and LF')
+
+
 def parse_yaml(text: str) -> Any:
+    _refuse_outside_plain_ascii(text)
     return _YamlParser(text).parse()
 
 
