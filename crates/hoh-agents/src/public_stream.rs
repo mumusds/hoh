@@ -1375,7 +1375,10 @@ impl Normalizer {
 }
 
 /// The findings of a frame outside the review, for its diagnostic: paths, keys and types only, never a value (not
-/// even an unreviewed variant's tag); at most eight, then how many more.
+/// even an unreviewed variant's tag); at most eight, then how many more. Each finding is a line of its own with its key
+/// name (a depth or table finding: its path's last name) quoted, so no line forms a `name:` header the shared
+/// redaction reads as a credential (T11S1F-101): only a line whose names are themselves secret-like is redacted, alone,
+/// by [`redact`] when the diagnostic becomes a part.
 fn describe(table: &keys::Table, findings: &[keys::Finding]) -> String {
     const SHOWN: usize = 8;
     fn shown(s: &str, cap: usize) -> String {
@@ -1392,49 +1395,53 @@ fn describe(table: &keys::Table, findings: &[keys::Finding]) -> String {
         }
         out
     }
+    let at = |path: &str, key: &str| format!("{}/\"{}\"", shown(path, 128), shown(key, 64));
+    let last = |path: &str| {
+        let path = shown(path, 128);
+        match path.rsplit_once('/') {
+            Some((parent, name)) => format!("{parent}/\"{name}\""),
+            None => format!("\"{path}\""),
+        }
+    };
     let items: Vec<String> = findings
         .iter()
         .filter_map(|f| {
             Some(match f {
                 keys::Finding::Frame { .. } => return None,
-                keys::Finding::Unreviewed { path, key } => format!(
-                    "{}/{}: key outside the reviewed set",
-                    shown(path, 128),
-                    shown(key, 64)
-                ),
+                keys::Finding::Unreviewed { path, key } => {
+                    format!("{}: key outside the reviewed set", at(path, key))
+                }
                 keys::Finding::Type {
                     path,
                     key,
                     want,
                     got,
-                } => format!(
-                    "{}/{}: {got}, reviewed {want}",
-                    shown(path, 128),
-                    shown(key, 64)
-                ),
+                } => format!("{}: {got}, reviewed {want}", at(path, key)),
                 // The tag the frame carried is a value: only where it sits (T11S1E-105).
                 keys::Finding::Variant { path, key, .. } => {
-                    format!("{}/{key}: unreviewed variant", shown(path, 128))
+                    format!("{}: unreviewed variant", at(path, key))
                 }
                 keys::Finding::Missing { path, key } => {
-                    format!("{}/{key}: required member missing", shown(path, 128))
+                    format!("{}: required member missing", at(path, key))
                 }
                 keys::Finding::Depth { path } => {
-                    format!("{}: nested deeper than reviewed", shown(path, 128))
+                    format!("{}: nested deeper than reviewed", last(path))
                 }
-                keys::Finding::Table { path, why } => format!("{}: {why}", shown(path, 128)),
+                keys::Finding::Table { path, why } => format!("{}: {why}", last(path)),
             })
         })
         .collect();
-    let more = items.len().saturating_sub(SHOWN);
     let mut text = format!(
-        "公开流 {UNREVIEWED}：族 {} rev {}；原因：{}",
-        table.family,
-        table.mapping_revision,
-        items[..items.len().min(SHOWN)].join("; ")
+        "公开流 {UNREVIEWED}：族 {} rev {}；原因：",
+        table.family, table.mapping_revision
     );
+    for item in items.iter().take(SHOWN) {
+        text.push('\n');
+        text.push_str(item);
+    }
+    let more = items.len().saturating_sub(SHOWN);
     if more > 0 {
-        text.push_str(&format!("; +{more}"));
+        text.push_str(&format!("\n+{more}"));
     }
     text
 }

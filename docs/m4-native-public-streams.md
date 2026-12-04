@@ -248,7 +248,9 @@ fixture 在族表中声明的族、transport、参考版本与 sha256，再回�
   item id、delta 的 `itemId`/`delta`、文本块的 `text`、App Server userMessage 的 `content`、exec 已完成命令的
   `aggregated_output`、Pi 工具结束的 `result` 及其 `content`）或超出深度：该帧不投影任何内容；按 `(attempt, frame_kind)`
   聚合一条 `unreviewed_native_shape` 诊断，首条正文只列路径、键名与类型（未审变体只写判别键的位置，不写其标签值），
-  不含字段值或原始帧；该帧能指名的每个块各得一条 `public.gap`（原因同名，`first_offset` 为该块已发布的长度，
+  不含字段值或原始帧；首行是族与 rev，其后每条发现单独一行、键名加引号（如 `assistant/"authorization": key outside the
+  reviewed set`），不形成 `name:` 形式的凭据头，同一个去敏函数只替换键名本身形如凭据（如 `api_key`、`secret`、`password`）
+  的那一行，其余键名照常列出（T11S1F-101）；该帧能指名的每个块各得一条 `public.gap`（原因同名，`first_offset` 为该块已发布的长度，
   `complete=false`），无法指名块时在接收位置记一条 gap；块的标识若不是安全判别值（超过 128 字节或含控制字符），也不用它
   指名，gap 同样记在接收位置（T11S1E-106）。流式文本块因此被“污染”（标识不安全时同样如此）：尚未发布的保留尾部与待合并
   文本直接丢弃，之后的增量与最终快照都不再发布，该块永不完整；此前已发布的前缀保留。
@@ -287,8 +289,9 @@ writer → 项目数据库，断言只读持久化的行与公开对象，不注
   被拒的块：T11S1F-100）；Claude 与 exec 的该帧信封上另带 M4-T09 故障夹具的 auth/env、系统提示词与
   thinking 字段（S1-e 偏离 4 移到不投影帧上的那组字段，这里回到投影帧）：落库为一条 `unreviewed_native_shape` 诊断与该回答块
   上一条 gap（Attempt 身份齐全，`first_offset` 等于该块已提交的字节数，`complete=false`），该块没有完整部分，字段值不进入任何
-  公开事件或对象。诊断把各发现的路径与键名写在一行里：App Server 与 Pi 的诊断写出该键名；Claude 与 exec 的发现含
-  `…/authorization: …`，形如凭据头，同一个去敏函数把整行替换为 `[redacted]`（`redacted=true`），此时诊断不再列出任何键名。App Server 与 Pi 的回答先以增量流出：已提交的前缀在 Attempt 结束前即可读到，保留尾部在流结束时也不发布。
+  公开事件或对象。诊断每条发现一行、键名加引号：四种模式都写出该键名，Claude 与 exec 还写出 `env`、`authorization`、
+  `system_prompt`、`thinking`，各一次，均未被去敏（T11S1F-101；修复前这两种模式的发现含 `…/authorization: …`，整行被换成
+  `[redacted]`，诊断一个键名也不列）。App Server 与 Pi 的回答先以增量流出：已提交的前缀在 Attempt 结束前即可读到，保留尾部在流结束时也不发布。
   同一回合的工具与用量照常落库，Attempt 正常结束。存储重开后这些行不变；同一批帧经离线受守卫核心重放（Claude、exec，
   无合并）由同一 writer 记录，不新增行。
 - Claude `keep_alive` 只落聚合诊断（首条 count 1，结束汇总为累计数），不产生活动、用量、wait、工具或消息完成；其间运行的

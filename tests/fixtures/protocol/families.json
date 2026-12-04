@@ -136,7 +136,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/claude-stream-json-v1.json",
-    "sha256": "26b7a5028e8102adad388b3f32220d711d3d87cb9695f14fa7321f89c4632f54"
+    "sha256": "cd231f60eed59adecceb650074526f4c6252498e9926f7a76a09db86c99056d8"
    },
    "public_derived_from": [
     {
@@ -283,7 +283,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/codex-app-server-v1.json",
-    "sha256": "3fee3c7e2095f2cb8a5997d7fe54024d43722505bc07170155c31fd0858449fc"
+    "sha256": "e704271422ba733fedf605edcf021617625253ad00e72cd19f0e0c82d87462e0"
    },
    "public_derived_from": [
     {
@@ -471,7 +471,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/codex-exec-v1.json",
-    "sha256": "be0bee8f59a231da9423708ef5e1f29b1e076e802dc02e6f292ef370b07868f2"
+    "sha256": "efd498f86d09040c22ed458090b7f14099e5e33cffe2e69746b4f3ed681a25c1"
    },
    "public_derived_from": [
     {
@@ -662,7 +662,7 @@
    ],
    "public_fixture": {
     "path": "crates/hoh-agents/src/compat/fixtures/public/pi-rpc-v1.json",
-    "sha256": "4ad0058c7147a45a52dfa95e470507a75c703574e35ed4c286a2200230a7572d"
+    "sha256": "aa4b2d1119a7108478837c4fd81774b4e56ee71c96e82bddd78a879dc355f33c"
    },
    "public_derived_from": [
     {
