@@ -19,6 +19,7 @@
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
+mod lifecycle;
 mod prerequisites;
 mod pty;
 mod s5;

@@ -791,6 +791,52 @@ fn only_what_was_entered_is_undone() {
     );
 }
 
+/// The start reset never leaves the screen, and mouse pairing enables 1000/1002/1006 only after `1049h`, each once,
+/// with one matching off on the way out. A second close sends nothing (AC-015-04).
+#[test]
+fn start_reset_and_mouse_pairing_do_not_leave_the_screen_early() {
+    use super::terminal::{Steps, close, open_with, reset_private_modes};
+    let steps = Steps::new();
+    let mut out = Vec::new();
+    reset_private_modes(&mut out, &steps).expect("reset");
+    open_with(&mut out, &steps, true).expect("entered");
+    close(&mut out, &steps).expect("left");
+    let text = String::from_utf8(out.clone()).expect("utf8");
+    let enter = text.find("\u{1b}[?1049h").expect("1049h");
+    assert!(
+        !text[..enter].contains("\u{1b}[?1049") && !text[..enter].contains("\u{1b}[?1047"),
+        "screen switch before entry: {text:?}"
+    );
+    assert!(text[..enter].starts_with(
+        "\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1006l\u{1b}[?2004l\u{1b}[?25h"
+    ));
+    assert_eq!(text.matches("\u{1b}[?1049h").count(), 1);
+    assert_eq!(text.matches("\u{1b}[?1049l").count(), 1);
+    assert_eq!(text.matches("\u{1b}[?1003h").count(), 0);
+    assert_eq!(text.matches("\u{1b}[?1003l").count(), 1);
+    for mode in ["1000", "1002", "1006", "2004"] {
+        assert_eq!(
+            text.matches(&format!("\u{1b}[?{mode}h")).count(),
+            1,
+            "{mode}h"
+        );
+        assert_eq!(
+            text.matches(&format!("\u{1b}[?{mode}l")).count(),
+            2,
+            "{mode}l"
+        );
+        let on = text.find(&format!("\u{1b}[?{mode}h")).expect(mode);
+        assert!(on > enter, "{mode}h before 1049h");
+        assert!(
+            text[on..].contains(&format!("\u{1b}[?{mode}l")),
+            "{mode} not turned off"
+        );
+    }
+    let before = out.len();
+    close(&mut out, &steps).expect("second close");
+    assert_eq!(out.len(), before, "a second restore sends nothing");
+}
+
 /// A normal exit tries the restore a bounded number of times (M1T08R-05).
 #[test]
 fn a_restore_is_retried_a_bounded_number_of_times() {
