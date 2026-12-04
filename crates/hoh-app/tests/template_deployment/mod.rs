@@ -636,7 +636,17 @@ pub fn offline_instantiation() -> R {
     let index = hoh_core::specindex::generate_index(&[source])?;
     std::fs::write(world.fakes().join("draft-index.json"), index.bytes())?;
     let agent = world.fakes().join("agent.py");
-    let script = std::fs::read_to_string(&agent)?.replace("elif role == 'developer':", "elif role == 'cto':\n        final = template_drafter(ident)\n    elif role == 'developer':");
+    // The drafter is spliced into the shared fake agent at two anchors; each must occur exactly once, or the CTO turn
+    // would silently do nothing and the draft below would only time out (a changed anchor once cost a 90 s hang).
+    let script = std::fs::read_to_string(&agent)?;
+    for anchor in ["elif role == 'developer':", "def turn(prompt):"] {
+        assert_eq!(
+            script.matches(anchor).count(),
+            1,
+            "the fake agent must contain the splice anchor {anchor:?} exactly once"
+        );
+    }
+    let script = script.replace("elif role == 'developer':", "elif role == 'cto':\n        final = template_drafter(ident)\n    elif role == 'developer':");
     let draft = r#"
 def template_drafter(ident):
     import pathlib
