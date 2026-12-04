@@ -17,7 +17,7 @@ name=os.path.basename(sys.argv[0]);args=sys.argv[1:]
 if name=='grok' and os.getenv('FAKE_MODE')=='old-grok' and '--background-wait-timeout' in args:
  print("error: unexpected argument '--background-wait-timeout' found",file=sys.stderr);sys.exit(2)
 if '--help' in args:
- print('--json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --output-format --verbose --dangerously-skip-permissions --mode --session-dir --approve --model --prompt-file --always-approve --input-format --print');sys.exit(0)
+ print('--json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --output-format --verbose --dangerously-skip-permissions --mode --session-dir --approve --no-lens --model --prompt-file --always-approve --input-format --print');sys.exit(0)
 if '--version' in args:print('MOCK_AGENT_VERSION');sys.exit(0)
 # Grok takes its prompt from the file --prompt-file names (the bridge passes /dev/stdin).
 data=open(args[args.index('--prompt-file')+1],'rb').read() if name=='grok' else sys.stdin.buffer.read()
@@ -109,6 +109,9 @@ class NativeBridge(unittest.TestCase):
         p,_=self.bridge();self.assertEqual(p.returncode,0,p.stderr);t=load_json(self.root/'trace.json');self.assertTrue(t['stdin'].startswith('[HOH_DELEGATED_TASK]'));self.assertTrue(t['stdin'].endswith(self.prompt.read_text()));self.assertEqual(t['argv'][-1],'-')
     def test_pi_json_one_shot(self):
         p,out=self.bridge(agent='pi');self.assertEqual(p.returncode,0,p.stderr);self.assertIn('--approve',load_json(out/'attempt.json')['argv'])
+        # LEAK-S5H: pi-lens's turn-end test runner ran cargo test outside the test slot and left hosts running; a
+        # delegated Pi starts with it disabled whenever its help offers --no-lens.
+        self.assertIn('--no-lens',load_json(out/'attempt.json')['argv'])
         # M0R3-05: Pi starts with PI_OFFLINE=1, so it never installs configured packages outside the integrity guard.
         self.assertEqual(load_json(self.root/'trace.json')['pi_offline'],'1');self.assertEqual(load_json(out/'attempt.json')['pi_packages']['problems'],[])
     def test_pi_refuses_unverified_project_package(self):
@@ -265,6 +268,9 @@ class NativeBridge(unittest.TestCase):
         c=command_for('claude',self.root,None);self.assertIn('-p',c);self.assertIn('--verbose',c);self.assertIn('stream-json',c)
         c=command_for('grok',self.root,'grok-x');self.assertEqual(c[:3],['grok','--prompt-file','/dev/stdin']);self.assertEqual(c[-2:],['--model','grok-x'])
         with self.assertRaisesRegex(ValueError,'--always-approve'):command_for('grok',self.root,None,'--prompt-file --output-format')
+        # A Pi without the pi-lens extension gets no --no-lens (its CLI would refuse an unknown flag).
+        self.assertNotIn('--no-lens',command_for('pi',self.root,None,'--mode --session-dir --approve'))
+        self.assertIn('--no-lens',command_for('pi',self.root,None,'--mode --session-dir --no-lens'))
     def test_top_level_restricted_to_coordinator_roles(self):
         p=subprocess.run([sys.executable,str(ROOT/'tools/agent_task.py'),'--agent','codex','--prompt-file',str(self.prompt),'--role','qa','--top-level','--dry-run'],capture_output=True,text=True,env=self.env)
         self.assertEqual(p.returncode,2)
