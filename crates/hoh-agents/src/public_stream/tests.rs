@@ -1373,7 +1373,7 @@ fn test_011_05_an_unreviewed_key_on_a_mapped_object_is_diagnosed_and_never_compl
                 json!({"type":"assistant","uuid":"u1","env":{"TOKEN":secret},"message":{"id":"m1","content":[{"type":"text","text":"visible"}]}}),
             )],
             "message/m1/u1/text/0",
-            "assistant/env: key outside the reviewed set",
+            "assistant/\"env\": key outside the reviewed set",
         ),
         // A key outside the reviewed set of an array element.
         (
@@ -1383,7 +1383,7 @@ fn test_011_05_an_unreviewed_key_on_a_mapped_object_is_diagnosed_and_never_compl
                 json!({"type":"assistant","uuid":"u2","message":{"id":"m2","content":[{"type":"text","text":"visible","x_future":secret}]}}),
             )],
             "message/m2/u2/text/0",
-            "assistant/message/content/0/x_future: key outside the reviewed set",
+            "assistant/message/content/0/\"x_future\": key outside the reviewed set",
         ),
         (
             Mode::CodexAppServer,
@@ -1392,7 +1392,7 @@ fn test_011_05_an_unreviewed_key_on_a_mapped_object_is_diagnosed_and_never_compl
                 json!({"method":"item/completed","params":{"item":{"type":"agentMessage","id":"a","text":"visible","x_future":secret}}}),
             )],
             "message/a",
-            "item/completed/params/item/x_future: key outside the reviewed set",
+            "item/completed/params/item/\"x_future\": key outside the reviewed set",
         ),
         (
             Mode::CodexExec,
@@ -1401,7 +1401,7 @@ fn test_011_05_an_unreviewed_key_on_a_mapped_object_is_diagnosed_and_never_compl
                 json!({"type":"item.completed","x_future":secret,"item":{"type":"agent_message","id":"e","text":"visible"}}),
             )],
             "message/e",
-            "item.completed/x_future: key outside the reviewed set",
+            "item.completed/\"x_future\": key outside the reviewed set",
         ),
         (
             Mode::Pi,
@@ -1416,7 +1416,7 @@ fn test_011_05_an_unreviewed_key_on_a_mapped_object_is_diagnosed_and_never_compl
                 ),
             ],
             "tool/p",
-            "tool_execution_end/x_future: key outside the reviewed set",
+            "tool_execution_end/\"x_future\": key outside the reviewed set",
         ),
     ] {
         let mut n = admitted(mode, "reference");
@@ -1467,7 +1467,7 @@ fn test_011_05_a_missing_identity_or_body_is_never_filled() {
     assert!(
         s1e_unreviewed(&parts)[0]
             .text
-            .contains("assistant/message/content/1/id: required member missing")
+            .contains("assistant/message/content/1/\"id\": required member missing")
     );
     assert_eq!(s1e_gaps(&parts, "message/m/u/text/0").len(), 1, "{parts:?}");
     // Claude: a text block without its text is no empty complete message.
@@ -1483,7 +1483,7 @@ fn test_011_05_a_missing_identity_or_body_is_never_filled() {
     assert!(
         s1e_unreviewed(&parts)[0]
             .text
-            .contains("assistant/message/content/0/text: required member missing")
+            .contains("assistant/message/content/0/\"text\": required member missing")
     );
     // App Server: the completion without its text keeps the streamed prefix, never completes, gaps after it.
     let mut n = admitted(Mode::CodexAppServer, "reference");
@@ -1521,7 +1521,7 @@ fn test_011_05_a_missing_identity_or_body_is_never_filled() {
     assert!(
         s1e_unreviewed(&parts)[0]
             .text
-            .contains("item/agentMessage/delta/params/itemId: required member missing")
+            .contains("item/agentMessage/delta/params/\"itemId\": required member missing")
     );
     assert_eq!(s1e_gaps(&parts, "gap/0").len(), 1, "{parts:?}");
     // exec: an agent message without its text.
@@ -1585,7 +1585,7 @@ fn test_011_05_a_body_of_another_type_is_never_filled() {
     assert!(
         s1e_unreviewed(&parts)[0]
             .text
-            .contains("assistant/message/content/0/text: integer, reviewed string")
+            .contains("assistant/message/content/0/\"text\": integer, reviewed string")
     );
     // The reader's reduction of an oversized known item (TEST-027-06's shape): the mapped output string became the
     // truncation object; the tool end is not completed with an empty string or the prefix.
@@ -1603,7 +1603,7 @@ fn test_011_05_a_body_of_another_type_is_never_filled() {
                     json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c","command":"cat big","status":"completed","exitCode":0,"aggregatedOutput":reduced}}}),
                 ),
             ],
-            "item/completed/params/item/aggregatedOutput: object, reviewed string|null",
+            "item/completed/params/item/\"aggregatedOutput\": object, reviewed string|null",
         ),
         (
             Mode::CodexExec,
@@ -1617,7 +1617,7 @@ fn test_011_05_a_body_of_another_type_is_never_filled() {
                     json!({"type":"item.completed","item":{"type":"command_execution","id":"c","command":"cat big","aggregated_output":reduced,"exit_code":0,"status":"completed"}}),
                 ),
             ],
-            "item.completed/item/aggregated_output: object, reviewed string",
+            "item.completed/item/\"aggregated_output\": object, reviewed string",
         ),
     ] {
         let mut n = admitted(mode, "reference");
@@ -1649,7 +1649,7 @@ fn test_011_05_a_body_of_another_type_is_never_filled() {
     assert!(
         s1e_unreviewed(&parts)[0]
             .text
-            .contains("result/success/usage/input_tokens: string, reviewed integer")
+            .contains("result/success/usage/\"input_tokens\": string, reviewed integer")
     );
 }
 
@@ -1700,7 +1700,7 @@ fn test_011_05_codex_moderation_withholds_the_message_before_any_delta() {
     assert!(
         diagnostics[0]
             .text
-            .contains("item/started/params/item/moderation: key outside the reviewed set")
+            .contains("item/started/params/item/\"moderation\": key outside the reviewed set")
     );
     let other: Vec<_> = parts
         .iter()
@@ -1989,7 +1989,7 @@ fn test_011_05_maps_and_bags_take_new_names_but_not_unreviewed_value_keys() {
         (1, Some("claude-new-model-9"))
     );
     assert!(s1e_unreviewed(&parts)[0].text.contains(
-        "result/success/modelUsage/{claude-new-model-9}/x_counter: key outside the reviewed set"
+        "result/success/modelUsage/{claude-new-model-9}/\"x_counter\": key outside the reviewed set"
     ));
     let mut n = admitted(Mode::Pi, "reference");
     let parts = s1e_run(
@@ -2030,7 +2030,7 @@ fn test_011_05_a_user_message_or_tool_end_without_its_body_is_never_an_empty_com
     assert!(
         s1e_unreviewed(&parts).first().is_some_and(|d| d
             .text
-            .contains("item/completed/params/item/content: required member missing")),
+            .contains("item/completed/params/item/\"content\": required member missing")),
         "{parts:?}"
     );
     assert_eq!(s1e_gaps(&parts, "gap/0").len(), 1, "{parts:?}");
@@ -2042,17 +2042,17 @@ fn test_011_05_a_user_message_or_tool_end_without_its_body_is_never_an_empty_com
         (
             Mode::CodexExec,
             json!({"type":"item.completed","item":{"type":"command_execution","id":"c","command":"ls","exit_code":0,"status":"completed"}}),
-            Some("item.completed/item/aggregated_output: required member missing"),
+            Some("item.completed/item/\"aggregated_output\": required member missing"),
         ),
         (
             Mode::Pi,
             json!({"type":"tool_execution_end","toolCallId":"c","toolName":"bash","isError":false}),
-            Some("tool_execution_end/result: required member missing"),
+            Some("tool_execution_end/\"result\": required member missing"),
         ),
         (
             Mode::Pi,
             json!({"type":"tool_execution_end","toolCallId":"c","toolName":"bash","isError":false,"result":{"details":null}}),
-            Some("tool_execution_end/result/content: required member missing"),
+            Some("tool_execution_end/result/\"content\": required member missing"),
         ),
         (
             Mode::CodexAppServer,
@@ -2211,7 +2211,7 @@ fn test_011_05_the_unreviewed_shape_diagnostic_carries_no_variant_tag_value() {
     assert!(
         diagnostics[0]
             .text
-            .contains("assistant/message/content/1/type: unreviewed variant"),
+            .contains("assistant/message/content/1/\"type\": unreviewed variant"),
         "{:?}",
         diagnostics[0].text
     );
@@ -2220,6 +2220,90 @@ fn test_011_05_the_unreviewed_shape_diagnostic_carries_no_variant_tag_value() {
         "the tag value crosses in the diagnostic: {:?}",
         diagnostics[0].text
     );
+}
+
+#[test]
+fn test_011_05_t11s1f_101_each_unreviewed_finding_is_a_line_of_its_own_and_names_its_key() {
+    // T11S1F-101: the unreviewed_native_shape diagnostic lists each finding on a line of its own with its key name
+    // quoted, so `authorization` reads as a key and forms no `authorization:` header the shared redaction would take
+    // for a credential: every key outside the review stays named (docs/adr/ADR-043.md decision 5). Only a line whose
+    // key name itself is secret-like is redacted, alone; redact() stays the backstop; no value ever crosses.
+    let secret = S1E_SECRET;
+    for (mode, frame, header, named) in [
+        (
+            Mode::Claude,
+            json!({"type":"assistant","uuid":"u","authorization":secret,"env":{"TOKEN":secret},"x_api_key":secret,
+                "message":{"id":"m","x_future":secret,"content":[{"type":"text","text":"visible"}]}}),
+            "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 2；原因：",
+            [
+                "assistant/\"authorization\": key outside the reviewed set",
+                "assistant/\"env\": key outside the reviewed set",
+                "assistant/message/\"x_future\": key outside the reviewed set",
+            ],
+        ),
+        (
+            Mode::CodexExec,
+            json!({"type":"item.completed","authorization":secret,"env":{"TOKEN":secret},"x_api_key":secret,
+                "item":{"id":"e","type":"agent_message","text":"visible","x_future":secret}}),
+            "公开流 unreviewed_native_shape：族 codex-exec-v1 rev 2；原因：",
+            [
+                "item.completed/\"authorization\": key outside the reviewed set",
+                "item.completed/\"env\": key outside the reviewed set",
+                "item.completed/item/\"x_future\": key outside the reviewed set",
+            ],
+        ),
+    ] {
+        let mut n = admitted(mode, "reference");
+        let parts = s1e_run(&mut n, &[(0, frame)]);
+        assert!(
+            !serde_json::to_string(&parts).unwrap().contains(secret),
+            "{mode:?}: a value crosses: {parts:?}"
+        );
+        let diagnostics = s1e_unreviewed(&parts);
+        assert_eq!(diagnostics.len(), 1, "{mode:?}: {parts:?}");
+        let d = diagnostics[0];
+        let lines: Vec<&str> = d.text.lines().collect();
+        assert_eq!(lines.first(), Some(&header), "{mode:?}: {:?}", d.text);
+        for line in named {
+            assert_eq!(
+                lines.iter().filter(|l| **l == line).count(),
+                1,
+                "{mode:?}: {line} on a line of its own: {:?}",
+                d.text
+            );
+        }
+        // x_api_key is secret-like itself: its line alone is redacted, and the flag says so.
+        assert_eq!(
+            lines.iter().filter(|l| **l == "[redacted]").count(),
+            1,
+            "{mode:?}: {:?}",
+            d.text
+        );
+        assert!(!d.text.contains("api_key"), "{mode:?}: {:?}", d.text);
+        assert_eq!(
+            lines.len(),
+            5,
+            "{mode:?}: header and four findings: {:?}",
+            d.text
+        );
+        assert!(d.redacted, "{mode:?}");
+    }
+    // Without a secret-like key name nothing is redacted, `authorization` included.
+    let mut n = admitted(Mode::Claude, "reference");
+    let parts = s1e_run(
+        &mut n,
+        &[(
+            0,
+            json!({"type":"assistant","uuid":"u","authorization":secret,"message":{"id":"m","content":[{"type":"text","text":"visible"}]}}),
+        )],
+    );
+    let diagnostics = s1e_unreviewed(&parts);
+    assert_eq!(diagnostics.len(), 1, "{parts:?}");
+    assert_eq!(
+        diagnostics[0].text,
+        "公开流 unreviewed_native_shape：族 claude-stream-json-v1 rev 2；原因：\nassistant/\"authorization\": key outside the reviewed set"
+    );
+    assert!(!diagnostics[0].redacted);
 }
 
 #[test]

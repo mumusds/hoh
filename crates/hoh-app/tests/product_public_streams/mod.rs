@@ -315,7 +315,7 @@ async fn test_011_05_native_recordings_reach_public_storage_through_product_runn
                     && r["payload"]["activity"] == "unreviewed_native_shape"
                     && r["payload"]["text"]
                         .as_str()
-                        .is_some_and(|t| t.contains("x_s1e_unreviewed: key outside the reviewed set"))),
+                        .is_some_and(|t| t.contains("/\"x_s1e_unreviewed\": key outside the reviewed set"))),
                 "{mode}: the unreviewed_native_shape diagnostic: {raw}"
             );
             let summary = json!({
