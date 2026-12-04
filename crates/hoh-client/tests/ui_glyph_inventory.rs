@@ -10,9 +10,13 @@
 //!
 //! Facts the scan relies on, each established on rustc 1.99.1 (58cf8f9c3 2026-10-13) by experiment:
 //! - The command. `cargo rustc --offline [--locked] -p <package> {--lib|--bin <name>} --profile {dev|release}
-//!   --target-dir <its own> -- --cap-lints=allow --emit=mir=<file> -Ztrim-diagnostic-paths=false -Zinline-mir=no`, with
-//!   `RUSTC` set to the rustc beside the test's `CARGO` and `RUSTC_BOOTSTRAP=<the member crates>` (the two `-Z`
+//!   --target-dir <its own> -- --cap-lints=allow --emit=mir=<file> -Ztrim-diagnostic-paths=false -Zinline-mir=no
+//!   -Zno-codegen`, with
+//!   `RUSTC` set to the rustc beside the test's `CARGO` and `RUSTC_BOOTSTRAP=<the member crates>` (the three `-Z`
 //!   options are unstable; the value names only the member crates, so no dependency or build script sees nightly).
+//!   `-Zno-codegen` stops rustc after MIR optimization and `--emit=mir=<file>`, skipping LLVM codegen and linking of
+//!   the target crate whose `.rlib`/binary is never read (byte-for-byte identical MIR across all 6 workspace targets in
+//!   both dev and release on rustc 1.99.1).
 //!   cargo leaves a fresh unit alone, so every scan writes to paths of its own (beside the target directory), which
 //!   makes cargo run rustc again. cargo hashes a path package by its path relative to the workspace root, so the
 //!   synthetic workspaces of the tests, sharing one target directory, run one at a time and `cargo clean -p` their
@@ -2787,6 +2791,7 @@ fn scan_into(
                 format!("--emit=mir={}", file.display()),
                 "-Ztrim-diagnostic-paths=false".to_owned(),
                 "-Zinline-mir=no".to_owned(),
+                "-Zno-codegen".to_owned(),
             ];
             let what = format!(
                 "cargo rustc -p {} {} ({profile}) for MIR",
@@ -3287,7 +3292,11 @@ fn ratatui_mir(
         .arg(target)
         .args(["--", "--cap-lints=allow"])
         .arg(format!("--emit=mir={}", mir.display()))
-        .args(["-Ztrim-diagnostic-paths=false", "-Zinline-mir=no"])
+        .args([
+            "-Ztrim-diagnostic-paths=false",
+            "-Zinline-mir=no",
+            "-Zno-codegen",
+        ])
         .env("RUSTC", &tc.rustc)
         .env(
             "RUSTC_BOOTSTRAP",
