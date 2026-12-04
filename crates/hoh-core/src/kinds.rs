@@ -480,6 +480,12 @@ impl ProducedEventKind {
         }
     }
 
+    /// Whether a committed event's wire kind is the public gap: a reader's check (the Focus view shows gaps); it
+    /// builds no event, so test_011_05 counts it as the registry's one reader mention of the kind.
+    pub fn is_public_gap(wire: &str) -> bool {
+        Self::parse(wire) == Some(Self::PublicGap)
+    }
+
     /// Runner outside-process stop outcome (`runner.outside` or `runner.unreaped`).
     pub const fn from_runner_outside(reaped: bool) -> Self {
         if reaped {

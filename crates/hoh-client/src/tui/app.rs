@@ -1279,9 +1279,9 @@ fn is_focus_display_kind(kind: &str) -> bool {
             | "public.tool_started"
             | "public.tool_completed"
             | "public.diagnostic"
-            | "public.gap"
             | "adapter.error"
-    ) || crate::focus::is_handoff_kind(kind)
+    ) || hoh_core::kinds::ProducedEventKind::is_public_gap(kind)
+        || crate::focus::is_handoff_kind(kind)
 }
 
 fn is_focus_display_block(block: &hoh_core::persistence::BlockDescriptor) -> bool {

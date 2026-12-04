@@ -527,8 +527,15 @@ fn test_011_05_public_gap_events_have_one_builder() -> R {
         if typed != allowed {
             offenders.push(format!("{rel}: ProducedEventKind::PublicGap x{typed}"));
         }
+        // In the registry: the PublicKind mapping and the reader predicate `is_public_gap` (it parses a committed wire
+        // kind and builds nothing; the Focus view uses it instead of the wire name).
         let mapped = text.matches("Self::PublicGap").count();
-        let allowed = usize::from(rel == "hoh-core/src/kinds.rs");
+        let reader = "Self::parse(wire) == Some(Self::PublicGap)";
+        let allowed = if rel == "hoh-core/src/kinds.rs" {
+            1 + text.matches(reader).count().min(1)
+        } else {
+            0
+        };
         if mapped != allowed {
             offenders.push(format!("{rel}: Self::PublicGap x{mapped}"));
         }
