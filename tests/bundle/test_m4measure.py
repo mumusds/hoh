@@ -665,6 +665,49 @@ class Exclusive(unittest.TestCase):
         self.assertEqual((verdict['status'],r.returncode,rec['reason']),('NOISE',78,'MEASUREMENT_NOISE'),(verdict,r.stderr))
         pids=[t['pid'] for t in verdict['evidence'].get('unregistered_workload',[])]
         self.assertIn(moved['pid'],pids,verdict)
+    def test_c5f2_a_descendants_transient_scope_is_registered_and_ended_and_a_strangers_is_not(self):
+        # C5F-2 (ADR-042 decision 4 amendment): the workload starts a transient scope of the real manager, as hoh-client
+        # starts the product's host; the guardian registers it at its first sight and the cleanup ends it. A scope this
+        # test starts meanwhile (not a descendant of the wrapper) is first seen, not proven, and never touched.
+        info,go=self.dir/'scope.json',self.dir/'go'
+        literal='--expand-environment=no' if lifecycle.systemd_run_version()>=254 else ''  # $$ is the inner shell's
+        script=(f'systemd-run --user --scope --quiet --collect {literal} -- bash -c \'echo "$$ $(cut -d" " -f22 /proc/$$/stat)" > {info}.part; '
+                f'mv {info}.part {info}; exec sleep 600\' & '
+                f'while [ ! -e {go} ]; do sleep 0.05; done')
+        p=self.wrap('bash','-c',script,wait=False)
+        def stop():  # the workload ends at go; the scratch directory goes only after the wrapper's proof
+            if p.poll() is None:
+                go.write_text('')
+                try:p.wait(timeout=90)
+                except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait()
+        self.addCleanup(stop)
+        self.ready_files(info,p=p)
+        ident=self.ident_file(info);self.addCleanup(self.kill_ids,[ident])
+        ours=lifecycle.cgroup_of(ident[0])
+        stranger=subprocess.Popen(['systemd-run','--user','--scope','--quiet','--collect','--','sleep','600'])
+        self.addCleanup(lambda:(stranger.kill(),stranger.wait()))
+        wait_for(lambda:'/run-p' in lifecycle.cgroup_of(stranger.pid),10,'the stranger is in its scope')
+        theirs=lifecycle.cgroup_of(stranger.pid)
+        def sights():
+            path=self.out/'guardian/guardian.jsonl'
+            rows=[json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+            return {r['cgroup']:r for r in rows if r.get('event')=='scope_first_sight'}
+        wait_for(lambda:ours in sights() and theirs in sights(),10,'both scopes were first seen')
+        go.write_text('');p.wait(timeout=90)
+        seen=sights();rec=self.record();cleanup=json.loads((self.out/'guardian/cleanup.json').read_text())
+        self.assertTrue(seen[ours]['proof']['proven'],seen[ours]);self.assertTrue(seen[ours]['registered'])
+        self.assertEqual(seen[theirs]['proof'],{'proven':False,'why':f'process {stranger.pid} is not a descendant of the runner'})
+        rows={r['name']:r for r in cleanup['steps']['scopes']}
+        name=ours.rsplit('/',1)[1]
+        self.assertEqual(rows[name]['role'],'descendant',rows)
+        self.assertIn(rows[name]['result'],('removed','empty'),rows[name])
+        self.assertNotIn(theirs.rsplit('/',1)[1],rows)
+        self.assertTrue(cleanup['ok'],cleanup);self.assertTrue(rec['proof_ok'])
+        self.assertFalse(alive(*ident),'the descendant scope outlived the cleanup')
+        self.assertIsNone(stranger.poll(),'the cleanup touched a scope it never registered')
+        verdict=rec['cleanup']['verdict']
+        self.assertGreaterEqual(verdict['scopes']['adopted'],1,verdict)
+        self.assertEqual(p.returncode,self.expected_exit(rec),rec)
     def test_a_noise_verdict_survives_the_wrappers_own_cleanup(self):
         # M4T03A-200 (E2): the guardian records a NOISE verdict, then dies at the cleanup barrier after a workload that
         # exited 0; the wrapper's own cleanup keeps that verdict: 78 MEASUREMENT_NOISE, not 0.
@@ -1344,6 +1387,47 @@ class Noise(unittest.TestCase):
                 self.assertEqual(admission.classify(t,TREE),'unregistered')
                 v=admission.evaluate([window(1.0,[t]),window(2.0)],0.5,2.5,TREE)
                 self.assertEqual((v['status'],v['classes']),('NOISE',['unregistered_workload']))
+    def test_c5f2_a_scope_proven_at_its_first_sight_joins_the_tree_and_no_other_does(self):
+        # C5F-2 (ADR-042 decision 4 amendment): the first sight of a transient scope decides once. Only a complete look
+        # at a loaded transient scope whose every process descends from the runner (pid and start time) and which the
+        # guardian registered puts it in the tree; its host may have been reparented since (runner_descendant False).
+        cg='/user.slice/m/app.slice/run-p40-i1.scope'
+        host={'pid':40,'tid':41,'start':'9','comm':'tokio-rt-worker','cgroup':cg+'/attempt-x','kthread':False,'runner_descendant':False}
+        tree=dict(TREE,runner={'pid':30,'start':'3'})
+        member={'pid':40,'start':'9','cgroup':cg,'chain':[[39,'8'],[30,'3']]}
+        unit={'LoadState':'loaded','ActiveState':'active','ControlGroup':cg,'Transient':'yes'}
+        def seen(**over):
+            return {'cgroup':cg,'mono':0.9,'state':'observed','dev':50,'ino':7,'registered':True,'unit':unit,'members':[member],**over}
+        def verdict(*sights,t=tree):
+            w=window(1.0,[host]);w['scopes']=list(sights)
+            return admission.evaluate([w,window(2.0,[host])],0.5,2.5,t)
+        v=verdict(seen())
+        self.assertEqual((v['status'],v['scopes']['adopted'],v['scopes']['unproven']),('OK',1,0),v)
+        unproven={
+            'not_a_descendant':seen(members=[dict(member,chain=[[39,'8'],[1,'1']])]),
+            'the_runners_pid_reused':seen(members=[dict(member,chain=[[39,'8'],[30,'2']])]),
+            'one_of_two_not_a_descendant':seen(members=[member,dict(member,pid=41,chain=[[1,'1']])]),
+            'the_runner_itself':seen(members=[dict(member,pid=30,start='3',chain=[[1,'1']])]),
+            'a_process_outside':seen(members=[dict(member,cgroup='/user.slice/m/app.slice/other.scope')]),
+            'incomplete':seen(state='incomplete'),
+            'no_process':seen(members=[]),
+            'no_identity':seen(ino=None),
+            'not_transient':seen(unit=dict(unit,Transient='no')),
+            'another_cgroup':seen(unit=dict(unit,ControlGroup=cg+'x')),
+            'not_loaded':seen(unit=dict(unit,LoadState='not-found')),
+            'not_registered':seen(registered=False,registration_error='replaced'),
+        }
+        for name,sight in unproven.items():
+            with self.subTest(case=name):
+                self.assertFalse(admission.scope_proof(sight,tree['runner'])['proven'])
+                v=verdict(sight)
+                self.assertEqual((v['status'],v['classes'],v['scopes']['unproven']),('NOISE',['unregistered_workload'],1),v)
+        self.assertIn('reused',admission.scope_proof(unproven['the_runners_pid_reused'],tree['runner'])['why'])
+        # The first sight decides: a later proven look at the same cgroup changes nothing, nor does a later bad one.
+        self.assertEqual(verdict(unproven['not_a_descendant'],seen())['status'],'NOISE')
+        self.assertEqual(verdict(seen(),unproven['not_a_descendant'])['status'],'OK')
+        # Without the runner's identity nothing is proven.
+        self.assertEqual(verdict(seen(),t=TREE)['status'],'NOISE')
     def test_declared_cgroups_are_single_services_or_scopes(self):
         ok=['/system.slice/systemd-journald.service','/init.scope','/user.slice/user-1000.slice/user@1000.service/app.slice/x.service']
         self.assertEqual(admission.validate_declared(ok),ok)
@@ -2212,6 +2296,44 @@ class R1CollectionIntegrity(unittest.TestCase):
         p=subprocess.run(common+['--out',str(d/'other'),'--feasibility','--formal','--','true'],capture_output=True,text=True)
         self.assertEqual(p.returncode,2);self.assertTrue(free(ls.slot) and free(ls.measure))
 
+@unittest.skipUnless(os.environ.get('XDG_RUNTIME_DIR') and Path(os.environ.get('XDG_RUNTIME_DIR',''),'systemd/private').exists() or os.environ.get('CI'),
+                     'needs a systemd user manager (CI provides one: then this never skips)')
+class ScopeWatch(unittest.TestCase):
+    """C5F-2: the guardian's watch of the real manager's slices and its one look at a new transient scope."""
+    def test_c5f2_a_new_scope_is_listed_once_and_its_look_proves_only_the_real_ancestry(self):
+        import scopes, select
+        probe=subprocess.run(['systemd-run','--user','--scope','--quiet','--collect','--','cat','/proc/self/cgroup'],
+                             capture_output=True,text=True,timeout=30)
+        self.assertEqual(probe.returncode,0,probe.stderr)
+        root=scopes.manager_root(probe.stdout.split('::',1)[1].strip())
+        self.assertIsNotNone(root,probe.stdout)
+        w=scopes.Watch(root);self.addCleanup(w.close)
+        self.assertEqual(w.mode,'inotify')
+        self.assertFalse(w.pending,'a scope that existed when the watch began is never first seen')
+        p=subprocess.Popen(['systemd-run','--user','--scope','--quiet','--collect','--','sleep','600'])
+        self.addCleanup(lambda:(p.kill(),p.wait()))
+        end=time.monotonic()+10;path=None
+        while path is None:
+            self.assertLess(time.monotonic(),end,'the new scope was not announced')
+            select.select([w.fileno()],[],[],0.1);w.drain()
+            path=next((c for c in w.pending if f'/run-p{p.pid}-' in c),None)
+        end=time.monotonic()+5
+        while (seen:=scopes.look(path,os.getpid()))['state']!='observed':
+            self.assertLess(time.monotonic(),end,seen);time.sleep(0.01)
+        self.assertEqual([m['pid'] for m in seen['members']],[p.pid])
+        self.assertEqual(seen['members'][0]['chain'][0],[os.getpid(),proc.start_time(os.getpid())])
+        self.assertEqual((seen['dev'],seen['ino']),lifecycle.cgroup_id(path))
+        unit=lifecycle.Manifest(dict(os.environ)).scope_state(path.rsplit('/',1)[1])
+        seen.update(cgroup=path,registered=True,unit={k:unit.get(k) for k in ('LoadState','ActiveState','ControlGroup','Transient')})
+        me={'pid':os.getpid(),'start':proc.start_time(os.getpid())}
+        self.assertEqual(admission.scope_proof(seen,me),{'proven':True,'why':None})
+        other=subprocess.Popen(['sleep','600']);self.addCleanup(lambda:(other.kill(),other.wait()))
+        self.assertFalse(admission.scope_proof(seen,{'pid':other.pid,'start':proc.start_time(other.pid)})['proven'])
+        self.assertIn('reused',admission.scope_proof(seen,dict(me,start='1'))['why'])
+        w.rescan();self.assertEqual(list(w.pending),[path],'a rescan never lists a scope twice')
+        p.kill();p.wait()
+        wait_for(lambda:scopes.look(path,os.getpid())['state']=='gone',10,'the scope went with its process')
+
 class GroupProof(unittest.TestCase):
     def test_failed_unit_stop_is_not_a_cleanup_proof(self):
         from unittest.mock import patch
@@ -2229,6 +2351,15 @@ class GroupProof(unittest.TestCase):
             snapshot=m.group_snapshot('release')
             snapshot.close()
 
+    def test_c5f2_the_tree_takes_a_descendant_scope_through_its_first_sight_only(self):
+        # A scope the guardian registered at its first sight (role descendant) is not in the tree list: the windows carry
+        # that sight, and evaluate decides from it; the runner's identity goes with the tree.
+        import guardian
+        g=guardian.Guardian(tmpdir(self),tmpdir(self)/'sock');g.hello={'declared_cgroups':[],'runner':{'pid':30,'start':'3'}}
+        g.manifest=lifecycle.Manifest({})
+        g.manifest.scopes=[{'name':'run-p1-i1.scope','cgroup':'/a/run-p1-i1.scope','role':'descendant'},
+                           {'name':'w.scope','cgroup':'/a/w.scope','role':'work'}]
+        t=g.tree();self.assertEqual((t['tree_cgroups'],t['runner']),(['/a/w.scope'],{'pid':30,'start':'3'}))
     def test_completed_group_keeps_its_sampling_history(self):
         import guardian
         g=guardian.Guardian(tmpdir(self),tmpdir(self)/'sock');g.hello={'declared_cgroups':[]}

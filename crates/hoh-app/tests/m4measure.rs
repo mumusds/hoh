@@ -8,7 +8,9 @@
 //!   developer's cargo: no context) contends for a fixture pair this test holds, with a 3 s fixture budget. A context
 //!   that is present but does not verify FAILS: never a fallback. No test here takes the machine locks itself.
 //! - `test_064_01_noise`: synthetic windows of the three noise classes, an existing FAIL and a product overrun go
-//!   through the same admission/merge component (`m4measure admit`); labelled synthetic.
+//!   through the same admission/merge component (`m4measure admit`); labelled synthetic. Four of them carry the first
+//!   sight of a transient scope (C5F-2): a registered descendant's scope is tree; a non-descendant's, one whose chain
+//!   has the runner's pid under another start time, and an unregistered one are noise.
 //! - `test_064_01_cleanup`: a dummy runner under the same wrapper/guardian lifecycle code on a fixture lock pair (its
 //!   own inodes, never the machine locks) is cancelled; then only the wrapper is SIGKILLed (the guardian ends the rest);
 //!   then only the guardian is SIGKILLed (the wrapper cleans up itself). A competing wrapper cannot start until the
@@ -299,8 +301,8 @@ type NoiseCase<'a> = (
 #[test]
 fn test_064_01_noise() -> R {
     let place = place("noise")?;
-    let tree =
-        json!({"tree_cgroups": ["/user.slice/hoh-m4-manager-x.scope"], "declared_cgroups": []});
+    let tree = json!({"tree_cgroups": ["/user.slice/hoh-m4-manager-x.scope"], "declared_cgroups": [],
+                      "runner": {"pid": 1000, "start": "50"}});
     let ours = json!({"pid": 10, "tid": 10, "start": "5", "comm": "hoh", "cgroup": "/user.slice/hoh-m4-manager-x.scope/h",
                       "kthread": false, "runner_descendant": false});
     let stranger = json!({"pid": 99, "tid": 99, "start": "7", "comm": "rustc", "cgroup": "/user.slice/other.scope",
@@ -313,6 +315,27 @@ fn test_064_01_noise() -> R {
         w(2.0, vec![], true),
         w(3.0, vec![], true),
     ];
+    // C5F-2 (ADR-042 decision 4 amendment): a transient scope of the real manager, seen once at its first sight. The
+    // host in it was reparented when its client ended, so the task itself no longer descends from the runner.
+    let host_scope = "/user.slice/app.slice/run-p2000-i1.scope";
+    let host = json!({"pid": 2000, "tid": 2001, "start": "90", "comm": "tokio-rt-worker", "cgroup": host_scope,
+                      "kthread": false, "runner_descendant": false});
+    let first_sight = |chain: Value, registered: bool| {
+        json!({"cgroup": host_scope, "mono": 0.9, "state": "observed", "dev": 50, "ino": 7001,
+               "unit": {"LoadState": "loaded", "ActiveState": "active", "ControlGroup": host_scope, "Transient": "yes"},
+               "members": [{"pid": 2000, "start": "90", "cgroup": host_scope, "chain": chain}],
+               "registered": registered})
+    };
+    let scoped = |seen: Value| {
+        let mut first = w(1.0, vec![host.clone()], true);
+        first["scopes"] = json!([seen]);
+        vec![
+            first,
+            w(2.0, vec![host.clone()], true),
+            w(3.0, vec![], true),
+        ]
+    };
+    let descendant = json!([[1999, "88"], [1500, "70"], [1000, "50"]]);
     let cases: Vec<NoiseCase> = vec![
         (
             "unregistered_workload",
@@ -362,6 +385,38 @@ fn test_064_01_noise() -> R {
             None,
             1,
         ),
+        (
+            "descendant_scope_is_tree",
+            scoped(first_sight(descendant.clone(), true)),
+            vec![pass("TEST-064-01")],
+            "OK",
+            None,
+            0,
+        ),
+        (
+            "non_descendant_scope_is_noise",
+            scoped(first_sight(json!([[1999, "88"], [1, "1"]]), true)),
+            vec![pass("TEST-064-01")],
+            "NOISE",
+            Some("unregistered_workload"),
+            78,
+        ),
+        (
+            "reused_runner_pid_is_noise",
+            scoped(first_sight(json!([[1999, "88"], [1000, "49"]]), true)),
+            vec![pass("TEST-064-01")],
+            "NOISE",
+            Some("unregistered_workload"),
+            78,
+        ),
+        (
+            "unregistered_descendant_scope_is_noise",
+            scoped(first_sight(descendant.clone(), false)),
+            vec![pass("TEST-064-01")],
+            "NOISE",
+            Some("unregistered_workload"),
+            78,
+        ),
     ];
     let mut results = serde_json::Map::new();
     let mut raw = Vec::new();
@@ -386,6 +441,9 @@ fn test_064_01_noise() -> R {
         }
         if rows.iter().any(|r| r["status"] == "FAIL") {
             ok &= by("TEST-064-02")["status"] == "FAIL";
+        }
+        if status == "OK" && rows.iter().any(|r| r["test_id"] == "TEST-064-01") {
+            ok &= by("TEST-064-01")["status"] == "PASS";
         }
         if !ok {
             failures.push(case);
@@ -742,6 +800,196 @@ fn test_064_01_cleanup() -> R {
         assert!(ok(run), "{}: {run}", run["variant"]);
     }
     assert!(parent_locks_kept);
+    Ok(())
+}
+
+/// What a failed host-scope run must not leave behind: the workload's go file is written (so it ends and the wrapper
+/// cleans up), the wrapper and the host still alive as themselves get SIGKILL by pidfd. Only those processes.
+struct HostLeftovers {
+    go: PathBuf,
+    wrapper: (i64, String),
+    host: Option<(i64, String)>,
+}
+
+impl Drop for HostLeftovers {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.go, b"");
+        kill_identity(self.wrapper.0, &self.wrapper.1);
+        if let Some((pid, start)) = &self.host {
+            kill_identity(*pid, start);
+        }
+    }
+}
+
+/// C5F-2 (ADR-042 decision 4 amendment): a real product host, started by the debug `hoh -p … --detach` of a workload
+/// under the wrapper (fixture lock pair, never the machine locks), runs in the transient scope hoh-client asks the real
+/// user manager for (`systemd-run --user --scope -p Delegate=yes`, a `run-p<pid>-i<n>.scope` outside every registered
+/// cgroup). The guardian registers that scope at its first sight, its host a proven descendant of the runner, and the
+/// cleanup ends the host and proves the scope empty. The host's PATH holds no agent program.
+#[test]
+fn m4_cleanup_ends_the_host_scope_a_descendant_started() -> R {
+    let temp = tempfile::Builder::new().prefix("m4t03-c5f2-").tempdir()?;
+    let dir = temp.path();
+    let locks = dir.join("locks");
+    std::fs::create_dir_all(&locks)?;
+    let init = Command::new("python3")
+        .args(["-c", "import sys; sys.path.insert(0, sys.argv[1]); import locks, pathlib; locks.fixture_init(locks.LockSet.fixture(pathlib.Path(sys.argv[2])))"])
+        .arg(package())
+        .arg(&locks)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .status()?;
+    assert!(init.success());
+    let (project, home) = (dir.join("p"), dir.join("h"));
+    std::fs::create_dir_all(&project)?;
+    std::fs::create_dir_all(&home)?;
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .stdout(Stdio::null())
+            .status()?;
+        assert!(status.success(), "git {args:?}");
+    }
+    let (ready, go, started) = (dir.join("ready"), dir.join("go"), dir.join("started.json"));
+    let exec_id = format!(
+        "t064c5f2-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+    );
+    let runtime = std::env::var("XDG_RUNTIME_DIR")?;
+    // The client starts the host and returns (--detach); the workload then waits until the test lets it end.
+    let script = format!(
+        "set -e\n\
+         env -i HOME={home} PATH=/usr/bin:/bin LANG=C.UTF-8 XDG_RUNTIME_DIR={runtime} {hoh} -p c5f2 --detach \
+         --output json --project {project} > {started}\n\
+         touch {ready}\n\
+         while [ ! -e {go} ]; do sleep 0.05; done\n",
+        home = home.display(),
+        hoh = env!("CARGO_BIN_EXE_hoh"),
+        project = project.display(),
+        started = started.display(),
+        ready = ready.display(),
+        go = go.display(),
+    );
+    let out_dir = dir.join("wrapper");
+    let mut wrapper = m4(&["exclusive", "--fixture-locks"]);
+    wrapper
+        .arg(&locks)
+        .args([
+            "--exec-id",
+            &exec_id,
+            "--wait-cap",
+            "3",
+            "--cleanup-s",
+            "120",
+            "--out",
+        ])
+        .arg(&out_dir)
+        .args(["--", "bash", "-c", &script])
+        .stdout(std::fs::File::create(dir.join("wrapper.stdout"))?)
+        .stderr(std::fs::File::create(dir.join("wrapper.stderr"))?)
+        .process_group(0);
+    let mut child = wrapper.spawn()?;
+    let wrapper_id = i64::from(child.id());
+    let mut guard = HostLeftovers {
+        go: go.clone(),
+        wrapper: (wrapper_id, start_time(wrapper_id).unwrap_or_default()),
+        host: None,
+    };
+    let stderr = || std::fs::read_to_string(dir.join("wrapper.stderr")).unwrap_or_default();
+    let limit = Instant::now() + Duration::from_secs(60);
+    while !ready.exists() {
+        if Instant::now() > limit || child.try_wait()?.is_some() {
+            return Err(format!("the host was never started: {}", stderr()).into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let info = read_json(&project.join(".hoh/host.json"))?;
+    let pid = info["pid"].as_i64().ok_or("host.json has no pid")?;
+    let start = start_time(pid).ok_or("the host is not running")?;
+    guard.host = Some((pid, start.clone()));
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .ok_or("no cgroup v2 line")?
+        .to_owned();
+    let leaf = cgroup.rsplit('/').next().unwrap_or_default().to_owned();
+    let manifest = out_dir.join("guardian/manifest.json");
+    let registered = |m: &Value| {
+        m["manifest"]["scopes"].as_array().and_then(|rows| {
+            rows.iter()
+                .find(|r| r["cgroup"] == cgroup.as_str() && r["role"] == "descendant")
+                .cloned()
+        })
+    };
+    let limit = Instant::now() + Duration::from_secs(10);
+    let row = loop {
+        if let Some(row) = read_json(&manifest).ok().as_ref().and_then(registered) {
+            break Some(row);
+        }
+        if Instant::now() > limit {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let host_alive_before = alive_as(pid, &start);
+    std::fs::write(&go, b"")?;
+    let status = wait_bounded(&mut child, Duration::from_secs(90))?;
+    let cleanup = read_json(&out_dir.join("guardian/cleanup.json"))?;
+    let events = jsonl(&out_dir.join("guardian/guardian.jsonl"));
+    let sight = events
+        .iter()
+        .find(|e| e["event"] == "scope_first_sight" && e["cgroup"] == cgroup.as_str())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let scope_dir = PathBuf::from(format!("/sys/fs/cgroup{cgroup}"));
+    let limit = Instant::now() + Duration::from_secs(10);
+    while scope_dir.exists() && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let wrapper_rec = read_json(&out_dir.join("wrapper.json"))?;
+    let unregistered =
+        wrapper_rec["cleanup"]["verdict"]["evidence"]["unregistered_workload"].clone();
+    let stopped = cleanup["steps"]["scopes"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["name"] == leaf.as_str()).cloned())
+        .unwrap_or(Value::Null);
+    let checks = json!({
+        "host_in_a_transient_scope": leaf.starts_with("run-p") && leaf.ends_with(".scope"),
+        "host_alive_before_cleanup": host_alive_before,
+        "registered_at_first_sight": row.as_ref().is_some_and(|r| r["ino"].is_u64() && r["dev"].is_u64())
+            && sight["proof"]["proven"] == true,
+        "cleanup_proved": cleanup["ok"] == true,
+        "scope_stopped_by_the_cleanup": stopped["role"] == "descendant"
+            && (stopped["result"] == "removed" || stopped["result"] == "empty"),
+        "host_ended": !alive_as(pid, &start),
+        "scope_removed": !scope_dir.exists(),
+        "host_never_unregistered_load": unregistered.as_array().is_none_or(|ts| ts.iter().all(|t| t["cgroup"] != cgroup.as_str())),
+        "wrapper_done": status.code() == Some(0) || status.code() == Some(78),
+    });
+    for (name, ok) in checks.as_object().ok_or("checks")? {
+        assert_eq!(
+            ok,
+            &json!(true),
+            "{name}: {checks}\nscope row {row:?}\nfirst sight {sight}\ncleanup step {stopped}\n{}",
+            stderr()
+        );
+    }
     Ok(())
 }
 
