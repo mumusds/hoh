@@ -72,8 +72,10 @@ fn test_018_01_no_config_and_the_example_give_the_same_effective_config() -> R {
     );
     assert_eq!(a.ui.icons, "auto");
     assert!(a.ui.keybindings.is_empty());
+    assert!(a.ui.statusline_fields.is_empty());
     assert_eq!(b.ui.icons, "auto");
     assert!(b.ui.keybindings.is_empty());
+    assert!(b.ui.statusline_fields.is_empty());
     assert_eq!(a, Config::default());
     // The scenario's observations (TEST-018-01): both effective configurations and the example's sha256 (M2T07R-56).
     if let Some(dir) = std::env::var_os("HOH_EVIDENCE_DIR") {
@@ -130,6 +132,7 @@ fn every_key_of_the_key_table_is_read_and_the_example_lists_them_all() -> R {
         "# deadline_at",
         "view",
         "statusline",
+        "statusline_fields",
         "mouse",
         "clipboard",
         "icons",
@@ -178,8 +181,9 @@ max_protocol_repairs = 1
 max_usd = 20.0
 deadline_at = "2026-12-31T00:00:00Z"
 [ui]
-view = "team"
-statusline = "standard"
+view = "timeline"
+statusline = "custom"
+statusline_fields = ["budget", "candidate"]
 mouse = false
 clipboard = "file"
 icons = "ascii"
@@ -230,7 +234,12 @@ port = 9000
         config.budget.deadline_at.as_deref(),
         Some("2026-12-31T00:00:00Z")
     );
-    assert_eq!(config.ui.view, "team");
+    assert_eq!(config.ui.view, "timeline");
+    assert_eq!(config.ui.statusline, "custom");
+    assert_eq!(
+        config.ui.statusline_fields,
+        vec!["budget".to_owned(), "candidate".to_owned()]
+    );
     assert!(!config.ui.mouse);
     assert_eq!(config.ui.clipboard, "file");
     assert_eq!(config.ui.icons, "ascii");
@@ -1096,6 +1105,66 @@ fn ui_clipboard_defaults_to_file_and_refuses_osc52_and_other_values() -> R {
             error.message.contains("file"),
             "{raw} error must name the allowed value 'file': {error}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn ui_view_timeline_statusline_levels_and_fields_parse_and_refuse_invalid() -> R {
+    let timeline = parse(&with("[ui]\nview = \"timeline\""))?;
+    assert_eq!(timeline.ui.view, "timeline");
+    let minimal = parse(&with("[ui]\nstatusline = \"minimal\""))?;
+    assert_eq!(minimal.ui.statusline, "minimal");
+    let custom = parse(&with(
+        "[ui]\nstatusline = \"custom\"\nstatusline_fields = [\"budget\", \"candidate\"]",
+    ))?;
+    assert_eq!(custom.ui.statusline, "custom");
+    assert_eq!(
+        serde_json::to_value(&custom)?["ui"]["statusline_fields"],
+        serde_json::json!(["budget", "candidate"])
+    );
+    let all_eight = parse(&with(
+        "[ui]\nstatusline = \"custom\"\nstatusline_fields = [\"git\", \"candidate\", \"elapsed\", \"budget\", \"agent\", \"model\", \"context\", \"activity\"]",
+    ))?;
+    assert_eq!(
+        serde_json::to_value(&all_eight)?["ui"]["statusline_fields"],
+        serde_json::json!([
+            "git",
+            "candidate",
+            "elapsed",
+            "budget",
+            "agent",
+            "model",
+            "context",
+            "activity"
+        ])
+    );
+    let empty_fields = parse(&with("[ui]\nstatusline_fields = []"))?;
+    assert_eq!(
+        serde_json::to_value(&empty_fields)?["ui"]["statusline_fields"],
+        serde_json::json!([])
+    );
+    for (body, expected_key) in [
+        ("[ui]\nstatusline = \"verbose\"", "ui.statusline"),
+        (
+            "[ui]\nstatusline_fields = \"budget\"",
+            "ui.statusline_fields",
+        ),
+        (
+            "[ui]\nstatusline_fields = [\"budget\", \"budget\"]",
+            "ui.statusline_fields[1]",
+        ),
+        (
+            "[ui]\nstatusline_fields = [\"bogus\"]",
+            "ui.statusline_fields[0]",
+        ),
+        (
+            "[ui]\nstatusline_fields = [\"git\", \"candidate\", \"elapsed\", \"budget\", \"agent\", \"model\", \"context\", \"activity\", \"extra\"]",
+            "ui.statusline_fields",
+        ),
+    ] {
+        let error = refused(&with(body));
+        assert_eq!(error.key.as_deref(), Some(expected_key), "{body}: {error}");
     }
     Ok(())
 }

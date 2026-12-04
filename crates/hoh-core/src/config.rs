@@ -192,6 +192,58 @@ pub struct Budget {
     pub deadline_at: Option<String>,
 }
 
+/// Allowed values of `ui.view` (REQ-018, CR-028 §4).
+pub const UI_VIEWS: [&str; 4] = ["workspace", "team", "focus", "timeline"];
+
+/// Allowed values of `ui.statusline` (REQ-014, REQ-018, CR-028 §3–4).
+pub const UI_STATUSLINES: [&str; 3] = ["minimal", "standard", "custom"];
+
+/// Allowed entries of `ui.statusline_fields` (0–8 unique items, order preserved; REQ-014, REQ-018, CR-028 §3–4).
+pub const UI_STATUSLINE_FIELDS: [&str; 8] = [
+    "git",
+    "candidate",
+    "elapsed",
+    "budget",
+    "agent",
+    "model",
+    "context",
+    "activity",
+];
+
+/// Validate a statusline level and optional custom field list (REQ-014, REQ-018, CR-028 §3–4).
+pub fn validate_statusline(level: &str, fields: Option<&[String]>) -> Result<(), String> {
+    if !UI_STATUSLINES.contains(&level) {
+        return Err(format!(
+            "\"{level}\" is not one of {}",
+            UI_STATUSLINES.join(", ")
+        ));
+    }
+    if let Some(items) = fields {
+        if items.len() > UI_STATUSLINE_FIELDS.len() {
+            return Err(format!(
+                "expected 0 to {} distinct statusline fields",
+                UI_STATUSLINE_FIELDS.len()
+            ));
+        }
+        let mut seen: Vec<&str> = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            if !UI_STATUSLINE_FIELDS.contains(&item.as_str()) {
+                return Err(format!(
+                    "ui.statusline_fields[{i}]: \"{item}\" is not one of {}",
+                    UI_STATUSLINE_FIELDS.join(", ")
+                ));
+            }
+            if seen.contains(&item.as_str()) {
+                return Err(format!(
+                    "ui.statusline_fields[{i}]: statusline field \"{item}\" is already listed"
+                ));
+            }
+            seen.push(item.as_str());
+        }
+    }
+    Ok(())
+}
+
 /// Allowed values of `ui.icons` (REQ-016, CR-028 §4).
 pub const UI_ICONS: [&str; 2] = ["auto", "ascii"];
 
@@ -210,6 +262,7 @@ pub struct Keybinding {
 pub struct Ui {
     pub view: String,
     pub statusline: String,
+    pub statusline_fields: Vec<String>,
     pub mouse: bool,
     pub icons: String,
     pub mode_cycle: Vec<String>,
@@ -317,6 +370,7 @@ impl Default for Config {
             ui: Ui {
                 view: "workspace".to_owned(),
                 statusline: "standard".to_owned(),
+                statusline_fields: Vec::new(),
                 mouse: true,
                 icons: "auto".to_owned(),
                 mode_cycle: ["PLAN", "BUILD", "AUTO"].map(str::to_owned).to_vec(),
@@ -977,9 +1031,39 @@ impl Reader<'_> {
         for (name, at, value) in table {
             let path = format!("ui.{name}");
             match name.as_str() {
-                // CONTRACT 8: Workspace by default, Team and Focus optional.
-                "view" => ui.view = self.one_of(&path, value, &["workspace", "team", "focus"])?,
-                "statusline" => ui.statusline = self.one_of(&path, value, &["standard"])?,
+                // CONTRACT 8 + CR-028 §4: Workspace by default, Team, Focus and Timeline optional.
+                "view" => ui.view = self.one_of(&path, value, &UI_VIEWS)?,
+                "statusline" => ui.statusline = self.one_of(&path, value, &UI_STATUSLINES)?,
+                "statusline_fields" => {
+                    let Item::Array(items) = &value.item else {
+                        return Err(self.error(
+                            &path,
+                            value.at,
+                            "expected an array of 0 to 8 distinct statusline fields",
+                        ));
+                    };
+                    if items.len() > UI_STATUSLINE_FIELDS.len() {
+                        return Err(self.error(
+                            &path,
+                            value.at,
+                            "expected an array of 0 to 8 distinct statusline fields",
+                        ));
+                    }
+                    let mut fields = Vec::with_capacity(items.len());
+                    for (i, item) in items.iter().enumerate() {
+                        let item_path = format!("{path}[{i}]");
+                        let field = self.one_of_strict(&item_path, item, &UI_STATUSLINE_FIELDS)?;
+                        if fields.contains(&field) {
+                            return Err(self.error(
+                                &item_path,
+                                item.at,
+                                "statusline field is already listed",
+                            ));
+                        }
+                        fields.push(field);
+                    }
+                    ui.statusline_fields = fields;
+                }
                 "mouse" => ui.mouse = self.boolean(&path, value)?,
                 "icons" => ui.icons = self.one_of_strict(&path, value, &UI_ICONS)?,
                 "mode_cycle" => {
