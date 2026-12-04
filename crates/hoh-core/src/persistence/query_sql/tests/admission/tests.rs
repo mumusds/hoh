@@ -832,11 +832,31 @@ fn register_problems(conn: &Connection, texts: &[Executed]) -> Vec<String> {
     out
 }
 
-/// ADR-044 §13 item 3: the SQLite the tables were read from.
+/// ADR-044 §13 item 3: what is wrong with running on SQLite `version`: anything but the version the opcode, function
+/// and virtual-table tables were read from.
+fn version_problems(version: &str) -> Vec<String> {
+    // S1 red: the version check is not written yet.
+    let _ = version;
+    Vec::new()
+}
+
+/// ADR-044 §13 item 3: the bundled SQLite is the version the tables were read from; any other version is refused.
 #[test]
 fn dc_typed_g2_part2_sqlite_is_the_version_the_tables_were_read_from() {
-    println!("G2 part 2: rusqlite::version() = {}", rusqlite::version());
-    assert_eq!(rusqlite::version(), SQLITE_VERSION);
+    println!(
+        "G2 part 2: rusqlite::version() = {}, the tables' SQLite {SQLITE_VERSION}",
+        rusqlite::version()
+    );
+    assert_eq!(version_problems(rusqlite::version()), Vec::<String>::new());
+    let mut accepted = Vec::new();
+    for other in ["3.54.2", "3.55.0", "3.54.10", "3.54", "3.54.1 ", ""] {
+        let problems = version_problems(other);
+        println!("G2CASE part2 version {other:?}: {problems:?}");
+        if problems.is_empty() {
+            accepted.push(other);
+        }
+    }
+    assert!(accepted.is_empty(), "other versions accepted: {accepted:?}");
 }
 
 /// The three classes partition the bundled SQLite's opcode set exactly.
