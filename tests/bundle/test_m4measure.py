@@ -709,6 +709,77 @@ class Exclusive(unittest.TestCase):
         verdict=rec['cleanup']['verdict']
         self.assertGreaterEqual(verdict['scopes']['adopted'],1,verdict)
         self.assertEqual(p.returncode,self.expected_exit(rec),rec)
+    def test_c5fix_201_a_guardian_killed_after_a_registration_leaves_its_scope_to_the_wrappers_cleanup(self):
+        # C5FIX-201/204: the guardian dies between a first-sight registration and its log (here it blocks on a FIFO in
+        # place of guardian.jsonl and is SIGKILLed there). The registration is already durable, so the wrapper's own
+        # cleanup ends the scope, whose process ignores SIGTERM (cgroup.kill after the grace).
+        info,go=self.dir/'scope.json',self.dir/'go'
+        literal='--expand-environment=no' if lifecycle.systemd_run_version()>=254 else ''
+        inner=f'trap "" TERM; echo "$$ $(cut -d" " -f22 /proc/$$/stat)" > {info}.part; mv {info}.part {info}; while :; do sleep 1; done'
+        script=(f'while [ ! -e {go} ]; do sleep 0.05; done; '
+                f'systemd-run --user --scope --quiet --collect {literal} -- bash -c {shlex.quote(inner)} & wait')
+        exec_id=f'c5fix201x{os.getpid()}'
+        for name in (f'hoh-m4-work-{exec_id}.scope',f'hoh-m4-guardian-{exec_id}.service'):  # this test's own units
+            self.addCleanup(lambda name=name:subprocess.run(['systemctl','--user','kill','-s','KILL',name],capture_output=True,timeout=20))
+        self.addCleanup(lambda:info.exists() and self.kill_ids([self.ident_file(info)]))
+        p=self.wrap('bash','-c',script,extra=['--exec-id',exec_id],wait=False)
+        self.addCleanup(lambda:p.poll() is None and (os.killpg(p.pid,signal.SIGKILL),p.wait()))
+        man=self.out/'guardian/manifest.json';log=self.out/'guardian/guardian.jsonl'
+        def manifest():
+            try:return json.loads(man.read_text())['manifest']
+            except (OSError,ValueError,KeyError):return None
+        wait_for(lambda:(manifest() or {}).get('processes') and any(x['role']=='workload' for x in manifest()['processes']),30,'workload')
+        guardian=self.record()['guardian']['identity']
+        def blocked():  # the guardian's serve loop waits in open() for a reader of its log
+            try:return Path(f'/proc/{guardian["pid"]}/wchan').read_text().strip()=='wait_for_partner'
+            except OSError:return False
+        saved=log.read_text();log.unlink();os.mkfifo(log);through=[];log_fifo=self.dir/'log.fifo';os.link(log,log_fifo)
+        def restore_log():
+            if log.is_fifo():
+                log.unlink();log.write_text(saved+''.join(through))
+                while blocked():  # a guardian still waiting on the FIFO's inode goes on with its own cleanup
+                    through.append(let_one_line_through(log_fifo))
+        self.addCleanup(restore_log)
+        go.write_text('')
+        def registered():
+            return any(s.get('role')=='descendant' and '/run-p' in (s.get('cgroup') or '') for s in (manifest() or {}).get('scopes',[]))
+        def let_one_line_through(fifo=None):
+            # The log blocked opening the FIFO goes on once a reader opens it; read until that writer closed again.
+            fd=os.open(fifo or log,os.O_RDONLY|os.O_NONBLOCK);got=b'';end=time.monotonic()+5
+            try:
+                while time.monotonic()<end:
+                    try:chunk=os.read(fd,1<<16)
+                    except BlockingIOError:time.sleep(0.01);continue
+                    if chunk:got+=chunk
+                    elif got:break
+                    else:time.sleep(0.01)
+            finally:os.close(fd)
+            return got.decode()
+        end=time.monotonic()+30
+        while True:
+            self.assertLess(time.monotonic(),end,'the guardian never blocked on its log with the scope registered')
+            if not (info.exists() and blocked()):
+                time.sleep(0.02);continue
+            if registered():
+                break  # blocked at a log with the registration already durable: C5FIX-201's window
+            line=let_one_line_through();through.append(line)  # another event's log, or the defect
+            rows=[json.loads(x) for x in line.splitlines() if x.strip()]
+            self.assertFalse(any(r.get('event')=='scope_first_sight' and '/run-p' in r.get('cgroup','') and r.get('registered')
+                                 for r in rows),'the first sight was logged before its registration was durable')
+        self.assertTrue(alive(guardian['pid'],guardian['start']))
+        os.kill(guardian['pid'],signal.SIGKILL)
+        restore_log()
+        wait_for(info.exists,10,'the scope\'s process wrote its identity')
+        ident=self.ident_file(info);self.addCleanup(self.kill_ids,[ident])
+        p.wait(timeout=90)
+        rec=self.record();own=json.loads((self.out/'wrapper-cleanup.json').read_text())
+        self.assertEqual((rec['reason'],rec['cleanup']['by'],rec['proof_ok']),('guardian_died','wrapper',True),rec)
+        rows=[r for r in own['steps']['scopes'] if r.get('role')=='descendant']
+        self.assertEqual(len(rows),1,own['steps']['scopes'])
+        self.assertIn(rows[0]['result'],('removed','empty'),rows[0])
+        self.assertIn('cgroup.kill',json.dumps(rows[0]['actions']),'the member ignored SIGTERM: cgroup.kill ended it')
+        self.assertFalse(alive(*ident),'the registered scope outlived the wrapper\'s cleanup')
+        self.assertTrue(free(self.ls.slot) and free(self.ls.measure))
     def test_a_noise_verdict_survives_the_wrappers_own_cleanup(self):
         # M4T03A-200 (E2): the guardian records a NOISE verdict, then dies at the cleanup barrier after a workload that
         # exited 0; the wrapper's own cleanup keeps that verdict: 78 MEASUREMENT_NOISE, not 0.
@@ -1400,8 +1471,9 @@ class Noise(unittest.TestCase):
         def seen(**over):
             return {'cgroup':cg,'mono':0.9,'state':'observed','dev':50,'ino':7,'registered':True,'unit':unit,'members':[member],**over}
         def verdict(*sights,t=tree):
-            w=window(1.0,[host]);w['scopes']=list(sights)
-            return admission.evaluate([w,window(2.0,[host])],0.5,2.5,t)
+            seen_host=dict(host,idents={cg:[50,7]})  # the task's own reading of the scope's identity (C5FIX-102)
+            w=window(1.0,[seen_host]);w['scopes']=list(sights)
+            return admission.evaluate([w,window(2.0,[seen_host])],0.5,2.5,t)
         v=verdict(seen())
         self.assertEqual((v['status'],v['scopes']['adopted'],v['scopes']['unproven']),('OK',1,0),v)
         unproven={
@@ -2317,7 +2389,7 @@ class ScopeWatch(unittest.TestCase):
         while path is None:
             self.assertLess(time.monotonic(),end,'the new scope was not announced')
             select.select([w.fileno()],[],[],0.1);w.drain()
-            path=next((c for c in w.pending if f'/run-p{p.pid}-' in c),None)
+            path=next((c for c,_ in w.pending if f'/run-p{p.pid}-' in c),None)
         end=time.monotonic()+5
         while (seen:=scopes.look(path,os.getpid()))['state']!='observed':
             self.assertLess(time.monotonic(),end,seen);time.sleep(0.01)
@@ -2331,9 +2403,173 @@ class ScopeWatch(unittest.TestCase):
         other=subprocess.Popen(['sleep','600']);self.addCleanup(lambda:(other.kill(),other.wait()))
         self.assertFalse(admission.scope_proof(seen,{'pid':other.pid,'start':proc.start_time(other.pid)})['proven'])
         self.assertIn('reused',admission.scope_proof(seen,dict(me,start='1'))['why'])
-        w.rescan();self.assertEqual(list(w.pending),[path],'a rescan never lists a scope twice')
+        w.rescan();self.assertEqual([k for k in w.pending if k[0]==path],[(path,lifecycle.cgroup_id(path))],
+                                    'a rescan never lists a scope twice')
         p.kill();p.wait()
         wait_for(lambda:scopes.look(path,os.getpid())['state']=='gone',10,'the scope went with its process')
+
+class C5Fix1(unittest.TestCase):
+    """C5-FIX fix round 1 (C5FIX-100..104, 200..206): one complete look, one snapshot, identities by inode, the
+    registration durable before anything else, the final verdict with every sight, one temporary name per writer."""
+    def fake_root(self):
+        from unittest.mock import patch
+        root=tmpdir(self)/'cg';root.mkdir()
+        p=patch.object(lifecycle,'CGROUP_ROOT',root);p.start();self.addCleanup(p.stop)
+        return root
+    def sleeper(self):
+        p=subprocess.Popen(['sleep','600']);self.addCleanup(lambda:(p.kill(),p.wait()))
+        return p.pid
+    def scope_dir(self,root,rel,pids=()):
+        d=root/rel.lstrip('/');d.mkdir(parents=True)
+        (d/'cgroup.procs').write_text(''.join(f'{x}\n' for x in pids))
+        return d
+    def test_c5fix_100_a_member_list_that_cannot_be_read_makes_the_look_incomplete(self):
+        # C5FIX-100: an unreadable cgroup.procs, or a child cgroup the walk cannot enter, hides processes: the look is
+        # incomplete (never observed), so scope_proof cannot prove the scope from the processes it happened to read.
+        import scopes
+        root=self.fake_root();pid=self.sleeper()
+        d=self.scope_dir(root,'/u.slice/a.scope',[pid])
+        self.assertEqual(scopes.look('/u.slice/a.scope',os.getpid())['state'],'observed')
+        sub=self.scope_dir(root,'/u.slice/a.scope/sub',[pid]);sub.chmod(0);self.addCleanup(sub.chmod,0o755)
+        self.assertEqual(scopes.look('/u.slice/a.scope',os.getpid())['state'],'incomplete','an unwalkable child cgroup')
+        sub.chmod(0o755);(d/'cgroup.procs').chmod(0);self.addCleanup((d/'cgroup.procs').chmod,0o644)
+        self.assertEqual(scopes.look('/u.slice/a.scope',os.getpid())['state'],'incomplete','an unreadable cgroup.procs')
+    def test_c5fix_101_a_member_that_moved_during_its_look_makes_it_incomplete(self):
+        # C5FIX-101: the member's cgroup is read again after the two ancestry passes; a process that left the scope
+        # between those reads is not in one snapshot with its chain, so the look is incomplete.
+        import scopes
+        from unittest.mock import patch
+        root=self.fake_root();pid=self.sleeper();self.scope_dir(root,'/u.slice/b.scope',[pid])
+        with patch.object(scopes,'cgroup_of',side_effect=['/u.slice/b.scope','/u.slice/park']):
+            self.assertIsNone(scopes.member(pid,os.getpid()))
+        with patch.object(scopes,'cgroup_of',side_effect=['/u.slice/b.scope','/u.slice/park']):
+            self.assertEqual(scopes.look('/u.slice/b.scope',os.getpid())['state'],'incomplete')
+    def test_c5fix_102_a_new_inode_at_an_adopted_path_is_not_the_measurements(self):
+        # C5FIX-102/200: a first sight decides for its (path, dev, ino); a task is adopted only when its own sample read
+        # that inode at the path, so another cgroup made at the path later is never the tree's.
+        cg='/user.slice/m/app.slice/run-p40-i1.scope';runner={'pid':30,'start':'3'};tree=dict(TREE,runner=runner)
+        host={'pid':40,'tid':41,'start':'9','comm':'tokio-rt-worker','cgroup':cg+'/attempt-x','kthread':False,'runner_descendant':False}
+        unit={'LoadState':'loaded','ActiveState':'active','ControlGroup':cg,'Transient':'yes'}
+        def seen(ino,chain=([39,'8'],[30,'3'])):
+            return {'cgroup':cg,'mono':0.9,'state':'observed','dev':50,'ino':ino,'registered':True,'unit':unit,
+                    'members':[{'pid':40,'start':'9','cgroup':cg,'chain':list(chain)}]}
+        def w(mono,ino,sights=()):
+            x=window(mono,[dict(host,idents={cg:[50,ino]} if ino else {})]);x['scopes']=list(sights);return x
+        self.assertEqual(admission.evaluate([w(1.0,7,[seen(7)]),w(2.0,7)],0.5,2.5,tree)['status'],'OK')
+        v=admission.evaluate([w(1.0,7,[seen(7)]),w(2.0,8)],0.5,2.5,tree)
+        self.assertEqual((v['status'],v['counts']['unregistered_workload']),('NOISE',1),v)
+        self.assertEqual(admission.evaluate([w(1.0,None,[seen(7)]),w(2.0,7)],0.5,2.5,tree)['status'],'NOISE',
+                         'a task without its own reading of the identity is adopted by nothing')
+        # Each inode at the path has its own first sight: an unproven one does not decide for a later proven one.
+        stranger=seen(7,chain=([39,'8'],[1,'1']))
+        self.assertEqual(admission.evaluate([w(1.0,7,[stranger]),w(2.0,8,[seen(8)]),w(2.4,8)],0.5,2.5,tree)['status'],'NOISE')
+        early=window(1.0);early['scopes']=[stranger]
+        self.assertEqual(admission.evaluate([early,w(2.0,8,[seen(8)]),w(2.4,8)],0.5,2.5,tree)['status'],'OK')
+        v=admission.evaluate([w(1.0,7,[stranger]),w(2.0,8,[seen(8)])],0.5,2.5,tree)
+        self.assertEqual((v['scopes']['adopted'],v['scopes']['unproven']),(1,1),v)
+    def test_c5fix_200_the_watch_lists_a_new_inode_at_a_known_path_again(self):
+        # C5FIX-200: Watch keys what it listed by (path, dev, ino): a scope made at the path of one it listed before (the
+        # old cgroup gone or moved away) is a new candidate.
+        import scopes
+        root=self.fake_root();(root/'user@1.service/app.slice').mkdir(parents=True)
+        w=scopes.Watch('/user@1.service');self.addCleanup(w.close)
+        path='/user@1.service/app.slice/s.scope';d=root/path.lstrip('/')
+        listed=lambda:[k[0] if isinstance(k,tuple) else k for k in w.pending]  # noqa: E731
+        d.mkdir();first=lifecycle.cgroup_id(path);w.drain();w.rescan()
+        self.assertEqual(listed(),[path])
+        w.pending.clear()
+        d.rename(root/'user@1.service/app.slice/old');d.mkdir();second=lifecycle.cgroup_id(path)
+        self.assertNotEqual(first,second);w.drain();w.rescan()
+        self.assertEqual(listed(),[path],'a new inode at a known path is a new candidate')
+        self.assertEqual(list(w.pending),[(path,second)])
+        w.rescan();self.assertEqual(len(w.pending),1,'listed once')
+    def guardian_with_scope(self,root,path,pid,chain):
+        import guardian,scopes
+        g=guardian.Guardian(tmpdir(self),tmpdir(self)/'sock')
+        g.hello={'declared_cgroups':[],'runner':{'pid':30,'start':'3'},'exec_id':'x1','cpus':[0]}
+        g.manifest=lifecycle.Manifest({});g.sample_start=time.monotonic()
+        (root/'user@1.service/app.slice').mkdir(parents=True,exist_ok=True)
+        g.watch=scopes.Watch('/user@1.service');self.addCleanup(g.watch.close)
+        self.scope_dir(root,path,[pid]);g.watch.drain();g.watch.rescan()
+        ident=lifecycle.cgroup_id(path)
+        sight={'state':'observed','dev':ident[0],'ino':ident[1],
+               'members':[{'pid':pid,'start':'9','cgroup':path,'chain':chain}]}
+        return g,sight
+    def test_c5fix_201_a_first_sight_registration_is_durable_before_its_log(self):
+        # C5FIX-201: the registration is persisted right after register, before the log and the other sights: a
+        # guardian that dies there (here its log raises, as on ENOSPC) leaves a manifest the wrapper's cleanup reads.
+        import scopes
+        from unittest.mock import patch
+        root=self.fake_root();path='/user@1.service/app.slice/run-p40-i1.scope'
+        g,sight=self.guardian_with_scope(root,path,self.sleeper(),[[39,'8'],[30,'3']])
+        unit={'exit':0,'LoadState':'loaded','ActiveState':'active','ControlGroup':path,'Transient':'yes'}
+        def log(event,**_):
+            if event=='scope_first_sight':raise OSError(28,'No space left on device')
+        with patch.object(scopes,'look',return_value=dict(sight)),patch.object(g.manifest,'scope_states',return_value={'run-p40-i1.scope':unit}),\
+                patch.object(g,'log',side_effect=log):
+            with self.assertRaises(OSError):g.first_sights()
+        self.assertTrue((g.state/'manifest.json').exists(),'the registration was not persisted before the log')
+        persisted=json.loads((g.state/'manifest.json').read_text())['manifest']['scopes']
+        self.assertEqual([(s['name'],s['role'],s['ino']) for s in persisted],[('run-p40-i1.scope','descendant',sight['ino'])])
+    def test_c5fix_203_the_manager_is_asked_only_about_scopes_whose_processes_all_descend(self):
+        # C5FIX-203: a scope whose look already fails the ancestry costs no systemctl call in the serve loop.
+        import scopes
+        from unittest.mock import patch
+        root=self.fake_root();path='/user@1.service/app.slice/run-p41-i1.scope'
+        g,sight=self.guardian_with_scope(root,path,self.sleeper(),[[39,'8'],[1,'1']])
+        with patch.object(scopes,'look',return_value=dict(sight)),patch.object(g.manifest,'scope_states',return_value={}) as ask:
+            g.first_sights()
+        ask.assert_not_called()
+        rows=[json.loads(x) for x in g.events.read_text().splitlines()]
+        sight_row=next(r for r in rows if r['event']=='scope_first_sight')
+        self.assertEqual(sight_row['proof'],{'proven':False,'why':f'process {sight["members"][0]["pid"]} is not a descendant of the runner'})
+    def test_c5fix_202_scopes_still_pending_at_the_cleanup_trigger_are_recorded(self):
+        # C5FIX-202: a scope still young (empty) when the cleanup starts leaves a record, never silence.
+        root=self.fake_root();path='/user@1.service/app.slice/run-p42-i1.scope'
+        g,_=self.guardian_with_scope(root,path,self.sleeper(),[])
+        (root/path.lstrip('/')/'cgroup.procs').write_text('')
+        g.hello['deadlines']={'cleanup_mono':time.monotonic()+60,'proof_s':5}
+        g.start_cleanup('requested')
+        rows=[json.loads(x) for x in g.events.read_text().splitlines()]
+        unseen=[r for r in rows if r['event']=='scope_unseen_at_cleanup']
+        self.assertEqual([r['cgroup'] for r in unseen],[path],rows)
+        self.assertTrue(g.proof['ok'],g.proof)
+    def test_c5fix_205_the_final_verdict_takes_the_sights_no_window_carried_yet(self):
+        # C5FIX-205: a first sight made after the last noise window still decides in the final verdict.
+        import guardian
+        cg='/user.slice/m/app.slice/run-p40-i1.scope'
+        g=guardian.Guardian(tmpdir(self),tmpdir(self)/'sock');g.hello={'declared_cgroups':[],'runner':{'pid':30,'start':'3'}}
+        g.manifest=lifecycle.Manifest({});g.sample_start=0.5
+        host={'pid':40,'tid':41,'start':'9','comm':'w','cgroup':cg,'idents':{cg:[50,7]},'kthread':False,'runner_descendant':False}
+        g.windows=[window(1.0,[host]),window(2.0)]
+        g.sights=[{'cgroup':cg,'state':'observed','dev':50,'ino':7,'registered':True,
+                   'unit':{'LoadState':'loaded','ActiveState':'active','ControlGroup':cg,'Transient':'yes'},
+                   'members':[{'pid':40,'start':'9','cgroup':cg,'chain':[[30,'3']]}]}]
+        self.assertEqual(g.verdict(2.5)['status'],'OK')
+    def test_c5fix_206_each_writer_thread_has_its_own_temporary_file(self):
+        # C5FIX-206: the serve loop and the teardown worker may persist at once; one temporary name each.
+        from unittest.mock import patch
+        d=tmpdir(self);parts=[];real=os.replace
+        def spy(src,dst):parts.append(str(src));real(src,dst)
+        with patch.object(proc.os,'replace',side_effect=spy):
+            proc.write_json(d/'m.json',{'a':1})
+            t=threading.Thread(target=proc.write_json,args=(d/'m.json',{'a':2}));t.start();t.join()
+        self.assertEqual(len(set(parts)),2,parts)
+    def test_c5fix_103_a_cgroup_path_is_compared_in_its_normal_form(self):
+        # C5FIX-103: `..` in a recorded cgroup never places a process inside a scope it is not in.
+        cg='/user.slice/m/app.slice/run-p40-i1.scope'
+        self.assertFalse(admission.within(cg+'/../../../system.slice/x.service',[cg]))
+        self.assertTrue(admission.within(cg+'/./attempt',[cg+'/']))
+        seen={'cgroup':cg,'state':'observed','dev':50,'ino':7,'registered':True,
+              'unit':{'LoadState':'loaded','ActiveState':'active','ControlGroup':cg,'Transient':'yes'},
+              'members':[{'pid':40,'start':'9','cgroup':cg+'/../../../system.slice/x.service','chain':[[30,'3']]}]}
+        self.assertFalse(admission.scope_proof(seen,{'pid':30,'start':'3'})['proven'])
+    def test_c5fix_104_the_verdict_counts_unregistered_load_by_cgroup_in_full(self):
+        # C5FIX-104: the evidence list is cut at 20; the per-cgroup count is complete, so no assertion reads a cut list.
+        tasks=[dict(STRANGER,pid=100+i,tid=100+i,cgroup=f'/user.slice/s{i}.scope') for i in range(25)]
+        v=admission.evaluate([window(1.0,tasks),window(2.0)],0.5,2.5,TREE)
+        self.assertEqual(len(v['evidence']['unregistered_workload']),20)
+        self.assertEqual(v['unregistered_by_cgroup'],{f'/user.slice/s{i}.scope':1 for i in range(25)})
 
 class GroupProof(unittest.TestCase):
     def test_failed_unit_stop_is_not_a_cleanup_proof(self):
