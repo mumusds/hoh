@@ -1002,6 +1002,35 @@ fn m4t06s3_303_a_long_binding_is_classified_by_its_newest_fact() -> R {
     Ok(())
 }
 
+/// M4T06S3-403: a full window covers the binding's history from its OLDEST row, whatever order
+/// the rows come back in. 300 assistant messages at 01:00, the round waits the developer at 02:00,
+/// then 10 more messages at 03:00 (a message does not end a queue wait): the mark lies inside the
+/// window's coverage, so the binding is queued. Taking the window's first row as its oldest only
+/// holds while the SQL sorts the window ascending (the reviewer's MW6 drops the outer ORDER BY and
+/// the first row is then the newest, which would drop this mark).
+#[test]
+fn m4t06s3_403_a_mark_inside_a_full_window_applies_whatever_the_row_order() -> R {
+    let dir = tempfile::tempdir()?;
+    let world = Marks::new(&dir, 1)?;
+    for _ in 0..300 {
+        world.message("R1", 1, "2026-12-03T01:00:00Z")?;
+    }
+    world.fact(
+        "R1",
+        None,
+        "schedule.round",
+        json!({"waited": ["T-dev"]}),
+        "2026-12-03T02:00:00Z",
+    )?;
+    for _ in 0..10 {
+        world.message("R1", 1, "2026-12-03T03:00:00Z")?;
+    }
+    let row = world.developer()?;
+    assert_eq!(row.state.as_deref(), Some("queued"), "{row:?}");
+    assert_eq!(row.last_activity_at, "2026-12-03T03:00:00Z", "{row:?}");
+    Ok(())
+}
+
 /// M4T06S3-304: the plan check's own cases for what a LIMIT does not bound. A sort (`USE TEMP
 /// B-TREE`) inside a LIMIT co-routine means the LIMIT applies after every matching row is read
 /// (the reviewer's MW1, its plan as logged); an automatic index is built from a whole table; and
