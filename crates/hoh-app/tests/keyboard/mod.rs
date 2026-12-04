@@ -149,39 +149,7 @@ impl Fixture {
     }
 
     fn open(&self, label: &str) -> R<Client> {
-        let pty = Pty::new(ROWS, COLS)?;
-        let baseline = pty.stty()?;
-        let draft = self.world.root().join(format!("{label}.draft.json"));
-        let bound = self.world.root().join(format!("{label}.commands.jsonl"));
-        let keys = self.world.root().join(format!("{label}.keys.jsonl"));
-        let trace = self.world.root().join(format!("{label}.posts.log"));
-        let child = self.world.spawn_pty_with(
-            &pty,
-            std::ffi::OsStr::new(world::HOH),
-            &["attach", &self.run],
-            true,
-            &[
-                ("HOH_DEBUG_TUI_DRAFT", draft.as_os_str()),
-                ("HOH_DEBUG_TUI_COMMAND_LOG", bound.as_os_str()),
-                ("HOH_DEBUG_TUI_KEYS", keys.as_os_str()),
-                ("HOH_DEBUG_TUI_COMMANDS", trace.as_os_str()),
-            ],
-        )?;
-        let start = hoh_agents::identity::start_id(child.0.id())?.ok_or("TUI start time")?;
-        let mut client = Client {
-            child,
-            pty,
-            baseline,
-            draft,
-            bound,
-            keys,
-            trace,
-            start,
-            label: label.to_owned(),
-        };
-        client.pty.wait_for("模式BUILD", 0, WAIT)?;
-        client.fence()?;
-        Ok(client)
+        Client::open(&self.world, &self.run, label)
     }
 
     fn sent(&self, text: &str, count: usize) -> R {
@@ -211,7 +179,45 @@ impl Fixture {
     }
 }
 
-struct Client {
+impl Client {
+    pub(super) fn open(world: &World, run: &str, label: &str) -> R<Self> {
+        let pty = Pty::new(ROWS, COLS)?;
+        let baseline = pty.stty()?;
+        let draft = world.root().join(format!("{label}.draft.json"));
+        let bound = world.root().join(format!("{label}.commands.jsonl"));
+        let keys = world.root().join(format!("{label}.keys.jsonl"));
+        let trace = world.root().join(format!("{label}.posts.log"));
+        let child = world.spawn_pty_with(
+            &pty,
+            std::ffi::OsStr::new(world::HOH),
+            &["attach", run],
+            true,
+            &[
+                ("HOH_DEBUG_TUI_DRAFT", draft.as_os_str()),
+                ("HOH_DEBUG_TUI_COMMAND_LOG", bound.as_os_str()),
+                ("HOH_DEBUG_TUI_KEYS", keys.as_os_str()),
+                ("HOH_DEBUG_TUI_COMMANDS", trace.as_os_str()),
+            ],
+        )?;
+        let start = hoh_agents::identity::start_id(child.0.id())?.ok_or("TUI start time")?;
+        let mut client = Client {
+            child,
+            pty,
+            baseline,
+            draft,
+            bound,
+            keys,
+            trace,
+            start,
+            label: label.to_owned(),
+        };
+        client.pty.wait_for(&format!("run {run}"), 0, WAIT)?;
+        client.fence()?;
+        Ok(client)
+    }
+}
+
+pub(super) struct Client {
     child: Hoh,
     pty: Pty,
     baseline: String,
@@ -255,7 +261,7 @@ impl Client {
         Ok(())
     }
 
-    fn send(&mut self, bytes: &[u8]) -> R {
+    pub(super) fn send(&mut self, bytes: &[u8]) -> R {
         self.same_process()?;
         self.pty
             .send_and_wait_until_read(&self.child, bytes, WAIT)?;
@@ -288,7 +294,7 @@ impl Client {
         Ok(())
     }
 
-    fn draft(&self) -> R<String> {
+    pub(super) fn draft(&self) -> R<String> {
         let value: Value = serde_json::from_slice(&std::fs::read(&self.draft)?)?;
         Ok(value["draft"].as_str().ok_or("draft")?.to_owned())
     }
@@ -318,7 +324,7 @@ impl Client {
         Ok(text)
     }
 
-    fn bound_count(&self, expected: usize) -> R {
+    pub(super) fn bound_count(&self, expected: usize) -> R {
         let lines: Vec<Value> = self
             .command_log()?
             .lines()
@@ -332,7 +338,7 @@ impl Client {
         Ok(())
     }
 
-    fn no_bound_commands(&self) -> R {
+    pub(super) fn no_bound_commands(&self) -> R {
         let text = self.command_log()?;
         assert!(text.is_empty(), "unexpected bound command: {text}");
         assert!(self.posts()?.is_empty(), "unexpected command POST");
@@ -375,7 +381,7 @@ impl Client {
         }
     }
 
-    fn close(&mut self) -> R {
+    pub(super) fn close(&mut self) -> R {
         self.same_process()?;
         pty::signal(&self.child, rustix::process::Signal::TERM)?;
         assert_eq!(pty::exit_within(&mut self.child, WAIT)?.code(), Some(143));
@@ -477,7 +483,7 @@ fn until(deadline: Instant) {
 }
 
 impl Client {
-    fn escape_enter(&mut self, millis: u64) -> R {
+    pub(super) fn escape_enter(&mut self, millis: u64) -> R {
         let before = self.decoded()?.len();
         if millis == 0 {
             self.send(b"\x1b\r")?;
@@ -520,7 +526,7 @@ impl Client {
         }
     }
 
-    fn screen(&self) -> R<String> {
+    pub(super) fn screen(&self) -> R<String> {
         pty::snapshot(&self.pty.output(), ROWS, COLS)
     }
 
@@ -706,6 +712,48 @@ fn s1_keyboard_confirmed_edits_rearm() -> R {
         c.close()?;
     }
     Ok(())
+}
+
+#[test]
+fn fix1_palette_ctrl_p_cancel_then_enter_sends_nothing() -> R {
+    let f = Fixture::new()?;
+    let mut c = f.open("fix1-palette-cancel")?;
+    c.send("甲".as_bytes())?;
+    c.send(b"\x10")?;
+    assert!(c.screen()?.contains("命令面板"));
+    c.send(b"\x10")?;
+    assert!(!c.screen()?.contains("命令面板"));
+    c.send(b"\r")?;
+    assert_eq!(c.draft()?, "甲");
+    c.no_bound_commands()?;
+    f.untouched()?;
+    c.close()
+}
+
+#[test]
+fn fix1_detach_ctrl_c_cancel_then_enter_sends_nothing() -> R {
+    let f = Fixture::new()?;
+    std::fs::write(
+        f.world.project().join(".hoh/input-history.jsonl"),
+        "{\"text\":\"旧稿乙\"}\n",
+    )?;
+    let mut c = f.open("fix1-detach-cancel")?;
+    c.send(b"\x03")?;
+    assert!(c.screen()?.contains("取消任务"));
+    c.send(b"\x03")?;
+    assert!(!c.screen()?.contains("取消任务"));
+    c.send(b"\r")?;
+    assert_eq!(c.draft()?, "");
+    c.no_bound_commands()?;
+    f.untouched()?;
+    // A preview is not a confirmed edit. This also distinguishes disarming from merely
+    // refusing an empty draft after the menu closes.
+    c.send("\u{12}旧稿\u{1b}[C".as_bytes())?;
+    assert_eq!(c.draft()?, "旧稿乙");
+    c.send(b"\r")?;
+    c.no_bound_commands()?;
+    f.untouched()?;
+    c.close()
 }
 
 #[test]

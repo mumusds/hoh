@@ -699,3 +699,100 @@ fn test_017_04_ambiguous_agent_picker_cancel_and_select() -> R {
     stop(&mut pty, &mut child)?;
     Ok(())
 }
+
+// These direct-PTY keyboard regressions cover T07S1-100, not the complete TEST-015-02
+// four-path/mouse matrix. They reuse S5's two-Claude-role product fixture.
+fn fix1_target_picker_alt_enter(millis: u64) -> R {
+    struct StopHost<'a> {
+        runtime: &'a tokio::runtime::Runtime,
+        host: Option<Host>,
+    }
+    impl Drop for StopHost<'_> {
+        fn drop(&mut self) {
+            if let Some(host) = self.host.take() {
+                let stopped = self.runtime.block_on(host.shutdown());
+                assert!(stopped || std::thread::panicking(), "picker host shutdown");
+            }
+        }
+    }
+    let runtime = runtime()?;
+    let world = world::World::named("m4t07-s1-fix1-picker")?;
+    let host = fixture(
+        &runtime,
+        &world,
+        false,
+        Arc::new(RecordingAgent::default()),
+        None,
+    )?;
+    let _stop_host = StopHost {
+        runtime: &runtime,
+        host: Some(host),
+    };
+    let commands = world.rows("SELECT command_id,kind FROM commands ORDER BY rowid")?;
+    let label = format!("fix1-picker-alt-{millis}");
+    let mut c = super::keyboard::Client::open(&world, "R", &label)?;
+    c.send("@claude 先写测试\r".as_bytes())?;
+    let deadline = std::time::Instant::now() + WAIT;
+    while !c.screen()?.contains("选择目标职位") {
+        assert!(std::time::Instant::now() < deadline, "picker did not open");
+        std::thread::yield_now();
+    }
+    c.escape_enter(millis)?;
+    let screen = c.screen()?;
+    assert!(screen.contains("已返回编辑，未发送"), "{screen}");
+    assert!(!screen.contains("选择目标职位"), "{screen}");
+    assert!(
+        !screen.contains("提交中"),
+        "closed target picker left its submission pending: {screen}"
+    );
+    assert_eq!(c.draft()?, "@claude 先写测试");
+    c.no_bound_commands()?;
+    assert_eq!(
+        world.rows("SELECT command_id,kind FROM commands ORDER BY rowid")?,
+        commands
+    );
+    // Repeated Enter is still disarmed; a confirmed edit can open a new picker.
+    c.send(b"\r\r")?;
+    c.no_bound_commands()?;
+    c.send(b"!\r")?;
+    let deadline = std::time::Instant::now() + WAIT;
+    while !c.screen()?.contains("选择目标职位") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "edited draft cannot reopen picker"
+        );
+        std::thread::yield_now();
+    }
+    c.send(b"\x1b[B")?;
+    assert!(c.screen()?.contains("> developer"));
+    c.send(b"\r")?;
+    world.wait(
+        "SELECT count(*) FROM commands WHERE kind='SendInput'",
+        "1",
+        WAIT,
+    )?;
+    c.bound_count(1)?;
+    let inputs = world
+        .rows("SELECT target_role,json_extract(payload_json,'$.text') AS text FROM input_queue")?;
+    assert_eq!(
+        inputs,
+        vec![json!({"target_role":"developer","text":"先写测试!"})]
+    );
+    let after = world.rows("SELECT command_id,kind FROM commands ORDER BY rowid")?;
+    assert_eq!(&after[..commands.len()], commands.as_slice());
+    assert_eq!(after.len(), commands.len() + 1);
+    assert_eq!(after.last().ok_or("command")?["kind"], "SendInput");
+    c.close()
+}
+
+#[test]
+fn fix1_target_picker_alt_enter_single_write_recovers() -> R {
+    fix1_target_picker_alt_enter(0)
+}
+
+#[test]
+fn fix1_target_picker_esc_enter_within_30ms_recovers() -> R {
+    // Two writes 20 ms apart while STOP is acknowledged: both are read in the decoder's
+    // 30 ms Esc window. Client::escape_enter also asserts the actual Enter+ALT event.
+    fix1_target_picker_alt_enter(20)
+}
