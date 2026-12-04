@@ -171,12 +171,14 @@ def unit_paths(cg: str) -> list[str]:
 
 
 def idents(cg: str) -> dict:
-    """{path: [device, inode]} of every unit cgroup on the path of `cg` that exists now."""
+    """{path: [device, inode]} of every unit cgroup on the path of `cg` that exists now; None for one whose identity
+    could not be read (EACCES, EIO): no proven object adopts a task there, and no bracket holds across it (C5FIX-401)."""
     out = {}
     for p in unit_paths(cg):
         try:
             ident = lifecycle.cgroup_id(p)
-        except OSError:  # not readable: no identity, so no proven object can adopt a task there (fail closed)
+        except OSError:  # not readable: an identity unknown, never one equal to another unknown one (fail closed)
+            out[p] = None
             continue
         if ident is not None:
             out[p] = list(ident)
@@ -223,7 +225,8 @@ def observe(window: dict, pid: int, start: str, cgroup: str, units: dict, seen: 
     before their states: each one is an observation in `window` (fail closed, C5FIX-355). Its ancestry is read, then the
     closing reads of the bracket, the cgroup, the unit identities and the start time: `identity` is `held` only when each
     equals its reading before the states, else `lost` with `lost` the reason, `gone` (the process ended before its
-    closing reads) or `changed`, which classify counts as unregistered load."""
+    closing reads) or `changed`, which classify counts as unregistered load. A unit identity that could not be read, on
+    either side, is `changed`: two failed reads are no identity held (C5FIX-401)."""
     descendant = child = False
     if runner:
         try:
@@ -238,7 +241,8 @@ def observe(window: dict, pid: int, start: str, cgroup: str, units: dict, seen: 
         if not again:
             raise ProcessLookupError(pid)
         units_again = idents(again)
-        if start_time(pid) != start or again != cgroup or units_again != units:
+        if start_time(pid) != start or again != cgroup or units_again != units \
+                or None in units.values() or None in units_again.values():
             lost = 'changed'
     except (OSError, ValueError, IndexError):
         lost = 'gone'

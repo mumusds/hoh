@@ -139,8 +139,10 @@ def unverifiable(why: str) -> dict:
 
 def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, end: float) -> tuple[dict, str]:
     """The noise verdict when this wrapper cleaned up itself (M4T03A-200): the one the guardian recorded when its
-    cleanup began; else its samples judged here with the hello's allow-set and the registered tree; without a hello or
-    without samples the lock coverage is unverifiable, which is NOISE (fail closed)."""
+    cleanup began (written only while its manifest held every registration, C5FIX-402); else its samples judged here
+    with the hello's allow-set and the registered tree, a first-sight registration only as far as the persisted manifest
+    `described` (this wrapper's cleanup) holds it; without a hello or without samples the lock coverage is unverifiable,
+    which is NOISE (fail closed)."""
     try:
         return json.loads((state / 'noise-verdict.json').read_text()), 'guardian noise-verdict.json'
     except (OSError, ValueError):
@@ -164,8 +166,21 @@ def fallback_verdict(state: Path, guardian_cgroup: str | None, described: dict, 
             + persisted.get('retired_tree_cgroups', []),
             'declared_cgroups': hello.get('declared_cgroups', []), 'guardian_cgroup': guardian_cgroup,
             'runner_cgroup': cgroup_of(os.getpid()), 'runner': hello.get('runner')}
+    # C5FIX-402: a first sight registered by the guardian joins the tree only when the persisted manifest this wrapper's
+    # cleanup worked from holds that registration (its cgroup object): one the guardian died before persisting is
+    # recorded in its windows or log as registered, yet no cleanup here reached it.
+    held = {(admission.norm(x.get('cgroup') or ''), x.get('dev'), x.get('ino'))
+            for x in described.get('scopes', []) if x.get('role') == 'descendant'}
+
+    def durable(seen: dict) -> dict:
+        if seen.get('registered') is True \
+                and (admission.norm(seen.get('cgroup') or ''), seen.get('dev'), seen.get('ino')) not in held:
+            return dict(seen, registered=False,
+                        registration_error='not in the persisted manifest: the wrapper\'s own cleanup did not reach it')
+        return seen
+    windows = [dict(w, scopes=[durable(s) for s in w.get('scopes') or []]) for w in windows]
     # A first sight the guardian logged after its last window still decides (C5FIX-205).
-    sights = [e for e in events if e.get('event') == 'scope_first_sight']
+    sights = [durable(e) for e in events if e.get('event') == 'scope_first_sight']
     verdict = admission.evaluate(windows, start, end, tree, sights=sights)
     return admission.exclude_dry_runs(verdict, persisted.get('phases', {}).values()), 'wrapper: noise-samples.jsonl'
 
