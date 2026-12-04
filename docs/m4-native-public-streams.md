@@ -306,3 +306,35 @@ writer → 项目数据库，断言只读持久化的行与公开对象，不注
 
 未经 runner 证明、留给后续切片：运行中 Rebind 后旧 epoch 不更新当前活动（S1-g；writer 层由 `delivery_public` 的测试证明）；
 DB_BUSY 不计 inactivity 已由 M4-T09 的集成测试经 runner 证明，本切片未新增；live 归 S2。
+
+## S1-g：升级时的公开流（ADR-043 决定 1、5，AC-027-04；自测，非验收）
+
+M4-T11 S1-g 把升级流程中的公开流接到真实链路：fake codex（App Server 回放录制的
+`tests/fixtures/protocol/codex/0.166.0/app-server-turn`，字节不改；`hoh_hold` 伪记录只是给 fake 的指令，不发送）→ 产品
+runner → host 公开排水 → writer → 项目数据库，另以子进程运行 `hoh doctor --output json`。断言只读持久化的行、清单文件、fake 的
+调用记录与 doctor 的 JSON（`crates/hoh-app/tests/product.rs`）。
+
+- 扩展原有的升级测试 `test_027_04_a_new_codex_waits_for_the_suite_outside_the_write_lease`：A 自己的套件记录了 App Server
+  公开组且全 PASS，写任务 T1 以已授权的通道启动；PATH 上换成 B 之后注册表即为 Pending，新 Attempt 被拒且没有任何公开事件；
+  T1 在被拒之后才放行，仍把录制回答 `HOH_SAMPLE_OK` 作为完整消息发布，事件带 e1、`current=true`，没有
+  `public_stream_unsupported`，且都在 B 的套件开始之前提交（运行中的 Attempt 保留启动时的授权）。Pending 期间 doctor 的
+  `public_stream` 项写明 B 的版本原文、App Server、B 的 hash 与核心判定 Pending，`remedy` 与 `compat.suite_deferred.detail`
+  写明维护窗口；绑定保持 ACTIVE/e1，整个测试中没有任何 `team.binding_blocked` 或 `team.binding_fallback`（Pending 是等待）。
+  B 的套件在写租约释放后运行，`compat.suite_completed` 记录 B 自己的 App Server 公开组且全 PASS；Rebind 到 e1+1 之后，
+  B 的新 Attempt 在新会话中发布完整回答，事件带 e1+1；doctor 随后准入 `codex-app-server-v1`，`live` 为 null。T1 的公开事件
+  都带 e1，且都在 `team.binding_applied{rebind}` 之前提交；T2 新 Attempt 的事件都带 e1+1，且都在其后提交。
+- 新测试 `test_027_04_a_public_group_change_alone_keeps_the_session_and_its_epoch`：第一个 host 以产品套件登记 A，developer
+  的会话 s1 在 e1 授予，reviewer 任务的回答完整发布（这个 fake 不结束续接线程的回合，所以 s1 的首个回合留给 T2）；host 停止后只把清单中 codex 的
+  `public_stream/app-server/codex-app-server-v1/message` 由 PASS 改为 FAIL（**synthetic**：身份、各 hash、版本、套件摘要、
+  核心用例与 status 都不变，仍符合 schema），再启动第二个 host：核心判定仍为 Verified，套件不重跑；T2 在 s1、e1 照常结束；
+  绑定与 s1 的 `capabilities_json` 逐字节不变，developer 没有 Rebind、换绑、阻塞或新会话；T2 只有诊断，没有发布回答，
+  `public_stream_unsupported` 的正文含核心判定 Verified、公开组 FAIL 与 `FAIL: message`；doctor 的 protocol 不变，App Server 项未准入
+  并列出该用例。
+
+“旧 epoch 不更新当前活动”经 runner 能证明的只有其前提：产品中 epoch 的每次变化（staffing 的 Rebind/Switch、团队配置的
+检查点、SESSION_NOT_INDEPENDENT 的 rebind）都等该职位没有在途 Attempt，排水又在 Attempt 结束提交之前完成，所以一个 Attempt
+不会在 binding 离开它的 epoch 之后写入公开事件。writer 自身的守卫由新的 writer 层测试
+`persistence::public::tests::test_011_05_a_running_attempts_part_past_its_bindings_epoch_is_not_current` 证明：Attempt 仍在
+运行、binding 被直接更新到下一个 epoch 之后，下一部分仍带 Attempt 自己的 epoch，`current=false`（原有的 `delivery_public`
+测试世界没有 role binding，只覆盖了 Attempt 已结束的情形）。这一读法待 lead 确认。
+Failed/Undecided 按原策略处理，由 staffing 的单元测试证明，本切片未新增。live 归 S2。
