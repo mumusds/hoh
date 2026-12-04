@@ -1926,6 +1926,44 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
                 with self.assertRaises(YamlParseError):
                     validate_workflow_text(mutated, root=ROOT)
 
+    def test_mutant_23_final_round_heredoc_unused_function_whitespace_line_and_custom_shell(self):
+        # Final fresh-session review CISPLIT-500/501/502: a whitespace-only block-scalar line ended a here-document
+        # differently for bash than for the parser (500); a required command inside a here-document or an unused
+        # function counted as run (501); a step shell `bash -n {0}` only checked syntax (502). The contract refuses
+        # these constructs outright, and the workflow is pinned by digest (test_workflow_is_pinned_by_digest).
+        core = 'run: cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked\n'
+        self.assertIn(core, self.raw_text)
+        indent = self.raw_text.split(core)[0].rsplit('\n', 1)[1]
+        body = indent + '  '
+        cases = {
+            'whitespace-only line in a block scalar': 'run: |\n' + body + ": <<''\n" + body + ' \n' + body + 'cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked\n',
+            'here-document': 'run: |\n' + body + ": <<'SKIP'\n" + body + 'cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked\n' + body + 'SKIP\n',
+            'unused function': 'run: |\n' + body + 'unused() {\n' + body + '  cargo test -p hoh-core -p hoh-agents -p hoh-terminal-width --locked\n' + body + '}\n',
+        }
+        for label, replacement in cases.items():
+            with self.subTest(label):
+                mutated = self.raw_text.replace(core, replacement, 1)
+                with self.assertRaises((YamlParseError, ContractViolation)):
+                    validate_workflow_text(mutated, root=ROOT)
+        verify = '      - name: verify all product shards succeeded\n'
+        self.assertIn(verify, self.raw_text)
+        for shell in ('bash --noprofile --norc -n {0}', 'bash {0}'):
+            with self.subTest('custom shell ' + shell):
+                mutated = self.raw_text.replace(verify, verify + '        shell: ' + shell + '\n', 1)
+                with self.assertRaises(ContractViolation):
+                    validate_workflow_text(mutated, root=ROOT)
+        with self.subTest('workflow defaults'):
+            mutated = self.raw_text.replace('\njobs:\n', '\ndefaults:\n  run:\n    shell: bash -n {0}\njobs:\n', 1)
+            with self.assertRaises(ContractViolation):
+                validate_workflow_text(mutated, root=ROOT)
+
+    def test_workflow_is_pinned_by_digest(self):
+        # A text contract over YAML and bash cannot prove every edit equivalent (final review CISPLIT-500..502), so
+        # the workflow is pinned: any edit must update WORKFLOW_SHA256 in the same commit, which makes the edit
+        # deliberate and puts the whole contract in front of the reviewer again.
+        import hashlib
+        self.assertEqual(hashlib.sha256(self.raw_text.encode('utf-8')).hexdigest(), WORKFLOW_SHA256)
+
     def test_mutant_21_cisplit300_301_302_any_character_outside_plain_ascii_is_refused(self):
         # CISPLIT-300/301/302: Python's str.strip()/isspace() and line splitting treat U+00A0, U+3000 and U+0085,
         # U+2028, U+2029 differently from YAML, GitHub's parser and bash, and a tab inside a folded block scalar is
