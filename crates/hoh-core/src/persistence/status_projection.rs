@@ -72,7 +72,6 @@ pub struct LastAcceptedView {
 
 const BLOCKED_TASKS: &str = "SELECT count(*) FROM tasks WHERE run_id = ?1 AND state = 'BLOCKED'";
 const RUN_TIMES: &str = "SELECT created_at, deadline_at FROM runs WHERE run_id = ?1";
-const BUDGET_CAPS: &str = "SELECT kind, limit_value, used_value, reserved_value, price_known FROM budgets WHERE scope_kind = 'run' AND scope_id = ?1 ORDER BY kind";
 const BUDGET_RISKS: &str = "SELECT seq, payload_json, created_at FROM events WHERE run_id = ?1 AND kind = 'budget.risk' AND seq <= ?2 ORDER BY seq DESC LIMIT 8";
 const PROJECT_REPO: &str = "SELECT repo_path FROM projects WHERE project_id = ?1";
 const LAST_ACCEPTED_CANDIDATE: &str = "SELECT c.candidate_id, c.spec_sha256 FROM events e JOIN candidates c ON c.candidate_id = json_extract(e.payload_json, '$.candidate_id') AND c.run_id = e.run_id WHERE e.run_id = ?1 AND e.kind = 'candidate.accepted' AND e.seq <= ?2 ORDER BY e.seq DESC LIMIT 1";
@@ -120,19 +119,16 @@ fn run_times(conn: &Connection, run_id: &str) -> Result<(String, Option<String>)
 }
 
 fn budget_caps(conn: &Connection, run_id: &str) -> Result<Vec<BudgetCapView>, PersistError> {
-    let mut stmt = conn.prepare(BUDGET_CAPS).map_err(sqlite_error)?;
-    let rows = stmt
-        .query_map(params![run_id], |r| {
-            Ok(BudgetCapView {
-                kind: r.get(0)?,
-                limit: r.get(1)?,
-                used: r.get(2)?,
-                reserved: r.get(3)?,
-                price_known: r.get(4)?,
-            })
+    Ok(super::budget_view::run_caps(conn, run_id)?
+        .into_iter()
+        .map(|(kind, ledger, price_known)| BudgetCapView {
+            kind,
+            limit: ledger.limit,
+            used: ledger.used,
+            reserved: ledger.reserved,
+            price_known,
         })
-        .map_err(sqlite_error)?;
-    rows.collect::<Result<_, _>>().map_err(sqlite_error)
+        .collect())
 }
 
 fn budget_risks(

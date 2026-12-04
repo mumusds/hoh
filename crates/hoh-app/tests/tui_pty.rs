@@ -3710,11 +3710,16 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
             {"suffix": "d1", "requirement_ids": ["REQ-901"]},
             {"suffix": "d2", "depends_on": ["d1"], "requirement_ids": ["REQ-901"]},
             {"suffix": "blk", "depends_on": ["d2"], "requirement_ids": ["REQ-901"]},
+            {"suffix": "work", "depends_on": ["d2"], "requirement_ids": ["REQ-901"]},
         ]),
     )?;
     world.setting(
         &["developer", "tasks", "blk"],
         json!({"status": "BLOCKED", "commit": false}),
+    )?;
+    world.setting(
+        &["developer", "tasks", "work"],
+        json!({"hold_gate": "release-01104-work.gate"}),
     )?;
     world.setting(
         &["verifiers", "qa"],
@@ -3795,12 +3800,23 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
                 .team_checkpoint(&run, std::collections::BTreeSet::<String>::new()),
         )?;
 
-        // Wait for all 3 developer tasks + verification rounds (C3 ACCEPTED) and blk BLOCKED.
-        let snap = s4_wait_run(&runtime, &host, &run, Duration::from_secs(90), |s| {
+        // Wait for d1/d2 ACCEPTED (1/2 accepted, open=1, reopened=1), blk BLOCKED (blocked=1),
+        // and work RUNNING (parked on hold_gate), then wait for Commander supervision to settle
+        // (FLAKE-17 / T06S4-105) before snapshotting revision & commands.
+        let expected_task = format!("{run}-work");
+        let expected_phase = "implement";
+        let _snap = s4_wait_run(&runtime, &host, &run, Duration::from_secs(90), |s| {
             let p = &s["projection"]["progress"];
             let blocked_db = world
                 .query(&format!(
                     "SELECT count(*) FROM tasks WHERE run_id='{run}' AND state='BLOCKED'"
+                ))
+                .unwrap_or_default();
+            let running_work = world
+                .query(&format!(
+                    "SELECT count(*) FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
+                     WHERE t.run_id='{run}' AND t.task_id='{expected_task}' \
+                       AND t.state='RUNNING' AND a.state='RUNNING'"
                 ))
                 .unwrap_or_default();
             p["requirements_accepted"].as_i64() == Some(1)
@@ -3808,8 +3824,17 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
                 && p["issues_open"].as_i64() == Some(1)
                 && p["issues_reopened"].as_i64() == Some(1)
                 && blocked_db == "1"
+                && running_work == "1"
         })?;
-        let state = snap["state"].as_str().unwrap_or("RUNNING").to_owned();
+        s4_await_quiescent(&world, &run, Some(&expected_task), 2, false)?;
+        // Independent producer oracle from SQLite: the sole RUNNING task is <run>-work in phase implement.
+        let db_running_task = world.query(&format!(
+            "SELECT task_id FROM tasks WHERE run_id = '{run}' AND state = 'RUNNING'"
+        ))?;
+        assert_eq!(
+            db_running_task, expected_task,
+            "producer running task identity mismatch"
+        );
         let revision = world.query(&format!("SELECT revision FROM runs WHERE run_id = '{run}'"))?;
         let commands = world.query("SELECT count(*) FROM commands")?;
 
@@ -3854,6 +3879,15 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
         let status_text = s4_read_status_page(&mut pty, 8, 40)?;
         assert!(status_text.contains("mode BUILD"), "{status_text}");
         assert!(
+            status_text.contains(&format!("phase {expected_phase}")),
+            "40x8 status page missing phase {expected_phase}:\n{status_text}"
+        );
+        let expected_task_40: String = format!("task {expected_task}").chars().take(40).collect();
+        assert!(
+            status_text.contains(&expected_task_40),
+            "40x8 status page missing {expected_task_40}:\n{status_text}"
+        );
+        assert!(
             status_text.contains("requirements 1/2 accepted"),
             "AC-011-04 real requirements fact missing:\n{status_text}"
         );
@@ -3870,6 +3904,8 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
             "AC-011-04 real reopened fact missing:\n{status_text}"
         );
         for forbidden in [
+            "phase unknown",
+            "task unknown",
             "requirements unknown",
             "blocked unknown",
             "open unknown",
@@ -3927,10 +3963,16 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
             assert!(diagnosis.contains(field), "{field} in {diagnosis}");
         }
         assert!(
-            diagnosis.contains("phase=") && diagnosis.contains("task="),
-            "phase/task missing in {diagnosis} (state={state})"
+            diagnosis.contains(&format!("phase={expected_phase}")),
+            "1x1 diagnosis missing phase={expected_phase} in {diagnosis}"
+        );
+        assert!(
+            diagnosis.contains(&format!("task={expected_task}")),
+            "1x1 diagnosis missing task={expected_task} in {diagnosis}"
         );
         for forbidden in [
+            "phase=unknown",
+            "task=unknown",
             "requirements=unknown",
             "blocked=unknown",
             "open=unknown",
@@ -3980,6 +4022,7 @@ fn test_011_04_progress_facts_requirements_blocked_open_reopened() -> R {
         pty.drained(WAIT)?;
         Ok(())
     })();
+    let _ = std::fs::write(world.fakes().join("release-01104-work.gate"), "go\n");
     runtime.block_on(host.shutdown());
     outcome
 }
@@ -9823,6 +9866,107 @@ fn s4_focus_role(pty: &mut Pty, rows: u16, cols: u16, role: &str) -> R<String> {
     })
 }
 
+/// Extract the exact `H<n>` watermark token from the factual statusline.
+fn s4_statusline_h(screen: &str) -> Option<i64> {
+    screen.lines().find_map(|line| {
+        line.split('│').find_map(|segment| {
+            let tok = segment.trim();
+            let digits = tok.strip_prefix('H')?;
+            (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| digits.parse().ok())
+                .flatten()
+        })
+    })
+}
+
+/// Wait until Commander supervision has settled for `run` (FLAKE-17 / T06S4-105 pattern):
+/// at least `min_iterations` `iteration.completed` events committed, zero PENDING supervisor triggers,
+/// zero open commander tasks, zero in-flight attempts except an optional `held_task` parked on its
+/// gate, `supervisor_cursor.last_handled_seq >= max(seq)` for the run, and zero undisposed
+/// `supervisor.output` events. When `expect_end_triggers` is true (all work tasks accepted), also
+/// requires `iteration.completed`, `milestone_ready`, and `release_request` triggers to be HANDLED
+/// with SETTLED commander turns.
+fn s4_await_quiescent(
+    world: &world::World,
+    run: &str,
+    held_task: Option<&str>,
+    min_iterations: i64,
+    expect_end_triggers: bool,
+) -> R {
+    let end_clause = if expect_end_triggers {
+        format!(
+            "AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'milestone_ready') >= 1 \
+             AND (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'release_request') >= 1 \
+             AND (SELECT count(DISTINCT fingerprint) FROM supervisor_triggers st \
+                  WHERE st.run_id = '{run}' AND st.state = 'HANDLED' \
+                  AND (st.fingerprint LIKE 'iteration.completed/%' \
+                       OR st.fingerprint LIKE 'milestone_ready/%' \
+                       OR st.fingerprint LIKE 'release_request/%') \
+                  AND EXISTS (SELECT 1 FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
+                              WHERE t.task_id LIKE st.trigger_id || '/turn/%' AND a.state = 'SETTLED')) >= 3 "
+        )
+    } else {
+        String::new()
+    };
+    let inflight_clause = match held_task {
+        Some(tid) => format!(
+            "AND (SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+                  WHERE t.run_id = '{run}' AND t.task_id != '{tid}' \
+                    AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = 0 \
+             AND (SELECT count(*) FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
+                  WHERE t.run_id = '{run}' AND t.task_id = '{tid}' \
+                    AND t.state = 'RUNNING' AND a.state = 'RUNNING') = 1 "
+        ),
+        None => format!(
+            "AND (SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+                  WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')) = 0 "
+        ),
+    };
+    let quiet = format!(
+        "SELECT CASE WHEN \
+         (SELECT count(*) FROM events WHERE run_id = '{run}' AND kind = 'iteration.completed') >= {min_iterations} \
+         {end_clause}\
+         AND (SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING') = 0 \
+         {inflight_clause}\
+         AND (SELECT count(*) FROM tasks WHERE run_id = '{run}' AND role = 'commander' \
+              AND state NOT IN ('IMPLEMENTED', 'CANCELLED', 'ACCEPTED')) = 0 \
+         AND CAST((SELECT coalesce(last_handled_seq, -1) FROM supervisor_cursor WHERE run_id = '{run}') AS INTEGER) \
+             >= CAST((SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}') AS INTEGER) \
+         AND (SELECT count(*) FROM events o WHERE o.run_id = '{run}' AND o.kind = 'supervisor.output' \
+              AND NOT EXISTS (SELECT 1 FROM events e WHERE e.run_id = '{run}' \
+                  AND e.kind IN ('supervisor.output_disposed', 'decision.applied', 'decision.rejected') \
+                  AND json_extract(e.payload_json, '$.output_id') = json_extract(o.payload_json, '$.output_id'))) = 0 \
+         THEN '1' ELSE '0' END"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if world.query(&quiet)? == "1" {
+            return Ok(());
+        }
+        if std::time::Instant::now() > deadline {
+            let pending = world.query(&format!(
+                "SELECT count(*) FROM supervisor_triggers WHERE run_id = '{run}' AND state = 'PENDING'"
+            ))?;
+            let inflight = world.query(&format!(
+                "SELECT group_concat(t.task_id || ':' || a.state, ',') FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+                 WHERE t.run_id = '{run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
+            ))?;
+            let cursor = world.query(&format!(
+                "SELECT coalesce(last_handled_seq, -1) FROM supervisor_cursor WHERE run_id = '{run}'"
+            ))?;
+            let max_seq = world.query(&format!(
+                "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}'"
+            ))?;
+            return Err(format!(
+                "s4 run {run} not quiescent within 60s: pending_triggers={pending} \
+                 inflight={inflight} cursor={cursor} max_seq={max_seq}"
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// AC-014-01 end-to-end (real producers + PTY): requirement-level `2/3 accepted` (vs 3/4 ACs and
 /// out-of-scope RQ3), 5 done + 2 blocked tasks separate from Run-level `blocked_reason`, OPEN=2 /
 /// REOPENED=1 / RESOLVED=1, Focus showing `resolved-Y` (never configured `requested-X`) and
@@ -10168,8 +10312,9 @@ fn test_014_01_status_focus_candidate_spec_budget_facts() -> R {
 
 /// AC-014-03 end-to-end (real producers + PTY): three statusline levels (`minimal`, `standard`,
 /// `custom`), 80/120/180×32 wrapping & status-page overflow, atomic `.hoh/config.toml` persistence
-/// across reopen, Focus-only fields (`agent`/`model`/`context`) isolation, single `getRun` H with
-/// separate Timeline `last_applied_seq`, and invalid `statusline_fields` refusal keeping old config.
+/// across reopen, Focus-only fields (`agent`/`model`/`context`) isolation, identifiable single
+/// `getRun` H1/H2 frames under real concurrent candidate update + Issue reopen with independent
+/// Timeline `last_applied_seq`, and invalid `statusline_fields` refusal keeping old config.
 #[test]
 fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusal() -> R {
     use serde_json::json;
@@ -10181,17 +10326,58 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
         "# keep-comment-01403\n[budget]\nmax_iterations = 5\n",
     )?;
     world.setting(
+        &["commander", "plan"],
+        json!([
+            {"suffix": "d1", "requirement_ids": ["REQ-901"]},
+            {"suffix": "d2", "depends_on": ["d1"], "requirement_ids": ["REQ-901"]},
+        ]),
+    )?;
+    world.setting(
         &["developer"],
         json!({
             "resolved_model": "claude-s4-01403",
             "result_usage": {"input_tokens": 30, "output_tokens": 5},
             "result_context_limit": 100,
-            "result_cost_usd": 0.42
+            "result_cost_usd": 0.42,
+            "tasks": {
+                "d2": {"hold_gate": "release-h2-d2.gate"}
+            }
         }),
     )?;
     world.setting(
         &["verifiers", "qa"],
         json!({"checks": ["check-ac-901-01"], "report": "PASS", "scope": ["AC-901-01"]}),
+    )?;
+    // Turn 1 (d1 C1): FAIL + high finding -> triggers repair.
+    // Turn 2 (d1 C2): PASS + RESOLVE -> H1 has C2 ACCEPTED, open=0, reopened=0.
+    // Turn 3 (d2 C3): PASS + low finding on same issue -> H2 has C3 ACCEPTED AND issue REOPENED (open=1, reopened=1).
+    world.setting(
+        &["verifiers", "reviewer"],
+        json!({
+            "report": "PASS",
+            "scope": ["AC-901-01"],
+            "turns": [
+                {
+                    "report": "FAIL",
+                    "findings": [
+                        {"id": "f-reopen-01403", "severity": "high", "summary": "reopen-01403-finding"}
+                    ]
+                },
+                {
+                    "report": "PASS",
+                    "findings": [],
+                    "confirmations": [
+                        {"issue_id": "$ISSUE:reopen-01403-finding", "state": "RESOLVED", "observed": "verified fixed"}
+                    ]
+                },
+                {
+                    "report": "PASS",
+                    "findings": [
+                        {"id": "$ISSUE:reopen-01403-finding", "severity": "low", "summary": "reopened-01403-finding"}
+                    ]
+                }
+            ]
+        }),
     )?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -10200,57 +10386,176 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
     let host = runtime.block_on(world.start_host())?;
     let outcome = (|| -> R {
         let run = s4_approve_first_and_start_run(&runtime, &host, "s4-01403", "BUILD", &sha)?;
-        let snap = s4_wait_run(&runtime, &host, &run, Duration::from_secs(60), |s| {
-            s["projection"]["progress"]["requirements_accepted"].as_i64() == Some(1)
+        let d2_task = format!("{run}-d2");
+        // Wait for identifiable H1: d1 C2 ACCEPTED (open=0, reopened=0) and d2 parked on hold_gate.
+        let _snap1 = s4_wait_run(&runtime, &host, &run, Duration::from_secs(90), |s| {
+            let p = &s["projection"]["progress"];
+            let d2_running = world
+                .query(&format!(
+                    "SELECT count(*) FROM tasks t JOIN attempts a ON a.task_id = t.task_id \
+                     WHERE t.run_id='{run}' AND t.task_id='{d2_task}' \
+                       AND t.state='RUNNING' AND a.state='RUNNING'"
+                ))
+                .unwrap_or_default();
+            p["requirements_accepted"].as_i64() == Some(1)
+                && p["issues_open"].as_i64() == Some(0)
+                && p["issues_reopened"].as_i64() == Some(0)
+                && d2_running == "1"
         })?;
-        let cand = snap["projection"]["progress"]["candidate_id"]
-            .as_str()
-            .ok_or("candidate_id")?
-            .to_owned();
+        s4_await_quiescent(&world, &run, Some(&d2_task), 1, false)?;
+
+        // Create and cancel a separate run so global watermark H1 is strictly greater than this
+        // run's Timeline last_applied_seq (proving independent H vs Timeline seq without touching `run`).
+        let other_run = s4_start_run(&runtime, &host, "s4-01403-other", "PLAN")?;
+        for attempt in 0..5 {
+            let (st, snap) = runtime.block_on(world::exchange(
+                &host,
+                "GET",
+                &format!("/v1/runs/{other_run}"),
+                None,
+            ))?;
+            assert_eq!(st, 200, "getRun other_run: {snap}");
+            if snap["state"].as_str() == Some("CANCELLED") {
+                break;
+            }
+            let body = json!({
+                "schema_version": "1.0",
+                "command_id": format!("cmd-cancel-other-01403-{attempt}"),
+                "idempotency_key": format!("cancel-other-01403-{attempt}"),
+                "expected_revision": snap["revision"],
+                "kind": "CancelRun",
+                "run_id": other_run,
+                "payload": {"reason": "separate-watermark"}
+            });
+            let (cst, creply) =
+                runtime.block_on(world::exchange(&host, "POST", "/v1/commands", Some(&body)))?;
+            if cst == 202 {
+                break;
+            }
+            assert_eq!(cst, 409, "CancelRun other_run: {creply}");
+        }
+        s4_wait_run(&runtime, &host, &other_run, WAIT, |s| {
+            s["state"].as_str() == Some("CANCELLED")
+        })?;
+        let other_deadline = std::time::Instant::now() + WAIT;
+        while world.query(&format!(
+            "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id = a.task_id \
+             WHERE t.run_id = '{other_run}' AND a.state IN ('PREPARED', 'STARTING', 'RUNNING')"
+        ))? != "0"
+        {
+            assert!(
+                std::time::Instant::now() < other_deadline,
+                "other_run attempt not settled"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Independent DB oracle for H1 in one query (never read from getRun).
+        let seq_pair = world.query(&format!(
+            "SELECT coalesce(max(seq), 0) || ',' || coalesce(max(CASE WHEN run_id = '{run}' THEN seq END), 0) FROM events"
+        ))?;
+        let (h1_str, run_seq1_str) = seq_pair.split_once(',').ok_or("seq_pair")?;
+        let h1_db: i64 = h1_str.parse()?;
+        let h1_run_seq: i64 = run_seq1_str.parse()?;
+        assert!(
+            h1_db > h1_run_seq,
+            "global watermark H1={h1_db} must exceed run Timeline seq={h1_run_seq}"
+        );
+        let cand_h1 = world.query(&format!(
+            "SELECT candidate_id FROM candidates WHERE run_id = '{run}' ORDER BY rowid DESC LIMIT 1"
+        ))?;
+        assert!(!cand_h1.is_empty(), "cand_h1 missing");
+        let iter_h1: i64 = world
+            .query(&format!(
+                "SELECT CAST(used_value AS INTEGER) FROM budgets WHERE scope_kind='run' AND scope_id='{run}' AND kind='iterations'"
+            ))?
+            .parse()?;
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM issues WHERE run_id='{run}' AND state='OPEN'"
+            ))?,
+            "0"
+        );
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM issues WHERE run_id='{run}' AND state='REOPENED'"
+            ))?,
+            "0"
+        );
         let branch = world
             .git(&["rev-parse", "--abbrev-ref", "HEAD"])?
             .trim()
             .to_owned();
 
-        // 180×32 default standard: mandatory + git + candidate + elapsed + budget all visible.
+        // 180×32 default standard at H1: verify whole frame (exact H1, Timeline seq, mandatory +
+        // git + candidate + elapsed + budget in strict order).
         let mut pty = Pty::new(32, 180)?;
         let mut child = world.hoh_pty(&pty, &["attach", &run])?;
         let wide = pty::screen_until(&pty, 32, 180, Duration::from_secs(20), |s| {
-            s.contains("1/1 accepted")
+            s4_statusline_h(s) == Some(h1_db)
+                && status_seq(s) == Some(h1_run_seq)
+                && s.contains("1/1 accepted")
+                && s.contains("blocked=0 open=0 reopened=0")
                 && s.contains(&format!("git {branch}"))
-                && s.contains(&format!("candidate {cand}"))
+                && s.contains(&format!("candidate {cand_h1}"))
                 && s.contains("elapsed ")
-                && s.contains("budget ")
+                && s.contains(&format!("budget iterations {iter_h1}/5"))
         })?;
-        assert!(wide.contains("H"), "getRun H marker missing:\n{wide}");
-        assert!(
-            wide.contains("事件 ") && wide.contains(" · #"),
-            "Timeline seq missing:\n{wide}"
+        assert_eq!(
+            s4_statusline_h(&wide),
+            Some(h1_db),
+            "statusline H must equal independent DB watermark H1={h1_db}:\n{wide}"
+        );
+        assert_eq!(
+            status_seq(&wide),
+            Some(h1_run_seq),
+            "Timeline seq must equal independent run max seq={h1_run_seq}:\n{wide}"
         );
         let p_git = wide.find(&format!("git {branch}")).ok_or("git pos")?;
-        let p_cand = wide.find(&format!("candidate {cand}")).ok_or("cand pos")?;
+        let p_cand = wide
+            .find(&format!("candidate {cand_h1}"))
+            .ok_or("cand pos")?;
         let p_elapsed = wide.find("elapsed ").ok_or("elapsed pos")?;
         let p_budget = wide.find("budget ").ok_or("budget pos")?;
         assert!(
             p_git < p_cand && p_cand < p_elapsed && p_elapsed < p_budget,
             "standard statusline fields must be in order git < candidate < elapsed < budget:\n{wide}"
         );
+        let page_h1 = s4_read_status_page(&mut pty, 32, 180)?;
+        assert!(
+            page_h1.contains(&format!(
+                "snapshot_h {h1_db} · last_applied_seq {h1_run_seq}"
+            )),
+            "Status page at H1 must show exact snapshot_h {h1_db} separately from Timeline last_applied_seq {h1_run_seq}:\n{page_h1}"
+        );
+        pty::screen_until(&pty, 32, 180, WAIT, |s| {
+            s.contains("blocked=0 open=0 reopened=0")
+        })?;
 
         // 120×32 and 80×32 narrow wrapping: mandatory fields preserved, overflow listed on Status page.
         pty.resize(32, 120)?;
-        let mid = pty::screen_until(&pty, 32, 120, WAIT, |s| s.contains("1/1 accepted"))?;
+        let mid = pty::screen_until(&pty, 32, 120, WAIT, |s| {
+            s.contains("1/1 accepted")
+                && s.contains("blocked=0 open=0 reopened=0")
+                && s4_statusline_h(s) == Some(h1_db)
+        })?;
         assert!(mid.contains("blocked=0 open=0 reopened=0"), "{mid}");
+        assert_eq!(s4_statusline_h(&mid), Some(h1_db), "{mid}");
         pty.resize(32, 80)?;
         let narrow = pty::screen_until(&pty, 32, 80, WAIT, |s| {
             s.contains("1/1 accepted") && s.contains("blocked=0 open=0 reopened=0")
         })?;
         assert!(narrow.contains("BUILD"), "{narrow}");
+        assert_eq!(s4_statusline_h(&narrow), Some(h1_db), "{narrow}");
         let status_narrow = s4_read_status_page(&mut pty, 32, 80)?;
         assert!(
             status_narrow.contains(&format!("git {branch}"))
-                && status_narrow.contains(&format!("candidate {cand}")),
+                && status_narrow.contains(&format!("candidate {cand_h1}")),
             "Status page must hold all overflow fields:\n{status_narrow}"
         );
+        pty::screen_until(&pty, 32, 80, WAIT, |s| {
+            s.contains("blocked=0 open=0 reopened=0")
+        })?;
         pty.resize(32, 180)?;
         pty::screen_until(&pty, 32, 180, WAIT, |s| {
             s.contains(&format!("git {branch}"))
@@ -10262,7 +10567,7 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
             s.contains("1/1 accepted") && !s.contains(&format!("git {branch}"))
         })?;
         assert!(
-            !minimal_screen.contains(&format!("candidate {cand}")),
+            !minimal_screen.contains(&format!("candidate {cand_h1}")),
             "{minimal_screen}"
         );
         assert!(!minimal_screen.contains("elapsed "), "{minimal_screen}");
@@ -10278,18 +10583,18 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
         let mut pty2 = Pty::new(32, 180)?;
         let mut child2 = world.hoh_pty(&pty2, &["attach", &run])?;
         let reopened_min = pty::screen_until(&pty2, 32, 180, Duration::from_secs(20), |s| {
-            s.contains("1/1 accepted")
+            s.contains("1/1 accepted") && s4_statusline_h(s) == Some(h1_db)
         })?;
         assert!(
             !reopened_min.contains(&format!("git {branch}"))
-                && !reopened_min.contains(&format!("candidate {cand}")),
+                && !reopened_min.contains(&format!("candidate {cand_h1}")),
             "minimal did not persist across reopen:\n{reopened_min}"
         );
 
         // Switch to custom [budget, candidate] -> persists across reopen.
         pty2.send(b"/statusline custom budget candidate\r")?;
         let custom_screen = pty::screen_until(&pty2, 32, 180, WAIT, |s| {
-            s.contains("budget ") && s.contains(&format!("candidate {cand}"))
+            s.contains("budget ") && s.contains(&format!("candidate {cand_h1}"))
         })?;
         assert!(
             !custom_screen.contains(&format!("git {branch}")),
@@ -10298,7 +10603,7 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
         assert!(!custom_screen.contains("elapsed "), "{custom_screen}");
         let c_budget = custom_screen.find("budget ").ok_or("custom budget pos")?;
         let c_cand = custom_screen
-            .find(&format!("candidate {cand}"))
+            .find(&format!("candidate {cand_h1}"))
             .ok_or("custom cand pos")?;
         assert!(
             c_budget < c_cand,
@@ -10338,7 +10643,7 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
         let mut pty3 = Pty::new(32, 180)?;
         let mut child3 = world.hoh_pty(&pty3, &["attach", &run])?;
         let reopened_custom = pty::screen_until(&pty3, 32, 180, Duration::from_secs(20), |s| {
-            s.contains("budget ") && s.contains(&format!("candidate {cand}"))
+            s.contains("budget ") && s.contains(&format!("candidate {cand_h1}"))
         })?;
         assert!(
             !reopened_custom.contains(&format!("git {branch}")),
@@ -10348,7 +10653,7 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
         // Focus-only fields (agent/model/context): absent in Workspace, shown in Focus.
         pty3.send(b"/statusline custom agent model context\r")?;
         let ws_focus_fields = pty::screen_until(&pty3, 32, 180, WAIT, |s| {
-            s.contains("1/1 accepted") && !s.contains(&format!("candidate {cand}"))
+            s.contains("1/1 accepted") && !s.contains(&format!("candidate {cand_h1}"))
         })?;
         assert!(
             !ws_focus_fields.contains("agent developer/claude")
@@ -10364,8 +10669,106 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
             "Focus-only fields must appear in Focus:\n{dev_focus}"
         );
 
-        // Single getRun H & separate Timeline last_applied_seq: send an input so SSE seq advances.
-        let before_seq = status_seq(&dev_focus).unwrap_or(0);
+        // Leave Focus back to Workspace and restore custom [budget, candidate] so H1 -> H2 frame
+        // displays H, candidate, budget, n/m, and open/reopened together on the statusline.
+        pty3.send(&[0x10])?;
+        pty::screen_until(&pty3, 32, 180, WAIT, |s| s.contains("工作区"))?;
+        pty3.send(b"\r")?;
+        pty::screen_until(&pty3, 32, 180, WAIT, |s| {
+            s.contains("布局 主区") && !s.contains("聚焦 developer")
+        })?;
+        pty3.send(b"/statusline custom budget candidate\r")?;
+        let frame_h1 = pty::screen_until(&pty3, 32, 180, WAIT, |s| {
+            s4_statusline_h(s) == Some(h1_db)
+                && status_seq(s) == Some(h1_run_seq)
+                && s.contains(&format!("candidate {cand_h1}"))
+                && s.contains("blocked=0 open=0 reopened=0")
+                && s.contains(&format!("budget iterations {iter_h1}/5"))
+        })?;
+        assert_eq!(s4_statusline_h(&frame_h1), Some(h1_db), "{frame_h1}");
+        assert_eq!(status_seq(&frame_h1), Some(h1_run_seq), "{frame_h1}");
+
+        // Release d2 -> real producer commits new candidate C3 AND Reviewer turn 3 reopens the
+        // resolved issue -> advance H1 to identifiable H2.
+        std::fs::write(world.fakes().join("release-h2-d2.gate"), "go\n")?;
+        let _snap2 = s4_wait_run(&runtime, &host, &run, Duration::from_secs(90), |s| {
+            let p = &s["projection"]["progress"];
+            p["candidate_id"].as_str().is_some_and(|cid| cid != cand_h1)
+                && p["requirements_accepted"].as_i64() == Some(1)
+                && p["issues_open"].as_i64() == Some(1)
+                && p["issues_reopened"].as_i64() == Some(1)
+        })?;
+        s4_await_quiescent(&world, &run, None, 2, true)?;
+
+        // Independent DB oracle for H2 (never read from getRun).
+        let h2_db: i64 = world
+            .query("SELECT coalesce(max(seq), 0) FROM events")?
+            .parse()?;
+        let h2_run_seq: i64 = world
+            .query(&format!(
+                "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}'"
+            ))?
+            .parse()?;
+        assert!(h2_db > h1_db, "H2={h2_db} must advance past H1={h1_db}");
+        assert!(
+            h2_run_seq > h1_run_seq,
+            "H2 run seq={h2_run_seq} must advance past H1 run seq={h1_run_seq}"
+        );
+        let cand_h2 = world.query(&format!(
+            "SELECT candidate_id FROM candidates WHERE run_id = '{run}' ORDER BY rowid DESC LIMIT 1"
+        ))?;
+        assert_ne!(
+            cand_h2, cand_h1,
+            "candidate must update from {cand_h1} to {cand_h2}"
+        );
+        let iter_h2: i64 = world
+            .query(&format!(
+                "SELECT CAST(used_value AS INTEGER) FROM budgets WHERE scope_kind='run' AND scope_id='{run}' AND kind='iterations'"
+            ))?
+            .parse()?;
+        assert!(
+            iter_h2 > iter_h1,
+            "iterations must advance {iter_h1} -> {iter_h2}"
+        );
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM issues WHERE run_id='{run}' AND state='REOPENED'"
+            ))?,
+            "1"
+        );
+
+        // Verify WHOLE frame at H2: exact H2, updated candidate, reopened issue, updated budget,
+        // and independent Timeline last_applied_seq.
+        let frame_h2 = pty::screen_until(&pty3, 32, 180, Duration::from_secs(20), |s| {
+            s4_statusline_h(s) == Some(h2_db)
+                && status_seq(s) == Some(h2_run_seq)
+                && s.contains(&format!("candidate {cand_h2}"))
+                && s.contains("1/1 accepted")
+                && s.contains("blocked=0 open=1 reopened=1")
+                && s.contains(&format!("budget iterations {iter_h2}/5"))
+        })?;
+        assert!(
+            !frame_h2.contains(&cand_h1),
+            "H2 frame must not mix old H1 candidate {cand_h1} with H2:\n{frame_h2}"
+        );
+        let page_h2 = s4_read_status_page(&mut pty3, 32, 180)?;
+        assert!(
+            page_h2.contains(&format!(
+                "snapshot_h {h2_db} · last_applied_seq {h2_run_seq}"
+            )),
+            "Status page at H2 must show exact snapshot_h {h2_db} · last_applied_seq {h2_run_seq}:\n{page_h2}"
+        );
+        assert!(
+            page_h2.contains(&format!("candidate {cand_h2}"))
+                && page_h2.contains("open 1")
+                && page_h2.contains("reopened 1"),
+            "Status page at H2 missing updated candidate/issue facts:\n{page_h2}"
+        );
+        pty::screen_until(&pty3, 32, 180, WAIT, |s| {
+            s.contains("blocked=0 open=1 reopened=1")
+        })?;
+
+        // Advance Timeline SSE with SendInput ASK and verify both exact H3 and Timeline last_applied_seq.
         s4_run_command(
             &runtime,
             &host,
@@ -10374,13 +10777,25 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
             "SendInput",
             json!({"text": "sse-advance-01403", "target_role": null, "input_kind": "ASK"}),
         )?;
+        s4_await_quiescent(&world, &run, None, 2, true)?;
+        let h3_db: i64 = world
+            .query("SELECT coalesce(max(seq), 0) FROM events")?
+            .parse()?;
+        let h3_run_seq: i64 = world
+            .query(&format!(
+                "SELECT coalesce(max(seq), 0) FROM events WHERE run_id = '{run}'"
+            ))?
+            .parse()?;
+        assert!(h3_run_seq > h2_run_seq, "SendInput must advance run seq");
         let advanced = pty::screen_until(&pty3, 32, 180, WAIT, |s| {
-            status_seq(s).is_some_and(|seq| seq > before_seq)
+            status_seq(s) == Some(h3_run_seq) && s4_statusline_h(s) == Some(h3_db)
         })?;
-        let page = s4_read_status_page(&mut pty3, 32, 180)?;
+        let page_h3 = s4_read_status_page(&mut pty3, 32, 180)?;
         assert!(
-            page.contains("snapshot_h ") && page.contains("last_applied_seq "),
-            "Status page must show getRun H separately from Timeline last_applied_seq:\n{page}\n{advanced}"
+            page_h3.contains(&format!(
+                "snapshot_h {h3_db} · last_applied_seq {h3_run_seq}"
+            )),
+            "Status page at H3 must show exact snapshot_h {h3_db} · last_applied_seq {h3_run_seq}:\n{page_h3}\n{advanced}"
         );
 
         signal(&child3, Signal::TERM)?;
@@ -10388,6 +10803,7 @@ fn test_014_03_statusline_levels_narrow_wrap_persist_single_h_and_invalid_refusa
         pty3.drained(WAIT)?;
         Ok(())
     })();
+    let _ = std::fs::write(world.fakes().join("release-h2-d2.gate"), "go\n");
     runtime.block_on(host.shutdown());
     outcome
 }
