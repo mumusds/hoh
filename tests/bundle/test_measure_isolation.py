@@ -11,16 +11,19 @@ UNITS=('system.slice','session-3.scope','session-c1.scope')
 SYSTEMCTL='''#!/usr/bin/env python3
 """systemctl stand-in: AllowedCPUs per unit in STATE/<unit>; STATE/gone-<unit> makes a unit not loaded; STATE/fail-<unit>
 makes its sets fail: 'always' every one without effect, 'restore' those back to '' without effect, 'after' a restricting
-one after it took effect; STATE/hang-<unit> makes a restricting set of it wait. Each set-property logs whether the
-intent file held the unit at that moment."""
+one after it took effect; STATE/hang-<unit> makes a restricting set of it wait (its content the seconds, else 60);
+STATE/showfail-<unit> makes a show of it fail. Each set-property logs whether the intent file held the unit at that
+moment, and every value written to a unit goes to APPLIED in order."""
 import json, os, sys, time
-STATE, LOG, INTENT = {state!r}, {log!r}, {intent!r}
+STATE, LOG, INTENT, APPLIED = {state!r}, {log!r}, {intent!r}, {applied!r}
 a = sys.argv[1:]
 def log(line):
     with open(LOG, 'a') as f:
         f.write(line + '\\n')
 if a[:1] == ['show']:
     unit = a[-1]
+    if os.path.exists(os.path.join(STATE, 'showfail-' + unit)):
+        print('Failed to get properties: Access denied', file=sys.stderr); sys.exit(1)
     if os.path.exists(os.path.join(STATE, 'gone-' + unit)):
         print('LoadState=not-found\\nAllowedCPUs=')
     else:
@@ -34,9 +37,10 @@ if a[:2] == ['set-property', '--runtime']:
     except (OSError, ValueError):
         held = False
     log(f'set {{unit}} {{value!r}} intent={{held}}')
-    if value and os.path.exists(os.path.join(STATE, 'hang-' + unit)):
+    hang = os.path.join(STATE, 'hang-' + unit)
+    if value and os.path.exists(hang):
         log(f'hang {{unit}}')
-        time.sleep(60)
+        time.sleep(float(open(hang).read() or 60))
     fail = os.path.join(STATE, 'fail-' + unit)
     mode = open(fail).read() if os.path.exists(fail) else None
     if mode == 'always' or (mode == 'restore' and not value):
@@ -44,6 +48,8 @@ if a[:2] == ['set-property', '--runtime']:
     if os.path.exists(os.path.join(STATE, 'gone-' + unit)):
         print('Unit not loaded', file=sys.stderr); sys.exit(1)
     open(os.path.join(STATE, unit), 'w').write(value)
+    with open(APPLIED, 'a') as f:
+        f.write(f'{{unit}} {{value!r}}\\n')
     if mode == 'after' and value:
         print('Failed after it took effect', file=sys.stderr); sys.exit(1)
     sys.exit(0)
@@ -53,7 +59,31 @@ SUDO='''#!/bin/sh
 [ "$1" = -n ] || exit 2
 shift
 [ -e {state}/deny ] && {{ echo "sudo: a password is required" >&2; exit 1; }}
+if [ -e {state}/fork ]; then
+  # As sudo with a command of another user: the command is a child in this process group, and a TERM ends this one
+  # without the command (which the tool cannot signal: see DRIVER).
+  trap 'exit 143' TERM INT HUP
+  "$@" &
+  wait $!
+  exit $?
+fi
 exec "$@"
+'''
+DRIVER='''"""The tool run in a process where only a process group's leader (the sudo stand-in) takes a signal: the command it
+runs stands for root's systemctl, which this user cannot signal (kill(2) EPERM), so it outlives the leader. GROUP_S
+from the environment bounds the tool's wait for a group to end."""
+import os, sys
+sys.path.insert(0, {dev!r})
+import measure_isolation as mi
+real = os.killpg
+def killpg(pgid, sig):
+    if sig == 0:
+        return real(pgid, 0)
+    os.kill(pgid, sig)
+os.killpg = killpg
+if os.environ.get('GROUP_S'):
+    mi.GROUP_S = float(os.environ['GROUP_S'])
+sys.exit(mi.main(sys.argv[1:]))
 '''
 
 class MeasureIsolation(unittest.TestCase):
@@ -63,16 +93,18 @@ class MeasureIsolation(unittest.TestCase):
         self.addCleanup(lambda:subprocess.run(['rm','-rf','--',str(self.dir)],check=False))
         self.state,self.tools,self.cg=self.dir/'state',self.dir/'tools',self.dir/'cg'
         for d in (self.state,self.tools,self.cg):d.mkdir()
-        self.log,self.intent=self.dir/'set.log',self.dir/'intent'/'isolation.json'
-        (self.tools/'systemctl').write_text(SYSTEMCTL.format(state=str(self.state),log=str(self.log),intent=str(self.intent)))
+        self.log,self.intent,self.applied=self.dir/'set.log',self.dir/'intent'/'isolation.json',self.dir/'applied.log'
+        (self.tools/'systemctl').write_text(SYSTEMCTL.format(state=str(self.state),log=str(self.log),intent=str(self.intent),
+                                                             applied=str(self.applied)))
+        self.driver=self.dir/'driver.py';self.driver.write_text(DRIVER.format(dev=str(TOOL.parent)))
         (self.tools/'sudo').write_text(SUDO.format(state=str(self.state)))
         for f in self.tools.iterdir():f.chmod(0o755)
         (self.cg/'cpuset.cpus.effective').write_text('0-11\n')
         for rel in ('system.slice','user.slice/user-1000.slice/session-c1.scope','user.slice/user-1000.slice/session-3.scope',
                     'user.slice/user-1000.slice/user@1000.service/app.slice'):
             (self.cg/rel).mkdir(parents=True)
-    def tool(self,*args,env=None,wait=True):
-        argv=[sys.executable,str(TOOL),'--tools',str(self.tools),'--cgroup-root',str(self.cg),'--intent',str(self.intent),*args]
+    def tool(self,*args,env=None,wait=True,driver=False):
+        argv=[sys.executable,str(self.driver if driver else TOOL),'--tools',str(self.tools),'--cgroup-root',str(self.cg),'--intent',str(self.intent),*args]
         env=dict(os.environ if env is None else env,PYTHONDONTWRITEBYTECODE='1')
         if not wait:
             return subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=env)
@@ -151,6 +183,68 @@ class MeasureIsolation(unittest.TestCase):
         r=subprocess.run(argv,capture_output=True,text=True,timeout=60,env=env)
         self.assertEqual(r.returncode,0,r.stderr)
         self.assertEqual(json.loads(r.stdout)['intent_file'],str(self.dir/'xdg/hoh-dev/measure-isolation.json'))
+
+    def interrupt_while_root_command_hangs(self,hang_s,group_s=None):
+        """C5FIX-400: apply interrupted (SIGTERM) while a restricting set-property of session-3.scope runs as the command of
+        a sudo that leaves it behind (the stand-in cannot be signalled, like root's systemctl): the command applies the
+        restriction `hang_s` seconds later. Returns the tool's exit code and stderr once that late set landed."""
+        (self.state/'fork').write_text('');(self.state/'hang-session-3.scope').write_text(str(hang_s))
+        env=dict(os.environ,**({'GROUP_S':str(group_s)} if group_s else {}))
+        p=self.tool('apply',wait=False,driver=True,env=env)
+        self.addCleanup(lambda:p.poll() is None and (p.kill(),p.wait()))
+        end=time.monotonic()+30
+        while not any(x.startswith('hang ') for x in self.sets()):
+            self.assertLess(time.monotonic(),end,'the set never started');time.sleep(0.05)
+        p.send_signal(signal.SIGTERM);_,err=p.communicate(timeout=90)
+        late="session-3.scope '4-11'"
+        applied=lambda:self.applied.read_text().splitlines() if self.applied.exists() else []  # noqa: E731
+        while late not in applied():
+            self.assertLess(time.monotonic(),end+hang_s,f'the late set never landed: {applied()} {err}');time.sleep(0.05)
+        time.sleep(0.3)
+        return p.returncode,err
+    def test_c5fix_400_an_interrupted_set_whose_command_outlives_sudo_is_waited_for_before_the_rollback(self):
+        # C5FIX-400: each set-property runs in a process group of its own; on SIGTERM the tool signals that group and
+        # waits until no process of it is left (root's systemctl under sudo, which it cannot signal, included) before it
+        # rolls back, so a restriction that lands late is rolled back too and the intent goes only after the readback.
+        rc,err=self.interrupt_while_root_command_hangs(2)
+        self.assertEqual(rc,128+signal.SIGTERM,err)
+        self.assertEqual(self.cpus(),{u:'' for u in UNITS},f'a restriction landed after the rollback: {err}')
+        self.assertFalse(self.intent.exists(),err)
+    def test_c5fix_400_a_set_property_group_not_reaped_keeps_the_intent_for_a_later_restore(self):
+        # C5FIX-400: when the interrupted set's group is still not empty after the tool's bound, its restriction may still
+        # land: the intent stays (with the group), the tool says so and exits non-zero; a later restore waits for that
+        # group to be gone, then sets every unit back, reads it back and removes the intent.
+        rc,err=self.interrupt_while_root_command_hangs(4,group_s=1)
+        self.assertNotEqual(rc,0,err);self.assertTrue(self.intent.exists(),f'the intent went with a group left: {err}')
+        self.assertIn('not reaped',err)
+        self.assertEqual(self.cpus()['session-3.scope'],'4-11','the late restriction landed')
+        self.assertTrue(json.loads(self.intent.read_text()).get('unreaped_groups'))
+        r=self.tool('restore');self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.cpus(),{u:'' for u in UNITS});self.assertFalse(self.intent.exists())
+    def test_c5fix_403_status_fails_and_names_the_unit_whose_show_failed(self):
+        # C5FIX-403: a show that fails is no evidence of an unrestricted unit: status exits non-zero and names it.
+        (self.state/'showfail-system.slice').write_text('')
+        s=self.tool('status');self.assertNotEqual(s.returncode,0,s.stderr);self.assertIn('system.slice',s.stderr)
+        self.assertIn('not readable',s.stderr)
+    def test_c5fix_450_a_restriction_that_leaves_out_any_measured_cpu_is_a_leftover(self):
+        # C5FIX-450: AllowedCPUs 2-11 with measured CPUs 0-3 (an earlier apply with --cpus 0,1 whose intent was lost)
+        # leaves out CPUs 0 and 1: status reports it (3) and apply refuses instead of recording it as the prior value.
+        (self.state/'system.slice').write_text('2-11')
+        s=self.tool('status');self.assertEqual(s.returncode,3,s.stderr);self.assertIn('system.slice',s.stderr)
+        r=self.tool('apply');self.assertEqual(r.returncode,1,r.stderr);self.assertIn('system.slice',r.stderr)
+        self.assertEqual(self.sets(),[]);self.assertFalse(self.intent.exists())
+        (self.state/'system.slice').write_text('0-11')
+        self.assertEqual(self.tool('status').returncode,0,'a value that keeps every measured CPU is not a leftover')
+    def test_c5fix_450_an_unreadable_intent_file_is_a_clear_refusal_without_a_traceback(self):
+        # C5FIX-450: an intent file that cannot be read leaves the prior values unknown: every subcommand says so, how to
+        # recover by hand, and exits 1, with no traceback and nothing set.
+        self.intent.parent.mkdir(parents=True);self.intent.write_text('{"units": [')
+        for op in ('status','apply','restore'):
+            with self.subTest(op=op):
+                r=self.tool(op);self.assertEqual(r.returncode,1,r.stderr)
+                self.assertNotIn('Traceback',r.stderr);self.assertIn(str(self.intent),r.stderr)
+                self.assertIn('by hand',r.stderr)
+        self.assertEqual(self.sets(),[]);self.assertTrue(self.intent.exists(),'the unreadable intent is kept')
 
 if __name__=='__main__':
     unittest.main()
