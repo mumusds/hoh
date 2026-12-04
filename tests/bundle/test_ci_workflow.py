@@ -1886,6 +1886,20 @@ class BundleCiWorkflowMutantTest(unittest.TestCase):
         with self.assertRaises(YamlParseError):
             validate_workflow_text(mutated_bad_escape, root=ROOT)
 
+    def test_mutant_22_cisplit400_no_escape_can_reintroduce_a_refused_character(self):
+        # CISPLIT-400 (round 4): a plain-ASCII double-quoted escape decodes to U+0085, U+2028, U+2029, a control or a
+        # Unicode space that bash, GitHub and PyYAML read differently from this contract (for example a NEL after
+        # `#` turns the following cargo command into a comment). Root-cause correction: the contract accepts no
+        # escape at all in a double-quoted scalar, and every parsed string satisfies the plain-ASCII/LF invariant.
+        anchor = 'run: cargo test -p hoh-client --locked\n'
+        self.assertIn(anchor, self.raw_text)
+        for esc in ('\\N', '\\L', '\\P', '\\v', '\\f', '\\r', '\\u00a0', '\\u3000', '\\x85', '\\t'):
+            with self.subTest(esc):
+                mutated = self.raw_text.replace(
+                    anchor, 'run: "echo CI-SPLIT-skipped #' + esc + 'cargo test -p hoh-client --locked"\n', 1)
+                with self.assertRaises(YamlParseError):
+                    validate_workflow_text(mutated, root=ROOT)
+
     def test_mutant_21_cisplit300_301_302_any_character_outside_plain_ascii_is_refused(self):
         # CISPLIT-300/301/302: Python's str.strip()/isspace() and line splitting treat U+00A0, U+3000 and U+0085,
         # U+2028, U+2029 differently from YAML, GitHub's parser and bash, and a tab inside a folded block scalar is
