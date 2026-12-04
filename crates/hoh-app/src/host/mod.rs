@@ -600,6 +600,8 @@ impl Host {
             collect_in_artifact_search: Mutex::new(None),
             #[cfg(debug_assertions)]
             before_artifact_search_file_open: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            input_file_before_verify: Mutex::new(None),
         });
         // What the host starts (super::begun) keeps its shared state, and with it the store whose writer holds the
         // project's lock (ADR-016 decision 12): the lock goes only once every counted task and step has ended
@@ -855,6 +857,21 @@ impl Host {
     #[cfg(debug_assertions)]
     pub fn debug_hold_proof(&self, run_id: &str, attempt_id: &str) {
         self.shared.held.debug_hold(run_id, attempt_id);
+    }
+
+    /// Debug builds only (M4-T07 S5h, AC-015-03): the next input file's last check (after its reservation, right
+    /// before its reference is sent to the attempt) calls `hook` with the file's path before it reads the file back,
+    /// so a test can make the file unreadable or change its bytes there.
+    #[cfg(debug_assertions)]
+    pub fn debug_before_input_file_verify(
+        &self,
+        hook: impl FnOnce(&std::path::Path) + Send + 'static,
+    ) {
+        *self
+            .shared
+            .input_file_before_verify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
     }
 
     /// How many event streams are open now (docs/adr/ADR-021.md decision 6: an attach that does not pick a run

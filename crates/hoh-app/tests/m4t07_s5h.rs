@@ -96,6 +96,45 @@ async fn start_when_free(config: HostConfig) -> Result<Host, hoh_app::host::Star
     }
 }
 
+/// A test's in-process host under the DC-ATTACH-HOST owner pattern: the stop is registered when the host starts
+/// (in [`Owner::start`]) and runs in `Drop` on every path (return, `Err`, panic), before the world's directory is
+/// removed: the world is bound before its owner, so it is dropped after it. Without it, a failing test left its host
+/// ticking on a store whose directory the world's `Drop` had removed (`hoh host: the runner: storage error: unable
+/// to open database file`, the S5h green-3 log). An explicit early stop is [`Owner::stop`], the same stop.
+struct Owner<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    host: Option<Host>,
+}
+
+impl<'a> Owner<'a> {
+    fn start(runtime: &'a tokio::runtime::Runtime, config: HostConfig) -> R<Self> {
+        Ok(Self {
+            runtime,
+            host: Some(runtime.block_on(start_when_free(config))?),
+        })
+    }
+
+    fn host(&self) -> &Host {
+        match self.host.as_ref() {
+            Some(host) => host,
+            None => panic!("the host was stopped"),
+        }
+    }
+
+    /// Stops the host now (idempotent); `Drop` runs the same stop.
+    fn stop(&mut self) -> bool {
+        self.host
+            .take()
+            .is_some_and(|host| self.runtime.block_on(host.shutdown()))
+    }
+}
+
+impl Drop for Owner<'_> {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// `POST /v1/commands` with `body` over a raw socket, as [`world::exchange`], but one that survives the server
 /// answering 400 and closing before the whole body is written (an over-limit request): the response is read even
 /// when the write fails.
@@ -196,7 +235,7 @@ fn padded(command: &Value, pad: usize) -> String {
 fn an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400() -> R {
     let runtime = runtime()?;
     let world = seeded_world(&runtime, "s5h-http-8mib")?;
-    let host = runtime.block_on(start_when_free(config(&world)))?;
+    let mut host = Owner::start(&runtime, config(&world))?;
     let before = counts(&world)?;
     // A SendInput whose text is exactly the decoded limit (1 MiB), its JSON padded with whitespace to 8 MiB + 1
     // bytes: over the route's limit.
@@ -212,7 +251,7 @@ fn an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400() -> R {
         padded(&legal, pad)
     };
     assert_eq!(over.len(), 8 * MIB + 1);
-    let (status, body) = runtime.block_on(post_raw(&host, over))?;
+    let (status, body) = runtime.block_on(post_raw(host.host(), over))?;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["code"], "BAD_REQUEST", "{body}");
     assert_eq!(
@@ -228,23 +267,28 @@ fn an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400() -> R {
         padded(&legal, pad)
     };
     assert_eq!(at.len(), 8 * MIB);
-    let (status, body) = runtime.block_on(post_raw(&host, at))?;
+    let (status, body) = runtime.block_on(post_raw(host.host(), at))?;
     assert_eq!(status, 202, "{body}");
     // One byte over the decoded limit: 400, nothing written.
     let mut one_more = legal.clone();
     one_more["command_id"] = json!("c-8mib-2");
     one_more["idempotency_key"] = json!("k-8mib-2");
     one_more["payload"]["text"] = json!("a".repeat(MIB + 1));
-    let after_one = counts(&world)?;
-    let (status, body) = runtime.block_on(post_raw(&host, one_more.to_string()))?;
+    let after_one = world.query("SELECT count(*) FROM commands")?;
+    let (status, body) = runtime.block_on(post_raw(host.host(), one_more.to_string()))?;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["code"], "BAD_REQUEST", "{body}");
     assert_eq!(
-        counts(&world)?,
+        world.query("SELECT count(*) FROM commands")?,
         after_one,
-        "a 1 MiB + 1 B text writes nothing"
+        "a 1 MiB + 1 B text writes no command"
     );
-    runtime.block_on(host.shutdown());
+    assert_eq!(
+        world.query("SELECT count(*) FROM input_queue WHERE input_id LIKE 'c-8mib-2%'")?,
+        "0",
+        "nor an input"
+    );
+    assert!(host.stop(), "the host stopped");
     Ok(())
 }
 
@@ -252,7 +296,7 @@ fn an_8_mib_send_input_is_read_to_its_limit_and_one_byte_more_is_400() -> R {
 fn a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_400_before_any_write() -> R {
     let runtime = runtime()?;
     let world = seeded_world(&runtime, "s5h-http-3mib")?;
-    let host = runtime.block_on(start_when_free(config(&world)))?;
+    let mut host = Owner::start(&runtime, config(&world))?;
     let before = counts(&world)?;
     let pause = json!({
         "schema_version": "1.0", "command_id": "c-pause-3mib", "idempotency_key": "k-pause-3mib", "run_id": "R",
@@ -263,7 +307,7 @@ fn a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_400_before_a
         padded(&pause, 3 * MIB - base.len())
     };
     assert_eq!(body.len(), 3 * MIB);
-    let (status, refused) = runtime.block_on(post_raw(&host, body))?;
+    let (status, refused) = runtime.block_on(post_raw(host.host(), body))?;
     assert_eq!(status, 400, "{refused}");
     assert_eq!(refused["code"], "BAD_REQUEST", "{refused}");
     assert_eq!(
@@ -283,7 +327,7 @@ fn a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_400_before_a
         padded(&pause, 2 * MIB - base.len())
     };
     assert_eq!(body.len(), 2 * MIB);
-    let (status, accepted) = runtime.block_on(post_raw(&host, body))?;
+    let (status, accepted) = runtime.block_on(post_raw(host.host(), body))?;
     assert_eq!(status, 202, "{accepted}");
     // A SendInput with a legal text (well under 1 MiB) padded to 3 MiB is accepted: the 8 MiB route limit reads it
     // and its decoded body is within the decoded limit (at the revision the accepted pause left).
@@ -297,8 +341,1411 @@ fn a_non_send_input_command_padded_with_json_whitespace_to_3_mib_is_400_before_a
         padded(&send, 3 * MIB - base.len())
     };
     assert_eq!(body.len(), 3 * MIB);
-    let (status, accepted) = runtime.block_on(post_raw(&host, body))?;
+    let (status, accepted) = runtime.block_on(post_raw(host.host(), body))?;
     assert_eq!(status, 202, "{accepted}");
-    runtime.block_on(host.shutdown());
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The delivery chain: the inline/file decision on the actual encoded bytes, the file in the attempt's readable
+// root, low space before the file, an unreadable file, and the idempotency of a replayed input (AC-015-03).
+
+use hoh_app::host::{Executor, RunnerConfig, Started};
+use hoh_core::persistence::FaultHooks;
+use std::sync::{Arc, Mutex};
+
+/// The product host's executor, replaced by a recording fake: an attempt is a `sh` held on its stdin until the test
+/// ends (so a steer finds it RUNNING), every steer's text is recorded as received, and every start records the inputs
+/// its prompt was to carry (product+fake, never live). The child's stdin stays open in `releases` after the start gate
+/// opened it: dropped there, `sh`'s `read -r done` sees EOF at once, the attempt ends and later inputs take the
+/// prompt path of a new attempt instead of being steered (the S5h green-3 log: 1 of 2 and 0 of 2 steers).
+#[derive(Debug, Default)]
+struct RecordingAgent {
+    steers: Mutex<Vec<(String, String)>>,
+    /// Each start's `(attempt_id, the inputs its prompt carries)`.
+    prompts: Mutex<Vec<(String, Vec<Value>)>>,
+    leaders: Mutex<Vec<(u32, String)>>,
+    releases: Arc<Mutex<Vec<std::process::ChildStdin>>>,
+    /// Set when the test is over: a start after it is refused, so no fake outlives the test.
+    halted: std::sync::atomic::AtomicBool,
+}
+
+impl Executor for RecordingAgent {
+    fn deliver(
+        &self,
+        _work: &hoh_app::host::Work,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+        let (answer, ack) = tokio::sync::oneshot::channel();
+        let _ = answer.send(Ok(()));
+        ack
+    }
+    fn start(&self, work: &hoh_app::host::Work) -> Result<Started, hoh_app::host::Refusal> {
+        use std::io::Write as _;
+        use std::os::unix::process::CommandExt as _;
+        if self.halted.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("the test is over: no new fake attempt".to_owned().into());
+        }
+        self.prompts
+            .lock()
+            .map_err(|e| e.to_string())?
+            .push((work.attempt_id.clone(), work.assignment.inputs.clone()));
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "read -r go; [ \"$go\" = go ] || exit 1; read -r done; exit 0",
+            ])
+            .process_group(0)
+            .env(hoh_app::host::ATTEMPT_ENV, work.marker())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let pid = child.id();
+        let start = hoh_agents::identity::start_id(pid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "missing fake process identity".to_owned())?;
+        self.leaders
+            .lock()
+            .map_err(|e| e.to_string())?
+            .push((pid, start));
+        let mut stdin = child.stdin.take().ok_or_else(|| "stdin".to_owned())?;
+        let releases = self.releases.clone();
+        let (tx, ended) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let status = child.wait();
+            let _ = tx.send(hoh_app::host::Outcome {
+                success: status.as_ref().is_ok_and(std::process::ExitStatus::success),
+                detail: format!("{status:?}"),
+                group_gone: true,
+                class: hoh_core::retry::FailureClass::Decision,
+                observed: Default::default(),
+                unknown_effect: false,
+                retry_at: None,
+            });
+        });
+        Ok(Started {
+            pid,
+            gate: hoh_app::host::Gate::new(move || {
+                stdin.write_all(b"go\n").map_err(|e| e.to_string())?;
+                // Kept open: the attempt ends only when the test ends it.
+                releases.lock().map_err(|e| e.to_string())?.push(stdin);
+                Ok(())
+            }),
+            ended,
+            prompt: None,
+            ran: None,
+        })
+    }
+    fn steer(
+        &self,
+        work: &hoh_app::host::Work,
+        input: &hoh_core::persistence::InputRow,
+    ) -> tokio::sync::oneshot::Receiver<hoh_agents::codex::SteerReceipt> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let receipt = match (self.steers.lock(), input.payload["text"].as_str()) {
+            (Ok(mut steers), Some(text)) => {
+                steers.push((work.attempt_id.clone(), text.into()));
+                hoh_agents::codex::SteerReceipt::Delivered {
+                    turn_id: work.attempt_id.clone(),
+                }
+            }
+            _ => hoh_agents::codex::SteerReceipt::Rejected {
+                reason: "fake could not record input".into(),
+            },
+        };
+        let _ = tx.send(receipt);
+        rx
+    }
+}
+
+impl RecordingAgent {
+    fn steers(&self) -> Vec<(String, String)> {
+        self.steers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Each start's `(attempt_id, the inputs its prompt carries)`, in order.
+    fn prompts(&self) -> Vec<(String, Vec<Value>)> {
+        self.prompts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The inputs the prompt of attempt `attempt_id` carried.
+    fn prompt_of(&self, attempt_id: &str) -> Option<Vec<Value>> {
+        self.prompts()
+            .into_iter()
+            .find(|(id, _)| id == attempt_id)
+            .map(|(_, inputs)| inputs)
+    }
+}
+
+/// Kills the fake attempts' leaders at the end (by their recorded pid and start time), after refusing any further
+/// start, so the host's shutdown cannot spawn a fake nobody kills.
+struct Cleanup(Arc<RecordingAgent>);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.0
+            .halted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let leaders = self
+            .0
+            .leaders
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for (pid, start) in leaders.iter() {
+            if hoh_agents::identity::start_id(*pid).ok().flatten().as_ref() == Some(start)
+                && let Some(pid) = i32::try_from(*pid)
+                    .ok()
+                    .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
+}
+
+/// The low-space seam of M4-T03's tests (fault injection): `available_bytes` as the store's object preflight sees it.
+#[derive(Debug)]
+struct SpaceFault(std::sync::atomic::AtomicU64);
+
+impl SpaceFault {
+    fn new(available: Option<u64>) -> Arc<Self> {
+        Arc::new(Self(std::sync::atomic::AtomicU64::new(
+            available.unwrap_or(u64::MAX),
+        )))
+    }
+    fn set_available(&self, bytes: Option<u64>) {
+        self.0.store(
+            bytes.unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+}
+
+impl FaultHooks for SpaceFault {
+    fn public_available_bytes(&self) -> Option<u64> {
+        let v = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        (v != u64::MAX).then_some(v)
+    }
+}
+
+/// A world with run R RUNNING: its developer bound to `agent` to a session that can be steered mid-turn, task T1
+/// READY for the developer, and the store made (a plain host started and stopped). No attempt yet.
+fn seeded_developer_world(
+    runtime: &tokio::runtime::Runtime,
+    name: &str,
+    agent: &str,
+) -> R<world::World> {
+    let world = world::World::named(name)?;
+    world.configure(&[("cto", "claude"), ("developer", agent)], "")?;
+    let initial = runtime.block_on(world.start_plain_host(None))?;
+    runtime.block_on(initial.shutdown());
+    let p = world.query("SELECT project_id FROM projects")?;
+    world.exec(&format!(
+        "INSERT INTO specs(spec_id, project_id, sha256, revision) VALUES ('s1', '{p}', printf('%064d', 1), 1);
+         INSERT INTO runs(run_id, project_id, spec_id, state, mode, revision, created_at) VALUES
+           ('R', '{p}', 's1', 'RUNNING', 'AUTO', 1, '2026-11-07T00:00:00Z');
+         INSERT INTO sessions(session_id, agent, role, agent_version, capabilities_json) VALUES
+           ('sd', '{agent}', 'developer', '1', '{{\"structured_events\": true, \"command_exec\": true, \"mid_turn_steer\": true}}');
+         INSERT OR REPLACE INTO role_bindings(run_id, role, agent, session_id, role_epoch, config_revision, bound_at)
+           VALUES ('R', 'developer', '{agent}', 'sd', 1, 1, '2026-11-22T00:00:00Z');
+         INSERT INTO tasks(task_id, run_id, spec_id, state, revision, role, writer, created_seq, cost_estimate)
+           VALUES ('T1', 'R', 's1', 'READY', 1, 'developer', 1, 1, 1);"
+    ))?;
+    Ok(world)
+}
+
+/// The host configuration of a runner whose executor is `recording`, with the store's fault seam `faults` and the
+/// host hooks `hooks` when given.
+fn runner_config(
+    world: &world::World,
+    recording: &Arc<RecordingAgent>,
+    faults: Option<Arc<SpaceFault>>,
+    hooks: Option<Arc<dyn hoh_app::host::HostHooks>>,
+) -> HostConfig {
+    let mut config = config(world);
+    config.runner = Some(RunnerConfig {
+        executor: recording.clone(),
+        context: hoh_core::decision::Context {
+            required_capabilities: [("developer".to_owned(), Default::default())].into(),
+            ..Default::default()
+        },
+    });
+    if let Some(faults) = faults {
+        config.store.faults = faults;
+    }
+    if let Some(hooks) = hooks {
+        config.hooks = hooks;
+    }
+    config
+}
+
+/// A world with run R RUNNING: its developer bound to `agent` (a session that can be steered mid-turn), task T1
+/// READY for the developer, and a host whose runner is [`RecordingAgent`], T1's attempt RUNNING and held (its
+/// stdin kept open). `faults` is the store's fault seam. The host is the test's [`Owner`]: stopped on every path.
+/// Sync, like the S5 fixture it mirrors: each await is driven by its own `block_on`, the rest runs outside the
+/// runtime.
+fn running_attempt<'a>(
+    runtime: &'a tokio::runtime::Runtime,
+    name: &str,
+    agent: &str,
+    faults: Option<Arc<SpaceFault>>,
+    hooks: Option<Arc<dyn hoh_app::host::HostHooks>>,
+) -> R<(world::World, Owner<'a>, Arc<RecordingAgent>)> {
+    let world = seeded_developer_world(runtime, name, agent)?;
+    let recording = Arc::new(RecordingAgent::default());
+    let config = runner_config(&world, &recording, faults, hooks);
+    let host = Owner::start(runtime, config)?;
+    world.wait(
+        "SELECT state FROM attempts WHERE task_id='T1' AND state='RUNNING'",
+        "RUNNING",
+        WAIT,
+    )?;
+    Ok((world, host, recording))
+}
+
+fn send_input(key: &str, text: &str, role: Option<&str>, revision: i64) -> Value {
+    json!({
+        "schema_version": "1.0", "command_id": format!("c-{key}"), "idempotency_key": format!("k-{key}"),
+        "run_id": "R", "expected_revision": revision, "kind": "SendInput",
+        "payload": {"text": text, "target_role": role, "input_kind": "STEER"}
+    })
+}
+
+/// The run's current revision (each accepted command moves it, and so does the runner while an attempt runs).
+fn revision(world: &world::World) -> R<i64> {
+    Ok(world
+        .query("SELECT revision FROM runs WHERE run_id='R'")?
+        .parse()?)
+}
+
+/// `POST /v1/commands` with the body `make` builds for the run's current revision, tried again at the new revision
+/// while the run moves under it (a refused command writes nothing, so the same key is free to be sent again). The
+/// body sent is returned with the answer.
+fn post_command(
+    runtime: &tokio::runtime::Runtime,
+    world: &world::World,
+    host: &Host,
+    make: impl Fn(i64) -> Value,
+) -> R<(u16, Value, Value)> {
+    for _ in 0..50 {
+        let body = make(revision(world)?);
+        let (status, answer) =
+            runtime.block_on(world::exchange(host, "POST", "/v1/commands", Some(&body)))?;
+        if status == 409 && answer["code"] == "STALE_REVISION" {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        return Ok((status, answer, body));
+    }
+    Err("the run's revision moved 50 times under the command".into())
+}
+
+/// [`post_command`] for a steer text to the developer.
+fn post_input(
+    runtime: &tokio::runtime::Runtime,
+    world: &world::World,
+    host: &Host,
+    make: impl Fn(i64) -> Value,
+) -> R<(u16, Value)> {
+    let (status, answer, _) = post_command(runtime, world, host, make)?;
+    Ok((status, answer))
+}
+
+/// The sha256 of `bytes`, as the store writes it.
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Reads the file at `path` back the way a base fixture would (a shell `cat`), and checks its bytes and digest.
+fn base_fixture_reads(path: &Path, want: &str) -> R<String> {
+    let out = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "cat -- \"$1\" | sha256sum | cut -d' ' -f1",
+            "sh",
+            &path.display().to_string(),
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "cat {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let seen = String::from_utf8(out.stdout)?.trim().to_owned();
+    assert_eq!(
+        std::fs::read(path)?,
+        want.as_bytes(),
+        "{}: exact bytes",
+        path.display()
+    );
+    assert_eq!(
+        seen,
+        sha256(want.as_bytes()),
+        "{}: the base fixture's digest",
+        path.display()
+    );
+    Ok(seen)
+}
+
+#[test]
+fn each_adapter_sends_inline_up_to_256_kib_and_a_reference_for_1_mib() -> R {
+    use hoh_agents::input_budget::{INLINE_TEXT_LIMIT, REFERENCE_LIMIT};
+    for agent in ["claude", "codex", "pi"] {
+        let runtime = runtime()?;
+        let (world, mut host, recording) =
+            running_attempt(&runtime, "s5h-adapters", agent, None, None)?;
+        let _cleanup = Cleanup(recording.clone());
+        let project = world.project();
+        let attempt = world
+            .query("SELECT attempt_id FROM attempts WHERE task_id='T1' AND state='RUNNING'")?;
+        let inline = "a".repeat(INLINE_TEXT_LIMIT);
+        let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
+            send_input("inline", &inline, Some("developer"), rev)
+        })?;
+        assert_eq!(status, 202, "{agent}: {body}");
+        // Exactly the decoded limit (1 MiB), a multi-byte character at its end.
+        let large = format!("{}\n乙", "b".repeat(MIB - 4));
+        assert_eq!(large.len(), MIB);
+        let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
+            send_input("large", &large, Some("developer"), rev)
+        })?;
+        assert_eq!(status, 202, "{agent}: {body}");
+        world
+            .wait(
+                "SELECT count(*) FROM input_queue WHERE state='DELIVERED'",
+                "2",
+                WAIT,
+            )
+            .or_else(|e| -> R<()> {
+                let q: Vec<String> = (0..2)
+                    .map(|i| {
+                        world.query(&format!(
+                            "SELECT state FROM input_queue ORDER BY rowid LIMIT 1 OFFSET {i}"
+                        ))
+                    })
+                    .collect::<Result<_, _>>()?;
+                Err(format!("{agent}: inputs {q:?}: {e}").into())
+            })?;
+        let steers = recording.steers();
+        assert_eq!(steers.len(), 2, "{agent}: two steers, got {steers:?}");
+        assert_eq!(
+            steers[0].0, attempt,
+            "{agent}: steered into the running attempt"
+        );
+        assert_eq!(
+            world.query("SELECT count(*) FROM attempts WHERE task_id='T1'")?,
+            "1",
+            "{agent}: the held attempt all along (a re-dispatch means the fake's attempt ended)"
+        );
+        assert_eq!(
+            steers[0].1, inline,
+            "{agent}: 256 KiB goes inline as itself"
+        );
+        let reference = &steers[1].1;
+        assert!(
+            reference.len() <= REFERENCE_LIMIT,
+            "{agent}: the reference is at most 16 KiB"
+        );
+        assert!(reference.contains("读取该文件"), "{agent}: {reference}");
+        let path = project
+            .join(".hoh/attempts")
+            .join(hoh_core::layout::component(&attempt))
+            .join("inputs");
+        let files: Vec<std::fs::DirEntry> = std::fs::read_dir(&path)?.collect::<Result<_, _>>()?;
+        let names: Vec<String> = files
+            .iter()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1, "{agent}: one file in {path:?}: {names:?}");
+        let file = path.join(&names[0]);
+        assert!(
+            names[0].ends_with(".txt") && !names[0].starts_with('.'),
+            "{names:?}"
+        );
+        let input_id =
+            world.query("SELECT input_id FROM input_queue ORDER BY rowid LIMIT 1 OFFSET 1")?;
+        assert_eq!(
+            names[0],
+            format!("{}.txt", hoh_core::layout::component(&input_id)),
+            "{agent}: named by its input"
+        );
+        assert!(
+            reference.contains(&file.display().to_string()),
+            "{agent}: {reference}"
+        );
+        assert!(
+            reference.contains(&format!("字节数：{}", large.len())),
+            "{agent}: {reference}"
+        );
+        let seen = base_fixture_reads(&file, &large)?;
+        assert_eq!(
+            seen,
+            sha256(large.as_bytes()),
+            "{agent}: bytes and hash exact"
+        );
+        assert!(
+            reference.contains(&seen),
+            "{agent}: the reference names the digest"
+        );
+        // The user block is the accepted text, not the reference (the UI's expansion is T05/T02's).
+        assert_eq!(
+            world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
+            "2"
+        );
+        // The user block's segment is the accepted text's own 1 MiB piece (T09's producer), not the reference's.
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM public_segments WHERE input_id='{input_id}' AND sha256='{}'",
+                sha256(large.as_bytes())
+            ))?,
+            "1",
+            "{agent}: the segment carries the whole text's digest"
+        );
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM public_segments WHERE input_id='{input_id}'"
+            ))?,
+            "1",
+            "{agent}: one segment of 1 MiB, the whole text"
+        );
+        // Every frame the adapter receives stays under the reader's 1 MiB limit.
+        let budget_agent = hoh_core::config::Agent::named(agent).unwrap();
+        for (_, text) in &steers {
+            assert!(
+                hoh_agents::input_budget::frame_bytes(budget_agent, text)
+                    < hoh_agents::frame::FRAME_LIMIT,
+                "{agent}: {} bytes of frame",
+                hoh_agents::input_budget::frame_bytes(budget_agent, text)
+            );
+        }
+        assert!(host.stop(), "the host stopped");
+    }
+    Ok(())
+}
+
+#[test]
+fn worst_case_escaping_under_256_kib_goes_to_a_file_and_quotes_stay_inline() -> R {
+    use hoh_agents::input_budget::INLINE_TEXT_LIMIT;
+    for agent in ["claude", "codex", "pi"] {
+        let runtime = runtime()?;
+        let (world, mut host, recording) =
+            running_attempt(&runtime, "s5h-escaping", agent, None, None)?;
+        let _cleanup = Cleanup(recording.clone());
+        let nuls = "\0".repeat(INLINE_TEXT_LIMIT);
+        let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
+            send_input("nuls", &nuls, Some("developer"), rev)
+        })?;
+        assert_eq!(status, 202, "{agent}: {body}");
+        let quotes = "\"".repeat(INLINE_TEXT_LIMIT);
+        let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
+            send_input("quotes", &quotes, Some("developer"), rev)
+        })?;
+        assert_eq!(status, 202, "{agent}: {body}");
+        world.wait(
+            "SELECT count(*) FROM input_queue WHERE state='DELIVERED'",
+            "2",
+            WAIT,
+        )?;
+        let steers = recording.steers();
+        assert_eq!(steers.len(), 2, "{agent}");
+        // All escapes (NUL as six bytes each): a file, though under 256 KiB.
+        assert!(
+            steers[0].1.contains("读取该文件"),
+            "{agent}: NULs go to a file: {}",
+            &steers[0].1[..steers[0].1.len().min(80)]
+        );
+        assert!(steers[0].1.contains("262144"), "{agent}: the file's bytes");
+        // Quotes are two bytes each: 256 KiB of them is inline (CR-028 has no per-character rule).
+        assert_eq!(steers[1].1, quotes, "{agent}: quotes stay inline");
+        let files = std::fs::read_dir(
+            world
+                .project()
+                .join(".hoh/attempts")
+                .join(hoh_core::layout::component(&world.query(
+                    "SELECT attempt_id FROM attempts WHERE task_id='T1'",
+                )?))
+                .join("inputs"),
+        )?
+        .count();
+        assert_eq!(files, 1, "{agent}: one file, for the NULs");
+        assert!(host.stop(), "the host stopped");
+    }
+    Ok(())
+}
+
+/// Pauses `HostHooks::input_delivered` for one target message_id, so the role's serial delivery loop stays inside
+/// that row's delivery while the test changes the space (M4L2-100's seam).
+#[derive(Debug, Default)]
+struct HoldDelivery {
+    target: Mutex<Option<String>>,
+    state: Mutex<(bool, bool)>,
+    cond: std::sync::Condvar,
+}
+
+impl HoldDelivery {
+    fn arm(&self, message_id: String) {
+        *self.target.lock().unwrap_or_else(|p| p.into_inner()) = Some(message_id);
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = (false, false);
+    }
+
+    fn wait_entered(&self, timeout: Duration) -> R {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (guard, result) = self
+            .cond
+            .wait_timeout_while(guard, timeout, |s| !s.0)
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.0 {
+            Ok(())
+        } else {
+            Err(format!("delivery hook was not entered within {timeout:?} ({result:?})").into())
+        }
+    }
+
+    fn release(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.1 = true;
+        self.cond.notify_all();
+    }
+}
+
+impl hoh_app::host::HostHooks for HoldDelivery {
+    fn input_delivered(&self, message_id: &str) {
+        let matches = self
+            .target
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_deref()
+            == Some(message_id);
+        if !matches {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.0 = true;
+        self.cond.notify_all();
+        drop(
+            self.cond
+                .wait_while(guard, |s| !s.1)
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+    }
+}
+
+struct ReleaseOnDrop(Arc<HoldDelivery>);
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+const MIN_FREE: u64 = 32 << 20;
+/// The room the prompt-path test leaves over `min_free`: enough for an attempt's context object, not for a 1 MiB
+/// input file (the preflight needs the file's bytes plus `min_free`).
+const ROOM: u64 = MIN_FREE + (512 << 10);
+
+#[test]
+fn low_space_before_the_file_keeps_an_accepted_input_queued_with_the_diagnostic() -> R {
+    let runtime = runtime()?;
+    let faults = SpaceFault::new(None);
+    let hold = Arc::new(HoldDelivery::default());
+    let (world, mut host, recording) = running_attempt(
+        &runtime,
+        "s5h-low-space",
+        "claude",
+        Some(faults.clone()),
+        Some(hold.clone()),
+    )?;
+    let _cleanup = Cleanup(recording.clone());
+    let _release = ReleaseOnDrop(hold.clone());
+    // The first input's delivery is held in its hook (armed before it is posted, on the id the store gives it): the
+    // developer's serial delivery loop stays there.
+    let first = "first, small and inline".to_owned();
+    let first_id = hoh_core::ids::child_id("c-first", "input");
+    hold.arm(first_id.clone());
+    let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
+        send_input("first", &first, Some("developer"), rev)
+    })?;
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(
+        world.query("SELECT input_id FROM input_queue ORDER BY rowid LIMIT 1")?,
+        first_id
+    );
+    hold.wait_entered(WAIT)?;
+    // The large input is accepted while the space is fine (its user block's object is written).
+    let large = "l".repeat(MIB);
+    let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
+        send_input("large", &large, Some("developer"), rev)
+    })?;
+    assert_eq!(status, 202, "{body}");
+    let large_id =
+        world.query("SELECT input_id FROM input_queue ORDER BY rowid LIMIT 1 OFFSET 1")?;
+    assert_eq!(
+        world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
+        "2",
+        "accepted: one user block each"
+    );
+    // Space drops before the file is materialised; the held first delivery is let go.
+    faults.set_available(Some(MIN_FREE));
+    hold.release();
+    world.wait(
+        &format!(
+            "SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.input_id')='{large_id}' AND json_extract(payload_json,'$.reason')='STORAGE_LOW_SPACE'"
+        ),
+        "1",
+        WAIT,
+    )?;
+    // Keep the loop from delivering while the space is low: the diagnostic is idempotent, the input stays QUEUED.
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(
+        world.query(&format!(
+            "SELECT state FROM input_queue WHERE input_id='{large_id}'"
+        ))?,
+        "QUEUED",
+        "never DELIVERED or APPLIED under low space"
+    );
+    assert_eq!(
+        world.query("SELECT count(*) FROM input_queue WHERE state IN ('DELIVERED','APPLIED')")?,
+        "1",
+        "only the first, inline input was delivered"
+    );
+    assert_eq!(
+        world.query(&format!(
+            "SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.input_id')='{large_id}'"
+        ))?,
+        "1",
+        "one diagnostic, whatever the number of retries"
+    );
+    let diagnostic: String = python(
+        &db(&world.project()),
+        "import sqlite3,sys; r=sqlite3.connect(sys.argv[1]).execute(sys.stdin.read()).fetchone(); print(r[0] if r else '')",
+        &format!(
+            "SELECT payload_json FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.input_id')='{large_id}'"
+        ),
+    )?;
+    let diagnostic: Value = serde_json::from_str(&diagnostic)?;
+    assert_eq!(diagnostic["available_bytes"], MIN_FREE, "{diagnostic}");
+    assert_eq!(
+        diagnostic["required_bytes"],
+        MIN_FREE + large.len() as u64,
+        "the file's bytes plus min_free: {diagnostic}"
+    );
+    assert_eq!(diagnostic["min_free_bytes"], MIN_FREE, "{diagnostic}");
+    assert!(
+        recording.steers().iter().all(|(_, t)| t == &first),
+        "the large text was not sent"
+    );
+    // Space returns: the same input_id is delivered once, its file written once, no second user block.
+    faults.set_available(Some(1 << 30));
+    world.wait(
+        &format!("SELECT state FROM input_queue WHERE input_id='{large_id}'"),
+        "DELIVERED",
+        WAIT,
+    )?;
+    let steers = recording.steers();
+    assert_eq!(steers.len(), 2, "{steers:?}");
+    assert!(
+        steers[1].1.contains("读取该文件"),
+        "the reference, not the text"
+    );
+    assert_eq!(
+        world.query(&format!(
+            "SELECT count(*) FROM receipts WHERE message_id='{large_id}'"
+        ))?,
+        "1",
+        "delivered once"
+    );
+    assert_eq!(
+        world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
+        "2",
+        "still one block per input"
+    );
+    let files = std::fs::read_dir(
+        world
+            .project()
+            .join(".hoh/attempts")
+            .join(hoh_core::layout::component(&world.query(
+                "SELECT attempt_id FROM attempts WHERE task_id='T1'",
+            )?))
+            .join("inputs"),
+    )?
+    .count();
+    assert_eq!(files, 1, "one file, for the large input");
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
+/// A world with run R RUNNING and task T1 READY for the developer, the STEER inputs `texts` QUEUED for the developer
+/// (posted to a host without a runner, which has no input loop, then stopped), and the runner host whose
+/// [`RecordingAgent`] will dispatch T1: its prompt carries the inputs (`carry_inputs`). `available` is the space the
+/// store's preflight sees when the runner host starts. Returns the world, the runner host's owner, the recording
+/// agent, the fault seam, the inputs' ids in posting order and the hold ([`DispatchHold`]) on the developer's first
+/// attempt: entered when that attempt was dispatched, while the inputs loop, finding no RUNNING attempt, marks the
+/// inputs `next_attempt` and acknowledges their rows; the test releases it when its fault or hook is in place, so
+/// the prompt path (not a steer) is what carries them.
+#[allow(clippy::type_complexity)]
+fn prompt_attempt<'a>(
+    runtime: &'a tokio::runtime::Runtime,
+    name: &str,
+    agent: &str,
+    texts: &[(&str, &str)],
+    available: Option<u64>,
+) -> R<PromptWorld<'a>> {
+    let world = seeded_developer_world(runtime, name, agent)?;
+    let faults = SpaceFault::new(None);
+    {
+        let mut plain = config(&world);
+        plain.store.faults = faults.clone();
+        let mut host = Owner::start(runtime, plain)?;
+        for (key, text) in texts {
+            let (status, body) = post_input(runtime, &world, host.host(), |rev| {
+                send_input(key, text, Some("developer"), rev)
+            })?;
+            assert_eq!(status, 202, "{key}: {body}");
+        }
+        assert!(host.stop(), "the plain host stopped");
+    }
+    let ids: Vec<String> = (0..texts.len())
+        .map(|i| {
+            world.query(&format!(
+                "SELECT input_id FROM input_queue ORDER BY rowid LIMIT 1 OFFSET {i}"
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    faults.set_available(available);
+    let recording = Arc::new(RecordingAgent::default());
+    let hold = Arc::new(DispatchHold::default());
+    hold.arm();
+    let config = runner_config(
+        &world,
+        &recording,
+        Some(faults.clone()),
+        Some(hold.clone() as Arc<dyn hoh_app::host::HostHooks>),
+    );
+    let host = Owner::start(runtime, config)?;
+    let release = ReleaseDispatchOnDrop(hold.clone());
+    hold.wait_entered(WAIT)?;
+    let quoted = ids
+        .iter()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    world
+        .wait(
+            &format!(
+                "SELECT count(*) FROM outbox WHERE state='ACKED' AND message_id IN ({quoted})"
+            ),
+            &ids.len().to_string(),
+            WAIT,
+        )
+        .map_err(|e| format!("the inputs loop did not acknowledge the inputs: {e}"))?;
+    assert_eq!(
+        world.query("SELECT count(*) FROM input_queue WHERE json_extract(payload_json,'$.boundary')='next_attempt' AND json_extract(payload_json,'$.attempt_id') IS NULL")?,
+        ids.len().to_string(),
+        "the inputs wait for the next attempt, reserved by none"
+    );
+    std::mem::forget(release);
+    Ok(PromptWorld {
+        world,
+        host,
+        recording,
+        faults,
+        ids,
+        hold,
+    })
+}
+
+/// What [`prompt_attempt`] returns; bound in this order so that the owner drops before the world.
+struct PromptWorld<'a> {
+    world: world::World,
+    host: Owner<'a>,
+    recording: Arc<RecordingAgent>,
+    faults: Arc<SpaceFault>,
+    ids: Vec<String>,
+    hold: Arc<DispatchHold>,
+}
+
+/// Holds the developer's first attempt right after its dispatch was acknowledged ([`RunnerPoint::AfterAck`], the
+/// seam of drafting.rs's DraftBarrier): before it reserves inputs, so the inputs loop, finding no RUNNING attempt,
+/// marks the QUEUED inputs `next_attempt` and acknowledges their rows first; the prompt path then carries them.
+/// [`DispatchHold::release`] lets the attempt go on.
+#[derive(Debug, Default)]
+struct DispatchHold {
+    armed: std::sync::atomic::AtomicBool,
+    entered: Mutex<bool>,
+    released: Mutex<bool>,
+    cond: std::sync::Condvar,
+}
+
+impl DispatchHold {
+    fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.cond.notify_all();
+    }
+
+    fn wait_entered(&self, timeout: Duration) -> R {
+        let guard = self.entered.lock().unwrap_or_else(|p| p.into_inner());
+        let (guard, result) = self
+            .cond
+            .wait_timeout_while(guard, timeout, |e| !*e)
+            .unwrap_or_else(|p| p.into_inner());
+        if *guard {
+            Ok(())
+        } else {
+            Err(format!("the attempt was not dispatched within {timeout:?} ({result:?})").into())
+        }
+    }
+}
+
+impl hoh_app::host::HostHooks for DispatchHold {
+    fn runner_of(&self, point: hoh_app::host::RunnerPoint, attempt_id: &str) {
+        use std::sync::atomic::Ordering::SeqCst;
+        // T1's attempt only (any other attempt reaching the point first goes on).
+        if point != hoh_app::host::RunnerPoint::AfterAck
+            || !attempt_id.starts_with("T1/")
+            || !self.armed.swap(false, SeqCst)
+        {
+            return;
+        }
+        let mut entered = self.entered.lock().unwrap_or_else(|p| p.into_inner());
+        *entered = true;
+        self.cond.notify_all();
+        drop(
+            self.cond
+                .wait_while(entered, |_| {
+                    !*self.released.lock().unwrap_or_else(|p| p.into_inner())
+                })
+                .unwrap_or_else(|p| p.into_inner()),
+        );
+    }
+}
+
+struct ReleaseDispatchOnDrop(Arc<DispatchHold>);
+impl Drop for ReleaseDispatchOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// What became of the inputs, the attempts and their outbox rows, with what the fake recorded: a failure's detail.
+fn dump(world: &world::World, recording: &RecordingAgent, ids: &[String]) -> String {
+    let quoted = ids
+        .iter()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let rows = |sql: String| {
+        python(
+            &db(&world.project()),
+            "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print([tuple(r) for r in c.execute(sys.stdin.read()).fetchall()])",
+            &sql,
+        )
+        .unwrap_or_else(|e| format!("query failed: {e}"))
+    };
+    format!(
+        "input_queue={}\nattempts={}\noutbox={}\nevents={}\nsteers={:?}\nprompts={:?}",
+        rows(format!(
+            "SELECT input_id,state,json_extract(payload_json,'$.boundary'),json_extract(payload_json,'$.attempt_id'),json_extract(payload_json,'$.reason') FROM input_queue WHERE input_id IN ({quoted})"
+        )),
+        rows("SELECT attempt_id,state,failure_reason FROM attempts WHERE task_id='T1'".to_owned()),
+        rows(format!(
+            "SELECT message_id,state,last_error FROM outbox WHERE message_id IN ({quoted})"
+        )),
+        rows(format!(
+            "SELECT kind,json_extract(payload_json,'$.input_id'),json_extract(payload_json,'$.reason') FROM events WHERE kind IN ('input.reserved','input.delivered','input.rejected','input.released','runner.diagnostic','attempt.start_refused') AND (json_extract(payload_json,'$.input_id') IN ({quoted}) OR kind='attempt.start_refused') ORDER BY seq"
+        )),
+        recording.steers(),
+        recording
+            .prompts()
+            .iter()
+            .map(|(a, inputs)| {
+                (
+                    a.clone(),
+                    inputs
+                        .iter()
+                        .map(|i| i["text"].as_str().map(|t| t.len()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The `STORAGE_LOW_SPACE` diagnostic of `input_id`'s runner.diagnostic event, as JSON.
+fn low_space_diagnostic(world: &world::World, input_id: &str) -> R<Value> {
+    let diagnostic = python(
+        &db(&world.project()),
+        "import sqlite3,sys; r=sqlite3.connect(sys.argv[1]).execute(sys.stdin.read()).fetchone(); print(r[0] if r else '')",
+        &format!(
+            "SELECT payload_json FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.input_id')='{input_id}' AND json_extract(payload_json,'$.reason')='STORAGE_LOW_SPACE'"
+        ),
+    )?;
+    Ok(serde_json::from_str(&diagnostic)?)
+}
+
+#[test]
+fn the_prompt_carries_an_inline_text_as_itself_and_a_file_text_as_its_reference_once_after_low_space()
+-> R {
+    use hoh_agents::input_budget::{INLINE_TEXT_LIMIT, REFERENCE_LIMIT};
+    let runtime = runtime()?;
+    let inline = "i".repeat(INLINE_TEXT_LIMIT);
+    let large = "p".repeat(MIB);
+    let PromptWorld {
+        world,
+        mut host,
+        recording,
+        faults,
+        ids,
+        hold,
+    } = prompt_attempt(
+        &runtime,
+        "s5h-prompt",
+        "claude",
+        &[("inline", &inline), ("large", &large)],
+        Some(ROOM),
+    )?;
+    let _cleanup = Cleanup(recording.clone());
+    let _release = ReleaseDispatchOnDrop(hold.clone());
+    let (inline_id, large_id) = (ids[0].clone(), ids[1].clone());
+    // The attempt goes on under low space.
+    hold.release();
+    assert_eq!(
+        world.query("SELECT count(*) FROM input_queue WHERE state='QUEUED'")?,
+        "2",
+        "accepted, queued for the next attempt of the developer"
+    );
+    // Low space before the file: the attempt is dispatched (its small context object fits in the room left over
+    // min_free) but does not start (its prompt carried nothing), the input stays QUEUED with its diagnostic, and
+    // nothing is DELIVERED or APPLIED. (With no room at all over min_free the dispatch itself fails on its context
+    // object, as before this change: M4-T03's STORAGE_LOW_SPACE on the tick, the task waiting, no input diagnostic.)
+    world.wait(
+        &format!(
+            "SELECT count(*) FROM events WHERE kind='runner.diagnostic' AND json_extract(payload_json,'$.input_id')='{large_id}' AND json_extract(payload_json,'$.reason')='STORAGE_LOW_SPACE'"
+        ),
+        "1",
+        WAIT,
+    )
+    .map_err(|e| format!("no low-space diagnostic: {e}\n{}", dump(&world, &recording, &ids)))?;
+    assert_eq!(
+        world.query(&format!(
+            "SELECT state FROM input_queue WHERE input_id='{large_id}'"
+        ))?,
+        "QUEUED",
+        "never DELIVERED or APPLIED under low space: {}",
+        dump(&world, &recording, &ids)
+    );
+    assert_eq!(
+        world.query("SELECT count(*) FROM input_queue WHERE state IN ('DELIVERED','APPLIED')")?,
+        "0"
+    );
+    assert!(
+        recording.prompts().is_empty(),
+        "no attempt started under low space: {:?}",
+        recording
+            .prompts()
+            .iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    );
+    let failure = world.query(
+        "SELECT failure_reason FROM attempts WHERE task_id='T1' AND state<>'RUNNING' ORDER BY rowid LIMIT 1",
+    )?;
+    assert!(
+        failure.contains("STORAGE_LOW_SPACE"),
+        "the attempt ended transient on it: {failure}"
+    );
+    let diagnostic = low_space_diagnostic(&world, &large_id)?;
+    assert_eq!(diagnostic["available_bytes"], ROOM, "{diagnostic}");
+    assert_eq!(
+        diagnostic["required_bytes"],
+        MIN_FREE + large.len() as u64,
+        "the file's bytes plus min_free: {diagnostic}"
+    );
+    assert_eq!(diagnostic["min_free_bytes"], MIN_FREE, "{diagnostic}");
+    // Space returns: the next attempt's prompt carries both inputs, once.
+    faults.set_available(Some(1 << 30));
+    world.wait(
+        "SELECT count(*) FROM attempts WHERE task_id='T1' AND state='RUNNING'",
+        "1",
+        WAIT,
+    )?;
+    let attempt =
+        world.query("SELECT attempt_id FROM attempts WHERE task_id='T1' AND state='RUNNING'")?;
+    let carried = recording
+        .prompt_of(&attempt)
+        .ok_or("the running attempt's start was not recorded")?;
+    assert_eq!(carried.len(), 2, "{carried:?}");
+    assert_eq!(carried[0]["input_id"], inline_id, "{carried:?}");
+    assert_eq!(carried[0]["text"], inline, "the inline text as itself");
+    assert_eq!(carried[1]["input_id"], large_id, "{carried:?}");
+    let reference = carried[1]["text"].as_str().ok_or("the reference")?;
+    assert!(
+        reference.len() <= REFERENCE_LIMIT,
+        "the reference is at most 16 KiB: {}",
+        reference.len()
+    );
+    assert!(reference.contains("读取该文件"), "{reference}");
+    assert_eq!(carried[1]["file"]["bytes"], MIB, "{carried:?}");
+    assert_eq!(
+        carried[1]["file"]["sha256"],
+        sha256(large.as_bytes()),
+        "{carried:?}"
+    );
+    let path = Path::new(carried[1]["file"]["path"].as_str().ok_or("the path")?);
+    assert_eq!(
+        path,
+        &project_inputs(&world, &attempt)
+            .join(format!("{}.txt", hoh_core::layout::component(&large_id))),
+        "the file in the attempt's readable root, named by its input"
+    );
+    let seen = base_fixture_reads(path, &large)?;
+    assert_eq!(seen, sha256(large.as_bytes()));
+    assert!(reference.contains(&seen), "{reference}");
+    // Both inputs delivered once, one user block each, nothing carried twice.
+    assert_eq!(
+        world.query(&format!(
+            "SELECT state FROM input_queue WHERE input_id='{large_id}'"
+        ))?,
+        "DELIVERED"
+    );
+    assert_eq!(
+        world.query(&format!(
+            "SELECT state FROM input_queue WHERE input_id='{inline_id}'"
+        ))?,
+        "DELIVERED"
+    );
+    assert_eq!(
+        world.query("SELECT count(*) FROM input_queue")?,
+        "2",
+        "no second input for a retry"
+    );
+    assert_eq!(
+        world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
+        "2",
+        "still one block per input"
+    );
+    assert_eq!(
+        std::fs::read_dir(project_inputs(&world, &attempt))?.count(),
+        1,
+        "one file"
+    );
+    assert_eq!(
+        recording
+            .prompts()
+            .iter()
+            .filter(|(id, _)| id == &attempt)
+            .count(),
+        1,
+        "the running attempt started once"
+    );
+    // Every text the adapter receives stays under the reader's 1 MiB limit.
+    let budget_agent = hoh_core::config::Agent::named("claude").unwrap();
+    for text in [inline.as_str(), reference] {
+        let frame = hoh_agents::input_budget::frame_bytes(budget_agent, text);
+        assert!(
+            frame < hoh_agents::frame::FRAME_LIMIT,
+            "{frame} bytes of frame"
+        );
+    }
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
+/// The `inputs` directory of `attempt`'s readable root.
+fn project_inputs(world: &world::World, attempt: &str) -> PathBuf {
+    world
+        .project()
+        .join(".hoh/attempts")
+        .join(hoh_core::layout::component(attempt))
+        .join("inputs")
+}
+
+/// Fault injection through the debug-only seam (CR-028 §5.1: fault injection runs in the debug libtest only).
+#[cfg(debug_assertions)]
+#[test]
+fn an_unreadable_file_or_a_digest_mismatch_rejects_the_input_explicitly() -> R {
+    for case in ["digest", "unreadable"] {
+        let runtime = runtime()?;
+        let (world, mut host, recording) = running_attempt(
+            &runtime,
+            &format!("s5h-reject-{case}"),
+            "claude",
+            None,
+            None,
+        )?;
+        let _cleanup = Cleanup(recording.clone());
+        host.host()
+            .debug_before_input_file_verify(move |path| match case {
+                "digest" => {
+                    let mut bytes = std::fs::read(path).unwrap();
+                    bytes[0] = b'X';
+                    std::fs::write(path, bytes).unwrap();
+                }
+                _ => {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+                    permissions.set_mode(0o000);
+                    std::fs::set_permissions(path, permissions).unwrap();
+                }
+            });
+        let large = "r".repeat(MIB);
+        let (status, body) = post_input(&runtime, &world, host.host(), |rev| {
+            send_input("large", &large, Some("developer"), rev)
+        })?;
+        assert_eq!(status, 202, "{case}: {body}");
+        let large_id = world.query("SELECT input_id FROM input_queue ORDER BY rowid LIMIT 1")?;
+        world.wait(
+            &format!("SELECT state FROM input_queue WHERE input_id='{large_id}'"),
+            "REJECTED",
+            WAIT,
+        )?;
+        let reason = world.query(&format!(
+            "SELECT json_extract(payload_json,'$.reason') FROM input_queue WHERE input_id='{large_id}'"
+        ))?;
+        let want = match case {
+            "digest" => "INPUT_FILE_DIGEST_MISMATCH",
+            _ => "INPUT_FILE_UNREADABLE",
+        };
+        assert_eq!(reason, want, "{case}");
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM events WHERE kind='input.rejected' AND json_extract(payload_json,'$.input_id')='{large_id}' AND json_extract(payload_json,'$.reason')='{want}'"
+            ))?,
+            "1",
+            "{case}: the rejection is an event with its reason"
+        );
+        assert_eq!(
+            world
+                .query("SELECT count(*) FROM input_queue WHERE state IN ('DELIVERED','APPLIED')")?,
+            "0",
+            "{case}: nothing delivered"
+        );
+        assert!(
+            recording.steers().is_empty(),
+            "{case}: the agent was sent nothing"
+        );
+        assert_eq!(
+            world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
+            "1",
+            "{case}: the user block stays"
+        );
+        assert!(host.stop(), "the host stopped");
+    }
+    Ok(())
+}
+
+/// The same two refusals on the prompt path: a reserved input whose file cannot be read back, or is not the
+/// text's, is rejected by name and its attempt ends on it; nothing is carried or sent.
+#[cfg(debug_assertions)]
+#[test]
+fn an_unreadable_file_or_a_digest_mismatch_rejects_a_prompt_carried_input_explicitly() -> R {
+    for case in ["digest", "unreadable"] {
+        let runtime = runtime()?;
+        let large = "r".repeat(MIB);
+        let PromptWorld {
+            world,
+            mut host,
+            recording,
+            faults: _faults,
+            ids,
+            hold,
+        } = prompt_attempt(
+            &runtime,
+            &format!("s5h-prompt-reject-{case}"),
+            "claude",
+            &[("large", &large)],
+            None,
+        )?;
+        let _cleanup = Cleanup(recording.clone());
+        let _release = ReleaseDispatchOnDrop(hold.clone());
+        let large_id = ids[0].clone();
+        host.host()
+            .debug_before_input_file_verify(move |path| match case {
+                "digest" => {
+                    let mut bytes = std::fs::read(path).unwrap();
+                    bytes[0] = b'X';
+                    std::fs::write(path, bytes).unwrap();
+                }
+                _ => {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+                    permissions.set_mode(0o000);
+                    std::fs::set_permissions(path, permissions).unwrap();
+                }
+            });
+        // The attempt goes on: it reserves the input and finds its file changed or unreadable.
+        hold.release();
+        world
+            .wait(
+                &format!("SELECT state FROM input_queue WHERE input_id='{large_id}'"),
+                "REJECTED",
+                WAIT,
+            )
+            .map_err(|e| format!("not rejected: {e}\n{}", dump(&world, &recording, &ids)))?;
+        let want = match case {
+            "digest" => "INPUT_FILE_DIGEST_MISMATCH",
+            _ => "INPUT_FILE_UNREADABLE",
+        };
+        let reason = world.query(&format!(
+            "SELECT json_extract(payload_json,'$.reason') FROM input_queue WHERE input_id='{large_id}'"
+        ))?;
+        assert_eq!(reason, want, "{case}");
+        assert_eq!(
+            world.query(&format!(
+                "SELECT count(*) FROM events WHERE kind='input.rejected' AND json_extract(payload_json,'$.input_id')='{large_id}' AND json_extract(payload_json,'$.reason')='{want}'"
+            ))?,
+            "1",
+            "{case}: the rejection is an event with its reason"
+        );
+        assert_eq!(
+            world
+                .query("SELECT count(*) FROM input_queue WHERE state IN ('DELIVERED','APPLIED')")?,
+            "0",
+            "{case}: nothing delivered"
+        );
+        // No prompt carries it (a later attempt of T1 may start without it: the input is rejected for good).
+        assert!(
+            recording
+                .prompts()
+                .iter()
+                .all(|(_, inputs)| inputs.iter().all(|i| i["input_id"] != large_id)),
+            "{case}: no prompt carries it: {:?}",
+            recording.prompts()
+        );
+        assert!(
+            recording.steers().is_empty(),
+            "{case}: the agent was sent nothing"
+        );
+        let failure = world.query(
+            "SELECT failure_reason FROM attempts WHERE task_id='T1' AND state<>'RUNNING' ORDER BY rowid LIMIT 1",
+        )?;
+        assert!(
+            failure.contains(want),
+            "{case}: the attempt ended on it: {failure}"
+        );
+        assert_eq!(
+            world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
+            "1",
+            "{case}: the user block stays"
+        );
+        assert!(host.stop(), "the host stopped");
+    }
+    Ok(())
+}
+
+/// The owner on the two paths a test can end without stopping its host itself (DC-ATTACH-HOST's two red cases):
+/// after a panic and after an `Err`, the project is free at once (the stop ran in `Drop`, awaited), so the next
+/// host starts without waiting for a lock a winding-down host would still hold.
+#[test]
+fn a_panic_or_an_error_after_the_host_started_leaves_the_project_free_after_the_owner_drops() -> R {
+    let runtime = runtime()?;
+    let world = seeded_world(&runtime, "s5h-owner")?;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> R<()> {
+        let host = Owner::start(&runtime, config(&world))?;
+        let _ = host.host().port;
+        panic!("after the host started");
+    }));
+    assert!(panicked.is_err(), "the path panics");
+    let started = std::time::Instant::now();
+    let mut host = Owner::start(&runtime, config(&world))?;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the next start waited {:?}: the stopped host still held the project",
+        started.elapsed()
+    );
+    assert!(host.stop(), "the host stopped");
+    let failed: R<()> = (|| {
+        let host = Owner::start(&runtime, config(&world))?;
+        let _ = host.host().port;
+        Err("after the host started".into())
+    })();
+    assert_eq!(
+        failed.unwrap_err().to_string(),
+        "after the host started",
+        "the path returns Err"
+    );
+    let mut host = Owner::start(&runtime, config(&world))?;
+    assert!(host.stop(), "the host stopped");
+    Ok(())
+}
+
+#[test]
+fn two_inputs_with_the_same_text_keep_two_blocks_and_a_replayed_input_id_keeps_one() -> R {
+    let runtime = runtime()?;
+    let world = seeded_world(&runtime, "s5h-duplicates")?;
+    let mut host = Owner::start(&runtime, config(&world))?;
+    // Over the public copy's 16 KiB inline limit, so each input has a segment of its own.
+    let text = "the same text, twice\n".repeat(1000);
+    assert!(text.len() > 16 * KIB);
+    let request = |key: &str, revision: i64| {
+        json!({
+            "schema_version": "1.0", "command_id": format!("c-{key}"), "idempotency_key": format!("k-{key}"),
+            "run_id": "R", "expected_revision": revision, "kind": "SendInput",
+            "payload": {"text": text, "target_role": null, "input_kind": "REPLY"}
+        })
+    };
+    let (status, first, a) = post_command(&runtime, &world, host.host(), |rev| request("a", rev))?;
+    assert_eq!(status, 202, "{first}");
+    let (status, second, _b) =
+        post_command(&runtime, &world, host.host(), |rev| request("b", rev))?;
+    assert_eq!(status, 202, "{second}");
+    // Two inputs with the same text: two user blocks, two segments (not deduplicated by content).
+    assert_eq!(
+        world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
+        "2"
+    );
+    assert_eq!(
+        world.query("SELECT count(*) FROM public_input_blocks")?,
+        "2"
+    );
+    let segments =
+        world.query("SELECT count(*) FROM public_segments WHERE input_id IS NOT NULL")?;
+    assert_eq!(segments, "2", "one segment per input, same bytes allowed");
+    assert_eq!(world.query("SELECT count(*) FROM input_queue")?, "2");
+    // Reopen: a new host on the same store, the same request replayed (same idempotency key, same bytes).
+    assert!(host.stop(), "the first host stopped");
+    let mut host = Owner::start(&runtime, config(&world))?;
+    // The same bytes as the first acceptance, at its own (now stale) revision: a replay, not a new command.
+    let (status, replayed) = runtime.block_on(world::exchange(
+        host.host(),
+        "POST",
+        "/v1/commands",
+        Some(&a),
+    ))?;
+    assert_eq!(status, 202, "{replayed}");
+    assert_eq!(
+        replayed, first,
+        "the replay is the first answer, byte for byte"
+    );
+    assert_eq!(
+        world.query("SELECT count(*) FROM events WHERE kind='public.message'")?,
+        "2",
+        "the replayed input_id adds no block"
+    );
+    assert_eq!(
+        world.query("SELECT count(*) FROM public_input_blocks")?,
+        "2"
+    );
+    assert_eq!(
+        world.query("SELECT count(*) FROM public_segments WHERE input_id IS NOT NULL")?,
+        "2",
+        "no second segment for the replayed input"
+    );
+    assert_eq!(world.query("SELECT count(*) FROM input_queue")?, "2");
+    assert!(host.stop(), "the host stopped");
     Ok(())
 }

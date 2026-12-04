@@ -56,6 +56,27 @@ fn receipt(
     .map_err(sqlite_error)?;
     Ok(reply)
 }
+/// [`receipt`] for an input whose reservation already answered (one receipt per consumer and message: the
+/// reservation's "ack" becomes the attempt's answer).
+fn replace_receipt(
+    tx: &Transaction<'_>,
+    row: &InputRow,
+    now: std::time::SystemTime,
+) -> Result<String, PersistError> {
+    let reply = json!({"message_id":row.input_id,"kind":if row.state==InputState::Rejected {"rejected"} else {"ack"},"reason":row.payload.get("reason"),"input_sha256":fingerprint(row)}).to_string();
+    tx.execute(
+        "UPDATE receipts SET applied_at=?3, result_json=?4 WHERE consumer=?1 AND message_id=?2",
+        params![
+            row.target_role.as_deref().unwrap_or("commander"),
+            row.input_id,
+            crate::time::rfc3339_utc(now),
+            reply
+        ],
+    )
+    .map_err(sqlite_error)?;
+    Ok(reply)
+}
+
 fn previous(tx: &Transaction<'_>, id: &str, role: &str) -> Result<Option<String>, PersistError> {
     let stored: Option<String> = tx
         .query_row(
@@ -196,11 +217,18 @@ pub(in super::super) fn route(
             let Some(mut row) = read_input(&tx, input_id)? else {
                 return Ok(result);
             };
-            if let Some(reply) = previous(
+            // A reservation's receipt (InputRouting::Take: prompt preparation, the input still QUEUED for this
+            // attempt) is not a settled delivery: the reserving attempt's own answer settles it (M4-T07 S5h,
+            // AC-015-03: a file the attempt could not make or read back rejects the input by name). Any other
+            // receipt belongs to a settled delivery, and this Finish is its replay (ADR-036).
+            let reserved_here =
+                row.state == InputState::Queued && row.payload["attempt_id"] == *attempt;
+            let settled = previous(
                 &tx,
                 input_id,
                 row.target_role.as_deref().unwrap_or("commander"),
-            )? {
+            )?;
+            if let Some(reply) = settled.clone().filter(|_| !reserved_here) {
                 result.reply = Some(reply);
                 return Ok(result);
             }
@@ -239,7 +267,12 @@ pub(in super::super) fn route(
                     InputOutcome::Rejected(why) => reject(&tx, &mut row, why, ctx)?,
                 }
             }
-            result.reply = Some(receipt(&tx, &row, std::time::SystemTime::now())?);
+            let now = std::time::SystemTime::now();
+            result.reply = Some(if settled.is_some() {
+                replace_receipt(&tx, &row, now)?
+            } else {
+                receipt(&tx, &row, now)?
+            });
         }
         InputRouting::Take { attempt } => {
             let identity:Option<(String,String,i64,i64,String)>=tx.query_row("SELECT t.run_id,t.role,a.role_epoch,a.rowid,a.state FROM attempts a JOIN tasks t USING(task_id) WHERE a.attempt_id=?1",params![attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(sqlite_error)?;

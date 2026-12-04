@@ -566,6 +566,84 @@ async fn unstarted_input_is_returned(reason: &str, reopen: bool) -> R {
 async fn test_017_02_unstarted_input_survives_start_refusal() -> R {
     unstarted_input_is_returned("SPAWN", false).await
 }
+
+/// M4-T07 S5h (AC-015-03): an input an attempt reserved for its prompt (Take), whose file the attempt could not
+/// make or read back, is rejected by the attempt's own Finish: its reservation receipt becomes the rejection, a
+/// replayed Finish is that answer, and the attempt's end does not release it back to QUEUED.
+#[tokio::test]
+async fn a_reserved_input_the_attempt_refuses_is_rejected_by_name_and_not_released() -> R {
+    use crate::lifecycle::AttemptState;
+    use crate::persistence::{AttemptFacts, AttemptMove, InputOutcome, InputRouting};
+    let dir = tempfile::Builder::new()
+        .prefix("m4t07-reserved-refused-")
+        .tempdir()?;
+    let (store, path) = open(&dir)?;
+    routed_world(&path)?;
+    store.enqueue_input(steer("I1")).await?;
+    Connection::open(&path)?.execute_batch("UPDATE attempts SET state='SETTLED' WHERE attempt_id='A1';
+        INSERT INTO attempts(attempt_id,task_id,state,session_id,role_epoch,host_epoch,config_revision) VALUES ('A2','T','STARTING','sd',1,1,1);")?;
+    let taken = store
+        .route_input(InputRouting::Take {
+            attempt: "A2".into(),
+        })
+        .await?
+        .inputs;
+    assert_eq!(taken.len(), 1);
+    let receipt: String = Connection::open(&path)?.query_row(
+        "SELECT result_json FROM receipts WHERE consumer='developer' AND message_id='I1'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        receipt.contains("\"kind\":\"ack\""),
+        "the reservation's receipt: {receipt}"
+    );
+    let finish = InputRouting::Finish {
+        input_id: "I1".into(),
+        attempt: "A2".into(),
+        outcome: InputOutcome::Rejected("INPUT_FILE_DIGEST_MISMATCH".into()),
+    };
+    let first = store.route_input(finish.clone()).await?.reply;
+    assert!(
+        first.as_deref().is_some_and(
+            |r| r.contains("\"kind\":\"rejected\"") && r.contains("INPUT_FILE_DIGEST_MISMATCH")
+        ),
+        "{first:?}"
+    );
+    let input = store.reader()?.input("I1")?.ok_or("input")?;
+    assert_eq!(input.state, InputState::Rejected);
+    assert_eq!(input.payload["reason"], "INPUT_FILE_DIGEST_MISMATCH");
+    // One receipt, now the rejection; a replayed Finish is the same answer.
+    let receipts: i64 = Connection::open(&path)?.query_row(
+        "SELECT count(*) FROM receipts WHERE consumer='developer' AND message_id='I1'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(receipts, 1);
+    assert_eq!(store.route_input(finish).await?.reply, first);
+    // The attempt's transient end releases only what is still reserved: the rejected input stays rejected.
+    store
+        .move_attempt(AttemptMove {
+            attempt_id: "A2".into(),
+            from: AttemptState::Starting,
+            to: AttemptState::Failed,
+            facts: AttemptFacts {
+                failure_reason: Some("INPUT_FILE_DIGEST_MISMATCH".into()),
+                ..Default::default()
+            },
+        })
+        .await?;
+    store.settle_ended_inputs("p1").await?;
+    let input = store.reader()?.input("I1")?.ok_or("input")?;
+    assert_eq!(input.state, InputState::Rejected);
+    let rejected: i64 = Connection::open(&path)?.query_row(
+        "SELECT count(*) FROM events WHERE kind='input.rejected' AND json_extract(payload_json,'$.input_id')='I1' AND json_extract(payload_json,'$.reason')='INPUT_FILE_DIGEST_MISMATCH'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(rejected, 1);
+    Ok(())
+}
 #[tokio::test]
 async fn test_017_02_unstarted_input_survives_prompt_budget_refusal() -> R {
     unstarted_input_is_returned("CONTEXT_BUDGET", false).await
