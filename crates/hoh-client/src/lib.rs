@@ -49,9 +49,9 @@ mod stderr;
 pub mod timeline;
 mod tui;
 
-/// REQ-015's input models (M4-T07 S0), pure and not yet part of the Workspace. They are declared here rather than from
-/// `tui.rs`, which M4-T02 is changing (and the static scan refuses `#[path]`): the slice that wires them in (S1) moves
-/// their files into `tui/` and declares them there.
+/// REQ-015's pure input models. M4-T07 S1 wires the editor and submit guard into the Workspace;
+/// their public paths stay stable for the decoder and test consumers. The measured viewport
+/// belongs to M4-T07 S4; the bounded paste accumulator is also wired during S1.
 pub mod input_model {
     pub mod guard;
     pub mod multiline;

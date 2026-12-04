@@ -1,6 +1,6 @@
-//! The multi-line input editor of REQ-015 (CR-028 §4 "多行输入", docs/03 "键盘与终端"). It stands beside the
-//! single-line editor the Workspace draws today (`tui/editor.rs`, unchanged); the slice that wires it into the
-//! Workspace (M4-T07 S1) puts it in that one's place.
+//! The multi-line input editor of REQ-015 (CR-028 §4 "多行输入", docs/03 "键盘与终端"). The Workspace's
+//! `tui/editor.rs` delegates content edits here and shows the cursor's logical line in its existing input row.
+//! M4-T07 S4 supplies the measured viewport layout.
 //!
 //! - The text is stored with LF line breaks only: an insert turns CRLF and a lone CR into LF, and [`new_line`] (the
 //!   Ctrl+J key, the only key that breaks a line) inserts LF. A paste keeps its line breaks.

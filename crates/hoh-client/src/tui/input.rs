@@ -5,18 +5,24 @@
 //! TUI loop instead waits in poll(2) itself and reads only what poll said is there; this decoder turns those bytes
 //! into the same `Event`s crossterm's parser gives for the keys the Workspace uses, and never waits.
 
+use crate::input_model::{
+    multiline::InputTooLarge,
+    paste::{Outcome, Paste, Step},
+};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 const ESC: u8 = 0x1b;
 const PASTE_START: &[u8] = b"\x1b[200~";
-const PASTE_END: &[u8] = b"\x1b[201~";
+#[cfg(test)]
+const PASTE_END: &[u8] = crate::input_model::paste::END_MARKER;
 
 /// Bytes read from the terminal, not yet decoded.
 #[derive(Debug, Default)]
 pub struct Decoder {
     buf: Vec<u8>,
-    /// While a paste is unfinished: how much of `buf` has been searched for its end marker (M1T08R-18).
-    searched: usize,
+    /// Body and split end-marker state are bounded by S0's accumulator, not retained in buf.
+    paste: Option<Paste>,
+    paste_error: Option<InputTooLarge>,
 }
 
 /// What the bytes not yet decoded wait for, which says how long the loop waits for more (M1T08R-20).
@@ -44,7 +50,21 @@ impl Decoder {
         self.buf.extend_from_slice(bytes);
     }
 
+    /// Logical retained paste bytes, observed only by debug PTY diagnostics (not an RSS measurement).
+    #[cfg(any(test, debug_assertions))]
+    pub fn paste_held(&self) -> Option<usize> {
+        self.paste.as_ref().map(Paste::held)
+    }
+
+    /// A refused paste is reported before any following key is decoded.
+    pub fn take_paste_error(&mut self) -> Option<InputTooLarge> {
+        self.paste_error.take()
+    }
+
     pub fn pending(&self) -> Pending {
+        if self.paste.is_some() {
+            return Pending::Sequence;
+        }
         match self.buf.as_slice() {
             [] => Pending::Nothing,
             [ESC] => Pending::Esc,
@@ -56,8 +76,16 @@ impl Decoder {
     /// is the Esc key, ESC and one byte are Alt with that key, and a longer unfinished sequence is dropped. An
     /// unfinished paste or UTF-8 character keeps waiting for its rest.
     pub fn next(&mut self, idle: bool) -> Option<Event> {
+        if self.paste_error.is_some() {
+            return None;
+        }
         loop {
+            if self.paste.is_some() {
+                return self.paste();
+            }
             if self.buf.starts_with(PASTE_START) {
+                self.buf.drain(..PASTE_START.len());
+                self.paste = Some(Paste::default());
                 return self.paste();
             }
             match front(&self.buf) {
@@ -86,25 +114,27 @@ impl Decoder {
         }
     }
 
-    /// The bracketed paste at the front once its end marker is there. Only bytes not searched before are searched,
-    /// from a marker's length back so that a marker split between reads is found.
+    /// Feed each newly read byte once. An oversized paste is discarded through its end
+    /// marker; following bytes stay in buf and cannot be mistaken for that refused body.
     fn paste(&mut self) -> Option<Event> {
-        let from = self
-            .searched
-            .saturating_sub(PASTE_END.len() - 1)
-            .max(PASTE_START.len());
-        let Some(at) = self.buf[from..]
-            .windows(PASTE_END.len())
-            .position(|w| w == PASTE_END)
-        else {
-            self.searched = self.buf.len();
-            return None;
-        };
-        let end = from + at;
-        let text = String::from_utf8_lossy(&self.buf[PASTE_START.len()..end]).into_owned();
-        self.buf.drain(..end + PASTE_END.len());
-        self.searched = 0;
-        Some(Event::Paste(text))
+        let step = self.paste.as_mut()?.feed(&self.buf);
+        match step {
+            Step::More => {
+                self.buf.clear();
+                None
+            }
+            Step::Done { used, outcome } => {
+                self.buf.drain(..used);
+                self.paste = None;
+                match outcome {
+                    Outcome::Text(text) => Some(Event::Paste(text)),
+                    Outcome::TooLarge(error) => {
+                        self.paste_error = Some(error);
+                        None
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -523,10 +553,7 @@ mod tests {
         d.feed("草\x1b[201".as_bytes());
         assert_eq!(d.next(false), None);
         d.feed(b"~x");
-        assert_eq!(
-            d.next(false),
-            Some(Event::Paste("line one\r\n草".to_owned()))
-        );
+        assert_eq!(d.next(false), Some(Event::Paste("line one\n草".to_owned())));
         assert_eq!(d.next(false), Some(k(KeyCode::Char('x'), N)));
         // The next paste is searched from its own start.
         d.feed(b"\x1b[200~z\x1b[201~");
@@ -785,11 +812,10 @@ mod tests {
         );
     }
 
-    /// A paste arriving in reads of 4 KiB is searched for its end marker once, not again from its start on every read
-    /// (M1T08R-18): 4 MiB takes well under a second even in a debug build, where searching it afresh each read takes
-    /// over ten.
+    /// A paste arriving in reads of 4 KiB is scanned once (M1T08R-18), keeping its time bound.
+    /// REQ-015 refuses the 4 MiB body whole instead of accepting the old unbounded body.
     #[test]
-    fn a_long_paste_in_pieces_is_searched_once() {
+    fn a_long_paste_in_pieces_is_scanned_once_and_refused_whole() {
         let body = "p".repeat(4 << 20);
         let mut d = Decoder::default();
         let started = std::time::Instant::now();
@@ -801,11 +827,34 @@ mod tests {
         d.feed(PASTE_END);
         let pasted = d.next(false);
         let took = started.elapsed();
-        assert_eq!(
-            pasted.map(|e| matches!(e, Event::Paste(t) if t == body)),
-            Some(true)
-        );
+        assert_eq!(pasted, None, "oversized body is refused whole");
+        assert_eq!(d.take_paste_error(), Some(InputTooLarge));
+        assert_eq!(d.pending(), Pending::Nothing);
         assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    }
+
+    #[test]
+    fn s1_refused_paste_preserves_the_same_read_key_after_a_split_end_marker() {
+        let mut d = Decoder::default();
+        d.feed(PASTE_START);
+        for _ in 0..257 {
+            d.feed(&[b'x'; 4096]);
+            assert_eq!(d.next(false), None);
+            assert_eq!(d.pending(), Pending::Sequence);
+            assert!(d.paste_held().unwrap() <= crate::input_model::paste::HELD_LIMIT);
+        }
+        d.feed(b"\r/resume\r\x03\x1b[20");
+        assert_eq!(
+            d.next(true),
+            None,
+            "over-limit body stays paste, including control bytes"
+        );
+        d.feed(b"1~x");
+        assert_eq!(d.next(false), None);
+        assert_eq!(d.take_paste_error(), Some(InputTooLarge));
+        assert_eq!(d.next(false), Some(k(KeyCode::Char('x'), N)));
+        assert_eq!(d.next(false), None);
+        assert_eq!(d.pending(), Pending::Nothing);
     }
 
     /// The keys the submit guard's timing table names are the ones this decoder gives for its writes, the loop

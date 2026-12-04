@@ -1,7 +1,7 @@
 //! The bounded accumulator of one bracketed paste (REQ-015; CR-028 §4: "未完成 paste 最多保留 1 MiB 正文+结束标记的
 //! 6 字节状态，超过即丢弃到结束标记/信号；不得把余字节解释成命令"). The decoder (`tui/input.rs`) hands it the bytes after
-//! a paste's start marker, in whatever pieces they are read; the slice that wires it in (M4-T07 S1) puts it in the
-//! place of the decoder's unbounded paste buffer.
+//! a paste's start marker, in whatever pieces they are read. M4-T07 S1 uses it in place of the decoder's
+//! unbounded paste buffer; the same-read tail stays with the decoder after an explicit whole refusal.
 //!
 //! - It holds at most [`BODY_LIMIT`] bytes of body (CR and CRLF already LF, as the editor stores them) and at most
 //!   the end marker's length of a marker begun at the end of a read: [`HELD_LIMIT`] in all.

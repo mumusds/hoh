@@ -10,6 +10,7 @@
 use super::actions::{ACTIONS, Action};
 use super::editor::{Editor, cells as grapheme_cells};
 use super::history::History;
+use crate::input_model::guard::{self, Edit, Guard};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -1208,6 +1209,7 @@ enum Layer {
 enum Input {
     Key(KeyEvent),
     Paste(String),
+    PasteRefused(crate::input_model::multiline::InputTooLarge),
     Mouse(MouseEvent),
 }
 
@@ -1424,6 +1426,7 @@ pub struct App {
     mode: String,
     mode_cycle: Vec<String>,
     editor: Editor,
+    submit_guard: Guard,
     history: History,
     /// The history entry shown by Up/Down, with the draft from before browsing.
     browsing: Option<(usize, String)>,
@@ -1555,6 +1558,7 @@ impl App {
             mode: DEFAULT_MODE.to_owned(),
             mode_cycle: hoh_core::config::Config::default().ui.mode_cycle,
             editor: Editor::default(),
+            submit_guard: Guard::default(),
             history,
             browsing: None,
             search: None,
@@ -3088,17 +3092,106 @@ impl App {
     /// The only input entry. Keys, pastes and mouse events all arrive here.
     fn dispatch(&mut self, input: Input) -> Option<Exit> {
         self.sync_question_layer();
-        match input {
+        let layer = self.stack.last().copied();
+        let before = self.editor.revision();
+        // History previews are not edits of the accepted draft. Its Enter below explicitly
+        // compares with the draft from before the search; cancellations always end disarmed.
+        let edit = match &input {
+            Input::Paste(_) | Input::PasteRefused(_) => Some(Edit::Paste),
+            Input::Key(key) => match key.code {
+                KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    Some(Edit::NewLine)
+                }
+                KeyCode::Char(_)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    Some(Edit::Insert)
+                }
+                KeyCode::Backspace | KeyCode::Delete => Some(Edit::Delete),
+                KeyCode::Up | KeyCode::Down => Some(Edit::HistoryReplace),
+                _ => None,
+            },
+            Input::Mouse(_) => None,
+        };
+        let escape = matches!(&input, Input::Key(key) if key.code == KeyCode::Esc);
+        let cancelled = matches!(&input, Input::Key(key) if
+            key.code == KeyCode::Esc || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!((layer, key.code),
+                    (Some(Layer::Search), KeyCode::Char('c' | 'g'))
+                    | (Some(Layer::Detach | Layer::Target | Layer::RunPicker), KeyCode::Char('c'))
+                    | (Some(Layer::Palette), KeyCode::Char('p' | 'c')))));
+        let exit = match input {
+            Input::Key(key)
+                if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.submit_guard.step(guard::Input::AltEnter);
+                self.not_sent();
+                None
+            }
+            Input::Key(key)
+                if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
+                self.submit_guard.step(guard::Input::ShiftEnter);
+                None
+            }
             Input::Key(key) => self.dispatch_top(key),
             Input::Paste(text) => {
                 self.paste_top(&text);
+                None
+            }
+            Input::PasteRefused(error) => {
+                self.refusal = Some(error.message().to_owned());
                 None
             }
             Input::Mouse(event) => {
                 self.mouse_top(event);
                 None
             }
+        };
+        if escape {
+            self.submit_guard.step(guard::Input::Esc {
+                layer: layer.is_some(),
+            });
+        } else if cancelled {
+            self.submit_guard.step(guard::Input::LayerCancelled);
+        } else if let Some(kind) = edit
+            && self.search.is_none()
+        {
+            self.confirm_edit(kind, before);
         }
+        if let Some(error) = self.editor.take_error() {
+            self.refusal = Some(error.message().to_owned());
+        }
+        exit
+    }
+
+    fn confirm_edit(&mut self, kind: Edit, before: u64) {
+        self.submit_guard.step(guard::Input::Edit {
+            kind,
+            changed: self.editor.revision() != before,
+        });
+    }
+
+    /// A refused Enter returns keyboard ownership to the editor without changing its text.
+    /// Closing an overlay here is local UI state: no action or control command is invoked.
+    fn not_sent(&mut self) {
+        self.stack.clear();
+        self.search = None;
+        self.slash = None;
+        self.palette = None;
+        self.menu = None;
+        self.picker = None;
+        self.target_picker = None;
+        self.question_choice = None;
+        self.reject_note = None;
+        self.settings = None;
+        self.status_page = false;
+        self.focus_at = None;
+        self.drawer = None;
+        self.pending_drawer_read = None;
+        self.refusal = Some(guard::NOT_SENT_HINT.to_owned());
     }
 
     /// A drawn frame smaller than 2×2. The unset size `(0, 0)` is not tiny, so Ctrl+P still
@@ -3487,9 +3580,11 @@ impl App {
                 self.pop_layer(Layer::Slash);
             }
             KeyCode::Enter => {
+                let before = self.editor.revision();
                 if let Some(command) = self.slash_items().get(selected) {
                     self.editor.set(command);
                 }
+                self.confirm_edit(Edit::PaletteInsert, before);
                 self.slash = None;
                 self.pop_layer(Layer::Slash);
                 self.submit();
@@ -3546,6 +3641,11 @@ impl App {
                 }
             }
             KeyCode::Char('n') if ctrl => self.bump_anchor(),
+            KeyCode::Char('j') if ctrl => {
+                self.editor.insert("\n");
+                self.browsing = None;
+                self.update_slash();
+            }
             KeyCode::Char('r') if ctrl => {
                 self.slash = None;
                 self.pop_layer(Layer::Slash);
@@ -3695,6 +3795,10 @@ impl App {
                 return true;
             }
             KeyCode::Enter => {
+                self.submit_guard.step(guard::Input::Edit {
+                    kind: Edit::HistoryAccept,
+                    changed: search.found.is_some() && self.editor.text() != search.draft,
+                });
                 self.search = None;
                 return true;
             }
@@ -3715,10 +3819,23 @@ impl App {
                 return false;
             }
         }
-        if let Some(text) = search.found.and_then(|i| self.history.entries().get(i)) {
-            self.editor.set(text);
-        }
+        self.preview_history();
         true
+    }
+
+    /// A refused history replacement is not a match the user can accept. The previous
+    /// preview stays intact, but accepting this failed search must not re-arm that preview.
+    fn preview_history(&mut self) {
+        let found = self.search.as_ref().and_then(|search| search.found);
+        if let Some(text) = found.and_then(|i| self.history.entries().get(i)) {
+            self.editor.set(text);
+            if let Some(error) = self.editor.take_error() {
+                if let Some(search) = self.search.as_mut() {
+                    search.found = None;
+                }
+                self.refusal = Some(error.message().to_owned());
+            }
+        }
     }
 
     /// Where a changed query searches from: the current match itself if it still matches, else older ones.
@@ -3734,6 +3851,10 @@ impl App {
     /// (AC-015-04). This handler still does not move a selection or change the editor.
     pub fn mouse(&mut self, event: MouseEvent) {
         self.dispatch(Input::Mouse(event));
+    }
+
+    pub(crate) fn paste_refused(&mut self, error: crate::input_model::multiline::InputTooLarge) {
+        self.dispatch(Input::PasteRefused(error));
     }
 
     fn paste_top(&mut self, text: &str) {
@@ -3780,9 +3901,7 @@ impl App {
         if let Some(search) = self.search.as_mut() {
             search.found = found;
         }
-        if let Some(matched) = found.and_then(|i| self.history.entries().get(i).cloned()) {
-            self.editor.set(&matched);
-        }
+        self.preview_history();
     }
 
     fn mouse_top(&mut self, event: MouseEvent) {
@@ -3791,6 +3910,16 @@ impl App {
     }
 
     fn submit(&mut self) {
+        match self.submit_guard.step(guard::Input::Enter {
+            draft_empty: self.editor.text().trim().is_empty(),
+        }) {
+            guard::Output::Submit => (),
+            guard::Output::NotSent => {
+                self.not_sent();
+                return;
+            }
+            _ => return,
+        }
         if self.editor.text().trim().is_empty() || self.submit_is_in_flight() {
             return;
         }
@@ -4631,6 +4760,9 @@ impl App {
     }
 
     fn ctrl_c(&mut self) {
+        self.submit_guard.step(guard::Input::CtrlC {
+            draft_empty: self.editor.is_empty(),
+        });
         if self.editor.is_empty() {
             self.menu = Some(0);
             self.push_layer(Layer::Detach);
@@ -5802,3 +5934,6 @@ pub(crate) fn trace_summary(trace: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod input_store_tests;
+
+#[cfg(test)]
+mod keyboard_tests;
