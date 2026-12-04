@@ -68,13 +68,15 @@ pub(super) fn load(
         .collect::<Vec<_>>();
     let mut facts = Vec::new();
     // (role, oldest seq) of each binding whose window is full: it covers only its rows from there.
+    // The oldest is the window's minimum seq, not its first row: it does not rest on the row order
+    // the SQL returns (M4T06S3-403).
     let mut covered = Vec::new();
     for binding in &bindings {
         let window = binding_window(conn, *generation, run_id, watermark, binding)?;
         if window.len() == WINDOW
-            && let Some(oldest) = window.first()
+            && let Some(oldest) = window.iter().map(|fact| fact.seq).min()
         {
-            covered.push((binding.role.clone(), oldest.seq));
+            covered.push((binding.role.clone(), oldest));
         }
         facts.extend(window);
     }
