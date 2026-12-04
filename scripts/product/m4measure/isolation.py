@@ -1,30 +1,27 @@
-"""The measurement CPU isolation step of `m4measure exclusive` (C5-FIX2 (b), ADR-042 decision 4b).
+"""The measurement CPU isolation as m4measure sees it: observed, never changed (ADR-042 decision 4b item 7, the lead's
+DC-C5-ISO).
 
 On the reference machine the measured CPUs (0-3 by default) are shared with every other load of the machine, and the
-noise rule (admission.py) counts any unregistered runnable task on them as MEASUREMENT_NOISE. The step takes the
-non-measurement slices off those CPUs for the measurement's duration, at runtime only: once both locks are held and
-before the guardian starts sampling, `sudo -n systemctl set-property --runtime <unit> AllowedCPUs=<the other CPUs>` for
-system.slice and every login session scope (session-*.scope under user.slice), each value read back; after the cleanup
-proof and before the locks go, each unit gets back the AllowedCPUs it had (`AllowedCPUs=` when it had none), read back
-again. The measurement's own units (the work and phase scopes, the guardian, the transient units the measured run
-starts) live in the user manager's slices, which the step never restricts. Every command, value and result is recorded
-in wrapper.json (`cpu_isolation`) and in the guardian's hello.
+noise rule (admission.py) counts any unregistered runnable task on them as MEASUREMENT_NOISE. Taking the other loads
+off those CPUs is an operator step of the step-2 procedure (scripts/dev/measure_isolation.py apply, the measurement,
+then restore; docs/19), never a step of the wrapper, the guardian or the cleanup: a machine change made inside the
+measured wrapper's lifetime turned every death and signal path into a restore obligation (C5FIX-350..354).
 
-Fail closed: without `sudo -n` (it asks for a password, or there is no other CPU) the step is recorded as not applied and
-nothing changes; a failure on one unit restores the units already changed and records the step as not applied. The
-noise rule is the same either way: the step only removes load the rule would otherwise count.
+The wrapper reads, from cgroupfs only, the CPUs of the units outside the measurement once both locks are held (before
+the guardian samples) and again before the locks go, into wrapper.json (`cpu_isolation`): system.slice, every login
+session scope, and the real user manager's slices other than app.slice (where the measurement's own transient units are
+made). Per unit `allowed` is its cpuset.cpus, which AllowedCPUs= sets ('' when unset; None where the cpuset controller
+is not enabled for it, so nothing is set at that level), `effective` the cpuset.cpus.effective of its cgroup or of the
+nearest cgroup above that has one, and `on_measured` whether that shares a measured CPU. The record also says whether
+the operator tool's intent file is present. The noise rule judges as before: the observation only explains a verdict.
 """
 from __future__ import annotations
-import subprocess
+import json, os, time
+from pathlib import Path
 import lifecycle
-import owned
-from deadline import Deadline
-from proc import now
 
-SUDO_S = 15        # one `sudo -n systemctl set-property` (or the `sudo -n true` probe)
-SHOW_S = 15        # one `systemctl show -p AllowedCPUs` readback
 ONLINE = '/sys/devices/system/cpu/online'
-TOOLS = {'sudo': 'sudo', 'systemctl': 'systemctl'}
+MEASUREMENT_SLICE = 'app.slice'   # where systemd-run --user makes the work, phase and guardian units
 
 
 def cpus(text: str) -> set[int]:
@@ -53,101 +50,74 @@ def cpulist(numbers) -> str:
     return ','.join(out)
 
 
-def plan(measured, online: str | None = None) -> dict:
-    """The units to restrict and the CPUs they keep: system.slice and every login session scope found in the cgroup
-    tree, restricted to the online CPUs outside `measured`."""
-    if online is None:
-        with open(ONLINE, encoding='ascii') as f:
-            online = f.read()
-    keep = cpus(online) - set(measured)
-    out = {'measured': cpulist(measured), 'online': cpulist(cpus(online)), 'units': [], 'allowed': None}
-    if not keep:
-        return dict(out, reason='no CPU is left outside the measured ones')
-    root = lifecycle.CGROUP_ROOT
-    sessions = sorted(d.name for d in (root / 'user.slice').glob('user-*.slice/session-*.scope') if d.is_dir())
-    units = (['system.slice'] if (root / 'system.slice').is_dir() else []) + sessions
-    return dict(out, units=units, allowed=cpulist(keep), reason=None if units else 'no slice or session scope found')
-
-
-def tools_in(directory: str) -> dict:
-    """The fixture seam (--isolation-tools DIR): `sudo` and `systemctl` stand-ins from DIR, never the machine's."""
-    return {'sudo': f'{directory}/sudo', 'systemctl': f'{directory}/systemctl'}
-
-
-def _run(argv: list[str], bound: Deadline) -> dict:
+def online() -> str:
+    """The CPUs the cgroup tree has (the root's cpuset.cpus.effective), else the online ones."""
     try:
-        r = owned.run(argv, capture_output=True, text=True, timeout=bound.remaining())
-        return {'argv': argv, 'exit': r.returncode, 'stdout': r.stdout.strip()[-200:], 'stderr': r.stderr.strip()[-500:]}
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {'argv': argv, 'exit': None, 'stdout': '', 'stderr': f'{type(exc).__name__}: {exc}'}
+        return (lifecycle.CGROUP_ROOT / 'cpuset.cpus.effective').read_text().strip()
+    except OSError:
+        return Path(ONLINE).read_text().strip()
 
 
-def show(unit: str, tools: dict) -> dict:
-    return _run([tools['systemctl'], 'show', '-p', 'AllowedCPUs', '--value', unit], Deadline.after(SHOW_S))
-
-
-def set_cpus(unit: str, value: str, tools: dict) -> dict:
-    return _run([tools['sudo'], '-n', tools['systemctl'], 'set-property', '--runtime', unit, f'AllowedCPUs={value}'],
-                Deadline.after(SUDO_S))
-
-
-def effective(unit: str) -> str | None:
-    """cpuset.cpus.effective of the unit's cgroup (a slice at the top, a session scope below user.slice), if present."""
+def system_units() -> list[dict]:
+    """The system manager's units an operator may take off the measured CPUs: system.slice and every login session
+    scope, with their cgroups."""
     root = lifecycle.CGROUP_ROOT
-    found = [root / unit] if unit.endswith('.slice') else list((root / 'user.slice').glob(f'user-*.slice/{unit}'))
+    out = [{'unit': 'system.slice', 'cgroup': '/system.slice', 'kind': 'system'}] if (root / 'system.slice').is_dir() else []
+    sessions = sorted((d for d in (root / 'user.slice').glob('user-*.slice/session-*.scope') if d.is_dir()),
+                      key=lambda d: d.name)
+    out += [{'unit': d.name, 'cgroup': '/' + str(d.relative_to(root)), 'kind': 'session'} for d in sessions]
+    return out
+
+
+def user_slices() -> list[dict]:
+    """The real user managers' slices other than the measurement's (app.slice)."""
+    root = lifecycle.CGROUP_ROOT
+    found = sorted(d for d in (root / 'user.slice').glob('user-*.slice/user@*.service/*.slice')
+                   if d.is_dir() and d.name != MEASUREMENT_SLICE)
+    return [{'unit': d.name, 'cgroup': '/' + str(d.relative_to(root)), 'kind': 'user', 'manager': d.parent.name}
+            for d in found]
+
+
+def read(path: Path) -> str | None:
     try:
-        return (found[0] / 'cpuset.cpus.effective').read_text().strip() if found else None
+        return path.read_text().strip()
     except OSError:
         return None
 
 
-def apply(the_plan: dict, tools: dict = TOOLS) -> dict:
-    """Restrict every unit of `the_plan` to its `allowed` CPUs; the record says applied only when every unit read back
-    that value. Anything less restores what was changed and records why."""
-    rec = {'applied': False, 'reason': None, 'measured': the_plan.get('measured'), 'allowed': the_plan.get('allowed'),
-           'tools': tools, 'units': [], 'started': now()}
-    if not the_plan.get('units') or not the_plan.get('allowed'):
-        return dict(rec, reason=the_plan.get('reason') or 'nothing to restrict')
-    probe = _run([tools['sudo'], '-n', 'true'], Deadline.after(SUDO_S))
-    if probe['exit'] != 0:
-        return dict(rec, reason=f'sudo -n is not available ({probe["exit"]}): {probe["stderr"]}', probe=probe)
-    for unit in the_plan['units']:
-        before = show(unit, tools)
-        row = {'unit': unit, 'before': before['stdout'], 'show_before': before}
-        if before['exit'] != 0:
-            rec['units'].append(row)
-            return _undo(rec, tools, f'{unit}: AllowedCPUs not readable ({before["exit"]}): {before["stderr"]}')
-        row['set'] = set_cpus(unit, the_plan['allowed'], tools)
-        rec['units'].append(row)
-        if row['set']['exit'] != 0:
-            return _undo(rec, tools, f'sudo -n systemctl set-property --runtime {unit} failed ({row["set"]["exit"]}): '
-                                     f'{row["set"]["stderr"]}')
-        row['applied'] = True
-        after = show(unit, tools)
-        row.update(after=after['stdout'], effective=effective(unit))
-        if after['exit'] != 0 or after['stdout'] != the_plan['allowed']:
-            return _undo(rec, tools, f'{unit}: AllowedCPUs read back {after["stdout"]!r}, not {the_plan["allowed"]!r}')
-    rec.update(applied=True, finished=now())
-    return rec
+def effective(cgroup: str) -> tuple[str | None, str]:
+    """cpuset.cpus.effective of `cgroup` or of the nearest cgroup above that has one, and the cgroup it came from."""
+    rel = Path(lifecycle.cgroup_path(cgroup).lstrip('/'))
+    for p in [rel, *rel.parents]:
+        got = read(lifecycle.CGROUP_ROOT / p / 'cpuset.cpus.effective')
+        if got is not None:
+            return got, '/' + str(p) if str(p) != '.' else '/'
+    return None, '/'
 
 
-def _undo(rec: dict, tools: dict, why: str) -> dict:
-    rec.update(reason=why, rollback=restore(rec, tools, partial=True), finished=now())
-    return rec
+def intent_path() -> Path:
+    """The intent file of scripts/dev/measure_isolation.py: $XDG_STATE_HOME (else ~/.local/state)/hoh-dev/."""
+    base = os.environ.get('XDG_STATE_HOME') or str(Path.home() / '.local/state')
+    return Path(base) / 'hoh-dev' / 'measure-isolation.json'
 
 
-def restore(rec: dict, tools: dict | None = None, partial: bool = False) -> dict:
-    """Give every unit the step changed its AllowedCPUs from before, newest first, each read back."""
-    rows = [u for u in rec.get('units') or [] if u.get('applied')]
-    if not rows or not (rec.get('applied') or partial):
-        return {'ok': True, 'units': [], 'skipped': 'not applied'}
-    tools = tools or rec.get('tools') or TOOLS
-    out = {'ok': True, 'units': [], 'started': now()}
-    for row in reversed(rows):
-        done = set_cpus(row['unit'], row['before'], tools)
-        back = show(row['unit'], tools)
-        ok = done['exit'] == 0 and back['exit'] == 0 and back['stdout'] == row['before']
-        out['units'].append({'unit': row['unit'], 'to': row['before'], 'set': done, 'after': back['stdout'], 'ok': ok})
-        out['ok'] = out['ok'] and ok
-    out['finished'] = now()
-    return out
+def observe(measured) -> dict:
+    """One read-only look at the CPUs of the units outside the measurement (see the module text)."""
+    want = set(measured)
+    units = []
+    for u in system_units() + user_slices():
+        eff, source = effective(u['cgroup'])
+        units.append(dict(u, allowed=read(lifecycle.CGROUP_ROOT / u['cgroup'].lstrip('/') / 'cpuset.cpus'),
+                          effective=eff, effective_from=source,
+                          on_measured=eff is None or bool(cpus(eff) & want)))
+    path = intent_path()
+    try:
+        intent = json.loads(path.read_text())
+        seen = {'path': str(path), 'present': True, 'applied_at': intent.get('applied_at'), 'note': intent.get('note'),
+                'allowed': intent.get('allowed'), 'units': [r.get('unit') for r in intent.get('units', [])]}
+    except FileNotFoundError:
+        seen = {'path': str(path), 'present': False}
+    except (OSError, ValueError, AttributeError) as exc:
+        seen = {'path': str(path), 'present': True, 'unreadable': f'{type(exc).__name__}: {exc}'}
+    return {'mono': time.monotonic(), 'measured': cpulist(want), 'units': units,
+            'on_measured': [u['unit'] for u in units if u['on_measured']], 'operator_intent': seen}

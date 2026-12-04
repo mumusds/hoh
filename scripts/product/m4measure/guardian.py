@@ -15,9 +15,10 @@ before it closes its copies.
 Protocol: one JSON object per connection and one reply. The first connection is `hello` with the two descriptors.
 """
 from __future__ import annotations
-import json, os, select, shlex, signal, socket, sys, time, threading
+import json, os, select, signal, socket, sys, time, threading
 from pathlib import Path
-import admission, envelope, isolation, lifecycle, scopes
+import admission, envelope, lifecycle, scopes
+from lifecycle import marked
 from locks import holds_lock
 from proc import append_jsonl, cgroup_of, identity, now, start_time, write_json
 from deadline import Deadline, ordered
@@ -29,7 +30,6 @@ SERVE_POLL_S = 0.2      # the serve loop's select: one pacing step between its d
 SIGHT_POLL_S = 0.01     # the same step while a new transient scope waits for its first process (C5F-2)
 REQUEST_S = 10.0        # one client connection's request and reply
 SIGHT_SHOW_S = 5.0      # the manager's answer about the units first seen together, in the serve loop (C5FIX-203)
-MARK = 'HOH_M4_ORIGIN'  # the measurement's mark in a transient service's unit environment (decision 4b)
 
 
 class Guardian:
@@ -70,7 +70,9 @@ class Guardian:
         # since the last noise window, which that window carries for admission.evaluate.
         self.watch: scopes.Watch | None = None
         self.sights: list[dict] = []
-        self.isolation_restore: dict | None = None
+        # C5FIX-357: a first-sight registration not yet on disk (its persist failed): retried by the serve loop.
+        self.unpersisted = False
+        self.persist_failing = False
 
     def log(self, event: str, **data) -> None:
         append_jsonl(self.events, {'event': event, **now(), **data})
@@ -174,7 +176,7 @@ class Guardian:
         if root is not None:
             self.watch = scopes.Watch(root)
         self.log('hello', exec_id=msg['exec_id'], runner=runner, locks=msg['locks'], deadlines=msg['deadlines'],
-                 guardian=me, fixture=msg.get('fixture'), cpu_isolation=msg.get('cpu_isolation'),
+                 guardian=me, fixture=msg.get('fixture'),
                  scope_watch={'root': root, 'mode': self.watch.mode if self.watch else 'none: not a service of a user manager',
                               'baseline': self.watch.baseline if self.watch else []})
         self.persist()
@@ -389,26 +391,61 @@ class Guardian:
         for seen in decided:
             if seen['scope'] in ask:
                 unit = units.get(seen['scope']) or {}
-                seen['unit'] = {k: unit.get(k) for k in ('LoadState', 'ActiveState', 'ControlGroup', 'Transient')}
+                seen['unit'] = {k: unit.get(k) for k in ('LoadState', 'ActiveState', 'ControlGroup', 'Transient',
+                                                         'InvocationID')}
                 if seen['kind'] == 'service':  # the mark only, never the environment itself, goes into the records
                     seen['unit']['marked'] = marked(unit.get('Environment'), self.hello.get('exec_id'))
                 if lifecycle.cgroup_id(seen['cgroup']) != (seen['dev'], seen['ino']):
                     seen.update(state='incomplete', replaced_after_answer=True)
             if admission.scope_proof({**seen, 'registered': True}, runner)['proven']:
+                # A service is stopped by the cleanup through its manager, guarded by this sight's InvocationID, or
+                # by the mark for an invocation of it this sight did not see (C5FIX-356).
+                service = {'invocation_id': seen['unit'].get('InvocationID'), 'mark': self.hello.get('exec_id')} \
+                    if seen['kind'] == 'service' else {}
                 with self.state_lock:
                     try:
                         self.manifest.register({'kind': 'scope', 'name': seen['scope'], 'cgroup': seen['cgroup'],
-                                                'role': 'descendant', 'expect': [seen['dev'], seen['ino']]})
+                                                'role': 'descendant', 'expect': [seen['dev'], seen['ino']], **service})
                     except ValueError as exc:
                         seen['registration_error'] = str(exc)
                     else:
                         seen['registered'] = True
-                        self.persist()
+                        self.unpersisted = True
+                        self.persist_pending()
             proof = admission.scope_proof(seen, runner)
             self.sights.append(seen)
-            self.log('scope_first_sight', cgroup=seen['cgroup'], scope=seen['scope'], kind=seen['kind'],
-                     dev=seen.get('dev'), ino=seen.get('ino'), proof=proof, registered=seen['registered'],
-                     members=seen.get('members'), unit=seen.get('unit'), state=seen['state'])
+            # C5FIX-357: a log that cannot be written (ENOSPC, EIO) is said on stderr, never the end of this guardian.
+            self.record(lambda seen=seen, proof=proof: self.log(
+                'scope_first_sight', cgroup=seen['cgroup'], scope=seen['scope'], kind=seen['kind'], dev=seen.get('dev'),
+                ino=seen.get('ino'), proof=proof, registered=seen['registered'], members=seen.get('members'),
+                unit=seen.get('unit'), state=seen['state']))
+
+    def persist_pending(self) -> None:
+        """Persist the manifest while a first-sight registration is not yet on disk (C5FIX-201, C5FIX-357): right after
+        the registration, and again on every turn of the serve loop and at the cleanup until it succeeds. A failure
+        (ENOSPC, EIO) never ends this guardian, which holds the registration and cleans it up itself; it is said on
+        stderr once per failing stretch, and the wrapper's own cleanup reads the manifest once it is written."""
+        if not self.unpersisted:
+            return
+        try:
+            self.persist()
+        except Exception as exc:  # noqa: BLE001 -- kept in memory and retried; the guardian goes on serving
+            if not self.persist_failing:
+                self.persist_failing = True
+                self.say(f'the manifest with a new registration could not be persisted ({type(exc).__name__}: {exc}); '
+                         f'retrying')
+            return
+        self.unpersisted = False
+        if self.persist_failing:
+            self.persist_failing = False
+            self.record(lambda: self.log('manifest_persisted_after_retry'))
+
+    @staticmethod
+    def say(text: str) -> None:
+        try:
+            print(f'guardian: {text}', file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001 -- stderr itself may fail on a full disk
+            pass
 
     def take_sample(self) -> None:
         cover = all(holds_lock(os.getpid(), self.hello['locks'][n]['path'], True,
@@ -486,6 +523,8 @@ class Guardian:
             finally:
                 if held:
                     self.cleanup_gate.release()
+            self.listed_after_trigger()
+            self.persist_pending()
             if result['ok']:
                 break
             # Every failed pass is logged (M4T03A-400); a record that cannot be written is reported, never raised (401).
@@ -513,29 +552,37 @@ class Guardian:
             except Exception as exc:  # noqa: BLE001 -- the cleanup runs whatever this look met
                 self.record(lambda: self.log('last_look_failed', error=f'{type(exc).__name__}: {exc}'))
         for (path, ident), first in list(self.watch.pending.items()):
-            self.record(lambda: self.log('scope_unseen_at_cleanup', cgroup=path, dev=ident[0], ino=ident[1],
-                                         first_listed_mono=first))
+            del self.watch.pending[(path, ident)]
+            self.record(lambda path=path, ident=ident, first=first: self.log(
+                'scope_unseen_at_cleanup', cgroup=path, dev=ident[0], ino=ident[1], first_listed_mono=first))
 
-    def restore_isolation(self) -> None:
-        """Decision 4b: the CPU isolation the wrapper applied, restored here only when the wrapper died (it restores it
-        itself otherwise), before this guardian closes its lock descriptors."""
-        iso = (self.hello or {}).get('cpu_isolation') or {}
-        if self.isolation_restore is not None or not iso.get('applied') or (self.trigger or {}).get('reason') != 'runner_died':
+    def listed_after_trigger(self) -> None:
+        """After the trigger nothing more is registered, yet the watch goes on listing until the cleanup's kill step
+        (C5FIX-360): after each cleanup pass, every unit cgroup made since (by a registered process before the pass ended
+        it) is recorded as `unit_listed_after_trigger`, never left unseen."""
+        if self.watch is None:
             return
         try:
-            self.isolation_restore = isolation.restore(iso)
-        except Exception as exc:  # noqa: BLE001 -- recorded; the locks are released after the proof regardless
-            self.isolation_restore = {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
-        self.record(lambda: self.log('cpu_isolation_restored', **self.isolation_restore))
+            self.watch.drain()
+            self.watch.rescan()
+        except Exception as exc:  # noqa: BLE001 -- the cleanup runs whatever the listing met
+            self.record(lambda: self.log('watch_failed_after_trigger', error=f'{type(exc).__name__}: {exc}'))
+            return
+        for (path, ident), first in list(self.watch.pending.items()):
+            del self.watch.pending[(path, ident)]
+            self.record(lambda path=path, ident=ident, first=first: self.log(
+                'unit_listed_after_trigger', cgroup=path, dev=ident[0], ino=ident[1], first_listed_mono=first))
 
     @staticmethod
     def record(write) -> None:
+        """A record that cannot be written (ENOSPC, EIO) is said on stderr, never raised: neither the cleanup (a failed
+        pass, M4T03A-401) nor the serve loop (a first sight, C5FIX-357) ends on it."""
         try:
             write()
-        except Exception as exc:  # noqa: BLE001 -- a failed-pass record never ends the cleanup (M4T03A-401)
+        except Exception as exc:  # noqa: BLE001
             try:
-                print(f'guardian: could not record a failed cleanup pass: {type(exc).__name__}: {exc}; retrying',
-                      file=sys.stderr, flush=True)
+                print(f'guardian: could not write a record: {type(exc).__name__}: {exc}; going on', file=sys.stderr,
+                      flush=True)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -611,6 +658,7 @@ class Guardian:
                     self.log('bad_request', error=str(exc))
                 finally:
                     conn.close()
+            self.persist_pending()
             if self.hello and not self.trigger:
                 self.first_sights()
                 if Deadline(self.next_sample).reached():
@@ -619,7 +667,6 @@ class Guardian:
                     self.take_envelope_sample()
                 self.check_deadlines()
             if self.proof is not None and self.proof['ok'] and self.over:
-                self.restore_isolation()
                 self.release()
                 srv.close()
                 try:
@@ -630,18 +677,6 @@ class Guardian:
                 if self.watch is not None:
                     self.watch.close()
                 return 0
-
-
-def marked(environment: str | None, exec_id: str | None) -> bool:
-    """Whether a unit's Environment (as `systemctl show` prints it: assignments separated by spaces, quoted when they
-    hold one) sets MARK to a list of exec ids holding `exec_id` (decision 4b)."""
-    if not environment or not exec_id:
-        return False
-    try:
-        words = shlex.split(environment)
-    except ValueError:
-        return False
-    return any(w.startswith(MARK + '=') and exec_id in w.split('=', 1)[1].split() for w in words)
 
 
 def main(state: Path, sock: Path) -> int:
