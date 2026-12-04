@@ -283,7 +283,8 @@ M4-T11 S1-f 把 S1-c..S1-e 只在规范化器/核心层证明的判据接到真�
 writer → 项目数据库，断言只读持久化的行与公开对象，不注入 UI 事件（`crates/hoh-app/tests/product_public_streams/chain.rs`）。
 帧除注明的录制外都是测试内构造的 synthetic；录制逐条回放，字节不改（fake 的 `hoh_hold`/`hoh_exit` 伪记录不发送）。
 
-- 四种模式的最终回答所在投影帧带受审键集外的键；Claude 与 exec 的该帧信封上另带 M4-T09 故障夹具的 auth/env、系统提示词与
+- 四种模式的最终回答所在投影帧带受审键集外的键（回合取自公开 fixture，先去掉 S1-e 在工具结束后追加的那一帧，使回答块是唯一
+  被拒的块：T11S1F-100）；Claude 与 exec 的该帧信封上另带 M4-T09 故障夹具的 auth/env、系统提示词与
   thinking 字段（S1-e 偏离 4 移到不投影帧上的那组字段，这里回到投影帧）：落库为一条 `unreviewed_native_shape` 诊断与该回答块
   上一条 gap（Attempt 身份齐全，`first_offset` 等于该块已提交的字节数，`complete=false`），该块没有完整部分，字段值不进入任何
   公开事件或对象。诊断把各发现的路径与键名写在一行里：App Server 与 Pi 的诊断写出该键名；Claude 与 exec 的发现含

@@ -95,19 +95,34 @@ fn line_shaped(frame: &Value) -> bool {
         .any(|o| o.get(UNREVIEWED_KEY).is_some())
 }
 
-/// The M4-T09 fault fixture of `mode` ([`public_fixture`]) with its final answer's frame, one the family projects,
-/// carrying [`UNREVIEWED_KEY`] on its mapped message/item object; in Claude and exec its envelope also carries the
-/// fixture's forbidden native fields (auth/env, system prompt, thinking) that [`public_fixture`] puts only on frames
-/// the family does not project (S1-e departure 4: here they are on a projected frame). All synthetic. App Server and Pi
-/// first stream that answer as two synthetic deltas, [`PREFIX`] then [`HELD_TAIL`], and their fakes wait for `release`
-/// before the frame.
+/// Whether `frame` is the projected frame with a key outside the reviewed set that [`public_fixture`] appends after the
+/// tool end (T11S1E-103): a block of its own with its own gap, and in Claude, App Server and exec an answer frame too.
+fn s1e_appended(frame: &Value) -> bool {
+    [frame, &frame["item"], &frame["params"]["item"]]
+        .iter()
+        .any(|o| o.get("x_s1e_unreviewed").is_some())
+}
+
+/// The M4-T09 fault fixture of `mode` ([`public_fixture`], without the one frame S1-e appends to it: [`s1e_appended`])
+/// with its final answer's frame, one the family projects, carrying [`UNREVIEWED_KEY`] on its mapped message/item
+/// object; in Claude and exec its envelope also carries the fixture's forbidden native fields (auth/env, system prompt,
+/// thinking) that [`public_fixture`] puts only on frames the family does not project (S1-e departure 4: here they are
+/// on a projected frame). All synthetic. App Server and Pi first stream that answer as two synthetic deltas, [`PREFIX`]
+/// then [`HELD_TAIL`], and their fakes wait for `release` before the frame.
 fn shaped_fixture(mode: &str, release: &Path) -> R<String> {
     let hold = json!({"hoh_hold": release.display().to_string()});
     let answer = json!(format!("{PREFIX}{HELD_TAIL}"));
     let mut out = String::new();
     let mut shaped = 0;
+    let mut dropped = 0;
     for line in public_fixture(mode)?.lines() {
         let mut frame: Value = serde_json::from_str(line)?;
+        // T11S1F-100: S1-e's frame is one more rejected block (and one more answer frame); this turn keeps one, the
+        // answer's, so its gap and diagnostic are the only ones.
+        if s1e_appended(&frame) {
+            dropped += 1;
+            continue;
+        }
         match mode {
             "claude"
                 if frame["type"] == "assistant"
@@ -162,8 +177,11 @@ fn shaped_fixture(mode: &str, release: &Path) -> R<String> {
         }
         out.push_str(&format!("{frame}\n"));
     }
-    if shaped != 1 {
-        return Err(format!("{mode}: {shaped} answer frames shaped, not 1").into());
+    if (shaped, dropped) != (1, 1) {
+        return Err(format!(
+            "{mode}: {shaped} answer frames shaped and {dropped} S1-e frames dropped, not 1 and 1"
+        )
+        .into());
     }
     Ok(out)
 }
