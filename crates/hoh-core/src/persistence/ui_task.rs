@@ -1,7 +1,8 @@
 //! Read model for `getRun.projection.ui.task` at snapshot H (CR-028 C3 / M4A-002 / M4A-502).
 
 use super::pages::QueryStats;
-use super::query_sql::StmtId;
+use super::query_sql::read_sql::RouteSql;
+use super::read_handle::RouteReads;
 use super::{PersistError, sqlite_error};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -82,12 +83,12 @@ pub(super) fn ui_task_in(
 }
 
 pub(super) fn ui_task_in_counted(
-    conn: &Connection,
+    db: &dyn RouteReads,
     run_id: &str,
     watermark: i64,
     stats: &mut QueryStats,
 ) -> Result<Option<UiTask>, PersistError> {
-    if conn.is_autocommit() {
+    if db.is_autocommit() {
         return Err(PersistError::BadRequest(
             "ui_task_in requires an active read transaction".into(),
         ));
@@ -97,21 +98,21 @@ pub(super) fn ui_task_in_counted(
             "watermark must be non-negative".into(),
         ));
     }
-    let current_max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;
+    let current_max: i64 = stats.read_row(db, RouteSql::Watermark, [], |r| r.get(0))?;
     stats.rows_read += 1;
     if watermark > current_max {
         return Err(PersistError::BadRequest(format!(
             "watermark {watermark} exceeds committed watermark {current_max}"
         )));
     }
-    let serving = super::ui::status_counted(conn, stats)?;
+    let serving = super::ui::status_counted(db, stats)?;
     stats.rows_read += usize::from(serving.generation != 0);
     if !serving.index_ready || serving.indexed_through < watermark {
         return Err(PersistError::Busy("index_rebuilding".into()));
     }
-    let winner: Option<Option<String>> = stats.registered_row_optional(
-        conn,
-        StmtId::TaskWinnerAtH,
+    let winner: Option<Option<String>> = stats.read_row_optional(
+        db,
+        RouteSql::TaskWinnerAtH,
         params![serving.generation, run_id, watermark],
         |r| r.get(0),
     )?;
@@ -119,9 +120,9 @@ pub(super) fn ui_task_in_counted(
     let Some(id) = winner.flatten() else {
         return Ok(None);
     };
-    let state: Option<String> = stats.registered_row_optional(
-        conn,
-        StmtId::TaskStateAtH,
+    let state: Option<String> = stats.read_row_optional(
+        db,
+        RouteSql::TaskStateAtH,
         params![serving.generation, id, watermark],
         |r| r.get(1),
     )?;
@@ -132,7 +133,7 @@ pub(super) fn ui_task_in_counted(
         )));
     };
     let task: Option<(String, TaskMeta)> =
-        stats.registered_row_optional(conn, StmtId::ImmutableTaskMeta, [&id], |r| {
+        stats.read_row_optional(db, RouteSql::ImmutableTaskMeta, [&id], |r| {
             Ok((
                 r.get(0)?,
                 TaskMeta {
@@ -155,23 +156,23 @@ pub(super) fn ui_task_in_counted(
             "winner {id} contradicts its Run/Task fact"
         )));
     }
-    let phase = task_phase_counted(conn, &task, watermark, stats)?;
+    let phase = task_phase_counted(db, &task, watermark, stats)?;
     Ok(Some(UiTask { task_id: id, phase }))
 }
 
 fn task_phase_counted(
-    conn: &Connection,
+    db: &dyn RouteReads,
     task: &TaskMeta,
     watermark: i64,
     stats: &mut QueryStats,
 ) -> Result<Option<String>, PersistError> {
-    let serving = super::ui::status_counted(conn, stats)?;
+    let serving = super::ui::status_counted(db, stats)?;
     if !serving.index_ready || serving.indexed_through < watermark {
         return Err(PersistError::Busy("index_rebuilding".to_owned()));
     }
-    let work: Option<String> = stats.registered_row_optional(
-        conn,
-        StmtId::TaskWorkOf,
+    let work: Option<String> = stats.read_row_optional(
+        db,
+        RouteSql::TaskWorkOf,
         params![
             serving.generation,
             task.task_id,
@@ -200,9 +201,9 @@ fn task_phase_counted(
         }
         return Ok(Some("readiness".to_owned()));
     }
-    let rework: Option<i64> = stats.registered_row_optional(
-        conn,
-        StmtId::TaskRework,
+    let rework: Option<i64> = stats.read_row_optional(
+        db,
+        RouteSql::TaskRework,
         params![
             serving.generation,
             task.task_id,

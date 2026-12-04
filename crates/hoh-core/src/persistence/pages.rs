@@ -1,5 +1,7 @@
 //! Bound pagination cursors, shared query errors and `InputStatePageRef` (CR-028 §2, C3, Q12).
 
+use super::query_sql::read_sql::RouteSql;
+use super::read_handle::RouteReads;
 use super::{PersistError, sqlite_error};
 use rusqlite::{Connection, OptionalExtension, Params, Row, Statement, StatementStatus};
 use serde::{Deserialize, Serialize};
@@ -67,6 +69,43 @@ impl QueryStats {
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
         let mut statement = super::query_sql::stmt(conn, id)?;
+        let result = statement.query_row(params, f).optional();
+        self.record_stmt(&statement);
+        result.map_err(sqlite_error)
+    }
+
+    /// ADR-044 D3 (DCT-RR2-451): `registered_row` for a CR-044 route of getRun's chain, which holds a route handle and
+    /// names a `RouteSql`, so a Plain statement or a `StmtId` outside the route register does not compile here.
+    pub(super) fn read_row<T, P, F>(
+        &mut self,
+        db: &dyn RouteReads,
+        sql: RouteSql,
+        params: P,
+        f: F,
+    ) -> Result<T, PersistError>
+    where
+        P: Params,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    {
+        let mut statement = db.registered(sql)?;
+        let result = statement.query_row(params, f);
+        self.record_stmt(&statement);
+        result.map_err(sqlite_error)
+    }
+
+    /// `registered_row_optional` for a CR-044 route of getRun's chain (ADR-044 D3).
+    pub(super) fn read_row_optional<T, P, F>(
+        &mut self,
+        db: &dyn RouteReads,
+        sql: RouteSql,
+        params: P,
+        f: F,
+    ) -> Result<Option<T>, PersistError>
+    where
+        P: Params,
+        F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    {
+        let mut statement = db.registered(sql)?;
         let result = statement.query_row(params, f).optional();
         self.record_stmt(&statement);
         result.map_err(sqlite_error)

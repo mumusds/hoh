@@ -3,7 +3,9 @@
 use super::StmtId;
 #[cfg(debug_assertions)]
 use crate::persistence::get_run_trace;
-use rusqlite::{CachedStatement, Connection};
+use rusqlite::CachedStatement;
+#[cfg(test)]
+use rusqlite::Connection;
 use std::ops::{Deref, DerefMut};
 
 // Keep test-only data on whole top-level items. Existing product-source audits strip
@@ -19,19 +21,20 @@ pub(in crate::persistence) struct CountedStatement<'c> {
 }
 #[cfg(not(test))]
 impl<'c> CountedStatement<'c> {
-    pub(super) fn new(inner: CachedStatement<'c>, _conn: &Connection, _id: StmtId) -> Self {
+    // ADR-044 D4 (DCT-RR3-551): the connection's address only; this file holds no connection.
+    pub(super) fn new(inner: CachedStatement<'c>, _connection: usize, _id: StmtId) -> Self {
         #[cfg(debug_assertions)]
-        get_run_trace::prepared(_conn as *const Connection as usize, || format!("{_id:?}"));
+        get_run_trace::prepared(_connection, || format!("{_id:?}"));
         Self { inner }
     }
 }
 #[cfg(test)]
 impl<'c> CountedStatement<'c> {
-    pub(super) fn new(inner: CachedStatement<'c>, conn: &Connection, id: StmtId) -> Self {
+    pub(super) fn new(inner: CachedStatement<'c>, connection: usize, id: StmtId) -> Self {
         #[cfg(debug_assertions)]
-        get_run_trace::prepared(conn as *const Connection as usize, || format!("{id:?}"));
+        get_run_trace::prepared(connection, || format!("{id:?}"));
         Self {
-            observation: observation(conn, id, &inner),
+            observation: observation(connection, id, &inner),
             inner,
         }
     }
@@ -89,14 +92,14 @@ thread_local! {
 }
 #[cfg(test)]
 fn observation(
-    conn: &Connection,
+    connection: usize,
     id: StmtId,
     stmt: &rusqlite::Statement<'_>,
 ) -> Option<Observation> {
     ACTIVE.with(|active| {
         active.borrow().as_ref().map(|(address, totals)| {
             assert_eq!(
-                *address, conn as *const Connection as usize,
+                *address, connection,
                 "maintenance moved to a different connection"
             );
             Observation {

@@ -1740,7 +1740,7 @@ fn registered_sql(name: &str) -> Option<String> {
 /// The union DC-CR046e amendment (a) compares with: CR-046's named inventory, `OUTSIDE_INVENTORY`
 /// and `CONDITIONAL_READS` of the getRun state matrix (`crates/hoh-app/tests/ui_queries/s3_one_h.rs`),
 /// each statement by the exact text the matrix compares with the statement trace.
-fn listed_texts() -> R<BTreeSet<String>> {
+pub(super) fn listed_texts() -> R<BTreeSet<String>> {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../hoh-app/tests/ui_queries/s3_one_h.rs");
     let source = std::fs::read_to_string(&path)?;

@@ -9,14 +9,9 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 /// The project root of the store at `conn`: the parent of its `.hoh/` (the host always opens `<project>/.hoh/…`).
+/// ADR-044 D3: computed once, by the read handle's `Reads::project_root`.
 pub(super) fn project_root(conn: &Connection) -> Option<PathBuf> {
-    let db = std::path::Path::new(conn.path()?);
-    let state = db.parent()?;
-    Some(if state.file_name().is_some_and(|n| n == ".hoh") {
-        state.parent().unwrap_or(state).to_owned()
-    } else {
-        state.to_owned()
-    })
+    super::read_handle::Reads::project_root(conn)
 }
 
 /// Run `run_id`'s trace export inside the caller's read transaction; none when there is no such run.
