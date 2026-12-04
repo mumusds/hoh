@@ -1298,6 +1298,40 @@ fn execute(job: worker::Job) -> worker::Effect {
     }
 }
 
+/// A control queued by the draw thread is observable before its worker can POST it.
+fn debug_queued_control(kind: &str) {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_COMMAND_LOG") {
+        let line = json!({ "queued_control": kind }).to_string();
+        crate::debug_hold::append_line(Path::new(&path), &line);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = kind;
+}
+
+/// The decoder's retained unfinished paste bytes; a logical bound, not an RSS measurement.
+fn debug_paste_buffer(decoder: &input::Decoder) {
+    #[cfg(debug_assertions)]
+    if let (Some(path), Some(held)) = (std::env::var_os("HOH_DEBUG_TUI_KEYS"), decoder.paste_held())
+    {
+        crate::debug_hold::append_line(Path::new(&path), &json!({"paste_held":held}).to_string());
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = decoder;
+}
+
+/// The real decoder's key, before App dispatch; never injected or changed by this debug hook.
+fn debug_decoded_key(key: &KeyEvent) {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOH_DEBUG_TUI_KEYS") {
+        let line = json!({ "code": format!("{:?}", key.code), "modifiers": key.modifiers.bits() })
+            .to_string();
+        crate::debug_hold::append_line(Path::new(&path), &line);
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = key;
+}
+
 /// Debug builds only: `HOH_DEBUG_TUI_COMMAND_LOG=<path>` also gets `{"bound": id}` when the draw
 /// thread binds a command id before queueing it, so the PTY test can compare it with the id of
 /// the first POST (M4T02S4-109). The line is published whole, with the worker's command line.
@@ -1804,6 +1838,7 @@ fn leave_or_control(
             })
             .is_ok();
         if queued {
+            debug_queued_control(kind);
             *in_flight += 1;
         } else {
             control(app, kind, format!("{kind} 未发送：命令线程已退出"));
@@ -1846,6 +1881,7 @@ fn settle_tail(
 enum HeldInput {
     Key(KeyEvent),
     Paste(String),
+    PasteRefused(crate::input_model::multiline::InputTooLarge),
 }
 
 fn is_ctrl_c(key: &KeyEvent) -> bool {
@@ -1866,6 +1902,9 @@ fn apply_batch(
                 deferred.push_back(HeldInput::Key(key));
             }
             HeldInput::Paste(text) if deferring => deferred.push_back(HeldInput::Paste(text)),
+            HeldInput::PasteRefused(error) if deferring => {
+                deferred.push_back(HeldInput::PasteRefused(error))
+            }
             HeldInput::Key(key) => {
                 let before = app.submit_is_in_flight();
                 if let Some(exit) = app.key(key) {
@@ -1876,6 +1915,7 @@ fn apply_batch(
                 }
             }
             HeldInput::Paste(text) => app.paste(&text),
+            HeldInput::PasteRefused(error) => app.paste_refused(error),
         }
     }
     None
@@ -1907,8 +1947,20 @@ fn handle(
         if sig != 0 {
             return Some(End::Signal(sig));
         }
-        match decoder.next(idle)? {
+        let event = decoder.next(idle);
+        debug_paste_buffer(decoder);
+        if let Some(error) = decoder.take_paste_error() {
+            if deferring {
+                deferred.push_back(HeldInput::PasteRefused(error));
+            } else {
+                app.paste_refused(error);
+            }
+            *dirty = true;
+            continue;
+        }
+        match event? {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
+                debug_decoded_key(&key);
                 if deferring && !is_ctrl_c(&key) {
                     deferred.push_back(HeldInput::Key(key));
                 } else {
@@ -2276,6 +2328,7 @@ mod debug_hooks_guard {
             "HOH_DEBUG_TUI_INIT_FAIL",
             "HOH_DEBUG_TUI_INPUTS_LIMIT",
             "HOH_DEBUG_TUI_IO_AND_SIGNAL",
+            "HOH_DEBUG_TUI_KEYS",
             "HOH_DEBUG_TUI_LINK_GATE",
             "HOH_DEBUG_TUI_PANIC",
             "HOH_DEBUG_TUI_PARTIAL_OUTPUT",

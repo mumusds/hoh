@@ -290,11 +290,11 @@ fn the_editor_moves_by_grapheme_and_measures_display_width() {
 }
 
 #[test]
-fn pasted_line_breaks_become_spaces_in_the_single_line_editor() {
+fn pasted_line_breaks_are_normalised_to_lf_in_the_multiline_editor() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut app = app_in(dir.path());
     app.paste("one\r\ntwo\nthree\rfour");
-    assert_eq!(app.editor_text(), "one two three four");
+    assert_eq!(app.editor_text(), "one\ntwo\nthree\nfour");
 }
 
 #[test]
@@ -4268,7 +4268,14 @@ fn test_dc_m4t02b_source_pin_layout_and_stack() {
             panic!("source pin could not parse tui.rs: {error}");
         }
     };
-    for required in ["draw", "key", "paste", "layout_body", "dispatch_top"] {
+    for required in [
+        "draw",
+        "key",
+        "paste",
+        "paste_refused",
+        "layout_body",
+        "dispatch_top",
+    ] {
         if !app_fns.iter().any(|item| item.name == required) {
             failures.push(format!("extractor missed fn {required} in app.rs"));
         }
@@ -4427,7 +4434,8 @@ fn test_dc_m4t02b_source_pin_layout_and_stack() {
     if app_src.contains("diag_open") {
         failures.push("app.rs still has diag_open".to_owned());
     }
-    for name in ["key", "paste", "mouse"] {
+    // S1: a decoder refusal is an input too; it has the same dispatch-only wrapper contract.
+    for name in ["key", "paste", "paste_refused", "mouse"] {
         match fn_named(&app_fns, name) {
             None => failures.push(format!("fn {name} is missing")),
             Some(item) => {
@@ -4462,9 +4470,9 @@ fn test_dc_m4t02b_source_pin_layout_and_stack() {
     }
     match callers(&app_fns, "dispatch") {
         Some(found)
-            if found
-                .iter()
-                .all(|name| matches!(name.as_str(), "key" | "paste" | "mouse")) => {}
+            if found.iter().all(|name| {
+                matches!(name.as_str(), "key" | "paste" | "paste_refused" | "mouse")
+            }) => {}
         Some(found) => failures.push(format!("dispatch callers are {found:?}")),
         None => {}
     }

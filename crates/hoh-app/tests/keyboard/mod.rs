@@ -1,0 +1,914 @@
+//! M4-T07 S1: the direct PTY keyboard clauses of AC-015-02. No TEST-015-02 name:
+//! the mouse and four-path matrix belong to S3. Product client/host, scripted Team, not live agents.
+
+use super::pty::{self, Hoh, Pty, R};
+use super::world::{self, Team, World};
+use hoh_app::host::Host;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(20);
+const ROWS: u16 = 30;
+const COLS: u16 = 120;
+
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// Owns shutdown from the moment Host::start succeeds, including setup errors and unwinding.
+/// The runtime and Team outlive shutdown; World removes its isolated project last.
+struct Fixture {
+    host: Option<Host>,
+    runtime: tokio::runtime::Runtime,
+    _team: Arc<Team>,
+    world: World,
+    run: String,
+    attempt: Vec<Value>,
+    commands: Vec<Value>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(host) = self.host.take() {
+            let stopped = self.runtime.block_on(host.shutdown());
+            if !stopped && !std::thread::panicking() {
+                panic!("S1 host shutdown incomplete");
+            }
+        }
+    }
+}
+
+impl Fixture {
+    fn new() -> R<Self> {
+        let dir = tempfile::Builder::new().prefix("m4t07-s1-").tempdir()?;
+        let world = World::in_directory(dir, "p")?;
+        world.configure(&world::TEAM, "[ui]\nmouse = false\n")?;
+        world.commit_project(&world::fixture_spec())?;
+        let team = Team::holding(
+            |turn| {
+                if turn.state != "CREATED" {
+                    return Vec::new();
+                }
+                let mut steps = vec![json!({"kind":"record_assumption",
+                    "statement":"fixture 默认：沿用项目已批准的规格，不另作假设",
+                    "basis":"assumptions.world"})];
+                steps.extend(world::steps("CREATED", "SPECIFYING"));
+                steps.push(json!({"kind":"create_tasks","plan":{"tasks":[{
+                    "task_id":format!("{}-dev",turn.run_id),"title":"write","role":"developer",
+                    "writer":true,"depends_on":[],"requirement_ids":["REQ-901"]}]}}));
+                steps.push(world::transition("READY"));
+                steps.push(world::transition("RUNNING"));
+                steps
+            },
+            |_| None,
+            Duration::from_secs(600),
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let host = runtime.block_on(world.team_host(team.clone(), None))?;
+        let mut fixture = Self {
+            host: Some(host),
+            runtime,
+            _team: team,
+            world,
+            run: String::new(),
+            attempt: Vec::new(),
+            commands: Vec::new(),
+        };
+        fixture.world.seed_spec()?;
+        let (status, body) = fixture.runtime.block_on(world::exchange(
+            fixture.host.as_ref().ok_or("host")?,
+            "POST",
+            "/v1/commands",
+            Some(
+                &json!({"schema_version":"1.0","command_id":"s1-start","idempotency_key":"s1-start",
+                "expected_revision":0,"kind":"StartRun","run_id":null,
+                "payload":{"goal":"S1 keyboard fixture","mode":"BUILD","interactive":true}}),
+            ),
+        ))?;
+        assert_eq!(status, 202, "{body}");
+        fixture.run = body["run_id"].as_str().ok_or("run_id")?.to_owned();
+        fixture.world.staff(&fixture.run)?;
+        fixture.world.wait(&format!(
+            "SELECT count(*) FROM attempts a JOIN tasks t ON t.task_id=a.task_id WHERE t.run_id={} AND t.role='developer' AND a.state='RUNNING'",
+            quote(&fixture.run)), "1", WAIT)?;
+        fixture.attempt = fixture.attempt_rows()?;
+        fixture.commands = fixture.command_rows()?;
+        fixture.untouched()?;
+        Ok(fixture)
+    }
+
+    fn attempt_rows(&self) -> R<Vec<Value>> {
+        self.world.rows(&format!(
+            "SELECT a.attempt_id,a.state,a.pid,a.process_start_id,a.boot_id FROM attempts a JOIN tasks t ON t.task_id=a.task_id WHERE t.run_id={} AND t.role='developer' ORDER BY a.attempt_id",
+            quote(&self.run)))
+    }
+
+    fn command_rows(&self) -> R<Vec<Value>> {
+        self.world
+            .rows("SELECT command_id,kind FROM commands ORDER BY rowid")
+    }
+
+    fn untouched(&self) -> R {
+        assert_eq!(self.command_rows()?, self.commands, "unexpected command");
+        assert_eq!(
+            self.world.query(&format!(
+                "SELECT state FROM runs WHERE run_id={}",
+                quote(&self.run)
+            ))?,
+            "RUNNING"
+        );
+        assert_eq!(
+            self.attempt_rows()?,
+            self.attempt,
+            "Attempt identity/state changed"
+        );
+        assert_eq!(self.attempt.len(), 1);
+        let a = &self.attempt[0];
+        assert!(
+            hoh_agents::identity::find(
+                a["pid"].as_i64(),
+                a["boot_id"].as_str(),
+                a["process_start_id"].as_str()
+            )?
+            .is_ok(),
+            "original Attempt is not alive: {a}"
+        );
+        assert!(
+            !hoh_agents::identity::ended(
+                u32::try_from(a["pid"].as_i64().ok_or("Attempt pid")?)?,
+                a["process_start_id"].as_str()
+            )?,
+            "original Attempt ended: {a}"
+        );
+        Ok(())
+    }
+
+    fn open(&self, label: &str) -> R<Client> {
+        let pty = Pty::new(ROWS, COLS)?;
+        let baseline = pty.stty()?;
+        let draft = self.world.root().join(format!("{label}.draft.json"));
+        let bound = self.world.root().join(format!("{label}.commands.jsonl"));
+        let keys = self.world.root().join(format!("{label}.keys.jsonl"));
+        let trace = self.world.root().join(format!("{label}.posts.log"));
+        let child = self.world.spawn_pty_with(
+            &pty,
+            std::ffi::OsStr::new(world::HOH),
+            &["attach", &self.run],
+            true,
+            &[
+                ("HOH_DEBUG_TUI_DRAFT", draft.as_os_str()),
+                ("HOH_DEBUG_TUI_COMMAND_LOG", bound.as_os_str()),
+                ("HOH_DEBUG_TUI_KEYS", keys.as_os_str()),
+                ("HOH_DEBUG_TUI_COMMANDS", trace.as_os_str()),
+            ],
+        )?;
+        let start = hoh_agents::identity::start_id(child.0.id())?.ok_or("TUI start time")?;
+        let mut client = Client {
+            child,
+            pty,
+            baseline,
+            draft,
+            bound,
+            keys,
+            trace,
+            start,
+            label: label.to_owned(),
+        };
+        client.pty.wait_for("模式BUILD", 0, WAIT)?;
+        client.fence()?;
+        Ok(client)
+    }
+
+    fn sent(&self, text: &str, count: usize) -> R {
+        self.world.wait(
+            "SELECT count(*) FROM commands WHERE kind='SendInput'",
+            &count.to_string(),
+            WAIT,
+        )?;
+        let bodies = self.world.rows(
+            "SELECT json_extract(payload_json,'$.text') AS text FROM input_queue ORDER BY rowid",
+        )?;
+        assert_eq!(bodies.len(), count, "one input per send");
+        assert_eq!(bodies.last().ok_or("input body")?["text"], text);
+        let rows = self.command_rows()?;
+        assert_eq!(&rows[..self.commands.len()], &self.commands);
+        assert_eq!(
+            rows.len(),
+            self.commands.len() + count,
+            "extra control command"
+        );
+        assert!(
+            rows[self.commands.len()..]
+                .iter()
+                .all(|v| v["kind"] == "SendInput")
+        );
+        Ok(())
+    }
+}
+
+struct Client {
+    child: Hoh,
+    pty: Pty,
+    baseline: String,
+    draft: PathBuf,
+    bound: PathBuf,
+    keys: PathBuf,
+    trace: PathBuf,
+    start: String,
+    label: String,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // Optional diagnostic artifacts remain outside the temporary world even on a red assertion.
+        if let Some(root) = std::env::var_os("HOH_S1_EVIDENCE") {
+            let at = PathBuf::from(root).join(&self.label);
+            let _ = std::fs::create_dir_all(&at);
+            let _ = std::fs::write(at.join("pty.bin"), self.pty.output());
+            if let Ok(bytes) = std::fs::read(&self.draft) {
+                let _ = std::fs::write(at.join("draft.json"), bytes);
+            }
+            if let Ok(bytes) = std::fs::read(&self.trace) {
+                let _ = std::fs::write(at.join("posts.log"), bytes);
+            }
+            if let Ok(bytes) = std::fs::read(&self.keys) {
+                let _ = std::fs::write(at.join("keys.jsonl"), bytes);
+            }
+            if let Ok(bytes) = std::fs::read(&self.bound) {
+                let _ = std::fs::write(at.join("commands.jsonl"), bytes);
+            }
+        }
+    }
+}
+
+impl Client {
+    fn same_process(&self) -> R {
+        assert_eq!(
+            hoh_agents::identity::start_id(self.child.0.id())?.as_deref(),
+            Some(self.start.as_str())
+        );
+        Ok(())
+    }
+
+    fn send(&mut self, bytes: &[u8]) -> R {
+        self.same_process()?;
+        self.pty
+            .send_and_wait_until_read(&self.child, bytes, WAIT)?;
+        self.fence()
+    }
+
+    /// A new resize frame after the input queue drains is the observation barrier. Unlike a
+    /// quiet screen or an empty queue sampled before a write, it cannot be the previous frame.
+    fn fence(&mut self) -> R {
+        pty::in_poll(&self.child, WAIT)?;
+        let before = std::fs::metadata(&self.draft)
+            .and_then(|m| m.modified())
+            .ok();
+        self.same_process()?;
+        pty::signal(&self.child, rustix::process::Signal::WINCH)?;
+        let end = Instant::now() + WAIT;
+        loop {
+            let after = std::fs::metadata(&self.draft)
+                .and_then(|m| m.modified())
+                .ok();
+            if after.is_some() && after != before {
+                break;
+            }
+            if Instant::now() >= end {
+                return Err("S1 frame barrier timeout".into());
+            }
+            std::thread::yield_now();
+        }
+        pty::in_poll(&self.child, WAIT)?;
+        Ok(())
+    }
+
+    fn draft(&self) -> R<String> {
+        let value: Value = serde_json::from_slice(&std::fs::read(&self.draft)?)?;
+        Ok(value["draft"].as_str().ok_or("draft")?.to_owned())
+    }
+
+    /// The first send and next paste are separate actions: observe the client accepting the
+    /// first send, not just the host's DB commit, before typing the second body.
+    fn wait_draft(&self, expected: &str) -> R {
+        let end = Instant::now() + WAIT;
+        while self.draft()? != expected {
+            assert!(
+                Instant::now() < end,
+                "client did not settle its accepted draft"
+            );
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
+    /// Binding is on the draw thread before its worker can POST. This closes the window where
+    /// a buggy Enter has queued a SendInput but a DB-only zero-count assertion runs too early.
+    fn command_log(&self) -> R<String> {
+        let text = match std::fs::read_to_string(&self.bound) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(text)
+    }
+
+    fn bound_count(&self, expected: usize) -> R {
+        let lines: Vec<Value> = self
+            .command_log()?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(
+            lines.iter().filter(|v| v.get("bound").is_some()).count(),
+            expected,
+            "queued SendInput bindings: {lines:?}"
+        );
+        Ok(())
+    }
+
+    fn no_bound_commands(&self) -> R {
+        let text = self.command_log()?;
+        assert!(text.is_empty(), "unexpected bound command: {text}");
+        assert!(self.posts()?.is_empty(), "unexpected command POST");
+        Ok(())
+    }
+
+    fn posts(&self) -> R<Vec<String>> {
+        Ok(match std::fs::read_to_string(&self.trace) {
+            Ok(text) => text.lines().map(str::to_owned).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        })
+    }
+
+    fn decoded(&self) -> R<Vec<Value>> {
+        Ok(match std::fs::read_to_string(&self.keys) {
+            Ok(text) => text
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
+        })
+    }
+
+    fn wait_decoded(&self, before: usize, code: &str, modifiers: u8) -> R {
+        let end = Instant::now() + WAIT;
+        loop {
+            let keys = self.decoded()?;
+            if keys.len() > before {
+                assert_eq!(
+                    keys[before],
+                    json!({"code":code,"modifiers":modifiers}),
+                    "actual decoder event"
+                );
+                return Ok(());
+            }
+            assert!(Instant::now() < end, "decoded key observation timed out");
+            std::thread::yield_now();
+        }
+    }
+
+    fn close(&mut self) -> R {
+        self.same_process()?;
+        pty::signal(&self.child, rustix::process::Signal::TERM)?;
+        assert_eq!(pty::exit_within(&mut self.child, WAIT)?.code(), Some(143));
+        self.pty.drained(WAIT)?;
+        assert_eq!(self.pty.stty()?, self.baseline);
+        Ok(())
+    }
+}
+
+#[test]
+fn s1_keyboard_multiline_and_paste() -> R {
+    let f = Fixture::new()?;
+    let mut c = f.open("multiline")?;
+    c.send("甲\n乙\n丙".as_bytes())?;
+    assert_eq!(c.draft()?, "甲\n乙\n丙", "Ctrl+J must insert LF");
+    c.no_bound_commands()?;
+    f.untouched()?;
+    c.send(b"\r")?;
+    c.bound_count(1)?;
+    f.sent("甲\n乙\n丙", 1)?;
+    c.wait_draft("")?;
+    c.send(b"\x1b[200~one\r\ntwo\nthree\rfour\x1b[201~")?;
+    c.bound_count(1)?;
+    assert_eq!(c.draft()?, "one\ntwo\nthree\nfour");
+    f.sent("甲\n乙\n丙", 1)?;
+    c.send(b"\r")?;
+    c.bound_count(2)?;
+    f.sent("one\ntwo\nthree\nfour", 2)?;
+    c.close()
+}
+
+#[test]
+fn s1_keyboard_shift_enter_no_action() -> R {
+    let f = Fixture::new()?;
+    let mut c = f.open("shift-enter")?;
+    c.send("甲".as_bytes())?;
+    c.send(b"\x1b[13;2u")?;
+    assert_eq!(c.draft()?, "甲", "Shift+Enter changes nothing");
+    c.no_bound_commands()?;
+    f.untouched()?;
+    c.send(b"\r")?;
+    c.bound_count(1)?;
+    f.sent("甲", 1)?;
+    c.close()
+}
+
+/// STOP owns the timing window, and Drop resumes even when a queue/assertion fails.
+struct Stopped {
+    pid: u32,
+    start: String,
+}
+
+impl Stopped {
+    fn new(c: &Client) -> R<Self> {
+        c.same_process()?;
+        let held = Self {
+            pid: c.child.0.id(),
+            start: c.start.clone(),
+        };
+        assert!(hoh_agents::identity::signal_if_same(
+            held.pid,
+            &held.start,
+            rustix::process::Signal::STOP
+        )?);
+        let end = Instant::now() + WAIT;
+        loop {
+            let stat = std::fs::read(format!("/proc/{}/stat", held.pid))?;
+            if hoh_agents::identity::after_command_name(&stat)
+                .and_then(|s| s.split_whitespace().next())
+                == Some("T")
+            {
+                return Ok(held);
+            }
+            if Instant::now() >= end {
+                return Err("STOP acknowledgement timeout".into());
+            }
+            std::thread::yield_now();
+        }
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = hoh_agents::identity::signal_if_same(
+            self.pid,
+            &self.start,
+            rustix::process::Signal::CONT,
+        );
+    }
+}
+
+fn until(deadline: Instant) {
+    // The client is either proven stopped (fast case), or ESC was proven read (slow case).
+    // This deadline never substitutes for either handshake. No scheduling sleep decides which
+    // bytes the decoder sees together; CPU scheduling delay cannot turn the fast pair into Esc.
+    while Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+}
+
+impl Client {
+    fn escape_enter(&mut self, millis: u64) -> R {
+        let before = self.decoded()?.len();
+        if millis == 0 {
+            self.send(b"\x1b\r")?;
+            return self.wait_decoded(before, "Enter", 4);
+        }
+        if millis < 30 {
+            let stopped = Stopped::new(self)?;
+            self.pty.send(b"\x1b")?;
+            self.pty.wait_for_queued(1, WAIT)?;
+            let first = Instant::now();
+            until(first + Duration::from_millis(millis));
+            self.pty.send(b"\r")?;
+            self.pty.wait_for_queued(2, WAIT)?;
+            eprintln!(
+                "S1 {} fast two writes requested={millis}ms elapsed={:?}, STOP queued=2",
+                self.label,
+                first.elapsed()
+            );
+            drop(stopped);
+            self.pty.wait_for_queued(0, WAIT)?;
+            self.wait_decoded(before, "Enter", 4)?;
+            self.fence()
+        } else {
+            self.same_process()?;
+            self.pty
+                .send_and_wait_until_read(&self.child, b"\x1b", WAIT)?;
+            let read = Instant::now();
+            until(read + Duration::from_millis(millis));
+            // Observe the real standalone Esc, independently of the guard or frame. A busy
+            // scheduler cannot silently turn this slow case into an Alt+Enter case.
+            self.wait_decoded(before, "Esc", 0)?;
+            self.fence()?;
+            eprintln!(
+                "S1 {} slow requested={millis}ms elapsed since ESC read={:?}",
+                self.label,
+                read.elapsed()
+            );
+            self.send(b"\r")?;
+            self.wait_decoded(before + 1, "Enter", 0)
+        }
+    }
+
+    fn screen(&self) -> R<String> {
+        pty::snapshot(&self.pty.output(), ROWS, COLS)
+    }
+
+    fn palette(&mut self, row: usize) -> R {
+        self.send(b"\x10")?;
+        assert!(self.screen()?.contains("命令面板"));
+        for _ in 0..row {
+            self.send(b"\x1b[B")?;
+        }
+        self.send(b"\r")
+    }
+
+    fn escaped(&mut self) -> R {
+        // Legacy Esc: prove it was decoded separately, then observe a fresh frame.
+        let before = self.decoded()?.len();
+        self.same_process()?;
+        self.pty
+            .send_and_wait_until_read(&self.child, b"\x1b", WAIT)?;
+        self.wait_decoded(before, "Esc", 0)?;
+        self.fence()
+    }
+}
+
+#[test]
+fn s1_keyboard_escape_timing_all_scopes() -> R {
+    let f = Fixture::new()?;
+    for scope in ["editor", "list", "palette"] {
+        for millis in [50, 100, 500, 0, 10, 20] {
+            let label = format!("esc-{scope}-{millis}");
+            let mut c = f.open(&label)?;
+            c.send("甲".as_bytes())?;
+            if scope == "list" {
+                c.palette(1)?;
+            }
+            if scope == "palette" {
+                c.send(b"\x10")?;
+            }
+            c.escape_enter(millis)?;
+            c.no_bound_commands()?;
+            assert_eq!(c.draft()?, "甲", "{label}: no change/no LF");
+            f.untouched()?;
+            c.send(b"\r\r\x1b\r\x1b\r\r")?;
+            c.no_bound_commands()?;
+            assert_eq!(c.draft()?, "甲", "{label}: repeat guard");
+            f.untouched()?;
+            assert!(
+                c.screen()?.contains("已返回编辑，未发送"),
+                "{}",
+                c.screen()?
+            );
+            c.close()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn s1_keyboard_escape_closes_one_layer_and_list_enter_only_opens() -> R {
+    let f = Fixture::new()?;
+    let mut c = f.open("nested-layers")?;
+    c.send("甲?".as_bytes())?;
+    assert_eq!(c.draft()?, "甲?", "? is editor text");
+    c.palette(1)?;
+    assert!(c.screen()?.contains("团队 ·"));
+    c.send(b"\x10")?;
+    assert!(c.screen()?.contains("命令面板"));
+    c.escaped()?;
+    let screen = c.screen()?;
+    assert!(
+        !screen.contains("命令面板") && screen.contains("团队 ·"),
+        "Esc pops only palette: {screen}"
+    );
+    c.send(b"\r")?;
+    c.no_bound_commands()?;
+    assert!(
+        c.screen()?.contains("聚焦 commander"),
+        "list Enter opens member: {}",
+        c.screen()?
+    );
+    assert_eq!(c.draft()?, "甲?");
+    f.untouched()?;
+    c.close()
+}
+
+#[test]
+fn s1_keyboard_history_confirmation() -> R {
+    let f = Fixture::new()?;
+    std::fs::write(
+        f.world.project().join(".hoh/input-history.jsonl"),
+        "{\"text\":\"旧稿乙\"}\n",
+    )?;
+    let mut c = f.open("history-accept")?;
+    c.send("甲".as_bytes())?;
+    c.escaped()?;
+    c.send("\u{12}旧稿".as_bytes())?;
+    assert_eq!(c.draft()?, "旧稿乙", "history preview");
+    c.no_bound_commands()?;
+    c.send(b"\r")?;
+    c.no_bound_commands()?;
+    f.untouched()?;
+    assert_eq!(c.draft()?, "旧稿乙");
+    c.send(b"\r")?;
+    c.bound_count(1)?;
+    f.sent("旧稿乙", 1)?;
+    c.close()
+}
+
+#[test]
+fn s1_keyboard_noops_and_history_preview_stay_disarmed() -> R {
+    let f = Fixture::new()?;
+    std::fs::write(
+        f.world.project().join(".hoh/input-history.jsonl"),
+        "{\"text\":\"旧稿乙\"}\n{\"text\":\"甲\"}\n",
+    )?;
+    for (label, keys, expected) in [
+        (
+            "cursor-noop",
+            b"\x1b[D\x1b[C\x1b[F\x1b[3~\r".as_slice(),
+            "甲",
+        ),
+        ("shift-disarmed", b"\x1b[13;2u\r", "甲"),
+        ("empty-paste", b"\x1b[200~\x1b[201~\r", "甲"),
+        ("same-up-history", b"\x1b[A\r", "甲"),
+        ("same-search-history", "\u{12}甲\r\r".as_bytes(), "甲"),
+        (
+            "preview-is-not-accept",
+            "\u{12}旧稿\u{1b}[C\r".as_bytes(),
+            "旧稿乙",
+        ),
+    ] {
+        let mut c = f.open(label)?;
+        c.send("甲".as_bytes())?;
+        c.escaped()?;
+        c.send(keys)?;
+        assert_eq!(c.draft()?, expected, "{label}");
+        c.no_bound_commands()?;
+        f.untouched()?;
+        c.close()?;
+    }
+    for cancel in [b"\x1b".as_slice(), b"\x07", b"\x03"] {
+        let mut c = f.open(&format!("cancel-history-{}", cancel[0]))?;
+        c.send("甲".as_bytes())?;
+        c.send("\u{12}旧稿".as_bytes())?;
+        if cancel == b"\x1b" {
+            c.escaped()?;
+        } else {
+            c.send(cancel)?;
+        }
+        assert_eq!(c.draft()?, "甲", "cancel restores the draft");
+        c.send(b"\r")?;
+        c.no_bound_commands()?;
+        f.untouched()?;
+        c.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn s1_keyboard_confirmed_edits_rearm() -> R {
+    for (label, keys, expected) in [
+        ("insert", "乙\r".as_bytes(), "甲乙"),
+        ("delete", b"\x1b[H\x1b[3~\r", "乙"),
+        ("backspace", b"\x7f\r", "甲"),
+        ("newline", "\n丙\r".as_bytes(), "甲乙\n丙"),
+        (
+            "paste",
+            "\u{1b}[200~\n丙\u{1b}[201~\r".as_bytes(),
+            "甲乙\n丙",
+        ),
+        ("up-history", b"\x1b[A\r", "旧稿乙"),
+    ] {
+        let f = Fixture::new()?;
+        std::fs::write(
+            f.world.project().join(".hoh/input-history.jsonl"),
+            "{\"text\":\"旧稿乙\"}\n",
+        )?;
+        let mut c = f.open(label)?;
+        c.send(if label == "insert" { "甲" } else { "甲乙" }.as_bytes())?;
+        c.escaped()?;
+        c.send(keys)?;
+        c.bound_count(1)?;
+        f.sent(expected, 1)?;
+        c.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn s1_keyboard_ctrl_c_clear_and_choices() -> R {
+    for (choice, kind) in [(0, None), (1, Some("PauseRun")), (2, Some("CancelRun"))] {
+        let f = Fixture::new()?;
+        let mut c = f.open(&format!("ctrl-c-{choice}"))?;
+        c.send("甲".as_bytes())?;
+        c.send(b"\x03")?;
+        assert_eq!(c.draft()?, "");
+        c.no_bound_commands()?;
+        assert!(
+            !c.screen()?.contains("取消任务"),
+            "nonempty Ctrl+C only clears"
+        );
+        f.untouched()?;
+        c.send(b"\x03")?;
+        let screen = c.screen()?;
+        for label in ["脱离", "暂停", "取消任务"] {
+            assert!(screen.contains(label), "{screen}");
+        }
+        f.untouched()?;
+        c.escaped()?;
+        assert!(!c.screen()?.contains("取消任务"));
+        f.untouched()?;
+        c.send(b"\x03")?;
+        for _ in 0..choice {
+            c.send(b"\x1b[B")?;
+        }
+        c.no_bound_commands()?;
+        // Detach exits; no frame barrier can follow it.
+        c.same_process()?;
+        c.pty.send_and_wait_until_read(&c.child, b"\r", WAIT)?;
+        let end = Instant::now() + WAIT;
+        loop {
+            if c.child.0.try_wait()?.is_some() || !c.command_log()?.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "menu produced neither exit nor control"
+            );
+            std::thread::yield_now();
+        }
+        if let Some(kind) = kind {
+            let queued: Vec<Value> = c
+                .command_log()?
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()?;
+            assert_eq!(
+                queued
+                    .iter()
+                    .filter_map(|v| v.get("queued_control"))
+                    .collect::<Vec<_>>(),
+                vec![&json!(kind)],
+                "exactly the selected control queued"
+            );
+            let end = Instant::now() + WAIT;
+            while f.command_rows()?.len() == f.commands.len() {
+                assert!(Instant::now() < end, "queued control never reached host");
+                std::thread::yield_now();
+            }
+            c.pty.wait_for(&format!("{kind} 已受理"), 0, WAIT)?;
+            c.fence()?;
+            assert_eq!(
+                c.posts()?,
+                [kind],
+                "exactly the selected control POST, including refusals"
+            );
+            let rows = f.command_rows()?;
+            assert_eq!(
+                rows.len(),
+                f.commands.len() + 1,
+                "{kind} with no other command"
+            );
+            assert_eq!(&rows[..f.commands.len()], &f.commands);
+            assert_eq!(rows.last().ok_or("control")?["kind"], kind);
+            assert!(c.child.0.try_wait()?.is_none());
+            c.close()?;
+        } else {
+            c.no_bound_commands()?;
+            assert_eq!(pty::exit_within(&mut c.child, WAIT)?.code(), Some(0));
+            c.pty.drained(WAIT)?;
+            assert_eq!(c.pty.stty()?, c.baseline);
+            f.untouched()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn s1_keyboard_list_enter_with_armed_draft() -> R {
+    let f = Fixture::new()?;
+    let mut c = f.open("armed-list")?;
+    c.send("甲?".as_bytes())?;
+    c.palette(1)?;
+    c.send(b"\r")?;
+    c.no_bound_commands()?;
+    assert_eq!(c.draft()?, "甲?");
+    assert!(c.screen()?.contains("聚焦 commander"));
+    f.untouched()?;
+    c.close()
+}
+
+#[test]
+fn s1_keyboard_rejected_paste_does_not_arm() -> R {
+    let f = Fixture::new()?;
+    let mut c = f.open("rejected-paste")?;
+    c.send("甲".as_bytes())?;
+    c.escaped()?;
+    // A 1 MiB write cannot fit in a stopped terminal's queue. Stream the complete paste,
+    // and observe its refusal before the explicit Enter; no sleep is a completion barrier.
+    let bytes = format!(
+        "\x1b[200~{}\x1b[201~",
+        "x".repeat(hoh_client::input_model::multiline::BODY_LIMIT)
+    );
+    let before = c.pty.output().len();
+    c.pty.send(bytes.as_bytes())?;
+    c.pty.wait_for("UI_INPUT_TOO_LARGE", before, WAIT)?;
+    c.fence()?;
+    assert_eq!(c.draft()?, "甲");
+    c.send(b"\r")?;
+    c.no_bound_commands()?;
+    f.untouched()?;
+    c.close()
+}
+
+#[test]
+fn s1_keyboard_rejected_history_does_not_accept_an_earlier_preview() -> R {
+    let f = Fixture::new()?;
+    let oversized = format!(
+        "旧拒{}",
+        "x".repeat(hoh_client::input_model::multiline::BODY_LIMIT)
+    );
+    std::fs::write(
+        f.world.project().join(".hoh/input-history.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"text":oversized}),
+            json!({"text":"旧稿乙"})
+        ),
+    )?;
+    for (label, change) in [
+        ("history-key-refusal", "拒".as_bytes()),
+        (
+            "history-paste-refusal",
+            "\u{1b}[200~拒\u{1b}[201~".as_bytes(),
+        ),
+    ] {
+        let mut c = f.open(label)?;
+        c.send("甲".as_bytes())?;
+        c.escaped()?;
+        c.send("\u{12}旧".as_bytes())?;
+        assert_eq!(c.draft()?, "旧稿乙");
+        c.send(change)?;
+        assert!(c.screen()?.contains("UI_INPUT_TOO_LARGE"));
+        assert_eq!(
+            c.draft()?,
+            "旧稿乙",
+            "refusal preserves the previous preview"
+        );
+        c.send(b"\r")?;
+        c.no_bound_commands()?;
+        c.send(b"\r")?;
+        c.no_bound_commands()?;
+        f.untouched()?;
+        c.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn s1_keyboard_bounded_paste_discards_tail_then_resumes_keys() -> R {
+    let f = Fixture::new()?;
+    let mut c = f.open("bounded-paste")?;
+    c.send("甲".as_bytes())?;
+    c.escaped()?;
+    let bytes = format!("\x1b[200~{}\r/resume\r\x03\x1b[201~", "x".repeat(2 << 20));
+    let before = c.pty.output().len();
+    c.pty.send(bytes.as_bytes())?;
+    c.pty.wait_for("UI_INPUT_TOO_LARGE", before, WAIT)?;
+    c.fence()?;
+    let held: Vec<u64> = c
+        .decoded()?
+        .iter()
+        .filter_map(|v| v["paste_held"].as_u64())
+        .collect();
+    assert!(
+        !held.is_empty(),
+        "observe the real decoder retaining an unfinished paste"
+    );
+    assert!(
+        *held.iter().max().unwrap() <= hoh_client::input_model::paste::HELD_LIMIT as u64,
+        "unfinished paste exceeded the S0 retained-byte bound: {}",
+        held.iter().max().unwrap()
+    );
+    assert_eq!(c.draft()?, "甲", "refused paste is dropped whole");
+    c.send(b"\r")?;
+    c.no_bound_commands()?;
+    f.untouched()?;
+    c.send("乙\r".as_bytes())?;
+    c.bound_count(1)?;
+    f.sent("甲乙", 1)?;
+    c.close()
+}

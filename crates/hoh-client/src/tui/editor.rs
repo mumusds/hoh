@@ -1,6 +1,8 @@
-//! The single-line input editor: the cursor moves by grapheme cluster and its column is the display width of the text
-//! before it (docs/03: wide characters by display width, not bytes). Multi-line editing is REQ-015 (M4).
+//! The Workspace's viewport over S0's multiline editor. The existing one-row input region
+//! follows the cursor's logical line; movement, normalisation and the body limit belong to
+//! `MultilineEditor`. S4 replaces display widths with the measured terminal intersection.
 
+use crate::input_model::multiline::{InputTooLarge, MultilineEditor};
 use ratatui::buffer::CellWidth;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -16,117 +18,103 @@ pub(super) fn cells(g: &str) -> usize {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Editor {
-    text: String,
-    /// Byte offset of the cursor, always on a grapheme boundary.
-    cursor: usize,
+    inner: MultilineEditor,
+    /// Changes of content, not cursor moves. Search previews also change this counter; App
+    /// decides whether an edit was confirmed before it feeds the submit guard.
+    revision: u64,
+    error: Option<InputTooLarge>,
 }
 
 impl Editor {
     pub fn text(&self) -> &str {
-        &self.text
+        self.inner.text()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        self.inner.is_empty()
     }
 
-    /// Insert at the cursor; line breaks become spaces (one line).
+    /// Insert at the cursor; CRLF/CR become LF, and an oversized edit is refused whole.
     pub fn insert(&mut self, text: &str) {
-        let flat = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
-        self.text.insert_str(self.cursor, &flat);
-        self.cursor += flat.len();
-        self.snap();
+        let result = self.inner.insert(text);
+        self.edited(result);
     }
 
-    /// Move the cursor to the end of the grapheme it is in, if an edit joined graphemes around it (a zero-width
-    /// joiner, a combining mark; M1T08R-03): it is always on a boundary of the whole text.
-    fn snap(&mut self) {
-        if let Some(boundary) = self
-            .text
-            .grapheme_indices(true)
-            .map(|(i, _)| i)
-            .chain(std::iter::once(self.text.len()))
-            .find(|b| *b >= self.cursor)
-        {
-            self.cursor = boundary;
+    fn edited(&mut self, result: Result<bool, InputTooLarge>) {
+        match result {
+            Ok(true) => self.revision = self.revision.wrapping_add(1),
+            Ok(false) => (),
+            Err(error) => self.error = Some(error),
         }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn take_error(&mut self) -> Option<InputTooLarge> {
+        self.error.take()
     }
 
     /// Replace the whole text, cursor at the end.
     pub fn set(&mut self, text: &str) {
-        self.text.clear();
-        self.cursor = 0;
-        self.insert(text);
+        let result = self.inner.set(text);
+        self.edited(result);
     }
 
     pub fn clear(&mut self) {
-        self.set("");
+        let changed = self.inner.clear();
+        self.edited(Ok(changed));
     }
 
     /// The text, leaving the editor empty.
     pub fn take(&mut self) -> String {
-        self.cursor = 0;
-        std::mem::take(&mut self.text)
-    }
-
-    fn previous(&self) -> Option<usize> {
-        self.text[..self.cursor]
-            .grapheme_indices(true)
-            .next_back()
-            .map(|(i, _)| i)
-    }
-
-    fn next(&self) -> Option<usize> {
-        self.text[self.cursor..]
-            .graphemes(true)
-            .next()
-            .map(|g| self.cursor + g.len())
+        let text = self.inner.take();
+        self.edited(Ok(!text.is_empty()));
+        text
     }
 
     pub fn backspace(&mut self) {
-        if let Some(start) = self.previous() {
-            self.text.replace_range(start..self.cursor, "");
-            self.cursor = start;
-            self.snap();
-        }
+        let changed = self.inner.backspace();
+        self.edited(Ok(changed));
     }
 
     pub fn delete(&mut self) {
-        if let Some(end) = self.next() {
-            self.text.replace_range(self.cursor..end, "");
-            self.snap();
-        }
+        let changed = self.inner.delete();
+        self.edited(Ok(changed));
     }
 
     pub fn left(&mut self) {
-        if let Some(start) = self.previous() {
-            self.cursor = start;
-        }
+        self.inner.left();
     }
 
     pub fn right(&mut self) {
-        if let Some(end) = self.next() {
-            self.cursor = end;
-        }
+        self.inner.right();
     }
 
     pub fn home(&mut self) {
-        self.cursor = 0;
+        self.inner.home();
     }
 
     pub fn end(&mut self) {
-        self.cursor = self.text.len();
+        self.inner.end();
     }
 
     /// Display width of the text before the cursor, as drawn.
     #[cfg(test)]
     pub fn cursor_column(&self) -> usize {
-        self.text[..self.cursor].graphemes(true).map(cells).sum()
+        self.text()[..self.inner.cursor()]
+            .rsplit('\n')
+            .next()
+            .unwrap_or("")
+            .graphemes(true)
+            .map(cells)
+            .sum()
     }
 
     #[cfg(test)]
     pub fn cursor_byte(&self) -> usize {
-        self.cursor
+        self.inner.cursor()
     }
 
     /// The part of the text to show in `width` columns so that the cursor stays visible, and the cursor's column in
@@ -134,9 +122,14 @@ impl Editor {
     /// the line's length (M1T08R-31). Both are measured in the cells ratatui draws (M1T08R-34).
     pub fn view(&self, width: usize) -> (&str, usize) {
         let room = width.saturating_sub(1);
-        let mut start = self.cursor;
+        let cursor = self.inner.cursor();
+        let text = self.text();
+        let mut start = cursor;
         let mut column = 0;
-        for (i, g) in self.text[..self.cursor].grapheme_indices(true).rev() {
+        for (i, g) in text[..cursor].grapheme_indices(true).rev() {
+            if g == "\n" {
+                break;
+            }
             let w = cells(g);
             if column + w > room {
                 break;
@@ -144,6 +137,7 @@ impl Editor {
             column += w;
             start = i;
         }
-        (&self.text[start..], column)
+        let end = text[cursor..].find('\n').map_or(text.len(), |n| cursor + n);
+        (&text[start..end], column)
     }
 }

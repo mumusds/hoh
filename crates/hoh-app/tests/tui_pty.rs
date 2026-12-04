@@ -19,6 +19,7 @@
 #![forbid(clippy::disallowed_methods)]
 #![forbid(unsafe_code)]
 
+mod keyboard;
 mod lifecycle;
 mod prerequisites;
 mod pty;
@@ -553,7 +554,7 @@ fn a_sequence_split_by_a_slow_link_is_still_one_key() -> R {
     assert_eq!(s.detach()?, Some(0));
     assert_eq!(
         std::fs::read_to_string(&history)?,
-        "{\"text\":\"one\"}\n{\"text\":\"one\"}\n{\"text\":\"line1 line2\"}\n"
+        "{\"text\":\"one\"}\n{\"text\":\"one\"}\n{\"text\":\"line1\\nline2\"}\n"
     );
     Ok(())
 }
