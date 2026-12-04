@@ -1025,6 +1025,299 @@ mod tests {
         assert!(row(&unknown_effect, "developer").state.is_none());
     }
 
+    /// One history of the M4T06S3-500 boundary test and the state and time it shows.
+    struct Case {
+        name: &'static str,
+        facts: Vec<FactInput>,
+        marks: Vec<RoleMark>,
+        state: Option<&'static str>,
+        at: &'static str,
+    }
+
+    fn case(
+        name: &'static str,
+        facts: Vec<FactInput>,
+        marks: Vec<RoleMark>,
+        state: Option<&'static str>,
+        at: &'static str,
+    ) -> Case {
+        Case {
+            name,
+            facts,
+            marks,
+            state,
+            at,
+        }
+    }
+
+    fn developer_activity(seq: i64, what: &str, at: &str) -> FactInput {
+        fact(
+            seq,
+            "public.activity",
+            json!({"role": "developer", "role_epoch": 1, "activity": what, "block_id": "activity/c"}),
+            at,
+        )
+    }
+
+    /// M4T06S3-500: a new attempt's start (`attempt.moved` to STARTING or RUNNING) ends what the
+    /// previous attempt left: its idle (a tool end, a compaction end or its terminal fact), as it
+    /// already ended an open tool, an open compaction, a service wait and a queue. With no newer
+    /// fact of the binding the RUNNING attempt with a pid is unknown / process_alive and a
+    /// STARTING one has no state; last_activity_at stays the newest activity fact, since a start
+    /// is not one. A newer fact of the new attempt classifies as usual.
+    #[test]
+    fn m4t06s3_500_a_new_attempt_ends_the_previous_attempts_state() {
+        let activity = developer_activity;
+        // What the previous attempt left (no attempt in flight), its newest activity fact at "tz".
+        let previous = [
+            case(
+                "terminal",
+                vec![moved(1, "FAILED", "tz")],
+                vec![],
+                Some(IDLE),
+                "tz",
+            ),
+            case(
+                "tool end, then settled",
+                vec![
+                    tool(1, "public.tool_started", "tool/a", "t1"),
+                    tool(2, "public.tool_completed", "tool/a", "t2"),
+                    moved(3, "SETTLED", "tz"),
+                ],
+                vec![],
+                Some(IDLE),
+                "tz",
+            ),
+            case(
+                "compaction end, then cancelled",
+                vec![
+                    activity(1, "compaction_start", "t1"),
+                    activity(2, "compaction_end", "t2"),
+                    moved(3, "CANCELLED", "tz"),
+                ],
+                vec![],
+                Some(IDLE),
+                "tz",
+            ),
+            case(
+                "tool end, no terminal",
+                vec![
+                    tool(1, "public.tool_started", "tool/a", "t1"),
+                    tool(2, "public.tool_completed", "tool/a", "tz"),
+                ],
+                vec![],
+                Some(IDLE),
+                "tz",
+            ),
+            case(
+                "open tool",
+                vec![tool(1, "public.tool_started", "tool/a", "tz")],
+                vec![],
+                Some(TOOL_RUNNING),
+                "tz",
+            ),
+            case(
+                "open compaction",
+                vec![activity(1, "compacting", "tz")],
+                vec![],
+                Some(COMPACTING),
+                "tz",
+            ),
+            case(
+                "retry scheduled",
+                vec![
+                    moved(1, "FAILED", "t1"),
+                    fact(2, "task.retry_scheduled", json!({"attempt_id": "a1"}), "tz"),
+                ],
+                vec![],
+                Some(WAITING_SERVICE),
+                "tz",
+            ),
+            case(
+                "run.waiting",
+                vec![moved(1, "FAILED", "t1")],
+                vec![mark(2, Wait::Service, "tz")],
+                Some(WAITING_SERVICE),
+                "tz",
+            ),
+            case(
+                "queued",
+                vec![moved(1, "SETTLED", "t1")],
+                vec![mark(2, Wait::Queue, "tz")],
+                Some(QUEUED),
+                "tz",
+            ),
+        ];
+        for before in previous {
+            let name = before.name;
+            let view = project_with(
+                &[binding("developer", 1)],
+                &[],
+                &before.facts,
+                &before.marks,
+            );
+            let dev = row(&view, "developer");
+            assert_eq!(dev.state.as_deref(), before.state, "{name}: {dev:?}");
+            assert_eq!(dev.last_activity_at, before.at, "{name}");
+            let marks = before.marks;
+            let mut facts = before.facts;
+            facts.push(moved(10, "STARTING", "ts"));
+            let starting = project_with(
+                &[binding("developer", 1)],
+                &[attempt("STARTING")],
+                &facts,
+                &marks,
+            );
+            let dev = row(&starting, "developer");
+            assert_eq!(
+                (dev.state.as_deref(), dev.reason.as_deref()),
+                (None, None),
+                "{name}: a STARTING attempt and no newer fact: {dev:?}"
+            );
+            assert_eq!(dev.last_activity_at, "tz", "{name}");
+            facts.push(moved(11, "RUNNING", "tr"));
+            let running = project_with(
+                &[binding("developer", 1)],
+                &[attempt("RUNNING")],
+                &facts,
+                &marks,
+            );
+            let dev = row(&running, "developer");
+            assert_eq!(
+                (dev.state.as_deref(), dev.reason.as_deref()),
+                (Some(UNKNOWN), Some(PROCESS_ALIVE)),
+                "{name}: a RUNNING attempt with a pid and no newer fact: {dev:?}"
+            );
+            assert_eq!(dev.last_activity_at, "tz", "{name}");
+            assert!(dev.analysis.is_none(), "{name}");
+            // A newer fact of the new attempt (RUNNING with its pid): the usual rules.
+            let newer = [
+                case(
+                    "tool start",
+                    vec![tool(12, "public.tool_started", "tool/b", "tn")],
+                    vec![],
+                    Some(TOOL_RUNNING),
+                    "tn",
+                ),
+                case(
+                    "tool end",
+                    vec![
+                        tool(12, "public.tool_started", "tool/b", "tn"),
+                        tool(13, "public.tool_completed", "tool/b", "te"),
+                    ],
+                    vec![],
+                    Some(IDLE),
+                    "te",
+                ),
+                case(
+                    "compaction",
+                    vec![activity(12, "compaction_start", "tn")],
+                    vec![],
+                    Some(COMPACTING),
+                    "tn",
+                ),
+                case(
+                    "provider reset",
+                    vec![fact(
+                        12,
+                        "attempt.provider_reset",
+                        json!({"attempt_id": "a2"}),
+                        "tn",
+                    )],
+                    vec![],
+                    Some(WAITING_SERVICE),
+                    "tn",
+                ),
+                case(
+                    "native auto-retry",
+                    vec![activity(12, "auto_retry_start", "tn")],
+                    vec![],
+                    Some(WAITING_SERVICE),
+                    "tn",
+                ),
+                case(
+                    "a newer queue mark while started",
+                    vec![],
+                    vec![mark(12, Wait::Queue, "tn")],
+                    Some(UNKNOWN),
+                    "tn",
+                ),
+                case(
+                    "assistant message",
+                    vec![fact(
+                        12,
+                        "public.message",
+                        json!({"role": "developer", "role_epoch": 1, "speaker": "assistant", "text": "x"}),
+                        "tn",
+                    )],
+                    vec![],
+                    Some(UNKNOWN),
+                    "tn",
+                ),
+            ];
+            for after in newer {
+                let what = after.name;
+                let mut all = facts.clone();
+                all.extend(after.facts);
+                let mut all_marks = marks.clone();
+                all_marks.extend(after.marks);
+                let view = project_with(
+                    &[binding("developer", 1)],
+                    &[attempt("RUNNING")],
+                    &all,
+                    &all_marks,
+                );
+                let dev = row(&view, "developer");
+                assert_eq!(
+                    dev.state.as_deref(),
+                    after.state,
+                    "{name}, then {what}: {dev:?}"
+                );
+                assert_eq!(dev.last_activity_at, after.at, "{name}, then {what}");
+            }
+            // The new attempt's own terminal fact, no longer in flight: idle at its time.
+            let mut all = facts.clone();
+            all.push(moved(12, "SETTLED", "tn"));
+            let view = project_with(&[binding("developer", 1)], &[], &all, &marks);
+            let dev = row(&view, "developer");
+            assert_eq!(
+                dev.state.as_deref(),
+                Some(IDLE),
+                "{name}, then settled: {dev:?}"
+            );
+            assert_eq!(dev.last_activity_at, "tn", "{name}, then settled");
+        }
+        // The commander's binding has the same boundary.
+        let commander = |seq: i64, to: &str, at: &str| FactInput {
+            seq,
+            kind: "attempt.moved".into(),
+            payload: json!({"attempt_id": "c2", "to": to}),
+            created_at: at.into(),
+            role: "commander".into(),
+            role_epoch: 1,
+        };
+        let running = AttemptInput {
+            role: "commander".into(),
+            ..attempt("RUNNING")
+        };
+        let view = project(
+            &[binding("commander", 1)],
+            std::slice::from_ref(&running),
+            &[
+                commander(1, "SETTLED", "tz"),
+                commander(2, "STARTING", "ts"),
+                commander(3, "RUNNING", "tr"),
+            ],
+        );
+        let lead = row(&view, "commander");
+        assert_eq!(
+            (lead.state.as_deref(), lead.reason.as_deref()),
+            (Some(UNKNOWN), Some(PROCESS_ALIVE)),
+            "{lead:?}"
+        );
+        assert_eq!(lead.last_activity_at, "tz");
+    }
+
     /// M4T06S3-106: last_activity_at is the newest of the binding's tool, compaction, assistant
     /// message, public.activity (usage included) and wait facts; a user message is not one.
     #[test]
