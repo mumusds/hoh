@@ -5,6 +5,8 @@
 
 use super::decide::load_binding;
 use super::need::VerifierReason;
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::writer::{Intent, NewEvent, NewOutbox};
 use super::{PersistError, sqlite_error};
 use crate::handoff::{self, Recipient, Verification};
@@ -570,20 +572,16 @@ pub(super) const HANDOFF_REISSUED: &str = "verification.handoff_reissued";
 /// The round whose verifier task `task_id` is, and the first round of its chain (a reverification's round names it;
 /// docs/adr/ADR-028.md decision 12).
 pub(super) fn round_of_task(
-    tx: &rusqlite::Connection,
+    tx: &dyn Reads,
     run_id: &str,
     task_id: &str,
 ) -> Result<Option<(String, String)>, PersistError> {
-    tx.query_row(
-        "SELECT json_extract(payload_json, '$.round_id'), \
-         coalesce(json_extract(payload_json, '$.chain_root'), json_extract(payload_json, '$.round_id')) \
-         FROM events WHERE kind = ?1 AND run_id = ?2 \
-         AND ?3 IN (json_extract(payload_json, '$.tasks.qa'), json_extract(payload_json, '$.tasks.reviewer'))",
-        params![ROUND_OPENED, run_id, task_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()
-    .map_err(sqlite_error)
+    tx.statement(ReadSql::TaskRound)?
+        .query_row(params![ROUND_OPENED, run_id, task_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .map_err(sqlite_error)
 }
 
 /// A verifier task whose attempt `attempt_id` ended UNKNOWN_EFFECT (decision 11, REQ-041 behaviour 2): BLOCKED for a
@@ -648,18 +646,10 @@ pub(super) fn sources(
 /// The tasks of run `run_id` with a repair refusal no decision has cleared (docs/adr/ADR-028.md decision 12, M2T16D-800):
 /// a `need_decision` of an exhausted repair after the task's last `repair.refusal_cleared`.
 pub(super) fn refused(
-    tx: &rusqlite::Connection,
+    tx: &dyn Reads,
     run_id: &str,
 ) -> Result<std::collections::BTreeSet<String>, PersistError> {
-    let mut statement = tx
-        .prepare(
-            "SELECT DISTINCT json_extract(n.payload_json, '$.task_id') FROM events n WHERE n.kind = 'need_decision' \
-             AND n.run_id = ?1 AND json_extract(n.payload_json, '$.reason') IN \
-               ('local_repairs_exhausted', 'protocol_repairs_exhausted', 'reverify_exhausted') \
-             AND n.seq > coalesce((SELECT max(c.seq) FROM events c WHERE c.kind = 'repair.refusal_cleared' \
-               AND c.run_id = ?1 AND json_extract(c.payload_json, '$.task_id') = json_extract(n.payload_json, '$.task_id')), 0)",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = tx.statement(ReadSql::RefusedTasks)?;
     let rows = statement
         .query_map(params![run_id], |r| r.get(0))
         .map_err(sqlite_error)?;

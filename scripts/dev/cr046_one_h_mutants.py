@@ -43,6 +43,10 @@ route (R2-task, R4-baseline, OWN-second-reader, OWN-write-other, NEW-dup-other, 
 the store's path the root noted (the root still holds the connection in S1: R1, any code can learn the path); they
 still run and must still turn the tests red.
 
+ADR-044 S2a: snapshot's view_in holds a &dyn Reads. S02 (the split before its evidence-links read) joins the
+compiler probes; X02 opens its other connection from the root's recorded store path, as the S1 route probes do.
+The old and new forms keep the same read, parameters and replacement answer.
+
 usage:
   cr046_one_h_mutants.py g1 --commit REV --export FRESH_DIR --target-dir FRESH_TARGET_DIR
   cr046_one_h_mutants.py prepare --commit REV --export FRESH_DIR
@@ -169,7 +173,7 @@ OTHER_READS = [
      other_read('X01', 'latest', 'Option<(i64, String)>', TEAM_SQL, 'params![project_id]',
                 '|r| Ok((r.get(0)?, r.get(1)?))', route=False)),
     (2, 'snapshot.rs', '            for a in &mut acs {\n',
-     '            let links = match super::ui_projection::reviewer_raw_other(conn, "X02")? {\n'
+     '            let links = match super::ui_projection::reviewer_raw_other_at("X02")? {\n'
      '                Some(other) => evidence_links(&other, acs.iter().flat_map(|a| &a.rows))?,\n'
      '                None => links,\n'
      '            };\n'),
@@ -230,8 +234,8 @@ OTHER_READS = [
 ]
 
 
-# ADR-044 S1: the files whose functions on getRun's chain hold a read handle, not a connection.
-ROUTE_FILES = ('ui_projection.rs', 'ui_task.rs')
+# ADR-044 S1/S2a: the handles at the named inventory sites (the rest of each file is not implied).
+READ_HANDLES = {'ui_projection.rs': 'db', 'ui_task.rs': 'db', 'snapshot.rs': 'conn'}
 
 
 def g1_forms(x: 'Export') -> list[dict]:
@@ -244,8 +248,9 @@ def g1_forms(x: 'Export') -> list[dict]:
         forms.append({'id': mid, 'file': file, 'what': what, 'typed_form': code.strip()})
 
     for i, (key, file, anchor, stmt) in enumerate(inventory(x.root)[1:], 1):
-        if file in ROUTE_FILES:
-            put(f'S{i:02d}', file, json.loads(anchor), f'    super::ui_projection::reviewer_split(db, "S{i:02d}")?;',
+        if file in READ_HANDLES:
+            handle = READ_HANDLES[file]
+            put(f'S{i:02d}', file, json.loads(anchor), f'    super::ui_projection::reviewer_split({handle}, "S{i:02d}")?;',
                 f'COMMIT; BEGIN before inventory read {i}: {key}/{stmt}')
     put('O4-status', 'ui.rs', '''pub(super) fn status_counted(
     db: &dyn RouteReads,
@@ -361,8 +366,8 @@ def inject(x: Export, export_marker: str) -> list[dict]:
     # S01..S19: split the read transaction before every inventory read after H.
     for i, (key, file, anchor, stmt) in enumerate(inventory(x.root)[1:], 1):
         mid = f'S{i:02d}'
-        if file in ROUTE_FILES:
-            continue  # ADR-044 S1: killed by G1 (see g1)
+        if file in READ_HANDLES:
+            continue  # ADR-044 S1/S2a: killed by G1 (see g1)
         x.before(file, json.loads(anchor), f'    super::ui_projection::reviewer_split(conn, "{mid}")?;\n')
         mutants.append({'id': mid, 'what': f'COMMIT; BEGIN before inventory read {i}: {key}/{stmt}'})
     # O4-status, task-inner: killed by G1 (see g1).

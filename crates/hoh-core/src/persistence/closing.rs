@@ -9,6 +9,8 @@
 //! candidate every round of which is closed and every one of whose development tasks waits at a passable round is
 //! joined in the same transaction (docs/adr/ADR-029.md decision 11, `join`).
 
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::recovery::Work;
 use super::retry::{Repair, RepairRequest, RepairVerdict};
 use super::verification::{ROUND_CLOSED, ROUND_OPENED, Source};
@@ -59,12 +61,8 @@ fn strings(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(super) fn rounds(tx: &Connection, run_id: &str) -> Result<Vec<Round>, PersistError> {
-    let mut statement = tx
-        .prepare(
-            "SELECT seq, payload_json FROM events WHERE kind = ?1 AND run_id = ?2 ORDER BY seq",
-        )
-        .map_err(sqlite_error)?;
+pub(super) fn rounds(tx: &dyn Reads, run_id: &str) -> Result<Vec<Round>, PersistError> {
+    let mut statement = tx.statement(ReadSql::ClosingRounds)?;
     let rows = statement
         .query_map(params![ROUND_OPENED, run_id], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
@@ -97,15 +95,10 @@ pub(super) fn rounds(tx: &Connection, run_id: &str) -> Result<Vec<Round>, Persis
 
 /// The verdict of each closed round of run `run_id`.
 pub(super) fn closed(
-    tx: &Connection,
+    tx: &dyn Reads,
     run_id: &str,
 ) -> Result<BTreeMap<String, String>, PersistError> {
-    let mut statement = tx
-        .prepare(
-            "SELECT json_extract(payload_json, '$.round_id'), json_extract(payload_json, '$.verdict') FROM events \
-             WHERE kind = ?1 AND run_id = ?2",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = tx.statement(ReadSql::ClosingClosed)?;
     let rows = statement
         .query_map(params![ROUND_CLOSED, run_id], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -160,10 +153,8 @@ fn superseded(tx: &Transaction<'_>, run_id: &str, candidate: &str) -> Result<boo
 }
 
 /// The attempts of round `round`'s verifier tasks.
-pub(super) fn attempts(tx: &Connection, round: &Round) -> Result<Vec<String>, PersistError> {
-    let mut statement = tx
-        .prepare("SELECT attempt_id FROM attempts WHERE task_id IN (?1, ?2) ORDER BY rowid")
-        .map_err(sqlite_error)?;
+pub(super) fn attempts(tx: &dyn Reads, round: &Round) -> Result<Vec<String>, PersistError> {
+    let mut statement = tx.statement(ReadSql::ClosingAttempts)?;
     let rows = statement
         .query_map(params![round.qa, round.reviewer], |r| r.get(0))
         .map_err(sqlite_error)?;
@@ -201,15 +192,12 @@ const EVIDENCE_OF_ATTEMPT: &str = "SELECT ev.evidence_id, ev.check_id, ev.outcom
      (SELECT payload_json FROM events WHERE event_id = ev.evidence_id || '/evidence') \
      FROM evidence ev WHERE ev.attempt_id = ?1 AND ev.kind = 'check' ORDER BY ev.rowid";
 
-/// The planned-check evidence of one candidate `?1`, in row order.
-const EVIDENCE_OF_CANDIDATE: &str = "SELECT ev.evidence_id, ev.check_id, ev.outcome, \
-     (SELECT payload_json FROM events WHERE event_id = ev.evidence_id || '/evidence') \
-     FROM evidence ev WHERE ev.candidate_id = ?1 AND ev.kind = 'check' ORDER BY ev.rowid";
-
-/// The planned-check evidence statement `sql` ([`EVIDENCE_OF_ATTEMPT`] or [`EVIDENCE_OF_CANDIDATE`], whole texts so
-/// getRun's static guard compares them by text) selects for its one parameter `key`.
-fn evidence_where(tx: &Connection, sql: &str, key: &str) -> Result<Vec<Evidence>, PersistError> {
-    let mut statement = tx.prepare(sql).map_err(sqlite_error)?;
+/// Read and assemble planned-check evidence from an already prepared statement, for its one key.
+/// The candidate reader uses ReadSql; the writer prepares its attempt-only text separately (ADR-044 D6).
+fn evidence_where(
+    statement: &mut rusqlite::Statement<'_>,
+    key: &str,
+) -> Result<Vec<Evidence>, PersistError> {
     let rows = statement
         .query_map(params![key], |r| {
             Ok((
@@ -246,7 +234,8 @@ fn evidence_where(tx: &Connection, sql: &str, key: &str) -> Result<Vec<Evidence>
 fn evidence(tx: &Transaction<'_>, attempts: &[String]) -> Result<Vec<Evidence>, PersistError> {
     let mut out = Vec::new();
     for attempt in attempts {
-        out.extend(evidence_where(tx, EVIDENCE_OF_ATTEMPT, attempt)?);
+        let mut statement = tx.prepare(EVIDENCE_OF_ATTEMPT).map_err(sqlite_error)?;
+        out.extend(evidence_where(&mut statement, attempt)?);
     }
     Ok(out)
 }
@@ -254,10 +243,11 @@ fn evidence(tx: &Transaction<'_>, attempts: &[String]) -> Result<Vec<Evidence>, 
 /// Every planned-check evidence of candidate `candidate` (a join reads the candidate's whole history, docs/adr/ADR-029.md
 /// decisions 4 and 11).
 pub(super) fn candidate_evidence(
-    tx: &Connection,
+    tx: &dyn Reads,
     candidate: &str,
 ) -> Result<Vec<Evidence>, PersistError> {
-    evidence_where(tx, EVIDENCE_OF_CANDIDATE, candidate)
+    let mut statement = tx.statement(ReadSql::CandidateEvidence)?;
+    evidence_where(&mut statement, candidate)
 }
 
 /// The status of the latest report of `role` among `attempts` (in their order): its last `independent_reports` row

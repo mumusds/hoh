@@ -501,7 +501,9 @@ fn route_problems(file: &str, source: &str) -> Vec<String> {
             }
         }
     }
-    let typed = regex::Regex::new(r"[A-Za-z_][A-Za-z0-9_]*:RouteSql[,)]").unwrap();
+    let typed =
+        regex::Regex::new(r"[A-Za-z_][A-Za-z0-9_]*:(?:[A-Za-z_][A-Za-z0-9_]*::)*RouteSql[,)]")
+            .unwrap();
     for found in typed.find_iter(&compact) {
         if !forwarded(found.start()) {
             out.push(format!(
@@ -1226,7 +1228,7 @@ fn ts1_r101_route_parameters_include_module_qualified_types() {
 /// TS1-R-200, lead's S2a entry decision: a typed let remains a recognized route handle.
 #[test]
 fn ts1_r200_typed_let_is_a_recognized_route_handle() {
-    let source = "fn route(conn: &Connection) { let r: &dyn RouteReads = conn; let mut s = r.registered(RouteSql::Watermark)?; s.query_row([], f)?; }";
+    let source = "fn route(conn: &Connection) { let r: &dyn RouteReads = conn; let mut statement = r.registered(RouteSql::Watermark)?; statement.query_row([], f)?; }";
     assert!(
         bindings(source)
             .get("r")
@@ -1239,7 +1241,10 @@ fn ts1_r200_typed_let_is_a_recognized_route_handle() {
     );
     for forbidden in [
         source.replace("RouteSql::Watermark", "ReadSql::H"),
-        source.replace("s.query_row([], f)?;", "super::commands::max_seq(r);"),
+        source.replace(
+            "statement.query_row([], f)?;",
+            "super::commands::max_seq(r);",
+        ),
     ] {
         assert!(
             unregistered(&forbidden),

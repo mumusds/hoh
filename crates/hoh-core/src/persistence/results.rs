@@ -4,6 +4,8 @@
 //! qa and reviewer, all in one transaction; a stale or mismatched result is one `task_result.rejected` event.
 
 use super::decide::{child_id, load_binding};
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::writer::{self, Change, Commit, Intent, NewEvent, StateCas};
 use super::{PersistError, sqlite_error};
 use crate::protocol::{self, Candidate, RejectionReason, TaskResult, TaskState, TaskStatus};
@@ -521,27 +523,23 @@ pub struct ResultView {
 
 /// [`ResultView`] of run `run_id` as of event `seq`.
 /// The first column of every row `sql` (one parameter, `key`) yields: an SQL helper of getRun's static
-/// guard (its callers pass whole statement texts, DC-CR046e amendment 2).
-fn ids(conn: &Connection, sql: &str, key: &str) -> Result<Vec<String>, PersistError> {
-    let mut statement = conn.prepare(sql).map_err(sqlite_error)?;
+/// guard (its callers pass ReadSql variants, ADR-044 S2a / CR-053 §3.1).
+fn ids(conn: &dyn Reads, sql: ReadSql, key: &str) -> Result<Vec<String>, PersistError> {
+    let mut statement = conn.statement(sql)?;
     let rows = statement
         .query_map(params![key], |r| r.get(0))
         .map_err(sqlite_error)?;
     rows.collect::<Result<_, _>>().map_err(sqlite_error)
 }
 
-pub(super) fn view(conn: &Connection, run_id: &str, seq: i64) -> Result<ResultView, PersistError> {
+pub(super) fn view(conn: &dyn Reads, run_id: &str, seq: i64) -> Result<ResultView, PersistError> {
     let (state, blocked, spec): (String, Option<String>, Option<(String, i64)>) = conn
-        .query_row(
-            "SELECT r.state, r.blocked_reason, r.spec_id, s.revision FROM runs r \
-             LEFT JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1",
-            params![run_id],
-            |r| {
-                let spec: Option<String> = r.get(2)?;
-                let revision: Option<i64> = r.get(3)?;
-                Ok((r.get(0)?, r.get(1)?, spec.zip(revision)))
-            },
-        )
+        .statement(ReadSql::ResultRun)?
+        .query_row(params![run_id], |r| {
+            let spec: Option<String> = r.get(2)?;
+            let revision: Option<i64> = r.get(3)?;
+            Ok((r.get(0)?, r.get(1)?, spec.zip(revision)))
+        })
         .map_err(sqlite_error)?;
     let state = writer::parse::<protocol::RunState>(&state)?;
     let integrity = |why: String| PersistError::IntegrityViolation(format!("run {run_id}: {why}"));
@@ -560,18 +558,9 @@ pub(super) fn view(conn: &Connection, run_id: &str, seq: i64) -> Result<ResultVi
     let (spec_revision, accepted, required) = match &spec {
         None => (None, Vec::new(), Vec::new()),
         Some((spec_id, revision)) => {
-            let required = ids(
-                conn,
-                "SELECT requirement_id FROM requirements WHERE spec_id = ?1 ORDER BY requirement_id",
-                spec_id,
-            )?;
+            let required = ids(conn, ReadSql::ResultRequirements, spec_id)?;
             let mut passed = std::collections::BTreeSet::new();
-            for candidate in ids(
-                conn,
-                "SELECT candidate_id FROM candidates WHERE run_id = ?1 AND state = 'ACCEPTED' \
-                 ORDER BY candidate_id",
-                run_id,
-            )? {
+            for candidate in ids(conn, ReadSql::ResultAcceptedCandidates, run_id)? {
                 passed.extend(super::decide::requirements_passed(
                     conn, run_id, spec_id, &candidate,
                 )?);

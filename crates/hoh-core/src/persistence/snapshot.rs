@@ -5,6 +5,8 @@
 //! column.
 
 use super::closing::{self, Round};
+use super::query_sql::read_sql::ReadSql;
+use super::read_handle::Reads;
 use super::{PersistError, sqlite_error};
 use crate::verification::acceptance::{self, Label, Observation, RowFact, Standing, Why};
 use crate::verification::classify::Report;
@@ -149,16 +151,10 @@ fn read<T>(
 }
 
 /// The run's specification: its id and revision; none when the run has none. None at all when there is no such run.
-fn run_spec(
-    conn: &Connection,
-    run_id: &str,
-) -> Result<Option<Option<(String, i64)>>, PersistError> {
+fn run_spec(conn: &dyn Reads, run_id: &str) -> Result<Option<Option<(String, i64)>>, PersistError> {
     let found: Option<(Option<String>, Option<i64>)> = conn
-        .query_row(
-            "SELECT r.spec_id, s.revision FROM runs r LEFT JOIN specs s ON s.spec_id = r.spec_id WHERE r.run_id = ?1",
-            params![run_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .statement(ReadSql::SnapshotRunSpec)?
+        .query_row(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()
         .map_err(sqlite_error)?;
     Ok(found.map(|(spec, revision)| spec.zip(revision)))
@@ -175,27 +171,20 @@ struct InScope {
 }
 
 /// Every AC of this revision, independently of task mappings or task states (ADR-033 Q4).
-fn scope(conn: &Connection, spec_id: &str) -> Result<Vec<InScope>, PersistError> {
-    conn.prepare(
-        "SELECT a.ac_id,a.requirement_id,q.release_class='degradable',\
-         CASE WHEN json_valid(a.body) THEN json_extract(a.body,'$.test_id') END \
-         FROM acceptance_criteria a \
-         JOIN requirements q ON q.requirement_id=a.requirement_id AND q.spec_id=a.spec_id \
-         WHERE a.spec_id=?1 ORDER BY a.ac_id",
-    )
-    .map_err(sqlite_error)?
-    .query_map(params![spec_id], |r| {
-        Ok(InScope {
-            ac: r.get(0)?,
-            requirement: r.get(1)?,
-            degradable: r.get(2)?,
-            test: r.get(3).ok().flatten(),
-            counted: true,
+fn scope(conn: &dyn Reads, spec_id: &str) -> Result<Vec<InScope>, PersistError> {
+    conn.statement(ReadSql::SnapshotScope)?
+        .query_map(params![spec_id], |r| {
+            Ok(InScope {
+                ac: r.get(0)?,
+                requirement: r.get(1)?,
+                degradable: r.get(2)?,
+                test: r.get(3).ok().flatten(),
+                counted: true,
+            })
         })
-    })
-    .map_err(sqlite_error)?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(sqlite_error)
+        .map_err(sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sqlite_error)
 }
 
 /// A candidate of a run: its id, state and its `candidate.frozen`'s seq (0 without one).
@@ -211,15 +200,8 @@ struct Frozen {
 /// Run `run_id`'s candidates, the latest first: by their `candidate.frozen`, the run's latest candidate being the one
 /// its last `candidate.frozen` names, whatever its state (decision 5; `outbox::current_candidate` is empty once the
 /// join accepted it).
-fn candidates(conn: &Connection, run_id: &str) -> Result<Vec<Frozen>, PersistError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT c.candidate_id, c.state, coalesce((SELECT max(e.seq) FROM events e WHERE e.run_id = c.run_id \
-               AND e.kind = 'candidate.frozen' AND json_extract(e.payload_json, '$.candidate_id') = c.candidate_id), 0) \
-               AS frozen, c.rowid, c.spec_sha256 \
-             FROM candidates c WHERE c.run_id = ?1 ORDER BY frozen DESC, c.rowid DESC",
-        )
-        .map_err(sqlite_error)?;
+fn candidates(conn: &dyn Reads, run_id: &str) -> Result<Vec<Frozen>, PersistError> {
+    let mut statement = conn.statement(ReadSql::SnapshotCandidates)?;
     let rows = statement
         .query_map(params![run_id], |r| {
             Ok(Frozen {
@@ -237,7 +219,7 @@ fn candidates(conn: &Connection, run_id: &str) -> Result<Vec<Frozen>, PersistErr
 /// Whether run `run_id`'s latest candidate was frozen against `spec_sha256`.
 /// Reuses [`candidates`]; a mismatch is a spec change and does not count as accepted.
 pub(super) fn latest_matches_spec(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     spec_sha256: &str,
 ) -> Result<bool, PersistError> {
@@ -249,13 +231,10 @@ pub(super) fn latest_matches_spec(
 
 /// What candidate `c`'s state and veto let its rows say (decision 2; J2): INVALID, or with an INVALID evidence
 /// (decision 10's veto, -752), is Invalid; STALE is Stale; any other state lets the rows decide.
-fn standing(conn: &Connection, c: &Frozen) -> Result<Standing, PersistError> {
+fn standing(conn: &dyn Reads, c: &Frozen) -> Result<Standing, PersistError> {
     let vetoed: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM evidence WHERE candidate_id = ?1 AND outcome = 'INVALID')",
-            params![c.id],
-            |r| r.get(0),
-        )
+        .statement(ReadSql::SnapshotStanding)?
+        .query_row(params![c.id], |r| r.get(0))
         .map_err(sqlite_error)?;
     Ok(match c.state.as_str() {
         _ if vetoed => Standing::Invalid,
@@ -267,17 +246,12 @@ fn standing(conn: &Connection, c: &Frozen) -> Result<Standing, PersistError> {
 
 /// Every row of AC `ac` on candidate `candidate` under specification `spec_id`, in their order.
 fn rows(
-    conn: &Connection,
+    conn: &dyn Reads,
     candidate: &str,
     ac: &str,
     spec_id: &str,
 ) -> Result<Vec<RowShown>, PersistError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT status, evidence_id, reason FROM acceptance_results WHERE candidate_id = ?1 AND ac_id = ?2 \
-             AND spec_id = ?3 ORDER BY rowid",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::SnapshotRows)?;
     let rows = statement
         .query_map(params![candidate, ac, spec_id], |r| {
             Ok(RowShown {
@@ -295,7 +269,7 @@ fn rows(
 /// status), whose verifier attempts have no evidence of the AC's scenario check (whatever its outcome) and no row of the
 /// AC on the candidate from their evidence. `checks` names each AC's scenario check.
 fn claimed(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     candidate: &str,
     rounds: &[Round],
@@ -312,17 +286,10 @@ fn claimed(
         }
         let attempts = json!(closing::attempts(conn, round)?).to_string();
         let (reported, seen, observed): (bool, String, String) = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM independent_reports r JOIN attempts a ON a.attempt_id = r.attempt_id \
-                   WHERE a.task_id = ?1 AND r.role = 'qa' AND r.state <> 'REJECTED'), \
-                 (SELECT json_group_array(DISTINCT check_id) FROM evidence \
-                   WHERE attempt_id IN (SELECT value FROM json_each(?2))), \
-                 (SELECT json_group_array(DISTINCT ar.ac_id) FROM acceptance_results ar \
-                   JOIN evidence ev ON ev.evidence_id = ar.evidence_id \
-                   WHERE ar.candidate_id = ?3 AND ev.attempt_id IN (SELECT value FROM json_each(?2)))",
-                params![round.qa, attempts, candidate],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
+            .statement(ReadSql::SnapshotClaimed)?
+            .query_row(params![round.qa, attempts, candidate], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .map_err(sqlite_error)?;
         if !reported {
             continue;
@@ -341,12 +308,10 @@ fn claimed(
 
 /// Every AC of specification `spec_id` with its scenario check.
 fn scenario_checks(
-    conn: &Connection,
+    conn: &dyn Reads,
     spec_id: &str,
 ) -> Result<BTreeMap<String, String>, PersistError> {
-    let mut statement = conn
-        .prepare("SELECT ac_id, check_id FROM acceptance_criteria WHERE spec_id = ?1")
-        .map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::ScenarioChecks)?;
     let rows = statement
         .query_map(params![spec_id], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(sqlite_error)?;
@@ -372,21 +337,14 @@ thread_local! {
 /// has none), read in one statement whatever the number of rows (M4T06S2-401, DC-T06S2d item 3): getRun's statement
 /// count does not grow with a candidate's check history.
 fn evidence_links<'a>(
-    conn: &Connection,
+    conn: &dyn Reads,
     rows: impl Iterator<Item = &'a RowShown>,
 ) -> Result<BTreeMap<String, EvidenceLink>, PersistError> {
     #[cfg(test)]
     LINK_STATEMENTS.with(|n| n.set(n.get() + 1));
     let ids: BTreeSet<&str> = rows.map(|r| r.evidence_id.as_str()).collect();
     let ids = serde_json::to_string(&ids).map_err(|e| PersistError::Storage(e.to_string()))?;
-    let mut statement = conn
-        .prepare(
-            "SELECT e.evidence_id, e.candidate_id, c.state, e.outcome, a.artifact_id IS NOT NULL FROM evidence e \
-             LEFT JOIN candidates c ON c.candidate_id = e.candidate_id \
-             LEFT JOIN artifacts a ON a.artifact_id = e.artifact_id \
-             WHERE e.evidence_id IN (SELECT value FROM json_each(?1))",
-        )
-        .map_err(sqlite_error)?;
+    let mut statement = conn.statement(ReadSql::EvidenceLinks)?;
     let links = statement
         .query_map(params![ids], |r| {
             Ok((
@@ -443,7 +401,7 @@ fn chains_current(
 /// unobserved claim where decision 3 finds one. None counts in `passing` yet: only [`view_in`] counts, on the run's
 /// current candidate.
 fn shown(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     spec_id: &str,
     c: &Frozen,
@@ -489,7 +447,7 @@ fn shown(
 /// rounds' scopes is empty or one of its ACs has no row on the candidate (REQ-053 behaviour 8; -163, -852); any other
 /// status as it is (-203, -255).
 fn reports(
-    conn: &Connection,
+    conn: &dyn Reads,
     candidate: &str,
     spec_id: Option<&str>,
     rounds: &[Round],
@@ -502,11 +460,8 @@ fn reports(
     let mut current: Vec<&Round> = Vec::new();
     for task in sources {
         let state: Option<String> = conn
-            .query_row(
-                "SELECT state FROM tasks WHERE task_id = ?1",
-                params![task],
-                |r| r.get(0),
-            )
+            .statement(ReadSql::SnapshotTaskState)?
+            .query_row(params![task], |r| r.get(0))
             .optional()
             .map_err(sqlite_error)?;
         if state.as_deref() == Some("CANCELLED") {
@@ -542,7 +497,7 @@ fn reports(
 }
 
 /// Each check with evidence on candidate `candidate`, labelled over all its runs there (decision 4).
-fn checks(conn: &Connection, candidate: &str) -> Result<Vec<CheckShown>, PersistError> {
+fn checks(conn: &dyn Reads, candidate: &str) -> Result<Vec<CheckShown>, PersistError> {
     let runs: Vec<acceptance::CheckRun> = closing::candidate_evidence(conn, candidate)?
         .iter()
         .map(closing::Evidence::run)
@@ -566,7 +521,7 @@ fn checks(conn: &Connection, candidate: &str) -> Result<Vec<CheckShown>, Persist
 /// candidate is ACCEPTED, `total` the counted ones; QA and the reviewer by `report_status`; each check's label. Without a
 /// candidate every AC is NOT_RUN and nothing passes. None when there is no such run.
 pub(super) fn view_in(
-    conn: &Connection,
+    conn: &dyn Reads,
     run_id: &str,
     watermark: i64,
 ) -> Result<Option<AcceptanceView>, PersistError> {
@@ -583,12 +538,9 @@ pub(super) fn view_in(
     let rounds = closing::rounds(conn, run_id)?;
     let current_digest: Option<String> = match &spec_id {
         Some(id) => Some(
-            conn.query_row(
-                "SELECT sha256 FROM specs WHERE spec_id=?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .map_err(sqlite_error)?,
+            conn.statement(ReadSql::SnapshotSpecDigest)?
+                .query_row(params![id], |r| r.get(0))
+                .map_err(sqlite_error)?,
         ),
         None => None,
     };

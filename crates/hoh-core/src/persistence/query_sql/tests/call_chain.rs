@@ -574,8 +574,7 @@ const SQL_HELPERS: &[Helper] = &[
         Arg::Text,
         &["sql"],
     ),
-    Helper("closing", "evidence_where", None, 1, Arg::Text, &["sql"]),
-    Helper("results", "ids", None, 1, Arg::Text, &["sql"]),
+    Helper("results", "ids", None, 1, Arg::ReadSql, &["sql"]),
     // ADR-044 D7 item 1 (CR-053 §3.1, S1): the read handles' two preparations, entered through `Reads::statement`
     // and `RouteReads::registered` of Connection and Transaction (S3 adds GetRunTx and RouteTx), each passing on its
     // own statement argument; `QueryStats::read_row*` pass theirs to `registered`.
