@@ -7,8 +7,10 @@ use super::{
 use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use hoh_core::delivery::{Clock, DeliveryError, Dispatcher, Transport};
 use hoh_core::persistence::{
-    ChangeInput, InputOutcome, InputRouting, OutboxRow, PersistError, SpecAction, SpecRequest,
+    ChangeInput, InputOutcome, InputRouting, InputRow, OutboxRow, PersistError, SpecAction,
+    SpecRequest,
 };
+use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -106,6 +108,90 @@ struct HostTransport<'a> {
     executor: Option<&'a dyn Executor>,
     inflight: &'a Inflight,
 }
+/// How a steer's text is handed to the attempt (AC-015-03): as itself, as the reference of its file, or not at
+/// all (the file could not be made: the input is rejected by that reason).
+enum Handed {
+    Inline,
+    File(super::input_transport::InputFile),
+    Reject(String),
+}
+
+impl HostTransport<'_> {
+    /// The text of `row`'s input as attempt `work` is to get it: inline, to a file (written and read back), or
+    /// refused; `Deferred` when the store's low-space preflight kept it QUEUED.
+    async fn handed(
+        &self,
+        row: &OutboxRow,
+        work: &super::runner::Work,
+    ) -> Result<Handed, DeliveryError> {
+        let store = &self.shared.store;
+        let text = store
+            .reader()
+            .map_err(delivery_error)?
+            .input(&row.message_id)
+            .map_err(delivery_error)?
+            .and_then(|input| input.payload["text"].as_str().map(str::to_owned));
+        let Some(text) = text else {
+            // Nothing to carry: the reservation's own answer decides (it is not a steer of this text).
+            return Ok(Handed::Inline);
+        };
+        use super::input_transport::{Refused, Sent};
+        let sent = super::input_transport::send(
+            store,
+            &self.shared.root,
+            &work.attempt_id,
+            work.assignment.agent.as_deref(),
+            &row.message_id,
+            &text,
+        )
+        .await;
+        Ok(match sent {
+            Ok(Sent::Inline) => Handed::Inline,
+            Ok(Sent::Deferred) => return Err(DeliveryError::Deferred),
+            Ok(Sent::File {
+                reference,
+                path,
+                bytes,
+                sha256,
+            }) => Handed::File(super::input_transport::InputFile {
+                reference,
+                path,
+                bytes,
+                sha256,
+            }),
+            // The preflight itself, or the file's write, failed: nothing was decided, the delivery is tried again.
+            Err(Refused::Store(e)) => {
+                return Err(DeliveryError::Lost(format!(
+                    "its input file's preflight: {e}"
+                )));
+            }
+            Err(Refused::Write { path, error }) => {
+                return Err(DeliveryError::Lost(format!(
+                    "its input file {} could not be written: {error}",
+                    path.display()
+                )));
+            }
+            // The file cannot be read back, is not the text's, or cannot be named in 16 KiB: rejected by name.
+            Err(refused) => Handed::Reject(refused.reason()),
+        })
+    }
+
+    /// `file` read back once more right before its reference is sent; a debug-only hook runs before the read.
+    fn rechecked(&self, file: &super::input_transport::InputFile) -> Result<(), String> {
+        #[cfg(debug_assertions)]
+        if let Some(hook) = self
+            .shared
+            .input_file_before_verify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            hook(&file.path);
+        }
+        super::input_transport::verify(file).map_err(|refused| refused.reason())
+    }
+}
+
 impl Transport for HostTransport<'_> {
     fn inputs_only(&self) -> bool {
         true
@@ -143,6 +229,12 @@ impl Transport for HostTransport<'_> {
             } else {
                 None
             };
+            // The text goes to the attempt inline or to a file in its readable root (AC-015-03), decided before the
+            // reservation: the store's low-space preflight runs first, so a deferred input is still unreserved.
+            let handed = match work.as_ref() {
+                Some(work) => self.handed(row, work).await?,
+                None => Handed::Inline,
+            };
             let staged = store
                 .route_input(InputRouting::Stage {
                     row: row.clone(),
@@ -157,18 +249,34 @@ impl Transport for HostTransport<'_> {
                 (staged.steer, work, self.executor)
             {
                 use hoh_agents::codex::SteerReceipt;
-                let outcome = match tokio::time::timeout(
-                    Duration::from_secs(10),
-                    executor.steer(work, &input),
-                )
-                .await
-                {
-                    Ok(Ok(SteerReceipt::Delivered { .. })) => InputOutcome::Delivered,
-                    Ok(Ok(SteerReceipt::NotNow | SteerReceipt::CapabilityUnsupported)) => {
-                        InputOutcome::NextAttempt
-                    }
-                    Ok(Ok(SteerReceipt::Rejected { reason })) => InputOutcome::Rejected(reason),
-                    _ => InputOutcome::Rejected("UNKNOWN_DELIVERY".into()),
+                // The file's last check is after the reservation and before the send: a file that cannot be read
+                // back, or is not the text's, rejects the input by name (nothing is sent, nothing truncated).
+                let sent = match handed {
+                    Handed::Reject(reason) => Err(reason),
+                    Handed::Inline => Ok(input.clone()),
+                    Handed::File(file) => match self.rechecked(&file) {
+                        Ok(()) => Ok(InputRow {
+                            payload: json!({"text": file.reference}),
+                            ..input.clone()
+                        }),
+                        Err(reason) => Err(reason),
+                    },
+                };
+                let outcome = match sent {
+                    Err(reason) => InputOutcome::Rejected(reason),
+                    Ok(input) => match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        executor.steer(work, &input),
+                    )
+                    .await
+                    {
+                        Ok(Ok(SteerReceipt::Delivered { .. })) => InputOutcome::Delivered,
+                        Ok(Ok(SteerReceipt::NotNow | SteerReceipt::CapabilityUnsupported)) => {
+                            InputOutcome::NextAttempt
+                        }
+                        Ok(Ok(SteerReceipt::Rejected { reason })) => InputOutcome::Rejected(reason),
+                        _ => InputOutcome::Rejected("UNKNOWN_DELIVERY".into()),
+                    },
                 };
                 // The agent was handed the input: its outcome is recorded even past a DB_BUSY (DC-FLK14b addendum).
                 let finish = InputRouting::Finish {

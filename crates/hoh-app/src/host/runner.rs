@@ -1342,6 +1342,132 @@ async fn inactivity(
     }
 }
 
+/// What became of an attempt's reserved inputs' texts (AC-015-03).
+enum Carried {
+    /// Ready for the prompt: each text inline, or replaced by the reference of its file.
+    Ready,
+    /// The attempt must not start: `detail` is its transient end, and `rejected` names an input the attempt's
+    /// reservation rejects by `reason` first (nothing of it was sent).
+    Refused {
+        detail: String,
+        rejected: Option<(String, String)>,
+    },
+}
+
+/// The texts of attempt `id`'s reserved `inputs` as its prompt carries them (AC-015-03; CR-028 §4): a text the
+/// adapter's frame budget sends inline stays; any other is written to a file in the attempt's readable root and
+/// replaced by its reference. The store's low-space preflight runs before the file is written: on low space the
+/// attempt ends as transient and the input is released back to QUEUED with its STORAGE_LOW_SPACE diagnostic (never
+/// DELIVERED or APPLIED). A file that cannot be read back, or is not the text's, rejects the input by name.
+async fn carry_inputs(
+    common: &Arc<Common>,
+    id: &str,
+    agent: Option<&str>,
+    inputs: &mut [serde_json::Value],
+) -> Carried {
+    use super::input_transport::{Refused, Sent};
+    let store = &common.shared.store;
+    let project = &common.shared.root;
+    for input in inputs.iter_mut() {
+        let (Some(input_id), Some(text)) = (input["input_id"].as_str(), input["text"].as_str())
+        else {
+            continue;
+        };
+        let sent = super::input_transport::send(store, project, id, agent, input_id, text).await;
+        let file = match sent {
+            Ok(Sent::Inline) => None,
+            Ok(Sent::Deferred) => {
+                return Carried::Refused {
+                    detail: format!(
+                        "STORAGE_LOW_SPACE: the file of input {input_id} is not written yet; it stays QUEUED"
+                    ),
+                    rejected: None,
+                };
+            }
+            Ok(Sent::File {
+                reference,
+                path,
+                bytes,
+                sha256,
+            }) => Some(super::input_transport::InputFile {
+                reference,
+                path,
+                bytes,
+                sha256,
+            }),
+            Err(Refused::Store(e)) => {
+                return Carried::Refused {
+                    detail: format!("its input file's preflight: {e}"),
+                    rejected: None,
+                };
+            }
+            Err(Refused::Write { path, error }) => {
+                return Carried::Refused {
+                    detail: format!(
+                        "its input file {} could not be written: {error}",
+                        path.display()
+                    ),
+                    rejected: None,
+                };
+            }
+            Err(refused) => {
+                return Carried::Refused {
+                    detail: format!("{}: {refused}", refused.reason()),
+                    rejected: Some((input_id.to_owned(), refused.reason())),
+                };
+            }
+        };
+        let Some(file) = file else {
+            continue;
+        };
+        // The file's last check before the prompt is packed for it.
+        let (reference, path, bytes, sha256, kind) = (
+            file.reference.clone(),
+            file.path.clone(),
+            file.bytes,
+            file.sha256.clone(),
+            input["kind"].clone(),
+        );
+        // Debug builds only: the test seam the steer path has too (Host::debug_before_input_file_verify), before
+        // the read-back.
+        #[cfg(debug_assertions)]
+        if let Some(hook) = common
+            .shared
+            .input_file_before_verify
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            hook(&file.path);
+        }
+        let checked =
+            super::begun::spawn_blocking(move || super::input_transport::verify(&file)).await;
+        match checked {
+            Ok(Ok(())) => {
+                *input = json!({
+                    "input_id": input_id,
+                    "kind": kind,
+                    "text": reference,
+                    "file": {"path": path, "bytes": bytes, "sha256": sha256},
+                });
+            }
+            Ok(Err(refused)) => {
+                return Carried::Refused {
+                    detail: format!("{}: {refused}", refused.reason()),
+                    rejected: Some((input_id.to_owned(), refused.reason())),
+                };
+            }
+            Err(e) => {
+                return Carried::Refused {
+                    detail: format!("its input file could not be checked: {e}"),
+                    rejected: None,
+                };
+            }
+        }
+    }
+    Carried::Ready
+}
+
 /// One attempt from its dispatch to its end.
 async fn attempt(
     common: &Arc<Common>,
@@ -1553,6 +1679,27 @@ async fn attempt(
         })
         .await?
         .inputs;
+    // Each reserved input's text goes to the prompt inline or as the reference of a file in the attempt's readable
+    // root (AC-015-03): [`carry_inputs`].
+    let agent = held.assignment.agent.clone();
+    match carry_inputs(common, &id, agent.as_deref(), &mut held.assignment.inputs).await {
+        Carried::Ready => {}
+        Carried::Refused { detail, rejected } => {
+            if let Some((input_id, reason)) = rejected {
+                store
+                    .route_input(hoh_core::persistence::InputRouting::Finish {
+                        input_id,
+                        attempt: id.clone(),
+                        outcome: hoh_core::persistence::InputOutcome::Rejected(reason),
+                    })
+                    .await?;
+            }
+            let ending = common.failed(detail);
+            finished(common, &id, None, ending, |e| store.runner_finished(&id, e)).await?;
+            remove_run_dir().await;
+            return Ok(());
+        }
+    }
     let start = super::begun::spawn_blocking(move || executor.start(&held))
         .await
         .unwrap_or_else(|e| Err(Refusal::from(format!("its start was lost: {e}"))));
