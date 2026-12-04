@@ -92,7 +92,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "index_status",
         file: "ui_projection.rs",
-        at: "    let max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;\n",
+        at: "    let max: i64 = stats.read_row(db, RouteSql::Watermark, [], |r| r.get(0))?;\n",
         stmt: "Watermark",
         rows: "events: max(seq), only the check H == max of the read snapshot (CR046-012)",
         input: Input::Mutable("events appended after H; the answer only needs H == max"),
@@ -102,7 +102,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "spec",
         file: "ui_projection.rs",
-        at: "    let spec = read_spec(conn, run_id, stats)?;\n",
+        at: "    let spec = read_spec(db, run_id, stats)?;\n",
         stmt: "UiRunSpec",
         rows: "runs(run_id).spec_id joined to specs(spec_id): spec_id, revision, sha256; no H bound",
         input: Input::Mutable("bind spec-b (revision 2) to the run: UPDATE runs.spec_id"),
@@ -112,7 +112,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "index_status",
         file: "ui_projection.rs",
-        at: "    let mut serving = super::ui::status_counted(conn, stats)?;\n",
+        at: "    let mut serving = super::ui::status_counted(db, stats)?;\n",
         stmt: "ServingGeneration",
         rows: "ui_index_generations(active=1, index_ready=1, access_version=5): generation G, \
                indexed_through, target_watermark, index_ready; G also selects the fact rows that \
@@ -124,7 +124,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "baseline",
         file: "ui_projection.rs",
-        at: "    let found: Option<BaselineFactRow> = stats.registered_row_optional(\n",
+        at: "    let found: Option<BaselineFactRow> = stats.read_row_optional(\n",
         stmt: "UiProjectBaselineAtH",
         rows: "ui_project_baseline_facts(generation=G, project_id, seq<=H): run_id, candidate_id, \
                git_commit, accepted_seq; runs.state and candidates.state are not read (CR-046 D3)",
@@ -137,7 +137,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "run_baseline",
         file: "ui_projection.rs",
-        at: "    let raw: Option<String> = stats.registered_row_optional(\n",
+        at: "    let raw: Option<String> = stats.read_row_optional(\n",
         stmt: "UiEventPayloadAtH",
         rows: "events(event_id=<run>/baseline, seq<=H): payload_json",
         input: Input::Immutable("append-only event with seq <= H"),
@@ -147,7 +147,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "run_baseline",
         file: "ui_projection.rs",
-        at: "    let tested_raw: Option<String> = stats.registered_row_optional(\n",
+        at: "    let tested_raw: Option<String> = stats.read_row_optional(\n",
         stmt: "UiEventPayloadAtH",
         rows: "events(event_id=<run>/baseline/commands, seq<=H): payload_json",
         input: Input::Immutable("append-only event with seq <= H"),
@@ -157,7 +157,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "run_baseline",
         file: "ui_projection.rs",
-        at: "    let unsettled: Option<i64> = stats.registered_row_optional(\n",
+        at: "    let unsettled: Option<i64> = stats.read_row_optional(\n",
         stmt: "UiRunBaselineUnsettledAtH",
         rows: "ui_run_baseline_process_facts(generation=G, run_id, seq<=H): unsettled_count",
         input: Input::Immutable(
@@ -169,7 +169,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "run_baseline",
         file: "ui_projection.rs",
-        at: "            let asked: Option<String> = stats.registered_row_optional(\n",
+        at: "            let asked: Option<String> = stats.read_row_optional(\n",
         stmt: "UiEventPayloadAtH",
         rows: "events(event_id=<run>/baseline_tests/question, seq<=H): payload_json",
         input: Input::Immutable("append-only event with seq <= H"),
@@ -179,7 +179,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "last_activity",
         file: "ui_projection.rs",
-        at: "    let latest: Option<(i64, String, String, String)> = stats.registered_row_optional(\n",
+        at: "    let latest: Option<(i64, String, String, String)> = stats.read_row_optional(\n",
         stmt: "UiRunLastActivityAtH",
         rows: "ui_run_last_activity_facts(generation=G, run_id, current=1, seq<=H) joined to \
                events(seq): seq, kind, payload_json, created_at",
@@ -192,7 +192,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "task",
         file: "ui_task.rs",
-        at: "    let current_max: i64 = stats.registered_row(conn, StmtId::Watermark, [], |r| r.get(0))?;\n",
+        at: "    let current_max: i64 = stats.read_row(db, RouteSql::Watermark, [], |r| r.get(0))?;\n",
         stmt: "Watermark",
         rows: "events: max(seq), only the bound check H <= max",
         input: Input::Mutable("events appended after H; the answer only needs H <= max"),
@@ -202,7 +202,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "task",
         file: "ui_task.rs",
-        at: "    let serving = super::ui::status_counted(conn, stats)?;\n    stats.rows_read += usize::from(serving.generation != 0);\n",
+        at: "    let serving = super::ui::status_counted(db, stats)?;\n    stats.rows_read += usize::from(serving.generation != 0);\n",
         stmt: "ServingGeneration",
         rows: "ui_index_generations active ready v5: generation G, indexed_through, index_ready",
         input: Input::Mutable("deactivate G: a reader that sees it answers Busy (503)"),
@@ -212,7 +212,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "task",
         file: "ui_task.rs",
-        at: "    let winner: Option<Option<String>> = stats.registered_row_optional(\n",
+        at: "    let winner: Option<Option<String>> = stats.read_row_optional(\n",
         stmt: "TaskWinnerAtH",
         rows: "ui_run_winner_facts(generation=G, run_id, seq<=H): task_id",
         input: Input::Immutable(
@@ -224,7 +224,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "task",
         file: "ui_task.rs",
-        at: "    let state: Option<String> = stats.registered_row_optional(\n",
+        at: "    let state: Option<String> = stats.read_row_optional(\n",
         stmt: "TaskStateAtH",
         rows: "ui_task_facts(generation=G, task_id, seq<=H): state",
         input: Input::Immutable(
@@ -246,7 +246,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "task",
         file: "ui_task.rs",
-        at: "    let serving = super::ui::status_counted(conn, stats)?;\n    if !serving.index_ready || serving.indexed_through < watermark {\n        return Err(PersistError::Busy(\"index_rebuilding\".to_owned()));\n",
+        at: "    let serving = super::ui::status_counted(db, stats)?;\n    if !serving.index_ready || serving.indexed_through < watermark {\n        return Err(PersistError::Busy(\"index_rebuilding\".to_owned()));\n",
         stmt: "ServingGeneration",
         rows: "ui_index_generations active ready v5, re-read for the phase",
         input: Input::Mutable("deactivate G: a reader that sees it answers Busy (503)"),
@@ -256,7 +256,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "task",
         file: "ui_task.rs",
-        at: "    let work: Option<String> = stats.registered_row_optional(\n",
+        at: "    let work: Option<String> = stats.read_row_optional(\n",
         stmt: "TaskWorkOf",
         rows: "ui_event_index(generation=G, task_id, kind=spec_review.opened, seq<=H) joined to events",
         input: Input::Immutable(
@@ -268,7 +268,7 @@ const INVENTORY: &[Read] = &[
     Read {
         key: "task",
         file: "ui_task.rs",
-        at: "    let rework: Option<i64> = stats.registered_row_optional(\n",
+        at: "    let rework: Option<i64> = stats.read_row_optional(\n",
         stmt: "TaskRework",
         rows: "ui_event_index(generation=G, task_id, kind=task.rework, seq<=H) joined to events",
         input: Input::Immutable(
@@ -341,15 +341,62 @@ fn inventory_problems(reads: &[&Read], source: &dyn Fn(&str) -> R<String>) -> R<
         )?,
         between(&ui, "pub(super) fn status_counted(", "fn exact_one(")?,
     ];
+    // ADR-044 D7 item 6 (CR-053 §3.6, S1): a `RouteSql::X` names `StmtId::X` (D2's same-name rule), so it counts
+    // as one; the statement argument of `.registered(` and `read_row*` must be such a path, else this rule would
+    // pass over a body it cannot read.
     let used: BTreeSet<&str> = bodies
         .iter()
-        .flat_map(|body| body.split("StmtId::").skip(1))
+        .flat_map(|body| {
+            body.split("StmtId::")
+                .skip(1)
+                .chain(body.split("RouteSql::").skip(1))
+        })
         .map(|tail| {
             tail.split(|c: char| !c.is_ascii_alphanumeric())
                 .next()
                 .unwrap_or("")
         })
         .collect();
+    let path = |arg: &str| {
+        arg.strip_prefix("RouteSql::").is_some_and(|name| {
+            name.starts_with(|c: char| c.is_ascii_uppercase())
+                && name.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+    };
+    for body in &bodies {
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        for (call, at) in [
+            (".registered(", 0),
+            (".read_row(", 1),
+            (".read_row_optional(", 1),
+        ] {
+            for tail in compact.split(call).skip(1) {
+                let mut depth = 0usize;
+                let mut args = vec![String::new()];
+                for c in tail.chars() {
+                    match c {
+                        '(' | '[' | '{' => depth += 1,
+                        ')' if depth == 0 => break,
+                        ')' | ']' | '}' => depth -= 1,
+                        ',' if depth == 0 => {
+                            args.push(String::new());
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if let Some(last) = args.last_mut() {
+                        last.push(c);
+                    }
+                }
+                let arg = args.get(at).map(String::as_str).unwrap_or("");
+                if !path(arg) {
+                    out.push(format!(
+                        "`{call}`: the statement argument `{arg}` is not a RouteSql::<variant>"
+                    ));
+                }
+            }
+        }
+    }
     let listed: BTreeSet<&str> = INVENTORY.iter().map(|read| read.stmt).collect();
     let missing: Vec<_> = used.difference(&listed).collect();
     if !missing.is_empty() {

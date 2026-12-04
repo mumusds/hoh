@@ -188,32 +188,79 @@ fn connection_expression(raw: &str) -> String {
     }
 }
 
-fn connection_bindings(source: &str) -> std::collections::BTreeSet<String> {
+/// What a binding of a CR-044 route's source holds: a `&Connection`, or (ADR-044 D7 item 3, CR-053 §3.3) the route
+/// handle `&dyn RouteReads`, recognised by that type name as `&Connection` is by its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Binding {
+    Connection,
+    RouteReads,
+}
+
+/// Every binding of `source` with what it holds: a parameter or a typed `let` of either type, and an untyped `let`
+/// alias of a binding (the same kinds). A name bound as both kinds keeps both, and is held to what both allow.
+fn bindings(
+    source: &str,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<Binding>> {
     let parameters =
         regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&(?:mut\s+)?(?:rusqlite::)?Connection")
             .unwrap();
-    let mut connections: std::collections::BTreeSet<String> = parameters
-        .captures_iter(source)
-        .map(|c| c[1].to_owned())
-        .collect();
+    let route =
+        regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*&\s*dyn\s+RouteReads\b").unwrap();
+    let mut out: std::collections::BTreeMap<String, std::collections::BTreeSet<Binding>> =
+        std::collections::BTreeMap::new();
+    for (re, kind) in [
+        (&parameters, Binding::Connection),
+        (&route, Binding::RouteReads),
+    ] {
+        for c in re.captures_iter(source) {
+            out.entry(c[1].to_owned()).or_default().insert(kind);
+        }
+    }
     let aliases =
         regex::Regex::new(r"\blet\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);").unwrap();
     loop {
-        let before = connections.len();
+        let before: usize = out.values().map(std::collections::BTreeSet::len).sum();
         for c in aliases.captures_iter(source) {
             let raw = c[2].split(".unchecked_transaction(").next().unwrap();
-            if c[1] != *"_" && connections.contains(&connection_expression(raw)) {
-                connections.insert(c[1].to_owned());
+            if c[1] != *"_"
+                && let Some(kinds) = out.get(&connection_expression(raw)).cloned()
+            {
+                out.entry(c[1].to_owned()).or_default().extend(kinds);
             }
         }
-        if connections.len() == before {
-            return connections;
+        if out
+            .values()
+            .map(std::collections::BTreeSet::len)
+            .sum::<usize>()
+            == before
+        {
+            return out;
         }
     }
 }
 
+fn connection_bindings(source: &str) -> std::collections::BTreeSet<String> {
+    bindings(source).into_keys().collect()
+}
+
+/// The methods a binding may call: on `&Connection` as before; on `&dyn RouteReads` its two methods. A name bound as
+/// both may call what both allow.
+fn allowed_methods(kinds: &std::collections::BTreeSet<Binding>) -> Vec<&'static str> {
+    let of = |kind: &Binding| match kind {
+        Binding::Connection => vec!["is_autocommit", "unchecked_transaction", "execute_batch"],
+        Binding::RouteReads => vec!["registered", "is_autocommit"],
+    };
+    let mut kinds = kinds.iter();
+    let mut allowed = kinds.next().map(of).unwrap_or_default();
+    for kind in kinds {
+        let other = of(kind);
+        allowed.retain(|m| other.contains(m));
+    }
+    allowed
+}
+
 fn forbidden_connection_method(source: &str) -> bool {
-    let connections = connection_bindings(source);
+    let connections = bindings(source);
     let deref = regex::Regex::new(r"\.\s*deref\s*\(\s*\)").unwrap();
     let source = deref.replace_all(source, "");
     let methods = regex::Regex::new(r"\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
@@ -240,11 +287,8 @@ fn forbidden_connection_method(source: &str) -> bool {
                 .map_or(0, |i| i + 1)
         };
         let receiver = connection_expression(&prefix[start..]);
-        if connections.contains(&receiver)
-            && !matches!(
-                &c[1],
-                "is_autocommit" | "unchecked_transaction" | "execute_batch"
-            )
+        if let Some(kinds) = connections.get(&receiver)
+            && !allowed_methods(kinds).contains(&&c[1])
         {
             eprintln!("Connection method is not allowlisted: {receiver}.{}", &c[1]);
             return true;
@@ -323,6 +367,8 @@ fn connection_escapes(source: &str) -> bool {
                 | "drop"
                 | "stats.registered_row"
                 | "stats.registered_row_optional"
+                | "stats.read_row"
+                | "stats.read_row_optional"
                 | "super::ui::status_counted"
                 | "super::ui::serving_at"
                 | "super::ui::tail_hidden_counted"
@@ -339,7 +385,152 @@ fn connection_escapes(source: &str) -> bool {
 }
 
 fn unregistered(source: &str) -> bool {
+    unregistered_in("", source)
+}
+
+/// The positions in `compact` (whitespace removed) of the bodies of pages.rs's `QueryStats::read_row` and
+/// `read_row_optional`, signatures included: the one place a `RouteSql` parameter is passed on, `db.registered(sql)`
+/// (CR-053 §3.3 item 4, CR053-R-100's file and names). Empty for any other file.
+fn route_forwarders(file: &str, compact: &str) -> Vec<std::ops::Range<usize>> {
+    if file != "pages.rs" {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for head in ["fnread_row<", "fnread_row_optional<"] {
+        for (start, _) in compact.match_indices(head) {
+            let mut depth = 0usize;
+            let Some(open) = compact[start..].find('{').map(|n| start + n) else {
+                continue;
+            };
+            for (at, c) in compact[open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            out.push(start..open + at + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `arg` (whitespace removed) is the path of a variant of `RouteSql::ALL`, evaluated in process.
+fn route_sql_path(arg: &str) -> bool {
+    arg.strip_prefix("RouteSql::").is_some_and(|name| {
+        read_sql::RouteSql::ALL
+            .iter()
+            .any(|v| format!("{v:?}") == name)
+    })
+}
+
+/// The top-level comma-separated arguments of the call whose `(` ends at `open` in `text`.
+fn call_arguments(text: &str, open: usize) -> Vec<String> {
+    let mut args = Vec::new();
+    let (mut depth, mut start) = (0usize, open);
+    for (offset, c) in text[open..].char_indices() {
+        let at = open + offset;
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' if depth == 0 => {
+                args.push(text[start..at].trim().to_owned());
+                break;
+            }
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                args.push(text[start..at].trim().to_owned());
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    args
+}
+
+/// ADR-044 D7 item 3 (CR-053 §3.3, S1): what a CR-044 route of getRun's chain may do with the route handle.
+/// `x.registered(arg)`: `x` a `&dyn RouteReads` binding and `arg` the path of a variant of `RouteSql::ALL` (the
+/// forwarders of `route_forwarders` pass their `sql`); `stats.read_row*(db, arg, ..)`: `arg` such a path; a parameter
+/// of type `RouteSql` only in those forwarders; no `ReadSql`, `Reads` or `GetRunTx` identifier and no `.statement(`
+/// in the code (whole identifiers, so `RouteReads` is not `Reads`: CR053-R-103). By name: a renamed `Reads` is not in
+/// its claim, the handle's type keeps that property (ADR-044 §13 item 6).
+fn route_problems(file: &str, source: &str) -> Vec<String> {
+    let code = call_chain::code_only(source);
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let forwarders = route_forwarders(file, &compact);
+    let forwarded = |at: usize| forwarders.iter().any(|r| r.contains(&at));
+    let route_bindings: Vec<String> = bindings(&code)
+        .into_iter()
+        .filter(|(_, kinds)| kinds.contains(&Binding::RouteReads))
+        .map(|(name, _)| name)
+        .collect();
+    let mut out = Vec::new();
+    let tokens = regex::Regex::new(r"\b(ReadSql|Reads|GetRunTx)\b").unwrap();
+    for found in tokens.find_iter(&code) {
+        out.push(format!("`{}` in a CR-044 route's code", found.as_str()));
+    }
+    if compact.contains(".statement(") {
+        out.push("`.statement(` in a CR-044 route's code".to_owned());
+    }
+    for (at, _) in compact.match_indices(".registered(") {
+        let receiver = compact[..at]
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        if !route_bindings.iter().any(|b| b == receiver) {
+            out.push(format!("`{receiver}.registered(` on no route handle"));
+        }
+        let args = call_arguments(&compact, at + ".registered(".len());
+        let arg = args.first().map(String::as_str).unwrap_or("");
+        if !(route_sql_path(arg) || (arg == "sql" && forwarded(at))) {
+            out.push(format!("`.registered({arg})`: not a RouteSql::<variant>"));
+        }
+    }
+    for method in [".read_row(", ".read_row_optional("] {
+        for (at, _) in compact.match_indices(method) {
+            let args = call_arguments(&compact, at + method.len());
+            let arg = args.get(1).map(String::as_str).unwrap_or("");
+            if !route_sql_path(arg) {
+                out.push(format!(
+                    "`{method}`: argument `{arg}` is not a RouteSql::<variant>"
+                ));
+            }
+        }
+    }
+    let typed = regex::Regex::new(r"[A-Za-z_][A-Za-z0-9_]*:RouteSql[,)]").unwrap();
+    for found in typed.find_iter(&compact) {
+        if !forwarded(found.start()) {
+            out.push(format!(
+                "a `RouteSql` parameter `{}` outside pages.rs's read_row*",
+                found.as_str()
+            ));
+        }
+    }
+    out
+}
+
+/// A registered statement of the route handle, chained or bound: `b.registered(arg)?` with `b` a route binding and
+/// `arg` a `RouteSql::<variant>` path (or, in a forwarder, its `sql`).
+fn registered_statement(value: &str, route_bindings: &[String], forwarded: bool) -> bool {
+    route_bindings.iter().any(|b| {
+        value
+            .strip_prefix(&format!("{b}.registered("))
+            .and_then(|rest| rest.split_once(")?"))
+            .is_some_and(|(arg, _)| route_sql_path(arg) || (forwarded && arg == "sql"))
+    })
+}
+
+fn unregistered_in(file: &str, source: &str) -> bool {
     if forbidden_connection_method(source) || connection_escapes(source) {
+        return true;
+    }
+    let problems = route_problems(file, source);
+    if !problems.is_empty() {
+        eprintln!("CR-044 route handle: {problems:?}");
         return true;
     }
     let compact: String = source
@@ -347,6 +538,12 @@ fn unregistered(source: &str) -> bool {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .replace("r#", "");
+    let route_bindings: Vec<String> = bindings(source)
+        .into_iter()
+        .filter(|(_, kinds)| kinds.contains(&Binding::RouteReads))
+        .map(|(name, _)| name)
+        .collect();
+    let forwarders = route_forwarders(file, &compact);
     for tail in compact.split(".execute_batch(").skip(1) {
         if !["\"BEGIN\")", "\"COMMIT\")", "\"ROLLBACK\")"]
             .iter()
@@ -377,6 +574,28 @@ fn unregistered(source: &str) -> bool {
                 if direct {
                     continue;
                 }
+                // ADR-044 D7 item 3: the route handle's registered statement, chained directly.
+                let chained = before.ends_with(")?")
+                    && route_bindings.iter().any(|b| {
+                        before
+                            .rfind(&format!("{b}.registered("))
+                            .is_some_and(|from| {
+                                let boundary = before[..from]
+                                    .chars()
+                                    .last()
+                                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+                                boundary
+                                    && registered_statement(
+                                        &before[from..],
+                                        &route_bindings,
+                                        forwarders.iter().any(|r| r.contains(&at)),
+                                    )
+                                    && before[from..].matches(")?").count() == 1
+                            })
+                    });
+                if chained {
+                    continue;
+                }
                 return true;
             }
             let binding = format!("letmut{receiver}=");
@@ -387,7 +606,14 @@ fn unregistered(source: &str) -> bool {
             else {
                 return true;
             };
-            if !(value.starts_with("stmt(") || value.starts_with("super::query_sql::stmt(")) {
+            if !(value.starts_with("stmt(")
+                || value.starts_with("super::query_sql::stmt(")
+                || registered_statement(
+                    value,
+                    &route_bindings,
+                    forwarders.iter().any(|r| r.contains(&at)),
+                ))
+            {
                 return true;
             }
         }
@@ -430,17 +656,12 @@ fn timeline_input_and_registered_helpers_have_no_inline_query_preparation() {
         .expect("production source");
     assert!(!unregistered(timeline));
     let ui = include_str!("../ui.rs");
-    let status = ui
-        .split("pub(super) fn status(")
-        .nth(1)
-        .expect("status")
+    // CR-053 §3.3 item 5: the slices start at their `fn`.
+    let status = ui[ui.find("fn status(").expect("status")..]
         .split("pub(super) fn backfill")
         .next()
         .expect("end status");
-    let tail = ui
-        .split("pub(super) fn tail_hidden_counted")
-        .nth(1)
-        .expect("tail");
+    let tail = &ui[ui.find("fn tail_hidden_counted").expect("tail")..];
     assert!(!unregistered(status));
     assert!(!unregistered(tail));
     for bypass in [
@@ -491,10 +712,8 @@ fn registered_reader_helpers_have_no_inline_query_preparation() {
     ];
     for (source, name) in functions {
         let signature = format!("\nfn {name}(");
-        let body = source
-            .split(&signature)
-            .nth(1)
-            .expect("named helper")
+        // CR-053 §3.3 item 5: the slice starts at its `fn`.
+        let body = source[source.find(&signature).expect("named helper") + 1..]
             .split("\nfn ")
             .next()
             .expect("helper end");
@@ -828,20 +1047,20 @@ fn ui_projection_tx_violation(
 #[test]
 fn cr044_all_four_reader_routes_and_transitive_helpers_are_registered() {
     for (name, source) in [
-        ("input_page", include_str!("../input_page.rs")),
-        ("timeline", include_str!("../timeline.rs")),
-        ("evidence_page", include_str!("../evidence_page.rs")),
-        ("ui_task", include_str!("../ui_task.rs")),
-        ("ui_projection", include_str!("../ui_projection.rs")),
-        ("pages", include_str!("../pages.rs")),
-        ("baseline", include_str!("../ui/baseline.rs")),
+        ("input_page.rs", include_str!("../input_page.rs")),
+        ("timeline.rs", include_str!("../timeline.rs")),
+        ("evidence_page.rs", include_str!("../evidence_page.rs")),
+        ("ui_task.rs", include_str!("../ui_task.rs")),
+        ("ui_projection.rs", include_str!("../ui_projection.rs")),
+        ("pages.rs", include_str!("../pages.rs")),
+        ("ui/baseline.rs", include_str!("../ui/baseline.rs")),
     ] {
         let production = source
             .split("#[cfg(test)]")
             .next()
             .expect("production source");
         assert!(
-            !unregistered(production),
+            !unregistered_in(name, production),
             "{name}: route and every local helper must use registered SQL"
         );
     }
@@ -866,14 +1085,12 @@ fn cr044_all_four_reader_routes_and_transitive_helpers_are_registered() {
     );
     // These are the only SQL-carrying callees outside the six complete modules above.
     let ui = include_str!("../ui.rs");
+    // CR-053 §3.3 item 5 (DCT-RR3-501): each slice starts at its `fn`, so the function head is in it.
     for (begin, end) in [
-        ("pub(super) fn status_counted(", "fn exact_one("),
-        ("pub(super) fn tail_hidden_counted", "\n#[cfg(test)]"),
+        ("fn status_counted(", "fn exact_one("),
+        ("fn tail_hidden_counted", "\n#[cfg(test)]"),
     ] {
-        let body = ui
-            .split(begin)
-            .nth(1)
-            .expect("transitive helper")
+        let body = ui[ui.find(begin).expect("transitive helper")..]
             .split(end)
             .next()
             .expect("helper body");
